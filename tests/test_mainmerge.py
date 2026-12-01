@@ -69,11 +69,34 @@ def test_deliver_holds_without_a_pane_or_when_the_prompt_is_busy():
     assert M.deliver(pr, 't', find=lambda p: None, tell=None) == 'held: no live Claude pane'
 
     def busy(pane, text):
-        raise RuntimeError('never reached an empty prompt')
-    assert M.deliver(pr, 't', find=lambda p: '%9', tell=busy).startswith('held: never reached')
+        raise RuntimeError('a dialog is open')
+    assert M.deliver(pr, 't', find=lambda p: '%9', tell=busy).startswith('held: a dialog is open')
     got = []
     assert M.deliver(pr, 'hi\n', find=lambda p: '%9', tell=lambda pane, text: got.append((pane, text))) == 'sent'
     assert got == [('%9', 'hi')]
+
+
+def test_deliver_clears_a_non_empty_prompt_once_then_marks_the_worker_stuck(monkeypatch):
+    """tangentswarm #168: clear once and retry; refused again: stuck, swarmbot told once."""
+    from tangentswarm import alerts, slots
+    owned = []
+    monkeypatch.setattr(alerts, 'alert', lambda text, key, pr=None: owned.append(key) or True)
+    pr = dict(number=6, branch='ptw/x')
+    tries, cleared, got = [], [], []
+
+    def once_typed(pane, text):
+        tries.append(1)
+        if len(tries) == 1:
+            raise RuntimeError('%9: never reached an empty prompt (the user may be typing); nothing sent')
+        got.append(text)
+    assert M.deliver(pr, 'hi', find=lambda p: '%9', tell=once_typed, clear=cleared.append) == 'sent'
+    assert cleared == ['%9'] and got == ['hi'] and owned == []
+
+    def typed(pane, text):
+        raise RuntimeError('%9: never reached an empty prompt (the user may be typing); nothing sent')
+    said = M.deliver(pr, 'hi', find=lambda p: '%9', tell=typed, clear=cleared.append)
+    assert said.startswith('held: the worker of #6 in %9 is stuck') and cleared == ['%9', '%9']
+    assert owned == ['stuck:6:%9'] and slots.load()['stuck']['6']['pane'] == '%9'
 
 
 def test_find_pane_matches_window_or_worktree_and_needs_claude(monkeypatch):

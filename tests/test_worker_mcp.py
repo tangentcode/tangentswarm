@@ -187,7 +187,8 @@ def test_handoff_from_a_methodology_worktree_passes_through_via_daemon(wt, monke
     monkeypatch.setenv('SWARM_WORKER_CWD', str(m))
     monkeypatch.setattr(spool, 'submit', lambda op, cwd, wait=0, **extra:
                         spool.execute(dict(extra, op=op, cwd=str(cwd))))
-    monkeypatch.setattr(W, 'p6_pr', lambda repo, branch, sh=None: (96, head))
+    # gh pr list --head answers only for the PR's real branch (the folder here is docs-x)
+    monkeypatch.setattr(W, 'p6_pr', lambda repo, branch, sh=None: (96, head) if branch == 'feat' else None)
     posts, ran = [], []
     monkeypatch.setattr(alerts, 'methbot_post', posts.append)
     monkeypatch.setattr(p6merge, 'run', lambda *a, **k: ran.append(a) or {'merged': True, 'notes': []})
