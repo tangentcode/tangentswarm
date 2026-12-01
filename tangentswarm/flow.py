@@ -642,6 +642,10 @@ class Flow:
         if not ready:
             self.note(f"Staging {len(staging)}/{st_t} and Ready is empty: refill needed")
             return
+        ready = self.held_back(ready)
+        if not ready:
+            self.note(f"Staging {len(staging)}/{st_t}: every Ready PR is held (tangentswarm #174)")
+            return None
         scratch.ensure_main()
         main = self.sha_of(scratch, scratch.main)  # a SHA, so the conflict map can key on it
         # tangentswarm #146 (Michal 2026-11-18 2:09 PM ET): only the top Ready PR is looked at;
@@ -671,6 +675,40 @@ class Flow:
             self.note(f"#{n} is next in the pick order: {why}: nothing behind it is pulled")
             return None
         return p if self.start_pull(p, scratch, tip, pre_merged=True, fm=fm) else None
+
+    def held_back(self, ready):
+        """tangentswarm #174: the Ready PRs the pull may take. One read of the open PRs:
+        a PR with an empty diff against its base goes to Needs Input with the close-as-
+        superseded question; a PR that carries another open PR's commits (not on main yet)
+        is held in Ready, and the note names the PR that has to land first. Held PRs are
+        skipped, so the PR behind one can still be pulled (else the PR it carries, behind
+        it in Ready, could never land). A failed read holds nothing: hr-gate condition 4
+        runs the same checks."""
+        from . import advance
+        try:
+            prs = advance.open_pr_commits(REPO, gql=self.g.get('gql'))
+        except Exception as e:
+            self.note(f"the open PR read for the empty-diff and shared-commit checks failed: "
+                      f"{type(e).__name__}: {str(e)[:120]}; hr-gate condition 4 runs them")
+            return ready
+        by = {o['number']: o for o in prs}
+        keep = []
+        for p in ready:
+            n, o = p['number'], by.get(p['number'])
+            if o and o['changed'] == 0 and o['head'] == p['head']:
+                try:
+                    advance.superseded_to_needs_input(self.g, n, p['item'], board.READY, p['head'], base=o['base'],
+                                                      dry=self.dry, out=self.change)
+                except Exception as e:
+                    self.note(f"#{n} is held in Ready ({advance.EMPTY_WHY}); not moved to Needs Input: "
+                              f"{type(e).__name__}: {str(e)[:120]}")
+                continue
+            others = advance.carried(n, prs)
+            if others:
+                self.note(f"#{n} is held in Ready: {advance.carried_why(others)}")
+                continue
+            keep.append(p)
+        return keep
 
     def staging_order(self, staging):
         """Staging in the shared pick order (board.pick_key; tangentswarm #35)."""
@@ -754,6 +792,9 @@ class Flow:
     def _pull_batch(self, prs, cols, scratch, room):
         ready = [p for p in cols.get(board.READY, []) if not p['draft']]
         if not ready or room < 1:
+            return []
+        ready = self.held_back(ready)  # tangentswarm #174
+        if not ready:
             return []
         fm = self.future_main(scratch, cols)
         work = self.fetch_work(scratch)
@@ -1371,6 +1412,13 @@ class Flow:
                           "the pull stays open")
         if verdict == 'wait':
             self.note(f"#{n} pull waiting ({age // 60} min): " + '; '.join(w[:120] for w in why))
+            return
+        from . import advance
+        if verdict == 'fail' and any(advance.EMPTY_WHY in w for w in why):  # tangentswarm #174
+            if not self.dry:
+                drop_pull(n)
+            advance.superseded_to_needs_input(self.g, n, p['item'], p['col'], d['head'],
+                                              base=full.get('baseRefName') or 'main', dry=self.dry, out=self.change)
             return
         if verdict == 'fail':
             bad = gate_conflicts(rows)
