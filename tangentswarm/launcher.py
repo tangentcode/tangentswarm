@@ -8,7 +8,8 @@ while nothing launched. Now the cascade launches the issues it names, through th
 
   1. branch issue-<N>-<slug> from origin/main, with one empty "Start #N" scaffold commit
      (pushed; an existing branch is reused)
-  2. a draft PR (base main, body "Fixes #N"), put on Project 4 in In Progress; an open PR
+  2. a draft PR (base main, body prbody.template(N): "Fixes #N" and the empty PR body
+     template, tangentswarm #167), put on Project 4 in In Progress; an open PR
      for the branch is reused
   3. the issue's milestone is copied to the PR; the issue card moves Backlog -> Active
   4. the brief file (tangentswarm.brief) and its section in the PR body
@@ -25,7 +26,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import board
+from . import board, prbody
 
 REPO = 'tangentcode/platform'
 GIT = Path.home() / 'ver' / 'platform'
@@ -71,6 +72,7 @@ REPORT_RULE = (
 
 def brief_text(n, title, branch, pr):
     from .gatechecks import SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    BODY_RULE = prbody.RULE
     return (
         f"Task #{n}: {title}\n\n"
         f"Read the issue first, with its comments: gh issue view {n} --comments --repo {REPO}. "
@@ -82,16 +84,18 @@ def brief_text(n, title, branch, pr):
         "pick; never only 'see the issue'.\n\n"
         f"{REPORT_RULE.format(pr=pr)}\n\n"
         f"Rules: you are in your own worktree on branch {branch}, cut from origin/main; draft PR #{pr} "
-        f"(base main, 'Fixes #{n}') already exists and is in In Progress. Never post on GitHub: no gh "
-        f"comments, reviews, or PR edits; just commit and push to {branch}. Do not rebase and do not "
+        f"(base main, 'Fixes #{n}', with the PR body template) already exists and is in In Progress. Never "
+        f"post on GitHub: no gh comments or reviews, and no PR edits except the PR body text described "
+        f"below; just commit and push to {branch}. Do not rebase and do not "
         "force-push. Keep comments sparse; every new code file starts with a 1-2 line file-purpose "
         "header. Run only the exact test files you add or change, through ~/bin/test-slot, never the "
         "whole suite. Fix the root cause and cover the neighbor cases. A UI change needs screenshots "
         f"from staging or a local run of the real app, never an isolated component page. {SCRATCH_RULE} {SHOTS_RULE} "
         "Before your final push, stop every dev server, watcher and background test run you started "
         "(kill the pids you started): the handoff does not run while one is left in your worktree. "
-        "When you are done, commit and push, reply with: what changed, the tests you ran and their "
-        f"result, and a short PR body draft (Before, After, how to see it). {STATUS_RULE} Then call "
+        "When you are done, commit and push, then fill in the PR body: write text under each template "
+        "heading, and keep the 'Fixes' line and the swarm brief section as they are. Reply with: what "
+        f"changed, the tests you ran and their result. {BODY_RULE} {STATUS_RULE} Then call "
         f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n")
 
 
@@ -141,7 +145,7 @@ class Launcher:
         return f"pushed branch {branch} ({sha[:8]}: Start #{n})"
 
     def draft_pr(self, n, title, branch):
-        """(PR number, note): the open PR of the branch, or a new draft PR "Fixes #N"."""
+        """(PR number, note): the open PR of the branch, or a new draft PR with the template body."""
         found = self.sh('gh', 'pr', 'list', '-R', REPO, '--head', branch, '--state', 'open',
                         '--json', 'number', '--jq', '.[0].number', check=False)
         if found.strip().isdigit():
@@ -149,7 +153,7 @@ class Launcher:
         if self.dry:
             return 0, f"would open a draft PR: {title!r}, Fixes #{n}"
         url = self.sh('gh', 'pr', 'create', '-R', REPO, '--draft', '--base', 'main', '--head', branch,
-                      '--title', title, '--body', f'Fixes #{n}')
+                      '--title', title, '--body', prbody.template(n))
         m = re.search(r'/pull/(\d+)', url)
         if not m:
             raise RuntimeError(f"gh pr create gave no PR URL: {url[:200]}")

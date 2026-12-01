@@ -253,9 +253,11 @@ def test_text_after_a_closed_fence_is_read():
 
 
 def test_body_problem_flags_status_text():
-    why = G.body_problem(['api/x.py'], 'Where to see: /x on staging.\n' + PR528)
+    from tangentswarm import prbody
+    ok = prbody.template(1).replace('<!-- ' + prbody.HINTS[prbody.STEPS] + ' -->', '1. Open /play.')
+    why = G.body_problem(['api/x.py'], ok + PR528)
     assert why and '#130' in why
-    assert G.body_problem(['api/x.py'], 'Where to see: /x on staging.') is None
+    assert G.body_problem(['api/x.py'], ok) is None
 
 
 def test_check_status_holds_and_opens_one_incident_but_never_edits():
