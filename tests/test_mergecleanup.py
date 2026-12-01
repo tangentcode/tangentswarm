@@ -25,6 +25,8 @@ class World:
         self.panes = []      # (window id, window name, cwd, command)
         self.exited, self.killed, self.reports, self.dropped = [], [], [], []
         self.exit_refusal = None
+        self.open = {}       # branch -> [open PR numbers] (gh, read on each attempt)
+        self.report_result = True
 
     def repo(self, name):
         plain = self.top / name
@@ -73,8 +75,19 @@ class World:
     def kw(self, **extra):
         return {**dict(top=str(self.top), claudes=lambda path: list(self.claudes.get(path, [])), exit=self.exit,
                        tmux=self.tmux, procs=lambda path: [], sleep=lambda s: None,
-                       report=lambda repo, n, head, text, why: self.reports.append((repo, n, why, text)),
+                       report=self.report, open_prs=self.open_prs,
                        drop=lambda n, path: self.dropped.append((n, path))), **extra}
+
+    def report(self, repo, n, head, text, why):
+        self.reports.append((repo, n, why, text))
+        if isinstance(self.report_result, Exception):
+            raise self.report_result
+        return self.report_result
+
+    def open_prs(self, repo, branch):
+        if isinstance(self.open, Exception):
+            raise self.open
+        return self.open.get(branch, [])
 
     def worker(self, path, window, status='idle', pid=11):
         c = dict(pid=pid, pane='%1', status=status, cwd=path, window=window)
@@ -279,3 +292,70 @@ def test_swarm_promoted_starts_the_cleanup_pass(monkeypatch):
     p.cleanup = C.Sweeper(run=lambda full: None)
     assert p.cleanup_pass(now=10.0 ** 9) == 'full'
     p.cleanup.thread.join()
+
+
+# -- Codex on PR #166 (f85071a): an open PR is read on every attempt ----------------------------
+
+def test_a_reopened_pr_stops_its_pending_cleanup_even_when_the_tree_is_clean_later(w):
+    """A closed PR left a dirty tree (pending). It is reopened, then the tree is cleaned: the
+    next pass touches nothing and drops the pending cleanup."""
+    path, head = w.worktree('platform', 'ptw-reopen')
+    w.worker(path, '@4')
+    (w.top / 'platform.ptw-reopen' / 'wip').write_text('x')
+    prs = {'ptw-reopen': [dict(number=520, state='CLOSED', headRefOid=head)]}
+    res = C.sweep(repos=[PLATFORM], prs=lambda repo: prs, out=lambda line: None, **w.kw())
+    assert [r['state'] for r in res] == [C.DIRTY] and C.key(PLATFORM, 520) in C.load()
+    w.open['ptw-reopen'] = [520]  # reopened
+    prs['ptw-reopen'][0]['state'] = 'OPEN'
+    (w.top / 'platform.ptw-reopen' / 'wip').unlink()
+    for full in (False, True):  # the pending pass and the full sweep
+        res = C.sweep(repos=[PLATFORM], prs=lambda repo: prs, full=full, out=lambda line: None, **w.kw())
+        assert not gone(path) and w.exited == [] and w.killed == []
+    assert C.load() == {} and 'ptw-reopen' in w.branches('platform')
+
+
+@pytest.mark.parametrize('pending', [True, False])
+def test_a_new_open_pr_on_the_same_branch_owns_the_tree(w, pending):
+    """A pending retry, or the merge event itself, when another open PR reuses the branch."""
+    path, head = w.worktree('platform', 'ptw-reuse')
+    w.worker(path, '@5', status='busy' if pending else 'idle')
+    if pending:
+        assert C.after_merge(PLATFORM, 521, 'ptw-reuse', head, **w.kw())['state'] == C.BUSY
+        w.claudes[path][0]['status'] = 'idle'
+    w.open['ptw-reuse'] = [530]
+    r = (C.retry(PLATFORM, 521, **w.kw()) if pending
+         else C.after_merge(PLATFORM, 521, 'ptw-reuse', head, **w.kw()))
+    assert r['state'] == C.OPEN and any('open PR #530' in n for n in r['notes'])
+    assert not gone(path) and w.exited == [] and w.killed == [] and C.load() == {}
+
+
+def test_an_unreadable_open_pr_list_touches_nothing(w):
+    path, head = w.worktree('platform', 'ptw-noapi')
+    w.worker(path, '@6')
+    w.open = RuntimeError('gh is down')
+    r = C.after_merge(PLATFORM, 522, 'ptw-noapi', head, **w.kw())
+    assert r['state'] == C.BUSY and not gone(path) and w.exited == []
+    assert C.key(PLATFORM, 522) in C.load()  # pending: tried again
+
+
+# -- Codex on PR #166 (f85071a): a report is marked sent only once it is delivered --------------
+
+@pytest.mark.parametrize('failure', ['MethBot POST failed: 503', RuntimeError('no network')])
+def test_a_report_that_was_not_delivered_is_sent_again_on_the_next_pass(w, failure):
+    path, head = w.worktree('tangentswarm', 'swarm-dirty')
+    (w.top / 'tangentswarm.swarm-dirty' / 'wip').write_text('x')
+    w.report_result = failure
+    r = C.after_merge(TS, 91, 'swarm-dirty', head, **w.kw())
+    assert r['state'] == C.DIRTY and any('report not delivered' in n for n in r['notes'])
+    assert C.load()[C.key(TS, 91)]['reported'] == []
+    w.report_result = True  # MethBot is back
+    C.sweep(full=False, out=lambda line: None, **w.kw())
+    C.sweep(full=False, out=lambda line: None, **w.kw())
+    assert [x[2] for x in w.reports] == ['dirty', 'dirty']  # the failed one, then once delivered
+    assert C.load()[C.key(TS, 91)]['reported'] == ['dirty']
+
+
+@pytest.mark.parametrize('result', [True, None, False, 'already sent'])
+def test_delivered_results(result):
+    assert C.delivered(result)
+    assert not C.delivered('POST failed: timeout')

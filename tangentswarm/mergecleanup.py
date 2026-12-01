@@ -11,7 +11,9 @@ methodology, tangentswarm) uses this module:
     from before this module, or from an event that was lost).
 
 One cleanup (Cleanup.run) of PR n of repo, on its head branch, in this order:
-  1. The never-remove list (KEEP) and a fork's head are left alone.
+  1. The never-remove list (KEEP) and a fork's head are left alone. An open PR on the branch
+     (read now, on every attempt: a reopened PR, or a new PR on a reused branch) owns the tree:
+     nothing is touched and the pending cleanup is dropped.
   2. The local branch must have no commit that the PR head does not have; else the
      worktree and the branch stay and that is reported once.
   3. A Claude in the worktree that is not idle is busy: nothing is killed. The cleanup stays
@@ -28,7 +30,8 @@ One cleanup (Cleanup.run) of PR n of repo, on its head branch, in this order:
      in that worktree is dropped, so swarm-revive does not resume a removed tree.
 
 Pending cleanups and the once-flags of the reports are in STORE (JSON, under a lock).
-A busy cleanup is reported once after BUSY_REPORT s, so a stuck worker is never silent.
+A busy cleanup is reported once after BUSY_REPORT s, so a stuck worker is never silent. A
+report is marked sent only once it is delivered; a failed one is sent again on the next pass.
 """
 import argparse
 import contextlib
@@ -57,7 +60,7 @@ SHELLS = ('bash', 'zsh', 'sh', 'dash', 'fish')
 WINDOW_CODE = {'tangentcode/platform': 'mn', 'tangentcode/methodology': 'meth', 'tangentcode/tangentswarm': 'swarm'}
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 
-DONE, BUSY, DIRTY, KEPT = 'done', 'busy', 'dirty', 'kept'
+DONE, BUSY, DIRTY, KEPT, OPEN = 'done', 'busy', 'dirty', 'kept', 'open'  # done and open leave the store
 
 
 def say(line):
@@ -118,6 +121,23 @@ def _exit(c, out):
     return agent_report.exit_idle(c, out)
 
 
+def _open_prs(repo, branch):
+    """The numbers of the open PRs of repo whose head is branch (in repo, not a fork)."""
+    import subprocess
+    r = subprocess.run(['gh', 'pr', 'list', '-R', repo, '--head', branch, '--state', 'open', '--json',
+                        'number,isCrossRepository'], capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise RuntimeError(f"gh pr list {repo} --head {branch}: {(r.stderr or '').strip()[:200]}")
+    return [p['number'] for p in json.loads(r.stdout or '[]') if not p.get('isCrossRepository')]
+
+
+def delivered(result):
+    """True when a report reached its target, or the target already had it: True, None (a
+    caller that delivers it itself), False from alerts.alert (the key was sent before) or
+    'already sent'. Any other string is the failure of alerts.tell_methbot."""
+    return not isinstance(result, str) or result == 'already sent'
+
+
 def _report(repo, n, head, text, why):
     """One report: a MethBot exception for Project 6, else a swarmbot alert. Each is once per key."""
     from . import alerts, eventdb
@@ -141,13 +161,13 @@ class Cleanup:
 
     def __init__(self, repo, n, branch, head, merged=True, top=None, store=None, claudes=None, exit=None,
                  tmux=None, procs=None, remove=None, report=None, drop=None, sleep=time.sleep,
-                 now=time.time, out=None):
+                 now=time.time, out=None, open_prs=None):
         self.repo, self.n, self.branch, self.head, self.merged = repo, int(n), branch or '', head or '', merged
         self.name = repo.split('/')[-1]
         self.top, self.store = top, store
         self._claudes, self._exit, self._tmux = claudes or _claudes, exit or _exit, tmux or _tmux
         self._procs, self._remove, self._report = procs, remove, report or _report
-        self._drop = drop or _drop_slots
+        self._drop, self._open_prs = drop or _drop_slots, open_prs or _open_prs
         self.sleep, self.now, self.out = sleep, now, out
         self.notes = []
 
@@ -176,24 +196,29 @@ class Cleanup:
             rec.update(branch=self.branch, head=self.head, merged=self.merged, last=self.now(),
                        state=state, notes=self.notes[-6:], tries=int(rec.get('tries') or 0) + 1)
             report = None
-            if state == DONE:
+            if state in (DONE, OPEN):
                 st.pop(k, None)
             else:
                 why = state
                 if state == BUSY and self.now() - float(rec.get('since') or self.now()) < BUSY_REPORT:
                     why = None
                 if why and why not in rec['reported']:
-                    rec['reported'].append(why)
-                    report = why
+                    report = why  # marked only once it is delivered (Codex on PR #166)
                 st[k] = rec
         if report:
             text = (f"{k} {'merged' if self.merged else 'closed'}: its worktree"
                     f"{' ' + path if path else ''} was not cleaned up ({report}): " + '; '.join(self.notes[-4:]))
             try:
-                self._report(self.repo, self.n, self.head, text, report)
-                self.note(f"reported once: {report}")
+                sent = self._report(self.repo, self.n, self.head, text, report)
             except Exception as e:
-                self.note(f"report failed: {type(e).__name__}: {str(e)[:160]}")
+                sent = f"{type(e).__name__}: {str(e)[:160]}"
+            if delivered(sent):
+                with update(self.store) as st:
+                    if k in st and report not in st[k].setdefault('reported', []):
+                        st[k]['reported'].append(report)
+                self.note(f"reported once: {report}")
+            else:
+                self.note(f"report not delivered ({sent}): the next pass reports it again")
         return {'state': state, 'notes': self.notes, 'path': path, 'pr': self.n, 'repo': self.repo}
 
     def attempt(self):
@@ -208,6 +233,17 @@ class Cleanup:
         if path and (os.path.basename(path) in KEEP or os.path.basename(path).startswith(SKIP_PREFIXES)):
             self.note(f"{path} is on the never-remove list: left")
             return DONE, path
+        # Codex on PR #166: checked now, on every attempt (the merge event, a pending retry, the
+        # sweep): a PR reopened after it closed, or a new PR on the same branch, owns the tree again
+        try:
+            still = [int(x) for x in self._open_prs(self.repo, self.branch)]
+        except Exception as e:  # fail closed: nothing is touched without that answer
+            self.note(f"the open PRs of {self.branch} could not be read ({type(e).__name__}: {str(e)[:120]}): retry later")
+            return BUSY, path
+        if still:
+            self.note(f"open PR {', '.join('#' + str(x) for x in still)} uses {self.branch}: "
+                      "worktree, worker and branch left; the cleanup is dropped")
+            return OPEN, path
         why = self.tip_problem(repo_path)
         if why:
             self.note(f"worktree and branch {self.branch} left: {why}")
@@ -378,8 +414,10 @@ def sweep(repos=None, top=None, prs=None, out=say, full=True, **kw):
             last = max(mine, key=lambda p: int(p['number']))
             if (repo, int(last['number'])) in tried:
                 continue
+            listed = dict(open_prs=lambda repo_, branch: [p['number'] for p in by_branch.get(branch) or []
+                                                          if p.get('state') == 'OPEN'])  # this pass's list
             r = after_merge(repo, last['number'], e['branch'], last.get('headRefOid'),
-                            merged=last.get('state') == 'MERGED', top=top, **kw)
+                            merged=last.get('state') == 'MERGED', top=top, **{**listed, **kw})
             results.append(r)
             tried.add((repo, int(last['number'])))
     for r in results:  # a pending retry that is still busy is not news every minute
