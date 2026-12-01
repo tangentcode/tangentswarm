@@ -995,16 +995,29 @@ The cascade (`swarm-advance --cascade`) pre-merges the top Ready PR every pass
 (tangentswarm #65; tangentswarm #111 and #146: only the top one, always).
 The main check also looks only at the top Ready PR. The rest of Ready is never re-checked:
 a merge does not touch their labels, branches or columns. When a PR ahead of the top one
-merges into main as its head, the top one keeps its `-vN` with no probe and no write
+merges into main as its head, the top one keeps its preview tip with no probe and no write
 (`Flow.assumed`). A PR ahead that is sent back, gets a new head, or leaves the queue makes
 it re-check. Human Review holds 2; each Staging to Human Review move queues the cascade at
 once, and the cascade pulls the next Ready PR in pick order into Staging. Future main is main plus every queued PR (Human Review, then Staging,
-then pulls in flight). A new `<branch>-vN` = future main + the PR head is pushed. A clean
-one gets the label `merge-ready`. A real conflict gets `pre-merging`, and the PR's worker
-resolves it on that `-vN` only; nothing is ever merged into the PR's own branch. A new head
-or a new future main builds the next `-vN`. The pull takes the `-vN` tips in strict order
-and stops at the first PR that is not merge-ready. Staging and Human Review PRs carry
-`merge-ready`; a merge to main removes both labels.
+then pulls in flight). Each PR has ONE preview branch, `<branch>-premerge` (tangentswarm
+#172, Michal 2026-12-01 2:04-2:05 PM ET: "delete and reuse the branches"). Future main + the
+PR head is force-pushed to it. A clean one gets the label `merge-ready`. A real conflict
+gets `pre-merging`; the preview branch then holds future main, and the PR's worker resolves
+it on that branch only; nothing is ever merged into the PR's own branch. A new head or a new
+future main rebuilds the SAME branch from the current future main (no `-v1`..`-vN` copies;
+the old tip is not kept). `premerge.json` tracks its current tip. The pull takes the
+preview tips in strict order and stops at the first PR that is not merge-ready. Staging and
+Human Review PRs carry `merge-ready`; a merge to main removes both labels.
+
+Preview branch cleanup (tangentswarm #172): when a PR enters Human Review, every preview
+branch of it except the one its `premerge.json` record names is deleted (once per PR;
+`preview-pruned.json`). A merge or a close of the PR deletes its preview branches and its
+record. A rebuild that moves a PR from an old `<branch>-vN` to `<branch>-premerge` deletes
+that `-vN`. A branch that heads an open PR is never deleted. The old `-vN` branches left
+from before #172 are deleted once, by hand, after the deploy: `swarm-preview-cleanup`
+(a dry run with the counts) and then `swarm-preview-cleanup --apply`. It deletes every
+`-vN` of a merged or closed PR and every `-vN` of an open PR except the one its record
+names, and reports the counts.
 3. **Advance the pull.** Evaluate hr-gate on the pulled head. All pass: `hr-gate --apply`
    puts it into Staging. CI running or screenshots missing: wait (90 minutes at most). A
    real conflict at the final mergeability check (row 2: the head conflicts with
@@ -1019,19 +1032,19 @@ No PR further down Ready is checked against main, pre-merged or reworked until i
 the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
 
 - **Updated onto main after every merge.** A merge into main queues the cascade, and the
-  top PR gets a new `<branch>-vN` on the new main (a kept `-vN` that does not hold the new
-  main is not kept). Its tests run again on the `-vN` tip: the workflows in
+  top PR's preview branch is rebuilt on the new main (a kept tip that does not hold the new
+  main is not kept). Its tests run again on the preview tip: the workflows in
   `SWARM_PREMERGE_TESTS` (default `rs.yml mna.yml`; empty turns this off) start once per tip
-  with `gh workflow run --ref <branch>-vN`, and each pass reads the check runs on the tip.
+  with `gh workflow run --ref <branch>-premerge`, and each pass reads the check runs on the tip.
   It moves up only when they are green. While they run, the PR carries `pre-merging`.
 - **Fixed in place, never In Progress.** If the top Ready PR conflicts with main (the main
-  check, the step pull, or the row-2 check at the move) or its tests fail on the `-vN`, the
+  check, the step pull, or the row-2 check at the move) or its tests fail on the preview tip, the
   card stays in Ready with the label `pre-merging`, and its worker gets one fix relay per
   head (or per failed tip): merge origin/main into the branch, fix, test, push. A worker
   start is queued when it has no worktree. The fix-in-place record (`fix-in-place.json`
   beside `pull.json`) keeps a new head in Ready (swarm-webhook does not move it to Auto
   Review, and a Codex finding or red CI on it is relayed with no move). The new head must be
-  Codex clean before the fill goes on. When the tests pass on its new `-vN`, the record is
+  Codex clean before the fill goes on. When the tests pass on its new preview tip, the record is
   dropped, the label becomes `merge-ready`, and the PR moves up.
 - **A stall notice at once.** When Human Review is short of 2 after a cascade pass and no
   pull in flight fills it, the cascade sends one plain-English notice that names the

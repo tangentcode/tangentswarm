@@ -3,7 +3,7 @@
 Rules:
   - Bots never invent labels. The bot labels MinBot-passed and swarm are retired (RETIRED):
     no tool writes them, and no gate needs them.
-      hr-gate condition 4 reads a MinBot pass COMMENT that names the head (or the -vN tip).
+      hr-gate condition 4 reads a MinBot pass COMMENT that names the head (or the preview tip).
       "Assigned to the swarm" (active-gate) is the Project 4 card in Active or a later column
       (assigned_by_card), matched by option id.
   - A PR inherits the labels (fast-track, priority, ...) and the milestone of every issue it

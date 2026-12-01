@@ -65,6 +65,8 @@ def isolated_state(tmp_path, monkeypatch):
     # tangentswarm #146: never a real workflow run, check-run read or fix state in a test; the
     # tip tests are off unless a test turns them on (with fakes in its g)
     monkeypatch.setattr(flow, 'FIX_STATE', tmp_path / 'fix-in-place.json')
+    monkeypatch.setattr(flow, 'PRUNED_STATE', tmp_path / 'preview-pruned.json')
+    monkeypatch.setattr(flow, 'open_pr_heads', lambda repo=flow.REPO: set())  # never a real gh api in a test
     monkeypatch.setattr(flow, 'PREMERGE_TESTS', ())
 
     def no_gh(*a, **k):
