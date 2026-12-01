@@ -5,7 +5,7 @@ import pytest
 from tangentswarm import board, fill, flow, promoted as P, webhook as W
 
 from test_advance import CascadeGate, cascade, pr
-from test_refill import G, Scratch, make, pull, ready_card
+from test_refill import G, Scratch, codex_reads, make, pull, ready_card  # noqa: F401 (autouse, #154)
 
 HR, ST, RD, IP = board.HUMAN_REVIEW, board.STAGING, board.READY, board.IN_PROGRESS
 

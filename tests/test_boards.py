@@ -109,7 +109,7 @@ def test_minbot_repo_passes_a_clean_pr_to_ready_then_promotes(monkeypatch):
     moved = []
     monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, n=None, b=None: moved.append((item, col)))
     assert boardflow.minbot_repo(adv, 47, TS)
-    assert adv.minbots[0][:4] == ('evidence', 47, '--repo', TS) and moved[0] == ('I47', board.READY)
+    assert adv.minbots == [] and moved[0] == ('I47', board.READY)  # no pass comment (tangentswarm #154)
     d['mergeable'] = 'CONFLICTING'
     assert not boardflow.minbot_repo(adv, 47, TS) and 'conflicts with main' in adv.lines[-1]
     d['mergeable'] = 'UNKNOWN'  # Codex on PR #47: not confirmed is not a pass
@@ -243,7 +243,7 @@ def test_promote_and_the_pass_need_base_main_and_codex_clean_now(monkeypatch):
     det = {20: dict(codex_pr('h' * 40, findings=True), baseRefName='main', mergeable='MERGEABLE'),
            30: dict(codex_pr('h' * 40, clean=True), baseRefName='main', mergeable='MERGEABLE')}
     monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: det[n])
-    assert boardflow.promote(adv, B6) == [30] and any('#20 stays in Ready: not Codex-clean' in l for l in adv.lines)
+    assert boardflow.promote(adv, B6) == [30] and any('#20 stays in Ready: has 1 open Codex thread(s)' in l for l in adv.lines)
     det[30] = dict(det[30], baseRefName='deploy')
     adv.lines.clear()
     assert boardflow.promote(adv, B6) == [] and any('targets deploy, not main' in l for l in adv.lines)

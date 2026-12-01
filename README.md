@@ -1013,6 +1013,19 @@ and stops at the first PR that is not merge-ready. Staging and Human Review PRs 
    Ready at its place in the pick order (tangentswarm #83). Its worker gets the reason once
    per head; a moved head gets no relay (the webhook moves it to Auto Review).
 
+**One MinBot check (tangentswarm #154, Michal 2026-12-01).** `advance.minbot_check` is the
+one check of a PR at a head: the head is the one Codex reviewed, the PR is not a draft, no
+open question for Michal on the PR or its linked issue, no conflict with main, no open Codex
+thread on the head, Codex clean on the head, and every CI job on the head green. Three
+places run it: the MinBot step (`swarm-advance --minbot N`, for a card in Auto Review or in
+Ready), hr-gate condition 4 (`gatechecks.minbot_pass` on the current head), and the fast
+Ready -> Staging move. No "MinBot pass" comment is posted, and nothing waits on one. So a PR
+fixed in place in Ready passes condition 4 as soon as its facts hold, with no visit to Auto
+Review. In Auto Review a pass moves the card to Ready and resolves the addressed Codex
+threads; a conflict or an open thread on the head sends it back to rework. In Ready a pass
+only resolves the addressed threads and queues the cascade. Green CI on a Ready head queues
+the check. Every run writes one `minbot-check` event row.
+
 **Only the top Ready PR (tangentswarm #146, Michal 2026-11-18 2:09-2:18 PM ET).** The fill
 looks only at the first Ready PR in the pick order (fast-track, milestone, lowest number).
 No PR further down Ready is checked against main, pre-merged or reworked until it reaches

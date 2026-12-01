@@ -3,8 +3,8 @@
 
   minbot_repo   the MinBot check of one Auto Review PR of such a repo: not a draft, merges
                 cleanly (GitHub mergeable), Codex clean on the exact head, CI green on the
-                head, no open question for Michal. A pass posts the MinBot pass comment and
-                moves the card to Ready, then promote() runs.
+                head, no open question for Michal (advance.minbot_check, tangentswarm #154).
+                A pass moves the card to Ready (no pass comment), then promote() runs.
   promote       Ready -> Human Review while Human Review holds fewer than HR_TARGET, in the
                 shared pick order (board.pick_key). There is no Staging step: the repo has no
                 staging site, and MethBot takes PRs out of Human Review and merges them.
@@ -61,24 +61,22 @@ def gate_problem(d, head, repo):
     """Why PR d (advance.codex_details) does not pass the MinBot gate at this head, or None.
     The ONE gate of a board without staging: the MinBot check runs it to reach Ready, and
     promote() runs it again on a fresh read before Human Review (Codex on PR #47 found, one
-    round at a time, each condition promote() did not repeat)."""
+    round at a time, each condition promote() did not repeat). It is advance.minbot_check
+    (tangentswarm #154: the same check as the platform MinBot step and hr-gate condition
+    4), plus two facts this board needs: the PR targets main, and GitHub has confirmed that
+    it merges cleanly (UNKNOWN is not a pass)."""
     from . import advance as A
     now = d.get('headRefOid') or ''
     if now != head:
         return f"head moved to {now[:8]}"
     if d.get('baseRefName') != 'main':  # mergeable is against the PR's own base
         return f"targets {d.get('baseRefName')}, not main"
-    if d.get('isDraft'):
-        return 'is a draft'
-    q = A.open_question(d)
-    if q:
-        return q
-    if d.get('mergeable') != 'MERGEABLE':  # UNKNOWN is not a pass
-        return ('conflicts with main (GitHub mergeable)' if d.get('mergeable') == 'CONFLICTING'
-                else f"GitHub has not confirmed it merges cleanly yet (mergeable {d.get('mergeable')})")
-    if not A.codex_clean(d):
-        return f"not Codex-clean on {head[:8]}"
-    return A.ci_problem(A.check_runs(head, repo))
+    fail = A.minbot_check(d, head, repo)
+    if fail:
+        return 'is a draft' if fail[0] == 'draft' else fail[1]
+    if d.get('mergeable') != 'MERGEABLE':
+        return f"GitHub has not confirmed it merges cleanly yet (mergeable {d.get('mergeable')})"
+    return None
 
 
 def minbot_repo(adv, n, repo, promote_after=True):
@@ -101,13 +99,10 @@ def minbot_repo(adv, n, repo, promote_after=True):
         _say(adv, f"{repo}#{n} stays in Auto Review: {why}")
         return False
     if adv.dry:
-        _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: pass comment, Auto Review -> Ready")
+        _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> Ready")
         return True
-    mark = A.pass_text(head).split(' (')[0]
-    if not any(mark in (c.get('body') or '') for c in (d.get('comments') or {}).get('nodes') or []):
-        adv.minbot('evidence', n, '--repo', repo, '--title', 'MinBot pass', '--commit', head, '--body', A.pass_text(head))
-    board.move_card(adv.g, card['item'], board.READY, n=n, b=b)
-    _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: pass comment, Auto Review -> Ready")
+    board.move_card(adv.g, card['item'], board.READY, n=n, b=b)  # no pass comment (tangentswarm #154)
+    _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> Ready")
     if promote_after:
         promote(adv, b)
     return True
