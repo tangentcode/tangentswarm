@@ -42,6 +42,9 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
   p6merge  a worker's `MERGE-READY <sha>` comment on a Project 6 PR: verify, merge and clean
            up at that sha with no AI (p6merge, tangentswarm #89)
   p6cleanup  a Project 6 merge event, after 'merged': p6merge at the merged head, never a merge
+  cleanup  a merge event of any other repo (platform), after 'merged' (tangentswarm #118): end the
+           idle worker with /exit, close its windows, remove the clean worktree, delete the local
+           branch (mergecleanup; a busy worker is retried by swarm-promoted, a dirty tree reported once)
   deploy   a tangentcode/tangentswarm merge into main: start the deploy of main in its own
            unit (tangentswarm.deploy, #113: tests, restart, unit check, rollback)
   card     a new PR or issue: Project 4 card with the right Status
@@ -330,6 +333,10 @@ def _classify(event, p):
                 from . import p6merge  # Codex on PR #90: its own action, so a failed board step cannot stop it
                 if repo in p6merge.REPOS and p6merge.SHA_RE.match(head.get('sha') or ''):
                     acts.append(Action('p6cleanup', n, f"#{n} merged: the Project 6 cleanup", dict(head=head.get('sha'))))
+                elif repo not in p6merge.REPOS:  # tangentswarm #118: platform merges clean up too
+                    mine = ((head.get('repo') or {}).get('full_name') or repo) == repo
+                    acts.append(Action('cleanup', n, f"#{n} merged: end the worker, remove the worktree",
+                                       dict(head=head.get('sha'), branch=head.get('ref') if mine else None)))
                 if repo == 'tangentcode/tangentswarm' and p6merge.SHA_RE.match(head.get('sha') or ''):
                     merged = pr.get('merge_commit_sha') or ''  # tangentswarm #113: deploy main after a merge
                     acts.append(Action('deploy', n, f"#{n} merged: deploy tangentswarm main",
@@ -420,8 +427,9 @@ class Executor:
     """Runs actions with the swarm's tools. Every tool is injectable for tests."""
 
     def __init__(self, g=None, dry=False, sh=None, enqueue=None, cascade=None, give=None, wake_post=None,
-                 signal_promoted=None, p6merge=None, deploy_start=None, check_runs=None):
+                 signal_promoted=None, p6merge=None, deploy_start=None, check_runs=None, merge_cleanup=None):
         self._g, self.dry = g, dry
+        self.merge_cleanup = merge_cleanup
         self.check_runs = check_runs  # the CI read of a head (the Meth Lab fake, tangentswarm #115)
         self.p6merge = p6merge
         self.deploy_start = deploy_start
@@ -890,6 +898,18 @@ class Executor:
         res = (self.p6merge or p6merge.run)(self.repo, a.pr, head, 'merged', gql=self.g['gql'], sh=self._sh)
         self.note(f"{self.repo}#{a.pr} Project 6 cleanup at {head[:8]}: "
                   + ('; '.join(res.get('notes') or []) or res.get('why') or 'done'))
+
+    def do_cleanup(self, a):
+        """tangentswarm #118: after a merge of a repo that is not on Project 6 (platform), end
+        the PR's idle worker with /exit, close its windows, remove its worktree when clean and
+        delete the local branch (mergecleanup). A busy worker is left and the cleanup stays
+        pending: swarm-promoted retries it. A dirty worktree is kept and reported once."""
+        from . import mergecleanup
+        branch, head = a.args.get('branch'), a.args.get('head') or ''
+        if self.dry:
+            return self.note(f"would run the merge cleanup of {self.repo}#{a.pr} ({branch or 'no local branch'})")
+        res = (self.merge_cleanup or mergecleanup.after_merge)(self.repo, a.pr, branch, head)
+        self.note(f"{self.repo}#{a.pr} merge cleanup: {res.get('state')}: " + '; '.join(res.get('notes') or []))
 
     def do_deploy(self, a):
         """tangentswarm #113: start the deploy of tangentswarm main (tangentswarm.deploy). It runs

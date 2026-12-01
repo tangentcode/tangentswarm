@@ -27,11 +27,12 @@ MERGED at the head (a merge queue may only queue it), then (each step on its own
 step is reported and the rest go on):
   - the PR card and the closed issue cards go to Done on Project 6 (an issue of the other
     Project 6 repo too, closed in its own repo: tangentswarm #114)
-  - the PR's tmux windows (<code>-<PR>-*: swarm for tangentswarm, meth for methodology) close
-  - `git worktree remove` when the worktree is clean (worktrees.remove_worktree), and the
-    local branch is deleted; a dirty or busy worktree is reported and left. Only for a head
-    branch in this repo (never a fork's), and only when the local branch has no commit that
-    the merged head does not have
+  - the worker cleanup (mergecleanup, tangentswarm #118): an idle Claude in the worktree is
+    ended with /exit, the PR's tmux windows (<code>-<PR>-*: swarm for tangentswarm, meth for
+    methodology) close, a clean worktree is removed and the local branch deleted. A busy
+    worker is never killed: the cleanup stays pending and swarm-promoted retries it. A dirty
+    worktree is kept and reported once. Only for a head branch in this repo (never a fork's),
+    and only when the local branch has no commit that the merged head does not have
   - one events DB row
   - no deploy note: swarm-webhook starts the deploy of a tangentswarm merge itself
     (tangentswarm.deploy, #113)
@@ -55,11 +56,9 @@ from pathlib import Path
 from . import alerts, board
 
 REPOS = alerts.METHBOT_REPOS
-WINDOW_CODE = {'tangentcode/tangentswarm': 'swarm', 'tangentcode/methodology': 'meth'}
 LIVE_TARGET = int(os.environ.get('SWARM_P6_LIVE_TARGET', '4'))
 MERGEABLE_TRIES = 3     # reads of an UNKNOWN mergeable before it fails
 MERGEABLE_WAIT = 3.0    # s between those reads
-EXIT_WAIT = 20          # s to wait for the worker's processes to end after its window closes
 WORKER_LOGIN = 'tangentstorm'  # the workers' gh identity (webhook.MICHAL)
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 MERGE_READY_RE = re.compile(r'^\s*MERGE-READY\s+([0-9a-f]{40})\b')
@@ -200,14 +199,14 @@ class P6Merge:
     """One run for one PR and head. Every side effect is a method or an injected callable, so
     the tests run with no network, no tmux and no real git."""
 
-    def __init__(self, repo, n, head, trigger, gql=None, sh=None, tell=None, wake=None, tmux=None,
-                 remove=None, procs=None, live=None, backlog=None, sleep=time.sleep, wt=None, st=None,
-                 now=time.time, delbranch=None, tipcheck=None, launch=None, inflight=None):
+    def __init__(self, repo, n, head, trigger, gql=None, sh=None, tell=None, wake=None, cleanup=None,
+                 live=None, backlog=None, sleep=time.sleep, wt=None, st=None, now=time.time, launch=None,
+                 inflight=None, retry=None):
         self.repo, self.n, self.head, self.trigger = repo, int(n), head, trigger
         self._gql, self._sh, self.tell = gql, sh, tell or alerts.tell_methbot
         self.wake = wake or (lambda why, key, pr: alerts.wake_swarmbot(why, key, pr=pr))
-        self._tmux, self._remove, self._procs = tmux, remove, procs
-        self._live, self._backlog, self._delbranch, self._tipcheck = live, backlog, delbranch, tipcheck
+        self._cleanup, self._retry = cleanup, retry  # mergecleanup.after_merge and .retry (tangentswarm #118)
+        self._live, self._backlog = live, backlog
         self._launch, self._inflight = launch, inflight
         self.sleep, self.wt, self.st, self.now = sleep, wt, st, now
         self.notes = []
@@ -225,15 +224,6 @@ class P6Merge:
         from . import tick
         return tick.sh(argv, check=True).stdout
 
-    def tmux(self, *args):
-        if self._tmux:
-            return self._tmux(list(args))
-        import subprocess
-        r = subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=30)
-        if r.returncode:
-            raise RuntimeError(f"tmux {args[0]}: {(r.stderr or r.stdout).strip()[:200]}")
-        return r.stdout
-
     def note(self, line):
         self.notes.append(line)
 
@@ -247,6 +237,7 @@ class P6Merge:
         once = f"p6merge:{self.repo}#{self.n}@{self.head}"
         with alerts.once_lock(once):
             if alerts.done_now(st, once):
+                self.retry_cleanup()  # tangentswarm #118: a cleanup left busy is tried again
                 left = self.deliver([])  # Codex on PR #90: a POST that failed after the merge goes now
                 return {'merged': True, 'already': True, 'pr': self.n, 'repo': self.repo, 'head': self.head,
                         'notes': self.notes, 'undelivered': left,
@@ -319,7 +310,7 @@ class P6Merge:
     def after_merge(self, pr):
         from . import eventdb
         problems_, notices = [], []
-        for step in (self.cards, self.close_windows, self.cleanup_worktree):
+        for step in (self.cards, self.cleanup):
             try:
                 step(pr)
             except Exception as e:
@@ -417,91 +408,54 @@ class P6Merge:
                     self.note(f"issue {repo}#{num} close: {str(e)[:120]}")
             self.to_done(num, 'issue', repo)
 
-    def windows(self):
-        """[(window id, name)] of the PR's worker windows: <code>-<PR> or <code>-<PR>-*."""
-        code = WINDOW_CODE[self.repo]
-        out = []
-        for line in (self.tmux('list-windows', '-a', '-F', '#{window_id}\t#{window_name}') or '').splitlines():
-            wid, _, name = line.partition('\t')
-            if name == f"{code}-{self.n}" or name.startswith(f"{code}-{self.n}-"):
-                out.append((wid, name))
-        return out
-
-    def close_windows(self, pr):
-        found = self.windows()
-        if not found:
-            return self.note(f"no {WINDOW_CODE[self.repo]}-{self.n}-* window")
-        for wid, name in found:
-            self.tmux('kill-window', '-t', wid)
-            self.note(f"closed window {name}")
-
-    def worktree(self, pr):
-        """The worker worktree path: the done report's, else <agent root>/<repo name>.<slug>."""
-        if self.wt:
-            return Path(self.wt)
-        from . import registry, worktrees
+    def cleanup(self, pr):
+        """tangentswarm #118: end the worker and remove its worktree (mergecleanup): an idle
+        Claude is ended with /exit, its windows close, a clean worktree is removed and the local
+        branch deleted. A busy worker is never killed: the cleanup stays pending and
+        swarm-promoted (or the next event of this head) tries again. A dirty worktree, or a local
+        branch with commits the merged head does not have, is kept and raised once (a cleanup
+        exception to MethBot)."""
+        from . import mergecleanup
         branch = pr.get('headRefName') or ''
-        return Path(registry.agent_root()) / f"{self.repo.split('/')[1]}.{worktrees.branch_slug(branch)}"
-
-    def cleanup_worktree(self, pr):
-        from . import worktrees
-        branch = pr.get('headRefName') or ''
-        if not branch:
-            return self.note('no head branch name: worktree and branch left')
         head_repo = (pr.get('headRepository') or {}).get('nameWithOwner')
-        if head_repo != self.repo:  # Codex on PR #90: a fork's branch name says nothing about ours
+        if branch and head_repo != self.repo:  # Codex on PR #90: a fork's branch name says nothing about ours
             return self.note(f"the head branch is in {head_repo or 'an unknown repo'}, not {self.repo}: "
                              "no local worktree or branch is touched")
-        why = (self._tipcheck or self.tip_problem)(branch)
-        if why:  # never remove a worktree whose branch has work the merge does not have
-            raise RuntimeError(f"worktree and branch {branch} left: {why}")
-        path = self.worktree(pr)
-        procs = self._procs or worktrees.processes_in
-        end = self.now() + EXIT_WAIT
-        while path.exists() and procs(str(path)) and self.now() < end:
-            self.sleep(1)  # the closed window's processes end on SIGHUP
+        if not branch:
+            return self.note('no head branch name: worktree and branch left')
+        reports = []
+        res = (self._cleanup or mergecleanup.after_merge)(
+            self.repo, self.n, branch, self.head, report=lambda repo, n, head, text, why: reports.append(text))
+        self.notes += res.get('notes') or []
+        if res.get('state') == mergecleanup.BUSY and not reports:
+            self.note('the worker is busy: the cleanup is pending and is tried again')
+        if reports:
+            raise RuntimeError('; '.join(reports))
+
+    def retry_cleanup(self):
+        """Run this PR's pending cleanup again (mergecleanup.retry). Never raises."""
+        from . import mergecleanup
         try:
-            out = (self._remove or worktrees.remove_worktree)(self.repo.split('/')[1], branch, delete_branch=True)
-        except worktrees.WorktreeError as e:
-            if 'no worktree of' not in str(e):
-                raise RuntimeError(f"worktree {path} left: {str(e)[:300]}") from None
-            self.note(f"no worktree has {branch}")
-            return self.delete_branch(branch)
-        self.note(f"removed worktree {out.get('path') or path}")
-        if out.get('branch_deleted'):
-            self.note(f"deleted local branch {branch}")
-        else:
-            raise RuntimeError(f"local branch {branch} kept: {out.get('branch_kept') or 'not deleted'}")
+            res = (self._retry or mergecleanup.retry)(self.repo, self.n)
+        except Exception as e:
+            return self.note(f"cleanup retry: {type(e).__name__}: {str(e)[:160]}")
+        if res:
+            self.note(f"cleanup retry: {res.get('state')}: " + '; '.join((res.get('notes') or [])[-3:]))
 
-    def tip_problem(self, branch):
-        """Why the local branch must stay, or None: it has commits that are not in the merged
-        head. A missing local branch is no problem (the cleanup reports it)."""
-        from . import worktrees
-        repo_path = worktrees.plain_repo(self.repo.split('/')[1])
-        r = worktrees.git(['rev-parse', '--verify', '--quiet', f'refs/heads/{branch}'], repo_path, check=False)
-        tip = (r.stdout or '').strip()
-        if r.returncode or not tip or tip == self.head:
-            return None
-        if worktrees._ok(['merge-base', '--is-ancestor', tip, self.head], repo_path):
-            return None
-        return f"its tip {tip[:8]} has commits that are not in the merged head {self.head[:8]}"
-
-    def delete_branch(self, branch):
-        """Delete the local branch when no worktree has it: only when it exists and is merged
-        into origin/<default> (the same rule as worktrees.remove_worktree)."""
-        if self._delbranch:
-            return self.note(self._delbranch(self.repo.split('/')[1], branch))
-        from . import worktrees
-        repo_path = worktrees.plain_repo(self.repo.split('/')[1])
-        if not worktrees._ok(['rev-parse', '--verify', '--quiet', f'refs/heads/{branch}'], repo_path):
-            return self.note(f"no local branch {branch}")
-        worktrees.git(['fetch', '--prune', 'origin'], repo_path, check=False)
-        default = worktrees.default_branch(repo_path)
-        if not worktrees._ok(['merge-base', '--is-ancestor', f'refs/heads/{branch}', f'refs/remotes/origin/{default}'],
-                             repo_path):
-            raise RuntimeError(f"local branch {branch} kept: it is not merged into origin/{default}")
-        worktrees.git(['branch', '-D', branch], repo_path)
-        self.note(f"deleted local branch {branch}")
+    def finished(self, pr):
+        """The worktree names whose worker no longer counts as live for the pull: this PR's, and
+        every Project 6 cleanup still pending (tangentswarm #118: a worker that was busy at the
+        merge is ended later, so it must not hold a Backlog slot)."""
+        from . import mergecleanup, worktrees
+        out = set()
+        recs = [dict(repo=self.repo, branch=pr.get('headRefName'))] + list(mergecleanup.load().values())
+        for rec in recs:
+            if rec.get('repo') in REPOS and rec.get('branch'):
+                try:
+                    out.add(f"{rec['repo'].split('/')[1]}.{worktrees.branch_slug(rec['branch'])}")
+                except Exception:
+                    pass
+        return out
 
     def pull(self, pr):
         """The Project 6 Backlog pull: free = LIVE_TARGET - live workers - launches still queued;
@@ -512,7 +466,7 @@ class P6Merge:
         could not be queued raises, and after_merge reports it as a cleanup exception."""
         from . import p6launch
         b = board.for_repo(self.repo)
-        live = (self._live or live_workers)()
+        live = (self._live or (lambda: live_workers(exclude=self.finished(pr))))()
         queued = (self._inflight or p6launch.in_flight)()
         free = LIVE_TARGET - live - len(queued)
         if free <= 0:
@@ -539,8 +493,9 @@ class P6Merge:
         return []
 
 
-def live_workers(panes=None, root=None):
-    """The number of Project 6 worktrees with a live Claude in a tmux pane."""
+def live_workers(panes=None, root=None, exclude=()):
+    """The number of Project 6 worktrees with a live Claude in a tmux pane. exclude: worktree
+    names (<repo>.<slug>) of merged PRs whose worker is still ending (tangentswarm #118)."""
     from . import registry
     root = Path(root or registry.agent_root())
     if panes is None:
@@ -553,6 +508,8 @@ def live_workers(panes=None, root=None):
         p = Path(path)
         top = next((x for x in [p, *p.parents] if x.parent == root), None)
         if top is None or cmd not in ('claude', 'node'):
+            continue
+        if top.name in exclude:
             continue
         if any(top.name.startswith(f"{r.split('/')[1]}.") and len(top.name) > len(r.split('/')[1]) + 1
                for r in REPOS):

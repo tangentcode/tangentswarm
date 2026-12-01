@@ -62,7 +62,9 @@ def test_ci_completed_on_a_pr_and_merged_closed_opened():
           'check_suite': {'conclusion': 'failure', 'head_sha': 'c' * 40, 'pull_requests': [{'number': 9}]}}
     acts = W.classify('check_suite', cs)
     assert [(a.kind, a.pr, a.args['conclusion']) for a in acts] == [('ci', 9, 'failure')]
-    assert kinds('pull_request', {'action': 'closed', 'repository': REPO, 'pull_request': pr(merged=True)}) == [('merged', 7)]
+    # tangentswarm #118: a platform merge also cleans up its worker and worktree
+    assert kinds('pull_request', {'action': 'closed', 'repository': REPO, 'pull_request': pr(merged=True)}) == [
+        ('merged', 7), ('cleanup', 7)]
     assert kinds('pull_request', {'action': 'closed', 'repository': REPO, 'pull_request': pr()}) == [('closed', 7)]
     assert kinds('pull_request', {'action': 'opened', 'repository': REPO, 'pull_request': pr(draft=True)}) == [('card', 7)]
     assert kinds('pull_request', {'action': 'opened', 'repository': REPO, 'pull_request': pr(base='work')}) == [('wake', 7)]
@@ -556,11 +558,13 @@ def test_a_merge_deletes_the_vn_siblings_but_not_one_that_heads_an_open_pr():
     """tangentswarm #39 (Michal 2026-11-15 6:27 PM ET)."""
     p = {'action': 'closed', 'repository': REPO,
          'pull_request': dict(pr(540, merged=True), head={'sha': 'a' * 40, 'ref': 'ptw-quiz'})}
-    (a,) = W.classify('pull_request', p)
+    a, clean = W.classify('pull_request', p)
     assert a.kind == 'merged' and a.args['branch'] == 'ptw-quiz'
+    assert clean.kind == 'cleanup' and (clean.args['head'], clean.args['branch']) == ('a' * 40, 'ptw-quiz')  # #118
     fork = dict(p, pull_request=dict(p['pull_request'], head={'sha': 'a' * 40, 'ref': 'ptw-quiz',
                                                               'repo': {'full_name': 'someone/platform'}}))
-    assert W.classify('pull_request', fork)[0].args['branch'] is None  # Codex on PR #42: a fork's branch
+    # Codex on PR #42: a fork's branch; tangentswarm #118: so no local cleanup either
+    assert [x.args['branch'] for x in W.classify('pull_request', fork)] == [None, None]
     refs = [{'ref': f'refs/heads/{b}'} for b in ('ptw-quiz-v1', 'ptw-quiz-v2', 'ptw-quiz-v10', 'ptw-quiz-vx',
                                                  'ptw-quiz-v1-old')]
     calls = []
