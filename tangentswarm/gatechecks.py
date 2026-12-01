@@ -394,17 +394,30 @@ def check_served_sites(paths, entering, sites, has_head, tips=(), contains=None,
     return True, f"all {len(res)} staging sites serve it: " + '; '.join(f"{h}: {w}" for h, _, w in res)
 
 
-# Condition 4 (Michal 2026-11-14 7:22 PM ET): the MinBot-passed label is retired. The pass is
-# a MinBot comment that names the commit it passed: "### MinBot pass" with "Commit: `<sha>`"
-# (minbot evidence --title "MinBot pass" --commit SHA), or "### MinBot pass on <sha>".
+# Condition 4. tangentswarm #154 (Michal 2026-12-01): condition 4 runs the MinBot check
+# itself (advance.minbot_check, the same function as the MinBot step) on the PR's current
+# head. It no longer looks for a "MinBot pass" comment that names the head: platform #613,
+# fixed in place in Ready on head f89bf1d8, had clean Codex and green CI but no comment, and
+# every fill dropped it. A sha that is not the PR head (the -vN tip condition 9 picked, or
+# the plain parent of a stacked tip) is not the head Codex reviewed, so for it the old
+# comment ("### MinBot pass" with "Commit: `<sha>`", or "### MinBot pass on <sha>") is
+# still read; the MinBot step posts no new ones.
 MINBOT_LOGIN = 'tangentcode-minbot'
 _PASS_TITLE = re.compile(r'^\s*###\s*MinBot pass\b')
 _HEX = re.compile(r'\b[0-9a-f]{8,40}\b')
 
 
-def minbot_pass(comments, shas):
+def minbot_pass(comments, shas, pr=None, gql=None, check=None):
     """(ok, why) for condition 4. shas: [(label, sha)] such as [('head', H)] or the -vN tip.
-    Passes when a MinBot pass comment names one of them (8 or more hex characters of it)."""
+    pr: hr-gate's PR read. hr-gate calls minbot_pass(pr["comments"]["nodes"], shas) with
+    no pr, so it is found in the caller's frame (caller_pr). When a sha is the PR head,
+    the result is the MinBot check on that head (check, default head_check). Else a MinBot
+    pass comment must name one of the shas (8 or more hex characters of it)."""
+    pr = pr if pr is not None else caller_pr(comments)
+    head = (pr or {}).get('headRefOid') or ''
+    for label, sha in shas:
+        if head and sha == head:
+            return (check or head_check)(pr, head, label, gql=gql)
     for c in reversed(list(comments or [])):
         login = ((c.get('author') or {}).get('login') or '').replace('[bot]', '')
         body = c.get('body') or ''
@@ -416,6 +429,46 @@ def minbot_pass(comments, shas):
                 return True, f"MinBot pass comment names {label} {sha[:8]}"
     want = ', '.join(f"{label} {sha[:8]}" for label, sha in shas if sha)
     return False, f"no MinBot pass comment names {want}"
+
+
+def caller_pr(comments, depth=4):
+    """The PR read whose comments list IS comments (the same object), from a caller's local
+    "pr" (hr-gate's _evaluate and evaluate), or None. hr-gate lives in ~/bin and passes only
+    the comments; the identity test means no other dict is ever taken for it."""
+    import sys
+    if comments is None:
+        return None
+    f = sys._getframe(2)
+    for _ in range(depth):
+        if f is None:
+            break
+        pr = f.f_locals.get('pr')
+        if isinstance(pr, dict) and ((pr.get('comments') or {}).get('nodes')) is comments:
+            return pr
+        f = f.f_back
+    return None
+
+
+def _gql(q, **v):
+    """One GraphQL read through gh (gqlmeter counts it), for head_check outside swarm-advance."""
+    from . import gqlmeter, proc
+    return gqlmeter.call(lambda *a, check=False: proc.sh(*a, check=check, who='hr-gate'), q, v)
+
+
+def head_check(pr, head, label='head', gql=None):
+    """(ok, why): advance.minbot_check on a fresh codex_details read of the PR (it has the
+    thread commits and the linked issues' last comments, which hr-gate's read lacks) and the
+    check runs of the head. A read that fails is a fail, with its reason."""
+    from . import advance
+    n = pr.get('number')
+    try:
+        d = advance.codex_details(gql or _gql, n)
+        fail = advance.minbot_check(d, head)
+    except Exception as e:
+        return False, f"MinBot check on {label} {head[:8]} could not run: {type(e).__name__}: {str(e)[:120]}"
+    if fail:
+        return False, f"MinBot check on {label} {head[:8]}: {fail[1]}"
+    return True, advance.minbot_facts(head)
 
 
 HUMAN = 'tangentstorm'

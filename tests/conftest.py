@@ -109,6 +109,11 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(_events, 'MN_CONFIG', tmp_path / 'mn-workflow-config.json')  # absent: platform only
     monkeypatch.setattr(spool, 'SPOOL', tmp_path / 'spool')
     monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: [])  # no real GitHub read in a test
+    from tangentswarm import gatechecks as _gc  # tangentswarm #154: head_check's own GraphQL read
+
+    def _no_gql(q, **v):
+        raise RuntimeError('no real GitHub read in a test')
+    monkeypatch.setattr(_gc, '_gql', _no_gql)
     from tangentswarm import tick as _tick
     monkeypatch.setattr(_tick, 'STATE_DIR', tmp_path / 'tick-state')
     monkeypatch.setattr(stophook, 'LOG', tmp_path / 'stop-hook.log')

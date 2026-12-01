@@ -10,14 +10,15 @@ the first useful step, nearest Human Review first:
   2. pull      a pull is running, or Staging is short and Ready has a PR: the swarm-flow
                pull step (one work merge, then hr-gate --apply on the pulled head, which
                checks the image URLs and the static .deploy-sha) or its advance.
-  3. minbot    an Auto Review PR is Codex-clean on its exact head (receipt, no findings,
-               no open Codex threads), not a draft, merges onto main and has green Linux
-               CI (hr-gate conditions 1, 2, 3, 5): post the MinBot pass comment that
-               names the head (hr-gate condition 4 reads it; the MinBot-passed label
-               is retired), and move the card to Ready. An Auto Review PR that stays only
-               because of an open Codex thread on its head or a conflict with main goes back
-               to rework (tangentswarm #102): draft, In Progress, and its Claude revived with
-               the finding (or queued until a rework slot frees).
+  3. minbot    an Auto Review PR passes minbot_check (tangentswarm #154: the head Codex
+               reviewed, not a draft, no open question for Michal, no conflict with main,
+               no open Codex thread on the head, Codex clean on it, every CI job green)
+               and hr-gate rows 1, 2, 3 and 5: move the card to Ready. hr-gate condition 4
+               runs the same minbot_check on the head itself, so no pass comment is posted
+               and nothing waits on one. An Auto Review PR that stays only because of an
+               open Codex thread on its head or a conflict with main goes back to rework
+               (tangentswarm #102): draft, In Progress, and its Claude revived with the
+               finding (or queued until a rework slot frees).
 
 Nothing to do: exit 0 with one summary line.
 
@@ -222,6 +223,47 @@ def ci_problem(runs):
     return None
 
 
+def minbot_check(d, head, repo=None, runs=None):
+    """tangentswarm #154: THE MinBot check of PR d (a codex_details read) at head. The
+    MinBot step (Advance.minbot_pass, swarm-advance --minbot) and hr-gate condition 4
+    (gatechecks.minbot_pass) both run it, so a head that holds these facts passes the gate
+    in any column (platform #613: a fix in place in Ready, head f89bf1d8, had no pass
+    comment and failed condition 4). The facts, in order:
+      head      the PR head is still head (the one the caller checks)
+      draft     the PR is not a draft
+      question  no open question for Michal on the PR or its linked issue
+      conflict  GitHub does not say it conflicts with main
+      threads   no open, not outdated Codex thread on the head
+      codex     Codex is clean on the head
+      ci        every check run on the head is completed and green
+    Returns None when they all hold, else (kind, why) for the first that does not."""
+    now = d.get('headRefOid') or ''
+    if not head or now != head:
+        return 'head', f"head moved to {now[:8] or '-'}, not {(head or '-')[:8]}"
+    if d.get('isDraft'):
+        return 'draft', 'draft'
+    q = open_question(d)
+    if q:
+        return 'question', q
+    if d.get('mergeable') == 'CONFLICTING':
+        return 'conflict', 'conflicts with main (GitHub mergeable)'
+    threads = head_threads(d)
+    if threads:
+        return 'threads', f"has {len(threads)} open Codex thread(s) on {head[:8]}"
+    if not codex_clean(d):
+        return 'codex', f"not Codex-clean on {head[:8]}"
+    ci = ci_problem((runs or check_runs)(head, repo or REPO))
+    if ci:
+        return 'ci', ci
+    return None
+
+
+def minbot_facts(head):
+    """The one-line summary of a passed minbot_check (hr-gate's row 4 text, the event row)."""
+    return (f"MinBot check passed on {head[:8]}: not a draft, no open question, no conflict with "
+            "main, Codex clean with no open Codex thread, every CI job green")
+
+
 THREAD_TEXT_MAX = 600  # chars of one Codex thread in the rework feedback (slots.FEEDBACK_MAX is 4000)
 
 
@@ -252,11 +294,6 @@ def conflict_rework_text(n, head):
 
 def check_text(head, why):
     return f"{why}.\nThe card stays out of Ready (swarm-advance, mechanical)."
-
-
-def pass_text(head):
-    return (f"Exact-head pass on {head[:10]} (swarm-advance, mechanical): not a draft; merges cleanly "
-            "onto main; Codex clean on this head with no open Codex threads; Linux CI green.")
 
 
 class Advance:
@@ -319,42 +356,34 @@ class Advance:
 
     # 3 ---------------------------------------------------------------------
     def minbot_pass(self, cols):
+        """The MinBot step on Auto Review: minbot_check (the same check as hr-gate condition
+        4), then hr-gate rows 1, 2, 3 and 5. A pass moves the card to Ready and resolves the
+        addressed Codex threads; no comment is needed (tangentswarm #154). A conflict or an
+        open Codex thread on the head sends the PR back to rework; a red job gets the
+        "MinBot check" comment once per head."""
         ar = cols.get(board.AUTO_REVIEW, [])
         if not ar:
             self.why.append('Auto Review empty')
             return False
-        owner, name = REPO.split('/')
-        parts = ' '.join(f'p{p["number"]}: pullRequest(number:{int(p["number"])}){{{CODEX_FIELDS}}}' for p in ar)
-        data = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{{parts}}}}}')['repository']
-        details = {int(k[1:]): v for k, v in data.items() if v}
+        details = self.details(ar)
         skipped = []
         for p in minbot_order(ar, board.active_fast_track()):
             n, d = p['number'], details.get(p['number']) or {}
-            if d.get('headRefOid') != p['head']:
-                skipped.append(f"#{n} head moved")
-                continue
-            if d.get('isDraft'):
-                skipped.append(f"#{n} draft")
-                continue
-            q = open_question(d)
-            if q:
-                skipped.append(f"#{n} {q}")
-                continue
-            back = self.back_to_rework(p, d)  # cheap: no full hr-gate read for it
-            if back:
-                skipped.append(f"#{n} {back}")
-                continue
-            if not codex_clean(d):
-                skipped.append(f"#{n} not Codex-clean on {p['head'][:8]}")
+            fail = minbot_check(d, p['head'])
+            if fail and fail[0] in ('conflict', 'threads'):
+                back = self.back_to_rework(p, d)
+                if back:
+                    skipped.append(f"#{n} {back}")
+                    continue
+            if fail:
+                kind, why = fail
+                skipped.append(f"#{n} {'head moved' if kind == 'head' else why}")
+                if kind == 'ci':
+                    self.ci_check_comment(p, why)
                 continue
             why = self.full_check(n)
             if why:
                 skipped.append(f"#{n} {why}")
-                continue
-            ci = ci_problem(check_runs(p['head']))  # every job on the exact head, not only Linux
-            if ci:
-                skipped.append(f"#{n} {ci}")
-                self.ci_check_comment(p, ci)
                 continue
             self.apply_pass(p, d)
             self.resolve_addressed(n, d)
@@ -362,26 +391,75 @@ class Advance:
         self.why.append('Auto Review: ' + ', '.join(skipped))
         return False
 
+    def details(self, prs):
+        """{n: codex_details} of the PRs, in one GraphQL read."""
+        owner, name = REPO.split('/')
+        parts = ' '.join(f'p{p["number"]}: pullRequest(number:{int(p["number"])}){{{CODEX_FIELDS}}}' for p in prs)
+        data = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{{parts}}}}}')['repository']
+        return {int(k[1:]): v for k, v in data.items() if v}
+
     def minbot_one(self, n):
-        """swarm-advance --minbot N (the Stop hook, tangentswarm #28): the MinBot check of one
-        Auto Review PR. A pass posts the MinBot pass comment and moves the card to Ready."""
+        """swarm-advance --minbot N (the Stop hook, tangentswarm #28; the webhook on a clean
+        Codex result or green CI): the MinBot check of one PR. In Auto Review a pass moves the
+        card to Ready. In Ready (a fix in place, tangentswarm #154) the card stays; a pass
+        resolves the addressed Codex threads and wakes the cascade, since hr-gate condition 4
+        now runs the same check. Every run writes one minbot-check event row."""
         from .promoted import read_columns
-        cols = read_columns(self.g['gql'])  # tangentswarm #116: the event-fed board cache
-        ar = [p for p in cols.get(board.AUTO_REVIEW, []) if p['number'] == n]
-        if not ar:
-            self.out(f"#{n} is not in Auto Review: no MinBot check")
-            return 0
         from . import eventdb
-        if not self.minbot_pass({board.AUTO_REVIEW: ar}):
-            self.out(f"#{n} stays in Auto Review: " + (self.why[-1] if self.why else 'no MinBot pass'))
+        cols = read_columns(self.g['gql'])  # tangentswarm #116: the event-fed board cache
+        col, card = next(((c, p) for c in (board.AUTO_REVIEW, board.READY)
+                          for p in cols.get(c, []) if p['number'] == n), (None, None))
+
+        def log(action, note):
             if not self.dry:
-                eventdb.log_event('minbot-check', source='cascade', action='no pass', pr=n, notes=self.why[-1:])
+                eventdb.log_event('minbot-check', source='cascade', action=action, pr=n, notes=[note])
+        if card is None:
+            self.out(f"#{n} is not in Auto Review or Ready: no MinBot check")
+            log('skip', 'not in Auto Review or Ready')
             return 0
-        if not self.dry:
-            eventdb.log_event('minbot-check', source='cascade', action='pass', pr=n, notes=['Auto Review -> Ready'])
+        if col == board.READY:
+            return self.minbot_ready(card, log)
+        if not self.minbot_pass({board.AUTO_REVIEW: [card]}):
+            why = self.why[-1] if self.why else 'no MinBot pass'
+            self.out(f"#{n} stays in Auto Review: " + why)
+            log('no pass', why)
+            return 0
+        log('pass', 'Auto Review -> Ready')
         if not self.dry:  # Codex on PR #26: a new Ready PR may fill Staging now, not at the next tick
             flag_rerun(by=f'MinBot pass #{n}')
             self.out(f"#{n} reached Ready: cascade {queue_cascade()}")
+        return 0
+
+    def minbot_ready(self, p, log):
+        """The MinBot check of a Ready PR (a fix in place, tangentswarm #146, #154) on its
+        current head. Nothing moves: a pass resolves the addressed Codex threads and queues the
+        cascade (the pull runs hr-gate, whose condition 4 runs the same check). A failure is
+        logged; a red job gets the "MinBot check" comment once per head. Codex findings and
+        red CI on a Ready head go back to work through the webhook, a conflict through the
+        pull's pre-merge."""
+        n = p['number']
+        d = self.details([p]).get(n) or {}
+        head = d.get('headRefOid') or p.get('head') or ''
+        fail = minbot_check(d, head)
+        if fail:
+            kind, why = fail
+            if kind == 'ci':
+                self.ci_check_comment(dict(p, head=head), why)
+            self.out(f"#{n} in Ready: no MinBot pass on {head[:8]}: {why}")
+            log('no pass', f"Ready: {why}")
+            return 0
+        why = self.full_check(n)
+        if why:
+            self.out(f"#{n} in Ready: no MinBot pass on {head[:8]}: {why}")
+            log('no pass', f"Ready: {why}")
+            return 0
+        self.resolve_addressed(n, d)
+        self.out(f"{'would pass' if self.dry else 'passed'} the MinBot check of #{n} at {head[:8]}: "
+                 "the card stays in Ready")
+        log('pass', f"Ready at {head[:8]}: stays in Ready")
+        if not self.dry:
+            flag_rerun(by=f'MinBot pass #{n} in Ready')
+            self.out(f"#{n} passed in Ready: cascade {queue_cascade()}")
         return 0
 
     def back_to_rework(self, p, d):
@@ -468,19 +546,14 @@ class Advance:
             state.mark(key)
 
     def apply_pass(self, p, d=None):
-        """The pass comment (once per head: a pass whose move failed is not posted again on the
-        retry), then the card to Ready."""
+        """The card to Ready. No pass comment (tangentswarm #154): hr-gate condition 4 runs
+        minbot_check on the head itself, so nothing waits on a comment."""
         n, head = p['number'], p['head']
-        mark = pass_text(head).split(' (')[0]
-        if not any(mark in (c.get('body') or '') for c in ((d or {}).get('comments') or {}).get('nodes') or []):
-            self.minbot('evidence', n, '--repo', REPO, '--title', 'MinBot pass', '--commit', head,
-                        '--body', pass_text(head))
         if not self.dry:
             board.move_card(self.g, p['item'], board.READY, n=n)
             from . import moves
             moves.log_move(n, 'Auto Review', 'Ready', head, note='swarm-advance MinBot pass')
-        self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: pass comment, "
-                 "Auto Review -> Ready")
+        self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: Auto Review -> Ready")
         self.shots_on_ready(n, head)
 
     def shots_on_ready(self, n, head):

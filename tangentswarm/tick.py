@@ -313,7 +313,7 @@ def codex_reviewed_head(pr):
 
 ROW_REASONS = {
     '2 ': 'head conflicts with origin/main: needs a merge-main',
-    '4 ': 'needs a MinBot pass on this head',
+    '4 ': 'the MinBot check fails on this head (tangentswarm #154)',
     '5 ': 'Linux CI not green',
     '6 ': 'staging redeploy needed (served commit lacks head, or body names none)',
     '7a': 'screenshots missing or do not render: use absolute https image URLs (user-attachments or '
