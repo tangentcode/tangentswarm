@@ -317,8 +317,8 @@ ROW_REASONS = {
     '5 ': 'Linux CI not green',
     '6 ': 'staging redeploy needed (served commit lacks head, or body names none)',
     '7a': 'screenshots missing or do not render: use absolute https image URLs (user-attachments or '
-          'the swarm-shots branch), never a relative file name',
-    '7b': '"where to see it" line missing',
+          'the swarm-shots branch), never a relative file name or an outside image host',
+    '7b': 'PR body does not match the template (tangentswarm.prbody)',
     '8 ': 'Michal commented after the head',
 }
 CI_WAIT_RE = re.compile(r'IN_PROGRESS|QUEUED|PENDING|WAITING|REQUESTED|no Linux GitHub checks', re.I)
