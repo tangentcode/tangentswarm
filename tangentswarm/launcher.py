@@ -190,11 +190,7 @@ class Launcher:
             return path, f"would write the {'cloud ' if cloud else ''}brief {path}"
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            if cloud:
-                from . import cursor_workers
-                path.write_text(cursor_workers.brief_text(n, title, branch, pr))
-            else:
-                path.write_text(brief_text(n, title, branch, pr))
+            path.write_text(brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL))
         try:
             brief.write_brief(pr)
         except Exception as e:  # the worker still has the file

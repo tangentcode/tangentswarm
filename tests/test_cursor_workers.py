@@ -207,7 +207,11 @@ def test_a_cloud_launch_skips_the_tcode_capacity_and_starts_a_cursor_agent(tmp_p
     path = tmp_path / 'briefs' / '601.txt'
     assert started == [(601, 'board-marks-right-wrong', 412, str(path))] and steps[-1] == 'cloud worker bc_1 started'
     text = path.read_text()
-    assert 'Cursor cloud agent' in text and 'NEEDS-INPUT:' in text and 'report_status' not in text
+    # tangentswarm #190: the local brief with only the cloud runner lines
+    from tangentswarm import runners
+    assert text == L.brief_text(412, 'Board marks right and wrong', 'board-marks-right-wrong', 601,
+                                runner=runners.CLOUD)
+    assert 'NEEDS-INPUT' in text and 'report_status' not in text and 'test-slot' not in text
 
 
 def test_start_launches_the_agent_on_the_pr_branch_and_records_it(tmp_path):
@@ -314,6 +318,37 @@ def test_a_needs_input_line_goes_to_needs_input_not_ready():
     CW.poll(client=Fake(status='FINISHED', messages=['hi', msg]), hand=lambda b: pytest.fail('never ready'),
             ask=lambda b, q: asked.append((b, q)) or 'moved')
     assert asked == [('fix-it', 'PR #601 adds badges. Old colors or new ones? I pick new.')]
+
+
+@pytest.mark.parametrize('msg, want', [
+    ('NEEDS-INPUT\nPR #601 adds badges.\nOld or new? I pick new.', 'PR #601 adds badges. Old or new? I pick new.'),
+    ('**NEEDS-INPUT:** Old or new?', 'Old or new?'),
+    ('needs-input - Old or new?', 'Old or new?'),
+    ('BLOCKED: the repo has no test command', 'Blocked: the repo has no test command'),
+    ('BLOCKED\nno access to staging', 'Blocked: no access to staging'),
+    ('Done. Pushed abc.', None),
+    ('NEEDS-INPUT', None),  # no question text: not a question
+    ('I did not need NEEDS-INPUT here.', None),  # the word inside a line is not the marker
+])
+def test_the_cloud_ask_and_blocked_forms_are_read(msg, want):
+    assert CW.question_of(msg) == want
+
+
+def test_a_blocked_agent_goes_to_needs_input_not_ready():
+    cloud(601)
+    asked = []
+    CW.poll(client=Fake(status='FINISHED', messages=['BLOCKED: no staging on a cloud VM']),
+            hand=lambda b: pytest.fail('never ready'), ask=lambda b, q: asked.append((b, q)) or 'moved')
+    assert asked == [('fix-it', 'Blocked: no staging on a cloud VM')]
+
+
+def test_a_relay_to_a_cloud_worker_gets_the_cloud_runner_lines(monkeypatch):
+    from tangentswarm import runners, webhook
+    cloud(601)
+    f = Fake()
+    ok, _ = CW.tell(601, f"Fix it. {webhook.ROOT_CAUSE}", client=f)
+    (_, _, text), = f.calls
+    assert ok and 'report_status' not in text and runners.CLOUD_DONE in text
 
 
 def test_an_ended_agent_is_logged_and_a_failed_read_retries(monkeypatch):

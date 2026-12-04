@@ -11,7 +11,7 @@ Cursor's machines, so it does not count against tcode's memory and load limits.
   relay    slots.tell_worker and slots.revive send a PR's text to its agent as a follow-up
            (tell), so Codex comments and Needs Input answers reach it on the usual paths.
   status   swarm-promoted polls the live agents every POLL_EVERY s (poll). A FINISHED agent
-           with a "NEEDS-INPUT:" line goes to Needs Input (stophook.needs_input); one that
+           whose final message starts with NEEDS-INPUT or BLOCKED goes to Needs Input (stophook.needs_input); one that
            pushed goes through the usual handoff (stophook.hand_off_remote: ready, Auto
            Review, Codex, MinBot). ERROR and EXPIRED are logged.
 
@@ -30,7 +30,7 @@ import subprocess
 import sys
 import time
 
-from . import board, cursor_api, slots
+from . import board, cursor_api, runners, slots
 
 REPO = slots.REPO
 REPO_URL = f'https://github.com/{REPO}'
@@ -41,7 +41,10 @@ LOCAL_LABELS = {l.strip().lower() for l in os.environ.get(
     'SWARM_CURSOR_LOCAL_LABELS', 'local-worker,needs-staging,needs-tcode,ptw-video').split(',') if l.strip()}
 LIVE = ('CREATING', 'RUNNING')
 ENDED = ('ERROR', 'EXPIRED')
-QUESTION_RE = re.compile(r'(?m)^\s*[*_`]*NEEDS-INPUT:[*_`]*\s*(.+)', re.S)
+# runners.CLOUD_ASK: the final message starts with a NEEDS-INPUT (or BLOCKED) line, and the
+# question (or blocker) follows on that line or below it. A marker line after some text counts
+# too: a missed question would hand the PR off as done.
+FIRST_RE = re.compile(r'^[ \t]*[*_`#>]*[ \t]*(NEEDS-INPUT|BLOCKED)\b[*_`]*[ \t]*[:\-]?[*_`]*\s*(.*)', re.S | re.M | re.I)
 
 
 def _event(event, **kw):
@@ -101,30 +104,7 @@ def cloud_picks(issues, st, ok=None, flying=None):
     return [i for i in issues if eligible(i)[0]][:max(room, 0)]
 
 
-# -- the brief --------------------------------------------------------------------------
-
-def brief_text(n, title, branch, pr):
-    from .gatechecks import STATUS_RULE
-    from . import prbody
-    return (
-        f"Task #{n}: {title}\n\n"
-        f"You are a tangentswarm worker that runs as a Cursor cloud agent on {REPO}. The issue text "
-        "is at the end of this message. Follow the issue as written.\n\n"
-        f"Rules: work on branch {branch}, cut from main. Draft PR #{pr} (base main, 'Fixes #{n}', with the "
-        f"PR body template) already exists. Commit and push to {branch} only. Do not open another pull request, "
-        "do not rebase and do not force-push. Never post on GitHub: no comments or reviews. Keep comments "
-        "sparse; every new code file starts with a 1-2 line file-purpose header. Run the tests you add or "
-        "change. Fix the root cause and cover the neighbor cases. You have no staging site and no tools of "
-        "the swarm host; if the task needs them, say so with a NEEDS-INPUT line.\n\n"
-        "If the issue leaves a real choice open that only Michal can make, do not guess: end your last "
-        "message with one line that starts with 'NEEDS-INPUT:' and holds the question. It must stand on "
-        "its own: what the PR is for, the choice in plain English, the options with what each one changes, "
-        "and your pick. The swarm posts it on the PR and sends you his answer as a follow-up.\n\n"
-        "When you are done, commit and push. If you can edit the PR body, write text under each template "
-        f"heading and keep the 'Fixes' line and the swarm brief section as they are. {prbody.RULE} "
-        f"{STATUS_RULE} End with: what changed, the tests you ran and their result. The swarm then marks "
-        "the PR ready and asks Codex for a review; review findings come back to you as follow-ups.\n")
-
+# -- the brief ------------------------------------------------------------------------
 
 def issue_text(n, sh=None):
     """The issue with its comments, as gh shows it (read on tcode; the agent may have no gh)."""
@@ -156,7 +136,11 @@ def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=No
     if old and old.get('status') not in ENDED:
         slots.unstarted_done(pr, path)
         return f"cloud worker {old.get('agent')} of #{pr} already exists ({old.get('status')})"
-    text = open(brief_path).read() if brief_path else brief_text(issue, f"Issue #{issue}", branch, pr)
+    if brief_path:
+        text = open(brief_path).read()
+    else:  # tangentswarm #190: the local brief, with the cloud runner lines
+        from .launcher import brief_text
+        text = brief_text(issue, f"Issue #{issue}", branch, pr, runner=runners.CLOUD)
     if issue:
         text += f"\n\n## Issue #{issue}\n\n" + issue_text(issue, sh)
     client = client or cursor_api.Client()
@@ -187,6 +171,7 @@ def tell(n, text, client=None, path=None, dry=False):
         return False, f"#{n}: its Cursor agent {rec.get('agent')} ended ({rec.get('status')}): not told"
     if dry:
         return True, f"would send a follow-up to the Cursor agent {rec['agent']} of #{n}"
+    text = runners.for_runner(text, runners.CLOUD, n)  # tangentswarm #190: no report_status for it
     try:
         (client or cursor_api.Client()).followup(rec['agent'], text)
     except cursor_api.CursorError as e:
@@ -203,11 +188,16 @@ def tell(n, text, client=None, path=None, dry=False):
 # -- status -----------------------------------------------------------------------------
 
 def question_of(*texts):
-    """The NEEDS-INPUT question in the agent's last message, or None."""
+    """The question for Michal in the agent's final message (runners.CLOUD_ASK: its first line
+    is NEEDS-INPUT), or its blocker ('Blocked: ...' when the first line is BLOCKED), or None.
+    The first text that has one wins (the last message, then the run summary)."""
     for t in texts:
-        m = QUESTION_RE.search(t or '')
-        if m:
-            return ' '.join(m.group(1).split()) or None
+        m = FIRST_RE.search(t or '')
+        if not m:
+            continue
+        q = ' '.join(m.group(2).split())
+        if q:
+            return q if m.group(1).upper() == 'NEEDS-INPUT' else f"Blocked: {q}"
     return None
 
 
