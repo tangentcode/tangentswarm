@@ -64,30 +64,60 @@ def plan(cols, flying=0, hr_target=None, staging_target=None, b=None):
     human-review label (board.review_col). Each column has its own HR_TARGET slots. The
     default column (Final Review; Human Review on a board with no Final Review option) is
     filled as before. The other one (Human Review next to Final Review) holds the PRs that ask
-    for the human: its gap counts for a pull only while Ready has such PRs (methodology #177:
-    it holds two whenever two such PRs are available)."""
+    for the human: its gap counts for a pull only for such Ready PRs that the strict pull
+    order reaches (_other_pulls; methodology #177: it holds two whenever two such PRs are
+    available)."""
     hr_t = HR_TARGET if hr_target is None else hr_target
     st_t = STAGING_TARGET if staging_target is None else staging_target
     st, fly = _n(cols.get(board.STAGING)), _n(flying)
-    ready = [p for p in cols.get(board.READY) or [] if isinstance(p, dict) and not p.get('draft')]
     dflt = board.default_review(b)
-    by, gap, held = {}, 0, 0
+    by, gap, held, room = {}, 0, 0, {}
     for c in board.review_cols(b):
         have = _n(cols.get(c))
         prom = min(max(0, hr_t - have), _routed(cols.get(board.STAGING), c, b))
-        free = max(0, hr_t - have - prom)
         if c == dflt:
-            direct = free
             gap += hr_t - have - prom  # as before #191: a column over its target lowers the pull
         else:
-            direct = min(free, _routed(ready, c, b))
-            gap += direct
-        by[c] = (have, prom, direct)
+            room[c] = max(0, hr_t - have - prom)
+        by[c] = (have, prom, max(0, hr_t - have - prom) if c == dflt else 0)
         held += have
     promote = sum(v[1] for v in by.values())
+    base = gap + st_t - (st - promote) - fly  # the default column's gap and the Staging gap
+    extra, held_fly = _other_pulls(cols, flying, room, base, b) if room else ({}, 0)
+    for c, k in extra.items():
+        by[c] = by[c][:2] + (k,)
     direct = sum(v[2] for v in by.values())
-    pull = max(0, gap + st_t - (st - promote) - fly)
+    pull = max(0, base + held_fly + sum(extra.values()))
     return Plan(held, st, fly, promote, direct, pull, by)
+
+
+def _other_pulls(cols, flying, room, base, b=None):
+    """({review column: pulls}, in-flight pulls that hold such a slot) for the review columns besides the default one (Human Review
+    next to Final Review). Codex on PR #197: the pull takes Ready PRs in the strict pick order
+    and never skips one, so walk that order: a PR whose own column (board.review_col) has a
+    free slot lands there and adds one pull; any other PR lands in the default column or in
+    Staging and uses one of the base pulls (the default column's gap and the Staging gap less
+    the pulls in flight). The walk stops at the first PR with no place: the PRs behind it are
+    not pulled in this pass. A pull in flight that goes to such a column holds its slot."""
+    from . import flow
+    room, out, held = dict(room), {c: 0 for c in room}, 0
+    nums = set(flying) if not isinstance(flying, int) else set()
+    ready = [p for p in cols.get(board.READY) or [] if isinstance(p, dict) and not p.get('draft')]
+    for p in ready:
+        c = board.review_col(p, b)
+        if p['number'] in nums and room.get(c, 0) > 0:
+            room[c] -= 1
+            held += 1  # it is counted in flying, but it does not use a base pull
+    for p in flow.ready_order([p for p in ready if p['number'] not in nums]):
+        c = board.review_col(p, b)
+        if room.get(c, 0) > 0:
+            room[c] -= 1
+            out[c] += 1
+        elif base + held > 0:
+            base -= 1
+        else:
+            break
+    return out, held
 
 
 def top(cols, flying=()):

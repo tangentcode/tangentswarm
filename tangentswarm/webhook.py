@@ -82,6 +82,9 @@ WAKE_KEY_FILE = Path(os.environ.get('SWARM_WAKE_KEY_FILE', str(HOME / '.config' 
 PORT = int(os.environ.get('SWARM_WEBHOOK_PORT', '8772'))
 REPO = 'tangentcode/platform'
 MICHAL = 'tangentstorm'
+# tangentswarm #191 (Codex on PR #197): the manager agents' own GitHub logins (minbot's App;
+# MethBot works as MICHAL). A manager agent may send a PR back from Final Review.
+MANAGERS = {x.strip().lower() for x in os.environ.get('SWARM_MANAGER_LOGINS', 'tangentcode-minbot').split(',') if x.strip()}
 CODEX = 'chatgpt-codex-connector'
 WAKE_EVERY = 60          # s between two wakes
 WAKE_DEDUPE = 1800       # s: the same exception key wakes once
@@ -168,6 +171,12 @@ def login(obj):
 def is_codex(user=None, body=''):
     return 'codex' in login(user) or "Didn't find any major issues" in (body or '') or \
         'codex-review-state' in (body or '')
+
+
+def is_manager(user):
+    """A manager agent's own login (MANAGERS), with or without the App's [bot] suffix."""
+    name = login(user)
+    return (name[:-5] if name.endswith('[bot]') else name) in MANAGERS
 
 
 def is_bot_self(user):
@@ -382,7 +391,9 @@ def project_move(p):
         return [Action('skip', why='projects_v2_item: not the Status field')]
     frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
     to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
-    if login(p.get('sender')) != MICHAL:
+    # tangentswarm #191 (Codex on PR #197): a move out of Final Review by the manager agent's
+    # own account counts too (it approves, merges or sends the PR back there)
+    if login(p.get('sender')) != MICHAL and not (frm == board.FINAL_REVIEW and is_manager(p.get('sender'))):
         return [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     node = item.get('content_node_id')
     if frm in board.REVIEW_COLS and to == board.IN_PROGRESS:
@@ -772,11 +783,14 @@ class Executor:
         from . import advance
         return advance.codex_details(self.g['gql'], n, self.repo)
 
-    def comments_since_head(self, n):
+    def comments_since_head(self, n, managers=False):
+        """Michal's comments since the head; managers: the manager agents' too (a send-back
+        from Final Review, tangentswarm #191)."""
         full = self.pr_full(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         return [c for c in (full.get('comments') or {}).get('nodes') or []
-                if login(c.get('author')) == MICHAL and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))]
+                if (login(c.get('author')) == MICHAL or (managers and is_manager(c.get('author'))))
+                and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))]
 
     def issue_answers(self, n):
         """Michal's comments on the issues PR n closes, after the last needs_input question
@@ -803,9 +817,10 @@ class Executor:
             return self.note('reject: not a PR')
         self.draft(n)
         # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
-        cs = self.comments_since_head(n)
-        said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs) or '(no comment: see the PR)'
         frm = a.args.get('frm') or board.HUMAN_REVIEW
+        cs = (self.comments_since_head(n, managers=True) if frm == board.FINAL_REVIEW
+              else self.comments_since_head(n))
+        said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs) or '(no comment: see the PR)'
         who = 'Michal' if frm == board.HUMAN_REVIEW else 'the manager agent'  # tangentswarm #191
         ok, note = self.to_worker(n, f"Coordinator: #{n}: {who} sent it back from {frm}: {said} "
                                      f"{self.root_cause()}")

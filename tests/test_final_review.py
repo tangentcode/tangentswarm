@@ -256,3 +256,51 @@ def test_the_fast_path_leaves_a_human_review_pr_without_a_gate_pass_with_room(fr
     assert p.fast_path(c, reread=lambda: c) == [] and p.hr_count < P.HR_TARGET
     assert [n for n, _, _ in p.regate()] == [5]
     assert p.fill(c)[2] < P.HR_TARGET  # once() runs the slow path for #5
+
+
+# -- Codex on PR #197: the pull follows the strict Ready order, and the manager's own account ----
+
+def test_the_human_review_pull_counts_only_labeled_prs_the_strict_order_reaches(fr):
+    u = lambda n: card(n, RD)                       # noqa: E731
+    h = lambda n: card(n, RD, labels=[LBL])         # noqa: E731
+    full = [card(1, FR), card(2, FR)]
+    st2 = [card(200, ST), card(201, ST)]
+    # Final Review and Staging full; two unlabeled PRs come first: nothing can be pulled
+    pl = fill.plan({FR: full, ST: st2, RD: [u(10), u(11), h(12), h(13)]}, hr_target=2, staging_target=2)
+    assert pl.pull == 0 and pl.by[HR][2] == 0
+    # a labeled PR on top goes straight to Human Review; the unlabeled one behind it waits
+    pl = fill.plan({FR: full, ST: st2, RD: [h(10), u(11), h(12)]}, hr_target=2, staging_target=2)
+    assert pl.pull == 1 and pl.by[HR][2] == 1
+    # one Staging slot: the unlabeled PR takes it, then both labeled PRs reach Human Review
+    pl = fill.plan({FR: full, ST: st2[:1], RD: [u(10), h(11), h(12), h(13)]}, hr_target=2, staging_target=2)
+    assert pl.pull == 3 and pl.by[HR][2] == 2
+    # a labeled pull in flight holds a Human Review slot, not a Staging slot
+    pl = fill.plan({FR: full, ST: st2[:1], RD: [h(10), u(11), h(12)]}, {10}, hr_target=2, staging_target=2)
+    assert pl.pull == 2 and pl.by[HR][2] == 1
+
+
+def test_the_manager_agents_own_account_may_send_a_pr_back_from_final_review(fr):
+    def move(frm, sender):
+        return {'action': 'edited', 'sender': {'login': sender},
+                'projects_v2_item': {'content_node_id': 'PR_x', 'project_node_id': board.PROJECT_ID},
+                'changes': {'field_value': {'field_node_id': board.STATUS_FIELD, 'from': {'id': board.OPTION[frm]},
+                                            'to': {'id': board.OPTION[IP]}}}}
+    for who in ('tangentcode-minbot', 'tangentcode-minbot[bot]'):
+        assert [a.kind for a in W.classify('projects_v2_item', move(FR, who))] == ['cascade', 'reject']
+    assert [a.kind for a in W.classify('projects_v2_item', move(HR, 'tangentcode-minbot'))] == ['skip']  # only the human
+    assert [a.kind for a in W.classify('projects_v2_item', move(FR, 'someone-else'))] == ['skip']
+
+
+def test_the_relay_from_final_review_carries_the_manager_agents_comments():
+    from test_webhook import _node_fake
+    ex = _node_fake('PullRequest')
+    after = '2099-01-01T00:00:00Z'
+    ex.pr_full = lambda n: {'commits': {'nodes': [{'commit': {'committedDate': '2026-01-01T00:00:00Z'}}]},
+                            'comments': {'nodes': [
+                                {'author': {'login': 'tangentcode-minbot'}, 'createdAt': after, 'body': 'fix the test'},
+                                {'author': {'login': 'someone'}, 'createdAt': after, 'body': 'noise'}]}}
+    ex.run(W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number, frm=FR)))
+    assert 'fix the test' in ex.relays[0][1] and 'noise' not in ex.relays[0][1]
+    ex.relays.clear()
+    ex.run(W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
+    assert 'fix the test' not in ex.relays[0][1]  # from Human Review: only Michal's comments
