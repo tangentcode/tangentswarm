@@ -5,7 +5,7 @@ a slot on tcode, the cascade launches it as usual (branch, draft PR, board, brie
 worker is a Cursor cloud agent on tangentcode/platform instead of a tmux Claude. It runs on
 Cursor's machines, so it does not count against tcode's memory and load limits.
 
-  start    cursor_api.Client.launch on the PR's branch (no PR of its own: the draft exists).
+  start    cursor_api.Client.launch on the draft PR (source.prUrl): it pushes to that PR's head.
            The record goes in slots.json under 'cursor': {PR: {agent, branch, issue, status,
            start_head, sent, ...}}, and the unstarted record goes.
   relay    slots.tell_worker and slots.revive send a PR's text to its agent as a follow-up
@@ -24,10 +24,13 @@ tcode. An issue with a label in LOCAL_LABELS always gets a local worker.
     swarm-cursor poll             one poll pass now
 """
 import argparse
+import contextlib
+import fcntl
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 from . import board, cursor_api, runners, slots
@@ -120,10 +123,38 @@ def _gh(argv):
 
 
 def branch_head(branch, sh=None):
-    try:
-        return (sh or _gh)(['gh', 'api', f'repos/{REPO}/branches/{branch}', '--jq', '.commit.sha']).strip()
-    except Exception:
-        return ''
+    """The head sha of branch on GitHub. Raises when it is not read: a guess here could hand
+    off a run with no new commit (Codex on #195)."""
+    head = (sh or _gh)(['gh', 'api', f'repos/{REPO}/branches/{branch}', '--jq', '.commit.sha']).strip()
+    if len(head) != 40:
+        raise RuntimeError(f"no head read for {branch}: {head[:80]!r}")
+    return head
+
+
+_held = threading.local()
+
+
+@contextlib.contextmanager
+def worker_lock(n, path=None):
+    """The lock of PR n's cloud worker (Codex on #195): a follow-up (tell) and the completion
+    step of a poll (finish) never run at the same time, across processes and threads. A
+    thread that holds it may take it again (finish may relay to the same worker)."""
+    lock = (path or slots.STATE).with_name(f"cursor-{int(n)}.lock")
+    held = getattr(_held, 'locks', None)
+    if held is None:
+        held = _held.locks = set()
+    if str(lock) in held:
+        yield
+        return
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        held.add(str(lock))
+        try:
+            yield
+        finally:
+            held.discard(str(lock))
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 # -- start ------------------------------------------------------------------------------
@@ -143,13 +174,14 @@ def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=No
         text = brief_text(issue, f"Issue #{issue}", branch, pr, runner=runners.CLOUD)
     if issue:
         text += f"\n\n## Issue #{issue}\n\n" + issue_text(issue, sh)
+    head = branch_head(branch, sh)  # before the launch: a failed read must not leave an agent with no record
     client = client or cursor_api.Client()
-    a = client.launch(text, REPO_URL, branch, branch=branch, model=MODEL)
+    a = client.launch(text, f"{REPO_URL}/pull/{pr}", model=MODEL)
     agent = a.get('id')
     if not agent:
         raise cursor_api.CursorError(f"the launch gave no agent id: {str(a)[:200]}")
     rec = dict(agent=agent, branch=branch, issue=issue, status=a.get('status') or 'CREATING',
-               url=(a.get('target') or {}).get('url') or '', start_head=branch_head(branch, sh), sent=0,
+               url=(a.get('target') or {}).get('url') or '', start_head=head, sent=0,
                at=time.time() if now is None else now)
     with slots.update(path) as d:
         d.setdefault('cursor', {})[str(pr)] = rec
@@ -172,15 +204,19 @@ def tell(n, text, client=None, path=None, dry=False):
     if dry:
         return True, f"would send a follow-up to the Cursor agent {rec['agent']} of #{n}"
     text = runners.for_runner(text, runners.CLOUD, n)  # tangentswarm #190: no report_status for it
-    try:
-        (client or cursor_api.Client()).followup(rec['agent'], text)
-    except cursor_api.CursorError as e:
-        _event('tell', action='refused', pr=n, actor=rec['agent'], error=str(e)[:300])
-        return False, f"#{n}: the follow-up to the Cursor agent {rec['agent']} failed: {str(e)[:160]}"
-    with slots.update(path) as d:
-        r = d.setdefault('cursor', {}).get(str(n))
-        if r is not None:
-            r.update(status='RUNNING', sent=int(r.get('sent') or 0) + 1, told_at=time.time())
+    with worker_lock(n, path):  # never while a poll hands off this worker's last run
+        rec = record(n, path) or rec
+        if rec.get('status') in ENDED:
+            return False, f"#{n}: its Cursor agent {rec.get('agent')} ended ({rec.get('status')}): not told"
+        try:
+            (client or cursor_api.Client()).followup(rec['agent'], text)
+        except cursor_api.CursorError as e:
+            _event('tell', action='refused', pr=n, actor=rec['agent'], error=str(e)[:300])
+            return False, f"#{n}: the follow-up to the Cursor agent {rec['agent']} failed: {str(e)[:160]}"
+        with slots.update(path) as d:
+            r = d.setdefault('cursor', {}).get(str(n))
+            if r is not None:
+                r.update(status='RUNNING', sent=int(r.get('sent') or 0) + 1, told_at=time.time())
     _event('tell', action='cloud', pr=n, actor=rec['agent'], notes=[text[:600]])
     return True, f"#{n}: follow-up sent to its Cursor agent {rec['agent']}"
 
@@ -202,10 +238,9 @@ def question_of(*texts):
 
 
 def last_message(client, agent):
-    try:
-        msgs = client.conversation(agent).get('messages') or []
-    except cursor_api.CursorError:
-        return ''
+    """The agent's final message. A failed read raises (Codex on #195): an unread question must
+    not be handed off as done, so poll keeps the worker live and reads it again."""
+    msgs = client.conversation(agent).get('messages') or []
     mine = [m.get('text') or '' for m in msgs if m.get('type') == 'assistant_message']
     return mine[-1] if mine else ''
 
@@ -240,19 +275,25 @@ def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, no
             continue
         s = a.get('status') or '?'
         note = None
-        try:
-            if s == 'FINISHED':
-                note = finish(int(k), r, a, client, hand, ask, head_of)
-            elif s in ENDED:
-                note = f"#{k}: its Cursor agent {r['agent']} ended with {s}: NEEDS_WORKER"
-        except Exception as e:
-            note = f"#{k}: the {s} step failed: {type(e).__name__}: {str(e)[:160]}"
-            s = r.get('status')  # try again on the next pass
-        with slots.update(path) as d:
-            cur = (d.get('cursor') or {}).get(k)
-            if cur is not None and int(cur.get('sent') or 0) == int(r.get('sent') or 0):  # no new follow-up
-                cur.update(status=s, checked=time.time() if now is None else now,
-                           summary=str(a.get('summary') or '')[:400], **({'last': note[:300]} if note else {}))
+        with worker_lock(k, path):  # a follow-up waits until this run is handled
+            cur = records(path).get(k) or {}
+            if int(cur.get('sent') or 0) != int(r.get('sent') or 0) or cur.get('status') not in LIVE:
+                # a follow-up came in after the record was read: this status is of the old run
+                notes.append(f"cloud #{k}: a follow-up came in during the poll: {s} not acted on")
+                continue
+            try:
+                if s == 'FINISHED':
+                    note = finish(int(k), cur, a, client, hand, ask, head_of)
+                elif s in ENDED:
+                    note = f"#{k}: its Cursor agent {r['agent']} ended with {s}: NEEDS_WORKER"
+            except Exception as e:
+                note = f"#{k}: the {s} step failed: {type(e).__name__}: {str(e)[:160]}"
+                s = r.get('status')  # try again on the next pass
+            with slots.update(path) as d:
+                cur = (d.get('cursor') or {}).get(k)
+                if cur is not None:
+                    cur.update(status=s, checked=time.time() if now is None else now,
+                               summary=str(a.get('summary') or '')[:400], **({'last': note[:300]} if note else {}))
         if note:
             notes.append(note)
             _event('cloud', action=s, pr=int(k), actor=r['agent'], notes=[note])

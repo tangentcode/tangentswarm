@@ -78,11 +78,12 @@ class Client:
         except ValueError:
             raise CursorError(f"{method} {path}: the answer is not JSON") from None
 
-    def launch(self, prompt, repository, ref, branch=None, model=None):
-        """Start an agent on repository at ref. It pushes to branch; it opens no PR of its
-        own (the swarm already made the draft PR). Returns the agent record ({id, status, ...})."""
-        body = {'prompt': {'text': prompt}, 'source': {'repository': repository, 'ref': ref},
-                'target': {'autoCreatePr': False, **({'branchName': branch} if branch else {})}}
+    def launch(self, prompt, pr_url, model=None):
+        """Start an agent on the existing PR pr_url: it pushes to that PR's head branch
+        (source.prUrl with target.autoBranch false; branchName would ask for a new branch). It
+        opens no PR of its own (the swarm already made the draft). Returns the agent record."""
+        body = {'prompt': {'text': prompt}, 'source': {'prUrl': pr_url},
+                'target': {'autoCreatePr': False, 'autoBranch': False}}
         if model:
             body['model'] = model
         return self.call('POST', '/v0/agents', body)

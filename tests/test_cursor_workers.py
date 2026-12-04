@@ -18,9 +18,10 @@ class Fake:
     """A stand-in for cursor_api.Client."""
     def __init__(self, status='RUNNING', summary='', messages=(), fail=None):
         self.calls, self.st, self.summary, self.messages, self.fail = [], status, summary, list(messages), fail
+        self.fail_conversation = None
 
-    def launch(self, prompt, repository, ref, branch=None, model=None):
-        self.calls.append(('launch', prompt, repository, ref, branch))
+    def launch(self, prompt, pr_url, model=None):
+        self.calls.append(('launch', prompt, pr_url))
         return {'id': 'bc_1', 'status': 'CREATING', 'target': {'url': 'https://cursor.com/agents?id=bc_1'}}
 
     def status(self, agent):
@@ -36,6 +37,8 @@ class Fake:
         return {'id': agent}
 
     def conversation(self, agent):
+        if self.fail_conversation:
+            raise cursor_api.CursorError(self.fail_conversation)
         return {'messages': [{'type': 'assistant_message', 'text': t} for t in self.messages]}
 
 
@@ -64,13 +67,14 @@ def test_the_client_sends_a_bearer_key_and_opens_no_pr_of_its_own():
         seen.append(req)
         return Resp(json.dumps({'id': 'bc_9', 'status': 'CREATING'}).encode())
     c = cursor_api.Client(key='k' * 40, base='https://cursor.test', opener=opener)
-    assert c.launch('do it', 'https://github.com/tangentcode/platform', 'fix-it', branch='fix-it')['id'] == 'bc_9'
+    assert c.launch('do it', 'https://github.com/tangentcode/platform/pull/601')['id'] == 'bc_9'
     req = seen[0]
     assert req.full_url == 'https://cursor.test/v0/agents' and req.get_method() == 'POST'
     assert req.get_header('Authorization') == 'Bearer ' + 'k' * 40
     assert json.loads(req.data) == {'prompt': {'text': 'do it'},
-                                    'source': {'repository': 'https://github.com/tangentcode/platform', 'ref': 'fix-it'},
-                                    'target': {'autoCreatePr': False, 'branchName': 'fix-it'}}
+                                    # Codex on #195: push to the existing draft PR's head, make no new branch
+                                    'source': {'prUrl': 'https://github.com/tangentcode/platform/pull/601'},
+                                    'target': {'autoCreatePr': False, 'autoBranch': False}}
     c.followup('bc_9', 'fix the finding')
     assert seen[1].full_url.endswith('/v0/agents/bc_9/followup') and json.loads(seen[1].data) == {
         'prompt': {'text': 'fix the finding'}}
@@ -221,8 +225,8 @@ def test_start_launches_the_agent_on_the_pr_branch_and_records_it(tmp_path):
     c = Fake()
     sh = lambda argv: 'ISSUE BODY' if argv[:3] == ['gh', 'issue', 'view'] else 'h' * 40
     note = CW.start(601, 'fix-it', 412, str(brief), client=c, sh=sh, now=5.0)
-    _, prompt, repo, ref, branch = c.calls[0]
-    assert (repo, ref, branch) == ('https://github.com/tangentcode/platform', 'fix-it', 'fix-it')
+    _, prompt, pr_url = c.calls[0]
+    assert pr_url == 'https://github.com/tangentcode/platform/pull/601'
     assert prompt.startswith('Task #412: x') and prompt.endswith('## Issue #412\n\nISSUE BODY')
     st = slots.load()
     assert '601' not in st['unstarted']
@@ -370,8 +374,66 @@ def test_a_follow_up_during_a_poll_keeps_the_agent_live():
             with slots.update() as d:  # a relay lands while the status read runs
                 d['cursor']['601'].update(sent=1, status='RUNNING')
             return {'status': 'FINISHED'}
-    CW.poll(client=Racing(), hand=lambda b: 'handed', head_of=lambda b: 'b' * 40)
+    CW.poll(client=Racing(), hand=lambda b: pytest.fail('a stale FINISHED must not hand off'),
+            ask=lambda b, q: pytest.fail('nor ask'), head_of=lambda b: 'b' * 40)
+    r = slots.load()['cursor']['601']
+    assert (r['status'], r['sent']) == ('RUNNING', 1)
+
+
+def test_a_follow_up_waits_until_the_poll_has_handled_the_run():
+    import threading
+    cloud(601)
+    order = []
+
+    def hand(b):
+        t = threading.Thread(target=lambda: order.append(('told', CW.tell(601, 'Fix the finding.', client=f)[0])))
+        t.start()
+        t.join(0.3)  # the follow-up must wait for the lock
+        order.append(('handed', t.is_alive()))
+        hand.t = t
+        return 'handed'
+    f = Fake(status='FINISHED', messages=['Done.'])
+    CW.poll(client=f, hand=hand, head_of=lambda b: 'b' * 40)
+    hand.t.join(5)
+    assert order == [('handed', True), ('told', True)]
+    r = slots.load()['cursor']['601']
+    assert (r['status'], r['sent']) == ('RUNNING', 1)  # the follow-up's state is the last word
+
+
+def test_a_relay_from_inside_the_completion_step_does_not_deadlock():
+    cloud(601)
+    f = Fake(status='FINISHED', messages=['Done.'])
+    CW.poll(client=f, hand=lambda b: CW.tell(601, 'note', client=f)[1], head_of=lambda b: 'b' * 40)
+    assert ('followup', 'bc_1', 'note') in f.calls
+
+
+def test_a_failed_conversation_read_is_retried_not_handed_off():
+    cloud(601)
+    f = Fake(status='FINISHED')
+    f.fail_conversation = 'HTTP 503'
+    notes = CW.poll(client=f, hand=lambda b: pytest.fail('never hand off an unread run'), head_of=lambda b: 'b' * 40)
+    assert slots.load()['cursor']['601']['status'] == 'RUNNING' and 'HTTP 503' in notes[0]
+
+
+def test_a_failed_head_read_is_retried_not_handed_off():
+    cloud(601)
+
+    def head(b):
+        raise RuntimeError('gh: timeout')
+    CW.poll(client=Fake(status='FINISHED', messages=['Done.']), hand=lambda b: pytest.fail('no handoff'),
+            head_of=head)
     assert slots.load()['cursor']['601']['status'] == 'RUNNING'
+    with pytest.raises(RuntimeError):
+        CW.branch_head('fix-it', sh=lambda argv: '')
+
+
+def test_a_failed_head_read_at_start_launches_no_agent(tmp_path):
+    slots.unstarted_add(601, branch='fix-it', cloud=True)
+    c = Fake()
+    sh = lambda argv: 'ISSUE' if argv[:3] == ['gh', 'issue', 'view'] else ''
+    with pytest.raises(RuntimeError):
+        CW.start(601, 'fix-it', 412, None, client=c, sh=sh)
+    assert not c.calls and '601' in slots.load()['unstarted']
 
 
 def test_the_remote_handoff_marks_ready_asks_codex_and_moves_the_card():
