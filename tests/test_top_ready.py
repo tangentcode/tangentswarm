@@ -244,6 +244,25 @@ def test_with_no_stall_webhook_swarmbot_is_woken_never_only_a_log_line(monkeypat
     assert woke == [('stalled: #5', 'stall:#5@h:x', 5, 'stall')] and 'swarmbot woken' in note
 
 
+def test_a_failed_swarmbot_wake_is_tried_again(monkeypatch):
+    """Codex on PR #194: with no stall URL, the key is marked only after the swarmbot wake
+    POST is delivered. No wake URL: the real wake_now fails, and the next pass sends again."""
+    note = stall.notify('stalled: #5', 'k')
+    assert 'the swarmbot wake POST failed' in note
+    woke = []
+    note = stall.notify('stalled: #5', 'k', wake=lambda text, key, **kw: woke.append(key) or True)
+    assert woke == ['stall:k'] and 'swarmbot woken' in note
+    assert stall.notify('stalled: #5', 'k') == 'notice already sent'
+
+
+def test_wake_now_waits_for_the_answer(monkeypatch):
+    from tangentswarm import webhook
+    seen = []
+    monkeypatch.setattr(webhook, 'post_wake', lambda payload, background=True, **kw: seen.append(background) or True)
+    assert stall.wake_now('t', 'k', pr=5) is True and seen == [False]
+    assert stall.wake_now('t', 'k', post=lambda payload: False) is False
+
+
 def test_a_failed_post_is_tried_again(monkeypatch):
     stall.STALL_URL_FILE.write_text('https://example.invalid/stall\n')
     tries = []

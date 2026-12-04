@@ -25,7 +25,7 @@ One step, under the one global serial lock (a second caller exits 75 "busy"):
      origin/main) sends it to In Progress, with a merge-main relay. Any other way out of
      the pull (a hard failure, a timeout, a new head) drops the pull and the card stays in
      Ready at its place in the pick order. Waiting reasons (CI running, screenshots or the
-     where-to-see section still missing) keep the pull until PULL_TIMEOUT, then fail.
+     PR body template still incomplete) keep the pull until PULL_TIMEOUT, then fail.
 
 Only the pulled PR is merged, deployed or gated. No extra preview copies, no re-merge of the queue.
 
@@ -1560,7 +1560,7 @@ class Flow:
     def evidence_problem(self, full):
         """Codex on PR #138: the Human Review conditions that Ready does NOT prove (the MinBot
         pass checks rows 1, 2, 3 and 5 only): 7a screenshots (every image an absolute https URL
-        that renders, when the PR needs them), 7b the where-to-see line, and 8 no later human
+        that renders, when the PR needs them), 7b the PR body template, and 8 no later human
         request; and the tangentswarm #130 hold (a body that states where the PR stands). Why
         one fails, or None. The other rows: 1 is identity_problem; 2 and 9 the
         pre-merge onto future main, and 2 again against the current main (main_problem);
@@ -1578,8 +1578,9 @@ class Flow:
                 ok, why = gatechecks.check_images(body, REPO, self.g['shots_exists'])
                 if not ok:
                     return f'7a: {why}'
-        if not gatechecks.WHERE_RE.search(body):
-            return '7b: no where-to-see line in body'
+        why = gatechecks.template_problem(body)
+        if why:
+            return f'7b: {why}'
         if gatechecks.status_lines(full.get('body') or ''):  # the full path opens the incident and gives the job
             return 'the body states where the PR stands (tangentswarm #130)'
         later = gatechecks.later_requests(full)
