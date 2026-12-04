@@ -597,6 +597,12 @@ def pr_labels(c):
     return _names(c) + [l for i in closes(c) for l in _names(i)]
 
 
+def route_labels(c):
+    """The labels of every issue PR c closes, in any repo (board.item_labels: the review
+    route; tangentswarm #191). The pick order still uses pr_labels (this repo only)."""
+    return [l for i in ((c.get('closingIssuesReferences') or {}).get('nodes')) or [] for l in _names(i)]
+
+
 def closes(c):
     """The issues a PR closes in REPO. A cross-repo "Fixes o/r#17" is another repo's issue 17,
     never this repo's (Codex on PR #26); a node without its repository is kept."""

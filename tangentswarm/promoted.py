@@ -105,6 +105,7 @@ def read_board(gql, max_age=None, stale_ok=True):
         cols.setdefault(col, []).append(dict(number=c['number'], head=c['headRefOid'], item=it['id'],
                                              closes=[i['number'] for i in closes], due=due, milestone=ms,
                                              labels=names, own_labels=_names(c), ft=board.is_fast_track(names),
+                                             route_labels=boardcache.route_labels(c),
                                              draft=bool(c.get('isDraft'))))
     for it, c in boardcache.open_issues(snap):
         ft.append(dict(number=c['number'], kind='Issue', state='OPEN', col=boardcache.col(it),

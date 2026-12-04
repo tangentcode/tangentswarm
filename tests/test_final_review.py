@@ -304,3 +304,51 @@ def test_the_relay_from_final_review_carries_the_manager_agents_comments():
     ex.relays.clear()
     ex.run(W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
     assert 'fix the test' not in ex.relays[0][1]  # from Human Review: only Michal's comments
+
+
+# -- Codex on PR #197: a closing issue of another repo still routes the PR -----------------------
+
+def test_route_labels_of_a_closing_issue_in_another_repo_send_the_pr_to_human_review(fr):
+    assert board.review_col(card(1, route_labels=[LBL])) == HR
+    assert board.review_col(card(2, route_labels=['fast-track'])) == FR
+
+
+def _pr_node(n, repo, closes):
+    return {'number': n, 'state': 'OPEN', 'isDraft': False, 'headRefName': f'b{n}', 'headRefOid': 'h' * 40,
+            'mergeable': 'MERGEABLE', 'repository': {'nameWithOwner': repo}, 'milestone': None,
+            'labels': {'nodes': []}, 'title': 't', 'body': '', 'updatedAt': '2026-12-01T00:00:00Z',
+            '__typename': 'PullRequest',
+            'closingIssuesReferences': {'nodes': [{'number': i, 'state': 'OPEN', 'updatedAt': '2026-12-01T00:00:00Z',
+                                                   'repository': {'nameWithOwner': r}, 'milestone': None,
+                                                   'labels': {'nodes': [{'name': x} for x in ls]}}
+                                                  for i, r, ls in closes]}}
+
+
+def test_project_6_reads_every_closing_issues_labels_for_the_route(fr):
+    ts, meth = 'tangentcode/tangentswarm', 'tangentcode/methodology'
+    node = _pr_node(30, ts, [(5, meth, [LBL]), (6, ts, ['fast-track'])])
+    page = {'organization': {'projectV2': {'items': {'pageInfo': {'hasNextPage': False, 'endCursor': None},
+            'nodes': [{'id': 'I30', 'fieldValueByName': {'optionId': B6.option[RD]}, 'content': node}]}}}}
+    (p,) = boards.open_prs(lambda q, **v: page, B6)[RD]
+    assert p['closes'] == [6] and p['labels'] == ['fast-track']  # the pick order: this repo only
+    assert board.review_col(p, B6) == HR
+
+
+def test_project_4_cards_carry_every_closing_issues_labels_for_the_route(fr):
+    from tangentswarm import boardcache
+    c = _pr_node(40, 'tangentcode/platform', [(7, 'tangentcode/other', [LBL]), (8, 'tangentcode/platform', [])])
+    assert boardcache.pr_labels(c) == [] and boardcache.route_labels(c) == [LBL]
+    assert board.review_col(dict(card(40), route_labels=boardcache.route_labels(c))) == HR
+
+
+def test_the_project_4_readers_put_the_route_labels_on_each_card(fr, monkeypatch):
+    from tangentswarm import boardcache, tick
+    c = _pr_node(40, 'tangentcode/platform', [(7, 'tangentcode/other', [LBL])])
+    it = {'id': 'I40', 'fieldValueByName': {'optionId': board.OPTION[ST]}}
+    monkeypatch.setattr(boardcache, 'snapshot', lambda *a, **k: {})
+    monkeypatch.setattr(boardcache, 'open_prs', lambda snap: [(it, c)])
+    monkeypatch.setattr(boardcache, 'open_issues', lambda snap: [])
+    cols, _ = P.read_board(lambda q, **v: None)
+    assert board.review_col(cols[ST][0]) == HR
+    prs = tick.board_prs_open({'gql': None, 'PARKED': set()})
+    assert board.review_col(prs[40]) == HR

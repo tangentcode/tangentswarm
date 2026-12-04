@@ -79,11 +79,14 @@ def wants_human_review(labels):
 
 
 def item_labels(item):
-    """Every label name of a card: its own (item['labels']) and those of the issues it closes
-    when closes holds {number, labels} dicts (the same names the fast-track test reads)."""
+    """Every label name of a card: its own (item['labels']), those of the issues it closes
+    when closes holds {number, labels} dicts (the same names the fast-track test reads), and
+    item['route_labels']: the labels of every issue it closes in ANY repo (Codex on PR #197:
+    the readers keep only the PR's own repo for the pick order, but a human-review label on an
+    issue of the other Project 6 repo must still send the PR to Human Review)."""
     if not isinstance(item, dict):  # a bare PR number: no labels
         return []
-    names = list(item.get('labels') or ())
+    names = list(item.get('labels') or ()) + list(item.get('route_labels') or ())
     names += [l for c in item.get('closes') or () if isinstance(c, dict) for l in c.get('labels') or ()]
     return names
 

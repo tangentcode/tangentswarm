@@ -31,10 +31,13 @@ def open_prs(gql, b, org='tangentcode'):
                   if (i.get('repository') or {}).get('nameWithOwner') == repo]
             due, ms = board.soonest_due([c.get('milestone') or {}] + [i.get('milestone') or {} for i in cl])
             names = [l['name'] for x in [c] + cl for l in (x.get('labels') or {}).get('nodes') or []]
+            every = [l['name'] for i in (c.get('closingIssuesReferences') or {}).get('nodes') or []
+                     for l in (i.get('labels') or {}).get('nodes') or []]  # tangentswarm #191: any repo
             cols.setdefault(board.column(it.get('fieldValueByName')), []).append(dict(
                 number=c['number'], repo=repo, head=c['headRefOid'], branch=c.get('headRefName'), item=it['id'], draft=c['isDraft'],
                 mergeable=c.get('mergeable'), closes=[i['number'] for i in cl], due=due, milestone=ms,
-                labels=names, ft=board.is_fast_track(names)))  # this repo's own labels (Codex on PR #47)
+                labels=names, ft=board.is_fast_track(names),  # this repo's own labels (Codex on PR #47)
+                route_labels=every))  # the review route reads every closing issue (Codex on PR #197)
         if not items['pageInfo']['hasNextPage']:
             return cols
         cursor = items['pageInfo']['endCursor']
