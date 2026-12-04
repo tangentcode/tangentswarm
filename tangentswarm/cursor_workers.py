@@ -206,16 +206,18 @@ def tell(n, text, client=None, path=None, dry=False):
                 d['cursor'][str(n)].setdefault('pending', []).append(text)
             _event('tell', action='queued', pr=n, actor=rec['agent'], notes=[text[:600]])
             return True, f"#{n}: the follow-up is queued until the handoff of its Cursor agent {rec['agent']} ends"
-        ok, note = _send(n, rec, [text], client, path)
+        ok, note = _send(n, rec, [text], client, path)  # after any queued ones
     if ok:
         _event('tell', action='cloud', pr=n, actor=rec['agent'], notes=[text[:600]])
     return ok, note
 
 
-def _send(n, rec, texts, client, path):
-    """Send texts as follow-ups (under worker_lock). Each sent text makes the agent RUNNING and
-    counts in 'sent'; the ones not sent stay in 'pending'."""
+def _send(n, rec, new, client, path):
+    """Send the queued follow-ups of PR n, then the new texts, in order (under worker_lock).
+    Each sent text makes the agent RUNNING and counts in 'sent'; the ones not sent stay in
+    'pending'. The queue is read from the record here, so no caller can drop it (Codex on #195)."""
     client = client or cursor_api.Client()
+    texts = list((record(n, path) or {}).get('pending') or []) + list(new)
     done, err = 0, None
     for t in texts:
         try:
@@ -301,7 +303,7 @@ def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, no
             with worker_lock(k, path):
                 cur = records(path).get(k) or {}
                 if cur.get('pending') and (cur.get('status') != HANDING or _stale(cur, t)):
-                    ok, note = _send(int(k), cur, cur['pending'], client, path)
+                    ok, note = _send(int(k), cur, [], client, path)
                     notes.append(f"cloud #{k}: queued follow-ups: {note}")
             continue
         try:
@@ -337,7 +339,7 @@ def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, no
                                **({'last': note[:300]} if note else {}))
             cur = records(path).get(k) or {}
             if cur.get('pending'):  # follow-ups that came in during the handoff
-                ok, sent = _send(int(k), cur, cur['pending'], client, path)
+                ok, sent = _send(int(k), cur, [], client, path)
                 notes.append(f"cloud #{k}: after the handoff: {sent}")
         if note:
             notes.append(note)

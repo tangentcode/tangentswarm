@@ -437,6 +437,19 @@ def test_a_queued_follow_up_that_failed_is_sent_on_the_next_pass():
     assert f.calls == [('followup', 'bc_1', 'Fix it.')] and (r['status'], r['sent'], 'pending' in r) == ('RUNNING', 1, False)
 
 
+def test_a_new_follow_up_keeps_the_queued_ones_and_goes_after_them():
+    # Codex on #195: a new tell replaced the queue, so a queued answer could be lost
+    cloud(601, status='FINISHED', pending=['Answer: new colors.'])
+    f = Fake(fail='HTTP 503')
+    ok, _ = CW.tell(601, 'Codex finding: fix the test.', client=f)
+    assert not ok and slots.load()['cursor']['601']['pending'] == ['Answer: new colors.', 'Codex finding: fix the test.']
+    f = Fake()
+    assert CW.tell(601, 'One more.', client=f)[0]
+    assert [c[2] for c in f.calls] == ['Answer: new colors.', 'Codex finding: fix the test.', 'One more.']
+    r = slots.load()['cursor']['601']
+    assert (r['sent'], 'pending' in r) == (3, False)
+
+
 def test_a_handoff_left_by_a_dead_poll_is_picked_up_again():
     cloud(601, status=CW.HANDING, handing_at=1000.0)
     handed = []
