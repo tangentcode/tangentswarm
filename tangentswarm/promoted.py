@@ -521,9 +521,11 @@ class Promoter:
         tangentswarm #191: each Staging PR goes to its own review column (board.review_col):
         Final Review, or Human Review for the human-review label. Each column has HR_TARGET
         slots of its own; a PR whose column is full stays in Staging and does not block a PR
-        for the other column. hr_count is the default review column's count."""
+        for the other column. hr_count is below HR_TARGET only while a Staging PR's own review
+        column has a free slot (Codex on PR #197: the slow path re-gates such a PR also when
+        the other column is full)."""
         from . import moves
-        self.board, self.hr_count = cols, len(cols.get(board.default_review(), []))
+        self.board, self.hr_count = cols, self._used(cols, {})
         if not cols.get(board.STAGING) or not self._room(cols, {}):
             return []
         reread = reread or (lambda: read_columns(self.g['gql']))
@@ -536,7 +538,7 @@ class Promoter:
             room = self._room(cols, done)
             staging = [q for q in cols.get(board.STAGING, []) if q['number'] not in done]
             self.board = cols
-            self.hr_count = HR_TARGET - room.get(board.default_review(), 0)
+            self.hr_count = self._used(cols, done)
             if not room or not staging:
                 break
             order = staging_order(staging, {}, self.queue(), board.active_fast_track())
@@ -572,6 +574,15 @@ class Promoter:
         if done and not self.dry:
             self.confirm(done)
         return moved
+
+    @classmethod
+    def _used(cls, cols, done):
+        """Slots in use, as one count against HR_TARGET: HR_TARGET minus the most free slots
+        of a review column that a Staging PR (not moved in this pass) goes to. HR_TARGET when
+        no Staging PR has room in its own column."""
+        room = cls._room(cols, done)
+        wants = {board.review_col(q) for q in cols.get(board.STAGING, []) if q['number'] not in done}
+        return HR_TARGET - max((room.get(c, 0) for c in wants), default=0)
 
     @staticmethod
     def _room(cols, done):
@@ -628,11 +639,11 @@ class Promoter:
         a PR moved in this pass that merged since does not hold a slot)."""
         from . import moves
         start = time.time()
-        dflt = board.default_review()  # tangentswarm #191: the count is the default review column's
+        dflt = board.default_review()
         if not needs_promotion(cols):
             if not self.dry:  # tangentswarm #116: a merge that frees no move still gets its clock line
                 moves.merge_clock([], upto=start)
-            return cols, [], len(cols.get(dflt, []))
+            return cols, [], self._used(cols, {})  # tangentswarm #191: by each Staging PR's own column
         self.board = None
         moved = self.fast_path(cols)
         if not moved and not self.dry:

@@ -66,7 +66,8 @@ MERGE_READY_RE = re.compile(r'^\s*MERGE-READY\s+([0-9a-f]{40})\b')
 CI_OK = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 
 FIELDS = """number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable
- closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
+ labels(first:50){nodes{name}}
+ closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner} labels(first:50){nodes{name}}}}
  comments(last:60){nodes{author{login} body createdAt}}
  reviews(last:30){nodes{author{login} commit{oid} comments{totalCount}}}
  reviewThreads(last:100){pageInfo{hasPreviousPage}
@@ -163,6 +164,19 @@ def ci_problem(pr, head):
     return None
 
 
+def human_review_problem(pr):
+    """tangentswarm #191 (Codex on PR #197): a PR with the human-review label, on it or on an
+    issue it closes, goes to Human Review, and only the human merges it. The no-AI merge of a
+    done report or a MERGE-READY comment never merges it. None when no such label is there."""
+    names = [l.get('name') for l in (pr.get('labels') or {}).get('nodes') or []]
+    names += [l.get('name') for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or []
+              for l in (i.get('labels') or {}).get('nodes') or []]
+    if board.wants_human_review(names):
+        return (f"the PR or an issue it closes has the {board.HUMAN_REVIEW_LABEL} label: only the human "
+                "approves and merges it (Human Review)")
+    return None
+
+
 def problems(pr, head):
     """Every reason PR pr may not merge at head; [] when it may."""
     if not pr:
@@ -178,6 +192,9 @@ def problems(pr, head):
     if now != head:
         out.append(f"the PR head is {now[:8] or 'unknown'}, not the reported {head[:8]}")
         return out  # the other checks would read another head
+    why = human_review_problem(pr)
+    if why:
+        out.append(why)
     why = codex_problem(pr, head)
     if why:
         out.append(why)

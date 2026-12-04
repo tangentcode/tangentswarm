@@ -205,3 +205,54 @@ def test_the_status_api_shows_final_review_only_on_a_board_that_has_it(fr):
     assert t['limits'][FR] == t['limits'][HR] == {'target': 2}
     assert any(x['name'] == 'merged' and x['from'] == [FR] and 'manager agent' in x['by'] for x in t['transitions'])
     assert any(x['name'] == 'promote' and x['to'] == FR for x in status_api.transitions(B6)['transitions'])
+
+
+# -- Codex on PR #197: the no-AI Project 6 merge and the slow path --------------------------------
+
+@pytest.mark.parametrize('where', ['pr', 'issue'])
+def test_the_project_6_merge_refuses_a_pr_that_asks_for_the_human(where):
+    """The done report and the MERGE-READY comment both reach p6merge.problems(): a human-review
+    label on the PR or on an issue it closes stops the merge (only the human merges it)."""
+    from tangentswarm import p6merge as M
+    from test_p6merge import HEAD, World, full
+    pr = full()
+    lbl = {'nodes': [{'name': LBL}]}
+    if where == 'pr':
+        pr['labels'] = lbl
+    else:
+        pr['closingIssuesReferences']['nodes'][0]['labels'] = lbl
+    assert any('human-review label' in p for p in M.problems(pr, HEAD))
+    w = World([pr])
+    r = w.run()
+    assert not r.get('merged') and w.merges() == []
+    pr = full()
+    pr['labels'] = {'nodes': [{'name': 'fast-track'}]}
+    assert M.problems(pr, HEAD) == []  # another label does not stop it
+    assert 'labels(first:50){nodes{name}}' in M.FIELDS.split('closingIssuesReferences')[0]
+    assert 'labels(first:50){nodes{name}}' in M.FIELDS.split('closingIssuesReferences')[1]
+
+
+def test_the_slow_path_counts_the_room_of_each_staging_prs_own_column(fr):
+    """Final Review is full and Human Review is empty: a human-review Staging PR with no gate
+    pass still leaves room (hr_count < HR_TARGET), so once() runs the slow path for it. An
+    unlabeled PR in the same board has no room."""
+    asks, plain = card(5, ST, labels=[LBL]), card(6, ST)
+    full2 = [card(1, FR), card(2, FR)]
+    assert P.Promoter._used({FR: full2, ST: [asks]}, {}) == 0
+    assert P.Promoter._used({FR: full2, ST: [plain]}, {}) == P.HR_TARGET
+    assert P.Promoter._used({FR: full2[:1], ST: [plain]}, {}) == 1
+    assert P.Promoter._used({FR: full2, HR: [card(3, HR)], ST: [plain, asks]}, {}) == 1
+    assert P.Promoter._used({FR: full2, ST: [asks]}, {5: dict(asks, to=HR)}) == P.HR_TARGET  # moved: none left
+
+
+def test_the_fast_path_leaves_a_human_review_pr_without_a_gate_pass_with_room(fr, tmp_path, monkeypatch):
+    from test_promoted import G
+    g = G(tmp_path, details={})
+    g['OPT'] = {c: c for c in (FR, HR, ST)}
+    (tmp_path / 'hr.log').write_text('')
+    monkeypatch.setattr(flow, 'merge_commit', lambda s, a, b, m: f'{a}+{b}')
+    c = {FR: [card(1, FR), card(2, FR)], HR: [], ST: [card(5, ST, labels=[LBL])]}
+    p = P.Promoter(g=g)
+    assert p.fast_path(c, reread=lambda: c) == [] and p.hr_count < P.HR_TARGET
+    assert [n for n, _, _ in p.regate()] == [5]
+    assert p.fill(c)[2] < P.HR_TARGET  # once() runs the slow path for #5
