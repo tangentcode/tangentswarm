@@ -471,6 +471,48 @@ def test_a_cloud_question_goes_on_the_pr_with_no_worktree(monkeypatch):
     assert 'the worker stopped with a question' in line
 
 
+def _question_gate(monkeypatch, col=board.IN_PROGRESS):
+    from test_stophook import G
+    from tangentswarm import questioncard as qc
+    g = G('c' * 40, col=col, branch='fix-it')
+    g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
+    monkeypatch.setattr(qc, 'info', lambda g, n, repo: {'title': 't', 'body': 'b', 'mergeable': 'MERGEABLE'})
+    monkeypatch.setattr(qc, 'summarize', lambda *a, **k: None)
+    return g
+
+
+def test_a_cloud_question_with_no_runner_is_posted_through_the_real_runner(monkeypatch):
+    # Codex on #195: the cloud poll calls needs_input with no sh; it must not crash after the move
+    from tangentswarm import tick
+    g = _question_gate(monkeypatch)
+    calls = []
+    monkeypatch.setattr(tick, 'sh', lambda argv, check=False: calls.append(argv) or '')
+    line = stophook.needs_input(None, 'fix-it', None, g=g, question='Old colors or new?')
+    assert any(c[:4] == ['gh', 'pr', 'comment', '7'] and 'Old colors or new?' in c[-1] for c in calls)
+    assert 'Moved the card to Needs Input' in line
+
+
+def test_a_question_whose_post_failed_after_the_move_is_posted_on_the_retry(monkeypatch):
+    def failing(argv):
+        if argv[:3] == ['gh', 'pr', 'comment']:
+            raise RuntimeError('gh: 502')
+    with pytest.raises(RuntimeError):
+        stophook.needs_input(None, 'fix-it', None, g=_question_gate(monkeypatch), sh=failing, question='Old or new?')
+    calls = []  # the card is in Needs Input now: the retry still posts, and does not move it again
+    line = stophook.needs_input(None, 'fix-it', None, g=_question_gate(monkeypatch, board.NEEDS_INPUT),
+                                sh=calls.append, question='Old or new?')
+    assert [c[:4] for c in calls] == [['gh', 'pr', 'comment', '7']] and 'Old or new?' in calls[0][-1]
+    assert 'Moved the card' in line
+
+
+def test_a_new_question_on_a_card_already_in_needs_input_is_not_posted(monkeypatch):
+    # the neighbor guard stays: no move was made for this question, so it is not ours to post
+    calls = []
+    line = stophook.needs_input(None, 'fix-it', None, g=_question_gate(monkeypatch, board.NEEDS_INPUT),
+                                sh=calls.append, question='Something else?')
+    assert not calls and 'not moved' in line
+
+
 def test_the_daemon_polls_at_most_every_poll_interval():
     from tangentswarm import promoted
     p = promoted.Promoter.__new__(promoted.Promoter)

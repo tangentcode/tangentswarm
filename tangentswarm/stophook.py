@@ -221,6 +221,9 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
         return None
     key = f"q:{branch}:{hashlib.sha1(q.encode()).hexdigest()[:12]}"
     g = g if g is not None else hr_gate()
+    if sh is None:  # Codex on #195: a caller with no runner (the cloud poll) posts for real, as run() does
+        from . import tick
+        sh = lambda argv: tick.sh(argv, check=True)
     found = find_pr(g, branch, issues=True)
     if not found:
         return None
@@ -229,13 +232,16 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     todo = [t for t in every if not seen(key + t[2])]
     if not todo:
         return say(f"{branch}: the question was already handed to Michal: no handoff", out)
-    partial = len(todo) < len(every)  # a retry: the move and one post went through before
+    # a retry: the move (and maybe a post) went through before, but not every post (Codex on
+    # #195: a failure after the move must not leave the question unposted for good)
+    partial = len(todo) < len(every) or seen(key + ':moved')
     if col not in (board.IN_PROGRESS, board.AUTO_REVIEW) and not (col == board.NEEDS_INPUT and partial):
         return say(f"#{n}: the Claude asks a question, but the card is in {col}: not moved", out)
     where = ' and '.join(f"{'issue ' if noun == 'issue' else ''}#{num}" for noun, num, _ in todo)
     if not dry:
         if col != board.NEEDS_INPUT:
             move_card(g, item, board.NEEDS_INPUT, sh, n=n)
+        _mark_seen(key + ':moved')
         pr = qc.info(g, n, REPO)
         try:
             qc.summarize(n, pr, issues, REPO, sh)
