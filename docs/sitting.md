@@ -30,8 +30,8 @@ first: "the swarm missed his answer".
 ## The report
 
 One combined report per run lists every new card. It goes to the stall webhook (the URL in
-`~/.config/tangentswarm/stall-url`). With no URL there, it wakes swarmbot. Each report is
-also an events DB row of kind `sitting`.
+`~/.config/tangentswarm/stall-url`). With no URL there, it wakes swarmbot and waits for the
+answer. Each report is also an events DB row of kind `sitting`.
 
 ## No repeats
 
@@ -42,5 +42,5 @@ answer from Michal while it still sits there, is reported once more, as a missed
 
 - A card that leaves the watched columns is forgotten.
 - A board whose read fails keeps its old keys.
-- The keys are marked only after a delivered POST. A failed POST is tried again on the next
-  run.
+- The keys are marked only after a delivered POST, to either URL. A failed POST is tried
+  again on the next run.

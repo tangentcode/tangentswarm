@@ -181,16 +181,35 @@ def test_the_threshold_is_one_config_value():
     assert config.get('sitting', 'hours') == 24 and sitting.HOURS == 24
 
 
-def test_the_report_goes_to_the_stall_webhook_or_wakes_swarmbot(monkeypatch, tmp_path):
-    from tangentswarm import alerts, stall, webhook
-    woken, posted = [], []
-    monkeypatch.setattr(alerts, 'wake_swarmbot', lambda why, key, **kw: woken.append((why, key, kw['kind'])))
+def test_the_report_goes_to_the_stall_webhook_or_wakes_swarmbot(monkeypatch):
+    from tangentswarm import stall, webhook
+    posted = []
+    answers = iter([True, False, False])
+
+    def post_wake(payload, url_file=None, key_file=None, background=True):
+        assert background is False  # it waits for the answer (Codex on PR #194)
+        posted.append((url_file, payload))
+        return next(answers)
+    monkeypatch.setattr(webhook, 'post_wake', post_wake)
     assert sitting.deliver('report', 'k1', T0) == (True, f'no stall webhook ({stall.STALL_URL_FILE}): swarmbot woken')
-    assert woken == [('report', 'sitting:k1', 'sitting')]
+    assert posted[0][0] == webhook.WAKE_URL_FILE and posted[0][1]['why'] == 'report'
+    ok, note = sitting.deliver('report', 'k2', T0)  # the swarmbot wake POST failed
+    assert ok is False and 'the swarmbot wake POST failed' in note
     stall.STALL_URL_FILE.write_text('https://example.test/stall\n')
-    monkeypatch.setattr(webhook, 'post_wake', lambda payload, **kw: posted.append(payload) or False)
-    assert sitting.deliver('report', 'k2', T0)[0] is False
-    assert posted[0]['kind'] == 'sitting' and posted[0]['text'] == 'report'
+    assert sitting.deliver('report', 'k3', T0)[0] is False
+    assert posted[2][0] == stall.STALL_URL_FILE and posted[2][1]['kind'] == 'sitting'
+
+
+def test_with_no_url_at_all_the_cards_are_not_marked_and_the_next_run_tries_again():
+    """Codex on PR #194: the fallback swarmbot wake must be delivered before the keys are
+    saved. No stall URL and no wake URL: the real deliver fails and nothing is marked."""
+    g = Gql({4: [node(1, board.NEEDS_INPUT, T0)]})
+    lines = sitting.run(g, T0 + 25 * H, apply=True, hours=24)
+    assert 'the swarmbot wake POST failed' in lines[-1]
+    assert not sitting.state_path().exists()  # nothing saved
+    s = Sent()
+    run(g, T0 + 26 * H, s)
+    assert len(s.bodies) == 1
 
 
 def test_the_watchdog_runs_it_at_startup_and_then_every_hour():

@@ -16,7 +16,8 @@ answer (the same rule as advance.answered_on_pr). A card with an answer is calle
 
 One combined report per run (the one-combined-report rule): one notice that lists every new
 card. It goes to the stall webhook (stall.STALL_URL_FILE, the "tell me right away" channel
-of tangentswarm #146); with no URL there, it wakes swarmbot. Each notice is also an events
+of tangentswarm #146); with no URL there, it wakes swarmbot (stall.wake_now, which waits
+for the answer). Each notice is also an events
 DB row (kind 'sitting').
 
 No repeats: the state file (sitting.json beside the watchdog state) keeps each reported card
@@ -25,7 +26,7 @@ and gets stuck again (a new column or a new entry time). The one exception: a ca
 while it waited, which then gets an answer from Michal while it still sits there, is
 reported once more, as a missed answer. A card that leaves the watched columns is forgotten.
 A board whose read fails keeps its old keys. The keys are marked only after a delivered
-POST, so a failed POST is tried again on the next run.
+POST (to either URL), so a failed POST is tried again on the next run.
 
 The watchdog thread of swarm-promoted runs it at startup and then every EVERY s
 (SWARM_SITTING_EVERY, default 3600).
@@ -187,7 +188,8 @@ def _save(path, d):
 
 
 def deliver(body, k, now):
-    """Send the report: a POST to the stall webhook, or a swarmbot wake with no URL there.
+    """Send the report: a POST to the stall webhook, or with no URL there a swarmbot wake
+    (stall.wake_now). Both wait for the answer, so delivered is True only after a 2xx.
     Returns (delivered, note)."""
     from . import alerts, stall
     if stall._url_set():
@@ -200,7 +202,9 @@ def deliver(body, k, now):
             return False, 'the POST to the stall webhook failed; the next run tries again'
         alerts.record('sitting', body, key=k, now=now)
         return True, 'sent to the stall webhook'
-    alerts.wake_swarmbot(body, f"sitting:{k}", kind='sitting', now=now)
+    if not stall.wake_now(body, f"sitting:{k}", kind='sitting', now=now):  # Codex on PR #194
+        return False, (f'no stall webhook ({stall.STALL_URL_FILE}) and the swarmbot wake POST failed; '
+                       'the next run tries again')
     return True, f'no stall webhook ({stall.STALL_URL_FILE}): swarmbot woken'
 
 
@@ -265,9 +269,6 @@ def main(argv=None):
     from .advance import hr_gate
     for ln in run(hr_gate()['gql'], time.time(), apply=a.apply):
         print(ln)
-    if a.apply:
-        from . import webhook
-        webhook.drain_posts()  # a swarmbot wake POST thread dies with this process
     return 0
 
 
