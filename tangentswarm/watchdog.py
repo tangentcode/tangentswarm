@@ -18,6 +18,8 @@ without a merge: Canceled).
 The sanity check (tangentswarm.sanity, #43) runs at startup, on a board change (a webhook
 projects_v2_item poke, or a changed Project 4 snapshot), once an hour as a backstop, and
 again when a finding's grace ends: no polling of its own.
+At startup and every sitting.EVERY s (tangentswarm #182): one combined report of the cards
+that sit too long in Needs Input, Triage, Discuss or Human Review (tangentswarm.sitting).
 
     swarm-watch --once [--dry-run]    one pass (all checks) and exit
     swarm-watch --panes               the latest capture of every pane, with its class
@@ -231,7 +233,8 @@ def head_on_main(head, n, git=None):
 
 class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
-                 wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=head_on_main):
+                 wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=head_on_main,
+                 sitting=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -243,6 +246,8 @@ class Watchdog:
         self.kill = kill or hung.kill
         self.hung_sample = hung_sample or (lambda: hung.sample(worker_root))
         self.on_main = on_main
+        self.sitting = sitting
+        self.last_sitting = 0.0
         self.procs = {}
         self.stall_since = None
         self.last_codex = 0.0
@@ -283,6 +288,7 @@ class Watchdog:
             self.last_sweep = now
             self.step('sweep', self.sweep_pass, snap, now)
         self.step('sanity', self.sanity_tick, snap, now)
+        self.step('sitting', self.sitting_tick, now)
 
     # each check returns the lines to log
     def pane_pass(self, snap, now):
@@ -397,6 +403,17 @@ class Watchdog:
             incident=self.incident, unread=set(failed))
         lines = [f"{sanity.where(b)} read failed: {err}" for b, err in sorted(failed.items(), key=str)] + lines
         return [f"sanity ({why}): {line}" for line in lines or [f"{len(found)} finding(s), nothing new"]]
+
+    def sitting_tick(self, now):
+        """The cards that sit too long in Michal's columns (tangentswarm #182): at startup,
+        then every sitting.EVERY s."""
+        from . import sitting
+        if self.last_sitting and now - self.last_sitting < sitting.EVERY:
+            return []
+        self.last_sitting = now
+        if self.sitting is not None:
+            return self.sitting(now)
+        return [f"sitting: {ln}" for ln in sitting.run(self.g['gql'], now, apply=not self.dry)]
 
     def sweep_pass(self, snap, now):
         from . import boardcache, slots

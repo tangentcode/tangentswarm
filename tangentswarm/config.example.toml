@@ -36,6 +36,11 @@ sites = { work = "work.example.test", minavo = "minavo.example.test" }
 # swarm-webhook HMAC secrets (any one may match). "~" is the home directory.
 secret_files = ["~/.config/tangentswarm/webhook-secret"]
 
+[sitting]
+# tangentswarm #182: a card in Needs Input, Triage, Discuss or Human Review longer than this
+# many hours is reported to Michal (swarm-sitting).
+hours = 24
+
 [[boards]]
 # More boards that run the same flow (tangentswarm #45). No staging site: Ready goes to
 # Human Review directly.
