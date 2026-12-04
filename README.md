@@ -910,6 +910,31 @@ swarm-tick never merges, deploys, types into a pane, or kills or closes anything
 reuses the tools in `~/bin` (hr-gate, active-gate, pending-promote) and mn-workflow's
 state file; it does not replace them. Its log is `~/.local/state/swarm-tick/tick.log`.
 
+### The PR body template (tangentswarm #167)
+
+Every platform worker PR has one fixed body template, `tangentswarm.prbody.TEMPLATE`. The
+launcher opens the draft PR with it, so the worker never picks a heading name:
+
+```markdown
+Fixes #N
+
+## Before
+
+## After
+
+## Steps to reproduce
+```
+
+The worker writes text under each heading. Screenshots go under `## After`. `## Steps to
+reproduce` is a short list (`1. ...` or `- ...`): the steps to reproduce the problem, then
+the steps to see the fix. It is not a where-to-see line: that is almost always staging.
+
+Gate check 7b is `gatechecks.template_problem()` (it calls `prbody.problem()`). It needs
+each heading by its exact name (no other spelling, level or case) and at least one step
+under `## Steps to reproduce`. A failure names each missing heading. Headings and steps
+in a fenced code block, an HTML comment or the brief section do not count. There is no
+phrase list. The worker brief gets the rule as `prbody.RULE`.
+
 ### swarm-brief: the brief in the PR body
 
 The coordinator writes one brief per worker PR to `$SWARM_BRIEF_DIR/<PR>.txt`. A draft
@@ -924,15 +949,15 @@ swarm-brief --check 472 473       # report only
 
 The section starts with `<!-- swarm-brief:start -->` and ends with
 `<!-- swarm-brief:end -->`. A gate check that reads the body (screenshots, the
-where-to-see line, the served commit, code-only) must skip this section, because a
+PR body template headings, the served commit, code-only) must skip this section, because a
 brief names those things before they exist. `tangentswarm.brief.strip_brief()` does that.
 
 ### The PR body never says where the PR stands (tangentswarm #130)
 
 A PR body must not say whether the PR is merged into work, whether it is on staging, or
 which commit a site serves. That text goes stale and contradicts the board column. The
-where-to-see or "Check it on staging" section says only how to see the change. Every
-worker gets this as `gatechecks.STATUS_RULE`.
+`## Steps to reproduce` section lists only the steps to reproduce the problem and see the
+fix. Every worker gets this as `gatechecks.STATUS_RULE`.
 
 The swarm never edits a PR body (option A, Michal via MethBot on PR #133). Before
 swarm-flow or swarm-tick runs `hr-gate --apply`, `gatechecks.check_status()` reads the body.

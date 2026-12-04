@@ -62,8 +62,8 @@ SCRATCH_RULE = ("A worker that does verification or takes screenshots must use a
 # tangentswarm #130: every worker gets this with SHOTS_RULE. Keep it one line.
 STATUS_RULE = ("Never write in the PR body where the PR stands: not whether it is merged into work, not "
                "whether it is on staging, and not which commit a site serves. The board column shows that. "
-               "The where-to-see or 'Check it on staging' section says only how to see the change (the URL "
-               "and the steps), never whether it is deployed. The swarm removes such text and logs an incident.")
+               "The '## Steps to reproduce' section lists only the steps to reproduce the problem and see "
+               "the fix, never whether it is deployed. The swarm removes such text and logs an incident.")
 SERVED_RE = re.compile(r'^(web|api|app)/')
 
 _MD = re.compile(r'!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)')
@@ -118,20 +118,26 @@ NO_SHOTS_PREFIXES = ('api/', 'docs/', '.github/', 'scripts/', 'tests/', 'test/')
 CODE_ONLY_RE = re.compile(r'code[- ]only|tooling[- ]only|no deployable surface|nothing (?:to )?deploy', re.I)
 
 
-WHERE_RE = re.compile(r"where[- ]to[- ]see|check it on staging|served on staging", re.I)  # as hr-gate 7b
+def template_problem(body):
+    """Condition 7b (tangentswarm #167): why body does not meet the one PR body template
+    (tangentswarm.prbody: each heading by its exact name, and at least one step), naming each
+    missing heading, or None. hr-gate's 7b row and the fast move both call this."""
+    from . import prbody
+    return prbody.problem(body)
 
 
 def body_problem(paths, body):
     """Why the PR body no longer meets the body conditions (7a: an image when the PR needs
-    screenshots; 7b: a where-to-see line), or None. Cheap (no image probe): the promotion
+    screenshots; 7b: the PR body template), or None. Cheap (no image probe): the promotion
     fast path runs it, because a body edit after the gate pass could remove the evidence
     (Codex on PR #26). The brief section never counts."""
     from .brief import strip_brief
     body = strip_brief(body)
     if needs_screenshots(paths, body) and not image_urls(body):
         return 'no image in body (edited after the gate pass)'
-    if not WHERE_RE.search(body):
-        return 'no where-to-see line in body (edited after the gate pass)'
+    why = template_problem(body)
+    if why:
+        return f'{why} (edited after the gate pass)'
     found = status_lines(body)
     if found:
         return f"the body states where the PR stands (tangentswarm #130): {found[0][:120]}"

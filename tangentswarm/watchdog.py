@@ -143,7 +143,7 @@ FIXES = [
     (r'stacked', 'merge the base of #{n} first, or move it onto main'),
     (r'conflict|merge', 'send #{n} a merge-main relay (swarm-advance --cascade does it)'),
     (r'serve|deploy|staging', 'redeploy staging so it serves the head of #{n}'),
-    (r'screenshot|where to see|7a|7b', 'the worker of #{n} adds the screenshots or the where-to-see line'),
+    (r'screenshot|template|7a|7b', 'the worker of #{n} adds the screenshots or fills in the PR body template'),
     (r'not open', '#{n} is closed: move its card out of Staging'),
 ]
 

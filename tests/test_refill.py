@@ -15,7 +15,7 @@ import subprocess
 import boardfake
 import pytest
 
-from tangentswarm import board, boardcache as B, flow, promoted as P, stagingdeploy, webhook as W
+from tangentswarm import board, boardcache as B, flow, prbody, promoted as P, stagingdeploy, webhook as W
 
 HR, ST, RD, IP, BL = board.HUMAN_REVIEW, board.STAGING, board.READY, board.IN_PROGRESS, board.BACKLOG
 
@@ -315,7 +315,9 @@ def test_a_close_on_another_board_sends_no_signal():
 # -- 3. Ready -> Staging: no gate re-run ---------------------------------------------------------
 
 SHOT = 'https://github.com/user-attachments/assets/0f0e0d0c-0b0a-0908-0706-050403020100'
-GOOD_BODY = f'Fixes #1\n\n![page]({SHOT})\n\nWhere to see: work.pawntakesworld.com/play'
+# tangentswarm #167: the PR body template with one step
+TEMPLATE_BODY = prbody.template(1).replace(f'<!-- {prbody.HINTS[prbody.STEPS]} -->', '1. Open work.pawntakesworld.com/play.')
+GOOD_BODY = f'{TEMPLATE_BODY}\n![page]({SHOT})\n'
 
 
 class G(dict):
@@ -406,7 +408,7 @@ def test_a_pre_merged_pull_waits_until_its_priority_site_serves_it():
 
 def test_a_pre_merged_pull_with_no_served_file_moves_at_once():
     d = pull()
-    g = G(files=('docs/x.md',), served='o' * 40, body='Where to see: docs only')
+    g = G(files=('docs/x.md',), served='o' * 40, body=TEMPLATE_BODY)
     make(g).advance(d, full_hr(ready_card()), scratch=Scratch())
     assert g.moves == [('I7', ST)]
 
@@ -434,9 +436,11 @@ def test_a_draft_or_an_older_pull_record_still_takes_the_gate():
 
 
 @pytest.mark.parametrize('files,body,why', [
-    (('web/a.ts',), 'Where to see: /play', '7a: no image in body'),                       # UI, no screenshot
-    (('web/a.ts',), f'![x](shot.png)\nWhere to see: /play', '7a:'),                     # a relative name
-    (('api/x.py',), 'Fixes #1, no line', '7b: no where-to-see line'),                     # no where-to-see
+    (('web/a.ts',), TEMPLATE_BODY, '7a: no image in body'),                       # UI, no screenshot
+    (('web/a.ts',), f'![x](shot.png)\n{TEMPLATE_BODY}', '7a:'),                     # a relative name
+    (('api/x.py',), 'Fixes #1, no template', "7b: the PR body is missing the template headings '## Before'"),
+    (('api/x.py',), TEMPLATE_BODY.replace('## After\n', ''), "heading '## After'"),  # tangentswarm #167
+    (('api/x.py',), prbody.template(1), "'## Steps to reproduce' has no step"),
 ])
 def test_ready_does_not_prove_the_body_evidence_so_a_gap_takes_the_full_gate(files, body, why):
     """Codex on PR #138: the MinBot pass (Ready) checks rows 1, 2, 3 and 5 only, so a UI PR may
@@ -541,7 +545,7 @@ def test_a_broken_work_branch_takes_the_full_gate(broken, why):
 def test_the_work_health_uses_hr_gates_gatechecks_and_skips_a_pr_with_no_served_file():
     from tangentswarm import gatechecks
     seen = []
-    g = G(files=('docs/x.md',), body='Where to see: docs')
+    g = G(files=('docs/x.md',), body=TEMPLATE_BODY)
     g['work_broken'] = lambda gc: seen.append(gc) or 'broken'
     make(g).advance(pull(), full_hr(ready_card()), scratch=Scratch())
     assert seen == [] and g.moves == [('I7', ST)]
