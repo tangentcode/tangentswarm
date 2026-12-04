@@ -410,12 +410,13 @@ def test_the_spool_thread_serves_while_the_main_loop_is_busy(monkeypatch):
 def test_a_body_edit_that_removes_the_evidence_blocks_the_promotion():
     """Codex on PR #26: a body edit after the gate pass removed the screenshots, and the
     fast path still promoted the PR."""
-    from tangentswarm import gatechecks
+    from tangentswarm import gatechecks, prbody
     ui = ['web/app.ts']
-    assert gatechecks.body_problem(ui, 'Where to see: staging.\n![a](https://example.test/a.png)') is None
-    assert gatechecks.body_problem(ui, 'Where to see: staging.') == 'no image in body (edited after the gate pass)'
-    assert gatechecks.body_problem(['api/x.py'], 'Where to see: staging.') is None
-    assert 'where-to-see' in gatechecks.body_problem(['api/x.py'], 'no line')
+    ok = prbody.template(1).replace('<!-- ' + prbody.HINTS[prbody.STEPS] + ' -->', '1. Open /play.')
+    assert gatechecks.body_problem(ui, ok + '\n![a](https://example.test/a.png)') is None
+    assert gatechecks.body_problem(ui, ok) == 'no image in body (edited after the gate pass)'
+    assert gatechecks.body_problem(['api/x.py'], ok) is None
+    assert "'## Before'" in gatechecks.body_problem(['api/x.py'], 'no template')
 
 
 def test_a_staging_deploy_lag_over_ten_minutes_wakes_swarmbot_once_per_work_sha(tmp_path):

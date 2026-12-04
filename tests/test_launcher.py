@@ -69,7 +69,7 @@ def test_a_launch_makes_the_branch_draft_pr_board_brief_and_worker(tmp_path, mon
     br = 'board-marks-right-wrong'
     assert ['git', '-C', str(tmp_path), 'push', '-q', 'origin', f"{'c' * 40}:refs/heads/{br}"] in run.calls
     create = [c for c in run.calls if c[:3] == ['gh', 'pr', 'create']][0]
-    assert '--draft' in create and create[create.index('--body') + 1] == 'Fixes #412'
+    assert '--draft' in create and create[create.index('--body') + 1] == L.prbody.template(412)
     edits = [c for c in run.calls if c[:3] == ['gh', 'project', 'item-edit']]
     assert [(e[e.index('--id') + 1], e[-1]) for e in edits] == [
         ('PRITEM', board.OPTION[board.IN_PROGRESS]), ('ISSUEITEM', board.OPTION[board.ACTIVE])]

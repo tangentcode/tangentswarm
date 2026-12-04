@@ -11,7 +11,7 @@ module keeps the brief in a marked section at the end of the PR body:
     <!-- swarm-brief:end -->
 
 The markers are the contract. Gate checks that read the body (hr-gate: screenshots,
-where-to-see line, served commit, code-only) must ignore this section, because a brief
+the PR body template headings, served commit, code-only) must ignore this section, because a brief
 can name those things before the work exists; use strip_brief() for that.
 
 swarm-tick calls missing_briefs() and write_brief() on each pass. The CLI does the same

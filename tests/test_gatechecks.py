@@ -1,6 +1,4 @@
 """gatechecks: screenshots must render (7a); entry needs staging to serve the head (6)."""
-import urllib.error
-
 import pytest
 
 from tangentswarm import gatechecks as G
@@ -21,49 +19,72 @@ def test_image_urls_reads_markdown_and_img_tags_in_order():
 
 
 def test_a_relative_name_fails_like_platform_479():
-    ok, why = G.check_images('![x](pr479-attr-gui.png)', REPO, exists=never, probe=never)
+    ok, why = G.check_images('![x](pr479-attr-gui.png)', REPO, exists=never)
     assert not ok and 'not an absolute https URL' in why
 
 
 def test_no_image_fails():
-    assert G.check_images('just text, a .png word', REPO, exists=never, probe=never) == (False, 'no image in body')
+    assert G.check_images('just text, a .png word', REPO, exists=never) == (False, 'no image in body')
 
 
 def test_user_attachments_pass_on_form_without_a_fetch():
-    assert G.check_images(f'![a]({ATTACH})', REPO, exists=never, probe=never)[0]
-    ok, why = G.check_images('![a](https://github.com/user-attachments/assets/x)', REPO,
-                             exists=never, probe=lambda u: (False, 'probe: 404'))
-    assert not ok and 'probe: 404' in why        # not the GitHub-issued form: it is probed
+    assert G.check_images(f'![a]({ATTACH})', REPO, exists=never)[0]
+    ok, why = G.check_images('![a](https://github.com/user-attachments/assets/x)', REPO, exists=never)
+    assert not ok and 'not a whole github.com/user-attachments' in why   # not the GitHub-issued form
 
 
 def test_swarm_shots_urls_must_exist_on_the_branch():
     seen = []
-    ok, _ = G.check_images(f'![a]({BLOB}) ![b]({RAW})', REPO, exists=lambda p: seen.append(p) or True, probe=never)
+    ok, _ = G.check_images(f'![a]({BLOB}) ![b]({RAW})', REPO, exists=lambda p: seen.append(p) or True)
     assert ok and seen == ['shots/pr1-a.png', 'shots/pr1-b.png']
-    ok, why = G.check_images(f'![a]({BLOB})', REPO, exists=lambda p: False, probe=never)
+    ok, why = G.check_images(f'![a]({BLOB})', REPO, exists=lambda p: False)
     assert not ok and 'not on the swarm-shots branch' in why
     assert G.shots_path(f'https://github.com/{REPO}/raw/swarm-shots/s/x.png', REPO) == 's/x.png'
     assert G.shots_path(f'https://github.com/other/repo/raw/swarm-shots/s/x.png', REPO) is None
 
 
-def test_other_https_hosts_must_load_as_an_image():
-    class R:
-        def __init__(self, kind, status=200):
-            self.headers, self.status = {'Content-Type': kind}, status
+@pytest.mark.parametrize('url', [
+    'https://i.imgur.com/AbC123.png',                       # platform #683, #686 (the 2026-12-02 trial)
+    'https://pomf2.lain.la/f/abc123.png',                   # platform #684, #685
+    'https://github.com/other/repo/blob/swarm-shots/s/x.png?raw=true',   # swarm-shots of another repo
+    f'https://github.com/{REPO}/blob/main/s/x.png?raw=true',             # a branch that is not swarm-shots
+])
+def test_outside_hosts_fail_without_a_fetch(url):
+    """tangentswarm #190: 7a accepts only user-attachments and swarm-shots, for every worker."""
+    ok, why = G.check_images(f'![a]({url})', REPO, exists=never)
+    assert not ok and 'outside host' in why and 'user-attachments' in why and 'swarm-shots' in why
 
-        def __enter__(self):
-            return self
 
-        def __exit__(self, *a):
-            return False
-    assert G.probe_image('https://x/y.png', opener=lambda req, timeout: R('image/png'))[0]
-    ok, why = G.probe_image('https://x/y.png', opener=lambda req, timeout: R('text/html'))
-    assert not ok and 'not an image' in why
+def test_one_outside_image_fails_a_body_with_good_ones():
+    ok, why = G.check_images(f'![a]({ATTACH}) ![b]({BLOB}) ![c](https://i.imgur.com/x.png)', REPO,
+                             exists=lambda p: True)
+    assert not ok and '1 of 3 image(s)' in why and 'imgur' in why
 
-    def gone(req, timeout):
-        raise urllib.error.HTTPError(req.full_url, 404, 'nf', {}, None)
-    ok, why = G.probe_image('https://x/y.png', opener=gone)
-    assert not ok and '404' in why
+
+CURSOR_FOOTER = ('<!-- CURSOR_AGENT_PR_BODY_END -->\n\n<div><a href="https://cursor.com/agents/bc-1"><picture>'
+                 '<source media="(prefers-color-scheme: dark)" srcset="https://cursor.com/assets/images/open-in-web-dark.png">'
+                 '<img alt="Open in Web" width="114" height="28" src="https://cursor.com/assets/images/open-in-web-dark.png">'
+                 '</picture></a>&nbsp;<a href="https://cursor.com/background-agent?bcId=bc-1"><picture>'
+                 '<img alt="Open in Cursor" src="https://cursor.com/assets/images/open-in-cursor-dark.png"></picture></a></div>')
+
+
+def test_cursor_footer_buttons_are_not_screenshots():
+    """A cloud agent's PR body (platform #683-#686) ends with Cursor's two buttons: they neither
+    fail 7a nor count as a screenshot."""
+    assert G.image_urls(f'![a]({BLOB})\n' + CURSOR_FOOTER) == [BLOB]
+    assert G.check_images(f'![a]({BLOB})\n' + CURSOR_FOOTER, REPO, exists=lambda p: True)[0]
+    assert G.check_images(CURSOR_FOOTER, REPO, exists=never) == (False, 'no image in body')
+    ok, why = G.check_images('![x](https://cursor.com/assets/images/my-shot.png)', REPO, exists=never)
+    assert not ok and 'outside host' in why   # only the fixed buttons are skipped
+
+
+def test_no_url_is_fetched():
+    assert not hasattr(G, 'probe_image') and not hasattr(G, 'urllib')
+
+
+def test_shots_rule_names_the_two_hosts_and_bans_outside_ones():
+    assert 'user-attachments' in G.SHOTS_RULE and 'swarm-shots' in G.SHOTS_RULE
+    assert 'outside image host' in G.SHOTS_RULE
 
 
 def test_served_check_is_strict_on_entry_and_lenient_on_a_regate():
@@ -355,9 +376,11 @@ def test_text_after_a_closed_fence_is_read():
 
 
 def test_body_problem_flags_status_text():
-    why = G.body_problem(['api/x.py'], 'Where to see: /x on staging.\n' + PR528)
+    from tangentswarm import prbody
+    ok = prbody.template(1).replace('<!-- ' + prbody.HINTS[prbody.STEPS] + ' -->', '1. Open /play.')
+    why = G.body_problem(['api/x.py'], ok + PR528)
     assert why and '#130' in why
-    assert G.body_problem(['api/x.py'], 'Where to see: /x on staging.') is None
+    assert G.body_problem(['api/x.py'], ok) is None
 
 
 def test_check_status_holds_and_opens_one_incident_but_never_edits():
