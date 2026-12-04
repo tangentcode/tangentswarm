@@ -15,6 +15,18 @@ from tangentswarm import stagingdeploy as _stagingdeploy  # noqa: E402
 _REAL_STAGING_START = _stagingdeploy.start
 
 
+@pytest.fixture
+def codex_reads(monkeypatch):
+    """tangentswarm #154: the fast move runs the MinBot check on the head. With this fixture each
+    PR is Codex clean on its head with green CI; a test sets reads[n] to change that. A module
+    turns it on with pytestmark = pytest.mark.usefixtures('codex_reads') (tangentswarm #174)."""
+    from codexfake import codex_read
+    from tangentswarm import advance
+    reads = {}
+    monkeypatch.setattr(advance, 'codex_details', lambda gql, n, repo=None: reads.get(n) or codex_read(n))
+    return reads
+
+
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     """Keep logs, auth db and config out of the real home directory. HOME points at an

@@ -14,7 +14,13 @@ in the body must be an absolute https URL that resolves:
     https://raw.githubusercontent.com/<repo>/swarm-shots/<path>
                                                       the file must exist on swarm-shots
                                                       (contents API, app quota)
-  any other https URL                                 GET answers 200 with an image/* type
+  any other host                                      fails (tangentswarm #190)
+
+tangentswarm #190 (Michal 2026-12-03): no image on an outside host, for every worker. In the
+2026-12-02 trial, cloud agents put screenshots on imgur and pomf2.lain.la, and 7a passed them
+because it took any https URL that answered with an image. Unreleased UI must not go to
+outside hosts, so 7a no longer fetches other URLs: it fails them and names the two allowed
+forms.
 
 Condition 6 (deployed + served). It was best-effort and always passed. For a PR that
 touches served files (web/, app/, api/), ENTRY (into Staging or Human Review, and the
@@ -44,7 +50,6 @@ check_status() holds the PR, the swarm tells the worker to remove them, and an i
 opened. The swarm never edits a PR body (Michal via MethBot on PR #133, option A).
 """
 import re
-import urllib.request
 
 SHOTS_BRANCH = 'swarm-shots'
 
@@ -52,8 +57,8 @@ SHOTS_BRANCH = 'swarm-shots'
 SHOTS_RULE = ("Screenshots in the PR body must be absolute https URLs that render on GitHub: drag the "
               "image into a GitHub comment box and paste the github.com/user-attachments/assets/... URL, "
               f"or push it to the {SHOTS_BRANCH} branch and use https://github.com/<owner>/<repo>/blob/"
-              f"{SHOTS_BRANCH}/<path>?raw=true. Never a relative file name such as ![x](shot.png); "
-              "hr-gate fails it.")
+              f"{SHOTS_BRANCH}/<path>?raw=true. Never a relative file name such as ![x](shot.png), and never "
+              "an outside image host such as imgur: hr-gate fails both.")
 # Methodology #88 / tangentswarm #64: a verification worker wrote into the human's real staging
 # tree (methodology #87). Every brief that sends a worker to staging carries this rule.
 SCRATCH_RULE = ("A worker that does verification or takes screenshots must use a throwaway user or a "
@@ -62,26 +67,30 @@ SCRATCH_RULE = ("A worker that does verification or takes screenshots must use a
 # tangentswarm #130: every worker gets this with SHOTS_RULE. Keep it one line.
 STATUS_RULE = ("Never write in the PR body where the PR stands: not whether it is merged into work, not "
                "whether it is on staging, and not which commit a site serves. The board column shows that. "
-               "The where-to-see or 'Check it on staging' section says only how to see the change (the URL "
-               "and the steps), never whether it is deployed. The swarm removes such text and logs an incident.")
+               "The '## Steps to reproduce' section lists only the steps to reproduce the problem and see "
+               "the fix, never whether it is deployed. The swarm removes such text and logs an incident.")
 SERVED_RE = re.compile(r'^(web|api|app)/')
 
 _MD = re.compile(r'!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)')
 _TAG = re.compile(r'<img\s[^>]*?src\s*=\s*["\']?([^"\'\s>]+)', re.I)
+# The "Open in Web" / "Open in Cursor" buttons Cursor adds to the PR body of a cloud agent
+# (tangentswarm #188). They are fixed Cursor assets, not screenshots, so 7a does not count them.
+_CURSOR_BADGE = re.compile(r'https://cursor\.com/assets/images/open-in-[a-z-]+\.png')
 _ATTACH = re.compile(r'https://github\.com/user-attachments/assets/[0-9a-fA-F-]{16,}/?')
 
 
 def image_urls(body):
     """Image URLs in a PR body (markdown and <img>), in order, without repeats. The brief
     section is not evidence: its SHOTS_RULE example `![x](shot.png)` made every launched UI
-    PR look screenshotted (Codex on PR #26), so it is stripped first, as hr-gate does."""
+    PR look screenshotted (Codex on PR #26), so it is stripped first, as hr-gate does. Cursor's
+    own footer buttons are not counted either (tangentswarm #190)."""
     from .brief import strip_brief
     body = strip_brief(body)
     found = sorted([(m.start(), m.group(1)) for m in _MD.finditer(body or '')] +
                    [(m.start(), m.group(1)) for m in _TAG.finditer(body or '')])
     out = []
     for _, u in found:
-        if u not in out:
+        if u not in out and not _CURSOR_BADGE.fullmatch(u):
             out.append(u)
     return out
 
@@ -99,39 +108,31 @@ def shots_path(url, repo):
     return None
 
 
-def probe_image(url, timeout=15, opener=urllib.request.urlopen):
-    """(ok, why) for a public https image URL: GET answers 200 with an image/* content type."""
-    req = urllib.request.Request(url, headers={'User-Agent': 'hr-gate', 'Range': 'bytes=0-0'})
-    try:
-        with opener(req, timeout=timeout) as r:
-            kind = (r.headers.get('Content-Type') or '').split(';')[0].strip()
-            code = getattr(r, 'status', 200)
-    except Exception as e:  # HTTPError, URLError, timeouts
-        return False, f"{url[:80]} does not load ({getattr(e, 'code', None) or type(e).__name__})"
-    if code not in (200, 206) or not kind.startswith('image/'):
-        return False, f"{url[:80]} is not an image ({code} {kind or 'no type'})"
-    return True, ''
-
-
 UI_RE = re.compile(r'^web/|\.(css|html|mts|tsx?|jsx?|svg)$')
 NO_SHOTS_PREFIXES = ('api/', 'docs/', '.github/', 'scripts/', 'tests/', 'test/')
 CODE_ONLY_RE = re.compile(r'code[- ]only|tooling[- ]only|no deployable surface|nothing (?:to )?deploy', re.I)
 
 
-WHERE_RE = re.compile(r"where[- ]to[- ]see|check it on staging|served on staging", re.I)  # as hr-gate 7b
+def template_problem(body):
+    """Condition 7b (tangentswarm #167): why body does not meet the one PR body template
+    (tangentswarm.prbody: each heading by its exact name, and at least one step), naming each
+    missing heading, or None. hr-gate's 7b row and the fast move both call this."""
+    from . import prbody
+    return prbody.problem(body)
 
 
 def body_problem(paths, body):
     """Why the PR body no longer meets the body conditions (7a: an image when the PR needs
-    screenshots; 7b: a where-to-see line), or None. Cheap (no image probe): the promotion
+    screenshots; 7b: the PR body template), or None. Cheap (no image probe): the promotion
     fast path runs it, because a body edit after the gate pass could remove the evidence
     (Codex on PR #26). The brief section never counts."""
     from .brief import strip_brief
     body = strip_brief(body)
     if needs_screenshots(paths, body) and not image_urls(body):
         return 'no image in body (edited after the gate pass)'
-    if not WHERE_RE.search(body):
-        return 'no where-to-see line in body (edited after the gate pass)'
+    why = template_problem(body)
+    if why:
+        return f'{why} (edited after the gate pass)'
     found = status_lines(body)
     if found:
         return f"the body states where the PR stands (tangentswarm #130): {found[0][:120]}"
@@ -259,8 +260,9 @@ def needs_screenshots(paths, body=''):
                for p in paths)
 
 
-def check_images(body, repo, exists, probe=probe_image):
-    """(ok, why) for condition 7a. exists(path) -> bool says if a file is on swarm-shots."""
+def check_images(body, repo, exists):
+    """(ok, why) for condition 7a. exists(path) -> bool says if a file is on swarm-shots.
+    Only user-attachments and swarm-shots URLs pass; no URL is fetched (tangentswarm #190)."""
     urls = image_urls(body)
     if not urls:
         return False, 'no image in body'
@@ -273,13 +275,14 @@ def check_images(body, repo, exists, probe=probe_image):
         elif shots_path(u, repo) is not None:
             if not exists(shots_path(u, repo)):
                 bad.append(f"{u[:80]} is not on the {SHOTS_BRANCH} branch")
+        elif u.startswith('https://github.com/user-attachments/'):
+            bad.append(f"{u[:80]} is not a whole github.com/user-attachments/assets/<id> URL")
         else:
-            ok, why = probe(u)
-            if not ok:
-                bad.append(why)
+            bad.append(f"{u[:80]} is on an outside host: use a github.com/user-attachments/assets/... "
+                       f"upload or the {SHOTS_BRANCH} branch of {repo}, never an outside image host")
     if bad:
-        return False, f"{len(bad)} of {len(urls)} image(s) do not render: " + '; '.join(bad[:3])
-    return True, f"{len(urls)} image(s), all absolute https and resolving"
+        return False, f"{len(bad)} of {len(urls)} image(s) are not allowed: " + '; '.join(bad[:3])
+    return True, f"{len(urls)} image(s), all user-attachments or {SHOTS_BRANCH}"
 
 
 MARKER_GREP = ['grep', '-l', '--all-match', '-e', '^<<<<<<< ', '-e', '^>>>>>>> ']  # git grep args

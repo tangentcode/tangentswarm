@@ -5,7 +5,9 @@ import pytest
 from tangentswarm import board, fill, flow, promoted as P, webhook as W
 
 from test_advance import CascadeGate, cascade, pr
-from test_refill import G, Scratch, codex_reads, make, pull, ready_card  # noqa: F401 (autouse, #154)
+from test_refill import TEMPLATE_BODY, G, Scratch, make, pull, ready_card
+
+pytestmark = pytest.mark.usefixtures('codex_reads')  # tangentswarm #154: the fixture is in conftest.py
 
 HR, ST, RD, IP = board.HUMAN_REVIEW, board.STAGING, board.READY, board.IN_PROGRESS
 
@@ -51,7 +53,7 @@ def test_both_empty_the_pulled_ready_prs_go_straight_to_human_review_then_stagin
     """Michal 2026-11-18 1:59 PM ET: with Human Review and Staging both empty, a Ready PR went into
     Staging and waited there. Now the first two land in Human Review and the third in Staging."""
     monkeypatch.setattr(flow, 'HR_TARGET', 2)
-    g = G(files=('docs/x.md',), body='Where to see: docs only')
+    g = G(files=('docs/x.md',), body=TEMPLATE_BODY)
     f = make(g)
     prs = {n: ready_card(n) for n in (7, 8, 9)}
     for n in (7, 8, 9):
@@ -111,7 +113,7 @@ def test_a_merge_promotes_from_staging_and_pulls_one_for_staging(monkeypatch):
 
 def test_a_merge_with_staging_empty_lands_the_pulled_pr_in_human_review(monkeypatch):
     monkeypatch.setattr(flow, 'HR_TARGET', 2)
-    g = G(files=('docs/x.md',), body='Where to see: docs only')
+    g = G(files=('docs/x.md',), body=TEMPLATE_BODY)
     prs = {1: dict(ready_card(1), col=HR), 7: ready_card(7)}  # #2 merged: one Human Review slot is free
     make(g).advance(pull(7), prs, scratch=Scratch())
     assert g.moves == [('I7', HR)]

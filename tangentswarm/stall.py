@@ -9,9 +9,9 @@ enough.
 The notice is one JSON POST {source, kind: 'stall', pr, text, at} to the URL in STALL_URL_FILE
 (SWARM_STALL_URL_FILE; default ~/.config/tangentswarm/stall-url), with an optional bearer key
 in STALL_KEY_FILE (SWARM_STALL_KEY_FILE), and webhook.post_wake's retries. With no URL it
-wakes swarmbot instead (alerts.wake_swarmbot), so the notice is never only a log line. It is
-sent once per stall (key: the PR, its head and the kind of block); the key is marked only
-after a delivered POST, so a failed one is tried again on the next pass. When Human Review
+wakes swarmbot instead (wake_now: a POST to swarmbot's wake URL that waits for the answer),
+so the notice is never only a log line. It is sent once per stall (key: the PR, its head and
+the kind of block); the key is marked only after a delivered POST (to either URL), so a failed one is tried again on the next pass. When Human Review
 is full again, clear() forgets the key, so the next stall is told again. Each notice is also
 an events DB row (kind 'stall').
 """
@@ -83,8 +83,28 @@ def notify(text, k, pr=None, post=None, wake=None, now=time.time):
             return 'the POST to the stall webhook failed; the next pass tries again'
         alerts.record('stall', text, pr=pr, key=k, now=t)
         note = 'sent to the stall webhook'
-    else:  # wake_swarmbot writes the events DB row (kind 'stall')
-        (wake or alerts.wake_swarmbot)(text, f"stall:{k}", pr=pr, kind='stall', now=t)
+    else:
+        if (wake or wake_now)(text, f"stall:{k}", pr=pr, kind='stall', now=t) is False:
+            return (f'no stall webhook ({STALL_URL_FILE}) and the swarmbot wake POST failed; '
+                    'the next pass tries again')
         note = f'no stall webhook ({STALL_URL_FILE}): swarmbot woken'
     _save({'key': k, 'at': t, 'text': text})
     return note
+
+
+def wake_now(text, key, pr=None, kind='stall', now=None, post=None):
+    """Wake swarmbot with text and wait for the answer (Codex on PR #194): True after a 2xx,
+    False with no wake URL or after the last failed try. alerts.wake_swarmbot only queues
+    its POST, so a caller that marks a key as told must use this one. Each try is an events
+    DB row (kind, or kind + '-failed')."""
+    from . import alerts, webhook
+    t = time.time() if now is None else now
+    payload = {'source': 'swarm-watch', 'kind': 'exception', 'pr': pr or None, 'why': text,
+               'at': alerts.et_stamp(t), 'key': key}
+    if post is not None:
+        ok = post(payload)
+    else:
+        ok = webhook.post_wake(payload, url_file=webhook.WAKE_URL_FILE, key_file=webhook.WAKE_KEY_FILE,
+                               background=False)
+    alerts.record(kind if ok else f'{kind}-failed', text, pr=pr, key=key, now=t)
+    return bool(ok)
