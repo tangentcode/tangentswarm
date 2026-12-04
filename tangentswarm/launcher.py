@@ -26,7 +26,8 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import board, prbody
+from . import board, prbody, runners
+from .runners import REPORT_RULE  # tangentswarm #53; it lives in runners (#190)
 
 REPO = 'tangentcode/platform'
 GIT = Path.home() / 'ver' / 'platform'
@@ -56,24 +57,12 @@ def slug(title, n=None):
     return out or f"issue-{n}"
 
 
-# tangentswarm #53: the worker tells the swarm its state over MCP HTTP (swarm-agent), not by
-# leaving a screen for the watchdog to read.
-REPORT_RULE = (
-    "Report your state to the swarm with the report_status tool of the swarm-agent MCP server "
-    "(HTTP): pr={pr}; window is your tmux window name (tmux display-message -p '#W'). "
-    "state='done' when your work is committed and pushed (the swarm hands off the PR and closes you "
-    "with /exit; the window stays); report done also when you changed nothing (a finding you found "
-    "already fixed): your pushed head is reviewed again; 'needs-input' with question='...' when only Michal can decide (the "
-    "question goes on the ticket and you are closed until he answers), 'blocked' with message='...' "
-    "when you cannot go on, 'working' with message='...' for progress. End your turn right after "
-    "done or needs-input. If the tool is missing, end with the question as your last line or push "
-    "and stop: the Stop hook is the fallback.")
-
-
-def brief_text(n, title, branch, pr):
+def brief_text(n, title, branch, pr, runner=runners.LOCAL):
+    """The brief of a worker. tangentswarm #190: a cloud agent gets this same text, with only
+    the runner lines of runners.SWAPS changed (runner='cloud')."""
     from .gatechecks import SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     BODY_RULE = prbody.RULE
-    return (
+    return runners.for_runner((
         f"Task #{n}: {title}\n\n"
         f"Read the issue first, with its comments: gh issue view {n} --comments --repo {REPO}. "
         "Follow the issue as written. If it leaves a real choice open that only Michal can make, "
@@ -96,7 +85,7 @@ def brief_text(n, title, branch, pr):
         "When you are done, commit and push, then fill in the PR body: write text under each template "
         "heading, and keep the 'Fixes' line and the swarm brief section as they are. Reply with: what "
         f"changed, the tests you ran and their result. {BODY_RULE} {STATUS_RULE} Then call "
-        f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n")
+        f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n"), runner, pr)
 
 
 class Launcher:
