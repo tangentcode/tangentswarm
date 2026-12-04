@@ -380,24 +380,81 @@ def test_a_follow_up_during_a_poll_keeps_the_agent_live():
     assert (r['status'], r['sent']) == ('RUNNING', 1)
 
 
-def test_a_follow_up_waits_until_the_poll_has_handled_the_run():
+def test_a_follow_up_during_the_handoff_is_queued_then_sent_after_it():
     import threading
     cloud(601)
-    order = []
+    f = Fake(status='FINISHED', messages=['Done.'])
+    seen = {}
 
     def hand(b):
-        t = threading.Thread(target=lambda: order.append(('told', CW.tell(601, 'Fix the finding.', client=f)[0])))
+        t = threading.Thread(target=lambda: seen.update(told=CW.tell(601, 'Fix the finding.', client=f)))
         t.start()
-        t.join(0.3)  # the follow-up must wait for the lock
-        order.append(('handed', t.is_alive()))
-        hand.t = t
+        t.join(5)
+        seen['alive'] = t.is_alive()  # it must not wait for the handoff
+        seen['during'] = [c for c in f.calls if c[0] == 'followup']
+        seen['rec'] = dict(slots.load()['cursor']['601'])
         return 'handed'
-    f = Fake(status='FINISHED', messages=['Done.'])
     CW.poll(client=f, hand=hand, head_of=lambda b: 'b' * 40)
-    hand.t.join(5)
-    assert order == [('handed', True), ('told', True)]
+    assert seen['alive'] is False and seen['told'][0] and 'queued' in seen['told'][1]
+    assert seen['during'] == [] and seen['rec']['status'] == CW.HANDING  # no follow-up before the handoff ends
+    assert seen['rec']['pending'] == ['Fix the finding.']
+    assert [c for c in f.calls if c[0] == 'followup'] == [('followup', 'bc_1', 'Fix the finding.')]
     r = slots.load()['cursor']['601']
-    assert (r['status'], r['sent']) == ('RUNNING', 1)  # the follow-up's state is the last word
+    assert (r['status'], r['sent'], 'pending' in r) == ('RUNNING', 1, False)
+
+
+def test_a_relay_from_another_process_during_the_handoff_does_not_deadlock(tmp_path):
+    # Codex on #195: the handoff waits for MinBot, whose subprocess relays to this same agent
+    import subprocess
+    import sys
+    cloud(601)
+    f = Fake(status='FINISHED', messages=['Done.'])
+    script = ("import sys; from tangentswarm import cursor_api, cursor_workers as CW\n"
+              "def no(*a, **k): raise AssertionError('real Cursor API')\n"
+              "cursor_api.urlopen = no\n"
+              "print(CW.tell(601, 'Add the screenshots.')[1])\n")
+    out = {}
+
+    def hand(b):
+        env = dict(os.environ, SWARM_SLOTS_STATE=str(slots.STATE), SWARM_EVENTS_DB=str(tmp_path / 'ev.sqlite'))
+        out['p'] = subprocess.run([sys.executable, '-c', script], env=env, capture_output=True, text=True,
+                                  timeout=60, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        return 'handed'
+    CW.poll(client=f, hand=hand, head_of=lambda b: 'b' * 40)
+    assert out['p'].returncode == 0 and 'queued' in out['p'].stdout, out['p'].stderr
+    assert ('followup', 'bc_1', 'Add the screenshots.') in f.calls
+    assert slots.load()['cursor']['601']['status'] == 'RUNNING'
+
+
+def test_a_queued_follow_up_that_failed_is_sent_on_the_next_pass():
+    cloud(601, status='FINISHED', pending=['Fix it.'])
+    f = Fake(fail='HTTP 503')
+    CW.poll(client=f)
+    assert slots.load()['cursor']['601']['pending'] == ['Fix it.']
+    f = Fake()
+    CW.poll(client=f)
+    r = slots.load()['cursor']['601']
+    assert f.calls == [('followup', 'bc_1', 'Fix it.')] and (r['status'], r['sent'], 'pending' in r) == ('RUNNING', 1, False)
+
+
+def test_a_handoff_left_by_a_dead_poll_is_picked_up_again():
+    cloud(601, status=CW.HANDING, handing_at=1000.0)
+    handed = []
+    CW.poll(client=Fake(status='FINISHED', messages=['Done.']), hand=lambda b: handed.append(b) or 'handed',
+            head_of=lambda b: 'b' * 40, now=1000.0 + 60)
+    assert handed == []  # still fresh: another poll may be on it
+    CW.poll(client=Fake(status='FINISHED', messages=['Done.']), hand=lambda b: handed.append(b) or 'handed',
+            head_of=lambda b: 'b' * 40, now=1000.0 + CW.HANDING_TTL + 1)
+    assert handed == ['fix-it'] and slots.load()['cursor']['601']['status'] == 'FINISHED'
+
+
+def test_a_failed_handoff_leaves_the_worker_live_for_the_next_pass():
+    cloud(601)
+
+    def hand(b):
+        raise RuntimeError('gh: 502')
+    CW.poll(client=Fake(status='FINISHED', messages=['Done.']), hand=hand, head_of=lambda b: 'b' * 40)
+    assert slots.load()['cursor']['601']['status'] == 'RUNNING'
 
 
 def test_a_relay_from_inside_the_completion_step_does_not_deadlock():

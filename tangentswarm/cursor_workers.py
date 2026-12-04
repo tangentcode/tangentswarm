@@ -30,7 +30,6 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
 
 from . import board, cursor_api, runners, slots
@@ -43,6 +42,12 @@ MODEL = os.environ.get('SWARM_CURSOR_MODEL') or None
 LOCAL_LABELS = {l.strip().lower() for l in os.environ.get(
     'SWARM_CURSOR_LOCAL_LABELS', 'local-worker,needs-staging,needs-tcode,ptw-video').split(',') if l.strip()}
 LIVE = ('CREATING', 'RUNNING')
+# Codex on #195: a poll hands off a finished run outside the worker lock (the handoff runs
+# MinBot, whose subprocess may relay to this agent). Meanwhile the record is HANDING and a
+# follow-up is queued in 'pending'; the poll sends it when the handoff ends. A HANDING record
+# older than HANDING_TTL (a poll that died) is picked up again.
+HANDING = 'HANDING'
+HANDING_TTL = int(os.environ.get('SWARM_CURSOR_HANDING_TTL', '1800'))
 ENDED = ('ERROR', 'EXPIRED')
 # runners.CLOUD_ASK: the final message starts with a NEEDS-INPUT (or BLOCKED) line, and the
 # question (or blocker) follows on that line or below it. A marker line after some text counts
@@ -69,7 +74,7 @@ def record(n, path=None):
 
 def busy(st):
     """The cloud workers that hold a cloud slot: not ended, and not finished."""
-    return [k for k, r in records(st=st).items() if r.get('status') in LIVE]
+    return [k for k, r in records(st=st).items() if r.get('status') in LIVE + (HANDING,)]
 
 
 def has_worker(st):
@@ -131,29 +136,17 @@ def branch_head(branch, sh=None):
     return head
 
 
-_held = threading.local()
-
-
 @contextlib.contextmanager
 def worker_lock(n, path=None):
-    """The lock of PR n's cloud worker (Codex on #195): a follow-up (tell) and the completion
-    step of a poll (finish) never run at the same time, across processes and threads. A
-    thread that holds it may take it again (finish may relay to the same worker)."""
+    """The lock of PR n's cloud worker (Codex on #195), across processes and threads. It is
+    held only for short record changes and a follow-up API call, never for a handoff."""
     lock = (path or slots.STATE).with_name(f"cursor-{int(n)}.lock")
-    held = getattr(_held, 'locks', None)
-    if held is None:
-        held = _held.locks = set()
-    if str(lock) in held:
-        yield
-        return
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, 'a') as f:
         fcntl.flock(f, fcntl.LOCK_EX)
-        held.add(str(lock))
         try:
             yield
         finally:
-            held.discard(str(lock))
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
@@ -204,20 +197,44 @@ def tell(n, text, client=None, path=None, dry=False):
     if dry:
         return True, f"would send a follow-up to the Cursor agent {rec['agent']} of #{n}"
     text = runners.for_runner(text, runners.CLOUD, n)  # tangentswarm #190: no report_status for it
-    with worker_lock(n, path):  # never while a poll hands off this worker's last run
+    with worker_lock(n, path):
         rec = record(n, path) or rec
         if rec.get('status') in ENDED:
             return False, f"#{n}: its Cursor agent {rec.get('agent')} ended ({rec.get('status')}): not told"
+        if rec.get('status') == HANDING:  # its last run is being handed off: send it after that
+            with slots.update(path) as d:
+                d['cursor'][str(n)].setdefault('pending', []).append(text)
+            _event('tell', action='queued', pr=n, actor=rec['agent'], notes=[text[:600]])
+            return True, f"#{n}: the follow-up is queued until the handoff of its Cursor agent {rec['agent']} ends"
+        ok, note = _send(n, rec, [text], client, path)
+    if ok:
+        _event('tell', action='cloud', pr=n, actor=rec['agent'], notes=[text[:600]])
+    return ok, note
+
+
+def _send(n, rec, texts, client, path):
+    """Send texts as follow-ups (under worker_lock). Each sent text makes the agent RUNNING and
+    counts in 'sent'; the ones not sent stay in 'pending'."""
+    client = client or cursor_api.Client()
+    done, err = 0, None
+    for t in texts:
         try:
-            (client or cursor_api.Client()).followup(rec['agent'], text)
+            client.followup(rec['agent'], t)
+            done += 1
         except cursor_api.CursorError as e:
+            err = e
             _event('tell', action='refused', pr=n, actor=rec['agent'], error=str(e)[:300])
-            return False, f"#{n}: the follow-up to the Cursor agent {rec['agent']} failed: {str(e)[:160]}"
-        with slots.update(path) as d:
-            r = d.setdefault('cursor', {}).get(str(n))
-            if r is not None:
-                r.update(status='RUNNING', sent=int(r.get('sent') or 0) + 1, told_at=time.time())
-    _event('tell', action='cloud', pr=n, actor=rec['agent'], notes=[text[:600]])
+            break
+    with slots.update(path) as d:
+        r = d.setdefault('cursor', {}).get(str(n))
+        if r is not None:
+            r['pending'] = list(texts[done:])
+            if not r['pending']:
+                r.pop('pending')
+            if done:
+                r.update(status='RUNNING', sent=int(r.get('sent') or 0) + done, told_at=time.time())
+    if err:
+        return False, f"#{n}: the follow-up to the Cursor agent {rec['agent']} failed: {str(err)[:160]}"
     return True, f"#{n}: follow-up sent to its Cursor agent {rec['agent']}"
 
 
@@ -259,15 +276,34 @@ def finish(n, rec, a, client, hand=None, ask=None, head_of=None):
     return (hand or stophook.hand_off_remote)(branch) or f"#{n}: handed off"
 
 
+def _stale(r, now):
+    """A HANDING record whose poll died before it ended the handoff."""
+    return r.get('status') == HANDING and now - float(r.get('handing_at') or 0) > HANDING_TTL
+
+
+def _due(r, now):
+    return r.get('status') in LIVE or bool(r.get('pending')) or _stale(r, now)
+
+
 def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, now=None):
     """One status pass over the live cloud workers. Returns the notes. Never raises for one
-    agent: a failed read is a note, and the next pass tries again."""
-    live = {k: r for k, r in records(path).items() if r.get('status') in LIVE}
+    agent: a failed read is a note, and the next pass tries again. A FINISHED run is handed
+    off outside the worker lock (the record is HANDING); follow-ups that came in meanwhile are
+    sent after it."""
+    t = time.time() if now is None else now
+    live = {k: r for k, r in records(path).items() if _due(r, t)}
     if not live:
         return []
     client = client or cursor_api.Client()
     notes = []
     for k, r in live.items():
+        if r.get('pending'):  # a queued follow-up that was not sent yet goes first
+            with worker_lock(k, path):
+                cur = records(path).get(k) or {}
+                if cur.get('pending') and (cur.get('status') != HANDING or _stale(cur, t)):
+                    ok, note = _send(int(k), cur, cur['pending'], client, path)
+                    notes.append(f"cloud #{k}: queued follow-ups: {note}")
+            continue
         try:
             a = client.status(r['agent'])
         except cursor_api.CursorError as e:
@@ -275,25 +311,34 @@ def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, no
             continue
         s = a.get('status') or '?'
         note = None
-        with worker_lock(k, path):  # a follow-up waits until this run is handled
+        with worker_lock(k, path):
             cur = records(path).get(k) or {}
-            if int(cur.get('sent') or 0) != int(r.get('sent') or 0) or cur.get('status') not in LIVE:
+            if int(cur.get('sent') or 0) != int(r.get('sent') or 0) or not _due(cur, t) or cur.get('pending'):
                 # a follow-up came in after the record was read: this status is of the old run
                 notes.append(f"cloud #{k}: a follow-up came in during the poll: {s} not acted on")
                 continue
-            try:
-                if s == 'FINISHED':
-                    note = finish(int(k), cur, a, client, hand, ask, head_of)
-                elif s in ENDED:
-                    note = f"#{k}: its Cursor agent {r['agent']} ended with {s}: NEEDS_WORKER"
-            except Exception as e:
-                note = f"#{k}: the {s} step failed: {type(e).__name__}: {str(e)[:160]}"
-                s = r.get('status')  # try again on the next pass
+            if s == 'FINISHED':
+                with slots.update(path) as d:
+                    d['cursor'][k].update(status=HANDING, handing_at=t)
+        try:
+            if s == 'FINISHED':  # outside the lock: the handoff may relay to this agent
+                note = finish(int(k), cur, a, client, hand, ask, head_of)
+            elif s in ENDED:
+                note = f"#{k}: its Cursor agent {r['agent']} ended with {s}: NEEDS_WORKER"
+        except Exception as e:
+            note = f"#{k}: the {s} step failed: {type(e).__name__}: {str(e)[:160]}"
+            s = 'RUNNING' if cur.get('status') == HANDING else (cur.get('status') or 'RUNNING')  # again next pass
+        with worker_lock(k, path):
             with slots.update(path) as d:
                 cur = (d.get('cursor') or {}).get(k)
                 if cur is not None:
-                    cur.update(status=s, checked=time.time() if now is None else now,
-                               summary=str(a.get('summary') or '')[:400], **({'last': note[:300]} if note else {}))
+                    cur.pop('handing_at', None)
+                    cur.update(status=s, checked=t, summary=str(a.get('summary') or '')[:400],
+                               **({'last': note[:300]} if note else {}))
+            cur = records(path).get(k) or {}
+            if cur.get('pending'):  # follow-ups that came in during the handoff
+                ok, sent = _send(int(k), cur, cur['pending'], client, path)
+                notes.append(f"cloud #{k}: after the handoff: {sent}")
         if note:
             notes.append(note)
             _event('cloud', action=s, pr=int(k), actor=r['agent'], notes=[note])
