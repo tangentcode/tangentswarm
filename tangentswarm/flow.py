@@ -80,7 +80,6 @@ STATUS_ROW = 'body: '
 WORKER_JOB_ROWS = ('7a', STATUS_ROW)
 # hr-gate rows that mean "wait", not "fail", while a pull is running.
 WAIT_ROWS = ('5 ', '6 ', '7a', '7b')
-CI_WAIT_WORDS = ('IN_PROGRESS', 'QUEUED', 'PENDING', 'WAITING', 'REQUESTED', 'no Linux GitHub checks')
 
 
 # ---------------------------------------------------------------------------
@@ -335,12 +334,12 @@ def gate_verdict(rows):
     if not fails:
         return 'pass', []
     hard, wait = [], []
+    from .gatechecks import ci_wait
     for n, why in fails:
-        if n.startswith(WAIT_ROWS) and not (n.startswith('5 ') and 'FAILURE' in why.upper()):
-            if n.startswith('5 ') and not any(w in why for w in CI_WAIT_WORDS):
-                hard.append(f"{n.strip()}: {why}")
-            else:
-                wait.append(f"{n.strip()}: {why}")
+        if n.startswith(('4 ', '5 ')):  # CI not done on the head is a wait (gatechecks.ci_wait)
+            (wait if ci_wait(n, why) else hard).append(f"{n.strip()}: {why}")
+        elif n.startswith(WAIT_ROWS):
+            wait.append(f"{n.strip()}: {why}")
         else:
             hard.append(f"{n.strip()}: {why}")
     return ('fail', hard) if hard else ('wait', wait)

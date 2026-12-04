@@ -414,3 +414,49 @@ def test_every_worker_instruction_carries_the_status_rule():
     assert G.STATUS_RULE.isascii() and '\n' not in G.STATUS_RULE
     for text in (launches.brief_line('/b/1.txt'), launcher.brief_text(1, 't', 'b', 2), flow.shots_text(7)):
         assert G.STATUS_RULE in text
+
+
+# Codex on PR #169: a row 4 fail for CI still running is a wait, not a failed pull. The one
+# rule is gatechecks.ci_wait; flow.gate_verdict and tick.gate_reasons both use it.
+ROW4, ROW5 = '4 MinBot pass on head', '5 CI green (Linux)'
+
+
+@pytest.mark.parametrize('name, why, waits', [
+    (ROW4, 'MinBot check on head f89bf1d8: CI is still running: "Linux rs tests"', True),
+    (ROW4, 'MinBot check on head f89bf1d8: CI is not green: "Linux rs tests" failure on this head', False),
+    (ROW4, 'MinBot check on head f89bf1d8: has 1 open Codex thread(s) on f89bf1d8', False),
+    (ROW4, 'MinBot check on head f89bf1d8: not Codex-clean on f89bf1d8', False),
+    (ROW4, 'MinBot check on head f89bf1d8 could not run: RuntimeError: boom', False),
+    (ROW5, 'Linux GitHub rs=IN_PROGRESS', True),
+    (ROW5, 'linux github rs=queued', True),
+    (ROW5, 'Linux GitHub rs=FAILURE', False),
+    (ROW5, 'Linux GitHub rs=IN_PROGRESS, mna=FAILURE', False),
+    (ROW5, 'no Linux run on head', False),
+    ('3 Codex clean on head', 'CI is still running', False),
+    ('6 deployed + served', 'IN_PROGRESS', False),
+])
+def test_ci_wait_is_only_ci_not_done_on_rows_4_and_5(name, why, waits):
+    assert G.ci_wait(name, why) is waits
+
+
+def test_a_running_job_on_the_head_makes_the_pull_wait_not_fail(live):
+    from tangentswarm import flow, tick
+    live['runs'] = GREEN + [{'name': 'Linux rs tests', 'status': 'in_progress'}]
+    ok, why = hr_gate_row4(ready_pr(), F613)
+    rows = [('1 not draft', True, 'ready'), (ROW4, ok, why)]
+    assert flow.gate_verdict(rows) == ('wait', [f'4 MinBot pass on head: {why}'])
+    assert tick.gate_reasons(rows) == []
+
+
+@pytest.mark.parametrize('change', [
+    {'runs': GREEN + [{'name': 'Linux rs tests', 'status': 'completed', 'conclusion': 'failure'}]},
+    {'d': ready_pr(reviewThreads={'nodes': [{'isResolved': False, 'isOutdated': False, 'comments': {'nodes': [
+        {'author': CODEX_BOT, 'originalCommit': {'oid': F613}}]}}]})},
+])
+def test_a_failing_job_or_open_thread_still_fails_the_pull(live, change):
+    from tangentswarm import flow, tick
+    live.update(change)
+    ok, why = hr_gate_row4(ready_pr(), F613)
+    rows = [(ROW4, ok, why), (ROW5, False, 'Linux GitHub rs=IN_PROGRESS')]
+    assert not ok and flow.gate_verdict(rows)[0] == 'fail'
+    assert [r[:39] for r in tick.gate_reasons(rows)] == ['the MinBot check fails on this head (ta']
