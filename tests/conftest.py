@@ -15,6 +15,18 @@ from tangentswarm import stagingdeploy as _stagingdeploy  # noqa: E402
 _REAL_STAGING_START = _stagingdeploy.start
 
 
+@pytest.fixture
+def codex_reads(monkeypatch):
+    """tangentswarm #154: the MinBot check reads advance.codex_details. With this fixture each
+    PR is Codex clean on its head with green CI; a test sets reads[n] to change that. A module
+    turns it on with pytestmark = pytest.mark.usefixtures('codex_reads')."""
+    from minbotfake import codex_read
+    from tangentswarm import advance
+    reads = {}
+    monkeypatch.setattr(advance, 'codex_details', lambda gql, n, repo=None: reads.get(n) or codex_read(n))
+    return reads
+
+
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     """Keep logs, auth db and config out of the real home directory. HOME points at an
@@ -111,6 +123,11 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(_events, 'MN_CONFIG', tmp_path / 'mn-workflow-config.json')  # absent: platform only
     monkeypatch.setattr(spool, 'SPOOL', tmp_path / 'spool')
     monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: [])  # no real GitHub read in a test
+    from tangentswarm import gatechecks as _gc  # tangentswarm #154: head_check's own GraphQL read
+
+    def _no_gql(q, **v):
+        raise RuntimeError('no real GitHub read in a test')
+    monkeypatch.setattr(_gc, '_gql', _no_gql)
     from tangentswarm import tick as _tick
     monkeypatch.setattr(_tick, 'STATE_DIR', tmp_path / 'tick-state')
     monkeypatch.setattr(stophook, 'LOG', tmp_path / 'stop-hook.log')

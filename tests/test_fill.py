@@ -7,6 +7,8 @@ from tangentswarm import board, fill, flow, promoted as P, webhook as W
 from test_advance import CascadeGate, cascade, pr
 from test_refill import TEMPLATE_BODY, G, Scratch, make, pull, ready_card
 
+pytestmark = pytest.mark.usefixtures('codex_reads')  # tangentswarm #154: conftest.py
+
 HR, ST, RD, IP = board.HUMAN_REVIEW, board.STAGING, board.READY, board.IN_PROGRESS
 
 

@@ -23,7 +23,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            methodology.<slug> worktree on the PR's head branch; with none, the findings are
            one deduped log line and swarmbot is not woken
   ci       a completed check suite on the PR head: red -> relay to the worker, card In
-           Progress (only with a worker); green -> minbot (Auto Review) or cascade (Staging)
+           Progress (only with a worker); green -> minbot (Auto Review, or Ready: a fix in
+           place, tangentswarm #154) or cascade (Staging)
   handoff  a new head on a non-draft PR in In Progress or past it (or ready_for_review): mark
            ready, "@codex review" once per head, card Auto Review, cascade. A new head of a
            Ready PR fixed in place (tangentswarm #146) keeps the card in Ready
@@ -697,7 +698,7 @@ class Executor:
             text = (f"Coordinator: #{a.pr}: {problem} (head {a.args['sha'][:8]}). Read the failed job log "
                     f"(gh pr checks {a.pr}), fix the root cause, push. {self.root_cause()}")
             return self.back_to_work(a.pr, text, 'CI failed')
-        if col == board.AUTO_REVIEW:
+        if col in (board.AUTO_REVIEW, board.READY):  # tangentswarm #154: a Ready fix in place too
             return self.minbot(a.pr)
         if col == board.STAGING:
             return self.cascade(f'CI green on Staging #{a.pr}')

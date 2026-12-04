@@ -171,6 +171,16 @@ def test_green_ci_in_auto_review_runs_minbot_and_in_staging_the_cascade(monkeypa
     assert ex.cascades == [1]
 
 
+def test_green_ci_on_a_ready_fix_in_place_runs_the_minbot_check(monkeypatch):
+    """tangentswarm #154, platform #613: CI went green on a fix in place in Ready and the
+    webhook said "the card is in Ready: nothing to do"."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: [{'name': 'x', 'status': 'completed', 'conclusion': 'success'}])
+    ex = Fake(col=board.READY, full=codex_pr(head='c' * 40))
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40}))
+    assert ex.queued == [['--minbot', '9']]
+
+
 CODEX_REVIEW = ['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review']
 
 
