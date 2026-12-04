@@ -6,10 +6,13 @@ Rules:
       hr-gate condition 4 reads a MinBot pass COMMENT that names the head (or the -vN tip).
       "Assigned to the swarm" (active-gate) is the Project 4 card in Active or a later column
       (assigned_by_card), matched by option id.
-  - A PR inherits the labels (fast-track, priority, ...) and the milestone of every issue it
+  - A PR inherits the labels (fast-track, human-review, priority, ...) and the milestone of every issue it
     fixes (closingIssuesReferences). Only labels that a HUMAN put on the issue are copied:
     the last LabeledEvent for the label must come from a User that is not a bot account.
     Sync only adds. It never removes a label and never replaces a milestone.
+    tangentswarm #191: human-review on the PR sends it to Human Review after Staging, not to
+    Final Review (board.review_col). The routing also reads the closing issues' labels, as
+    the fast-track test does, so a PR routes right before the sync has run.
 
     swarm-label-sync N [N...] [--apply]     sync these PRs (dry run without --apply)
     swarm-label-sync --sweep [--apply]      every open PR in tangentcode/platform
@@ -35,7 +38,7 @@ BOT_LOGINS = {'tangentcode-minbot', 'github-actions', 'chatgpt-codex-connector'}
 # Active, In Progress and every later column: the swarm owns the issue (option ids only).
 ASSIGNED_OPTIONS = {board.OPTION[c] for c in (board.ACTIVE, board.IN_PROGRESS, board.AUTO_REVIEW,
                                                board.NEEDS_INPUT, board.READY, board.STAGING,
-                                               board.HUMAN_REVIEW)}
+                                               board.FINAL_REVIEW, board.HUMAN_REVIEW) if board.OPTION[c]}
 PROJECT_NUMBER = 4
 
 ISSUE_FIELDS = """number labels(first:50){nodes{name}} milestone{number title}

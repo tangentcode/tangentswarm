@@ -23,6 +23,10 @@ staging = true
 "Needs Input" = "opt-needs-input"
 "Ready" = "opt-ready"
 "Pending" = "opt-staging"          # shown as "Staging" on the board
+# tangentswarm #191: the Final Review column, after Staging next to Human Review. Set its option
+# id once the board has the column: then a PR without the human-review label goes to Final
+# Review (the manager agent merges it). Left out: every PR goes to Human Review, as before.
+# "Final Review" = "opt-final-review"
 "Human Review" = "opt-human-review"
 "Done" = "opt-done"
 "Canceled" = "opt-canceled"
@@ -61,6 +65,7 @@ staging = false
 "Needs Input" = "opt6-needs-input"
 "Ready" = "opt6-ready"
 "Pending" = "opt6-staging"
+# "Final Review" = "opt6-final-review"   # tangentswarm #191, as for Project 4
 "Human Review" = "opt6-human-review"
 "Done" = "opt6-done"
 "Canceled" = "opt6-canceled"

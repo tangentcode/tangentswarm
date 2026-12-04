@@ -8,6 +8,9 @@ Columns (matched by option id, see tangentswarm.board):
   Staging       3 to 5 fully prepared PRs (internal key "Pending"): merged into work,
                 served on staging, CI green, body complete, every gate condition passes.
   Human Review  exactly 2.
+  tangentswarm #191: after Staging a PR goes to its review column (board.review_col): Final
+  Review, where the manager agent merges, or Human Review for the human-review label. Each
+  has 2 slots. "Human Review" below means that review column.
 
 One step, under the one global serial lock (a second caller exits 75 "busy"):
   tangentswarm #144: every count and target below comes from the one fill routine
@@ -589,14 +592,19 @@ class Flow:
 
     # -- 1. promote -----------------------------------------------------------
     def promote(self, cols):
-        hr, staging = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
+        hr, staging = cols.get(board.default_review(), []), cols.get(board.STAGING, [])
         if not fill.plan(cols, hr_target=HR_TARGET).promote:  # tangentswarm #144: the one fill routine
             if len(hr) < HR_TARGET:
-                self.note(f"Human Review {len(hr)}/{HR_TARGET} and Staging is empty: nothing to promote; "
-                          "the next pulled Ready PR goes straight to Human Review")
+                self.note(f"{board.default_review()} {len(hr)}/{HR_TARGET} and Staging has no PR for it: nothing to "
+                          f"promote; the next pulled Ready PR goes straight to {board.default_review()}")
             return False
         if self.dry:
-            self.change(f"pending-promote --apply (Human Review {len(hr)}/{HR_TARGET}, Staging {len(staging)})")
+            self.change(f"pending-promote --apply ({board.default_review()} {len(hr)}/{HR_TARGET}, Staging {len(staging)})")
+            return True
+        if board.has_final_review():  # tangentswarm #191: pending-promote knows only Human Review
+            from . import promoted
+            moved = promoted.Promoter(g=self.g, dry_run=False).fast_path(cols)
+            self.change('promote: ' + (', '.join(f'#{n}' for n in moved) if moved else 'nothing moved'))
             return True
         rc, out = self.tool([BIN / 'pending-promote', '--apply'])
         moved = [l.strip() for l in out.splitlines() if 'moved #' in l]
@@ -871,7 +879,7 @@ class Flow:
         scratch.ensure_main()
         main = self.sha_of(scratch, scratch.main)
         active = board.active_fast_track()
-        hr = cols.get(board.HUMAN_REVIEW, [])
+        hr = board.in_review(cols)  # tangentswarm #191: Final Review and Human Review both merge to main
         staging = list(cols.get(board.STAGING, []))
         seen = {q['number'] for q in hr + staging}
         cards = {q['number']: q for c in cols.values() for q in c}  # a pull's card (in Ready): its pick fields
@@ -985,7 +993,7 @@ class Flow:
         void). Returns {PR: tip or None} for the pre-merged Ready PRs."""
         self._premerged = {}  # a new pass: each PR is looked at again
         self._tested = {}
-        for c in (board.STAGING, board.HUMAN_REVIEW):
+        for c in (board.STAGING,) + board.REVIEW_COLS:
             for p in cols.get(c, []):
                 self.set_labels(p, MERGE_READY, drop=False)
         for c in (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT):
@@ -1327,7 +1335,7 @@ class Flow:
             if not self.dry:
                 drop_pull(n)
             return
-        if p['col'] in (board.STAGING, board.HUMAN_REVIEW):
+        if p['col'] in (board.STAGING,) + board.REVIEW_COLS:
             self.change(f"#{n} pull finished: the card is in {p['col']}")
             if not self.dry:
                 drop_pull(n)
@@ -1391,8 +1399,12 @@ class Flow:
         moved = [m for m in msg if m.startswith('moved')]
         if moved:
             from . import moves
-            to = 'Human Review' if 'Human Review' in moved[-1] else 'Staging'
+            to = next((c for c in board.REVIEW_COLS if c in moved[-1]), 'Staging')
             moves.log_move(n, p['col'] if p['col'] != board.STAGING else 'Staging', to, d['head'], note='hr-gate --apply')
+            if to == board.HUMAN_REVIEW and board.reroute_gate_move(self.g, p, n):  # tangentswarm #191
+                moves.log_move(n, 'Human Review', 'Staging', d['head'], note='no human-review label: waits for Final Review')
+                self.change(f"#{n} has no human-review label: Human Review -> Staging; the promote moves it to "
+                            "Final Review")
         if rc == 0 or moved:
             drop_pull(n)
 
@@ -1506,8 +1518,9 @@ class Flow:
             self.note(f"#{n} pull waiting: {head[:8]} is not served yet by {lag}")
             return
         cols = fill.columns_of(prs if prs is not None else {n: p}, self.landed)
-        to = fill.landing({k: [q for q in v if q['number'] != n] for k, v in cols.items()}, hr_target=HR_TARGET)
-        name = 'Human Review' if to == board.HUMAN_REVIEW else 'Staging'
+        to = fill.landing({k: [q for q in v if q['number'] != n] for k, v in cols.items()}, hr_target=HR_TARGET,
+                          pr=p)  # tangentswarm #191: its own review column (Final Review or Human Review)
+        name = 'Staging' if to == board.STAGING else to
         what = f"#{n} Ready -> {name} (pre-merged tip in {WORK}; no gate re-run)"
         self.landed[n] = to
         if self.dry:
@@ -1515,8 +1528,8 @@ class Flow:
             return
         board.move_card(self.g, p['item'], to, n=n)
         self.g['log']('apply', n, head[:8], 'PASS', [])  # the gate pass the promote fast path reads
-        if to == board.HUMAN_REVIEW:  # tangentswarm #116: event -> move time, as for a promote
-            for line in moves.merge_clock([n], frm='Ready'):
+        if to in board.REVIEW_COLS:  # tangentswarm #116: event -> move time, as for a promote
+            for line in moves.merge_clock([n], frm='Ready', to=to):
                 self.note(line.split('\t', 2)[2].replace('\t', ' '))
         moves.log_move(n, 'Ready', name, head, note='pre-merged Ready PR: no gate re-run (#136); fill.landing (#144)')
         self.change(what)
@@ -1699,9 +1712,10 @@ class Flow:
         """One step. promote=False skips step 1: the swarm-promoted daemon refills Human
         Review itself (cheap check), so it only needs the pull and its advance."""
         prs, cols = self.columns()
-        hr, staging = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
-        if len(hr) > HR_TARGET:
-            self.note(f"Human Review holds {len(hr)} PRs (more than {HR_TARGET}): judgment needed")
+        staging = cols.get(board.STAGING, [])
+        for c in board.review_cols():  # tangentswarm #191: each review column has its own cap
+            if len(cols.get(c, [])) > HR_TARGET:
+                self.note(f"{c} holds {len(cols[c])} PRs (more than {HR_TARGET}): judgment needed")
         if len(staging) > STAGING_MAX:
             self.note(f"Staging holds {len(staging)} PRs (more than {STAGING_MAX})")
         if promote and self.promote(cols):
@@ -1719,7 +1733,7 @@ class Flow:
 
     def status(self):
         prs, cols = self.columns()
-        for key in (board.HUMAN_REVIEW, board.STAGING, board.READY):
+        for key in board.review_cols() + (board.STAGING, board.READY):
             ps = cols.get(key, [])
             label = 'Staging' if key == board.STAGING else key
             self.out(f"{label} {len(ps)}: " + (', '.join(f"#{p['number']}" for p in ps) or '-'))

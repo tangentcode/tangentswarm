@@ -14,7 +14,11 @@ def test_the_example_is_package_data_and_has_every_column():
     assert config.EXAMPLE.parent == Path(config.__file__).resolve().parent  # inside the package
     pyproject = tomllib.loads((Path(__file__).parent.parent / 'pyproject.toml').read_text())
     assert 'config.example.toml' in pyproject['tool']['setuptools']['package-data']['tangentswarm']
-    assert all(board.OPTION[c] for c in board.COLUMNS) and len(set(board.OPTION.values())) == len(board.COLUMNS)
+    # tangentswarm #191: Final Review is optional (commented out in the example): with no option
+    # id every PR goes to Human Review, as before. Every other column has a unique id.
+    cols = [c for c in board.COLUMNS if c != board.FINAL_REVIEW]
+    assert all(board.OPTION[c] for c in cols) and len({board.OPTION[c] for c in cols}) == len(cols)
+    assert board.OPTION[board.FINAL_REVIEW] is None and '# "Final Review" = ' in config.EXAMPLE.read_text()
 
 
 def test_a_missing_config_falls_back_to_the_example(tmp_path, monkeypatch, capsys):

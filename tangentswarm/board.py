@@ -18,11 +18,12 @@ STATUS_FIELD = _config.get('project', 'status_field')
 INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE = 'Inbox', 'Triage', 'Discuss', 'Backlog', 'Active'
 IN_PROGRESS, AUTO_REVIEW, NEEDS_INPUT = 'In Progress', 'Auto Review', 'Needs Input'
 READY, STAGING, HUMAN_REVIEW = 'Ready', 'Pending', 'Human Review'  # STAGING keeps the internal key "Pending"
+FINAL_REVIEW = 'Final Review'  # tangentswarm #191: the manager agent of the board approves and merges
 DONE, CANCELED, PARKED = 'Done', 'Canceled', 'Parked'
 
 COLUMNS = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, AUTO_REVIEW, NEEDS_INPUT, READY, STAGING,
-           HUMAN_REVIEW, DONE, CANCELED, PARKED)
-OPTION = {c: _config.get('project', 'options', c) for c in COLUMNS}
+           FINAL_REVIEW, HUMAN_REVIEW, DONE, CANCELED, PARKED)
+OPTION = {c: _config.get('project', 'options', c, default=None) for c in COLUMNS}
 
 
 class Board:
@@ -62,6 +63,70 @@ def for_project(node_id):
 ALIASES = {STAGING: {'Approved', 'Staging'}}
 
 
+# tangentswarm #191 (methodology #177): after Staging (Ready on a board without staging) a
+# PR goes to Final Review, where the manager agent of the board (minbot on Project 4, MethBot
+# on Project 6) approves and merges it, or to Human Review when the human wants to check it
+# himself: a `human-review` label on the PR or on an issue it closes. The two columns have
+# separate slots, each with the same cap. A board whose config has no Final Review option id
+# yet sends every PR to Human Review, as before.
+HUMAN_REVIEW_LABEL = 'human-review'
+HUMAN_REVIEW_RE = re.compile(r'^\s*human[- _]?review\s*$', re.I)
+REVIEW_COLS = (FINAL_REVIEW, HUMAN_REVIEW)  # the columns after Staging; both merge to main
+
+
+def wants_human_review(labels):
+    return any(HUMAN_REVIEW_RE.match(str(l or '')) for l in labels or ())
+
+
+def item_labels(item):
+    """Every label name of a card: its own (item['labels']) and those of the issues it closes
+    when closes holds {number, labels} dicts (the same names the fast-track test reads)."""
+    if not isinstance(item, dict):  # a bare PR number: no labels
+        return []
+    names = list(item.get('labels') or ())
+    names += [l for c in item.get('closes') or () if isinstance(c, dict) for l in c.get('labels') or ()]
+    return names
+
+
+def has_final_review(b=None):
+    """True when board b (default: Project 4) has a Final Review option id in its config."""
+    return bool((b or DEFAULT).option.get(FINAL_REVIEW))
+
+
+def default_review(b=None):
+    """The column a PR without the human-review label goes to after Staging."""
+    return FINAL_REVIEW if has_final_review(b) else HUMAN_REVIEW
+
+
+def review_col(item, b=None):
+    """The column card item goes to after Staging (tangentswarm #191): Human Review when it or
+    an issue it closes has the human-review label, else Final Review (Human Review on a board
+    with no Final Review option)."""
+    return HUMAN_REVIEW if wants_human_review(item_labels(item)) else default_review(b)
+
+
+def review_cols(b=None):
+    """The review columns in use on board b: (Final Review, Human Review), or (Human Review,)."""
+    return REVIEW_COLS if has_final_review(b) else (HUMAN_REVIEW,)
+
+
+def in_review(cols):
+    """The cards of every review column in cols ({column: [cards]})."""
+    return [p for c in REVIEW_COLS for p in cols.get(c) or []]
+
+
+def reroute_gate_move(g, card, n, sh=None):
+    """tangentswarm #191: hr-gate --apply (in ~/bin, not in this repo) knows only Human Review.
+    After a run of it moved card (PR n) into Human Review, a PR that belongs in Final Review
+    (review_col) goes back to Staging: its gate pass at this head is logged, so the promote
+    fast path moves it into Final Review when that column has a slot. Returns the column the
+    card went to (STAGING), or None when it stays."""
+    if review_col(card) == HUMAN_REVIEW:
+        return None
+    move_card(g, card['item'], STAGING, sh=sh, n=n)
+    return STAGING
+
+
 def column(value):
     """Internal key for a Status field value {name, optionId}; the name only if the id is unknown."""
     value = value or {}
@@ -90,8 +155,8 @@ def priority_rank(fast_track, priority_milestone):
 
 
 # Only ONE fast-track ticket is active at a time (methodology PR #63). Several tickets may
-# carry the label; the active one keeps the fast-track rank until it enters Human Review,
-# is done or canceled, or loses the label. Then the candidate furthest along the board
+# carry the label; the active one keeps the fast-track rank until it enters Final Review or
+# Human Review (tangentswarm #191), is done or canceled, or loses the label. Then the candidate furthest along the board
 # (lowest number on a tie) becomes active. A ticket is an issue or a PR: a PR counts as
 # the issues it closes and itself. The swarm-promoted daemon keeps FT_STATE current; the
 # other readers (swarm-tick, swarm-flow, hr-gate) read it with active_fast_track().
@@ -106,10 +171,10 @@ def ft_candidates(items):
     out = {}
     # Codex on PR #26: an issue card stays in Active while its PR moves on, so the issue was
     # still a candidate after its PR reached Human Review. A ticket whose PR is past Staging
-    # (Human Review) is released, with the issues that PR closes.
+    # (Final Review or Human Review: tangentswarm #191) is released, with the issues it closes.
     released = set()
     for it in items:
-        if it.get('state') == 'OPEN' and it.get('kind') == 'PullRequest' and it.get('col') == HUMAN_REVIEW:
+        if it.get('state') == 'OPEN' and it.get('kind') == 'PullRequest' and it.get('col') in REVIEW_COLS:
             released.add(it['number'])
             released.update(c['number'] for c in it.get('closes') or ())
     for it in items:

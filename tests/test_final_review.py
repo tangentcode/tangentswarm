@@ -1,0 +1,207 @@
+"""tangentswarm #191 (methodology #177): a Final Review column after Staging, next to Human
+Review. A PR with the human-review label (on it or on an issue it closes) goes to Human Review;
+every other PR goes to Final Review, where the manager agent of the board approves and merges
+it. The two columns have separate slots with the same cap. A board with no Final Review option
+id in the config sends every PR to Human Review, as before. No network: fakes only."""
+import pytest
+
+from tangentswarm import board, boardflow, boards, fill, flow, labels, promoted as P, sanity, status_api, webhook as W
+
+FR, HR, ST, RD, IP = board.FINAL_REVIEW, board.HUMAN_REVIEW, board.STAGING, board.READY, board.IN_PROGRESS
+B6 = next(b for b in board.BOARDS if b.number == 6)
+LBL = board.HUMAN_REVIEW_LABEL
+
+
+@pytest.fixture
+def fr(monkeypatch):
+    """Both boards have a Final Review option id (the real config, once the column exists)."""
+    for b in board.BOARDS:
+        monkeypatch.setitem(b.option, FR, f'opt{b.number}-final-review')
+        monkeypatch.setitem(board.BY_ID, f'opt{b.number}-final-review', FR)
+    monkeypatch.setitem(board.OPTION, FR, board.DEFAULT.option[FR])
+
+
+def card(n, col=None, labels=(), closes=(), **kw):
+    return dict(number=n, head=f'{n:040d}', item=f'I{n}', col=col, labels=list(labels), closes=list(closes),
+                draft=False, **kw)
+
+
+# -- the route ------------------------------------------------------------------------------------
+
+def test_without_a_final_review_option_every_pr_goes_to_human_review():
+    assert not board.has_final_review() and board.review_cols() == (HR,)
+    assert board.review_col(card(1)) == HR and board.review_col(card(2, labels=[LBL])) == HR
+
+
+def test_the_label_on_the_pr_or_on_an_issue_it_closes_picks_human_review(fr):
+    assert board.review_cols() == (FR, HR) and board.review_cols(B6) == (FR, HR)
+    assert board.review_col(card(1)) == FR
+    assert board.review_col(card(2, labels=['fast-track'])) == FR
+    assert board.review_col(card(3, labels=[LBL])) == HR
+    assert board.review_col(card(4, labels=['Human-Review'])) == HR  # the same label, any case
+    assert board.review_col(card(5, closes=[{'number': 9, 'labels': [LBL]}])) == HR
+    assert board.review_col(card(6, closes=[9])) == FR  # bare issue numbers carry no labels
+    assert board.review_col(7) == FR  # a bare PR number: no label
+    assert board.review_col(card(8, labels=['human-reviewed'])) == FR  # no other label counts
+
+
+def test_a_fast_track_ticket_is_released_when_its_pr_enters_final_review():
+    items = [dict(number=40, kind='PullRequest', state='OPEN', col=FR, labels=['fast-track'], closes=[]),
+             dict(number=41, kind='PullRequest', state='OPEN', col=RD, labels=['fast-track'], closes=[])]
+    assert board.ft_candidates(items) == {41: board.FT_STAGES.index(RD)}
+
+
+# -- the fill routine (Project 4) -----------------------------------------------------------------
+
+def cols(fr_=0, hr=0, st=(), rd=()):
+    return {FR: [card(100 + i, FR) for i in range(fr_)], HR: [card(150 + i, HR) for i in range(hr)],
+            ST: list(st), RD: list(rd)}
+
+
+def test_the_plan_fills_each_review_column_from_its_own_staging_prs(fr):
+    st = [card(200, ST), card(201, ST, labels=[LBL])]
+    pl = fill.plan(cols(0, 0, st), hr_target=2, staging_target=2)
+    assert pl.by == {FR: (0, 1, 1), HR: (0, 1, 0)} and pl.promote == 2
+    # Final Review is full: its Staging PR waits; the human-review one still moves
+    pl = fill.plan(cols(2, 0, st), hr_target=2, staging_target=2)
+    assert pl.by[FR] == (2, 0, 0) and pl.by[HR] == (0, 1, 0) and pl.promote == 1
+
+
+def test_the_human_review_gap_asks_for_a_pull_only_while_ready_has_such_a_pr(fr):
+    # nothing asks for the human: the plan is the one of a board with one review column
+    pl = fill.plan(cols(0, 0, (), [card(300, RD)]), hr_target=2, staging_target=2)
+    assert (pl.promote, pl.direct, pl.pull) == (0, 2, 4)
+    pl = fill.plan(cols(0, 0, (), [card(300, RD), card(301, RD, labels=[LBL])]), hr_target=2, staging_target=2)
+    assert pl.by[HR] == (0, 0, 1) and (pl.direct, pl.pull) == (3, 5)
+
+
+def test_landing_sends_a_pulled_pr_to_its_own_column_while_it_has_a_slot(fr):
+    plain, asks = card(7, RD), card(8, RD, labels=[LBL])
+    assert fill.landing(cols(), hr_target=2, pr=plain) == FR
+    assert fill.landing(cols(), hr_target=2, pr=asks) == HR
+    assert fill.landing(cols(2), hr_target=2, pr=plain) == ST
+    assert fill.landing(cols(2), hr_target=2, pr=asks) == HR      # separate slots
+    assert fill.landing(cols(0, 2), hr_target=2, pr=asks) == ST
+    assert fill.landing(cols(1, 0, [card(9, ST)]), hr_target=2, pr=plain) == ST  # a Staging PR is ahead of it
+    assert fill.landing(cols(1, 0, [card(9, ST, labels=[LBL])]), hr_target=2, pr=plain) == FR
+
+
+def test_a_pulled_pr_lands_in_final_review_or_human_review_by_its_label(fr, monkeypatch):
+    from test_refill import TEMPLATE_BODY, G, Scratch, make, pull, ready_card
+    monkeypatch.setattr(flow, 'HR_TARGET', 2)
+    g = G(files=('docs/x.md',), body=TEMPLATE_BODY)
+    g['OPT'] = dict(g['OPT'], **{FR: 'z'})
+    f = make(g)
+    prs = {7: ready_card(7), 8: dict(ready_card(8), labels=[LBL]), 9: ready_card(9)}
+    for n in (7, 8, 9):
+        f.advance(pull(n), prs, scratch=Scratch())
+    assert g.moves == [('I7', FR), ('I8', HR), ('I9', FR)]
+    assert f.did[0] == 'did: #7 Ready -> Final Review (pre-merged tip in work; no gate re-run)'
+
+
+# -- the promote fast path (Project 4) ------------------------------------------------------------
+
+@pytest.fixture
+def gated(tmp_path, monkeypatch):
+    from test_promoted import G, detail
+    heads = {n: f'{n:040d}' for n in (5, 6, 7)}
+    g = G(tmp_path, details={n: detail(n, h) for n, h in heads.items()})
+    g['OPT'] = {c: c for c in (FR, HR, ST)}
+    (tmp_path / 'hr.log').write_text(''.join(f"2026-11-13T19:00:00-05:00\tapply\t#{n}\t{h[:8]}\tPASS\tfail=-\tc\n"
+                                             for n, h in heads.items()))
+    monkeypatch.setattr(flow, 'merge_commit', lambda s, a, b, m: f'{a}+{b}')
+    return g
+
+
+def test_the_fast_path_moves_each_staging_pr_into_its_own_review_column(fr, gated):
+    c = {FR: [card(1, FR), card(2, FR)], HR: [],
+         ST: [card(5, ST), card(6, ST, labels=[LBL]), card(7, ST)]}
+    p = P.Promoter(g=gated)
+    assert p.fast_path(c, reread=lambda: c) == [6]  # Final Review is full: #5 and #7 wait
+    assert gated.moves == [('I6', HR)]
+    assert any(n == 5 and 'Final Review is full' in w for n, _, w in p.left)
+
+
+def test_the_fast_path_fills_final_review_with_unlabeled_prs(fr, gated):
+    c = {FR: [], HR: [], ST: [card(5, ST), card(6, ST), card(7, ST)]}
+    assert P.Promoter(g=gated).fast_path(c, reread=lambda: c) == [5, 6]
+    assert gated.moves == [('I5', FR), ('I6', FR)]
+    assert P.needs_promotion(c) and not P.needs_promotion({FR: c[ST][:2], ST: c[ST][2:]})
+
+
+def test_hr_gate_moves_into_human_review_are_sent_back_to_staging_without_the_label(fr):
+    moved = []
+    g = {'move': lambda i, col: moved.append((i, col)), 'OPT': {ST: 'x', HR: 'y'}}
+    assert board.reroute_gate_move(g, card(5, HR), 5) == ST and moved == [('I5', ST)]
+    assert board.reroute_gate_move(g, card(6, HR, labels=[LBL]), 6) is None and moved == [('I5', ST)]
+
+
+# -- Project 6: Ready -> the review column -------------------------------------------------------
+
+def test_project_6_promotes_each_ready_pr_into_its_own_review_column(fr, monkeypatch):
+    from test_boards import Adv, pr
+    from tangentswarm import advance as A
+    from test_webhook import codex_pr
+    monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: dict(
+        codex_pr('h' * 40, clean=True), isDraft=False, mergeable='MERGEABLE', body='', baseRefName='main'))
+    monkeypatch.setattr(A, 'check_runs', lambda h, repo=None: [{'name': 't', 'status': 'completed',
+                                                               'conclusion': 'success'}])
+    c = {FR: [pr(1)], HR: [], RD: [pr(20), pr(21, labels=[LBL]), pr(22), pr(23)]}
+    adv = Adv(c)
+    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
+    moved = []
+    monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, n=None, b=None: moved.append((item, col)))
+    assert boardflow.promote(adv, B6) == [20, 21]
+    assert moved == [('I20', FR), ('I21', HR)]
+    assert any('#22 stays in Ready: Final Review is full' in line for line in adv.lines)
+
+
+# -- the webhook: the manager agent sends a change back ------------------------------------------
+
+def test_a_move_from_final_review_to_in_progress_refills_and_relays(fr):
+    p = {'action': 'edited', 'sender': {'login': W.MICHAL},
+         'projects_v2_item': {'content_node_id': 'PR_x', 'project_node_id': board.PROJECT_ID},
+         'changes': {'field_value': {'field_node_id': board.STATUS_FIELD, 'from': {'id': board.OPTION[FR]},
+                                     'to': {'id': board.OPTION[IP]}}}}
+    acts = W.classify('projects_v2_item', p)
+    assert [a.kind for a in acts] == ['cascade', 'reject'] and acts[0].args['freed']
+    assert acts[1].args['frm'] == FR
+    p['changes']['field_value']['to'] = {'id': board.OPTION[board.DONE]}
+    (a,) = W.classify('projects_v2_item', p)
+    assert a.kind == 'cascade' and a.args['freed']
+
+
+def test_the_relay_says_the_manager_agent_sent_it_back_from_final_review():
+    from test_webhook import _node_fake
+    ex = _node_fake('PullRequest')
+    ex.run(W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number, frm=FR)))
+    assert ex.relays and 'the manager agent sent it back from Final Review' in ex.relays[0][1]
+    ex = _node_fake('PullRequest')
+    ex.run(W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
+    assert 'Michal sent it back from Human Review' in ex.relays[0][1]
+
+
+# -- the label copy, sanity, status ---------------------------------------------------------------
+
+def test_label_sync_copies_human_review_from_the_issue_like_fast_track():
+    issue = {'labels': {'nodes': [{'name': LBL}, {'name': 'fast-track'}]},
+             'timelineItems': {'nodes': [{'actor': {'__typename': 'User', 'login': 'tangentstorm'}, 'label': {'name': LBL}},
+                                         {'actor': {'__typename': 'User', 'login': 'tangentstorm'},
+                                          'label': {'name': 'fast-track'}}]}}
+    add, _, _ = labels.plan({'labels': {'nodes': []}, 'closingIssuesReferences': {'nodes': [issue]}})
+    assert add == ['fast-track', LBL]
+
+
+def test_final_review_holds_never_more_than_two():
+    cs = [dict(kind='pr', col=FR, board=4, repo='tangentcode/platform', n=n) for n in (1, 2, 3)]
+    assert [f['rule'] for f in sanity._hr_rule(cs)] == ['final-review-over-two']
+    assert sanity._hr_rule(cs[:2]) == []
+
+
+def test_the_status_api_shows_final_review_only_on_a_board_that_has_it(fr):
+    keys = [p['key'] for p in status_api.places(board.DEFAULT, [])]
+    assert keys.index(FR) == keys.index(ST) + 1 and keys.index(HR) == keys.index(FR) + 1
+    t = status_api.transitions(board.DEFAULT)
+    assert t['limits'][FR] == t['limits'][HR] == {'target': 2}
+    assert any(x['name'] == 'merged' and x['from'] == [FR] and 'manager agent' in x['by'] for x in t['transitions'])
+    assert any(x['name'] == 'promote' and x['to'] == FR for x in status_api.transitions(B6)['transitions'])

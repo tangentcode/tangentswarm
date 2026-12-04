@@ -146,7 +146,7 @@ def _locked(path):
 
 # tangentswarm #136: the columns a mover reads. A card move the cache cannot follow outside
 # them makes the cache stale, not dirty (the movers do not read the board again for it).
-FLIGHT = (board.READY, board.STAGING, board.HUMAN_REVIEW)
+FLIGHT = (board.READY, board.STAGING, board.FINAL_REVIEW, board.HUMAN_REVIEW)
 
 
 def snapshot(gql, max_age=None, path=None, now=time.time, stale_ok=False):

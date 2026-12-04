@@ -111,8 +111,8 @@ def col_of(value):
     return BY_OPT.get(value.get("optionId")) or {"Staging": "Pending"}.get(value.get("name"), value.get("name"))
 WORK2 = "work2"
 FLOW_COLS = {
-    "In Progress", "Auto Review", "Needs Input", "Pending", "Human Review",
-}
+    "In Progress", "Auto Review", "Needs Input", "Pending", "Final Review", "Human Review",
+}  # Final Review: tangentswarm #191 (no fixed option id here: matched by its name)
 DEFERRED = "Deferred"
 PENDING_LABELS = {"needs-input", "needs-decision"}
 LOCK = os.path.expanduser("~/.cache/active-gate.lock")
@@ -570,7 +570,8 @@ def main(argv):
     if promote:
         print(f"promote-missing {datetime.now(ET):%-I:%M %p} ET: open swarm-assigned issues with a link")
         # Swarm-assigned = the card is in Active or a later column; plus Backlog issues (below).
-        assigned_cols = {"Active", "In Progress", "Auto Review", "Needs Input", "Ready", "Pending", "Human Review"}
+        assigned_cols = {"Active", "In Progress", "Auto Review", "Needs Input", "Ready", "Pending", "Final Review",
+                         "Human Review"}
         want = set()
         on_board = {}
         pr_board = pr_board_from_items(items)

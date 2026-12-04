@@ -20,10 +20,11 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   open-pr-in-done        an open PR in Done (Done holds merged PRs)
   open-pr-in-canceled    an open PR in Canceled (Canceled holds closed PRs)
   not-draft              a ready PR in In Progress, Needs Input or Parked (draft PRs only)
-  draft                  a draft PR in Auto Review, Ready, Staging or Human Review
+  draft                  a draft PR in Auto Review, Ready, Staging, Final Review or Human Review
   no-live-claude         an In Progress PR with no live Claude in a worktree on its branch
                          (not one that waits for a Claude: unstarted or a queued revive, #101)
   human-review-over-two  more than two PRs in Human Review
+  final-review-over-two  more than two PRs in Final Review (tangentswarm #191)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -74,10 +75,10 @@ WORK2 = 'work2'
 
 ISSUE_COLS = (board.INBOX, board.DISCUSS, board.TRIAGE, board.BACKLOG, board.ACTIVE)
 FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT, board.READY, board.STAGING,
-             board.HUMAN_REVIEW)
+             board.FINAL_REVIEW, board.HUMAN_REVIEW)
 PR_COLS = FLOW_COLS + (board.DONE, board.CANCELED, board.PARKED)
 DRAFT_COLS = (board.IN_PROGRESS, board.NEEDS_INPUT, board.PARKED)
-READY_COLS = (board.AUTO_REVIEW, board.READY, board.STAGING, board.HUMAN_REVIEW)
+READY_COLS = (board.AUTO_REVIEW, board.READY, board.STAGING, board.FINAL_REVIEW, board.HUMAN_REVIEW)
 HR_MAX = 2
 DEFERRED = 'Deferred'  # #82: a valid holding column of Project 4 (no option id in the config)
 
@@ -101,6 +102,7 @@ RULES = {
     'draft': 'Auto Review holds pull requests that are marked ready; a draft does not go past In Progress.',
     'no-live-claude': 'In Progress holds draft pull requests that a worker works on now.',
     'human-review-over-two': 'Human Review holds never more than two pull requests.',
+    'final-review-over-two': 'Final Review holds never more than two pull requests.',
     'active-work2': 'Active holds only issues without the work2 label.',
     'active-pr-count': 'An Active issue has exactly one open linked pull request in a flow column.',
     'flow-pr-active-count': 'A pull request in a flow column belongs to exactly one Active issue.',
@@ -311,16 +313,18 @@ def _claude_rules(cards, claudes, hold_prs):
 
 
 def _hr_rule(cards):
+    """Human Review and Final Review (tangentswarm #191: separate slots, the same cap) each
+    hold never more than HR_MAX pull requests."""
     out = []
-    by_board = {}
-    for c in cards:
-        if c['kind'] == 'pr' and c['col'] == board.HUMAN_REVIEW:
-            by_board.setdefault(c['board'], []).append(c)
-    for b, cs in sorted(by_board.items()):
-        if len(cs) > HR_MAX:
-            names = ', '.join(f"{c['repo']}#{c['n']}" for c in sorted(cs, key=lambda c: (c['repo'], c['n'])))
-            out.append(finding('human-review-over-two', f"Human Review of project {b} holds {len(cs)} PRs: {names}",
-                               board_no=b))
+    for col, rule in ((board.HUMAN_REVIEW, 'human-review-over-two'), (board.FINAL_REVIEW, 'final-review-over-two')):
+        by_board = {}
+        for c in cards:
+            if c['kind'] == 'pr' and c['col'] == col:
+                by_board.setdefault(c['board'], []).append(c)
+        for b, cs in sorted(by_board.items()):
+            if len(cs) > HR_MAX:
+                names = ', '.join(f"{c['repo']}#{c['n']}" for c in sorted(cs, key=lambda c: (c['repo'], c['n'])))
+                out.append(finding(rule, f"{col} of project {b} holds {len(cs)} PRs: {names}", board_no=b))
     return out
 
 

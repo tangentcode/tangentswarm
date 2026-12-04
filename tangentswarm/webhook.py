@@ -385,17 +385,18 @@ def project_move(p):
     if login(p.get('sender')) != MICHAL:
         return [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     node = item.get('content_node_id')
-    if frm == board.HUMAN_REVIEW and to == board.IN_PROGRESS:
-        # tangentswarm #135: the refill first (as for a merge, #67/#116), then the slow relay
-        return [Action('cascade', 0, 'Human Review has a free slot', dict(board=b.number, freed=True)),
-                Action('reject', 0, 'Michal sent the PR back from Human Review', dict(node=node, board=b.number))]
+    if frm in board.REVIEW_COLS and to == board.IN_PROGRESS:
+        # tangentswarm #135: the refill first (as for a merge, #67/#116), then the slow relay.
+        # tangentswarm #191: the manager agent sends a change back from Final Review the same way.
+        return [Action('cascade', 0, f'{frm} has a free slot', dict(board=b.number, freed=True)),
+                Action('reject', 0, f'the PR was sent back from {frm}', dict(node=node, board=b.number, frm=frm))]
     if frm == board.NEEDS_INPUT and to == board.IN_PROGRESS:
         return [Action('answered', 0, 'Michal answered the question', dict(node=node, board=b.number))]
-    # tangentswarm #144: a card that leaves Human Review, Staging or Ready (or reaches one of
-    # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
-    fill_cols = (board.HUMAN_REVIEW, board.STAGING, board.READY)
+    # tangentswarm #144: a card that leaves Final Review, Human Review, Staging or Ready (or
+    # reaches one of them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
+    fill_cols = board.REVIEW_COLS + (board.STAGING, board.READY)
     if frm in fill_cols or to in fill_cols or to == board.DONE:
-        return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))]
+        return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm in board.REVIEW_COLS))]
     return [Action('skip', why=f"card moved {frm} -> {to}: his decision")]
 
 
@@ -720,13 +721,15 @@ class Executor:
         if col != board.AUTO_REVIEW:
             self.move(a.pr, item, board.AUTO_REVIEW)
         self.ask_codex(a.pr, head, full, col=col)
-        if col in (board.READY, board.STAGING, board.HUMAN_REVIEW):
+        if col in (board.READY, board.STAGING) + board.REVIEW_COLS:
             self.cascade(f'#{a.pr} left {col} with a new head')
 
     def do_relay(self, a):
         item, col = self.card(a.pr)
         if col in (board.HUMAN_REVIEW, board.NEEDS_INPUT):
             return self.note(f"#{a.pr}: comment while in {col}: waiting for Michal's card move")
+        if col == board.FINAL_REVIEW:  # tangentswarm #191: the manager agent merges or sends it back
+            return self.note(f"#{a.pr}: comment while in {col}: waiting for the manager agent's card move")
         if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING):
             return self.note(f"#{a.pr}: comment while in {col}: no relay")
         text = (f"Coordinator: #{a.pr}: {a.args.get('author')} commented ({a.args.get('url')}): "
@@ -802,11 +805,13 @@ class Executor:
         # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
         cs = self.comments_since_head(n)
         said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs) or '(no comment: see the PR)'
-        ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal sent it back from Human Review: {said} "
+        frm = a.args.get('frm') or board.HUMAN_REVIEW
+        who = 'Michal' if frm == board.HUMAN_REVIEW else 'the manager agent'  # tangentswarm #191
+        ok, note = self.to_worker(n, f"Coordinator: #{n}: {who} sent it back from {frm}: {said} "
                                      f"{self.root_cause()}")
         if not ok:
             return self.wake(n, f"#{n} rejected; no worker could take it ({note})", key=f'reject:{n}')
-        self.note(f"#{n}: Michal's rejection relayed ({note})")
+        self.note(f"#{n}: {who}'s rejection relayed ({note})")
 
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])
@@ -939,7 +944,7 @@ class Executor:
         item, col = self.card(a.pr)
         if item and col != board.CANCELED:
             self.move(a.pr, item, board.CANCELED)
-        if col in (board.HUMAN_REVIEW, board.STAGING) and self.board_ is board.DEFAULT:
+        if col in board.REVIEW_COLS + (board.STAGING,) and self.board_ is board.DEFAULT:
             self.cascade(f"#{a.pr} closed in {col}")  # its slot is free: restock
         if not self.dry:  # a canceled launch must not be started again by the start retry
             from . import slots

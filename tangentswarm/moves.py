@@ -155,7 +155,7 @@ def merge_clock(moved, frm='Staging', to='Human Review', path=None, log=None, no
 
 
 def waits(log=None):
-    """{floor: [seconds from first seen in Ready to Human Review]} from the move log."""
+    """{floor: [seconds from first seen in Ready to Final Review or Human Review]} from the move log."""
     out = {}
     try:
         lines = (log or LOG).read_text().splitlines()
@@ -163,7 +163,7 @@ def waits(log=None):
         return out
     for line in lines:
         f = line.split('\t')
-        if len(f) >= 8 and f[4] == 'Human Review' and f[6]:
+        if len(f) >= 8 and f[4] in ('Human Review', 'Final Review') and f[6]:  # tangentswarm #191
             out.setdefault(f[7], []).append(int(f[6]))
     return out
 

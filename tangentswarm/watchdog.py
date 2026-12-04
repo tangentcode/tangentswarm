@@ -48,7 +48,7 @@ SNAP_AGE = int(os.environ.get('SWARM_WATCH_SNAP_AGE', '120'))
 CODEX = 'chatgpt-codex-connector'
 LIMIT_RE = re.compile(r'usage limits?', re.I)
 ISSUE_SWEEP_COLS = (board.ACTIVE, board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING,
-                    board.HUMAN_REVIEW)
+                    board.FINAL_REVIEW, board.HUMAN_REVIEW)
 
 
 def say(line):
@@ -313,7 +313,7 @@ class Watchdog:
         for it, c in boardcache.open_prs(snap):
             cols.setdefault(boardcache.col(it), []).append(c['number'])
         left = {n: why for n, _, why in (getattr(self.promoter, 'left', None) or [])}
-        text, self.stall_since = promote_stall(len(cols.get(board.HUMAN_REVIEW, [])),
+        text, self.stall_since = promote_stall(len(board.in_review(cols)),  # tangentswarm #191: both review columns
                                                cols.get(board.STAGING, []), left, self.stall_since, now)
         if not text:
             return []

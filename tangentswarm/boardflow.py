@@ -5,9 +5,10 @@
                 cleanly (GitHub mergeable), Codex clean on the exact head, CI green on the
                 head, no open question for Michal. A pass posts the MinBot pass comment and
                 moves the card to Ready, then promote() runs.
-  promote       Ready -> Human Review while Human Review holds fewer than HR_TARGET, in the
+  promote       Ready -> the PR's review column while it holds fewer than HR_TARGET, in the
                 shared pick order (board.pick_key). There is no Staging step: the repo has no
-                staging site, and MethBot takes PRs out of Human Review and merges them.
+                staging site. tangentswarm #191: Final Review (MethBot, the manager agent,
+                merges) or, for the human-review label, Human Review (the human merges).
 
 Run as `swarm-advance --minbot N --repo OWNER/NAME` and `swarm-advance --promote-board N`
 (queued by swarm-webhook), under the serial lock.
@@ -22,21 +23,28 @@ def _say(adv, line):
 
 
 def promote(adv, b):
-    """Move Ready PRs to Human Review in pick order while it holds fewer than HR_TARGET.
-    Returns the moved PR numbers."""
+    """Move Ready PRs to their review column in pick order while it holds fewer than
+    HR_TARGET. tangentswarm #191: Final Review, where the manager agent (MethBot on Project 6)
+    approves and merges, or Human Review for a PR with the human-review label (board.review_col;
+    every PR goes to Human Review on a board with no Final Review option). The two columns
+    have separate slots. Returns the moved PR numbers."""
     if b.staging:
         _say(adv, f"board {b.number} has a staging site: its promote is the cascade's")
         return []
     cols = boards.open_prs(adv.g['gql'], b)
-    hr = len(cols.get(board.HUMAN_REVIEW, []))
+    held = {c: len(cols.get(c, [])) for c in board.review_cols(b)}
     # Codex on PR #47: the active fast-track ticket is a Project 4 number; on this board a
     # PR is fast-track by its own labels (or its issues'), never by a matching number
     ready = sorted((p for p in cols.get(board.READY, []) if not p['draft']),
                    key=lambda p: board.pick_key(p, None))
     moved = []
     for p in ready:
-        if hr >= HR_TARGET:
+        if all(n >= HR_TARGET for n in held.values()):
             break
+        to = board.review_col(p, b)
+        if held[to] >= HR_TARGET:
+            _say(adv, f"{p['repo']}#{p['number']} stays in Ready: {to} is full ({HR_TARGET}/{HR_TARGET})")
+            continue
         from . import advance as A
         try:  # the whole MinBot gate again, on a fresh read: anything may have changed since the pass
             why = gate_problem(A.codex_details(adv.g['gql'], p['number'], p['repo']), p['head'], p['repo'])
@@ -46,14 +54,15 @@ def promote(adv, b):
             _say(adv, f"{p['repo']}#{p['number']} stays in Ready: {why}")
             continue
         if adv.dry:
-            _say(adv, f"would move {p['repo']}#{p['number']} Ready -> Human Review (board {b.number})")
+            _say(adv, f"would move {p['repo']}#{p['number']} Ready -> {to} (board {b.number})")
         else:
-            board.move_card(adv.g, p['item'], board.HUMAN_REVIEW, n=p['number'], b=b)
-            _say(adv, f"{p['repo']}#{p['number']} Ready -> Human Review (board {b.number}, {hr + 1}/{HR_TARGET})")
+            board.move_card(adv.g, p['item'], to, n=p['number'], b=b)
+            _say(adv, f"{p['repo']}#{p['number']} Ready -> {to} (board {b.number}, {held[to] + 1}/{HR_TARGET})")
         moved.append(p['number'])
-        hr += 1
+        held[to] += 1
     if not moved:
-        _say(adv, f"board {b.number}: Human Review {hr}/{HR_TARGET}, Ready {len(ready)}: nothing to promote")
+        counts = ', '.join(f"{c} {n}/{HR_TARGET}" for c, n in held.items())
+        _say(adv, f"board {b.number}: {counts}, Ready {len(ready)}: nothing to promote")
     return moved
 
 

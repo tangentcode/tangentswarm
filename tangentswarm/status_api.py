@@ -315,7 +315,8 @@ def places(b, cards, active=None):
     by = {}
     for c in cards:
         by.setdefault(c['col'] or 'No Status', []).append(c)
-    keys = [k for k in board.COLUMNS if k != board.STAGING or b.staging]
+    keys = [k for k in board.COLUMNS if (k != board.STAGING or b.staging)
+            and (k != board.FINAL_REVIEW or board.has_final_review(b))]  # tangentswarm #191
     keys += sorted(k for k in by if k not in keys)
     out = []
     for k in keys:
@@ -334,6 +335,7 @@ def transitions(b):
     from . import boardflow, flow
     work = (board.AUTO_REVIEW, board.READY) + ((board.STAGING,) if b.staging else ())
     hr = flow.HR_TARGET if b.staging else boardflow.HR_TARGET
+    fr = board.has_final_review(b)  # tangentswarm #191
     ts = [
         _t('new issue', ['(none)'], board.TRIAGE, 'swarm-webhook', 'a new issue gets its card in Triage'),
         _t('issue closed: completed', [board.TRIAGE, board.DISCUSS], board.DONE, 'swarm-webhook',
@@ -370,19 +372,37 @@ def transitions(b):
                f'Staging holds fewer than {flow.STAGING_MIN}: the top Ready PR that stacks cleanly is merged '
                f'into work and gated (never more than {flow.STAGING_MAX})'),
             _t('promote', [board.STAGING], board.HUMAN_REVIEW, 'pending-promote',
-               f'Human Review holds fewer than {hr}: the top Staging PR (board.pick_key)'),
+               f'Human Review holds fewer than {hr}: the top Staging PR (board.pick_key)'
+               + (f' with the {board.HUMAN_REVIEW_LABEL} label' if fr else '')),
         ]
+        if fr:
+            ts.append(_t('promote', [board.STAGING], board.FINAL_REVIEW, 'swarm-promoted',
+                         f'Final Review holds fewer than {hr}: the top Staging PR without the '
+                         f'{board.HUMAN_REVIEW_LABEL} label (board.pick_key)'))
     else:
         ts.append(_t('promote', [board.READY], board.HUMAN_REVIEW, 'swarm-advance --promote-board',
-                     f'Human Review holds fewer than {hr}: the top Ready PR, after the MinBot gate again'))
+                     f'Human Review holds fewer than {hr}: the top Ready PR'
+                     + (f' with the {board.HUMAN_REVIEW_LABEL} label' if fr else '') + ', after the MinBot gate again'))
+        if fr:
+            ts.append(_t('promote', [board.READY], board.FINAL_REVIEW, 'swarm-advance --promote-board',
+                         f'Final Review holds fewer than {hr}: the top Ready PR without the '
+                         f'{board.HUMAN_REVIEW_LABEL} label, after the MinBot gate again'))
     ts += [
         _t('reject', [board.HUMAN_REVIEW], board.IN_PROGRESS, 'human',
            "a human sends the PR back; swarm-webhook relays the comments since the head", True),
         _t('merged', [board.HUMAN_REVIEW], board.DONE, 'swarm-webhook',
            'the PR is merged: card Done, its issues closed, the worker parked'),
-        _t('closed', ['(any)'], board.CANCELED, 'swarm-webhook', 'the PR is closed without a merge'),
     ]
-    limits = {board.HUMAN_REVIEW: {'target': hr}}
+    if fr:  # tangentswarm #191: the manager agent of the board approves and merges
+        ts += [
+            _t('reject', [board.FINAL_REVIEW], board.IN_PROGRESS, 'manager agent',
+               "the manager agent sends the PR back; swarm-webhook relays the comments since the head"),
+            _t('merged', [board.FINAL_REVIEW], board.DONE, 'manager agent / swarm-webhook',
+               'the manager agent approves and merges the PR once tests and CI pass, Codex is clean and it '
+               'merges cleanly: card Done, its issues closed, the worker parked'),
+        ]
+    ts.append(_t('closed', ['(any)'], board.CANCELED, 'swarm-webhook', 'the PR is closed without a merge'))
+    limits = {c: {'target': hr} for c in board.review_cols(b)}
     if b.staging:
         limits[board.STAGING] = {'target': flow.STAGING_TARGET, 'min': flow.STAGING_MIN, 'max': flow.STAGING_MAX}
     return {'board': b.number, 'transitions': ts, 'limits': limits}

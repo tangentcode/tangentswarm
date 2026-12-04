@@ -79,7 +79,7 @@ CODEX = 'chatgpt-codex-connector'
 PRIORITY_MILESTONES = {m.strip().lower() for m in
                        os.environ.get('SWARM_PRIORITY_MILESTONES', 'ptw 15').split(',') if m.strip()}
 WORKING_COLS = ('In Progress', 'Auto Review')
-LATER_COLS = ('Pending', 'Human Review', 'Done', 'Canceled')
+LATER_COLS = ('Pending', 'Final Review', 'Human Review', 'Done', 'Canceled')  # tangentswarm #191
 EXTRA_PARKED = {202, 344, 350}
 SHELLS = {'bash', 'sh', 'zsh', 'fish', 'dash'}
 STUCK_MINUTES = 20

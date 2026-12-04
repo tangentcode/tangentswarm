@@ -999,6 +999,16 @@ and the host's MemAvailable. A launch needs 700 MB under MemoryHigh and more tha
 (`tangentswarm.board`): Ready (finished, never merged, gated or checked), Staging (3 to 5
 fully prepared PRs) and Human Review (exactly 2).
 
+**Final Review (tangentswarm #191, methodology #177).** After Staging (after Ready on a board
+with no staging site), a PR goes to Final Review, where the manager agent of the board (minbot
+on Project 4, MethBot on Project 6) approves it and merges it to main, or sends it back to In
+Progress. A PR with the `human-review` label, on the PR or on an issue it closes, goes to
+Human Review instead, and only the human merges it. swarm-label-sync copies the label from the
+issue onto the PR, as it copies `fast-track`. The two columns have separate slots, 2 each
+(`board.review_col`, `fill.plan`). The route starts when the board config has the
+`"Final Review"` option id (see `config.example.toml`). Until then, every PR goes to Human
+Review, as before. Below, "Human Review" means the review column of the PR.
+
 ```sh
 swarm-flow step [--dry-run]   # one step under the serial lock (exit 75 = busy)
 swarm-flow event NAME < JSON  # from the GitHub hook: steps only on a Status change or a merge

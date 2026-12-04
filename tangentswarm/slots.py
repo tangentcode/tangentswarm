@@ -208,7 +208,7 @@ def attach_prs(claudes, prs):
     return claudes
 
 
-DONE_COLS = (board.READY, board.STAGING, board.HUMAN_REVIEW)
+DONE_COLS = (board.READY, board.STAGING, board.FINAL_REVIEW, board.HUMAN_REVIEW)
 
 
 def kinds(claudes, state):
