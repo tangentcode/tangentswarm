@@ -1,0 +1,392 @@
+"""tangentswarm #188: Cursor cloud agents as a second kind of worker. A fast-track ticket with
+no tcode slot starts as a Cursor agent; relays reach it as follow-ups; its PR goes through the
+usual handoff. No network: the Cursor API and gh are fakes."""
+import io
+import json
+import os
+import re
+import subprocess
+import urllib.error
+from pathlib import Path
+
+import pytest
+
+from tangentswarm import board, cursor_api, cursor_workers as CW, launcher as L, slots, spool, stophook
+
+
+class Fake:
+    """A stand-in for cursor_api.Client."""
+    def __init__(self, status='RUNNING', summary='', messages=(), fail=None):
+        self.calls, self.st, self.summary, self.messages, self.fail = [], status, summary, list(messages), fail
+
+    def launch(self, prompt, repository, ref, branch=None, model=None):
+        self.calls.append(('launch', prompt, repository, ref, branch))
+        return {'id': 'bc_1', 'status': 'CREATING', 'target': {'url': 'https://cursor.com/agents?id=bc_1'}}
+
+    def status(self, agent):
+        if self.fail:
+            raise cursor_api.CursorError(self.fail)
+        self.calls.append(('status', agent))
+        return {'id': agent, 'status': self.st, 'summary': self.summary}
+
+    def followup(self, agent, text):
+        if self.fail:
+            raise cursor_api.CursorError(self.fail)
+        self.calls.append(('followup', agent, text))
+        return {'id': agent}
+
+    def conversation(self, agent):
+        return {'messages': [{'type': 'assistant_message', 'text': t} for t in self.messages]}
+
+
+def cloud(pr=601, **kw):
+    rec = dict(agent='bc_1', branch='fix-it', issue=412, status='RUNNING', start_head='a' * 40, sent=0)
+    rec.update(kw)
+    with slots.update() as d:
+        d['cursor'][str(pr)] = rec
+    return rec
+
+
+# -- the client and the key -------------------------------------------------------------
+
+class Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_the_client_sends_a_bearer_key_and_opens_no_pr_of_its_own():
+    seen = []
+
+    def opener(req, timeout):
+        seen.append(req)
+        return Resp(json.dumps({'id': 'bc_9', 'status': 'CREATING'}).encode())
+    c = cursor_api.Client(key='k' * 40, base='https://cursor.test', opener=opener)
+    assert c.launch('do it', 'https://github.com/tangentcode/platform', 'fix-it', branch='fix-it')['id'] == 'bc_9'
+    req = seen[0]
+    assert req.full_url == 'https://cursor.test/v0/agents' and req.get_method() == 'POST'
+    assert req.get_header('Authorization') == 'Bearer ' + 'k' * 40
+    assert json.loads(req.data) == {'prompt': {'text': 'do it'},
+                                    'source': {'repository': 'https://github.com/tangentcode/platform', 'ref': 'fix-it'},
+                                    'target': {'autoCreatePr': False, 'branchName': 'fix-it'}}
+    c.followup('bc_9', 'fix the finding')
+    assert seen[1].full_url.endswith('/v0/agents/bc_9/followup') and json.loads(seen[1].data) == {
+        'prompt': {'text': 'fix the finding'}}
+
+
+def test_an_http_error_is_a_cursor_error_without_the_key():
+    def opener(req, timeout):
+        raise urllib.error.HTTPError(req.full_url, 401, 'no', {}, io.BytesIO(b'bad key'))
+    with pytest.raises(cursor_api.CursorError) as e:
+        cursor_api.Client(key='s3cret' * 8, opener=opener).status('bc_1')
+    assert 'HTTP 401' in str(e.value) and 's3cret' not in str(e.value)
+
+
+def test_no_test_reaches_the_real_api():
+    with pytest.raises(AssertionError, match='real Cursor API'):
+        cursor_api.Client(key='k' * 40).status('bc_1')
+
+
+def test_the_key_comes_from_the_env_or_a_private_file_on_the_host(tmp_path, monkeypatch):
+    assert not cursor_api.key_configured() and not CW.enabled()
+    f = Path(cursor_api.key_file())
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text('key_' + 'a' * 40 + '\n')
+    os.chmod(f, 0o644)
+    assert cursor_api.key_configured()
+    with pytest.raises(cursor_api.CursorError, match='chmod 600'):
+        cursor_api.load_key()
+    os.chmod(f, 0o600)
+    assert cursor_api.load_key() == 'key_' + 'a' * 40
+    monkeypatch.setenv('CURSOR_API_KEY', 'from-env')
+    assert cursor_api.load_key() == 'from-env'
+
+
+def test_no_cursor_key_is_in_the_repository():
+    root = Path(__file__).resolve().parent.parent
+    files = subprocess.run(['git', 'ls-files'], cwd=root, capture_output=True, text=True).stdout.split()
+    for name in files:
+        p = root / name
+        if p.suffix not in ('.py', '.toml', '.md', '.json', '.txt', '.cfg', '.ini', '.sh', '') or not p.is_file():
+            continue
+        text = p.read_text(errors='replace')
+        assert not re.search(r'key_[0-9a-f]{40,}', text), name
+        assert not re.search(r'CURSOR_API_KEY\s*=\s*["\']?\w{20,}', text), name
+
+
+# -- who goes to the cloud --------------------------------------------------------------
+
+def issue(n, labels=(), ft=False):
+    return dict(number=n, title=f'issue {n}', labels=list(labels), ft=ft)
+
+
+def test_only_fast_track_issues_without_a_local_label_go_to_the_cloud():
+    st = slots.load()
+    picks = CW.cloud_picks([issue(1), issue(2, ['fast-track']), issue(3, ['fast-track', 'needs-staging']),
+                            issue(4, ft=True), issue(5, ['fast-track', 'PTW-video'])], st, ok=True, flying=[])
+    assert [i['number'] for i in picks] == [2, 4]
+    assert CW.eligible(issue(3, ['fast-track', 'needs-staging'])) == (False, 'label needs-staging: a local worker only')
+
+
+def test_no_key_means_no_cloud_worker():
+    assert CW.cloud_picks([issue(2, ['fast-track'])], slots.load(), flying=[]) == []
+
+
+def test_cloud_workers_are_capped(monkeypatch):
+    monkeypatch.setattr(CW, 'MAX_AGENTS', 2)
+    cloud(601)
+    cloud(602, status='FINISHED')  # a finished agent holds no cloud slot
+    with slots.update() as d:
+        d['unstarted']['603'] = dict(branch='b', cloud=True)
+    st = slots.load()
+    assert CW.cloud_picks([issue(7, ft=True)], st, ok=True, flying=[]) == []
+    cloud(601, status='FINISHED')
+    assert len(CW.cloud_picks([issue(7, ft=True), issue(8, ft=True)], slots.load(), ok=True, flying=[])) == 1
+    assert CW.cloud_picks([issue(7, ft=True)], slots.load(), ok=True, flying=[{'cloud': True}]) == []
+
+
+def test_the_cascade_starts_a_fast_track_issue_in_the_cloud_when_tcode_is_full(monkeypatch):
+    from test_advance import CascadeGate
+    from tangentswarm import advance as A
+    g = CascadeGate(issues=[(40, board.BACKLOG, {'labels': ['fast-track']}), (41, board.BACKLOG)])
+    out = []
+    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)  # tcode is full
+    monkeypatch.setattr(CW, 'enabled', lambda: True)
+    A.Cascade(g=g, dry_run=False, out=out.append).signal({})
+    reqs = [json.loads(p.read_text()) for p in spool.SPOOL.glob('*.req.json')]
+    assert [(r['op'], r['issue'], r.get('cloud')) for r in reqs] == [('launch', 40, True)]
+    assert any(l.startswith('START_CURSOR n=1 issues=#40') for l in out), out
+    assert slots.claude_load() == 10  # a cloud launch is not a Claude on tcode
+    out.clear()
+    A.Cascade(g=g, dry_run=False, out=out.append).signal({})  # its launch is in flight: not twice
+    assert len(list(spool.SPOOL.glob('*.req.json'))) == 1
+    assert any('no capacity' in l for l in out), out
+
+
+def test_without_a_key_a_full_tcode_still_holds_the_launch(monkeypatch):
+    from test_advance import CascadeGate
+    from tangentswarm import advance as A
+    g = CascadeGate(issues=[(40, board.BACKLOG, {'labels': ['fast-track']})])
+    out = []
+    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)
+    A.Cascade(g=g, dry_run=False, out=out.append).signal({})
+    assert not list(spool.SPOOL.glob('*.req.json'))
+    assert any('no capacity: 10 Claudes run or start' in l for l in out), out
+
+
+def test_a_cloud_start_retry_needs_no_tcode_capacity():
+    from test_advance import CascadeGate
+    from tangentswarm import advance as A
+    out = []
+    left = A.Cascade(g=CascadeGate(), dry_run=False, out=out.append).retry_starts(
+        {'601': dict(branch='fix-it', issue=412, cloud=True), '602': dict(branch='b', issue=413)}, 0)
+    reqs = [json.loads(p.read_text()) for p in spool.SPOOL.glob('*.req.json')]
+    assert [(r['pr'], r.get('cloud')) for r in reqs] == [(601, True)] and left == 0
+    assert out == ['start: queued the cloud worker start of #601 (fix-it)']
+
+
+# -- the launch -------------------------------------------------------------------------
+
+def test_a_cloud_launch_skips_the_tcode_capacity_and_starts_a_cursor_agent(tmp_path, monkeypatch):
+    from test_launcher import Run, gate
+    from tangentswarm import brief
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(slots, 'capacity', lambda **k: pytest.fail('a cloud launch needs no tcode capacity'))
+    started = []
+
+    def start(pr, branch, issue, path):
+        assert slots.load()['unstarted'][str(pr)]['cloud'] is True
+        started.append((pr, branch, issue, path))
+        return 'cloud worker bc_1 started'
+    lz = L.Launcher(g=gate(), run=Run(), git_dir=tmp_path, launch=lambda *a, **k: pytest.fail('no tmux start'),
+                    cloud=start)
+    steps = lz.launch(412, 'Board marks right and wrong', cloud=True)
+    path = tmp_path / 'briefs' / '601.txt'
+    assert started == [(601, 'board-marks-right-wrong', 412, str(path))] and steps[-1] == 'cloud worker bc_1 started'
+    text = path.read_text()
+    assert 'Cursor cloud agent' in text and 'NEEDS-INPUT:' in text and 'report_status' not in text
+
+
+def test_start_launches_the_agent_on_the_pr_branch_and_records_it(tmp_path):
+    brief = tmp_path / 'b.txt'
+    brief.write_text('Task #412: x\n')
+    slots.unstarted_add(601, branch='fix-it', cloud=True)
+    c = Fake()
+    sh = lambda argv: 'ISSUE BODY' if argv[:3] == ['gh', 'issue', 'view'] else 'h' * 40
+    note = CW.start(601, 'fix-it', 412, str(brief), client=c, sh=sh, now=5.0)
+    _, prompt, repo, ref, branch = c.calls[0]
+    assert (repo, ref, branch) == ('https://github.com/tangentcode/platform', 'fix-it', 'fix-it')
+    assert prompt.startswith('Task #412: x') and prompt.endswith('## Issue #412\n\nISSUE BODY')
+    st = slots.load()
+    assert '601' not in st['unstarted']
+    assert st['cursor']['601'] == dict(agent='bc_1', branch='fix-it', issue=412, status='CREATING',
+                                       url='https://cursor.com/agents?id=bc_1', start_head='h' * 40, sent=0, at=5.0)
+    assert note.startswith('cloud worker bc_1 started on fix-it')
+    assert CW.start(601, 'fix-it', 412, str(brief), client=c, sh=sh).endswith('already exists (CREATING)')
+    assert len([x for x in c.calls if x[0] == 'launch']) == 1
+
+
+# -- relays -----------------------------------------------------------------------------
+
+def test_a_revive_of_a_cloud_pr_is_a_follow_up(monkeypatch):
+    cloud(601, status='FINISHED')
+    c = Fake()
+    monkeypatch.setattr(cursor_api, 'Client', lambda: c)
+    monkeypatch.setattr(slots, 'parking', lambda: pytest.fail('no tmux for a cloud worker'))
+    with slots.update() as d:
+        d['queued']['601'] = dict(text='old', at=1.0)
+    out = []
+    assert slots.revive(601, 'Coordinator: #601: codex commented:\nfix it', out=out.append, queue=True) == 0
+    assert c.calls == [('followup', 'bc_1', 'Coordinator: #601: codex commented: fix it')]
+    st = slots.load()
+    assert st['cursor']['601']['status'] == 'RUNNING' and st['cursor']['601']['sent'] == 1
+    assert '601' not in st['queued'] and out == ['#601: follow-up sent to its Cursor agent bc_1']
+    assert slots.tell_worker(601, 'stop the server', out=out.append) is True
+    assert c.calls[-1] == ('followup', 'bc_1', 'stop the server')
+
+
+def test_the_flow_relay_reaches_the_cloud_worker(monkeypatch, tmp_path):
+    """Codex comments and Needs Input answers go through flow.hand_off (webhook.to_worker)."""
+    from tangentswarm import flow
+    cloud(601)
+    c = Fake()
+    monkeypatch.setattr(cursor_api, 'Client', lambda: c)
+    ok, said = flow.Flow(dry_run=False, out=lambda l: None, g={}).hand_off(
+        {'number': 601, 'branch': 'fix-it'}, 'Coordinator: answer: use the new colors', tmp_path / 'r.md')
+    assert ok and said == '#601: follow-up sent to its Cursor agent bc_1'
+    assert c.calls == [('followup', 'bc_1', 'Coordinator: answer: use the new colors')]
+
+
+def test_a_failed_or_ended_agent_is_not_told_and_the_relay_stays_queued(monkeypatch, tmp_path):
+    from tangentswarm import flow
+    cloud(601)
+    monkeypatch.setattr(cursor_api, 'Client', lambda: Fake(fail='HTTP 500'))
+    waiting, said = flow.Flow(dry_run=False, out=lambda l: None, g={}).to_worker(
+        {'number': 601, 'branch': 'fix-it'}, 'fix it', tmp_path / 'r.md')
+    assert waiting and 'HTTP 500' in said and slots.load()['queued']['601']['text'] == 'fix it'
+    cloud(602, status='EXPIRED')
+    ok, note = CW.tell(602, 'x', client=Fake())
+    assert not ok and 'ended (EXPIRED)' in note
+
+
+def test_a_cloud_pr_waits_for_no_claude_until_its_agent_ends():
+    cloud(601)
+    cloud(602, status='FINISHED')
+    cloud(603, status='ERROR')
+    assert slots.waiting() == {601, 602}
+
+
+# -- status and handoff -----------------------------------------------------------------
+
+def test_a_finished_agent_that_pushed_is_handed_off(monkeypatch):
+    cloud(601)
+    handed = []
+    notes = CW.poll(client=Fake(status='FINISHED', summary='done'), hand=lambda b: handed.append(b) or 'handed',
+                    head_of=lambda b: 'b' * 40, now=9.0)
+    assert handed == ['fix-it'] and notes == ['handed']
+    r = slots.load()['cursor']['601']
+    assert r['status'] == 'FINISHED' and r['checked'] == 9.0 and r['last'] == 'handed'
+    assert CW.poll(client=Fake(status='FINISHED'), hand=lambda b: pytest.fail('once')) == []  # not live now
+
+
+def test_a_finished_agent_with_no_new_commit_is_not_handed_off():
+    cloud(601)
+    notes = CW.poll(client=Fake(status='FINISHED'), hand=lambda b: pytest.fail('no push, no handoff'),
+                    head_of=lambda b: 'a' * 40)
+    assert notes == ['#601: the cloud worker finished with no new commit on fix-it: no handoff']
+
+
+def test_a_follow_up_with_no_new_commit_is_handed_off_again():
+    """A Codex finding the agent found already fixed: the head is reviewed again (as with report done)."""
+    cloud(601, sent=1)
+    handed = []
+    CW.poll(client=Fake(status='FINISHED'), hand=lambda b: handed.append(b) or 'handed', head_of=lambda b: 'a' * 40)
+    assert handed == ['fix-it']
+
+
+def test_a_needs_input_line_goes_to_needs_input_not_ready():
+    cloud(601)
+    asked = []
+    msg = 'I stopped here.\n\nNEEDS-INPUT: PR #601 adds badges. Old colors or new ones? I pick new.'
+    CW.poll(client=Fake(status='FINISHED', messages=['hi', msg]), hand=lambda b: pytest.fail('never ready'),
+            ask=lambda b, q: asked.append((b, q)) or 'moved')
+    assert asked == [('fix-it', 'PR #601 adds badges. Old colors or new ones? I pick new.')]
+
+
+def test_an_ended_agent_is_logged_and_a_failed_read_retries(monkeypatch):
+    from tangentswarm import eventdb
+    cloud(601)
+    assert CW.poll(client=Fake(fail='timeout')) == ['cloud #601: status not read: timeout']
+    assert slots.load()['cursor']['601']['status'] == 'RUNNING'
+    assert CW.poll(client=Fake(status='ERROR')) == ['#601: its Cursor agent bc_1 ended with ERROR: NEEDS_WORKER']
+    assert slots.load()['cursor']['601']['status'] == 'ERROR'
+    rows = eventdb.store().rows("source='cursor'")
+    assert [(r['event'], r['action'], r['pr']) for r in rows] == [('cloud', 'ERROR', 601)]
+
+
+def test_a_follow_up_during_a_poll_keeps_the_agent_live():
+    cloud(601)
+
+    class Racing(Fake):
+        def status(self, agent):
+            with slots.update() as d:  # a relay lands while the status read runs
+                d['cursor']['601'].update(sent=1, status='RUNNING')
+            return {'status': 'FINISHED'}
+    CW.poll(client=Racing(), hand=lambda b: 'handed', head_of=lambda b: 'b' * 40)
+    assert slots.load()['cursor']['601']['status'] == 'RUNNING'
+
+
+def test_the_remote_handoff_marks_ready_asks_codex_and_moves_the_card():
+    from test_stophook import G
+    head = 'c' * 40
+    g = G(head, branch='fix-it')
+    calls = []
+    line = stophook.hand_off_remote('fix-it', g=g, sh=calls.append)
+    assert calls == [['gh', 'pr', 'ready', '7', '-R', stophook.REPO],
+                     ['gh', 'pr', 'comment', '7', '-R', stophook.REPO, '--body', '@codex review']]
+    assert g.moves == [('ITEM7', 'Auto Review')] and 'Marked the pull request ready' in line
+
+
+def test_the_remote_handoff_holds_a_conflicting_head():
+    from test_stophook import G
+    g = G('c' * 40, branch='fix-it')
+    full = g['fetch'](7)
+    full['mergeable'] = 'CONFLICTING'
+    calls = []
+    line = stophook.hand_off_remote('fix-it', g=g, sh=calls.append)
+    assert calls == [] and 'does not merge cleanly' in line
+
+
+def test_a_cloud_question_goes_on_the_pr_with_no_worktree(monkeypatch):
+    from test_stophook import G
+    from tangentswarm import questioncard as qc
+    g = G('c' * 40, branch='fix-it')
+    g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
+    monkeypatch.setattr(qc, 'info', lambda g, n, repo: {'title': 't', 'body': 'b', 'mergeable': 'MERGEABLE'})
+    monkeypatch.setattr(qc, 'summarize', lambda *a, **k: None)
+    calls = []
+    line = stophook.needs_input(None, 'fix-it', None, g=g, sh=calls.append, question='Old colors or new?')
+    assert calls[0][-1] == board.OPTION[board.NEEDS_INPUT]
+    assert calls[1][:4] == ['gh', 'pr', 'comment', '7'] and 'Old colors or new?' in calls[1][-1]
+    assert 'the worker stopped with a question' in line
+
+
+def test_the_daemon_polls_at_most_every_poll_interval():
+    from tangentswarm import promoted
+    p = promoted.Promoter.__new__(promoted.Promoter)
+    ran = []
+    p.poll_cursor(now=1000.0, poll=lambda: ran.append(1), thread=False)
+    p.poll_cursor(now=1000.0 + CW.POLL_EVERY - 1, poll=lambda: ran.append(2), thread=False)
+    p.poll_cursor(now=1000.0 + CW.POLL_EVERY, poll=lambda: ran.append(3), thread=False)
+    assert ran == [1, 3]
+
+
+def test_swarm_slots_and_swarm_cursor_show_the_cloud_workers(capsys):
+    cloud(601)
+    out = []
+    slots.report(out=out.append)
+    assert out[-1].startswith('cloud #601 RUNNING   agent bc_1 on fix-it follow-ups 0')
+    assert CW.main([]) == 0 and 'cloud #601' in capsys.readouterr().out
