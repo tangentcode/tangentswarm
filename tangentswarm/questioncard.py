@@ -16,7 +16,7 @@ questions on it ... it should not be a needs input without a lot of clarificatio
 """
 import re
 
-from . import brief
+from . import brief, prbody
 
 SUMMARY_MARK = '<!-- swarm-summary -->'
 INFO_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n)'
@@ -109,8 +109,9 @@ def comment_argv(noun, number, repo, text):
 
 
 def brief_only(pr_body):
-    """True when the PR body says nothing beyond "Fixes #N" lines and the swarm brief."""
-    rest = CLOSES_RE.sub('', brief.strip_brief(pr_body or ''))
+    """True when the PR body says nothing beyond "Fixes #N" lines, the empty PR body template
+    (tangentswarm.prbody: its headings and hints) and the swarm brief."""
+    rest = CLOSES_RE.sub('', prbody.without_template(brief.strip_brief(pr_body or '')))
     return not rest.strip() and SUMMARY_MARK not in (pr_body or '')
 
 
