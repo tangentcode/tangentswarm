@@ -122,8 +122,16 @@ class Fake:
             park=lambda c, out: self.parked.append(c['pane']) or (self.park_why.pop(0) if self.park_why else None),
             exit_claude=lambda c, out: self.exited.append(c['pane']), tell=lambda n, t: self.told.append(t),
             pushed_head=lambda wt: pushed, sleep=lambda s: None, slots_path=self.slots_path,
-            lock=self.lock)
+            lock=self.lock, owner=self.owner)
+        self.owned = []  # tangentswarm #168: the reports to the board's owning bot (swarmbot)
         self.lock_free = True
+
+    def owner(self, text, key, pr=None):
+        """alerts.alert: once per key."""
+        if key in [k for k, _ in self.owned]:
+            return False
+        self.owned.append((key, text))
+        return True
 
     def lock(self, window):
         import contextlib
@@ -236,7 +244,9 @@ def test_a_question_that_only_says_see_the_issue_is_refused():
 
 
 def test_a_failed_post_is_posted_on_retry(monkeypatch, tmp_path):
-    # Codex on PR #54: the move went through, the comment failed; the retry must post it
+    # Codex on PR #54: the move went through, the comment failed; the retry must post it.
+    # tangentswarm #168: one failed comment no longer stops the other, and the failure is
+    # reported once to swarmbot.
     f = Fake(monkeypatch, tmp_path)
     calls = []
 
@@ -245,14 +255,15 @@ def test_a_failed_post_is_posted_on_retry(monkeypatch, tmp_path):
         if len(calls) == 1:
             raise RuntimeError('gh: 502')
     f.reporter.sh = sh
-    with pytest.raises(RuntimeError, match='502'):  # spool.serve turns it into a logged failure
-        f.run('needs-input', question='Which?')
-    assert f.moves == [('ITEM12', board.NEEDS_INPUT)] and 'failed' in rows()[-1]['notes'] + str(rows()[-1].get('action'))
+    res = f.run('needs-input', question='Which?')
+    assert f.moves == [('ITEM12', board.NEEDS_INPUT)]
+    assert [c[1] for c in calls] == ['issue', 'pr'] and '> Which?' in calls[1][-1]
+    assert any('failed: the comment on issue #7: RuntimeError: gh: 502' in l for l in res['lines'])
+    assert len(f.owned) == 1 and 'Posted on #12 instead' in f.owned[0][1] and 'Which?' in f.owned[0][1]
     col = {'v': board.NEEDS_INPUT}
     monkeypatch.setattr(stophook, 'find_pr', lambda g, b, **k: (12, 'ITEM12', col['v'], False, [7]))
     f.run('needs-input', question='Which?')
-    assert len(calls) == 3 and '> Which?' in calls[1][-1]
-    assert [c[1] for c in calls] == ['issue', 'issue', 'pr']
+    assert [c[1] for c in calls] == ['issue', 'pr', 'issue']  # the retry posts the issue only
     calls.clear()  # tangentswarm #156: a failed PR post after the issue post retries the PR only
     fail = {'pr'}
 
@@ -262,18 +273,62 @@ def test_a_failed_post_is_posted_on_retry(monkeypatch, tmp_path):
             fail.discard(argv[1])
             raise RuntimeError('gh: 502')
     f.reporter.sh = sh2
-    with pytest.raises(RuntimeError, match='502'):
-        f.run('needs-input', question='Which port: 80 or 8080?')
+    f.run('needs-input', question='Which port: 80 or 8080?')
     f.run('needs-input', question='Which port: 80 or 8080?')
     assert [c[1] for c in calls] == ['issue', 'pr', 'pr']
 
 
-def test_a_card_in_another_column_is_left_alone(monkeypatch, tmp_path):
+def test_a_failed_pr_post_falls_back_to_the_issue_and_still_moves_the_card(monkeypatch, tmp_path):
+    """tangentswarm #168: GitHub refuses the PR comment; the question is on the issue, the
+    card is in Needs Input, swarmbot is told once, and the Claude is still closed."""
+    f = Fake(monkeypatch, tmp_path)
+    calls = []
+
+    def sh(argv):
+        calls.append(argv)
+        if argv[1] == 'pr' and argv[2] == 'comment':
+            raise RuntimeError('gh: GraphQL: Resource not accessible')
+    f.reporter.sh = sh
+    res = f.run('needs-input', question='Which port: 80 or 8080?')
+    assert f.moves == [('ITEM12', board.NEEDS_INPUT)]
+    assert [c[1:3] for c in calls if c[2] == 'comment'] == [['issue', 'comment'], ['pr', 'comment']]
+    assert any('moved the card to Needs Input and posted the question on issue #7' in l for l in res['lines'])
+    assert len(f.owned) == 1 and 'the comment on #12' in f.owned[0][1] and 'Posted on issue #7 instead' in f.owned[0][1]
+    assert 'The card is in Needs Input' in f.owned[0][1]
+    assert f.exited  # the ask went through: the Claude is closed and resumed with the answer
+    f.run('needs-input', question='Which port: 80 or 8080?')  # the PR comment is retried; no second report
+    assert len(f.owned) == 1
+
+
+def test_a_failed_move_still_posts_and_is_reported(monkeypatch, tmp_path):
+    f = Fake(monkeypatch, tmp_path)
+
+    def broken(*a, **k):
+        raise RuntimeError('gql: 502')
+    monkeypatch.setattr(stophook, 'move_card', broken)
+    res = f.run('needs-input', question='Which?')
+    assert len([c for c in f.sh if c[2] == 'comment']) == 2
+    assert any('the card was NOT moved; posted the question' in l for l in res['lines'])
+    assert len(f.owned) == 1 and 'the move to Needs Input' in f.owned[0][1] and 'still in In Progress' in f.owned[0][1]
+
+
+def test_a_question_from_a_card_in_ready_moves_it_to_needs_input(monkeypatch, tmp_path):
+    """tangentswarm #168: platform #643 asked from Ready (a speculative copy); the card must
+    go to Needs Input, or the swarm keeps moving it."""
     f = Fake(monkeypatch, tmp_path, col=board.READY)
+    res = f.run('needs-input', question='Which?')
+    assert f.moves == [('ITEM12', board.NEEDS_INPUT)]
+    assert any('moved the card to Needs Input' in l for l in res['lines']) and f.owned == []
+
+
+def test_a_card_in_another_column_is_left_alone(monkeypatch, tmp_path):
+    f = Fake(monkeypatch, tmp_path, col=board.HUMAN_REVIEW)
     for state, kw in (('needs-input', {'question': 'Which?'}), ('blocked', {'message': 'x'})):
         res = f.run(state, **kw)
-        assert any('in Ready: not moved, not posted' in l for l in res['lines'])
+        assert any('in Human Review: not moved, not posted' in l for l in res['lines'])
     assert f.moves == [] and f.sh == [] and f.exited == []
+    # tangentswarm #168: never silent: swarmbot gets each one once
+    assert len(f.owned) == 2 and 'Which?' in f.owned[0][1]
 
 
 def test_the_rework_slot_is_kept_until_the_claude_is_closed(monkeypatch, tmp_path):

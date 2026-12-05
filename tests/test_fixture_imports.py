@@ -11,9 +11,6 @@ TESTS = pathlib.Path(__file__).parent
 # The neighbors of the same class that were there before #154. Each one is an import line
 # that must name a fixture. Move one to conftest.py, then take it off this list.
 KNOWN = {
-    ('test_needsinput', 'test_stophook', 'wt'),
-    ('test_spool', 'test_stophook', 'wt'),
-    ('test_worker_mcp', 'test_stophook', 'wt'),
     ('test_one_claude', 'test_slots', 'wt'),
     ('test_one_claude', 'test_worktrees', 'claude_bin'),
     ('test_one_claude', 'test_worktrees', 'w'),

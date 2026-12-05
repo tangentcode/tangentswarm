@@ -87,19 +87,33 @@ def find_pane(pr, list_panes=None):
     return None
 
 
-def deliver(pr, text, find=find_pane, tell=None):
-    """Send the relay if the PR's Claude has an empty prompt. Returns 'sent' or 'held: why'."""
+def clear_pane_input(pane):
+    """Ctrl-E, Ctrl-U: clear the typed line of pane's input (slots.clear_input, without a Host)."""
+    from . import tmux
+    tmux.send_keys(pane, 'C-e', enter=False)
+    tmux.send_keys(pane, 'C-u', enter=False)
+
+
+def deliver(pr, text, find=find_pane, tell=None, clear=None):
+    """Send the relay if the PR's Claude has an empty prompt. Returns 'sent' or 'held: why'.
+    tangentswarm #168: a prompt that is not empty is cleared once and the relay tried again;
+    refused again, the worker is marked stuck and swarmbot told once (slots.clear_and_retry).
+    clear(pane): the clear (tests; with an injected tell and no clear, nothing is cleared)."""
     if tell is None:
         from .agents import tell_agent as tell
+        clear = clear or clear_pane_input
     pane = find(pr)
     if pane is None:
         return 'held: no live Claude pane'
-    from . import eventdb
+    from . import eventdb, slots
     try:
-        tell(pane, text.strip())
+        why = slots.clear_and_retry(pr.get('number'), pane, pane, slots.tell_attempt(tell, pane, text.strip()),
+                                    lambda: (clear or (lambda p: None))(pane), out=lambda s: None)
     except Exception as e:  # AgentNotReady and tmux errors: keep the file for the retry
-        eventdb.log_event('tell', source='relay', action='held', pr=pr.get('number'), actor=pane, error=str(e)[:300])
-        return f'held: {e}'
+        why = str(e)
+    if why:
+        eventdb.log_event('tell', source='relay', action='held', pr=pr.get('number'), actor=pane, error=str(why)[:300])
+        return f'held: {why}'
     eventdb.log_event('tell', source='relay', action='sent', pr=pr.get('number'), actor=pane,
                       notes=[text.strip()[:600]])  # tangentswarm #32
     return 'sent'

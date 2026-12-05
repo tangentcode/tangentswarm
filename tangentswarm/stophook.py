@@ -19,8 +19,10 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
   1. The worktree is clean (tracked files) and its HEAD is the pushed branch head
      (git ls-remote). Else: nothing (the Claude has not finished).
   2. Once per branch head: the same head on a later Stop does nothing.
-  3. The open PR of the branch, from the board snapshot (column by option id). Only a card
-     in In Progress or Auto Review is handled.
+  3. The open PR of the worktree, from the board snapshot (column by option id): the PR the
+     swarm assigned to it, else the one its folder is named after, else the branch
+     (tangentswarm #168). A worktree on another branch (a speculative -vN copy) is never
+     handed off as the PR. Only a card in In Progress or Auto Review is handled.
   4. Codex findings open AND Codex already reviewed this exact head: nothing (mn-workflow
      relays them). Findings from an older head, with a new push Codex has not reviewed: the
      handoff goes on, so Codex reviews the fix (MethBot 2026-11-15: #518, #524, #525 sat
@@ -137,17 +139,95 @@ def pushed_head(cwd):
     return branch, head
 
 
-def find_pr(g, branch, max_age=None, issues=False):
-    """(number, item id, column, draft[, closed issue numbers]) of the open platform PR whose
-    head branch is branch."""
+WORKTREE_PREFIXES = ('platform.', 'tangentswarm.', 'methodology.')
+
+
+def branch_slug(branch):
+    """A branch as a worktree folder or window names it: '/' becomes '-' (swarm_parking.branch_slug)."""
+    return (branch or '').replace('/', '-')
+
+
+def folder_slug(cwd):
+    """The branch slug in a worker worktree's folder name: ~/ver/platform.<slug> (or
+    tangentswarm.<slug>, methodology.<slug>), else None. The swarm names the folder after the
+    PR's branch when it makes the worktree, and the folder never changes, also when the
+    worker checks out a speculative copy such as <slug>-v38 (tangentswarm #168)."""
+    name = Path(str(cwd or '')).name
+    return next((name[len(p):] for p in WORKTREE_PREFIXES if name.startswith(p) and len(name) > len(p)), None)
+
+
+def read_registry():
+    """swarm_parking's registry rows (window, worktree, branch, pr, ...)."""
+    from . import slots
+    return slots.parking().read_registry()
+
+
+def assigned_prs(cwd, slots_path=None, registry=None):
+    """The PR numbers the swarm recorded for the worktree cwd (tangentswarm #168): its rework
+    and parked entries in slots.json, then swarm_parking's registry rows. Newest kind first;
+    no number twice. Never raises: a missing or broken record gives nothing."""
+    from . import slots
+    wt, out = str(cwd), []
+    try:
+        st = slots.load(slots_path)
+        for kind in ('rework', 'parked'):
+            out += [k for k, r in st[kind].items() if (r or {}).get('worktree') == wt]
+    except Exception:
+        pass
+    try:
+        rows = (registry or read_registry)()
+        out += [r.get('pr') for r in rows if r.get('worktree') == wt]
+    except Exception:
+        pass
+    seen_, nums = set(), []
+    for k in out:
+        if str(k or '').isdigit() and int(k) not in seen_:
+            seen_.add(int(k))
+            nums.append(int(k))
+    return nums
+
+
+def pr_matchers(cwd=None, branch=None, assigned=None):
+    """[(how, test(number, head branch))] in the order find_pr tries them. With cwd
+    (tangentswarm #168): the PR the swarm assigned to the worktree, then the PR whose branch
+    the worktree folder is named after, then the checked-out branch. Never a suffix strip:
+    a worker on a -vN copy is found by its worktree, not by guessing at its branch name."""
+    out = []
+    if cwd is not None:
+        for n in (assigned_prs(cwd) if assigned is None else assigned):
+            out.append((f'assigned #{n}', lambda num, b, n=int(n): num == n))
+        slug = folder_slug(cwd)
+        if slug:
+            out.append((f'folder {Path(str(cwd)).name}', lambda num, b, s=slug: branch_slug(b) == s))
+    if branch:
+        out.append((f'branch {branch}', lambda num, b, br=branch: b == br))
+    return out
+
+
+def find_pr(g, branch=None, max_age=None, issues=False, cwd=None, assigned=None):
+    """(number, item id, column, draft[, closed issue numbers]) of the open platform PR of a
+    worker: with cwd, the PR of that worktree (pr_matchers: the assigned PR, the folder name,
+    then the branch; tangentswarm #168), else the PR whose head branch is branch."""
     from . import boardcache
+    tests = pr_matchers(cwd, branch, assigned)
+    if not tests:
+        return None
     for age in ((max_age,) if max_age is not None else (None, 0)):  # a stale snapshot: read once more
         snap = boardcache.snapshot(g['gql'], max_age=age)
-        for it, c in boardcache.open_prs(snap):
-            if c.get('headRefName') == branch:
-                row = (c['number'], it['id'], boardcache.col(it), bool(c.get('isDraft')))
-                return row + ([i['number'] for i in boardcache.closes(c)],) if issues else row
+        prs = list(boardcache.open_prs(snap))
+        for _, test in tests:
+            for it, c in prs:
+                if test(c.get('number'), c.get('headRefName') or ''):
+                    row = (c['number'], it['id'], boardcache.col(it), bool(c.get('isDraft')))
+                    return row + ([i['number'] for i in boardcache.closes(c)],) if issues else row
     return None
+
+
+def pr_branch_of(g, n):
+    """The head branch of open PR n on the board snapshot, or None."""
+    from . import boardcache
+    snap = boardcache.snapshot(g['gql'])
+    return next((c.get('headRefName') for _, c in boardcache.open_prs(snap) if c.get('number') == n), None)
 
 
 def merges_onto_main(cwd, head):
@@ -200,6 +280,12 @@ def last_question(transcript):
     return None
 
 
+# The columns a question for Michal moves to Needs Input. Ready too (tangentswarm #168: platform
+# #643's worker asked from a speculative copy while its card was in Ready; the card stayed there
+# and the swarm kept moving it). Human Review and later are left alone.
+ASK_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY)
+
+
 def move_card(g, item, col, sh, n=None):
     board.move_card(g, item, col, sh, n=n)
 
@@ -220,7 +306,7 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
         return None
     key = f"q:{branch}:{hashlib.sha1(q.encode()).hexdigest()[:12]}"
     g = g if g is not None else hr_gate()
-    found = find_pr(g, branch, issues=True)
+    found = find_pr(g, branch, issues=True, cwd=cwd)  # tangentswarm #168: a -vN copy still finds its PR
     if not found:
         return None
     n, item, col, _, issues = found
@@ -229,7 +315,7 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     if not todo:
         return say(f"{branch}: the question was already handed to Michal: no handoff", out)
     partial = len(todo) < len(every)  # a retry: the move and one post went through before
-    if col not in (board.IN_PROGRESS, board.AUTO_REVIEW) and not (col == board.NEEDS_INPUT and partial):
+    if col not in ASK_COLS and not (col == board.NEEDS_INPUT and partial):
         return say(f"#{n}: the Claude asks a question, but the card is in {col}: not moved", out)
     where = ' and '.join(f"{'issue ' if noun == 'issue' else ''}#{num}" for noun, num, _ in todo)
     if not dry:
@@ -324,10 +410,15 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
         return None
     mark_seen = (lambda k: None) if dry else _mark_seen  # a dry run records nothing
     g = g if g is not None else hr_gate()
-    found = find_pr(g, branch)
+    found = find_pr(g, branch, cwd=cwd)
     if not found:
-        return say(f"{branch} head {head[:7]} pushed, but no open PR on the board has this branch", out)
+        return say(f"{branch} head {head[:7]} pushed, but no open PR on the board has this branch "
+                   f"or this worktree ({cwd.name})", out)
     n, item, col, _ = found
+    pr_branch = pr_branch_of(g, n)
+    if pr_branch and pr_branch != branch:  # tangentswarm #168: a -vN copy is never handed off as the PR
+        mark_seen(key)
+        return say(f"#{n}: the worktree is on {branch}, not the PR branch {pr_branch}: no handoff", out)
     from . import agent_report
     if agent_report.pending_input(n):  # tangentswarm #53: the report goes first; not marked seen
         return say(f"#{n} head {head[:7]} pushed, but its worker reported needs-input or blocked and the "

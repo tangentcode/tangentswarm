@@ -39,6 +39,7 @@ import hashlib
 import json
 import re
 import time
+from pathlib import Path
 
 from . import questioncard
 
@@ -187,8 +188,9 @@ class Reporter:
 
     def __init__(self, g=None, sh=None, resolve=None, running=None, handoff=None, park=None, exit_claude=None,
                  tell=None, pushed_head=None, sleep=time.sleep, clock=time.monotonic, close_wait=CLOSE_WAIT,
-                 slots_path=None, lock=None, merges=None):
+                 slots_path=None, lock=None, merges=None, owner=None):
         self._g, self.sh = g, sh
+        self._owner = owner
         self._merges = merges
         self._resolve, self._running, self._handoff = resolve, running, handoff
         self._park, self._exit, self._tell, self._pushed = park, exit_claude, tell, pushed_head
@@ -217,7 +219,7 @@ class Reporter:
             return self._resolve(pr)
         from . import slots
         sp = slots.parking()
-        window, wt, branch, _ = sp.resolve(slots.make_host(sp), str(pr))
+        window, wt, branch, _ = slots.resolve(sp, slots.make_host(sp), pr)  # tangentswarm #168
         return window, str(wt), branch
 
     def claude(self, wt):
@@ -258,18 +260,22 @@ class Reporter:
             raise ReportError(f"#{rep['pr']} belongs to window {window}, not {rep['window']}: report refused")
         return wt, branch
 
-    def card(self, branch):
+    def card(self, branch, wt=None):
+        """The board row of the PR of worktree wt (tangentswarm #168: by the worktree, also when
+        it is on a speculative -vN copy), else of branch."""
         from . import stophook
-        found = stophook.find_pr(self.g, branch, issues=True)
+        found = stophook.find_pr(self.g, branch, issues=True, cwd=wt)
         if not found:
-            raise ReportError(f"no open PR on the board has branch {branch}")
+            raise ReportError(f"no open PR on the board has branch {branch}"
+                              + (f" or worktree {Path(str(wt)).name}" if wt else ''))
         return found
 
     def run(self, rep):
         wt, branch = self.identify(rep)
-        n, item, col, _, issues = self.card(branch)
+        n, item, col, _, issues = self.card(branch, wt)
         if n != rep['pr']:
-            raise ReportError(f"branch {branch} is PR #{n}, not #{rep['pr']}: report refused")
+            raise ReportError(f"worktree {Path(str(wt)).name} (branch {branch}) is PR #{n}, not #{rep['pr']}: "
+                              "report refused")
         getattr(self, 'do_' + rep['state'].replace('-', '_'))(rep, wt, branch, item, col, issues)
         return self.lines
 
@@ -289,35 +295,91 @@ class Reporter:
         """Post text on the PR and on its first issue, once each (keyed by its hash, never by
         the card column: Codex on PR #54), and move the card to Needs Input unless it is there
         already. The comment stands on its own and a brief-only PR body gets a summary first
-        (tangentswarm #156). Returns False when the card is in another column (nothing done)."""
+        (tangentswarm #156).
+
+        tangentswarm #168: a question never silently disappears. The card moves first (from
+        Ready too: stophook.ASK_COLS). A comment that fails does not stop the others: when
+        the PR comment fails, the issue comment still carries the question. Any failure, and a
+        card in a column the swarm does not move from, is reported once to the board's owning
+        bot (swarmbot) with the question. The move does not depend on the comments: a report of a
+        question that is already posted still moves a card that is in an ask column (Codex on
+        #171: a failed move is retried). Returns False when nothing was moved or posted."""
         from . import board, questioncard as qc, stophook
         n = rep['pr']
         key = f"{kind[0]}:{branch}:{hashlib.sha1(text.encode()).hexdigest()[:12]}"
+        failed = []
         with stophook.branch_lock(wt):  # the Stop hook's own question path holds it too
-            col = self.card(branch)[2]  # under the lock: the Stop hook may have moved it
+            col = self.card(branch, wt)[2]  # under the lock: the Stop hook may have moved it
             todo = [t for t in qc.targets(n, issues) if not stophook.seen(key + t[2])]
-            if not todo:
+            if not todo and col not in stophook.ASK_COLS:
                 self.say(f"#{n}: this {kind} was already posted")
                 return True
-            if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT):
+            if col not in stophook.ASK_COLS + (board.NEEDS_INPUT,):
                 self.say(f"#{n} reported {rep['state']}, but its card is in {col}: not moved, not posted")
+                self.tell_owner(n, key, f"#{n} reported {rep['state']} while its card is in {col}; the swarm does "
+                                        f"not move it from there, so the {kind} is not on the ticket: {text}")
                 return False
             moved = col != board.NEEDS_INPUT
             if moved:
-                stophook.move_card(self.g, item, board.NEEDS_INPUT, self.run_sh)
-            pr = qc.info(self.g, n, stophook.REPO)
+                try:
+                    stophook.move_card(self.g, item, board.NEEDS_INPUT, self.run_sh)
+                except Exception as e:
+                    moved = False
+                    failed.append(f"the move to Needs Input: {type(e).__name__}: {str(e)[:160]}")
+            if not todo:  # Codex on #171: the comments went out before, but the move failed then
+                self.say(f"#{n}: this {kind} was already posted; " + ('moved the card to Needs Input now'
+                                                                      if moved else 'the card was NOT moved'))
+                if failed:
+                    self.tell_owner(n, key + ':move', f"#{n} {rep['state']}: the {kind} is posted, but "
+                                    + '; '.join(failed) + f". The card is still in {col}. The {kind}: {text}")
+                return True
+            try:
+                pr = qc.info(self.g, n, stophook.REPO)
+            except Exception as e:  # the comment still goes out, with less context
+                pr = {}
+                failed.append(f"the PR details: {type(e).__name__}: {str(e)[:160]}")
             self.summarize(n, pr, issues, kind)
-            _, head = self.pushed_head(wt)
-            conflict = qc.conflicts(pr, wt, head, self._merges or stophook.merges_onto_main)
+            try:
+                _, head = self.pushed_head(wt)
+                conflict = qc.conflicts(pr, wt, head, self._merges or stophook.merges_onto_main)
+            except Exception:
+                conflict = None
             body = qc.body(mark, n, text, pr, issues, conflict, kind, how='reported with report_status')
+            posted = []
             for noun, number, suffix in todo:
-                self.run_sh(qc.comment_argv(noun, number, stophook.REPO, body))
+                try:
+                    self.run_sh(qc.comment_argv(noun, number, stophook.REPO, body))
+                except Exception as e:
+                    failed.append(f"the comment on {'issue ' if noun == 'issue' else ''}#{number}: "
+                                  f"{type(e).__name__}: {str(e)[:160]}")
+                    continue
                 stophook._mark_seen(key + suffix)
-        on = ' and '.join(f"{'issue ' if noun == 'issue' else ''}#{number}" for noun, number, _ in todo)
+                posted.append((noun, number))
+        on = ' and '.join(f"{'issue ' if noun == 'issue' else ''}#{number}" for noun, number in posted)
         self.say(f"#{n} {rep['state']}: " + ('moved the card to Needs Input and ' if moved else
-                                             'the card was already in Needs Input; ') + f"posted the {kind} on {on}"
+                                             'the card was already in Needs Input; ' if col == board.NEEDS_INPUT
+                                             else 'the card was NOT moved; ')
+                 + (f"posted the {kind} on {on}" if posted else f"the {kind} was NOT posted")
                  + (' (it also conflicts with main: the worker fixes that after the answer)' if conflict else ''))
-        return True
+        if failed:
+            self.say(f"#{n}: failed: " + '; '.join(failed))
+            self.tell_owner(n, key, f"#{n} {rep['state']}: " + '; '.join(failed)
+                            + (f". Posted on {on} instead." if posted else '. Nothing was posted.')
+                            + (' The card is in Needs Input.' if moved or col == board.NEEDS_INPUT else
+                               f' The card is still in {col}.') + f" The {kind}: {text}")
+        return bool(moved or posted or col == board.NEEDS_INPUT)
+
+    def tell_owner(self, n, key, text):
+        """Report a failed ask once (per PR and question) to the board's owning bot: swarmbot
+        for the platform board (alerts.alert, tangentswarm #168). Never raises."""
+        try:
+            sent = (self._owner or owner_alert)(text, f"ask-failed:{n}:{key}", n)
+        except Exception as e:
+            self.say(f"#{n}: the failure was not reported: {type(e).__name__}: {str(e)[:160]}")
+            return False
+        if sent:
+            self.say(f"#{n}: reported the failure to swarmbot")
+        return sent
 
     def summarize(self, n, pr, issues, kind):
         """A short summary at the top of a brief-only PR body (tangentswarm #156). A failed
@@ -416,6 +478,32 @@ class Reporter:
                 self.say(f"#{n}: the Claude stayed busy for {self.close_wait}s: not closed")
                 return False
             self.sleep(POLL)
+
+
+def owner_alert(text, key, pr=None):
+    """One report to the platform board's owning bot (swarmbot), once per key (alerts.alert).
+    True when sent, False when that key was reported before."""
+    from . import alerts
+    return alerts.alert(text, key, pr=pr)
+
+
+def ask_anyway(g, wt, n, issues, item, question, why, reporter=None):
+    """tangentswarm #168: the needs_input report path failed (no window for the PR, the spool
+    refused the report, ...). The question still goes on the ticket and the card still
+    moves to Needs Input (Reporter.post: the PR comment, else the issue comment), and the
+    failure is reported once to swarmbot. Returns (posted, lines)."""
+    from . import stophook
+    r = reporter or Reporter(g=g)
+    branch = stophook.git(wt, 'symbolic-ref', '--short', '-q', 'HEAD')[1] or Path(str(wt)).name
+    r.say(f"#{n}: the needs-input report did not go through ({str(why)[:200]}): posting the question directly")
+    rep = {'pr': n, 'state': 'needs-input'}
+    ok = r.post(rep, wt, branch, item, issues, 'question', question, stophook.QUESTION_MARK)
+    key = f"q:{branch}:{hashlib.sha1(question.encode()).hexdigest()[:12]}"
+    r.tell_owner(n, key + ':report', f"#{n} needs_input: the report path failed ({str(why)[:300]}); "
+                                     + ('the question was posted and the card is in Needs Input; ' if ok else
+                                        'the question could NOT be posted; ')
+                                     + 'the worker was not closed. The question: ' + question)
+    return ok, r.lines
 
 
 def busy(why):
