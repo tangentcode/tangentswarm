@@ -31,6 +31,7 @@ State: ~/.local/state/swarm-flow/slots.json
           runs it after its park step, in pick order, when a slot is free (run_queued)
   cursor  {PR: {agent, branch, status, ...}} a Cursor cloud agent worker (tangentswarm #188,
           tangentswarm.cursor_workers): tell_worker and revive send it a follow-up instead
+  cursor_ended  {PR: record} a cloud worker whose agent ended; the PR goes back to the local path
 
     swarm-slots              the running Claudes by slot, and the parked sessions
     swarm-slots --park [--dry-run]   park the Claude of each PR in Ready now
@@ -88,7 +89,7 @@ def load(path=None):
             'relayed': dict(d.get('relayed') or {}), 'named': dict(d.get('named') or {}),
             'launching': dict(d.get('launching') or {}), 'unstarted': dict(d.get('unstarted') or {}),
             'told': dict(d.get('told') or {}), 'queued': dict(d.get('queued') or {}),
-            'cursor': dict(d.get('cursor') or {})}
+            'cursor': dict(d.get('cursor') or {}), 'cursor_ended': dict(d.get('cursor_ended') or {})}
 
 
 def save(d, path=None):

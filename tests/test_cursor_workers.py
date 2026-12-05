@@ -299,15 +299,25 @@ def test_a_failed_send_has_one_retry_owner_and_is_delivered_once(monkeypatch, tm
     assert 'pending' not in slots.load()['cursor']['601']
 
 
-def test_an_ended_agent_is_not_told_and_the_caller_keeps_the_relay(monkeypatch, tmp_path):
+def test_an_ended_agent_gets_a_replacement_worker_with_the_relay(monkeypatch, tmp_path):
+    # Codex on #195: an ended agent refused every relay, and the queued revive repeated that for good
     from tangentswarm import flow
-    cloud(601, status='EXPIRED')
+    cloud(601, status='EXPIRED', undelivered=['old answer'])
     monkeypatch.setattr(cursor_api, 'Client', lambda: pytest.fail('an ended agent gets no call'))
+    started = []
+    monkeypatch.setattr(slots, 'start_later', lambda n, branch, relay: started.append((n, branch)) or True)
     waiting, said = flow.Flow(dry_run=False, out=lambda l: None, g={}).to_worker(
         {'number': 601, 'branch': 'fix-it'}, 'fix it', tmp_path / 'r.md')
-    assert waiting and 'ended (EXPIRED)' in said and slots.load()['queued']['601']['text'] == 'fix it'
-    ok, note = CW.tell(601, 'x', client=Fake())
-    assert not ok and 'ended (EXPIRED)' in note
+    assert waiting and started == [(601, 'fix-it')] and '601' not in slots.load()['queued']
+    st = slots.load()
+    assert '601' not in st['cursor'] and st['cursor_ended']['601']['undelivered'] == ['old answer']
+    assert CW.record(601) is None  # the next relay takes the local path, not the dead agent
+
+
+def test_a_dry_tell_to_an_ended_agent_retires_nothing():
+    cloud(601, status='ERROR')
+    ok, note = CW.tell(601, 'x', client=Fake(), dry=True)
+    assert not ok and 'ended (ERROR)' in note and CW.record(601)
 
 
 def test_a_cloud_pr_waits_for_no_claude_until_its_agent_ends():

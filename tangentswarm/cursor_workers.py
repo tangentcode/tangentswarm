@@ -195,14 +195,14 @@ def tell(n, text, client=None, path=None, dry=False):
     if not rec:
         return False, f"#{n} has no cloud worker"
     if rec.get('status') in ENDED:
-        return False, f"#{n}: its Cursor agent {rec.get('agent')} ended ({rec.get('status')}): not told"
+        return False, _ended(n, rec, path, dry)
     if dry:
         return True, f"would send a follow-up to the Cursor agent {rec['agent']} of #{n}"
     text = runners.for_runner(text, runners.CLOUD, n)  # tangentswarm #190: no report_status for it
     with worker_lock(n, path):
         rec = record(n, path) or rec
         if rec.get('status') in ENDED:
-            return False, f"#{n}: its Cursor agent {rec.get('agent')} ended ({rec.get('status')}): not told"
+            return False, _ended(n, rec, path)
         if rec.get('status') == HANDING:  # its last run is being handed off: send it after that
             with slots.update(path) as d:
                 d['cursor'][str(n)].setdefault('pending', []).append(text)
@@ -212,6 +212,21 @@ def tell(n, text, client=None, path=None, dry=False):
     if ok:
         _event('tell', action='cloud', pr=n, actor=rec['agent'], notes=[text[:600]])
     return ok, note
+
+
+def _ended(n, rec, path, dry=False):
+    """The refusal for an agent that ended (Codex on #195). Its record is retired to
+    'cursor_ended', so the next relay takes the local path, and the note says the worker is
+    gone (flow.no_worker), so the flow queues a new worker start with the relay."""
+    if not dry:
+        with slots.update(path) as d:
+            r = d['cursor'].pop(str(n), None)
+            if r is not None:
+                d['cursor_ended'][str(n)] = dict(r, retired=time.time())
+        _event('cloud', action='retired', pr=n, actor=rec.get('agent'),
+               notes=[f"{len(rec.get('undelivered') or [])} undelivered follow-up(s)"])
+    return (f"#{n}: its Cursor agent {rec.get('agent')} ended ({rec.get('status')}): not told; "
+            "the worker is gone (no surviving worktree on tcode): a new worker must start")
 
 
 def _send(n, rec, new, client, path):
