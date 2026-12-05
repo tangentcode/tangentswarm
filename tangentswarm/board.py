@@ -63,15 +63,18 @@ def for_project(node_id):
 ALIASES = {STAGING: {'Approved', 'Staging'}}
 
 
-# tangentswarm #191 (methodology #177): after Staging (Ready on a board without staging) a
-# PR goes to Final Review, where the manager agent of the board (minbot on Project 4, MethBot
-# on Project 6) approves and merges it, or to Human Review when the human wants to check it
-# himself: a `human-review` label on the PR or on an issue it closes. The two columns have
-# separate slots, each with the same cap. A board whose config has no Final Review option id
-# yet sends every PR to Human Review, as before.
+# tangentswarm #191 (methodology #177): a PR goes to Final Review, where the manager agent of
+# the board (minbot on Project 4, MethBot on Project 6) approves and merges it, or to Human
+# Review when the human wants to check it: a `human-review` label on the PR or on an
+# issue it closes. The two columns have separate slots, each with the same cap.
+# Michal on PR #197 (2026-12-04 7:23 PM ET): Staging and its pre-merges exist only to keep
+# Human Review stocked, so the human never waits. A PR for Final Review never takes a Staging
+# slot and is never pre-merged into work: it moves from Ready straight into Final Review
+# (via_staging). A board whose config has no Final Review option id yet sends every PR to
+# Human Review through Staging, as before.
 HUMAN_REVIEW_LABEL = 'human-review'
 HUMAN_REVIEW_RE = re.compile(r'^\s*human[- _]?review\s*$', re.I)
-REVIEW_COLS = (FINAL_REVIEW, HUMAN_REVIEW)  # the columns after Staging; both merge to main
+REVIEW_COLS = (FINAL_REVIEW, HUMAN_REVIEW)  # the review columns; both merge to main
 
 
 def wants_human_review(labels):
@@ -97,25 +100,27 @@ def has_final_review(b=None):
 
 
 def default_review(b=None):
-    """The column a PR without the human-review label goes to after Staging."""
+    """The column a PR without the human-review label goes to."""
     return FINAL_REVIEW if has_final_review(b) else HUMAN_REVIEW
 
 
 def review_col(item, b=None):
-    """The column card item goes to after Staging (tangentswarm #191): Human Review when it or
+    """The review column of card item (tangentswarm #191): Human Review when it or
     an issue it closes has the human-review label, else Final Review (Human Review on a board
     with no Final Review option)."""
     return HUMAN_REVIEW if wants_human_review(item_labels(item)) else default_review(b)
 
 
+def via_staging(item, b=None):
+    """True when card item goes through Staging (the pull, the work merge and the pre-merge):
+    only a PR for Human Review does. A PR for Final Review moves from Ready straight into
+    Final Review (Michal on PR #197)."""
+    return review_col(item, b) == HUMAN_REVIEW
+
+
 def review_cols(b=None):
     """The review columns in use on board b: (Final Review, Human Review), or (Human Review,)."""
     return REVIEW_COLS if has_final_review(b) else (HUMAN_REVIEW,)
-
-
-def in_review(cols):
-    """The cards of every review column in cols ({column: [cards]})."""
-    return [p for c in REVIEW_COLS for p in cols.get(c) or []]
 
 
 def reroute_gate_move(g, card, n, sh=None):

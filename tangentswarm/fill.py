@@ -1,6 +1,12 @@
 """The one fill routine for Ready, Staging, Final Review and Human Review (tangentswarm #144,
-#191: Final Review and Human Review are the two review columns after Staging, each with its own
-HR_TARGET slots; a PR goes to the one board.review_col names).
+#191: Final Review and Human Review are the two review columns, each with its own HR_TARGET
+slots; a PR goes to the one board.review_col names).
+
+Michal on PR #197 (2026-12-04 7:23 PM ET): Staging and its target exist only to feed Human
+Review, so the human never waits. Steps 1 to 4 below count only the PRs for Human Review (with
+the human-review label; every PR on a board with no Final Review option). A PR for Final
+Review moves from Ready straight into a free Final Review slot, in the pick order (to_final):
+no pull, no Staging slot, no pre-merge. The manager agent of the board checks and merges it.
 
 Michal 2026-11-18 2:01 PM ET: "we should just have one copy of this logic that just scans it
 from top to bottom and just pulls anything that needs to happen ... just fills the whole
@@ -46,7 +52,7 @@ def _n(x):
 
 def _routed(cards, col, b=None):
     """How many of cards (a list, or a bare count: all of them go to the default review
-    column) go to review column col after Staging (board.review_col, tangentswarm #191)."""
+    column) go to review column col (board.review_col, tangentswarm #191)."""
     if isinstance(cards, int):
         return cards if col == board.default_review(b) else 0
     return sum(1 for p in cards or [] if board.review_col(p, b) == col)
@@ -55,89 +61,88 @@ def _routed(cards, col, b=None):
 def plan(cols, flying=0, hr_target=None, staging_target=None, b=None):
     """What the board needs now, top down. cols: {column: [cards]}; flying: the pulls in
     flight (a count or a collection) that are not in Staging or a review column yet.
-      promote  Staging PRs to move into their review column now
-      direct   review slots no Staging PR fills: that many next pulled PRs land there
-      pull     Ready PRs to pull now (review gap + Staging gap - pulls in flight)
+      promote  PRs to move into their review column now: Staging PRs, and on a board with
+               Final Review also the Ready PRs that go straight into it (to_final)
+      direct   Human Review slots no Staging PR fills: that many next pulled PRs land there
+      pull     Ready PRs to pull now (the Human Review gap + the Staging gap - pulls in flight)
       by       {review column: (held, promote, direct)}
 
-    tangentswarm #191: a PR goes to Final Review, or to Human Review when it has the
-    human-review label (board.review_col). Each column has its own HR_TARGET slots. The
-    default column (Final Review; Human Review on a board with no Final Review option) is
-    filled as before. The other one (Human Review next to Final Review) holds the PRs that ask
-    for the human: its gap counts for a pull only for such Ready PRs that the strict pull
-    order reaches (_other_pulls; methodology #177: it holds two whenever two such PRs are
-    available)."""
+    tangentswarm #191: a PR goes to Human Review when it has the human-review label, else to
+    Final Review (board.review_col). Each column has its own HR_TARGET slots. Michal on PR
+    #197 (2026-12-04 7:23 PM ET): Staging, its target and the pulls exist only to keep Human
+    Review stocked. So the pull and the Staging gap count only the PRs that go through
+    Staging (board.via_staging). A PR for Final Review never takes a Staging slot: it moves
+    from Ready straight into a free Final Review slot (to_final), and an empty Final Review
+    slot never makes the fill pull. On a board with no Final Review option every PR goes
+    through Staging to Human Review, as before."""
     hr_t = HR_TARGET if hr_target is None else hr_target
     st_t = STAGING_TARGET if staging_target is None else staging_target
-    st, fly = _n(cols.get(board.STAGING)), _n(flying)
-    dflt = board.default_review(b)
-    by, gap, held, room = {}, 0, 0, {}
-    for c in board.review_cols(b):
-        have = _n(cols.get(c))
-        prom = min(max(0, hr_t - have), _routed(cols.get(board.STAGING), c, b))
-        if c == dflt:
-            gap += hr_t - have - prom  # as before #191: a column over its target lowers the pull
-        else:
-            room[c] = max(0, hr_t - have - prom)
-        by[c] = (have, prom, max(0, hr_t - have - prom) if c == dflt else 0)
-        held += have
+    staging, fly = cols.get(board.STAGING), _n(flying)
+    by = {}
+    have = _n(cols.get(board.HUMAN_REVIEW))
+    st_h = _routed(staging, board.HUMAN_REVIEW, b)  # the Staging PRs that feed Human Review
+    prom = min(max(0, hr_t - have), st_h)
+    gap = hr_t - have - prom  # as before #191: a column over its target lowers the pull
+    by[board.HUMAN_REVIEW] = (have, prom, max(0, gap))
+    pull = max(0, gap + st_t - (st_h - prom) - fly)
+    if board.has_final_review(b):
+        pull = min(pull, len(_lane(cols, flying, True, b)))  # only a PR for Human Review is pulled
+        fr = _n(cols.get(board.FINAL_REVIEW))
+        room = max(0, hr_t - fr)
+        prom_st = min(room, _routed(staging, board.FINAL_REVIEW, b))  # one left in Staging from before
+        prom_r = min(room - prom_st, len(_lane(cols, flying, False, b)))
+        by = {board.FINAL_REVIEW: (fr, prom_st + prom_r, 0), **by}
+    held = sum(v[0] for v in by.values())
     promote = sum(v[1] for v in by.values())
-    base = gap + st_t - (st - promote) - fly  # the default column's gap and the Staging gap
-    extra, held_fly = _other_pulls(cols, flying, room, base, b) if room else ({}, 0)
-    for c, k in extra.items():
-        by[c] = by[c][:2] + (k,)
     direct = sum(v[2] for v in by.values())
-    pull = max(0, base + held_fly + sum(extra.values()))
-    return Plan(held, st, fly, promote, direct, pull, by)
+    return Plan(held, _n(staging), fly, promote, direct, pull, by)
 
 
-def _other_pulls(cols, flying, room, base, b=None):
-    """({review column: pulls}, in-flight pulls that hold such a slot) for the review columns besides the default one (Human Review
-    next to Final Review). Codex on PR #197: the pull takes Ready PRs in the strict pick order
-    and never skips one, so walk that order: a PR whose own column (board.review_col) has a
-    free slot lands there and adds one pull; any other PR lands in the default column or in
-    Staging and uses one of the base pulls (the default column's gap and the Staging gap less
-    the pulls in flight). The walk stops at the first PR with no place: the PRs behind it are
-    not pulled in this pass. A pull in flight that goes to such a column holds its slot."""
+def _lane(cols, flying, staged, b=None):
+    """The not-draft Ready PRs not in a pull that go through Staging (staged True) or
+    straight to Final Review (staged False), in the shared pick order."""
     from . import flow
-    room, out, held = dict(room), {c: 0 for c in room}, 0
     nums = set(flying) if not isinstance(flying, int) else set()
-    ready = [p for p in cols.get(board.READY) or [] if isinstance(p, dict) and not p.get('draft')]
-    for p in ready:
-        c = board.review_col(p, b)
-        if p['number'] in nums and room.get(c, 0) > 0:
-            room[c] -= 1
-            held += 1  # it is counted in flying, but it does not use a base pull
-    for p in flow.ready_order([p for p in ready if p['number'] not in nums]):
-        c = board.review_col(p, b)
-        if room.get(c, 0) > 0:
-            room[c] -= 1
-            out[c] += 1
-        elif base + held > 0:
-            base -= 1
-        else:
-            break
-    return out, held
+    ready = [p for p in cols.get(board.READY) or [] if isinstance(p, dict) and not p.get('draft')
+             and p.get('number') not in nums and board.via_staging(p, b) == staged]
+    return flow.ready_order(ready) if ready else []
 
 
-def top(cols, flying=()):
-    """The one Ready PR the fill looks at: the first not-draft Ready PR not in a pull, in the
+def to_final(cols, flying=(), hr_target=None, b=None):
+    """The Ready PRs to move straight into Final Review now (Michal on PR #197): the PRs
+    without the human-review label, in the shared pick order, up to the free Final Review
+    slots. (A PR for Final Review still in Staging from before this rule moves first: the
+    promote fast path runs its Staging pass before this one.) [] on a board with no Final
+    Review option."""
+    if not board.has_final_review(b):
+        return []
+    hr_t = HR_TARGET if hr_target is None else hr_target
+    room = hr_t - _n(cols.get(board.FINAL_REVIEW))
+    return _lane(cols, flying, False, b)[:max(0, room)]
+
+
+def top(cols, flying=(), b=None):
+    """The one Ready PR the fill looks at: the first not-draft Ready PR not in a pull that
+    goes through Staging (board.via_staging: a PR for Final Review is never pulled), in the
     shared pick order (fast-track, milestone, lowest number), or None."""
     from . import flow
     skip = set(flying or ())
-    ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in skip]
+    ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in skip
+             and board.via_staging(p, b)]
     return flow.ready_order(ready)[0] if ready else None
 
 
 def landing(cols, hr_target=None, pr=None, b=None):
-    """The column a pulled Ready PR goes into when it is ready to move: its review column
-    (board.review_col: Final Review, or Human Review for the human-review label; tangentswarm
-    #191) when that column has a slot that no Staging PR for it fills (Staging PRs are ahead
-    of it), else Staging. pr None: a PR without the label."""
+    """The column a pulled Ready PR goes into when it is ready to move: Human Review when it
+    has a slot that no Staging PR for it fills (Staging PRs are ahead of it), else Staging.
+    tangentswarm #191, Michal on PR #197: a PR for Final Review (no human-review label) is
+    never pulled; one pulled before that rule goes to Final Review when it has a slot, else
+    it stays in Ready (READY), never in Staging. pr None: a PR that goes through Staging."""
     hr_t = HR_TARGET if hr_target is None else hr_target
-    to = board.review_col(pr, b) if pr is not None else board.default_review(b)
-    have = _n(cols.get(to)) + _routed(cols.get(board.STAGING), to, b)
-    return to if have < hr_t else board.STAGING
+    if pr is not None and not board.via_staging(pr, b):
+        return board.FINAL_REVIEW if _n(cols.get(board.FINAL_REVIEW)) < hr_t else board.READY
+    have = _n(cols.get(board.HUMAN_REVIEW)) + _routed(cols.get(board.STAGING), board.HUMAN_REVIEW, b)
+    return board.HUMAN_REVIEW if have < hr_t else board.STAGING
 
 
 def columns_of(prs, moved=None):

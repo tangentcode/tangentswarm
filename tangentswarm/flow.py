@@ -8,9 +8,12 @@ Columns (matched by option id, see tangentswarm.board):
   Staging       3 to 5 fully prepared PRs (internal key "Pending"): merged into work,
                 served on staging, CI green, body complete, every gate condition passes.
   Human Review  exactly 2.
-  tangentswarm #191: after Staging a PR goes to its review column (board.review_col): Final
-  Review, where the manager agent merges, or Human Review for the human-review label. Each
-  has 2 slots. "Human Review" below means that review column.
+  tangentswarm #191: a PR goes to its review column (board.review_col): Final Review, where
+  the manager agent merges, or Human Review for the human-review label. Each has 2 slots.
+  Michal on PR #197: only a PR for Human Review goes through the pull, work and Staging
+  below. A PR for Final Review moves from Ready straight into a free Final Review slot (the
+  promote, fill.to_final); it is never pre-merged into work. After every merge to main, the
+  cascade rebuilds work as main + Human Review + Staging (refresh_work).
 
 One step, under the one global serial lock (a second caller exits 75 "busy"):
   tangentswarm #144: every count and target below comes from the one fill routine
@@ -592,14 +595,17 @@ class Flow:
 
     # -- 1. promote -----------------------------------------------------------
     def promote(self, cols):
-        hr, staging = cols.get(board.default_review(), []), cols.get(board.STAGING, [])
+        hr, staging = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
         if not fill.plan(cols, hr_target=HR_TARGET).promote:  # tangentswarm #144: the one fill routine
             if len(hr) < HR_TARGET:
-                self.note(f"{board.default_review()} {len(hr)}/{HR_TARGET} and Staging has no PR for it: nothing to "
-                          f"promote; the next pulled Ready PR goes straight to {board.default_review()}")
+                self.note(f"Human Review {len(hr)}/{HR_TARGET} and Staging has no PR for it: nothing to "
+                          "promote; the next pulled Ready PR goes straight to Human Review")
             return False
         if self.dry:
-            self.change(f"pending-promote --apply ({board.default_review()} {len(hr)}/{HR_TARGET}, Staging {len(staging)})")
+            fr = fill.to_final(cols, hr_target=HR_TARGET)  # tangentswarm #191: Ready -> Final Review
+            self.change(f"pending-promote --apply (Human Review {len(hr)}/{HR_TARGET}, Staging {len(staging)}"
+                        + (f"; Ready -> Final Review: {', '.join('#' + str(p['number']) for p in fr)}" if fr else '')
+                        + ')')
             return True
         if board.has_final_review():  # tangentswarm #191: pending-promote knows only Human Review
             from . import promoted
@@ -646,7 +652,8 @@ class Flow:
         st_t = STAGING_MIN if limit is None else limit
         if not fill.plan(cols, hr_target=HR_TARGET, staging_target=st_t).pull:
             return None
-        ready = [p for p in cols.get(board.READY, []) if not p['draft']]
+        # Michal on PR #197: only a PR for Human Review is pulled (board.via_staging)
+        ready = [p for p in cols.get(board.READY, []) if not p['draft'] and board.via_staging(p)]
         if not ready:
             self.note(f"Staging {len(staging)}/{st_t} and Ready is empty: refill needed")
             return
@@ -760,7 +767,8 @@ class Flow:
             self.cmap.save()
 
     def _pull_batch(self, prs, cols, scratch, room):
-        ready = [p for p in cols.get(board.READY, []) if not p['draft']]
+        # Michal on PR #197: only a PR for Human Review is pulled (board.via_staging)
+        ready = [p for p in cols.get(board.READY, []) if not p['draft'] and board.via_staging(p)]
         if not ready or room < 1:
             return []
         fm = self.future_main(scratch, cols)
@@ -879,7 +887,9 @@ class Flow:
         scratch.ensure_main()
         main = self.sha_of(scratch, scratch.main)
         active = board.active_fast_track()
-        hr = board.in_review(cols)  # tangentswarm #191: Final Review and Human Review both merge to main
+        # Michal on PR #197: work (the staging server) is main + Human Review + Staging. A
+        # Final Review PR is not in it: the manager agent merges it on its own.
+        hr = list(cols.get(board.HUMAN_REVIEW, []))
         staging = list(cols.get(board.STAGING, []))
         seen = {q['number'] for q in hr + staging}
         cards = {q['number']: q for c in cols.values() for q in c}  # a pull's card (in Ready): its pick fields
@@ -986,6 +996,34 @@ class Flow:
             return None
         return rec['tip']
 
+    def refresh_work(self, cols, scratch):
+        """Michal on PR #197 (2026-12-04 7:26 PM ET): every merge to main, also a Final Review
+        merge by the manager agent, gets onto the staging server promptly. When origin work does
+        not hold current main, work becomes future main (main + Human Review + Staging + the
+        pulls in flight; future_main pre-merges each of them onto the new main again, so they
+        stay ready to merge), pushed as a fast-forward (work_commit). Returns the new work
+        commit, or None (nothing to do, or future main cannot be built: a note says why)."""
+        scratch.ensure_main()
+        main = self.sha_of(scratch, scratch.main)
+        work = self.fetch_work(scratch)
+        if self.ancestor(scratch, main, work):
+            return None
+        key, fm, why = self.future_main(scratch, cols)
+        if fm is None:
+            self.note(f"{WORK} does not have main {main[:8]} and future main cannot be built ({why}): "
+                      f"{WORK} is not refreshed")
+            return None
+        tip = self.work_commit(scratch, work, fm, [], f"Staging: {WORK} = future main after main moved to {main[:8]}"
+                                                       f"\n\nswarm-flow refresh, future main {key}.")
+        if tip is None:
+            return None
+        if not self.dry:
+            git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{tip}:refs/heads/{WORK}')
+            self.pushed_work(tip, f"main {main[:8]}")
+        self.last_work = tip
+        self.change(f"{WORK} refreshed: {tip[:8]} = main {main[:8]} + Human Review + Staging; staging redeploys")
+        return tip
+
     def premerge(self, cols, scratch):
         """Every cascade pass: keep the top PREMERGE_AHEAD Ready PRs pre-merged onto future
         main (premerge_one); every Staging and Human Review PR carries merge-ready; a PR sent
@@ -993,14 +1031,15 @@ class Flow:
         void). Returns {PR: tip or None} for the pre-merged Ready PRs."""
         self._premerged = {}  # a new pass: each PR is looked at again
         self._tested = {}
-        for c in (board.STAGING,) + board.REVIEW_COLS:
+        for c in (board.STAGING, board.HUMAN_REVIEW):  # a Final Review PR is not pre-merged (PR #197)
             for p in cols.get(c, []):
                 self.set_labels(p, MERGE_READY, drop=False)
         for c in (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT):
             for p in cols.get(c, []):
                 self.set_labels(p, None)
         flying = {d['pr'] for d in self.pulls_in_flight()}
-        ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in flying]
+        ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in flying
+                 and board.via_staging(p)]  # Michal on PR #197: a PR for Final Review is not pre-merged
         top = ready_order(ready, None, board.active_fast_track())[:PREMERGE_AHEAD]
         if not top:
             return {}
@@ -1520,6 +1559,12 @@ class Flow:
         cols = fill.columns_of(prs if prs is not None else {n: p}, self.landed)
         to = fill.landing({k: [q for q in v if q['number'] != n] for k, v in cols.items()}, hr_target=HR_TARGET,
                           pr=p)  # tangentswarm #191: its own review column (Final Review or Human Review)
+        if to == board.READY:  # Michal on PR #197: a PR for Final Review never waits in Staging
+            self.note(f"#{n} has no human-review label and Final Review is full: it stays in Ready; "
+                      "the promote moves it to Final Review when a slot frees")
+            if not self.dry:
+                drop_pull(n)
+            return
         name = 'Staging' if to == board.STAGING else to
         what = f"#{n} Ready -> {name} (pre-merged tip in {WORK}; no gate re-run)"
         self.landed[n] = to

@@ -999,15 +999,24 @@ and the host's MemAvailable. A launch needs 700 MB under MemoryHigh and more tha
 (`tangentswarm.board`): Ready (finished, never merged, gated or checked), Staging (3 to 5
 fully prepared PRs) and Human Review (exactly 2).
 
-**Final Review (tangentswarm #191, methodology #177).** After Staging (after Ready on a board
-with no staging site), a PR goes to Final Review, where the manager agent of the board (minbot
-on Project 4, MethBot on Project 6) approves it and merges it to main, or sends it back to In
-Progress. A PR with the `human-review` label, on the PR or on an issue it closes, goes to
-Human Review instead, and only the human merges it. swarm-label-sync copies the label from the
-issue onto the PR, as it copies `fast-track`. The two columns have separate slots, 2 each
-(`board.review_col`, `fill.plan`). The route starts when the board config has the
-`"Final Review"` option id (see `config.example.toml`). Until then, every PR goes to Human
-Review, as before. Below, "Human Review" means the review column of the PR.
+**Final Review (tangentswarm #191, methodology #177).** A PR goes from Ready to Final Review,
+where the manager agent of the board (minbot on Project 4, MethBot on Project 6) approves it
+and merges it to main, or sends it back to In Progress. A PR with the `human-review` label, on
+the PR or on an issue it closes, goes to Human Review instead, and only the human merges it.
+swarm-label-sync copies the label from the issue onto the PR, as it copies `fast-track`. The
+two columns have separate slots, 2 each (`board.review_col`, `fill.plan`).
+
+Staging, its target of 2 and the pre-merges exist only to keep Human Review stocked, so the
+human never waits (Michal on PR #197). Only a PR for Human Review is pulled, merged into
+`work` and put in Staging (`board.via_staging`). A PR for Final Review moves from Ready
+straight into a free Final Review slot, in the pick order (`fill.to_final`, the promote fast
+path). It never takes a Staging slot and is not in `work`; the manager agent puts it on
+staging when it needs to, and merges it itself. After every merge to main, also a Final
+Review merge, the cascade rebuilds `work` as main + Human Review + Staging
+(`Flow.refresh_work`); this pre-merges each of those PRs onto the new main again.
+
+The route starts when the board config has the `"Final Review"` option id (see
+`config.example.toml`). Until then, every PR goes through Staging to Human Review, as before.
 
 ```sh
 swarm-flow step [--dry-run]   # one step under the serial lock (exit 75 = busy)

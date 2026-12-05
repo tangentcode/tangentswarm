@@ -335,6 +335,7 @@ def merge_fakes(monkeypatch, dirty=(), main_dirty=()):
     from tangentswarm import flow as F
     monkeypatch.setattr(F.Flow, 'sha_of', staticmethod(lambda scratch, ref: ref))
     monkeypatch.setattr(F.Flow, 'fetch_work', lambda self, scratch: 'W' * 40)
+    monkeypatch.setattr(F.Flow, 'refresh_work', lambda self, cols, scratch: None)  # no git here (PR #197)
 
     def clean(self, scratch, a, b):
         n = int(b)

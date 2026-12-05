@@ -376,9 +376,9 @@ def transitions(b):
                + (f' with the {board.HUMAN_REVIEW_LABEL} label' if fr else '')),
         ]
         if fr:
-            ts.append(_t('promote', [board.STAGING], board.FINAL_REVIEW, 'swarm-promoted',
-                         f'Final Review holds fewer than {hr}: the top Staging PR without the '
-                         f'{board.HUMAN_REVIEW_LABEL} label (board.pick_key)'))
+            ts.append(_t('promote', [board.READY], board.FINAL_REVIEW, 'swarm-promoted',
+                         f'Final Review holds fewer than {hr}: the top Ready PR without the '
+                         f'{board.HUMAN_REVIEW_LABEL} label (board.pick_key); no Staging, no pre-merge'))
     else:
         ts.append(_t('promote', [board.READY], board.HUMAN_REVIEW, 'swarm-advance --promote-board',
                      f'Human Review holds fewer than {hr}: the top Ready PR'

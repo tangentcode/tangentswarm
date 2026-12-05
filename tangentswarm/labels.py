@@ -10,7 +10,7 @@ Rules:
     fixes (closingIssuesReferences). Only labels that a HUMAN put on the issue are copied:
     the last LabeledEvent for the label must come from a User that is not a bot account.
     Sync only adds. It never removes a label and never replaces a milestone.
-    tangentswarm #191: human-review on the PR sends it to Human Review after Staging, not to
+    tangentswarm #191: human-review on the PR sends it through Staging to Human Review, not to
     Final Review (board.review_col). The routing also reads the closing issues' labels, as
     the fast-track test does, so a PR routes right before the sync has run.
 

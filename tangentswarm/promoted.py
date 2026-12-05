@@ -271,7 +271,7 @@ class Promoter:
         free slot, and each promote queues the cascade that pulls the next Ready PR."""
         from . import fill
         now = time.time() if now is None else now
-        name = board.default_review()  # tangentswarm #191: Final Review once the board has it
+        name = board.HUMAN_REVIEW  # PR #197: only Human Review is filled by pulls; the promote fills Final Review
         hr = len(cols.get(name, []))
         prev, self.last_hr = self.last_hr, hr
         # tangentswarm #144: the one fill routine. A review slot that no Staging PR fills
@@ -525,9 +525,9 @@ class Promoter:
         for the other column. hr_count is below HR_TARGET only while a Staging PR's own review
         column has a free slot (Codex on PR #197: the slow path re-gates such a PR also when
         the other column is full)."""
-        from . import moves
+        from . import fill, moves
         self.board, self.hr_count = cols, self._used(cols, {})
-        if not cols.get(board.STAGING) or not self._room(cols, {}):
+        if (not cols.get(board.STAGING) or not self._room(cols, {})) and not fill.to_final(cols, hr_target=HR_TARGET):
             return []
         reread = reread or (lambda: read_columns(self.g['gql']))
         gated = gate_times(self.log_text())
@@ -572,8 +572,38 @@ class Promoter:
                 cols = reread()
             except Exception as e:  # go on with the last read (this pass's moves are in done)
                 say(f"re-read after #{n} failed: {type(e).__name__}: {e}; the last read is used")
+        moved += self.to_final(cols, done)
         if done and not self.dry:
             self.confirm(done)
+        return moved
+
+    def to_final(self, cols, done):
+        """Michal on PR #197 (2026-12-04 7:23 PM ET): a PR with no human-review label does not
+        wait in Staging. Ready PRs move straight into the free Final Review slots, in the pick
+        order (fill.to_final). Ready means every check before it passed; the manager agent of
+        the board checks the merge itself. A PR in a pull (from before this rule) is left to
+        the pull. done: this pass's moves ({n: card with 'to'}); a move into Final Review the
+        read does not show yet holds its slot. Returns the moved PRs (each one is added to done)."""
+        from . import fill, flow, moves
+        if not board.has_final_review():
+            return []
+        shown = {q['number'] for q in cols.get(board.FINAL_REVIEW, [])}
+        lag = [q for n, q in done.items() if q.get('to') == board.FINAL_REVIEW and n not in shown]
+        view = dict(cols, **{board.FINAL_REVIEW: list(cols.get(board.FINAL_REVIEW, [])) + lag,
+                             board.READY: [q for q in cols.get(board.READY, []) if q['number'] not in done]})
+        moved = []
+        for p in fill.to_final(view, flying=flow.pulled_prs(), hr_target=HR_TARGET):
+            n, head = p['number'], p['head'] or ''
+            if self.dry:
+                say(f"would move #{n} Ready -> Final Review (no human-review label; no Staging)")
+            else:
+                board.move_card(self.g, p['item'], board.FINAL_REVIEW, n=n)
+                for line in moves.merge_clock([n], frm='Ready', to=board.FINAL_REVIEW):
+                    say(line.split('\t', 2)[2].replace('\t', ' '))
+                moves.log_move(n, 'Ready', board.FINAL_REVIEW, head, note='no human-review label: no Staging (PR #197)')
+                say(f"moved #{n} Ready -> Final Review (no human-review label; no Staging)")
+            done[n] = dict(p, to=board.FINAL_REVIEW, frm=board.READY)
+            moved.append(n)
         return moved
 
     @classmethod
@@ -624,13 +654,15 @@ class Promoter:
             # ready_for_review or synchronize event clears it the usual way.
             boardcache.patch({'op': 'pr', 'number': n,
                               'set': {'headRefOid': d.get('headRefOid'), 'isDraft': bool(d.get('isDraft'))}})
+            back_to = p.get('frm', board.STAGING)  # a Ready -> Final Review move goes back to Ready
+            name = 'Staging' if back_to == board.STAGING else back_to
             try:
-                board.move_card(self.g, p['item'], board.STAGING, n=n)
+                board.move_card(self.g, p['item'], back_to, n=n)
             except Exception as e:
-                say(f"confirm: #{n} {why}; the move back to Staging failed: {type(e).__name__}: {str(e)[:120]}")
+                say(f"confirm: #{n} {why}; the move back to {name} failed: {type(e).__name__}: {str(e)[:120]}")
                 continue
-            moves.log_move(n, p.get('to', board.HUMAN_REVIEW), 'Staging', d.get('headRefOid') or '', note=f'confirm: {why}')
-            say(f"confirm: #{n} {why}: moved back to Staging")
+            moves.log_move(n, p.get('to', board.HUMAN_REVIEW), name, d.get('headRefOid') or '', note=f'confirm: {why}')
+            say(f"confirm: #{n} {why}: moved back to {name}")
             back.append(n)
         return back
 

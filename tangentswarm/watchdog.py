@@ -313,7 +313,7 @@ class Watchdog:
         for it, c in boardcache.open_prs(snap):
             cols.setdefault(boardcache.col(it), []).append(c['number'])
         left = {n: why for n, _, why in (getattr(self.promoter, 'left', None) or [])}
-        text, self.stall_since = promote_stall(len(board.in_review(cols)),  # tangentswarm #191: both review columns
+        text, self.stall_since = promote_stall(len(cols.get(board.HUMAN_REVIEW, [])),  # PR #197: Staging feeds only it
                                                cols.get(board.STAGING, []), left, self.stall_since, now)
         if not text:
             return []
