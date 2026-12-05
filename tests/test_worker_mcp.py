@@ -5,7 +5,7 @@ import pytest
 
 from tangentswarm import board, worker_mcp as W
 
-from test_stophook import G, run, wt  # noqa: F401  (the worktree fixture)
+from test_stophook import G, run
 
 
 def test_only_the_four_worker_tools_are_exposed():

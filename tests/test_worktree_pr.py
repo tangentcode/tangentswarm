@@ -9,7 +9,7 @@ import pytest
 from tangentswarm import agent_report, board, slots, stophook, worker_mcp as W
 
 from boardfake import answer
-from test_stophook import G, pr_node, run, wt  # noqa: F401  (the worktree fixture)
+from test_stophook import G, pr_node, run
 
 
 def on_copy(wt, name='feat-v38'):
@@ -27,14 +27,14 @@ def board_g(*nodes):
 
 # -- Fix 1: the PR of a worktree ------------------------------------------------------------------
 
-def test_find_pr_by_worktree_finds_the_pr_from_a_vN_copy(wt):  # noqa: F811
+def test_find_pr_by_worktree_finds_the_pr_from_a_vN_copy(wt):
     on_copy(wt)
     g = board_g(pr_node(7, 'feat', board.READY), pr_node(8, 'other', board.READY))
     assert stophook.find_pr(g, 'feat-v38') is None  # the old exact branch compare
     assert stophook.find_pr(g, 'feat-v38', cwd=wt, issues=True)[:3] == (7, 'ITEM7', board.READY)
 
 
-def test_the_assigned_pr_goes_first_then_the_folder_then_the_branch(wt, tmp_path):  # noqa: F811
+def test_the_assigned_pr_goes_first_then_the_folder_then_the_branch(wt, tmp_path):
     g = board_g(pr_node(7, 'feat', board.IN_PROGRESS), pr_node(9, 'renamed', board.IN_PROGRESS),
                 pr_node(5, 'x-v2', board.IN_PROGRESS))
     with slots.update() as st:
@@ -47,7 +47,7 @@ def test_the_assigned_pr_goes_first_then_the_folder_then_the_branch(wt, tmp_path
     assert stophook.find_pr(g, 'x', cwd=elsewhere, assigned=[]) is None  # never a suffix strip
 
 
-def test_a_closed_assigned_pr_is_skipped_and_the_registry_counts(wt):  # noqa: F811
+def test_a_closed_assigned_pr_is_skipped_and_the_registry_counts(wt):
     g = board_g(pr_node(7, 'feat', board.IN_PROGRESS))
     rows = [{'window': 'mn-3-feat', 'worktree': str(wt), 'pr': '3'}, {'worktree': '/x', 'pr': '4'}]
     assert stophook.assigned_prs(wt, registry=lambda: rows) == [3]
@@ -61,7 +61,7 @@ def test_folder_slug_and_branch_slug():
     assert stophook.branch_slug('a/b') == 'a-b'
 
 
-def test_needs_input_from_a_vN_copy_reaches_the_right_pr(wt):  # noqa: F811
+def test_needs_input_from_a_vN_copy_reaches_the_right_pr(wt):
     on_copy(wt)
     g = board_g(pr_node(7, 'feat', board.READY))
     got = []
@@ -72,14 +72,14 @@ def test_needs_input_from_a_vN_copy_reaches_the_right_pr(wt):  # noqa: F811
     assert wrong['posted'] is False and 'yours is #7' in wrong['why']
 
 
-def test_status_and_request_review_find_the_pr_from_a_vN_copy(wt, monkeypatch):  # noqa: F811
+def test_status_and_request_review_find_the_pr_from_a_vN_copy(wt, monkeypatch):
     head = on_copy(wt)
     g = G(head)  # PR #7 has branch feat; the worktree is on feat-v38
     s = W.status(wt, g=g, checks_of=lambda n: [])
     assert s['branch'] == 'feat-v38' and s['pr'] == 7
 
 
-def test_the_stop_hook_never_hands_off_a_vN_copy_as_the_pr(wt):  # noqa: F811
+def test_the_stop_hook_never_hands_off_a_vN_copy_as_the_pr(wt):
     head = on_copy(wt)
     g = G(head)
     calls = []
@@ -88,7 +88,7 @@ def test_the_stop_hook_never_hands_off_a_vN_copy_as_the_pr(wt):  # noqa: F811
     assert calls == [] and g.moves == []
 
 
-def test_the_stop_hook_question_from_a_vN_copy_in_ready_goes_to_needs_input(wt, tmp_path, monkeypatch):  # noqa: F811
+def test_the_stop_hook_question_from_a_vN_copy_in_ready_goes_to_needs_input(wt, tmp_path, monkeypatch):
     on_copy(wt)
     t = tmp_path / 't.jsonl'
     import json
@@ -103,7 +103,7 @@ def test_the_stop_hook_question_from_a_vN_copy_in_ready_goes_to_needs_input(wt, 
     assert any(c[:3] == ['gh', 'pr', 'comment'] for c in calls)
 
 
-def test_p6_pr_of_finds_the_pr_by_the_folder_from_a_vN_copy(wt):  # noqa: F811
+def test_p6_pr_of_finds_the_pr_by_the_folder_from_a_vN_copy(wt):
     p6 = wt.parent / 'tangentswarm.feat'
     wt.rename(p6)
     head = on_copy(p6)
@@ -160,7 +160,7 @@ def test_slots_resolve_finds_the_worktree_by_its_folder_when_it_is_on_a_copy():
 
 # -- Fix 2: a failed ask still moves the card -----------------------------------------------------
 
-def test_a_needs_input_whose_report_cannot_be_queued_is_posted_directly(wt):  # noqa: F811
+def test_a_needs_input_whose_report_cannot_be_queued_is_posted_directly(wt):
     on_copy(wt)
     g = board_g(pr_node(7, 'feat', board.READY))
     seen = []
@@ -177,7 +177,7 @@ def test_a_needs_input_whose_report_cannot_be_queued_is_posted_directly(wt):  # 
     assert seen == [(7, 'ITEM7', 'Which?', 'RuntimeError: #7: no swarm window or worktree')]
 
 
-def test_ask_anyway_moves_the_card_posts_and_reports_once(wt, monkeypatch):  # noqa: F811
+def test_ask_anyway_moves_the_card_posts_and_reports_once(wt, monkeypatch):
     on_copy(wt)
     moves, calls, owned = [], [], []
     monkeypatch.setattr(stophook, 'move_card', lambda g, item, col, sh, n=None: moves.append((item, col)))
@@ -197,7 +197,7 @@ def test_ask_anyway_moves_the_card_posts_and_reports_once(wt, monkeypatch):  # n
     assert 'Posted on issue #3 instead' in owned[0][1] and 'the report path failed (no window)' in owned[1][1]
 
 
-def test_a_failed_move_is_retried_when_the_question_is_already_posted(wt, monkeypatch):  # noqa: F811
+def test_a_failed_move_is_retried_when_the_question_is_already_posted(wt, monkeypatch):
     """Codex on #171: the comments went out but the move failed. The same question again still
     moves the card; it does not post the comments again."""
     on_copy(wt)
@@ -224,7 +224,7 @@ def test_a_failed_move_is_retried_when_the_question_is_already_posted(wt, monkey
     assert 'moved the card to Needs Input now' in rep.lines[-1] and len(owned) == 1
 
 
-def test_an_already_posted_question_with_the_card_in_needs_input_does_nothing(wt, monkeypatch):  # noqa: F811
+def test_an_already_posted_question_with_the_card_in_needs_input_does_nothing(wt, monkeypatch):
     on_copy(wt)
     monkeypatch.setattr(stophook, 'move_card', lambda *a, **k: pytest.fail('no move'))
     calls = []
@@ -240,7 +240,7 @@ def test_an_already_posted_question_with_the_card_in_needs_input_does_nothing(wt
             assert rep.lines[-1] == '#7: this question was already posted'
 
 
-def test_needs_input_with_no_pr_at_all_tells_swarmbot(wt):  # noqa: F811
+def test_needs_input_with_no_pr_at_all_tells_swarmbot(wt):
     owned = []
     g = board_g(pr_node(8, 'other', board.READY))
     r = W.do_needs_input(wt, 7, 'Which?', g=g, owner=lambda t, k, pr=None: owned.append((k, t)) or True,

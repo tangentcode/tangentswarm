@@ -4,7 +4,7 @@ import pytest  # noqa: F401
 
 from tangentswarm import alerts, board, launcher, needsinput as NI, spool, stophook, webhook, worker_mcp as W
 
-from test_stophook import G, run, wt  # noqa: F401  (the worktree fixture)
+from test_stophook import G, run
 
 
 def test_a_new_needs_input_card_pings_michal_but_not_twice():

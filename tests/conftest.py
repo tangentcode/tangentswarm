@@ -15,6 +15,38 @@ from tangentswarm import stagingdeploy as _stagingdeploy  # noqa: E402
 _REAL_STAGING_START = _stagingdeploy.start
 
 
+def _git(cwd, *a):
+    import subprocess
+    return subprocess.run(['git', *a], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def wt(tmp_path, monkeypatch):
+    """A worker worktree ~/ver/platform.feat (on branch feat, pushed to a bare origin). Shared by
+    test_stophook, test_needsinput, test_spool, test_worker_mcp and test_worktree_pr (tangentswarm #154:
+    a shared fixture lives here). test_slots has its own wt, which wins in that module."""
+    from tangentswarm import slots, tick
+    run = _git
+    monkeypatch.setattr(slots, 'WORKTREE_PARENT', tmp_path)
+    monkeypatch.setattr(tick, 'STATE_DIR', tmp_path / 'tick-state')
+    origin = tmp_path / 'origin.git'
+    run(tmp_path, 'init', '-q', '--bare', '-b', 'main', str(origin))
+    w = tmp_path / 'platform.feat'
+    run(tmp_path, 'clone', '-q', str(origin), str(w))
+    run(w, 'config', 'user.email', 't@example.com')
+    run(w, 'config', 'user.name', 't')
+    (w / 'a.txt').write_text('1\n')
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', 'base')
+    run(w, 'push', '-q', 'origin', 'HEAD:main')
+    run(w, 'checkout', '-q', '-b', 'feat')
+    (w / 'b.txt').write_text('feat\n')
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', 'feat')
+    run(w, 'push', '-q', 'origin', 'feat')
+    return w
+
+
 @pytest.fixture
 def codex_reads(monkeypatch):
     """tangentswarm #154: the MinBot check reads advance.codex_details. With this fixture each
