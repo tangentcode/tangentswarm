@@ -1,5 +1,5 @@
-"""Codex rounds with no cap (tangentswarm #40 item 7), and the hr-gate re-run on an edit of a
-Staging PR (item 5)."""
+"""Codex rounds (tangentswarm #40 item 7; the limit of 10 rounds is tangentswarm #183, see
+test_codex_round_limit.py), and the hr-gate re-run on an edit of a Staging PR (item 5)."""
 import json
 
 from tangentswarm import board, codexrounds as CR, tick, webhook as W
@@ -7,14 +7,16 @@ from tangentswarm import board, codexrounds as CR, tick, webhook as W
 from test_webhook import Fake, codex_pr
 
 
-def test_every_round_is_posted_and_logged_with_no_cap():
-    calls, st = [], tick.State(tick.STATE_DIR / 'state.json')
+def test_every_round_up_to_the_limit_is_posted_and_logged():
+    calls, st, sent = [], tick.State(tick.STATE_DIR / 'state.json'), []
     for k in range(1, 13):
-        assert CR.ask(7, f'{k:040d}', 'test', {}, sh=calls.append, state=st)['round'] == k
-    assert len(calls) == 12 and calls[0] == ['gh', 'pr', 'comment', '7', '-R', CR.REPO, '--body', '@codex review']
-    assert st.done(f"codex-request:7@{12:040d}")
+        CR.ask(7, f'{k:040d}', 'test', {}, sh=calls.append, state=st, route=lambda *a: sent.append(a) or True)
+    assert len(calls) == CR.LIMIT == 10
+    assert calls[0] == ['gh', 'pr', 'comment', '7', '-R', CR.REPO, '--body', '@codex review']
+    assert st.done(f"codex-request:7@{10:040d}") and not st.done(f"codex-request:7@{11:040d}")
     rows = CR.rounds(7)
-    assert len(rows) == 12 and json.loads(rows[-1]['body'])['round'] == 12 and rows[-1]['source'] == 'codex'
+    assert len(rows) == 10 and json.loads(rows[-1]['body'])['round'] == 10 and rows[-1]['source'] == 'codex'
+    assert len(sent) == 2  # heads 11 and 12 each went to Needs Input, never to Codex
 
 
 def test_the_report_lists_the_prs_with_most_rounds_and_what_round_1_missed():

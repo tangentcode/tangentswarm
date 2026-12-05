@@ -780,6 +780,11 @@ class Tick:
                 log(f"skip\t#{n} changed during the pass (head {live['headRefOid'][:8]}, card {col})")
                 return
             full = live
+        from . import codexrounds  # tangentswarm #63: the one guarded poster
+        if not codex_clean and codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=True)['kind'] == 'limit':
+            res = codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=self.dry)
+            self.change(f"#{n} not marked ready and no \"@codex review\" for head {head[:8]}: {res['why']}")
+            return  # tangentswarm #183: at the round limit the PR goes to Needs Input
         if pr['draft']:
             if not self.dry:
                 sh(['gh', 'pr', 'ready', str(n), '-R', REPO], check=True)
@@ -789,9 +794,8 @@ class Tick:
         self.change(f"#{n} card In Progress -> Auto Review")
         if codex_clean:
             return
-        from . import codexrounds  # tangentswarm #63: the one guarded poster
         res = codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=self.dry)
-        if res['kind'] == 'skip':
+        if res['kind'] in ('skip', 'limit'):
             return
         retry = f" ({res['why']}: retry)" if res['kind'] == 'retry' else ''
         self.change(f"#{n} posted \"@codex review\" for head {head[:8]}{retry}")

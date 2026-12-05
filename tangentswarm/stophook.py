@@ -360,6 +360,14 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
         mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed, but it does not merge cleanly onto origin/main: "
                    "not marked ready (swarm-tick relays a merge-main)", out)
+    if status != 'clean':  # tangentswarm #183: at the round limit, Needs Input, never ready
+        from . import codexrounds
+        if codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=True, again=force)['kind'] == 'limit':
+            res = codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=dry, again=force)
+            mark_seen(key)
+            outcome['state'] = 'question'
+            return say(f"#{n} head {head[:7]} pushed. No Codex ask and not marked ready: {res['why']}"
+                       + (' (dry run)' if dry else ''), out)
     did = []
     if full.get('isDraft'):
         if not dry:
@@ -374,7 +382,7 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
     else:
         from . import codexrounds  # tangentswarm #63: the one guarded poster
         res = codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=dry, again=force)
-        if res['kind'] != 'skip':
+        if res['kind'] not in ('skip', 'limit'):
             did.append('posted "@codex review"')
         if col == board.IN_PROGRESS:
             if not dry:
