@@ -580,3 +580,17 @@ def test_no_live_handoff_text_names_swarm_tick():
     import inspect
     assert 'swarm-tick relays' not in inspect.getsource(stophook)
     assert 'left to swarm-tick' not in inspect.getsource(stophook)
+
+
+def test_the_stop_hook_at_the_limit_neither_marks_ready_nor_asks_nor_moves(wt, monkeypatch):
+    """tangentswarm #183: at 10 Codex rounds the PR goes to Needs Input, never ready."""
+    from tangentswarm import codexrounds as CR
+    sent = []
+    monkeypatch.setattr(CR, 'route_limit', lambda n, repo, q: sent.append(n) or True)
+    for k in range(CR.LIMIT):
+        CR.log_round(7, f'{k:040x}', 'test')
+    head = run(wt, 'rev-parse', 'HEAD')
+    g = G(head, findings=True)
+    line, calls = handoff(wt, g)
+    assert calls == [] and g.moves == [] and sent == [7]
+    assert 'No Codex ask and not marked ready' in line and '10 Codex rounds' in line
