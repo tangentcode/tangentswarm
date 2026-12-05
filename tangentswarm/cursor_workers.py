@@ -306,10 +306,13 @@ def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, no
         if r.get('pending'):  # a queued follow-up that was not sent yet goes first
             with worker_lock(k, path):
                 cur = records(path).get(k) or {}
-                if cur.get('pending') and (cur.get('status') != HANDING or _stale(cur, t)):
-                    ok, note = _send(int(k), cur, [], client, path)
-                    notes.append(f"cloud #{k}: queued follow-ups: {note}")
-            continue
+                if not cur.get('pending') or cur.get('status') == HANDING and not _stale(cur, t):
+                    continue  # sent by another pass, or its handoff sends them when it ends
+                ok, note = _send(int(k), cur, [], client, path)
+                notes.append(f"cloud #{k}: queued follow-ups: {note}")
+                if not (records(path).get(k) or {}).get('pending'):
+                    continue  # all sent: the agent runs again
+            r = records(path).get(k) or r  # Codex on #195: a send failed; the status says if the agent ended
         try:
             a = client.status(r['agent'])
         except cursor_api.CursorError as e:
@@ -319,9 +322,12 @@ def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, no
         note = None
         with worker_lock(k, path):
             cur = records(path).get(k) or {}
-            if int(cur.get('sent') or 0) != int(r.get('sent') or 0) or not _due(cur, t) or cur.get('pending'):
+            if int(cur.get('sent') or 0) != int(r.get('sent') or 0) or not _due(cur, t):
                 # a follow-up came in after the record was read: this status is of the old run
                 notes.append(f"cloud #{k}: a follow-up came in during the poll: {s} not acted on")
+                continue
+            if cur.get('pending') and s not in ENDED:  # its feedback is not in yet: no handoff
+                notes.append(f"cloud #{k}: {len(cur['pending'])} follow-up(s) not sent yet: {s} not acted on")
                 continue
             if s == 'FINISHED':
                 with slots.update(path) as d:
@@ -330,7 +336,9 @@ def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, no
             if s == 'FINISHED':  # outside the lock: the handoff may relay to this agent
                 note = finish(int(k), cur, a, client, hand, ask, head_of)
             elif s in ENDED:
-                note = f"#{k}: its Cursor agent {r['agent']} ended with {s}: NEEDS_WORKER"
+                lost = len(cur.get('pending') or [])
+                note = f"#{k}: its Cursor agent {r['agent']} ended with {s}: NEEDS_WORKER" + (
+                    f"; {lost} follow-up(s) not delivered (kept in 'undelivered')" if lost else '')
         except Exception as e:
             note = f"#{k}: the {s} step failed: {type(e).__name__}: {str(e)[:160]}"
             s = 'RUNNING' if cur.get('status') == HANDING else (cur.get('status') or 'RUNNING')  # again next pass
@@ -339,10 +347,12 @@ def poll(client=None, path=None, out=None, hand=None, ask=None, head_of=None, no
                 cur = (d.get('cursor') or {}).get(k)
                 if cur is not None:
                     cur.pop('handing_at', None)
+                    if s in ENDED and cur.get('pending'):  # it can take no follow-up: keep them for a person
+                        cur['undelivered'] = list(cur.get('undelivered') or []) + cur.pop('pending')
                     cur.update(status=s, checked=t, summary=str(a.get('summary') or '')[:400],
                                **({'last': note[:300]} if note else {}))
             cur = records(path).get(k) or {}
-            if cur.get('pending'):  # follow-ups that came in during the handoff
+            if cur.get('pending') and s not in ENDED:  # follow-ups that came in during the handoff
                 ok, sent = _send(int(k), cur, [], client, path)
                 notes.append(f"cloud #{k}: after the handoff: {sent}")
         if note:
@@ -361,7 +371,10 @@ def report(out=print, path=None):
         out('no cloud workers')
     for k, r in sorted(recs.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0):
         out(f"cloud #{k} {r.get('status', '?'):9} agent {r.get('agent')} on {r.get('branch')} "
-            f"follow-ups {r.get('sent') or 0}" + (f": {r['last'][:100]}" if r.get('last') else ''))
+            f"follow-ups {r.get('sent') or 0}"
+            + (f" queued {len(r['pending'])}" if r.get('pending') else '')
+            + (f" NOT DELIVERED {len(r['undelivered'])}" if r.get('undelivered') else '')
+            + (f": {r['last'][:100]}" if r.get('last') else ''))
     return 0
 
 

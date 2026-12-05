@@ -480,6 +480,41 @@ def test_a_new_follow_up_keeps_the_queued_ones_and_goes_after_them():
     assert (r['sent'], 'pending' in r) == (3, False)
 
 
+class Expired(Fake):
+    """An agent that ended: follow-ups are refused, the status says EXPIRED."""
+    def followup(self, agent, text):
+        self.calls.append(('followup', agent, text))
+        raise cursor_api.CursorError('HTTP 409: the agent expired')
+
+
+def test_an_agent_that_ended_with_queued_follow_ups_is_closed_out():
+    # Codex on #195: a failed queued send skipped the status read, so an expired agent held a slot for good
+    cloud(601, pending=['Answer: new colors.'])
+    f = Expired(status='EXPIRED')
+    notes = CW.poll(client=f)
+    assert ('status', 'bc_1') in f.calls
+    r = slots.load()['cursor']['601']
+    assert r['status'] == 'EXPIRED' and 'pending' not in r and r['undelivered'] == ['Answer: new colors.']
+    assert any('NEEDS_WORKER' in n and '1 follow-up(s) not delivered' in n for n in notes), notes
+    assert CW.busy(slots.load()) == []  # the cloud slot is free
+    f.calls.clear()
+    assert CW.poll(client=f) == [] and f.calls == []  # an ended agent is not polled again
+    out = []
+    CW.report(out.append)
+    assert 'NOT DELIVERED 1' in out[0]
+
+
+@pytest.mark.parametrize('status', ['FINISHED', 'RUNNING'])
+def test_a_live_agent_with_unsent_follow_ups_is_not_handed_off(status):
+    cloud(601, pending=['Fix it.'])
+    f = Fake(status=status, fail=None)
+    f.followup = lambda agent, text: (_ for _ in ()).throw(cursor_api.CursorError('HTTP 503'))
+    CW.poll(client=f, hand=lambda b: pytest.fail('feedback not in yet'), ask=lambda b, q: pytest.fail('no'),
+            head_of=lambda b: 'b' * 40)
+    r = slots.load()['cursor']['601']
+    assert ('status', 'bc_1') in f.calls and r['pending'] == ['Fix it.'] and r['status'] == 'RUNNING'
+
+
 def test_a_handoff_left_by_a_dead_poll_is_picked_up_again():
     cloud(601, status=CW.HANDING, handing_at=1000.0)
     handed = []
