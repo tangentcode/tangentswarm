@@ -12,7 +12,7 @@ memo() keeps a value only when keep(value) says it is final. The store is hr-gat
 JSON cache (cache_get/cache_set), under keys that start with "sha:".
 
 tree_memo() also keeps a final answer under the commit's TREE. A new head with the same
-tree as a tested commit (an amended message, a re-push, a -vN tip, a main merge that
+tree as a tested commit (an amended message, a re-push, a preview tip, a main merge that
 changed nothing) reuses that answer instead of waiting for a new CI run. A CI pass on a
 PR head was never tied to one base either, so this is no weaker than the per-SHA key.
 """

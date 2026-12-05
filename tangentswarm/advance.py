@@ -600,9 +600,10 @@ class Cascade(Advance):
                    at once (tangentswarm.stagingdeploy), and the swarm-promoted daemon queues
                    the next cascade within a second of a staging .deploy-sha change. (B) Every pass pre-merges the top
                    Ready PRs onto future main (main + Human Review + Staging heads, in
-                   that order) as a new <branch>-vN (Flow.premerge, tangentswarm #65): a
+                   that order) on its one preview branch <branch>-premerge (Flow.premerge,
+                   tangentswarm #65; #172: each rebuild resets that same branch): a
                    clean one gets the label merge-ready; a real conflict gets pre-merging
-                   and a worker resolves it on the -vN only (never on the PR branch).
+                   and a worker resolves it on the preview branch only (never on the PR branch).
                    tangentswarm #111: only the TOP Ready PR (not in a pull) is
                    pre-merged and checked against main; the rest of Ready is never re-checked.
                    A pre-merge whose queue ahead only lost PRs that merged into main as
@@ -612,7 +613,7 @@ class Cascade(Advance):
                    Staging short of FLOOR: default 2; --floor, SWARM_STAGING_FLOOR or
                    SWARM_STAGING_TARGET; less the pulls in flight), the
                    Ready PRs are pulled in strict pick order, up to the target, as their
-                   -vN tips in ONE work push (Flow.pull_batch), so one redeploy covers all
+                   preview tips in ONE work push (Flow.pull_batch), so one redeploy covers all
                    of them. The first PR that is not merge-ready stops the pull: nothing
                    behind it is pulled, and nothing is pulled past the target, also for
                    fast-track. The promote ran first in the pass, so a promote frees a slot
@@ -749,7 +750,7 @@ class Cascade(Advance):
             # tangentswarm #65 (Michal 2026-11-16 3:22 PM ET): every pass keeps the top Ready
             # PRs pre-merged onto future main, so a freed Staging slot refills at once.
             # tangentswarm #69: AFTER the pull, so the pre-merge uses the queue with the pulled
-            # PRs in it, never the queue from before the pull (a -vN that is stale at once).
+            # PRs in it, never the queue from before the pull (a preview tip that is stale at once).
             try:
                 self.f.premerge(cols, scratch)
             finally:
@@ -853,7 +854,7 @@ class Cascade(Advance):
         """(2) Human Review or Staging is empty and no Ready PR could be pulled: never end
         quietly. tangentswarm #65 (Michal 2026-11-16 3:22 PM ET): strict order, so the line
         names the NEXT Ready PR in the pick order and its pre-merge state; its conflict is
-        resolved by its worker on a <branch>-vN (Flow.premerge), never on its own branch. A
+        resolved by its worker on its <branch>-premerge (Flow.premerge), never on its own branch. A
         conflict with origin/main itself is fixed in place (main_check)."""
         from . import fill, flow, promoted
         hr, st = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])

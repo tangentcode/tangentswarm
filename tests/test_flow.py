@@ -514,7 +514,7 @@ def test_strict_pull_takes_only_the_next_pr_and_only_when_it_is_merge_ready(monk
 
 def test_pull_batch_merges_the_pre_merged_tips_into_work_in_one_push(repo, tmp_path):
     """Staging stocking: one work push for the whole batch, so one staging redeploy covers it.
-    tangentswarm #65: each tip is a <branch>-v1 = future main (main + #1 in Human Review) + the
+    tangentswarm #65: each tip is a <branch>-premerge = future main (main + #1 in Human Review) + the
     head. x and y each pre-merge cleanly but not with each other: x enters the batch, y stops
     it, and z behind y is not pulled (strict order)."""
     s, h = repo
@@ -532,7 +532,7 @@ def test_pull_batch_merges_the_pre_merged_tips_into_work_in_one_push(repo, tmp_p
     assert [p['number'] for p in batch] == [7]
     assert any(n.startswith('#8 is next in the pick order and its tip') and 'nothing behind it is pulled' in n
                for n in f.notes)
-    v7 = run(s.dir, 'ls-remote', str(origin), 'refs/heads/b7-v1').split()[0]
+    v7 = run(s.dir, 'ls-remote', str(origin), 'refs/heads/b7-premerge').split()[0]
     tip = run(s.dir, 'ls-remote', str(origin), 'refs/heads/work').split()[0]
     assert tip == f.last_work
     for c in (h['x'], h['hr1'], v7):

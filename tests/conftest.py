@@ -27,6 +27,13 @@ def codex_reads(monkeypatch):
     return reads
 
 
+@pytest.fixture
+def world(tmp_path):
+    """The pre-merge scratch repo (premergeworld.make_world): (w, s, h, origin)."""
+    from premergeworld import make_world
+    return make_world(tmp_path)
+
+
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     """Keep logs, auth db and config out of the real home directory. HOME points at an
@@ -79,6 +86,8 @@ def isolated_state(tmp_path, monkeypatch):
     # tangentswarm #146: never a real workflow run, check-run read or fix state in a test; the
     # tip tests are off unless a test turns them on (with fakes in its g)
     monkeypatch.setattr(flow, 'FIX_STATE', tmp_path / 'fix-in-place.json')
+    monkeypatch.setattr(flow, 'PRUNED_STATE', tmp_path / 'preview-pruned.json')
+    monkeypatch.setattr(flow, 'open_pr_heads', lambda repo=flow.REPO: set())  # never a real gh api in a test
     monkeypatch.setattr(flow, 'PREMERGE_TESTS', ())
 
     def no_gh(*a, **k):

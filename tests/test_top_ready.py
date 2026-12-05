@@ -9,7 +9,7 @@ import pytest
 from tangentswarm import advance as A, board, flow, stall, webhook as W
 
 from test_advance import CascadeGate, pr
-from test_premerge import card, make, remote, run, world  # noqa: F401 (world is a fixture)
+from test_premerge import card, make, remote, run
 from test_webhook import Fake, codex_pr
 
 RD, ST, HR, IP = board.READY, board.STAGING, board.HUMAN_REVIEW, board.IN_PROGRESS
@@ -41,14 +41,14 @@ def test_the_top_pr_moves_up_only_when_its_tests_pass_on_its_update_onto_main(wo
     p9 = card(9, RD, h['z'])
     cols = {HR: [card(1, HR, h['hr1'])], RD: [p9]}
     tip = f.premerge(cols, s)[9]
-    assert ci['dispatched'] == ['b9-v1'] and tip == remote(s, origin, 'b9-v1')
+    assert ci['dispatched'] == ['b9-premerge'] and tip == remote(s, origin, 'b9-premerge')
     assert p9['own_labels'] == ['pre-merging']  # something is happening to it (Michal 2:18 PM ET)
-    assert 'its tests run on b9-v1' in f.blocked[9]
+    assert 'its tests run on b9-premerge' in f.blocked[9]
     # the next pass: the tests still run; no second dispatch, no pull
     f2, _ = make(world)
     ci['install'](f2)
     assert f2.pull_batch({}, cols, s, room=2) == []
-    assert ci['dispatched'] == ['b9-v1']
+    assert ci['dispatched'] == ['b9-premerge']
     assert any(n.startswith('#9 is next in the pick order: it is being updated onto main') for n in f2.notes)
     # green: merge-ready, and it moves up
     ci['runs'][tip] = GREEN
@@ -64,8 +64,8 @@ def test_the_top_pr_moves_up_only_when_its_tests_pass_on_its_update_onto_main(wo
 
 def test_a_merge_into_main_updates_the_top_pr_onto_the_new_main_and_tests_it_again(world, ci):
     """Michal 2026-11-18 2:16 PM ET: "rebased onto main ... preemptively as we merge things".
-    The #547 branch was two days old and never tested with #543: after a merge, the kept -vN
-    is not enough; the top PR gets a new -vN on the new main and its tests run again."""
+    The #547 branch was two days old and never tested with #543: after a merge, the kept tip
+    is not enough; the top PR's preview branch is rebuilt on the new main and its tests run again."""
     w, s, h, origin = world
     f, _ = make(world)
     ci['install'](f)
@@ -84,9 +84,9 @@ def test_a_merge_into_main_updates_the_top_pr_onto_the_new_main_and_tests_it_aga
     f2, _ = make(world)
     ci['install'](f2)
     v2 = f2.premerge({RD: [p9]}, s)[9]
-    assert v2 != v1 and remote(s, origin, 'b9-v2') == v2
+    assert v2 != v1 and remote(s, origin, 'b9-premerge') == v2  # tangentswarm #172: the same branch
     assert subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', s.main, v2]).returncode == 0
-    assert ci['dispatched'] == ['b9-v1', 'b9-v2'] and p9['own_labels'] == ['pre-merging']
+    assert ci['dispatched'] == ['b9-premerge', 'b9-premerge'] and p9['own_labels'] == ['pre-merging']
 
 
 def test_failing_tests_after_the_update_are_fixed_in_place(world, ci):
@@ -272,8 +272,8 @@ def test_a_failed_post_is_tried_again(monkeypatch):
 
 
 def test_the_stall_key_ignores_changing_details():
-    assert stall.key(9, 'a' * 40, 'it is being updated onto main; its tests run on b9-v2 (x)') == \
-        stall.key(9, 'a' * 40, 'it is being updated onto main; its tests run on b9-v2 (y)')
+    assert stall.key(9, 'a' * 40, 'it is being updated onto main; its tests run on b9-premerge (x)') == \
+        stall.key(9, 'a' * 40, 'it is being updated onto main; its tests run on b9-premerge (y)')
     assert stall.key(9, 'a' * 40, 'it conflicts with main in x') != stall.key(9, 'b' * 40, 'it conflicts with main in x')
 
 
@@ -329,7 +329,7 @@ def test_the_batch_pull_waits_for_codex_on_a_fix_head(world, monkeypatch):
     f.g['fetch'] = lambda n, refresh=False: {'number': n, 'headRefOid': h['z'], 'reviews': reviews}
     p9 = card(9, RD, h['z'])
     assert f.pull_batch({}, {RD: [p9]}, s, room=1) == []
-    assert 'waits for Codex' in f.blocked[9] and remote(s, origin, 'b9-v1') is None  # not even pre-merged
+    assert 'waits for Codex' in f.blocked[9] and remote(s, origin, 'b9-premerge') is None  # not even pre-merged
     reviews.update(clean_review(h['z']))
     f2, _ = make(world)
     f2.g['fetch'] = f.g['fetch']

@@ -345,7 +345,10 @@ def _classify(event, p):
                 return acts
             if pr.get('merged'):
                 return [Action('wake', n, f"#{n} merged into {base}, not main", dict(key=f'merge-base:{n}'))]
-            return [Action('closed', n, f"#{n} closed without a merge")]
+            head = pr.get('head') or {}
+            own = ((head.get('repo') or {}).get('full_name') or REPO) == REPO
+            return [Action('closed', n, f"#{n} closed without a merge",
+                           dict(branch=head.get('ref') if own else None))]
         if action in ('opened', 'reopened'):
             if base not in ('main', 'deploy'):
                 return [Action('wake', n, f"#{n} targets {base}, not main", dict(key=f'base:{n}'))]
@@ -877,11 +880,11 @@ class Executor:
                 self.drop_premerge_labels(a.pr)
             except Exception as e:
                 self.note(f"#{a.pr}: pre-merge label removal failed: {type(e).__name__}: {str(e)[:160]}")
-        if not self.dry and a.args.get('branch'):
+        if not self.dry and self.platform() and a.args.get('branch'):  # previews are platform branches
             try:
                 self.delete_vn(a.pr, a.args['branch'])
             except Exception as e:  # the rest of the merge handling is done; report this part
-                self.note(f"#{a.pr}: -vN cleanup failed: {type(e).__name__}: {str(e)[:160]}")
+                self.note(f"#{a.pr}: preview branch cleanup failed: {type(e).__name__}: {str(e)[:160]}")
         self.note(f"#{a.pr} merged: cascade, Done, linked issues closed")
 
     def do_p6cleanup(self, a):
@@ -930,15 +933,17 @@ class Executor:
         flow.set_premerge(n, None)  # under the pre-merge lock (Codex on PR #66)
 
     def delete_vn(self, n, branch):
-        """tangentswarm #39 (Michal 2026-11-15 6:27 PM ET): on a platform merge, delete the
-        PR branch's speculative <branch>-v1, -v2, ... siblings (GitHub's delete-branch-on-merge
-        removes the head branch itself). A sibling that heads another open PR stays, and a
-        protected name is never touched. Returns the deleted names."""
+        """tangentswarm #39 (Michal 2026-11-15 6:27 PM ET) and #172 (Michal 2026-12-01 2:04 PM
+        ET: "delete and reuse the branches"): on a platform merge or close, delete the PR
+        branch's preview branches: its one <branch>-premerge and any old <branch>-v1, -v2, ...
+        (GitHub's delete-branch-on-merge removes the head branch itself). A preview that heads
+        another open PR stays, and a protected name is never touched. Returns the deleted names."""
+        from . import flow
         if not branch or branch in PROTECTED_BRANCHES:
             return []
-        refs = json.loads(self._sh(['gh', 'api', f'repos/{REPO}/git/matching-refs/heads/{branch}-v']) or '[]')
+        refs = json.loads(self._sh(['gh', 'api', f'repos/{REPO}/git/matching-refs/heads/{branch}-']) or '[]')
         names = [r['ref'][len('refs/heads/'):] for r in refs if isinstance(r, dict) and r.get('ref')]
-        vn = [b for b in names if re.fullmatch(re.escape(branch) + r'-v\d+', b) and b not in PROTECTED_BRANCHES]
+        vn = [b for b in names if flow.is_preview(branch, b) and b not in PROTECTED_BRANCHES]
         if not vn:
             return []
         heads = set((self._sh(['gh', 'api', '--paginate', f'repos/{REPO}/pulls?state=open&per_page=100',
@@ -952,6 +957,7 @@ class Executor:
             done.append(b)
         if done:
             self.note(f"#{n}: deleted {', '.join(done)}")
+        flow.set_pruned(n, None)
         return done
 
     def do_closed(self, a):
@@ -962,6 +968,13 @@ class Executor:
             self.move(a.pr, item, board.CANCELED)
         if col in (board.HUMAN_REVIEW, board.STAGING) and self.board_ is board.DEFAULT:
             self.cascade(f"#{a.pr} closed in {col}")  # its slot is free: restock
+        if not self.dry and self.platform() and a.args.get('branch'):
+            try:  # tangentswarm #172: a closed PR keeps no preview branch and no pre-merge record
+                from . import flow
+                flow.set_premerge(a.pr, None)
+                self.delete_vn(a.pr, a.args['branch'])
+            except Exception as e:
+                self.note(f"#{a.pr}: preview branch cleanup failed: {type(e).__name__}: {str(e)[:160]}")
         if not self.dry:  # a canceled launch must not be started again by the start retry
             from . import slots
             if self.platform():  # Codex on PR #47: launch records are platform PR numbers
