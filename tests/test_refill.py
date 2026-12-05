@@ -14,6 +14,7 @@ import subprocess
 
 import boardfake
 import pytest
+from minbotfake import CODEX_BOT, codex_read
 
 from tangentswarm import board, boardcache as B, flow, prbody, promoted as P, stagingdeploy, webhook as W
 
@@ -320,6 +321,9 @@ TEMPLATE_BODY = prbody.template(1).replace(f'<!-- {prbody.HINTS[prbody.STEPS]} -
 GOOD_BODY = f'{TEMPLATE_BODY}\n![page]({SHOT})\n'
 
 
+pytestmark = pytest.mark.usefixtures('codex_reads')  # tangentswarm #154: conftest.py
+
+
 class G(dict):
     def __init__(self, files=('web/a.ts',), served='w' * 40, body=GOOD_BODY):
         super().__init__()
@@ -457,6 +461,41 @@ def test_ready_does_not_prove_the_body_evidence_so_a_gap_takes_the_full_gate(fil
     f.advance(d, full_hr(ready_card()), scratch=Scratch())
     assert ran == [1] and g.moves == [] and g.logged == [] and flow.load_pull()['pr'] == 7
     assert any(why in n and 'the full gate runs' in n for n in f.notes)
+
+
+@pytest.mark.parametrize('change,why', [
+    ({'comments': {'nodes': []}}, '4: MinBot check on head 00000000: not Codex-clean on 00000000'),
+    ({'reviewThreads': {'nodes': [{'isResolved': False, 'isOutdated': False, 'comments': {'nodes': [
+        {'author': CODEX_BOT, 'originalCommit': {'oid': f'{7:040d}'}}]}}]}},
+     '4: MinBot check on head 00000000: has 1 open Codex thread(s)'),
+    ('red', '4: MinBot check on head 00000000: CI is not green: "Linux mna tests" failure'),
+    ('read fails', '4: MinBot check on head 00000000 could not run: RuntimeError'),
+])
+def test_a_ready_head_fixed_in_place_needs_the_minbot_check_before_the_fast_move(monkeypatch, codex_reads,
+                                                                                    change, why):
+    """tangentswarm #154: Ready does not prove the MinBot facts of a head fixed in place in
+    Ready (#146: Codex and CI run on the new head while the card stays). The fast move runs
+    the same MinBot check as hr-gate condition 4; a fail takes the full gate path."""
+    from tangentswarm import advance
+    if change == 'red':
+        monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: [
+            {'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'failure'}])
+    elif change == 'read fails':
+        def boom(gql, n, repo=None):
+            raise RuntimeError('HTTP 502')
+        monkeypatch.setattr(advance, 'codex_details', boom)
+    else:
+        codex_reads[7] = codex_read(7, **change)
+    d = pull()
+    g = G()
+    ran = []
+    g['evaluate'] = lambda pr, **k: ran.append(1) or ([('4 MinBot pass on head', False, why)], None)
+    g['list_hr_prs'] = lambda refresh=False: []
+    f = make(g)
+    f.leave = lambda p, why, tell=True: None
+    f.advance(d, full_hr(ready_card()), scratch=Scratch())
+    assert ran == [1] and g.moves == [] and g.logged == []
+    assert any(why in n and 'the full gate runs' in n for n in f.notes), f.notes
 
 
 @pytest.mark.parametrize('fresh,why', [

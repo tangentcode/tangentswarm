@@ -240,6 +240,7 @@ class Promoter:
         self.lag_woken = set()  # work SHAs whose lag already woke swarmbot (once per SHA)
         self.lag_checked = 0.0
         self.p6_retry_at = 0.0
+        self.cleanup = None      # tangentswarm #118: the merge cleanup sweeper (made on first use)
         self.events = None       # tangentswarm.events reader (made on first use)
         self.board, self.hr_count = None, 0  # fast_path's latest board read and Human Review slots in use
         import threading
@@ -407,6 +408,7 @@ class Promoter:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
         self.poll_cursor()
+        self.cleanup_pass()
         # tangentswarm #31: GitHub events instead of the mn-workflow timer and the Codex poll
         try:
             if self.events is None:
@@ -416,6 +418,22 @@ class Promoter:
                     say(f"event: {line}")
         except Exception as e:
             say(f"events: {type(e).__name__}: {e}")
+
+    def cleanup_pass(self, now=None):
+        """tangentswarm #118: the merge cleanup (mergecleanup.Sweeper) in its own thread: the
+        pending cleanups every minute, the sweep of merged and closed worktrees every 15 min.
+        Never raises."""
+        from . import mergecleanup
+        try:
+            if self.cleanup is None:
+                self.cleanup = mergecleanup.Sweeper()
+            what = self.cleanup.due(now)
+            if what == 'full':
+                say('merge cleanup: sweep of merged and closed worktrees started')
+            return what
+        except Exception as e:
+            say(f"merge cleanup: {type(e).__name__}: {e}")
+            return None
 
     def retry_p6launch(self, now=None, retry=None):
         """Every p6launch.RETRY_EVERY s: send again the MethBot exceptions of Project 6

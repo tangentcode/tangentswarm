@@ -1038,6 +1038,19 @@ and stops at the first PR that is not merge-ready. Staging and Human Review PRs 
    Ready at its place in the pick order (tangentswarm #83). Its worker gets the reason once
    per head; a moved head gets no relay (the webhook moves it to Auto Review).
 
+**One MinBot check (tangentswarm #154, Michal 2026-12-01).** `advance.minbot_check` is the
+one check of a PR at a head: the head is the one Codex reviewed, the PR is not a draft, no
+open question for Michal on the PR or its linked issue, no conflict with main, no open Codex
+thread on the head, Codex clean on the head, and every CI job on the head green. Three
+places run it: the MinBot step (`swarm-advance --minbot N`, for a card in Auto Review or in
+Ready), hr-gate condition 4 (`gatechecks.minbot_pass` on the current head), and the fast
+Ready -> Staging move. No "MinBot pass" comment is posted, and nothing waits on one. So a PR
+fixed in place in Ready passes condition 4 as soon as its facts hold, with no visit to Auto
+Review. In Auto Review a pass moves the card to Ready and resolves the addressed Codex
+threads; a conflict or an open thread on the head sends it back to rework. In Ready a pass
+only resolves the addressed threads and queues the cascade. Green CI on a Ready head queues
+the check. Every run writes one `minbot-check` event row.
+
 **Only the top Ready PR (tangentswarm #146, Michal 2026-11-18 2:09-2:18 PM ET).** The fill
 looks only at the first Ready PR in the pick order (fast-track, milestone, lowest number).
 No PR further down Ready is checked against main, pre-merged or reworked until it reaches
@@ -1190,8 +1203,8 @@ the exact head: the PR is open, not a draft and on main; Codex is clean on the h
 completed review-state summary with both findings flags false); no unresolved review
 thread (an outdated one counts unless the worker replied); required CI is green; GitHub
 says MERGEABLE. Then it runs `gh pr merge --merge --match-head-commit <sha>`, moves the PR
-card and the closed issue cards to Done, closes the `swarm-<PR>-*` (or `meth-<PR>-*`)
-windows, removes a clean worktree and its local branch, writes a `p6-merge` events row,
+card and the closed issue cards to Done, runs the merge cleanup (below: the worker ends with
+`/exit`, its windows close, a clean worktree and its local branch are removed), writes a `p6-merge` events row,
 tells swarmbot that a tangentswarm deploy is needed (only a note), and sends MethBot one
 `pull` POST with the next Project 6 Backlog issues for about 4 live workers, in pick order.
 A check that fails sends one `exception` POST with the reasons, once per PR and head, and
@@ -1201,6 +1214,29 @@ there is no merge. Each POST is also a `methbot-<kind>` row in the events DB.
 swarm-watch --panes              # the latest capture class of every pane
 swarm-watch --once --dry-run     # one pass of every check; print what it would do
 swarm-codex-rounds --days 7      # the PRs with the most Codex rounds, round by round
+```
+
+### swarm-merge-cleanup: end the worker and remove the worktree after a merge (tangentswarm #118)
+
+After a PR merges, on every board (`tangentswarm.mergecleanup`): an idle Claude in the PR's
+worktree is ended with `/exit`, the PR's windows (`<code>-<PR>-*`) and every window with a pane
+in the worktree close, the worktree is removed when it is clean, and the local branch is deleted.
+The merge event starts it (swarm-webhook `cleanup` for platform, p6merge for Project 6).
+
+- A busy Claude, or a window that runs a program, is never killed. The cleanup stays pending in
+  `~/.local/state/swarm-flow/merge-cleanup.json`, and swarm-promoted tries it again every minute.
+  A cleanup still busy after 6 hours is reported once.
+- A worktree with uncommitted or untracked changes is kept, with its worker, and reported once
+  (MethBot exception for Project 6, swarmbot alert for platform). A local branch with commits
+  that the PR head does not have is kept and reported once too.
+- Every 15 minutes swarm-promoted also sweeps `~/ver`: a worktree whose latest PR merged or
+  closed, and that no open PR uses, gets the same cleanup. A worktree with no PR is left.
+- Never removed: `tangentswarm.flow-live`, `tangentswarm.swarm-tick`, `tangentswarm.agent-dashboard`
+  (`SWARM_CLEANUP_KEEP`), and proofbot's `leannyc` / `lean-nyc` trees.
+
+```sh
+swarm-merge-cleanup              # one full sweep now
+swarm-merge-cleanup --pending    # the pending cleanups and what they wait for
 ```
 
 ### swarm-sanity: the sanity check (tangentswarm #43)

@@ -234,7 +234,7 @@ def test_gate_reasons_skip_running_ci_and_report_the_rest():
             ('9 stack-clean', False, 'conflicts')]
     out = tick.gate_reasons(rows)
     assert len(out) == 2
-    assert out[0].startswith('needs a MinBot pass') and out[1].startswith('staging redeploy needed')
+    assert out[0].startswith('the MinBot check fails on this head') and out[1].startswith('staging redeploy needed')
 
 
 def test_gate_reasons_report_failed_ci():
