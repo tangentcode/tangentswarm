@@ -834,7 +834,7 @@ the swarm-promoted daemon acts on it through the spool op `report`
 | state | what the swarm does |
 |-------|---------------------|
 | `done` | the worktree must be clean and pushed (else the worker is told why); the Stop-hook handoff advances the card; then the Claude is closed with `/exit` once idle. The window stays and the session is kept for `swarm-revive`. |
-| `needs-input` (with `question`) | posts the question on the ticket, moves the card to Needs Input, and closes the Claude. Moving the card back to In Progress resumes it with the answer. Until the report is handled, the Stop-hook handoff does not run. |
+| `needs-input` (with `question`) | posts the question on the ticket, moves the card to Needs Input, and closes the Claude. Michal's comment on the PR resumes it with that comment and moves the card to In Progress (tangentswarm #176); so does his move of the card to Active or In Progress. The worker is resumed once per question. Until the report is handled, the Stop-hook handoff does not run. |
 | `blocked` (with `message`) | posts the blocker on the ticket and moves the card to Needs Input; the Claude keeps running. |
 | `working` | the events DB row only. |
 
@@ -1179,8 +1179,8 @@ out of Done. Each failure opens an incident ticket on Project 6 (methodology #81
 Agents report their own state with `report_status` (below); the pane capture is the
 fallback, and a PR whose agent reported in the last 10 minutes is left to that report.
 The worker MCP tool `needs_input(pr, question)` queues the same needs-input report (the
-question goes on the ticket, the card to Needs Input, the Claude closes); Michal's move
-back to In Progress resumes it with his answer. Every `@codex review` round is logged to
+question goes on the ticket, the card to Needs Input, the Claude closes); Michal's comment on
+the PR, or his move to Active or In Progress, resumes it once with his answer (#176). Every `@codex review` round is logged to
 the events DB, with no cap.
 
 One code path posts `@codex review`: `codexrounds.ask()` (tangentswarm #63). The tick, the

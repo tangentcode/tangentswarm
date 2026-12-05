@@ -1064,3 +1064,110 @@ def test_the_dry_run_moves_nothing(monkeypatch):
     ex.dry = True
     ex.run(W.classify('issues', issue_closed(reason='not_planned'))[0])
     assert calls == [] and any('would take issue #122 off' in d for d in ex.done)
+
+
+# -- tangentswarm #176: Michal's comment on a Needs Input card is his answer ----------------
+
+def _move_payload(frm, to, who=MICHAL, node='PR_x'):
+    return {'action': 'edited', 'sender': who,
+            'projects_v2_item': {'content_node_id': node, 'project_node_id': board.PROJECT_ID},
+            'changes': {'field_value': {'field_node_id': board.STATUS_FIELD, 'from': {'id': board.OPTION[frm]},
+                                        'to': {'id': board.OPTION[to]}}}}
+
+
+def _answer_fake(col=board.NEEDS_INPUT, worker=True):
+    ex = _node_fake('PullRequest')
+    ex.col = col
+    ex.give = lambda n, text: (ex.relays.append((n, text)) or (worker, 'sent'))
+    return ex
+
+
+def _michal_says(body='Option B is the correct answer'):
+    return W.Action('relay', 541, args={'author': W.MICHAL, 'url': 'https://x/c1', 'body': body})
+
+
+def test_a_michal_comment_on_a_needs_input_card_revives_the_worker_and_moves_it_to_in_progress():
+    ex = _answer_fake()
+    ex.run(_michal_says())
+    assert ex.errors == [] and ex.wakes == []
+    (n, text), = ex.relays
+    assert n == 541 and 'Michal answered (https://x/c1): Option B is the correct answer' in text
+    assert board.DRAFTED == [(541, W.REPO)]
+    assert ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+    assert any('relayed as his answer' in d for d in ex.done)
+
+
+def test_the_card_move_the_comment_makes_does_not_revive_a_second_time():
+    ex = _answer_fake()
+    ex.run(_michal_says())
+    for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.IN_PROGRESS)):
+        ex.run(a)
+    assert len(ex.relays) == 1 and any('relayed already' in d for d in ex.done)
+
+
+def test_needs_input_to_active_to_in_progress_revives_exactly_once():
+    ex = _answer_fake(col=board.ACTIVE)
+    for frm, to in ((board.NEEDS_INPUT, board.ACTIVE), (board.ACTIVE, board.IN_PROGRESS)):
+        for a in W.classify('projects_v2_item', _move_payload(frm, to)):
+            ex.run(a)
+    assert ex.errors == [] and len(ex.relays) == 1 and 'Michal answered' in ex.relays[0][1]
+    # a comment while the card is still in Needs Input after the move is no second revive either
+    ex.col = board.NEEDS_INPUT
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1
+
+
+@pytest.mark.parametrize('to, kind', [(board.ACTIVE, 'answered'), (board.IN_PROGRESS, 'answered'),
+                                      (board.BACKLOG, 'skip'), (board.PARKED, 'skip')])
+def test_only_a_move_out_of_needs_input_into_a_working_column_is_an_answer(to, kind):
+    assert [a.kind for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, to))] == [kind]
+
+
+def test_a_new_question_lets_the_next_answer_revive_again():
+    ex = _answer_fake()
+    ex.run(_michal_says('first answer'))
+    acts = W.classify('projects_v2_item', _move_payload(board.IN_PROGRESS, board.NEEDS_INPUT))
+    assert [a.kind for a in acts] == ['asked']
+    for a in acts:
+        ex.run(a)
+    ex.run(_michal_says('second answer'))
+    assert [t.split('): ')[1].split(' Build')[0] for _, t in ex.relays] == ['first answer', 'second answer']
+
+
+def test_a_move_into_needs_input_by_the_swarm_also_starts_a_new_question():
+    acts = W.classify('projects_v2_item', _move_payload(board.IN_PROGRESS, board.NEEDS_INPUT,
+                                                        who={'login': 'tangentcode-minbot[bot]'}))
+    assert [a.kind for a in acts] == ['asked']
+
+
+def test_with_no_worker_the_comment_wakes_swarmbot_and_the_card_stays():
+    ex = _answer_fake(worker=False)
+    ex.run(_michal_says())
+    assert ex.calls == [] and len(ex.wakes) == 1 and board.DRAFTED == []
+    ex.give = lambda n, text: (ex.relays.append((n, text)) or (True, 'sent'))
+    for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.IN_PROGRESS)):
+        ex.run(a)
+    assert len(ex.relays) == 2  # the failed relay did not use up the answer
+
+
+@pytest.mark.parametrize('author, body', [('someone', 'a reviewer note'), (W.MICHAL, 'NEEDS-INPUT which clock?')])
+def test_another_comment_on_a_needs_input_card_still_waits(author, body):
+    ex = _answer_fake()
+    ex.run(W.Action('relay', 541, args={'author': author, 'url': 'u', 'body': body}))
+    assert ex.relays == [] and ex.calls == [] and "waiting for Michal's card move" in ex.done[0]
+
+
+def test_a_michal_comment_in_human_review_still_does_not_move_the_card():
+    ex = _answer_fake(col=board.HUMAN_REVIEW)
+    ex.run(_michal_says())
+    assert ex.relays == [] and ex.calls == [] and 'waiting for Michal' in ex.done[0]
+
+
+def test_a_tangentstorm_comment_on_needs_input_classifies_as_a_relay():
+    acts = W.classify('issue_comment', comment('tangentcode/platform', 'Option B', n=541))
+    assert [(a.kind, a.args['author']) for a in acts] == [('relay', W.MICHAL)]
+
+
+def test_a_move_from_human_review_into_needs_input_still_refills_first():
+    acts = W.classify('projects_v2_item', _move_payload(board.HUMAN_REVIEW, board.NEEDS_INPUT))
+    assert [a.kind for a in acts] == ['cascade', 'asked']
