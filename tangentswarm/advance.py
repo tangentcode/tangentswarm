@@ -65,7 +65,7 @@ RERUN = Path(os.environ.get('SWARM_CASCADE_RERUN', str(gatelock.LOCK.with_name('
 REDEPLOY_LATE = int(os.environ.get('SWARM_REDEPLOY_LATE', '600'))  # lag warning only after this (Michal 2026-11-15)
 DEPLOY_FALLBACK = int(os.environ.get('SWARM_DEPLOY_FALLBACK', '180'))  # then accept a .deploy-sha that contains the head
 
-CODEX_FIELDS = """number state isDraft headRefOid headRefName baseRefName mergeable body
+CODEX_FIELDS = """number state isDraft headRefOid headRefName baseRefName mergeable body changedFiles
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
  comments(last:40){nodes{author{login} body createdAt}}
  commits(last:1){nodes{commit{committedDate}}}
@@ -224,7 +224,73 @@ def ci_problem(runs):
     return None
 
 
-def minbot_check(d, head, repo=None, runs=None):
+# tangentswarm #174 (Michal 2026-12-01): two plain checks with no AI and no comment.
+# Platform #611 ended with an empty diff: #613 had pulled in #611's branch on Nov 27, then
+# #613 merged and #611's worker merged main. Nothing caught it.
+EMPTY_QUESTION = ("This PR has no changes left, probably because another PR already merged them. "
+                  "Close it as superseded?")
+EMPTY_WHY = 'the diff against its base is empty'
+OPEN_PRS_Q = """query($owner:String!,$name:String!){repository(owner:$owner,name:$name){
+ pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:ASC}){nodes{number headRefOid
+ baseRefName changedFiles commits(last:100){nodes{commit{oid}}}}}}}"""
+
+
+def empty_diff(d):
+    """True when GitHub says PR d changes no file against its base (changedFiles is 0). A
+    read with no changedFiles is not empty."""
+    return d.get('changedFiles') == 0
+
+
+def open_pr_commits(repo=None, gql=None):
+    """[{number, head, base, changed, commits}] of the open PRs of repo (one GraphQL read).
+    commits: the set of the last 100 commit ids of the PR, the commits GitHub lists for it,
+    which are the ones not on its base yet."""
+    from . import gatechecks
+    owner, name = (repo or REPO).split('/')
+    data = (gql or gatechecks._gql)(OPEN_PRS_Q, owner=owner, name=name)
+    nodes = ((((data or {}).get('repository') or {}).get('pullRequests') or {}).get('nodes')) or []
+    return [dict(number=p['number'], head=p.get('headRefOid') or '', base=p.get('baseRefName') or '',
+                 changed=p.get('changedFiles'),
+                 commits={(c.get('commit') or {}).get('oid') for c in (p.get('commits') or {}).get('nodes') or []}
+                 - {None})
+            for p in nodes if p]
+
+
+def carried(n, prs):
+    """The numbers of the other open PRs whose commits PR n carries (tangentswarm #174), in
+    order. prs: open_pr_commits(). Two PRs that share a commit (one not on main yet: GitHub
+    lists only those) have one owner of the shared work:
+      - the PR whose head is in the other PR (the other one merged its branch);
+      - else the PR with the lower number (it was opened first; platform #611 and #613);
+      - the same head: the lower number.
+    So of two PRs that share work, only one is held, and the other one can land."""
+    me = next((p for p in prs if p['number'] == n), None)
+    if not me or not me['commits']:
+        return []
+    out = []
+    for o in prs:
+        if o['number'] == n or not (me['commits'] & o['commits']):
+            continue
+        if me['head'] == o['head']:
+            mine = o['number'] < n
+        elif o['head'] in me['commits']:
+            mine = True
+        elif me['head'] in o['commits']:
+            mine = False
+        else:
+            mine = o['number'] < n
+        if mine:
+            out.append(o['number'])
+    return sorted(out)
+
+
+def carried_why(others):
+    nums = ', '.join(f'#{m}' for m in others)
+    return (f"it carries commits of open PR {nums} that are not on main yet: {nums} has to land first "
+            "(tangentswarm #174)")
+
+
+def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None):
     """tangentswarm #154: THE MinBot check of PR d (a codex_details read) at head. The
     MinBot step (Advance.minbot_pass, swarm-advance --minbot) and hr-gate condition 4
     (gatechecks.minbot_pass) both run it, so a head that holds these facts passes the gate
@@ -237,10 +303,18 @@ def minbot_check(d, head, repo=None, runs=None):
       threads   no open, not outdated Codex thread on the head
       codex     Codex is clean on the head
       ci        every check run on the head is completed and green
+    tangentswarm #174 adds two facts, with no AI and no comment:
+      empty     the diff against the base is not empty (else: Needs Input, close as
+                superseded? superseded_to_needs_input)
+      carries   it carries no commit of another open PR that is not on main yet (carried);
+                the reason names that PR, which has to land first
+    prs: open_pr_commits() (default: one read of the repo's open PRs, through gql).
     Returns None when they all hold, else (kind, why) for the first that does not."""
     now = d.get('headRefOid') or ''
     if not head or now != head:
         return 'head', f"head moved to {now[:8] or '-'}, not {(head or '-')[:8]}"
+    if empty_diff(d):
+        return 'empty', f"{EMPTY_WHY} at {head[:8]}"
     if d.get('isDraft'):
         return 'draft', 'draft'
     q = open_question(d)
@@ -253,6 +327,11 @@ def minbot_check(d, head, repo=None, runs=None):
         return 'threads', f"has {len(threads)} open Codex thread(s) on {head[:8]}"
     if not codex_clean(d):
         return 'codex', f"not Codex-clean on {head[:8]}"
+    n = d.get('number')
+    if n is not None:
+        others = carried(int(n), prs if prs is not None else open_pr_commits(repo, gql=gql))
+        if others:
+            return 'carries', carried_why(others)
     ci = ci_problem((runs or check_runs)(head, repo or REPO))
     if ci:
         return 'ci', ci
@@ -261,8 +340,44 @@ def minbot_check(d, head, repo=None, runs=None):
 
 def minbot_facts(head):
     """The one-line summary of a passed minbot_check (hr-gate's row 4 text, the event row)."""
-    return (f"MinBot check passed on {head[:8]}: not a draft, no open question, no conflict with "
-            "main, Codex clean with no open Codex thread, every CI job green")
+    return (f"MinBot check passed on {head[:8]}: a diff that is not empty, not a draft, no open question, "
+            "no conflict with main, Codex clean with no open Codex thread, no commit of another open PR, "
+            "every CI job green")
+
+
+def superseded_text(n, head, base='main'):
+    """The Needs Input question on an empty PR (tangentswarm #174). It carries the Stop
+    hook's QUESTION_MARK, so it is a Needs Input question like a worker's."""
+    from .stophook import QUESTION_MARK
+    return (f"{QUESTION_MARK}\n**Question on #{n}** (the card is in Needs Input; swarm-advance, mechanical).\n\n"
+            f"> {EMPTY_QUESTION}\n\nThe diff of head `{head[:10]}` against `{base or 'main'}` is empty: the PR "
+            "changes no file. To answer: close the PR as superseded, or reply here and move the card back to "
+            "In Progress.")
+
+
+def superseded_to_needs_input(g, n, item, col, head, base='main', dry=False, out=print, sh=None, repo=None):
+    """tangentswarm #174: PR n has an empty diff against its base. Move its card from col to
+    Needs Input and ask the question (EMPTY_QUESTION) on the PR, once per head. Returns the
+    line it said. sh(argv) posts the comment (default: gh through proc.sh)."""
+    from . import moves, tick
+    if dry:
+        line = f"#{n} would go {col} -> Needs Input: {EMPTY_WHY} at {head[:8]}; would ask to close it as superseded"
+        out(line)
+        return line
+    if col != board.NEEDS_INPUT:
+        board.move_card(g, item, board.NEEDS_INPUT, n=n)
+        moves.log_move(n, col, 'Needs Input', head, note=f"swarm-advance: {EMPTY_WHY}")
+    state = tick.State(tick.STATE_DIR / 'state.json')
+    key = f"superseded:{n}@{head}"
+    asked = ''
+    if not state.done(key):
+        (sh or (lambda argv: proc.sh(*argv, who='swarm-advance')))(
+            ['gh', 'pr', 'comment', str(n), '-R', repo or REPO, '--body', superseded_text(n, head, base)])
+        state.mark(key)
+        asked = ' and asked to close it as superseded'
+    line = f"#{n} {col} -> Needs Input: {EMPTY_WHY} at {head[:8]}{asked}"
+    out(line)
+    return line
 
 
 THREAD_TEXT_MAX = 600  # chars of one Codex thread in the rework feedback (slots.FEEDBACK_MAX is 4000)
@@ -294,6 +409,8 @@ def conflict_rework_text(n, head):
 
 
 def check_text(head, why):
+    if why.startswith('it carries commits'):  # tangentswarm #174: a Ready card is held where it is
+        return f"This PR: {why}.\nIt is held back from Ready, Staging and Human Review (swarm-advance, mechanical)."
     return f"{why}.\nThe card stays out of Ready (swarm-advance, mechanical)."
 
 
@@ -370,7 +487,7 @@ class Advance:
         skipped = []
         for p in minbot_order(ar, board.active_fast_track()):
             n, d = p['number'], details.get(p['number']) or {}
-            fail = minbot_check(d, p['head'])
+            fail = minbot_check(d, p['head'], gql=self.g.get('gql'))
             if fail and fail[0] in ('conflict', 'threads'):
                 back = self.back_to_rework(p, d)
                 if back:
@@ -379,7 +496,9 @@ class Advance:
             if fail:
                 kind, why = fail
                 skipped.append(f"#{n} {'head moved' if kind == 'head' else why}")
-                if kind == 'ci':
+                if kind == 'empty':
+                    self.superseded(p, d, board.AUTO_REVIEW)
+                if kind in ('ci', 'carries'):
                     self.ci_check_comment(p, why)
                 continue
             why = self.full_check(n)
@@ -441,10 +560,12 @@ class Advance:
         n = p['number']
         d = self.details([p]).get(n) or {}
         head = d.get('headRefOid') or p.get('head') or ''
-        fail = minbot_check(d, head)
+        fail = minbot_check(d, head, gql=self.g.get('gql'))
         if fail:
             kind, why = fail
-            if kind == 'ci':
+            if kind == 'empty':
+                self.superseded(dict(p, head=head), d, board.READY)
+            if kind in ('ci', 'carries'):
                 self.ci_check_comment(dict(p, head=head), why)
             self.out(f"#{n} in Ready: no MinBot pass on {head[:8]}: {why}")
             log('no pass', f"Ready: {why}")
@@ -532,10 +653,21 @@ class Advance:
                 self.out(f"#{n} thread {tid} not resolved: {type(e).__name__}: {str(e)[:120]}")
         self.out(f"#{n} resolved {done} addressed Codex thread(s) from an older head")
 
+    def superseded(self, p, d, col):
+        """tangentswarm #174: an empty PR goes to Needs Input with the close-as-superseded
+        question. A failure is said, never fatal."""
+        try:
+            superseded_to_needs_input(self.g, p['number'], p['item'], col, p['head'],
+                                      base=d.get('baseRefName') or 'main', dry=self.dry, out=self.out)
+        except Exception as e:
+            self.out(f"#{p['number']}: not moved to Needs Input ({EMPTY_WHY}): {type(e).__name__}: {str(e)[:160]}")
+
     def ci_check_comment(self, p, why):
-        """Post the "MinBot check" comment once per head when a job failed (#30 mockup)."""
+        """Post the "MinBot check" comment once per head when a job failed (#30 mockup), or
+        when the PR carries another open PR's commits (tangentswarm #174: the comment names
+        the PR that has to land first)."""
         from . import tick
-        if not why.startswith('CI is not green'):
+        if not why.startswith(('CI is not green', 'it carries commits')):
             return
         state = tick.State(tick.STATE_DIR / 'state.json')
         key = f"minbot-check:{p['number']}@{p['head']}"

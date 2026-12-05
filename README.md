@@ -1051,6 +1051,24 @@ threads; a conflict or an open thread on the head sends it back to rework. In Re
 only resolves the addressed threads and queues the cascade. Green CI on a Ready head queues
 the check. Every run writes one `minbot-check` event row.
 
+**Empty diff and shared commits (tangentswarm #174, Michal 2026-12-01).** `minbot_check`
+has two more plain facts, with no AI and no comment needed. So they run on every card move:
+the MinBot step, the Staging pull and its pre-merged shortcut (#136), and hr-gate condition 4.
+
+- **Empty diff.** GitHub says the PR changes no file against its base (`changedFiles` is 0).
+  The card goes to Needs Input, and the PR gets the question once per head: "This PR has no
+  changes left, probably because another PR already merged them. Close it as superseded?"
+  (platform #611: #613 had pulled in its branch, #613 merged, then #611 merged main).
+- **Commits from another open PR.** The PR has a commit (not on main yet) that another open PR
+  also has (`advance.carried`, one GraphQL read of the open PRs and their last 100 commits).
+  Of two PRs that share work, one owns it: the PR whose head is inside the other one, else
+  the lower number. The other PR is held back from Ready, Staging and Human Review. The
+  reason names the PR that has to land first; in Auto Review and Ready it is also a
+  "MinBot check" comment, once per head.
+
+The fill skips a held Ready PR (an exception to "it never skips ahead" below): the PR it
+carries is often behind it in Ready and must be able to land first.
+
 **Only the top Ready PR (tangentswarm #146, Michal 2026-11-18 2:09-2:18 PM ET).** The fill
 looks only at the first Ready PR in the pick order (fast-track, milestone, lowest number).
 No PR further down Ready is checked against main, pre-merged or reworked until it reaches

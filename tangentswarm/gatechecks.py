@@ -484,7 +484,7 @@ def head_check(pr, head, label='head', gql=None):
     n = pr.get('number')
     try:
         d = advance.codex_details(gql or _gql, n)
-        fail = advance.minbot_check(d, head)
+        fail = advance.minbot_check(d, head, gql=gql or _gql)
     except Exception as e:
         return False, f"MinBot check on {label} {head[:8]} could not run: {type(e).__name__}: {str(e)[:120]}"
     if fail:
