@@ -783,10 +783,12 @@ def unstick(n, path=None):
             st['stuck'].pop(str(n), None)
 
 
-def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=None):
+def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=None, recover=False):
     """The live Claude of a Project 6 PR (tangentswarm #99): the one in a worktree of repo
     whose branch is the PR's head branch and that runs in a pane of the agents session.
-    (claude, None), or (None, why not)."""
+    (claude, None), or (None, why not). A stuck Claude is not live. recover=True (a relay,
+    tell_p6): with no other Claude, the stuck one is returned, so that clear_and_retry checks
+    its pane once and unsticks it when its input is empty again (Codex on #171)."""
     if not branch:
         return None, 'the PR head branch is unknown'
     if claudes is None:
@@ -797,6 +799,8 @@ def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=N
         return c.get('branch') == branch or folder_slug(c.get('cwd')) == branch_slug(branch)
     stuck = [c for c in claudes if of_pr(c) and c.get('stuck')]
     mine = [c for c in claudes if of_pr(c) and not c.get('stuck')]
+    if not mine and recover:
+        mine = stuck
     if not mine:
         if stuck:  # tangentswarm #168: its input box would not clear; swarmbot has it
             return None, f"the Claude of branch {branch} in {stuck[0].get('pane')} is stuck (its input is not empty)"
@@ -817,7 +821,7 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, clear=None):
         text = one_line(text)
     except ValueError as e:
         return False, f"refused: {e}"
-    c, why = p6_worker(repo, branch, claudes)
+    c, why = p6_worker(repo, branch, claudes, recover=True)
     if c is None:
         return False, why
     try:

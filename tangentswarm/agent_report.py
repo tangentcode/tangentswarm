@@ -301,7 +301,9 @@ class Reporter:
         Ready too: stophook.ASK_COLS). A comment that fails does not stop the others: when
         the PR comment fails, the issue comment still carries the question. Any failure, and a
         card in a column the swarm does not move from, is reported once to the board's owning
-        bot (swarmbot) with the question. Returns False when nothing was moved or posted."""
+        bot (swarmbot) with the question. The move does not depend on the comments: a report of a
+        question that is already posted still moves a card that is in an ask column (Codex on
+        #171: a failed move is retried). Returns False when nothing was moved or posted."""
         from . import board, questioncard as qc, stophook
         n = rep['pr']
         key = f"{kind[0]}:{branch}:{hashlib.sha1(text.encode()).hexdigest()[:12]}"
@@ -309,7 +311,7 @@ class Reporter:
         with stophook.branch_lock(wt):  # the Stop hook's own question path holds it too
             col = self.card(branch, wt)[2]  # under the lock: the Stop hook may have moved it
             todo = [t for t in qc.targets(n, issues) if not stophook.seen(key + t[2])]
-            if not todo:
+            if not todo and col not in stophook.ASK_COLS:
                 self.say(f"#{n}: this {kind} was already posted")
                 return True
             if col not in stophook.ASK_COLS + (board.NEEDS_INPUT,):
@@ -324,6 +326,13 @@ class Reporter:
                 except Exception as e:
                     moved = False
                     failed.append(f"the move to Needs Input: {type(e).__name__}: {str(e)[:160]}")
+            if not todo:  # Codex on #171: the comments went out before, but the move failed then
+                self.say(f"#{n}: this {kind} was already posted; " + ('moved the card to Needs Input now'
+                                                                      if moved else 'the card was NOT moved'))
+                if failed:
+                    self.tell_owner(n, key + ':move', f"#{n} {rep['state']}: the {kind} is posted, but "
+                                    + '; '.join(failed) + f". The card is still in {col}. The {kind}: {text}")
+                return True
             try:
                 pr = qc.info(self.g, n, stophook.REPO)
             except Exception as e:  # the comment still goes out, with less context

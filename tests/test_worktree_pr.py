@@ -197,6 +197,49 @@ def test_ask_anyway_moves_the_card_posts_and_reports_once(wt, monkeypatch):  # n
     assert 'Posted on issue #3 instead' in owned[0][1] and 'the report path failed (no window)' in owned[1][1]
 
 
+def test_a_failed_move_is_retried_when_the_question_is_already_posted(wt, monkeypatch):  # noqa: F811
+    """Codex on #171: the comments went out but the move failed. The same question again still
+    moves the card; it does not post the comments again."""
+    on_copy(wt)
+    moves, calls, owned = [], [], []
+    fail = [True]
+
+    def move(g, item, col, sh, n=None):
+        if fail[0]:
+            raise RuntimeError('gql: 502')
+        moves.append((item, col))
+    monkeypatch.setattr(stophook, 'move_card', move)
+    g = board_g(pr_node(7, 'feat', board.READY))  # the fake board keeps the card in Ready
+    rep = agent_report.Reporter(g=g, sh=calls.append, merges=lambda c, h: True,
+                                pushed_head=lambda w: ('feat-v38', 'uncommitted'),
+                                owner=lambda text, key, pr=None: owned.append((key, text)) or True)
+    r = {'pr': 7, 'state': 'needs-input'}
+    assert rep.post(r, wt, 'feat-v38', 'ITEM7', [3], 'question', 'Which port?', stophook.QUESTION_MARK)
+    posted = [c for c in calls if c[2] == 'comment']
+    assert len(posted) == 2 and moves == [] and len(owned) == 1 and 'the move to Needs Input' in owned[0][1]
+    fail[0] = False
+    assert rep.post(r, wt, 'feat-v38', 'ITEM7', [3], 'question', 'Which port?', stophook.QUESTION_MARK)
+    assert moves == [('ITEM7', board.NEEDS_INPUT)]
+    assert [c for c in calls if c[2] == 'comment'] == posted  # not posted twice
+    assert 'moved the card to Needs Input now' in rep.lines[-1] and len(owned) == 1
+
+
+def test_an_already_posted_question_with_the_card_in_needs_input_does_nothing(wt, monkeypatch):  # noqa: F811
+    on_copy(wt)
+    monkeypatch.setattr(stophook, 'move_card', lambda *a, **k: pytest.fail('no move'))
+    calls = []
+    for col in (board.NEEDS_INPUT, board.HUMAN_REVIEW):
+        g = board_g(pr_node(7, 'feat', col))
+        rep = agent_report.Reporter(g=g, sh=calls.append, merges=lambda c, h: True,
+                                    pushed_head=lambda w: ('feat-v38', 'uncommitted'),
+                                    owner=lambda *a, **k: pytest.fail('no report'))
+        for _ in (1, 2):  # the second one finds the comments posted: nothing more happens
+            rep.post({'pr': 7, 'state': 'needs-input'}, wt, 'feat-v38', 'ITEM7', [3], 'question', 'Which?',
+                     stophook.QUESTION_MARK)
+        if col == board.NEEDS_INPUT:
+            assert rep.lines[-1] == '#7: this question was already posted'
+
+
 def test_needs_input_with_no_pr_at_all_tells_swarmbot(wt):  # noqa: F811
     owned = []
     g = board_g(pr_node(8, 'other', board.READY))
@@ -258,6 +301,24 @@ def test_a_stuck_claude_is_not_a_live_worker(tmp_path):
     assert slots.kinds([dict(cl[0], pr=7)], slots.load())['new'] == []
     c, why = slots.p6_worker('r', 'x', claudes=cl)
     assert c is None and 'is stuck' in why
+
+
+def test_a_stuck_p6_claude_whose_input_is_empty_again_gets_the_relay_and_is_unstuck():
+    """Codex on #171: tell_p6 must reach clear_and_retry for a stuck Claude, so that a pane
+    that someone cleared by hand is unstuck. It only checks the pane: no clear, no second report."""
+    cl = [dict(cwd='/h/ver/tangentswarm.feat', branch='feat', pane='%9', stuck=True)]
+    with slots.update() as st:
+        st['stuck']['tangentswarm#7'] = {'pane': '%9'}
+    assert slots.p6_worker('tangentswarm', 'feat', claudes=cl)[0] is None  # not a live worker
+    told = []
+
+    def refuse(pane, text):
+        raise RuntimeError(NOT_EMPTY)
+    ok, why = slots.tell_p6('tangentswarm', 7, 'feat', 'hi', claudes=cl, tell=refuse,
+                            clear=lambda: pytest.fail('a stuck pane is not cleared again'))
+    assert not ok and 'is stuck' in why and 'tangentswarm#7' in slots.load()['stuck']
+    ok, why = slots.tell_p6('tangentswarm', 7, 'feat', 'hi', claudes=cl, tell=lambda p, t: told.append((p, t)))
+    assert ok and told == [('%9', 'hi')] and slots.load()['stuck'] == {}
 
 
 def test_revive_clears_a_shell_with_an_unsent_line_once_then_resumes(tmp_path):
