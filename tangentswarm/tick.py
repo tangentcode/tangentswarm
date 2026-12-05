@@ -313,7 +313,7 @@ def codex_reviewed_head(pr):
 
 ROW_REASONS = {
     '2 ': 'head conflicts with origin/main: needs a merge-main',
-    '4 ': 'needs a MinBot pass on this head',
+    '4 ': 'the MinBot check fails on this head (tangentswarm #154)',
     '5 ': 'Linux CI not green',
     '6 ': 'staging redeploy needed (served commit lacks head, or body names none)',
     '7a': 'screenshots missing or do not render: use absolute https image URLs (user-attachments or '
@@ -321,16 +321,16 @@ ROW_REASONS = {
     '7b': 'PR body does not match the template (tangentswarm.prbody)',
     '8 ': 'Michal commented after the head',
 }
-CI_WAIT_RE = re.compile(r'IN_PROGRESS|QUEUED|PENDING|WAITING|REQUESTED|no Linux GitHub checks', re.I)
 
 
 def gate_reasons(rows):
     """Judgment reasons for hr-gate rows 1-8 that fail. A CI run still going is not one."""
+    from .gatechecks import ci_wait
     out = []
     for name, ok, why in rows:
         if ok or name.startswith(('1 ', '3 ', '9 ')):
             continue
-        if name.startswith('5 ') and CI_WAIT_RE.search(why) and 'FAILURE' not in why.upper():
+        if ci_wait(name, why):  # rows 4 and 5: CI not done on the head (tangentswarm #154)
             continue
         key = next((k for k in ROW_REASONS if name.startswith(k)), None)
         out.append(f"{ROW_REASONS.get(key, name)} ({why[:110]})")

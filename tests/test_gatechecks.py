@@ -186,6 +186,108 @@ def test_minbot_pass_accepts_the_vn_tip_but_not_other_authors_or_titles():
     assert not G.minbot_pass([pass_comment('### MinBot pass\n\nCommit: `0a8b0f7`')], [('head', head)])[0]  # 7 chars
 
 
+# --- tangentswarm #154: condition 4 runs the MinBot check on the head, no comment needed ---
+
+F613 = 'f89bf1d8' + 'e' * 32  # platform #613, fixed in place in Ready
+CODEX_BOT = {'login': 'chatgpt-codex-connector[bot]'}
+GREEN = [{'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'success'},
+         {'name': 'docs', 'status': 'completed', 'conclusion': 'skipped'}]
+
+
+def ready_pr(head=F613, **kw):
+    """A codex_details read of a Ready PR: Codex clean on head, no comment from MinBot."""
+    d = {'number': 613, 'isDraft': False, 'headRefOid': head, 'mergeable': 'MERGEABLE', 'body': '## How to see it',
+         'comments': {'nodes': [{'author': CODEX_BOT, 'body': f"Didn't find any major issues.\n**Reviewed commit:** `{head[:10]}`"}]},
+         'reviews': {'nodes': []}, 'reviewThreads': {'nodes': []}, 'closingIssuesReferences': {'nodes': []}}
+    d.update(kw)
+    return d
+
+
+@pytest.fixture
+def live(monkeypatch):
+    """The fresh read and the check runs head_check makes, as fakes: {'d': read, 'runs': runs}."""
+    from tangentswarm import advance
+    state = {'d': ready_pr(), 'runs': list(GREEN), 'reads': []}
+    monkeypatch.setattr(advance, 'codex_details', lambda gql, n, repo=advance.REPO: state['reads'].append(n) or state['d'])
+    monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: state['runs'])
+    return state
+
+
+def hr_gate_row4(pr, head):
+    """What hr-gate's _evaluate does for condition 4: no pr argument, only its comments."""
+    return G.minbot_pass(pr["comments"]["nodes"], [("head", head)])
+
+
+def test_a_ready_head_with_clean_codex_and_green_ci_passes_condition_4_without_a_comment(live):
+    pr = ready_pr()  # hr-gate's own read: no MinBot comment at all
+    ok, why = hr_gate_row4(pr, F613)
+    assert ok and why.startswith('MinBot check passed on f89bf1d8') and live['reads'] == [613]
+
+
+def test_a_failing_job_on_the_head_fails_condition_4(live):
+    live['runs'] = GREEN + [{'name': 'Linux rs tests', 'status': 'completed', 'conclusion': 'failure'}]
+    assert hr_gate_row4(ready_pr(), F613) == (
+        False, 'MinBot check on head f89bf1d8: CI is not green: "Linux rs tests" failure on this head')
+    live['runs'] = GREEN + [{'name': 'Linux rs tests', 'status': 'in_progress'}]
+    assert hr_gate_row4(ready_pr(), F613) == (False, 'MinBot check on head f89bf1d8: CI is still running: "Linux rs tests"')
+
+
+def test_an_open_codex_thread_on_the_head_fails_condition_4_even_with_an_old_pass_comment(live):
+    thread = {'id': 'T', 'isResolved': False, 'isOutdated': False,
+              'comments': {'nodes': [{'author': CODEX_BOT, 'originalCommit': {'oid': F613}}]}}
+    live['d'] = ready_pr(reviewThreads={'nodes': [thread]})
+    pr = ready_pr()
+    pr['comments']['nodes'].append(pass_comment(f'### MinBot pass\n\nCommit: `{F613}`'))
+    assert hr_gate_row4(pr, F613) == (False, 'MinBot check on head f89bf1d8: has 1 open Codex thread(s) on f89bf1d8')
+    # a thread from an older head does not count once Codex is clean on the head
+    live['d'] = ready_pr(reviewThreads={'nodes': [dict(thread, comments={'nodes': [
+        {'author': CODEX_BOT, 'originalCommit': {'oid': 'a' * 40}}]})]})
+    assert hr_gate_row4(pr, F613)[0]
+
+
+@pytest.mark.parametrize('change, why', [
+    ({'isDraft': True}, 'draft'),
+    ({'mergeable': 'CONFLICTING'}, 'conflicts with main (GitHub mergeable)'),
+    ({'headRefOid': 'b' * 40}, 'head moved to bbbbbbbb, not f89bf1d8'),
+    ({'body': '## Questions for Michal\n1. which?'}, 'the PR body has an open question for Michal'),
+    ({'comments': {'nodes': []}}, 'not Codex-clean on f89bf1d8'),
+    ({'closingIssuesReferences': {'nodes': [{'number': 154, 'comments': {'nodes': [
+        {'body': '<!-- swarm-needs-input -->\nWhich one?', 'createdAt': '2026-12-01T06:00:00Z'}]}}]}},
+     'issue #154 has an unanswered question for Michal'),
+])
+def test_each_minbot_fact_fails_condition_4(live, change, why):
+    live['d'] = ready_pr(**change)
+    assert hr_gate_row4(ready_pr(), F613) == (False, f'MinBot check on head f89bf1d8: {why}')
+
+
+def test_a_failed_read_fails_condition_4_with_its_reason(monkeypatch):
+    from tangentswarm import advance
+
+    def boom(gql, n, repo=None):
+        raise RuntimeError('gh api graphql...: HTTP 502')
+    monkeypatch.setattr(advance, 'codex_details', boom)
+    ok, why = hr_gate_row4(ready_pr(), F613)
+    assert not ok and why.startswith('MinBot check on head f89bf1d8 could not run: RuntimeError: gh api graphql')
+
+
+def test_a_tip_or_plain_sha_still_reads_the_pass_comment(live):
+    """hr-gate's tip (condition 9) and plain-parent rows name a sha that is not the PR head:
+    the MinBot check is about the head, so only an old pass comment counts there."""
+    tip = '06347b83' + 'a' * 32
+    pr = ready_pr()
+    assert not G.minbot_pass(pr['comments']['nodes'], [('ptw/x-v2', tip)])[0]
+    pr['comments']['nodes'].append(pass_comment(f'### MinBot pass\n\nCommit: `{tip}`'))
+    assert G.minbot_pass(pr['comments']['nodes'], [('ptw/x-v2', tip)]) == (True, 'MinBot pass comment names ptw/x-v2 06347b83')
+    assert live['reads'] == []
+
+
+def test_caller_pr_takes_only_the_pr_whose_comments_are_passed(live):
+    pr = ready_pr()
+    other = {'nodes': list(pr['comments']['nodes'])}  # equal, but not the same list
+    assert not G.minbot_pass(other['nodes'], [('head', F613)])[0] and live['reads'] == []
+    assert G.minbot_pass(other['nodes'], [('head', F613)], pr=pr)[0]  # an explicit pr
+
+
 def test_the_brief_example_image_is_not_screenshot_evidence():
     """Codex on PR #26: the brief's SHOTS_RULE example made every launched UI PR look done."""
     from tangentswarm import brief, slots
@@ -312,3 +414,49 @@ def test_every_worker_instruction_carries_the_status_rule():
     assert G.STATUS_RULE.isascii() and '\n' not in G.STATUS_RULE
     for text in (launches.brief_line('/b/1.txt'), launcher.brief_text(1, 't', 'b', 2), flow.shots_text(7)):
         assert G.STATUS_RULE in text
+
+
+# Codex on PR #169: a row 4 fail for CI still running is a wait, not a failed pull. The one
+# rule is gatechecks.ci_wait; flow.gate_verdict and tick.gate_reasons both use it.
+ROW4, ROW5 = '4 MinBot pass on head', '5 CI green (Linux)'
+
+
+@pytest.mark.parametrize('name, why, waits', [
+    (ROW4, 'MinBot check on head f89bf1d8: CI is still running: "Linux rs tests"', True),
+    (ROW4, 'MinBot check on head f89bf1d8: CI is not green: "Linux rs tests" failure on this head', False),
+    (ROW4, 'MinBot check on head f89bf1d8: has 1 open Codex thread(s) on f89bf1d8', False),
+    (ROW4, 'MinBot check on head f89bf1d8: not Codex-clean on f89bf1d8', False),
+    (ROW4, 'MinBot check on head f89bf1d8 could not run: RuntimeError: boom', False),
+    (ROW5, 'Linux GitHub rs=IN_PROGRESS', True),
+    (ROW5, 'linux github rs=queued', True),
+    (ROW5, 'Linux GitHub rs=FAILURE', False),
+    (ROW5, 'Linux GitHub rs=IN_PROGRESS, mna=FAILURE', False),
+    (ROW5, 'no Linux run on head', False),
+    ('3 Codex clean on head', 'CI is still running', False),
+    ('6 deployed + served', 'IN_PROGRESS', False),
+])
+def test_ci_wait_is_only_ci_not_done_on_rows_4_and_5(name, why, waits):
+    assert G.ci_wait(name, why) is waits
+
+
+def test_a_running_job_on_the_head_makes_the_pull_wait_not_fail(live):
+    from tangentswarm import flow, tick
+    live['runs'] = GREEN + [{'name': 'Linux rs tests', 'status': 'in_progress'}]
+    ok, why = hr_gate_row4(ready_pr(), F613)
+    rows = [('1 not draft', True, 'ready'), (ROW4, ok, why)]
+    assert flow.gate_verdict(rows) == ('wait', [f'4 MinBot pass on head: {why}'])
+    assert tick.gate_reasons(rows) == []
+
+
+@pytest.mark.parametrize('change', [
+    {'runs': GREEN + [{'name': 'Linux rs tests', 'status': 'completed', 'conclusion': 'failure'}]},
+    {'d': ready_pr(reviewThreads={'nodes': [{'isResolved': False, 'isOutdated': False, 'comments': {'nodes': [
+        {'author': CODEX_BOT, 'originalCommit': {'oid': F613}}]}}]})},
+])
+def test_a_failing_job_or_open_thread_still_fails_the_pull(live, change):
+    from tangentswarm import flow, tick
+    live.update(change)
+    ok, why = hr_gate_row4(ready_pr(), F613)
+    rows = [(ROW4, ok, why), (ROW5, False, 'Linux GitHub rs=IN_PROGRESS')]
+    assert not ok and flow.gate_verdict(rows)[0] == 'fail'
+    assert [r[:39] for r in tick.gate_reasons(rows)] == ['the MinBot check fails on this head (ta']

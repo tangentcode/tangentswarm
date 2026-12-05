@@ -374,7 +374,8 @@ def test_a_platform_merge_wakes_swarm_promoted_closes_the_issue_and_runs_the_swe
     f = lab(PLATFORM)
     f.deliver(f.open_issue(700))
     f.deliver(f.open_pr(701, draft=False, closes=[700]))
-    assert step(f, f.merge(701)) == ['merged']
+    assert step(f, f.merge(701)) == ['merged', 'cleanup']  # tangentswarm #118: the worker cleanup too
+    assert [c[:2] for c in f.cleanups] == [(PLATFORM, 701)]
     assert f.col(701) == board.DONE and f.col(700) == board.DONE and f.cascades == 1
     assert any('swarm-promoted woken' in n for n in f.history[-1]['notes'])
     assert [c[1][1] for c in f.calls if c[0] == 'sh' and 'active-gate' in c[1][0]] == ['--sweep', '--promote-missing']
