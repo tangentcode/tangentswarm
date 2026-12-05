@@ -849,14 +849,21 @@ class Flow:
     def work_commit(self, scratch, work, tree_of, tips, msg):
         """The new work commit for a pull of pre-merged tips (tangentswarm #65; Codex on PR
         #66): its tree is `tree_of`'s tree (future main + the pulled PRs), never a merge with
-        work's old content, and its parents are work and the tips, so the push is a
+        work's old content, and its parents are work, the tips and tree_of, so the push is a
         fast-forward (no force) and a PR that was pulled, sent back and pulled again gets
         all of its content back. Nothing outside future main stays in work."""
         bad = marker_problem(scratch, work, tree_of)
         if bad:  # never a conflict marker in work
             self.note(f"{WORK} NOT pushed: {bad}")
             return None
-        parents = [x for t in [work, *tips] for x in ('-p', t)]
+        # Codex on PR #197: tree_of is a parent too. It is built on future main, so every work
+        # commit has current main as an ancestor, and refresh_work's ancestry check sees it done
+        # (a pull of a -vN built on an older future main, or a refresh, never pushes again).
+        seen = []
+        for t in [work, *tips, tree_of]:
+            if t and t not in seen:
+                seen.append(t)
+        parents = [x for t in seen for x in ('-p', t)]
         return git(scratch, 'commit-tree', f'{tree_of}^{{tree}}', *parents, '-m', msg).stdout.strip()
 
     def have(self, scratch, *shas, branch=None):

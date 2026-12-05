@@ -657,3 +657,45 @@ def test_a_resolved_tip_is_never_kept_without_a_check(world):
     merge_into_main(w, s, h['hr1'], '#1')
     f2, _ = make(world)
     assert f2.assumed(s, flow.load_premerge()['9'], f2.future_main(s, {RD: []})[0], h['z']) is None
+
+
+def test_a_refreshed_work_has_main_as_an_ancestor_so_the_next_pass_does_nothing(world, monkeypatch):
+    """Codex on PR #197: work_commit makes tree_of (future main) a parent, so after a refresh
+    current main is in work's history and refresh_work does not push again."""
+    w, s, h, origin = world
+    monkeypatch.setattr(flow.Flow, 'pushed_work', lambda self, sha, what: None)
+    run(w, 'checkout', '-q', '-b', 'm2', h['main'])
+    (w / 'm.txt').write_text('m\n')
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', 'main moved')
+    s.main = run(w, 'rev-parse', 'HEAD')
+    run(w, 'push', '-q', str(origin), f"{s.main}:refs/heads/main")
+    f, _ = make(world)
+    cols = {HR: [card(1, HR, h['hr1'], ['merge-ready'])]}
+    old = remote(s, origin, 'work')
+    tip = f.refresh_work(cols, s)
+    assert tip and remote(s, origin, 'work') == tip
+    anc = lambda a, b: subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', a, b]).returncode == 0  # noqa: E731
+    assert anc(s.main, tip) and anc(h['hr1'], tip) and anc(old, tip)  # a fast-forward with main and #1 in it
+    assert f.refresh_work(cols, s) is None and remote(s, origin, 'work') == tip  # done: no second push
+
+
+def test_after_a_pull_work_has_main_so_the_refresh_does_not_push_again(world, monkeypatch):
+    """The neighbor of the refresh case: every work commit (work_commit) has tree_of, built on
+    future main, as a parent. After a pull pushed work, refresh_work sees main in it."""
+    w, s, h, origin = world
+    monkeypatch.setattr(flow.Flow, 'pushed_work', lambda self, sha, what: None)
+    run(w, 'checkout', '-q', '-b', 'm3', h['main'])
+    (w / 'm.txt').write_text('m\n')
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', 'main moved')
+    s.main = run(w, 'rev-parse', 'HEAD')
+    run(w, 'push', '-q', str(origin), f"{s.main}:refs/heads/main")
+    f, _ = make(world)
+    cols = {HR: [card(1, HR, h['hr1'])], RD: [card(9, RD, h['z'])]}
+    assert [p['number'] for p in f.pull_batch({}, cols, s, room=1)] == [9]
+    new = remote(s, origin, 'work')
+    tree_parent = run(w, 'rev-list', '--parents', '-n', '1', new).split()[-1]
+    assert subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', s.main, new]).returncode == 0
+    assert run(w, 'rev-parse', f'{tree_parent}^{{tree}}') == run(w, 'rev-parse', f'{new}^{{tree}}')  # tree_of is a parent
+    assert f.refresh_work(cols, s) is None and remote(s, origin, 'work') == new
