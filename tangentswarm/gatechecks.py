@@ -434,6 +434,24 @@ def minbot_pass(comments, shas, pr=None, gql=None, check=None):
     return False, f"no MinBot pass comment names {want}"
 
 
+CI_WAIT_WORDS = ('IN_PROGRESS', 'QUEUED', 'PENDING', 'WAITING', 'REQUESTED', 'no Linux GitHub checks')
+CI_RUNNING = 'CI is still running'  # advance.ci_problem's text for a job that is not done yet
+
+
+def ci_wait(name, why):
+    """True when hr-gate row (name, why) fails only because CI on the head is not done yet:
+    a wait, not a fail. Row 5 with a running state word and no FAILURE, or (tangentswarm
+    #154, Codex on PR #169) row 4, the MinBot check, failing on its last fact "CI is still
+    running". The one rule for flow.gate_verdict (wait, not a dropped pull) and
+    tick.gate_reasons (not a judgment reason)."""
+    why = why or ''
+    if name.startswith('5 '):
+        return 'FAILURE' not in why.upper() and any(w.upper() in why.upper() for w in CI_WAIT_WORDS)
+    if name.startswith('4 '):
+        return CI_RUNNING in why
+    return False
+
+
 def caller_pr(comments, depth=4):
     """The PR read whose comments list IS comments (the same object), from a caller's local
     "pr" (hr-gate's _evaluate and evaluate), or None. hr-gate lives in ~/bin and passes only

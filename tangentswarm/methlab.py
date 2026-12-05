@@ -65,6 +65,7 @@ class FakeGitHub:
         self.ci_runs = {}             # head sha -> [check run]
         self.calls = []               # every gh argv and GraphQL query, in order
         self.relays, self.queued, self.wakes, self.merges, self.deploys = [], [], [], [], []
+        self.cleanups = []  # (repo, n, branch, head): the merge cleanups (tangentswarm #118)
         self.cascades = 0
         self.history = []             # one row per delivery: event, action, kinds, notes, errors
         self._sha = 0
@@ -224,7 +225,13 @@ class FakeGitHub:
     def executor(self):
         return W.Executor(g=self.g, sh=self.sh, enqueue=self.enqueue, cascade=self.cascade, give=self.give,
                           wake_post=self.wake_post, signal_promoted=lambda: 'woken (meth lab)',
-                          p6merge=self.p6merge, check_runs=self.check_runs, deploy_start=self.deploy_start)
+                          p6merge=self.p6merge, check_runs=self.check_runs, deploy_start=self.deploy_start,
+                          merge_cleanup=self.merge_cleanup)
+
+    def merge_cleanup(self, repo, n, branch, head):
+        """The fake merge cleanup: recorded, never a real worktree."""
+        self.cleanups.append((repo, n, branch, head))
+        return {'state': 'done', 'notes': ['cleaned up (meth lab)']}
 
     def deliver(self, step):
         """Run one (event, payload) through classify() and the Executor. Returns the actions."""

@@ -17,10 +17,10 @@ _REAL_STAGING_START = _stagingdeploy.start
 
 @pytest.fixture
 def codex_reads(monkeypatch):
-    """tangentswarm #154: the fast move runs the MinBot check on the head. With this fixture each
+    """tangentswarm #154: the MinBot check reads advance.codex_details. With this fixture each
     PR is Codex clean on its head with green CI; a test sets reads[n] to change that. A module
-    turns it on with pytestmark = pytest.mark.usefixtures('codex_reads') (tangentswarm #174)."""
-    from codexfake import codex_read
+    turns it on with pytestmark = pytest.mark.usefixtures('codex_reads')."""
+    from minbotfake import codex_read
     from tangentswarm import advance
     reads = {}
     monkeypatch.setattr(advance, 'codex_details', lambda gql, n, repo=None: reads.get(n) or codex_read(n))
@@ -50,6 +50,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(board, 'REAL_MAKE_DRAFT', board.make_draft, raising=False)
     monkeypatch.setattr(board, 'make_draft', lambda n, repo, sh=None: drafted.append((n, repo)) or True)
     monkeypatch.setattr(board, 'DRAFTED', drafted, raising=False)
+    from tangentswarm import mergecleanup  # tangentswarm #118: never the real pending store
+    monkeypatch.setattr(mergecleanup, 'STORE', tmp_path / 'merge-cleanup.json')
     from tangentswarm import moves
     monkeypatch.setattr(moves, 'LOG', tmp_path / 'moves.log')
     monkeypatch.setattr(moves, 'SEEN', tmp_path / 'ready-seen.json')

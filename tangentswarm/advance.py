@@ -44,6 +44,7 @@ import time
 from pathlib import Path
 
 from . import board, codexsummary, gatelock, gqlmeter, proc
+from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
 REPO = 'tangentcode/platform'
 CODEX = 'chatgpt-codex-connector'
@@ -219,7 +220,7 @@ def ci_problem(runs):
         return 'CI is not green: ' + ', '.join(bad) + ' on this head'
     running = [c.get('name') for c in runs if c.get('status') != 'completed']
     if running:
-        return 'CI is still running: ' + ', '.join(f'"{n}"' for n in running)
+        return CI_RUNNING + ': ' + ', '.join(f'"{n}"' for n in running)
     return None
 
 

@@ -14,7 +14,7 @@ import subprocess
 
 import boardfake
 import pytest
-from codexfake import CODEX_BOT, codex_read
+from minbotfake import CODEX_BOT, codex_read
 
 from tangentswarm import board, boardcache as B, flow, prbody, promoted as P, stagingdeploy, webhook as W
 
@@ -321,7 +321,7 @@ TEMPLATE_BODY = prbody.template(1).replace(f'<!-- {prbody.HINTS[prbody.STEPS]} -
 GOOD_BODY = f'{TEMPLATE_BODY}\n![page]({SHOT})\n'
 
 
-pytestmark = pytest.mark.usefixtures('codex_reads')  # tangentswarm #154: the fixture is in conftest.py
+pytestmark = pytest.mark.usefixtures('codex_reads')  # tangentswarm #154: conftest.py
 
 
 class G(dict):

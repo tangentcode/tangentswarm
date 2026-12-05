@@ -1,8 +1,8 @@
-"""Fake Codex reads for the tests: the Codex bot login and a clean advance.codex_details answer.
+"""tangentswarm #154: a fake advance.codex_details read for the shared MinBot check.
 
-The codex_reads fixture that uses them lives in conftest.py (tangentswarm #174): a fixture that
-two test modules need is shared there, never imported by name from another test module.
-"""
+The codex_reads fixture that uses it lives in conftest.py. A test module turns it on with
+pytestmark = pytest.mark.usefixtures('codex_reads'). No test module imports a fixture by
+name from another test module: that import line is where merges conflict."""
 
 CODEX_BOT = {'login': 'chatgpt-codex-connector[bot]'}
 

@@ -4,7 +4,7 @@ Platform #611 ended with an empty diff on Dec 1: #613 had pulled in #611's branc
 #613 merged, then #611's worker merged main. Nothing caught it.
 """
 import pytest
-from codexfake import CODEX_BOT
+from minbotfake import CODEX_BOT
 
 from tangentswarm import advance as A
 from tangentswarm import board, flow, gatechecks as G, proc
