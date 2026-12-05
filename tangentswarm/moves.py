@@ -154,6 +154,21 @@ def merge_clock(moved, frm='Staging', to='Human Review', path=None, log=None, no
     return out
 
 
+def ready_heads(log=None):
+    """{PR number: the short head (8 chars) of its last move into Ready} from the move log
+    (Codex on PR #197: the head that passed the Ready checks). {} when the log is not readable."""
+    out = {}
+    try:
+        lines = (log or LOG).read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        f = line.split('\t')
+        if len(f) >= 6 and f[4] == 'Ready' and f[2].startswith('#') and f[2][1:].isdigit():
+            out[int(f[2][1:])] = f[5]
+    return out
+
+
 def waits(log=None):
     """{floor: [seconds from first seen in Ready to Final Review or Human Review]} from the move log."""
     out = {}

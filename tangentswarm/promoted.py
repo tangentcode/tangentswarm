@@ -591,7 +591,17 @@ class Promoter:
         lag = [q for n, q in done.items() if q.get('to') == board.FINAL_REVIEW and n not in shown]
         view = dict(cols, **{board.FINAL_REVIEW: list(cols.get(board.FINAL_REVIEW, [])) + lag,
                              board.READY: [q for q in cols.get(board.READY, []) if q['number'] not in done]})
-        moved = []
+        moved, heads = [], moves.ready_heads()
+        # Codex on PR #197: only the head that entered Ready passed its checks. A card whose
+        # head is not the one logged at its move into Ready (a push the synchronize event has
+        # not moved out yet) stays in Ready; the event sends it to Auto Review.
+        late = {q['number'] for q in view[board.READY]
+                if heads.get(q['number']) and heads[q['number']] != (q.get('head') or '')[:8]}
+        for q in view[board.READY]:
+            if q['number'] in late:
+                say(f"#{q['number']} stays in Ready: head {(q.get('head') or '')[:8]} is not the head that "
+                    f"entered Ready ({heads[q['number']]})")
+        view[board.READY] = [q for q in view[board.READY] if q['number'] not in late]
         for p in fill.to_final(view, flying=flow.pulled_prs(), hr_target=HR_TARGET):
             n, head = p['number'], p['head'] or ''
             if self.dry:
@@ -630,7 +640,8 @@ class Promoter:
     def confirm(self, done):
         """tangentswarm #116: after the moves (off the critical path), ONE GraphQL read of the
         moved PRs. A PR that is open but no longer at the head it moved at, or that became a
-        draft, goes back to Staging (its new head needs its own gate). Returns the PRs sent
+        draft, goes back to Staging (its new head needs its own gate). Ready -> Final Review
+        (PR #197): a draft goes back to Ready, a new head to Auto Review. Returns the PRs sent
         back. A failed read is logged; the next sync shows any difference."""
         owner, name = REPO.split('/')
         parts = ' '.join(f'p{int(n)}: pullRequest(number:{int(n)}){{number state isDraft headRefOid}}' for n in done)
@@ -654,7 +665,12 @@ class Promoter:
             # ready_for_review or synchronize event clears it the usual way.
             boardcache.patch({'op': 'pr', 'number': n,
                               'set': {'headRefOid': d.get('headRefOid'), 'isDraft': bool(d.get('isDraft'))}})
-            back_to = p.get('frm', board.STAGING)  # a Ready -> Final Review move goes back to Ready
+            back_to = p.get('frm', board.STAGING)
+            if back_to == board.READY and d.get('headRefOid') != p['head']:
+                # Codex on PR #197: Ready vouches only for the head that passed its checks. A
+                # new head goes to Auto Review, as the synchronize event sends it (the Staging
+                # path needs no such step: head_check asks for a gate pass at the head).
+                back_to = board.AUTO_REVIEW
             name = 'Staging' if back_to == board.STAGING else back_to
             try:
                 board.move_card(self.g, p['item'], back_to, n=n)

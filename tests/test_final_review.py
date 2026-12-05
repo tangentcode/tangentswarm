@@ -199,13 +199,43 @@ def test_the_fast_path_moves_unlabeled_ready_prs_straight_into_final_review(fr, 
     assert not P.needs_promotion({FR: [card(1, FR), card(2, FR)], RD: [card(13, RD)]})
 
 
-def test_confirm_sends_a_ready_pr_with_a_new_head_back_to_ready(fr, gated):
-    gated['OPT'] = dict(gated['OPT'], **{RD: RD})
+def test_confirm_sends_a_new_head_to_auto_review_and_a_draft_back_to_ready(fr, gated):
+    """Codex on PR #197: Ready vouches only for the head that passed its checks."""
+    gated['OPT'] = dict(gated['OPT'], **{RD: RD, board.AUTO_REVIEW: board.AUTO_REVIEW})
     p = P.Promoter(g=gated)
     gated['gql'] = lambda q, **v: {'repository': {'p13': {'number': 13, 'state': 'OPEN', 'isDraft': False,
                                                           'headRefOid': 'f' * 40}}}
     assert p.confirm({13: dict(card(13, RD), to=FR, frm=RD)}) == [13]
-    assert gated.moves[-1] == ('I13', RD)
+    assert gated.moves[-1] == ('I13', board.AUTO_REVIEW)
+    gated['gql'] = lambda q, **v: {'repository': {'p13': {'number': 13, 'state': 'OPEN', 'isDraft': True,
+                                                          'headRefOid': card(13)['head']}}}
+    assert p.confirm({13: dict(card(13, RD), to=FR, frm=RD)}) == [13]
+    assert gated.moves[-1] == ('I13', RD)  # same head: Ready still vouches for it; to_final skips drafts
+    # the Staging path is unchanged: a new head goes back to Staging, where head_check guards it
+    gated['gql'] = lambda q, **v: {'repository': {'p5': {'number': 5, 'state': 'OPEN', 'isDraft': False,
+                                                         'headRefOid': 'f' * 40}}}
+    assert p.confirm({5: dict(card(5, ST), to=FR)}) == [5] and gated.moves[-1] == ('I5', ST)
+
+
+def test_the_fast_path_moves_only_the_head_that_entered_ready(fr, gated, monkeypatch):
+    from tangentswarm import moves
+    monkeypatch.setattr(flow, 'pulled_prs', lambda: set())
+    moves.log_move(13, 'Auto Review', 'Ready', card(13)['head'], note='MinBot pass')
+    moves.log_move(14, 'Auto Review', 'Ready', 'e' * 40, note='MinBot pass')  # #14 got a push since
+    c = {FR: [], HR: [], ST: [], RD: [card(13, RD), card(14, RD), card(15, RD)]}
+    assert P.Promoter(g=gated).fast_path(c, reread=lambda: c) == [13, 15]  # #15: no log line (a hand move)
+    assert gated.moves == [('I13', FR), ('I15', FR)]
+
+
+def test_ready_heads_reads_the_last_move_into_ready(tmp_path):
+    from tangentswarm import moves
+    log = tmp_path / 'm.log'
+    moves.log_move(7, 'Auto Review', 'Ready', 'a' * 40, log=log)
+    moves.log_move(7, 'Ready', 'Final Review', 'a' * 40, log=log)
+    moves.log_move(7, 'In Progress', 'Ready', 'b' * 40, log=log)
+    moves.log_move(8, 'Ready', 'Staging', 'c' * 40, log=log)
+    assert moves.ready_heads(log) == {7: 'b' * 8}
+    assert moves.ready_heads(tmp_path / 'none.log') == {}
 
 
 def test_hr_gate_moves_into_human_review_are_sent_back_to_staging_without_the_label(fr):
