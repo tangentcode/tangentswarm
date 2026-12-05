@@ -1,5 +1,13 @@
-"""Codex review rounds (tangentswarm #40 item 7): no cap; every request and result is a row
-in the event DB, so a weekly review can list the PRs with the most rounds and why.
+"""Codex review rounds (tangentswarm #40 item 7): every request and result is a row in the
+event DB, so a weekly review can list the PRs with the most rounds and why.
+
+The round limit (tangentswarm #183; Michal, Dec 1, 2026: "Enforce 10 rounds, then Needs
+Input"; methodology review.md "Round limit"): a plain count of the logged rounds of a PR, no
+AI. When a PR has LIMIT rounds and Codex is not clean, ask() never asks Codex again (no new
+round, and no re-ask of an answered head). It sends the PR to Needs Input once per head, with
+a plain question that says it has had LIMIT rounds without a clean pass and lists the open
+Codex findings; the worker stops as for any Needs Input. A retry of the same head after a
+Codex error or a timeout is not a new round, so it is still allowed.
 
 ask() is the one code path that posts "@codex review" (tangentswarm #63). It is
 idempotent on (repo, PR, head SHA), under an interprocess lock, so the tick, the Stop hook,
@@ -32,6 +40,7 @@ ASK = '@codex review'
 CODEX = 'chatgpt-codex-connector'
 ASK_WAIT = int(os.environ.get('SWARM_CODEX_ASK_WAIT', '1800'))  # the watchdog's CODEX_SILENT
 ERROR_RE = re.compile(r'something went wrong', re.I)
+LIMIT = int(os.environ.get('SWARM_CODEX_ROUND_LIMIT', '10'))  # tangentswarm #183
 
 
 def _store():
@@ -42,6 +51,101 @@ def _store():
 def rounds(n, store=None):
     """The request rows of PR n, oldest first."""
     return (store or _store()).rows("stage='event' AND event=? AND pr=?", (ROUND, int(n)))
+
+
+def round_count(n, repo=REPO, store=None):
+    """The number of logged rounds of PR n in repo (a plain count; a row with no repo is a
+    platform row)."""
+    try:
+        return len([r for r in rounds(n, store) if (r.get('repo') or REPO) == repo])
+    except Exception:
+        return 0
+
+
+_BADGE_RE = re.compile(r'!\[([^\]]*)\]\([^)]*\)')
+_TAG_RE = re.compile(r'<[^>]+>')
+_PRIO_RE = re.compile(r'\b(P[0-3])\s+Badge\b', re.I)
+
+
+def finding_line(thread):
+    """One plain line for an open Codex thread: 'P1 path: title'."""
+    c = (((thread.get('comments') or {}).get('nodes')) or [{}])[0]
+    body = c.get('body') or ''
+    prio = _PRIO_RE.search(body)
+    first = next((ln for ln in body.splitlines() if _TAG_RE.sub('', _BADGE_RE.sub('', ln)).strip(' *_')), '')
+    title = ' '.join(_TAG_RE.sub('', _BADGE_RE.sub('', first)).replace('**', '').split())[:200]
+    where = c.get('path') or 'the PR'
+    return f"{prio.group(1).upper() + ' ' if prio else ''}{where}: {title or 'no text'}"
+
+
+def open_findings(full):
+    """The plain lines of the Codex review threads that are not resolved, current ones first."""
+    out = []
+    threads = ((full.get('reviewThreads') or {}).get('nodes')) or []
+    for outdated in (False, True):
+        for t in threads:
+            nodes = ((t.get('comments') or {}).get('nodes')) or []
+            if t.get('isResolved') or bool(t.get('isOutdated')) != outdated or not nodes:
+                continue
+            if _login(nodes[0]).startswith(CODEX):
+                out.append(finding_line(t) + (' (on an older head)' if outdated else ''))
+    return out
+
+
+def limit_question(n, count, findings):
+    """The plain-English Needs Input question when PR n reaches the round limit."""
+    lines = [f"PR #{n} has had {count} Codex review rounds without a clean pass. The limit is {LIMIT} rounds, "
+             "so the swarm does not ask Codex again.",
+             '', 'Open Codex findings:' if findings else 'No Codex finding thread is open now.']
+    lines += [f"- {f}" for f in findings[:20]]
+    if len(findings) > 20:
+        lines.append(f"- and {len(findings) - 20} more")
+    lines += ['', "Should the worker fix these findings and send the PR on without more Codex rounds, "
+                  "or should the PR stop here? Answer on this PR."]
+    return '\n'.join(lines)
+
+
+def route_limit(n, repo, question):
+    """Send PR n to Needs Input with question. A platform PR: the needs-input report of
+    agent_report (the question on the PR and its issue, the card to Needs Input, the worker
+    closed). A Project 6 PR: MethBot gets the question, as for the needs_input tool. Returns
+    True, or the reason it was not sent."""
+    from . import alerts
+    if repo in alerts.METHBOT_REPOS:
+        return alerts.tell_methbot('needs-input', repo, n, question=question)
+    from . import agent_report
+    window = agent_report.Reporter().resolve(n)[0]
+    out = agent_report.accept('needs-input', n, window, question=question, agent='codex round limit')
+    return True if out.get('ok') else (out.get('error') or 'the needs-input report was refused')
+
+
+def limit_key(n, head, repo=REPO):
+    return f"codex-limit:{repo}#{n}@{head}"
+
+
+def at_limit(n, head, by, full, repo, state, store, route):
+    """The round limit is reached: route the PR to Needs Input once per head. Returns the
+    result dict of ask()."""
+    count = round_count(n, repo, store)
+    why = f"{count} Codex rounds without a clean pass (the limit is {LIMIT}): sent to Needs Input"
+    key = limit_key(n, head, repo)
+    if state.done(key):
+        return {'posted': False, 'kind': 'limit', 'why': why + ' (already sent)', 'round': count}
+    q = limit_question(n, count, open_findings(full))
+    try:
+        sent = (route or route_limit)(n, repo, q)
+    except Exception as e:
+        sent = f"{type(e).__name__}: {str(e)[:200]}"
+    if sent is True or sent == 'already sent':
+        state.mark(key)
+        try:
+            (store or _store()).add_event('codex', 'codex-limit', action=f"limit at round {count}", pr=int(n), actor=by,
+                                          repo=repo, notes=[q[:2000]], detail={'head': head, 'round': count})
+        except Exception:
+            pass
+        return {'posted': False, 'kind': 'limit', 'why': why, 'round': count}
+    return {'posted': False, 'kind': 'limit', 'why': f"{why}, but the Needs Input report failed: {sent}",
+            'round': count}
 
 
 def once_key(n, head, repo=REPO):
@@ -202,13 +306,16 @@ class _lock:
 
 
 def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None, dry=False, wait=ASK_WAIT,
-        retry_only=False, again=False):
+        retry_only=False, again=False, route=None):
     """The one way to post "@codex review" (tangentswarm #63). full is the PR read (head,
     commits, comments, reviews). Under the lock: read the earlier asks, decide(), and on
     'ask' or 'retry' post, mark the once-key and log the row with the head. A dry run
     decides only. retry_only: never a first ask (a Codex reply can only lead to a retry).
     again: the worker says this head is done although Codex already answered it (a finding
-    it found already fixed, tangentswarm #120): ask once more. Returns {'posted', 'kind', 'why', 'round'}."""
+    it found already fixed, tangentswarm #120): ask once more. At the round limit (tangentswarm
+    #183) a new round or a re-ask of an answered head is never posted: kind 'limit', and the
+    PR goes to Needs Input through route (route_limit; a dry run sends nothing).
+    Returns {'posted', 'kind', 'why', 'round'}."""
     from . import tick
     if full.get('headRefOid') and full['headRefOid'] != head:
         return {'posted': False, 'kind': 'skip', 'why': f"the PR head is {full['headRefOid'][:8]}, not {head[:8]}",
@@ -227,6 +334,12 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         kind, why = decide(full, max(times) if times else None, now, wait, again=again)
         if retry_only and kind == 'ask':
             kind, why = 'skip', 'no earlier ask for this head to retry'
+        new_review = kind == 'ask' or (kind == 'retry' and answered(full))
+        if new_review and round_count(n, repo, store) >= LIMIT:
+            if dry:
+                return {'posted': False, 'kind': 'limit', 'why': f"at the limit of {LIMIT} Codex rounds: "
+                        'would send it to Needs Input', 'round': None}
+            return at_limit(n, head, by, full, repo, state, store, route)
         if kind == 'skip' or dry:
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
         sh = sh or (lambda argv: tick.sh(argv, check=True))

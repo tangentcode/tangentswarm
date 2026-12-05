@@ -1181,7 +1181,16 @@ fallback, and a PR whose agent reported in the last 10 minutes is left to that r
 The worker MCP tool `needs_input(pr, question)` queues the same needs-input report (the
 question goes on the ticket, the card to Needs Input, the Claude closes); Michal's move
 back to In Progress resumes it with his answer. Every `@codex review` round is logged to
-the events DB, with no cap.
+the events DB.
+
+The round limit is 10 Codex rounds per PR (tangentswarm #183; methodology `review.md`,
+"Round limit"). It is a plain count of the logged rounds, with no AI. When a PR has 10
+rounds and Codex is not clean, `codexrounds.ask()` does not ask Codex again and the PR is
+not marked ready. It sends the PR to Needs Input once per head, with a plain question that
+says it has had 10 rounds without a clean pass and lists the open Codex findings. The
+worker stops as for any Needs Input (a Project 6 PR wakes MethBot instead). A retry of the
+same head after a Codex error or a timeout is not a new round. `SWARM_CODEX_ROUND_LIMIT`
+changes the limit.
 
 One code path posts `@codex review`: `codexrounds.ask()` (tangentswarm #63). The tick, the
 Stop hook, the worker MCP and the webhook all call it. It holds an interprocess lock and

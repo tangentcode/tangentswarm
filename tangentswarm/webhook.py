@@ -680,7 +680,7 @@ class Executor:
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: the card is in {col}")
         res = codexrounds.ask(n, head, 'swarm-webhook', full, repo=self.repo, sh=self._sh, dry=self.dry,
                                 retry_only=retry_only)
-        if res['kind'] == 'skip':
+        if res['kind'] in ('skip', 'limit'):  # 'limit': tangentswarm #183, sent to Needs Input instead
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
         retry = f" ({res['why']}: retry)" if res['kind'] == 'retry' else ''
         self.note(f'#{n}: posted "@codex review" for {head[:8]}{retry}')
