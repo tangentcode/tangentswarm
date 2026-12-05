@@ -29,6 +29,9 @@ State: ~/.local/state/swarm-flow/slots.json
   queued  {PR: {text, why, at}} a revive held for a rework slot (tangentswarm #102), or a
           conflicting In Progress PR that waits for a Claude (tangentswarm #101); the cascade
           runs it after its park step, in pick order, when a slot is free (run_queued)
+  cursor  {PR: {agent, branch, status, ...}} a Cursor cloud agent worker (tangentswarm #188,
+          tangentswarm.cursor_workers): tell_worker and revive send it a follow-up instead
+  cursor_ended  {PR: record} a cloud worker whose agent ended; the PR goes back to the local path
 
     swarm-slots              the running Claudes by slot, and the parked sessions
     swarm-slots --park [--dry-run]   park the Claude of each PR in Ready now
@@ -85,7 +88,8 @@ def load(path=None):
     return {'parked': dict(d.get('parked') or {}), 'rework': dict(d.get('rework') or {}),
             'relayed': dict(d.get('relayed') or {}), 'named': dict(d.get('named') or {}),
             'launching': dict(d.get('launching') or {}), 'unstarted': dict(d.get('unstarted') or {}),
-            'told': dict(d.get('told') or {}), 'queued': dict(d.get('queued') or {})}
+            'told': dict(d.get('told') or {}), 'queued': dict(d.get('queued') or {}),
+            'cursor': dict(d.get('cursor') or {}), 'cursor_ended': dict(d.get('cursor_ended') or {})}
 
 
 def save(d, path=None):
@@ -355,9 +359,10 @@ def claude_load(spool=None):
     """What a new Claude start is admitted against (MAX_CLAUDES), from live state only
     (tangentswarm #44, Michal 2026-11-15 7:17 PM ET: never from reservations or held
     lists): the Claudes that run now, plus the launch and start requests waiting or
-    running in the spool (each is a Claude about to start)."""
+    running in the spool (each is a Claude about to start). A cloud request starts a Cursor
+    agent, not a Claude on this host (tangentswarm #188): it does not count."""
     from . import spool as _spool
-    return live_claudes() + len(_spool.in_flight(spool=spool))
+    return live_claudes() + len([r for r in _spool.in_flight(spool=spool) if not r.get('cloud')])
 
 
 def mem_available(meminfo=None):
@@ -649,7 +654,12 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
 
 def tell_worker(n, text, sp=None, host=None, out=print):
     """Send one line to PR n's running Claude (not a revive: no rework slot). Returns True
-    when it was sent."""
+    when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188)."""
+    from . import cursor_workers
+    if cursor_workers.record(n):
+        ok, note = cursor_workers.tell(n, one_line(text))
+        out(note)
+        return ok
     sp = sp or parking()
     host = host or make_host(sp)
     window, wt, branch, entry = sp.resolve(host, str(n))
@@ -804,13 +814,16 @@ def start_later(n, branch, brief, path=None):
 
 def waiting(path=None, st=None):
     """{PR number} of the PRs that wait for a Claude: a queued revive or an unstarted worker
-    (tangentswarm #101). An In Progress card of such a PR is valid with no live Claude. A
+    (tangentswarm #101), or a PR whose worker is a Cursor cloud agent that has not ended
+    (tangentswarm #188). An In Progress card of such a PR is valid with no live Claude. A
     queued revive refused QUEUE_REFUSALS times in a row does not count: it is still retried,
     but swarm-tick and the sanity check flag it, so a person looks at it.
     st: the slots state when the caller has it."""
     st = load(path) if st is None else st
     queued = [k for k, r in (st.get('queued') or {}).items() if int(r.get('refused') or 0) < QUEUE_REFUSALS]
-    return {int(k) for k in queued + list(st.get('unstarted') or {}) if str(k).isdigit()}
+    from . import cursor_workers  # tangentswarm #188: a cloud worker has no Claude on tcode
+    return {int(k) for k in queued + list(st.get('unstarted') or {}) if str(k).isdigit()} | \
+        cursor_workers.has_worker(st)
 
 
 def unqueue(n, path=None):
@@ -894,6 +907,11 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
     except ValueError as e:
         out(f"refused: {e}")
         return 1
+    from . import cursor_workers  # tangentswarm #188: a cloud worker gets a follow-up, no slot
+    if cursor_workers.record(n, path):
+        ok, note = cursor_workers.tell(n, text, path=path, dry=dry)
+        out(note if ok else f"refused: {note}")
+        return 0 if ok else 1
     sp = sp or parking()
     try:
         host = host or make_host(sp)
@@ -1012,6 +1030,9 @@ def report(out=print, path=None):
         out(f"parked {label} {r.get('window') or r.get('pane')} session {r.get('session')} since {r.get('parked_at')}")
     for k, r in sorted(st['queued'].items(), key=lambda kv: float(kv[1].get('at') or 0)):
         out(f"queued revive #{k}: {(r.get('why') or 'held')[:100]}")
+    if st['cursor']:
+        from . import cursor_workers
+        cursor_workers.report(out, path)
     return 0
 
 
