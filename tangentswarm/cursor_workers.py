@@ -187,7 +187,9 @@ def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=No
 
 def tell(n, text, client=None, path=None, dry=False):
     """(ok, note): send text to PR n's agent as a follow-up. A sent follow-up makes the agent
-    live again, so its next FINISHED is handed off again."""
+    live again, so its next FINISHED is handed off again. ok is True also when the text is
+    queued (during a handoff, or after a failed send): the poll sends it. False only when there
+    is no worker or its agent ended, and then the caller keeps the text."""
     n = int(str(n).lstrip('#'))
     rec = record(n, path)
     if not rec:
@@ -215,7 +217,8 @@ def tell(n, text, client=None, path=None, dry=False):
 def _send(n, rec, new, client, path):
     """Send the queued follow-ups of PR n, then the new texts, in order (under worker_lock).
     Each sent text makes the agent RUNNING and counts in 'sent'; the ones not sent stay in
-    'pending'. The queue is read from the record here, so no caller can drop it (Codex on #195)."""
+    'pending', and the poll sends them: so a failed send is accepted (True), and the queue is
+    the one retry owner. The queue is read from the record here, so no caller can drop it (Codex on #195)."""
     client = client or cursor_api.Client()
     texts = list((record(n, path) or {}).get('pending') or []) + list(new)
     done, err = 0, None
@@ -235,8 +238,9 @@ def _send(n, rec, new, client, path):
                 r.pop('pending')
             if done:
                 r.update(status='RUNNING', sent=int(r.get('sent') or 0) + done, told_at=time.time())
-    if err:
-        return False, f"#{n}: the follow-up to the Cursor agent {rec['agent']} failed: {str(err)[:160]}"
+    if err:  # Codex on #195: the queue owns the retry, so the caller must not queue a copy
+        return True, (f"#{n}: the follow-up to the Cursor agent {rec['agent']} failed ({str(err)[:160]}); "
+                      "it is queued, and the next poll sends it")
     return True, f"#{n}: follow-up sent to its Cursor agent {rec['agent']}"
 
 

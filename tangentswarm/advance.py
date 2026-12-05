@@ -1001,7 +1001,8 @@ class Cascade(Advance):
         # tangentswarm #188: a fast-track issue that gets no tcode slot starts as a Cursor
         # cloud agent, when a key is set on this host (cursor_workers.cloud_picks)
         from . import cursor_workers
-        cloud = cursor_workers.cloud_picks(issues[n:want], st) if want > n else []
+        # Codex on #195: look past the issues that need a local worker, then cap at the free slots
+        cloud = cursor_workers.cloud_picks(issues[n:], st)[:want - n] if want > n else []
         if want and not n and not cloud:
             self.out(f"signal: {want} new-work slot(s) free, but no capacity: {why_none or 'cap used'} "
                      f"({facts})")

@@ -169,6 +169,22 @@ def test_the_cascade_starts_a_fast_track_issue_in_the_cloud_when_tcode_is_full(m
     assert any('no capacity' in l for l in out), out
 
 
+def test_the_cloud_pick_looks_past_issues_that_need_a_local_worker(monkeypatch):
+    # Codex on #195: local-only issues at the head of Backlog hid a cloud-eligible one
+    from test_advance import CascadeGate
+    from tangentswarm import advance as A
+    local = [(40 + i, board.BACKLOG, {'labels': ['fast-track', 'needs-tcode']}) for i in range(4)]
+    g = CascadeGate(issues=local + [(50, board.BACKLOG, {'labels': ['fast-track']}),
+                                    (51, board.BACKLOG, {'labels': ['fast-track']})])
+    out = []
+    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)
+    monkeypatch.setattr(slots, 'start_plan', lambda *a: (1, 4))  # one free new-work slot
+    monkeypatch.setattr(CW, 'enabled', lambda: True)
+    A.Cascade(g=g, dry_run=False, out=out.append).signal({})
+    reqs = [json.loads(p.read_text()) for p in spool.SPOOL.glob('*.req.json')]
+    assert [(r['issue'], r.get('cloud')) for r in reqs] == [(50, True)], out  # capped at the one free slot
+
+
 def test_without_a_key_a_full_tcode_still_holds_the_launch(monkeypatch):
     from test_advance import CascadeGate
     from tangentswarm import advance as A
@@ -268,15 +284,29 @@ def test_the_flow_relay_reaches_the_cloud_worker(monkeypatch, tmp_path):
     assert c.calls == [('followup', 'bc_1', 'Coordinator: answer: use the new colors')]
 
 
-def test_a_failed_or_ended_agent_is_not_told_and_the_relay_stays_queued(monkeypatch, tmp_path):
+def test_a_failed_send_has_one_retry_owner_and_is_delivered_once(monkeypatch, tmp_path):
+    # Codex on #195: the cloud queue and slots.queued both kept a failed relay: sent twice
     from tangentswarm import flow
     cloud(601)
-    monkeypatch.setattr(cursor_api, 'Client', lambda: Fake(fail='HTTP 500'))
+    monkeypatch.setattr(cursor_api, 'Client', lambda: Fake(fail='HTTP 503'))
     waiting, said = flow.Flow(dry_run=False, out=lambda l: None, g={}).to_worker(
         {'number': 601, 'branch': 'fix-it'}, 'fix it', tmp_path / 'r.md')
-    assert waiting and 'HTTP 500' in said and slots.load()['queued']['601']['text'] == 'fix it'
-    cloud(602, status='EXPIRED')
-    ok, note = CW.tell(602, 'x', client=Fake())
+    st = slots.load()
+    assert '601' not in st['queued'] and st['cursor']['601']['pending'] == ['fix it']
+    f = Fake()
+    CW.poll(client=f)
+    assert [c for c in f.calls if c[0] == 'followup'] == [('followup', 'bc_1', 'fix it')]
+    assert 'pending' not in slots.load()['cursor']['601']
+
+
+def test_an_ended_agent_is_not_told_and_the_caller_keeps_the_relay(monkeypatch, tmp_path):
+    from tangentswarm import flow
+    cloud(601, status='EXPIRED')
+    monkeypatch.setattr(cursor_api, 'Client', lambda: pytest.fail('an ended agent gets no call'))
+    waiting, said = flow.Flow(dry_run=False, out=lambda l: None, g={}).to_worker(
+        {'number': 601, 'branch': 'fix-it'}, 'fix it', tmp_path / 'r.md')
+    assert waiting and 'ended (EXPIRED)' in said and slots.load()['queued']['601']['text'] == 'fix it'
+    ok, note = CW.tell(601, 'x', client=Fake())
     assert not ok and 'ended (EXPIRED)' in note
 
 
@@ -441,8 +471,8 @@ def test_a_new_follow_up_keeps_the_queued_ones_and_goes_after_them():
     # Codex on #195: a new tell replaced the queue, so a queued answer could be lost
     cloud(601, status='FINISHED', pending=['Answer: new colors.'])
     f = Fake(fail='HTTP 503')
-    ok, _ = CW.tell(601, 'Codex finding: fix the test.', client=f)
-    assert not ok and slots.load()['cursor']['601']['pending'] == ['Answer: new colors.', 'Codex finding: fix the test.']
+    ok, note = CW.tell(601, 'Codex finding: fix the test.', client=f)
+    assert ok and 'queued' in note and slots.load()['cursor']['601']['pending'] == ['Answer: new colors.', 'Codex finding: fix the test.']
     f = Fake()
     assert CW.tell(601, 'One more.', client=f)[0]
     assert [c[2] for c in f.calls] == ['Answer: new colors.', 'Codex finding: fix the test.', 'One more.']
