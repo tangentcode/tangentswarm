@@ -27,6 +27,13 @@ def codex_reads(monkeypatch):
     return reads
 
 
+@pytest.fixture
+def world(tmp_path):
+    """The pre-merge scratch repo (premergeworld.make_world): (w, s, h, origin)."""
+    from premergeworld import make_world
+    return make_world(tmp_path)
+
+
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     """Keep logs, auth db and config out of the real home directory. HOME points at an

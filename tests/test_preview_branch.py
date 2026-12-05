@@ -9,7 +9,7 @@ import subprocess
 
 from tangentswarm import board, flow, previewcleanup as PC, webhook as W
 
-from test_premerge import card, make, remote, resolve_on, run, world  # noqa: F401 (world is a fixture)
+from test_premerge import card, make, remote, resolve_on, run
 from test_webhook import REPO, Fake, pr
 
 RD, ST, HR, IP = board.READY, board.STAGING, board.HUMAN_REVIEW, board.IN_PROGRESS
@@ -173,7 +173,7 @@ def test_a_merge_deletes_its_preview_branch():
 def test_a_merge_event_runs_the_preview_delete():
     p = {'action': 'closed', 'repository': REPO,
          'pull_request': dict(pr(540, merged=True), head={'sha': 'a' * 40, 'ref': 'ptw-quiz'})}
-    (a,) = W.classify('pull_request', p)
+    (a,) = [x for x in W.classify('pull_request', p) if x.kind == 'merged']
     sh, calls = gh_fake(['ptw-quiz-premerge'])
     ex = Fake(col=board.HUMAN_REVIEW)
     ex.sh = sh

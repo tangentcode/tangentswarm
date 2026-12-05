@@ -9,7 +9,7 @@ import pytest
 from tangentswarm import advance as A, board, flow, stall, webhook as W
 
 from test_advance import CascadeGate, pr
-from test_premerge import card, make, remote, run, world  # noqa: F401 (world is a fixture)
+from test_premerge import card, make, remote, run
 from test_webhook import Fake, codex_pr
 
 RD, ST, HR, IP = board.READY, board.STAGING, board.HUMAN_REVIEW, board.IN_PROGRESS
