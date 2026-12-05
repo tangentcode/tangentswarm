@@ -331,7 +331,8 @@ def test_a_human_comment_already_sent_by_the_comment_relay_is_not_sent_again():
 def test_any_other_move_out_of_human_review_wakes_swarm_promoted(to):
     ex = Ex()
     W.handle('projects_v2_item', michal_move(HR, to), ex=ex)
-    assert ex.order == ['signal', 'cascade']
+    # tangentswarm #176: a move into Needs Input also starts a new question, after the refill
+    assert ex.order == ['signal', 'cascade'] + (['pr_of'] if to == board.NEEDS_INPUT else [])
 
 
 def test_a_move_that_frees_no_human_review_slot_sends_no_signal():

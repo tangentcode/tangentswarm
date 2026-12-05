@@ -26,8 +26,9 @@ Actions:
                so the MinBot pass waits; questioncard, tangentswarm #156: it stands on its own,
                names a conflict with main, and a brief-only PR body gets a summary), the card
                moves to Needs Input, and the Claude is closed
-               with /exit (a dirty worktree is fine). When Michal moves the card back to In
-               Progress, swarm-webhook's 'answered' action resumes it with the answer.
+               with /exit (a dirty worktree is fine). When Michal comments on the PR, or
+               moves the card to Active or In Progress, swarm-webhook resumes it once with
+               his answer (tangentswarm #176).
   blocked      the blocker goes on the PR and its issue the same way and the card moves to Needs Input; the Claude
                keeps running, so a reply can unblock it.
   working      the row only (progress).
