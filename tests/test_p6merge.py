@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tangentswarm import alerts, board, eventdb, p6merge as M, webhook as W, worktrees
+from tangentswarm import alerts, board, eventdb, p6merge as M, webhook as W
 
 HEAD = 'a' * 40
 OLD = 'b' * 40
@@ -52,6 +52,7 @@ class World:
                  launch=None):
         self.prs = list(prs)  # one read each; the last one repeats
         self.gh, self.tmuxed, self.posts, self.wakes, self.slept, self.removed = [], [], [], [], [], []
+        self.retried = []
         self.windows = windows
         self.merges_on_command = True
         self._remove = remove
@@ -75,20 +76,24 @@ class World:
             self.prs = [dict(self.prs[-1], state='MERGED')]
         return ''
 
-    def tmux(self, args):
-        self.tmuxed.append(args)
-        return '\n'.join(self.windows) if args[0] == 'list-windows' else ''
-
-    def remove(self, repo, branch, delete_branch=False):
-        self.removed.append((repo, branch, delete_branch))
+    def cleanup(self, repo, n, branch, head, report=None):
+        """The fake mergecleanup.after_merge (tangentswarm #118; tests/test_mergecleanup.py tests it)."""
+        name = repo.split('/')[1]
+        self.removed.append((name, branch, True))
         if self._remove:
-            return self._remove(repo, branch)
-        return {'path': f'/ver/{repo}.{branch}', 'removed': True, 'branch_deleted': True}
+            return self._remove(repo, branch, report)
+        code = {TS: 'swarm', METH: 'meth'}[repo]
+        return {'state': 'done', 'notes': [f'closed window {code}-{n}-x', f'removed worktree /ver/{name}.{branch}',
+                                           f'deleted local branch {branch}']}
+
+    def retry(self, repo, n):
+        self.retried.append((repo, n))
+        return None
 
     def kw(self, **extra):
-        return {**dict(gql=self.gql, sh=self.sh, tmux=self.tmux, remove=self.remove, procs=lambda p: [],
+        return {**dict(gql=self.gql, sh=self.sh, cleanup=self.cleanup, retry=self.retry,
                        live=lambda: self.live, backlog=lambda: self.backlog, sleep=self.slept.append,
-                       tipcheck=lambda branch: None, launch=self.launch, inflight=lambda: self.inflight), **extra}
+                       launch=self.launch, inflight=lambda: self.inflight), **extra}
 
     def launch(self, i):
         self.launched.append(f"{i['repo']}#{i['number']}")
@@ -185,7 +190,7 @@ def test_a_clean_done_merges_at_the_head_and_cleans_up():
     assert all(a[a.index('--project-id') + 1] == B6.id and a[-1] == B6.option[board.DONE]
                for a in w.gh if a[:3] == ['gh', 'project', 'item-edit'])
     assert ['gh', 'issue', 'close', '89', '-R', TS, '--reason', 'completed'] in w.gh
-    assert ['kill-window', '-t', '@1'] in w.tmuxed and len([a for a in w.tmuxed if a[0] == 'kill-window']) == 1
+    assert 'closed window swarm-90-x' in r['notes']
     assert w.removed == [('tangentswarm', 'p6-done-automerge', True)]
     assert any('deleted local branch p6-done-automerge' in x for x in r['notes'])
     rows = eventdb.store().rows("source='p6merge'")
@@ -216,8 +221,7 @@ def test_an_unknown_mergeable_is_read_again_before_it_fails():
 def test_methodology_uses_meth_windows_and_no_deploy_note():
     w = World([full(closes=((7, 'CLOSED', METH),), hrepo=METH)])
     r = w.run(repo=METH)
-    assert r['merged'] is True and ['kill-window', '-t', '@4'] in w.tmuxed
-    assert not any(a[0] == 'kill-window' and a[-1] == '@1' for a in w.tmuxed)
+    assert r['merged'] is True and 'closed window meth-90-x' in r['notes']
     assert w.wakes == [] and w.removed == [('methodology', 'p6-done-automerge', True)]
     assert not any(a[:3] == ['gh', 'issue', 'close'] for a in w.gh)  # already closed by the merge
     assert w.moves() == ['ITEM90', 'ITEM7']
@@ -290,47 +294,42 @@ def test_not_a_project_6_repo_or_not_a_full_sha_does_nothing():
 
 # -- cleanup problems after the merge are reported; the other steps go on --------------------
 
+def left(state, text):
+    """A fake cleanup that leaves the worktree: it reports text (once) unless state is busy."""
+    def fake(repo, branch, report):
+        if report and state != 'busy':
+            report(repo, 90, HEAD, text, state)
+        return {'state': state, 'notes': [text]}
+    return fake
+
+
 def test_a_dirty_worktree_is_left_and_reported_and_the_rest_goes_on():
-    def dirty(repo, branch):
-        raise worktrees.WorktreeError('REFUSING: /ver/tangentswarm.x has uncommitted or untracked changes')
-    w = World([full()], remove=dirty)
+    w = World([full()], remove=left('dirty', '/ver/tangentswarm.x has uncommitted or untracked changes'))
     r = w.run()
-    assert r['merged'] is True and any('worktree' in x and 'left' in x for x in r['notes'])
+    assert r['merged'] is True and any('uncommitted' in x for x in r['notes'])
     kinds = [p['kind'] for p in w.posts]
     assert kinds == ['exception'] and 'uncommitted' in w.posts[0]['reason']
     assert w.launched  # the Backlog pull still went
     w.prs = [full()]
     w.run()  # the same head again: already merged, no second exception
-    assert len(w.posts) == 1
-
-
-def test_no_worktree_deletes_only_the_branch():
-    def gone(repo, branch):
-        raise worktrees.WorktreeError(f"no worktree of /ver/{repo} has {branch!r} checked out")
-    deleted = []
-    w = World([full()], remove=gone)
-    r = w.run(delbranch=lambda repo, branch: deleted.append((repo, branch)) or f'deleted local branch {branch}')
-    assert r['merged'] is True and deleted == [('tangentswarm', 'p6-done-automerge')]
-    assert w.posts == [] and len(w.launched) == 3
+    assert len(w.posts) == 1 and w.retried == [(TS, 90)]
 
 
 def test_a_kept_branch_is_reported():
-    w = World([full()], remove=lambda repo, branch: {'path': 'p', 'branch_deleted': False, 'branch_kept': 'not merged'})
+    w = World([full()], remove=left('kept', 'its tip cccccccc has commits that are not in the PR head'))
     w.run()
-    assert [p['kind'] for p in w.posts] == ['exception'] and 'not merged' in w.posts[0]['reason']
+    assert [p['kind'] for p in w.posts] == ['exception'] and 'not in the PR head' in w.posts[0]['reason']
 
 
-def test_no_window_is_a_note_not_a_problem():
-    w = World([full()], windows=())
+def test_a_busy_worker_is_no_exception_and_is_retried_on_the_next_report():
+    """tangentswarm #118: the done report runs while the worker's own Claude is in its handoff
+    call. It is busy: nothing is killed, no exception, and the cleanup stays pending."""
+    w = World([full()], remove=left('busy', 'a Claude is busy in /ver/tangentswarm.x: retry later'))
     r = w.run()
-    assert any('no swarm-90-* window' in x for x in r['notes']) and w.posts == []
-
-
-def test_the_cleanup_waits_for_the_closed_windows_processes(tmp_path):
-    seen = iter([[(1, 'claude')], [(1, 'claude')], []])
-    w = World([full()])
-    r = w.run(wt=tmp_path, procs=lambda p: next(seen))
-    assert r['merged'] is True and w.slept == [1, 1]
+    assert r['merged'] is True and w.posts == []
+    assert any('the cleanup is pending' in x for x in r['notes'])
+    w.run(trigger='merged')  # the merge event of the same head: the pending cleanup again
+    assert w.retried == [(TS, 90)] and len(w.removed) == 1
 
 
 # -- the Project 6 Backlog pull ---------------------------------------------------------------
@@ -405,6 +404,18 @@ def test_live_workers_counts_project_6_worktrees_with_a_claude(tmp_path):
              (str(root / 'platform.d'), 'claude'), (str(root / 'tangentswarm'), 'claude'),
              (str(root / 'x' / 'tangentswarm.e'), 'claude')]
     assert M.live_workers(panes=panes, root=root) == 2
+    # tangentswarm #118: a merged PR's worker that is still ending holds no Backlog slot
+    assert M.live_workers(panes=panes, root=root, exclude={'tangentswarm.a'}) == 1
+
+
+def test_the_merged_pr_and_pending_cleanups_do_not_count_as_live_workers():
+    from tangentswarm import mergecleanup
+    with mergecleanup.update() as st:
+        st[mergecleanup.key(METH, 70)] = dict(repo=METH, pr=70, branch='docs/busy')
+        st[mergecleanup.key('tangentcode/platform', 5)] = dict(repo='tangentcode/platform', pr=5, branch='ptw-x')
+    run = M.P6Merge(TS, 90, HEAD, 'done')
+    assert run.finished({'headRefName': 'p6-done-automerge'}) == {'tangentswarm.p6-done-automerge',
+                                                                  'methodology.docs-busy'}
 
 
 # -- the MERGE-READY comment fallback in swarm-webhook ----------------------------------------
@@ -470,7 +481,7 @@ def _no_spool(i):
 
 @pytest.mark.parametrize('remove, launch, kinds', [
     (None, _no_spool, ['exception']),  # a pick that could not be queued
-    (lambda repo, branch: (_ for _ in ()).throw(worktrees.WorktreeError('REFUSING: dirty')), None, ['exception']),
+    (left('dirty', 'REFUSING: dirty'), None, ['exception']),
 ])
 def test_a_failed_post_after_the_merge_is_sent_on_the_next_report_with_no_new_merge(remove, launch, kinds):
     w = World([full()], remove=remove, launch=launch)
@@ -580,13 +591,17 @@ def test_a_project_6_merge_event_runs_the_cleanup(repo):
 
 
 def test_a_platform_merge_event_never_runs_the_project_6_cleanup():
+    cleaned = []
     ex = MergedEx(g={'gql': 'GQL'}, sh=lambda argv: '', enqueue=lambda argv, by='': None,
                   cascade=lambda: 'queued', signal_promoted=lambda: 'woken',
-                  p6merge=lambda *a, **k: pytest.fail('platform'))
+                  p6merge=lambda *a, **k: pytest.fail('platform'),
+                  merge_cleanup=lambda *a: cleaned.append(a) or {'state': 'done', 'notes': ['removed worktree w']})
     acts = W.classify('pull_request', merged_event('tangentcode/platform'))
-    assert [a.kind for a in acts] == ['merged']
+    assert [a.kind for a in acts] == ['merged', 'cleanup']  # tangentswarm #118: the platform cleanup
     for a in acts:
         ex.run(a)
+    assert cleaned == [('tangentcode/platform', 90, 'p6-done-automerge', HEAD)]
+    assert 'tangentcode/platform#90 merge cleanup: done: removed worktree w' in ex.done
     assert 'p6cleanup' not in [a.kind for a in W.classify('pull_request', merged_event(TS, head='abc'))]
 
 
@@ -626,34 +641,6 @@ def test_a_fork_head_touches_no_local_worktree_or_branch(hrepo):
     assert r['merged'] is True and w.removed == []
     assert any('no local worktree or branch is touched' in x for x in r['notes'])
     assert w.posts == []  # a note, not a problem
-
-
-def test_a_local_branch_with_more_commits_is_left_and_reported():
-    w = World([full()])
-    r = w.run(tipcheck=lambda branch: 'its tip cccccccc has commits that are not in the merged head')
-    assert r['merged'] is True and w.removed == []
-    assert [p['kind'] for p in w.posts] == ['exception'] and 'not in the merged head' in w.posts[0]['reason']
-
-
-def test_tip_problem_reads_the_local_branch(tmp_path, monkeypatch):
-    import subprocess
-
-    def git(*a):
-        return subprocess.run(['git', '-C', str(repo), *a], capture_output=True, text=True, check=True).stdout.strip()
-    repo = tmp_path / 'tangentswarm'
-    repo.mkdir()
-    git('init', '-q', '-b', 'main')
-    git('-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-q', '--allow-empty', '-m', 'a')
-    merged = git('rev-parse', 'HEAD')
-    git('branch', 'feat')
-    monkeypatch.setattr(worktrees, 'plain_repo', lambda name, top=None: str(repo))
-    run = M.P6Merge(TS, 90, merged, 'done')
-    assert run.tip_problem('feat') is None and run.tip_problem('missing') is None
-    git('checkout', '-q', 'feat')
-    git('-c', 'user.name=t', '-c', 'user.email=t@x', 'commit', '-q', '--allow-empty', '-m', 'b')
-    assert 'has commits that are not in the merged head' in run.tip_problem('feat')
-    ahead = git('rev-parse', 'HEAD')
-    assert M.P6Merge(TS, 90, ahead, 'done').tip_problem('main') is None  # an older tip is in the head
 
 
 # -- Codex on PR #90 (362c4a7): a failed board step of the merge event never stops the cleanup --

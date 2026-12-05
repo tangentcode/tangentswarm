@@ -153,30 +153,15 @@ def test_pull_runs_when_no_promote_and_staging_is_short(board_read, monkeypatch)
     assert seen == [False] and out == ['pull: did: #6 pulled']
 
 
-def test_minbot_pass_labels_comments_and_moves_to_ready(board_read):
+def test_minbot_pass_moves_to_ready_with_no_comment(board_read):
+    """tangentswarm #154: hr-gate condition 4 runs minbot_check itself; no pass comment."""
     cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     g = Gate(cols, details={7: codex_pr()})
     out, calls = run(g)
-    assert len(calls) == 1 and not any(c[0] == 'label' for c in calls)  # the label is retired
-    assert calls[0][:2] == ('evidence', 7) and H in calls[0] and A.pass_text(H) in calls[0]
-    assert calls[0][calls[0].index('--title') + 1] == 'MinBot pass'  # what hr-gate condition 4 reads
-    assert g.moves == [('I7', board.READY)]
-    assert out == [f"MinBot-pass #7 at {H[:8]}: pass comment, Auto Review -> Ready"]
-
-
-def test_a_retried_minbot_pass_moves_the_card_without_a_second_comment(board_read):
-    """platform #537 (2026-11-15 11:03 AM ET): the pass comment was posted, then the move to
-    Ready failed. The retry moves the card and posts no second comment."""
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
-            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
-    board_read(cols)
-    d = codex_pr()
-    d['comments']['nodes'].append({'author': {'login': 'tangentcode-minbot'}, 'body': '### MinBot pass\n' + A.pass_text(H)})
-    g = Gate(cols, details={7: d})
-    out, calls = run(g)
     assert calls == [] and g.moves == [('I7', board.READY)]
+    assert out == [f"MinBot-pass #7 at {H[:8]}: Auto Review -> Ready"]
 
 
 def test_minbot_pass_dry_run_moves_nothing(board_read):
@@ -185,8 +170,7 @@ def test_minbot_pass_dry_run_moves_nothing(board_read):
     board_read(cols)
     g = Gate(cols, details={7: codex_pr()})
     out, calls = run(g, dry=True)
-    assert g.moves == [] and out[0].startswith('would MinBot-pass #7')
-    assert len(calls) == 1  # minbot without --apply is its own dry run
+    assert g.moves == [] and calls == [] and out[0].startswith('would MinBot-pass #7')
 
 
 def test_minbot_pass_refuses_a_failed_gate_row(board_read):
@@ -967,6 +951,97 @@ def test_a_minbot_pass_from_green_ci_queues_a_cascade(board_read, monkeypatch):
     adv = A.Advance(g=Gate(cols, details={7: codex_pr()}), out=out.append, minbot=lambda *a: calls.append(a))
     adv.minbot_one(7)
     assert queued == [1] and A.RERUN.exists() and 'reached Ready: cascade queued' in out[-1]
+
+
+# --- tangentswarm #154: one MinBot check for the MinBot step and hr-gate condition 4 ---
+
+def test_minbot_check_names_the_first_fact_that_fails(monkeypatch):
+    red = [{'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'failure'}]
+    thread = {'isResolved': False, 'isOutdated': False,
+              'comments': {'nodes': [{'author': {'login': 'chatgpt-codex-connector[bot]'}, 'originalCommit': {'oid': H}}]}}
+    assert A.minbot_check(codex_pr(), H) is None
+    assert A.minbot_check(codex_pr(), 'b' * 40)[0] == 'head'
+    assert A.minbot_check(codex_pr(draft=True), H)[0] == 'draft'
+    assert A.minbot_check(dict(codex_pr(), body='Questions for Michal: which?'), H)[0] == 'question'
+    assert A.minbot_check(dict(codex_pr(threads=[thread]), mergeable='CONFLICTING'), H)[0] == 'conflict'
+    assert A.minbot_check(codex_pr(threads=[thread]), H)[0] == 'threads'
+    assert A.minbot_check(codex_pr(comments=[]), H)[0] == 'codex'
+    assert A.minbot_check(codex_pr(), H, runs=lambda h, repo: red) == ('ci', 'CI is not green: "Linux mna tests" failure on this head')
+    seen = []
+    A.minbot_check(codex_pr(), H, repo='tangentcode/tangentswarm', runs=lambda h, repo: seen.append((h, repo)) or [])
+    assert seen == [(H, 'tangentcode/tangentswarm')]
+
+
+@pytest.fixture
+def events(monkeypatch):
+    rows = []
+    from tangentswarm import eventdb
+    monkeypatch.setattr(eventdb, 'log_event', lambda event, **k: rows.append(dict(k, event=event)))
+    return rows
+
+
+def one(cols, details, monkeypatch, dry=False):
+    monkeypatch.setattr('tangentswarm.promoted.read_columns', lambda gql, max_age=0: cols)
+    queued = []
+    monkeypatch.setattr(A, 'queue_cascade', lambda qdir=None: queued.append(1) or 'queued')
+    out, calls = [], []
+    g = Gate(cols, details=details)
+    g.mutations = []
+    gql = g['gql']
+    g['gql'] = lambda q, **v: g.mutations.append(v) if q.startswith('mutation') else gql(q, **v)
+    adv = A.Advance(g=g, dry_run=dry, out=out.append, minbot=lambda *a: calls.append(a))
+    assert adv.minbot_one(7) == 0
+    return g, out, calls, queued
+
+
+def test_a_ready_fix_in_place_passes_the_minbot_check_and_stays_in_ready(monkeypatch, events):
+    """platform #613 (head f89bf1d8): fixed in place in Ready, Codex clean, CI green. The
+    check used to return early ("not in Auto Review") with no event row."""
+    old = {'id': 'OLD', 'isResolved': False, 'isOutdated': False,
+           'comments': {'nodes': [{'author': {'login': 'chatgpt-codex-connector[bot]'}, 'originalCommit': {'oid': 'b' * 40}}]}}
+    cols = {board.READY: [dict(number=7, head='c' * 40, item='I7')]}  # a stale board head: the read wins
+    g, out, calls, queued = one(cols, {7: codex_pr(threads=[old])}, monkeypatch)
+    assert g.moves == [] and calls == [] and queued == [1]
+    assert g.mutations == [{'id': 'OLD'}]  # the addressed thread from the older head
+    assert f"passed the MinBot check of #7 at {H[:8]}: the card stays in Ready" in out
+    assert [(r['event'], r['action'], r['notes']) for r in events] == [
+        ('minbot-check', 'pass', [f'Ready at {H[:8]}: stays in Ready'])]
+
+
+def test_a_ready_head_with_a_red_job_gets_no_pass_and_one_check_comment(monkeypatch, events):
+    monkeypatch.setattr(A, 'check_runs', lambda head, repo=None: [
+        {'name': 'Linux rs tests', 'status': 'completed', 'conclusion': 'failure'}])
+    cols = {board.READY: [dict(number=7, head=H, item='I7')]}
+    g, out, calls, queued = one(cols, {7: codex_pr()}, monkeypatch)
+    assert g.moves == [] and queued == [] and len(calls) == 1
+    assert calls[0][calls[0].index('--title') + 1] == 'MinBot check'
+    assert out == [f'#7 in Ready: no MinBot pass on {H[:8]}: CI is not green: "Linux rs tests" failure on this head']
+    assert [(r['action'], r['notes'][0][:30]) for r in events] == [('no pass', 'Ready: CI is not green: "Linux')]
+
+
+def test_a_ready_head_with_an_open_thread_or_a_failed_gate_row_gets_no_pass(monkeypatch, events):
+    thread = {'id': 'T', 'isResolved': False, 'isOutdated': False,
+              'comments': {'nodes': [{'author': {'login': 'chatgpt-codex-connector[bot]'}, 'originalCommit': {'oid': H}}]}}
+    cols = {board.READY: [dict(number=7, head=H, item='I7')]}
+    g, out, calls, queued = one(cols, {7: codex_pr(threads=[thread])}, monkeypatch)
+    assert g.moves == [] and calls == [] and queued == [] and g.mutations == []
+    assert 'has 1 open Codex thread(s)' in out[0] and events[0]['action'] == 'no pass'
+    monkeypatch.setattr(Gate, '__init__', lambda self, cols, details=None, rows=None, _i=Gate.__init__: _i(
+        self, cols, details, [r if not r[0].startswith('2 ') else ('2 mergeable onto main', False, 'CONFLICTS') for r in GOOD_ROWS]))
+    g, out, calls, queued = one(cols, {7: codex_pr()}, monkeypatch)
+    assert queued == [] and '2 mergeable onto main: CONFLICTS' in out[0]
+
+
+def test_a_card_in_another_column_writes_a_skip_row(monkeypatch, events):
+    g, out, calls, queued = one({board.STAGING: [dict(number=7, head=H, item='I7')]}, {7: codex_pr()}, monkeypatch)
+    assert out == ['#7 is not in Auto Review or Ready: no MinBot check'] and queued == []
+    assert [(r['event'], r['action']) for r in events] == [('minbot-check', 'skip')]
+
+
+def test_a_ready_dry_run_changes_nothing(monkeypatch, events):
+    g, out, calls, queued = one({board.READY: [dict(number=7, head=H, item='I7')]}, {7: codex_pr()}, monkeypatch, dry=True)
+    assert g.moves == [] and calls == [] and queued == [] and events == []
+    assert out == [f"would pass the MinBot check of #7 at {H[:8]}: the card stays in Ready"]
 
 
 # --- tangentswarm #102: Auto Review PRs held by a Codex thread or a conflict go back to rework ---

@@ -75,7 +75,7 @@ The snapshot has open items only. So the check does not see closed issues in Tri
 Backlog, or merged pull requests outside Done. The watchdog sweep handles Done.
 
 Not checked yet: "assigned to the swarm" for Active issues (the card is on Project 4), the
-Ready rules about the Codex review and the MinBot pass comment, and the Staging merge rules.
+Ready rules about the Codex review and the MinBot check, and the Staging merge rules.
 Add a rule to `sanity.check`, its row here, and a test.
 
 ## What it does with a finding

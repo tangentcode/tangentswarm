@@ -1,7 +1,7 @@
 """swarm-flow: the lean just-in-time Human Review flow (methodology#56), one step at a time.
 
 Columns (matched by option id, see tangentswarm.board):
-  Ready         finished PRs (Claude done, Codex clean on head, exact-head MinBot pass).
+  Ready         finished PRs (Claude done, Codex clean on head, exact-head MinBot check).
                 They get no merge, no gate and no GitHub check. They wait in the shared pick
                 order (board.pick_key, tangentswarm #65): fast-track by the lowest number,
                 then the soonest milestone due date, then the lowest number.
@@ -80,7 +80,6 @@ STATUS_ROW = 'body: '
 WORKER_JOB_ROWS = ('7a', STATUS_ROW)
 # hr-gate rows that mean "wait", not "fail", while a pull is running.
 WAIT_ROWS = ('5 ', '6 ', '7a', '7b')
-CI_WAIT_WORDS = ('IN_PROGRESS', 'QUEUED', 'PENDING', 'WAITING', 'REQUESTED', 'no Linux GitHub checks')
 
 
 # ---------------------------------------------------------------------------
@@ -407,12 +406,12 @@ def gate_verdict(rows):
     if not fails:
         return 'pass', []
     hard, wait = [], []
+    from .gatechecks import ci_wait
     for n, why in fails:
-        if n.startswith(WAIT_ROWS) and not (n.startswith('5 ') and 'FAILURE' in why.upper()):
-            if n.startswith('5 ') and not any(w in why for w in CI_WAIT_WORDS):
-                hard.append(f"{n.strip()}: {why}")
-            else:
-                wait.append(f"{n.strip()}: {why}")
+        if n.startswith(('4 ', '5 ')):  # CI not done on the head is a wait (gatechecks.ci_wait)
+            (wait if ci_wait(n, why) else hard).append(f"{n.strip()}: {why}")
+        elif n.startswith(WAIT_ROWS):
+            wait.append(f"{n.strip()}: {why}")
         else:
             hard.append(f"{n.strip()}: {why}")
     return ('fail', hard) if hard else ('wait', wait)
@@ -1487,8 +1486,8 @@ class Flow:
             return
         full = self.g['fetch'](n, refresh=True)
         if d.get('pre_merged') and p['col'] == board.READY and not p.get('draft'):
-            why = (self.identity_problem(d, full) or self.evidence_problem(full) or self.work_health(full)
-                   or self.main_problem(scratch, d))
+            why = (self.identity_problem(d, full) or self.minbot_problem(full) or self.evidence_problem(full)
+                   or self.work_health(full) or self.main_problem(scratch, d))
             if not why:
                 return self.stage(d, p, served, full, prs)  # tangentswarm #136: no gate re-run for a Ready PR
             # Codex on PR #138: Ready does not prove 7a/7b (a UI PR may reach Ready while its
@@ -1557,6 +1556,17 @@ class Flow:
             return f"the head is {(full.get('headRefOid') or '-')[:8]}, not the pulled {d['head'][:8]}"
         return None
 
+    def minbot_problem(self, full):
+        """tangentswarm #154: Ready does not prove the MinBot facts of a head fixed in place
+        in Ready (tangentswarm #146: the card stays in Ready while Codex and CI run on the new
+        head). So the fast move runs the MinBot check (advance.minbot_check, the same check as
+        the MinBot step and hr-gate condition 4) on the head. Why it fails, or None. A fail
+        takes the full gate path, whose condition 4 runs the same check."""
+        from . import gatechecks
+        head = full.get('headRefOid') or ''
+        ok, why = gatechecks.head_check(full, head, gql=self.g.get('gql'))
+        return None if ok else f"4: {why}"
+
     def evidence_problem(self, full):
         """Codex on PR #138: the Human Review conditions that Ready does NOT prove (the MinBot
         pass checks rows 1, 2, 3 and 5 only): 7a screenshots (every image an absolute https URL
@@ -1564,7 +1574,7 @@ class Flow:
         request; and the tangentswarm #130 hold (a body that states where the PR stands). Why
         one fails, or None. The other rows: 1 is identity_problem; 2 and 9 the
         pre-merge onto future main, and 2 again against the current main (main_problem);
-        3, 4 and 5 the MinBot pass at this head (Ready); 6 the
+        3, 4 and 5 minbot_problem (the MinBot check on this head); 6 the
         work health (work_health) and the served check in stage(). No hr-gate run; hr-gate's
         own 7a check when it is loaded."""
         from . import gatechecks
