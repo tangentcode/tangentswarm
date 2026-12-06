@@ -108,6 +108,7 @@ class Fake:
     def __init__(self, monkeypatch, tmp_path, col=board.IN_PROGRESS, issues=(7,), statuses=('busy', 'idle'),
                  pushed=('feat', HEAD), park_why=(), pr=None, merges=True):
         self.moves, self.sh, self.told, self.parked, self.exited, self.handoffs = [], [], [], [], [], []
+        self.move_prs = []
         self.pr = pr if pr is not None else dict(title='Badge colors', body='Fixes #7\n\nThe badge gets new colors.', mergeable='MERGEABLE',
                                                 closingIssuesReferences={'nodes': [{'number': 7, 'title': 'Old badge'}]})
         self.statuses, self.park_why = list(statuses), list(park_why)
@@ -129,8 +130,9 @@ class Fake:
         import contextlib
         return contextlib.nullcontext(self.lock_free)
 
-    def move(self, g, item, c, sh):
+    def move(self, g, item, c, sh, *, n):
         self.moves.append((item, c))
+        self.move_prs.append(n)
         self.col = c
 
     def running(self):
@@ -167,6 +169,7 @@ def test_needs_input_posts_the_question_moves_the_card_and_closes_the_claude(mon
     res = f.run('needs-input', question='Port 80 or 8080?')
     assert res['ok']
     assert f.moves == [('ITEM12', board.NEEDS_INPUT)]
+    assert f.move_prs == [12]  # Codex on PR #240: the move row names the PR, so swarm-agents report counts it
     issue, pr = f.sh  # tangentswarm #156: on the issue and on the PR (the card Michal opens)
     assert issue[:4] == ['gh', 'issue', 'comment', '7'] and pr[:4] == ['gh', 'pr', 'comment', '12']
     body = issue[issue.index('--body') + 1]

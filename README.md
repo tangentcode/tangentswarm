@@ -1009,7 +1009,8 @@ copied to the PR, and it is in the launch's event row and the unstarted record.
 ```sh
 swarm-agents check muse          # why the swarm refuses muse as a worker, if it does
 swarm-agents report --days 30    # per agent: PRs started, merged, Codex rounds to a pass,
-                                 # Needs Input count, hours to Auto Review, abandoned, reworked
+                                 # Needs Input count, hours from the worker start to Auto
+                                 # Review, abandoned, reworked
 ```
 
 ### swarm-flow: the just-in-time Human Review flow

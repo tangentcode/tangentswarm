@@ -333,3 +333,17 @@ def test_platform_records_the_agent_in_the_unstarted_record(tmp_path, monkeypatc
     steps = L.Launcher(g=gate(), run=answer, git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 't')
     assert steps[0] == 'worker agent claude'
     assert slots.load()['unstarted']['601']['agent'] == 'claude'
+
+
+def test_a_worker_start_writes_a_start_row_and_a_hold_none(tmp_path, monkeypatch):
+    """Codex on PR #240: a memory hold delays the start; the row is written when Claude runs."""
+    from tangentswarm import brief, eventdb
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    L.Launcher(g=gate(), run=Run(), git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 't')
+    assert eventdb.store().rows("event='worker-start'") == []
+    lz = L.Launcher(g=gate(), run=Run(), git_dir=tmp_path,
+                    launch=lambda *a, **k: ('launched', {'window': 'w', 'pane': '%9', 'unit': 'u'}))
+    lz.start_existing(601, slots.load()['unstarted']['601'])
+    rows = eventdb.store().rows("event='worker-start'")
+    assert [(r['pr'], r['repo'], r['action']) for r in rows] == [(601, L.REPO, 'claude')]

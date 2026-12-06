@@ -333,11 +333,13 @@ def is_active_fast_track(number, closes=(), active=None):
 HR_GATE_COLS = {IN_PROGRESS, AUTO_REVIEW, STAGING, HUMAN_REVIEW, DONE, BACKLOG}  # hr-gate's OPT names
 
 
-def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr'):
+def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr'):
     """Move a card to column col, by option id. hr-gate's move() knows only its own
     OPT names (no Ready, Needs Input, Triage...): platform #537/#540/#542/#543 at 11:03 AM ET
     2026-11-15 got their MinBot pass comment, then KeyError 'Ready', and stayed in Auto
-    Review. Every mover goes through here. b: the card's board (default: Project 4, the
+    Review. Every mover goes through here. n is required (None only when no number is known):
+    the event row's PR number is what swarm-agents report counts (Codex on tangentswarm PR #240:
+    a report_status Needs Input move had no number, so the report missed it). b: the card's board (default: Project 4, the
     only one hr-gate knows).
 
     tangentswarm #95: In Progress PRs are drafts. A move of PR n into In Progress also

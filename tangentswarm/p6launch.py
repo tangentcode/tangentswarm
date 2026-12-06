@@ -449,6 +449,7 @@ class P6Launcher:
         out = (self._start or start_claude)(window, wt, path, agent=self.agent)
         if out.get('already'):
             return self.note(f"{window} already runs {out['already']} in {out.get('pane')}: no start")
+        workeragent.log_start(pr, self.repo, self.agent, source='p6launch')  # the worker runs from now
         line = f"started {self.agent.capitalize()} in {window} ({out.get('pane')}, scope {out.get('unit')})"
         if out.get('brief_error'):
             raise RuntimeError(f"{line}, but the brief line was not sent: {out['brief_error'][:200]}")

@@ -149,22 +149,28 @@ def move(store, n, col, at, b=None, repo=TS, error=None):
 def test_the_report_per_agent():
     s = eventdb.store()
     h = 3600
-    # #1 Claude: 2 rounds, the second passes; Auto Review after 2 h; merged
+    # #1 Claude: 2 rounds, the second passes; Auto Review 2 h after its worker start; merged
+    W.log_start(1, TS, 'claude', 'p6launch', now=T0)
     codexrounds.log_round(1, 'a1', 'w', store=s, now=T0 + h, repo=TS)
     codexrounds.result(1, 'a1', 'findings', store=s, now=T0 + h)
     codexrounds.log_round(1, 'a2', 'w', store=s, now=T0 + 2 * h, repo=TS)
     codexrounds.result(1, 'a2', 'clean', store=s, now=T0 + 2 * h)
     move(s, 1, board.IN_PROGRESS, T0)
     move(s, 1, board.AUTO_REVIEW, T0 + 2 * h)
-    # #2 Muse: one Needs Input, Auto Review after 6 h, then back to In Progress (reworked); 1 round, clean
+    # #2 Muse: the draft waits 3 h on a memory hold, its worker starts at T0+3h; one Needs Input,
+    # Auto Review at T0+9h (6 h after the start), then back to In Progress (reworked); 1 round, clean
+    W.log_start(2, TS, 'muse', 'p6launch', now=T0 + 3 * h)
+    W.log_start(2, TS, 'muse', 'p6launch', now=T0 + 4 * h)  # a later restart: the first start counts
+    W.log_start(2, PLAT, 'claude', 'launcher', now=T0)       # platform #2: not tangentswarm #2's
     move(s, 2, board.IN_PROGRESS, T0)
     move(s, 2, board.NEEDS_INPUT, T0 + h)
-    move(s, 2, board.AUTO_REVIEW, T0 + 6 * h)
-    move(s, 2, board.IN_PROGRESS, T0 + 7 * h)
-    move(s, 2, board.AUTO_REVIEW, T0 + 8 * h, error='boom')  # a failed move does not count
+    move(s, 2, board.AUTO_REVIEW, T0 + 9 * h)
+    move(s, 2, board.IN_PROGRESS, T0 + 10 * h)
+    move(s, 2, board.AUTO_REVIEW, T0 + 11 * h, error='boom')  # a failed move does not count
     codexrounds.log_round(2, 'b1', 'w', store=s, now=T0 + 6 * h, repo=TS)
     codexrounds.result(2, 'b1', 'clean', store=s, now=T0 + 6 * h)
-    # #3 Muse: closed unmerged (abandoned), no review
+    # #3 Muse: closed unmerged (abandoned), no review; in Auto Review but no start row: time unknown
+    move(s, 3, board.AUTO_REVIEW, T0 + h)
     # platform #2 (Claude): its rows must not count for tangentswarm #2
     codexrounds.log_round(2, 'p1', 'w', store=s, now=T0, repo=PLAT)
     codexrounds.result(2, 'p1', 'clean', store=s, now=T0)
@@ -224,3 +230,33 @@ def test_fetch_prs_asks_gh_per_repo():
     got = W.fetch_prs([TS, PLAT], 30, now=T0, run=run)
     assert [r for r, _ in got] == [TS, PLAT]
     assert calls[0][:5] == ['gh', 'pr', 'list', '-R', TS] and calls[0][calls[0].index('--search') + 1].startswith('created:>=')
+
+
+def test_a_needs_input_report_moves_the_card_with_its_pr_number():
+    """Codex on PR #240: agent_report moved the card with no PR number, so the report missed it.
+    n is now required by board.move_card and stophook.move_card: a call without it fails."""
+    from tangentswarm import stophook
+    with pytest.raises(TypeError):
+        board.move_card({}, 'I', board.NEEDS_INPUT, lambda argv: '')
+    with pytest.raises(TypeError):
+        stophook.move_card({}, 'I', board.NEEDS_INPUT, lambda argv: '')
+
+
+def test_every_move_card_call_passes_the_pr_number():
+    """The neighbor callers: every move_card call in the package names n."""
+    import ast
+    import pathlib
+    import tangentswarm
+    missing = []
+    for path in pathlib.Path(tangentswarm.__file__).parent.rglob('*.py'):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Call) and getattr(node.func, 'attr', getattr(node.func, 'id', None)) == 'move_card':
+                if not any(k.arg == 'n' for k in node.keywords):
+                    missing.append(f"{path.name}:{node.lineno}")
+    assert missing == []
+
+
+def test_log_start_writes_one_row():
+    W.log_start(7, TS, 'muse', 'p6launch', now=T0)
+    rows = eventdb.store().rows(f"event='{W.START}'")
+    assert [(r['pr'], r['repo'], r['action'], r['source']) for r in rows] == [(7, TS, 'muse', 'p6launch')]

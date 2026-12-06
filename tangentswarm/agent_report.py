@@ -304,7 +304,7 @@ class Reporter:
                 return False
             moved = col != board.NEEDS_INPUT
             if moved:
-                stophook.move_card(self.g, item, board.NEEDS_INPUT, self.run_sh)
+                stophook.move_card(self.g, item, board.NEEDS_INPUT, self.run_sh, n=n)
             pr = qc.info(self.g, n, stophook.REPO)
             self.summarize(n, pr, issues, kind)
             _, head = self.pushed_head(wt)

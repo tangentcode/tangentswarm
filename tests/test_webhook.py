@@ -479,8 +479,8 @@ def test_move_card_uses_the_option_id_for_columns_hr_gate_does_not_know():
     calls, moved = [], []
     g = {'OPT': {'In Progress': 'x'}, 'move': lambda item, col: moved.append(col),
          'project_id': lambda: 'P', 'STATUS_FIELD': 'F'}
-    board.move_card(g, 'I', board.IN_PROGRESS, calls.append)
-    board.move_card(g, 'I', board.READY, calls.append)
+    board.move_card(g, 'I', board.IN_PROGRESS, calls.append, n=None)
+    board.move_card(g, 'I', board.READY, calls.append, n=None)
     assert moved == ['In Progress'] and calls[0][-1] == board.OPTION[board.READY]
 
 

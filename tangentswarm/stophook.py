@@ -200,7 +200,7 @@ def last_question(transcript):
     return None
 
 
-def move_card(g, item, col, sh, n=None):
+def move_card(g, item, col, sh, *, n):
     board.move_card(g, item, col, sh, n=n)
 
 

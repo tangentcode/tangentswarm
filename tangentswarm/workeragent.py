@@ -16,7 +16,7 @@ as workers, in a controlled way, and compare them with Claude.
   scoped_argv()  the launch line of an agent in its own scope in swarm-workers.slice (the same
                  scope as swarm_parking.scoped_command gives Claude).
   report()       per agent: PRs started, merged, Codex rounds to a pass, Needs Input count,
-                 hours from launch to Auto Review, abandoned and reworked PRs.
+                 hours from the worker start to Auto Review, abandoned and reworked PRs.
 
     swarm-agents report [--days 30] [--repo R ...] [--json]
     swarm-agents check AGENT                          print why AGENT is refused, if it is
@@ -140,9 +140,18 @@ def scoped_argv(agent, window, unique):
 # ---------------------------------------------------------------------------
 # swarm-agents report
 
-def _ts(iso):
-    return datetime.fromisoformat(iso.replace('Z', '+00:00')).timestamp() if iso else None
+START = 'worker-start'  # one row each time a launcher sees the worker agent run in its pane
 
+
+def log_start(pr, repo, agent, source, now=None):
+    """The worker of PR pr runs from now (Codex on PR #240: the report measures the time to
+    Auto Review from here, not from the draft PR, which may wait on a memory hold)."""
+    from . import eventdb
+    try:
+        eventdb.store().add_event(source, START, action=agent, pr=int(pr), repo=repo, detail={'agent': agent},
+                                  now=now)
+    except Exception:
+        pass
 
 def agent_of_pr(pr):
     """The agent of a PR dict (from its labels); an unreadable label set counts as its own row."""
@@ -184,13 +193,15 @@ def pr_stats(pr, repo, rows):
              for d in [json.loads(r.get('body') or '{}')] if d.get('status') == 'clean' and d.get('head') in heads]
     moves = [r for r in mine if r.get('event') == 'move' and not r.get('error')]
     auto = [r['received'] for r in moves if r.get('action') == board.AUTO_REVIEW]
-    start = _ts(pr.get('createdAt'))
+    starts = [r['received'] for r in mine if r.get('event') == START]
+    start = starts[0] if starts else None  # unknown with no start row (not the PR's creation)
+    auto_after = [t for t in auto if start is not None and t >= start]
     reworked = any(r.get('action') == board.IN_PROGRESS and r['received'] > auto[0] for r in moves) if auto else False
     return dict(agent=agent_of_pr(pr), merged=bool(pr.get('mergedAt')),
                 abandoned=pr.get('state') == 'CLOSED' and not pr.get('mergedAt'), reworked=reworked,
                 needs_input=sum(1 for r in moves if r.get('action') == board.NEEDS_INPUT),
                 rounds_to_pass=min(clean) if clean else None,
-                hours_to_auto=round((auto[0] - start) / 3600, 1) if auto and start else None)
+                hours_to_auto=round((auto_after[0] - start) / 3600, 1) if start and auto_after else None)
 
 
 def _avg(xs):
@@ -238,7 +249,7 @@ def fetch_prs(repos, days, now=None, run=subprocess.run):
 def event_rows(store=None):
     from . import eventdb
     from .codexrounds import RESULT, ROUND
-    return (store or eventdb.store()).rows("stage='event' AND event IN ('move', ?, ?)", (ROUND, RESULT))
+    return (store or eventdb.store()).rows("stage='event' AND event IN ('move', ?, ?, ?)", (ROUND, RESULT, START))
 
 
 COLUMNS = (('agent', 'agent'), ('started', 'started'), ('merged', 'merged'),

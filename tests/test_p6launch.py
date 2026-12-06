@@ -607,3 +607,14 @@ def test_the_brief_line_waits_for_the_agents_blank_prompt():
         L.send_brief_to('muse', '%4', '/b.md', watch=lambda p, a, wait: {'state': 'blocked', 'blocked': 'trust'},
                         tell=lambda *a, **k: told.append(a))
     assert len(told) == 1
+
+
+def test_a_started_worker_writes_one_start_row_and_a_running_one_none(tmp_path):
+    """Codex on PR #240: the report measures from the worker's start, not from the draft PR."""
+    w = World(tmp_path, labels=['agent:muse'])
+    w.launcher(check_agent=lambda a: None).run()
+    rows = eventdb.store().rows("event='worker-start'")
+    assert [(r['pr'], r['repo'], r['action']) for r in rows] == [(108, TS, 'muse')]
+    w2 = World(tmp_path, start=lambda *a: {'window': 'w', 'pane': '%9', 'already': 'claude'})
+    w2.launcher(check_agent=lambda a: None).run()
+    assert len(eventdb.store().rows("event='worker-start'")) == 1

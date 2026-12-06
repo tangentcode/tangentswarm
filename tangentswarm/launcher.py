@@ -217,6 +217,8 @@ class Launcher:
         cmd = self.pane_command(pane) if pane else None
         if cmd not in ('claude', 'node'):
             raise RuntimeError(f"no claude runs in {pane or 'the window'} after the start (it runs {cmd or 'nothing'})")
+        from . import workeragent
+        workeragent.log_start(pr, REPO, 'claude', source='launcher')  # the worker runs from now
         if detail.get('brief_error'):
             slots.brief_pending(pr, pane, detail.get('unit'), path, branch=branch, issue=issue)
             return (f"worker launched in {detail.get('window')} ({pane}, claude runs); brief not sent: "
