@@ -5,8 +5,9 @@ On 2026-12-04 Michal found platform #646 (in Auto Review for about four days) an
 noticed them. tangentswarm.sitting (#182) does not watch Auto Review.
 
 Each run reads every swarm board (Project 4 and Project 6). For each open PR in Auto Review,
-its stay starts at the later of two times: when the card entered the column (the updatedAt
-of its Status value) and the date of its last commit (a new push is movement). A PR whose
+its stay starts at the latest of three times: when the card entered the column (the updatedAt
+of its Status value), the date of its last commit, and the run that first saw its current
+head (a new push is movement, also a push of old commits: Codex on PR #223). A PR whose
 stay is longer than HOURS (one config value: [sitting] auto_review_hours in config.toml,
 default 4) has stalled. For each stalled PR the run does three things:
 
@@ -24,7 +25,8 @@ default 4) has stalled. For each stalled PR the run does three things:
 No repeats: the state file autosit.json (beside the watchdog state) keeps each reported stay
 by board, repo, number, head and start time. A stay is reported again only after the PR moves
 or gets a new push and then stalls again. A PR that leaves Auto Review is forgotten; a board
-whose read fails keeps its keys. Keys are marked only after a delivered report.
+whose read fails keeps its keys. Keys are marked only after a delivered report. The same
+file keeps the head of each Auto Review PR and when a run first saw it.
 
 The watchdog thread of swarm-promoted runs it at startup and then every EVERY s
 (SWARM_AUTOSIT_EVERY, default 1800).
@@ -153,9 +155,29 @@ def queue_recheck(args):
     return queue_self(args)
 
 
+def pr_id(p):
+    return f"{p['board']}:{p['repo']}#{p['number']}"
+
+
+def track_heads(prs, heads, now, read):
+    """Codex on PR #223: a push of old commits has an old commit date, so the commit date alone
+    does not restart the stay. heads ({pr_id: [head, seen]}) keeps the head of each Auto Review
+    PR and when a run first saw it change (0 for the head of the first sight: no push time is
+    known). A new head starts the stay at now. Returns the new heads map: the PRs that left are
+    forgotten, only on the boards read."""
+    out = {k: v for k, v in heads.items() if int(k.split(':', 1)[0]) not in read}
+    for p in prs:
+        old = heads.get(pr_id(p))
+        seen = (old[1] if old[0] == p['head'] else now) if old else 0
+        out[pr_id(p)] = [p['head'], seen]
+        p['since'] = max(p['since'], seen)
+    return out
+
+
 def run(gql, now, apply=False, send=None, queue=None, why=None, hours=None, path=None):
     """One run: read, re-check, find the reasons, report. Returns the lines to log.
-    send(body, k, now) -> (delivered, note); queue(args) -> note; why(p) -> reason text."""
+    send(body, k, now) -> (delivered, note); queue(args) -> note; why(p) -> reason text.
+    A dry run reads the state but saves nothing."""
     failed, prs, read = {}, [], set()
     for b in board.BOARDS:
         try:
@@ -164,18 +186,21 @@ def run(gql, now, apply=False, send=None, queue=None, why=None, hours=None, path
         except Exception as e:
             failed[b.number] = f"{type(e).__name__}: {str(e)[:200]}"
     lines = [f"Project {b} not read: {err}" for b, err in sorted(failed.items())]
-    found = stalled(prs, now, hours)
-    for p in found:
-        ref = f"{p['repo']}#{p['number']}"
-        if apply:
-            lines.append(f"{ref}: re-check swarm-advance {' '.join(recheck_args(p))}: "
-                         + (queue or queue_recheck)(recheck_args(p)))
-        else:
-            lines.append(f"{ref}: would queue swarm-advance {' '.join(recheck_args(p))}")
     path = path or state_path()
     with sitting._locked(path) as d:
         old = d['reported']
+        old_heads = d.get('heads') if isinstance(d.get('heads'), dict) else {}
+        heads = track_heads(prs, old_heads, now, read)
+        found = stalled(prs, now, hours)
+        for p in found:
+            ref = f"{p['repo']}#{p['number']}"
+            if apply:
+                lines.append(f"{ref}: re-check swarm-advance {' '.join(recheck_args(p))}: "
+                             + (queue or queue_recheck)(recheck_args(p)))
+            else:
+                lines.append(f"{ref}: would queue swarm-advance {' '.join(recheck_args(p))}")
         new = [p for p in found if key(p) not in old]
+        delivered = True
         if not new:
             lines.append(f"{len(found)} PR(s) in Auto Review past {HOURS if hours is None else hours:g} h, nothing new")
         else:
@@ -185,18 +210,17 @@ def run(gql, now, apply=False, send=None, queue=None, why=None, hours=None, path
             if not apply:
                 return lines + ['dry run: not sent']
             k = hashlib.sha1('\n'.join(sorted(key(p) for p in new)).encode()).hexdigest()[:12]
-            ok, note = (send or (lambda b_, k_, n_: sitting.deliver(b_, k_, n_, kind=KIND)))(body, k, now)
+            delivered, note = (send or (lambda b_, k_, n_: sitting.deliver(b_, k_, n_, kind=KIND)))(body, k, now)
             lines.append(note)
-            if not ok:
-                return lines
         if not apply:
             return lines
         cur = {key(p) for p in found}
         # forget the stays that ended (only on the boards read), keep the rest, mark the new
         keep = {k: v for k, v in old.items() if k in cur or int(k.split(':', 1)[0]) not in read}
-        keep.update({key(p): 'reported' for p in new})
-        if keep != old:
-            d['reported'] = keep
+        if delivered:  # a failed report is not marked: the next run tries again
+            keep.update({key(p): 'reported' for p in new})
+        if keep != old or heads != old_heads:  # the heads are saved also after a failed report
+            d['reported'], d['heads'] = keep, heads
             sitting._save(path, d)
         return lines
 

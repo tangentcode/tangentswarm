@@ -53,8 +53,8 @@ The watchdog thread of `swarm-promoted` runs it at startup, then every 30 minute
 (`SWARM_AUTOSIT_EVERY`, default 1800 s).
 
 For each open pull request in Auto Review on Project 4 and Project 6, the stay starts at the
-later of two times: when the card entered Auto Review, and the date of its last commit. A
-new push is movement. A stay longer than the threshold is a stall:
+latest of three times: when the card entered Auto Review, the date of its last commit, and
+the run that first saw its current head. A new push is movement, also a push of old commits. A stay longer than the threshold is a stall:
 
 ```toml
 [sitting]
@@ -74,4 +74,5 @@ For each stalled pull request, the check does three things:
 
 The state file `autosit.json` keeps each reported stay by board, repo, number, head and start
 time. A stay is reported again only after the pull request moves or gets a new push and then
-stalls again. The keys are marked only after a delivered report.
+stalls again. The keys are marked only after a delivered report. The same file keeps the
+head of each pull request in Auto Review and when a run first saw it.

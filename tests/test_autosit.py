@@ -89,10 +89,41 @@ def test_a_push_is_movement_and_restarts_the_stay():
     assert len(r.bodies) == 1 and 'in Auto Review for 4h' in r.bodies[0]
 
 
+def test_a_push_of_old_commits_restarts_the_stay_too():
+    """Codex on PR #223: the commit date of a delayed push or a force-push to an older commit
+    is old. The run that first sees the new head starts the stay."""
+    r = Rig()
+    r.run(Gql({4: [node(646, T0, pushed=T0)]}), T0 + 2 * H)  # first sight of head a: nothing yet
+    old_commits = Gql({4: [node(646, T0, head='b' * 40, pushed=T0 - 10 * H)]})
+    r.run(old_commits, T0 + 5 * H)  # head b seen now: its stay starts at T0 + 5 h
+    assert r.bodies == [] and r.queued == []
+    r.run(old_commits, T0 + 8 * H)
+    assert r.bodies == [] and r.queued == []
+    r.run(old_commits, T0 + 9 * H)
+    assert len(r.bodies) == 1 and 'in Auto Review for 4h' in r.bodies[0] and 'head bbbbbbbb' in r.bodies[0]
+
+
+def test_the_head_is_remembered_after_a_failed_report_but_not_in_a_dry_run():
+    r = Rig(ok=False)
+    r.run(Gql({4: [node(646, T0)]}), T0 + 5 * H)
+    newhead = Gql({4: [node(646, T0, head='b' * 40)]})
+    r.run(newhead, T0 + 6 * H)  # the report of head a failed; head b is still remembered
+    r.ok = True
+    r.run(newhead, T0 + 9 * H)
+    assert len(r.bodies) == 1  # only the failed report of head a; head b is 3 h old
+    autosit.run(Gql({4: [node(646, T0, head='c' * 40)]}), T0 + 9 * H + 1, apply=False,
+                send=r.send, queue=r.queue, why=lambda p: 'w', hours=4)
+    assert 'c' * 12 not in autosit.state_path().read_text()  # a dry run saves nothing
+    r.run(newhead, T0 + 10 * H)
+    assert len(r.bodies) == 2 and 'head bbbbbbbb' in r.bodies[1]
+
+
 def test_a_new_stay_is_reported_again_and_a_pr_that_left_is_forgotten():
     r = Rig()
     r.run(Gql({4: [node(646, T0)]}), T0 + 5 * H)
-    r.run(Gql({4: [node(646, T0, head='b' * 40, pushed=T0 + 6 * H)]}), T0 + 11 * H)  # a new push, stalled again
+    pushed = Gql({4: [node(646, T0, head='b' * 40, pushed=T0 + 6 * H)]})
+    r.run(pushed, T0 + 7 * H)  # a new push: a run sees head b, its stay starts now
+    r.run(pushed, T0 + 11 * H)  # stalled again
     assert len(r.bodies) == 2 and 'head bbbbbbbb' in r.bodies[1]
     r.run(Gql({4: [node(646, T0 + 12 * H, col=board.READY)]}), T0 + 12 * H)
     assert autosit.state_path().exists() and '646' not in autosit.state_path().read_text()
@@ -219,7 +250,9 @@ def test_with_no_url_the_report_wakes_swarmbot_and_is_marked_only_when_delivered
     r = Rig()
     g = Gql({4: [node(646, T0)]})
     lines = autosit.run(g, T0 + 5 * H, apply=True, queue=r.queue, why=lambda p: 'w', hours=4)
-    assert 'the swarmbot wake POST failed' in lines[-1] and not autosit.state_path().exists()
+    import json
+    assert 'the swarmbot wake POST failed' in lines[-1]
+    assert json.loads(autosit.state_path().read_text())['reported'] == {}  # not marked
     lines = autosit.run(g, T0 + 6 * H, apply=True, queue=r.queue, why=lambda p: 'w', hours=4)
     assert 'swarmbot woken' in lines[-1] and seen[-1]['key'].startswith('auto-review-sitting:')
 
