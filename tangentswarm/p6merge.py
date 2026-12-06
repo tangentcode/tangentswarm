@@ -524,10 +524,12 @@ ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){pro
    milestone{title dueOn} labels(first:15){nodes{name}}}}}}}}}"""
 
 
-def backlog_issues(gql, b, org='tangentcode'):
+def backlog_issues(gql, b, org='tangentcode', slow=None):
     """The OPEN issues of board b's repos in its Backlog column, in the strict pick order
     (board.pick_key: fast-track by the lowest number, then the milestone due date, then the
-    number). Only Backlog: an issue in Triage (a ticket made from a proposal) is never pulled."""
+    number). Only Backlog: an issue in Triage (a ticket made from a proposal) is never pulled.
+    A slow-track issue is left out unless slow-track pickup is on (slow, default
+    slowtrack.enabled()); then it comes after every other issue (tangentswarm #218)."""
     out, cursor = [], None
     while True:
         d = gql(ISSUES_Q, org=org, n=b.number, c=cursor)
@@ -546,7 +548,8 @@ def backlog_issues(gql, b, org='tangentcode'):
         if not items['pageInfo']['hasNextPage']:
             break
         cursor = items['pageInfo']['endCursor']
-    return sorted(out, key=lambda i: board.pick_key(i, None))
+    from . import slowtrack
+    return slowtrack.order(out, lambda i: board.pick_key(i, None), slow)
 
 
 def run(repo, n, head, trigger, **kw):

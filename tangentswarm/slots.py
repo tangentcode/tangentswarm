@@ -17,6 +17,8 @@ Of the usual 5 to 8 running Claudes:
                (backlog_issues) takes only the Backlog column, never Parked, Triage or the
                NEVER_START list (#377 is held). Order: launch_key, a pure sort (fast-track
                label, then the nearest milestone due date, then the lowest number).
+               A slow-track issue waits in reserve until slow-track pickup is on, and then
+               comes last (slowtrack, tangentswarm #218).
 
 A running Claude is found from ~/.claude/sessions/<pid>.json (pid, sessionId, cwd, tmux
 pane); only live Claudes in platform worktrees (~/ver/platform.*) count. A rework Claude is
@@ -261,12 +263,14 @@ def taken_issues(snap, prs=None):
     return taken | {i for p in (prs or {}).values() if p.get('state', 'OPEN') == 'OPEN' for i in p.get('closes') or ()}
 
 
-def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launching=None):
+def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launching=None, slow=None):
     """The launch picker (Michal 2026-11-15 12:16 AM ET: START_CLAUDE named Parked #344 while
     Backlog held the approved issues). Open platform issues in the BACKLOG column (by option
     id; so never Triage, Inbox, Discuss, Active or Parked) that no open PR closes, without the
     label "parked" or "triage", not in NEVER_START, and not named by START_CLAUDE in the last
     LAUNCH_GRACE s (named: {number: time}; its Claude has no PR yet). Sorted by launch_key.
+    A slow-track issue is left out unless slow-track pickup is on (slow, default
+    slowtrack.enabled()); then it comes after every other issue (tangentswarm #218).
     snap: the board snapshot (boardcache); prs: board PRs ({n: {closes}})."""
     from . import boardcache
     now = time.time() if now is None else now
@@ -284,7 +288,8 @@ def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launchi
         m = c.get('milestone') or {}
         out.append(dict(number=n, title=c.get('title') or '', labels=labels, milestone=m.get('title'),
                         due=m.get('dueOn'), ft=board.is_active_fast_track(n, (), active_ft)))
-    return sorted(out, key=launch_key)
+    from . import slowtrack  # tangentswarm #218: slow-track issues wait in reserve
+    return slowtrack.order(out, launch_key, slow)
 
 
 def launch_mark(numbers, path=None, now=None):
