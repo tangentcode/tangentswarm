@@ -420,6 +420,9 @@ def pr_branch(p):
     return p.get('branch') or head_branch(p['number'])
 
 
+STUCK = 'STUCK_WORKER:'  # give_worker's note for a stuck worker (tangentswarm #207)
+
+
 def no_worker(said):
     """True when give_worker failed because the PR has no worktree or window to resume."""
     s = said or ''
@@ -569,6 +572,7 @@ class Flow:
         self.stale_ok = False  # the cascade moves cards from a cache that is only stale (tangentswarm #136)
         self.landed = {}  # {n: column} of the pulled PRs this Flow moved (tangentswarm #144: landing)
         self.blocked = {}  # {n: why}: why Ready PR n cannot move up now (tangentswarm #146: the stall notice)
+        self.stuck = set()  # PRs this Flow moved to In Progress for a stuck worker (tangentswarm #207)
         self._tested = {}  # {(n, tip): why or None}: the tip tests, once per pass
         from .conflictmap import ConflictMap
         self.cmap = ConflictMap()  # merge-tree answers per SHA pair
@@ -671,6 +675,10 @@ class Flow:
         if not strict and not self.clean(scratch, main, p['head']):
             files = self.files(scratch, main, p['head'])
             self.fix_in_place(p, 'conflict', f"it conflicts with main in {', '.join(files) or 'files unknown'}", files)
+            if n in self.stuck:  # tangentswarm #207: the card went to In Progress; the next pass goes on
+                self.note(f"#{n} (the top Ready PR) conflicts with main and its worker is stuck: the card went to "
+                          "In Progress; the next pass looks at the next Ready PR")
+                return None
             self.note(f"#{n} (the top Ready PR) is fixed in place (pre-merging): the fill waits; nothing behind "
                       "it is checked")
             return None
@@ -1127,7 +1135,7 @@ class Flow:
         rec = load_premerge().get(str(n)) or {}
         why = self._tip_tests(p, tip, rec)
         self._tested[(n, tip)] = why
-        if why:
+        if why and n not in self.stuck:  # tangentswarm #207: it left Ready, it blocks nothing
             self.blocked[n] = why
         return why
 
@@ -1209,6 +1217,8 @@ class Flow:
         The fix-in-place record keeps a new head in Ready (swarm-webhook handoff); the fill
         waits on the PR and never skips ahead. A pull of it ends (drop_pull)."""
         n, head = p['number'], p.get('head') or ''
+        if n in self.stuck:  # tangentswarm #207: moved to In Progress this pass; its relay is queued
+            return False
         token = token or head
         self.blocked[n] = why
         self.set_labels(p, PRE_MERGING)
@@ -1229,6 +1239,9 @@ class Flow:
         except OSError:
             pass
         rc, said = self.give_worker(n, text, priority=True)
+        if rc != 0 and said.startswith(STUCK):
+            self.stuck_worker(p, text, relay_path, said)
+            return False
         if rc != 0 and no_worker(said):
             said = self.start_worker(p, relay_path, said)
         if rc != 0 and 'worker start' not in said:  # a queued start gives the new Claude the relay
@@ -1265,8 +1278,12 @@ class Flow:
     def set_labels(self, p, want, drop=True):
         """Make the PR carry `want` (MERGE_READY, PRE_MERGING or None) of the two pre-merge
         labels; drop=True also removes the other one. Writes go through minbot; a failed
-        write is a note (the next pass tries again)."""
+        write is a note (the next pass tries again). tangentswarm #207 (Codex on PR #226): a PR
+        this Flow moved to In Progress for a stuck worker gets no pre-merge label again, from
+        any caller (ready_label after tip_tests, a pre-merge step): the labels only come off."""
         n = p['number']
+        if n in self.stuck:
+            want = None
         have = set(p.get('own_labels') if p.get('own_labels') is not None else p.get('labels') or ())
         add = [want] if want and want not in have else []
         rm = [l for l in (MERGE_READY, PRE_MERGING) if l != want and l in have] if drop else []
@@ -1291,6 +1308,9 @@ class Flow:
         in Ready (label pre-merging): it keeps its place in the order. NEEDS_WORKER when no
         worker takes it; the next pass tries again."""
         n = p['number']
+        if n in self.stuck:  # tangentswarm #207: moved to In Progress this pass; its relay is queued
+            self.blocked.pop(n, None)
+            return False
         token = rec.get('vbranch') + (f"@{rec['bad_tip']}" if rec.get('bad_tip') else '')
         if rec.get('relayed') == token:
             return True
@@ -1304,6 +1324,9 @@ class Flow:
         except OSError:
             pass
         rc, said = self.give_worker(n, text, priority=True)
+        if rc != 0 and said.startswith(STUCK):
+            self.stuck_worker(p, text, relay_path, said)
+            return False
         if rc != 0 and no_worker(said):
             said = self.start_worker(p, relay_path, said)
         if rc != 0:
@@ -1654,9 +1677,36 @@ class Flow:
         kw = dict({'priority': True} if priority else {}, **({'queue': True} if queue else {}))
         try:
             rc = slots.revive(n, text, out=lines.append, **kw)
+            said = lines[-1] if lines else f'rc={rc}'
         except Exception as e:
-            return 1, f"{type(e).__name__}: {str(e)[:160]}"
-        return rc, (lines[-1] if lines else f'rc={rc}')
+            rc, said = 1, f"{type(e).__name__}: {str(e)[:160]}"
+        if not self.dry:  # tangentswarm #207: not ready for 10 min, or the /exit menu: stuck
+            from . import stuck
+            why = stuck.check(n, '' if rc == 0 else said, now=self.now())
+            if why:
+                said = f"{STUCK} {why} ({said})"
+        return rc, said
+
+    def stuck_worker(self, p, text, relay_path, said):
+        """tangentswarm #207 (platform #733, 2026-12-05): the worker of Ready PR p is stuck
+        (stuck.check), so the relay cannot reach it. The fill does not wait on it: the card
+        goes to In Progress (no parking), the fix-in-place record and the pre-merge labels go,
+        and the relay waits for a Claude in the revive queue (it reaches this Claude once it is
+        free, or a fresh one once it exits). Michal was told by stuck.check. Next pass, the
+        fill goes on to the next Ready PR."""
+        from . import moves, slots
+        n = p['number']
+        drop_fix(n)
+        self.blocked.pop(n, None)
+        self.set_labels(p, None)
+        slots.queue_revive(n, text, why=said, branch=pr_branch(p), relay=str(relay_path))
+        board.move_card(self.g, p['item'], board.IN_PROGRESS, n=n, repo=REPO)
+        moves.log_move(n, p.get('col') or board.READY, 'In Progress', p.get('head', ''),
+                       note=f"stuck worker: {said}"[:120])
+        p['col'] = board.IN_PROGRESS
+        self.stuck.add(n)
+        self.change(f"#{n} -> In Progress, STUCK_WORKER: its worker cannot take the relay; the relay "
+                    f"waits for a Claude and the fill goes on to the next Ready PR ({said[:200]})")
 
     def leave(self, p, reason, tell=True):
         """tangentswarm #83 (Michal 2026-11-10): a pulled PR leaves the Staging pull with no

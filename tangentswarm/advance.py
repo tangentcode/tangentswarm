@@ -919,7 +919,9 @@ class Cascade(Advance):
         PR (Michal 2026-11-18 2:09 PM ET: "we should just do the first ticket. In ready.").
         A new head pushed for the fix stays in Ready (swarm-webhook handoff) and must be Codex
         clean before it moves on (Flow.fixed_head). Nothing else in Ready is checked (tangentswarm
-        #111). Returns cols (the top PR stays in Ready)."""
+        #111). tangentswarm #207: when its worker is stuck (stuck.check), Flow.fix_in_place moves
+        the card to In Progress and the fill does not wait. Returns cols (the top PR stays in
+        Ready, or goes to In Progress when its worker is stuck)."""
         from . import fill, flow
         self.waiting = None
         fixes = flow.load_fixes()
@@ -947,6 +949,11 @@ class Cascade(Advance):
         self.out(f"NEEDS_FIX #{n} {' '.join(files) or '(files unknown)'}")
         self.f.fix_in_place(p, 'conflict', f"it conflicts with main in {', '.join(files) or 'files unknown'}", files)
         self.flush()
+        if n in getattr(self.f, 'stuck', ()):  # tangentswarm #207: its worker is stuck: the card went to In Progress
+            self.out(f"main check: #{n} conflicts with origin/main and its worker is stuck: the card went to "
+                     "In Progress; the fill does not wait on it")
+            return dict(cols, **{board.READY: [q for q in cols.get(board.READY, []) if q['number'] != n],
+                                 board.IN_PROGRESS: cols.get(board.IN_PROGRESS, []) + [p]})
         self.waiting = n
         self.out(f"main check: #{n} conflicts with origin/main: it stays in Ready (pre-merging) and its worker "
                  "fixes it in place; the fill waits (no PR further down Ready is checked or pulled)")
