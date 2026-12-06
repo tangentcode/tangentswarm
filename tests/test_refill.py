@@ -813,3 +813,22 @@ def test_the_deploy_watch_reads_the_deploy_sha_files_only(tmp_path):
     assert p.deploy_shas() == [('ptw', 'work.pawntakesworld.com', 'a' * 40, None),
                                ('work', 'work.example', None, f"cannot read {tmp_path / 'missing'}: No such file or directory")]
     assert p.deploy_watch(work_sha=lambda: 'a' * 40) == [] and p.deploy_seen == 'a' * 40
+
+
+@pytest.mark.parametrize('who', ['github-actions[bot]', 'github-actions', 'codecov[bot]', 'Codecov',
+                                 'chatgpt-codex-connector[bot]', 'chatgpt-codex-connector'])
+def test_ci_and_codex_comments_are_never_a_send_back_reason_with_or_without_the_bot_suffix(who):
+    """Codex on PR #233: NOT_REVIEWERS held the bare names, and REST logins keep "[bot]", so a
+    CI comment was relayed as the owner bot's reason. Both login forms are excluded now."""
+    ex = W.Executor(g={'gql': lambda q, **v: {}}, sh=lambda argv: '', cascade=lambda: 'queued',
+                    give=lambda n, text: (True, 'sent'), wake_post=lambda payload: None,
+                    signal_promoted=lambda: 'woken')
+    full = {'commits': {'nodes': [{'commit': {'committedDate': '2026-12-06T10:00:00Z'}}]},
+            'comments': {'nodes': [{'author': {'login': who}, 'body': 'Coverage 91%',
+                                    'createdAt': '2026-12-06T11:00:00Z'},
+                                   {'author': {'login': 'tangentcode-minbot'}, 'body': 'Sent back: the button is gone.',
+                                    'createdAt': '2026-12-06T11:01:00Z'}]}}
+    ex.pr_full = lambda n: full
+    got = ex.comments_since_head(5, before='2026-12-06T12:00:00Z', anyone=True)
+    assert [c['author']['login'] for c in got] == ['tangentcode-minbot']
+    assert W.bare_login({'login': who}) in W.NOT_REVIEWERS

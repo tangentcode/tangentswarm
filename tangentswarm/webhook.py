@@ -184,8 +184,16 @@ def is_bot_self(user):
 
 
 # tangentswarm #210: authors whose PR comments are not a send-back reason (Codex reviews go
-# through their own relay, CI bots say nothing a worker must act on).
+# through their own relay, CI bots say nothing a worker must act on). Compared with
+# bare_login: REST gives an app as "github-actions[bot]", GraphQL as "github-actions"
+# (Codex on PR #233).
 NOT_REVIEWERS = {'chatgpt-codex-connector', 'github-actions', 'codecov'}
+
+
+def bare_login(obj):
+    """login() without the "[bot]" suffix that REST adds to an app's login."""
+    name = login(obj)
+    return name[:-len('[bot]')] if name.endswith('[bot]') else name
 
 
 def comment_relayed(repo, c):
@@ -816,7 +824,7 @@ class Executor:
         full = self.pr_full(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         return [c for c in (full.get('comments') or {}).get('nodes') or []
-                if (login(c.get('author')) == MICHAL if not anyone else login(c.get('author')) not in NOT_REVIEWERS)
+                if (login(c.get('author')) == MICHAL if not anyone else bare_login(c.get('author')) not in NOT_REVIEWERS)
                 and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))
                 and (not before or (c.get('createdAt') or '') <= before)]
 
