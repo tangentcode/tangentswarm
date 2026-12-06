@@ -259,6 +259,64 @@ def minbot_check(d, head, repo=None, runs=None):
     return None
 
 
+MINBOT_FAILED = None  # the failed-check store; None: tick.STATE_DIR / 'minbot-failed.json'
+
+
+def _failed_path():
+    from . import tick
+    return Path(MINBOT_FAILED or (tick.STATE_DIR / 'minbot-failed.json'))
+
+
+def minbot_state(d, resolved=()):
+    """tangentswarm #185: the facts of a codex_details read that a retry of a failed MinBot
+    check waits on: the head, the Codex decision on it, the Codex results (each comment's
+    time and a hash of its body, since Codex edits its summary comment in place when a
+    review ends (Codex on PR #221); each review's commit and comment count) and the open
+    Codex threads (less `resolved`, the ones this run resolved). A JSON-ready dict."""
+    import hashlib
+    comments = (d.get('comments') or {}).get('nodes') or []
+    reviews = (d.get('reviews') or {}).get('nodes') or []
+    return {'head': d.get('headRefOid') or '',
+            'decision': codex_decision(d)[0],
+            'codex': sorted([c.get('createdAt') or '', hashlib.sha1((c.get('body') or '').encode()).hexdigest()[:12]]
+                            for c in comments if _codex(c)),
+            'reviews': sorted([(r.get('commit') or {}).get('oid') or '', _review_comments(r)]
+                              for r in reviews if _codex(r)),
+            'threads': sorted(t.get('id') or '' for t in _open_codex_threads(d) if t.get('id') not in resolved)}
+
+
+def load_failed():
+    """{str(n): minbot_state} of the Auto Review PRs whose last MinBot check failed."""
+    try:
+        data = json.loads(_failed_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_failed(n, state):
+    """Record (state) or drop (None) the failed MinBot check of PR n. The MinBot step, the
+    webhook and the cascade share the file: a locked read-merge-write of one key."""
+    import fcntl
+    path = _failed_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            data = load_failed()
+            if state is None:
+                if str(n) not in data:
+                    return
+                data.pop(str(n))
+            else:
+                data[str(n)] = state
+            tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+            tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+            os.replace(tmp, path)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
 def minbot_facts(head):
     """The one-line summary of a passed minbot_check (hr-gate's row 4 text, the event row)."""
     return (f"MinBot check passed on {head[:8]}: not a draft, no open question, no conflict with "
@@ -356,17 +414,20 @@ class Advance:
         return False
 
     # 3 ---------------------------------------------------------------------
-    def minbot_pass(self, cols):
+    def minbot_pass(self, cols, details=None):
         """The MinBot step on Auto Review: minbot_check (the same check as hr-gate condition
-        4), then hr-gate rows 1, 2, 3 and 5. A pass moves the card to Ready and resolves the
-        addressed Codex threads; no comment is needed (tangentswarm #154). A conflict or an
-        open Codex thread on the head sends the PR back to rework; a red job gets the
-        "MinBot check" comment once per head."""
+        4), then hr-gate rows 1, 2, 3 and 5. The addressed Codex threads (older heads, Codex
+        clean on the head) are resolved before the hr-gate rows run (tangentswarm #185). A
+        pass moves the card to Ready; no comment is needed (tangentswarm #154). A conflict or
+        an open Codex thread on the head sends the PR back to rework; a red job gets the
+        "MinBot check" comment once per head. A failed check is recorded (note_failed), so
+        the cascade retries it when the PR changes. `details` is a codex_details read of the
+        PRs that the caller already has (the cascade)."""
         ar = cols.get(board.AUTO_REVIEW, [])
         if not ar:
             self.why.append('Auto Review empty')
             return False
-        details = self.details(ar)
+        details = self.details(ar) if details is None else details
         skipped = []
         for p in minbot_order(ar, board.active_fast_track()):
             n, d = p['number'], details.get(p['number']) or {}
@@ -381,13 +442,19 @@ class Advance:
                 skipped.append(f"#{n} {'head moved' if kind == 'head' else why}")
                 if kind == 'ci':
                     self.ci_check_comment(p, why)
+                self.note_failed(n, d)
                 continue
+            # tangentswarm #185: Codex is clean on the head (minbot_check), so the open Codex
+            # threads from older heads are addressed. Resolve them BEFORE hr-gate row 3 counts
+            # them, or the check fails on them for ever (platform #665).
+            gone = self.resolve_addressed(n, d)
             why = self.full_check(n)
             if why:
                 skipped.append(f"#{n} {why}")
+                self.note_failed(n, d, resolved=gone)
                 continue
             self.apply_pass(p, d)
-            self.resolve_addressed(n, d)
+            self.note_failed(n, None)
             return True
         self.why.append('Auto Review: ' + ', '.join(skipped))
         return False
@@ -449,12 +516,12 @@ class Advance:
             self.out(f"#{n} in Ready: no MinBot pass on {head[:8]}: {why}")
             log('no pass', f"Ready: {why}")
             return 0
+        self.resolve_addressed(n, d)  # tangentswarm #185: before hr-gate row 3 counts them
         why = self.full_check(n)
         if why:
             self.out(f"#{n} in Ready: no MinBot pass on {head[:8]}: {why}")
             log('no pass', f"Ready: {why}")
             return 0
-        self.resolve_addressed(n, d)
         self.out(f"{'would pass' if self.dry else 'passed'} the MinBot check of #{n} at {head[:8]}: "
                  "the card stays in Ready")
         log('pass', f"Ready at {head[:8]}: stays in Ready")
@@ -462,6 +529,23 @@ class Advance:
             flag_rerun(by=f'MinBot pass #{n} in Ready')
             self.out(f"#{n} passed in Ready: cascade {queue_cascade()}")
         return 0
+
+    def retry_minbot(self, p, d, was):
+        """tangentswarm #185 (platform #665 sat in Auto Review for 8 hours after a failed
+        MinBot check): retry the MinBot check of an Auto Review PR whose last check failed,
+        once its state changed since (minbot_state: a new head, a new Codex result, a resolved
+        or new thread). A PR with no failed check, or with nothing new, is left alone. A pass
+        moves the card to Ready and flags one more cascade pass, so the fill can pull it."""
+        n = p['number']
+        if was is None or was == minbot_state(d):
+            return False
+        self.out(f"#{n} changed since its failed MinBot check: retry")
+        if self.minbot_pass({board.AUTO_REVIEW: [p]}, details={n: d}):
+            if not self.dry:
+                flag_rerun(by=f'MinBot retry pass #{n}')
+            return True
+        self.out(f"#{n} stays in Auto Review: " + (self.why[-1] if self.why else 'no MinBot pass'))
+        return False
 
     def back_to_rework(self, p, d):
         """tangentswarm #102 (methodology #106: platform #528 and #546 sat in Auto Review for
@@ -514,23 +598,37 @@ class Advance:
         return '; '.join(bad) if bad else None
 
     def resolve_addressed(self, n, d):
-        """After the pass: resolve the open Codex threads from older heads (the worker pushed
-        the fix; Codex is clean on the new head)."""
+        """Resolve the open Codex threads from older heads (the worker pushed the fix; Codex
+        is clean on the new head). The MinBot step runs it before hr-gate, whose row 3 counts
+        every open Codex thread (tangentswarm #185). Returns the ids it resolved."""
         ids = addressed_threads(d)
         if not ids:
-            return
+            return []
         if self.dry:
             self.out(f"#{n} would resolve {len(ids)} addressed Codex thread(s) from an older head")
-            return
-        done = 0
+            return []
+        done = []
         for tid in ids:
             try:
                 self.g['gql']('mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}',
                               id=tid)
-                done += 1
+                done.append(tid)
             except Exception as e:
                 self.out(f"#{n} thread {tid} not resolved: {type(e).__name__}: {str(e)[:120]}")
-        self.out(f"#{n} resolved {done} addressed Codex thread(s) from an older head")
+        self.out(f"#{n} resolved {len(done)} addressed Codex thread(s) from an older head")
+        return done
+
+    def note_failed(self, n, d, resolved=()):
+        """tangentswarm #185: record the PR state of a failed MinBot check of Auto Review PR n
+        (d a codex_details read; the threads this run resolved count as resolved), so the
+        cascade retries it once that state changes. d None: the check passed; drop the record.
+        A dry run records nothing."""
+        if self.dry:
+            return
+        try:
+            save_failed(n, None if d is None else minbot_state(d, resolved))
+        except OSError as e:
+            self.out(f"#{n} failed MinBot check not recorded: {e}")
 
     def ci_check_comment(self, p, why):
         """Post the "MinBot check" comment once per head when a job failed (#30 mockup)."""
@@ -620,6 +718,8 @@ class Cascade(Advance):
                    2026-11-14 8:43 PM). Each move goes to the move log (tangentswarm.moves).
       auto review  (tangentswarm #102) an Auto Review PR held by an open Codex thread on its
                    head or a conflict with main goes back to rework (back_to_rework).
+                   (tangentswarm #185) an Auto Review PR whose last MinBot check failed gets
+                   the check again once it changed (retry_minbot).
       park         (tangentswarm.slots) the Claude of each PR in Ready exits; its tmux
                    window, branch and worktree stay, and its session id is kept so that
                    swarm-revive PR FEEDBACK can resume it in a rework slot. Then the queued
@@ -922,8 +1022,10 @@ class Cascade(Advance):
     # -- Auto Review: back to rework (tangentswarm #102) -----------------------------
     def auto_review(self, cols):
         """Each Auto Review PR that stays only because of an open Codex thread on its head or
-        a conflict with main goes back to rework (Advance.back_to_rework). One GraphQL read
-        for all of them. A failure here never stops the cascade."""
+        a conflict with main goes back to rework (Advance.back_to_rework). Each other one whose
+        last MinBot check failed gets the check again when it changed since (retry_minbot,
+        tangentswarm #185). One GraphQL read for all of them. A failure here never stops the
+        cascade."""
         ar = cols.get(board.AUTO_REVIEW, [])
         if not ar:
             return
@@ -932,12 +1034,15 @@ class Cascade(Advance):
             parts = ' '.join(f'p{p["number"]}: pullRequest(number:{int(p["number"])}){{{CODEX_FIELDS}}}' for p in ar)
             data = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{{parts}}}}}')['repository']
             details = {int(k[1:]): v for k, v in data.items() if v}
+            failed = load_failed()
             for p in ar:
                 d = details.get(p['number']) or {}
                 if d.get('state', 'OPEN') != 'OPEN' or d.get('headRefOid') != p.get('head') \
                         or d.get('isDraft') or open_question(d):
                     continue
-                self.back_to_rework(p, d)
+                if self.back_to_rework(p, d):
+                    continue
+                self.retry_minbot(p, d, failed.get(str(p['number'])))
         except Exception as e:
             self.out(f"auto review: skipped: {type(e).__name__}: {str(e)[:200]}")
 

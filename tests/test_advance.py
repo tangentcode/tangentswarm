@@ -1294,3 +1294,141 @@ def test_a_human_review_merge_moves_the_next_pr_up_and_checks_no_other_ready_pr(
     assert 541 not in labelled and 546 not in labelled
     assert [p['number'] for p in after[board.READY]] == [546, 541, 539]
     assert not any('NEEDS_REWORK' in l or 'would move' in l for l in out)
+
+
+# --- tangentswarm #185: resolve fixed Codex threads first; the cascade retries a failed check ---
+
+def row3_counts_open_threads(g, d):
+    """hr-gate row 3 as it is live: it fails on every open Codex thread, of any head."""
+    def evaluate(pr, hr_peers=None, scratch=None):
+        n = sum(1 for t in d['reviewThreads']['nodes'] if not t['isResolved'] and not t['isOutdated'])
+        rows = [r if not r[0].startswith('3 ') else
+                ('3 Codex clean on head', not n, f"0 Codex finding review(s) on head, {n} open Codex thread(s)")
+                for r in GOOD_ROWS]
+        return rows, {}
+    gql = g['gql']
+
+    def mutate(q, **v):
+        if not q.startswith('mutation'):
+            return gql(q, **v)
+        g.mutations.append(v['id'])
+        for t in d['reviewThreads']['nodes']:
+            if t['id'] == v['id']:
+                t['isResolved'] = True
+    g.mutations = []
+    g.update(evaluate=evaluate, gql=mutate)
+
+
+def test_old_head_threads_and_a_clean_newer_head_receipt_pass_minbot(board_read):
+    """platform #665: two P2 threads on the old head ef262593, fixed in b7cf09c8, Codex clean
+    on b7cf09c8. hr-gate row 3 counted the 2 open threads, and the threads were resolved only
+    after a pass, so the check could never pass."""
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
+    board_read(cols)
+    d = codex_pr(threads=[head_thread(commit='b' * 40, tid='T1'), head_thread(commit='b' * 40, tid='T2')])
+    g = Gate(cols, details={7: d})
+    row3_counts_open_threads(g, d)
+    out, calls = run(g)
+    assert g.mutations == ['T1', 'T2'] and g.moves == [('I7', board.READY)]
+    assert out == ['#7 resolved 2 addressed Codex thread(s) from an older head',
+                   f"MinBot-pass #7 at {H[:8]}: Auto Review -> Ready"]
+    assert A.load_failed() == {}
+
+
+def test_a_ready_fix_in_place_resolves_old_threads_before_the_gate_rows(monkeypatch, events):
+    d = codex_pr(threads=[head_thread(commit='b' * 40, tid='OLD')])
+    cols = {board.READY: [dict(number=7, head=H, item='I7')]}
+    monkeypatch.setattr('tangentswarm.promoted.read_columns', lambda gql, max_age=0: cols)
+    monkeypatch.setattr(A, 'queue_cascade', lambda qdir=None: 'queued')
+    g = Gate(cols, details={7: d})
+    row3_counts_open_threads(g, d)
+    out = []
+    A.Advance(g=g, out=out.append, minbot=lambda *a: None).minbot_one(7)
+    assert g.mutations == ['OLD'] and [r['action'] for r in events] == ['pass']
+
+
+def test_threads_on_an_older_head_stay_open_while_codex_is_not_clean_on_the_head(board_read):
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
+    board_read(cols)
+    d = codex_pr(comments=[], threads=[head_thread(commit='b' * 40)])
+    g = Gate(cols, details={7: d})
+    row3_counts_open_threads(g, d)
+    out, _ = run(g)
+    assert g.mutations == [] and g.moves == [] and 'not Codex-clean' in out[0]
+    assert A.load_failed()['7']['threads'] == ['T1']
+
+
+def cascade_ar(cols, g):
+    out = []
+    c = A.Cascade.__new__(A.Cascade)
+    c.g, c.dry, c.out, c.why, c.moved = g, False, out.append, [], []
+    c.minbot = lambda *a: None
+    return c, out
+
+
+def test_a_failed_minbot_check_is_retried_by_the_next_cascade_when_the_pr_changed(ar7, revives):
+    """platform #665: later --cascade runs never retried the failed MinBot check."""
+    rows = [r if not r[0].startswith('5 ') else ('5 CI green (Linux)', False, 'pending') for r in GOOD_ROWS]
+    d = codex_pr(comments=[dict(receipt(H), createdAt='2026-12-02T09:00:00Z')])
+    g = Gate(ar7, details={7: d}, rows=rows)
+    out, _ = run(g)
+    assert g.moves == [] and A.load_failed()['7']['head'] == H
+
+    g = Gate(ar7, details={7: d})  # CI turned green, but the PR itself did not change
+    c, out = cascade_ar(ar7, g)
+    c.auto_review(ar7)
+    assert g.moves == [] and out == [] and not A.RERUN.exists()
+
+    later = dict(receipt(H), createdAt='2026-12-02T12:00:00Z')  # a new Codex receipt
+    d['comments']['nodes'].append(later)
+    c.auto_review(ar7)
+    assert g.moves == [('I7', board.READY)] and A.RERUN.exists()
+    assert out[0] == '#7 changed since its failed MinBot check: retry'
+    assert A.load_failed() == {} and revives == []
+
+
+def test_a_resolved_thread_or_a_new_head_makes_the_cascade_retry(ar7):
+    d = codex_pr(threads=[head_thread(commit='b' * 40, tid='T1')])
+    A.save_failed(7, A.minbot_state(d))
+    g = Gate(ar7, details={7: d})
+    c, out = cascade_ar(ar7, g)
+    assert not c.retry_minbot(ar7[board.AUTO_REVIEW][0], d, A.load_failed()['7'])  # nothing new
+    resolved = codex_pr(threads=[dict(head_thread(commit='b' * 40, tid='T1'), isResolved=True)])
+    assert A.minbot_state(resolved) != A.load_failed()['7']
+    assert A.minbot_state(d, resolved=['T1']) == A.minbot_state(resolved)  # this run's resolves count
+    assert A.minbot_state(codex_pr(head='c' * 40)) != A.minbot_state(codex_pr())
+    assert c.retry_minbot(ar7[board.AUTO_REVIEW][0], resolved, A.load_failed()['7'])
+    assert g.moves == [('I7', board.READY)]
+
+
+def test_a_pr_with_no_failed_check_is_not_retried_and_a_dry_run_records_nothing(ar7):
+    g = Gate(ar7, details={7: codex_pr()})
+    c, out = cascade_ar(ar7, g)
+    c.auto_review(ar7)
+    assert g.moves == [] and out == []
+    rows = [r if not r[0].startswith('5 ') else ('5 CI green (Linux)', False, 'pending') for r in GOOD_ROWS]
+    run(Gate(ar7, details={7: codex_pr()}, rows=rows), dry=True)
+    assert A.load_failed() == {}
+
+
+def test_a_codex_summary_edited_in_place_makes_the_cascade_retry(ar7):
+    """Codex on PR #221: a running summary becomes completed by an edit of the same comment
+    (same createdAt); the state must change, or the cascade never retries."""
+    def summary(status, findings=None):
+        return {'author': CODEX, 'createdAt': '2026-12-02T09:00:00Z',
+                'body': '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"%s","has_any_findings":%s,'
+                        '"has_unresolved_findings":%s,"status":"%s"}} -->' % (H, findings, findings, status)}
+    running = codex_pr(comments=[summary('running', 'null')])
+    done = codex_pr(comments=[summary('completed', 'false')])
+    assert A.codex_decision(running)[0] == 'pending' and A.codex_decision(done)[0] == 'clean'
+    A.save_failed(7, A.minbot_state(running))
+    assert A.minbot_state(done) != A.load_failed()['7']
+    g = Gate(ar7, details={7: done})
+    c, out = cascade_ar(ar7, g)
+    c.auto_review(ar7)
+    assert g.moves == [('I7', board.READY)]
+    review = {'author': CODEX, 'commit': {'oid': H}, 'comments': {'totalCount': 0}}
+    assert A.minbot_state(codex_pr(reviews=[review])) != \
+        A.minbot_state(codex_pr(reviews=[dict(review, comments={'totalCount': 2})]))
