@@ -456,6 +456,14 @@ class Advance:
         if not ar:
             self.why.append('Auto Review empty')
             return False
+        from . import stagingplace
+        if stagingplace.enabled():  # tangentswarm #211: a PR that waits for the place is not checked again
+            waits = [p for p in ar if stagingplace.waiting_on(p['number'], p.get('head'))]
+            ar = [p for p in ar if p not in waits]
+            if not ar:
+                self.why.append('Auto Review: ' + ', '.join(f"#{p['number']} waits for the Staging place"
+                                                            for p in waits))
+                return False
         details = self.details(ar) if details is None else details
         skipped = []
         for p in minbot_order(ar, board.active_fast_track()):
@@ -521,10 +529,12 @@ class Advance:
             self.out(f"#{n} stays in Auto Review: " + why)
             log('no pass', why)
             return 0
-        log('pass', 'Auto Review -> Ready')
+        from . import stagingplace
+        place = stagingplace.enabled()
+        log('pass', 'waits for the Staging place' if place else 'Auto Review -> Ready')
         if not self.dry:  # Codex on PR #26: a new Ready PR may fill Staging now, not at the next tick
             flag_rerun(by=f'MinBot pass #{n}')
-            self.out(f"#{n} reached Ready: cascade {queue_cascade()}")
+            self.out(f"#{n} {'waits for the Staging place' if place else 'reached Ready'}: cascade {queue_cascade()}")
         return 0
 
     def minbot_ready(self, p, log):
@@ -675,8 +685,16 @@ class Advance:
 
     def apply_pass(self, p, d=None):
         """The card to Ready. No pass comment (tangentswarm #154): hr-gate condition 4 runs
-        minbot_check on the head itself, so nothing waits on a comment."""
+        minbot_check on the head itself, so nothing waits on a comment. tangentswarm #211: with
+        the Staging place on, the card stays in Auto Review and waits for the place on this head."""
         n, head = p['number'], p['head']
+        from . import stagingplace
+        if stagingplace.enabled():
+            if not self.dry:
+                stagingplace.note_waiting(n, head)
+            self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: waits in Auto Review "
+                     "for the Staging place")
+            return
         if not self.dry:
             board.move_card(self.g, p['item'], board.READY, n=n, frm=board.AUTO_REVIEW)
             from . import moves
@@ -1259,8 +1277,32 @@ class Cascade(Advance):
                 eventdb.log_event('cascade', source='cascade', actor=os.environ[gqlmeter.PASS_ENV],
                                   notes=[l for l in lines if not l.endswith('reading the board')][:80], error=error)
 
-    def _run(self, t0):
+    def place(self):
+        """tangentswarm #211: one pass of the Staging place (stagingplace.Place) in place of the
+        promote and the fill. A failure here never stops the cascade."""
+        from . import stagingplace
         from .promoted import read_columns
+        self.out("place: reading the board")
+        cols = read_columns(self.g['gql'])
+        try:
+            stagingplace.Place(self.g, self.f, dry_run=self.dry, out=self.out).run(cols, board.active_fast_track())
+        except Exception as e:
+            self.out(f"place: skipped: {type(e).__name__}: {str(e)[:200]}")
+        return cols
+
+    def _run(self, t0):
+        from . import stagingplace
+        from .promoted import read_columns
+        if stagingplace.enabled():
+            self.place()
+            _, cols = self.columns()
+            self.auto_review(cols)
+            self.park(cols)
+            self.revive_queue()
+            self.flush()
+            self.signal(cols)
+            self.out(f"cascade: done in {int(self.clock() - t0)}s")
+            return 0
         self.out("promote: reading the board")
         if not self.promote(read_columns(self.g['gql'])):  # the event-fed board cache (tangentswarm #116)
             self.out('promote: ' + self.why[-1])
