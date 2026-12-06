@@ -505,9 +505,13 @@ class Promoter:
         return gatelock.drain(gatelock.run_held, say)
 
     def main_pass(self, cols, moved, main):
-        """Main moved: recheck only "merges cleanly with main" for the Staging PRs left."""
-        from . import flow, mainmerge
+        """Main moved: recheck only "merges cleanly with main" for the Staging PRs left, and
+        for the Ready PRs already on staging (tangentswarm #210: they wait there for their
+        merge; a conflict with main would also block the future main of every later pull)."""
+        from . import fill, flow, mainmerge
+        staged = fill.staged(cols, gate_times(self.log_text()))
         staging = [p for p in cols.get(board.STAGING, []) if p['number'] not in moved]
+        staging += [dict(p, col=board.READY) for p in cols.get(board.READY, []) if p['number'] in staged]
         if not staging:
             return []
         details = read_details(self.g['gql'], [p['number'] for p in staging])

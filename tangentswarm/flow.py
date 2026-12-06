@@ -892,7 +892,11 @@ class Flow:
 
     def future_main(self, scratch, cols):
         """(key, commit or None, why): main plus every queued PR merged in, in queue order
-        (Human Review, then Staging and the pulls in flight together, each in the pick order;
+        (Human Review, then the staged Ready PRs, then Staging and the pulls in flight
+        together, each in the pick order. tangentswarm #210, Codex on PR #233: an unlabeled PR
+        leaves Staging for Ready and stays on staging until it merges or is sent back, so it
+        stays in future main; else the next work push, which is future main + the pull,
+        drops it from staging;
         tangentswarm #69: a pull keeps its place from the pull until its card is in Staging). key
         names main and the queued heads, so a pre-merge is redone only when future main
         changes. A queued PR enters as its pre-merged tip (a resolved -vN) only while every
@@ -904,8 +908,10 @@ class Flow:
         main = self.sha_of(scratch, scratch.main)
         active = board.active_fast_track()
         hr = cols.get(board.HUMAN_REVIEW, [])
+        staged = fill.staged_by_log(cols, self.g)
+        ready = [q for q in cols.get(board.READY, []) if q['number'] in staged]
         staging = list(cols.get(board.STAGING, []))
-        seen = {q['number'] for q in hr + staging}
+        seen = {q['number'] for q in hr + ready + staging}
         cards = {q['number']: q for c in cols.values() for q in c}  # a pull's card (in Ready): its pick fields
         for d in self.pulls_in_flight():  # in work, on their way to Staging
             if d['pr'] in seen:
@@ -915,7 +921,7 @@ class Flow:
                                                  if k in PICK_FIELDS})
             staging.append(dict(pick, number=d['pr'], head=d['head'], branch=d.get('branch'), item=d.get('item'),
                                 col='pull'))
-        queue = [q for c in (hr, staging) for q in sorted(c, key=lambda q: board.pick_key(q, active))]
+        queue = [q for c in (hr, ready, staging) for q in sorted(c, key=lambda q: board.pick_key(q, active))]
         toks = [f"#{q['number']}@{q['head'][:12]}" for q in queue]
         key = ' '.join([main[:12]] + toks)
         if key in self._fm:
