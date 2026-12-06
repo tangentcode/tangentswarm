@@ -156,6 +156,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(slots, 'STATE', tmp_path / 'slots.json')
     monkeypatch.setattr(slots, 'SESSIONS', tmp_path / 'claude-sessions')
     monkeypatch.setattr(slots, 'PROJECTS', tmp_path / 'claude-projects')
+    from tangentswarm import slowtrack
+    monkeypatch.setattr(slowtrack, 'STATE', tmp_path / 'slow-track.json')  # never the real override
     from tangentswarm import alerts, panewatch
     monkeypatch.setattr(alerts, 'STATE', tmp_path / 'watch.json')
     monkeypatch.setattr(alerts, 'ALERT_URL_FILE', tmp_path / 'alert-url')

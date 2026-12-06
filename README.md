@@ -1113,6 +1113,25 @@ inside a refill or the serial lock; an undelivered notice is tried again.
 The stalled ticket can take the place again after a card move or a push. With no other
 candidate it keeps the place, and Michal is told once. No label changes.
 
+### Slow-track (tangentswarm #218)
+
+The `slow-track` label is the opposite of `fast-track`. It keeps low-priority work in
+reserve, so the swarm does not spend tokens on it during the week. Both Backlog pickers
+(`slots.backlog_issues` for Project 4 and `p6merge.backlog_issues` for Project 6) use
+`slowtrack.order`:
+
+- While slow-track pickup is off, the fill does not start a Backlog issue with the label.
+  It stays in Backlog.
+- While it is on, slow-track issues come after every other Backlog issue.
+- Pickup turns on by itself in the last `window_hours` (24) before the token reset. The
+  reset is one config value, `[slow_track] reset = "Fri 23:00 America/New_York"`, so the
+  window is Thursday 23:00 to Friday 23:00 ET.
+- `swarm-slow-track on` ("burn them") and `swarm-slow-track off` override the window at
+  any time. `swarm-slow-track auto` clears the override. `swarm-slow-track` shows the state.
+- The label only affects the start of new work. A slow-track PR in flight keeps its place:
+  `board.pick_key` does not read the label.
+- swarm-label-sync copies the label from the issue to its PR, like `fast-track`.
+
 ### swarm-promoted: refill Human Review in seconds
 
 A systemd user service with no LLM in the path. Every 30 seconds (or at once on
