@@ -110,6 +110,8 @@ def test_minbot_repo_passes_a_clean_pr_to_ready_then_promotes(monkeypatch):
     monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, n=None, b=None: moved.append((item, col)))
     assert boardflow.minbot_repo(adv, 47, TS)
     assert adv.minbots == [] and moved[0] == ('I47', board.READY)  # no pass comment (tangentswarm #154)
+    from tangentswarm import readywake  # tangentswarm #208: the cascade's backup wake, same args as the webhook's
+    assert readywake.CALLS == [['6', TS, '47', head]]
     d['mergeable'] = 'CONFLICTING'
     assert not boardflow.minbot_repo(adv, 47, TS) and 'conflicts with main' in adv.lines[-1]
     d['mergeable'] = 'UNKNOWN'  # Codex on PR #47: not confirmed is not a pass

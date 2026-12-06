@@ -46,6 +46,14 @@ def isolated_state(tmp_path, monkeypatch):
             monkeypatch.delenv(var, raising=False)
     from tangentswarm import board
     monkeypatch.setattr(board, 'FT_STATE', tmp_path / 'swarm-fasttrack.json')
+    import subprocess
+    from tangentswarm import readywake  # tangentswarm #208: never a real Ready wake in a test
+    (tmp_path / 'ready-notify').write_text('')
+    monkeypatch.setenv('READY_NOTIFY', str(tmp_path / 'ready-notify'))
+    ready_calls = []
+    monkeypatch.setattr(readywake, 'run', lambda argv: ready_calls.append(argv[1:]) or
+                        subprocess.CompletedProcess(argv, 0, 'status=200', ''))
+    monkeypatch.setattr(readywake, 'CALLS', ready_calls, raising=False)
     drafted = []  # tangentswarm #95: never a real gh pr ready --undo in a test
     monkeypatch.setattr(board, 'REAL_MAKE_DRAFT', board.make_draft, raising=False)
     monkeypatch.setattr(board, 'make_draft', lambda n, repo, sh=None: drafted.append((n, repo)) or True)

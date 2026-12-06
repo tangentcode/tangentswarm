@@ -390,9 +390,13 @@ def project_move(p):
         return [Action('skip', why='projects_v2_item: not the Status field')]
     frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
     to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
-    if login(p.get('sender')) != MICHAL:
-        return [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     node = item.get('content_node_id')
+    # tangentswarm #208: a card that enters Ready wakes its board's owner bot, whoever moved it
+    # (Michal's hand move from Human Review, or the swarm's own move). Human Review wakes nobody.
+    wake = [Action('ready', 0, f"card entered Ready from {frm}", dict(node=node, board=b.number))] \
+        if to == board.READY and frm != board.READY else []
+    if login(p.get('sender')) != MICHAL:
+        return wake or [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     if frm == board.HUMAN_REVIEW and to == board.IN_PROGRESS:
         # tangentswarm #135: the refill first (as for a merge, #67/#116), then the slow relay
         return [Action('cascade', 0, 'Human Review has a free slot', dict(board=b.number, freed=True)),
@@ -403,7 +407,8 @@ def project_move(p):
     # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
     fill_cols = (board.HUMAN_REVIEW, board.STAGING, board.READY)
     if frm in fill_cols or to in fill_cols or to == board.DONE:
-        return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))]
+        return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))] \
+            + wake
     return [Action('skip', why=f"card moved {frm} -> {to}: his decision")]
 
 
@@ -802,6 +807,19 @@ class Executor:
             if asked:
                 out += [c for c in cs[asked[-1] + 1:] if login(c.get('author')) == MICHAL and not ours(c.get('body'))]
         return out
+
+    def do_ready(self, a):
+        """tangentswarm #208: the card entered Ready: wake its board's owner bot for the PR's
+        head (readywake). An issue card, or a PR of another repo, wakes nobody."""
+        from . import readywake
+        d = self.g['gql']('query($id:ID!){node(id:$id){__typename ...on PullRequest{number headRefOid '
+                          'repository{nameWithOwner}}}}', id=a.args['node'])
+        nd = (d or {}).get('node') or {}
+        repo = (nd.get('repository') or {}).get('nameWithOwner')
+        if nd.get('__typename') != 'PullRequest' or repo not in self.board_.repos:
+            return self.note('ready: not a PR of this board: no wake')
+        self.repo = repo
+        self.note(readywake.wake(self.board_.number, repo, nd.get('number'), nd.get('headRefOid'), dry=self.dry))
 
     def do_reject(self, a):
         n = self.pr_of(a.args['node'])

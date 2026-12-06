@@ -103,6 +103,8 @@ def minbot_repo(adv, n, repo, promote_after=True):
         return True
     board.move_card(adv.g, card['item'], board.READY, n=n, b=b)  # no pass comment (tangentswarm #154)
     _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> Ready")
+    from . import readywake  # tangentswarm #208: a backup of the webhook's wake (once per head)
+    _say(adv, readywake.wake(b.number, repo, n, head))
     if promote_after:
         promote(adv, b)
     return True

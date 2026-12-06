@@ -161,7 +161,10 @@ def test_minbot_pass_moves_to_ready_with_no_comment(board_read):
     g = Gate(cols, details={7: codex_pr()})
     out, calls = run(g)
     assert calls == [] and g.moves == [('I7', board.READY)]
-    assert out == [f"MinBot-pass #7 at {H[:8]}: Auto Review -> Ready"]
+    assert out == [f"MinBot-pass #7 at {H[:8]}: Auto Review -> Ready",
+                   f"Ready wake for tangentcode/platform#7 at {H[:8]}: status=200"]  # tangentswarm #208
+    from tangentswarm import readywake
+    assert readywake.CALLS == [[str(board.DEFAULT.number), 'tangentcode/platform', '7', H]]
 
 
 def test_minbot_pass_dry_run_moves_nothing(board_read):
@@ -1332,7 +1335,8 @@ def test_old_head_threads_and_a_clean_newer_head_receipt_pass_minbot(board_read)
     out, calls = run(g)
     assert g.mutations == ['T1', 'T2'] and g.moves == [('I7', board.READY)]
     assert out == ['#7 resolved 2 addressed Codex thread(s) from an older head',
-                   f"MinBot-pass #7 at {H[:8]}: Auto Review -> Ready"]
+                   f"MinBot-pass #7 at {H[:8]}: Auto Review -> Ready",
+                   f"Ready wake for tangentcode/platform#7 at {H[:8]}: status=200"]
     assert A.load_failed() == {}
 
 
