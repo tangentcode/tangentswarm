@@ -70,7 +70,8 @@ STATE = Path(os.environ.get('SWARM_PRESTAGING_STATE',
 DATA = Path(os.environ.get('SWARM_PRESTAGING_DATA', str(STATE.with_name('prestaging-data'))))
 LOCK = STATE.with_name('prestaging.lock')
 SMOKE_LOCK = STATE.with_name('prestaging-smoke.lock')  # the one checkout, build output and port
-PENDING = STATE.with_name('prestaging.pending')  # a run was asked for while one was going
+PENDING = STATE.with_name('prestaging.pending')  # a run was asked for: holds the time it is due
+DEFER = int(os.environ.get('SWARM_PRESTAGING_DEFER', '300'))  # s before a put-off run is tried again
 TIP_REF = 'refs/swarm-prestaging/tip'
 MAIN_REF = 'refs/swarm-prestaging/main'
 UNIT_PREFIX = 'prestaging-'
@@ -424,6 +425,7 @@ class Prestaging:
         self.wait = wait
         self.builds = 0
         self.reread = None  # run(): the columns read again (the queue check at publish)
+        self.deferred = False  # Codex on PR #229: the run was put off; try it again after DEFER s
 
     def tree(self, scratch, sha):
         from . import flow
@@ -440,9 +442,11 @@ class Prestaging:
         w = ''
         for k in range(len(c.merged) - 1, -1, -1):
             if self.builds >= MAX_BUILDS:
+                self.deferred = True
                 return None, f"out of smoke tests ({MAX_BUILDS} in one run)"
             ok, w = self.test(scratch, c.prefix(k))
             if ok is None:
+                self.deferred = True
                 return None, w
             if ok:
                 return k, None
@@ -487,7 +491,7 @@ class Prestaging:
             stale += 1
             self.out(f"the snapshot is stale ({last['why']}): build again")
             if stale >= max_stale:
-                mark_pending()  # the next run tries again
+                self.deferred = True  # the next run tries again
                 return dict(last, result='not-deployed', rejected=rejected)
             cols = reread()
 
@@ -505,9 +509,11 @@ class Prestaging:
             if self.dry:
                 return dict(result='dry-run', tip=c.tip, prs=c.names())
             if self.builds >= MAX_BUILDS:
+                self.deferred = True
                 return dict(result='not-deployed', tip=c.tip, why=f"out of smoke tests ({MAX_BUILDS} in one run)")
             ok, why = self.test(scratch, c.tip)
-            if ok is None:
+            if ok is None:  # a high load or a busy smoke lock: not a result
+                self.deferred = True
                 return dict(result='waiting', tip=c.tip, why=why)
             if ok:
                 break
@@ -582,7 +588,12 @@ def run_once(dry_run=False, out=print, one=None, max_runs=5):
         try:
             with run_lock():
                 PENDING.unlink(missing_ok=True)  # this run reads main and the columns now
-                rc = one(dry_run, out)
+                try:
+                    rc = one(dry_run, out)
+                except Exception:
+                    if not dry_run:
+                        mark_pending(DEFER)  # Codex on PR #229: a failed run is not lost
+                    raise
                 runs += 1
         except BlockingIOError:
             if runs:  # another process took the lock and does the pending run
@@ -590,8 +601,8 @@ def run_once(dry_run=False, out=print, one=None, max_runs=5):
             if not dry_run:
                 mark_pending()
             raise
-        if dry_run or not PENDING.exists() or runs >= max_runs:
-            return rc
+        if dry_run or not pending_due() or runs >= max_runs:
+            return rc  # a put-off run (due later) is started by swarm-promoted (retry_pending)
         out('a run was asked for during this one: run again')
 
 
@@ -600,7 +611,11 @@ def _one_run(dry_run, out):
     f = flow.Flow(dry_run=dry_run, out=out)
     _, cols = f.columns()
     with f.g['ScratchRepo']() as scratch:
-        last = Prestaging(f, out=out, dry_run=dry_run).run(cols, scratch, reread=lambda: f.columns()[1])
+        ps = Prestaging(f, out=out, dry_run=dry_run)
+        last = ps.run(cols, scratch, reread=lambda: f.columns()[1])
+    if ps.deferred and not dry_run:  # Codex on PR #229: a put-off run is kept, tried again after DEFER s
+        mark_pending(DEFER)
+        last = dict(last, retry_in=DEFER)
     for line in f.did + f.notes:
         out(line)
     if not dry_run:
@@ -634,10 +649,33 @@ def kick(why, run=None):
     return f"pre-staging run started ({why}; unit {unit})"
 
 
-def mark_pending():
+def mark_pending(delay=0, now=None):
+    """Keep a run request, due after delay s. An earlier due time already kept stays (a
+    request for now is never put off by a deferred one)."""
+    due = (time.time() if now is None else now) + delay
+    old = pending_at()
+    if old is not None and old <= due:
+        return
     with contextlib.suppress(OSError):
         PENDING.parent.mkdir(parents=True, exist_ok=True)
-        PENDING.touch()
+        PENDING.write_text(f"{due!r}\n")  # exact: a rounded-up time is not due yet
+
+
+def pending_at():
+    """When the kept run request is due (epoch s), or None when there is none."""
+    try:
+        text = PENDING.read_text().strip()
+    except OSError:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0  # an older empty mark: due now
+
+
+def pending_due(now=None):
+    at = pending_at()
+    return at is not None and at <= (time.time() if now is None else now)
 
 
 def running(path=None):
@@ -649,9 +687,9 @@ def running(path=None):
         return True
 
 
-def retry_pending():
-    """Start a run when one is pending (PENDING) and none is going. A note, or None."""
-    if not enabled() or not PENDING.exists() or running():
+def retry_pending(now=None):
+    """Start a run when one is pending and due (PENDING) and none is going. A note, or None."""
+    if not enabled() or not pending_due(now) or running():
         return None
     return kick('a pending run')
 

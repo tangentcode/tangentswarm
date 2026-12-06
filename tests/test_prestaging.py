@@ -558,8 +558,9 @@ def test_a_stale_snapshot_that_keeps_moving_is_not_published_and_stays_pending(w
         push_file(w, origin, 'work', f'o{n[0]}.txt', 'o\n')
         return True, 'passed'
     monkeypatch.setattr(prestaging, 'confirm', lambda *a, **k: pytest.fail('no publish'))
-    last = prestaging.Prestaging(f, smoke=smoke, out=lambda l: None).run(cols_for(h), s)
-    assert last['result'] == 'not-deployed' and 'moved' in last['why'] and prestaging.PENDING.exists()
+    ps = prestaging.Prestaging(f, smoke=smoke, out=lambda l: None)
+    last = ps.run(cols_for(h), s)
+    assert last['result'] == 'not-deployed' and 'moved' in last['why'] and ps.deferred
     assert 'c.txt' not in files(w, remote(origin, 'work'))  # the other pushes were never replaced
 
 
@@ -597,3 +598,69 @@ def test_a_resolved_vn_built_on_a_rejected_pr_is_not_reused(world, monkeypatch):
     assert [n for n, _, _ in f.failed] == [2]
     assert files(w, remote(origin, 'work')) == ['a.txt', 'b.txt']
     assert remote(origin, 'b3-v2')  # a new -vN on main + #1 for its worker
+
+
+# --- Codex on PR #229, round 3: a put-off run is kept and tried again later -------------
+
+class FakeFlowForRun:
+    def __init__(self, *a, **k):
+        import contextlib
+        self.did, self.notes = [], []
+        self.g = {'ScratchRepo': contextlib.nullcontext}
+
+    def columns(self):
+        return {}, {}
+
+
+@pytest.mark.parametrize('result,deferred', [('waiting', True), ('not-deployed', True), ('deployed', False),
+                                             ('not-deployed', False)])
+def test_a_put_off_run_is_kept_as_pending_with_a_delay(monkeypatch, result, deferred):
+    """A high load, a busy smoke lock, the build limit or a snapshot that keeps moving put
+    the run off (deferred): the request is kept, due DEFER s later, and run_once does not
+    run it again at once. A final result (deployed, main alone fails) keeps nothing."""
+    monkeypatch.setattr(flow, 'Flow', FakeFlowForRun)
+
+    def fake_run(self, cols, scratch, reread=None):
+        self.deferred = deferred
+        return dict(result=result, why='tcode load 9.0 is over 6')
+    monkeypatch.setattr(prestaging.Prestaging, 'run', fake_run)
+    calls = []
+    real = prestaging._one_run
+    prestaging.run_once(one=lambda d, o: calls.append(1) or real(d, o), out=lambda l: None)
+    assert calls == [1]  # never an at-once rerun
+    if deferred:
+        at = prestaging.pending_at()
+        assert at is not None and not prestaging.pending_due() and prestaging.pending_due(now=at)
+        assert prestaging.load_state()['last']['retry_in'] == prestaging.DEFER
+    else:
+        assert prestaging.pending_at() is None
+
+
+def test_a_run_that_raises_is_kept_as_pending():
+    def boom(d, o):
+        raise RuntimeError('git fetch failed')
+    with pytest.raises(RuntimeError):
+        prestaging.run_once(one=boom, out=lambda l: None)
+    assert prestaging.pending_at() is not None and not prestaging.pending_due()
+
+
+def test_swarm_promoted_retries_a_pending_run_only_when_it_is_due(monkeypatch):
+    monkeypatch.setenv('SWARM_PRESTAGING', '1')
+    prestaging.mark_pending(300, now=1000)
+    assert prestaging.retry_pending(now=1200) is None and prestaging.KICKED == []
+    assert 'kicked' in prestaging.retry_pending(now=1300)
+
+
+def test_a_request_for_now_is_never_put_off_by_a_deferred_one():
+    prestaging.mark_pending(300, now=1000)
+    prestaging.mark_pending(0, now=1000)
+    assert prestaging.pending_at() == 1000
+    prestaging.mark_pending(300, now=1000)  # a later due time does not replace an earlier one
+    assert prestaging.pending_at() == 1000
+
+
+def test_a_request_for_now_is_due_at_once_even_in_mid_second():
+    """A due time rounded to whole seconds could be up to 0.5 s in the future, so a request
+    for now was not due yet (a flaky rerun); the exact time is kept."""
+    prestaging.mark_pending(0, now=1000.6)
+    assert prestaging.pending_due(now=1000.6)
