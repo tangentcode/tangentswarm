@@ -498,3 +498,54 @@ def test_answer_makes_the_pr_a_draft_but_not_an_issue(tmp_path):
     assert board.DRAFTED == [(12, 'tangentcode/platform')]
     assert e.post('/api/swarms/6/cards/3/answer', {'body': 'Yes.'})[0] == 200
     assert board.DRAFTED[-1] == (3, 'tangentcode/methodology')
+
+
+# -- read-only mode (tangentswarm #215) -------------------------------------------------------
+
+def test_read_only_refuses_every_human_action_and_whoami_says_so(tmp_path):
+    msgs = [{'id': 1, 'sender': 'w', 'recipient': 'human', 'type': 'question', 'body': 'q?', 'read': False}]
+    e = Env(tmp_path, nodes4=[node(7, board.TRIAGE, 'Issue'), node(8, board.NEEDS_INPUT)], msgs=msgs,
+            auth=S.AuthConfig(proxy_secret=SECRET, read_only=True,
+                              store_factory=lambda: A.AuthStore(tmp_path / 'auth.db')))
+    act, *_ = A.AuthStore(tmp_path / 'auth.db').issue_token('bot', [A.SCOPE_STATUS, A.SCOPE_ACT], 3600,
+                                                            subject='tangentstorm')
+    st, who = e.get('/api/whoami')
+    assert st == 200 and who['human'] == 'tangentstorm' and who['can_write'] is False
+    assert A.SCOPE_ACT not in who['scopes']
+    st, who = e.get('/api/whoami', {'Authorization': f'Bearer {act}'})
+    assert st == 200 and who['can_write'] is False
+    for hd in (None, dict({'Authorization': f'Bearer {act}'}, **JSON)):
+        for path, body in (('/api/swarms/4/cards/7/triage', {'action': 'approve'}),
+                           ('/api/swarms/4/cards/8/answer', {'body': 'yes'}),
+                           ('/api/swarms/4/messages/1/answer', {'body': 'yes'})):
+            st, obj = e.post(path, body, hd)
+            assert st == 403 and 'read-only' in obj['error'], (path, obj)
+    assert not e.moved and not e.ran and not e.hub.sent and not e.hub.acked
+    # reads still work
+    assert e.get('/api/swarms/4/places')[0] == 200
+    assert e.get('/api/swarms/4/events')[0] == 200
+
+
+def test_read_only_flag_from_the_environment(tmp_path):
+    none = str(tmp_path / 'none')
+    for v, want in (('1', True), ('true', True), ('YES', True), ('on', True),
+                    ('', False), ('0', False), ('false', False), ('off', False)):
+        cfg = S.AuthConfig.load({'TANGENTSWARM_API_PROXY_SECRET_FILE': none, 'TANGENTSWARM_API_READ_ONLY': v})
+        assert cfg.read_only is want, v
+    assert S.AuthConfig.load({'TANGENTSWARM_API_PROXY_SECRET_FILE': none}).read_only is False
+    with pytest.raises(S.ApiError, match='READ_ONLY'):   # a typo never turns it off quietly
+        S.AuthConfig.load({'TANGENTSWARM_API_PROXY_SECRET_FILE': none, 'TANGENTSWARM_API_READ_ONLY': 'ture'})
+
+
+def test_basic_auth_proxy_headers_read_as_the_login(tmp_path):
+    """What deploy/nginx/swarm-api.location.conf sends: the basic-auth login as X-Swarm-User,
+    the proxy secret, and an empty Authorization (nginx drops the Basic password)."""
+    e = Env(tmp_path, auth=S.AuthConfig(proxy_secret=SECRET, read_only=True))
+    hd = {'X-Swarm-User': 'site', 'X-Swarm-Proxy-Secret': SECRET, 'Authorization': '',
+          'X-Forwarded-Host': 'swarm.tangentcode.com'}
+    st, who = e.get('/api/whoami', hd)
+    assert st == 200 and who == {'kind': 'human', 'name': 'site', 'human': 'site',
+                                 'scopes': [A.SCOPE_STATUS], 'can_write': False}
+    assert e.get('/api/swarms/4/places', hd)[0] == 200
+    # a Basic header that reached the API by mistake is still nobody
+    assert e.get('/api/whoami', {'Authorization': 'Basic c2l0ZTpwdw=='})[0] == 401
