@@ -125,19 +125,94 @@ def test_a_green_subset_of_the_workflows_is_not_a_pass(world, ci, monkeypatch):
     assert f3.tip_tests(p9, tip) is None and flow.load_premerge()['9']['tested'] == tip
 
 
-def test_tip_runs_reads_the_latest_run_of_each_workflow(monkeypatch):
+def _fake_runs(monkeypatch, pages):
+    """proc.sh answers each gh api path from pages (path -> workflow_runs); the paths read are returned."""
     import json
     from tangentswarm import proc
     from types import SimpleNamespace as NS
-    runs = {'workflow_runs': [
-        {'path': '.github/workflows/rs.yml', 'status': 'completed', 'conclusion': 'failure'},
-        {'path': '.github/workflows/rs.yml', 'status': 'completed', 'conclusion': 'success'},
-        {'path': '.github/workflows/mna.yml', 'status': 'queued', 'conclusion': None}]}
     seen = []
-    monkeypatch.setattr(proc, 'sh', lambda *a, **k: seen.append(a) or NS(returncode=0, stdout=json.dumps(runs), stderr=''))
-    assert flow.REAL_TIP_RUNS('t' * 40) == [dict(name='rs.yml', status='completed', conclusion='failure'),
-                                             dict(name='mna.yml', status='queued', conclusion=None)]
-    assert seen[0][:3] == ('gh', 'api', f'repos/{flow.REPO}/actions/runs?head_sha={"t" * 40}&per_page=100')
+
+    def sh(*a, **k):
+        assert a[:2] == ('gh', 'api'), a
+        seen.append(a[2])
+        if a[2] not in pages:
+            return NS(returncode=1, stdout='', stderr=f'HTTP 404: {a[2]}')
+        return NS(returncode=0, stdout=json.dumps({'workflow_runs': pages[a[2]]}), stderr='')
+    monkeypatch.setattr(proc, 'sh', sh)
+    return seen
+
+
+def _wf(wf):
+    return f'repos/{flow.REPO}/actions/workflows/{wf}/runs?per_page=100'
+
+
+def _sha(tip):
+    return f'repos/{flow.REPO}/actions/runs?head_sha={tip}&per_page=100'
+
+
+def _run(i, wf, tip, status='completed', conclusion='success', at='2026-12-02T17:28:05Z'):
+    return dict(id=i, path=f'.github/workflows/{wf}', head_sha=tip, status=status, conclusion=conclusion,
+                created_at=at, event='workflow_dispatch')
+
+
+def test_tip_runs_reads_the_latest_run_of_each_workflow(monkeypatch):
+    tip = 't' * 40
+    seen = _fake_runs(monkeypatch, {
+        _wf('rs.yml'): [], _wf('mna.yml'): [],
+        _sha(tip): [_run(3, 'rs.yml', tip, conclusion='failure', at='2026-12-02T17:30:00Z'),
+                    _run(2, 'rs.yml', tip, at='2026-12-02T17:20:00Z'),
+                    _run(1, 'mna.yml', tip, status='queued', conclusion=None)]})
+    assert flow.REAL_TIP_RUNS(tip, workflows=('rs.yml', 'mna.yml')) == [
+        dict(name='rs.yml', status='completed', conclusion='failure'),
+        dict(name='mna.yml', status='queued', conclusion=None)]
+    assert seen == [_wf('rs.yml'), _wf('mna.yml'), _sha(tip)]
+
+
+def test_tip_runs_finds_dispatch_runs_the_head_sha_filter_misses(monkeypatch):
+    """tangentswarm #186: platform #665 (93c7c67d): rs.yml and mna.yml ran as workflow_dispatch and
+    passed, but the head_sha query gave 0 runs, so the cascade said they had not reported yet."""
+    tip, other = '93c7c67d' + 'a' * 32, 'b' * 40
+    _fake_runs(monkeypatch, {
+        _wf('rs.yml'): [_run(9, 'rs.yml', other, conclusion='failure', at='2026-12-02T17:40:00Z'),
+                        _run(5, 'rs.yml', tip)],
+        _wf('mna.yml'): [_run(6, 'mna.yml', tip, at='2026-12-02T17:28:07Z')],
+        _sha(tip): []})
+    assert flow.REAL_TIP_RUNS(tip, workflows=('rs.yml', 'mna.yml')) == [
+        dict(name='mna.yml', status='completed', conclusion='success'),
+        dict(name='rs.yml', status='completed', conclusion='success')]
+
+
+def test_tip_runs_prefers_the_workflow_list_copy_of_a_run(monkeypatch):
+    """The head_sha copy of a run can be stale (still in progress): the workflow list copy wins."""
+    tip = 'c' * 40
+    _fake_runs(monkeypatch, {
+        _wf('rs.yml'): [_run(5, 'rs.yml', tip)],
+        _sha(tip): [_run(5, 'rs.yml', tip, status='in_progress', conclusion=None)]})
+    assert flow.REAL_TIP_RUNS(tip, workflows=('rs.yml',)) == [dict(name='rs.yml', status='completed', conclusion='success')]
+
+
+def test_tip_runs_keeps_head_sha_runs_older_than_the_workflow_list(monkeypatch):
+    """A tip run pushed out of a workflow's newest 100 still comes from the head_sha query."""
+    tip = 'd' * 40
+    _fake_runs(monkeypatch, {
+        _wf('rs.yml'): [_run(i, 'rs.yml', 'e' * 40) for i in range(100, 200)],
+        _sha(tip): [_run(7, 'rs.yml', tip, conclusion='failure')]})
+    assert flow.REAL_TIP_RUNS(tip, workflows=('rs.yml',)) == [dict(name='rs.yml', status='completed', conclusion='failure')]
+
+
+def test_tip_runs_raises_when_a_list_cannot_be_read(monkeypatch):
+    tip = 'f' * 40
+    _fake_runs(monkeypatch, {_sha(tip): []})
+    with pytest.raises(RuntimeError, match='workflow runs of ffffffff: HTTP 404'):
+        flow.REAL_TIP_RUNS(tip, workflows=('rs.yml',))
+
+
+def test_tip_runs_reads_the_premerge_workflows_by_default(monkeypatch):
+    tip = 'a' * 40
+    monkeypatch.setattr(flow, 'PREMERGE_TESTS', ('rs.yml', 'mna.yml'))
+    seen = _fake_runs(monkeypatch, {_wf('rs.yml'): [], _wf('mna.yml'): [], _sha(tip): []})
+    assert flow.REAL_TIP_RUNS(tip) == []
+    assert seen == [_wf('rs.yml'), _wf('mna.yml'), _sha(tip)]
 
 
 def test_tests_that_do_not_start_are_tried_again_and_block_the_pull(world, ci):

@@ -238,15 +238,31 @@ def dispatch_tests(ref, workflows=None, repo=REPO):
     return errs
 
 
-def tip_runs(tip, repo=REPO):
-    """The latest workflow run of each workflow on commit tip: [{name (the workflow file, as
-    rs.yml), status, conclusion}] (REST, newest first). Codex on PR #147: workflow runs, not
-    check runs, so a workflow that has not reported yet is seen as missing."""
-    r = proc.sh('gh', 'api', f'repos/{repo}/actions/runs?head_sha={tip}&per_page=100', check=False, who='swarm-flow')
+def _runs_json(path, tip):
+    r = proc.sh('gh', 'api', path, check=False, who='swarm-flow')
     if r.returncode:
         raise RuntimeError(f"workflow runs of {tip[:8]}: {(r.stderr or r.stdout).strip()[:160]}")
+    return json.loads(r.stdout or '{}').get('workflow_runs') or []
+
+
+def tip_runs(tip, repo=REPO, workflows=None):
+    """The latest workflow run of each workflow on commit tip: [{name (the workflow file, as
+    rs.yml), status, conclusion}] (REST, newest first). Codex on PR #147: workflow runs, not
+    check runs, so a workflow that has not reported yet is seen as missing.
+    tangentswarm #186: the head_sha filter of the repo run list lags (platform #665 and #673:
+    0 runs for finished workflow_dispatch runs, so the pre-merge stalled). So each workflow's
+    own run list (newest 100, no filter) is read too, and its runs on tip are kept."""
+    wfs = PREMERGE_TESTS if workflows is None else workflows
+    found = []
+    for wf in wfs:
+        found += [w for w in _runs_json(f'repos/{repo}/actions/workflows/{wf}/runs?per_page=100', tip)
+                  if w.get('head_sha') == tip]
+    ids = {w.get('id') for w in found if w.get('id')}  # the same run in both lists: the fresh copy
+    found += [w for w in _runs_json(f'repos/{repo}/actions/runs?head_sha={tip}&per_page=100', tip)
+              if not w.get('id') or w.get('id') not in ids]
+    found.sort(key=lambda w: (w.get('created_at') or '', w.get('id') or 0), reverse=True)
     out, seen = [], set()
-    for w in json.loads(r.stdout or '{}').get('workflow_runs') or []:
+    for w in found:
         name = os.path.basename(w.get('path') or '') or w.get('name') or ''
         if name not in seen:
             seen.add(name)
