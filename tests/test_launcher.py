@@ -296,3 +296,40 @@ def test_the_brief_tells_verification_workers_to_use_a_throwaway_user_or_scratch
     assert 'throwaway user or a scratch root' in SCRATCH_RULE
     assert 'never write, change, or delete files in the real staging tree of the human' in SCRATCH_RULE
     assert SCRATCH_RULE.isascii() and text.isascii()
+
+
+@pytest.mark.parametrize('labels', [['agent:muse'], ['agent:gemini'], ['agent:muse', 'agent:gemini']])
+def test_platform_refuses_any_agent_label_but_claude_and_makes_nothing(tmp_path, labels):
+    """tangentswarm #231: swarm-start-scoped starts Claude only; the pilot runs on Project 6."""
+    from tangentswarm import workeragent
+    run = Run()
+    real = run.__call__
+
+    def answer(argv, **k):
+        r = real(argv, **k)
+        if argv[:3] == ['gh', 'issue', 'view']:
+            r.stdout = json.dumps(labels)
+        return r
+    lz = L.Launcher(g=gate(), run=answer, git_dir=tmp_path,
+                    launch=lambda *a, **k: (_ for _ in ()).throw(AssertionError('started')))
+    with pytest.raises(workeragent.UnsupportedAgent):
+        lz.launch(412, 't')
+    assert [c[:3] for c in run.calls] == [['gh', 'issue', 'view']]
+    assert '412' not in slots.load()['unstarted'] and not slots.load()['unstarted']
+
+
+def test_platform_records_the_agent_in_the_unstarted_record(tmp_path, monkeypatch):
+    from tangentswarm import brief
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    run = Run()
+    real = run.__call__
+
+    def answer(argv, **k):
+        r = real(argv, **k)
+        if argv[:3] == ['gh', 'issue', 'view']:
+            r.stdout = json.dumps(['agent:claude'])
+        return r
+    steps = L.Launcher(g=gate(), run=answer, git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 't')
+    assert steps[0] == 'worker agent claude'
+    assert slots.load()['unstarted']['601']['agent'] == 'claude'

@@ -23,7 +23,7 @@ class World:
 
     def __init__(self, tmp_path, repo=TS, issue_state='OPEN', issue_col=board.BACKLOG, remote=(), prs=None,
                  pr_col=None, admit=(True, 'room'), refuse=None, start=None, tips=None,
-                 local=None, wts=None, linked=()):
+                 local=None, wts=None, linked=(), labels=()):
         self.tmp, self.repo = tmp_path, repo
         self.issue_state, self.issue_col, self.pr_col = issue_state, issue_col, pr_col
         self.remote = set(remote)            # branches on origin
@@ -31,9 +31,10 @@ class World:
         self.local = dict(local or {})       # local branch -> its tip ('tip:<b>' is origin's tip)
         self.wts = dict(wts or {})           # worktree path -> the branch it has
         self.body = 'Build a Project 6 launcher with no AI.'
+        self.labels = list(labels)           # the issue's labels (agent:<name> picks the worker)
         self.linked = list(linked)           # [(PR, branch, state, repo)] PRs that close #98
         self.prs = dict(prs or {})           # branch -> (number, body)
-        self.gh, self.gits, self.worktrees, self.starts = [], [], [], []
+        self.gh, self.gits, self.worktrees, self.starts, self.agents = [], [], [], [], []
         self._admit, self._refuse, self._start = admit, refuse, start
 
     # -- fakes ---------------------------------------------------------------------------
@@ -46,6 +47,7 @@ class World:
                               for p, b, st, rp in self.linked]}
             return {'repository': {'issueOrPullRequest': {'state': self.issue_state, 'projectItems': {'nodes': items},
                                                           'body': self.body,
+                                                          'labels': {'nodes': [{'name': x} for x in self.labels]},
                                                           'closedByPullRequestsReferences': refs}}}
         items = [{'id': 'OTHER', 'project': {'id': 'P4'}, 'fieldValueByName': None}]
         if self.pr_col:
@@ -87,8 +89,9 @@ class World:
         self.worktrees.append((name, branch))
         return f'/ver/{name}.{branch}'
 
-    def start(self, window, wt, path):
+    def start(self, window, wt, path, agent='claude'):
         self.starts.append((window, str(wt), str(path)))
+        self.agents.append(agent)
         if self._start:
             return self._start(window, wt, path)
         return {'window': window, 'pane': '%9', 'unit': f'swarm-{window}-abc'}
@@ -118,7 +121,7 @@ def test_a_backlog_issue_gets_branch_pr_cards_brief_worktree_window_and_claude(t
     # 2. the draft PR, Fixes #N
     create = [a for a in w.gh if a[:3] == ['gh', 'pr', 'create']]
     assert create == [['gh', 'pr', 'create', '-R', TS, '--draft', '--base', 'main', '--head', SLUG,
-                       '--title', TITLE, '--body', 'Fixes #98']]
+                       '--title', TITLE, '--body', 'Fixes #98\n\nWorker agent: claude']]
     # 3. the PR card on Project 6 in In Progress; the issue card Backlog -> Active
     assert ['gh', 'project', 'item-add', str(B6.number), '--owner', 'tangentcode', '--url',
             f'https://github.com/{TS}/pull/108', '--format', 'json'] in w.gh
@@ -543,3 +546,64 @@ def test_a_long_issue_text_is_cut_and_an_empty_one_is_left_out():
     assert L.spec_section('') == ''
     out = L.spec_section('q' * (L.SPEC_MAX + 50))
     assert out.count('q') == L.SPEC_MAX and out.endswith('[cut: read the rest on GitHub]\n')
+
+
+# -- worker agents (tangentswarm #231) --------------------------------------------------------
+
+def test_no_agent_label_starts_claude_and_puts_no_label_on_the_pr(tmp_path):
+    w = World(tmp_path)
+    notes = w.launcher(check_agent=lambda a: None).run()
+    assert w.agents == ['claude'] and 'worker agent claude' in notes
+    assert not [a for a in w.gh if a[:3] == ['gh', 'api', '-X']]
+
+
+def test_an_agent_label_starts_that_agent_and_is_copied_to_the_pr(tmp_path):
+    w = World(tmp_path, labels=['bug', 'agent:muse'])
+    notes = w.launcher(check_agent=lambda a: None).run()
+    assert w.agents == ['muse']
+    create = [a for a in w.gh if a[:3] == ['gh', 'pr', 'create']][0]
+    assert create[create.index('--body') + 1] == 'Fixes #98\n\nWorker agent: muse'
+    assert ['gh', 'api', '-X', 'POST', f'repos/{TS}/issues/108/labels', '-f', 'labels[]=agent:muse'] in w.gh
+    assert notes[-1] == f'started Muse in swarm-108-{SLUG} (%9, scope swarm-swarm-108-{SLUG}-abc); brief line sent'
+
+
+def test_an_agent_the_swarm_cannot_run_is_refused_before_anything_is_made(tmp_path):
+    w = World(tmp_path, labels=['agent:gemini'])
+    with pytest.raises(L.workeragent.UnsupportedAgent, match='cannot run gemini as a worker yet'):
+        # the real rules, with no real CLI: gemini's prompt detector is not verified, revive is Claude-only
+        w.launcher(check_agent=lambda a: L.workeragent.refuse(a, installed=lambda x: True,
+                                                              mcp=lambda x: False)).run()
+    assert w.writes() == [] and w.starts == [] and w.worktrees == []
+
+
+@pytest.mark.parametrize('labels', [['agent:muse', 'agent:gemini'], ['agent:grok']])
+def test_a_bad_agent_label_is_refused_before_anything_is_made(tmp_path, labels):
+    w = World(tmp_path, labels=labels)
+    with pytest.raises(L.workeragent.UnsupportedAgent):
+        w.launcher(check_agent=lambda a: None).run()
+    assert w.writes() == [] and w.starts == []
+
+
+def test_the_launch_row_names_the_agent():
+    class Fake:
+        agent = 'muse'
+
+        def __init__(self, *a, **k):
+            pass
+
+        def run(self):
+            return ['ok']
+    L.execute({'repo': TS, 'issue': 98, 'title': 't'}, launcher=Fake)
+    row = eventdb.store().rows("event='p6-launch'")[-1]
+    assert json.loads(row['body']) == {'agent': 'muse', 'issue': 98}
+
+
+def test_the_brief_line_waits_for_the_agents_blank_prompt():
+    told = []
+    L.send_brief_to('muse', '%4', '/b.md', watch=lambda p, a, wait: {'state': 'ready'},
+                    tell=lambda p, text, agent: told.append((p, agent, text)))
+    assert told and told[0][:2] == ('%4', 'muse') and '/b.md' in told[0][2]
+    with pytest.raises(RuntimeError, match=r'muse in %4 is blocked \(trust\): no brief line sent'):
+        L.send_brief_to('muse', '%4', '/b.md', watch=lambda p, a, wait: {'state': 'blocked', 'blocked': 'trust'},
+                        tell=lambda *a, **k: told.append(a))
+    assert len(told) == 1

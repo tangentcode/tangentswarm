@@ -16,6 +16,10 @@ while nothing launched. Now the cascade launches the issues it names, through th
   5. launches.launch: swarm-start-scoped (worktree, window <code>-<PR>-<branch>, the Stop
      hook, memory admission; a memory hold queues it for swarm-tick) and the brief line
 
+The worker is Claude (swarm-start-scoped starts Claude only). An issue whose agent:<name>
+label picks another agent is refused before anything is made (tangentswarm #231: the pilot
+of other agents runs on Project 6, see p6launch); the unstarted record names the agent.
+
 Each step is idempotent, so a failed launch can run again. The issue counts as named
 (slots.mark_named) only once its draft PR exists; until then it is "launching" (the picker
 skips it for LAUNCHING_TTL, so the next pass does not name it twice).
@@ -223,6 +227,18 @@ class Launcher:
     def pane_command(self, pane):
         return self.sh('tmux', 'display-message', '-p', '-t', pane, '#{pane_current_command}', check=False)
 
+    def agent(self, n):
+        """The worker agent of issue n (tangentswarm #231). Raises workeragent.UnsupportedAgent
+        for a label that picks any agent but Claude: swarm-start-scoped starts Claude only."""
+        from . import workeragent
+        out = self.sh('gh', 'issue', 'view', str(n), '-R', REPO, '--json', 'labels', '--jq', '[.labels[].name]')
+        agent = workeragent.from_labels(json.loads(out) if out.strip() else [])
+        if agent != workeragent.DEFAULT:
+            raise workeragent.UnsupportedAgent(
+                f"issue #{n} asks for {workeragent.label_of(agent)}, but platform launches start Claude only "
+                "(swarm-start-scoped); the pilot of other agents runs on Project 6 first")
+        return agent
+
     def launch(self, n, title):
         """Launch issue n. Returns the steps done; raises with the failed step's text, or
         Deferred when there is no live capacity (then nothing is made, and the issue stays in
@@ -232,8 +248,9 @@ class Launcher:
             free, why = slots.capacity(mine=1)  # this launch's own spool request is counted
             if free <= 0:
                 raise Deferred(f"no capacity for issue #{n}: {why}; it stays in Backlog")
+        agent = self.agent(n)  # an agent label the launcher cannot serve makes nothing
         branch = self.pick_branch(n, title)
-        steps = [self.branch(n, branch)]
+        steps = [f"worker agent {agent}", self.branch(n, branch)]
         pr, note = self.draft_pr(n, title, branch)
         steps.append(note)
         if not self.dry:
@@ -244,7 +261,7 @@ class Launcher:
             slots.mark_named([n])
             with slots.update() as d:
                 d['unstarted'][str(pr)] = dict(branch=branch, issue=n, title=title, brief='', setup='pending',
-                                               at=time.time(), queued=time.time())
+                                               at=time.time(), queued=time.time(), agent=agent)
             slots.launch_done(n)
         path, notes = self.setup(n, title, branch, pr)
         steps += notes

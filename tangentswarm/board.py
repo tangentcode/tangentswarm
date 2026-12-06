@@ -344,15 +344,19 @@ def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr'):
     converts the PR to a draft (make_draft). repo: the PR's repo (default: the board's
     only repo). kind: 'issue' for an issue card, which has no draft state."""
     from . import eventdb
+    # the row names the repo (tangentswarm #231: swarm-agents report tells a Project 6
+    # tangentswarm PR from a methodology PR with the same number)
+    row_repo = repo or _only_repo(b)
     try:
         _move(g, item, col, sh, b)
     except Exception as e:  # Codex on PR #33: the row says what happened, not what was tried
         eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
                           detail={'item': item, 'col': col, 'board': (b or DEFAULT).number},
-                          error=f'{type(e).__name__}: {str(e)[:300]}')
+                          error=f'{type(e).__name__}: {str(e)[:300]}', repo=row_repo)
         raise
     eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
-                      detail={'item': item, 'col': col, 'board': (b or DEFAULT).number})  # tangentswarm #32
+                      detail={'item': item, 'col': col, 'board': (b or DEFAULT).number},
+                      repo=row_repo)  # tangentswarm #32
     if col == IN_PROGRESS and n is not None and kind == 'pr':
         make_draft(n, repo or _only_repo(b), sh)
 
