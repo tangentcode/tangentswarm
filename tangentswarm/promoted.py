@@ -514,6 +514,20 @@ class Promoter:
             return mainmerge.recheck(staging, main, clean, lambda item, col, n=None: board.move_card(self.g, item, col, n=n), say,
                                      details=details, dry=self.dry, give=give)
 
+    def prestaging_kick(self, main):
+        """tangentswarm #209: after a merge to main, rebuild pre-staging from the new main plus
+        the Human Review and Ready PRs, smoke test it and redeploy staging (its own unit).
+        Not at the first look (last_main None: no merge seen) and not while pre-staging is off."""
+        from . import prestaging
+        if self.last_main is None or not prestaging.enabled():
+            return None
+        if self.dry:
+            say(f"main moved to {main[:8]}: would start a pre-staging run")
+            return None
+        note = prestaging.kick(f"main moved to {main[:8]}")
+        say(note)
+        return note
+
     def regate(self):
         """Leftover Staging heads with no gate pass: the only ones the slow path re-gates."""
         return [(n, h, w) for n, h, w in self.left if w.endswith('has no gate pass')]
@@ -791,6 +805,7 @@ class Promoter:
                         self.queue_cascade(f"promoted {', '.join('#' + str(n) for n in moved)}: restock Staging")
                 if main and main_moved:
                     self.main_pass(cols, moved, main)
+                    self.prestaging_kick(main)
                     self.last_main = main
                 if hr < HR_TARGET and any(a[0].endswith('pending-promote') for a, _ in drained):
                     self.mark_tried()  # a queued pending-promote just ran: that was the slow path

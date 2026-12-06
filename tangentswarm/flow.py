@@ -574,6 +574,7 @@ class Flow:
         self.blocked = {}  # {n: why}: why Ready PR n cannot move up now (tangentswarm #146: the stall notice)
         self.stuck = set()  # PRs this Flow moved to In Progress for a stuck worker (tangentswarm #207)
         self._tested = {}  # {(n, tip): why or None}: the tip tests, once per pass
+        self.smoke = None  # tangentswarm #209: the pre-staging smoke test (default prestaging.Smoke())
         from .conflictmap import ConflictMap
         self.cmap = ConflictMap()  # merge-tree answers per SHA pair
         self.g = g if g is not None else runpy.run_path(str(BIN / 'hr-gate'), run_name='swarm_flow')
@@ -718,9 +719,8 @@ class Flow:
                                                                   f"swarm-flow, pre-merged tip {tip}.")
             if merged is None:
                 return None, f"pre-merged tip {tip[:8]} has a conflict marker"
-            if not self.dry:
-                git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{merged}:refs/heads/{WORK}')
-                self.pushed_work(merged, f"#{n}")
+            if not self.dry and not self.push_work(scratch, merged, f"#{n}"):
+                return None, self.push_refused
             return merged, None
         if git(scratch, 'merge-base', '--is-ancestor', tip, work, check=False).returncode == 0:
             return work, 'already in work'
@@ -729,10 +729,31 @@ class Flow:
                                                   f"swarm-flow, tip {tip}.", why=why)
         if merged is None:
             return None, f"{label} {tip[:8]} does not merge cleanly into {WORK} {work[:8]}: {why[0]}"
-        if not self.dry:
-            git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{merged}:refs/heads/{WORK}')
-            self.pushed_work(merged, f"#{n}")
+        if not self.dry and not self.push_work(scratch, merged, f"#{n}"):
+            return None, self.push_refused
         return merged, None
+
+    push_refused = None  # why the last push_work refused
+
+    def push_work(self, scratch, sha, what):
+        """The one push to origin work. tangentswarm #209: while pre-staging is on, only a tree
+        that passed the pre-staging smoke test is pushed (prestaging.Smoke, kept per tree, so
+        a tree that swarm-prestaging tested is not built again). True when pushed."""
+        from . import prestaging
+        if prestaging.enabled():
+            tree = git(scratch, 'rev-parse', f'{sha}^{{tree}}').stdout.strip()
+            ok, why = (self.smoke or prestaging.Smoke())(scratch, sha, tree)
+            if not ok:
+                self.push_refused = (f"{WORK} NOT pushed: the pre-staging smoke test "
+                                     f"{'failed' if ok is False else 'did not run'} on {sha[:8]}: {why}")
+                self.note(self.push_refused)
+                log('prestaging\t' + self.push_refused)
+                if ok is False and not self.dry:  # swarm-prestaging finds the PR that breaks it and sends it back
+                    self.note(prestaging.kick(f"smoke test failed on {sha[:8]} ({what})") or '')
+                return False
+        git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{sha}:refs/heads/{WORK}')
+        self.pushed_work(sha, what)
+        return True
 
     def pushed_work(self, sha, what):
         """tangentswarm #136: after a push to work, start the staging deploy now (no timer wait).
@@ -824,9 +845,9 @@ class Flow:
                                f"\n\nswarm-flow batch, future main {fm[0]}.")
         if tip is None:
             return []
-        if not self.dry:
-            git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{tip}:refs/heads/{WORK}')
-            self.pushed_work(tip, ', '.join(f"#{p['number']}" for p in batch))
+        if not self.dry and not self.push_work(scratch, tip, ', '.join(f"#{p['number']}" for p in batch)):
+            self.note(f"{', '.join('#' + str(p['number']) for p in batch)} NOT pulled: {self.push_refused}")
+            return []
         self.last_work = tip
         recs = [pull_record(p, tip=tips[p['number']], work=tip, started=self.now(), pre_merged=True) for p in batch]
         if self.dry:

@@ -1,0 +1,399 @@
+"""tangentswarm #209 (carries #121): pre-staging is built and smoke tested in its own checkout
+and port, and only a passed tree is redeployed to staging. No network: git runs on local
+repos only, and the build, the server and the HTTP reads are fakes."""
+import subprocess
+
+import pytest
+
+from tangentswarm import board, flow, prestaging, stagingdeploy
+
+RD, ST, HR = board.READY, board.STAGING, board.HUMAN_REVIEW
+
+
+def run(cwd, *a):
+    return subprocess.run(['git', *a], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+class Scratch:
+    def __init__(self, path, main):
+        self.dir, self.main = str(path), main
+
+    def ensure_main(self):
+        return self.main
+
+    def ensure(self, *a):
+        pass
+
+
+@pytest.fixture
+def world(tmp_path):
+    w = tmp_path / 'w'
+    w.mkdir()
+    run(w, 'init', '-q', '-b', 'main')
+    run(w, 'config', 'user.email', 't@example.com')
+    run(w, 'config', 'user.name', 't')
+    (w / 'a.txt').write_text('1\n')
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', 'base')
+    main = run(w, 'rev-parse', 'HEAD')
+
+    def branch(name, path, text, base=main):
+        run(w, 'checkout', '-q', '-b', name, base)
+        (w / path).write_text(text)
+        run(w, 'add', '.')
+        run(w, 'commit', '-qm', name)
+        return run(w, 'rev-parse', 'HEAD')
+    h = dict(main=main, hr=branch('hr', 'b.txt', 'hr\n'), rd=branch('rd', 'r.txt', 'rd\n'),
+             cand=branch('cand', 'c.txt', 'cand\n'), clash=branch('clash', 'b.txt', 'clash\n'),
+             marker=branch('marker', 'm.txt', '<<<<<<< HEAD\nx\n>>>>>>> other\n'))
+    run(w, 'checkout', '-q', 'main')
+    origin = tmp_path / 'origin.git'
+    run(tmp_path, 'init', '-q', '--bare', str(origin))
+    run(w, 'push', '-q', str(origin), f"{main}:refs/heads/work", f"{main}:refs/heads/main")
+    return w, Scratch(w / '.git', main), h, origin
+
+
+def card(n, col, head, **kw):
+    return dict(dict(number=n, state='OPEN', draft=False, branch=f'b{n}', head=head, title='t', col=col,
+                     item=f'I{n}', labels=[], own_labels=[]), **kw)
+
+
+def make_flow(world):
+    w, s, h, origin = world
+    g = {'origin_url': lambda: str(origin), 'merge_tree_clean': lambda d, a, b: True}
+    f = flow.Flow(out=lambda line: None, g=g, now=lambda: 10_000)
+    f.give_worker = lambda n, text, priority=False: (0, 'sent to its Claude')
+    f.failed = []
+    f.fail = lambda p, reason, relay=None, text=None: f.failed.append((p['number'], reason, relay)) or True
+    return f
+
+
+def remote(origin, ref):
+    out = subprocess.run(['git', 'ls-remote', str(origin), f'refs/heads/{ref}'], capture_output=True, text=True).stdout
+    return out.split()[0] if out else None
+
+
+def files(w, sha):
+    return sorted(run(w, 'ls-tree', '--name-only', sha).split())
+
+
+# --- 1. the queue and the merge chain ----------------------------------------------
+
+def test_the_queue_is_human_review_then_open_ready_then_one_staging_candidate():
+    cols = {HR: [card(5, HR, 'a'), card(2, HR, 'b')],
+            RD: [card(9, RD, 'c'), card(4, RD, 'd', draft=True), card(3, RD, 'e', state='MERGED')],
+            ST: [card(8, ST, 'f'), card(7, ST, 'g')]}
+    base, cand = prestaging.queue(cols)
+    assert [p['number'] for p in base] == [2, 5, 9]
+    assert cand['number'] == 7  # only the first Staging PR in the pick order
+    assert prestaging.queue({HR: [], RD: []}) == ([], None)
+
+
+def test_compose_merges_main_human_review_ready_and_the_candidate_in_that_order(world):
+    w, s, h, origin = world
+    f = make_flow(world)
+    prs = [card(1, HR, h['hr']), card(2, RD, h['rd']), card(3, ST, h['cand'])]
+    c = prestaging.compose(f, s, h['main'], prs)
+    assert [p['number'] for p, _, _ in c.merged] == [1, 2, 3] and c.left == []
+    assert files(w, c.tip) == ['a.txt', 'b.txt', 'c.txt', 'r.txt']
+    assert files(w, c.prefix(1)) == ['a.txt', 'b.txt'] and c.prefix(0) == h['main']
+    # each step is a merge onto the one before it (the chain), first parent first
+    assert run(w, 'rev-parse', f'{c.tip}^1') == c.prefix(2)
+
+
+def test_a_candidate_that_conflicts_gets_a_vn_from_the_merged_state_and_is_never_half_merged(world):
+    """Rule 4: #3 conflicts with Human Review #1 in b.txt. b3-v1 = main + #1 + #2 is pushed for
+    its worker; #3 is left out of pre-staging; its own branch is never touched."""
+    w, s, h, origin = world
+    f = make_flow(world)
+    prs = [card(1, HR, h['hr']), card(2, RD, h['rd']), card(3, ST, h['clash'])]
+    c = prestaging.compose(f, s, h['main'], prs)
+    assert [p['number'] for p, _, _ in c.merged] == [1, 2]
+    assert [p['number'] for p, _ in c.left] == [3] and 'b3-v1' in c.left[0][1]
+    assert remote(origin, 'b3-v1') == c.tip  # the -vN holds the merged state for the worker
+    assert remote(origin, 'b3') is None
+    assert run(w, 'show', f'{c.tip}:b.txt') == 'hr'  # no conflict marker, no half merge
+    assert flow.load_premerge()['3']['status'] == 'conflict'
+
+
+def test_the_resolved_vn_goes_through_the_loop_again(world):
+    w, s, h, origin = world
+    f = make_flow(world)
+    prs = [card(1, HR, h['hr']), card(3, ST, h['clash'])]
+    prestaging.compose(f, s, h['main'], prs)
+    run(w, 'fetch', '-q', str(origin), '+refs/heads/b3-v1:refs/heads/b3-v1')
+    run(w, 'checkout', '-q', 'b3-v1')
+    subprocess.run(['git', 'merge', '-q', '--no-edit', h['clash']], cwd=w, capture_output=True)
+    (w / 'b.txt').write_text('hr\nclash\n')
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', 'resolve')
+    run(w, 'push', '-q', str(origin), 'b3-v1:refs/heads/b3-v1')
+    tip = run(w, 'rev-parse', 'HEAD')
+    c = prestaging.compose(make_flow(world), s, h['main'], prs)
+    assert [p['number'] for p, _, _ in c.merged] == [1, 3] and c.merged[1][1] == tip
+    assert run(w, 'show', f'{c.tip}:b.txt') == 'hr\nclash'
+
+
+def test_a_human_review_pr_that_conflicts_with_the_new_main_gets_its_vn(world):
+    """Rule 5: after a merge to main a Human Review PR that no longer merges cleanly is
+    updated as a -vN; pre-staging leaves it out until its worker resolves it."""
+    w, s, h, origin = world
+    f = make_flow(world)
+    c = prestaging.compose(f, s, h['clash'], [card(1, HR, h['hr']), card(2, RD, h['rd'])])
+    assert [p['number'] for p, _ in c.left] == [1] and remote(origin, 'b1-v1') == h['clash']
+    assert [p['number'] for p, _, _ in c.merged] == [2]
+
+
+def test_compose_refuses_a_conflict_marker(world):
+    w, s, h, origin = world
+    f = make_flow(world)
+    c = prestaging.compose(f, s, h['main'], [card(1, HR, h['hr']), card(4, ST, h['marker'])])
+    assert [p['number'] for p, _, _ in c.merged] == [1]
+    assert [p['number'] for p, _ in c.left] == [4]
+    assert 'm.txt' not in files(w, c.tip)
+
+
+# --- 2. the smoke test ---------------------------------------------------------------
+
+class FakeProc:
+    def __init__(self, rc=None):
+        self.pid, self.returncode, self.stopped = 999999, rc, False
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+def smoke_with(tmp_path, statuses=None, build_rc=0, proc_rc=None, load=0.5):
+    calls = dict(build=0, start=[])
+
+    def fake_run(cmd, cwd=None, env=None, timeout=None):
+        if cmd == prestaging.BUILD:
+            calls['build'] += 1
+            return build_rc, 'vite: error' if build_rc else 'built'
+        return 0, ''
+
+    def fake_popen(cmd, **kw):
+        calls['start'].append((cmd, kw['env']))
+        return FakeProc(proc_rc)
+
+    def get(url):  # nothing answers before the start
+        return (statuses or {}).get(url.split(':7001', 1)[1], 0) if calls['start'] else 0
+    t = [0.0]
+
+    def clock():
+        t[0] += 1
+        return t[0]
+    sm = prestaging.Smoke(path=str(tmp_path), port=7001, run=fake_run, popen=fake_popen,
+                          get=get,
+                          sleep=lambda s: None, clock=clock, load=lambda: load)
+    sm.checkout = lambda scratch, sha: None
+    return sm, calls
+
+
+def test_the_smoke_test_builds_starts_on_its_own_port_and_checks_the_main_pages_and_login(tmp_path, monkeypatch):
+    monkeypatch.setattr(prestaging, 'stop', lambda proc: None)
+    sm, calls = smoke_with(tmp_path, {'/': 302, '/login': 200})
+    assert sm(None, 'sha', 'tree1') == (True, 'passed')
+    assert calls['build'] == 1 and calls['start'][0][0].endswith('--port 7001')
+    env = calls['start'][0][1]
+    assert env['FS_ROOT'].startswith(str(prestaging.DATA))  # throwaway data, never staging or prod
+    assert sm(None, 'sha2', 'tree1') == (True, 'passed before')  # kept per tree: no second build
+    assert calls['build'] == 1
+
+
+@pytest.mark.parametrize('statuses,build_rc,proc_rc,want', [
+    ({'/': 302, '/login': 200}, 2, None, 'build failed'),
+    ({'/': 302, '/login': 500}, 0, None, 'GET /login -> 500 (want 200)'),
+    ({'/': 404, '/login': 200}, 0, None, 'GET / -> 404'),
+    ({}, 0, None, 'GET /: no answer'),
+    ({}, 0, 1, 'the server exited'),
+])
+def test_a_smoke_failure_is_kept_with_its_reason(tmp_path, monkeypatch, statuses, build_rc, proc_rc, want):
+    monkeypatch.setattr(prestaging, 'stop', lambda proc: None)
+    sm, _ = smoke_with(tmp_path, statuses, build_rc, proc_rc)
+    ok, why = sm(None, 'sha', 'treeX')
+    assert ok is False and want in why
+    assert prestaging.smoked('treeX')['ok'] is False
+
+
+def test_a_busy_port_is_never_a_pass(tmp_path, monkeypatch):
+    monkeypatch.setattr(prestaging, 'stop', lambda proc: None)
+    sm, calls = smoke_with(tmp_path, {'/': 302, '/login': 200})
+    sm.get = lambda url: 200  # another server already answers on the port
+    ok, why = sm(None, 'sha', 'treeP')
+    assert ok is False and 'busy' in why and calls['start'] == []
+
+
+def test_a_failure_is_kept_for_a_while_and_a_pass_for_good():
+    prestaging.keep_smoke('f', False, 'build failed', now=1000)
+    prestaging.keep_smoke('p', True, None, now=1000)
+    assert prestaging.smoked('f', now=1000 + prestaging.FAIL_TTL)['ok'] is False
+    assert prestaging.smoked('f', now=1001 + prestaging.FAIL_TTL) is None
+    assert prestaging.smoked('p', now=10 ** 9)['ok'] is True
+
+
+def test_no_build_while_tcode_is_loaded_and_nothing_is_kept(tmp_path):
+    sm, calls = smoke_with(tmp_path, load=prestaging.MAX_LOAD + 1)
+    ok, why = sm(None, 'sha', 'treeL')
+    assert ok is None and 'load' in why and calls['build'] == 0 and prestaging.smoked('treeL') is None
+
+
+def test_checkout_puts_the_composed_commit_in_the_prestaging_checkout(world, tmp_path):
+    w, s, h, origin = world
+    c = prestaging.compose(make_flow(world), s, h['main'], [card(1, HR, h['hr']), card(2, RD, h['rd'])])
+    pre = tmp_path / 'pre'
+    run(tmp_path, 'clone', '-q', str(w), str(pre))
+    (pre / 'stray.txt').write_text('x')
+    sm = prestaging.Smoke(path=str(pre), run=lambda argv, cwd=None, env=None, timeout=None:
+                          (lambda r: (r.returncode, r.stdout + r.stderr))(
+                              subprocess.run(argv, cwd=cwd, capture_output=True, text=True)))
+    assert sm.checkout(s, c.tip) is None
+    assert run(pre, 'rev-parse', 'HEAD') == c.tip
+    assert not (pre / 'stray.txt').exists() and (pre / 'r.txt').exists()
+    assert 'no pre-staging checkout' in prestaging.Smoke(path=str(tmp_path / 'none')).checkout(s, c.tip)
+
+
+# --- 3. the run: drop a breaking PR, publish only a passed tree, confirm -----------------
+
+class TreeSmoke:
+    """Fails every tree that holds a file named in bad."""
+    def __init__(self, w, bad):
+        self.w, self.bad, self.seen = w, set(bad), []
+
+    def __call__(self, scratch, sha, tree):
+        self.seen.append(sha)
+        names = set(files(self.w, sha))
+        hit = names & self.bad
+        return (False, f"GET /login -> 500 ({', '.join(sorted(hit))})") if hit else (True, 'passed')
+
+
+def cols_for(h):
+    return {HR: [card(1, HR, h['hr'])], RD: [card(2, RD, h['rd'])], ST: [card(3, ST, h['cand'])]}
+
+
+def test_a_candidate_that_breaks_the_smoke_test_never_reaches_staging(world, monkeypatch):
+    """Rule 2: #3 breaks the smoke test. It goes to In Progress with the failure, pre-staging
+    is built again without it, and only that passed tree is pushed to work."""
+    w, s, h, origin = world
+    f = make_flow(world)
+    sm = TreeSmoke(w, {'c.txt'})
+    f.smoke = sm
+    served = []
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, served.append(sha) or sha))
+    last = prestaging.Prestaging(f, smoke=sm, out=lambda l: None).run(cols_for(h), s)
+    assert last['result'] == 'deployed' and last['rejected'] == [3]
+    assert [n for n, _, _ in f.failed] == [3] and 'GET /login -> 500' in f.failed[0][1]
+    work = remote(origin, 'work')
+    assert files(w, work) == ['a.txt', 'b.txt', 'r.txt'] and served == [work]
+    assert run(w, 'merge-base', '--is-ancestor', h['main'], work) == ''  # a fast-forward of work
+    assert stagingdeploy.STARTED  # the push started the staging redeploy
+
+
+def test_a_breaking_human_review_pr_is_found_and_dropped(world, monkeypatch):
+    w, s, h, origin = world
+    f = make_flow(world)
+    sm = TreeSmoke(w, {'b.txt'})
+    f.smoke = sm
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    last = prestaging.Prestaging(f, smoke=sm, out=lambda l: None).run(cols_for(h), s)
+    assert last['result'] == 'deployed' and last['rejected'] == [1]
+    assert files(w, remote(origin, 'work')) == ['a.txt', 'c.txt', 'r.txt']
+
+
+def test_when_main_alone_fails_nothing_is_deployed_and_staging_keeps_serving(world, monkeypatch):
+    w, s, h, origin = world
+    f = make_flow(world)
+    sm = TreeSmoke(w, {'a.txt'})
+    monkeypatch.setattr(prestaging, 'confirm', lambda *a, **k: pytest.fail('no deploy'))
+    last = prestaging.Prestaging(f, smoke=sm, out=lambda l: None).run(cols_for(h), s)
+    assert last['result'] == 'not-deployed' and 'alone fails the smoke test' in last['why']
+    assert f.failed == [] and remote(origin, 'work') == h['main'] and not stagingdeploy.STARTED
+
+
+def test_a_run_with_no_change_pushes_nothing(world, monkeypatch):
+    w, s, h, origin = world
+    f = make_flow(world)
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    last = prestaging.Prestaging(f, smoke=lambda *a: (True, 'passed'), out=lambda l: None).run({}, s)
+    assert last['result'] == 'deployed' and last['work'] == h['main'] and not stagingdeploy.STARTED
+
+
+def test_the_dry_run_composes_and_changes_nothing(world):
+    w, s, h, origin = world
+    f = make_flow(world)
+    last = prestaging.Prestaging(f, smoke=lambda *a: pytest.fail('no build'), out=lambda l: None,
+                                 dry_run=True).run(cols_for(h), s)
+    assert last['result'] == 'dry-run' and last['prs'] == '#1, #2, #3' and remote(origin, 'work') == h['main']
+
+
+def test_confirm_reads_the_served_deploy_sha_until_it_is_the_pushed_commit():
+    reads = iter(['old', 'old', 'new'])
+    t = [0]
+
+    def clock():
+        t[0] += 10
+        return t[0]
+    assert prestaging.confirm('new', lambda: next(reads), wait=100, sleep=lambda s: None, clock=clock) == (True, 'new')
+    assert prestaging.confirm('new', lambda: 'old', wait=30, sleep=lambda s: None, clock=clock) == (False, 'old')
+
+
+# --- the one push to work ---------------------------------------------------------------
+
+def test_while_prestaging_is_on_no_untested_tree_is_pushed_to_work(world, monkeypatch):
+    """Flow.push_work is the only push to work: a failed smoke test refuses it and kicks a run
+    that finds the PR to drop."""
+    w, s, h, origin = world
+    monkeypatch.setenv('SWARM_PRESTAGING', '1')
+    f = make_flow(world)
+    f.smoke = lambda scratch, sha, tree: (False, 'build failed (rc=2)')
+    merged, why = f.merge_into_work(s, 2, h['rd'], 'b2')
+    assert merged is None and 'smoke test failed' in why
+    assert remote(origin, 'work') == h['main'] and prestaging.KICKED
+    f.smoke = lambda scratch, sha, tree: (True, 'passed')
+    merged, why = f.merge_into_work(s, 2, h['rd'], 'b2')
+    assert merged and remote(origin, 'work') == merged
+
+
+def test_while_prestaging_is_off_the_push_is_as_before(world):
+    w, s, h, origin = world
+    f = make_flow(world)
+    f.smoke = lambda *a: pytest.fail('no smoke test while off')
+    merged, why = f.merge_into_work(s, 2, h['rd'], 'b2')
+    assert merged and remote(origin, 'work') == merged and not prestaging.KICKED
+
+
+# --- 5. stay current ----------------------------------------------------------------------
+
+def test_a_merge_to_main_kicks_a_prestaging_run(monkeypatch):
+    from tangentswarm import promoted
+    p = promoted.Promoter.__new__(promoted.Promoter)
+    p.dry, p.last_main = False, None
+    monkeypatch.setenv('SWARM_PRESTAGING', '1')
+    assert p.prestaging_kick('a' * 40) is None  # the first look is not a merge
+    p.last_main = 'b' * 40
+    assert 'kicked' in p.prestaging_kick('a' * 40) and prestaging.KICKED == ['main moved to aaaaaaaa']
+    monkeypatch.setenv('SWARM_PRESTAGING', '0')
+    assert p.prestaging_kick('c' * 40) is None and len(prestaging.KICKED) == 1
+
+
+def test_kick_starts_its_own_transient_unit(monkeypatch):
+    monkeypatch.setenv('SWARM_PRESTAGING', '1')
+    seen = []
+
+    class R:
+        returncode, stdout, stderr = 0, '', ''
+    note = prestaging.REAL_KICK('main moved', run=lambda argv, **kw: seen.append(argv) or R())
+    assert 'started' in note and seen[0][:2] == ['systemd-run', '--user']
+    assert seen[0][-2:] == ['tangentswarm.prestaging', 'run']
+    monkeypatch.setenv('SWARM_PRESTAGING', '0')
+    assert prestaging.REAL_KICK('x', run=lambda *a, **k: pytest.fail('off')) is None
+
+
+def test_page_problem_rules():
+    assert prestaging.page_problem('/', 302) is None
+    assert prestaging.page_problem('/login=200', 200) is None
+    assert prestaging.page_problem('/login=200', 302) == 'GET /login -> 302 (want 200)'
+    assert prestaging.page_problem('/', 0) == 'GET /: no answer'
