@@ -72,6 +72,7 @@ LOCK = STATE.with_name('prestaging.lock')
 SMOKE_LOCK = STATE.with_name('prestaging-smoke.lock')  # the one checkout, build output and port
 PENDING = STATE.with_name('prestaging.pending')  # a run was asked for while one was going
 TIP_REF = 'refs/swarm-prestaging/tip'
+MAIN_REF = 'refs/swarm-prestaging/main'
 UNIT_PREFIX = 'prestaging-'
 KEEP = 50  # smoke results kept in STATE
 FAIL_TTL = int(os.environ.get('SWARM_PRESTAGING_FAIL_TTL', '1800'))  # s a failed result is kept (a pass stays)
@@ -422,6 +423,7 @@ class Prestaging:
         self.read = read or (lambda: read_served(site_sha_file(f.g)))
         self.wait = wait
         self.builds = 0
+        self.reread = None  # run(): the columns read again (the queue check at publish)
 
     def tree(self, scratch, sha):
         from . import flow
@@ -453,15 +455,49 @@ class Prestaging:
                 "staging. Fix the root cause, push, and report the head commit and test counts.")
         self.f.fail(p, reason, relay='smoke', text=text)
 
-    def run(self, cols, scratch):
-        """One rebuild: compose, smoke test, drop a breaking PR and rebuild, publish, confirm.
-        Returns a dict for STATE['last']."""
+    def main_now(self, scratch):
+        """origin main now (a fetch into the scratch repo; no 60 s cache)."""
+        from . import flow
+        flow.git(scratch, 'fetch', '--no-tags', '--quiet', self.f.g['origin_url'](), f'+refs/heads/main:{MAIN_REF}')
+        return flow.git(scratch, 'rev-parse', MAIN_REF).stdout.strip()
+
+    @staticmethod
+    def tokens(prs):
+        return [f"#{p['number']}@{p['head']}" for p in prs]
+
+    def snapshot(self, scratch, cols):
+        """(main, the queue, origin work) that a composition is built from."""
         base, cand = queue(cols, board.active_fast_track())
-        scratch.ensure_main()
-        main = self.f.sha_of(scratch, scratch.main)
         prs = base + ([cand] if cand else [])
-        skip, rejected = set(), []
+        return dict(main=self.main_now(scratch), queue=self.tokens(prs), work=self.f.fetch_work(scratch)), prs
+
+    def run(self, cols, scratch, reread=None, max_stale=3):
+        """Rebuild, smoke test, publish. Codex on PR #229: the publish checks under the gate
+        lock that main, the queue and origin work are still those of the snapshot; when one
+        moved (a pull pushed work meanwhile) it does not publish the old tree over it: the
+        run reads the columns again (reread) and builds again. Returns a dict for STATE['last']."""
+        reread = reread or (lambda: cols)
+        self.reread = reread
+        rejected, stale = [], 0
         while True:
+            snap, prs = self.snapshot(scratch, cols)
+            last = self.build(scratch, snap, prs, rejected)
+            if last.get('result') != 'stale':
+                return dict(last, rejected=rejected)
+            stale += 1
+            self.out(f"the snapshot is stale ({last['why']}): build again")
+            if stale >= max_stale:
+                mark_pending()  # the next run tries again
+                return dict(last, result='not-deployed', rejected=rejected)
+            cols = reread()
+
+    def build(self, scratch, snap, prs, rejected):
+        """Compose, smoke test, drop a breaking PR and compose again, publish."""
+        main, skip = snap['main'], set(rejected)
+        while True:
+            # Codex on PR #229: a pre-merge kept for this pass may carry a PR dropped since
+            # (a -vN built on it): look at each PR again on the new base
+            self.f._premerged, self.f._fm = {}, {}
             c = compose(self.f, scratch, main, prs, skip)
             for p, why in c.left:
                 self.out(f"left out #{p['number']}: {why}")
@@ -484,14 +520,32 @@ class Prestaging:
             self.reject(p, why)
             skip.add(p['number'])
             rejected.append(p['number'])
-        return dict(self.publish(scratch, c), rejected=rejected)
+        return self.publish(scratch, c, snap, prs)
 
-    def publish(self, scratch, c):
+    def moved(self, scratch, snap, prs):
+        """Why the snapshot is stale now, or None (read under the gate lock)."""
+        now = dict(main=self.main_now(scratch), work=self.f.fetch_work(scratch))
+        for k in ('main', 'work'):
+            if now[k] != snap[k]:
+                return f"origin {k} moved {snap[k][:8]} -> {now[k][:8]}"
+        reread = getattr(self, 'reread', None)
+        if reread is not None:
+            base, cand = queue(reread(), board.active_fast_track())
+            q = self.tokens(base + ([cand] if cand else []))
+            if q != snap['queue']:
+                return f"the queue changed ({' '.join(t.split('@')[0] for t in q) or 'empty'})"
+        return None
+
+    def publish(self, scratch, c, snap, prs):
         """Push a work commit with the tree of c.tip (a fast-forward) and confirm the served
-        .deploy-sha. The push goes through Flow.push_work under the gate lock."""
+        .deploy-sha. The push goes through Flow.push_work under the gate lock, and only while
+        main and origin work are still those of the snapshot (moved)."""
         from . import flow
         with gatelock.gate_lock('swarm-prestaging publish'):
-            work = self.f.fetch_work(scratch)
+            why = self.moved(scratch, snap, prs)
+            if why:
+                return dict(result='stale', tip=c.tip, why=why)
+            work = snap['work']
             if self.tree(scratch, work) == self.tree(scratch, c.tip):
                 sha = work
                 self.out(f"{flow.WORK} {work[:8]} already has this tree: no push")
@@ -546,7 +600,7 @@ def _one_run(dry_run, out):
     f = flow.Flow(dry_run=dry_run, out=out)
     _, cols = f.columns()
     with f.g['ScratchRepo']() as scratch:
-        last = Prestaging(f, out=out, dry_run=dry_run).run(cols, scratch)
+        last = Prestaging(f, out=out, dry_run=dry_run).run(cols, scratch, reread=lambda: f.columns()[1])
     for line in f.did + f.notes:
         out(line)
     if not dry_run:

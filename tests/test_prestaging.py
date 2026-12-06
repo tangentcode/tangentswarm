@@ -490,3 +490,110 @@ def test_a_detached_unit_never_inherits_a_lock_held_marker(monkeypatch):
         assert '--setenv=SWARM_OTHER=kept' in sets
         assert not any(gatelock.HELD_ENV in a or gatelock.OLD_HELD_ENV in a for a in sets)
     assert len(seen) == 2
+
+
+# --- Codex on PR #229, round 2 ------------------------------------------------------------
+
+def push_file(w, origin, ref, name, text):
+    """Another flow pushes a commit to origin ref (on top of it)."""
+    run(w, 'fetch', '-q', str(origin), f'+refs/heads/{ref}:refs/heads/x-{ref}')
+    run(w, 'checkout', '-q', f'x-{ref}')
+    (w / name).write_text(text)
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', f'other {name}')
+    run(w, 'push', '-q', str(origin), f'HEAD:refs/heads/{ref}')
+    sha = run(w, 'rev-parse', 'HEAD')
+    run(w, 'checkout', '-q', 'main')
+    return sha
+
+
+def test_a_pull_pushed_during_the_smoke_test_is_never_overwritten(world, monkeypatch):
+    """Finding 1: while pre-staging tests its snapshot, a pull pushes #6 into work. The publish
+    sees that work moved, does not push the old tree over it, reads the columns again and
+    builds again: work keeps #6."""
+    w, s, h, origin = world
+    f = make_flow(world)
+    cols = cols_for(h)
+    p6 = branch_off(w, 'p6', 'p6.txt')
+    pushed = []
+
+    def smoke(scratch, sha, tree):
+        if not pushed:  # the concurrent pull, during the first smoke test
+            run(w, 'push', '-q', str(origin), f'{p6}:refs/heads/x6')
+            pushed.append(push_file(w, origin, 'work', 'p6.txt', 'p6\n'))
+            cols[RD] = cols[RD] + [card(6, RD, p6)]
+        return True, 'passed'
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    out = []
+    last = prestaging.Prestaging(f, smoke=smoke, out=out.append).run(cols, s, reread=lambda: cols)
+    assert last['result'] == 'deployed'
+    assert any('stale' in l and 'origin work moved' in l for l in out)
+    work = remote(origin, 'work')
+    assert 'p6.txt' in files(w, work) and run(w, 'merge-base', '--is-ancestor', pushed[0], work) == ''
+
+
+def test_a_queue_change_during_the_smoke_test_builds_again(world, monkeypatch):
+    w, s, h, origin = world
+    f = make_flow(world)
+    cols = {HR: [card(1, HR, h['hr'])]}
+    seen = []
+
+    def reread():
+        seen.append(1)
+        return {HR: [card(1, HR, h['hr'])], RD: [card(2, RD, h['rd'])]}
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    out = []
+    last = prestaging.Prestaging(f, smoke=lambda *a: (True, 'passed'), out=out.append).run(cols, s, reread=reread)
+    assert last['result'] == 'deployed' and any('the queue changed' in l for l in out)
+    assert files(w, remote(origin, 'work')) == ['a.txt', 'b.txt', 'r.txt']
+
+
+def test_a_stale_snapshot_that_keeps_moving_is_not_published_and_stays_pending(world, monkeypatch):
+    w, s, h, origin = world
+    f = make_flow(world)
+    n = [0]
+
+    def smoke(scratch, sha, tree):
+        n[0] += 1
+        push_file(w, origin, 'work', f'o{n[0]}.txt', 'o\n')
+        return True, 'passed'
+    monkeypatch.setattr(prestaging, 'confirm', lambda *a, **k: pytest.fail('no publish'))
+    last = prestaging.Prestaging(f, smoke=smoke, out=lambda l: None).run(cols_for(h), s)
+    assert last['result'] == 'not-deployed' and 'moved' in last['why'] and prestaging.PENDING.exists()
+    assert 'c.txt' not in files(w, remote(origin, 'work'))  # the other pushes were never replaced
+
+
+def branch_off(w, name, path):
+    run(w, 'checkout', '-q', '-b', name, run(w, 'rev-parse', 'main'))
+    (w / path).write_text(name + '\n')
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', name)
+    sha = run(w, 'rev-parse', 'HEAD')
+    run(w, 'checkout', '-q', 'main')
+    return sha
+
+
+def test_a_resolved_vn_built_on_a_rejected_pr_is_not_reused(world, monkeypatch):
+    """Finding 2: #3's resolved b3-v1 is built on #1 + #2. #2 breaks the smoke test and is
+    rejected. The next composition looks at #3 again on the new base (main + #1): its cached
+    tip would carry #2 back in, so #3 gets b3-v2 and is left out; only #2 is rejected."""
+    w, s, h, origin = world
+    prs = [card(1, HR, h['hr']), card(2, RD, h['rd']), card(3, ST, h['clash'])]
+    prestaging.compose(make_flow(world), s, h['main'], prs)
+    run(w, 'fetch', '-q', str(origin), '+refs/heads/b3-v1:refs/heads/b3-v1')
+    run(w, 'checkout', '-q', 'b3-v1')
+    subprocess.run(['git', 'merge', '-q', '--no-edit', h['clash']], cwd=w, capture_output=True)
+    (w / 'b.txt').write_text('hr\nclash\n')
+    run(w, 'add', '.')
+    run(w, 'commit', '-qm', 'resolve')
+    run(w, 'push', '-q', str(origin), 'b3-v1:refs/heads/b3-v1')
+    run(w, 'checkout', '-q', 'main')
+    f = make_flow(world)
+    sm = TreeSmoke(w, {'r.txt'})
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    cols = {HR: [prs[0]], RD: [prs[1]], ST: [prs[2]]}
+    last = prestaging.Prestaging(f, smoke=sm, out=lambda l: None).run(cols, s)
+    assert last['result'] == 'deployed' and last['rejected'] == [2]
+    assert [n for n, _, _ in f.failed] == [2]
+    assert files(w, remote(origin, 'work')) == ['a.txt', 'b.txt']
+    assert remote(origin, 'b3-v2')  # a new -vN on main + #1 for its worker
