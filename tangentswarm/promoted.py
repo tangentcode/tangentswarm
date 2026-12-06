@@ -113,9 +113,36 @@ def _tell_stall(text, key, pr):
     return stall.send(text, key, pr=pr, kind='fast-track-stall')[0]
 
 
-def read_columns(gql, ft_state=None, max_age=None, stale_ok=True, tell=None):
+_TELLER = {'thread': None}
+
+
+def tell_stalls(tell=None, ft_state=None, start=None):
+    """tangentswarm #201, Codex on PR #224: send the queued fast-track stall notices in their own
+    thread, so a slow or failing webhook never delays a refill or holds the serial lock. At most
+    one sender runs; a notice that was not delivered stays queued for the next call. Returns the
+    thread, or None when one is still running or nothing is queued."""
+    import threading
+    t = _TELLER['thread']
+    if t is not None and t.is_alive():
+        return None
+    if not board._ft_load(ft_state or board.FT_STATE).get('untold'):
+        return None
+
+    def work():
+        try:
+            for text in board.ft_tell(tell or _tell_stall, ft_state):
+                say(f"fast-track stall told: {text}")
+        except Exception as e:
+            say(f"fast-track stall notice not sent: {type(e).__name__}: {e}")
+    t = (start or threading.Thread)(target=work, name='ft-stall-tell', daemon=True)
+    _TELLER['thread'] = t
+    t.start()
+    return t
+
+
+def read_columns(gql, ft_state=None, max_age=None, stale_ok=True):
     """Columns as read_board, and keep the ONE active fast-track ticket current (board.FT_STATE).
-    tell(text, key, pr) -> bool sends a fast-track stall notice (default: stall.send)."""
+    A fast-track stall notice is only queued here; tell_stalls sends it (tangentswarm #201)."""
     cols, ft = read_board(gql, max_age, stale_ok)
     try:  # the Ready entry time, for the Ready -> Human Review wait in the move log
         from . import moves
@@ -126,8 +153,6 @@ def read_columns(gql, ft_state=None, max_age=None, stale_ok=True, tell=None):
         act, prev = board.update_active(ft, ft_state)
         if act != prev:
             say(f"active fast-track: {'#' + str(act) if act else 'none'} (was {'#' + str(prev) if prev else 'none'})")
-        for text in board.ft_tell(tell or _tell_stall, ft_state):  # tangentswarm #201
-            say(f"fast-track stall told: {text}")
     except OSError as e:
         say(f"fast-track state not saved: {e}")
     return cols
@@ -842,6 +867,8 @@ def run(p, poll=POLL, retry=RETRY, sleep=time.sleep):
             say(f"error: {type(e).__name__}: {e}")
             limited = limit_pause(e)
             what = 'idle' if limited else 'busy'
+        if not getattr(p, 'dry', False):
+            tell_stalls()  # after the pass, outside the lock, in its own thread (tangentswarm #201)
         pause = limited or (retry if what == 'busy' else poll)
         for _ in range(pause):
             if wake['now'] and not limited:

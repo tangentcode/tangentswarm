@@ -4,6 +4,8 @@ by option id, never by name.
 The board renames columns (Pending is now shown as Staging). Option ids stay the same,
 so every reader maps a status value's optionId to the stable internal key below.
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -181,6 +183,19 @@ def _ft_load(path):
         return {}
 
 
+@contextlib.contextmanager
+def _ft_lock(path):
+    """One writer of the fast-track state at a time: the daemon pass, the notice sender
+    thread and other processes that read the columns (Codex on PR #224)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix('.lock'), 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def _ft_save(path, d):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix('.tmp')
@@ -209,6 +224,11 @@ def update_active(items, path=None, now=None):
     notice for Michal is queued in the state file ('untold'; ft_tell sends it)."""
     path = path or FT_STATE
     now = time.time() if now is None else now
+    with _ft_lock(path):
+        return _update_active(items, path, now)
+
+
+def _update_active(items, path, now):
     old = _ft_load(path)
     prev = active_fast_track(path)
     cands, prog = ft_candidates(items), ft_progress(items)
@@ -244,7 +264,8 @@ def update_active(items, path=None, now=None):
 
 def ft_tell(send, path=None):
     """Send each queued stall notice with send(text, key, pr) -> bool. A notice that was not
-    delivered stays queued for the next pass. Returns the texts sent."""
+    delivered stays queued for the next pass. Returns the texts sent. It may block on the
+    network: swarm-promoted runs it in its own thread (promoted.tell_stalls), never in a pass."""
     path = path or FT_STATE
     d = _ft_load(path)
     sent = []
@@ -256,9 +277,10 @@ def ft_tell(send, path=None):
         if ok:
             sent.append(n)
     if sent:
-        d = _ft_load(path)  # keep any notice queued meanwhile
-        d['untold'] = [n for n in d.get('untold') or [] if n not in sent]
-        _ft_save(path, d)
+        with _ft_lock(path):
+            d = _ft_load(path)  # keep any notice queued meanwhile
+            d['untold'] = [n for n in d.get('untold') or [] if n not in sent]
+            _ft_save(path, d)
     return [n['text'] for n in sent]
 
 

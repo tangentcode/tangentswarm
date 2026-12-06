@@ -144,18 +144,61 @@ def test_stall_send_uses_the_webhook_or_wakes_swarmbot(monkeypatch):
     assert not stall._load()  # send keeps no dedupe state of the cascade stall
 
 
-def test_read_columns_sends_the_notice_and_a_push_is_seen(tmp_path, monkeypatch):
+def test_read_columns_only_queues_and_a_push_is_seen(tmp_path):
+    """Codex on PR #224: reading the columns never sends a notice (it runs before a refill and
+    inside the serial lock); it only keeps the state. read_board passes each PR head."""
     from boardfake import answer
     p = tmp_path / 'ft.json'
     a = pr(646, board.AUTO_REVIEW, ['fast-track'], head='h1')
     b = pr(657, board.IN_PROGRESS, ['fast-track'])
     board.update_active([a, b], p, now=T0)
     board.update_active([a, b], p, now=T0 + STALL)
-    told = []
-    P.read_columns(lambda q, **v: answer([]), ft_state=p, tell=lambda text, key, n: told.append(n) or True)
-    assert told == [646] and state(p)['untold'] == []
+    P.read_columns(lambda q, **v: answer([]), ft_state=p)
+    assert len(state(p)['untold']) == 1
     item = {'id': 'I1', 'fieldValueByName': {'name': 'x', 'optionId': board.OPTION[board.AUTO_REVIEW]},
             'content': {'__typename': 'PullRequest', 'number': 1, 'state': 'OPEN', 'headRefOid': 'h9',
                         'repository': {'nameWithOwner': P.REPO}}}
     _, ft = P.read_board(lambda q, **v: answer([item]), max_age=0)
     assert ft[0]['head'] == 'h9'
+
+
+def test_tell_stalls_sends_in_its_own_thread_one_sender_at_a_time(tmp_path, monkeypatch):
+    import threading
+    p = tmp_path / 'ft.json'
+    a, b = pr(646, board.AUTO_REVIEW, ['fast-track']), pr(657, board.IN_PROGRESS, ['fast-track'])
+    board.update_active([a, b], p, now=T0)
+    assert P.tell_stalls(ft_state=p) is None  # nothing queued: no thread
+    board.update_active([a, b], p, now=T0 + STALL)
+    gate, told = threading.Event(), []
+
+    def slow(text, key, n):
+        gate.wait(5)
+        return told.append(n) or True
+    t = P.tell_stalls(tell=slow, ft_state=p)
+    assert t is not None and t.daemon
+    assert P.tell_stalls(tell=slow, ft_state=p) is None  # the first sender still runs
+    gate.set()
+    t.join(5)
+    assert told == [646] and state(p)['untold'] == []
+
+
+def test_the_daemon_loop_sends_after_the_pass(monkeypatch):
+    calls = []
+    monkeypatch.setattr(P, 'tell_stalls', lambda: calls.append('tell'))
+    monkeypatch.setattr(P, 'start_spool_thread', lambda p: None)
+    monkeypatch.setattr(P, 'WATCH', False)
+    monkeypatch.setattr(P.signal, 'signal', lambda *a: None)
+
+    class Once:
+        dry = False
+
+        def once(self, retry=False):
+            calls.append('pass')
+            if calls.count('pass') > 1:
+                raise KeyboardInterrupt
+            return 'idle'
+    try:
+        P.run(Once(), poll=0)
+    except KeyboardInterrupt:
+        pass
+    assert calls[:2] == ['pass', 'tell']

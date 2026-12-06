@@ -1108,6 +1108,8 @@ swarm-promoted). A stalled active ticket does not hold the place with no end
 (tangentswarm #201). From In Progress on, if no card that carries it moves and no head
 is pushed for `SWARM_FASTTRACK_STALL` seconds (default 7200), the place goes to the next
 fast-track candidate, and Michal gets a notice (the stall webhook, or a swarmbot wake).
+The notice is queued in the state file and sent by its own thread after the pass, never
+inside a refill or the serial lock; an undelivered notice is tried again.
 The stalled ticket can take the place again after a card move or a push. With no other
 candidate it keeps the place, and Michal is told once. No label changes.
 
