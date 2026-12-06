@@ -23,7 +23,7 @@ class World:
 
     def __init__(self, tmp_path, repo=TS, issue_state='OPEN', issue_col=board.BACKLOG, remote=(), prs=None,
                  pr_col=None, admit=(True, 'room'), refuse=None, start=None, tips=None,
-                 local=None, wts=None, linked=(), labels=()):
+                 local=None, wts=None, linked=(), labels=(), running=None):
         self.tmp, self.repo = tmp_path, repo
         self.issue_state, self.issue_col, self.pr_col = issue_state, issue_col, pr_col
         self.remote = set(remote)            # branches on origin
@@ -32,6 +32,7 @@ class World:
         self.wts = dict(wts or {})           # worktree path -> the branch it has
         self.body = 'Build a Project 6 launcher with no AI.'
         self.labels = list(labels)           # the issue's labels (agent:<name> picks the worker)
+        self._running = running              # pane -> the agent that runs in it (default: the one started)
         self.linked = list(linked)           # [(PR, branch, state, repo)] PRs that close #98
         self.prs = dict(prs or {})           # branch -> (number, body)
         self.gh, self.gits, self.worktrees, self.starts, self.agents = [], [], [], [], []
@@ -100,7 +101,7 @@ class World:
         return L.P6Launcher(self.repo, n, title, gql=self.gql, sh=self.sh, git=self.git, worktree=self.worktree,
                             start=self.start, admit=lambda: self._admit, refuse=lambda wt: self._refuse,
                             briefs=self.tmp / 'briefs', agent_root='/ver', wt_branch=lambda p: self.wts.get(str(p)),
-                            **kw)
+                            running=self._running or (lambda pane: self.agents[-1] if self.agents else None), **kw)
 
     def moves(self):
         return [(a[a.index('--id') + 1], a[-1]) for a in self.gh if a[:3] == ['gh', 'project', 'item-edit']]
@@ -618,3 +619,32 @@ def test_a_started_worker_writes_one_start_row_and_a_running_one_none(tmp_path):
     w2 = World(tmp_path, start=lambda *a: {'window': 'w', 'pane': '%9', 'already': 'claude'})
     w2.launcher(check_agent=lambda a: None).run()
     assert len(eventdb.store().rows("event='worker-start'")) == 1
+
+
+@pytest.mark.parametrize('runs, brief_error', [(None, None), ('claude', None), (None, 'no prompt')])
+def test_a_launch_line_with_no_running_agent_writes_no_start_row(tmp_path, runs, brief_error):
+    """Codex on PR #240: the start row needs the agent running in the pane, not only the typed
+    line (it exited at once, another agent runs, or it never came up and the brief failed)."""
+    start = (lambda *a: {'window': 'w', 'pane': '%9', 'unit': 'u', 'brief_error': brief_error}) if brief_error else None
+    w = World(tmp_path, labels=['agent:muse'], running=lambda pane: runs, start=start)
+    with pytest.raises(RuntimeError, match=f"no muse runs in %9 after the start \\(it runs {runs or 'nothing'}\\)"):
+        w.launcher(check_agent=lambda a: None).run()
+    assert eventdb.store().rows("event='worker-start'") == []
+
+
+def test_a_running_agent_whose_brief_failed_keeps_its_start_row(tmp_path):
+    w = World(tmp_path, start=lambda *a: {'window': 'w', 'pane': '%9', 'unit': 'u', 'brief_error': 'timeout'})
+    with pytest.raises(RuntimeError, match='brief line was not sent: timeout'):
+        w.launcher(check_agent=lambda a: None).run()
+    assert [r['action'] for r in eventdb.store().rows("event='worker-start'")] == ['claude']
+
+
+def test_running_agent_reads_the_pane(monkeypatch):
+    from tangentswarm import agents
+    monkeypatch.setattr(agents, 'pane_agent', lambda p: {'agent': 'muse'})
+    assert L.running_agent('%1') == 'muse' and L.running_agent(None) is None
+
+    def gone(p):
+        raise agents.NotAnAgentPane('gone')
+    monkeypatch.setattr(agents, 'pane_agent', gone)
+    assert L.running_agent('%1') is None

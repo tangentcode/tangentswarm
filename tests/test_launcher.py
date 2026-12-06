@@ -347,3 +347,15 @@ def test_a_worker_start_writes_a_start_row_and_a_hold_none(tmp_path, monkeypatch
     lz.start_existing(601, slots.load()['unstarted']['601'])
     rows = eventdb.store().rows("event='worker-start'")
     assert [(r['pr'], r['repo'], r['action']) for r in rows] == [(601, L.REPO, 'claude')]
+
+
+def test_a_platform_start_with_no_claude_in_the_pane_writes_no_start_row(tmp_path, monkeypatch):
+    """Codex on PR #240, the neighbor of the Project 6 case: the pane must run Claude first."""
+    from tangentswarm import brief, eventdb
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    lz = L.Launcher(g=gate(), run=Run(pane_cmd='bash'), git_dir=tmp_path,
+                    launch=lambda *a, **k: ('launched', {'window': 'w', 'pane': '%9', 'unit': 'u'}))
+    with pytest.raises(RuntimeError, match='no claude runs in %9'):
+        lz.launch(412, 't')
+    assert eventdb.store().rows("event='worker-start'") == []

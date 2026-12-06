@@ -154,6 +154,17 @@ def start_claude(window, wt, brief_path, agent='claude'):
     return out
 
 
+def running_agent(pane):
+    """The registered agent in the foreground of pane ('claude', 'muse' ...), or None."""
+    from . import agents
+    if not pane:
+        return None
+    try:
+        return agents.pane_agent(pane).get('agent')
+    except agents.NotAnAgentPane:
+        return None
+
+
 def send_brief_to(agent, pane, path, watch=None, tell=None):
     """The brief line to a non-Claude agent once its prompt is blank (agents.watch_startup;
     swarm_parking.wait_ready knows Claude only)."""
@@ -178,7 +189,7 @@ class P6Launcher:
 
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
-                 check_agent=None):
+                 check_agent=None, running=None):
         if repo not in REPOS:
             raise ValueError(f"{repo} is not a Project 6 repo")
         self.pr_repo = pr_repo or repo  # where the PR is asked for; run() refuses another repo
@@ -195,6 +206,7 @@ class P6Launcher:
         self.agent = None  # the worker agent, from the issue's agent:<name> label (tangentswarm #231)
         self.labelled = False  # the issue has an agent label (it is copied to the PR)
         self._check_agent = check_agent
+        self._running = running  # pane -> the registered agent in its foreground, or None
         self.notes = []
 
     # -- tools ------------------------------------------------------------------------------
@@ -449,6 +461,11 @@ class P6Launcher:
         out = (self._start or start_claude)(window, wt, path, agent=self.agent)
         if out.get('already'):
             return self.note(f"{window} already runs {out['already']} in {out.get('pane')}: no start")
+        ran = (self._running or running_agent)(out.get('pane'))
+        if ran != self.agent:  # Codex on PR #240: a typed launch line is not a running worker
+            raise RuntimeError(f"no {self.agent} runs in {out.get('pane') or window} after the start "
+                               f"(it runs {ran or 'nothing'})"
+                               + (f"; brief: {out['brief_error'][:200]}" if out.get('brief_error') else ''))
         workeragent.log_start(pr, self.repo, self.agent, source='p6launch')  # the worker runs from now
         line = f"started {self.agent.capitalize()} in {window} ({out.get('pane')}, scope {out.get('unit')})"
         if out.get('brief_error'):
