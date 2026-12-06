@@ -72,7 +72,7 @@ class Rig:
                              incident=lambda key, title, what, **kw: self.incidents.append(title),
                              move=lambda item, col, n=None: self.moves.append((item, col)),
                              kill=lambda pid: self.killed.append(pid) or [pid], hung_sample=lambda: {},
-                             on_main=lambda head, n: False, out=lambda line: None)
+                             on_main=lambda commit, n: False, out=lambda line: None)
 
 
 def test_the_watchdog_alerts_once_for_a_codex_outage():
@@ -218,7 +218,7 @@ def test_done_target():
 def test_the_sweep_moves_cards_out_of_done_and_issues_to_backlog():
     def closed(n, merged, base, col=board.DONE):
         return {'number': n, 'state': 'MERGED' if merged else 'CLOSED', 'merged': merged, 'baseRefName': base,
-                'headRefOid': f'{n}' * 8, 'projectItems': {'nodes': [
+                'headRefOid': f'{n}' * 8, 'mergeCommit': {'oid': f'm{n}'} if merged else None, 'projectItems': {'nodes': [
                     {'id': f'C{n}', 'project': {'id': board.PROJECT_ID},
                      'fieldValueByName': {'name': col, 'optionId': board.OPTION[col]}}]}}
     r = Rig([snap_node(1, board.IN_PROGRESS, kind='Issue'), snap_node(9, board.DONE)],
@@ -228,6 +228,21 @@ def test_the_sweep_moves_cards_out_of_done_and_issues_to_backlog():
     assert ('C20', board.IN_PROGRESS) in r.moves and ('C21', board.CANCELED) in r.moves
     assert not any(m[0] == 'C22' for m in r.moves)  # not in Done
     assert len(out) == 4 and len(r.incidents) == 4
+    assert any('merge commit m20 is not on main' in line for line in out)
+
+
+def test_a_squash_merged_pr_in_done_stays_in_done():
+    """tangentswarm #213: a squash merge leaves the PR head off main. The sweep asks about the
+    merge commit, so the card stays in Done."""
+    asked = []
+    pr = {'number': 724, 'state': 'MERGED', 'merged': True, 'baseRefName': 'main', 'headRefOid': 'h' * 40,
+          'mergeCommit': {'oid': 's' * 40}, 'projectItems': {'nodes': [
+              {'id': 'C724', 'project': {'id': board.PROJECT_ID},
+               'fieldValueByName': {'name': board.DONE, 'optionId': board.OPTION[board.DONE]}}]}}
+    r = Rig([], closed=[pr])
+    r.w.on_main = lambda commit, n: asked.append(commit) or commit == 's' * 40  # the head is not on main
+    out = r.w.sweep_pass(_snap(r), T0)
+    assert asked == ['s' * 40] and not r.moves and out == []
 
 
 class _R:
@@ -235,14 +250,22 @@ class _R:
         self.returncode = rc
 
 
-def head_check(ancestor_rcs, fetch_rc=0):
+def head_check(ancestor_rcs, fetch_rc=0, commit='abc'):
     calls, rcs = [], iter(ancestor_rcs)
-    got = WD.head_on_main('abc', 7, git=lambda *a: calls.append(a[0]) or _R(next(rcs) if a[0] == 'merge-base'
-                                                                          else fetch_rc))
-    return got, calls
+    got = WD.merge_on_main(commit, 7, git=lambda *a: calls.append(a) or _R(next(rcs) if a[0] == 'merge-base'
+                                                                         else fetch_rc))
+    return got, [c[0] for c in calls]
 
 
-def test_head_on_main_trusts_only_a_yes_before_a_fetch():
+def test_merge_on_main_checks_the_merge_commit_and_fetches_only_main():
+    calls = []
+    WD.merge_on_main('m' * 40, 7, git=lambda *a: calls.append(a) or _R(1))
+    assert calls[0] == ('merge-base', '--is-ancestor', 'm' * 40, 'origin/main')
+    assert calls[1] == ('fetch', '-q', 'origin', 'main')
+    assert head_check([], commit=None) == (None, [])  # no merge commit: cannot tell, no git call
+
+
+def test_merge_on_main_trusts_only_a_yes_before_a_fetch():
     assert head_check([0]) == (True, ['merge-base'])
     assert head_check([1, 0]) == (True, ['merge-base', 'fetch', 'merge-base'])  # origin/main was stale
     assert head_check([1, 1]) == (False, ['merge-base', 'fetch', 'merge-base'])
