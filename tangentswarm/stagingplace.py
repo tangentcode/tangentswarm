@@ -54,6 +54,8 @@ START_LATE = int(os.environ.get('SWARM_PLACE_START_LATE', str(20 * 60)))  # a di
 PATH = Path(os.environ.get('SWARM_PLACE_STATE',
                            str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'place.json')))
 OK = ('success',)
+# the daemon's backstop: a cascade at least this often while the place holds or a PR waits
+EVERY = int(os.environ.get('SWARM_PLACE_EVERY', '300'))
 
 
 def enabled(env=None):
@@ -199,6 +201,26 @@ def note_waiting(n, head, now=None):
     if old.get('head') != head:
         d['waiting'][str(n)] = {'head': head, 'since': int(now if now is not None else time.time())}
         save(d)
+
+
+def occupant():
+    """The record of the PR in the place ({pr, head, step, ...}), or None (the place is off or
+    empty). swarm-promoted watches staging deploys for it, as for a pull in flight."""
+    return load()['current'] if enabled() else None
+
+
+def backstop():
+    """Why the daemon must run the cascade again soon, or None (Codex on PR #235: the cascade
+    never waits, so a test run, a redeploy or a Ready PR that leaves needs a later pass)."""
+    if not enabled():
+        return None
+    d = load()
+    cur = d['current']
+    if cur:
+        return f"the Staging place holds #{cur.get('pr')} (step {cur.get('step', '?')})"
+    if d['waiting']:
+        return ', '.join(f"#{k}" for k in sorted(d['waiting'], key=int)) + ' wait(s) for the Staging place'
+    return None
 
 
 def waiting_on(n, head):

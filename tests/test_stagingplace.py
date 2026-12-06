@@ -461,3 +461,33 @@ def test_prestage_pushes_the_tree_as_a_fast_forward_commit(repo):
     assert git(w, 'log', '-1', '--format=%P', merged).split() == [h['bad'], h['z']]
     merged, why = pl.prestage(r, card(5, head=h['y']), [(2, h['x'])])
     assert merged is None and 'conflicts with main' in why
+
+
+# -- the daemon keeps scheduling passes (Codex on PR #235) --------------------------------
+
+def test_the_daemon_runs_the_cascade_again_while_the_place_holds_or_a_pr_waits():
+    from tangentswarm import promoted as P
+    p = P.Promoter(g={}, dry_run=False)
+    hr = {board.HUMAN_REVIEW: [{'number': 1}]}
+    assert p.cascade_due(hr, False, now=0) is None  # the place is empty and nothing waits
+    S.note_waiting(6, H2)
+    assert p.cascade_due(hr, False, now=S.EVERY) == '#6 wait(s) for the Staging place'
+    S.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'served'}})
+    p.queue_cascade('x', now=100)
+    assert p.cascade_due(hr, False, now=100 + S.EVERY - 1) is None  # not before EVERY
+    assert p.cascade_due(hr, False, now=100 + S.EVERY) == 'the Staging place holds #5 (step served)'
+
+
+def test_a_staging_deploy_queues_the_cascade_for_the_pr_in_the_place(monkeypatch):
+    from tangentswarm import promoted as P
+    sites = {'work': 'a' * 40}
+    p = P.Promoter(g={'served_all': lambda: [(k, f'{k}.example', v, None) for k, v in sites.items()]})
+    assert p.deploy_due() is None  # the place is empty
+    S.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'served'}})
+    assert p.deploy_due() is None  # the same .deploy-sha as last time
+    sites['work'] = 'b' * 40
+    assert p.deploy_due() == ('a staging .deploy-sha changed (work bbbbbbbb) with pulls in flight '
+                              '(#5 in the Staging place)')
+    monkeypatch.delenv('SWARM_STAGING_PLACE')  # the place is off: its record is ignored
+    sites['work'] = 'c' * 40
+    assert p.deploy_due() is None and S.backstop() is None
