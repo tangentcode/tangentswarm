@@ -169,8 +169,13 @@ def test_the_report_per_agent():
     move(s, 2, board.AUTO_REVIEW, T0 + 11 * h, error='boom')  # a failed move does not count
     codexrounds.log_round(2, 'b1', 'w', store=s, now=T0 + 6 * h, repo=TS)
     codexrounds.result(2, 'b1', 'clean', store=s, now=T0 + 6 * h)
-    # #3 Muse: closed unmerged (abandoned), no review; in Auto Review but no start row: time unknown
+    # #3: labelled agent:gemini, but its start row says Muse ran it (the row decides); closed
+    # unmerged (abandoned); in Auto Review only before its start: time unknown
+    W.log_start(3, TS, 'muse', 'p6launch', now=T0 + 2 * h)
     move(s, 3, board.AUTO_REVIEW, T0 + h)
+    # #4 (two agent labels) and #5 (no label, opened by hand) and #6 (a held draft) have no start
+    # row: no worker ran for them, so they are in no agent's totals
+    move(s, 6, board.AUTO_REVIEW, T0 + h)
     # platform #2 (Claude): its rows must not count for tangentswarm #2
     codexrounds.log_round(2, 'p1', 'w', store=s, now=T0, repo=PLAT)
     codexrounds.result(2, 'p1', 'clean', store=s, now=T0)
@@ -178,19 +183,19 @@ def test_the_report_per_agent():
     move(s, 1, board.NEEDS_INPUT, T0 + h, repo=None)  # an old Project 6 row: no repo, two repos, not counted
     move(s, 1, board.NEEDS_INPUT, T0 + h, repo='tangentcode/methodology')  # methodology #1
     prs = [(TS, pr(1, merged=T0 + 3 * h, state='MERGED')), (TS, pr(2, ['agent:muse'])),
-           (TS, pr(3, ['agent:muse'], state='CLOSED')), (PLAT, pr(2)),
-           (TS, pr(4, ['agent:muse', 'agent:gemini']))]
+           (TS, pr(3, ['agent:gemini'], state='CLOSED')), (PLAT, pr(2)),
+           (TS, pr(4, ['agent:muse', 'agent:gemini'])), (TS, pr(5, state='MERGED', merged=T0)),
+           (TS, pr(6, ['agent:muse']))]
     lines = W.report(prs, W.event_rows(s))
     by = {x['agent']: x for x in lines}
-    assert [x['agent'] for x in lines] == ['claude', 'muse', 'unknown']
+    assert [x['agent'] for x in lines] == ['claude', 'muse']
     assert by['claude'] == dict(agent='claude', started=2, merged=1, rounds_to_pass=1.5, needs_input=1,
                                 hours_to_auto=2.0, abandoned=0, reworked=0)
     assert by['muse'] == dict(agent='muse', started=2, merged=0, rounds_to_pass=1.0, needs_input=1,
                               hours_to_auto=6.0, abandoned=1, reworked=1)
-    assert by['unknown']['started'] == 1
     text = W.format_report(lines)
     assert text.splitlines()[0].split()[:3] == ['agent', 'started', 'merged']
-    assert '-' in text.splitlines()[3]  # no rounds, no hours for the unknown row
+    assert W.format_report(W.report([(TS, pr(5))], [])) == 'no PRs in the window'
 
 
 def test_a_card_move_row_names_its_repo(monkeypatch):
@@ -212,7 +217,15 @@ def test_the_report_cli_reads_prs_and_rows():
     assert W.main(['report', '--days', '7', '--repo', TS, '--json'], fetch=fetch, rows=lambda: [],
                   out=out.append) == 0
     assert seen == [((TS,), 7.0)]
+    assert json.loads(out[0]) == []  # #5 has no worker-start row
+    out.clear()
+    start = {'event': W.START, 'pr': 5, 'repo': TS, 'action': 'gemini', 'received': T0, 'body': '{}'}
+    W.main(['report', '--json'], fetch=fetch, rows=lambda: [start], out=out.append)
     assert json.loads(out[0])[0]['agent'] == 'gemini'
+    out.clear()
+    W.main(['report'], fetch=fetch, rows=lambda: [start], out=out.append)
+    assert out[0].splitlines()[1].split()[:3] == ['gemini', '1', '0']
+    assert out[0].splitlines()[1].split()[3] == '-'  # no Codex pass: shown as -
     out.clear()
     W.main(['report'], fetch=lambda r, d: [], rows=lambda: [], out=out.append)
     assert out == ['no PRs in the window']

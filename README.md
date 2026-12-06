@@ -1004,7 +1004,10 @@ refuses it with every reason when it cannot: it is installed, its prompt detecto
 brief line and tell-agent), it has the tangentswarm MCP server (needs_input and handoff), and it can
 be resumed after a Needs Input answer (today `claude --resume` only, so every other agent is refused
 until that step serves it). The agent is in the draft PR body (`Worker agent: <name>`), its label is
-copied to the PR, and it is in the launch's event row and the unstarted record.
+copied to the PR, and it is in the launch's event row and the unstarted record. Each launcher writes a
+`worker-start` row when the worker runs. The report counts only PRs with such a row, under the
+agent that row names: a PR opened by hand, a draft whose start is still held, and a PR from
+before this change are in no agent's totals. The time to Auto Review starts at that row.
 
 ```sh
 swarm-agents check muse          # why the swarm refuses muse as a worker, if it does

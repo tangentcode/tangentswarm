@@ -153,14 +153,6 @@ def log_start(pr, repo, agent, source, now=None):
     except Exception:
         pass
 
-def agent_of_pr(pr):
-    """The agent of a PR dict (from its labels); an unreadable label set counts as its own row."""
-    try:
-        return from_labels(pr.get('labels') or ())
-    except UnsupportedAgent:
-        return 'unknown'
-
-
 def _rows_of(pr, repo, rows):
     """The event rows of PR pr of repo. A row with no repo is platform's (codexrounds keeps
     platform's old form) or, for a card move, the board's only repo."""
@@ -181,11 +173,16 @@ def _rows_of(pr, repo, rows):
 
 
 def pr_stats(pr, repo, rows):
-    """{agent, merged, abandoned, reworked, needs_input, rounds_to_pass, hours_to_auto} of one PR.
-    rounds_to_pass is None while Codex has not passed a head; hours_to_auto is None before the
-    card first reached Auto Review."""
+    """{agent, merged, abandoned, reworked, needs_input, rounds_to_pass, hours_to_auto} of one PR,
+    or None when no worker started for it (a PR opened by hand, or a draft whose start is still
+    held: Codex on PR #240, a PR alone does not show that an agent ran). The agent is the one its
+    first worker-start row names, not its labels. rounds_to_pass is None while Codex has not passed
+    a head; hours_to_auto is None before the card reached Auto Review after the start."""
     from .codexrounds import RESULT, ROUND
     mine = _rows_of(pr['number'], repo, rows)
+    first = next((r for r in mine if r.get('event') == START), None)
+    if first is None:
+        return None
     rounds = [r for r in mine if r.get('event') == ROUND]
     heads = {json.loads(r.get('body') or '{}').get('head'): i + 1 for i, r in enumerate(rounds)}
     # codexrounds.result rows have no repo: they belong to this PR when their head is one of its rounds
@@ -193,15 +190,14 @@ def pr_stats(pr, repo, rows):
              for d in [json.loads(r.get('body') or '{}')] if d.get('status') == 'clean' and d.get('head') in heads]
     moves = [r for r in mine if r.get('event') == 'move' and not r.get('error')]
     auto = [r['received'] for r in moves if r.get('action') == board.AUTO_REVIEW]
-    starts = [r['received'] for r in mine if r.get('event') == START]
-    start = starts[0] if starts else None  # unknown with no start row (not the PR's creation)
-    auto_after = [t for t in auto if start is not None and t >= start]
+    start = first['received']
+    auto_after = [t for t in auto if t >= start]
     reworked = any(r.get('action') == board.IN_PROGRESS and r['received'] > auto[0] for r in moves) if auto else False
-    return dict(agent=agent_of_pr(pr), merged=bool(pr.get('mergedAt')),
+    return dict(agent=first.get('action') or 'unknown', merged=bool(pr.get('mergedAt')),
                 abandoned=pr.get('state') == 'CLOSED' and not pr.get('mergedAt'), reworked=reworked,
                 needs_input=sum(1 for r in moves if r.get('action') == board.NEEDS_INPUT),
                 rounds_to_pass=min(clean) if clean else None,
-                hours_to_auto=round((auto_after[0] - start) / 3600, 1) if start and auto_after else None)
+                hours_to_auto=round((auto_after[0] - start) / 3600, 1) if auto_after else None)
 
 
 def _avg(xs):
@@ -216,11 +212,14 @@ def _median(xs):
 
 def report(prs, rows):
     """[{agent, started, merged, rounds_to_pass, needs_input, hours_to_auto, abandoned, reworked}],
-    one per agent, Claude first. prs: [(repo, PR dict from gh pr list)]; rows: event DB rows.
+    one per agent, Claude first, over the PRs a worker started for. prs: [(repo, PR dict from gh
+    pr list)]; rows: event DB rows.
     rounds_to_pass is the mean over the PRs Codex passed; hours_to_auto the median."""
     by = {}
     for repo, pr in prs:
         s = pr_stats(pr, repo, rows)
+        if s is None:
+            continue
         by.setdefault(s['agent'], []).append(s)
     order = [a for a in AGENTS if a in by] + sorted(a for a in by if a not in AGENTS)
     return [dict(agent=a, started=len(by[a]), merged=sum(s['merged'] for s in by[a]),
@@ -238,7 +237,7 @@ def fetch_prs(repos, days, now=None, run=subprocess.run):
     out = []
     for repo in repos:
         r = run(['gh', 'pr', 'list', '-R', repo, '--state', 'all', '--limit', '500', '--search',
-                 f'created:>={since}', '--json', 'number,state,createdAt,mergedAt,labels'],
+                 f'created:>={since}', '--json', 'number,state,createdAt,mergedAt'],
                 capture_output=True, text=True, timeout=120)
         if r.returncode:
             raise RuntimeError(f"gh pr list -R {repo}: {(r.stderr or r.stdout).strip()[:200]}")
