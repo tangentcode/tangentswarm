@@ -856,6 +856,8 @@ def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None):
         lines = []
         rc = (revive_fn or revive)(n, rec.get('text') or '', out=lines.append, path=path)
         last = lines[-1] if lines else f'rc={rc}'
+        from . import stuck  # tangentswarm #207: not ready for 10 min, or the /exit menu
+        why = stuck.check(n, '' if rc == 0 else last)
         if rc == 3:
             out(f"revive queue: #{n} still held ({last}); {len(q) - len(done)} wait")
             break
@@ -875,6 +877,9 @@ def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None):
             if str(n) in st['queued']:
                 st['queued'][str(n)]['refused'] = int(st['queued'][str(n)].get('refused') or 0) + 1
                 st['queued'][str(n)]['why'] = str(last)[:200]
+        if why:
+            out(f"STUCK_WORKER #{n}: {why} ({last}); it stays queued and the queue goes on")
+            continue
         out(f"NEEDS_WORKER #{n}: the queued revive was refused ({last}); it stays queued")
     return done
 
@@ -992,6 +997,18 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
     except sp.Refused as e:
         out(f"refused: {e}")
         return 1
+    except Exception as e:
+        if not is_not_ready(e):
+            raise
+        out(f"not ready: {e}")  # tangentswarm #207: a refusal, so the queue goes on (stuck.check)
+        return 1
+
+
+def is_not_ready(e):
+    """True for the AgentNotReady family of agents.py: the Claude runs but its prompt is not
+    empty, or it is on a dialog. Host.tell raises it from the deployed tmux modules (another
+    package name), so the class is matched by name."""
+    return any(c.__name__ == 'AgentNotReady' for c in type(e).__mro__)
 
 
 # -- CLI ------------------------------------------------------------------------------

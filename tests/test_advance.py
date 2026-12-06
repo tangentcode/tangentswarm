@@ -472,6 +472,29 @@ def fix_case(monkeypatch, tmp_path, rc):
     return c, cols, out, moved, revived
 
 
+def test_a_stuck_top_ready_worker_goes_to_in_progress_and_the_fill_does_not_wait(monkeypatch, tmp_path):
+    """tangentswarm #207 (platform #733, 2026-12-05): the top Ready PR conflicts with main and its
+    worker sits on Claude's /exit 'Background work is running' menu. The fill used to wait on
+    it forever. Now the card goes to In Progress, the relay waits for a Claude, Michal gets
+    one alert, and #484 is the top Ready PR."""
+    from tangentswarm import flow as F, slots, stall
+    monkeypatch.setattr(F, 'log', lambda line: None)
+    merge_fakes(monkeypatch, main_dirty={481})
+    alerts, moved = [], []
+    monkeypatch.setattr(stall, 'send', lambda text, k, **kw: alerts.append(text) or (True, 'ok'))
+    g = CascadeGate()
+    g['move'] = lambda item, col: moved.append((item, col))
+    monkeypatch.setattr(slots, 'revive', lambda n, msg, out=print, **k: out(
+        "not ready: %376: agent is on the exit_menu screen; nothing sent") or 1)
+    out = []
+    c = A.Cascade(g=g, dry_run=False, out=out.append, sleep=lambda s: None)
+    cols = c.main_check({board.READY: [pr(481, board.READY), pr(484, board.READY)]})
+    assert c.waiting is None and [p['number'] for p in cols[board.READY]] == [484]
+    assert [p['number'] for p in cols[board.IN_PROGRESS]] == [481] and len(moved) == 1
+    assert '481' not in F.load_fixes() and '481' in slots.load()['queued'] and len(alerts) == 1
+    assert any('its worker is stuck' in l and 'does not wait' in l for l in out)
+
+
 def test_a_live_fix_keeps_the_card_in_ready_and_relays_once_per_head(monkeypatch, tmp_path):
     from tangentswarm import flow as F
     c, cols, out, moved, revived = fix_case(monkeypatch, tmp_path, rc=0)
