@@ -62,8 +62,8 @@ class F:
     def status_hold(self, n, full, head):
         return (f'body: {self.status}', 'fix the body') if self.status else (None, None)
 
-    def merge_into_work(self, scratch, n, tip, label):
-        self.merged.append((n, tip))
+    def prestage(self, scratch, p, peers):
+        self.merged.append((p['number'], p['head'], peers))
         return ('W' * 40, None) if self.merge_ok else (None, 'conflict in web/x.ts')
 
     def unserved(self, d):
@@ -83,6 +83,7 @@ def ok(conclusion='success', job=''):
 
 
 def place(g, f, out, now=1000):
+    g.setdefault('place_prestage', f.prestage)
     return S.Place(g, f, out=out.append, now=lambda: now)
 
 
@@ -174,7 +175,7 @@ def test_two_clean_ai_prs_go_one_at_a_time():
     g.runs[H] = {'rs.yml': ok(), 'mna.yml': ok()}
     cols = {board.STAGING: [a], board.AUTO_REVIEW: [b]}
     assert place(g, f, out, now=2000).run(cols) == [(5, board.READY)]
-    assert g.moves[-1] == ('I5', board.READY) and f.merged == [(5, H)]
+    assert g.moves[-1] == ('I5', board.READY) and f.merged == [(5, H, [])]
     assert any('#6 wait(s) for #5' in line for line in out)
     # #5 still in Ready: nothing enters
     assert place(g, f, out).run({board.READY: [a], board.AUTO_REVIEW: [b]}) == []
@@ -366,3 +367,97 @@ def test_status_text_in_the_body_holds_a_passing_gate_and_goes_to_the_worker():
     S.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'gate', 'started': 0, 'gate_at': 0}})
     assert place(g, f, out, now=10 ** 7).run({board.STAGING: [a]}) == []
     assert f.jobs == [(5, ['shots', 'status'])] and f.failed == []
+
+
+def test_pre_staging_holds_human_review_and_ready_in_pick_order():
+    """Codex on PR #235: the deploy gets the Human Review and Ready heads, not old work."""
+    a = card(5)
+    g, f, out = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}), F(), []
+    hr = [card(9, head=H2, labels=['human-review']), card(4, head=H3, labels=['human-review'])]
+    cols = {board.HUMAN_REVIEW: hr, board.READY: [card(2, head='d' * 40, labels=['human-review'])],
+            board.STAGING: [a]}
+    place(g, f, out).run(cols)
+    assert f.merged == [(5, H, [(4, H3), (9, H2), (2, 'd' * 40)])]
+
+
+def test_a_push_seen_only_by_the_fresh_read_goes_back_to_auto_review():
+    """Codex on PR #235: the gate never judges a head the place did not test and deploy."""
+    a = card(5)
+    g, f, out = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}), F(), []
+    fetch = g['fetch']
+    g['fetch'] = lambda n, refresh=False: dict(fetch(n), headRefOid=H3) if refresh else fetch(n)
+    assert place(g, f, out).run({board.STAGING: [a]}) == [(5, board.AUTO_REVIEW)]
+    assert g.moves == [('I5', board.AUTO_REVIEW)] and g.logged == []
+
+
+# -- the pre-staging tree, in a real local git repo ---------------------------------------
+
+def git(cwd, *a):
+    import subprocess
+    return subprocess.run(['git', *a], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+
+
+class Repo:
+    def __init__(self, path):
+        self.dir, self.main = str(path / '.git'), 'main'
+
+    def ensure_main(self):
+        pass
+
+    def ensure(self, *revs):
+        pass
+
+
+@pytest.fixture
+def repo(tmp_path):
+    w = tmp_path / 'w'
+    w.mkdir()
+    git(w, 'init', '-q', '-b', 'main')
+    git(w, 'config', 'user.email', 't@example.com')
+    git(w, 'config', 'user.name', 't')
+    (w / 'a.txt').write_text('1\n2\n3\n')
+    git(w, 'add', '.')
+    git(w, 'commit', '-qm', 'base')
+    main = git(w, 'rev-parse', 'HEAD')
+
+    def branch(name, path, text):
+        git(w, 'checkout', '-q', '-b', name, main)
+        (w / path).write_text(text)
+        git(w, 'add', '.')
+        git(w, 'commit', '-qm', name)
+        return git(w, 'rev-parse', 'HEAD')
+    heads = dict(main=main, hr=branch('hr', 'b.txt', 'hr\n'), bad=branch('bad', 'bad.txt', 'sent back\n'),
+                 x=branch('x', 'a.txt', '1\nX\n3\n'), y=branch('y', 'a.txt', '1\nY\n3\n'),
+                 z=branch('z', 'c.txt', 'z\n'))
+    git(w, 'checkout', '-q', 'main')
+    return w, Repo(w), heads
+
+
+def files(w, commit):
+    return set(git(w, 'ls-tree', '--name-only', '-r', commit).split())
+
+
+def test_build_tree_starts_from_main_and_drops_a_sent_back_pr(repo):
+    w, r, h = repo
+    tree, skipped, why = S.build_tree(r, h['main'], [(1, h['hr']), (2, h['x'])], 5, h['z'])
+    assert why is None and skipped == []
+    assert files(w, tree) == {'a.txt', 'b.txt', 'c.txt'}  # no bad.txt: the sent-back PR is gone
+    tree, skipped, why = S.build_tree(r, h['main'], [(2, h['x']), (3, h['y'])], 5, h['z'])
+    assert skipped == [3] and why is None  # a peer that does not merge is skipped
+    tree, skipped, why = S.build_tree(r, h['main'], [(2, h['x'])], 5, h['y'])
+    assert tree is None and 'conflict' in why.lower()
+
+
+def test_prestage_pushes_the_tree_as_a_fast_forward_commit(repo):
+    """Flow.work_commit keeps work as a parent (no force push) but takes the new tree only."""
+    from tangentswarm import flow
+    w, r, h = repo
+    f = flow.Flow(dry_run=True, out=lambda line: None, g={})
+    f.fetch_work = lambda scratch: h['bad']  # old work holds the sent-back PR
+    g = {'origin_url': lambda: 'unused', 'ScratchRepo': None}
+    pl = S.Place(g, f, dry_run=True, out=lambda line: None)
+    merged, why = pl.prestage(r, card(5, head=h['z']), [(1, h['hr'])])
+    assert why is None and files(w, merged) == {'a.txt', 'b.txt', 'c.txt'}
+    assert git(w, 'log', '-1', '--format=%P', merged).split() == [h['bad'], h['z']]
+    merged, why = pl.prestage(r, card(5, head=h['y']), [(2, h['x'])])
+    assert merged is None and 'conflicts with main' in why

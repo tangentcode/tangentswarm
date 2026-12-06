@@ -22,8 +22,11 @@ waits in the lock):
              pull_request path filters skip every changed file does not apply and does not
              block. Every workflow that applies must end in success: a skipped run is not a
              pass. Red: the card goes to In Progress, with one comment that names the failed job.
-  2. deploy  Merge the head into the staging branch (work) and push it: the push redeploys
-             staging. A conflict sends the card to In Progress.
+  2. deploy  Pre-staging: a new staging tree, built from scratch: main, then each Human Review
+             and Ready head (pick order), then this head (build_tree). It goes to the
+             staging branch (work) as a fast-forward commit with that tree, so a PR that was
+             sent back is not in staging any more (Codex on PR #235). The push redeploys
+             staging. A conflict of this head sends the card to In Progress.
   3. served  Wait until the staging site serves the head, then the smoke test (a hook for
              the pre-staging build of #209; it passes while that build does not exist).
   4. gate    hr-gate's rows on the same head. A pass moves the card out at once: with the
@@ -205,6 +208,26 @@ def waiting_on(n, head):
     return rec if rec and head and rec.get('head') == head else None
 
 
+# -- the pre-staging tree ----------------------------------------------------------------
+
+def build_tree(scratch, main, peers, n, head):
+    """(commit, skipped, why): main, then each peer (n, head) in order, then PR n at head,
+    each merged in (flow.merge_commit: never a conflict marker). A peer that does not merge
+    is skipped (its own pre-merge rules fix it); PR n that does not merge gives (None,
+    skipped, why)."""
+    from .flow import merge_commit
+    cur, skipped = main, []
+    for q, h in peers:
+        nxt = merge_commit(scratch, cur, h, f"pre-staging: + #{q}")
+        if nxt is None:
+            skipped.append(q)
+            continue
+        cur = nxt
+    why = []
+    out = merge_commit(scratch, cur, head, f"pre-staging: + #{n}", why=why)
+    return out, skipped, (why[0] if why else 'conflict') if out is None else None
+
+
 # -- GitHub reads (the live defaults; tests pass fakes in g) -------------------------------
 
 def workflow_doc(repo, wf, ref):
@@ -281,6 +304,7 @@ class Place:
         """Advance the PR in Staging; when it leaves, take the next one in. Returns the moves
         [(n, to)] of this pass."""
         cols = {k: list(v or []) for k, v in cols.items()}
+        self.cols, self.active = cols, active
         moved = []
         ar = {str(p['number']) for p in cols.get(board.AUTO_REVIEW) or [] if isinstance(p, dict)}
         gone = [k for k in self.d['waiting'] if k not in ar]
@@ -452,11 +476,45 @@ class Place:
         doc = self.g.get('place_doc', workflow_doc)
         return [w for w in TESTS if applies(doc(self.repo, w, head), files)]
 
+    def peers(self, n):
+        """[(n, head)] of the Human Review and Ready PRs (pick order): pre-staging holds them."""
+        cols = getattr(self, 'cols', {})
+        out = []
+        for c in (board.HUMAN_REVIEW, board.READY):
+            cards = [q for q in cols.get(c) or [] if isinstance(q, dict) and q.get('head') and q['number'] != n]
+            out += [(q['number'], q['head']) for q in sorted(cards, key=lambda q: board.pick_key(q, self.active))]
+        return out
+
+    def prestage(self, scratch, p, peers):
+        """Build the pre-staging tree (build_tree) and push it to work as one fast-forward
+        commit (Flow.work_commit: work's old content is never kept). (work commit, None) or
+        (None, why)."""
+        from .flow import WORK, Flow, git
+        n, head = p['number'], p['head']
+        scratch.ensure_main()
+        main = Flow.sha_of(scratch, scratch.main)
+        scratch.ensure(head, *[h for _, h in peers])
+        tree, skipped, why = build_tree(scratch, main, peers, n, head)
+        if skipped:
+            self.out(f"place: pre-staging skips {', '.join('#' + str(q) for q in skipped)}: "
+                     "not clean onto main and the PRs ahead")
+        if tree is None:
+            return None, f"{head[:8]} conflicts with main + Human Review + Ready: {why}"
+        work = self.f.fetch_work(scratch)
+        merged = self.f.work_commit(scratch, work, tree, [head],
+                                    f"Staging: {WORK} = main + Human Review + Ready + #{n}\n\n"
+                                    f"Staging place (tangentswarm #211), head {head}.")
+        if merged is None:
+            return None, f"the pre-staging tree of {head[:8]} has a conflict marker"
+        if not self.dry:
+            git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{merged}:refs/heads/{WORK}')
+            self.f.pushed_work(merged, f"#{n}")
+        return merged, None
+
     def step_deploy(self, p, rec):
         n, head = p['number'], p['head']
         with self.g['ScratchRepo']() as scratch:
-            scratch.ensure(head)
-            merged, why = self.f.merge_into_work(scratch, n, head, p.get('branch') or f"#{n}")
+            merged, why = self.g.get('place_prestage', self.prestage)(scratch, p, self.peers(n))
         if merged is None:
             return 'fail', f"it does not merge into staging: {why}"
         rec.update(step='served', work=merged, deployed=int(self.now()))
@@ -481,6 +539,13 @@ class Place:
         from .flow import WORKER_JOB_ROWS, gate_verdict, shots_text
         n, head = p['number'], p['head']
         full = self.g['fetch'](n, refresh=True)
+        now = full.get('headRefOid') or head
+        if now != rec['head']:  # Codex on PR #235: the card read can lag a push
+            self.d['waiting'].pop(str(n), None)
+            self.leave(dict(p, head=now), board.AUTO_REVIEW,
+                       f"head moved in Staging ({rec['head'][:8]} -> {now[:8]}): Codex and the "
+                       "MinBot check must see the new head")
+            return board.AUTO_REVIEW
         with self.g['ScratchRepo']() as scratch:
             rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](refresh=True), scratch=scratch)
         verdict, why = gate_verdict(rows)
