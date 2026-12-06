@@ -55,9 +55,12 @@ class G(dict):
 class F:
     """The flow.Flow parts the place uses."""
 
-    def __init__(self, merge_ok=True, lag=''):
+    def __init__(self, merge_ok=True, lag='', status=None):
         self.did, self.failed, self.merged, self.jobs = [], [], [], []
-        self.merge_ok, self.lag = merge_ok, lag
+        self.merge_ok, self.lag, self.status = merge_ok, lag, status
+
+    def status_hold(self, n, full, head):
+        return (f'body: {self.status}', 'fix the body') if self.status else (None, None)
 
     def merge_into_work(self, scratch, n, tip, label):
         self.merged.append((n, tip))
@@ -321,3 +324,45 @@ def test_the_cascade_runs_the_place_in_place_of_the_promote_and_the_fill(monkeyp
     monkeypatch.setattr(A.Cascade, 'place', lambda self: order.append('place') or {})
     assert c._run(0) == 0
     assert order == ['place', 'auto_review', 'park', 'queue', 'flush', 'signal']
+
+
+def test_a_card_with_no_branch_gets_its_branch_from_github():
+    """Codex on PR #235: board cards have no branch; the dispatch never gets an empty ref."""
+    p = dict(card(5), branch='')
+    g, f, out = G(), F(), []
+    g['place_branch'] = lambda q: 'only-one-pull-request'
+    place(g, f, out).run({board.STAGING: [p]})
+    assert g.dispatched == [('only-one-pull-request', ['rs.yml', 'mna.yml'])]
+
+
+def test_a_dispatch_that_keeps_failing_frees_the_place():
+    """Codex on PR #235: no branch (or a gh error) holds, then fails after START_LATE."""
+    p = dict(card(5), branch='')
+    g, f, out = G(), F(), []
+    g['place_branch'] = lambda q: ''
+    assert place(g, f, out, now=100).run({board.STAGING: [p]}) == []
+    assert g.dispatched == [] and S.load()['current']['dispatch_failed'] == 100
+    assert place(g, f, out, now=100 + S.START_LATE).run({board.STAGING: [p]}) == []
+    assert place(g, f, out, now=101 + S.START_LATE).run({board.STAGING: [p]}) == [(5, board.IN_PROGRESS)]
+    assert 'could not start' in f.failed[0][1]
+    # a gh error on a known branch: the same rule
+    g2 = G()
+    g2['place_dispatch'] = lambda repo, branch, wfs: ['rs.yml: HTTP 422']
+    S.save({'waiting': {}, 'current': None})
+    assert place(g2, f, out, now=0).run({board.STAGING: [card(6)]}) == []
+    assert place(g2, f, out, now=S.START_LATE + 1).run({board.STAGING: [card(6)]}) == [(6, board.IN_PROGRESS)]
+
+
+def test_status_text_in_the_body_holds_a_passing_gate_and_goes_to_the_worker():
+    """Codex on PR #235 (tangentswarm #130): no move while the body says where the PR stands;
+    the status job and the screenshot job go to the worker in one relay, and never time out."""
+    a = card(5)
+    g, f, out = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}), F(status='says staging serves abc'), []
+    assert place(g, f, out).run({board.STAGING: [a]}) == []
+    assert f.jobs == [(5, ['status'])] and g.moves == []
+    rows = GREEN + [('7a screenshots current', False, 'no image')]
+    g = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}, rows=rows)
+    f = F(status='says staging serves abc')
+    S.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'gate', 'started': 0, 'gate_at': 0}})
+    assert place(g, f, out, now=10 ** 7).run({board.STAGING: [a]}) == []
+    assert f.jobs == [(5, ['shots', 'status'])] and f.failed == []

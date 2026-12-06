@@ -363,6 +363,7 @@ class Place:
     def work(self, p):
         """One check of the PR in Staging. Returns the column it left for, or None (it holds)."""
         n, head = p['number'], p.get('head') or ''
+        p = dict(p, branch=self.branch(p))  # Codex on PR #235: a board card has no branch
         rec = self.d.get('current')
         if not rec or rec.get('pr') != n:  # a card the place did not take in (old flow, a hand move)
             rec = self.d['current'] = {'pr': n, 'head': head, 'step': 'tests', 'started': int(self.now())}
@@ -382,6 +383,16 @@ class Place:
                 return self.send_back(p, res[1])
             return res  # a column: it left
         return None
+
+    def branch(self, p):
+        """The head branch of PR p: its card, else GitHub (flow.pr_branch), else ''."""
+        if p.get('branch'):
+            return p['branch']
+        from .flow import pr_branch
+        try:
+            return self.g.get('place_branch', pr_branch)(p) or ''
+        except Exception:
+            return ''
 
     def step_tests(self, p, rec):
         n, head = p['number'], p['head']
@@ -419,10 +430,17 @@ class Place:
         if self.dry:
             self.out(f"place: would start {', '.join(todo)} on #{n} {head[:8]}")
             return 'hold'
-        errs = self.g.get('place_dispatch', dispatch)(self.repo, p.get('branch') or '', todo)
+        branch = p.get('branch') or ''
+        errs = (self.g.get('place_dispatch', dispatch)(self.repo, branch, todo) if branch
+                else [f"the head branch of #{n} cannot be read"])
         if errs:
+            first = rec.setdefault('dispatch_failed', int(self.now()))
+            if self.now() - first > START_LATE:  # Codex on PR #235: never hold the place for ever
+                return 'fail', (f"the tests on {head[:8]} could not start for {START_LATE // 60} min: "
+                                + '; '.join(errs)[:200])
             self.out(f"place: #{n} tests did not start: {'; '.join(errs)}; the next pass tries again")
             return 'hold'
+        rec.pop('dispatch_failed', None)
         rec['dispatched'] = dict(started, **{w: int(self.now()) for w in todo})
         self.out(f"place: #{n} tests started on {head[:8]}: {', '.join(todo)}")
         return 'hold'
@@ -466,6 +484,9 @@ class Place:
         with self.g['ScratchRepo']() as scratch:
             rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](refresh=True), scratch=scratch)
         verdict, why = gate_verdict(rows)
+        held, status_job = self.f.status_hold(n, full, head) if verdict != 'fail' else (None, None)
+        if held:  # tangentswarm #130 (Codex on PR #235): a body that says where the PR stands holds
+            verdict, why = 'wait', why + [held]
         if verdict == 'pass':
             to = destination(p)
             if not self.dry:
@@ -475,9 +496,10 @@ class Place:
             return to
         if verdict == 'fail':
             return 'fail', 'the gate failed: ' + '; '.join(why)[:300]
-        shots = [w for w in why if w.startswith('7a')]
-        if shots:
-            self.f.worker_jobs(n, head, [('shots', shots_text(n))], p)
+        jobs_now = ([('shots', shots_text(n))] if any(w.startswith('7a') for w in why) else []) \
+            + ([('status', status_job)] if held else [])
+        if jobs_now:  # every open job in one relay (Flow.worker_jobs)
+            self.f.worker_jobs(n, head, jobs_now, p)
         jobs = [w for w in why if w.startswith(WORKER_JOB_ROWS)]
         age = int(self.now() - rec.get('gate_at', self.now()))
         if age > TIMEOUT and len(jobs) < len(why):
