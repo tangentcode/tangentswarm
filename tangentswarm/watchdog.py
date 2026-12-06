@@ -20,6 +20,8 @@ projects_v2_item poke, or a changed Project 4 snapshot), once an hour as a backs
 again when a finding's grace ends: no polling of its own.
 At startup and every sitting.EVERY s (tangentswarm #182): one combined report of the cards
 that sit too long in Needs Input, Triage, Discuss or Human Review (tangentswarm.sitting).
+At startup and every autosit.EVERY s (tangentswarm #200): a PR that sits in Auto Review too long
+gets a queued MinBot re-check and one combined report to Michal (tangentswarm.autosit).
 
     swarm-watch --once [--dry-run]    one pass (all checks) and exit
     swarm-watch --panes               the latest capture of every pane, with its class
@@ -234,7 +236,7 @@ def head_on_main(head, n, git=None):
 class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
                  wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=head_on_main,
-                 sitting=None):
+                 sitting=None, autosit=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -248,6 +250,8 @@ class Watchdog:
         self.on_main = on_main
         self.sitting = sitting
         self.last_sitting = 0.0
+        self.autosit = autosit
+        self.last_autosit = 0.0
         self.procs = {}
         self.stall_since = None
         self.last_codex = 0.0
@@ -289,6 +293,7 @@ class Watchdog:
             self.step('sweep', self.sweep_pass, snap, now)
         self.step('sanity', self.sanity_tick, snap, now)
         self.step('sitting', self.sitting_tick, now)
+        self.step('auto-review-sitting', self.autosit_tick, now)
 
     # each check returns the lines to log
     def pane_pass(self, snap, now):
@@ -414,6 +419,17 @@ class Watchdog:
         if self.sitting is not None:
             return self.sitting(now)
         return [f"sitting: {ln}" for ln in sitting.run(self.g['gql'], now, apply=not self.dry)]
+
+    def autosit_tick(self, now):
+        """The PRs that sit too long in Auto Review (tangentswarm #200): at startup, then
+        every autosit.EVERY s."""
+        from . import autosit
+        if self.last_autosit and now - self.last_autosit < autosit.EVERY:
+            return []
+        self.last_autosit = now
+        if self.autosit is not None:
+            return self.autosit(now)
+        return [f"auto-review-sitting: {ln}" for ln in autosit.run(self.g['gql'], now, apply=not self.dry)]
 
     def sweep_pass(self, snap, now):
         from . import boardcache, slots
