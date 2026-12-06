@@ -289,7 +289,8 @@ def start(sha, pr=None, run=run_cmd, log=None):
     # Codex on PR #123: the unit gets the caller's environment from the user manager, not from
     # this process, so the settings this process resolved (the live checkout, the log and lock
     # dir) and every SWARM_* / TANGENTSWARM_* setting are passed on explicitly
-    env = {k: v for k, v in os.environ.items() if k.startswith(FORWARD)}
+    from .gatelock import detached_env
+    env = detached_env(os.environ, FORWARD)  # never a lock-held marker (Codex on PR #229)
     env.update(PYTHONPATH=live, PATH=os.environ.get('PATH', '/usr/bin:/bin'), SWARM_FLOW_LIVE=live,
                SWARM_DEPLOY_STATE=str(Path(log).parent if log else state_dir()))
     argv = ['systemd-run', '--user', '--quiet', '--collect', f'--unit={UNIT_PREFIX}{sha[:12]}',

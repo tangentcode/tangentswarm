@@ -167,6 +167,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(prestaging, 'STATE', tmp_path / 'prestaging.json')
     monkeypatch.setattr(prestaging, 'DATA', tmp_path / 'prestaging-data')
     monkeypatch.setattr(prestaging, 'LOCK', tmp_path / 'prestaging.lock')
+    monkeypatch.setattr(prestaging, 'SMOKE_LOCK', tmp_path / 'prestaging-smoke.lock')
+    monkeypatch.setattr(prestaging, 'PENDING', tmp_path / 'prestaging.pending')
     monkeypatch.setattr(prestaging, 'HOST_LOCK', str(tmp_path / 'no-host-lock'))
     kicked = []
     monkeypatch.setattr(prestaging, 'REAL_KICK', prestaging.kick, raising=False)

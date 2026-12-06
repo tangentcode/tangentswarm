@@ -397,3 +397,96 @@ def test_page_problem_rules():
     assert prestaging.page_problem('/login=200', 200) is None
     assert prestaging.page_problem('/login=200', 302) == 'GET /login -> 302 (want 200)'
     assert prestaging.page_problem('/', 0) == 'GET /: no answer'
+
+
+# --- Codex on PR #229 ------------------------------------------------------------------
+
+def test_a_smoke_test_waits_for_the_one_checkout_and_reads_the_result_kept_meanwhile(tmp_path, monkeypatch):
+    """Finding 1: both entry points (swarm-prestaging run and Flow.push_work) use Smoke, and
+    the whole checkout/build/start/check/keep runs under SMOKE_LOCK. A second caller never
+    builds while the lock is held; it waits, and then takes the result the first one kept."""
+    import fcntl
+    monkeypatch.setattr(prestaging, 'stop', lambda proc: None)
+    sm, calls = smoke_with(tmp_path, {'/': 302, '/login': 200})
+    prestaging.SMOKE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    holder = open(prestaging.SMOKE_LOCK, 'a')
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    waits = []
+
+    def other_one_finishes(s):  # while we wait, the holder keeps a pass for the tree and lets go
+        waits.append(s)
+        prestaging.keep_smoke('treeS', True, None)
+        fcntl.flock(holder, fcntl.LOCK_UN)
+    monkeypatch.setattr(prestaging.time, 'sleep', other_one_finishes)
+    assert sm(None, 'sha', 'treeS') == (True, 'passed before')
+    assert waits and calls['build'] == 0 and calls['start'] == []
+    holder.close()
+
+
+def test_a_smoke_lock_that_stays_held_is_no_result():
+    import fcntl
+    prestaging.SMOKE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(prestaging.SMOKE_LOCK, 'a') as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        t = [0]
+
+        def clock():
+            t[0] += 100
+            return t[0]
+        with prestaging.smoke_lock(150, sleep=lambda s: None, clock=clock) as got:
+            assert got is False
+
+
+def test_a_run_asked_for_during_a_run_is_not_lost():
+    """Finding 2: a kick while a run holds the lock marks PENDING and exits; the going run
+    runs again after it lets go, with a fresh read (one() is called again)."""
+    seen = []
+
+    def one(dry_run, out):
+        seen.append(1)
+        if len(seen) == 1:  # a merge to main during the first run: the new process finds the lock
+            with pytest.raises(BlockingIOError):
+                prestaging.run_once(one=lambda *a: pytest.fail('no second run in parallel'))
+            assert prestaging.PENDING.exists()
+        return 0
+    assert prestaging.run_once(one=one, out=lambda l: None) == 0
+    assert seen == [1, 1] and not prestaging.PENDING.exists()
+
+
+def test_a_kick_whose_unit_does_not_start_is_retried_by_swarm_promoted(monkeypatch):
+    """Neighbor of finding 2: the request is kept as PENDING and the daemon starts it again."""
+    from tangentswarm import promoted
+    monkeypatch.setenv('SWARM_PRESTAGING', '1')
+
+    class R:
+        returncode, stdout, stderr = 1, '', 'Failed to start'
+    assert 'did not start' in prestaging.REAL_KICK('main moved', run=lambda argv, **kw: R())
+    assert prestaging.PENDING.exists()
+    p = promoted.Promoter.__new__(promoted.Promoter)
+    p.prestaging_retry_at = 0.0
+    assert 'kicked' in p.retry_prestaging(now=1000)
+    assert prestaging.KICKED == ['a pending run']
+    assert p.retry_prestaging(now=1010) is None  # once a minute at most
+    with prestaging.run_lock():  # a run is going: it takes the pending mark itself
+        assert prestaging.retry_pending() is None
+
+
+def test_a_detached_unit_never_inherits_a_lock_held_marker(monkeypatch):
+    """Finding 3, and its neighbor deploy.start: the transient unit gets the SWARM_ settings
+    but never SWARM_SERIAL_HELD or HR_GATE_LOCK_HELD, so its own gate_lock really locks."""
+    from tangentswarm import deploy, gatelock
+    monkeypatch.setenv('SWARM_PRESTAGING', '1')
+    monkeypatch.setenv(gatelock.HELD_ENV, '1')
+    monkeypatch.setenv(gatelock.OLD_HELD_ENV, '1')
+    monkeypatch.setenv('SWARM_OTHER', 'kept')
+    seen = []
+
+    class R:
+        returncode, stdout, stderr = 0, '', ''
+    prestaging.REAL_KICK('x', run=lambda argv, **kw: seen.append(argv) or R())
+    deploy.REAL_START('a' * 40, run=lambda argv, timeout=None: seen.append(argv) or (0, ''))
+    for argv in seen:
+        sets = [a for a in argv if a.startswith('--setenv=')]
+        assert '--setenv=SWARM_OTHER=kept' in sets
+        assert not any(gatelock.HELD_ENV in a or gatelock.OLD_HELD_ENV in a for a in sets)
+    assert len(seen) == 2

@@ -273,6 +273,7 @@ class Promoter:
         self.lag_woken = set()  # work SHAs whose lag already woke swarmbot (once per SHA)
         self.lag_checked = 0.0
         self.p6_retry_at = 0.0
+        self.prestaging_retry_at = 0.0  # tangentswarm #209: the last look at a pending pre-staging run
         self.cleanup = None      # tangentswarm #118: the merge cleanup sweeper (made on first use)
         self.events = None       # tangentswarm.events reader (made on first use)
         self.board, self.hr_count = None, 0  # fast_path's latest board read and Human Review slots in use
@@ -440,6 +441,7 @@ class Promoter:
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
+        self.retry_prestaging()
         self.cleanup_pass()
         # tangentswarm #31: GitHub events instead of the mn-workflow timer and the Codex poll
         try:
@@ -481,6 +483,23 @@ class Promoter:
                 say(f"p6launch: {sent} kept MethBot exception(s) sent, {left} still kept")
         except Exception as e:
             say(f"p6launch retry: {type(e).__name__}: {e}")
+
+    def retry_prestaging(self, now=None, every=60):
+        """tangentswarm #209 (Codex on PR #229): a pre-staging run that was asked for but did
+        not run (its unit did not start, or no run took the pending mark) is started again,
+        once a minute at most. Never raises."""
+        from . import prestaging
+        now = time.time() if now is None else now
+        if now - self.prestaging_retry_at < every:
+            return None
+        self.prestaging_retry_at = now
+        try:
+            note = prestaging.retry_pending()
+        except Exception as e:
+            note = f"pre-staging retry: {type(e).__name__}: {e}"
+        if note:
+            say(note)
+        return note
 
     def queue_cascade(self, why, now=None):
         from . import advance

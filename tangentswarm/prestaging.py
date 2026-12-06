@@ -69,6 +69,8 @@ STATE = Path(os.environ.get('SWARM_PRESTAGING_STATE',
                             str(HOME / '.local' / 'state' / 'swarm-flow' / 'prestaging.json')))
 DATA = Path(os.environ.get('SWARM_PRESTAGING_DATA', str(STATE.with_name('prestaging-data'))))
 LOCK = STATE.with_name('prestaging.lock')
+SMOKE_LOCK = STATE.with_name('prestaging-smoke.lock')  # the one checkout, build output and port
+PENDING = STATE.with_name('prestaging.pending')  # a run was asked for while one was going
 TIP_REF = 'refs/swarm-prestaging/tip'
 UNIT_PREFIX = 'prestaging-'
 KEEP = 50  # smoke results kept in STATE
@@ -264,15 +266,23 @@ class Smoke:
         return None
 
     def __call__(self, scratch, sha, tree):
-        """(ok, why) for sha, kept per tree: the same tree is never built twice."""
+        """(ok, why) for sha, kept per tree: the same tree is never built twice. Codex on PR
+        #229: the whole checkout, build, start, check and keep runs under SMOKE_LOCK, so a
+        swarm-prestaging run and a Flow.push_work never share the checkout or the port."""
         kept = smoked(tree, self.state)
         if kept is not None:
             return kept['ok'], kept['why'] or 'passed before'
-        load = self.load()
-        if load > MAX_LOAD:  # not a result: nothing is kept, the next run tries again
-            return None, f"tcode load {load:.1f} is over {MAX_LOAD:g}: no build now"
-        why = self.checkout(scratch, sha) or self.build_and_check()
-        keep_smoke(tree, why is None, why, path=self.state)
+        with smoke_lock(BUILD_TIMEOUT + START_TIMEOUT + 300) as got:
+            if not got:  # not a result: nothing is kept
+                return None, 'another pre-staging smoke test is running'
+            kept = smoked(tree, self.state)  # the other one may have tested this tree
+            if kept is not None:
+                return kept['ok'], kept['why'] or 'passed before'
+            load = self.load()
+            if load > MAX_LOAD:  # not a result: nothing is kept, the next run tries again
+                return None, f"tcode load {load:.1f} is over {MAX_LOAD:g}: no build now"
+            why = self.checkout(scratch, sha) or self.build_and_check()
+            keep_smoke(tree, why is None, why, path=self.state)
         return why is None, why or 'passed'
 
     def build_and_check(self):
@@ -321,6 +331,29 @@ def stop(proc):
             return
         except subprocess.TimeoutExpired:
             continue
+
+
+@contextlib.contextmanager
+def smoke_lock(wait, path=None, sleep=None, clock=None):
+    """Hold SMOKE_LOCK (waiting up to wait s). Yields True when held, False on a timeout."""
+    sleep, clock = sleep or time.sleep, clock or time.monotonic
+    path = Path(path or SMOKE_LOCK)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'a') as f:
+        end = clock() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if clock() >= end:
+                    yield False
+                    return
+                sleep(5)
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
@@ -484,15 +517,38 @@ def run_lock(path=None):
         yield
 
 
-def run_once(dry_run=False, out=print):
+def run_once(dry_run=False, out=print, one=None, max_runs=5):
+    """Run until no run is pending. Codex on PR #229: a run asked for while one is going
+    (a merge to main during a build) is not lost: it marks PENDING and exits; the going run
+    sees the mark after it lets go of the lock and runs again with a fresh read of main and
+    the columns. A caller that finds the lock held raises BlockingIOError."""
+    one = one or _one_run
+    rc, runs = 0, 0
+    while True:
+        try:
+            with run_lock():
+                PENDING.unlink(missing_ok=True)  # this run reads main and the columns now
+                rc = one(dry_run, out)
+                runs += 1
+        except BlockingIOError:
+            if runs:  # another process took the lock and does the pending run
+                return rc
+            if not dry_run:
+                mark_pending()
+            raise
+        if dry_run or not PENDING.exists() or runs >= max_runs:
+            return rc
+        out('a run was asked for during this one: run again')
+
+
+def _one_run(dry_run, out):
     from . import flow
     f = flow.Flow(dry_run=dry_run, out=out)
-    with run_lock():
-        _, cols = f.columns()
-        with f.g['ScratchRepo']() as scratch:
-            last = Prestaging(f, out=out, dry_run=dry_run).run(cols, scratch)
-        for line in f.did + f.notes:
-            out(line)
+    _, cols = f.columns()
+    with f.g['ScratchRepo']() as scratch:
+        last = Prestaging(f, out=out, dry_run=dry_run).run(cols, scratch)
+    for line in f.did + f.notes:
+        out(line)
     if not dry_run:
         d = load_state()
         d['last'] = dict(last, at=time.time())
@@ -508,7 +564,7 @@ def kick(why, run=None):
     if not enabled():
         return None
     live = os.path.realpath(os.path.expanduser(os.environ.get('SWARM_FLOW_LIVE') or '~/ver/tangentswarm.flow-live'))
-    env = {k: v for k, v in os.environ.items() if k.startswith(('SWARM_', 'TANGENTSWARM_'))}
+    env = gatelock.detached_env(os.environ)  # Codex on PR #229: the unit holds no lock of its caller
     env.update(PYTHONPATH=live, PATH=os.environ.get('PATH', '/usr/bin:/bin'))
     unit = f"{UNIT_PREFIX}{int(time.time())}"
     argv = ['systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}', f'--working-directory={live}',
@@ -516,10 +572,34 @@ def kick(why, run=None):
     try:
         r = (run or subprocess.run)(argv, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
+        mark_pending()  # swarm-promoted starts it again (retry_pending)
         return f"pre-staging run did not start: {e}"
     if r.returncode:
+        mark_pending()  # swarm-promoted starts it again (retry_pending)
         return f"pre-staging run did not start: {((r.stderr or '') + (r.stdout or '')).strip()[-200:]}"
     return f"pre-staging run started ({why}; unit {unit})"
+
+
+def mark_pending():
+    with contextlib.suppress(OSError):
+        PENDING.parent.mkdir(parents=True, exist_ok=True)
+        PENDING.touch()
+
+
+def running(path=None):
+    """True when a pre-staging run holds the run lock."""
+    try:
+        with run_lock(path):
+            return False
+    except BlockingIOError:
+        return True
+
+
+def retry_pending():
+    """Start a run when one is pending (PENDING) and none is going. A note, or None."""
+    if not enabled() or not PENDING.exists() or running():
+        return None
+    return kick('a pending run')
 
 
 def status(out=print):
@@ -547,7 +627,7 @@ def main(argv=None):
     try:
         return run_once(dry_run=a.dry_run)
     except BlockingIOError:
-        print('busy: another pre-staging run is going')
+        print('busy: another pre-staging run is going; it runs again after it ends (pending)')
         return 75
     except gatelock.Busy as e:
         print(f"busy: {e}; the next kick tries again")
