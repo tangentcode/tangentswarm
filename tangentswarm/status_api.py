@@ -53,6 +53,12 @@ Auth (see AuthConfig). Every /api/ route except /api/health needs one of:
 
 A browser write must also be JSON (Content-Type: application/json) and, when the
 browser sends Origin, same-origin. There is no CORS.
+
+Read-only mode (tangentswarm #215): with --read-only or $TANGENTSWARM_API_READ_ONLY=1 no
+identity may write. Every human-action route answers 403 and /api/whoami shows can_write
+false, so the panel hides its triage and answer buttons. The site unit
+(deploy/swarm-api.service) runs this way until write auth is settled: the site's basic-auth
+login is a shared password, not a person.
 """
 from __future__ import annotations
 
@@ -107,6 +113,7 @@ class AuthConfig:
     humans: tuple = ()                     # empty: every proxy user may write
     resource_url: str | None = None        # a token with another resource does not count
     store_factory: object = None           # () -> auth.AuthStore
+    read_only: bool = False                # True: no identity may write (tangentswarm #215)
 
     @classmethod
     def load(cls, env=None):
@@ -124,7 +131,8 @@ class AuthConfig:
         if secret is not None and len(secret) < 32:
             raise ApiError(500, f'the proxy secret in {path} is shorter than 32 characters')
         humans = tuple(h for h in (env.get('TANGENTSWARM_API_HUMANS') or '').replace(',', ' ').split() if h)
-        return cls(proxy_secret=secret, humans=humans, resource_url=env.get('TANGENTSWARM_API_RESOURCE_URL'))
+        return cls(proxy_secret=secret, humans=humans, resource_url=env.get('TANGENTSWARM_API_RESOURCE_URL'),
+                   read_only=_flag(env.get('TANGENTSWARM_API_READ_ONLY')))
 
     def store(self):
         return (self.store_factory or A.AuthStore)()
@@ -146,12 +154,31 @@ class Identity:
                 'can_write': self.can_write}
 
 
+def _flag(v):
+    """An env flag: 1, true, yes or on (any case) is True; unset or empty is False. Any other
+    value is an error, so a typo cannot quietly turn read-only mode off."""
+    v = (v or '').strip().lower()
+    if v in ('', '0', 'false', 'no', 'off'):
+        return False
+    if v in ('1', 'true', 'yes', 'on'):
+        return True
+    raise ApiError(500, f'TANGENTSWARM_API_READ_ONLY must be 1 or 0, not {v!r}')
+
+
 def _same(a, b):
     return hmac.compare_digest(a.encode('utf-8', 'surrogateescape'), b.encode('utf-8', 'surrogateescape'))
 
 
 def authenticate(headers, cfg: AuthConfig):
-    """The caller's Identity, or None. headers: {lower-case name: value}."""
+    """The caller's Identity, or None. headers: {lower-case name: value}. In read-only mode
+    the identity never has the act scope, so can_write is False for everyone."""
+    who = _authenticate(headers, cfg)
+    if who is not None and cfg.read_only:
+        who.scopes = [s for s in who.scopes if s != SCOPE_ACT]
+    return who
+
+
+def _authenticate(headers, cfg):
     user = (headers.get(USER_HEADER) or '').strip()
     secret = headers.get(SECRET_HEADER)
     if cfg.proxy_secret and secret is not None and _same(secret.strip(), cfg.proxy_secret):
@@ -697,6 +724,8 @@ class Api:
                                  {'WWW-Authenticate': 'Bearer realm="tangentswarm-api"'})
             body = {}
             if write:
+                if self.auth.read_only:
+                    raise ApiError(403, 'this swarm-api runs read-only: human actions are off')
                 if not who.can_write:
                     raise ApiError(403, f'a human action needs a signed-in human (or a {SCOPE_ACT} token '
                                         'issued with --subject)')
@@ -792,6 +821,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-api', description='the Swarm status API (loopback only)')
     ap.add_argument('--host', default='127.0.0.1', choices=LOOPBACK)
     ap.add_argument('--port', type=int, default=DEFAULT_PORT)
+    ap.add_argument('--read-only', action='store_true',
+                    help='refuse every human action (also $TANGENTSWARM_API_READ_ONLY=1)')
     a = ap.parse_args(argv)
     eventdb.set_source('api')
     try:
@@ -799,9 +830,12 @@ def main(argv=None):
     except ApiError as e:
         print(f'swarm-api: {e.message}', file=sys.stderr)
         return 2
+    if a.read_only:
+        api.auth.read_only = True
     srv = serve(api, a.host, a.port)
     print(f"[swarm-api] http://{a.host}:{srv.server_address[1]}/api/ "
-          f"(work login {'on' if api.auth.proxy_secret else 'off: no proxy secret'}, tokens with {SCOPE_STATUS})",
+          f"(work login {'on' if api.auth.proxy_secret else 'off: no proxy secret'}, tokens with {SCOPE_STATUS}"
+          f"{', read-only' if api.auth.read_only else ''})",
           file=sys.stderr, flush=True)
     try:
         srv.serve_forever()

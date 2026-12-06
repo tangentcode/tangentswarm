@@ -1379,6 +1379,12 @@ Auth:
 - A write must be `Content-Type: application/json` and, when the browser sends `Origin`,
   same-origin (`Host` or `X-Forwarded-Host`). There is no CORS.
 
+Read-only mode: `swarm-api --read-only` (or `TANGENTSWARM_API_READ_ONLY=1`) refuses every
+human action with 403, and `/api/whoami` shows `can_write: false`. The site unit
+`deploy/swarm-api.service` runs this way behind swarm.tangentcode.com's basic auth; see
+[docs/swarm-api-site.md](docs/swarm-api-site.md) for the unit, the nginx block and the
+steps (tangentswarm #215).
+
 ## swarm-webhook, the events DB and swarm-events
 
 `swarm-webhook` (`tangentswarm/webhook.py`) is the GitHub org webhook receiver. It runs the
