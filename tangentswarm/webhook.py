@@ -31,8 +31,13 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
   relay    a human comment on a PR in work: relay it to the worker, card In Progress
   reject / answered   Michal's card moves (Human Review -> In Progress, Needs Input -> In
            Progress): relay his comments since the head to the worker. Any move out of
-           Human Review first wakes swarm-promoted and queues the cascade (tangentswarm #136)
-  merged   SIGUSR1 to swarm-promoted first (tangentswarm #67: Human Review refills at once),
+           Human Review first wakes swarm-promoted and queues the cascade (tangentswarm #136).
+           A reject relays only the comments posted before the move (tangentswarm #210)
+  sendback a Ready -> In Progress move (tangentswarm #210): the board owner bot sent the PR
+           back. It comments first, then moves; the comments since the head and before the
+           move go to the worker. A move with no such comment is the swarm's own (it relays
+           its own reason) and is not relayed again
+  merged   SIGUSR1 to swarm-promoted first (tangentswarm #67: Staging moves on at once),
            then the cascade, card Done, close each linked issue and its card Done, park the
            worker, active-gate sweeps
   closed   SIGUSR1 to swarm-promoted first, card Canceled; a close in Human Review or
@@ -176,6 +181,21 @@ def is_codex(user=None, body=''):
 
 def is_bot_self(user):
     return 'minbot' in login(user)
+
+
+# tangentswarm #210: authors whose PR comments are not a send-back reason (Codex reviews go
+# through their own relay, CI bots say nothing a worker must act on).
+NOT_REVIEWERS = {'chatgpt-codex-connector', 'github-actions', 'codecov'}
+
+
+def comment_relayed(repo, c):
+    """True when the issue_comment rule (classify) relays comment c of repo itself: then a
+    send-back must not relay it again. A board owner bot's comment ([bot], minbot) and
+    Michal's comment on a Project 6 repo are not relayed there."""
+    user, body = c.get('author') or c.get('user'), c.get('body') or ''
+    if is_codex(user, body) or ours(body):
+        return True  # never a send-back reason
+    return not (is_bot_self(user) or login(user).endswith('[bot]') or no_relay_skip(repo, user, body, 0))
 
 
 def ours(body):
@@ -395,12 +415,18 @@ def project_move(p):
     # (Michal's hand move from Human Review, or the swarm's own move). Human Review wakes nobody.
     wake = [Action('ready', 0, f"card entered Ready from {frm}", dict(node=node, board=b.number))] \
         if to == board.READY and frm != board.READY else []
+    moved_at = item.get('updated_at') or ''
+    if frm == board.READY and to == board.IN_PROGRESS:  # tangentswarm #210: the owner bot sent it back
+        return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=False)),
+                Action('sendback', 0, f"{login(p.get('sender'))} sent the PR back from Ready",
+                       dict(node=node, board=b.number, at=moved_at))]
     if login(p.get('sender')) != MICHAL:
         return wake or [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     if frm == board.HUMAN_REVIEW and to == board.IN_PROGRESS:
         # tangentswarm #135: the refill first (as for a merge, #67/#116), then the slow relay
         return [Action('cascade', 0, 'Human Review has a free slot', dict(board=b.number, freed=True)),
-                Action('reject', 0, 'Michal sent the PR back from Human Review', dict(node=node, board=b.number))]
+                Action('reject', 0, 'Michal sent the PR back from Human Review',
+                       dict(node=node, board=b.number, at=moved_at))]
     if frm == board.NEEDS_INPUT and to == board.IN_PROGRESS:
         return [Action('answered', 0, 'Michal answered the question', dict(node=node, board=b.number))]
     # tangentswarm #144: a card that leaves Human Review, Staging or Ready (or reaches one of
@@ -783,11 +809,16 @@ class Executor:
         from . import advance
         return advance.codex_details(self.g['gql'], n, self.repo)
 
-    def comments_since_head(self, n):
+    def comments_since_head(self, n, before=None, anyone=False):
+        """Michal's comments on PR n after its head commit (anyone: every author but the swarm's
+        own text and Codex). before: an ISO time (the card move); tangentswarm #210: only the
+        comments posted before the move reach the worker."""
         full = self.pr_full(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         return [c for c in (full.get('comments') or {}).get('nodes') or []
-                if login(c.get('author')) == MICHAL and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))]
+                if (login(c.get('author')) == MICHAL if not anyone else login(c.get('author')) not in NOT_REVIEWERS)
+                and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))
+                and (not before or (c.get('createdAt') or '') <= before)]
 
     def issue_answers(self, n):
         """Michal's comments on the issues PR n closes, after the last needs_input question
@@ -827,13 +858,34 @@ class Executor:
             return self.note('reject: not a PR')
         self.draft(n)
         # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
-        cs = self.comments_since_head(n)
+        cs = self.comments_since_head(n, before=a.args.get('at'))
         said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs) or '(no comment: see the PR)'
         ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal sent it back from Human Review: {said} "
                                      f"{self.root_cause()}")
         if not ok:
             return self.wake(n, f"#{n} rejected; no worker could take it ({note})", key=f'reject:{n}')
         self.note(f"#{n}: Michal's rejection relayed ({note})")
+
+    def do_sendback(self, a):
+        """tangentswarm #210: the board owner bot sent the PR back from Ready (it comments
+        first, then moves). Relay its comments since the head and before the move to the
+        worker. A comment the comment relay already sent (comment_relayed) is not sent again.
+        No such comment: the move is the swarm's own (it relayed its own reason)."""
+        n = self.pr_of(a.args['node'])
+        if not n:
+            return self.note('sendback: not a PR')
+        cs = [c for c in self.comments_since_head(n, before=a.args.get('at'), anyone=True)
+              if not comment_relayed(self.repo, c)]
+        if not cs:
+            return self.note(f"#{n}: Ready -> In Progress with no bot comment since the head: the swarm's own "
+                             "move, or the comment relay already sent it; no relay")
+        self.draft(n)
+        said = ' | '.join(f"{login(c.get('author'))}: " + ' '.join((c.get('body') or '').split())[:400] for c in cs)
+        ok, note = self.to_worker(n, f"Coordinator: #{n}: the board owner bot sent it back from Ready: {said} "
+                                     f"{self.root_cause()}")
+        if not ok:
+            return self.wake(n, f"#{n} sent back from Ready; no worker could take it ({note})", key=f'sendback:{n}')
+        self.note(f"#{n}: the owner bot's send-back relayed ({note})")
 
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])

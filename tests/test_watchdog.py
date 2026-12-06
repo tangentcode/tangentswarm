@@ -88,11 +88,14 @@ def _snap(r):
     return boardcache.snapshot(r.w.g['gql'], max_age=0)
 
 
-# -- item 4a: Human Review empty while Staging is not --------------------------------------
+# -- item 4a: Staging PRs that do not move on ----------------------------------------------
 
-def test_an_empty_human_review_alone_is_not_an_alert():
+def test_an_empty_staging_is_not_an_alert_and_human_review_does_not_matter():
+    """tangentswarm #210: Human Review has no target, so a PR in it does not hide a stalled
+    Staging, and an empty Human Review is not an alert by itself."""
     assert WD.promote_stall(0, [], {}, None, T0) == (None, None)
-    assert WD.promote_stall(1, [5], {}, T0 - 9999, T0) == (None, None)
+    text, _ = WD.promote_stall(3, [5], {}, T0 - 9999, T0)
+    assert text.startswith('Staging holds 1 PR(s) that did not move on to Human Review or Ready')
 
 
 def test_a_stalled_promote_alerts_after_the_grace_with_a_diagnosis_and_a_fix():
@@ -109,7 +112,7 @@ def test_the_watchdog_sends_the_promote_alert_once_per_staging_set(monkeypatch):
     r.w.promoter = type('P', (), {'left': [(5, 'h', 'human comment after the gate (bob)')], 'g': r.w.g})()
     r.w.promote_pass(_snap(r), T0)
     assert len(r.alerts) == 1 and 'answer the comment on #5' in r.alerts[0][0]
-    assert r.alerts[0][1] == 'promote-stall:5' and r.incidents == ['Human Review empty while Staging holds PRs']
+    assert r.alerts[0][1] == 'promote-stall:5' and r.incidents == ['Staging PRs do not move on']
 
 
 # -- item 4d: hung processes ------------------------------------------------------------------

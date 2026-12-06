@@ -155,7 +155,7 @@ def test_pull_runs_when_no_promote_and_staging_is_short(board_read, monkeypatch)
 
 def test_minbot_pass_moves_to_ready_with_no_comment(board_read):
     """tangentswarm #154: hr-gate condition 4 runs minbot_check itself; no pass comment."""
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     g = Gate(cols, details={7: codex_pr()})
@@ -168,7 +168,7 @@ def test_minbot_pass_moves_to_ready_with_no_comment(board_read):
 
 
 def test_minbot_pass_dry_run_moves_nothing(board_read):
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     g = Gate(cols, details={7: codex_pr()})
@@ -177,20 +177,20 @@ def test_minbot_pass_dry_run_moves_nothing(board_read):
 
 
 def test_minbot_pass_refuses_a_failed_gate_row(board_read):
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     rows = [r if not r[0].startswith('5 ') else ('5 CI green (Linux)', False, 'FAILURE') for r in GOOD_ROWS]
     g = Gate(cols, details={7: codex_pr()}, rows=rows)
     out, calls = run(g)
     assert calls == [] and g.moves == []
-    assert out[0].startswith('nothing to do: Human Review 2/2') and '#7 5 CI green (Linux): FAILURE' in out[0]
+    assert out[0].startswith('nothing to do: Human Review 2 (no cap), Staging empty') and '#7 5 CI green (Linux): FAILURE' in out[0]
 
 
 def test_a_failed_job_on_the_head_blocks_the_minbot_pass_and_says_why(board_read, monkeypatch):
     """tangentswarm #30, platform #516: "Linux mna tests" failed at 10:17 PM ET, and a MinBot
     pass at 10:20 PM ET still claimed "CI green (5 checks)"."""
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     runs = [{'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'failure'},
@@ -216,7 +216,7 @@ def test_ci_problem_reads_every_job():
 
 
 def test_nothing_to_do_is_one_line(board_read):
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7'), dict(number=8, head=H, item='I8')]}
     board_read(cols)
     cols[board.AUTO_REVIEW].append(dict(number=9, head=H, item='I9'))
@@ -225,7 +225,7 @@ def test_nothing_to_do_is_one_line(board_read):
     g['fetch'] = lambda n, refresh=False: pytest.fail('a skipped PR must not get the full read')
     out, calls = run(g)
     assert len(out) == 1 and calls == []
-    assert out[0] == (f"nothing to do: Human Review 2/2; Staging 3/{flow.STAGING_MIN}, Ready 0; "
+    assert out[0] == (f"nothing to do: Human Review 2 (no cap), Staging empty; Staging 0/{flow.STAGING_MIN}, Ready 0; "
                       f"Auto Review: #7 not Codex-clean on {H[:8]}, #8 draft, "
                       "#9 the PR body has an open question for Michal")
 
@@ -815,7 +815,7 @@ def test_a_ui_pr_that_reaches_ready_without_screenshots_gets_the_job_at_once(boa
     """Michal 2026-11-15 2:23 AM ET: #519 was demoted 90 min after it reached Ready with no
     image, while no Claude was on it."""
     from tangentswarm import slots
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     sent = []
@@ -834,7 +834,7 @@ def test_a_ui_pr_that_reaches_ready_without_screenshots_gets_the_job_at_once(boa
 @pytest.mark.parametrize('paths', [['api/routes/a.py', 'api/x.ts'], ['docs/flow.md', 'README.md']])
 def test_api_only_and_docs_only_prs_get_no_screenshot_job(board_read, monkeypatch, paths):
     from tangentswarm import slots
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     sent = []
@@ -1102,7 +1102,7 @@ def revives(monkeypatch):
 
 @pytest.fixture
 def ar7(board_read):
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     return cols
@@ -1287,7 +1287,8 @@ def test_a_pr_in_a_pull_is_not_the_top_for_the_main_check(monkeypatch, tmp_path)
 
 def test_a_human_review_merge_moves_the_next_pr_up_and_checks_no_other_ready_pr(monkeypatch, tmp_path):
     """tangentswarm #111 done-when: #544 in Human Review merged. The promote moves the
-    pre-merged #447 Staging -> Human Review, and the same pass pulls the next Ready PR (#528)
+    pre-merged #447 (human-review label, tangentswarm #210) Staging -> Human Review, and the
+    same pass pulls the next Ready PR (#528)
     into Staging. Only #528 is checked against main, only the new top (#539) is pre-merged,
     and #541 and #546 (both conflict with the new main) keep their labels and column."""
     from tangentswarm import flow as F
@@ -1308,7 +1309,8 @@ def test_a_human_review_merge_moves_the_next_pr_up_and_checks_no_other_ready_pr(
     monkeypatch.setattr(F.Flow, 'pull_batch', pull_batch)
     ready = [pr(n, board.READY, own_labels=['merge-ready']) for n in (546, 541, 539, 528)]
     cols = {board.HUMAN_REVIEW: [pr(600, board.HUMAN_REVIEW)],
-            board.STAGING: [pr(447, board.STAGING), pr(518, board.STAGING)], board.READY: ready}
+            board.STAGING: [pr(447, board.STAGING, labels=['human-review']), pr(518, board.STAGING)],
+            board.READY: ready}
     monkeypatch.setattr(F.Flow, 'columns', lambda self: ({}, {k: list(v) for k, v in cols.items()}))
     out = []
     c = A.Cascade(g=CascadeGate(served_files=False), dry_run=True, out=out.append, sleep=lambda s: None)
@@ -1349,7 +1351,7 @@ def test_old_head_threads_and_a_clean_newer_head_receipt_pass_minbot(board_read)
     """platform #665: two P2 threads on the old head ef262593, fixed in b7cf09c8, Codex clean
     on b7cf09c8. hr-gate row 3 counted the 2 open threads, and the threads were resolved only
     after a pass, so the check could never pass."""
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     d = codex_pr(threads=[head_thread(commit='b' * 40, tid='T1'), head_thread(commit='b' * 40, tid='T2')])
@@ -1376,7 +1378,7 @@ def test_a_ready_fix_in_place_resolves_old_threads_before_the_gate_rows(monkeypa
 
 
 def test_threads_on_an_older_head_stay_open_while_codex_is_not_clean_on_the_head(board_read):
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [3, 4, 5],
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     d = codex_pr(comments=[], threads=[head_thread(commit='b' * 40)])
@@ -1459,3 +1461,22 @@ def test_a_codex_summary_edited_in_place_makes_the_cascade_retry(ar7):
     review = {'author': CODEX, 'commit': {'oid': H}, 'comments': {'totalCount': 0}}
     assert A.minbot_state(codex_pr(reviews=[review])) != \
         A.minbot_state(codex_pr(reviews=[dict(review, comments={'totalCount': 2})]))
+
+
+def test_a_dry_promote_counts_an_unlabeled_staging_pr_in_ready(monkeypatch, tmp_path):
+    """tangentswarm #210: the dry cascade puts a moved Staging PR where its label says: no
+    human-review label, Ready (not Human Review)."""
+    from tangentswarm import flow as F
+    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
+    merge_fakes(monkeypatch)
+    monkeypatch.setattr(F.Flow, 'future_main', lambda self, s, cols: ('M F', 'F' * 40, None))
+    monkeypatch.setattr(F.Flow, 'premerge_one', lambda self, p, s, fm: 'T' * 40)
+    monkeypatch.setattr(F.Flow, 'set_labels', lambda self, p, want, drop=True: None)
+    monkeypatch.setattr(F.Flow, 'pull_batch', lambda self, prs, c, scratch, room: [])
+    cols = {board.HUMAN_REVIEW: [], board.STAGING: [pr(447, board.STAGING)], board.READY: []}
+    monkeypatch.setattr(F.Flow, 'columns', lambda self: ({}, {k: list(v) for k, v in cols.items()}))
+    c = A.Cascade(g=CascadeGate(served_files=False), dry_run=True, out=[].append, sleep=lambda s: None)
+    c.moved, c.pulled = [447], []
+    after = c.fill()
+    assert [p['number'] for p in after.get(board.READY, [])] == [447]
+    assert not after.get(board.HUMAN_REVIEW)

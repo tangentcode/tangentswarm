@@ -271,18 +271,60 @@ class Ex(W.Executor):
         self.order.append('pr_of')
         return 528
 
-    def comments_since_head(self, n):
-        return []
+    def comments_since_head(self, n, before=None, anyone=False):
+        self.order.append(('comments', before, anyone))
+        return list(getattr(self, 'said', []))
 
 
 def test_a_reject_wakes_swarm_promoted_before_the_slow_relay():
     """platform #528 on 2026-11-17: the reject queued the cascade, but nothing woke the daemon:
     about 13 s until its next poll. Now the wake and the cascade go first."""
     ex = Ex()
-    W.handle('projects_v2_item', michal_move(HR, IP), ex=ex)
+    move = michal_move(HR, IP)
+    move['projects_v2_item']['updated_at'] = '2026-12-06T15:00:00Z'
+    W.handle('projects_v2_item', move, ex=ex)
     assert ex.order[:2] == ['signal', 'cascade']
     assert ex.order.index('pr_of') > 1 and ('relay', 528) in ex.order
+    assert ('comments', '2026-12-06T15:00:00Z', False) in ex.order  # tangentswarm #210: before the move only
     assert W.PROMOTED_WOKEN == []
+
+
+def bot_move(frm, to, who='tangentcode-minbot'):
+    m = michal_move(frm, to)
+    m['sender'] = {'login': who}
+    m['projects_v2_item']['updated_at'] = '2026-12-06T15:00:00Z'
+    return m
+
+
+def test_the_owner_bot_sending_a_ready_pr_back_relays_its_comments_before_the_move():
+    """tangentswarm #210 item 5: Ready -> In Progress is the board owner bot sending the PR
+    back. It comments first, then moves; the comments since the head and before the move go
+    to the worker, from any author but Codex and the swarm itself."""
+    assert [a.kind for a in W.classify('projects_v2_item', bot_move(RD, IP))] == ['cascade', 'sendback']
+    ex = Ex(col=IP)
+    ex.said = [{'author': {'login': 'tangentcode-minbot'}, 'body': 'The button is gone on staging.'}]
+    W.handle('projects_v2_item', bot_move(RD, IP), ex=ex)
+    assert ('comments', '2026-12-06T15:00:00Z', True) in ex.order and ('relay', 528) in ex.order
+
+
+def test_a_ready_to_in_progress_move_with_no_comment_is_the_swarms_own_and_not_relayed_again():
+    ex = Ex(col=IP)
+    W.handle('projects_v2_item', bot_move(RD, IP), ex=ex)
+    assert not any(isinstance(o, tuple) and o[0] == 'relay' for o in ex.order)
+
+
+def test_a_human_comment_already_sent_by_the_comment_relay_is_not_sent_again():
+    """A person's comment on a platform PR is relayed when it is posted (issue_comment); the
+    send-back relays only what that path skips: a bot's comment."""
+    ex = Ex(col=IP)
+    ex.said = [{'author': {'login': 'someone'}, 'body': 'Please fix the title.'},
+               {'author': {'login': 'chatgpt-codex-connector[bot]'}, 'body': 'Codex review'}]
+    W.handle('projects_v2_item', bot_move(RD, IP), ex=ex)
+    assert not any(isinstance(o, tuple) and o[0] == 'relay' for o in ex.order)
+    assert W.comment_relayed(W.REPO, {'author': {'login': 'someone'}, 'body': 'x'})
+    assert not W.comment_relayed(W.REPO, {'author': {'login': 'tangentcode-minbot'}, 'body': 'x'})
+    assert not W.comment_relayed(W.REPO, {'author': {'login': 'methbot[bot]'}, 'body': 'x'})
+    assert not W.comment_relayed('tangentcode/tangentswarm', {'author': {'login': W.MICHAL}, 'body': 'x'})
 
 
 @pytest.mark.parametrize('to', [board.DONE, ST, RD, board.NEEDS_INPUT])
@@ -387,7 +429,6 @@ def test_a_pre_merged_ready_pr_moves_to_staging_with_no_gate_run(monkeypatch):
     """platform #547 on 2026-11-17: 72 s of hr-gate --apply before Ready -> Staging. Now: the
     card move, the gate pass line for its head (the promote fast path reads it) and the move
     log. Nothing else."""
-    monkeypatch.setattr(P, 'HR_TARGET', 2)
     d = pull()
     g = G()
     f = make(g)

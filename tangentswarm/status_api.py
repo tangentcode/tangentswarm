@@ -357,10 +357,14 @@ def _t(name, frm, to, by, rule, human=False, action=None):
 
 
 def transitions(b):
-    """The legal steps of board b: who fires each (a tool, or a human), and the rule."""
-    from . import boardflow, flow
+    """The legal steps of board b: who fires each (a tool, or a human), and the rule.
+    tangentswarm #210: finished work leaves Staging (or, on a board without staging, Auto
+    Review) by the human-review label only: the label to Human Review (no cap), else Ready.
+    Only a human moves Human Review -> Ready (the approval); the owner bot merges from Ready
+    or sends the PR back. Human Review has no limit."""
+    from . import flow
     work = (board.AUTO_REVIEW, board.READY) + ((board.STAGING,) if b.staging else ())
-    hr = flow.HR_TARGET if b.staging else boardflow.HR_TARGET
+    label = f"the PR or an issue it closes has the {board.HUMAN_REVIEW_LABEL} label"
     ts = [
         _t('new issue', ['(none)'], board.TRIAGE, 'swarm-webhook', 'a new issue gets its card in Triage'),
         _t('issue closed: completed', [board.TRIAGE, board.DISCUSS], board.DONE, 'swarm-webhook',
@@ -388,28 +392,39 @@ def transitions(b):
            True, f'POST /api/swarms/{b.number}/cards/{{n}}/answer {{"body": "..."}}'),
         _t('back to work', list(work), board.IN_PROGRESS, 'swarm-webhook',
            'Codex findings on the head, red CI, a merge conflict or a human comment: relayed to the worker'),
-        _t('MinBot pass', [board.AUTO_REVIEW], board.READY, 'swarm-advance --minbot',
-           'not a draft, mergeable, Codex clean on the exact head, CI green, no open question'),
     ]
+    gate = 'not a draft, mergeable, Codex clean on the exact head, CI green, no open question'
     if b.staging:
         ts += [
+            _t('MinBot pass', [board.AUTO_REVIEW], board.READY, 'swarm-advance --minbot', gate),
             _t('pull', [board.READY], board.STAGING, 'swarm-flow',
-               f'Staging holds fewer than {flow.STAGING_MIN}: the top Ready PR that stacks cleanly is merged '
-               f'into work and gated (never more than {flow.STAGING_MAX})'),
-            _t('promote', [board.STAGING], board.HUMAN_REVIEW, 'pending-promote',
-               f'Human Review holds fewer than {hr}: the top Staging PR (board.pick_key)'),
+               f'Staging holds fewer than {flow.STAGING_MIN}: the top Ready PR that is not on staging yet and '
+               f'stacks cleanly is merged into work and gated (never more than {flow.STAGING_MAX})'),
+            _t('to Human Review', [board.STAGING], board.HUMAN_REVIEW, 'swarm-promoted',
+               f'a gated Staging PR: {label} (no cap)'),
+            _t('to Ready', [board.STAGING], board.READY, 'swarm-promoted',
+               f'a gated Staging PR: no {board.HUMAN_REVIEW_LABEL} label; the board owner bot is woken'),
         ]
-    else:
-        ts.append(_t('promote', [board.READY], board.HUMAN_REVIEW, 'swarm-advance --promote-board',
-                     f'Human Review holds fewer than {hr}: the top Ready PR, after the MinBot gate again'))
+    else:  # no staging site: the Staging step is skipped
+        ts += [
+            _t('to Human Review', [board.AUTO_REVIEW], board.HUMAN_REVIEW, 'swarm-advance --minbot',
+               f'{gate}; {label} (no cap)'),
+            _t('to Ready', [board.AUTO_REVIEW], board.READY, 'swarm-advance --minbot',
+               f'{gate}; no {board.HUMAN_REVIEW_LABEL} label; the board owner bot is woken'),
+        ]
     ts += [
+        _t('approve', [board.HUMAN_REVIEW], board.READY, 'human',
+           'the human tested it on staging and moves the card: the only approval; no tool makes this move',
+           True),
         _t('reject', [board.HUMAN_REVIEW], board.IN_PROGRESS, 'human',
            "a human sends the PR back; swarm-webhook relays the comments since the head", True),
-        _t('merged', [board.HUMAN_REVIEW], board.DONE, 'swarm-webhook',
-           'the PR is merged: card Done, its issues closed, the worker parked'),
+        _t('send back', [board.READY], board.IN_PROGRESS, 'board owner bot',
+           "the owner bot comments, then moves the card; swarm-webhook relays the comments since the head"),
+        _t('merged', [board.READY], board.DONE, 'board owner bot / swarm-webhook',
+           'the owner bot merges the PR from Ready: card Done, its issues closed, the worker parked'),
         _t('closed', ['(any)'], board.CANCELED, 'swarm-webhook', 'the PR is closed without a merge'),
     ]
-    limits = {board.HUMAN_REVIEW: {'target': hr}}
+    limits = {}
     if b.staging:
         limits[board.STAGING] = {'target': flow.STAGING_TARGET, 'min': flow.STAGING_MIN, 'max': flow.STAGING_MAX}
     return {'board': b.number, 'transitions': ts, 'limits': limits}
@@ -647,7 +662,7 @@ def _swarms(ctx, who, qs, body):
 @route('GET', r'/api/swarms/(?P<b>\d+)/places')
 def _places(ctx, who, qs, body, b):
     bd = swarm(int(b))
-    # the active fast-track ticket is a Project 4 number (boardflow.promote passes None elsewhere)
+    # the active fast-track ticket is a Project 4 number (other boards pass None)
     active = board.active_fast_track() if bd is board.DEFAULT else None
     return {'board': bd.number, 'at': time.time(), 'active_fast_track': active,
             'places': places(bd, ctx.src.cards(bd), active)}
