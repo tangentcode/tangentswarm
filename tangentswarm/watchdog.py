@@ -164,19 +164,23 @@ def fix_for(n, why):
 def promote_stall(hr, staging, left, since, now, grace=None):
     """(text or None, since). hr: Human Review count (not used since tangentswarm #210: a
     Staging PR leaves for Human Review or Ready, by its label, and neither has a target);
-    staging: Staging PR numbers; left: {n: why} from the daemon's last fast path. The text is
-    the alert with a diagnosis."""
-    if not staging:
-        return None, None
-    since = since or now
-    if now - since < (PROMOTE_GRACE if grace is None else grace):
-        return None, since
+    staging: Staging PR numbers; left: {n: why} from the daemon's last fast path; since:
+    {n: when this check first saw n in Staging} (Codex on PR #233: a clock per PR, so a PR
+    that just arrived after its predecessors moved on is not reported as stalled). The text
+    names only the PRs in Staging for grace seconds or more, with a diagnosis."""
+    since = {n: t for n, t in (since or {}).items() if n in staging} if isinstance(since, dict) else {}
+    for n in staging:
+        since.setdefault(n, now)
+    g = PROMOTE_GRACE if grace is None else grace
+    stuck = sorted(n for n in staging if now - since[n] >= g)
+    if not stuck:
+        return None, since or None
     rows = []
-    for n in sorted(staging):
+    for n in stuck:
         why = left.get(n) or 'no fast-path result (the gate lock was busy, or a GitHub limit)'
         rows.append(f"#{n}: {why} -> fix: {fix_for(n, why) if n in left else 'check swarm-promoted (journalctl --user -u swarm-promoted)'}")
-    return (f"Staging holds {len(staging)} PR(s) that did not move on to Human Review or Ready for "
-            f"{int((now - since) // 60)} min: promote stalled. " + ' | '.join(rows)), since
+    return (f"Staging holds {len(stuck)} PR(s) that did not move on to Human Review or Ready for "
+            f"{int((now - min(since[n] for n in stuck)) // 60)} min: promote stalled. " + ' | '.join(rows)), since
 
 
 # -- sweeps (item 6) -------------------------------------------------------------------------
@@ -331,7 +335,9 @@ class Watchdog:
                                                cols.get(board.STAGING, []), left, self.stall_since, now)
         if not text:
             return []
-        key = 'promote-stall:' + ','.join(str(n) for n in sorted(cols.get(board.STAGING, [])))
+        g = PROMOTE_GRACE
+        key = 'promote-stall:' + ','.join(str(n) for n in sorted(self.stall_since)
+                                          if now - self.stall_since[n] >= g)
         if self.dry:
             return [f"would alert swarmbot: {text}"]
         if self.alert(text, key=key, st=self.st):

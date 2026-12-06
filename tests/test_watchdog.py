@@ -94,16 +94,28 @@ def test_an_empty_staging_is_not_an_alert_and_human_review_does_not_matter():
     """tangentswarm #210: Human Review has no target, so a PR in it does not hide a stalled
     Staging, and an empty Human Review is not an alert by itself."""
     assert WD.promote_stall(0, [], {}, None, T0) == (None, None)
-    text, _ = WD.promote_stall(3, [5], {}, T0 - 9999, T0)
+    text, _ = WD.promote_stall(3, [5], {}, {5: T0 - 9999}, T0)
     assert text.startswith('Staging holds 1 PR(s) that did not move on to Human Review or Ready')
 
 
 def test_a_stalled_promote_alerts_after_the_grace_with_a_diagnosis_and_a_fix():
     text, since = WD.promote_stall(0, [5, 6], {5: 'head abc has no gate pass', 6: 'is a draft'}, None, T0, grace=600)
-    assert text is None and since == T0
+    assert text is None and since == {5: T0, 6: T0}
     text, _ = WD.promote_stall(0, [5, 6], {5: 'head abc has no gate pass', 6: 'is a draft'}, since, T0 + 601, grace=600)
     assert 'promote stalled' in text and '#5: head abc has no gate pass -> fix: run hr-gate --apply 5' in text
     assert 'gh pr ready 6' in text
+
+
+def test_staging_turnover_is_not_a_stall_each_pr_has_its_own_clock():
+    """Codex on PR #233: with no Human Review guard, one clock for the whole column survived
+    every successful move, so a PR that had just arrived was reported as stalled. Each PR now
+    has its own clock, and a PR that left drops its clock."""
+    text, since = WD.promote_stall(0, [5], {}, None, T0, grace=600)
+    text, since = WD.promote_stall(1, [6], {}, since, T0 + 500, grace=600)  # #5 moved on, #6 arrived
+    text, since = WD.promote_stall(2, [7], {}, since, T0 + 1000, grace=600)  # #6 moved on, #7 arrived
+    assert text is None and since == {7: T0 + 1000}
+    text, since = WD.promote_stall(2, [7, 8], {}, since, T0 + 1601, grace=600)
+    assert text.startswith('Staging holds 1 PR(s)') and '#7:' in text and '#8' not in text
 
 
 def test_the_watchdog_sends_the_promote_alert_once_per_staging_set(monkeypatch):

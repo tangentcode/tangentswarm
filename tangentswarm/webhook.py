@@ -198,12 +198,19 @@ def bare_login(obj):
 
 def comment_relayed(repo, c):
     """True when the issue_comment rule (classify) relays comment c of repo itself: then a
-    send-back must not relay it again. A board owner bot's comment ([bot], minbot) and
-    Michal's comment on a Project 6 repo are not relayed there."""
+    send-back must not relay it again. A board owner bot's comment and Michal's comment on a
+    Project 6 repo are not relayed there. An app is a bot by its GraphQL type (Bot) or its
+    REST "[bot]" suffix: GraphQL gives the bare login (Codex on PR #233: methbot)."""
     user, body = c.get('author') or c.get('user'), c.get('body') or ''
     if is_codex(user, body) or ours(body):
         return True  # never a send-back reason
-    return not (is_bot_self(user) or login(user).endswith('[bot]') or no_relay_skip(repo, user, body, 0))
+    app = (user or {}).get('__typename') == 'Bot' or login(user).endswith('[bot]')
+    return not (is_bot_self(user) or app or no_relay_skip(repo, user, body, 0))
+
+
+SENDBACK_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  pullRequest(number:$n){commits(last:1){nodes{commit{committedDate}}}
+  comments(last:40){nodes{author{__typename login} body createdAt}}}}}"""
 
 
 def ours(body):
@@ -820,13 +827,22 @@ class Executor:
     def comments_since_head(self, n, before=None, anyone=False):
         """Michal's comments on PR n after its head commit (anyone: every author but the swarm's
         own text and Codex). before: an ISO time (the card move); tangentswarm #210: only the
-        comments posted before the move reach the worker."""
-        full = self.pr_full(n)
+        comments posted before the move reach the worker. anyone reads the comments with
+        their author's type (author_read): an app's GraphQL login has no "[bot]" suffix
+        (Codex on PR #233), and the platform read (hr-gate fetch) does not give the type."""
+        full = self.author_read(n) if anyone else self.pr_full(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         return [c for c in (full.get('comments') or {}).get('nodes') or []
                 if (login(c.get('author')) == MICHAL if not anyone else bare_login(c.get('author')) not in NOT_REVIEWERS)
                 and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))
                 and (not before or (c.get('createdAt') or '') <= before)]
+
+    def author_read(self, n):
+        """PR n's last commit time and its last comments, each author with __typename (Bot or
+        User), in one GraphQL read of this PR's repo."""
+        owner, name = (self.repo or REPO).split('/')
+        d = self.g['gql'](SENDBACK_Q, owner=owner, name=name, n=int(n))
+        return ((d or {}).get('repository') or {}).get('pullRequest') or {}
 
     def issue_answers(self, n):
         """Michal's comments on the issues PR n closes, after the last needs_input question

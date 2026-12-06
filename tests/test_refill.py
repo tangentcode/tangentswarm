@@ -820,15 +820,33 @@ def test_the_deploy_watch_reads_the_deploy_sha_files_only(tmp_path):
 def test_ci_and_codex_comments_are_never_a_send_back_reason_with_or_without_the_bot_suffix(who):
     """Codex on PR #233: NOT_REVIEWERS held the bare names, and REST logins keep "[bot]", so a
     CI comment was relayed as the owner bot's reason. Both login forms are excluded now."""
-    ex = W.Executor(g={'gql': lambda q, **v: {}}, sh=lambda argv: '', cascade=lambda: 'queued',
-                    give=lambda n, text: (True, 'sent'), wake_post=lambda payload: None,
-                    signal_promoted=lambda: 'woken')
     full = {'commits': {'nodes': [{'commit': {'committedDate': '2026-12-06T10:00:00Z'}}]},
             'comments': {'nodes': [{'author': {'login': who}, 'body': 'Coverage 91%',
                                     'createdAt': '2026-12-06T11:00:00Z'},
                                    {'author': {'login': 'tangentcode-minbot'}, 'body': 'Sent back: the button is gone.',
                                     'createdAt': '2026-12-06T11:01:00Z'}]}}
-    ex.pr_full = lambda n: full
+    ex = W.Executor(g={'gql': lambda q, **v: {'repository': {'pullRequest': full}}}, sh=lambda argv: '',
+                    cascade=lambda: 'queued', give=lambda n, text: (True, 'sent'), wake_post=lambda payload: None,
+                    signal_promoted=lambda: 'woken')
+    ex.pr_full = lambda n: pytest.fail('the send-back read needs the author type: not pr_full')
     got = ex.comments_since_head(5, before='2026-12-06T12:00:00Z', anyone=True)
     assert [c['author']['login'] for c in got] == ['tangentcode-minbot']
     assert W.bare_login({'login': who}) in W.NOT_REVIEWERS
+
+
+def test_a_bare_app_login_from_graphql_is_still_a_bot_so_its_send_back_reason_is_relayed():
+    """Codex on PR #233: GraphQL gives an app's login with no "[bot]" suffix (methbot). The
+    comment relay skips it (REST: methbot[bot]), so the send-back must relay it. The author
+    type (Bot) says it is an app; the send-back read asks for it."""
+    bot = {'author': {'__typename': 'Bot', 'login': 'methbot'}, 'body': 'x'}
+    person = {'author': {'__typename': 'User', 'login': 'methbot'}, 'body': 'x'}
+    assert not W.comment_relayed('tangentcode/tangentswarm', bot)
+    assert W.comment_relayed('tangentcode/tangentswarm', person)
+    asked = []
+    full = {'commits': {'nodes': [{'commit': {'committedDate': '2026-12-06T10:00:00Z'}}]},
+            'comments': {'nodes': [dict(bot, createdAt='2026-12-06T11:00:00Z', body='The page is blank.')]}}
+    ex = W.Executor(g={'gql': lambda q, **v: asked.append(q) or {'repository': {'pullRequest': full}}},
+                    sh=lambda argv: '', cascade=lambda: 'queued', give=lambda n, text: (True, 'sent'),
+                    wake_post=lambda payload: None, signal_promoted=lambda: 'woken')
+    got = ex.comments_since_head(5, before='2026-12-06T12:00:00Z', anyone=True)
+    assert got and '__typename' in asked[0]
