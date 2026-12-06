@@ -1103,6 +1103,14 @@ re-stacked at their own promotion), and the next free Human Review slot. The ser
 and every gate still apply. `tangentswarm.board.priority_rank()` is the rule; the live
 hr-gate's queue order uses the same one.
 
+Only ONE fast-track ticket is active at a time (`board.update_active`, kept by
+swarm-promoted). A stalled active ticket does not hold the place with no end
+(tangentswarm #201). From In Progress on, if no card that carries it moves and no head
+is pushed for `SWARM_FASTTRACK_STALL` seconds (default 7200), the place goes to the next
+fast-track candidate, and Michal gets a notice (the stall webhook, or a swarmbot wake).
+The stalled ticket can take the place again after a card move or a push. With no other
+candidate it keeps the place, and Michal is told once. No label changes.
+
 ### swarm-promoted: refill Human Review in seconds
 
 A systemd user service with no LLM in the path. Every 30 seconds (or at once on

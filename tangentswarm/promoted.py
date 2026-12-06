@@ -94,7 +94,8 @@ def read_board(gql, max_age=None, stale_ok=True):
     for it, c in boardcache.open_prs(snap):
         col = boardcache.col(it)
         closes = [dict(number=i['number'], labels=_names(i)) for i in boardcache.closes(c)]
-        ft.append(dict(number=c['number'], kind='PullRequest', state='OPEN', col=col, labels=_names(c), closes=closes))
+        ft.append(dict(number=c['number'], kind='PullRequest', state='OPEN', col=col, labels=_names(c), closes=closes,
+                       head=c.get('headRefOid')))  # a push is progress (tangentswarm #201)
         due, ms = boardcache.pr_due(c)
         names = boardcache.pr_labels(c)  # tangentswarm #65: the promote order sees every fast-track label
         cols.setdefault(col, []).append(dict(number=c['number'], head=c['headRefOid'], item=it['id'],
@@ -107,8 +108,14 @@ def read_board(gql, max_age=None, stale_ok=True):
     return cols, ft
 
 
-def read_columns(gql, ft_state=None, max_age=None, stale_ok=True):
-    """Columns as read_board, and keep the ONE active fast-track ticket current (board.FT_STATE)."""
+def _tell_stall(text, key, pr):
+    from . import stall
+    return stall.send(text, key, pr=pr, kind='fast-track-stall')[0]
+
+
+def read_columns(gql, ft_state=None, max_age=None, stale_ok=True, tell=None):
+    """Columns as read_board, and keep the ONE active fast-track ticket current (board.FT_STATE).
+    tell(text, key, pr) -> bool sends a fast-track stall notice (default: stall.send)."""
     cols, ft = read_board(gql, max_age, stale_ok)
     try:  # the Ready entry time, for the Ready -> Human Review wait in the move log
         from . import moves
@@ -119,6 +126,8 @@ def read_columns(gql, ft_state=None, max_age=None, stale_ok=True):
         act, prev = board.update_active(ft, ft_state)
         if act != prev:
             say(f"active fast-track: {'#' + str(act) if act else 'none'} (was {'#' + str(prev) if prev else 'none'})")
+        for text in board.ft_tell(tell or _tell_stall, ft_state):  # tangentswarm #201
+            say(f"fast-track stall told: {text}")
     except OSError as e:
         say(f"fast-track state not saved: {e}")
     return cols
