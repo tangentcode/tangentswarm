@@ -228,3 +228,33 @@ def test_vn_worker_moves_a_stuck_workers_card_to_in_progress(monkeypatch, moved)
     rec = dict(head=p['head'], vbranch='b746-v1', files=['a.ts'], relayed='')
     assert f.vn_worker(p, rec) is False
     assert moved == [(746, board.IN_PROGRESS)] and '746' in slots.load()['queued']
+
+
+def test_ready_label_adds_no_pre_merge_label_after_a_stuck_test_fix(monkeypatch, moved):
+    """Codex on PR #226: ready_label -> tip_tests -> fix_in_place (kind tests) moved the card to
+    In Progress, then ready_label put pre-merging back. Every later label write of a PR moved
+    for a stuck worker only takes labels off, and it blocks nothing."""
+    from tangentswarm import stall
+    monkeypatch.setattr(stall, 'send', lambda text, k, **kw: (True, 'ok'))
+    monkeypatch.setattr(slots, 'revive', lambda n, text, out=print, **k: out(f'not ready: {ON_MENU}') or 1)
+    monkeypatch.setattr(flow, 'PREMERGE_TESTS', ['tests'])
+    f = flow.Flow(out=lambda line: None, g={}, now=lambda: 1000)
+    tip = 't' * 40
+    why = "its tests fail after the update onto main (b733-v1): unit"
+
+    def tip_tests(p, t, rec):  # the real _tip_tests on a red tip
+        f.fix_in_place(p, 'tests', why, token=t)
+        return why
+    f._tip_tests = tip_tests
+    p = dict(ready(733), own_labels=['merge-ready'])
+    flow.LABELS_WRITTEN.clear()
+    assert f.ready_label(p, tip) == tip
+    assert moved == [(733, board.IN_PROGRESS)]
+    assert flow.LABELS_WRITTEN[-1] == (733, 'remove', ['pre-merging'])  # nothing after the move adds it
+    assert p['own_labels'] == [] and 733 not in f.blocked
+    # the same pass again: no second relay or move, no label, no block
+    assert f.fix_in_place(p, 'conflict', 'x') is False
+    assert f.vn_worker(p, dict(head=p['head'], vbranch='b733-v1', files=[], relayed='')) is False
+    f.set_labels(p, flow.PRE_MERGING)
+    assert moved == [(733, board.IN_PROGRESS)] and p['own_labels'] == [] and 733 not in f.blocked
+    assert list(slots.load()['queued']) == ['733']

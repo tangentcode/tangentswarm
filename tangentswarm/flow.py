@@ -1135,7 +1135,7 @@ class Flow:
         rec = load_premerge().get(str(n)) or {}
         why = self._tip_tests(p, tip, rec)
         self._tested[(n, tip)] = why
-        if why:
+        if why and n not in self.stuck:  # tangentswarm #207: it left Ready, it blocks nothing
             self.blocked[n] = why
         return why
 
@@ -1217,6 +1217,8 @@ class Flow:
         The fix-in-place record keeps a new head in Ready (swarm-webhook handoff); the fill
         waits on the PR and never skips ahead. A pull of it ends (drop_pull)."""
         n, head = p['number'], p.get('head') or ''
+        if n in self.stuck:  # tangentswarm #207: moved to In Progress this pass; its relay is queued
+            return False
         token = token or head
         self.blocked[n] = why
         self.set_labels(p, PRE_MERGING)
@@ -1276,8 +1278,12 @@ class Flow:
     def set_labels(self, p, want, drop=True):
         """Make the PR carry `want` (MERGE_READY, PRE_MERGING or None) of the two pre-merge
         labels; drop=True also removes the other one. Writes go through minbot; a failed
-        write is a note (the next pass tries again)."""
+        write is a note (the next pass tries again). tangentswarm #207 (Codex on PR #226): a PR
+        this Flow moved to In Progress for a stuck worker gets no pre-merge label again, from
+        any caller (ready_label after tip_tests, a pre-merge step): the labels only come off."""
         n = p['number']
+        if n in self.stuck:
+            want = None
         have = set(p.get('own_labels') if p.get('own_labels') is not None else p.get('labels') or ())
         add = [want] if want and want not in have else []
         rm = [l for l in (MERGE_READY, PRE_MERGING) if l != want and l in have] if drop else []
@@ -1302,6 +1308,9 @@ class Flow:
         in Ready (label pre-merging): it keeps its place in the order. NEEDS_WORKER when no
         worker takes it; the next pass tries again."""
         n = p['number']
+        if n in self.stuck:  # tangentswarm #207: moved to In Progress this pass; its relay is queued
+            self.blocked.pop(n, None)
+            return False
         token = rec.get('vbranch') + (f"@{rec['bad_tip']}" if rec.get('bad_tip') else '')
         if rec.get('relayed') == token:
             return True
