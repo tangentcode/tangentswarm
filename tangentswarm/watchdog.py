@@ -13,8 +13,9 @@ Every CODEX_EVERY s: a PR in Auto Review whose "@codex review" got no Codex answ
 CODEX_SILENT s, or got a usage-limit answer, is a Codex outage: ONE alert per outage (item 3).
 An alert is alerts.alert(): a swarmbot wake and an events DB row, never a MethBot POST.
 Every SWEEP_EVERY s (item 6): issue cards with no PR in a PR column go to Backlog; a Done
-PR whose head is not on main leaves Done (open or merged elsewhere: In Progress; closed
-without a merge: Canceled).
+PR that is not merged into main leaves Done (open or merged elsewhere: In Progress; closed
+without a merge: Canceled). A merged PR is on main when its merge commit is on main, never
+by its head: a squash merge leaves the head off main (tangentswarm #213).
 The sanity check (tangentswarm.sanity, #43) runs at startup, on a board change (a webhook
 projects_v2_item poke, or a changed Project 4 snapshot), once an hour as a backstop, and
 again when a finding's grace ends: no polling of its own.
@@ -199,13 +200,14 @@ def launching_issues(st, now):
 
 
 CLOSED_Q = ('query($search:String!){search(query:$search,type:ISSUE,first:50){nodes{...on PullRequest{number state merged '
-            'baseRefName headRefOid projectItems(first:10){nodes{id project{id} '
+            'baseRefName headRefOid mergeCommit{oid} projectItems(first:10){nodes{id project{id} '
             'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}')
 
 
 def done_target(state, merged, base, on_main):
     """Where a Done card goes, or None to stay: open, or merged off main -> In Progress;
-    closed unmerged -> Canceled; merged into main with the head not on main -> In Progress."""
+    closed unmerged -> Canceled; merged into main with the merge commit not on main -> In
+    Progress. on_main is about the merge commit, not the head (tangentswarm #213)."""
     if state == 'OPEN':
         return board.IN_PROGRESS
     if not merged:
@@ -215,19 +217,23 @@ def done_target(state, merged, base, on_main):
     return None if on_main in (True, None) else board.IN_PROGRESS
 
 
-def head_on_main(head, n, git=None):
-    """True/False: is head an ancestor of GitHub's main; None when it cannot be told. Only a
-    yes is trusted from the local origin/main: a no (or a missing object) is checked again
-    after a fetch of main and the PR head (Codex on PR #51: a stale origin/main sent a
-    merged PR back to In Progress). A failed fetch is None: the card stays."""
+def merge_on_main(commit, n, git=None):
+    """True/False: is the merge commit of PR n an ancestor of GitHub's main; None when it
+    cannot be told. It is the merge commit, never the PR head: a squash merge puts a new
+    commit on main and the head is never an ancestor (tangentswarm #213). No merge commit
+    is None. Only a yes is trusted from the local origin/main: a no (or a missing object) is
+    checked again after a fetch of main (Codex on PR #51: a stale origin/main sent a merged
+    PR back to In Progress). A failed fetch is None: the card stays."""
+    if not commit:
+        return None
     def run(*args):
         return subprocess.run(['git', '-C', str(PLATFORM_GIT), *args], capture_output=True, text=True, timeout=120)
     git = git or run
-    if git('merge-base', '--is-ancestor', head, 'origin/main').returncode == 0:
+    if git('merge-base', '--is-ancestor', commit, 'origin/main').returncode == 0:
         return True
-    if git('fetch', '-q', 'origin', 'main', f'pull/{int(n)}/head').returncode != 0:
+    if git('fetch', '-q', 'origin', 'main').returncode != 0:
         return None
-    r = git('merge-base', '--is-ancestor', head, 'origin/main')
+    r = git('merge-base', '--is-ancestor', commit, 'origin/main')
     return r.returncode == 0 if r.returncode in (0, 1) else None
 
 
@@ -235,7 +241,7 @@ def head_on_main(head, n, git=None):
 
 class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
-                 wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=head_on_main,
+                 wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=merge_on_main,
                  sitting=None, autosit=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
@@ -447,13 +453,14 @@ class Watchdog:
                          if (x.get('project') or {}).get('id') == board.PROJECT_ID), None)
             if not item or board.column(item.get('fieldValueByName')) != board.DONE:
                 continue
-            on = self.on_main(pr['headRefOid'], pr['number']) if pr.get('merged') and pr.get('baseRefName') == 'main' \
+            merge = (pr.get('mergeCommit') or {}).get('oid')
+            on = self.on_main(merge, pr['number']) if pr.get('merged') and pr.get('baseRefName') == 'main' \
                 else None
             dest = done_target(pr['state'], pr.get('merged'), pr.get('baseRefName'), on)
             if dest:
                 why = ('closed without a merge' if not pr.get('merged') else
                        f"merged into {pr.get('baseRefName')}" if pr.get('baseRefName') != 'main' else
-                       f"head {pr['headRefOid'][:8]} is not on main")
+                       f"merge commit {(merge or '-')[:8]} is not on main")
                 out.append(self.sweep_move(pr['number'], item['id'], board.DONE, dest, f"a Done PR {why}"))
         return out
 
