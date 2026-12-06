@@ -653,6 +653,9 @@ class Advance:
             from . import moves
             moves.log_move(n, 'Auto Review', 'Ready', head, note='swarm-advance MinBot pass')
         self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: Auto Review -> Ready")
+        if not self.dry:
+            from . import readywake  # tangentswarm #208: a backup of the webhook's wake (once per head)
+            self.out(readywake.wake(board.DEFAULT.number, REPO, n, head))
         self.shots_on_ready(n, head)
 
     def shots_on_ready(self, n, head):
