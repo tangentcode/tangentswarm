@@ -1411,3 +1411,24 @@ def test_a_pr_with_no_failed_check_is_not_retried_and_a_dry_run_records_nothing(
     rows = [r if not r[0].startswith('5 ') else ('5 CI green (Linux)', False, 'pending') for r in GOOD_ROWS]
     run(Gate(ar7, details={7: codex_pr()}, rows=rows), dry=True)
     assert A.load_failed() == {}
+
+
+def test_a_codex_summary_edited_in_place_makes_the_cascade_retry(ar7):
+    """Codex on PR #221: a running summary becomes completed by an edit of the same comment
+    (same createdAt); the state must change, or the cascade never retries."""
+    def summary(status, findings=None):
+        return {'author': CODEX, 'createdAt': '2026-12-02T09:00:00Z',
+                'body': '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"%s","has_any_findings":%s,'
+                        '"has_unresolved_findings":%s,"status":"%s"}} -->' % (H, findings, findings, status)}
+    running = codex_pr(comments=[summary('running', 'null')])
+    done = codex_pr(comments=[summary('completed', 'false')])
+    assert A.codex_decision(running)[0] == 'pending' and A.codex_decision(done)[0] == 'clean'
+    A.save_failed(7, A.minbot_state(running))
+    assert A.minbot_state(done) != A.load_failed()['7']
+    g = Gate(ar7, details={7: done})
+    c, out = cascade_ar(ar7, g)
+    c.auto_review(ar7)
+    assert g.moves == [('I7', board.READY)]
+    review = {'author': CODEX, 'commit': {'oid': H}, 'comments': {'totalCount': 0}}
+    assert A.minbot_state(codex_pr(reviews=[review])) != \
+        A.minbot_state(codex_pr(reviews=[dict(review, comments={'totalCount': 2})]))

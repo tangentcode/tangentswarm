@@ -269,13 +269,19 @@ def _failed_path():
 
 def minbot_state(d, resolved=()):
     """tangentswarm #185: the facts of a codex_details read that a retry of a failed MinBot
-    check waits on: the head, the Codex results (comment times and reviews) and the open
+    check waits on: the head, the Codex decision on it, the Codex results (each comment's
+    time and a hash of its body, since Codex edits its summary comment in place when a
+    review ends (Codex on PR #221); each review's commit and comment count) and the open
     Codex threads (less `resolved`, the ones this run resolved). A JSON-ready dict."""
+    import hashlib
     comments = (d.get('comments') or {}).get('nodes') or []
     reviews = (d.get('reviews') or {}).get('nodes') or []
     return {'head': d.get('headRefOid') or '',
-            'codex': sorted(c.get('createdAt') or '' for c in comments if _codex(c)),
-            'reviews': sorted((r.get('commit') or {}).get('oid') or '' for r in reviews if _codex(r)),
+            'decision': codex_decision(d)[0],
+            'codex': sorted([c.get('createdAt') or '', hashlib.sha1((c.get('body') or '').encode()).hexdigest()[:12]]
+                            for c in comments if _codex(c)),
+            'reviews': sorted([(r.get('commit') or {}).get('oid') or '', _review_comments(r)]
+                              for r in reviews if _codex(r)),
             'threads': sorted(t.get('id') or '' for t in _open_codex_threads(d) if t.get('id') not in resolved)}
 
 
