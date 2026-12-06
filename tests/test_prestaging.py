@@ -664,3 +664,58 @@ def test_a_request_for_now_is_due_at_once_even_in_mid_second():
     for now was not due yet (a flaky rerun); the exact time is kept."""
     prestaging.mark_pending(0, now=1000.6)
     assert prestaging.pending_due(now=1000.6)
+
+
+# --- Codex on PR #229, round 4 ------------------------------------------------------------
+
+def test_a_build_that_times_out_is_stopped_with_all_its_children(tmp_path):
+    """A shell build starts a child that keeps writing; on the timeout the whole group is
+    stopped and reaped before run_cmd returns, so nothing writes in the checkout after it.
+    The child ignores SIGTERM, so only the group SIGKILL stops it."""
+    import time as _t
+    out = tmp_path / 'ticks'
+    cmd = (f"sh -c 'trap \"\" TERM; while true; do echo x >> {out}; sleep 0.05; done' & "
+           "trap '' TERM; wait")
+    rc, why = prestaging.run_cmd(cmd, cwd=str(tmp_path), timeout=1)
+    assert rc == 124 and 'timed out' in why
+    n = out.read_text().count('x')
+    _t.sleep(0.4)
+    assert out.read_text().count('x') == n  # no child writes after the return
+
+
+def test_run_cmd_keeps_the_output_and_the_exit_code(tmp_path):
+    assert prestaging.run_cmd('echo hi; exit 3', cwd=str(tmp_path)) == (3, 'hi')
+    assert prestaging.run_cmd(['true'], cwd=str(tmp_path)) == (0, '')
+
+
+def test_kept_results_do_not_use_the_build_budget_so_a_put_off_search_goes_on(world, monkeypatch):
+    """Eight PRs and the first one breaks the smoke test: the first run uses its MAX_BUILDS
+    real builds and is put off. The next run reads those results from the kept state for
+    free, goes on to the passing prefix (main), finds #11 and deploys the rest."""
+    w, s, h, origin = world
+    monkeypatch.setattr(prestaging, 'MAX_BUILDS', 4)
+    heads = [branch_off(w, f'q{i}', f'q{i}.txt') for i in range(8)]
+    cols = {RD: [card(11 + i, RD, x) for i, x in enumerate(heads)]}
+    built = []
+
+    def smoke(scratch, sha, tree):
+        kept = prestaging.smoked(tree)
+        if kept:
+            return kept['ok'], kept['why']
+        built.append(sha)
+        ok = 'q0.txt' not in files(w, sha)
+        prestaging.keep_smoke(tree, ok, None if ok else 'GET /login -> 500')
+        return ok, 'passed' if ok else 'GET /login -> 500'
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    seen, failed, last = [], [], None
+    for _ in range(5):  # each run goes on from the kept results; never the same prefix again
+        f = make_flow(world)
+        ps = prestaging.Prestaging(f, smoke=smoke, out=lambda l: None)
+        last = ps.run(cols, s)
+        failed += [n for n, _, _ in f.failed]
+        seen.append(len(built))
+        if last['result'] == 'deployed':
+            break
+        assert ps.deferred and len(seen) < 2 or seen[-1] > seen[-2]  # real progress each run
+    assert last['result'] == 'deployed' and failed == [11] and len(seen) == 3
+    assert 'q0.txt' not in files(w, remote(origin, 'work')) and 'q7.txt' in files(w, remote(origin, 'work'))

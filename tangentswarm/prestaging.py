@@ -190,16 +190,23 @@ def compose(f, scratch, main, prs, skip=()):
 # ---------------------------------------------------------------------------
 # 2. the smoke test
 
-def run_cmd(cmd, cwd, env=None, timeout=300):
-    """(returncode, output tail). Never raises."""
+def run_cmd(cmd, cwd, env=None, timeout=300, popen=subprocess.Popen):
+    """(returncode, output tail). Never raises. Codex on PR #229: the command runs in its own
+    session (process group), and on a timeout the whole group is stopped and reaped before
+    this returns, so no build child goes on writing in the checkout after the locks are let go."""
     try:
-        r = subprocess.run(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str), capture_output=True, text=True,
-                           timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return 124, f"timed out after {timeout}s"
+        proc = popen(cmd, cwd=cwd, env=env, shell=isinstance(cmd, str), stdout=subprocess.PIPE,
+                     stderr=subprocess.STDOUT, text=True, start_new_session=True)
     except OSError as e:
         return 127, f"{type(e).__name__}: {e}"
-    return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-1500:]
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stop(proc)
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=5)
+        return 124, f"timed out after {timeout}s"
+    return proc.returncode, (out or '').strip()[-1500:]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -320,19 +327,17 @@ class Smoke:
 
 
 def stop(proc):
-    """Stop the pre-staging server and its children (its own session)."""
-    if proc.poll() is not None:
-        return
-    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            return
-        try:
-            proc.wait(timeout=wait)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+    """Stop a process started in its own session (the server, a build) and every process of
+    that group, and reap it. A group member left after the leader exits is stopped too."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=10)
+    # the leader may be gone while a child that ignores SIGTERM still writes: kill the group
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
 
 
 @contextlib.contextmanager
@@ -432,8 +437,13 @@ class Prestaging:
         return flow.git(scratch, 'rev-parse', f'{sha}^{{tree}}').stdout.strip()
 
     def test(self, scratch, sha):
-        self.builds += 1
-        return self.smoke(scratch, sha, self.tree(scratch, sha))
+        """The smoke result of sha. Codex on PR #229: only a real build counts against
+        MAX_BUILDS, never a kept result, so a put-off culprit search goes on from where it
+        stopped (the kept results) and does not stop at the same prefix again."""
+        tree = self.tree(scratch, sha)
+        if smoked(tree) is None:
+            self.builds += 1
+        return self.smoke(scratch, sha, tree)
 
     def culprit(self, scratch, c):
         """The PR whose merge breaks the smoke test: the first one after the longest passing
