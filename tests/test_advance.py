@@ -1480,3 +1480,17 @@ def test_a_dry_promote_counts_an_unlabeled_staging_pr_in_ready(monkeypatch, tmp_
     after = c.fill()
     assert [p['number'] for p in after.get(board.READY, [])] == [447]
     assert not after.get(board.HUMAN_REVIEW)
+
+
+def test_a_body_blocked_pull_is_not_counted_in_flight(monkeypatch, tmp_path):
+    """tangentswarm #149: platform #695 held a Staging slot "in flight" for 8 h while it waited
+    on its PR body. A pull that waits only on its worker's body job holds no slot: the next
+    Ready PR is pulled, and the held PR is never pulled again."""
+    from tangentswarm import flow as F
+    cols = {board.STAGING: [pr(1, board.STAGING)], board.READY: [pr(3, board.READY), pr(9, board.READY)]}
+    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
+    F.save_pull(dict(pr=3, head='3' * 40, branch='b', item='I', work='w' * 40, started=0, body_blocked=True))
+    monkeypatch.setattr(F.Flow, 'advance', lambda self, d, prs, s, served=False: self.note(f"#{d['pr']} pull waiting"))
+    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
+    assert pulled == [9]
+    assert any('(#3 waits on its PR body: not counted)' in line for line in out)

@@ -71,6 +71,50 @@ def test_ci_completed_on_a_pr_and_merged_closed_opened():
     assert kinds('issues', {'action': 'opened', 'repository': REPO, 'issue': {'number': 600}}) == [('card', 600)]
 
 
+V1 = 'd' * 40
+
+
+def tip_run(event='workflow_run', branch='drawing-editor-dropping-v1', sha=V1):
+    return {'action': 'completed', 'repository': REPO,
+            event: {'conclusion': 'success', 'head_sha': sha, 'head_branch': branch, 'pull_requests': []}}
+
+
+@pytest.mark.parametrize('event', ['check_suite', 'workflow_run'])
+def test_a_run_on_a_vn_tip_is_not_skipped(event):
+    """tangentswarm #149: the -v1 run of the top Ready PR (platform #583) has no open PR. It was
+    skipped as "no open PR", and nothing woke the fill for about 80 min."""
+    acts = W.classify(event, tip_run(event))
+    assert [(a.kind, a.args['branch'], a.args['base'], a.args['sha']) for a in acts] == [
+        ('tip_ci', 'drawing-editor-dropping-v1', 'drawing-editor-dropping', V1)]
+    # a run on a branch with no PR and no -vN suffix is still skipped
+    assert [a.kind for a in W.classify(event, tip_run(event, branch='some-branch'))] == ['skip']
+
+
+def test_tip_pr_maps_a_vn_run_back_to_its_pr():
+    pm = {'583': {'vbranch': 'drawing-editor-dropping-v1', 'tip': V1}, 'x': {}, '9': 'bad'}
+    assert W.tip_pr('drawing-editor-dropping-v1', 'drawing-editor-dropping', 'e' * 40, pm, []) == 583  # by branch
+    assert W.tip_pr('other-v2', 'other', V1, pm, []) == 583                                            # by tip SHA
+    pulls = [{'pr': 600, 'branch': 'feat', 'work': 'f' * 40}]
+    assert W.tip_pr('feat-v3', 'feat', 'e' * 40, {}, pulls) == 600
+    assert W.tip_pr('x-v1', 'x', 'f' * 40, {}, pulls) == 600
+    assert W.tip_pr('x-v1', 'x', 'e' * 40, pm, pulls) is None
+
+
+def test_a_vn_run_queues_a_cascade_for_its_pr(monkeypatch, tmp_path):
+    from tangentswarm import advance, flow
+    monkeypatch.setattr(flow, 'PREMERGE_STATE', tmp_path / 'premerge.json')
+    monkeypatch.setattr(flow, 'STATE', tmp_path / 'pull.json')
+    monkeypatch.setattr(advance, 'flag_rerun', lambda by='': None)
+    flow.save_premerge({'583': {'vbranch': 'drawing-editor-dropping-v1', 'tip': V1, 'status': 'ready'}})
+    queued = []
+    ex = W.Executor(g={}, dry=False, cascade=lambda: queued.append(1) or 'queued')
+    ex.run(W.classify('workflow_run', tip_run())[0])
+    assert queued == [1] and ex.done[-1] == 'cascade queued' and not ex.errors
+    queued.clear()
+    ex.run(W.classify('workflow_run', tip_run(branch='gone-v4', sha='e' * 40))[0])
+    assert queued == [] and any('no pre-merge or pull waits on it' in n for n in ex.done)
+
+
 def test_michal_card_moves():
     def move(frm, to, who=MICHAL, project=board.PROJECT_ID, field=board.STATUS_FIELD):
         return {'action': 'edited', 'sender': who,

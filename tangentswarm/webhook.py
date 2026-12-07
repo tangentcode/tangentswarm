@@ -25,6 +25,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
   ci       a completed check suite on the PR head: red -> relay to the worker, card In
            Progress (only with a worker); green -> minbot (Auto Review, or Ready: a fix in
            place, tangentswarm #154) or cascade (Staging)
+  tip_ci   a completed run on a <branch>-vN pre-merge tip (no PR): the PR whose pre-merge
+           record or pull has it gets a cascade (tangentswarm #149)
   handoff  a new head on a non-draft PR in In Progress or past it (or ready_for_review): mark
            ready, "@codex review" once per head, card Auto Review, cascade. A new head of a
            Ready PR fixed in place (tangentswarm #146) keeps the card in Ready
@@ -348,6 +350,12 @@ def _classify(event, p):
     if event in ('check_suite', 'workflow_run'):
         o = p.get(event) or {}
         prs = [x.get('number') for x in o.get('pull_requests') or [] if x.get('number')]
+        vn = re.fullmatch(r'(.+)-v\d+', o.get('head_branch') or '')
+        if action == 'completed' and not prs and vn:  # tangentswarm #149: a pre-merge tip's tests
+            return [Action('tip_ci', 0, f"{event} {o.get('conclusion')} on {o.get('head_branch')} "
+                                        f"{(o.get('head_sha') or '')[:8]}",
+                           dict(branch=o.get('head_branch'), base=vn.group(1), sha=o.get('head_sha'),
+                                conclusion=o.get('conclusion')))]
         if action != 'completed' or not prs:
             return [Action('skip', why=f'{event} {action} (no open PR, or not completed)')]
         return [Action('ci', n, f"{event} {o.get('conclusion')} on {(o.get('head_sha') or '')[:8]}",
@@ -408,6 +416,22 @@ def _classify(event, p):
         return [Action('skip', pr=i.get('number'), why=f'issues {action}')]
 
     return [Action('skip', why=f'{event} {action}: no rule for this action')]
+
+
+def tip_pr(branch, base, sha, premerge, pulls):
+    """tangentswarm #149: the PR a run on pre-merge tip branch (<base>-vN) at sha belongs
+    to, or None. A pre-merge record ({PR: {vbranch, tip, seed}}) with this -vN branch or
+    this SHA wins; else a pull in flight whose head branch is base or whose work or tip
+    is sha."""
+    for k, rec in (premerge or {}).items():
+        if not isinstance(rec, dict) or not str(k).isdigit():
+            continue
+        if (branch and rec.get('vbranch') == branch) or (sha and sha in (rec.get('tip'), rec.get('seed'))):
+            return int(k)
+    for d in pulls or []:
+        if (base and d.get('branch') == base) or (sha and sha in (d.get('tip'), d.get('work'))):
+            return d.get('pr')
+    return None
 
 
 def project_move(p):
@@ -749,6 +773,21 @@ class Executor:
         if col == board.STAGING:
             return self.cascade(f'CI green on Staging #{a.pr}')
         self.note(f"#{a.pr}: CI green; the card is in {col}: nothing to do")
+
+    def do_tip_ci(self, a):
+        """tangentswarm #149: a run on a <branch>-vN pre-merge tip has no open PR, so it was
+        skipped and nothing woke the fill (2026-11-18: about 80 min with no cascade pass). Map
+        it back to the PR whose pre-merge record or pull in flight has this -vN branch or tip
+        SHA, and queue a cascade: the cascade reads the tip's runs itself (Flow.tip_tests)."""
+        from . import flow
+        if not self.platform():
+            return self.note(f"{a.args.get('branch')}: a -vN run outside {REPO}: nothing to do")
+        n = tip_pr(a.args.get('branch'), a.args.get('base'), a.args.get('sha'),
+                   flow.load_premerge(), flow.load_pulls())
+        if not n:
+            return self.note(f"{a.args.get('branch')}: no pre-merge or pull waits on it: nothing to do")
+        a.pr = n
+        self.cascade(f"#{n}: tests finished on {a.args.get('branch')} {(a.args.get('sha') or '')[:8]}")
 
     def do_handoff(self, a):
         """A new head on a non-draft PR in In Progress or past it (or ready_for_review): to
