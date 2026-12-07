@@ -387,6 +387,18 @@ def body_text(n, why):
             f"{RULE} {STATUS_RULE} Do not change code; push only the PR body edit (gh pr edit {n} --body-file ...).")
 
 
+def worker_job_list(n, why, status_job=None):
+    """[(kind, text)]: the worker jobs of PR n for the gate wait reasons why, one per kind,
+    in one relay (Flow.worker_jobs). Every WORKER_JOB_ROWS row has its job here, since such a
+    wait never times out (Codex on PR #235: the Staging place dropped the 7b body job and held
+    the only slot for ever). Flow.advance and the Staging place both use it. status_job: the
+    job text of a status hold (Flow.status_hold), whose reason starts with STATUS_ROW."""
+    shots = [w for w in why if w.startswith('7a')]
+    body = [w for w in why if w.startswith(BODY_ROW)]
+    return (([('shots', shots_text(n))] if shots else []) + ([('body', body_text(n, body))] if body else [])
+            + ([('status', status_job)] if status_job and any(w.startswith(STATUS_ROW) for w in why) else []))
+
+
 def body_blocked(d):
     """tangentswarm #149: True when pull d waits only on worker jobs in the PR body (7a,
     7b or status text): the fill does not count it as in flight."""
@@ -1691,8 +1703,7 @@ class Flow:
         body = [w for w in why if w.startswith(BODY_ROW)] if verdict == 'wait' else []
         # Michal 2026-11-15: screenshots are a job for a worker now, not a timeout. Every open
         # job goes in one relay (Codex on PR #133: the revive queue keeps one entry per PR).
-        jobs_now = (([('shots', shots_text(n))] if shots else []) + ([('body', body_text(n, body))] if body else [])
-                    + ([('status', status_job)] if held else []))
+        jobs_now = worker_job_list(n, why, status_job) if verdict == 'wait' else []
         if jobs_now:
             self.worker_jobs(n, d['head'], jobs_now, p)
         # Worker jobs (screenshots, status text) never time out: a fail would drop the pull, and
@@ -2122,7 +2133,13 @@ class Flow:
     # -- the step ---------------------------------------------------------------
     def step(self, promote=True):
         """One step. promote=False skips step 1: the swarm-promoted daemon moves gated
-        Staging PRs on itself (cheap check), so it only needs the pull and its advance."""
+        Staging PRs on itself (cheap check), so it only needs the pull and its advance.
+        With the Staging place on (tangentswarm #211) it does nothing: no pull, no hr-gate
+        --apply, no promote. Only the place moves a card into or out of Staging."""
+        from . import stagingplace
+        if stagingplace.enabled():
+            self.out('the Staging place runs (SWARM_STAGING_PLACE=1): no pull, no hr-gate --apply, no promote')
+            return 0
         prs, cols = self.columns()
         staging = cols.get(board.STAGING, [])
         if len(staging) > STAGING_MAX:

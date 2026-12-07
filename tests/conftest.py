@@ -113,6 +113,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(advance, 'CASCADE_LOG', tmp_path / 'cascade.log')
     from tangentswarm import flow
     monkeypatch.setattr(flow, 'RELAY_DIR', tmp_path)
+    from tangentswarm import stagingplace  # tangentswarm #211: off unless a test turns it on
+    monkeypatch.setattr(stagingplace, 'PATH', tmp_path / 'place.json')
+    monkeypatch.delenv('SWARM_STAGING_PLACE', raising=False)
     monkeypatch.setattr(flow, 'HELD', tmp_path / 'held.json')
     monkeypatch.setattr(flow, 'head_branch', lambda n: '')  # never a real gh pr view in a test
     monkeypatch.setattr(flow, 'PREMERGE_STATE', tmp_path / 'premerge.json')

@@ -53,6 +53,9 @@ def plan(cols, flying=0, staging_target=None):
       pull     Ready PRs to pull now (the Staging gap less the pulls in flight)"""
     st_t = STAGING_TARGET if staging_target is None else staging_target
     hr, st, fly = _n(cols.get(board.HUMAN_REVIEW)), _n(cols.get(board.STAGING)), _n(flying)
+    from . import stagingplace
+    if stagingplace.enabled():  # tangentswarm #211: the Staging place moves cards; no pull, no promote
+        return Plan(hr, st, fly, 0, 0, 0)
     return Plan(hr, st, fly, st, 0, max(0, st_t - st - fly))
 
 

@@ -326,6 +326,10 @@ class Promoter:
             return f"Staging {st}/{fill.STAGING_TARGET} and Ready has a PR to pull"
         if main_moved and self.last_main is not None:
             return "main moved"
+        from . import stagingplace  # tangentswarm #211: fill.plan has no signal while the place runs
+        place = stagingplace.backstop()
+        if place and now - self.cascade_at >= stagingplace.EVERY:
+            return place
         return None
 
     def pull_due(self, now=None):
@@ -396,10 +400,12 @@ class Promoter:
             return None
         with self._deploy_lock:  # deploy_watch (each second) and side_work (each poll) share it
             prev, self.last_deploy = self.last_deploy, key
+        from . import stagingplace
         pulls = flow.load_pulls()
-        if not pulls or key == prev:
+        cur = stagingplace.occupant()  # tangentswarm #211: the PR in the Staging place waits on a deploy too
+        if (not pulls and not cur) or key == prev:
             return None
-        names = ', '.join(f"#{d['pr']}" for d in pulls)
+        names = ', '.join([f"#{d['pr']}" for d in pulls] + ([f"#{cur.get('pr')} in the Staging place"] if cur else []))
         if prev is None:
             return f"pulls in flight ({names}): first .deploy-sha check"
         new = ', '.join(f"{k} {sha[:8] if sha else '-'}" for k, sha in key if (k, sha) not in prev)
@@ -747,6 +753,9 @@ class Promoter:
 
     def regate(self):
         """Leftover Staging heads with no gate pass: the only ones the slow path re-gates."""
+        from . import stagingplace
+        if stagingplace.enabled():  # tangentswarm #211: only the place gates a Staging PR
+            return []
         return [(n, h, w) for n, h, w in self.left if w.endswith('has no gate pass')]
 
     def slow_due(self, now=None):
