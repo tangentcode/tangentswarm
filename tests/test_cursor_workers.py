@@ -719,8 +719,7 @@ def test_the_cloud_fallback_brief_names_the_stacked_base(tmp_path):
     unstarted record, which names the branch the PR builds on."""
     slots.unstarted_add(601, branch='fix-it', cloud=True, on=[600, 'avo-parser'])
     c = Fake()
-    sh = lambda argv: 'ISSUE' if argv[:3] == ['gh', 'issue', 'view'] else 'h' * 40
-    CW.start(601, 'fix-it', 412, None, client=c, sh=sh, now=5.0)
+    CW.start(601, 'fix-it', 412, None, client=c, sh=labels_sh([]), now=5.0)
     _, prompt, _ = c.calls[0]
     assert 'cut from origin/avo-parser' in prompt and '(base avo-parser,' in prompt
 
