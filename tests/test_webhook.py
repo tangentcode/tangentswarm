@@ -1749,3 +1749,144 @@ def test_a_swarm_move_from_needs_input_to_backlog_is_not_an_answer():
     acts = W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.BACKLOG,
                                                         who={'login': 'tangentcode-minbot[bot]'}))
     assert [a.kind for a in acts] == ['skip']
+
+
+# -- tangentswarm #249: an answer posted on the linked issue is the answer too ---------------
+
+MINBOT = {'login': 'tangentcode-minbot[bot]'}
+ISSUE = 327
+
+
+def _issue_fake(pr_col=board.NEEDS_INPUT, issue_col=board.IN_PROGRESS, prs=((541, 'OPEN'),), repo=None):
+    """PR 541 closes issue 327; card() gives each its own column."""
+    ex = _answer_fake(col=pr_col)
+    ex.cols = {ISSUE: issue_col}
+    ex.card = lambda n: ('ITEM', ex.cols.get(n, ex.col))
+    full = ex._g['gql']
+    nodes = [{'number': n, 'state': st, 'repository': {'nameWithOwner': repo or W.REPO}} for n, st in prs]
+    ex._g['gql'] = lambda q, **v: ({'repository': {'issue': {'closedByPullRequestsReferences': {'nodes': nodes}}}}
+                                   if 'closedByPullRequestsReferences' in q else full(q, **v))
+    return ex
+
+
+def _issue_comment(body='neither A, B nor C. Use the TypeScript front door.', user=MICHAL, is_pr=False, n=ISSUE):
+    return W.classify('issue_comment', comment('tangentcode/platform', body, user=user, n=n, is_pr=is_pr))
+
+
+def _run(ex, acts):
+    for a in acts:
+        ex.run(a)
+
+
+@pytest.mark.parametrize('user, body', [
+    (MICHAL, 'neither A, B nor C. Use the TypeScript front door.'),
+    (MINBOT, 'Michal (2026-12-05 1:13 PM ET): **neither A, B nor C.** Use the TypeScript front door.'),
+    (MINBOT, 'Michal chose option 1 (Hono sub-app in api/ts). The worker can proceed.'),
+])
+def test_an_answer_only_on_the_issue_revives_the_worker_and_moves_the_pr_to_in_progress(user, body):
+    ex = _issue_fake()
+    _run(ex, _issue_comment(body, user=user))
+    assert ex.errors == [] and ex.wakes == []
+    (n, text), = ex.relays
+    assert n == 541 and f"Michal answered (u): {' '.join(body.split())}" in text
+    assert ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+    assert any('relayed as his answer' in d for d in ex.done)
+
+
+def test_a_minbot_relay_classifies_as_michal_on_the_issue_and_on_the_pr():
+    for is_pr, kind in ((False, 'issue_comment'), (True, 'relay')):
+        acts = _issue_comment('Michal (2026-12-05 1:13 PM ET): option B', user=MINBOT, is_pr=is_pr)
+        assert [(a.kind, a.args['author'], a.args['via']) for a in acts] == [(kind, W.MICHAL, 'tangentcode-minbot[bot]')]
+
+
+@pytest.mark.parametrize('body', ['### MinBot pass', '#713 (the TypeScript front door) is merged to main.',
+                                  'Coordinator: #541: Michal answered'])
+def test_other_minbot_comments_are_still_skipped(body):
+    assert [a.kind for a in _issue_comment(body, user=MINBOT)] == ['skip']
+
+
+@pytest.mark.parametrize('first', ['issue', 'pr'])
+def test_the_same_answer_on_the_issue_and_the_pr_revives_once(first):
+    """Interleaving (class 5): the same comment twice, in either order. The second arrives
+    after the first moved the card to In Progress."""
+    ex = _issue_fake()
+    on_issue, on_pr = _issue_comment(), _issue_comment(is_pr=True, n=541)
+    _run(ex, on_issue if first == 'issue' else on_pr)
+    ex.col = board.IN_PROGRESS  # the first answer moved the PR's card
+    _run(ex, on_pr if first == 'issue' else on_issue)
+    assert ex.errors == [] and ex.wakes == [] and len(ex.relays) == 1
+    assert [c[-1] for c in ex.calls].count(board.OPTION[board.IN_PROGRESS]) == 1
+
+
+def test_the_same_answer_twice_while_the_board_still_shows_needs_input_revives_once():
+    """A stale card read (class 1): both deliveries see Needs Input; the claim stops the second."""
+    ex = _issue_fake()
+    _run(ex, _issue_comment())
+    _run(ex, _issue_comment(is_pr=True, n=541))
+    assert len(ex.relays) == 1 and any('relayed already' in d for d in ex.done)
+
+
+def test_a_later_different_comment_on_the_pr_still_reaches_the_worker():
+    ex = _issue_fake()
+    _run(ex, _issue_comment())
+    ex.col = board.IN_PROGRESS
+    _run(ex, _issue_comment('also: keep the old route for a week', is_pr=True, n=541))
+    assert len(ex.relays) == 2 and 'keep the old route' in ex.relays[1][1]
+
+
+@pytest.mark.parametrize('pr_col', [board.IN_PROGRESS, board.HUMAN_REVIEW, board.AUTO_REVIEW])
+def test_an_issue_comment_when_the_pr_is_not_in_needs_input_does_not_revive(pr_col):
+    ex = _issue_fake(pr_col=pr_col)
+    _run(ex, _issue_comment())
+    assert ex.relays == [] and ex.calls == [] and ex.wakes == []
+
+
+def test_an_issue_comment_ignores_a_closed_pr_and_a_pr_of_another_repo():
+    ex = _issue_fake(prs=((541, 'MERGED'),))
+    _run(ex, _issue_comment())
+    ex2 = _issue_fake(repo='tangentcode/other')
+    _run(ex2, _issue_comment())
+    assert ex.relays == [] and ex2.relays == []
+
+
+def test_a_reviewer_comment_or_a_worker_status_on_the_issue_is_not_an_answer():
+    ex = _issue_fake()
+    _run(ex, _issue_comment(user={'login': 'someone'}))
+    _run(ex, _issue_comment('NEEDS-INPUT which clock?'))
+    assert ex.relays == [] and ex.calls == []
+
+
+def test_a_failed_relay_from_the_issue_keeps_no_claim_so_the_pr_comment_revives():
+    """Failure path (class 3): no worker took it, so nothing records the answer as given."""
+    ex = _issue_fake()
+    ex.give = lambda n, text: (False, 'no worker')
+    _run(ex, _issue_comment())
+    assert ex.calls == [] and len(ex.wakes) == 1
+    ex.give = lambda n, text: (ex.relays.append((n, text)) or (True, 'sent'))
+    _run(ex, _issue_comment(is_pr=True, n=541))
+    assert len(ex.relays) == 1 and ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_the_answer_claim_is_keyed_by_repo():
+    """Class 4: the same PR number in another repo has its own question and answer."""
+    ex = _issue_fake()
+    _run(ex, _issue_comment())
+    ex.repo = 'tangentcode/other'
+    assert ex.claim_answer(541) and not ex.answered_with(541, 'neither A, B nor C. Use the TypeScript front door.')
+
+
+def test_an_issue_comment_in_triage_still_wakes_swarmbot_when_no_pr_waits():
+    ex = _issue_fake(prs=(), issue_col=board.TRIAGE)
+    _run(ex, _issue_comment())
+    assert ex.relays == [] and len(ex.wakes) == 1 and 'TRIAGE handoff' in ex.wakes[0]['why']
+
+
+def test_a_card_move_answer_gives_the_worker_minbot_relays_on_the_issue():
+    ex = _answer_fake(col=board.IN_PROGRESS)
+    full = ex._g['gql']
+    cs = [{'author': {'login': 'tangentstorm'}, 'body': '<!-- swarm-needs-input --> A, B or C?'},
+          {'author': {'login': 'tangentcode-minbot'}, 'body': 'Michal (1:13 PM ET): neither A, B nor C.'}]
+    ex._g['gql'] = lambda q, **v: ({'repository': {'pullRequest': {'closingIssuesReferences': {'nodes': [
+        {'comments': {'nodes': cs}}]}}}} if q == W.ANSWERS_Q else full(q, **v))
+    ex.run(_answered_action())
+    assert len(ex.relays) == 1 and 'neither A, B nor C' in ex.relays[0][1]

@@ -31,6 +31,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            ready, "@codex review" once per head, card Auto Review, cascade. A new head of a
            Ready PR fixed in place (tangentswarm #146) keeps the card in Ready
   relay    a human comment on a PR in work: relay it to the worker, card In Progress
+  issue_comment   Michal's comment (or minbot's relay of his words) on an issue whose open
+           PR is in Needs Input: his answer, as on the PR (tangentswarm #249)
   reject / answered   Michal's card moves (Human Review -> In Progress, Needs Input -> In
            Progress, Active or Backlog): relay his comments since the head to the worker. A
            PR's card he moved to Backlog then goes to In Progress (tangentswarm #203). Any move out of
@@ -230,6 +232,29 @@ def is_bot_self(user):
 NOT_REVIEWERS = {'chatgpt-codex-connector', 'github-actions', 'codecov'}
 
 
+# tangentswarm #249: minbot relays Michal's words on GitHub as itself ("Michal (2026-12-05
+# 1:13 PM ET): ...", "Michal chose option 1 ..."): the first line starts with his name.
+MINBOT_RELAY_RE = re.compile(r'^[\W_]*michal\b', re.I)
+
+
+def minbot_relay(user, body):
+    """True when a minbot comment relays Michal's words (tangentswarm #249)."""
+    first = next((l.strip() for l in (body or '').splitlines() if l.strip()), '')
+    return is_bot_self(user) and not ours(body) and bool(MINBOT_RELAY_RE.match(first))
+
+
+def michal_said(c):
+    """True for a comment (GraphQL author) that Michal wrote, or that minbot posted to relay
+    his words (tangentswarm #249)."""
+    user = c.get('author') or c.get('user')
+    return (login(user) == MICHAL or minbot_relay(user, c.get('body'))) and not ours(c.get('body'))
+
+
+def answer_hash(body):
+    """The same answer text posted on the issue and on the PR has one hash (tangentswarm #249)."""
+    return hashlib.sha256(' '.join((body or '').split()).encode()).hexdigest()[:16]
+
+
 def bare_login(obj):
     """login() without the "[bot]" suffix that REST adds to an app's login."""
     name = login(obj)
@@ -362,6 +387,13 @@ def _classify(event, p):
         merge = p6_merge_ready(repo, c.get('user'), body, n) if is_pr else None
         if merge:
             return merge
+        if minbot_relay(c.get('user'), body):  # tangentswarm #249: Michal's words, posted by minbot
+            skip = no_relay_skip(repo, {'login': MICHAL}, body, n)
+            if skip:
+                return skip
+            args = dict(author=MICHAL, body=body[:2000], url=c.get('html_url'), via=login(c.get('user')))
+            return [Action('relay' if is_pr else 'issue_comment', n,
+                           f"minbot relays Michal's words on {'PR' if is_pr else 'issue'} #{n}", args)]
         if is_bot_self(c.get('user')) or ours(body):
             return [Action('skip', pr=n, why='the swarm\'s own comment')]
         if login(c.get('user')).endswith('[bot]'):
@@ -1233,6 +1265,11 @@ class Executor:
         item, col = self.card(a.pr)
         if col == board.NEEDS_INPUT and a.args.get('author') == MICHAL and not worker_status(a.args.get('body')):
             return self.answer_by_comment(a, item)
+        if a.args.get('author') == MICHAL and self.answered_with(a.pr, a.args.get('body')):
+            # tangentswarm #249: the same answer came on the issue first and revived the worker
+            return self.note(f"#{a.pr}: comment while in {col}: the same answer was relayed already")
+        if a.args.get('via'):  # a minbot relay out of Needs Input: as before, not relayed
+            return self.note(f"#{a.pr}: minbot relay of Michal's words while in {col}: no relay")
         if col in (board.HUMAN_REVIEW, board.NEEDS_INPUT):
             return self.note(f"#{a.pr}: comment while in {col}: waiting for Michal's card move")
         if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING):
@@ -1242,11 +1279,41 @@ class Executor:
         self.back_to_work(a.pr, text, f"comment by {a.args.get('author')}", passed_rule=True)
 
     def do_issue_comment(self, a):
+        if a.args.get('author') == MICHAL and not worker_status(a.args.get('body')):
+            if self.answer_on_issue(a):
+                return
+        if a.args.get('via'):  # a minbot relay that answers no question: as before, not acted on
+            return self.note(f"issue #{a.pr}: minbot relay of Michal's words: no Needs Input PR")
         item, col = self.card(a.pr)
         if col in (board.TRIAGE, board.BACKLOG, board.INBOX):
             return self.wake(a.pr, f"TRIAGE handoff: {a.args.get('author')} commented on issue #{a.pr} "
                                    f"({col}): {a.args.get('url')}", key=f"triage:{a.pr}:{a.args.get('url')}")
         self.note(f"issue #{a.pr} comment while in {col}: nothing to do")
+
+    def answer_on_issue(self, a):
+        """tangentswarm #249: Michal's comment (or minbot's relay of it) on an issue whose open PR
+        has its card in Needs Input is his answer, the same as on the PR (answer_by_comment).
+        True when such a PR was found. The column is read again for each PR just before the
+        relay; the claim per PR makes the same answer on the issue and the PR revive once."""
+        found = False
+        for n in self.prs_closing(a.pr):
+            item, col = self.card(n)
+            if col != board.NEEDS_INPUT:
+                continue
+            found = True
+            self.answer_by_comment(Action('relay', n, a.why, dict(a.args)), item)
+        return found
+
+    def prs_closing(self, issue):
+        """The open PRs of this repo that close issue (the link needs_input and ANSWERS_Q use)."""
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{issue(number:{int(issue)})'
+                          '{closedByPullRequestsReferences(first:10,includeClosedPrs:false)'
+                          '{nodes{number state repository{nameWithOwner}}}}}}')
+        i = ((d or {}).get('repository') or {}).get('issue') or {}
+        return [p['number'] for p in (i.get('closedByPullRequestsReferences') or {}).get('nodes') or []
+                if (p.get('repository') or {}).get('nameWithOwner') == self.repo
+                and (p.get('state') or 'OPEN') == 'OPEN' and p.get('number')]
 
     def closing_issues(self, n):
         """The issues PR n closes, with their repository (a cross-repo "Fixes o/r#17" is
@@ -1286,7 +1353,7 @@ class Executor:
         full = self.author_read(n) if anyone else self.pr_full(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         return [c for c in (full.get('comments') or {}).get('nodes') or []
-                if (login(c.get('author')) == MICHAL if not anyone else bare_login(c.get('author')) not in NOT_REVIEWERS)
+                if (michal_said(c) if not anyone else bare_login(c.get('author')) not in NOT_REVIEWERS)
                 and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))
                 and (not before or (c.get('createdAt') or '') <= before)]
 
@@ -1313,7 +1380,7 @@ class Executor:
             cs = (i.get('comments') or {}).get('nodes') or []
             asked = [k for k, c in enumerate(cs) if QUESTION_MARK in (c.get('body') or '')]
             if asked:
-                out += [c for c in cs[asked[-1] + 1:] if login(c.get('author')) == MICHAL and not ours(c.get('body'))]
+                out += [c for c in cs[asked[-1] + 1:] if michal_said(c)]  # #249: minbot relays too
         return out
 
     def do_ready(self, a):
@@ -1477,7 +1544,7 @@ class Executor:
         n = a.pr
         said = ' '.join((a.args.get('body') or '').split())[:600]
         ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: Michal answered ({a.args.get('url')}): "
-                                                  f"{said} Build it, then push.")
+                                                  f"{said} Build it, then push.", body=a.args.get('body'))
         if ok is None:
             return self.note(f"#{n}: comment while in {board.NEEDS_INPUT}: the answer was relayed already")
         if not ok:
@@ -1487,7 +1554,7 @@ class Executor:
             self.move(n, item, board.IN_PROGRESS)
         self.note(f"#{n}: Michal's comment relayed as his answer ({note})")
 
-    def deliver_answer(self, n, text):
+    def deliver_answer(self, n, text, body=None):
         """(ok, note) of the one answer relay of PR n's question (tangentswarm #176): ok None when
         the answer was relayed already. The claim is kept only once the worker has the answer:
         a worker that does not take it, or any error before that (a failed read of the comments,
@@ -1502,6 +1569,8 @@ class Executor:
             raise
         if not ok:
             self.release_answer(n)
+        elif body:
+            self.note_answer_text(n, body)
         return ok, note
 
     def do_asked(self, a):
@@ -1537,8 +1606,33 @@ class Executor:
             return
         with _lock:
             st = _seen()
-            if (st.get('answered') or {}).pop(self._answer_key(n), None) is not None:
+            gone = (st.get('answered') or {}).pop(self._answer_key(n), None) is not None
+            gone = (st.get('answer_text') or {}).pop(self._answer_key(n), None) is not None or gone
+            if gone:
                 _save_seen(st)
+
+    def note_answer_text(self, n, body, now=time.time):
+        """tangentswarm #249: the hash of the answer the worker got, so the same text posted on
+        the PR after the issue (the card is out of Needs Input then) is not sent a second time."""
+        if self.dry:
+            return
+        with _lock:
+            st, t = _seen(), now()
+            texts = st.setdefault('answer_text', {})
+            for k in list(texts):  # old answers expire, as the claims do
+                texts[k] = {h: v for h, v in texts[k].items() if t - float(v) < WAKE_DEDUPE}
+                if not texts[k]:
+                    del texts[k]
+            texts.setdefault(self._answer_key(n), {})[answer_hash(body)] = t
+            _save_seen(st)
+
+    def answered_with(self, n, body, now=time.time):
+        """True when PR n's worker got this answer text in the last WAKE_DEDUPE s."""
+        if self.dry or not body:
+            return False
+        with _lock:
+            t = ((_seen().get('answer_text') or {}).get(self._answer_key(n)) or {}).get(answer_hash(body))
+        return t is not None and now() - float(t) < WAKE_DEDUPE
 
     def wake_promoted(self, n, why=None):
         """tangentswarm #67: SIGUSR1 to swarm-promoted, so it reads the board and refills Human
