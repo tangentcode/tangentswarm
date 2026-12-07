@@ -13,7 +13,8 @@ Verify, all on the exact reported head (problems() lists every check that fails)
   - the PR is open, not a draft, and its base is main
   - head == the reported sha
   - Codex is clean on that head (advance.codex_decision, and the review-state summary of the
-    head is completed with has_any_findings and has_unresolved_findings both false: #75/#81)
+    head is completed with has_any_findings and has_unresolved_findings both false: #75/#81;
+    Codex's "create an environment" review comment is information, not a finding: #160)
   - no unresolved review thread; an outdated thread counts too, unless the worker replied
   - every required CI check on the head is green
   - GitHub says the PR is MERGEABLE (UNKNOWN is read again a few times, then fails)
@@ -67,7 +68,7 @@ CI_OK = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 FIELDS = """number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable
  closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
  comments(last:60){nodes{author{login} body createdAt}}
- reviews(last:30){nodes{author{login} commit{oid} comments{totalCount}}}
+ reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
  reviewThreads(last:100){pageInfo{hasPreviousPage}
   nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid}}}}}
  commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename

@@ -18,7 +18,14 @@ while nothing launched. Now the cascade launches the issues it names, through th
 
 A cloud launch (tangentswarm #188: a fast-track issue with no tcode slot) makes the same
 branch, draft PR, board cards and brief, then starts a Cursor cloud agent
-(cursor_workers.start) in place of step 5. Each step is idempotent, so a failed launch can run again. The issue counts as named
+(cursor_workers.start) in place of step 5.
+
+The worker is Claude (swarm-start-scoped starts Claude only), or Cursor for a cloud launch.
+An issue whose agent:<name> label picks another agent is refused before anything is made
+(tangentswarm #231: the pilot of other agents runs on Project 6, see p6launch); the
+unstarted record names the agent.
+
+Each step is idempotent, so a failed launch can run again. The issue counts as named
 (slots.mark_named) only once its draft PR exists; until then it is "launching" (the picker
 skips it for LAUNCHING_TTL, so the next pass does not name it twice).
 """
@@ -28,7 +35,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import board, prbody, runners
+from . import board, prbody, runners, workeragent
 from .runners import REPORT_RULE  # tangentswarm #53; it lives in runners (#190)
 
 REPO = 'tangentcode/platform'
@@ -225,6 +232,8 @@ class Launcher:
         cmd = self.pane_command(pane) if pane else None
         if cmd not in ('claude', 'node'):
             raise RuntimeError(f"no claude runs in {pane or 'the window'} after the start (it runs {cmd or 'nothing'})")
+        from . import workeragent
+        workeragent.log_start(pr, REPO, 'claude', source='launcher')  # the worker runs from now
         if detail.get('brief_error'):
             slots.brief_pending(pr, pane, detail.get('unit'), path, branch=branch, issue=issue)
             return (f"worker launched in {detail.get('window')} ({pane}, claude runs); brief not sent: "
@@ -234,6 +243,18 @@ class Launcher:
 
     def pane_command(self, pane):
         return self.sh('tmux', 'display-message', '-p', '-t', pane, '#{pane_current_command}', check=False)
+
+    def agent(self, n):
+        """The worker agent of issue n (tangentswarm #231). Raises workeragent.UnsupportedAgent
+        for a label that picks any agent but Claude: swarm-start-scoped starts Claude only."""
+        from . import workeragent
+        out = self.sh('gh', 'issue', 'view', str(n), '-R', REPO, '--json', 'labels', '--jq', '[.labels[].name]')
+        agent = workeragent.from_labels(json.loads(out) if out.strip() else [])
+        if agent != workeragent.DEFAULT:
+            raise workeragent.UnsupportedAgent(
+                f"issue #{n} asks for {workeragent.label_of(agent)}, but platform launches start Claude only "
+                "(swarm-start-scoped); the pilot of other agents runs on Project 6 first")
+        return agent
 
     def launch(self, n, title, cloud=False):
         """Launch issue n. Returns the steps done; raises with the failed step's text, or
@@ -245,8 +266,11 @@ class Launcher:
             free, why = slots.capacity(mine=1)  # this launch's own spool request is counted
             if free <= 0:
                 raise Deferred(f"no capacity for issue #{n}: {why}; it stays in Backlog")
+        agent = self.agent(n)  # an agent label the launcher cannot serve makes nothing
+        if cloud:  # tangentswarm #188: the worker of a cloud launch is a Cursor cloud agent
+            agent = workeragent.CURSOR
         branch = self.pick_branch(n, title)
-        steps = [self.branch(n, branch)]
+        steps = [f"worker agent {agent}", self.branch(n, branch)]
         pr, note = self.draft_pr(n, title, branch)
         steps.append(note)
         if not self.dry:
@@ -257,7 +281,8 @@ class Launcher:
             slots.mark_named([n])
             with slots.update() as d:
                 d['unstarted'][str(pr)] = dict(branch=branch, issue=n, title=title, brief='', setup='pending',
-                                               at=time.time(), queued=time.time(), **({'cloud': True} if cloud else {}))
+                                               at=time.time(), queued=time.time(), agent=agent,
+                                               **({'cloud': True} if cloud else {}))
             slots.launch_done(n)
         path, notes = self.setup(n, title, branch, pr, cloud=cloud)
         steps += notes

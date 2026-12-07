@@ -81,7 +81,12 @@ PRE_MERGING, MERGE_READY = 'pre-merging', 'merge-ready'
 # A wait reason that is a job for the PR's worker, not a timeout (screenshots; status text in
 # the body, tangentswarm #130).
 STATUS_ROW = 'body: '
-WORKER_JOB_ROWS = ('7a', STATUS_ROW)
+# tangentswarm #149: a body that misses the PR body template (7b) is a worker job too: the
+# fill sent nothing and waited 61 min (platform #574) and 8 h (platform #695).
+BODY_ROW = '7b'
+WORKER_JOB_ROWS = ('7a', BODY_ROW, STATUS_ROW)
+# tangentswarm #149: a pull still held by the body template after this many seconds alerts.
+BODY_ALERT_AFTER = int(os.environ.get('SWARM_BODY_ALERT_AFTER', str(10 * 60)))
 # hr-gate rows that mean "wait", not "fail", while a pull is running.
 WAIT_ROWS = ('5 ', '6 ', '7a', '7b')
 
@@ -298,6 +303,20 @@ def shots_text(n):
     return (f"Coordinator: #{n} needs screenshots before Human Review. Take them from staging (it serves "
             f"work with your head) or from a local run of the real app, never an isolated component page. "
             f"{SCRATCH_RULE} {SHOTS_RULE} {STATUS_RULE} Do not change code; push only the PR body edit.")
+
+
+def body_text(n, why):
+    """tangentswarm #149: the worker's job when PR n's body fails 7b (the PR body template)."""
+    from .gatechecks import STATUS_RULE
+    from .prbody import RULE
+    return (f"Coordinator: #{n} waits for its PR body before it can move up: {'; '.join(why)[:300]}. "
+            f"{RULE} {STATUS_RULE} Do not change code; push only the PR body edit (gh pr edit {n} --body-file ...).")
+
+
+def body_blocked(d):
+    """tangentswarm #149: True when pull d waits only on worker jobs in the PR body (7a,
+    7b or status text): the fill does not count it as in flight."""
+    return bool((d or {}).get('body_blocked'))
 
 
 def clear_held():
@@ -1442,6 +1461,8 @@ class Flow:
             why = (self.identity_problem(d, full) or self.minbot_problem(full) or self.evidence_problem(full)
                    or self.work_health(full) or self.main_problem(scratch, d))
             if not why:
+                if self.no_slot(d, prs):
+                    return
                 return self.stage(d, p, served, full, prs)  # tangentswarm #136: no gate re-run for a Ready PR
             # Codex on PR #138: Ready does not prove 7a/7b (a UI PR may reach Ready while its
             # screenshot job runs): the full gate path below waits for it, as before.
@@ -1453,9 +1474,11 @@ class Flow:
             verdict, why = 'wait', why + [held]
         age = int(self.now() - d['started'])
         shots = [w for w in why if w.startswith('7a')] if verdict == 'wait' else []
+        body = [w for w in why if w.startswith(BODY_ROW)] if verdict == 'wait' else []
         # Michal 2026-11-15: screenshots are a job for a worker now, not a timeout. Every open
         # job goes in one relay (Codex on PR #133: the revive queue keeps one entry per PR).
-        jobs_now = ([('shots', shots_text(n))] if shots else []) + ([('status', status_job)] if held else [])
+        jobs_now = (([('shots', shots_text(n))] if shots else []) + ([('body', body_text(n, body))] if body else [])
+                    + ([('status', status_job)] if held else []))
         if jobs_now:
             self.worker_jobs(n, d['head'], jobs_now, p)
         # Worker jobs (screenshots, status text) never time out: a fail would drop the pull, and
@@ -1470,7 +1493,10 @@ class Flow:
             if held:
                 self.note(f"STATUS_TEXT #{n}: the body still states where the PR stands after {age // 60} min; "
                           "the pull stays open")
-        if verdict == 'wait':
+        if body and age >= BODY_ALERT_AFTER:
+            self.body_alert(n, d['head'], age, body)
+        if verdict == 'wait':  # a pass keeps the flag for no_slot; a fail ends the pull
+            self.mark_body_blocked(d, len(jobs) == len(why))
             self.note(f"#{n} pull waiting ({age // 60} min): " + '; '.join(w[:120] for w in why))
             return
         from . import advance
@@ -1481,6 +1507,7 @@ class Flow:
                                               base=full.get('baseRefName') or 'main', dry=self.dry, out=self.change)
             return
         if verdict == 'fail':
+            self.mark_body_blocked(d, False)  # a pull that stays (a fix in place) holds its slot again
             bad = gate_conflicts(rows)
             if bad and p['col'] == board.READY:  # tangentswarm #146: fixed in place, never In Progress
                 self.fix_in_place(p, 'conflict', f"it conflicts with main ({'; '.join(bad)[:200]})")
@@ -1489,6 +1516,8 @@ class Flow:
                 self.fail(p, reason, relay='merge-main', text=merge_main_text(n, reason))
             else:
                 self.leave(p, '; '.join(why))
+            return
+        if self.no_slot(d, prs):
             return
         if self.dry:
             self.change(f"#{n} hr-gate --apply {n} (every condition passes)")
@@ -1650,6 +1679,48 @@ class Flow:
             return None, None
         return STATUS_ROW + why, status_text(n, status_lines(body))
 
+    def body_alert(self, n, head, age, why):
+        """tangentswarm #149 (and #146): a pull still held by the PR body template after
+        BODY_ALERT_AFTER s alerts Michal (a swarmbot wake), once per PR and head."""
+        text = (f"BODY_BLOCKED #{n}: its pull has waited {age // 60} min on the PR body template "
+                f"({'; '.join(why)[:200]}); its worker got the job. Fix the body or the worker.")
+        self.note(text)
+        if self.dry:
+            return
+        from . import alerts
+        try:
+            alerts.alert(text, f"body-blocked:{n}@{head}", pr=n)
+        except Exception as e:  # an alert never stops the pass
+            self.note(f"#{n}: body alert failed: {type(e).__name__}: {str(e)[:120]}")
+
+    def no_slot(self, d, prs):
+        """tangentswarm #149 (Codex on PR #254): a body_blocked pull gave up its slot, and the
+        fill may have filled it. When its body is fixed it lands only if Staging has room
+        (fill.plan, with the other pulls that hold a slot; a pull always lands in Staging,
+        tangentswarm #210); else it holds the next free slot again (body_blocked False) and
+        waits. True when it must wait."""
+        if not body_blocked(d):
+            return False
+        n = d['pr']
+        cols = fill.columns_of({k: q for k, q in (prs or {}).items() if k != n}, self.landed)
+        up = {q['number'] for c in (board.STAGING, board.HUMAN_REVIEW) for q in cols.get(c, [])}
+        others = [x for x in self.pulls_in_flight() if x['pr'] != n and not body_blocked(x) and x['pr'] not in up]
+        if fill.plan(cols, others, staging_target=STAGING_TARGET).pull:
+            return False
+        self.mark_body_blocked(d, False)
+        self.note(f"#{n}: its PR body is fixed, but Staging is full: it holds the next free "
+                  "slot and waits")
+        return True
+
+    def mark_body_blocked(self, d, blocked):
+        """tangentswarm #149: keep the pull record's body_blocked flag (body_blocked()) in
+        step with this pass: True while the pull waits only on worker jobs in the body."""
+        if bool(d.get('body_blocked')) == bool(blocked):
+            return
+        d['body_blocked'] = bool(blocked)
+        if not self.dry and any(x['pr'] == d['pr'] for x in load_pulls()):
+            save_pull(d)
+
     def screenshot_job(self, n, head, full=None, p=None):
         """A UI PR without screenshots: give its worker the screenshot job now, once per
         head (wake its running Claude, or resume its parked one in a rework slot)."""
@@ -1668,7 +1739,8 @@ class Flow:
         keys = [f"{kind}-job:{n}@{head}" for kind, _ in jobs]  # shots-job:N@H, status-job:N@H
         if all(state.done(k) for k in keys):
             return
-        what = ' and '.join({'shots': 'screenshot job', 'status': 'status-text job'}.get(k, k) for k, _ in jobs)
+        what = ' and '.join({'shots': 'screenshot job', 'body': 'PR body job', 'status': 'status-text job'}.get(k, k)
+                            for k, _ in jobs)
         if self.dry:
             self.change(f"#{n} would give its worker the {what}")
             return

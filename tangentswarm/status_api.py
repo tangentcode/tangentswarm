@@ -1,7 +1,7 @@
 """swarm-api: the Swarm status API (tangentswarm #24, part of #23).
 
-A loopback HTTP service under /api/ that the platform `swarm` app (the Petri-net control
-panel, tangentcode/platform#471) and later a coordinator read and write. It is read-mostly.
+A loopback HTTP service under /api/ that the swarm page client (the Petri-net control
+panel in app/swarm, moved here from tangentcode/platform in #246) and later a coordinator read and write. It is read-mostly.
 It adds no new way to change the board: each human action calls the same functions the
 swarm's own tools call (board.move_card, the gh write of tick.sh, the hub client).
 
