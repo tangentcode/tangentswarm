@@ -93,6 +93,76 @@ def test_a_rebuild_deletes_the_old_vn_its_record_named(world):
     assert any('#9: deleted preview branch(es) b9-v3' in d for d in f.did)
 
 
+# --- never overwrite a branch that heads another open PR (Codex on PR #173) ------------
+
+def test_a_clean_build_never_overwrites_a_preview_name_that_heads_an_open_pr(world):
+    """b9-premerge is the head of another open PR. #9's clean build refuses: the branch keeps
+    its commit, no record is written, and #9 is not merge-ready."""
+    w, s, h, origin = world
+    push(w, origin, h['st2'], 'b9-premerge')
+    f, sent = make(world)
+    f.g['open_pr_heads'] = lambda: {'b9-premerge'}
+    got = f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(9, RD, h['z'])]}, s)
+    assert got[9] is None and remote(s, origin, 'b9-premerge') == h['st2']
+    assert '9' not in flow.load_premerge() and not sent
+    assert any('#9: not pre-merged: b9-premerge heads an open PR' in n for n in f.notes)
+    assert 'b9-premerge' in f.blocked[9]
+
+
+def test_a_conflict_build_never_overwrites_a_preview_name_that_heads_an_open_pr(world):
+    """#7 conflicts, so its build would reset b7-premerge to future main alone. The name
+    heads an open PR: nothing is pushed, no record, no relay to the worker."""
+    w, s, h, origin = world
+    push(w, origin, h['z'], 'b7-premerge')
+    f, sent = make(world)
+    f.g['open_pr_heads'] = lambda: {'b7-premerge'}
+    f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}, s)
+    assert remote(s, origin, 'b7-premerge') == h['z'] and '7' not in flow.load_premerge() and not sent
+
+
+def test_no_build_when_the_open_pr_list_cannot_be_read(world):
+    """No write blind: when the open PR heads cannot be read, the build is refused."""
+    w, s, h, origin = world
+    f, _ = make(world)
+
+    def boom():
+        raise RuntimeError('gh down')
+    f.g['open_pr_heads'] = boom
+    assert f.premerge({RD: [card(9, RD, h['z'])]}, s)[9] is None
+    assert remote(s, origin, 'b9-premerge') is None and '9' not in flow.load_premerge()
+    assert any('open PR heads cannot be read' in n for n in f.notes)
+
+
+def test_a_resolve_is_not_read_from_a_preview_name_that_now_heads_an_open_pr(world):
+    """#7's worker got b7-premerge; later that name heads another open PR. Its tip is that
+    PR's work, not a resolve: #7 is not merge-ready, and its worker is not told again."""
+    w, s, h, origin = world
+    f, sent = make(world)
+    cols = {HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}
+    f.premerge(cols, s)
+    resolve_on(w, origin, 'b7-premerge', h['c'])
+    f2, sent2 = make(world)
+    f2.g['open_pr_heads'] = lambda: {'b7-premerge'}
+    assert f2.premerge(cols, s)[7] is None and not sent2
+    assert flow.load_premerge()['7']['status'] == 'conflict'
+    assert any('b7-premerge heads an open PR' in n for n in f2.notes)
+
+
+def test_push_preview_raises_on_a_taken_or_protected_name(world):
+    """The last guard: push_preview itself refuses an open PR head and a protected name."""
+    w, s, h, origin = world
+    f, _ = make(world)
+    f.g['open_pr_heads'] = lambda: {'b9-premerge'}
+    for name in ('b9-premerge', 'main', 'work', ''):
+        try:
+            f.push_preview(s, h['z'], name)
+        except RuntimeError as e:
+            assert 'refused' in str(e)
+        else:
+            raise AssertionError(f'{name!r} was pushed')
+    assert remote(s, origin, 'b9-premerge') is None
+
+
 # --- Human Review keeps one preview, deletes the others ---------------------------
 
 def test_a_pr_moving_into_human_review_deletes_its_other_preview_branches(world):

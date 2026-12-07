@@ -1143,6 +1143,9 @@ class Flow:
             if rec.get('status') == 'ready' and not marker_problem(scratch, main, rec['tip']):
                 self._premerged[n] = rec['tip']
                 return self.ready_label(p, rec['tip'])
+            taken = self.preview_taken(rec['vbranch']) if rec.get('status') != 'ready' else None
+            if taken:  # Codex on PR #173: its tip is another PR's work, not a resolve
+                return self.preview_refused(p, rec['vbranch'], taken)
             tip = self.fetch_branch(scratch, rec['vbranch'])
             bad = marker_problem(scratch, main, tip) if tip and tip != rec.get('seed') else None
             if bad:  # Codex on PR #66: an unresolved merge is never merge-ready
@@ -1181,6 +1184,9 @@ class Flow:
             self._premerged[n] = None
             return None
         vn, old = preview_branch(branch), (rec or {}).get('vbranch')
+        taken = self.preview_taken(vn)
+        if taken:  # Codex on PR #173: never overwrite another PR's branch; no build, no relay
+            return self.preview_refused(p, vn, taken)
         merged = merge_commit(scratch, base, head, f"Pre-merge #{n} ({branch}) onto future main\n\n"
                                                    f"swarm-flow, future main {key}, head {head}.")
         if merged is not None:
@@ -1203,6 +1209,15 @@ class Flow:
         self.change(f"#{n} conflicts with future main ({key}) in {', '.join(files) or 'files unknown'}: "
                     f"{vn} holds future main for its worker")
         self.vn_worker(p, rec)
+        self._premerged[n] = None
+        return None
+
+    def preview_refused(self, p, vn, why):
+        """PR p is not pre-merged: its preview branch vn cannot be written or read (preview_taken).
+        It is not merge-ready and keeps its place; the next pass tries again."""
+        n = p['number']
+        self.note(f"#{n}: not pre-merged: {why}; {vn} is not touched")
+        self.blocked[n] = f"its preview branch {vn} cannot be used: {why}"
         self._premerged[n] = None
         return None
 
@@ -1348,11 +1363,28 @@ class Flow:
         self.change(f"#{n} stays in Ready (pre-merging); its worker fixes it in place: {why[:200]} ({said})")
         return True
 
+    def preview_taken(self, name):
+        """Why swarm-flow must not write the preview branch name, or None (Codex on PR #173: the
+        fixed name can be the head of another open PR, and a force-push would replace that PR's
+        commits). A protected name, a name that heads an open PR, or an open PR list that cannot
+        be read (never write blind). The list is read fresh: a build is rare."""
+        if not name or name in PROTECTED_BRANCHES:
+            return f"{name or 'the preview name'} is a protected branch"
+        try:
+            heads = self.g.get('open_pr_heads', open_pr_heads)()
+        except Exception as e:
+            return f"the open PR heads cannot be read ({type(e).__name__}: {str(e)[:120]})"
+        if name in set(heads or ()):
+            return f"{name} heads an open PR"
+        return None
+
     def push_preview(self, scratch, sha, name):
         """Force-push sha to the PR's one preview branch (tangentswarm #172: delete and reuse;
-        each build starts from the current future main, so the old tip is not kept)."""
-        if name in PROTECTED_BRANCHES:
-            raise RuntimeError(f"refused: {name} is a protected branch")
+        each build starts from the current future main, so the old tip is not kept). Never onto
+        a name preview_taken refuses: that raises."""
+        why = self.preview_taken(name)
+        if why:
+            raise RuntimeError(f"refused to force-push {name}: {why}")
         git(scratch, 'push', '--quiet', '--force', self.g['origin_url'](), f'+{sha}:refs/heads/{name}')
 
     def retire(self, scratch, n, branch, old, vn):
