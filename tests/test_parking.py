@@ -747,7 +747,7 @@ def test_a_relay_held_by_capacity_keeps_its_text(tmp_path, monkeypatch):
         ok, note = slots.tell_p6(TS, 73, 'fix-x', t, tell=lambda p, x: 1 / 0,
                                  wake=lambda p: (False, '%55: held: 10 Claudes run (cap 10)'))
         assert ok and 'kept' in note
-    assert parking.pending()[f'{TS}#73']['texts'] == ['first', 'second']
+    assert [t['text'] for t in parking.pending()[f'{TS}#73']['texts']] == ['first', 'second']
 
 
 def test_retry_held_resumes_then_sends_the_kept_relays_in_order(tmp_path):
@@ -771,7 +771,7 @@ def test_retry_held_stops_while_capacity_is_still_full_and_keeps_failed_sends(tm
     assert tried == ['%55'] and done == [] and left == 2            # the oldest first, then stop
     done, left = parking.retry_held(wake_fn=lambda p: (True, 'resumed'),
                                     tell_fn=lambda r, n, b, t: (t == 'b', 'not ready'), out=lambda s: None)
-    assert done == [f'{TS}#74'] and parking.pending()[f'{TS}#73']['texts'] == ['a']
+    assert done == [f'{TS}#74'] and [t['text'] for t in parking.pending()[f'{TS}#73']['texts']] == ['a']
 
 
 def test_retry_held_drops_a_bare_wake_whose_card_left_in_progress_again(tmp_path):
@@ -790,3 +790,43 @@ def test_swarm_promoted_runs_the_held_wakes_every_retry_interval():
     d.retry_wakes(now=1000 + parking.RETRY_EVERY, retry=lambda out: calls.append(1), thread=False)
     d.retry_wakes(now=1001 + parking.RETRY_EVERY, retry=lambda out: calls.append(1), thread=False)
     assert calls == [1]                                   # once per interval
+
+
+def test_a_relay_kept_while_a_retry_runs_is_not_lost(tmp_path):
+    """Codex on PR #262 (P1): the retry acknowledges only the relays it sent, by id."""
+    park_row(worktree(tmp_path))
+    parking.hold_wake(TS, 73, 'fix-x', text='first')
+    sent = []
+
+    def wake_fn(pane):  # another relay is held while this pass resumes the worker
+        parking.hold_wake(TS, 73, 'fix-x', text='late')
+        return True, 'resumed'
+    done, left = parking.retry_held(wake_fn=wake_fn, tell_fn=lambda r, n, b, t: sent.append(t) or (True, 'sent'),
+                                    out=lambda s: None)
+    assert sent == ['first'] and done == [] and left == 1
+    assert [t['text'] for t in parking.pending()[f'{TS}#73']['texts']] == ['late']
+    done, left = parking.retry_held(wake_fn=lambda p: (True, 'runs'),
+                                    tell_fn=lambda r, n, b, t: sent.append(t) or (True, 'sent'), out=lambda s: None)
+    assert sent == ['first', 'late'] and done == [f'{TS}#73'] and left == 0
+
+
+def test_a_partial_send_keeps_relays_added_meanwhile(tmp_path):
+    park_row(worktree(tmp_path))
+    parking.hold_wake(TS, 73, 'fix-x', text='a')
+    parking.hold_wake(TS, 73, 'fix-x', text='b')
+
+    def tell_fn(r, n, b, t):
+        if t == 'a':
+            parking.hold_wake(TS, 73, 'fix-x', text='c')  # kept while the pass sends
+            return True, 'sent'
+        return False, 'not ready'
+    parking.retry_held(wake_fn=lambda p: (True, 'resumed'), tell_fn=tell_fn, out=lambda s: None)
+    assert [t['text'] for t in parking.pending()[f'{TS}#73']['texts']] == ['b', 'c']
+
+
+def test_a_bare_wake_is_not_dropped_when_a_relay_was_kept_meanwhile():
+    parking.hold_wake(TS, 73, 'fix-x')
+    parking.intend(TS, 73, 'park')
+    key = f'{TS}#73'
+    parking.hold_wake(TS, 73, 'fix-x', text='late')
+    assert parking.ack(key, path=None, only_if_empty=True) is False and parking.pending()[key]['texts']

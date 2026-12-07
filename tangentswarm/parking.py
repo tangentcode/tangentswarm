@@ -331,8 +331,9 @@ def hold_wake(repo, n, branch, text=None, why='', path=None, now=None):
                                at=time.time() if now is None else now)
         rec['branch'] = branch or rec.get('branch') or ''
         rec['why'] = str(why)[:200]
-        if text:
-            rec['texts'] = (rec.get('texts') or [])[-(PENDING_TEXTS - 1):] + [text]
+        if text:  # each relay has an id: a retry acknowledges only the ones it sent
+            rec['texts'] = (rec.get('texts') or [])[-(PENDING_TEXTS - 1):] + [
+                dict(id=f"{time.time_ns()}-{os.getpid()}-{threading.get_ident()}", text=text)]
         d[k] = rec
     _pending_rw(path, add)
 
@@ -344,8 +345,26 @@ def pending(path=None):
         return {}
 
 
-def unhold(key, path=None):
-    _pending_rw(path, lambda d: d.pop(key, None))
+def ack(key, ids=(), path=None, only_if_empty=False):
+    """Atomically take the sent relays (by id) off held wake key, and drop the record when no
+    relay is left (Codex on PR #262: a relay kept while a retry ran was lost when the retry
+    deleted or replaced the whole record). only_if_empty: send nothing, and drop the record
+    only if no relay was kept meanwhile. Returns True when the record is gone."""
+    ids = set(ids)
+
+    def take(d):
+        rec = d.get(key)
+        if rec is None:
+            return True
+        left = [t for t in rec.get('texts') or [] if t.get('id') not in ids]
+        if left:
+            rec['texts'] = left
+            return False
+        if only_if_empty and rec.get('texts'):
+            return False
+        d.pop(key, None)
+        return True
+    return _pending_rw(path, take)
 
 
 def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=None):
@@ -359,8 +378,8 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
     for key, rec in sorted(pending(path).items(), key=lambda kv: kv[1].get('at') or 0):
         repo, n, branch, texts = rec['repo'], rec['pr'], rec.get('branch') or '', rec.get('texts') or []
         if not texts and intent(repo, n, intent_path) == 'park':
-            unhold(key, path)
-            out(f"held wake {key}: its card left In Progress again: dropped")
+            if ack(key, path=path, only_if_empty=True):
+                out(f"held wake {key}: its card left In Progress again: dropped")
             continue
         parked = find(repo=repo, branch=branch)
         if parked:
@@ -371,22 +390,21 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
                     break
                 out(f"held wake {key}: not resumed ({note}); kept")
                 continue
-        sent = 0
+        sent = []
         for t in texts:
-            ok, note = tell_fn(repo, n, branch, t)
+            ok, note = tell_fn(repo, n, branch, t['text'])
             if not ok:
                 break
-            sent += 1
-        if sent < len(texts):
-            def keep_rest(d, k=key, rest=texts[sent:]):
-                if k in d:
-                    d[k]['texts'] = rest
-            _pending_rw(path, keep_rest)
-            out(f"held wake {key}: {sent} of {len(texts)} relay(s) sent; the rest kept ({note})")
+            sent.append(t['id'])
+            ack(key, [t['id']], path)  # at once: a crash after this never sends it again
+        if len(sent) < len(texts):
+            out(f"held wake {key}: {len(sent)} of {len(texts)} relay(s) sent; the rest kept ({note})")
             continue
-        unhold(key, path)
+        if not ack(key, sent, path):  # relays kept while this pass ran wait for the next pass
+            out(f"held wake {key}: {len(sent)} relay(s) sent; newer ones kept for the next pass")
+            continue
         done.append(key)
-        out(f"held wake {key}: " + ('resumed' if parked else 'nothing parked') + f"; {sent} relay(s) sent")
+        out(f"held wake {key}: " + ('resumed' if parked else 'nothing parked') + f"; {len(sent)} relay(s) sent")
     return done, len(pending(path))
 
 
