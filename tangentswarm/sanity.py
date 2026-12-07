@@ -25,7 +25,9 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
                          (not one that waits for a Claude: unstarted or a queued revive, #101;
                          a Claude parked in ~/var/claude-parked.tsv counts as live, #261; so
                          does a parked session that can be resumed, #219; never on a board with
-                         flow = "manager": its bot runs its own workers, #220)
+                         flow = "manager": its bot runs its own workers, #220; not a PR that this
+                         check saw in Needs Input in the last SANITY_NI_GRACE s, and not a
+                         platform PR while the platform start hold is on, #286)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -70,6 +72,8 @@ from pathlib import Path
 from . import board
 
 GRACE = int(os.environ.get('SANITY_GRACE', '600'))
+# tangentswarm #286: a PR that left Needs Input waits for its resume; this long it is not stuck
+NI_GRACE = int(os.environ.get('SANITY_NI_GRACE', '3600'))
 EVERY = int(os.environ.get('SANITY_EVERY', '3600'))
 RETRY = int(os.environ.get('SANITY_RETRY', '600'))
 WORK2 = 'work2'
@@ -263,15 +267,68 @@ def parked_claudes(path=None, info=git_info):
     return out
 
 
+# -- Needs Input exits and the start hold (tangentswarm #286) ---------------------------------
+
+HOLD_REPOS = ('tangentcode/platform',)  # the start hold holds platform starts only; Project 6 runs
+
+
+def start_hold_path():
+    """The platform start hold file (~/.config/tangentswarm/platform-start.hold, or
+    $SWARM_START_HOLD). Read at call time: tests move HOME."""
+    return Path(os.environ.get('SWARM_START_HOLD') or
+                Path.home() / '.config' / 'tangentswarm' / 'platform-start.hold')
+
+
+def start_held():
+    """True while the platform start hold is on (swarm-advance and swarm-phaser-queue start no
+    platform Claude then): an In Progress platform PR with no Claude waits, it is not stuck."""
+    try:
+        return start_hold_path().exists()
+    except OSError:
+        return False
+
+
+def _ni_key(repo, n):
+    return f"{repo}#{n}"  # keyed by repo: platform #79 is not tangentswarm #79
+
+
+def needs_input_seen(cards, now, record=False, path=None, grace=None):
+    """{(repo, n)} of the PRs that this check saw in Needs Input in the last grace seconds
+    (NI_GRACE), this pass included. A PR that just left Needs Input waits for its resume, so
+    no-live-claude does not flag it yet. record: save this pass's Needs Input PRs in the state
+    file (sanity.json, key needs_input), under its lock; a dry run reads it and writes nothing.
+    A PR keeps its latest time, so a late or repeated pass never moves a time back."""
+    grace = NI_GRACE if grace is None else grace
+    path = path or state_path()
+    with _locked(path) as d:
+        seen = {k: float(t) for k, t in (d.get('needs_input') or {}).items()}
+        for c in cards:
+            if c['kind'] == 'pr' and c['col'] == board.NEEDS_INPUT:
+                k = _ni_key(c['repo'], c['n'])
+                seen[k] = max(now, seen.get(k, now))
+        seen = {k: t for k, t in seen.items() if now - t < grace}
+        if record:
+            d['needs_input'] = seen
+            _save(path, d)
+    out = set()
+    for k in seen:
+        repo, _, n = k.rpartition('#')
+        if n.isdigit():
+            out.add((repo, int(n)))
+    return out
+
+
 # -- the rules --------------------------------------------------------------------------------
 
-def check(cards, claudes, hold_issues=(), hold_prs=(), parked=()):
+def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False):
     """[finding] for the cards and the live Claudes. hold_issues: {(repo, n)} of issues with
     a launch in flight (Active before its draft PR); hold_prs: {(repo, n)} of PRs whose Claude
     is starting now. Keyed by repo (Codex on PR #79: platform #79 must not hold tangentswarm #79).
     parked: {(repo name, branch)} of the parked sessions that can be resumed (tangentswarm #219,
     methodology workflow.md "Park a worker session"): each counts as a live worker. None: the
-    parked record was not read, so no-live-claude is not checked in this pass."""
+    parked record was not read, so no-live-claude is not checked in this pass.
+    left_ni: {(repo, n)} of PRs seen in Needs Input in the last NI_GRACE s (#286). held: the
+    platform start hold is on (#286): a platform PR waits for its start, it is not stuck."""
     out, unknown = [], {}
     for c in cards:
         what = f"{'PR' if c['kind'] == 'pr' else 'issue'} {c['repo']}#{c['n']}"
@@ -308,7 +365,7 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=()):
                                              f"{len(names)} open card(s): {', '.join(sorted(names)[:10])}"
                                              f"{' ...' if len(names) > 10 else ''}", scope=f"project {b}:{col}",
                            board_no=b))
-    out += _claude_rules(cards, claudes, hold_prs, parked)
+    out += _claude_rules(cards, claudes, hold_prs, parked, left_ni, held)
     out += _active_rules(cards, hold_issues)
     return sorted(out, key=lambda f: f['key'])
 
@@ -318,7 +375,7 @@ def _repo_name(repo):
     return repo.rsplit('/', 1)[-1].lower() if repo else None
 
 
-def _claude_rules(cards, claudes, hold_prs, parked=()):
+def _claude_rules(cards, claudes, hold_prs, parked=(), left_ni=(), held=False):
     out = []
     by_root = {}
     for c in claudes:
@@ -340,6 +397,10 @@ def _claude_rules(cards, claudes, hold_prs, parked=()):
             continue
         b = board.by_number(c.get('board'))
         if b is not None and b.manager:  # tangentswarm #220: the manager bot's workers are not swarm workers
+            continue
+        if (c['repo'], c['n']) in left_ni:  # #286: it just left Needs Input; its resume can take a while
+            continue
+        if held and c['repo'] in HOLD_REPOS:  # #286: the start hold keeps its Claude from starting
             continue
         if (_repo_name(c['repo']), c['branch']) not in live and (None, c['branch']) not in live:
             out.append(finding('no-live-claude', f"PR {c['repo']}#{c['n']} is in In Progress but no live Claude "
@@ -570,11 +631,12 @@ def unit_findings(results):
             for r in results if not r['ok']]
 
 
-def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None):
+def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False):
     """Every card (Project 4 from the snapshot, the other boards read now), the live Claudes,
     and the holds; then the findings. A board whose read fails is skipped, and its number and
     error go in failed ({board: error}), so the other checks still run (Codex on PR #79).
-    units: unitcheck.check results; None reads them now (a failed read goes in failed[UNITS])."""
+    units: unitcheck.check results; None reads them now (a failed read goes in failed[UNITS]).
+    record: save the PRs seen in Needs Input now (#286); False in a dry run."""
     from . import boardcache, slots, watchdog
     cards = cards_from_snap(snap)
     for b in board.BOARDS[1:]:
@@ -608,8 +670,10 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None):
             failed['parked'] = f"{type(e).__name__}: {str(e)[:200]}"
             parked = None  # unknown: no-live-claude is not checked (it would flag parked workers)
     # #261: a Claude parked in claude-parked.tsv counts as live too
+    # #286: a PR that just left Needs Input, or a platform PR behind the start hold, waits for a Claude
+    left_ni = needs_input_seen(cards, now, record=record)
     found = check(cards, live_claudes() + parked_claudes() if claudes is None else claudes, hold_issues, hold_prs,
-                  parked)
+                  parked, left_ni, start_held())
     return found + unit_findings(units)
 
 
@@ -623,7 +687,7 @@ def main(argv=None):
     g = hr_gate()
     now = time.time()
     failed = {}
-    found = gather(g, boardcache.snapshot(g['gql']), now, failed=failed)
+    found = gather(g, boardcache.snapshot(g['gql']), now, failed=failed, record=a.apply)
     for b, err in sorted(failed.items(), key=str):
         print(f"{where(b)} not read: {err}", file=sys.stderr)
     if a.json:
