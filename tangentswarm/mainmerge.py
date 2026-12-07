@@ -1,5 +1,8 @@
 """swarm-mainmerge: after main moves, recheck ONLY "merges cleanly with main" per Staging PR.
 
+tangentswarm #210: a Ready PR that already went through Staging is on staging too (it waits
+for the owner bot's merge), so it gets the same recheck; its card column is in its 'col'.
+
 A merge to main used to force full rechecks (hr-gate --sweep --demote, pending-promote),
 each several minutes under the serial lock. Nothing else a Staging PR passed at entry
 depends on main. So on a new main SHA, each Staging PR gets one local merge-tree probe
@@ -53,6 +56,10 @@ def conflicts(staging, main, clean, cache):
         if not cache[key]:
             out.append(p)
     return out
+
+
+def _col(p):
+    return 'Ready' if p.get('col') == board.READY else 'Staging'
 
 
 def relay_text(n, branch, head, main):
@@ -134,7 +141,7 @@ def recheck(staging, main, clean, move, say, details=None, dry=False, cache_path
         n = p['number']
         branch = ((details or {}).get(n) or {}).get('headRefName') or p.get('branch') or f'PR #{n} branch'
         if dry:
-            say(f"would move #{n} Staging -> In Progress: head {p['head'][:8]} conflicts with main {main[:8]}")
+            say(f"would move #{n} {_col(p)} -> In Progress: head {p['head'][:8]} conflicts with main {main[:8]}")
             continue
         text = relay_text(n, branch, p['head'], main)
         path = write_relay(n, text, now)
@@ -145,10 +152,10 @@ def recheck(staging, main, clean, move, say, details=None, dry=False, cache_path
             ok = how == 'sent'
         if not ok:
             say(f"NEEDS_WORKER #{n}: conflicts with main {main[:8]}; no live Claude took the merge-main relay "
-                f"{path.name} ({how}); the card stays in Staging")
+                f"{path.name} ({how}); the card stays in {_col(p)}")
             continue
         move(p['item'], board.IN_PROGRESS, n)
-        say(f"moved #{n} Staging -> In Progress: conflicts with main {main[:8]}; merge-main relay {path.name} {how}")
+        say(f"moved #{n} {_col(p)} -> In Progress: conflicts with main {main[:8]}; merge-main relay {path.name} {how}")
     if staging and not bad:
-        say(f"main {main[:8]}: every Staging PR still merges cleanly ({len(staging)})")
+        say(f"main {main[:8]}: every PR on staging still merges cleanly ({len(staging)})")
     return [p['number'] for p in bad]

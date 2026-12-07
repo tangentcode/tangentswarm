@@ -72,7 +72,7 @@ class Rig:
                              incident=lambda key, title, what, **kw: self.incidents.append(title),
                              move=lambda item, col, n=None: self.moves.append((item, col)),
                              kill=lambda pid: self.killed.append(pid) or [pid], hung_sample=lambda: {},
-                             on_main=lambda head, n: False, out=lambda line: None)
+                             on_main=lambda commit, n: False, out=lambda line: None)
 
 
 def test_the_watchdog_alerts_once_for_a_codex_outage():
@@ -88,19 +88,34 @@ def _snap(r):
     return boardcache.snapshot(r.w.g['gql'], max_age=0)
 
 
-# -- item 4a: Human Review empty while Staging is not --------------------------------------
+# -- item 4a: Staging PRs that do not move on ----------------------------------------------
 
-def test_an_empty_human_review_alone_is_not_an_alert():
+def test_an_empty_staging_is_not_an_alert_and_human_review_does_not_matter():
+    """tangentswarm #210: Human Review has no target, so a PR in it does not hide a stalled
+    Staging, and an empty Human Review is not an alert by itself."""
     assert WD.promote_stall(0, [], {}, None, T0) == (None, None)
-    assert WD.promote_stall(1, [5], {}, T0 - 9999, T0) == (None, None)
+    text, _ = WD.promote_stall(3, [5], {}, {5: T0 - 9999}, T0)
+    assert text.startswith('Staging holds 1 PR(s) that did not move on to Human Review or Ready')
 
 
 def test_a_stalled_promote_alerts_after_the_grace_with_a_diagnosis_and_a_fix():
     text, since = WD.promote_stall(0, [5, 6], {5: 'head abc has no gate pass', 6: 'is a draft'}, None, T0, grace=600)
-    assert text is None and since == T0
+    assert text is None and since == {5: T0, 6: T0}
     text, _ = WD.promote_stall(0, [5, 6], {5: 'head abc has no gate pass', 6: 'is a draft'}, since, T0 + 601, grace=600)
     assert 'promote stalled' in text and '#5: head abc has no gate pass -> fix: run hr-gate --apply 5' in text
     assert 'gh pr ready 6' in text
+
+
+def test_staging_turnover_is_not_a_stall_each_pr_has_its_own_clock():
+    """Codex on PR #233: with no Human Review guard, one clock for the whole column survived
+    every successful move, so a PR that had just arrived was reported as stalled. Each PR now
+    has its own clock, and a PR that left drops its clock."""
+    text, since = WD.promote_stall(0, [5], {}, None, T0, grace=600)
+    text, since = WD.promote_stall(1, [6], {}, since, T0 + 500, grace=600)  # #5 moved on, #6 arrived
+    text, since = WD.promote_stall(2, [7], {}, since, T0 + 1000, grace=600)  # #6 moved on, #7 arrived
+    assert text is None and since == {7: T0 + 1000}
+    text, since = WD.promote_stall(2, [7, 8], {}, since, T0 + 1601, grace=600)
+    assert text.startswith('Staging holds 1 PR(s)') and '#7:' in text and '#8' not in text
 
 
 def test_the_watchdog_sends_the_promote_alert_once_per_staging_set(monkeypatch):
@@ -109,7 +124,7 @@ def test_the_watchdog_sends_the_promote_alert_once_per_staging_set(monkeypatch):
     r.w.promoter = type('P', (), {'left': [(5, 'h', 'human comment after the gate (bob)')], 'g': r.w.g})()
     r.w.promote_pass(_snap(r), T0)
     assert len(r.alerts) == 1 and 'answer the comment on #5' in r.alerts[0][0]
-    assert r.alerts[0][1] == 'promote-stall:5' and r.incidents == ['Human Review empty while Staging holds PRs']
+    assert r.alerts[0][1] == 'promote-stall:5' and r.incidents == ['Staging PRs do not move on']
 
 
 # -- item 4d: hung processes ------------------------------------------------------------------
@@ -218,7 +233,7 @@ def test_done_target():
 def test_the_sweep_moves_cards_out_of_done_and_issues_to_backlog():
     def closed(n, merged, base, col=board.DONE):
         return {'number': n, 'state': 'MERGED' if merged else 'CLOSED', 'merged': merged, 'baseRefName': base,
-                'headRefOid': f'{n}' * 8, 'projectItems': {'nodes': [
+                'headRefOid': f'{n}' * 8, 'mergeCommit': {'oid': f'm{n}'} if merged else None, 'projectItems': {'nodes': [
                     {'id': f'C{n}', 'project': {'id': board.PROJECT_ID},
                      'fieldValueByName': {'name': col, 'optionId': board.OPTION[col]}}]}}
     r = Rig([snap_node(1, board.IN_PROGRESS, kind='Issue'), snap_node(9, board.DONE)],
@@ -228,6 +243,21 @@ def test_the_sweep_moves_cards_out_of_done_and_issues_to_backlog():
     assert ('C20', board.IN_PROGRESS) in r.moves and ('C21', board.CANCELED) in r.moves
     assert not any(m[0] == 'C22' for m in r.moves)  # not in Done
     assert len(out) == 4 and len(r.incidents) == 4
+    assert any('merge commit m20 is not on main' in line for line in out)
+
+
+def test_a_squash_merged_pr_in_done_stays_in_done():
+    """tangentswarm #213: a squash merge leaves the PR head off main. The sweep asks about the
+    merge commit, so the card stays in Done."""
+    asked = []
+    pr = {'number': 724, 'state': 'MERGED', 'merged': True, 'baseRefName': 'main', 'headRefOid': 'h' * 40,
+          'mergeCommit': {'oid': 's' * 40}, 'projectItems': {'nodes': [
+              {'id': 'C724', 'project': {'id': board.PROJECT_ID},
+               'fieldValueByName': {'name': board.DONE, 'optionId': board.OPTION[board.DONE]}}]}}
+    r = Rig([], closed=[pr])
+    r.w.on_main = lambda commit, n: asked.append(commit) or commit == 's' * 40  # the head is not on main
+    out = r.w.sweep_pass(_snap(r), T0)
+    assert asked == ['s' * 40] and not r.moves and out == []
 
 
 class _R:
@@ -235,14 +265,22 @@ class _R:
         self.returncode = rc
 
 
-def head_check(ancestor_rcs, fetch_rc=0):
+def head_check(ancestor_rcs, fetch_rc=0, commit='abc'):
     calls, rcs = [], iter(ancestor_rcs)
-    got = WD.head_on_main('abc', 7, git=lambda *a: calls.append(a[0]) or _R(next(rcs) if a[0] == 'merge-base'
-                                                                          else fetch_rc))
-    return got, calls
+    got = WD.merge_on_main(commit, 7, git=lambda *a: calls.append(a) or _R(next(rcs) if a[0] == 'merge-base'
+                                                                         else fetch_rc))
+    return got, [c[0] for c in calls]
 
 
-def test_head_on_main_trusts_only_a_yes_before_a_fetch():
+def test_merge_on_main_checks_the_merge_commit_and_fetches_only_main():
+    calls = []
+    WD.merge_on_main('m' * 40, 7, git=lambda *a: calls.append(a) or _R(1))
+    assert calls[0] == ('merge-base', '--is-ancestor', 'm' * 40, 'origin/main')
+    assert calls[1] == ('fetch', '-q', 'origin', 'main')
+    assert head_check([], commit=None) == (None, [])  # no merge commit: cannot tell, no git call
+
+
+def test_merge_on_main_trusts_only_a_yes_before_a_fetch():
     assert head_check([0]) == (True, ['merge-base'])
     assert head_check([1, 0]) == (True, ['merge-base', 'fetch', 'merge-base'])  # origin/main was stale
     assert head_check([1, 1]) == (False, ['merge-base', 'fetch', 'merge-base'])

@@ -44,3 +44,35 @@ answer from Michal while it still sits there, is reported once more, as a missed
 - A board whose read fails keeps its old keys.
 - The keys are marked only after a delivered POST, to either URL. A failed POST is tried
   again on the next run.
+
+# Pull requests that sit in Auto Review (tangentswarm #200)
+
+A plain check with no AI. The code is `tangentswarm/autosit.py`. The command is
+`swarm-autosit` (a dry run) and `swarm-autosit --apply` (re-check, send and remember).
+The watchdog thread of `swarm-promoted` runs it at startup, then every 30 minutes
+(`SWARM_AUTOSIT_EVERY`, default 1800 s).
+
+For each open pull request in Auto Review on Project 4 and Project 6, the stay starts at the
+latest of three times: when the card entered Auto Review, the date of its last commit, and
+the run that first saw its current head. A new push is movement, also a push of old commits. A stay longer than the threshold is a stall:
+
+```toml
+[sitting]
+auto_review_hours = 4
+```
+
+For each stalled pull request, the check does three things:
+
+1. It queues `swarm-advance --minbot N` (with `--repo R` off the platform repo) for the
+   daemon, on every run while the pull request sits there. A pass moves the card to Ready.
+   On the platform board, an open Codex thread on the head or a conflict with main sends
+   the pull request back to rework.
+2. It runs the same MinBot check now, so the report says why the pull request is still there.
+3. It sends one combined report of the new stalls to Michal right away, through the stall
+   webhook (or a swarmbot wake when there is no URL). Each report is also an events DB row
+   of kind `auto-review-sitting`.
+
+The state file `autosit.json` keeps each reported stay by board, repo, number, head and start
+time. A stay is reported again only after the pull request moves or gets a new push and then
+stalls again. The keys are marked only after a delivered report. The same file keeps the
+head of each pull request in Auto Review and when a run first saw it.

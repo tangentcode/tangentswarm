@@ -5,21 +5,25 @@ thread of the swarm-promoted daemon):
 
   - the pane watcher (tangentswarm.panewatch): capture, compare, classify, act
   - a new Needs Input card (any board) wakes swarmbot (item 4c; never MethBot: tangentswarm #19)
-  - Human Review empty while Staging holds PRs for PROMOTE_GRACE: one alert (a swarmbot wake) with
-    the fast path's reason for each Staging PR and a suggested fix (item 4a)
+  - Staging holds PRs that do not leave for PROMOTE_GRACE: one alert (a swarmbot wake) with
+    the fast path's reason for each Staging PR and a suggested fix (item 4a). tangentswarm
+    #210: Human Review has no target, so an empty Human Review is not a stall by itself
   - hung test or automation processes in worker worktrees are killed, and swarmbot is
     woken to diagnose with the process facts and the pane capture (item 4d)
 Every CODEX_EVERY s: a PR in Auto Review whose "@codex review" got no Codex answer for
 CODEX_SILENT s, or got a usage-limit answer, is a Codex outage: ONE alert per outage (item 3).
 An alert is alerts.alert(): a swarmbot wake and an events DB row, never a MethBot POST.
 Every SWEEP_EVERY s (item 6): issue cards with no PR in a PR column go to Backlog; a Done
-PR whose head is not on main leaves Done (open or merged elsewhere: In Progress; closed
-without a merge: Canceled).
+PR that is not merged into main leaves Done (open or merged elsewhere: In Progress; closed
+without a merge: Canceled). A merged PR is on main when its merge commit is on main, never
+by its head: a squash merge leaves the head off main (tangentswarm #213).
 The sanity check (tangentswarm.sanity, #43) runs at startup, on a board change (a webhook
 projects_v2_item poke, or a changed Project 4 snapshot), once an hour as a backstop, and
 again when a finding's grace ends: no polling of its own.
 At startup and every sitting.EVERY s (tangentswarm #182): one combined report of the cards
 that sit too long in Needs Input, Triage, Discuss or Human Review (tangentswarm.sitting).
+At startup and every autosit.EVERY s (tangentswarm #200): a PR that sits in Auto Review too long
+gets a queued MinBot re-check and one combined report to Michal (tangentswarm.autosit).
 
     swarm-watch --once [--dry-run]    one pass (all checks) and exit
     swarm-watch --panes               the latest capture of every pane, with its class
@@ -136,7 +140,7 @@ def outage_update(st, found, now):
             "One alert for this outage; the next one comes after Codex answers again.")
 
 
-# -- Human Review empty while Staging is not (item 4a) ---------------------------------------
+# -- Staging PRs that do not leave (item 4a) -------------------------------------------------
 
 FIXES = [
     (r'has no gate pass|head moved', 'run hr-gate --apply {n} (the daemon slow path runs it once per head)'),
@@ -158,19 +162,25 @@ def fix_for(n, why):
 
 
 def promote_stall(hr, staging, left, since, now, grace=None):
-    """(text or None, since). hr: Human Review count; staging: Staging PR numbers; left:
-    {n: why} from the daemon's last fast path. The text is the alert with a diagnosis."""
-    if hr or not staging:
-        return None, None
-    since = since or now
-    if now - since < (PROMOTE_GRACE if grace is None else grace):
-        return None, since
+    """(text or None, since). hr: Human Review count (not used since tangentswarm #210: a
+    Staging PR leaves for Human Review or Ready, by its label, and neither has a target);
+    staging: Staging PR numbers; left: {n: why} from the daemon's last fast path; since:
+    {n: when this check first saw n in Staging} (Codex on PR #233: a clock per PR, so a PR
+    that just arrived after its predecessors moved on is not reported as stalled). The text
+    names only the PRs in Staging for grace seconds or more, with a diagnosis."""
+    since = {n: t for n, t in (since or {}).items() if n in staging} if isinstance(since, dict) else {}
+    for n in staging:
+        since.setdefault(n, now)
+    g = PROMOTE_GRACE if grace is None else grace
+    stuck = sorted(n for n in staging if now - since[n] >= g)
+    if not stuck:
+        return None, since or None
     rows = []
-    for n in sorted(staging):
+    for n in stuck:
         why = left.get(n) or 'no fast-path result (the gate lock was busy, or a GitHub limit)'
         rows.append(f"#{n}: {why} -> fix: {fix_for(n, why) if n in left else 'check swarm-promoted (journalctl --user -u swarm-promoted)'}")
-    return (f"Human Review is empty and Staging holds {len(staging)} PR(s) for {int((now - since) // 60)} min: "
-            "promote stalled. " + ' | '.join(rows)), since
+    return (f"Staging holds {len(stuck)} PR(s) that did not move on to Human Review or Ready for "
+            f"{int((now - min(since[n] for n in stuck)) // 60)} min: promote stalled. " + ' | '.join(rows)), since
 
 
 # -- sweeps (item 6) -------------------------------------------------------------------------
@@ -197,13 +207,14 @@ def launching_issues(st, now):
 
 
 CLOSED_Q = ('query($search:String!){search(query:$search,type:ISSUE,first:50){nodes{...on PullRequest{number state merged '
-            'baseRefName headRefOid projectItems(first:10){nodes{id project{id} '
+            'baseRefName headRefOid mergeCommit{oid} projectItems(first:10){nodes{id project{id} '
             'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}')
 
 
 def done_target(state, merged, base, on_main):
     """Where a Done card goes, or None to stay: open, or merged off main -> In Progress;
-    closed unmerged -> Canceled; merged into main with the head not on main -> In Progress."""
+    closed unmerged -> Canceled; merged into main with the merge commit not on main -> In
+    Progress. on_main is about the merge commit, not the head (tangentswarm #213)."""
     if state == 'OPEN':
         return board.IN_PROGRESS
     if not merged:
@@ -213,19 +224,23 @@ def done_target(state, merged, base, on_main):
     return None if on_main in (True, None) else board.IN_PROGRESS
 
 
-def head_on_main(head, n, git=None):
-    """True/False: is head an ancestor of GitHub's main; None when it cannot be told. Only a
-    yes is trusted from the local origin/main: a no (or a missing object) is checked again
-    after a fetch of main and the PR head (Codex on PR #51: a stale origin/main sent a
-    merged PR back to In Progress). A failed fetch is None: the card stays."""
+def merge_on_main(commit, n, git=None):
+    """True/False: is the merge commit of PR n an ancestor of GitHub's main; None when it
+    cannot be told. It is the merge commit, never the PR head: a squash merge puts a new
+    commit on main and the head is never an ancestor (tangentswarm #213). No merge commit
+    is None. Only a yes is trusted from the local origin/main: a no (or a missing object) is
+    checked again after a fetch of main (Codex on PR #51: a stale origin/main sent a merged
+    PR back to In Progress). A failed fetch is None: the card stays."""
+    if not commit:
+        return None
     def run(*args):
         return subprocess.run(['git', '-C', str(PLATFORM_GIT), *args], capture_output=True, text=True, timeout=120)
     git = git or run
-    if git('merge-base', '--is-ancestor', head, 'origin/main').returncode == 0:
+    if git('merge-base', '--is-ancestor', commit, 'origin/main').returncode == 0:
         return True
-    if git('fetch', '-q', 'origin', 'main', f'pull/{int(n)}/head').returncode != 0:
+    if git('fetch', '-q', 'origin', 'main').returncode != 0:
         return None
-    r = git('merge-base', '--is-ancestor', head, 'origin/main')
+    r = git('merge-base', '--is-ancestor', commit, 'origin/main')
     return r.returncode == 0 if r.returncode in (0, 1) else None
 
 
@@ -233,8 +248,8 @@ def head_on_main(head, n, git=None):
 
 class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
-                 wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=head_on_main,
-                 sitting=None):
+                 wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=merge_on_main,
+                 sitting=None, autosit=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -248,6 +263,8 @@ class Watchdog:
         self.on_main = on_main
         self.sitting = sitting
         self.last_sitting = 0.0
+        self.autosit = autosit
+        self.last_autosit = 0.0
         self.procs = {}
         self.stall_since = None
         self.last_codex = 0.0
@@ -289,6 +306,7 @@ class Watchdog:
             self.step('sweep', self.sweep_pass, snap, now)
         self.step('sanity', self.sanity_tick, snap, now)
         self.step('sitting', self.sitting_tick, now)
+        self.step('auto-review-sitting', self.autosit_tick, now)
 
     # each check returns the lines to log
     def pane_pass(self, snap, now):
@@ -317,11 +335,13 @@ class Watchdog:
                                                cols.get(board.STAGING, []), left, self.stall_since, now)
         if not text:
             return []
-        key = 'promote-stall:' + ','.join(str(n) for n in sorted(cols.get(board.STAGING, [])))
+        g = PROMOTE_GRACE
+        key = 'promote-stall:' + ','.join(str(n) for n in sorted(self.stall_since)
+                                          if now - self.stall_since[n] >= g)
         if self.dry:
             return [f"would alert swarmbot: {text}"]
         if self.alert(text, key=key, st=self.st):
-            self.incident(key, 'Human Review empty while Staging holds PRs', text)
+            self.incident(key, 'Staging PRs do not move on', text)
             return [f"alerted swarmbot: {text}"]
         return []
 
@@ -415,6 +435,17 @@ class Watchdog:
             return self.sitting(now)
         return [f"sitting: {ln}" for ln in sitting.run(self.g['gql'], now, apply=not self.dry)]
 
+    def autosit_tick(self, now):
+        """The PRs that sit too long in Auto Review (tangentswarm #200): at startup, then
+        every autosit.EVERY s."""
+        from . import autosit
+        if self.last_autosit and now - self.last_autosit < autosit.EVERY:
+            return []
+        self.last_autosit = now
+        if self.autosit is not None:
+            return self.autosit(now)
+        return [f"auto-review-sitting: {ln}" for ln in autosit.run(self.g['gql'], now, apply=not self.dry)]
+
     def sweep_pass(self, snap, now):
         from . import boardcache, slots
         out = []
@@ -431,13 +462,14 @@ class Watchdog:
                          if (x.get('project') or {}).get('id') == board.PROJECT_ID), None)
             if not item or board.column(item.get('fieldValueByName')) != board.DONE:
                 continue
-            on = self.on_main(pr['headRefOid'], pr['number']) if pr.get('merged') and pr.get('baseRefName') == 'main' \
+            merge = (pr.get('mergeCommit') or {}).get('oid')
+            on = self.on_main(merge, pr['number']) if pr.get('merged') and pr.get('baseRefName') == 'main' \
                 else None
             dest = done_target(pr['state'], pr.get('merged'), pr.get('baseRefName'), on)
             if dest:
                 why = ('closed without a merge' if not pr.get('merged') else
                        f"merged into {pr.get('baseRefName')}" if pr.get('baseRefName') != 'main' else
-                       f"head {pr['headRefOid'][:8]} is not on main")
+                       f"merge commit {(merge or '-')[:8]} is not on main")
                 out.append(self.sweep_move(pr['number'], item['id'], board.DONE, dest, f"a Done PR {why}"))
         return out
 
