@@ -148,6 +148,11 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(stophook, 'LOG', tmp_path / 'stop-hook.log')
     monkeypatch.setattr(stophook, 'SEEN', tmp_path / 'stop-hook-seen.json')
     monkeypatch.setattr(stophook, 'LOCKS', tmp_path / 'stop-hook-locks')
+    told, incidents = [], []  # tangentswarm #148: never a real pane tell or incident ticket from the hook
+    monkeypatch.setattr(stophook, 'tell_worker', lambda n, text: told.append((n, text)) is None and False)
+    monkeypatch.setattr(stophook, 'open_incident', lambda key, title, what, **kw: incidents.append(key) or 'url')
+    monkeypatch.setattr(stophook, 'TOLD', told, raising=False)
+    monkeypatch.setattr(stophook, 'INCIDENTS', incidents, raising=False)
     monkeypatch.setattr(flow, 'STATE', tmp_path / 'pull.json')
     monkeypatch.setattr(flow, 'LOG', tmp_path / 'flow.log')
     monkeypatch.setattr(advance, 'schedule', lambda reset, **kw: 'not scheduled (test)')

@@ -3,7 +3,7 @@
 When a swarm Claude finishes and has pushed, nothing advanced its pull request until the
 15-minute swarm-tick ran. On 2026-11-14/15 that cost 387 minutes: platform #495 sat 192
 minutes Codex-clean in In Progress, #513 123 minutes and #514 71 minutes not marked ready.
-Now the Stop hook does the handoff at once; swarm-tick stays as the slow backstop.
+Now the Stop hook does the handoff at once; the pane watcher (panewatch) is the backstop.
 
     swarm-stop-hook                 the hook (stdin: the Stop event JSON). It returns at once:
                                     it only writes a request into the spool (tangentswarm.spool).
@@ -24,8 +24,10 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
   4. Codex findings open AND Codex already reviewed this exact head: nothing (mn-workflow
      relays them). Findings from an older head, with a new push Codex has not reviewed: the
      handoff goes on, so Codex reviews the fix (MethBot 2026-11-15: #518, #524, #525 sat
-     61-75 min as idle drafts). A head that does
-     not merge cleanly onto origin/main: nothing (the tick relays a merge-main).
+     61-75 min as idle drafts). A head that does not merge cleanly onto origin/main: not
+     marked ready; the hook itself sends the worker a merge-main relay, once per head, and
+     opens an incident when no worker takes it (tangentswarm #148: swarm-tick, which used
+     to send that relay, is gone).
   4b. A dev server or other background process still runs in the worktree: no handoff; the
      worker is asked to stop it (workerprocs), and its next Stop runs the handoff.
   5. Mark the PR ready (if it is a draft); move the card In Progress -> Auto Review.
@@ -356,9 +358,9 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
         sleep(HEAD_WAIT)
     else:
         return say(f"#{n} head {head[:7]} pushed, but GitHub still shows {str(full.get('headRefOid'))[:7]}: "
-                   "left to swarm-tick", out)
+                   "the pane watcher tries again", out)
     return _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen,
-                 lambda: merges(cwd, head))
+                 lambda: merges(cwd, head), branch=branch, tell=tell)
 
 
 def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_check, outcome=None):
@@ -384,10 +386,61 @@ def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_
         return say(f"#{n}: the cloud worker finished, but GitHub shows no head: no handoff", out)
     mark_seen = (lambda k: None) if dry else _mark_seen
     return _hand(n, item, col, head, full, f"{branch}@{head}", g, sh, dry, out, minbot, True, outcome, mark_seen,
-                 lambda: full.get('mergeable') != 'CONFLICTING')
+                 lambda: full.get('mergeable') != 'CONFLICTING', branch=branch)
 
 
-def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen, merges):
+def open_incident(key, title, what, **kw):
+    from . import alerts
+    return alerts.incident(key, title, what, **kw)
+
+
+def merge_main_text(n, branch, head):
+    """The merge-main relay for a finished worker whose head conflicts with origin/main."""
+    return (f"Coordinator: PR #{n} head {branch} {head[:8]} does not merge cleanly onto origin/main, so it was "
+            f"not marked ready. On branch {branch} run git fetch origin, then git merge origin/main (a merge "
+            "commit; NO rebase, NO force-push). Resolve the conflicts, run the directly relevant tests, and push "
+            f"{branch}. Then report done again; the handoff runs on the new head.")
+
+
+def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident=None):
+    """tangentswarm #148: a handoff refused for a main conflict sends the worker the
+    merge-main relay itself (swarm-tick, which used to, is gone). Once per head. When no
+    worker takes the relay (tell returns False or raises), an incident is opened, so the PR
+    never sits idle with no one told. Returns (done, a short phrase for the log line). done
+    is False when neither the relay nor the incident went through (a failed or capped
+    incident; Codex on PR #255): nothing is marked, so the next run tries again."""
+    from . import tick
+    if dry:
+        return True, 'would send the worker a merge-main relay'
+    state = state or tick.State(tick.STATE_DIR / 'state.json')
+    key = f"merge-main:{n}@{head}"
+    if state.done(key):
+        return True, 'the worker already has a merge-main relay for this head'
+    tell = tell or tell_worker
+    try:
+        sent, why = bool(tell(n, merge_main_text(n, branch, head))), 'no running worker took it'
+    except Exception as e:
+        sent, why = False, f"{type(e).__name__}: {str(e)[:160]}"
+    if sent:
+        state.mark(key)
+        return True, 'sent the worker a merge-main relay'
+    try:
+        res = (incident or open_incident)(
+            key, f"#{n}: no worker took the merge-main relay",
+            f"The handoff of #{n} ({branch} {head[:8]}) was refused: the head does not merge cleanly onto "
+            f"origin/main. The Stop hook tried to send its worker a merge-main relay, but {why}.",
+            fix='Pending: give the worker of the PR a merge-main relay by hand, or start a worker.')
+    except Exception as e:
+        res = f"failed: {type(e).__name__}: {str(e)[:160]}"
+    res = str(res)
+    if res == 'capped' or res.startswith('failed'):  # no ticket: the next run tries again
+        return False, f"the merge-main relay failed ({why}) and no incident was opened ({res}); the next run tries again"
+    state.mark(key)  # the incident is the escalation ('dup': it is open already): no new ticket per retry
+    return True, f"the merge-main relay failed ({why}): opened an incident ({res})"
+
+
+def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen, merges,
+          branch=None, tell=None, incident=None):
     """The shared end of a handoff: Codex state, the merge check, ready, Auto Review, Codex."""
     from . import tick
     status, detail = tick.codex_status(full)
@@ -397,9 +450,11 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
         return say(f"#{n} head {head[:7]} pushed; Codex findings are open on this head ({detail}): "
                    "left to mn-workflow", out)
     if not merges():
-        mark_seen(key)
+        ok, what = relay_merge_main(n, branch or key.rsplit('@', 1)[0], head, tell=tell, dry=dry, incident=incident)
+        if ok:  # Codex on PR #255: an unsent relay with no incident stays open to the next Stop
+            mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed, but it does not merge cleanly onto origin/main: "
-                   "not marked ready (swarm-tick relays a merge-main)", out)
+                   f"not marked ready; {what}", out)
     did = []
     if full.get('isDraft'):
         if not dry:
