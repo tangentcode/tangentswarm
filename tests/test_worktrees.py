@@ -459,3 +459,28 @@ def test_cli_matches(w, claude_bin, monkeypatch, capsys):
     assert cli.run_subcommand('remove-worktree', ['proj', 'main']) == 1
     assert 'plain checkout' in capsys.readouterr().err
     assert cli.run_subcommand('remove-worktree', ['proj', 'x/y']) == 0
+
+
+# -- tangentswarm #285: the Project 6 worker cap on start_agent --------------------------------
+
+def test_start_agent_in_a_project_6_repo_over_the_cap_is_refused(w, claude_bin):
+    from tangentswarm import p6cap
+
+    def at_cap():
+        return f"{p6cap.LIVE_TARGET} live Project 6 workers (cap {p6cap.LIVE_TARGET})"
+    sh('git', 'clone', '-q', w.origin, 'tangentswarm', cwd=w.top)
+    rec = Recorder()
+    with pytest.raises(WorktreeError, match='worker cap'):
+        worktrees.spawn_agent('claude', 'tangentswarm', 'feat', run=rec, refuse=lambda p: None, cap=at_cap)
+    assert rec.new_windows() == []
+    worktrees.spawn_agent('claude', 'tangentswarm', 'feat', run=rec, refuse=lambda p: None, cap=lambda: None)
+    assert len(rec.new_windows()) == 1
+
+
+def test_start_agent_in_another_repo_does_not_read_the_project_6_cap(w, claude_bin):
+    rec = Recorder()
+
+    def never():
+        raise AssertionError('the Project 6 cap was read')
+    worktrees.spawn_agent('claude', 'proj', 'feat', run=rec, refuse=lambda p: None, cap=never)
+    assert len(rec.new_windows()) == 1

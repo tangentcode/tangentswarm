@@ -37,7 +37,7 @@ step is reported and the rest go on):
   - one events DB row
   - no deploy note: swarm-webhook starts the deploy of a tangentswarm merge itself
     (tangentswarm.deploy, #113)
-  - the Project 6 Backlog pull: about LIVE_TARGET live workers (launches still queued count
+  - the Project 6 Backlog pull: about p6cap.LIVE_TARGET live workers (launches still queued count
     too); the next Backlog issues in the strict pick order (board.pick_key) are each queued as
     one Project 6 launch (p6launch, tangentswarm #98: branch, draft PR, cards, brief,
     worktree, window and Claude, with no AI). Triage is never read, so tickets made from
@@ -54,10 +54,9 @@ import re
 import time
 from pathlib import Path
 
-from . import alerts, board
+from . import alerts, board, p6cap
 
 REPOS = alerts.METHBOT_REPOS
-LIVE_TARGET = int(os.environ.get('SWARM_P6_LIVE_TARGET', '4'))
 MERGEABLE_TRIES = 3     # reads of an UNKNOWN mergeable before it fails
 MERGEABLE_WAIT = 3.0    # s between those reads
 WORKER_LOGIN = 'tangentstorm'  # the workers' gh identity (webhook.MICHAL)
@@ -469,10 +468,10 @@ class P6Merge:
         b = board.for_repo(self.repo)
         live = (self._live or (lambda: live_workers(exclude=self.finished(pr))))()
         queued = (self._inflight or p6launch.in_flight)()
-        free = LIVE_TARGET - live - len(queued)
+        free = p6cap.LIVE_TARGET - live - len(queued)
         if free <= 0:
             return self.note(f"Backlog pull: {live} live Project 6 workers and {len(queued)} queued launches "
-                             f"(target {LIVE_TARGET}): none pulled")
+                             f"(target {p6cap.LIVE_TARGET}): none pulled")
         picks = [i for i in (self._backlog or (lambda: backlog_issues(self.gql, b)))()
                  if (i['repo'], int(i['number'])) not in queued][:free]
         if not picks:
@@ -488,34 +487,13 @@ class P6Merge:
             except Exception as e:  # the next pick still goes
                 failed.append(f"{name} ({type(e).__name__}: {str(e)[:120]})")
         if done:
-            self.note(f"Backlog pull: queued launches of {', '.join(done)} ({live} live workers, target {LIVE_TARGET})")
+            self.note(f"Backlog pull: queued launches of {', '.join(done)} ({live} live workers, target {p6cap.LIVE_TARGET})")
         if failed:
             raise RuntimeError('Backlog pull: not queued: ' + ', '.join(failed))
         return []
 
 
-def live_workers(panes=None, root=None, exclude=()):
-    """The number of Project 6 worktrees with a live Claude in a tmux pane. exclude: worktree
-    names (<repo>.<slug>) of merged PRs whose worker is still ending (tangentswarm #118)."""
-    from . import registry
-    root = Path(root or registry.agent_root())
-    if panes is None:
-        import subprocess
-        r = subprocess.run(['tmux', 'list-panes', '-a', '-F', '#{pane_current_path}\t#{pane_current_command}'],
-                           capture_output=True, text=True, timeout=30)
-        panes = [tuple(line.split('\t', 1)) for line in r.stdout.splitlines() if '\t' in line]
-    seen = set()
-    for path, cmd in panes:
-        p = Path(path)
-        top = next((x for x in [p, *p.parents] if x.parent == root), None)
-        if top is None or cmd not in ('claude', 'node'):
-            continue
-        if top.name in exclude:
-            continue
-        if any(top.name.startswith(f"{r.split('/')[1]}.") and len(top.name) > len(r.split('/')[1]) + 1
-               for r in REPOS):
-            seen.add(top.name)
-    return len(seen)
+live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one cap check
 
 
 ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){

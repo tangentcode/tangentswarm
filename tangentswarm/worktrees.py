@@ -29,6 +29,7 @@ Worktree operations on one repo are serialised with a lock file in its git dir.
 Nothing here runs a command from the repo or the caller: only git and tmux.
 """
 import argparse
+import contextlib
 import fcntl
 import json
 import os
@@ -537,7 +538,7 @@ def _trust_miss(agent, path, result):
             f"CODEX_HOME) differs from this process's")
 
 
-def spawn_agent(agent, repo, branch, session='agents', window_name=None, top=None, run=None, refuse=None):
+def spawn_agent(agent, repo, branch, session='agents', window_name=None, top=None, run=None, refuse=None, cap=None):
     """Start a registered agent in its own worktree of repo on branch (see module doc).
     The window name defaults to '<agent>-<branch slug>'. The result's 'startup' says
     whether the agent reached its prompt or stopped on a named blocking screen."""
@@ -548,7 +549,11 @@ def spawn_agent(agent, repo, branch, session='agents', window_name=None, top=Non
     top = top_dir(top)
     repo_path = plain_repo(repo, top)
     validate_branch(branch)
-    with repo_lock(repo_path):
+    from . import p6cap
+    # tangentswarm #285: a start in a Project 6 repo takes the worker cap lock first (the same
+    # order as a launch: cap lock, then repo lock), and checks the cap right before the start
+    slot = p6cap.slot() if p6cap.is_p6(repo) else contextlib.nullcontext(True)
+    with slot as got, repo_lock(repo_path):
         wt = _ensure_locked(repo_path, branch, top)
         live = _live_agents(wt['path'])
         same = [a for a in live if a['agent'] == agent]
@@ -565,6 +570,11 @@ def spawn_agent(agent, repo, branch, session='agents', window_name=None, top=Non
             why = (refuse or workerprocs.refuse_second_claude)(wt['path'])
             if why:
                 raise WorktreeError(why)
+        if p6cap.is_p6(repo):
+            full = (cap or p6cap.full)() if got else "another worker start holds the Project 6 cap lock"
+            if full:
+                raise WorktreeError(f"REFUSING: the Project 6 worker cap holds the start ({full}). Ask again "
+                                    "when a worker ends, or put the issue in Backlog for the pull")
         # launch_agent finds an existing window by session and name, wherever its shell is and
         # whatever it runs, and refuses it unless it is an idle shell here: never a duplicate
         out = registry.launch_agent(agent, wt['path'], session=session, window_name=name, run=run)

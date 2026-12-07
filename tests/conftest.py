@@ -183,6 +183,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(alerts, 'ALERT_URL_FILE', tmp_path / 'alert-url')
     monkeypatch.setattr(alerts, 'ALERT_KEY_FILE', tmp_path / 'alert-key')
     monkeypatch.setattr(panewatch, 'REPORT', tmp_path / 'panes.json')
+    # tangentswarm #285: the worker cap never reads the real tmux panes; a test sets its own count
+    from tangentswarm import p6cap
+    monkeypatch.setattr(p6cap, 'live_workers', lambda **kw: 0)
     # tangentswarm #209: pre-staging is off, its state is scratch, and never a real systemd-run
     from tangentswarm import prestaging
     monkeypatch.delenv('SWARM_PRESTAGING', raising=False)

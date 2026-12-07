@@ -1302,6 +1302,17 @@ tells swarmbot that a tangentswarm deploy is needed (only a note), and sends Met
 A check that fails sends one `exception` POST with the reasons, once per PR and head, and
 there is no merge. Each POST is also a `methbot-<kind>` row in the events DB.
 
+The worker cap (tangentswarm #285, `tangentswarm.p6cap`) holds on every start of a Project 6
+worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 4) is its one source. Under
+one lock, held across the check and the start:
+
+- a launch (`P6Launcher.run`: the pull, the idle sweep, `swarm-p6-launch` and any spool
+  `p6launch` request) at the cap makes nothing. It goes to the held queue
+  (`p6launch-held.json`), and swarm-promoted queues it again, oldest first, when a slot is
+  free. A held launch counts as in flight for the pull.
+- a resume of a parked Project 6 worker at the cap is held, and the held wakes retry it.
+- `start_agent` (swarm-mcp, `swarm -c start-agent`) in a Project 6 repo at the cap is refused.
+
 ```sh
 swarm-watch --panes              # the latest capture class of every pane
 swarm-watch --once --dry-run     # one pass of every check; print what it would do
