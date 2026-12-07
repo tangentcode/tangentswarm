@@ -451,6 +451,7 @@ def board_prs_open(g, max_age=None, stale_ok=False):
                                 branch=c['headRefName'], head=c['headRefOid'], title=c['title'],
                                 body=c.get('body') or '', updated=c.get('updatedAt'),
                                 col=boardcache.col(it), item=it['id'], closes=nums, labels=names, own_labels=boardcache._names(c),
+                                close_labels=[l for i in cl for l in boardcache._names(i)],
                                 due=boardcache.pr_due(c)[0], milestone=boardcache.pr_due(c)[1],
                                 ft=ft, rank=board.priority_rank(ft, milestone_rank(miles) == 0),
                                 parked=c['number'] in g['PARKED'] | EXTRA_PARKED or 'parked' in labels)

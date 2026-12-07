@@ -119,7 +119,7 @@ def test_the_launch_copies_the_issue_milestone_to_the_pr(tmp_path, monkeypatch):
 
     def answer(argv, **k):
         r = real(argv, **k)
-        if argv[:3] == ['gh', 'api', 'repos/tangentcode/platform/issues/412']:
+        if argv[:3] == ['gh', 'api', 'repos/tangentcode/platform/issues/412'] and '.milestone' in argv[-1]:
             r.stdout = '7'
         return r
     L.Launcher(g=gate(), run=answer, git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 't')

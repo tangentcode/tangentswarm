@@ -13,7 +13,10 @@ Rules:
   - A PR inherits the labels (fast-track, priority, ...) and the milestone of every issue it
     fixes (closingIssuesReferences). Only labels that a HUMAN put on the issue are copied:
     the last LabeledEvent for the label must come from a User that is not a bot account.
-    Sync only adds. It never removes a label and never replaces a milestone.
+    The exception is fast-track (board.is_fast_track, tangentswarm #155): it is copied no matter
+    who put it on the issue, because the pick order and the fast-track gates read it from the
+    PR. A bot (minbot, MethBot) often adds it, for example when Michal opens an issue through
+    minbot. Sync only adds. It never removes a label and never replaces a milestone.
 
     swarm-label-sync N [N...] [--repo R] [--apply]   sync these PRs (dry run without --apply)
     swarm-label-sync --sweep [--repo R] [--apply]    every open PR in the repo
@@ -89,12 +92,34 @@ def human_labels(issue):
     return sorted(n for n in now if n in last and not is_bot(last[n]) and n.lower() not in RETIRED)
 
 
+def fast_track_labels(issue):
+    """The fast-track labels on the issue now, whoever added them (tangentswarm #155)."""
+    return sorted(l['name'] for l in (issue.get('labels') or {}).get('nodes') or []
+                  if board.is_fast_track([l.get('name') or '']))
+
+
+def copy_labels(issue):
+    """The labels a PR that fixes this issue inherits: human labels and fast-track."""
+    return sorted(set(human_labels(issue)) | set(fast_track_labels(issue)))
+
+
+def missing_fast_track(own, closing):
+    """The fast-track label names on the closing issues (closing: [label names]) that the PR
+    (own: its label names) lacks. Empty when the PR has any fast-track label already, so a
+    variant spelling on the PR is never doubled. A pure check on a board snapshot."""
+    if board.is_fast_track(own or ()):
+        return []
+    return sorted({n for n in closing or () if board.is_fast_track([n])})
+
+
 def plan(pr):
     """(labels to add, milestone to set or None, notes) for one PR. Only adds."""
     have = {l['name'] for l in (pr.get('labels') or {}).get('nodes') or []}
     add, notes, miles = [], [], []
     for issue in (pr.get('closingIssuesReferences') or {}).get('nodes') or []:
-        for name in human_labels(issue):
+        for name in copy_labels(issue):
+            if board.is_fast_track([name]) and board.is_fast_track(list(have) + add):
+                continue  # the PR has a fast-track label already: no second spelling
             if name not in have and name not in add:
                 add.append(name)
         m = issue.get('milestone')
@@ -123,8 +148,10 @@ def event_pr(name, payload):
 
 
 class Sync:
-    def __init__(self, apply=False, out=print, gql=None, run=None, repo=None):
-        self.apply, self.out = apply, out
+    def __init__(self, apply=False, out=print, gql=None, run=None, repo=None, only=None):
+        """only: a test on a list of label names; when given, only the labels it passes are
+        written, and no milestone is reported (the cascade's fast-track pass, #155)."""
+        self.apply, self.out, self.only = apply, out, only
         self.repo = repo or REPO
         self.gql = gql or self._gql
         self.run = run or self._run
@@ -162,6 +189,8 @@ class Sync:
     def sync(self, pr):
         n = pr['number']
         add, milestone, notes = plan(pr)
+        if self.only:
+            add, milestone, notes = [x for x in add if self.only([x])], None, []
         verb = 'added' if self.apply else 'would add'
         if add:
             self.run('label', 'add', n, *add, '--repo', self.repo)

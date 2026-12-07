@@ -944,6 +944,27 @@ class Cascade(Advance):
         return cols
 
     # -- the top Ready PR: checked against main, fixed in place (tangentswarm #144, #146) ---------
+    def copy_fast_track(self):
+        """tangentswarm #155: every pass fixes fast-track drift. A PR whose closing issue has a
+        fast-track label that the PR lacks (also a label added to the issue after the PR was
+        opened) gets it. The board snapshot only finds the PRs; swarm-label-sync reads each one
+        again live and adds only the fast-track label that is still missing, so a label taken off the issue since
+        the snapshot is not copied. A failed write records nothing: the next pass sees the
+        same drift and tries again. Returns the PR numbers it found."""
+        from . import labels
+        drift = sorted(n for n, p in (getattr(self, 'prs', None) or {}).items()
+                       if p.get('state', 'OPEN') == 'OPEN'
+                       and labels.missing_fast_track(p.get('own_labels'), p.get('close_labels')))
+        if not drift:
+            return []
+        try:
+            labels.Sync(apply=not self.dry, out=lambda line: self.out('fast-track: ' + line),
+                        repo=REPO, only=board.is_fast_track).main(drift)  # the board snapshot's repo
+        except (RuntimeError, OSError, ValueError, KeyError) as e:
+            self.out(f"fast-track: label copy to {', '.join('#' + str(n) for n in drift)} failed: "
+                     f"{str(e)[:200]}; the next pass tries again")
+        return drift
+
     def main_check(self, cols):
         """(1) The TOP Ready PR only (fill.top: the shared pick order, not in a pull) against
         origin/main with git merge-tree (local, kept per SHA pair: no GraphQL). tangentswarm #146
@@ -1300,6 +1321,7 @@ class Cascade(Advance):
         self.out("fill: reading the board")
         self.pulled = []
         cols = self.fill()
+        self.copy_fast_track()
         self.unblock(cols, self.pulled)
         self.stall(cols)
         self.auto_review(cols)
