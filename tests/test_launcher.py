@@ -174,7 +174,7 @@ def test_the_cascade_retries_unstarted_prs_before_it_names_new_issues(monkeypatc
     reqs = sorted(json.loads(p.read_text())['pr'] for p in spool.SPOOL.glob('*.req.json'))
     assert reqs == [537, 538]  # both fit under the cap of 10
     assert not any(l.startswith('START_CLAUDE') for l in out)  # no room left for new issues
-    assert 'start: queued the worker start of #537 (dictate-plain-text-field): its window has no Claude' in out
+    assert 'start: queued the worker start of #537 (dictate-plain-text-field): its worktree has no Claude' in out
 
 
 def test_a_setup_failure_after_the_draft_pr_is_recovered_by_the_start_retry(tmp_path, monkeypatch):

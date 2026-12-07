@@ -37,6 +37,7 @@ swarm-flow-status = "tangentswarm.flowstatus:main"
 swarm-advance = "tangentswarm.advance:main"
 swarm-slots = "tangentswarm.slots:main"
 swarm-revive = "tangentswarm.slots:revive_main"
+swarm-cursor = "tangentswarm.cursor_workers:main"
 swarm-stop-hook = "tangentswarm.stophook:main"
 swarm-worker-mcp = "tangentswarm.worker_mcp:main"
 swarm-webhook = "tangentswarm.webhook:main"
@@ -53,6 +54,7 @@ swarm-codex-rounds = "tangentswarm.codexrounds:main"
 swarm-agents = "tangentswarm.workeragent:main"
 swarm-methlab = "tangentswarm.methlab:main"
 swarm-merge-cleanup = "tangentswarm.mergecleanup:main"
+swarm-ready-merge = "tangentswarm.readymerge:main"
 
 [tool.setuptools]
 packages = ["tangentswarm", "tangentswarm.cloud", "tangentswarm.queue"]

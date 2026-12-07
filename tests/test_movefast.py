@@ -16,9 +16,15 @@ H5, H6, H8 = '5' * 40, '6' * 40, '8' * 40
 HR, ST, RD = board.HUMAN_REVIEW, board.STAGING, board.READY
 
 
-def node(n, col, head=None, kind='PullRequest', milestone=None):
+def node(n, col, head=None, kind='PullRequest', milestone=None, labels=None):
+    """A board item. tangentswarm #210: a Staging PR leaves by its label, so the Staging PRs
+    here carry human-review by default (they go to Human Review, as these tests were written
+    for); labels=[] makes one that goes to Ready."""
+    if labels is None:
+        labels = ['human-review'] if col == ST else []
     c = {'__typename': kind, 'number': n, 'state': 'OPEN', 'headRefOid': head or f'{n:040d}',
-         'repository': {'nameWithOwner': B.REPO}, 'labels': {'nodes': []}, 'isDraft': False}
+         'repository': {'nameWithOwner': B.REPO}, 'labels': {'nodes': [{'name': l} for l in labels]},
+         'isDraft': False}
     if milestone:
         c['milestone'] = {'title': milestone}
     return {'id': f'I{n}', 'fieldValueByName': {'name': col, 'optionId': board.OPTION[col]}, 'content': c}
@@ -185,8 +191,54 @@ class G(dict):
         return [x[1:] for x in self.order if x != 'gql']
 
 
-def staging(*prs):
-    return {HR: [dict(number=1, head='a', item='I1')], ST: [dict(number=n, head=h, item=f'I{n}') for n, h in prs]}
+def staging(*prs, labels=('human-review',)):
+    """Human Review #1 and these Staging PRs (human-review by default: they go to Human
+    Review, tangentswarm #210)."""
+    return {HR: [dict(number=1, head='a', item='I1')],
+            ST: [dict(number=n, head=h, item=f'I{n}', labels=list(labels)) for n, h in prs]}
+
+
+@pytest.fixture(autouse=True)
+def hr_merges_clean(monkeypatch):
+    """tangentswarm #210: the Human Review merge check, with no git: every pair is clean."""
+    monkeypatch.setattr(P.Promoter, '_pair_clean', lambda self, a, b: True)
+
+
+def test_an_unlabeled_staging_pr_goes_to_ready_and_wakes_the_owner_bot(tmp_path):
+    """tangentswarm #210: no human-review label: Staging -> Ready, with the Ready wake; a
+    labeled one in the same pass goes to Human Review. Neither waits for a slot."""
+    from tangentswarm import readywake
+    g = G(tmp_path, after={5: H5, 8: H8})
+    g['OPT'] = {HR: 'x', ST: 'y', RD: 'z'}
+    cols = staging((5, H5), labels=())
+    cols[ST].append(dict(number=8, head=H8, item='I8', labels=[], closes=[dict(number=80, labels=['human-review'])]))
+    cols[HR] += [dict(number=n, head=f'{n:040d}', item=f'I{n}') for n in (2, 3, 4)]
+    assert sorted(P.Promoter(g=g).fast_path(cols, reread=lambda: cols)) == [5, 8]
+    assert sorted(g.moves) == [('I5', RD), ('I8', HR)]
+    assert readywake.CALLS == [[str(board.DEFAULT.number), 'tangentcode/platform', '5', H5]]
+
+
+def test_a_conflict_with_a_human_review_pr_keeps_a_labeled_pr_in_staging(tmp_path, monkeypatch):
+    """tangentswarm #210 (#178 for every PR): a PR enters Human Review only when it merges
+    cleanly with each Human Review PR. An unlabeled PR is not held by Human Review."""
+    g = G(tmp_path, after={5: H5, 8: H8})
+    g['OPT'] = {HR: 'x', ST: 'y', RD: 'z'}
+    cols = staging((5, H5))
+    cols[ST].append(dict(number=8, head=H8, item='I8', labels=[]))
+    p = P.Promoter(g=g)
+    p.pair_clean = lambda a, b: not (a == H5 and b == 'a')
+    assert p.fast_path(cols, reread=lambda: cols) == [8]
+    assert p.left == [(5, H5, 'conflicts with Human Review #1')] and g.moves == [('I8', RD)]
+    p.pair_clean = lambda a, b: (_ for _ in ()).throw(RuntimeError('fetch failed'))
+    assert p.hr_conflict(cols[ST][0], cols[HR]).startswith('the merge check with Human Review failed')
+    assert p.hr_conflict(cols[ST][0], []) is None
+
+
+def test_a_tool_never_moves_human_review_to_ready():
+    """tangentswarm #210: Human Review -> Ready is Michal's approval; board.move_card refuses it."""
+    g = {'move': lambda i, c: pytest.fail('moved'), 'OPT': {RD: 'z'}}
+    with pytest.raises(board.HumanApprovalOnly):
+        board.move_card(g, 'I5', RD, n=5, frm=HR)
 
 
 def test_a_move_reads_nothing_from_github_before_it_and_confirms_after(tmp_path):
@@ -342,7 +394,6 @@ def test_a_pr_that_confirm_sends_back_is_not_picked_again_and_the_next_one_moves
     """Codex on PR #117 (P2): confirm() writes what GitHub said into the cache. The next pass
     refuses #5 (a new head has no gate pass; a draft is refused) and moves #8 instead. Covers
     a moved head and a same-head draft."""
-    monkeypatch.setattr(P, 'HR_TARGET', 2)
     nodes = [node(1, HR, 'a' * 40), node(5, ST, H5), node(8, ST, H8)]
     g = G(tmp_path)
     reads = []
@@ -358,7 +409,7 @@ def test_a_pr_that_confirm_sends_back_is_not_picked_again_and_the_next_one_moves
     g['OPT'] = {HR: 'x', ST: 'y'}
     p = P.Promoter(g=g)
     one = lambda: {k: v[:1] if k == ST else v for k, v in P.read_columns(gql).items()}  # noqa: E731
-    assert p.fast_path(one(), reread=one) == [5]
+    assert p.fast_path(one(), reread=lambda: dict(one(), **{ST: []})) == [5]  # no cap: stop the pass by hand
     assert g.moves == [('I5', HR), ('I5', ST)]
     assert p.fast_path(P.read_columns(gql), reread=lambda: P.read_columns(gql)) == [8]
     assert g.moves[2:] == [('I8', HR)]

@@ -87,7 +87,7 @@ def test_michal_card_moves():
         assert [a.kind for a in W.classify('projects_v2_item', move(frm, to))] == ['cascade'], (frm, to)
     # tangentswarm #208: a card that enters Ready wakes the owner bot, whoever moved it
     for frm in (board.IN_PROGRESS, board.HUMAN_REVIEW, board.STAGING):
-        assert [a.kind for a in W.classify('projects_v2_item', move(frm, board.READY))] == ['cascade', 'ready'], frm
+        assert [a.kind for a in W.classify('projects_v2_item', move(frm, board.READY))] == ['ready', 'cascade'], frm
     assert [a.kind for a in W.classify('projects_v2_item', move(board.STAGING, board.READY,
                                                                  {'login': 'tangentcode-minbot[bot]'}))] == ['ready']
     assert [a.kind for a in W.classify('projects_v2_item', move(board.AUTO_REVIEW, board.HUMAN_REVIEW,
@@ -802,7 +802,8 @@ def test_only_a_move_out_of_human_review_wakes_swarm_promoted(frm, to, woken):
         'action': 'edited', 'sender': {'login': W.MICHAL},
         'projects_v2_item': {'content_node_id': 'PR_x', 'project_node_id': board.PROJECT_ID},
         'changes': {'field_value': {'field_node_id': board.STATUS_FIELD, 'from': {'id': board.OPTION[frm]},
-                                    'to': {'id': board.OPTION[to]}}}})[0]
+                                    'to': {'id': board.OPTION[to]}}}})
+    a = next(x for x in a if x.kind == 'cascade')  # tangentswarm #212: a 'ready' action comes first
     ex.run(a)
     assert len(woke) == woken and ex.cascades == [1]
 
@@ -1132,3 +1133,39 @@ def test_the_dry_run_ready_wake_calls_nothing():
     ex.dry = True
     ex.run(W.Action('ready', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
     assert readywake.CALLS == [] and ex.done[-1].startswith('would wake the board')
+
+
+@pytest.mark.parametrize('repo', (W.REPO,) + P6)
+def test_only_michals_move_from_human_review_records_his_approval(repo):
+    """tangentswarm #212: the merge of a human-review PR needs this record."""
+    from tangentswarm import readymerge
+    b = board.for_repo(repo)
+    W.handle('projects_v2_item', ready_move(board.HUMAN_REVIEW, board.READY, b,
+                                            who={'login': 'tangentcode-swarm'}), ex=ready_fake(repo=repo))
+    W.handle('projects_v2_item', ready_move(board.STAGING, board.READY, b), ex=ready_fake(repo=repo))
+    assert readymerge.approved_head(repo, 541) is None
+    ex = ready_fake(repo=repo)
+    W.handle('projects_v2_item', ready_move(board.HUMAN_REVIEW, board.READY, b), ex=ex)
+    assert readymerge.approved_head(repo, 541) == 'c' * 40
+    assert f"{repo}#541: Michal approved it at cccccccc" in ex.done
+
+
+@pytest.mark.parametrize('repo', (W.REPO,) + P6)
+def test_the_approval_is_recorded_before_any_mover_is_queued(repo):
+    """Codex on PR #236: the promote (Project 6) or the cascade (platform) that Michal's move
+    queues must already see his approval, or it moves the PR out of Ready again."""
+    from tangentswarm import readymerge
+    seen = []
+    ex = ready_fake(repo=repo)
+    ex.enqueue = lambda argv, by='': seen.append(readymerge.approved_head(repo, 541))
+    ex.cascade_fn = lambda: seen.append(readymerge.approved_head(repo, 541)) or 'queued'
+    W.handle('projects_v2_item', ready_move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex)
+    assert seen == ['c' * 40] and ex.errors == []
+
+
+def test_a_dry_run_records_no_approval():
+    from tangentswarm import readymerge
+    ex = ready_fake()
+    ex.dry = True
+    ex.run(W.Action('ready', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number, approved=True)))
+    assert readymerge.approved_head(W.REPO, 541) is None

@@ -44,6 +44,13 @@ def isolated_state(tmp_path, monkeypatch):
     for var in list(os.environ):
         if var.startswith(('TANGENTSWARM_AUTH_', 'TANGENTSWARM_API_KEY', 'TANGENTSWARM_AGENT_')):
             monkeypatch.delenv(var, raising=False)
+    for var in ('CURSOR_API_KEY', 'SWARM_CURSOR_KEY_FILE'):  # tangentswarm #188: never the real key
+        monkeypatch.delenv(var, raising=False)
+    from tangentswarm import cursor_api
+
+    def no_cursor(*a, **k):
+        raise AssertionError('a test called the real Cursor API')
+    monkeypatch.setattr(cursor_api, 'urlopen', no_cursor)
     from tangentswarm import board
     monkeypatch.setattr(board, 'FT_STATE', tmp_path / 'swarm-fasttrack.json')
     import subprocess
@@ -141,6 +148,11 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(stophook, 'LOG', tmp_path / 'stop-hook.log')
     monkeypatch.setattr(stophook, 'SEEN', tmp_path / 'stop-hook-seen.json')
     monkeypatch.setattr(stophook, 'LOCKS', tmp_path / 'stop-hook-locks')
+    told, incidents = [], []  # tangentswarm #148: never a real pane tell or incident ticket from the hook
+    monkeypatch.setattr(stophook, 'tell_worker', lambda n, text: told.append((n, text)) is None and False)
+    monkeypatch.setattr(stophook, 'open_incident', lambda key, title, what, **kw: incidents.append(key) or 'url')
+    monkeypatch.setattr(stophook, 'TOLD', told, raising=False)
+    monkeypatch.setattr(stophook, 'INCIDENTS', incidents, raising=False)
     monkeypatch.setattr(flow, 'STATE', tmp_path / 'pull.json')
     monkeypatch.setattr(flow, 'LOG', tmp_path / 'flow.log')
     monkeypatch.setattr(advance, 'schedule', lambda reset, **kw: 'not scheduled (test)')

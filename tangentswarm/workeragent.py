@@ -36,6 +36,7 @@ LABEL_PREFIX = 'agent:'
 DEFAULT = 'claude'
 AGENTS = ('claude', 'muse', 'gemini')  # the agents a label may name; registry.REGISTRY knows how to start each
 LABELS = {f'{LABEL_PREFIX}{a}': a for a in AGENTS}
+CURSOR = 'cursor'  # the cloud worker of tangentswarm #188: no label picks it, a cloud launch does
 
 REPORT_REPOS = ('tangentcode/platform', 'tangentcode/tangentswarm', 'tangentcode/methodology')
 SLICE = 'swarm-workers.slice'
