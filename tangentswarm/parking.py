@@ -56,6 +56,9 @@ LEGACY = Path(os.environ.get('SWARM_PARKED_LEGACY', str(HOME / 'var' / 'claude-p
 INTENT = Path(os.environ.get('SWARM_PARK_INTENT', str(STATE_DIR / 'park-intent.json')))
 IDLE_STATE = Path(os.environ.get('SWARM_PARK_IDLE_STATE', str(STATE_DIR / 'park-idle.json')))
 EXCLUDE = Path(os.environ.get('SWARM_PARK_EXCLUDE', str(HOME / '.config' / 'swarm-park-idle' / 'exclude')))
+PENDING = Path(os.environ.get('SWARM_PARK_PENDING', str(STATE_DIR / 'park-pending.json')))
+RETRY_EVERY = int(os.environ.get('SWARM_PARK_RETRY', '60'))     # s between two passes of the held wakes
+PENDING_TEXTS = 5                                               # relays kept per PR while its wake is held
 LOCKS = Path(os.environ.get('SWARM_PARK_LOCKS', str(STATE_DIR / 'park-locks')))  # one lock per pane
 FIELDS = ('at', 'event', 'session', 'pane', 'window', 'cwd', 'branch', 'repo', 'pr', 'note')
 EVENTS = ('park', 'live', 'drop')
@@ -295,6 +298,96 @@ def intent(repo, n, path=None):
         return (json.loads((path or INTENT).read_text()).get(_key(repo, n)) or {}).get('what')
     except (OSError, ValueError):
         return None
+
+
+# -- held wakes: a resume that the Claude cap or the slice memory held is kept and retried ----------
+
+def is_held(note):
+    """True for a wake note that only means "no capacity now" (admit): try again later."""
+    return 'held:' in (note or '')
+
+
+def _pending_rw(path, fn):
+    path = path or PENDING
+    with _locked(path):
+        try:
+            d = json.loads(path.read_text())
+        except (OSError, ValueError):
+            d = {}
+        out = fn(d)
+        tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(d, sort_keys=True))
+        os.replace(tmp, path)
+    return out
+
+
+def hold_wake(repo, n, branch, text=None, why='', path=None, now=None):
+    """Keep the wake of PR n (Codex on PR #262: a board-triggered or relayed wake that capacity
+    held was consumed once and lost). text: a relay to send once it resumes (the last
+    PENDING_TEXTS are kept, in order)."""
+    def add(d):
+        k = _key(repo, n)
+        rec = d.get(k) or dict(repo=repo, pr=int(str(n).lstrip('#')), branch=branch, texts=[],
+                               at=time.time() if now is None else now)
+        rec['branch'] = branch or rec.get('branch') or ''
+        rec['why'] = str(why)[:200]
+        if text:
+            rec['texts'] = (rec.get('texts') or [])[-(PENDING_TEXTS - 1):] + [text]
+        d[k] = rec
+    _pending_rw(path, add)
+
+
+def pending(path=None):
+    try:
+        return json.loads((path or PENDING).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def unhold(key, path=None):
+    _pending_rw(path, lambda d: d.pop(key, None))
+
+
+def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=None):
+    """Run the held wakes, oldest first (swarm-promoted, every RETRY_EVERY s). A wake that is
+    still held ends the pass (no capacity). After a resume, the kept relays are sent. A wake
+    whose card left In Progress again (intent 'park') with no relay kept is dropped, and so is
+    one with nothing parked and no live worker. Returns (done, left)."""
+    from . import slots
+    tell_fn = tell_fn or (lambda repo, n, branch, text: slots.tell_p6(repo, n, branch, text))
+    done = []
+    for key, rec in sorted(pending(path).items(), key=lambda kv: kv[1].get('at') or 0):
+        repo, n, branch, texts = rec['repo'], rec['pr'], rec.get('branch') or '', rec.get('texts') or []
+        if not texts and intent(repo, n, intent_path) == 'park':
+            unhold(key, path)
+            out(f"held wake {key}: its card left In Progress again: dropped")
+            continue
+        parked = find(repo=repo, branch=branch)
+        if parked:
+            ok, note = (wake_fn or wake)(parked['pane'])
+            if not ok:
+                if is_held(note):
+                    out(f"held wake {key}: still held ({note})")
+                    break
+                out(f"held wake {key}: not resumed ({note}); kept")
+                continue
+        sent = 0
+        for t in texts:
+            ok, note = tell_fn(repo, n, branch, t)
+            if not ok:
+                break
+            sent += 1
+        if sent < len(texts):
+            def keep_rest(d, k=key, rest=texts[sent:]):
+                if k in d:
+                    d[k]['texts'] = rest
+            _pending_rw(path, keep_rest)
+            out(f"held wake {key}: {sent} of {len(texts)} relay(s) sent; the rest kept ({note})")
+            continue
+        unhold(key, path)
+        done.append(key)
+        out(f"held wake {key}: " + ('resumed' if parked else 'nothing parked') + f"; {sent} relay(s) sent")
+    return done, len(pending(path))
 
 
 # -- the host: tmux, /proc, Claude's session files --------------------------------------------
@@ -684,6 +777,9 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
         if not rec:
             return {'ok': True, 'note': f"{repo}#{n}: nothing parked on branch {branch}"}
         ok, note = (wake_fn or wake)(rec['pane'])
+        if not ok and is_held(note):  # Codex on PR #262: kept, and retried when capacity frees
+            hold_wake(repo, n, branch, why=note)
+            return {'ok': True, 'note': f"{note}; the wake is kept and retried (retry_held)"}
         return {'ok': ok, 'note': note} if ok else {'ok': False, 'error': note}
     if intent(repo, n, intent_path) == 'wake':
         return {'ok': True, 'note': f"{repo}#{n}: work came back before the park: not parked"}

@@ -74,6 +74,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(parking, 'IDLE_STATE', tmp_path / 'park-idle.json')
     monkeypatch.setattr(parking, 'EXCLUDE', tmp_path / 'park-exclude')
     monkeypatch.setattr(parking, 'LOCKS', tmp_path / 'park-locks')
+    monkeypatch.setattr(parking, 'PENDING', tmp_path / 'park-pending.json')
     from tangentswarm import moves
     monkeypatch.setattr(moves, 'LOG', tmp_path / 'moves.log')
     monkeypatch.setattr(moves, 'SEEN', tmp_path / 'ready-seen.json')

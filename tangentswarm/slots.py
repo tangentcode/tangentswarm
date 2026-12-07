@@ -751,6 +751,10 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
             rec = (find_parked or parked.find)(repo=repo, branch=branch)
             if rec:
                 ok, note = (wake or parked.wake)(rec['pane'])
+                if not ok and parked.is_held(note):  # Codex on PR #262: kept, sent on resume
+                    parked.hold_wake(repo, n, branch, text=text, why=note)
+                    return True, (f"{note}; the relay is kept and sent when the session resumes "
+                                  "(parking.retry_held)")
                 if not ok:
                     return False, f"{why}; the parked session was not resumed: {note}"
                 c, why = p6_worker(repo, branch, claudes)

@@ -727,3 +727,66 @@ def test_a_project_6_relay_waits_for_a_park_that_holds_the_pane(tmp_path, monkey
         t.start()
         t.join()
     assert res[0][0] is False and 'held the pane' in res[0][1]
+
+
+# -- Codex on PR #262: a held wake is kept and retried -------------------------------------------------
+
+def test_a_board_wake_held_by_capacity_is_kept_not_consumed(tmp_path):
+    park_row(worktree(tmp_path))
+    out = parking.execute(dict(op='park', mode='wake', repo=TS, pr=73, branch='fix-x'),
+                          find_worker=lambda r, b: (None, 'parked'),
+                          wake_fn=lambda pane: (False, '%55: held: 10 Claudes run or start (cap 10); kept'))
+    assert out['ok'] and 'retried' in out['note']
+    assert parking.pending()[f'{TS}#73']['branch'] == 'fix-x'
+
+
+def test_a_relay_held_by_capacity_keeps_its_text(tmp_path, monkeypatch):
+    park_row(worktree(tmp_path))
+    monkeypatch.setattr(slots, 'p6_worker', lambda repo, branch, claudes=None: (None, 'no live Claude'))
+    for t in ('first', 'second'):
+        ok, note = slots.tell_p6(TS, 73, 'fix-x', t, tell=lambda p, x: 1 / 0,
+                                 wake=lambda p: (False, '%55: held: 10 Claudes run (cap 10)'))
+        assert ok and 'kept' in note
+    assert parking.pending()[f'{TS}#73']['texts'] == ['first', 'second']
+
+
+def test_retry_held_resumes_then_sends_the_kept_relays_in_order(tmp_path):
+    park_row(worktree(tmp_path))
+    parking.hold_wake(TS, 73, 'fix-x', text='first')
+    parking.hold_wake(TS, 73, 'fix-x', text='second')
+    sent, woke = [], []
+    done, left = parking.retry_held(wake_fn=lambda p: woke.append(p) or (True, 'resumed'),
+                                    tell_fn=lambda r, n, b, t: sent.append(t) or (True, 'sent'), out=lambda s: None)
+    assert woke == ['%55'] and sent == ['first', 'second'] and done == [f'{TS}#73'] and left == 0
+
+
+def test_retry_held_stops_while_capacity_is_still_full_and_keeps_failed_sends(tmp_path):
+    park_row(worktree(tmp_path))
+    park_row(worktree(tmp_path, 'tangentswarm.other', sid=SID2), pane='%56', branch='other', pr='74')
+    parking.hold_wake(TS, 73, 'fix-x', text='a', now=1)
+    parking.hold_wake(TS, 74, 'other', text='b', now=2)
+    tried = []
+    done, left = parking.retry_held(wake_fn=lambda p: tried.append(p) or (False, f'{p}: held: cap'),
+                                    tell_fn=lambda *a: 1 / 0, out=lambda s: None)
+    assert tried == ['%55'] and done == [] and left == 2            # the oldest first, then stop
+    done, left = parking.retry_held(wake_fn=lambda p: (True, 'resumed'),
+                                    tell_fn=lambda r, n, b, t: (t == 'b', 'not ready'), out=lambda s: None)
+    assert done == [f'{TS}#74'] and parking.pending()[f'{TS}#73']['texts'] == ['a']
+
+
+def test_retry_held_drops_a_bare_wake_whose_card_left_in_progress_again(tmp_path):
+    parking.hold_wake(TS, 73, 'fix-x')
+    parking.intend(TS, 73, 'park')
+    assert parking.retry_held(wake_fn=lambda p: 1 / 0, tell_fn=lambda *a: 1 / 0, out=lambda s: None) == ([], 0)
+
+
+def test_swarm_promoted_runs_the_held_wakes_every_retry_interval():
+    from tangentswarm import promoted
+    calls = []
+    d = promoted.Promoter.__new__(promoted.Promoter)
+    d.retry_wakes(now=1000, retry=lambda out: calls.append(1), thread=False)
+    assert calls == []                                    # nothing held: no pass
+    parking.hold_wake(TS, 73, 'fix-x')
+    d.retry_wakes(now=1000 + parking.RETRY_EVERY, retry=lambda out: calls.append(1), thread=False)
+    d.retry_wakes(now=1001 + parking.RETRY_EVERY, retry=lambda out: calls.append(1), thread=False)
+    assert calls == [1]                                   # once per interval
