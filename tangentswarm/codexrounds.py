@@ -111,15 +111,16 @@ def limit_question(n, count, findings):
 
 def route_limit(n, repo, question, branch=None):
     """Send PR n to Needs Input with question. Returns True, or the reason it was not sent.
-      - A Project 6 PR: MethBot gets the question, as for the needs_input tool.
+      - A PR of a board with an owner bot (MethBot for Project 6): the bot gets the question,
+        as for the needs_input tool.
       - A platform PR with a local worker window: the needs-input report of agent_report (the
         question on the PR and its issue, the card to Needs Input, the worker closed).
       - A platform PR with no local window (a Cursor cloud worker, tangentswarm #188, or a
         worker whose window is gone; Codex on PR #193): the GitHub-only Needs Input of
         stophook.needs_input, as cursor_workers.finish() uses for a cloud worker's question."""
     from . import alerts
-    if repo in alerts.METHBOT_REPOS:
-        return alerts.tell_methbot('needs-input', repo, n, question=question)
+    if alerts.owner_bot(repo):  # tangentswarm #220: the board's owner bot (MethBot for Project 6)
+        return alerts.tell_owner_bot('needs-input', repo, n, question=question)
     from . import agent_report, cursor_workers
     rec = cursor_workers.record(n)
     if rec:

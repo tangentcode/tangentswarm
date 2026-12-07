@@ -120,7 +120,7 @@ def test_the_count_is_per_repo():
 
 def test_a_project6_pr_wakes_methbot_with_the_question(monkeypatch):
     told = []
-    monkeypatch.setattr(alerts, 'tell_methbot', lambda kind, repo, n, question=None: told.append(
+    monkeypatch.setattr(alerts, 'tell_owner_bot', lambda kind, repo, n, question=None: told.append(
         (kind, repo, n, question)) or True)
     assert CR.route_limit(7, 'tangentcode/tangentswarm', 'Q?') is True
     assert told == [('needs-input', 'tangentcode/tangentswarm', 7, 'Q?')]
