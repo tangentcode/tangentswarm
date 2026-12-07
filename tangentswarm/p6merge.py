@@ -409,8 +409,9 @@ class P6Merge:
                 self.note(f"#{self.n} closes {repo}#{num}: not a Project 6 issue, left to GitHub")
                 continue
             if i.get('state') == 'OPEN':  # GitHub closes it on the merge; this makes sure
-                try:
-                    self.sh(['gh', 'issue', 'close', str(num), '-R', repo, '--reason', 'completed'])
+                try:  # tangentswarm #259: REST state first, and a rate limit is retried
+                    from . import ghretry
+                    ghretry.close_issue(self.sh, repo, num, sleep=self.sleep)
                 except Exception as e:
                     self.note(f"issue {repo}#{num} close: {str(e)[:120]}")
             self.to_done(num, 'issue', repo)

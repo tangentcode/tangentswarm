@@ -1362,3 +1362,27 @@ def test_a_failed_card_move_after_the_relay_keeps_the_claim():
     del ex.move
     ex.run(_michal_says())
     assert len(ex.relays) == 1 and any('relayed already' in d for d in ex.done)
+
+
+def test_a_merge_does_not_close_an_issue_that_fixes_closed_and_retries_a_rate_limit():
+    """tangentswarm #259: the merged handler read the REST state first; a rate-limited close is
+    retried with a backoff, and the card moves only after the close."""
+    ex = Fake(col=board.HUMAN_REVIEW, full={'closingIssuesReferences': {'nodes': [
+        {'number': 418, 'repository': {'nameWithOwner': W.REPO}},
+        {'number': 419, 'repository': {'nameWithOwner': W.REPO}}]}})
+    state = {'418': 'closed', '419': 'open'}
+    limited = ['gh: API rate limit exceeded (HTTP 403)']
+    slept = []
+
+    def sh(argv):
+        ex.calls.append(argv)
+        if argv[:2] == ['gh', 'api'] and '/issues/' in argv[2]:
+            return state[argv[2].rsplit('/', 1)[1]] + '\n'
+        if argv[:3] == ['gh', 'issue', 'close'] and limited:
+            raise RuntimeError(limited.pop())
+        return '{"id": "NEW"}'
+    ex.sh, ex.gh_sleep = sh, slept.append
+    ex.run(W.Action('merged', 540))
+    closes = [c for c in ex.calls if c[:3] == ['gh', 'issue', 'close']]
+    assert [c[3] for c in closes] == ['419', '419'] and len(slept) == 1
+    assert [c[-1] for c in ex.calls if c[:3] == ['gh', 'project', 'item-edit']].count(board.OPTION[board.DONE]) == 3
