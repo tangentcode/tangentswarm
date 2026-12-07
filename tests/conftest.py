@@ -4,6 +4,11 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# tangentswarm #360: modules read SWARM_* / TANGENTSWARM_* settings at import (cursor_workers.MODEL
+# from SWARM_CURSOR_MODEL). The live units set some of them, and a run started from a service
+# inherits them. Drop them all before any tangentswarm import, so the suite never depends on the
+# caller's environment. A test that needs one sets it with monkeypatch.setenv.
+SCRUBBED_ENV = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(('SWARM_', 'TANGENTSWARM_'))}
 # the private infra config: the tests use the placeholders of config.example.toml, never the real file
 os.environ['TANGENTSWARM_CONFIG'] = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                                  'tangentswarm', 'config.example.toml')
@@ -40,6 +45,12 @@ def isolated_state(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     from tangentswarm import p6cap  # the host sets SWARM_P6_LIVE_TARGET (10 on tcode since 2026-12-07); tests assume 4
     monkeypatch.setattr(p6cap, 'LIVE_TARGET', 4)
+    # tangentswarm #360: the host sets SWARM_CURSOR_MODEL (grok-4.7 on tcode); tests assume no model
+    from tangentswarm import cursor_workers
+    monkeypatch.setattr(cursor_workers, 'MODEL', None)
+    for var in list(os.environ):  # a SWARM_* set after the import-time scrub (a test module, a plugin)
+        if var.startswith('SWARM_'):
+            monkeypatch.delenv(var, raising=False)
     from tangentswarm import worktrees
     monkeypatch.setattr(worktrees, '_watch_startup',
                         lambda pane, agent, wait=None: {'state': 'unwatched', 'blocked': None})
