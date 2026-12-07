@@ -1644,19 +1644,20 @@ class Flow:
 
     def no_slot(self, d, prs):
         """tangentswarm #149 (Codex on PR #254): a body_blocked pull gave up its slot, and the
-        fill may have filled it. When its body is fixed it lands only if the targets have room
-        (fill.plan, with the other pulls that hold a slot); else it holds the next free slot
-        again (body_blocked False) and waits. True when it must wait."""
+        fill may have filled it. When its body is fixed it lands only if Staging has room
+        (fill.plan, with the other pulls that hold a slot; a pull always lands in Staging,
+        tangentswarm #210); else it holds the next free slot again (body_blocked False) and
+        waits. True when it must wait."""
         if not body_blocked(d):
             return False
         n = d['pr']
         cols = fill.columns_of({k: q for k, q in (prs or {}).items() if k != n}, self.landed)
         up = {q['number'] for c in (board.STAGING, board.HUMAN_REVIEW) for q in cols.get(c, [])}
         others = [x for x in self.pulls_in_flight() if x['pr'] != n and not body_blocked(x) and x['pr'] not in up]
-        if fill.plan(cols, others, hr_target=HR_TARGET, staging_target=STAGING_TARGET).pull:
+        if fill.plan(cols, others, staging_target=STAGING_TARGET).pull:
             return False
         self.mark_body_blocked(d, False)
-        self.note(f"#{n}: its PR body is fixed, but Human Review and Staging are full: it holds the next free "
+        self.note(f"#{n}: its PR body is fixed, but Staging is full: it holds the next free "
                   "slot and waits")
         return True
 
