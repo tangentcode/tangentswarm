@@ -1282,6 +1282,19 @@ or is reviewing, and a head with a pending ask younger than `SWARM_CODEX_ASK_WAI
 It asks again only after a Codex "Something went wrong" reply or that timeout. A re-ask is
 a `codex-retry` row in the events DB, not a new round.
 
+A rebase or a merge of main gives a new head but often the same change (tangentswarm #162,
+`tangentswarm.codexcarry`). Before a first ask for a head, `ask()` takes the last head that
+was asked or carried. When Codex is clean on that head, no Codex thread is open, and the
+PR's patch is the same on both heads, it posts no `@codex review`. It posts a marker comment
+(`<!-- swarm-codex-carry ... -->`) and logs a `codex-carry` row "skipped: same patch". The
+patch is GitHub's compare of each head against its merge-base with the base branch: the
+file names and the added, removed and context lines, without the hunk line numbers. A
+conflict fix in the PR's lines, a change of main next to them, or a patch GitHub does not
+give in full gets a Codex review. The Codex readers (`advance.codex_decision`,
+`tick.codex_status`, `p6merge`, the watchdog) take the marker as clean only from the swarm,
+and only when Codex is clean on its "from" head in the same read. Codex findings on the head
+still win. When a read does not show the marker, the ask comes as a retry after the wait.
+
 MethBot gets POSTs only for the Project 6 repos (`tangentcode/tangentswarm`,
 `tangentcode/methodology`; tangentswarm #19, #89): one POST to the URL in
 `~/.config/tangentswarm/methbot-alert-url` with the bearer key in `methbot-alert-key`.

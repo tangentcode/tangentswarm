@@ -129,7 +129,7 @@ def _receipt(body, head):
     return 'Reviewed commit' in body and head[:8] in body and "Didn't find any major issues" in body
 
 
-def codex_decision(pr):
+def codex_decision(pr, carry=True):
     """('clean' | 'findings' | 'pending', detail) on the exact head, for every reader that acts
     on a Codex result (the MinBot pass, swarm-webhook, its replay).
     Findings are only on the head: an open Codex thread on it (or of unknown commit), a Codex
@@ -142,7 +142,10 @@ def codex_decision(pr):
     sha is never clean (codexsummary.result). An open thread from an OLDER head does not
     count once Codex is clean on the head (MethBot 2026-11-15; Codex on PR #26: the webhook
     relayed already-fixed findings from an older head and demoted the PR); the MinBot pass
-    resolves it (addressed_threads)."""
+    resolves it (addressed_threads).
+    tangentswarm #162: with no Codex result on the head, a swarm carry marker for the head is
+    clean when Codex is clean on its "from" head in this read (codexcarry.carried). carry=False
+    reads real Codex results only."""
     head = pr.get('headRefOid') or ''
     if not head:
         return 'pending', 'no head'
@@ -161,6 +164,11 @@ def codex_decision(pr):
     if summary == codexsummary.CLEAN or reviews \
             or any(_codex(c) and _receipt(c.get('body') or '', head) for c in comments):
         return 'clean', f'Codex clean on {head[:8]}'
+    if carry:
+        from . import codexcarry
+        frm = codexcarry.carried(pr)
+        if frm:
+            return 'clean', f'Codex clean on {frm[:8]}, carried to {head[:8]} (same patch)'
     return 'pending', f'no Codex result on {head[:8]}'
 
 

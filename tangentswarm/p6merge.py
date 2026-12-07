@@ -120,11 +120,13 @@ def unresolved_threads(pr):
 def codex_problem(pr, head):
     """Why Codex is not clean on head, or None (the #75/#81 logic: advance.codex_decision is
     clean, and the head's review-state summary is completed with both findings flags false)."""
-    from . import advance, codexsummary
+    from . import advance, codexcarry, codexsummary
     decision, detail = advance.codex_decision(pr)
     if decision != 'clean':
         return f"Codex is not clean on {head[:8]}: {detail}"
-    summary = codexsummary.on_head((pr.get('comments') or {}).get('nodes') or [], head, advance._codex)
+    # tangentswarm #162: a result carried to the head needs the summary on its "from" head
+    seen = codexcarry.carried(pr) if advance.codex_decision(pr, carry=False)[0] != 'clean' else None
+    summary = codexsummary.on_head((pr.get('comments') or {}).get('nodes') or [], seen or head, advance._codex)
     if summary != codexsummary.CLEAN:
         return (f"Codex is not clean on {head[:8]}: no completed review-state summary of the head with "
                 f"has_any_findings and has_unresolved_findings false ({summary or 'no summary'})")

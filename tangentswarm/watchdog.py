@@ -88,7 +88,8 @@ def names_head(body, head):
 def codex_facts(full):
     """{req, reply, limit}: the time of the latest "@codex review" by a person, whether Codex
     answered it for the CURRENT head (Codex on PR #51: a late review of an older head is no
-    answer), and whether Codex sent a usage-limit notice after it (whatever head)."""
+    answer; a clean result carried to the head by the swarm is one, tangentswarm #162), and
+    whether Codex sent a usage-limit notice after it (whatever head)."""
     def who(x):
         return ((x.get('author') or {}).get('login') or '')
     req = None
@@ -106,7 +107,9 @@ def codex_facts(full):
     reviews = [r for r in (full.get('reviews') or {}).get('nodes') or []
                if who(r).startswith(CODEX) and (_ts(r.get('submittedAt')) or 0) > req
                and (r.get('commit') or {}).get('oid') == head]
-    return {'req': req, 'reply': bool(reviews or any(names_head(c.get('body'), head) for c in after)),
+    from . import codexcarry  # tangentswarm #162: a clean result carried to the head is an answer
+    return {'req': req, 'reply': bool(reviews or any(names_head(c.get('body'), head) for c in after)
+                                      or codexcarry.carried(full)),
             'limit': any(LIMIT_RE.search(c.get('body') or '') for c in after)}
 
 
