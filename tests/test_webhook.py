@@ -1320,3 +1320,45 @@ def test_a_tangentstorm_comment_on_needs_input_classifies_as_a_relay():
 def test_a_move_from_human_review_into_needs_input_still_refills_first():
     acts = W.classify('projects_v2_item', _move_payload(board.HUMAN_REVIEW, board.NEEDS_INPUT))
     assert [a.kind for a in acts] == ['cascade', 'asked']
+
+
+# Codex on PR #192: an error before the worker has the answer gives the claim back
+def _boom(*a, **k):
+    raise RuntimeError('GraphQL: transient')
+
+
+def _answered_action():
+    return W.Action('answered', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number))
+
+
+@pytest.mark.parametrize('where', ['comments_since_head', 'draft', 'to_worker'])
+def test_a_failed_answer_move_releases_the_claim_so_a_replay_revives(where):
+    ex = _answer_fake(col=board.IN_PROGRESS)
+    real = getattr(ex, where)
+    setattr(ex, where, _boom)
+    ex.run(_answered_action())
+    assert ex.relays == [] and len(ex.errors) == 1 and 'transient' in ex.errors[0]
+    setattr(ex, where, real)
+    ex.run(_answered_action())  # the replay of the same delivery
+    assert len(ex.relays) == 1 and 'Michal answered' in ex.relays[0][1]
+
+
+def test_a_failed_answer_comment_releases_the_claim_so_a_replay_revives():
+    ex = _answer_fake()
+    ex.to_worker = _boom
+    ex.run(_michal_says())
+    assert ex.relays == [] and ex.calls == [] and len(ex.errors) == 1
+    del ex.to_worker
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1 and ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_a_failed_card_move_after_the_relay_keeps_the_claim():
+    """The worker has the answer: a replay must not revive it a second time."""
+    ex = _answer_fake()
+    ex.move = _boom
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1 and len(ex.errors) == 1
+    del ex.move
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1 and any('relayed already' in d for d in ex.done)

@@ -979,15 +979,17 @@ class Executor:
         n = self.pr_of(a.args['node'])
         if not n:
             return self.wake(0, 'Needs Input answered on an issue with no PR: TRIAGE handoff', key=f"answered:{a.args['node']}")
-        if not self.claim_answer(n):  # tangentswarm #176: his comment (or a first move) revived it already
+        def text():
+            self.draft(n)
+            # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
+            cs = self.comments_since_head(n)
+            said = ' | '.join(' '.join((c.get('body') or '').split())[:600]
+                              for c in cs + self.issue_answers(n)) or '(see the issue)'
+            return f"Coordinator: #{n}: Michal answered: {said} Build it, then push."
+        ok, note = self.deliver_answer(n, text)
+        if ok is None:  # tangentswarm #176: his comment (or a first move) revived it already
             return self.note(f"#{n}: the answer was relayed already: no second revive")
-        self.draft(n)
-        # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
-        cs = self.comments_since_head(n)
-        said = ' | '.join(' '.join((c.get('body') or '').split())[:600] for c in cs + self.issue_answers(n)) or '(see the issue)'
-        ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal answered: {said} Build it, then push.")
         if not ok:
-            self.release_answer(n)
             return self.wake(n, f"#{n} answered; no worker could take it ({note})", key=f'answered:{n}')
         self.note(f"#{n}: Michal's answer relayed ({note})")
 
@@ -996,17 +998,34 @@ class Executor:
         Needs Input is his answer: the worker gets that comment, and the card goes to In Progress
         (a draft). The card move this makes does not revive the worker a second time."""
         n = a.pr
-        if not self.claim_answer(n):
-            return self.note(f"#{n}: comment while in {board.NEEDS_INPUT}: the answer was relayed already")
         said = ' '.join((a.args.get('body') or '').split())[:600]
-        ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal answered ({a.args.get('url')}): {said} "
-                                     "Build it, then push.")
+        ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: Michal answered ({a.args.get('url')}): "
+                                                  f"{said} Build it, then push.")
+        if ok is None:
+            return self.note(f"#{n}: comment while in {board.NEEDS_INPUT}: the answer was relayed already")
         if not ok:
-            self.release_answer(n)
             return self.wake(n, f"#{n} answered by a comment; no worker could take it ({note})", key=f'answered:{n}')
+        # the worker has the answer: the claim stays even if this move fails (no second revive)
         if item:  # the move to In Progress also makes the PR a draft (board.move_card, #95)
             self.move(n, item, board.IN_PROGRESS)
         self.note(f"#{n}: Michal's comment relayed as his answer ({note})")
+
+    def deliver_answer(self, n, text):
+        """(ok, note) of the one answer relay of PR n's question (tangentswarm #176): ok None when
+        the answer was relayed already. The claim is kept only once the worker has the answer:
+        a worker that does not take it, or any error before that (a failed read of the comments,
+        the draft, the relay itself; Codex on PR #192), gives the claim back, so a replay or
+        his next answer revives the worker."""
+        if not self.claim_answer(n):
+            return None, 'relayed already'
+        try:
+            ok, note = self.to_worker(n, text())
+        except BaseException:
+            self.release_answer(n)
+            raise
+        if not ok:
+            self.release_answer(n)
+        return ok, note
 
     def do_asked(self, a):
         """tangentswarm #176: a card came into Needs Input: a new question, so the next answer revives."""
