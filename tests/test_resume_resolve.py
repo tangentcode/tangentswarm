@@ -217,6 +217,40 @@ def test_prunable_worktree_is_not_resumed(tmp_path):
 def test_split_repo_key():
     assert rr.split_repo_key('192') == (None, '192')
     assert rr.split_repo_key('tangentswarm#192') == ('tangentswarm', '192')
-    assert rr.split_repo_key('tangentcode/tangentswarm#192') == ('tangentswarm', '192')
+    assert rr.split_repo_key('tangentcode/tangentswarm#192') == ('tangentcode/tangentswarm', '192')
+    assert rr.split_repo_key('a/b/c#1') == (None, None)
     assert rr.split_repo_key('swarm-192-fix') == (None, None)
     assert rr.split_repo_key('x#y') == (None, None)
+
+
+# --- Codex on #305: a qualified key never lands in another repo ---
+
+def test_window_code_is_enforced_for_a_single_matching_slug(tmp_path):
+    # Only tangentswarm has slug fix; mn-192-fix names platform, so it is refused.
+    host = FakeHost(tmp_path, {'platform': [], 'tangentswarm': [('fix', 'fix')]})
+    sp = make_sp(tmp_path)
+    with pytest.raises(Refused, match=rr.NOT_FOUND):
+        rr.resolve(host, 'mn-192-fix', sp)
+    assert rr.resolve(host, 'swarm-192-fix', sp)[1] == str(tmp_path / 'tangentswarm.fix')
+    # A legacy product prefix is not a repo code and does not filter.
+    assert rr.resolve(host, 'avo-192-fix', sp)[1] == str(tmp_path / 'tangentswarm.fix')
+
+
+def test_owner_in_a_qualified_pr_key_must_match_the_origin(tmp_path):
+    host = FakeHost(tmp_path, {'platform': [], 'tangentswarm': [('fix', 'fix')]},
+                    prs={('tangentcode/tangentswarm', '192'): 'fix'})
+    sp = make_sp(tmp_path)
+    with pytest.raises(Refused, match=rr.NOT_FOUND):
+        rr.resolve(host, 'another-owner/tangentswarm#192', sp)
+    assert not any('another-owner' in ' '.join(a) or a[a.index('--repo') + 1] != 'tangentcode/tangentswarm'
+                   for a in host.gh)
+    assert rr.resolve(host, 'TangentCode/tangentswarm#192', sp)[1] == str(tmp_path / 'tangentswarm.fix')
+
+
+def test_owner_in_a_qualified_key_filters_registry_rows(tmp_path):
+    host = FakeHost(tmp_path, {'platform': [], 'tangentswarm': []})
+    row = {'window': 'swarm-192-b', 'worktree': str(tmp_path / 'tangentswarm.b'), 'branch': 'b', 'pr': '192'}
+    sp = make_sp(tmp_path, [row])
+    assert rr.resolve(host, 'tangentcode/tangentswarm#192', sp)[1] == row['worktree']
+    with pytest.raises(Refused, match=rr.NOT_FOUND):
+        rr.resolve(host, 'another-owner/tangentswarm#192', sp)

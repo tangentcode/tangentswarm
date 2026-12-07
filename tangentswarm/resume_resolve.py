@@ -85,14 +85,26 @@ def repo_name(path, top):
 
 
 def split_repo_key(k):
-    """('tangentswarm', '192') for 'tangentswarm#192' or 'tangentcode/tangentswarm#192';
-    (None, '192') for '192'; (None, None) for anything else."""
+    """(want, '192'): want is None for '192', 'tangentswarm' for 'tangentswarm#192' and
+    'tangentcode/tangentswarm' for 'tangentcode/tangentswarm#192' (the owner is kept).
+    (None, None) for anything else."""
     if k.isdigit():
         return None, k
     repo, sep, num = k.rpartition('#')
-    if sep and repo and num.isdigit():
-        return repo.rsplit('/', 1)[-1], num
+    if sep and repo and num.isdigit() and repo.count('/') <= 1:
+        return repo, num
     return None, None
+
+
+def repo_matches(host, repo, want, cache):
+    """True when the main checkout repo is the repo the key named: by directory name for
+    'name', and by the GitHub origin (owner and name) for 'owner/name'."""
+    if want is None:
+        return True
+    if '/' not in want:
+        return Path(repo).name == want
+    gh = origin(host, Path(repo), cache)
+    return bool(gh) and gh.lower() == want.lower()
 
 
 def origin(host, repo, cache):
@@ -157,12 +169,13 @@ def _refuse_many(sp, key, paths):
                       "name the repo as <repo>#<N> or use the full window name")
 
 
-def _from_registry(sp, key, num, want_repo, panes, top):
-    rows = sp.read_registry()
+def _from_registry(host, sp, key, num, want_repo, panes, top):
+    rows, cache = sp.read_registry(), {}
     row = next((r for r in rows if r['window'] == key), None)
     if row is None and num:
-        hits = [r for r in rows if r.get('pr') == num
-                and (want_repo is None or repo_name(r['worktree'], top) == want_repo)]
+        hits = [r for r in rows if r.get('pr') == num and (want_repo is None or (
+            repo_name(r['worktree'], top) and
+            repo_matches(host, top / repo_name(r['worktree'], top), want_repo, cache)))]
         if len({repo_name(r['worktree'], top) for r in hits}) > 1:
             raise _refuse_many(sp, key, {r['worktree'] for r in hits})
         row = hits[0] if hits else None
@@ -177,7 +190,7 @@ def _by_pr(host, sp, key, num, want_repo, index, panes, top):
     gh_cache, hits = {}, []
     linked = {w.repo for w in index if os.path.realpath(w.path) != os.path.realpath(w.repo)}
     for repo in sorted(linked):
-        if want_repo is not None and repo.name != want_repo:
+        if not repo_matches(host, repo, want_repo, gh_cache):
             continue
         gh = origin(host, repo, gh_cache)
         branch = gh and pr_branch(host, gh, num)
@@ -198,9 +211,12 @@ def _by_slug(host, sp, key, k, index, panes, top):
     slug = sp.window_branch_slug(k) if parsed else k.replace('/', '-')
     hits = {w.path: w for w in index
             if sp.branch_slug(w.branch) == slug or Path(w.path).name == f'{w.repo.name}.{slug}'}
-    if len(hits) > 1 and parsed:  # the window's repo code picks one (mn, swarm, meth, ...)
-        coded = {p: w for p, w in hits.items() if sp.code_for_path(p, host) == parsed[0]}
-        hits = coded if len(coded) == 1 else hits
+    codes = {sp.code_for_path(r, host) for r in managed_repos(top)} - {None}
+    if parsed and parsed[0] in codes:
+        # A full window name with a repo code (mn, swarm, meth, ...) names its repo: never
+        # resume another repo's worktree, even when it is the only one with this slug. A
+        # legacy product prefix (avo, ptw, ...) is not a repo code and does not filter.
+        hits = {p: w for p, w in hits.items() if sp.code_for_path(w.repo, host) == parsed[0]}
     if not hits:
         raise sp.Refused(f"{key}: {NOT_FOUND} and no worktree under {top} has branch slug {slug}")
     if len(hits) > 1:
@@ -223,7 +239,7 @@ def resolve(host, key, sp, top=None):
         key = k = sp.ALIASES[k]
     want_repo, num = split_repo_key(k)
     panes = host.panes()
-    got = _from_registry(sp, key, num, want_repo, panes, top)
+    got = _from_registry(host, sp, key, num, want_repo, panes, top)
     if got:
         return got
     index = worktree_index(host, top)
