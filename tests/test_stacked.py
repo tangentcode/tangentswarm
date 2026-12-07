@@ -2,7 +2,7 @@
 Platform PR #614 targeted main but was built on work: 636 commits, 27 its own. No network."""
 import pytest
 
-from tangentswarm import advance as A, board, p6merge, stacked
+from tangentswarm import advance as A, board, p6merge, stacked, statematrix
 
 H = 'e' * 40
 TS = 'tangentcode/tangentswarm'
@@ -92,7 +92,7 @@ def test_a_first_parent_loop_does_not_hang():
 
 def test_the_reads_ask_for_the_commit_chain():
     assert 'stackCommits: commits(last:100)' in A.CODEX_FIELDS and 'changedFiles' in A.CODEX_FIELDS
-    q = p6merge.FIELDS % (90, 90)
+    q = p6merge.FIELDS % (statematrix.FILES_FIELD, 90, 90)
     assert 'stackCommits: commits(last:100)' in q and 'parents(first:1)' in q
 
 
