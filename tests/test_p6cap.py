@@ -229,3 +229,126 @@ def test_the_daemon_retries_the_held_launches_once_a_minute(tmp_path):
     for now in (100.0, 130.0, 161.0):
         d.retry_p6held(now=now, retry=lambda out: calls.append(now))
     assert calls == [100.0, 161.0]
+
+
+# -- the held queue drains in the pick order (tangentswarm #311) ------------------------------
+
+def _retry(free, **kw):
+    sent = []
+    done, left = L.retry_held(live=lambda: p6cap.LIVE_TARGET - free, flying=set, out=lambda s: None,
+                              submit=lambda op, cwd, **k: sent.append((k['repo'], k['issue'])) or {'queued': 'r'},
+                              **kw)
+    return sent, done, left
+
+
+def test_a_fast_track_launch_held_later_starts_first():
+    L.hold(TS, 267, 'old plain', now=1.0, pick={'labels': [], 'ft': False})
+    L.hold(TS, 278, 'old plain', now=2.0, pick={'labels': ['bug'], 'ft': False})
+    L.hold(TS, 308, 'new fast-track', now=9.0, pick={'labels': ['fast-track'], 'ft': True})
+    L.hold(METH, 307, 'new fast-track', now=8.0, pick={'labels': ['fast-track'], 'ft': True})
+    sent, done, left = _retry(free=2)
+    assert sent == [(METH, 307), (TS, 308)]  # fast-track by the lowest number, not by hold time
+    assert left == 2 and set(L.held()) == {f'{TS}#267', f'{TS}#278'}
+
+
+def test_the_milestone_due_date_comes_before_the_number_and_hold_time_only_breaks_ties():
+    L.hold(TS, 5, 'no milestone', now=1.0, pick={'labels': []})
+    L.hold(TS, 9, 'due soon', now=3.0, pick={'labels': [], 'due': '2026-12-10', 'milestone': 'm1'})
+    L.hold(METH, 9, 'same key, held first', now=2.0, pick={'labels': [], 'due': '2026-12-10', 'milestone': 'm1'})
+    sent, _, _ = _retry(free=3)
+    assert sent == [(METH, 9), (TS, 9), (TS, 5)]
+
+
+def test_a_record_held_before_the_pick_fields_sorts_as_a_plain_issue():
+    L.hold(TS, 40, 'old record', now=1.0)  # written before #311: no pick fields
+    L.hold(TS, 50, 'fast-track', now=2.0, pick={'labels': ['fast-track'], 'ft': True})
+    assert _retry(free=1)[0] == [(TS, 50)]
+
+
+def test_a_launch_held_again_keeps_its_place_and_takes_the_new_labels():
+    L.hold(TS, 98, TITLE, now=5.0, pick={'labels': [], 'ft': False})
+    L.hold(TS, 98, TITLE, now=9.0, pick={'labels': ['fast-track'], 'ft': True})
+    rec = L.held()[f'{TS}#98']
+    assert rec['at'] == 5.0 and rec['ft'] is True and rec['labels'] == ['fast-track']
+    L.hold(TS, 98, TITLE, now=12.0)  # a hold without fields keeps the kept ones
+    assert L.held()[f'{TS}#98']['ft'] is True
+
+
+def test_the_launcher_keeps_the_issues_pick_fields_when_the_cap_holds_it(tmp_path):
+    w_ = World(tmp_path, labels=['fast-track', 'bug'])
+    with pytest.raises(L.AtCap):
+        w_.launcher(cap=at_cap).run()
+    rec = L.held()[f'{TS}#98']
+    assert rec['ft'] is True and rec['labels'] == ['fast-track', 'bug']
+
+
+def test_a_label_added_after_the_hold_is_read_again_before_the_order_is_used():
+    """Class 1: the kept labels are stale. The fresh read just before the drain wins."""
+    L.hold(TS, 10, 'plain', now=1.0, pick={'labels': [], 'ft': False})
+    L.hold(TS, 20, 'made fast-track after its hold', now=2.0, pick={'labels': [], 'ft': False})
+    asked = []
+
+    def fresh(recs):
+        asked.append(sorted(k for k, _ in recs))
+        return {f'{TS}#20': L.pick_fields({'labels': {'nodes': [{'name': 'fast-track'}]}})}
+    sent, _, _ = _retry(free=1, fresh=fresh)
+    assert sent == [(TS, 20)] and asked == [[f'{TS}#10', f'{TS}#20']]
+
+
+def test_a_failed_fresh_read_falls_back_to_the_kept_fields():
+    L.hold(TS, 10, 'plain', now=1.0, pick={'labels': [], 'ft': False})
+    L.hold(TS, 20, 'fast-track', now=2.0, pick={'labels': ['fast-track'], 'ft': True})
+    lines = []
+
+    def boom(recs):
+        raise RuntimeError('rate limited')
+    sent = []
+    L.retry_held(live=lambda: p6cap.LIVE_TARGET - 1, flying=set, out=lines.append, fresh=boom,
+                 submit=lambda op, cwd, **k: sent.append(k['issue']) or {'queued': 'r'})
+    assert sent == [20] and any('cannot read' in x for x in lines)
+
+
+def test_no_fresh_read_without_a_free_slot_or_with_one_launch_waiting():
+    asked = []
+    fresh = lambda recs: asked.append(recs) or {}  # noqa: E731
+    L.hold(TS, 1, 'a', now=1.0)
+    _retry(free=1, fresh=fresh)  # one launch waits: the order does not matter
+    L.hold(TS, 2, 'b', now=2.0)
+    L.hold(TS, 3, 'c', now=3.0)
+    _retry(free=0, fresh=fresh)  # no slot: nothing starts
+    assert asked == []
+
+
+def test_read_pick_keys_the_same_number_in_two_repos_apart():
+    """Class 4: the fresh fields are keyed by repo and number, never by a bare number."""
+    L.hold(TS, 7, 'a', now=1.0)
+    L.hold(METH, 7, 'b', now=2.0)
+    qs = []
+
+    def gql(q):
+        qs.append(q)
+        assert '"tangentcode"' in q and '"tangentswarm"' in q and '"methodology"' in q
+        return {'i0': {'issue': {'labels': {'nodes': []}, 'milestone': None}},
+                'i1': {'issue': {'labels': {'nodes': [{'name': 'fast-track'}]},
+                                 'milestone': {'title': 'm', 'dueOn': '2026-12-31T00:00:00Z'}}}}
+    recs = sorted(L.held().items())
+    got = L.read_pick(recs, gql=gql)
+    assert len(qs) == 1
+    assert got[recs[0][0]]['ft'] is False
+    assert got[recs[1][0]] == {'labels': ['fast-track'], 'ft': True, 'due': '2026-12-31', 'milestone': 'm'}
+    assert recs[1][0] == f'{TS}#7' and _retry(free=1, fresh=lambda r: got)[0] == [(TS, 7)]
+
+
+def test_read_pick_skips_an_issue_it_cannot_read():
+    L.hold(TS, 7, 'a', now=1.0)
+    assert L.read_pick(list(L.held().items()), gql=lambda q: {'i0': {'issue': None}}) == {}
+
+
+def test_the_daemon_reads_the_labels_again_before_it_drains(tmp_path, monkeypatch):
+    from tangentswarm import promoted
+    from test_promoted import G
+    seen = []
+    monkeypatch.setattr(L, 'held', lambda path=None: {'x': {}})
+    monkeypatch.setattr(L, 'retry_held', lambda **kw: seen.append(kw.get('fresh')))
+    promoted.Promoter(g=G(tmp_path)).retry_p6held(now=100.0)
+    assert seen == [L.read_pick]
