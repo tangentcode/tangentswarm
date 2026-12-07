@@ -107,10 +107,8 @@ def _tell_agent(argv):
         return 1
     try:
         from . import parking  # tangentswarm #219: a parked worker is resumed before it is told
-        note = parking.wake_if_parked(argv[0])
-        if note:
-            print(note, file=sys.stderr)
-        agents.tell_agent(argv[0], ' '.join(argv[1:]))
+        parking.tell_target(argv[0], lambda: agents.tell_agent(argv[0], ' '.join(argv[1:])),
+                            note=lambda line: print(line, file=sys.stderr))
     except agents.AgentNotReady as e:
         print(str(e), file=sys.stderr)
         return 1

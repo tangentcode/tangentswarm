@@ -45,6 +45,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -55,6 +56,7 @@ LEGACY = Path(os.environ.get('SWARM_PARKED_LEGACY', str(HOME / 'var' / 'claude-p
 INTENT = Path(os.environ.get('SWARM_PARK_INTENT', str(STATE_DIR / 'park-intent.json')))
 IDLE_STATE = Path(os.environ.get('SWARM_PARK_IDLE_STATE', str(STATE_DIR / 'park-idle.json')))
 EXCLUDE = Path(os.environ.get('SWARM_PARK_EXCLUDE', str(HOME / '.config' / 'swarm-park-idle' / 'exclude')))
+LOCKS = Path(os.environ.get('SWARM_PARK_LOCKS', str(STATE_DIR / 'park-locks')))  # one lock per pane
 FIELDS = ('at', 'event', 'session', 'pane', 'window', 'cwd', 'branch', 'repo', 'pr', 'note')
 EVENTS = ('park', 'live', 'drop')
 SESSION = 'agents'
@@ -97,6 +99,44 @@ def _locked(path):
             yield
         finally:
             fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+_held = threading.local()
+
+
+@contextlib.contextmanager
+def hold(pane, timeout=None):
+    """The pane's lock (Codex on PR #262): a park holds it from its last idle check until the
+    resume line is typed; a relay or a wake holds it while it resumes and sends. So a relay
+    never types into a Claude that a park is closing, and a park never closes one that a relay
+    just told. Re-entrant in one thread. Yields False when timeout (s, default WAKE_LOCK_WAIT;
+    0: no wait) ends first."""
+    timeout = WAKE_LOCK_WAIT if timeout is None else timeout
+    mine = getattr(_held, 'panes', None)
+    if mine is None:
+        mine = _held.panes = {}
+    if not pane or mine.get(pane):
+        yield True
+        return
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    name = re.sub(r'[^A-Za-z0-9_.-]', '_', pane)
+    with open(LOCKS / f'{name}.lock', 'a') as f:
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    yield False
+                    return
+                time.sleep(0.2)
+        mine[pane] = True
+        try:
+            yield True
+        finally:
+            mine.pop(pane, None)
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def _cell(v):
@@ -293,9 +333,7 @@ class Ops:
         return self.agents.strip_ansi(raw)
 
     def cursor_line(self, pane):
-        y = self.show(pane, '#{cursor_y}')
-        lines = self.tmux('capture-pane', '-p', '-t', pane).split('\n')
-        return lines[int(y)] if y.isdigit() and int(y) < len(lines) else ''
+        return logical_cursor_line(pane)
 
     def procs(self):
         from . import livestate
@@ -427,13 +465,28 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
             stop = keep() if keep else None
             if stop:
                 return False, f"{pane}: not parked: {stop}"
-            return _exit(ops, pane, pid, repo, pr, why, path, lock)
+            done = _exit(ops, pane, pid, repo, pr, why, path, lock, keep)
+            if done is not None:
+                return done
+            why_not = 'a relay or a wake holds the pane, or it became busy'
         if ops.now() >= end:
             return False, f"{pane}: not parked: {why_not}"
         ops.sleep(POLL)
 
 
-def _exit(ops, pane, pid, repo, pr, why, path, lock=None):
+def _exit(ops, pane, pid, repo, pr, why, path, lock=None, keep=None):
+    """Record, /exit, a bash back, the resume line typed; under the pane lock (hold) and the
+    window's resume lock. None: the lock is busy or the Claude became busy (park waits on)."""
+    with hold(pane, timeout=0) as mine:
+        if not mine or busy(ops, pane, pid):
+            return None
+        stop = keep() if keep else None
+        if stop:
+            return False, f"{pane}: not parked: {stop}"
+        return _exit_locked(ops, pane, pid, repo, pr, why, path, lock)
+
+
+def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None):
     window = ops.show(pane, '#{window_name}')
     with (lock or _resume_lock)(window) as got:
         if not got:
@@ -480,6 +533,22 @@ def _exit(ops, pane, pid, repo, pr, why, path, lock=None):
 
 # -- wake ------------------------------------------------------------------------------------
 
+def logical_cursor_line(pane, run=None, registry=None):
+    """The whole logical line at the cursor (Codex on PR #262: a prompt plus the resume line
+    can wrap across rows), read the way registry.shell_problem reads it; '' when unreadable."""
+    if registry is None:
+        from . import registry
+    if run is None:
+        from . import tmux
+        run = tmux.run_checked
+    try:
+        st = registry.shell_state(pane, run)
+        line, _ = registry._cursor_line(run, st, need=len(resume_line('x' * 36)) + 400)
+    except Exception:
+        return ''
+    return line or ''
+
+
 def clear_typed(ops, pane, sid=None):
     """Clear the typed resume line at the bash prompt (C-u), only when the cursor line ends in
     exactly a resume line (of sid, when given). Returns True when it was cleared."""
@@ -490,10 +559,32 @@ def clear_typed(ops, pane, sid=None):
     return True
 
 
-def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=WAKE_LOCK_WAIT):
+def admit(sp, host):
+    """Why a resume must wait, or None (Codex on PR #262: the same admission as slots._revive):
+    the global Claude cap (slots.claude_load, MAX_CLAUDES) and the worker slice headroom."""
+    from . import slots
+    load = slots.claude_load()
+    if load >= slots.MAX_CLAUDES:
+        return f"{load} Claudes run or start (cap {slots.MAX_CLAUDES})"
+    room = sp.headroom(host)
+    if room is not None and room < sp.RESUME_MIN_MB * sp.MB:
+        return f"{room // sp.MB} MB headroom under {sp.SLICE} (needs {sp.RESUME_MIN_MB} MB)"
+    return None
+
+
+def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=WAKE_LOCK_WAIT, admit_fn=None):
     """Resume the parked Claude of pane and wait for its empty prompt. (ok, note): ok is True
-    when Claude runs there now (it already ran, or it was resumed)."""
+    when Claude runs there now (it already ran, or it was resumed). Under the pane lock (hold):
+    a park that is closing the Claude ends first (Codex on PR #262). A resume over the Claude
+    cap or the slice memory is held: the session stays parked."""
     ops = ops or Ops()
+    with hold(pane, timeout=lock_wait) as got:
+        if not got:
+            return False, f"{pane}: a park or another wake held the pane for {lock_wait}s"
+        return _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn)
+
+
+def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn):
     agent, _ = ops.agent(pane)
     if agent == 'claude':
         return True, f"{pane}: Claude runs"
@@ -514,6 +605,9 @@ def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=W
         agent, _ = ops.agent(pane)
         if agent == 'claude':  # another wake resumed it while this one waited
             return True, f"{pane}: Claude runs"
+        held = (admit_fn or admit)(sp, host)
+        if held:
+            return False, f"{pane}: held: {held}; the session stays parked"
         clear_typed(ops, pane, rec['session'])
         why = host.shell_problem(pane, rec['cwd'])
         if why:
@@ -530,9 +624,8 @@ def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=W
 
 
 def wake_if_parked(target, ops=None, wake_fn=None):
-    """Before tell_agent types into target: resume the pane's parked Claude. Returns the wake
-    note, or None when there was nothing to wake. Never raises: tell_agent then refuses a
-    pane that still runs a shell."""
+    """Resume the parked Claude of target's pane. Returns the wake note, or None when there
+    was nothing to wake. Never raises: tell_agent then refuses a pane that still runs a shell."""
     ops = ops or Ops()
     try:
         info = ops.agents.pane_agent(target)
@@ -547,14 +640,32 @@ def wake_if_parked(target, ops=None, wake_fn=None):
         return f"{pane}: the wake failed: {type(e).__name__}: {str(e)[:160]}"
 
 
-def clear_typed_on(host, pane):
-    """clear_typed through a swarm_parking Host (shell_state, run): for swarm-revive."""
-    state = getattr(host, 'shell_state', None)
-    st = state(pane) if state else None
-    if not st or not TYPED_RE.search((st[2] or '').rstrip()):
+def tell_target(target, send, ops=None, wake_fn=None, note=None):
+    """Before tell_agent types into target (the MCP tool, swarm -c tell-agent): under the
+    pane's lock, resume a parked Claude, then send(). note(text): the wake note, if any."""
+    ops = ops or Ops()
+    try:
+        pane = ops.agents.pane_agent(target).get('pane_id')
+    except Exception:
+        pane = None
+    with hold(pane):
+        said = wake_if_parked(target, ops=ops, wake_fn=wake_fn)
+        if said and note:
+            note(said)
+        return send()
+
+
+def clear_typed_on(host, pane, line=None):
+    """clear_typed through a swarm_parking Host (its tmux runner and registry): for
+    swarm-revive. Reads the whole logical line (a wrapped prompt, Codex on PR #262)."""
+    run = getattr(host, 'tmux_run', None)
+    if line is None:
+        line = logical_cursor_line(pane, run, getattr(host, 'registry', None)) if run else ''
+    if not TYPED_RE.search((line or '').rstrip()):
         return False
     host.run('tmux', 'send-keys', '-t', pane, 'C-u', check=False)
     return True
+
 
 
 # -- the spool op 'park' (swarm-webhook queues it; swarm-promoted runs it) --------------------
@@ -565,6 +676,10 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
     from . import slots
     repo, n, branch = req.get('repo') or '', req.get('pr'), req.get('branch') or ''
     if req.get('mode') == 'wake':
+        c, _ = (find_worker or slots.p6_worker)(repo, branch)
+        if c:  # a park that is closing this Claude ends first (Codex on PR #262)
+            with hold(c['pane']):
+                pass
         rec = find(repo=repo, branch=branch, path=path)
         if not rec:
             return {'ok': True, 'note': f"{repo}#{n}: nothing parked on branch {branch}"}

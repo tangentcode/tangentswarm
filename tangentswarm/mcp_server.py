@@ -354,9 +354,8 @@ async def tell_agent(target: str, text: str, new_conversation: bool = False,
     submit_verified."""
     def send():
         from . import parking  # tangentswarm #219: a parked worker is resumed before it is told
-        parking.wake_if_parked(target)
-        return agents.tell_agent(target, text, new_conversation=new_conversation,
-                                 require_empty_prompt=require_empty_prompt)
+        return parking.tell_target(target, lambda: agents.tell_agent(
+            target, text, new_conversation=new_conversation, require_empty_prompt=require_empty_prompt))
     try:
         return await anyio.to_thread.run_sync(send)
     except agents.AgentNotReady as e:

@@ -687,16 +687,20 @@ def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
     host = host or make_host(sp)
     window, wt, branch, entry = sp.resolve(host, str(n))
     existing = sp.live_pane(host, window)
-    if existing and not existing.get('agent'):  # tangentswarm #219: a parked worker is resumed first
-        from . import parking as parked
-        if parked.find(pane=existing['pane']):
-            ok, note = (wake or parked.wake)(existing['pane'])
+    from . import parking as parked
+    with parked.hold((existing or {}).get('pane')) as got:  # a park of this pane ends first
+        if not got:
+            out(f"#{n}: a park or a wake held pane {existing['pane']}: not told")
+            return False
+        existing = sp.live_pane(host, window) if existing else existing
+        if existing and not existing.get('agent') and parked.find(pane=existing['pane']):
+            ok, note = (wake or parked.wake)(existing['pane'])  # tangentswarm #219: resume first
             out(note)
             existing = sp.live_pane(host, window) if ok else existing
-    if not (existing and existing.get('agent') == 'claude'):
-        out(f"#{n}: no running Claude in {window}: not told")
-        return False
-    host.tell(existing['pane'], one_line(text))
+        if not (existing and existing.get('agent') == 'claude'):
+            out(f"#{n}: no running Claude in {window}: not told")
+            return False
+        host.tell(existing['pane'], one_line(text))
     _event('tell', pr=n, actor=window, notes=[one_line(text)[:600]])
     return True
 
@@ -733,23 +737,33 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
     if branch:
         parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
     c, why = p6_worker(repo, branch, claudes)
-    if c is None and branch:
-        rec = (find_parked or parked.find)(repo=repo, branch=branch)
-        if rec:
-            ok, note = (wake or parked.wake)(rec['pane'])
-            if not ok:
-                return False, f"{why}; the parked session was not resumed: {note}"
-            c, why = p6_worker(repo, branch, claudes)
-    if c is None:
+    rec = (find_parked or parked.find)(repo=repo, branch=branch) if c is None and branch else None
+    pane = c['pane'] if c else (rec or {}).get('pane')
+    if not pane:
         return False, why
-    try:
-        if tell:
-            tell(c['pane'], text)
-        else:
-            sp = parking()
-            make_host(sp).tell(c['pane'], text)
-    except Exception as e:
-        return False, f"{c['pane']}: not sent: {type(e).__name__}: {str(e)[:160]}"
+    # Codex on PR #262: under the pane lock, so a park that is closing this Claude ends first
+    # and a park never closes it while the line goes in
+    with parked.hold(pane) as got:
+        if not got:
+            return False, f"{pane}: a park or a wake held the pane: not sent"
+        c, why = p6_worker(repo, branch, claudes)
+        if c is None and branch:
+            rec = (find_parked or parked.find)(repo=repo, branch=branch)
+            if rec:
+                ok, note = (wake or parked.wake)(rec['pane'])
+                if not ok:
+                    return False, f"{why}; the parked session was not resumed: {note}"
+                c, why = p6_worker(repo, branch, claudes)
+        if c is None:
+            return False, why
+        try:
+            if tell:
+                tell(c['pane'], text)
+            else:
+                sp = parking()
+                make_host(sp).tell(c['pane'], text)
+        except Exception as e:
+            return False, f"{c['pane']}: not sent: {type(e).__name__}: {str(e)[:160]}"
     _event('tell', pr=int(n), actor=f"{repo} {c['pane']}", notes=[text[:600]])
     return True, f"sent to the live Claude of {repo}#{n} in {c['pane']} ({c['cwd']})"
 

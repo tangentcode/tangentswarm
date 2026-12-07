@@ -249,8 +249,13 @@ def test_park_refuses_while_a_resume_holds_the_window(tmp_path):
 # -- wake ---------------------------------------------------------------------------------------
 
 class FakeSP:
-    def __init__(self, ready=True):
-        self.ready, self.locks = ready, []
+    SLICE, MB, RESUME_MIN_MB = 'swarm-workers.slice', 1024 ** 2, 400
+
+    def __init__(self, ready=True, room=2000):
+        self.ready, self.locks, self.room = ready, [], room
+
+    def headroom(self, host):
+        return self.room * self.MB
 
     def flocked(self, name, blocking=True, timeout=None):
         self.locks.append(name)
@@ -498,10 +503,14 @@ def test_swarm_revive_clears_the_typed_resume_line_and_ends_the_parked_state(tmp
     park_row(str(w), pane='%50', repo='tangentcode/platform', branch='b7')
     host = RHost()
     host.runs = []
-    host.shell_state = lambda pane: ('bash', str(w), f'me@tcode:~$ claude --resume {SID}')
+    host.tmux_run = object()
+    lines = {'%50': 'me@tcode:~/ver/platform.b7$ claude --resume ' + SID}
+    parking_line = parking.logical_cursor_line
+    parking.logical_cursor_line = lambda pane, run, reg=None: lines[pane]
     host.run = lambda *argv, check=True: host.runs.append(argv)
     rc = slots.revive(7, 'go', out=lambda s: None, sp=RSP(str(w), live={'pane': '%50', 'agent': None}), host=host,
                       claudes=[])
+    parking.logical_cursor_line = parking_line
     assert rc == 0 and host.runs == [('tmux', 'send-keys', '-t', '%50', 'C-u')]
     assert parking.find(cwd=str(w)) is None
 
@@ -596,3 +605,125 @@ def test_the_backup_keeps_a_claude_that_uses_cpu_and_a_dry_run_parks_nothing(tmp
     assert parking.idle_pass(ops=ops, now=now, out=out.append, sample=0, hz=100, excludes=[], dry=True,
                              park_fn=lambda *a, **k: 1 / 0) == []
     assert out == ['would park %55 swarm-73-fix-x']
+
+
+# -- Codex on PR #262 ------------------------------------------------------------------------------
+
+def test_the_typed_line_is_read_whole_when_the_prompt_wraps():
+    """An 80-column pane: the prompt and the resume line take two rows. The last row alone is
+    not a resume line; the logical line (capture-pane -J) is."""
+    from tangentswarm import registry
+    prompt = 'memnar@tcode:~/ver/tangentswarm.a-very-long-worktree-name-for-this-test$ '
+    line = prompt + parking.resume_line(SID)
+    rows = ['old output', line[:80], line[80:]]
+    st = dict(pane_id='%55', pane_current_command='bash', window_panes='1', history_size='0',
+              pane_height='3', pane_width='80', cursor_y='2', cursor_x=str(len(line) - 80),
+              pane_current_path='/w')
+
+    class R:
+        stdout = ''
+
+    def run(argv):
+        r = R()
+        if 'display-message' in argv:
+            r.stdout = '\t'.join(st[k] for k in registry.SHELL_FIELDS) + '\n'
+        else:
+            a, b = int(argv[argv.index('-S') + 1]), int(argv[argv.index('-E') + 1])
+            r.stdout = ('old output\n' + line + '\n') if a <= 0 and b >= 2 else ''
+        return r
+    assert not parking.TYPED_RE.search(rows[-1])               # the physical row alone misses it
+    assert parking.logical_cursor_line('%55', run) == line
+    ops = FakeOps()
+    ops.cursor_line = lambda pane: parking.logical_cursor_line(pane, run)
+    assert parking.clear_typed(ops, '%55', SID) and ops.calls == [('send-keys', '-t', '%55', 'C-u')]
+
+
+def test_a_wake_waits_for_a_park_that_holds_the_pane(tmp_path):
+    """A wake that comes while a park closes the Claude never reports success early: it waits
+    for the pane lock, and then resumes the session the park recorded."""
+    ops, wt = parked_ops(tmp_path)
+    ops.gone = False  # Claude still exits
+    with parking.hold('%55'):
+        import threading
+        res = []
+        t = threading.Thread(target=lambda: res.append(parking.wake('%55', ops=ops, sp=FakeSP(),
+                                                                    host=FakeHost(ops), lock_wait=0)))
+        t.start()
+        t.join()
+    assert res and res[0][0] is False and 'held the pane' in res[0][1]  # no early "Claude runs"
+    ops.gone = True                       # the park ended: Claude is gone, the record is there
+    ok, note = parking.wake('%55', ops=ops, sp=FakeSP(), host=FakeHost(ops))
+    assert ok and 'resumed session' in note
+
+
+def test_a_park_never_closes_a_claude_while_a_relay_holds_its_pane(tmp_path):
+    import threading
+    ops = FakeOps(cwd=worktree(tmp_path))
+    res = []
+    with parking.hold('%55'):
+        t = threading.Thread(target=lambda: res.append(parking.park('%55', ops=ops, settle=0, lock=open_lock)))
+        t.start()
+        t.join()
+    assert res[0][0] is False and ops.told == [] and parking.active() == {}
+    assert parking.park('%55', ops=ops, settle=0, lock=open_lock)[0]  # free again: parked
+
+
+def test_the_park_checks_the_intent_again_under_the_pane_lock(tmp_path):
+    ops = FakeOps(cwd=worktree(tmp_path))
+    calls = iter([None, None, 'work came back (wake)'])
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock, keep=lambda: next(calls))
+    assert not ok and 'work came back' in note and ops.told == [] and parking.active() == {}
+
+
+def test_the_hold_is_reentrant_in_one_thread():
+    with parking.hold('%9') as a:
+        with parking.hold('%9', timeout=0) as b:
+            assert a and b
+
+
+@pytest.mark.parametrize('load, room, why', [(10, 2000, 'cap 10'), (0, 100, 'MB headroom')])
+def test_a_resume_over_the_cap_or_the_slice_memory_stays_parked(tmp_path, monkeypatch, load, room, why):
+    monkeypatch.setattr(slots, 'claude_load', lambda spool=None: load)
+    monkeypatch.setattr(slots, 'MAX_CLAUDES', 10)
+    ops, wt = parked_ops(tmp_path)
+    host = FakeHost(ops)
+    ok, note = parking.wake('%55', ops=ops, sp=FakeSP(room=room), host=host)
+    assert not ok and 'held' in note and why in note
+    assert host.typed == [] and ops.calls == [] and parking.find(pane='%55')
+
+
+def test_the_admission_lets_a_resume_through_under_the_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(slots, 'claude_load', lambda spool=None: 3)
+    ops, wt = parked_ops(tmp_path)
+    host = FakeHost(ops)
+    assert parking.wake('%55', ops=ops, sp=FakeSP(), host=host)[0] and host.typed
+
+
+def test_tell_target_holds_the_pane_while_it_wakes_and_sends(tmp_path):
+    ops, _ = parked_ops(tmp_path)
+
+    class Agents:
+        @staticmethod
+        def pane_agent(target):
+            return {'pane_id': '%55', 'agent': None}
+    ops.agents = Agents
+    seen, notes = [], []
+
+    def send():
+        seen.append(parking._held.panes.get('%55'))
+        return 'sent'
+    assert parking.tell_target('swarm-73-fix-x', send, ops=ops, note=notes.append,
+                               wake_fn=lambda p, ops=None: (True, 'resumed')) == 'sent'
+    assert seen == [True] and notes == ['resumed']
+
+
+def test_a_project_6_relay_waits_for_a_park_that_holds_the_pane(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(slots, 'p6_worker', lambda repo, branch, claudes=None: ({'pane': '%55', 'cwd': '/w'}, None))
+    monkeypatch.setattr(parking, 'WAKE_LOCK_WAIT', 0)
+    res = []
+    with parking.hold('%55'):
+        t = threading.Thread(target=lambda: res.append(slots.tell_p6(TS, 73, 'fix-x', 'go', tell=lambda p, x: 1 / 0)))
+        t.start()
+        t.join()
+    assert res[0][0] is False and 'held the pane' in res[0][1]
