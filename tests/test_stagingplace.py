@@ -78,6 +78,9 @@ class F:
     def worker_jobs(self, n, head, jobs, p=None):
         self.jobs.append((n, [k for k, _ in jobs]))
 
+    def body_alert(self, n, head, age, why):
+        self.alerts = getattr(self, 'alerts', []) + [(n, age)]
+
 
 def ok(conclusion='success', job=''):
     return {'status': 'completed', 'conclusion': conclusion, 'id': 9, 'job': job}
@@ -564,3 +567,69 @@ def test_the_place_uses_the_one_label_rule_and_names_the_source_column():
         assert S.destination(c) == board.after_staging(c) and S.tagged(c) == board.item_human_review(c)
     import inspect
     assert 'frm=frm' in inspect.getsource(S.Place._move)
+
+
+
+# -- every wait that never times out has a worker job (Codex on PR #235) ------------------
+
+@pytest.mark.parametrize('row', __import__('tangentswarm.flow', fromlist=['x']).WORKER_JOB_ROWS)
+def test_each_worker_job_row_gets_a_job_for_the_worker(row):
+    """A WORKER_JOB_ROWS wait is exempt from the timeout, so it must reach the worker: else
+    the PR holds the place for ever. One shared list for Flow.advance and the place."""
+    from tangentswarm import flow
+    jobs = flow.worker_job_list(5, [f"{row}something is missing"], status_job='fix the status text')
+    assert len(jobs) == 1 and jobs[0][1]
+
+
+def test_the_worker_job_list_has_one_relay_for_every_open_job():
+    from tangentswarm import flow
+    why = ['7a screenshots current: no image', '7b PR body template: no Steps', 'body: says staging serves x',
+           '5 CI green: running']
+    assert [k for k, _ in flow.worker_job_list(5, why, 'fix it')] == ['shots', 'body', 'status']
+    assert flow.worker_job_list(5, ['5 CI green: running']) == []
+    assert flow.worker_job_list(5, ['7b PR body template: no Steps'], status_job=None)[0][0] == 'body'
+
+
+def test_a_body_template_wait_goes_to_the_worker_never_times_out_and_alerts():
+    a = card(5)
+    rows = GREEN + [('7b PR body template', False, "missing '## Steps to reproduce'")]
+    g = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}, rows=rows)
+    f, out = F(), []
+    assert place(g, f, out).run({board.STAGING: [a]}) == []
+    assert f.jobs == [(5, ['body'])] and not getattr(f, 'alerts', [])
+    from tangentswarm import flow
+    S.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'gate', 'started': 0, 'gate_at': 0}})
+    assert place(g, f, out, now=10 ** 7).run({board.STAGING: [a]}) == []  # no timeout: it waits
+    assert f.failed == [] and f.alerts == [(5, 10 ** 7)] and 10 ** 7 >= flow.BODY_ALERT_AFTER
+
+
+
+# -- the place pushes staging through Flow.push_work (Codex on PR #235, #209) -------------
+
+def test_prestage_pushes_through_the_one_push_to_work(repo):
+    """With pre-staging on, Flow.push_work pushes only a tree that passed the smoke test."""
+    from tangentswarm import flow
+    w, r, h = repo
+    f = flow.Flow(dry_run=False, out=lambda line: None, g={})
+    f.fetch_work = lambda scratch: h['main']
+    pushes = []
+    f.push_refused = 'work NOT pushed: the pre-staging smoke test failed on x: page / 500'
+    f.push_work = lambda scratch, sha, what: pushes.append((sha, what)) and False
+    pl = S.Place({}, f, out=lambda line: None)
+    merged, why = pl.prestage(r, card(5, head=h['z']), [])
+    assert merged is None and why.startswith(S.HOLD) and 'smoke test failed' in why
+    assert len(pushes) == 1 and pushes[0][1] == '#5'
+    f.push_work = lambda scratch, sha, what: pushes.append((sha, what)) or True
+    merged, why = pl.prestage(r, card(5, head=h['z']), [])
+    assert why is None and pushes[-1][0] == merged
+
+
+def test_a_refused_push_holds_the_place_then_times_out():
+    a = card(5)
+    g, f, out = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}), F(), []
+    g['place_prestage'] = lambda scratch, p, peers: (None, S.HOLD + 'the pre-staging smoke test did not run')
+    assert place(g, f, out, now=100).run({board.STAGING: [a]}) == []
+    assert f.failed == [] and S.load()['current']['step'] == 'deploy'
+    assert place(g, f, out, now=100 + S.TIMEOUT).run({board.STAGING: [a]}) == []
+    assert place(g, f, out, now=101 + S.TIMEOUT).run({board.STAGING: [a]}) == [(5, board.IN_PROGRESS)]
+    assert 'could not take' in f.failed[0][1]

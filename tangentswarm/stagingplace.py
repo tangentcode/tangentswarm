@@ -27,8 +27,10 @@ waits in the lock):
              staging branch (work) as a fast-forward commit with that tree, so a PR that was
              sent back is not in staging any more (Codex on PR #235). The push redeploys
              staging. A conflict of this head sends the card to In Progress.
-  3. served  Wait until the staging site serves the head, then the smoke test (a hook for
-             the pre-staging build of #209; it passes while that build does not exist).
+  3. served  Wait until the staging site serves the head. With pre-staging on (#209), the
+             push in step 2 goes through Flow.push_work, which pushes only a tree that passed
+             the smoke test; a refused push holds the place (TIMEOUT), and swarm-prestaging
+             sends back the PR that breaks it. place_smoke is an extra check for tests.
   4. gate    hr-gate's rows on the same head. A pass moves the card out at once: with the
              label to Human Review, without it to Ready. A hard failure sends the card to
              In Progress with the reason. A wait (CI, served, screenshots, body) holds; a
@@ -54,6 +56,7 @@ START_LATE = int(os.environ.get('SWARM_PLACE_START_LATE', str(20 * 60)))  # a di
 PATH = Path(os.environ.get('SWARM_PLACE_STATE',
                            str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'place.json')))
 OK = ('success',)
+HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
 # the daemon's backstop: a cascade at least this often while the place holds or a PR waits
 EVERY = int(os.environ.get('SWARM_PLACE_EVERY', '300'))
 
@@ -508,9 +511,12 @@ class Place:
 
     def prestage(self, scratch, p, peers):
         """Build the pre-staging tree (build_tree) and push it to work as one fast-forward
-        commit (Flow.work_commit: work's old content is never kept). (work commit, None) or
-        (None, why)."""
-        from .flow import WORK, Flow, git
+        commit (Flow.work_commit: work's old content is never kept). The push goes through
+        Flow.push_work, the one push to work: with pre-staging on (#209) only a tree that
+        passed its smoke test reaches staging. (work commit, None), (None, why) for a
+        conflict of this PR, or (None, HOLD + why) when the push was refused (the smoke test
+        failed or did not run: swarm-prestaging finds the PR that breaks it)."""
+        from .flow import WORK, Flow
         n, head = p['number'], p['head']
         scratch.ensure_main()
         main = Flow.sha_of(scratch, scratch.main)
@@ -527,17 +533,23 @@ class Place:
                                     f"Staging place (tangentswarm #211), head {head}.")
         if merged is None:
             return None, f"the pre-staging tree of {head[:8]} has a conflict marker"
-        if not self.dry:
-            git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{merged}:refs/heads/{WORK}')
-            self.f.pushed_work(merged, f"#{n}")
+        if not self.dry and not self.f.push_work(scratch, merged, f"#{n}"):  # Codex on PR #235
+            return None, HOLD + (self.f.push_refused or f"{WORK} NOT pushed")
         return merged, None
 
     def step_deploy(self, p, rec):
         n, head = p['number'], p['head']
         with self.g['ScratchRepo']() as scratch:
             merged, why = self.g.get('place_prestage', self.prestage)(scratch, p, self.peers(n))
+        if merged is None and str(why).startswith(HOLD):
+            first = rec.setdefault('push_refused', int(self.now()))
+            if self.now() - first > TIMEOUT:
+                return 'fail', f"staging could not take {head[:8]} for {TIMEOUT // 60} min: {why[len(HOLD):]}"
+            self.out(f"place: #{n} waits: {why[len(HOLD):]}")
+            return 'hold'
         if merged is None:
             return 'fail', f"it does not merge into staging: {why}"
+        rec.pop('push_refused', None)
         rec.update(step='served', work=merged, deployed=int(self.now()))
         self.out(f"place: #{n} {head[:8]} merged into staging ({merged[:8]}); staging redeploys")
         return 'next'
@@ -560,7 +572,7 @@ class Place:
         return 'next'
 
     def step_gate(self, p, rec):
-        from .flow import WORKER_JOB_ROWS, gate_verdict, shots_text
+        from .flow import BODY_ALERT_AFTER, BODY_ROW, WORKER_JOB_ROWS, gate_verdict, worker_job_list
         n, head = p['number'], p['head']
         full = self.g['fetch'](n, refresh=True)
         now = full.get('headRefOid') or head
@@ -585,12 +597,14 @@ class Place:
             return to
         if verdict == 'fail':
             return 'fail', 'the gate failed: ' + '; '.join(why)[:300]
-        jobs_now = ([('shots', shots_text(n))] if any(w.startswith('7a') for w in why) else []) \
-            + ([('status', status_job)] if held else [])
+        jobs_now = worker_job_list(n, why, status_job)  # the same jobs as Flow.advance (Codex on PR #235)
         if jobs_now:  # every open job in one relay (Flow.worker_jobs)
             self.f.worker_jobs(n, head, jobs_now, p)
         jobs = [w for w in why if w.startswith(WORKER_JOB_ROWS)]
         age = int(self.now() - rec.get('gate_at', self.now()))
+        body = [w for w in why if w.startswith(BODY_ROW)]
+        if body and age >= BODY_ALERT_AFTER:  # tangentswarm #149: the only slot waits on a body: tell Michal
+            self.f.body_alert(n, head, age, body)
         if age > TIMEOUT and len(jobs) < len(why):
             return 'fail', f"the gate still waits after {age // 60} min: " + '; '.join(why)[:300]
         self.out(f"place: #{n} gate waits: " + '; '.join(w[:120] for w in why))
