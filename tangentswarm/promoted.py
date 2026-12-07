@@ -286,6 +286,7 @@ class Promoter:
         self.lag_woken = set()  # work SHAs whose lag already woke swarmbot (once per SHA)
         self.lag_checked = 0.0
         self.p6_retry_at = 0.0
+        self.prestaging_retry_at = 0.0  # tangentswarm #209: the last look at a pending pre-staging run
         self.cleanup = None      # tangentswarm #118: the merge cleanup sweeper (made on first use)
         self.events = None       # tangentswarm.events reader (made on first use)
         self.board, self.hr_count = None, 0  # fast_path's latest board read and Human Review slots in use
@@ -462,6 +463,7 @@ class Promoter:
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
+        self.retry_prestaging()
         self.poll_cursor()
         self.cleanup_pass()
         # tangentswarm #31: GitHub events instead of the mn-workflow timer and the Codex poll
@@ -504,6 +506,23 @@ class Promoter:
                 say(f"p6launch: {sent} kept MethBot exception(s) sent, {left} still kept")
         except Exception as e:
             say(f"p6launch retry: {type(e).__name__}: {e}")
+
+    def retry_prestaging(self, now=None, every=60):
+        """tangentswarm #209 (Codex on PR #229): a pre-staging run that was asked for but did
+        not run (its unit did not start, or no run took the pending mark) is started again,
+        once a minute at most. Never raises."""
+        from . import prestaging
+        now = time.time() if now is None else now
+        if now - self.prestaging_retry_at < every:
+            return None
+        self.prestaging_retry_at = now
+        try:
+            note = prestaging.retry_pending()
+        except Exception as e:
+            note = f"pre-staging retry: {type(e).__name__}: {e}"
+        if note:
+            say(note)
+        return note
 
     def poll_cursor(self, now=None, poll=None, thread=True):
         """Every cursor_workers.POLL_EVERY s: read the status of the live Cursor cloud
@@ -567,6 +586,20 @@ class Promoter:
             give = flow.Flow(dry_run=self.dry, out=lambda l: None, g=self.g).hand_off  # (ok, note); now or waiting
             return mainmerge.recheck(staging, main, clean, lambda item, col, n=None: board.move_card(self.g, item, col, n=n), say,
                                      details=details, dry=self.dry, give=give)
+
+    def prestaging_kick(self, main):
+        """tangentswarm #209: after a merge to main, rebuild pre-staging from the new main plus
+        the Human Review and Ready PRs, smoke test it and redeploy staging (its own unit).
+        Not at the first look (last_main None: no merge seen) and not while pre-staging is off."""
+        from . import prestaging
+        if self.last_main is None or not prestaging.enabled():
+            return None
+        if self.dry:
+            say(f"main moved to {main[:8]}: would start a pre-staging run")
+            return None
+        note = prestaging.kick(f"main moved to {main[:8]}")
+        say(note)
+        return note
 
     def promotion_due(self, cols, now=None):
         """True when the poll should take the lock for the fast path (tangentswarm #210: with
@@ -907,6 +940,7 @@ class Promoter:
                         self.queue_cascade(f"promoted {', '.join('#' + str(n) for n in moved)}: restock Staging")
                 if main and main_moved:
                     self.main_pass(cols, moved, main)
+                    self.prestaging_kick(main)
                     self.last_main = main
                 if any(a[0].endswith('pending-promote') for a, _ in drained):
                     self.mark_tried()  # a queued pending-promote just ran: that was the slow path
