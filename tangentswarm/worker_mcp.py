@@ -55,7 +55,9 @@ handoff: it marks the PR ready, asks Codex for a review and moves the card to Au
 (the same as the Stop hook). request_review only posts "@codex review" for your head.
 In a tangentswarm or methodology worktree (Project 6), handoff reports done (the swarm
 verifies and merges the PR) and needs_input sends the question to MethBot; worker_status and request_review are platform-only there.
-Never ask Michal a question in your pane: call needs_input(pr, question), then end your turn."""
+Never ask Michal a question in your pane: call needs_input(pr, question), then end your turn.
+Never start background tasks, polling loops or watchers to wait for a Codex review or CI: the
+swarm tells you and resumes you. Nothing of yours may run after handoff or needs_input."""
 
 REPO = 'tangentcode/platform'
 _G = {}
@@ -140,7 +142,8 @@ def p6_needs_input(wt, repo, pr, question, sh=None, tell=None):
     sent = (tell or alerts.tell_owner_bot)('needs-input', repo, found[0], question=question)
     if sent is True or sent == 'already sent':
         return {'posted': True, 'pr': found[0], 'repo': repo,
-                'next': 'MethBot has the question; end your turn and wait for the answer'}
+                'next': 'MethBot has the question; end your turn now and run nothing after it (no background '
+                        'task, polling loop or watcher): the answer resumes you'}
     return {'posted': False, 'pr': found[0], 'repo': repo, 'why': f"MethBot not woken: {sent}"}
 
 
