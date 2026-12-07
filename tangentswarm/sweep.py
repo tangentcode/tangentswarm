@@ -39,7 +39,8 @@ its card again first and skips the PR when either changed. Then:
            a Parked PR): the PR becomes a draft. An In Progress draft with no worker is then
            picked as usual and gets one.
 
-State: <alerts state dir>/sweep.json {'at': last sweep, 'prs': {'repo#n': {head, at, tries}}}
+State: <alerts state dir>/sweep.json {'at': last sweep, 'prs': {'repo#n': {head, at, tries}},
+'asks': {'repo#n': head of a Codex ask that failed after the move to Auto Review}}
 """
 import json
 import os
@@ -316,33 +317,79 @@ def head_reviewed(gql, c):
     return codexrounds.answered(advance.codex_details(gql, c['n'], c['repo']))
 
 
-def advance_card(c, item, dry=False):
-    """Move card c to Auto Review and ask Codex for its head (tangentswarm #84, #63: once per
-    head). Returns the notes. Raises when the move fails."""
+def _executor(c, dry=False):
     from . import webhook
     ex = webhook.Executor(dry=dry)
     ex.repo, ex.board_ = c['repo'], board.for_repo(c['repo']) or board.DEFAULT
+    return ex
+
+
+def advance_card(c, item, dry=False):
+    """Move card c to Auto Review. Returns the notes. Raises when the move fails."""
+    ex = _executor(c, dry)
     ex.move(c['n'], item, board.AUTO_REVIEW, repo=c['repo'])
-    full = ex.pr_full(c['n'])
-    ex.ask_codex(c['n'], c['head'], full, col=board.AUTO_REVIEW)
     return ex.done
 
 
-def fix_ready(cards, gql, dry=False, out=print, reread=None, reviewed=None, draft=None, advancer=None):
+def ask_review(c, dry=False):
+    """Ask Codex for card c's head (tangentswarm #84, #63: once per head). Returns the notes.
+    Raises when the PR read or the ask fails."""
+    ex = _executor(c, dry)
+    ex.ask_codex(c['n'], c['head'], ex.pr_full(c['n']), col=board.AUTO_REVIEW)
+    return ex.done
+
+
+def _reread_quiet(reread, c):
+    """The fresh PR card, or None when the read fails (after a failed step: its outcome)."""
+    try:
+        return reread(c)
+    except Exception:
+        return None
+
+
+def fix_ready(cards, gql, dry=False, out=print, reread=None, reviewed=None, draft=None, advancer=None,
+              asker=None, asks=None):
     """Fix each ready PR in a DRAFT_COLS column (see the module text). Changes the cards in
     place (draft, col), so the picks see the fixed state. Returns [(key, 'draft'|'advance')]
     of the fixes made. Each fix is told only after it worked; a failed one is tried again on
-    the next sweep (nothing is recorded)."""
+    the next sweep (nothing is recorded).
+
+    The advance is two steps (Codex on PR #310): the move, then the Codex ask. Once the move
+    worked, the card is in Auto Review, whatever the ask does, so no worker is picked for it.
+    A failed ask goes in asks ({'repo#n': head}, the sweep state) and is tried again on the
+    next sweep while the card is still in Auto Review at that head."""
     reread = reread or (lambda c: board.pr_card(gql, c['repo'], c['n'],
                                                 next((b for b in board.BOARDS if b.number == c['board']), None)))
     reviewed = reviewed or (lambda c: head_reviewed(gql, c))
     draft = draft or (lambda c: board.make_draft(c['n'], c['repo']))
     advancer = advancer or (lambda c, item: advance_card(c, item, dry=dry))
+    asker = asker or (lambda c: ask_review(c, dry=dry))
+    asks = {} if asks is None else asks
     done = []
+
+    def ask(c, key, again=False):
+        try:
+            notes = asker(c)
+        except Exception as e:
+            asks[key] = c['head']
+            out(f"sweep: {key}: the Codex ask for head {c['head'][:8]} failed: {type(e).__name__}: "
+                f"{str(e)[:200]}: tried again next sweep")
+            return
+        asks.pop(key, None)
+        if again:
+            out(f"sweep: ASK {key}: the Codex ask for head {c['head'][:8]} ran again ({'; '.join(notes or [])})")
+        return notes
+
     for c in cards:
+        key = f"{c['repo']}#{c['n']}"
+        if key in asks and not dry:
+            if c['col'] == board.AUTO_REVIEW and asks[key] == c['head'] and not c['draft']:
+                ask(c, key, again=True)
+            else:  # the card or the head moved on: the old ask is not needed
+                asks.pop(key, None)
+            continue
         if c['draft'] or c['col'] not in board.DRAFT_COLS:
             continue
-        key = f"{c['repo']}#{c['n']}"
         try:
             now = reread(c)  # class 1: the card or the PR may have changed since the board read
             if not now or now['state'] != 'OPEN' or now['draft'] or now['col'] != c['col'] or now['head'] != c['head']:
@@ -355,17 +402,32 @@ def fix_ready(cards, gql, dry=False, out=print, reread=None, reviewed=None, draf
                     out(f"sweep: would move {key} In Progress -> Auto Review: ready, and Codex has not seen "
                         f"head {c['head'][:8]}")
                     continue
-                notes = advancer(c, now['item'])
-                c['col'] = board.AUTO_REVIEW
+                try:
+                    notes = advancer(c, now['item'])
+                except Exception as e:
+                    # the move may have happened before the error: the card on GitHub says
+                    after = _reread_quiet(reread, c)
+                    if not after or after['col'] != board.AUTO_REVIEW:
+                        raise
+                    notes = [f"the mover raised {type(e).__name__}, but the card is in Auto Review"]
+                c['col'] = board.AUTO_REVIEW  # the move worked: never a worker pick for it now
                 done.append((key, 'advance'))
                 out(f"sweep: ADVANCE {key} In Progress -> Auto Review: ready, and Codex has not seen head "
                     f"{c['head'][:8]} ({'; '.join(notes or [])})")
+                ask(c, key)
                 continue
             if dry:
                 out(f"sweep: would convert {key} to a draft: ready in {c['col']}")
                 continue
             if not draft(c):
-                out(f"sweep: {key}: the draft conversion failed (see the event log): tried again next sweep")
+                after = _reread_quiet(reread, c)  # gh may have converted it and a later step failed
+                if not after or not after['draft']:
+                    out(f"sweep: {key}: the draft conversion failed (see the event log): tried again next sweep")
+                    continue
+                c['draft'] = True
+                done.append((key, 'draft'))
+                out(f"sweep: DRAFT {key}: was ready in {c['col']}; it is a draft now, but a later step "
+                    "(the merge-ready label removal) failed: see the event log")
                 continue
             c['draft'] = True
             done.append((key, 'draft'))
@@ -382,6 +444,9 @@ def prune(d, cards, read_repos):
     keep = {f"{c['repo']}#{c['n']}" for c in cards}
     for k in [k for k in d['prs'] if k not in keep and k.rsplit('#', 1)[0] in read_repos]:
         d['prs'].pop(k)
+    asks = d.get('asks') or {}
+    for k in [k for k in asks if k not in keep and k.rsplit('#', 1)[0] in read_repos]:
+        asks.pop(k)
 
 
 def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None, waiting=None,
@@ -402,7 +467,7 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
             read_repos |= set(b.repos)
         except Exception as e:
             out(f"sweep: board {b.number} not read: {type(e).__name__}: {str(e)[:160]}")
-    fix_ready(cards, gql, dry=dry, out=out, **(fix or {}))
+    fix_ready(cards, gql, dry=dry, out=out, asks=d.setdefault('asks', {}), **(fix or {}))
     picks = pick(cards, live_set() if live is None else live, parked or parked_test(),
                  waiting or waiting_test(), now) if cards else []
     started = act(picks, d, now, dry=dry, out=out, starter=starter)
