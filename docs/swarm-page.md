@@ -41,6 +41,13 @@ npm test        # vitest: the client tests and the build test
 npm run build   # writes dist/swarm: index.html and hashed JS and CSS in assets/
 ```
 
+The page reads swarm-api (`tangentswarm/status_api.py`). It takes the board number from
+`GET /api/swarms`: the first board listed, or the board that `/?board=N` names. The adapters in
+`web/js/swarm/swarm-api.mts` turn the swarm-api envelopes into the snapshot that the board
+draws. A card id is `owner/repo#number`. The steps have no action buttons yet, because the
+page has no write route on swarm-api. When swarm-api does not answer, the page shows the
+labelled demo data.
+
 The Python suite (`python -m pytest`) does not run these. It tests `swarm-page` only.
 
 ## Publish to the docroot
