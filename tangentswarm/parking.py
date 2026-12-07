@@ -638,6 +638,8 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None):
             ops.tmux('send-keys', '-t', pane, '-l', resume_line(sid))
     _event('park', pr=int(pr) if str(pr).isdigit() else None, repo=repo or None, actor=window,
            notes=[f"session {sid}; {why}".strip('; ')])
+    from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
+    p6merge.request_pull(f"{window} parked")
     return True, (f"{pane} ({window}) parked: session {sid} recorded; "
                   + (f"'{resume_line(sid)}' typed at the bash prompt" if typed else 'no bash prompt to type into'))
 
