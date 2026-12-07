@@ -206,6 +206,20 @@ class Launcher:
         self.sh('gh', 'api', '-X', 'PATCH', f'repos/{REPO}/issues/{pr}', '-F', f'milestone={ms.strip()}')
         return f"milestone {ms.strip()} set on PR #{pr}"
 
+    def fast_track(self, n, pr):
+        """Copy a fast-track label from issue n to its new PR (tangentswarm #155), whoever put
+        it on the issue. The issue's labels are read again here, just before the write. Adding
+        a label that is there already changes nothing, so a redo is safe."""
+        out = self.sh('gh', 'api', f'repos/{REPO}/issues/{n}', '--jq', '[.labels[].name]')
+        names = [x for x in (json.loads(out) if out.strip() else []) if board.is_fast_track([x])]
+        if not names:
+            return f"issue #{n} has no fast-track label"
+        if self.dry:
+            return f"would put {', '.join(names)} on PR #{pr}"
+        self.sh('gh', 'api', '-X', 'POST', f'repos/{REPO}/issues/{pr}/labels',
+                *[a for x in names for a in ('-f', f'labels[]={x}')])
+        return f"{', '.join(names)} put on PR #{pr}"
+
     def set_status(self, item, col):
         self.sh('gh', 'project', 'item-edit', '--id', item, '--project-id', self.g['project_id'](),
                 '--field-id', self.g['STATUS_FIELD'], '--single-select-option-id', board.OPTION[col])
@@ -342,10 +356,10 @@ class Launcher:
         return steps
 
     def setup(self, n, title, branch, pr, cloud=False):
-        """Milestone, board cards and brief of a launched PR (each step is safe to redo).
+        """Milestone, fast-track label, board cards and brief of a launched PR (each step is safe to redo).
         Returns (brief path, notes) and marks the unstarted record's setup done."""
         from . import slots
-        notes = [self.milestone(n, pr), self.board(n, pr)]
+        notes = [self.milestone(n, pr), self.fast_track(n, pr), self.board(n, pr)]
         path, note = self.brief(n, title, branch, pr, cloud=cloud)
         notes.append(note)
         if not self.dry:

@@ -92,10 +92,11 @@ def test_a_pending_setup_is_finished_before_the_live_claude_gets_its_brief(tmp_p
     sent, setups = [], []
     monkeypatch.setattr(launches, 'tell_brief', lambda pane, path: sent.append((pane, path)))
     monkeypatch.setattr(L.Launcher, 'milestone', lambda self, n, pr: setups.append('milestone') or 'm')
+    monkeypatch.setattr(L.Launcher, 'fast_track', lambda self, n, pr: setups.append('fast-track') or 'f')
     monkeypatch.setattr(L.Launcher, 'board', lambda self, n, pr: setups.append('board') or 'b')
     slots.unstarted_add(601, branch='b', issue=412, title='t', brief='', setup='pending')
     note = lz().start_existing(601, slots.load()['unstarted']['601'])
-    assert setups == ['milestone', 'board'] and 'brief line sent, no worker start' in note
+    assert setups == ['milestone', 'fast-track', 'board'] and 'brief line sent, no worker start' in note
     assert sent == [('%276', str(tmp_path / 'briefs' / '601.txt'))]
     assert slots.load()['unstarted'] == {}
 

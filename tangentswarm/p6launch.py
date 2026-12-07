@@ -414,6 +414,18 @@ class P6Launcher:
         self.sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{pr}/labels', '-f', f'labels[]={label}'])
         self.note(f"label {label} on PR #{pr}")
 
+    def fast_track(self, pr):
+        """Copy a fast-track label from the issue to its PR (tangentswarm #155), whoever put
+        it on the issue. The issue's labels are read again here, just before the write; adding
+        a label that is there already changes nothing, so a run again is safe."""
+        out = self.sh(['gh', 'api', f'repos/{self.repo}/issues/{self.n}', '--jq', '[.labels[].name]'])
+        names = [x for x in (json.loads(out) if (out or '').strip() else []) if board.is_fast_track([x])]
+        if not names:
+            return
+        self.sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{pr}/labels',
+                 *[a for x in names for a in ('-f', f'labels[]={x}')]])
+        self.note(f"label {', '.join(names)} on PR #{pr}")
+
     def move(self, item, col, n, kind):
         board.move_card({}, item, col, lambda argv: self.sh(argv), n=n, b=self.board, repo=self.repo, kind=kind)
 
@@ -517,6 +529,7 @@ class P6Launcher:
             self.branch(branch)
             pr = self.draft_pr(branch)
             self.agent_label(pr)
+            self.fast_track(pr)
             self.cards(pr)
             path = self.brief(pr, branch)
             wt = self.worktree(branch)
