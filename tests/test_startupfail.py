@@ -6,6 +6,7 @@ from tangentswarm import advance as A
 from tangentswarm import startupfail as SF
 
 H = 'a' * 40
+REAL_HEAD_RUNS = SF.head_runs  # conftest replaces it with a fake in every test
 URL = 'https://github.com/tangentcode/platform/actions/runs/101'
 
 
@@ -104,3 +105,21 @@ def test_the_minbot_check_never_passes_ci_that_did_not_start():
     assert kind == 'startup' and why.startswith('GitHub could not start the checks on this head')
     restarted = STUCK + [run(1, 'success', '2026-11-29T13:00:00Z', 102)]
     assert A.minbot_check(d, H, runs=lambda h, r: [], wf_runs=lambda h, r: restarted) is None
+
+
+def test_the_run_read_takes_every_page(monkeypatch):
+    """Codex on PR #295: with over 100 runs on a head, a startup failure can be on page 2."""
+    import json
+    import types
+    from tangentswarm import proc
+    calls = []
+    pages = [{'workflow_runs': [run(2, 'success', '2026-11-29T13:00:00Z', 200 + k) for k in range(100)]},
+             {'workflow_runs': STUCK}]
+
+    def sh(*argv, **kw):
+        calls.append(argv)
+        return types.SimpleNamespace(returncode=0, stdout=json.dumps(pages), stderr='')
+    monkeypatch.setattr(proc, 'sh', sh)
+    runs = REAL_HEAD_RUNS(H, 'tangentcode/platform')
+    assert '--paginate' in calls[0] and '--slurp' in calls[0]
+    assert len(runs) == 102 and [w['id'] for w in SF.failed_to_start(runs, H)] == [101]

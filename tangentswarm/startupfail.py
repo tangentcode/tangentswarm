@@ -20,14 +20,14 @@ STARTUP_FAILURE = 'startup_failure'
 
 
 def head_runs(head, repo):
-    """The workflow runs on commit head of repo (REST, newest first). Raises RuntimeError
-    when the read fails."""
+    """Every workflow run on commit head of repo (REST, all pages: Codex on PR #295, a
+    workflow's newest run can be past the first 100). Raises RuntimeError when the read fails."""
     from . import proc
-    r = proc.sh('gh', 'api', f'repos/{repo}/actions/runs?head_sha={head}&per_page=100',
+    r = proc.sh('gh', 'api', '--paginate', '--slurp', f'repos/{repo}/actions/runs?head_sha={head}&per_page=100',
                 check=False, who='swarm-startupfail')
     if r.returncode:
         raise RuntimeError(f"workflow runs of {head[:8]}: {(r.stderr or r.stdout).strip()[:160]}")
-    return json.loads(r.stdout or '{}').get('workflow_runs') or []
+    return [w for page in json.loads(r.stdout or '[]') for w in page.get('workflow_runs') or []]
 
 
 def _workflow(w):
