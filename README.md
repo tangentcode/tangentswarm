@@ -1196,6 +1196,24 @@ inside a refill or the serial lock; an undelivered notice is tried again.
 The stalled ticket can take the place again after a card move or a push. With no other
 candidate it keeps the place, and Michal is told once. No label changes.
 
+### Cross-board order (tangentswarm #355, methodology #274)
+
+The boards that run the swarm flow share one worker cap (`p6cap`). A free worker slot goes
+to, in this order:
+
+1. a ticket of the methodology board (Project 6),
+2. a fast-track ticket of another board,
+3. a regular ticket of another board.
+
+A methodology ticket is not labeled fast-track: it is first because of its board.
+`board.cross_board_key` is the rule (`board.pick_key` inside each step). The Backlog pull
+(`p6merge.pull_all`) reads every swarm-flow board and fills the free slots in this order in
+ONE pull; before, the board listed first in config.toml took every free slot. The held
+launches (`p6launch.retry_held`) start in the same order. When the methodology board
+cannot be read, nothing is pulled in that pass; another board that cannot be read is
+skipped with one line. Slow-track tickets still come after all others. The board number is
+`methodology_board` in config.toml (default 6).
+
 ### Slow-track (tangentswarm #218)
 
 The `slow-track` label is the opposite of `fast-track`. It keeps low-priority work in

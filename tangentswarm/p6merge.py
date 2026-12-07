@@ -38,7 +38,9 @@ step is reported and the rest go on):
   - no deploy note: swarm-webhook starts the deploy of a tangentswarm merge itself
     (tangentswarm.deploy, #113)
   - the Project 6 Backlog pull: about p6cap.LIVE_TARGET live workers (launches still queued count
-    too); the next Backlog issues in the strict pick order (board.pick_key) are each queued as
+    too); the next Backlog issues of every swarm-flow board in the cross-board order
+    (board.cross_board_key, tangentswarm #355: the methodology board first, then fast-track
+    issues of other boards, then regular ones; board.pick_key inside each) are each queued as
     one Project 6 launch (p6launch, tangentswarm #98: branch, draft PR, cards, brief,
     worktree, window and Claude, with no AI). Triage is never read, so tickets made from
     proposals stay there. A launch that fails is one MethBot exception (p6launch.execute).
@@ -635,24 +637,50 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         return res
 
 
-def pull_all(gql, why='', out=print, **kw):
-    """The Backlog pull of each board that runs the swarm flow (swarm-promoted's tick, a park,
-    a worker exit). Never raises. Returns True when every board's pull ran with no failure."""
-    ok = True
-    for b in board.BOARDS:
-        if not b.swarm_flow:
-            continue
+def cross_board_backlog(gql, boards, out=print, read=None, slow=None):
+    """The Backlog issues of every board in boards, in ONE cross-board order (tangentswarm #355,
+    board.cross_board_key): the methodology board's issues first, then fast-track issues of
+    the other boards, then their regular issues; slow-track issues last (slowtrack, #218).
+    read(gql, b): one board's issues (default backlog_issues). A failed read of the
+    methodology board raises: its issues come first, so nothing may be pulled ahead of them.
+    A failed read of another board skips that board with one line; the rest still fill."""
+    from . import slowtrack
+    read = read or (lambda g, b: backlog_issues(g, b, slow=slow))
+    issues = []
+    for b in boards:
         try:
-            res = backlog_pull(b, gql, **kw)
+            issues += read(gql, b)
         except Exception as e:
-            out(f"Backlog pull (board {b.number}{', ' + why if why else ''}): {type(e).__name__}: {str(e)[:200]}")
-            ok = False
-            continue
-        if res['pulled'] or res['failed'] or not res['ran']:
-            out(f"{res['note']} (board {b.number}{', ' + why if why else ''})"
-                + (f"; not queued: {', '.join(res['failed'])}" if res['failed'] else ''))
-        ok = ok and res['ran'] and not res['failed']
-    return ok
+            if b.number == board.METHODOLOGY_BOARD:
+                raise
+            out(f"Backlog pull: board {b.number} not read ({type(e).__name__}: {str(e)[:160]}); "
+                "its issues wait for the next pull")
+    return slowtrack.order(issues, lambda i: board.cross_board_key(i, None), on=True)
+
+
+def pull_all(gql, why='', out=print, boards=None, read=None, **kw):
+    """The Backlog pull of the boards that run the swarm flow (swarm-promoted's tick, a park,
+    a worker exit). They share one worker cap (p6cap), so ONE pull fills the free slots from
+    every board in the cross-board order (cross_board_backlog, tangentswarm #355): the
+    methodology board first, then fast-track issues of other boards, then regular ones.
+    Before, each board pulled in turn, so the board listed first took every free slot.
+    backlog: the merged issue list (tests). Never raises. Returns True when the pull ran
+    with no failure."""
+    flow = [b for b in (board.BOARDS if boards is None else boards) if b.swarm_flow]
+    if not flow:
+        return True
+    names = ', '.join(str(b.number) for b in flow)
+    if 'backlog' not in kw:
+        kw['backlog'] = lambda: cross_board_backlog(gql, flow, out=out, read=read)
+    try:
+        res = backlog_pull(flow[0], gql, **kw)
+    except Exception as e:
+        out(f"Backlog pull (boards {names}{', ' + why if why else ''}): {type(e).__name__}: {str(e)[:200]}")
+        return False
+    if res['pulled'] or res['failed'] or not res['ran']:
+        out(f"{res['note']} (boards {names}{', ' + why if why else ''})"
+            + (f"; not queued: {', '.join(res['failed'])}" if res['failed'] else ''))
+    return bool(res['ran'] and not res['failed'])
 
 
 live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one cap check
