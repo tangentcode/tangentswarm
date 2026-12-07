@@ -235,12 +235,26 @@ NOT_REVIEWERS = {'chatgpt-codex-connector', 'github-actions', 'codecov'}
 # tangentswarm #249: minbot relays Michal's words on GitHub as itself ("Michal (2026-12-05
 # 1:13 PM ET): ...", "Michal chose option 1 ..."): the first line starts with his name.
 MINBOT_RELAY_RE = re.compile(r'^[\W_]*michal\b', re.I)
+# The relay wrapper in front of his own words: "Michal (2026-12-05 1:13 PM ET): ", "**Michal:** ",
+# "Michal said: ". answer_hash drops it, so a relayed copy and his own copy have one hash.
+RELAY_WRAPPER_RE = re.compile(r'^[\W_]*michal\b[*_\s]*(?:\([^)\n]*\))?[*_\s]*'
+                              r'(?:(?:said|wrote|answered|chose)\b)?[*_\s]*:[*_\s]*', re.I)
+# The minbot GitHub App: REST and webhooks give "tangentcode-minbot[bot]" (no user login can
+# have brackets); GraphQL gives the bare login, so there the author type must be Bot too
+# (Codex on PR #303: a user whose login only contains "minbot" is not minbot).
+MINBOT_APP = 'tangentcode-minbot'
+
+
+def is_minbot_app(user):
+    """True only for the minbot App itself (tangentswarm #249), never for a look-alike login."""
+    name = login(user)
+    return name == MINBOT_APP + '[bot]' or (name == MINBOT_APP and (user or {}).get('__typename') == 'Bot')
 
 
 def minbot_relay(user, body):
     """True when a minbot comment relays Michal's words (tangentswarm #249)."""
     first = next((l.strip() for l in (body or '').splitlines() if l.strip()), '')
-    return is_bot_self(user) and not ours(body) and bool(MINBOT_RELAY_RE.match(first))
+    return is_minbot_app(user) and not ours(body) and bool(MINBOT_RELAY_RE.match(first))
 
 
 def michal_said(c):
@@ -250,9 +264,16 @@ def michal_said(c):
     return (login(user) == MICHAL or minbot_relay(user, c.get('body'))) and not ours(c.get('body'))
 
 
+def answer_text(body):
+    """The words of an answer: no relay wrapper, no markdown emphasis, one case, one space."""
+    b = RELAY_WRAPPER_RE.sub('', (body or '').strip(), count=1)
+    return ' '.join(re.sub(r'[*_`]', '', b).lower().split())
+
+
 def answer_hash(body):
-    """The same answer text posted on the issue and on the PR has one hash (tangentswarm #249)."""
-    return hashlib.sha256(' '.join((body or '').split()).encode()).hexdigest()[:16]
+    """The same answer text posted on the issue and on the PR has one hash (tangentswarm #249),
+    also when one copy is minbot's relay of it (Codex on PR #303)."""
+    return hashlib.sha256(answer_text(body).encode()).hexdigest()[:16]
 
 
 def bare_login(obj):
@@ -667,7 +688,7 @@ CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
 
 
 ANSWERS_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n)'
-             '{closingIssuesReferences(first:3){nodes{comments(last:30){nodes{author{login} body createdAt}}}}}}}')
+             '{closingIssuesReferences(first:3){nodes{comments(last:30){nodes{author{__typename login} body createdAt}}}}}}}')
 
 
 # -- the executor ------------------------------------------------------------------------
