@@ -425,3 +425,89 @@ def test_green_tests_on_an_unreviewed_head_keep_the_fix_record(world, ci):
     f2, _ = make(world)
     ci['install'](f2)
     assert f2.tip_tests(p9, tip) is None and flow.fixing(9)
+
+
+# -- tangentswarm #260: the stall notice reads the tip tests again right before it is sent ----------
+
+TIP = 't' * 40
+
+
+def tip_waiting(monkeypatch, runs, since, now=10_000):
+    """Top Ready PR 580 waits for its tests on b580-v1 (the reason tip_tests gave earlier in
+    the pass); the tip runs are now `runs`, and the tests started at `since`."""
+    monkeypatch.setattr(flow, 'PREMERGE_TESTS', ('rs.yml',))
+    posts = []
+    stall.STALL_URL_FILE.write_text('https://example.invalid/stall\n')
+    monkeypatch.setattr(W, 'post_wake', lambda payload, **k: posts.append(payload) or True)
+    rec = dict(head='5' * 40, vbranch='b580-v1', tip=TIP, dispatched=TIP)
+    if since is not None:
+        rec['dispatched_at'] = since
+    flow.set_premerge(580, rec)
+    cols = {HR: [pr(1, HR)], RD: [pr(580, RD), pr(581, RD)]}
+    c, out = stalled(monkeypatch, cols, {580: f'{flow.TIP_RUNNING} b580-v1 (CI is still running: "rs.yml")'})
+    c.f.tip_wait[580] = ('b580-v1', TIP)
+    c.f.g['tip_runs'] = lambda tip: runs if tip == TIP else pytest.fail(f'read of {tip}')
+    c.f.now = lambda: now
+    return c, cols, posts, out
+
+
+def test_tests_that_pass_by_the_time_of_the_notice_are_no_stall(monkeypatch):
+    """Class 1 (recheck right before the action): the pass read the tip tests as running; they
+    are green when the notice would go out. The fresh read wins: no notice."""
+    c, cols, posts, out = tip_waiting(monkeypatch, GREEN, since=9_000)
+    assert c.stall(cols) is None and posts == []
+    assert out[-1] == 'STALL_CHECK: #580: its tests on b580-v1 tttttttt pass now: no stall; the next pass moves it up'
+
+
+def test_tests_that_just_started_are_a_wait_not_a_stall(monkeypatch):
+    """Platform #813, 2026-12-07 12:33 PM ET: the tests on the -vN tip started 8 s before the
+    notice. Tests that run for less than TIP_CI_GRACE are a wait: no notice."""
+    c, cols, posts, out = tip_waiting(monkeypatch, RUNNING, since=10_000 - 8)
+    assert c.stall(cols) is None and posts == []
+    assert out[-1].startswith('STALL_CHECK: #580: its tests on b580-v1 tttttttt started 0 min ago and still run')
+
+
+def test_tests_that_run_past_the_grace_are_a_stall_that_names_the_tip(monkeypatch):
+    c, cols, posts, out = tip_waiting(monkeypatch, RUNNING, since=10_000 - A.TIP_CI_GRACE - 60)
+    text = c.stall(cols)
+    mins = (A.TIP_CI_GRACE + 60) // 60
+    assert text.endswith(f'#580 (the top Ready PR) blocks it: it is being updated onto main; its tests on '
+                         f'b580-v1 tttttttt (its update onto main, not the PR head) still run for {mins} min '
+                         '(CI is still running: "rs.yml").')
+    assert [p['text'] for p in posts] == [text]
+
+
+def test_a_record_with_no_start_time_is_told_from_the_fresh_read(monkeypatch):
+    """A record from before #260 has no dispatched_at: the notice goes out, from the fresh read."""
+    c, cols, posts, out = tip_waiting(monkeypatch, RUNNING, since=None)
+    assert 'not the PR head) still run (CI is still running: "rs.yml")' in c.stall(cols) and len(posts) == 1
+
+
+def test_tests_that_failed_by_the_time_of_the_notice_say_so(monkeypatch):
+    c, cols, posts, out = tip_waiting(monkeypatch, RED, since=9_000)
+    assert c.stall(cols).endswith('blocks it: its tests fail after the update onto main (b580-v1 tttttttt): '
+                                  '"rs.yml" failure on this head.')
+
+
+def test_a_newer_pre_merge_is_not_this_wait(monkeypatch):
+    """Class 1: another writer gave the PR a new tip after the pass read it: the fresh read of
+    the old tip does not decide; the reason of the pass stands."""
+    c, cols, posts, out = tip_waiting(monkeypatch, GREEN, since=9_000)
+    flow.set_premerge(580, dict(head='5' * 40, vbranch='b580-v2', tip='u' * 40))
+    assert 'its tests run on b580-v1' in c.stall(cols) and len(posts) == 1
+
+
+def test_the_tip_test_start_is_recorded_and_the_wait_is_known(world, ci):
+    """tip_tests records when the tests start (dispatched_at) and marks the PR as waiting for
+    them (tip_wait); a green tip ends the wait."""
+    w, s, h, origin = world
+    f, _ = make(world)
+    ci['install'](f)
+    p9 = card(9, RD, h['z'])
+    tip = f.premerge({HR: [card(1, HR, h['hr1'])], RD: [p9]}, s)[9]
+    assert flow.load_premerge()['9']['dispatched_at'] == 10_000 and f.tip_wait[9] == ('b9-v1', tip)
+    assert f.tip_ci_now(9) == dict(vn='b9-v1', tip=tip, since=10_000, why='CI is still running: "rs.yml"')
+    ci['runs'][tip] = GREEN
+    assert f.tip_ci_now(9)['why'] is None
+    f._tested = {}
+    assert f.tip_tests(p9, tip) is None and 9 not in f.tip_wait

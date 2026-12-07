@@ -61,6 +61,8 @@ STEP_TIMEOUT = int(os.environ.get('SWARM_CASCADE_STEP_TIMEOUT', '300'))  # one h
 EXIT_TIMEOUT = 124
 DEADLINE = None  # time.monotonic() deadline of this process (watchdog)
 CASCADE_LOG = Path(os.environ.get('SWARM_CASCADE_LOG', str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'cascade.log')))
+# tangentswarm #260: tests on a -vN tip that run for less than this are a wait, not a stall
+TIP_CI_GRACE = int(os.environ.get('SWARM_STALL_CI_GRACE', '1800'))
 MAX_PASSES = int(os.environ.get('SWARM_CASCADE_MAX_PASSES', '10'))  # cascade passes per lock hold
 RERUN = Path(os.environ.get('SWARM_CASCADE_RERUN', str(gatelock.LOCK.with_name('swarm-serial.rerun'))))
 REDEPLOY_LATE = int(os.environ.get('SWARM_REDEPLOY_LATE', '600'))  # lag warning only after this (Michal 2026-11-15)
@@ -1042,6 +1044,9 @@ class Cascade(Advance):
             return None
         n = top['number']
         why = self.f.blocked.get(n) or 'it is not merge-ready yet (see the cascade log)'
+        why = self.tip_stall(n, why)
+        if why is None:
+            return None
         text = (f"The flow into Staging is stalled: Staging has {len(st)} of {FLOOR}"
                 + (f", {len(flying)} on the way" if flying else '') + '. '
                 + f"#{n} (the top Ready PR) blocks it: {why}.")
@@ -1051,6 +1056,34 @@ class Cascade(Advance):
             return text
         self.out(f"STALL_NOTICE: {text} ({stall.notify(text, key, pr=n)})")
         return text
+
+    def tip_stall(self, n, why):
+        """tangentswarm #260 (platform #813 and #736, 2026-12-07 12:33 and 12:38 PM ET): the
+        notice said "CI is still running" 8 s after the tests on the -vN tip started, from the
+        reason read earlier in the pass, while the PR head's own CI was green. When top Ready PR
+        n only waits for its tip tests, read them again now (Flow.tip_ci_now). Returns None
+        (no notice) when they pass now, or when they still run and started less than
+        TIP_CI_GRACE s ago: tests that run are a wait, not a stall. Else the reason for the
+        notice, from the fresh read; it names the -vN tip, so it is not read as the PR head."""
+        w = self.f.tip_ci_now(n)
+        if w is None:
+            return why
+        tip = f"{w['vn']} {w['tip'][:8]}"
+        if w['why'] is None:
+            self.out(f"STALL_CHECK: #{n}: its tests on {tip} pass now: no stall; the next pass moves it up")
+            return None
+        if not w['why'].startswith(CI_RUNNING):
+            if w['why'].startswith('CI is not green: '):
+                return f"its tests fail after the update onto main ({tip}): {w['why'][len('CI is not green: '):]}"
+            return w['why']
+        age = None if w['since'] is None else max(0, self.f.now() - float(w['since']))
+        if age is not None and age < TIP_CI_GRACE:
+            self.out(f"STALL_CHECK: #{n}: its tests on {tip} started {int(age // 60)} min ago and still run "
+                     f"({w['why']}): a wait, not a stall")
+            return None
+        ran = f" for {int(age // 60)} min" if age is not None else ''
+        return (f"it is being updated onto main; its tests on {tip} (its update onto main, not the PR head) "
+                f"still run{ran} ({w['why']})")
 
     def columns(self):
         """Flow.columns, and keep the PRs for the park and signal steps."""
