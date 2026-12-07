@@ -309,7 +309,7 @@ def test_a_failed_merge_command_is_an_exception():
 
 def test_not_a_project_6_repo_or_not_a_full_sha_does_nothing():
     w = World([full()])
-    assert 'not a Project 6 repo' in w.run(repo='tangentcode/platform')['why']
+    assert 'not on a board that runs the swarm flow' in w.run(repo='tangentcode/platform')['why']
     assert 'full head sha' in w.run(head='abc')['why']
     assert w.gh == [] and w.posts == []
 
@@ -680,3 +680,18 @@ def test_a_failed_merged_step_does_not_stop_the_project_6_cleanup(broken):
         ex.run(a)
     assert any(e.startswith('merged #90') and f'{broken} down' in e for e in ex.errors)
     assert ran == [(TS, 90, HEAD, 'merged')]
+
+
+def test_an_issue_that_rest_shows_closed_is_not_closed_again():
+    """tangentswarm #259: the GraphQL snapshot said OPEN, but "Fixes" closed it on the merge."""
+    w = World([full()])
+    sh = w.sh
+
+    def rest(argv):
+        if argv[:2] == ['gh', 'api'] and argv[2].endswith('/issues/89'):
+            w.gh.append(argv)
+            return 'closed\n'
+        return sh(argv)
+    r = w.run(sh=rest)
+    assert r['merged'] is True and w.moves() == ['ITEM90', 'ITEM89']
+    assert not any(a[:3] == ['gh', 'issue', 'close'] for a in w.gh)

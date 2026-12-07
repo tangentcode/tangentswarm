@@ -28,6 +28,10 @@ reported once more, as a missed answer. A card that leaves the watched columns i
 A board whose read fails keeps its old keys. The keys are marked only after a delivered
 POST (to either URL), so a failed POST is tried again on the next run.
 
+On a board with flow = "manager" (tangentswarm #220) an untagged issue in Triage waits for the
+board's manager bot, not for Michal: it is not reported. A human-review issue in Triage waits
+for Michal and is reported.
+
 The watchdog thread of swarm-promoted runs it at startup and then every EVERY s
 (SWARM_SITTING_EVERY, default 3600).
 
@@ -59,7 +63,7 @@ ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){proj
  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt}}
   content{__typename
-   ...on Issue{number title state url repository{nameWithOwner} %(c)s}
+   ...on Issue{number title state url repository{nameWithOwner} labels(first:15){nodes{name}} %(c)s}
    ...on PullRequest{number title state url repository{nameWithOwner} %(c)s
     closingIssuesReferences(first:5){nodes{number repository{nameWithOwner} %(c)s}}}}}}}}}""" % {'c': _COMMENTS}
 
@@ -81,14 +85,14 @@ def is_answer(c, since):
             and not ours(c.get('body')) and not worker_status(c.get('body')))
 
 
-def cards_from_board(gql, b, org='tangentcode'):
+def cards_from_board(gql, b, org=None):
     """[{board, repo, number, title, url, col, since, comments}] of the open issues and PRs of
     board b's repos in WATCH_COLS. since: when the card entered its column (epoch s).
     comments: the card's own comments, and for a PR also those of the issues it closes in
     its repo. A card with no Status time is skipped."""
     out, cursor = [], None
     while True:
-        d = gql(ITEMS_Q, org=org, n=b.number, c=cursor)
+        d = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)
         items = d['organization']['projectV2']['items']
         for it in items['nodes']:
             c = it.get('content') or {}
@@ -98,6 +102,10 @@ def cards_from_board(gql, b, org='tangentcode'):
             if (c.get('__typename') not in ('Issue', 'PullRequest') or c.get('state') != 'OPEN'
                     or repo not in b.repos or col not in WATCH_COLS):
                 continue
+            if b.manager and col == board.TRIAGE and c.get('__typename') == 'Issue' \
+                    and not board.item_human_review({'labels': [l.get('name') for l in
+                                                                (c.get('labels') or {}).get('nodes') or []]}):
+                continue  # tangentswarm #220: the board manager approves an untagged Triage issue, not Michal
             since = ts(st.get('updatedAt'))
             if since is None:
                 continue

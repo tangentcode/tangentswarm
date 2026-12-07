@@ -1019,6 +1019,21 @@ swarm-agents report --days 30    # per agent: PRs started, merged, Codex rounds 
                                  # Review, abandoned, reworked
 ```
 
+### Cloud worker model: model:<name> (tangentswarm #256)
+
+A label on the issue picks the model of its Cursor cloud worker, in the same form as the agent
+labels above: `model:<name>`, for example `model:grok-4.7`. With no model label, the launch uses
+`SWARM_CURSOR_MODEL` (or Cursor's default when that is not set). The label only changes a cloud
+launch; a local worker ignores it. `cursor_workers.start` reads the issue's labels again just
+before the launch, so a label changed since the last try counts, and no restart is needed. The
+name must be one that the Cursor API lists (`GET /v0/models`); case is ignored, and the API's
+spelling is sent. When the name is not listed, the label has no name, or the issue has two model
+labels, nothing launches (never on the default instead): the PR card goes to Needs Input with a
+plain-English question that lists the models Cursor knows. The unstarted record stays, so the
+start retry launches once the label is fixed; then move the card back to In Progress. The same
+question is asked once. A failed read of the labels or of the model list launches nothing, and
+the start is retried.
+
 ### Where finished work goes: the human-review label (tangentswarm #210)
 
 Michal decided this on 2026-12-05. After the Staging step, the `human-review` label alone
@@ -1151,6 +1166,14 @@ the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
   to the URL in `~/.config/tangentswarm/stall-url` (`SWARM_STALL_URL_FILE`; optional bearer
   key in `stall-key`, `SWARM_STALL_KEY_FILE`). With no URL, swarmbot is woken instead. It is
   sent once per stall; a full Staging resets it.
+- **Checks that GitHub could not start** (tangentswarm #163). When the newest run of a
+  workflow on a PR's head ended in `startup_failure`, no test ran: the cause is usually a
+  broken workflow file, an Actions spending or minutes limit, or a GitHub outage, and a
+  worker cannot fix it. Such a head is never "CI green": the MinBot check fails it, and
+  swarm-webhook gives no worker relay. Michal gets one plain-English notice (the PR, since
+  when, the run link) per repo, PR and head, through the stall notice's URL (or a swarmbot
+  wake). It is marked as sent only after a delivered POST. Every cascade pass checks such a
+  PR again, so a re-run that starts lets it move on.
 
 There is no parking (tangentswarm #101, Michal 2026-11-17: this replaces the Nov 15 rule
 never to move a card into a column with no worker). A conflicting PR out of Ready (the
@@ -1295,6 +1318,19 @@ or is reviewing, and a head with a pending ask younger than `SWARM_CODEX_ASK_WAI
 It asks again only after a Codex "Something went wrong" reply or that timeout. A re-ask is
 a `codex-retry` row in the events DB, not a new round.
 
+A rebase or a merge of main gives a new head but often the same change (tangentswarm #162,
+`tangentswarm.codexcarry`). Before a first ask for a head, `ask()` takes the last head that
+was asked or carried. When Codex is clean on that head, no Codex thread is open, and the
+PR's patch is the same on both heads, it posts no `@codex review`. It posts a marker comment
+(`<!-- swarm-codex-carry ... -->`) and logs a `codex-carry` row "skipped: same patch". The
+patch is GitHub's compare of each head against its merge-base with the base branch: the
+file names and the added, removed and context lines, without the hunk line numbers. A
+conflict fix in the PR's lines, a change of main next to them, or a patch GitHub does not
+give in full gets a Codex review. The Codex readers (`advance.codex_decision`,
+`tick.codex_status`, `p6merge`, the watchdog) take the marker as clean only from the swarm,
+and only when Codex is clean on its "from" head in the same read. Codex findings on the head
+still win. When a read does not show the marker, the ask comes as a retry after the wait.
+
 MethBot gets POSTs only for the Project 6 repos (`tangentcode/tangentswarm`,
 `tangentcode/methodology`; tangentswarm #19, #89): one POST to the URL in
 `~/.config/tangentswarm/methbot-alert-url` with the bearer key in `methbot-alert-key`.
@@ -1314,6 +1350,19 @@ tells swarmbot that a tangentswarm deploy is needed (only a note), and sends Met
 `pull` POST with the next Project 6 Backlog issues for about 4 live workers, in pick order.
 A check that fails sends one `exception` POST with the reasons, once per PR and head, and
 there is no merge. Each POST is also a `methbot-<kind>` row in the events DB.
+
+The worker cap (tangentswarm #285, `tangentswarm.p6cap`) holds on every start of a Project 6
+worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 4) is its one source. Under
+one lock, held across the check and the start:
+
+- a launch (`P6Launcher.run`: the pull, the idle sweep, `swarm-p6-launch` and any spool
+  `p6launch` request) at the cap makes nothing. It goes to the held queue
+  (`p6launch-held.json`), and swarm-promoted queues it again when a slot is free. The held
+  queue drains in the shared pick order (`board.pick_key`: fast-track first), with the hold
+  time only as the tiebreak (tangentswarm #311). The labels and milestone are read again just
+  before the order is used. A held launch counts as in flight for the pull.
+- a resume of a parked Project 6 worker at the cap is held, and the held wakes retry it.
+- `start_agent` (swarm-mcp, `swarm -c start-agent`) in a Project 6 repo at the cap is refused.
 
 ```sh
 swarm-watch --panes              # the latest capture class of every pane

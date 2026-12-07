@@ -173,10 +173,12 @@ def accept(state, pr, window, message=None, question=None, agent=None, principal
         log(f"{rep['state']} not queued", rep['pr'], rep['window'], error=f'{type(e).__name__}: {str(e)[:300]}')
         return dict(ok=False, state=rep['state'], pr=rep['pr'], event=row,
                     error=f'the report was logged but its action was not queued: {type(e).__name__}: {e}')
+    stop = ('; run nothing after this report: no background task, polling loop or watcher may be left '
+            '(stop any you started first), or the close cannot /exit')  # tangentswarm #307
     nxt = {'done': 'end your turn now: once you are idle the swarm hands off the PR and closes this Claude '
-                   'with /exit (the window stays)',
+                   'with /exit (the window stays)' + stop,
            'needs-input': 'end your turn now: the question goes on the ticket, the card moves to Needs Input, '
-                          'and this Claude is closed until Michal answers; the answer resumes you',
+                          'and this Claude is closed until Michal answers; the answer resumes you' + stop,
            'blocked': 'the blocker goes on the ticket and the card moves to Needs Input; wait for a reply'}
     return dict(ok=True, state=rep['state'], pr=rep['pr'], event=row, queued=q.get('queued'), next=nxt[rep['state']])
 
@@ -411,7 +413,7 @@ class Reporter:
                              f"session {(c.get('session') or '?')[:8]} kept for swarm-revive")
                     return True
                 if not busy(why) or self.clock() >= end:
-                    self.say(f"#{n}: the Claude was not closed: {why}")
+                    self.say(not_closed(n, why))
                     return False
             elif self.clock() >= end:
                 self.say(f"#{n}: the Claude stayed busy for {self.close_wait}s: not closed")
@@ -419,9 +421,31 @@ class Reporter:
             self.sleep(POLL)
 
 
+BG_TASKS = 'background tasks still listed'
+
+
+def still_running(screen):
+    """tangentswarm #307: why /exit must wait, or None. /exit while Claude lists a background
+    task stops on its 'Background work is running' menu, and the worker sits there. So the close
+    waits until the footer lists none (busy() retries this), and never sends /exit before."""
+    from .agents import background_tasks
+    bg = background_tasks(screen)
+    return f"{BG_TASKS} ({bg})" if bg else None
+
+
 def busy(why):
     """True for a park refusal that only means "not idle yet" (try again)."""
-    return any(w in (why or '') for w in ('busy', 'prompt is not empty', 'screen changed', 'not idle'))
+    return any(w in (why or '') for w in ('busy', 'prompt is not empty', 'screen changed', 'not idle', BG_TASKS))
+
+
+def not_closed(n, why):
+    """The line for a close that gave up. Background tasks at report time are a worker bug
+    (Michal 2026-12-07: nothing may run after the report), so that line says so plainly."""
+    if BG_TASKS in (why or ''):
+        return (f"#{n}: WORKER BUG: the Claude was not closed: {why} after its report; nothing may run "
+                "after a report, so /exit was not sent (it would stop on Claude's exit menu). Stop the "
+                "task in the worker's pane, then close it")
+    return f"#{n}: the Claude was not closed: {why}"
 
 
 def exit_idle(c, out, wait=30.0, sleep=time.sleep):
@@ -439,6 +463,9 @@ def exit_idle(c, out, wait=30.0, sleep=time.sleep):
         return "busy (shows 'esc to interrupt')"
     if not blank:
         return 'prompt is not empty'
+    bg = still_running(screen)
+    if bg:
+        return bg
     try:
         host.tell(c['pane'], '/exit')
     except Exception as e:
@@ -446,6 +473,8 @@ def exit_idle(c, out, wait=30.0, sleep=time.sleep):
     end = time.monotonic() + wait
     while time.monotonic() < end:
         if not host.pid_alive(apid):
+            from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
+            p6merge.request_pull(f"pane {c['pane']} exited (needs input)")
             return None
         sleep(1)
     return f"sent /exit but Claude pid {apid} is still running after {wait:.0f}s"

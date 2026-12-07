@@ -1,35 +1,127 @@
 // Tests for the Swarm status API client, the demo fixture and the source choice.
 import {describe, it, expect} from 'vitest'
-import {actionsFor, SwarmClient} from './swarm-api.mjs'
+import {actionsFor, adaptLease, SwarmClient} from './swarm-api.mjs'
+import {emptyPanelState, layoutBoard} from './petri-layout.mjs'
 import {FixtureSwarm, fixtureSnapshot} from './swarm-fixture.mjs'
 import {pickSource} from './swarm-source.mjs'
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), {status, headers: {'Content-Type': 'application/json'}})
 
-describe('SwarmClient', () => {
-  it('reads places, transitions, events and lease under /api/ only', async () => {
-    const s = fixtureSnapshot(), seen: string[] = []
-    const c = new SwarmClient(async (url) => {
-      seen.push(url)
-      const part = url.split('/').pop()
-      return json(part === 'places' ? {places: s.places, cards: s.cards}
-        : part === 'transitions' ? s.transitions : part === 'events' ? s.events : s.lease)})
-    expect(await c.load()).toEqual(s)
-    expect(seen.sort()).toEqual(['places', 'transitions', 'events', 'lease'].sort().map(p => `/api/swarms/main/${p}`))
-    for (const u of seen) expect(u).not.toMatch(/\/(login|token|authorize|register|revoke|\.well-known)\b/)})
+// Bodies in the shape swarm-api (tangentswarm/status_api.py) answers with.
+const R = 'tangentcode/tangentswarm', O = 'tangentcode/other'
+const apiCard = (repo: string, number: number, col: string, kind = 'pr') => ({number, repo, kind, title: `t${number}`, item: `I${number}`,
+  col, draft: false, head: 'abc', labels: [], own_labels: [], closes: [], due: null, milestone: null, ft: false,
+  url: `https://github.com/${repo}/${kind === 'pr' ? 'pull' : 'issues'}/${number}`})
+const API = {
+  swarms: {swarms: [{board: 6, repos: [R], staging: true, path: '/api/swarms/6'}, {board: 7, repos: [O], staging: false, path: '/api/swarms/7'}]},
+  places: {board: 6, at: 1, active_fast_track: false, places: [
+    {key: 'Triage', name: 'Triage', count: 1, cards: [apiCard(R, 11, 'Triage', 'issue')]},
+    {key: 'In Progress', name: 'In Progress', count: 2, cards: [apiCard(R, 12, 'In Progress'), apiCard(O, 12, 'In Progress')]},
+    {key: 'Needs Input', name: 'Needs Input', count: 0, cards: []},
+    {key: 'Pending', name: 'Staging', count: 0, cards: []},
+    {key: 'Ready', name: 'Ready', count: 0, cards: []},
+    {key: 'Done', name: 'Done', count: 0, cards: []}]},
+  transitions: {board: 6, limits: {Pending: {target: 2, min: 2, max: 3}}, transitions: [
+    {name: 'new issue', from: ['(none)'], to: 'Triage', by: 'swarm-webhook', rule: 'a new issue gets its card in Triage', human: false, action: null},
+    {name: 'triage: approve', from: ['Triage'], to: 'In Progress', by: 'human', rule: 'approve', human: true, action: 'POST ...'},
+    {name: 'needs input', from: ['In Progress'], to: 'Needs Input', by: 'agent-report', rule: 'asks', human: false, action: null},
+    {name: 'answer', from: ['Needs Input'], to: 'In Progress', by: 'human', rule: 'answers', human: true, action: 'POST ...'},
+    {name: 'pull', from: ['In Progress'], to: 'Pending', by: 'swarm-flow', rule: 'pull', human: false, action: null},
+    {name: 'to Ready', from: ['Pending'], to: 'Ready', by: 'swarm-promoted', rule: 'gated', human: false, action: null},
+    {name: 'merged', from: ['Ready'], to: 'Done', by: 'owner bot', rule: 'merge', human: false, action: null},
+    {name: 'closed', from: ['(any)'], to: 'Canceled', by: 'swarm-webhook', rule: 'closed', human: false, action: null}]},
+  events: {next: 3, events: [
+    {id: 1, stage: 'event', source: 'github', event: 'pull_request', action: 'opened', delivery: 'd1', repo: R, pr: 12,
+      sender: 'bob', actor: null, received: 1, received_at: '2026-12-07T10:00:00-05:00', reason: null, error: null,
+      state: 'handled', why: null, done: [], notes: [], decisions: []},
+    {id: 2, stage: 'received', source: 'github', event: 'issue_comment', action: null, delivery: 'd2', repo: O, pr: 12,
+      sender: 'amy', actor: null, received: 2, received_at: '2026-12-07T10:01:00-05:00', reason: null, error: null,
+      state: 'unhandled', why: 'received, but no handled row', done: [], notes: [], decisions: []},
+    {id: 3, stage: 'received', source: 'github', event: 'push', action: null, delivery: 'd3', repo: R, pr: null,
+      sender: null, actor: null, received: 3, received_at: '2026-12-07T10:02:00-05:00', reason: 'bad signature', error: null,
+      state: 'dropped', why: 'bad signature', done: [], notes: [], decisions: []}]},
+  lease: {coordinator: {holder: null, kind: null, expires_at: null, handoff_to: null, status: 'none', note: 'planned'},
+    serial_lock: {holder: null, queued: []}}}
 
-  it('posts a human action as JSON and throws on a refusal', async () => {
+const apiFetch = (seen: string[] = [], api: any = API) => async (url: string) => {
+  seen.push(url)
+  if (url === '/api/swarms') return json(api.swarms)
+  const m = url.match(/^\/api\/swarms\/(\d+)\/(\w+)$/)
+  return m ? json(api[m[2]]) : json({error: 'not found'}, 404)}
+
+describe('SwarmClient', () => {
+  it('takes the numeric board ID from GET /api/swarms, never "main", and reads only under /api/', async () => {
+    const seen: string[] = []
+    await new SwarmClient(apiFetch(seen)).load()
+    expect(seen[0]).toBe('/api/swarms')
+    expect(seen.slice(1).sort()).toEqual(['events', 'lease', 'places', 'transitions'].map(p => `/api/swarms/6/${p}`))
+    for (const u of seen) expect(u).not.toMatch(/main|\/(login|token|authorize|register|revoke|\.well-known)\b/)})
+
+  it('reads the board it is asked for, and fails when no swarm runs it', async () => {
+    const seen: string[] = []
+    await new SwarmClient(apiFetch(seen), '/api', 7).load()
+    expect(seen.slice(1).every(u => u.startsWith('/api/swarms/7/'))).toBe(true)
+    await expect(new SwarmClient(apiFetch(), '/api', 9).load()).rejects.toThrow(/no swarm runs board 9/)
+    await expect(new SwarmClient(apiFetch([], {...API, swarms: {swarms: []}})).load()).rejects.toThrow(/no swarm board/)})
+
+  it('tries the board lookup again after it failed, and then keeps it', async () => {
+    let down = true
+    const seen: string[] = [], f = apiFetch(seen)
+    const c = new SwarmClient(async url => down && url === '/api/swarms' ? json({}, 502) : f(url))
+    await expect(c.load()).rejects.toThrow(/swarms: 502/)
+    down = false
+    await c.load(); await c.load()
+    expect(seen.filter(u => u === '/api/swarms')).toHaveLength(1)})
+
+  it('turns the swarm-api envelopes into a snapshot the board can draw', async () => {
+    const s = await new SwarmClient(apiFetch()).load()
+    expect(s.places.map(p => [p.id, p.name, p.limit])).toEqual([['Triage', 'Triage', undefined], ['In Progress', 'In Progress', undefined],
+      ['Needs Input', 'Needs Input', undefined], ['Pending', 'Staging', 3], ['Ready', 'Ready', undefined], ['Done', 'Done', undefined]])
+    expect(s.cards.map(c => [c.id, c.place, c.number])).toEqual([[`${R}#11`, 'Triage', 11], [`${R}#12`, 'In Progress', 12], [`${O}#12`, 'In Progress', 12]])
+    expect(s.cards[0].url).toBe(`https://github.com/${R}/issues/11`)
+    const step = (n: string) => s.transitions.find(t => t.name === n)!
+    expect([step('new issue').from, step('new issue').to]).toEqual([[], ['Triage']])
+    expect([step('closed').from, step('closed').to]).toEqual([[], ['Canceled']])
+    expect([step('pull').from, step('pull').to, step('pull').human]).toEqual([['In Progress'], ['Pending'], false])
+    expect(step('answer').human).toBe(true)
+    expect(step('pull').doc).toBe('pull By: swarm-flow.')
+    expect(s.transitions.every(t => Array.isArray(t.from) && Array.isArray(t.to) && !t.actions)).toBe(true)
+    expect(s.events.map(e => [e.id, e.kind, e.handled, e.card])).toEqual([
+      ['1', 'pull_request.opened', true, `${R}#12`], ['2', 'issue_comment', false, `${O}#12`], ['3', 'push', true, undefined]])
+    expect(s.events[1].text).toBe(`${O}#12 issue_comment by amy (unhandled: received, but no handled row)`)
+    expect(s.events[0].at).toBe('2026-12-07T10:00:00-05:00')
+    expect(s.lease).toBeNull()
+    expect(() => layoutBoard(s, emptyPanelState())).not.toThrow()})
+
+  it('keeps the same PR number in two repos apart, in cards and in the event links', async () => {
+    const s = await new SwarmClient(apiFetch()).load()
+    const ip = s.cards.filter(c => c.place === 'In Progress').map(c => c.id)
+    expect(new Set(ip).size).toBe(2)
+    expect(s.events[0].card).not.toBe(s.events[1].card)})
+
+  it('shows a coordinator lease when one is held', () => {
+    expect(adaptLease({coordinator: {holder: 'swarmbot', kind: 'bot', expires_at: '2026-12-07T11:00:00Z'}}))
+      .toEqual({holder: 'swarmbot', kind: 'bot', expires: '2026-12-07T11:00:00Z'})
+    expect(adaptLease({coordinator: {holder: 'x', kind: 'odd'}})).toEqual({holder: 'x', kind: 'coordinator'})
+    expect(adaptLease({})).toBeNull()})
+
+  it('posts a human action as JSON to the numeric board and throws on a refusal', async () => {
     let got: any
+    const f = apiFetch()
     const c = new SwarmClient(async (url, init) => {
+      if (init?.method !== 'POST') return f(url)
       got = {url, method: init?.method, body: JSON.parse(String(init?.body))}
       return got.body.action === 'answer' ? new Response('no', {status: 409}) : new Response(null, {status: 204})})
     await c.act({action: 'close', card: 'c1'})
-    expect(got).toEqual({url: '/api/swarms/main/actions', method: 'POST', body: {action: 'close', card: 'c1'}})
+    expect(got).toEqual({url: '/api/swarms/6/actions', method: 'POST', body: {action: 'close', card: 'c1'}})
     await expect(c.act({action: 'answer', card: 'c1', answer: 'x'})).rejects.toThrow(/409 no/)})
 
-  it('fails the load when any read fails', async () => {
-    const c = new SwarmClient(async url => url.endsWith('events') ? json({}, 500) : json([]))
-    await expect(c.load()).rejects.toThrow(/events: 500/)})})
+  it('fails the load when any read fails, so the page falls back to the labelled demo data', async () => {
+    const f = apiFetch()
+    const c = new SwarmClient(async url => url.endsWith('events') ? json({}, 500) : f(url))
+    await expect(c.load()).rejects.toThrow(/events: 500/)
+    const r = await pickSource(c, () => new FixtureSwarm())
+    expect(r.source.live).toBe(false)})})
 
 describe('FixtureSwarm', () => {
   const at = () => '2026-11-14T15:00:00Z'

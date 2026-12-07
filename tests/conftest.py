@@ -45,6 +45,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     for var in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
         monkeypatch.delenv(var, raising=False)
+    from tangentswarm import p6cap  # the host sets SWARM_P6_LIVE_TARGET (10 on tcode since 2026-12-07); tests assume 4
+    monkeypatch.setattr(p6cap, 'LIVE_TARGET', 4)
     from tangentswarm import worktrees
     monkeypatch.setattr(worktrees, '_watch_startup',
                         lambda pane, agent, wait=None: {'state': 'unwatched', 'blocked': None})
@@ -74,6 +76,14 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(board, 'DRAFTED', drafted, raising=False)
     from tangentswarm import mergecleanup  # tangentswarm #118: never the real pending store
     monkeypatch.setattr(mergecleanup, 'STORE', tmp_path / 'merge-cleanup.json')
+    from tangentswarm import parking  # tangentswarm #219: never the real parked record or intents
+    monkeypatch.setattr(parking, 'RECORD', tmp_path / 'parked.tsv')
+    monkeypatch.setattr(parking, 'LEGACY', tmp_path / 'claude-parked.tsv')
+    monkeypatch.setattr(parking, 'INTENT', tmp_path / 'park-intent.json')
+    monkeypatch.setattr(parking, 'IDLE_STATE', tmp_path / 'park-idle.json')
+    monkeypatch.setattr(parking, 'EXCLUDE', tmp_path / 'park-exclude')
+    monkeypatch.setattr(parking, 'LOCKS', tmp_path / 'park-locks')
+    monkeypatch.setattr(parking, 'PENDING', tmp_path / 'park-pending.json')
     from tangentswarm import moves
     monkeypatch.setattr(moves, 'LOG', tmp_path / 'moves.log')
     monkeypatch.setattr(moves, 'SEEN', tmp_path / 'ready-seen.json')
@@ -131,6 +141,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv('SWARM_FLOW_LIVE', str(tmp_path / 'no-flow-live'))
     monkeypatch.setattr(_wh, 'INBOX', tmp_path / 'webhook-inbox')
     monkeypatch.setattr(_wh, 'SEEN', tmp_path / 'webhook-seen.json')
+    from tangentswarm import replayq  # tangentswarm #308: never the real pending-replay queue
+    monkeypatch.setattr(replayq, 'PENDING', tmp_path / 'webhook-pending')
     monkeypatch.setattr(_wh, 'WAKE_URL_FILE', tmp_path / 'wake-url')
     monkeypatch.setattr(_wh, 'WAKE_KEY_FILE', tmp_path / 'wake-key')
     promoted_woken = []  # tangentswarm #67: never a real SIGUSR1 to the live swarm-promoted in a test
@@ -147,6 +159,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(_events, 'MN_CONFIG', tmp_path / 'mn-workflow-config.json')  # absent: platform only
     monkeypatch.setattr(spool, 'SPOOL', tmp_path / 'spool')
     monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: [])  # no real GitHub read in a test
+    from tangentswarm import startupfail as _sf  # tangentswarm #163: no real workflow-run read in a test
+    monkeypatch.setattr(_sf, 'head_runs', lambda head, repo=None: [])
     from tangentswarm import gatechecks as _gc  # tangentswarm #154: head_check's own GraphQL read
 
     def _no_gql(q, **v):
@@ -184,6 +198,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(alerts, 'ALERT_URL_FILE', tmp_path / 'alert-url')
     monkeypatch.setattr(alerts, 'ALERT_KEY_FILE', tmp_path / 'alert-key')
     monkeypatch.setattr(panewatch, 'REPORT', tmp_path / 'panes.json')
+    # tangentswarm #285: the worker cap never reads the real tmux panes; a test sets its own count
+    from tangentswarm import p6cap
+    monkeypatch.setattr(p6cap, 'live_workers', lambda **kw: 0)
     # tangentswarm #209: pre-staging is off, its state is scratch, and never a real systemd-run
     from tangentswarm import prestaging
     monkeypatch.delenv('SWARM_PRESTAGING', raising=False)

@@ -3,7 +3,7 @@
 Platform #835 was opened as a draft, put on the board, and never got a pre-check or a ready
 mark. Platform #741 was bounced to In Progress for a conflict with main, and no worker took
 it. Nothing found either one. This sweep finds them with no AI tokens. On every swarm board
-(board.BOARDS), it picks:
+(board.BOARDS; never a board with flow = "manager", tangentswarm #220), it picks:
 
   draft        a draft PR, open more than IDLE_HOURS, with no review (no pre-check) and
                not marked ready
@@ -86,12 +86,12 @@ def _ts(s):
         return None
 
 
-def read_cards(gql, b, org='tangentcode'):
+def read_cards(gql, b, org=None):
     """The open PR cards of board b's repos: [{board, repo, n, col, draft, branch, head, url,
     created, updated, reviews, mergeable, labels, issues: [(number, title)]}]."""
     out, cursor = [], None
     while True:
-        items = gql(ITEMS_Q, org=org, n=b.number, c=cursor)['organization']['projectV2']['items']
+        items = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)['organization']['projectV2']['items']  # #220
         for it in items['nodes']:
             c = it.get('content') or {}
             repo = (c.get('repository') or {}).get('nameWithOwner')
@@ -117,9 +117,9 @@ def _name(repo):
 
 
 def window_code(repo):
-    """The tmux window code of a repo's workers: mn-<PR>-..., swarm-<PR>-..., meth-<PR>-..."""
-    from .p6launch import WINDOW_CODE
-    return WINDOW_CODE.get(repo, 'mn')
+    """The tmux window code of a repo's workers: mn-<PR>-..., swarm-<PR>-..., meth-<PR>-...
+    (tangentswarm #220: the board's window_code; 'mn' for a repo on no board)."""
+    return board.window_code(repo) or 'mn'
 
 
 def pick(cards, live, parked, waiting, now, idle=None):
@@ -159,8 +159,8 @@ def original_brief(c):
 
 
 def brief_text(c, rule, why, original=None):
-    from .p6launch import CHECKS
-    checks = CHECKS.get(c['repo'], "the repo's checks, as the original brief names them")
+    b = board.for_repo(c['repo'])  # tangentswarm #220: the board's checks key
+    checks = (b.checks.get(c['repo']) if b else None) or "the repo's checks, as the original brief names them"
     issue = ', '.join(f"#{i}" for i, _ in c['issues']) or 'none linked'
     first = (f"Read the original brief first: {original}. Its rules still hold."
              if original else "No launch brief was found: the PR body and the issue it closes are the spec.")
@@ -200,7 +200,7 @@ def start(c, path, start_later=None, p6queue=None):
         if not (start_later or slots.start_later)(c['n'], c['branch'], str(path)):
             return False, 'no branch: no worker start'
         return True, f"unstarted record with brief {path}: the cascade's start retry starts it"
-    if c['repo'] in p6launch.REPOS:
+    if board.is_flow_repo(c['repo']):  # tangentswarm #220: a board that runs the swarm flow
         if not c['issues']:
             return False, 'it closes no issue in its repo, so p6launch cannot start it: start it by hand'
         n, title = c['issues'][0]
@@ -316,6 +316,8 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
         return None
     cards, read_repos = [], set()
     for b in board.BOARDS if boards is None else boards:
+        if b.manager:  # tangentswarm #220: a manager bot runs its own workers; none are swarm workers
+            continue
         try:
             cards += read_cards(gql, b)
             read_repos |= set(b.repos)

@@ -138,6 +138,8 @@ def drop_pull(n):
 
 
 HELD = STATE.with_name('held.json')  # retired (tangentswarm #101): clear_held deletes it
+# tangentswarm #260: the start of tip_tests' reason while the tip tests run (a wait, not a failure)
+TIP_RUNNING = 'it is being updated onto main; its tests run on'
 PREMERGE_STATE = STATE.with_name('premerge.json')  # {PR: {head, base, vbranch, tip|seed, status, relayed}}
 
 
@@ -527,8 +529,13 @@ STUCK = 'STUCK_WORKER:'  # give_worker's note for a stuck worker (tangentswarm #
 
 
 def no_worker(said):
-    """True when give_worker failed because the PR has no worktree or window to resume."""
+    """True when give_worker failed because the PR has no worktree or window to resume. A
+    rate-limit error is never "no worker" (tangentswarm #259): the PR may exist, so no worker
+    start is queued for it."""
     s = said or ''
+    from . import gqlmeter
+    if gqlmeter.is_rate_limit(s) or 'RateLimited' in s:
+        return False
     return any(w in s for w in ('no surviving worktree', 'not in the registry', 'is gone'))
 
 
@@ -677,6 +684,7 @@ class Flow:
         self.blocked = {}  # {n: why}: why Ready PR n cannot move up now (tangentswarm #146: the stall notice)
         self.stuck = set()  # PRs this Flow moved to In Progress for a stuck worker (tangentswarm #207)
         self._tested = {}  # {(n, tip): why or None}: the tip tests, once per pass
+        self.tip_wait = {}  # {n: (vn, tip)}: Ready PR n only waits for its tip tests to end (tangentswarm #260)
         self.smoke = None  # tangentswarm #209: the pre-staging smoke test (default prestaging.Smoke())
         self.vn_cols = (board.READY,)  # the columns whose preview-branch conflict goes to the worker (vn_worker)
         from .conflictmap import ConflictMap
@@ -1292,7 +1300,45 @@ class Flow:
         self._tested[(n, tip)] = why
         if why and n not in self.stuck:  # tangentswarm #207: it left Ready, it blocks nothing
             self.blocked[n] = why
+        if why and why.startswith(TIP_RUNNING) and n not in self.stuck:
+            self.tip_wait[n] = (rec.get('vbranch'), tip)
+        else:
+            self.tip_wait.pop(n, None)
         return why
+
+    def tip_ci_now(self, n):
+        """tangentswarm #260 (platform #813 and #736, 2026-12-07): the stall notice said "CI is
+        still running" from the reason read earlier in the pass, 8 s after the tip tests started.
+        Right before a notice, read the tip tests of Ready PR n again. None when n does not only
+        wait for its tip tests. Else dict(vn, tip, since, why): since is when the tests started
+        (None for a record from before #260), why is None when they pass now, else the fresh
+        reason (a CI_RUNNING text while a job still runs)."""
+        w = self.tip_wait.get(n)
+        if not w:
+            return None
+        vn, tip = w
+        rec = load_premerge().get(str(n)) or {}
+        if rec.get('tip') != tip:  # a newer pre-merge wrote the record: not this wait
+            return None
+        since = rec.get('dispatched_at') if rec.get('dispatched') == tip else None
+        if rec.get('tested') == tip:
+            return dict(vn=vn, tip=tip, since=since, why=None)
+        try:
+            why = self._tip_ci(tip)
+        except Exception as e:
+            why = f"its tests on {vn} cannot be read: {type(e).__name__}: {str(e)[:120]}"
+        return dict(vn=vn, tip=tip, since=since, why=why)
+
+    def _tip_ci(self, tip):
+        """The CI reason of the PREMERGE_TESTS runs on tip (None when all are green). It raises
+        when the runs cannot be read."""
+        from .advance import ci_problem
+        runs = self.g.get('tip_runs', tip_runs)(tip)
+        runs = [r for r in runs or () if r.get('name') in PREMERGE_TESTS]
+        missing = [wf for wf in PREMERGE_TESTS if wf not in {r.get('name') for r in runs}]
+        if missing:  # Codex on PR #147: every workflow must report, not a green subset
+            return f"CI is still running: {', '.join(missing)} not reported yet"
+        return ci_problem(runs)
 
     def _tip_tests(self, p, tip, rec):
         n, vn = p['number'], rec.get('vbranch')
@@ -1311,20 +1357,14 @@ class Flow:
             if errs:
                 self.note(f"#{n}: the tests on {vn} did not start: {'; '.join(errs)}; the next pass tries again")
                 return f"it is updated onto main ({vn}), but its tests did not start: {errs[0]}"
-            set_premerge(n, dict(rec, dispatched=tip), only_if=lambda old: (old or {}).get('tip') == tip)
+            set_premerge(n, dict(rec, dispatched=tip, dispatched_at=self.now()),
+                         only_if=lambda old: (old or {}).get('tip') == tip)
             self.change(f"#{n} tests started on {vn} {tip[:8]} ({', '.join(PREMERGE_TESTS)})")
-            return f"it is being updated onto main; its tests run on {vn}"
+            return f"{TIP_RUNNING} {vn}"
         try:
-            runs = self.g.get('tip_runs', tip_runs)(tip)
+            why = self._tip_ci(tip)
         except Exception as e:
             return f"its tests on {vn} cannot be read: {type(e).__name__}: {str(e)[:120]}"
-        from .advance import ci_problem
-        runs = [r for r in runs or () if r.get('name') in PREMERGE_TESTS]
-        missing = [wf for wf in PREMERGE_TESTS if wf not in {r.get('name') for r in runs}]
-        if missing:  # Codex on PR #147: every workflow must report, not a green subset
-            why = f"CI is still running: {', '.join(missing)} not reported yet"
-        else:
-            why = ci_problem(runs)
         if why is None:
             if not self.dry:
                 set_premerge(n, dict(rec, tested=tip), only_if=lambda old: (old or {}).get('tip') == tip)
@@ -1336,7 +1376,7 @@ class Flow:
             why = f"its tests fail after the update onto main ({vn}): {why[len('CI is not green: '):]}"
             self.fix_in_place(p, 'tests', why, token=tip)
             return why
-        return f"it is being updated onto main; its tests run on {vn} ({why})"
+        return f"{TIP_RUNNING} {vn} ({why})"
 
     def fixed_head(self, p):
         """tangentswarm #146: Ready PR p is fixed in place and has a new head. None when it may

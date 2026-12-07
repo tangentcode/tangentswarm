@@ -4,7 +4,8 @@ of Project 6 (tangentswarm #19).
 
 MethBot (Michal 2026-11-16: "The webhook should only receive those two specific things")
 gets one POST to the URL in ALERT_URL_FILE (with an optional bearer key in ALERT_KEY_FILE)
-for these events, and only for the Project 6 repos (METHBOT_REPOS):
+for these events, and only for the repos of a board that has an owner bot (owner_bot below,
+tangentswarm #220: each board's own bot; MethBot is the default of a "swarm" flow board):
   needs-input  a worker asks a question through the worker MCP needs_input tool
   exception    a done report or MERGE-READY comment that the swarm could not merge, with the
                reasons (tangentswarm #89: the merge itself has no AI; once per PR and head,
@@ -32,7 +33,6 @@ STATE = Path(os.environ.get('SWARM_WATCH_STATE', str(HOME / '.local' / 'state' /
 INCIDENT_REPO = 'tangentcode/methodology'
 INCIDENT_PROJECT = '6'
 INCIDENTS_PER_HOUR = int(os.environ.get('SWARM_INCIDENTS_PER_HOUR', '6'))
-METHBOT_REPOS = ('tangentcode/tangentswarm', 'tangentcode/methodology')  # Project 6
 METHBOT_KINDS = ('done', 'needs-input', 'exception', 'pull')
 
 
@@ -98,6 +98,37 @@ def et_stamp(t, fmt=None):
         return time.strftime(fmt or '%Y-%m-%dT%H:%M:%S', time.localtime(t))
 
 
+def owner_bot(repo):
+    """The owner bot of repo's board (tangentswarm #220), or None: {name, url_file, key_file}
+    with the files as Paths, read at call time. A board's owner_bot key wins; a board with no
+    such key that runs the swarm flow (Board.swarm_flow: Project 6) wakes MethBot at
+    ALERT_URL_FILE and ALERT_KEY_FILE ('default': True); any other board has no bot."""
+    from . import board
+    b = board.for_repo(repo) if repo else None
+    if b is None:
+        return None
+    if b.owner_bot:
+        bot = b.owner_bot
+        return {'name': bot.get('name') or f"the board {b.number} owner bot", 'board': b.number,
+                'url_file': Path(os.path.expanduser(str(bot['url_file']))),
+                'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
+                'default': False}
+    if b.swarm_flow:
+        return {'name': 'MethBot', 'board': b.number, 'url_file': ALERT_URL_FILE, 'key_file': ALERT_KEY_FILE,
+                'default': True}
+    return None
+
+
+def bot_post(payload, bot):
+    """The POST to bot's URL with its bearer key (owner_bot). MethBot's goes through
+    methbot_post. True on a 2xx; False with no URL or after the last failed try."""
+    if bot.get('default'):
+        return methbot_post(payload)
+    from . import webhook
+    return webhook.post_wake(payload, url_file=bot['url_file'], key_file=bot.get('key_file') or Path('/nonexistent'),
+                             background=False)
+
+
 def methbot_post(payload):
     """The real POST to MethBot's URL with its bearer key: synchronous, with webhook.post_wake's
     retries. A worker MCP report runs in a short-lived spool serve process, so a POST in a
@@ -109,7 +140,8 @@ def methbot_post(payload):
 
 def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, now=time.time, reason=None,
                  key=''):
-    """Wake MethBot for one of its events (tangentswarm #19, #89), only for a Project 6 repo.
+    """Wake the owner bot of repo's board (owner_bot: MethBot on Project 6) for one of its
+    events (tangentswarm #19, #89, #220), only for a repo whose board has one.
     kind 'done' needs the full head sha and is sent once per repo, PR and head; kind
     'needs-input' needs the question and is sent once per repo, PR and question; kinds
     'exception' and 'pull' need the full head sha and the reason text, and are sent once per
@@ -119,8 +151,9 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
     PR #71). post answers False for a failed POST (anything else is delivered)."""
     if kind not in METHBOT_KINDS:
         return f"not a MethBot event: {kind!r}"
-    if repo not in METHBOT_REPOS:
-        return f"{repo or 'no repo'} is not a Project 6 repo: MethBot is not woken"
+    bot = owner_bot(repo)
+    if bot is None:
+        return f"{repo or 'no repo'} has no board owner bot: no bot is woken"
     pr = int(pr)
     payload = {'source': 'swarm', 'kind': kind, 'repo': repo, 'pr': pr}
     if kind == 'done':
@@ -151,9 +184,9 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
             return 'already sent'
         t = now()
         payload['at'] = et_stamp(t)
-        if (post or methbot_post)(payload) is False:
+        if (post or (lambda x: bot_post(x, bot)))(payload) is False:
             record(f'methbot-{kind}-failed', text, pr=pr, key=once, now=t, repo=repo)
-            return 'the POST to MethBot failed (no URL, or every try failed; see the webhook log)'
+            return f"the POST to {bot['name']} failed (no URL, or every try failed; see the webhook log)"
         st.mark(once)
     record(f'methbot-{kind}', text, pr=pr, key=once, now=t, repo=repo)
     return True
@@ -217,7 +250,8 @@ def _incident(once, key, title, what, why, fix, prevent, st, sh, now):
     try:
         url = sh(['gh', 'issue', 'create', '--repo', INCIDENT_REPO, '--title', f"Incident {stamp}: {title}",
                   '--body', incident_body(what, why, fix, prevent)]).strip().splitlines()[-1]
-        sh(['gh', 'project', 'item-add', INCIDENT_PROJECT, '--owner', 'tangentcode', '--url', url])
+        from . import board
+        sh(['gh', 'project', 'item-add', INCIDENT_PROJECT, '--owner', board.owner_of(INCIDENT_PROJECT), '--url', url])
     except Exception as e:
         record('incident-failed', f"{title}: {type(e).__name__}: {e}"[:500], key=key, now=t)
         return f"failed: {type(e).__name__}: {str(e)[:160]}"
@@ -225,3 +259,6 @@ def _incident(once, key, title, what, why, fix, prevent, st, sh, now):
     st.mark(once)
     record('incident', f"{title}: {url}", key=key, now=t)
     return url
+
+
+tell_owner_bot = tell_methbot  # tangentswarm #220: the same call for every board's owner bot

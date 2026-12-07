@@ -300,7 +300,7 @@ class Sources:
     def _read_cards(self, b):
         out, cursor = [], None
         while True:
-            items = self.gql(ITEMS_Q, org='tangentcode', n=b.number, c=cursor)['organization']['projectV2']['items']
+            items = self.gql(ITEMS_Q, org=b.owner, n=b.number, c=cursor)['organization']['projectV2']['items']
             for it in items['nodes']:
                 c = it.get('content') or {}
                 if (c.get('__typename') in ('PullRequest', 'Issue') and c.get('state') == 'OPEN'
@@ -378,6 +378,8 @@ def transitions(b):
         frm = [c for c in TRIAGE_FROM if c != to]
         rule = ('approve: the card goes to Backlog, where the launcher takes work' if action == 'approve'
                 else f'a human moves the card to {to}')
+        rule += (f'; a {board.HUMAN_REVIEW_LABEL} issue leaves Triage only by Michal\'s own move '
+                 '(tangentswarm #220)')
         ts.append(_t(f'triage: {action}', frm, to, 'human', rule, True,
                      f'POST /api/swarms/{b.number}/cards/{{n}}/triage {{"action": "{action}"}}'))
     ts += [
@@ -558,6 +560,9 @@ def triage(src, b, n, action, who, repo=None):
         raise ApiError(409, f"#{n} is in {card['col']}: triage moves only cards in {', '.join(TRIAGE_FROM)}")
     if card['col'] == to:
         return {'ok': True, 'changed': False, 'number': n, 'col': to}
+    held = board.triage_hold(card, to, who.human)  # tangentswarm #220: only Michal frees a human-review issue
+    if held:
+        raise ApiError(409, held)
     _record(who, f'triage {action}', card, b, to=to)
     src.move(b, card, to)
     return {'ok': True, 'changed': True, 'number': n, 'from': card['col'], 'col': to}

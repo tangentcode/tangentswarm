@@ -943,3 +943,10 @@ def test_a_fixed_body_blocked_pull_lands_only_with_a_free_slot(monkeypatch, pre_
     landed.clear()
     f.advance(flow.load_pull(), room, g['ScratchRepo']())
     assert landed == ['stage' if pre_merged else 'apply']
+
+
+def test_a_rate_limit_is_never_no_worker():
+    """tangentswarm #259: "not in the registry" from a rate-limited lookup queues no worker start."""
+    assert flow.no_worker("refused: #759: not in the registry and gh has no PR #759")
+    assert not flow.no_worker("RateLimited: GitHub rate limit after 4 tries: gh api repos/x: not in the registry")
+    assert not flow.no_worker("refused: #759: not in the registry: API rate limit exceeded")

@@ -9,6 +9,18 @@ README.md describes the package. This file gives the rules for changes and revie
 - Tests use no network. Use the fakes in `tests/` (for example `boardfake.py`, `minbotfake.py`, `fake_shell.py`).
 - NEVER delete or weaken a test unless you are told to.
 
+## After you report
+
+- Do NOT start background tasks or polling loops (sleep loops, Monitor, watchers) to wait for a
+  Codex review or CI. The swarm tells you when one comes in, and it resumes you when you are parked.
+- Do NOT file tickets yourself while you wait.
+- When your work is done, report done and exit cleanly. The swarm parks you and resumes you when
+  there is something to act on.
+- Absolute rule (Michal, 2026-12-07): nothing of yours may run after you report done or file your
+  question. No background tasks, no polling loops, no watchers. Exit with zero background
+  processes. Any runtime after the report is forbidden. The close does not send /exit while
+  Claude lists a background task, and it reports that as a worker bug. (#307)
+
 ## Pre-ready self-check
 
 Most Codex rounds on tangentswarm PRs came from the same few classes of bug.

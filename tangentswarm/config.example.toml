@@ -60,6 +60,24 @@ id = "PVT_example6"
 status_field = "PVTSSF_example6"
 repos = ["tangentcode/tangentswarm", "tangentcode/methodology"]
 staging = false
+# tangentswarm #220: a new board needs only its [[boards]] entry. The keys below are optional.
+# owner: the GitHub owner of the project (default "tangentcode"). Its repos may be under
+# other owners (tangentstorm/b4 on a tangentcode board): project calls use this owner.
+owner = "tangentcode"
+# flow: "swarm" (default: the MinBot pass, the MERGE-READY merge, the Backlog pull and the
+# no-AI launch) or "manager" (a manager bot merges from Ready and launches its own workers:
+# no automatic merge, no pull, no no-live-claude incident; human-review issues stay in Triage).
+flow = "swarm"
+# The worker windows are <code>-<PR>-<slug> (default code: the repo name).
+window_code = { "tangentcode/tangentswarm" = "swarm", "tangentcode/methodology" = "meth" }
+# The test command in the worker brief: one string, or one per repo.
+checks = { "tangentcode/tangentswarm" = "the full suite: ~/.venvs/swarm-tmux/bin/python -m pytest", "tangentcode/methodology" = "the repo's own checks (see its README); they must pass" }
+# base = "main"                     # the base branch: one string, or one per repo
+# owner_bot: woken for an exception, a worker's question and a card that enters Ready. The
+# files are read at call time; the key goes as a bearer key and is never printed. With no
+# owner_bot, a "swarm" board wakes MethBot (methbot-alert-url, methbot-alert-key) and a
+# "manager" board wakes nobody (swarmbot gets the alert).
+# owner_bot = { name = "ImplishBot", url_file = "~/.config/tangentswarm/implish-ready-wake.url", key_file = "~/.config/tangentswarm/implish-ready-wake.secret" }
 
 [boards.options]
 "Inbox" = "opt6-inbox"

@@ -15,6 +15,13 @@ Cursor's machines, so it does not count against tcode's memory and load limits.
            pushed goes through the usual handoff (stophook.hand_off_remote: ready, Auto
            Review, Codex, MinBot). ERROR and EXPIRED are logged.
 
+  model    tangentswarm #256: a model:<name> label on the issue picks the agent's model for that
+           launch (as agent:<name> picks the worker kind, #231 / PR #240). With no label it is
+           SWARM_CURSOR_MODEL. The labels are read again just before the launch. Two model labels,
+           or a name the Cursor API does not list, launch nothing: the PR card goes to Needs
+           Input with the question, and the unstarted record stays, so the start retry launches
+           once the label is fixed. Never Cursor's paid default in place of a named model.
+
 Out of scope: work that needs staging, the PTW video pipeline, or tools that exist only on
 tcode. An issue with a label in LOCAL_LABELS always gets a local worker.
 
@@ -26,6 +33,7 @@ tcode. An issue with a label in LOCAL_LABELS always gets a local worker.
 import argparse
 import contextlib
 import fcntl
+import json
 import os
 import re
 import subprocess
@@ -39,6 +47,7 @@ REPO_URL = f'https://github.com/{REPO}'
 MAX_AGENTS = int(os.environ.get('SWARM_CURSOR_MAX', '2'))  # live cloud workers at a time
 POLL_EVERY = int(os.environ.get('SWARM_CURSOR_POLL', '60'))  # s between status polls
 MODEL = os.environ.get('SWARM_CURSOR_MODEL') or None
+MODEL_PREFIX = 'model:'  # tangentswarm #256: as workeragent.LABEL_PREFIX ('agent:')
 LOCAL_LABELS = {l.strip().lower() for l in os.environ.get(
     'SWARM_CURSOR_LOCAL_LABELS', 'local-worker,needs-staging,needs-tcode,ptw-video').split(',') if l.strip()}
 LIVE = ('CREATING', 'RUNNING')
@@ -150,9 +159,95 @@ def worker_lock(n, path=None):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+# -- the model (tangentswarm #256) -------------------------------------------------------
+
+class UnknownModel(RuntimeError):
+    """The issue's model label names no model the swarm can launch: the launch makes nothing.
+    The text is a plain-English question for Michal."""
+
+
+def issue_labels(n, sh=None):
+    """The issue's label names, read now from GitHub. Raises when they are not read: a guess
+    here could launch on the default model in place of the one a label names."""
+    out = (sh or _gh)(['gh', 'api', f'repos/{REPO}/issues/{int(n)}', '--jq', '[.labels[].name]']).strip()
+    try:
+        names = json.loads(out) if out else []
+    except ValueError:
+        raise RuntimeError(f"the labels of issue #{n} were not read: {out[:80]!r}") from None
+    if not isinstance(names, list):
+        raise RuntimeError(f"the labels of issue #{n} were not read: {out[:80]!r}")
+    return [str(x) for x in names]
+
+
+def model_label(labels):
+    """The model a model:<name> label names, or None with no such label. Raises UnknownModel for
+    two model labels or an empty name."""
+    picked = sorted({(x or '').strip()[len(MODEL_PREFIX):].strip() for x in labels or ()
+                     if (x or '').strip().lower().startswith(MODEL_PREFIX)})
+    if not picked:
+        return None
+    if len(picked) > 1:
+        raise UnknownModel(
+            f"The issue has {len(picked)} model labels (" + ', '.join(MODEL_PREFIX + p for p in picked)
+            + "). Which model should the Cursor cloud worker use? Keep one model label on the issue, "
+            "then move the card back to In Progress.")
+    if not picked[0]:
+        raise UnknownModel("The issue has a model: label with no model name. Which model should the Cursor "
+                           "cloud worker use? Name it in the label (for example model:<name>), then move "
+                           "the card back to In Progress.")
+    return picked[0]
+
+
+def pick_model(labels, client):
+    """The model of a cloud launch: the model:<name> label, checked against the models the
+    Cursor API lists (case is ignored; the API's spelling is sent), else SWARM_CURSOR_MODEL.
+    Raises UnknownModel for a name the API does not list, and CursorError when the list is
+    not read (the start is retried; it never launches on the default instead)."""
+    name = model_label(labels)
+    if name is None:
+        return MODEL
+    known = client.models()
+    match = next((m for m in known if m.lower() == name.lower()), None)
+    if match is None:
+        raise UnknownModel(
+            f"The issue's label {MODEL_PREFIX}{name} names a model that Cursor does not list, so the "
+            "cloud worker was not started. Which model should it use? Change the label to one of: "
+            + (', '.join(MODEL_PREFIX + m for m in known) or '(Cursor listed no models)')
+            + "; or remove it to use the default. Then move the card back to In Progress.")
+    return match
+
+
 # -- start ------------------------------------------------------------------------------
 
-def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=None):
+def stophook_needs_input(branch, question):
+    from . import stophook
+    return stophook.needs_input(None, branch, None, question=question)
+
+
+ASKED_RE = re.compile(r'Moved the card to Needs Input|already handed to Michal')
+
+
+def _ask_model(pr, branch, q, ask=None, path=None):
+    """tangentswarm #256: the model label is wrong. The PR card goes to Needs Input with q, and
+    nothing launches. The unstarted record stays, so each start retry reads the labels again and
+    launches once they are fixed. The record keeps the question only once it is on the card
+    (model_question), so a retry with the same question does not ask again, and a failed ask
+    is asked again."""
+    note = f"cloud worker of #{pr} not started (no launch on the default model): {q}"
+    rec = slots.load(path)['unstarted'].get(str(pr)) or {}
+    if rec.get('model_question') == q:
+        return note + " The question is on the card already."
+    said = (ask or stophook_needs_input)(branch, q)
+    _event('start', action='cloud', pr=pr, error=f"UnknownModel: {q[:300]}")
+    if not (said and ASKED_RE.search(said)):
+        return note + f" The question was not put on the card ({said or 'no PR card found'}); the next start retry asks again."
+    with slots.update(path) as d:
+        if str(pr) in d['unstarted']:
+            d['unstarted'][str(pr)]['model_question'] = q
+    return note + ' ' + said
+
+
+def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=None, ask=None):
     """Launch the Cursor agent of PR pr. Returns a note; raises when the launch fails (the
     unstarted record stays, so the cascade's start retry tries again)."""
     pr = int(pr)
@@ -169,17 +264,23 @@ def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=No
         text += f"\n\n## Issue #{issue}\n\n" + issue_text(issue, sh)
     head = branch_head(branch, sh)  # before the launch: a failed read must not leave an agent with no record
     client = client or cursor_api.Client()
-    a = client.launch(text, f"{REPO_URL}/pull/{pr}", model=MODEL)
+    # tangentswarm #256: the labels are read just before the launch (a fix since the last try counts)
+    try:
+        model = pick_model(issue_labels(issue, sh) if issue else [], client)
+    except UnknownModel as e:
+        return _ask_model(pr, branch, str(e), ask, path)
+    a = client.launch(text, f"{REPO_URL}/pull/{pr}", model=model)
     agent = a.get('id')
     if not agent:
         raise cursor_api.CursorError(f"the launch gave no agent id: {str(a)[:200]}")
     rec = dict(agent=agent, branch=branch, issue=issue, status=a.get('status') or 'CREATING',
                url=(a.get('target') or {}).get('url') or '', start_head=head, sent=0,
-               at=time.time() if now is None else now)
+               at=time.time() if now is None else now, **({'model': model} if model else {}))
     with slots.update(path) as d:
         d.setdefault('cursor', {})[str(pr)] = rec
         d['unstarted'].pop(str(pr), None)
-    _event('start', action='cloud', pr=pr, actor=agent, notes=[f"branch {branch}", rec['url']])
+    _event('start', action='cloud', pr=pr, actor=agent,
+           notes=[f"branch {branch}", rec['url']] + ([f"model {model}"] if model else []))
     from . import workeragent
     workeragent.log_start(pr, REPO, workeragent.CURSOR, source='cursor')  # tangentswarm #231: it runs from now
     return f"cloud worker {agent} started on {branch} (Cursor; {rec['url'] or 'no url'})"

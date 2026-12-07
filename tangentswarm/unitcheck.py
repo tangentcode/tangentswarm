@@ -23,6 +23,10 @@ A disabled unit that is not active is skipped. Template units (name@.service) ar
 but their running instances (name@x.service) are checked: the units in memory (list-units)
 are added to the unit files, so a running instance or transient unit is not missed.
 
+A transient unit (systemd-run; list-unit-files shows it as 'transient') counts only while it
+runs, and then only its live process is checked (tangentswarm #323): the scheduled
+swarm-cascade-after-ratelimit unit waits on its timer, inactive, and must not fail a deploy.
+
     swarm-unit-check          print one line per unit; exit 1 if any unit fails
     swarm-unit-check --json   the results as JSON
 
@@ -38,7 +42,14 @@ from pathlib import Path
 
 PATTERN = 'swarm*.service'
 SKIP_STATES = ('disabled', 'masked', 'masked-runtime', 'bad', 'not-found')
-PROPS = ('Id', 'UnitFileState', 'ActiveState', 'WorkingDirectory', 'Environment', 'ExecStart', 'MainPID')
+PROPS = ('Id', 'UnitFileState', 'ActiveState', 'WorkingDirectory', 'Environment', 'ExecStart', 'MainPID',
+         'Transient')
+RUNNING = ('active', 'activating', 'reloading')
+
+
+def transient(props, state=None):
+    """True for a transient unit (systemd-run): no unit file on disk."""
+    return props.get('Transient') == 'yes' or 'transient' in (props.get('UnitFileState'), state)
 
 
 def live_path():
@@ -216,20 +227,22 @@ def proc_info(pid, proc=Path('/proc')):
 
 # -- the check --------------------------------------------------------------------------------
 
-def check_unit(unit, props, live, has=has_pkg, proc=Path('/proc')):
-    """One result dict: unit, state, active, pid, ok, problems."""
+def check_unit(unit, props, live, has=has_pkg, proc=Path('/proc'), process_only=False):
+    """One result dict: unit, state, active, pid, ok, problems. process_only: when the unit
+    has a main process, check only that process (a running transient unit, tangentswarm #323)."""
+    pid = int(props.get('MainPID') or 0)
     env = environment(props.get('Environment'))
     cwd = props.get('WorkingDirectory') or ''
     cwd = cwd.lstrip('!-+')  # the systemd prefixes: '!' (ignore the user), '-' (may be absent)
     if cwd in ('', '~'):
         cwd = os.path.expanduser('~')  # a user unit runs in $HOME when it has none ('~' is $HOME too)
     found = []
-    argvs = exec_argvs(props.get('ExecStart') or '')
-    if not argvs:
-        found.append(f"unit: cannot read ExecStart ({(props.get('ExecStart') or 'empty')[:80]})")
-    for argv in argvs:
-        found += problems(argv, cwd, env, live, has, 'unit')
-    pid = int(props.get('MainPID') or 0)
+    if not (process_only and pid > 0):
+        argvs = exec_argvs(props.get('ExecStart') or '')
+        if not argvs:
+            found.append(f"unit: cannot read ExecStart ({(props.get('ExecStart') or 'empty')[:80]})")
+        for argv in argvs:
+            found += problems(argv, cwd, env, live, has, 'unit')
     if pid > 0:
         info = proc_info(pid, proc)
         if info is None:
@@ -254,13 +267,15 @@ def check(run=systemctl, live=None, has=has_pkg, proc=Path('/proc'), units=None)
         if unit.endswith('@.service'):
             continue
         props = show(unit, run)
+        running = props.get('ActiveState') in RUNNING
+        trans = transient(props, state)
         if units is None:
             st = props.get('UnitFileState') or state or ''
-            running = props.get('ActiveState') in ('active', 'activating', 'reloading')
-            # a unit with no file row (an instance, a transient unit) counts only while it runs
-            if not running and (state is None or st in SKIP_STATES):
+            # a unit with no file row (an instance) or a transient unit (one that waits on its
+            # timer, tangentswarm #323) counts only while it runs
+            if not running and (state is None or trans or st in SKIP_STATES):
                 continue
-        out.append(check_unit(unit, props, live, has, proc))
+        out.append(check_unit(unit, props, live, has, proc, process_only=trans and running))
     return out
 
 

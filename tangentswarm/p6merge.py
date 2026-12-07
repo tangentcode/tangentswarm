@@ -37,11 +37,13 @@ step is reported and the rest go on):
   - one events DB row
   - no deploy note: swarm-webhook starts the deploy of a tangentswarm merge itself
     (tangentswarm.deploy, #113)
-  - the Project 6 Backlog pull: about LIVE_TARGET live workers (launches still queued count
+  - the Project 6 Backlog pull: about p6cap.LIVE_TARGET live workers (launches still queued count
     too); the next Backlog issues in the strict pick order (board.pick_key) are each queued as
     one Project 6 launch (p6launch, tangentswarm #98: branch, draft PR, cards, brief,
     worktree, window and Claude, with no AI). Triage is never read, so tickets made from
     proposals stay there. A launch that fails is one MethBot exception (p6launch.execute).
+    The same pull also runs after a park or worker exit and on swarm-promoted's tick
+    (tangentswarm #282: backlog_pull, pull_all), one pull at a time under the pull lock.
 
 Any check fails: no merge, and one exception POST to MethBot's alert URL with the reasons,
 once per PR and head (alerts.tell_methbot 'exception'). The whole run holds the once-lock of
@@ -54,10 +56,11 @@ import re
 import time
 from pathlib import Path
 
-from . import alerts, board
+from . import alerts, board, p6cap
 
-REPOS = alerts.METHBOT_REPOS
-LIVE_TARGET = int(os.environ.get('SWARM_P6_LIVE_TARGET', '4'))
+# tangentswarm #220: the repos are those of every board that runs the swarm flow
+# (board.flow_repos(), read at call time); a "manager" board's bot merges its own PRs.
+# tangentswarm #285: the worker cap (LIVE_TARGET) is in p6cap.
 MERGEABLE_TRIES = 3     # reads of an UNKNOWN mergeable before it fails
 MERGEABLE_WAIT = 3.0    # s between those reads
 WORKER_LOGIN = 'tangentstorm'  # the workers' gh identity (webhook.MICHAL)
@@ -119,11 +122,13 @@ def unresolved_threads(pr):
 def codex_problem(pr, head):
     """Why Codex is not clean on head, or None (the #75/#81 logic: advance.codex_decision is
     clean, and the head's review-state summary is completed with both findings flags false)."""
-    from . import advance, codexsummary
+    from . import advance, codexcarry, codexsummary
     decision, detail = advance.codex_decision(pr)
     if decision != 'clean':
         return f"Codex is not clean on {head[:8]}: {detail}"
-    summary = codexsummary.on_head((pr.get('comments') or {}).get('nodes') or [], head, advance._codex)
+    # tangentswarm #162: a result carried to the head needs the summary on its "from" head
+    seen = codexcarry.carried(pr) if advance.codex_decision(pr, carry=False)[0] != 'clean' else None
+    summary = codexsummary.on_head((pr.get('comments') or {}).get('nodes') or [], seen or head, advance._codex)
     if summary != codexsummary.CLEAN:
         return (f"Codex is not clean on {head[:8]}: no completed review-state summary of the head with "
                 f"has_any_findings and has_unresolved_findings false ({summary or 'no summary'})")
@@ -163,8 +168,8 @@ def ci_problem(pr, head):
     return None
 
 
-def problems(pr, head):
-    """Every reason PR pr may not merge at head; [] when it may."""
+def problems(pr, head, base='main'):
+    """Every reason PR pr may not merge at head; [] when it may. base: the board's base branch."""
     if not pr:
         return ['the PR could not be read']
     out = []
@@ -172,8 +177,8 @@ def problems(pr, head):
         out.append(f"the PR is {(pr.get('state') or 'not open').lower()}")
     if pr.get('isDraft'):
         out.append('the PR is a draft')
-    if pr.get('baseRefName') and pr.get('baseRefName') != 'main':
-        out.append(f"the PR targets {pr.get('baseRefName')}, not main")
+    if pr.get('baseRefName') and pr.get('baseRefName') != base:
+        out.append(f"the PR targets {pr.get('baseRefName')}, not {base}")
     now = pr.get('headRefOid') or ''
     if now != head:
         out.append(f"the PR head is {now[:8] or 'unknown'}, not the reported {head[:8]}")
@@ -204,7 +209,7 @@ class P6Merge:
                  live=None, backlog=None, sleep=time.sleep, wt=None, st=None, now=time.time, launch=None,
                  inflight=None, retry=None):
         self.repo, self.n, self.head, self.trigger = repo, int(n), head, trigger
-        self._gql, self._sh, self.tell = gql, sh, tell or alerts.tell_methbot
+        self._gql, self._sh, self.tell = gql, sh, tell or alerts.tell_owner_bot
         self.wake = wake or (lambda why, key, pr: alerts.wake_swarmbot(why, key, pr=pr))
         self._cleanup, self._retry = cleanup, retry  # mergecleanup.after_merge and .retry (tangentswarm #118)
         self._live, self._backlog = live, backlog
@@ -228,10 +233,15 @@ class P6Merge:
     def note(self, line):
         self.notes.append(line)
 
+    def base(self):
+        """The base branch of this repo's board (tangentswarm #220; default main)."""
+        b = board.for_repo(self.repo)
+        return b.base_for(self.repo) if b else 'main'
+
     # -- the run ----------------------------------------------------------------------------
     def run(self):
-        if self.repo not in REPOS:
-            return {'merged': False, 'why': f"{self.repo} is not a Project 6 repo"}
+        if not board.is_flow_repo(self.repo):
+            return {'merged': False, 'why': f"{self.repo} is not on a board that runs the swarm flow (no automatic merge)"}
         if not SHA_RE.match(self.head or ''):
             return {'merged': False, 'why': f"the full head sha is needed (got {self.head!r})"}
         st = self.st or alerts.state()
@@ -246,7 +256,7 @@ class P6Merge:
             pr, why = self.verify()
             # merged at this head into main (Codex on PR #90: a merge into another base is not done)
             elsewhere = pr.get('state') == 'MERGED' and pr.get('headRefOid') == self.head \
-                and pr.get('baseRefName') == 'main'
+                and pr.get('baseRefName') == self.base()
             if why and not elsewhere:
                 return self.refuse(why)
             if elsewhere:
@@ -277,7 +287,7 @@ class P6Merge:
                 break
             if i + 1 < MERGEABLE_TRIES:
                 self.sleep(MERGEABLE_WAIT)
-        return pr, problems(pr, self.head)
+        return pr, problems(pr, self.head, self.base())
 
     def confirm_merged(self):
         """None when GitHub shows the PR MERGED at the head (read again a few times), else why
@@ -403,8 +413,9 @@ class P6Merge:
                 self.note(f"#{self.n} closes {repo}#{num}: not a Project 6 issue, left to GitHub")
                 continue
             if i.get('state') == 'OPEN':  # GitHub closes it on the merge; this makes sure
-                try:
-                    self.sh(['gh', 'issue', 'close', str(num), '-R', repo, '--reason', 'completed'])
+                try:  # tangentswarm #259: REST state first, and a rate limit is retried
+                    from . import ghretry
+                    ghretry.close_issue(self.sh, repo, num, sleep=self.sleep)
                 except Exception as e:
                     self.note(f"issue {repo}#{num} close: {str(e)[:120]}")
             self.to_done(num, 'issue', repo)
@@ -447,75 +458,195 @@ class P6Merge:
         """The worktree names whose worker no longer counts as live for the pull: this PR's, and
         every Project 6 cleanup still pending (tangentswarm #118: a worker that was busy at the
         merge is ended later, so it must not hold a Backlog slot)."""
-        from . import mergecleanup, worktrees
-        out = set()
-        recs = [dict(repo=self.repo, branch=pr.get('headRefName'))] + list(mergecleanup.load().values())
-        for rec in recs:
-            if rec.get('repo') in REPOS and rec.get('branch'):
-                try:
-                    out.add(f"{rec['repo'].split('/')[1]}.{worktrees.branch_slug(rec['branch'])}")
-                except Exception:
-                    pass
+        from . import worktrees
+        out = finishing()
+        if board.is_flow_repo(self.repo) and pr.get('headRefName'):
+            try:
+                out.add(f"{self.repo.split('/')[1]}.{worktrees.branch_slug(pr['headRefName'])}")
+            except Exception:
+                pass
         return out
 
     def pull(self, pr):
-        """The Project 6 Backlog pull: free = LIVE_TARGET - live workers - launches still queued;
-        the next free Backlog issues in pick order (not one already queued) are each queued as
-        one Project 6 launch (tangentswarm #98: before, they went to MethBot in a 'pull' POST).
-        The daemon runs each launch in its own process, so this run does not wait for a Claude
-        to start. Returns no notices: a launch that fails tells MethBot itself; a pick that
-        could not be queued raises, and after_merge reports it as a cleanup exception."""
-        from . import p6launch
+        """The Project 6 Backlog pull after a merge (backlog_pull). The merged PR's worker, and
+        the workers of pending cleanups, hold no slot (finished). Returns no notices: a launch
+        that fails tells MethBot itself; a pick that could not be queued raises, and
+        after_merge reports it as a cleanup exception."""
         b = board.for_repo(self.repo)
-        live = (self._live or (lambda: live_workers(exclude=self.finished(pr))))()
-        queued = (self._inflight or p6launch.in_flight)()
-        free = LIVE_TARGET - live - len(queued)
-        if free <= 0:
-            return self.note(f"Backlog pull: {live} live Project 6 workers and {len(queued)} queued launches "
-                             f"(target {LIVE_TARGET}): none pulled")
-        picks = [i for i in (self._backlog or (lambda: backlog_issues(self.gql, b)))()
-                 if (i['repo'], int(i['number'])) not in queued][:free]
-        if not picks:
-            return self.note(f"Backlog pull: {live} live workers, no Project 6 Backlog issue to start")
+        if b is None or not b.swarm_flow:  # tangentswarm #220: a manager board launches its own workers
+            return self.note(f"Backlog pull: {self.repo} is not on a board that runs the swarm flow: none pulled")
         after = {'repo': self.repo, 'pr': self.n, 'head': self.head}
-        launch = self._launch or (lambda i: p6launch.queue(i['repo'], i['number'], i.get('title') or '', after=after))
-        done, failed = [], []
+        launch = self._launch or (lambda i: p6launch_queue(i, after))
+        res = backlog_pull(b, self.gql, live=self._live or (lambda: live_workers(exclude=self.finished(pr))),
+                           inflight=self._inflight, backlog=self._backlog, launch=launch)
+        self.note(res['note'])
+        if res['failed']:
+            raise RuntimeError('Backlog pull: not queued: ' + ', '.join(res['failed']))
+        return []
+
+
+def p6launch_queue(i, after=None):
+    from . import p6launch
+    return p6launch.queue(i['repo'], i['number'], i.get('title') or '', after=after or {})
+
+
+# -- the Backlog pull: after a merge, after a park or worker exit, and on the daemon tick
+# (tangentswarm #282). Before, only after_merge ran it, so a slot that a park, a Needs Input
+# exit or a Claude ending freed stayed empty until the next Project 6 merge.
+
+PULL_EVERY = int(os.environ.get('SWARM_P6_PULL_EVERY', '300'))  # s between two timed pulls (swarm-promoted)
+PULL_LOCK_WAIT = 120  # s a pull after a merge waits for another pull to end
+
+
+def pull_lock_path():
+    return Path(alerts.STATE).parent / 'p6-pull.lock'  # read at call time: tests move STATE
+
+
+def pull_due_path():
+    return Path(alerts.STATE).parent / 'p6-pull-due'
+
+
+def request_pull(why, path=None):
+    """Ask swarm-promoted for a Backlog pull soon (a Project 6 worker parked or ended). The
+    request is a file; a new request replaces an older one. Never raises: the timed pull is
+    the backup. Returns True when the request is written."""
+    import uuid
+    path = Path(path or pull_due_path())
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+        tmp.write_text(f"{time.time():.0f} {uuid.uuid4().hex} {str(why)[:200]}")
+        tmp.replace(path)
+        return True
+    except OSError:
+        return False
+
+
+def claim_pull(path=None):
+    """Take the pull request (rename it, so a request made while the pull runs is a new file
+    and is not lost). Returns the claimed path, or None when no pull was requested."""
+    path = Path(path or pull_due_path())
+    claimed = path.with_name(path.name + '.claimed')
+    try:
+        os.replace(path, claimed)
+    except FileNotFoundError:
+        return None
+    return claimed
+
+
+def unclaim_pull(claimed, done, path=None):
+    """After the pull: drop the claimed request when the pull ran (done), else put it back so
+    the next pass tries again (unless a newer request is there already)."""
+    if claimed is None:
+        return
+    path = Path(path or pull_due_path())
+    try:
+        if not done and not path.exists():
+            os.replace(claimed, path)
+        else:
+            claimed.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def finishing():
+    """The worktree names (<repo>.<slug>) of the pending merge cleanups: their workers are
+    ending and hold no Backlog slot (tangentswarm #118)."""
+    from . import mergecleanup, worktrees
+    out = set()
+    for rec in mergecleanup.load().values():
+        if board.is_flow_repo(rec.get('repo')) and rec.get('branch'):
+            try:
+                out.add(f"{rec['repo'].split('/')[1]}.{worktrees.branch_slug(rec['branch'])}")
+            except Exception:
+                pass
+    return out
+
+
+def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lock_wait=PULL_LOCK_WAIT,
+                 lock_path=None):
+    """The Project 6 Backlog pull of board b: free = LIVE_TARGET - live workers - launches
+    still queued or held (p6launch.in_flight); the next free Backlog issues in pick order (not
+    one already queued) are each queued as one Project 6 launch (tangentswarm #98). The daemon
+    runs each launch in its own process, so this does not wait for a Claude to start.
+
+    One pull at a time (the pull lock, tangentswarm #282): a merge, a park and the timed pass
+    can run it together, and two pulls must not both queue the same free slot. The live count
+    and the queued launches are read again after the Backlog read, right before the picks.
+    The launch itself checks the cap again (p6cap), so a slot taken meanwhile holds it.
+
+    Returns {pulled: [repo#n], failed: [str], note: str, ran: bool}; ran is False when the
+    lock was busy (another pull runs) or the live count could not be read."""
+    from . import p6launch
+    live = live or (lambda: live_workers(exclude=finishing()))
+    inflight = inflight or p6launch.in_flight
+    launch = launch or p6launch_queue
+    res = {'pulled': [], 'failed': [], 'note': '', 'ran': False}
+    with p6cap.slot(timeout=lock_wait, path=lock_path or pull_lock_path()) as got:
+        if not got:
+            res['note'] = "Backlog pull: another pull is running: none pulled here"
+            return res
+
+        def free_now():
+            n = live()
+            q = inflight()
+            return n, q, p6cap.LIVE_TARGET - n - len(q)
+        try:
+            n, queued, free = free_now()
+        except Exception as e:  # fail closed: no count, no launch
+            res['note'] = f"Backlog pull: cannot count the live workers ({type(e).__name__}: {str(e)[:120]}): none pulled"
+            return res
+        if free <= 0:
+            res.update(ran=True, note=f"Backlog pull: {n} live Project 6 workers and {len(queued)} queued launches "
+                                      f"(target {p6cap.LIVE_TARGET}): none pulled")
+            return res
+        issues = (backlog or (lambda: backlog_issues(gql, b)))()
+        n, queued, free = free_now()  # again: the Backlog read can take seconds
+        picks = [i for i in issues if (i['repo'], int(i['number'])) not in queued][:max(free, 0)]
+        res['ran'] = True
+        if free <= 0:
+            res['note'] = (f"Backlog pull: {n} live Project 6 workers and {len(queued)} queued launches "
+                           f"(target {p6cap.LIVE_TARGET}): none pulled")
+            return res
+        if not picks:
+            res['note'] = f"Backlog pull: {n} live workers, no Project 6 Backlog issue to start"
+            return res
         for i in picks:
             name = f"{i['repo']}#{i['number']}"
             try:
                 launch(i)
-                done.append(name)
+                res['pulled'].append(name)
             except Exception as e:  # the next pick still goes
-                failed.append(f"{name} ({type(e).__name__}: {str(e)[:120]})")
-        if done:
-            self.note(f"Backlog pull: queued launches of {', '.join(done)} ({live} live workers, target {LIVE_TARGET})")
-        if failed:
-            raise RuntimeError('Backlog pull: not queued: ' + ', '.join(failed))
-        return []
+                res['failed'].append(f"{name} ({type(e).__name__}: {str(e)[:120]})")
+        if res['pulled']:
+            res['note'] = (f"Backlog pull: queued launches of {', '.join(res['pulled'])} "
+                           f"({n} live workers, target {p6cap.LIVE_TARGET})")
+        else:
+            res['note'] = 'Backlog pull: none queued'
+        return res
 
 
-def live_workers(panes=None, root=None, exclude=()):
-    """The number of Project 6 worktrees with a live Claude in a tmux pane. exclude: worktree
-    names (<repo>.<slug>) of merged PRs whose worker is still ending (tangentswarm #118)."""
-    from . import registry
-    root = Path(root or registry.agent_root())
-    if panes is None:
-        import subprocess
-        r = subprocess.run(['tmux', 'list-panes', '-a', '-F', '#{pane_current_path}\t#{pane_current_command}'],
-                           capture_output=True, text=True, timeout=30)
-        panes = [tuple(line.split('\t', 1)) for line in r.stdout.splitlines() if '\t' in line]
-    seen = set()
-    for path, cmd in panes:
-        p = Path(path)
-        top = next((x for x in [p, *p.parents] if x.parent == root), None)
-        if top is None or cmd not in ('claude', 'node'):
+def pull_all(gql, why='', out=print, **kw):
+    """The Backlog pull of each board that runs the swarm flow (swarm-promoted's tick, a park,
+    a worker exit). Never raises. Returns True when every board's pull ran with no failure."""
+    ok = True
+    for b in board.BOARDS:
+        if not b.swarm_flow:
             continue
-        if top.name in exclude:
+        try:
+            res = backlog_pull(b, gql, **kw)
+        except Exception as e:
+            out(f"Backlog pull (board {b.number}{', ' + why if why else ''}): {type(e).__name__}: {str(e)[:200]}")
+            ok = False
             continue
-        if any(top.name.startswith(f"{r.split('/')[1]}.") and len(top.name) > len(r.split('/')[1]) + 1
-               for r in REPOS):
-            seen.add(top.name)
-    return len(seen)
+        if res['pulled'] or res['failed'] or not res['ran']:
+            out(f"{res['note']} (board {b.number}{', ' + why if why else ''})"
+                + (f"; not queued: {', '.join(res['failed'])}" if res['failed'] else ''))
+        ok = ok and res['ran'] and not res['failed']
+    return ok
+
+
+live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one cap check
 
 
 ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
@@ -525,7 +656,7 @@ ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){pro
    milestone{title dueOn} labels(first:15){nodes{name}}}}}}}}}"""
 
 
-def backlog_issues(gql, b, org='tangentcode', slow=None):
+def backlog_issues(gql, b, org=None, slow=None):
     """The OPEN issues of board b's repos in its Backlog column, in the strict pick order
     (board.pick_key: fast-track by the lowest number, then the milestone due date, then the
     number). Only Backlog: an issue in Triage (a ticket made from a proposal) is never pulled.
@@ -533,7 +664,7 @@ def backlog_issues(gql, b, org='tangentcode', slow=None):
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218)."""
     out, cursor = [], None
     while True:
-        d = gql(ISSUES_Q, org=org, n=b.number, c=cursor)
+        d = gql(ISSUES_Q, org=org or b.owner, n=b.number, c=cursor)
         items = d['organization']['projectV2']['items']
         for it in items['nodes']:
             c = it.get('content') or {}

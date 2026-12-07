@@ -38,7 +38,7 @@ AGENTS = ('claude', 'muse', 'gemini')  # the agents a label may name; registry.R
 LABELS = {f'{LABEL_PREFIX}{a}': a for a in AGENTS}
 CURSOR = 'cursor'  # the cloud worker of tangentswarm #188: no label picks it, a cloud launch does
 
-REPORT_REPOS = ('tangentcode/platform', 'tangentcode/tangentswarm', 'tangentcode/methodology')
+REPORT_REPOS = board.REPOS  # tangentswarm #220: every configured board's repos
 SLICE = 'swarm-workers.slice'
 RUNTIME_DIR = f'/run/user/{os.getuid()}'  # as swarm_parking.RUNTIME_DIR: systemd-run --user needs it in the daemon
 

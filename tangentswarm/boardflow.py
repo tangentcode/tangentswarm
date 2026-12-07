@@ -13,6 +13,12 @@ There is no automatic Ready -> Human Review move and no Human Review target any 
 (tangentswarm #210: the old promote filled Human Review to two from Ready). A PR leaves
 Human Review for Ready only by Michal's own move: that move is his approval.
 
+tangentswarm #220: the per-board flow switch (Board.flow). Both flows get this MinBot pass and
+its label routing. A "swarm" board also gets the MERGE-READY merge, the Backlog pull and the
+no-AI launch (p6merge, p6launch); a "manager" board gets none of them: its manager bot merges
+from Ready and launches its own workers, and the sanity check raises no no-live-claude for it.
+On every board a human-review issue stays in Triage until Michal moves it (board.triage_hold).
+
 Run as `swarm-advance --minbot N --repo OWNER/NAME` and `swarm-advance --promote-board N`
 (queued by swarm-webhook), under the serial lock. --promote-board runs the board pass.
 """
@@ -34,8 +40,10 @@ def gate_problem(d, head, repo):
     now = d.get('headRefOid') or ''
     if now != head:
         return f"head moved to {now[:8]}"
-    if d.get('baseRefName') != 'main':  # mergeable is against the PR's own base
-        return f"targets {d.get('baseRefName')}, not main"
+    b = board.for_repo(repo)
+    base = b.base_for(repo) if b else 'main'  # tangentswarm #220: the board's base branch
+    if d.get('baseRefName') != base:  # mergeable is against the PR's own base
+        return f"targets {d.get('baseRefName')}, not {base}"
     fail = A.minbot_check(d, head, repo)
     if fail:
         return 'is a draft' if fail[0] == 'draft' else fail[1]

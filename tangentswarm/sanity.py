@@ -23,7 +23,9 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   draft                  a draft PR in Auto Review, Ready, Staging or Human Review
   no-live-claude         an In Progress PR with no live Claude in a worktree on its branch
                          (not one that waits for a Claude: unstarted or a queued revive, #101;
-                         a Claude parked in ~/var/claude-parked.tsv counts as live, #261)
+                         a Claude parked in ~/var/claude-parked.tsv counts as live, #261; so
+                         does a parked session that can be resumed, #219; never on a board with
+                         flow = "manager": its bot runs its own workers, #220)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -263,10 +265,13 @@ def parked_claudes(path=None, info=git_info):
 
 # -- the rules --------------------------------------------------------------------------------
 
-def check(cards, claudes, hold_issues=(), hold_prs=()):
+def check(cards, claudes, hold_issues=(), hold_prs=(), parked=()):
     """[finding] for the cards and the live Claudes. hold_issues: {(repo, n)} of issues with
     a launch in flight (Active before its draft PR); hold_prs: {(repo, n)} of PRs whose Claude
-    is starting now. Keyed by repo (Codex on PR #79: platform #79 must not hold tangentswarm #79)."""
+    is starting now. Keyed by repo (Codex on PR #79: platform #79 must not hold tangentswarm #79).
+    parked: {(repo name, branch)} of the parked sessions that can be resumed (tangentswarm #219,
+    methodology workflow.md "Park a worker session"): each counts as a live worker. None: the
+    parked record was not read, so no-live-claude is not checked in this pass."""
     out, unknown = [], {}
     for c in cards:
         what = f"{'PR' if c['kind'] == 'pr' else 'issue'} {c['repo']}#{c['n']}"
@@ -303,7 +308,7 @@ def check(cards, claudes, hold_issues=(), hold_prs=()):
                                              f"{len(names)} open card(s): {', '.join(sorted(names)[:10])}"
                                              f"{' ...' if len(names) > 10 else ''}", scope=f"project {b}:{col}",
                            board_no=b))
-    out += _claude_rules(cards, claudes, hold_prs)
+    out += _claude_rules(cards, claudes, hold_prs, parked)
     out += _active_rules(cards, hold_issues)
     return sorted(out, key=lambda f: f['key'])
 
@@ -313,7 +318,7 @@ def _repo_name(repo):
     return repo.rsplit('/', 1)[-1].lower() if repo else None
 
 
-def _claude_rules(cards, claudes, hold_prs):
+def _claude_rules(cards, claudes, hold_prs, parked=()):
     out = []
     by_root = {}
     for c in claudes:
@@ -327,12 +332,19 @@ def _claude_rules(cards, claudes, hold_prs):
     # #94: compare by repo name, not owner/name: a moved repo or a stale origin (tangentstorm/x
     # for tangentcode/x) must not hide a live Claude
     live = {(_repo_name(c.get('repo')), c.get('branch')) for c in claudes if c.get('branch')}
+    if parked is None:  # #219: the parked record was not read: no orphan can be told apart
+        return out
+    live |= {(_repo_name(r), b) for r, b in parked if b}  # #219: a parked session is a live worker
     for c in cards:
         if c['kind'] != 'pr' or c['col'] != board.IN_PROGRESS or (c['repo'], c['n']) in hold_prs:
             continue
+        b = board.by_number(c.get('board'))
+        if b is not None and b.manager:  # tangentswarm #220: the manager bot's workers are not swarm workers
+            continue
         if (_repo_name(c['repo']), c['branch']) not in live and (None, c['branch']) not in live:
             out.append(finding('no-live-claude', f"PR {c['repo']}#{c['n']} is in In Progress but no live Claude "
-                                                 f"runs in a worktree on its branch {c['branch']}",
+                                                 f"runs in a worktree on its branch {c['branch']}, and it has "
+                                                 "no parked session to resume",
                                c['repo'], c['n'], board_no=c['board']))
     return out
 
@@ -558,7 +570,7 @@ def unit_findings(results):
             for r in results if not r['ok']]
 
 
-def gather(g, snap, now, claudes=None, failed=None, units=None):
+def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None):
     """Every card (Project 4 from the snapshot, the other boards read now), the live Claudes,
     and the holds; then the findings. A board whose read fails is skipped, and its number and
     error go in failed ({board: error}), so the other checks still run (Codex on PR #79).
@@ -586,8 +598,18 @@ def gather(g, snap, now, claudes=None, failed=None, units=None):
                 raise
             failed[UNITS] = f"{type(e).__name__}: {str(e)[:200]}"
             units = []
-    # #261: a Claude parked in claude-parked.tsv counts as live
-    found = check(cards, live_claudes() + parked_claudes() if claudes is None else claudes, hold_issues, hold_prs)
+    if parked is None:  # tangentswarm #219: a parked session that can be resumed is a live worker
+        from . import parking
+        try:
+            parked = parking.parked_branches(slots_state=st)
+        except Exception as e:
+            if failed is None:
+                raise
+            failed['parked'] = f"{type(e).__name__}: {str(e)[:200]}"
+            parked = None  # unknown: no-live-claude is not checked (it would flag parked workers)
+    # #261: a Claude parked in claude-parked.tsv counts as live too
+    found = check(cards, live_claudes() + parked_claudes() if claudes is None else claudes, hold_issues, hold_prs,
+                  parked)
     return found + unit_findings(units)
 
 
