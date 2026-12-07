@@ -94,3 +94,13 @@ def test_schedule_starts_one_timer_and_keeps_a_waiting_one():
 def test_the_daemon_sleeps_until_the_reset_after_a_rate_limit():
     assert P.limit_pause(M.RateLimited('x', reset=1000.0), now=lambda: 400.0) == 630
     assert P.limit_pause(RuntimeError('some other error')) is None
+
+
+def test_merge_sums_the_same_query_on_different_prs():
+    # tangentswarm #308: the per-PR aliases (p657, p811) split one query into many lines
+    lines = ['2026-12-07T19:00:00Z\tswarm-advance\trepository.p657.pullRequest.number.state#6d5ed\t1\t',
+             '2026-12-07T19:00:01Z\tswarm-advance\trepository.p811.pullRequest.number.state#4ca05\t2\t',
+             '2026-12-07T19:00:02Z\tswarm-advance\torganization.projectV2.items#cd894\t7\t']
+    assert len(M.summary(lines)['swarm-advance']) == 3
+    s = M.summary(lines, merge=True)['swarm-advance']
+    assert s == {'repository.p.pullRequest.number.state': [2, 3], 'organization.projectV2.items': [1, 7]}
