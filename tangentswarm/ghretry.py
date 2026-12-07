@@ -13,6 +13,15 @@ also failed its `gh issue close` on an issue that "Fixes" had closed already.
   close_issue  REST state first: a closed issue is not closed again. A close that fails but
                leaves the issue closed counts as closed.
 
+tangentswarm #284: on 2026-12-07 GitHub's secondary GraphQL limit failed the ready-for-review
+handoff of #175 (gh pr ready, gh pr comment and gh pr view all failed; REST kept working).
+
+  comment      post a PR or issue comment through REST (gh pr comment is GraphQL), with the
+               backoff. The handoff's "@codex review" goes through it.
+  is_draft     the draft state of a PR through REST.
+  mark_ready   gh pr ready with the backoff (REST cannot clear the draft flag). After each
+               rate-limit error REST says whether the PR is ready by now; ready is a success.
+
 sh(argv) is a tick.sh-like call: it gives stdout and raises on a non-zero exit, with the
 error text in the exception.
 """
@@ -35,6 +44,70 @@ def retry(fn, sleep=time.sleep, backoff=BACKOFF):
         except Exception as e:
             if not _limited(e):
                 raise
+            if wait is None:
+                if isinstance(e, gqlmeter.RateLimited):
+                    raise
+                raise gqlmeter.RateLimited(
+                    f"GitHub rate limit after {len(backoff) + 1} tries: {str(e)[:160]}",
+                    getattr(e, 'reset', None)) from e
+            sleep(wait)
+
+
+def _text(out):
+    """stdout of a sh() result: a string, or a CompletedProcess (tick.sh without capture)."""
+    out = getattr(out, 'stdout', out)
+    return out if isinstance(out, str) else ''
+
+
+def comment_argv(repo, n, body):
+    """The REST call that posts body on PR or issue repo#n (-f: the body is sent as is, so a
+    leading "@" is text, not a file name)."""
+    return ['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={body}',
+            '--jq', '.html_url']
+
+
+def comment_body(argv):
+    """The body of a comment call (comment_argv, or gh pr/issue comment --body), else None."""
+    argv = [str(a) for a in argv]
+    if argv[:4] == ['gh', 'api', '-X', 'POST'] and len(argv) > 4 and argv[4].endswith('/comments'):
+        return next((a[len('body='):] for a in argv[5:] if a.startswith('body=')), None)
+    if argv[:1] == ['gh'] and argv[2:3] == ['comment'] and '--body' in argv[:-1]:
+        return argv[argv.index('--body') + 1]
+    return None
+
+
+def comment(sh, repo, n, body, sleep=time.sleep, backoff=BACKOFF):
+    """Post body on PR or issue repo#n through REST, with the backoff on a rate limit.
+    GitHub refuses a rate-limited write before it makes the comment, so a retry does not post
+    it twice. Raises RateLimited when the limit holds after the backoff."""
+    return retry(lambda: sh(comment_argv(repo, n, body)), sleep, backoff)
+
+
+def is_draft(sh, repo, n, sleep=time.sleep, backoff=BACKOFF):
+    """True or False: the draft state of PR repo#n through REST. None when the answer is
+    not a boolean."""
+    out = _text(retry(lambda: sh(['gh', 'api', f'repos/{repo}/pulls/{n}', '--jq', '.draft']), sleep, backoff))
+    return {'true': True, 'false': False}.get(out.strip())
+
+
+def mark_ready(sh, repo, n, sleep=time.sleep, backoff=BACKOFF):
+    """Mark PR repo#n ready for review. 'ready', or 'already ready' when a rate-limited
+    gh pr ready finds through REST that the PR is no longer a draft (an earlier try or another
+    process did it). REST has no way to clear the draft flag, so gh pr ready (GraphQL) is
+    tried again after each backoff delay. Raises RateLimited when the limit holds after the
+    backoff, and other errors as they are."""
+    for wait in (*backoff, None):
+        try:
+            sh(['gh', 'pr', 'ready', str(n), '-R', repo])
+            return 'ready'
+        except Exception as e:
+            if not _limited(e):
+                raise
+            try:
+                if is_draft(sh, repo, n, sleep, ()) is False:  # one REST read, no own backoff
+                    return 'already ready'
+            except Exception:
+                pass
             if wait is None:
                 if isinstance(e, gqlmeter.RateLimited):
                     raise

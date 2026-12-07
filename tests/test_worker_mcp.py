@@ -3,6 +3,7 @@ the caller's worktree and PR; there is no tmux, pane or shell tool."""
 import anyio
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import board, worker_mcp as W
 
 from test_stophook import G, run, wt  # noqa: F401  (the worktree fixture)
@@ -34,7 +35,7 @@ def test_request_review_posts_once_per_head(wt, monkeypatch):  # noqa: F811
     monkeypatch.setitem(W._G, 'g', G(head))
     posted = []
     assert W.do_request_review(wt, sh=posted.append)['posted'] is True
-    assert posted == [['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review']]
+    assert posted == [ghretry.comment_argv(W.REPO, 7, '@codex review')]
     again = W.do_request_review(wt, sh=posted.append)
     assert again['posted'] is False and 'still pending' in again['why'] and len(posted) == 1
 

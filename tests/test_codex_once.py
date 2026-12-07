@@ -5,12 +5,13 @@ import json
 import threading
 import time
 
+from tangentswarm import ghretry
 from tangentswarm import board, codexrounds as CR, eventdb, tick, webhook as W
 
 from test_webhook import Fake, codex_pr
 
 H = 'a' * 40
-ASK = ['gh', 'pr', 'comment', '7', '-R', CR.REPO, '--body', '@codex review']
+ASK = ghretry.comment_argv(CR.REPO, 7, '@codex review')
 CODEX = {'login': 'chatgpt-codex-connector'}
 
 
@@ -142,7 +143,7 @@ def test_the_same_pr_number_in_two_repos_does_not_collide():
     ask()
     calls = []
     res = CR.ask(7, H, 'test', full(), repo='tangentcode/tangentswarm', sh=calls.append)
-    assert res['posted'] and res['round'] == 1 and calls[0][5] == 'tangentcode/tangentswarm'
+    assert res['posted'] and res['round'] == 1 and calls[0] == ghretry.comment_argv('tangentcode/tangentswarm', 7, '@codex review')
     assert CR.once_key(7, H, 'tangentcode/tangentswarm') == f"codex-request:tangentcode/tangentswarm#7@{H}"
 
 
@@ -169,7 +170,7 @@ def test_the_webhook_handoff_skips_a_head_the_stop_hook_already_asked_for():
     CR.ask(9, H, 'stop-hook', full(), sh=lambda a: None)
     ex = Fake(col=board.AUTO_REVIEW, full=dict(codex_pr(), isDraft=False))
     ex.run(W.Action('handoff', 9, 'new head', dict(head=H, push=True)))
-    assert not any('@codex review' in c for c in ex.calls)
+    assert not any(ghretry.comment_body(c) == '@codex review' for c in ex.calls)
     assert any('no Codex ask' in d and 'still pending' in d for d in ex.done)
 
 
@@ -179,14 +180,14 @@ def test_the_webhook_retries_on_a_something_went_wrong_reply():
     err = {'author': CODEX, 'body': 'Something went wrong.', 'createdAt': iso(t0 + 60)}
     ex = Fake(col=board.AUTO_REVIEW, full=full(comments=[err]))
     ex.run(W.Action('codex', 9, 'Codex comment (summary or receipt)'))
-    assert ['gh', 'pr', 'comment', '9', '-R', W.REPO, '--body', '@codex review'] in ex.calls
+    assert ghretry.comment_argv(W.REPO, 9, '@codex review') in ex.calls
     assert len(rows(CR.RETRY)) == 1
 
 
 def test_a_pending_codex_comment_with_no_earlier_ask_posts_nothing():
     ex = Fake(col=board.AUTO_REVIEW, full=full())
     ex.run(W.Action('codex', 9, 'Codex comment (summary or receipt)'))
-    assert not any('@codex review' in c for c in ex.calls)
+    assert not any(ghretry.comment_body(c) == '@codex review' for c in ex.calls)
 
 
 def test_the_once_key_refresh_keeps_the_callers_unsaved_state():
@@ -220,10 +221,10 @@ def test_the_webhook_does_not_retry_on_a_stopped_card():
     for col in (board.DONE, board.CANCELED, board.PARKED, board.NEEDS_INPUT):
         ex = Fake(col=col, full=full(comments=[err]))
         ex.run(W.Action('codex', 9, 'Codex comment (summary or receipt)'))
-        assert not any('@codex review' in c for c in ex.calls) and any(col in d for d in ex.done)
+        assert not any(ghretry.comment_body(c) == '@codex review' for c in ex.calls) and any(col in d for d in ex.done)
     ex = Fake(col=board.AUTO_REVIEW, full=dict(full(comments=[err]), state='CLOSED'))
     ex.run(W.Action('codex', 9, 'Codex comment (summary or receipt)'))
-    assert not any('@codex review' in c for c in ex.calls) and rows(CR.RETRY) == []
+    assert not any(ghretry.comment_body(c) == '@codex review' for c in ex.calls) and rows(CR.RETRY) == []
 
 
 def test_again_asks_once_more_on_a_head_codex_already_answered():
@@ -239,3 +240,73 @@ def test_again_asks_once_more_on_a_head_codex_already_answered():
     assert not res['posted'] and 'still pending' in res['why'] and calls == []
     later = full(comments=[answer, dict(answer, createdAt=iso(t0 + 120))], committed=t0 - 900)
     assert ask(later, now=t0 + 180, again=True)[0]['posted']  # Codex answered the re-ask
+
+
+# -- tangentswarm #284: a GraphQL burst limit on the handoff -----------------------------------
+
+LIMIT = 'gh: API rate limit already exceeded for user ID 2150613. (HTTP 403)'
+
+
+def limited_sh(calls, fail):
+    """A fake sh: the first fail[k] calls whose argv starts with key k raise a rate limit."""
+    left = dict(fail)
+
+    def sh(argv):
+        calls.append(argv)
+        for k in left:
+            if tuple(argv[:len(k)]) == k and left[k] > 0:
+                left[k] -= 1
+                raise RuntimeError(f"{' '.join(argv[:3])}...: {LIMIT}")
+        return '{"id": "NEW"}'
+    return sh
+
+
+POST = ('gh', 'api', '-X', 'POST')
+
+
+def test_a_rate_limited_ask_is_retried_and_recorded_once():
+    calls, slept = [], []
+    res = CR.ask(7, H, 'test', full(), sh=limited_sh(calls, {POST: 2}), sleep=slept.append)
+    assert res['posted'] and res['round'] == 1 and calls == [ASK] * 3
+    assert slept == list(ghretry.BACKOFF[:2]) and len(rows(CR.ROUND)) == 1
+
+
+# class 3: record the outcome, not the attempt
+def test_an_ask_whose_rate_limit_holds_records_nothing_and_the_next_handoff_asks():
+    from tangentswarm import gqlmeter
+    calls = []
+    try:
+        CR.ask(7, H, 'test', full(), sh=limited_sh(calls, {POST: 99}), sleep=lambda s: None)
+        raise AssertionError('no RateLimited')
+    except gqlmeter.RateLimited:
+        pass
+    assert rows(CR.ROUND) == [] and not tick.State(tick.STATE_DIR / 'state.json').done(CR.once_key(7, H))
+    res, calls = ask()
+    assert res['posted'] and res['kind'] == 'ask' and calls == [ASK]
+
+
+def test_the_webhook_handoff_rides_out_a_graphql_burst_limit():
+    """#175 on 2026-12-07: gh pr ready, the comment and the card move each hit the limit
+    once. Each is tried again after a backoff; the handoff completes with one ask."""
+    ex = Fake(col=board.IN_PROGRESS, full=dict(codex_pr(), isDraft=True))
+    slept = []
+    ex.gh_sleep = slept.append
+    ex.sh = limited_sh(ex.calls, {('gh', 'pr', 'ready'): 1, ('gh', 'project', 'item-edit'): 1, POST: 1})
+    ex.run(W.Action('handoff', 7, args={'head': H}))
+    assert ex.errors == []
+    ready = ['gh', 'pr', 'ready', '7', '-R', W.REPO]
+    assert ex.calls.count(ready) == 2 and ex.calls.count(ASK) == 2
+    assert [c[-1] for c in ex.calls if c[:3] == ['gh', 'project', 'item-edit']] == [board.OPTION[board.AUTO_REVIEW]] * 2
+    assert len(rows(CR.ROUND)) == 1 and len(slept) == 3
+
+
+def test_a_webhook_handoff_whose_limit_holds_fails_and_a_redelivery_asks_once():
+    ex = Fake(col=board.AUTO_REVIEW, full=dict(codex_pr(), isDraft=False))
+    ex.gh_sleep = lambda s: None
+    ex.sh = limited_sh(ex.calls, {POST: 99})
+    ex.run(W.Action('handoff', 7, args={'push': True}))
+    assert ex.errors and 'RateLimited' in ex.errors[0] and rows(CR.ROUND) == []
+    ex2 = Fake(col=board.AUTO_REVIEW, full=dict(codex_pr(), isDraft=False))
+    ex2.run(W.Action('handoff', 7, args={'push': True}))
+    ex2.run(W.Action('handoff', 7, args={'push': True}))  # a duplicate delivery (class 5)
+    assert ex2.calls.count(ASK) == 1 and len(rows(CR.ROUND)) == 1

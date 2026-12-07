@@ -654,11 +654,14 @@ class Executor:
                 return it['id'], board.column(it.get('fieldValueByName'))
         return None, None
 
-    def move(self, n, item, col, repo=None):
+    def move(self, n, item, col, repo=None, retry=False):
+        """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
+        each ghretry.BACKOFF delay."""
         name = f"#{n}" if not repo or repo == self.repo else f"{repo}#{n}"
         if self.dry:
             return self.note(f"would move {name} to {col}")
-        board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo)
+        board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
+                        sleep=self.gh_sleep if retry else None)
         self.note(f"{name} -> {col}")
 
     def draft(self, n):
@@ -884,7 +887,7 @@ class Executor:
         if col in (board.DONE, board.CANCELED, board.PARKED, board.NEEDS_INPUT):
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: the card is in {col}")
         res = codexrounds.ask(n, head, 'swarm-webhook', full, repo=self.repo, sh=self._sh, dry=self.dry,
-                                retry_only=retry_only)
+                                retry_only=retry_only, sleep=self.gh_sleep)
         if res['kind'] in ('skip', 'limit'):  # 'limit': tangentswarm #183, sent to Needs Input instead
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
         if res['kind'] == 'carry':
@@ -988,19 +991,22 @@ class Executor:
 
     def do_handoff(self, a):
         """A new head on a non-draft PR in In Progress or past it (or ready_for_review): to
-        Auto Review, with "@codex review" once per head (tangentswarm #84, #63)."""
+        Auto Review, with "@codex review" once per head (tangentswarm #84, #63). tangentswarm
+        #284: the PR read, ready, the comment (REST) and the move try a rate-limited call again
+        after each ghretry.BACKOFF delay, so a short GraphQL burst limit does not fail it."""
+        from . import ghretry
         item, col = self.card(a.pr)
         if col is None and a.args.get('push'):
             return self.note(f"#{a.pr}: a push with no card: not moved")
         if col in (board.NEEDS_INPUT, board.DONE, board.CANCELED, board.PARKED):
             return self.note(f"#{a.pr}: card in {col}: not moved")
-        full = self.pr_full(a.pr)
+        full = ghretry.retry(lambda: self.pr_full(a.pr), self.gh_sleep)
         head = full.get('headRefOid')
         if col == board.IN_PROGRESS and a.args.get('push') and full.get('isDraft'):
             # the payload said ready, but the PR is a draft now: a draft in work is the Stop hook's
             return self.note(f"#{a.pr}: a push to a draft PR in In Progress: left to the Stop hook")
         if full.get('isDraft') and not self.dry:
-            self._sh(['gh', 'pr', 'ready', str(a.pr), '-R', self.repo])
+            ghretry.mark_ready(self._sh, self.repo, a.pr, sleep=self.gh_sleep)
         if col == board.READY and a.args.get('push') and self.platform():
             from . import flow
             if flow.fixing(a.pr):  # tangentswarm #146: a fix in place keeps the card in Ready
@@ -1009,7 +1015,7 @@ class Executor:
                 return self.note(f"#{a.pr}: new head {(head or '')[:8]} of a fix in place: the card stays in Ready "
                                  "(pre-merging); Codex reviews it")
         if col != board.AUTO_REVIEW:
-            self.move(a.pr, item, board.AUTO_REVIEW)
+            self.move(a.pr, item, board.AUTO_REVIEW, retry=True)
         self.ask_codex(a.pr, head, full, col=col)
         if col in (board.READY, board.STAGING, board.HUMAN_REVIEW):
             self.cascade(f'#{a.pr} left {col} with a new head')

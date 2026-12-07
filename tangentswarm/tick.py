@@ -792,11 +792,12 @@ class Tick:
             self.change(f"#{n} not marked ready and no \"@codex review\" for head {head[:8]}: {res['why']}")
             return  # tangentswarm #183: at the round limit the PR goes to Needs Input
         if pr['draft']:
-            if not self.dry:
-                sh(['gh', 'pr', 'ready', str(n), '-R', REPO], check=True)
+            if not self.dry:  # tangentswarm #284: a rate limit is tried again after a backoff
+                from . import ghretry
+                ghretry.mark_ready(lambda argv: sh(argv, check=True), REPO, n)
             self.change(f"#{n} marked ready (Claude finished, head {head[:8]} pushed)")
         if not self.dry:
-            board.move_card(self.g, pr['item'], board.AUTO_REVIEW, n=pr.get('number'))
+            board.move_card(self.g, pr['item'], board.AUTO_REVIEW, n=pr.get('number'), sleep=time.sleep)
         self.change(f"#{n} card In Progress -> Auto Review")
         if codex_clean:
             return
