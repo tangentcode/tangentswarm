@@ -164,6 +164,9 @@ def test_fast_path_moves_the_gated_head_and_logs_a_pass(tmp_path, clean):
     g = G(tmp_path)
     assert P.Promoter(g=g).fast_path(COLS) == [5]
     assert g.moves == [('I5', board.HUMAN_REVIEW)] and g.logs == [('apply', 5, '55555555', 'PASS', [])]
+    from tangentswarm import readymerge  # tangentswarm #212: the head that was on staging, and its route
+    assert readymerge.staged(P.REPO, 5) == dict(readymerge.staged(P.REPO, 5), head=H5, to=board.HUMAN_REVIEW)
+    assert readymerge.staged(P.REPO, 6) == {}
 
 
 def test_fast_path_fills_every_free_slot(tmp_path, clean):

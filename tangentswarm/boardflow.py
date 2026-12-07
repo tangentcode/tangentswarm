@@ -68,6 +68,8 @@ def minbot_repo(adv, n, repo):
         _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}")
         return True
     board.move_card(adv.g, card['item'], to, n=n, b=b, frm=board.AUTO_REVIEW)  # no pass comment (#154)
+    from . import readymerge  # tangentswarm #212: no staging site: this pass is the Staging step
+    readymerge.note_staged(repo, n, card['head'], to)
     _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}"
          + (' (human-review: Michal tests it and moves it to Ready)' if to == board.HUMAN_REVIEW else ''))
     if to == board.READY:

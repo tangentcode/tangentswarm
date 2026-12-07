@@ -428,7 +428,9 @@ def project_move(p):
     node = item.get('content_node_id')
     # tangentswarm #208: a card that enters Ready wakes its board's owner bot, whoever moved it
     # (Michal's hand move from Human Review, or the swarm's own move). Human Review wakes nobody.
-    wake = [Action('ready', 0, f"card entered Ready from {frm}", dict(node=node, board=b.number))] \
+    # tangentswarm #212: only Michal's own move from Human Review to Ready approves the PR
+    approved = frm == board.HUMAN_REVIEW and login(p.get('sender')) == MICHAL
+    wake = [Action('ready', 0, f"card entered Ready from {frm}", dict(node=node, board=b.number, approved=approved))] \
         if to == board.READY and frm != board.READY else []
     moved_at = item.get('updated_at') or ''
     if frm == board.READY and to == board.IN_PROGRESS:  # tangentswarm #210: the owner bot sent it back
@@ -448,8 +450,9 @@ def project_move(p):
     # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
     fill_cols = (board.HUMAN_REVIEW, board.STAGING, board.READY)
     if frm in fill_cols or to in fill_cols or to == board.DONE:
-        return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))] \
-            + wake
+        # tangentswarm #212 (Codex on PR #236): the ready action first. It records Michal's
+        # approval, so a mover queued next already sees it.
+        return wake + [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))]
     return [Action('skip', why=f"card moved {frm} -> {to}: his decision")]
 
 
@@ -874,6 +877,10 @@ class Executor:
         if nd.get('__typename') != 'PullRequest' or repo not in self.board_.repos:
             return self.note('ready: not a PR of this board: no wake')
         self.repo = repo
+        if a.args.get('approved') and not self.dry:  # tangentswarm #212: the merge needs this record
+            from . import readymerge
+            readymerge.note_approved(repo, nd.get('number'), nd.get('headRefOid'))
+            self.note(f"{repo}#{nd.get('number')}: Michal approved it at {(nd.get('headRefOid') or '')[:8]}")
         self.note(readywake.wake(self.board_.number, repo, nd.get('number'), nd.get('headRefOid'), dry=self.dry))
 
     def do_reject(self, a):
