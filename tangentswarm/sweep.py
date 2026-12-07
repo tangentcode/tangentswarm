@@ -297,10 +297,12 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None):
     return started
 
 
-def prune(d, cards):
-    """Forget the records of PRs that are not open on a board any more."""
+def prune(d, cards, read_repos):
+    """Forget the records of PRs that are not open on a board any more. Only a record of a
+    repo whose board was read is forgotten (Codex on PR #274): a board that was not read
+    keeps its records, so a failed read never resets the MAX_TRIES count."""
     keep = {f"{c['repo']}#{c['n']}" for c in cards}
-    for k in [k for k in d['prs'] if k not in keep]:
+    for k in [k for k in d['prs'] if k not in keep and k.rsplit('#', 1)[0] in read_repos]:
         d['prs'].pop(k)
 
 
@@ -312,17 +314,18 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
     d = load()
     if not force and not due(d, now):
         return None
-    cards = []
+    cards, read_repos = [], set()
     for b in board.BOARDS if boards is None else boards:
         try:
             cards += read_cards(gql, b)
+            read_repos |= set(b.repos)
         except Exception as e:
             out(f"sweep: board {b.number} not read: {type(e).__name__}: {str(e)[:160]}")
     picks = pick(cards, live_set() if live is None else live, parked or parked_test(),
                  waiting or waiting_test(), now) if cards else []
     started = act(picks, d, now, dry=dry, out=out, starter=starter)
     if not dry:
-        prune(d, cards)
+        prune(d, cards, read_repos)
         d['at'] = now
         save(d)
     if not picks:

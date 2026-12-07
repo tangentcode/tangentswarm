@@ -260,3 +260,26 @@ def test_a_board_that_fails_is_skipped_and_gone_prs_are_forgotten():
               starter=lambda *a: pytest.fail('blocked cards are held'))
     assert any('board 6 not read: RuntimeError: rate limited' in l for l in out)
     assert sweep.load()['prs'] == {}
+
+
+def test_a_board_that_fails_keeps_its_records_so_the_try_cap_holds():
+    """Codex on PR #274: a failed read pruned the records of its board, so the same idle head
+    got MAX_TRIES more starts once the board was read again."""
+    capped = {'head': 'a' * 40, 'tries': sweep.MAX_TRIES, 'at': 0, 'told': True}
+    sweep.save({'at': 0, 'prs': {f'{TS}#5': dict(capped), f'{PLAT}#99': dict(capped)}})
+    sweep.run(Gql(fail={6}), now=NOW, live=set(), parked=no, waiting=no, out=lambda l: None,
+              starter=lambda *a: pytest.fail('no start'))
+    assert sweep.load()['prs'] == {f'{TS}#5': capped}  # board 6 kept; board 4 was read: #99 is gone
+    sweep.run(Gql(fail={4, 6}), now=NOW + sweep.EVERY, live=set(), parked=no, waiting=no, out=lambda l: None)
+    assert sweep.load()['prs'] == {f'{TS}#5': capped}  # nothing read: nothing forgotten
+
+
+def test_a_capped_head_gets_no_start_after_its_board_is_read_again(monkeypatch):
+    log = []
+    read = sweep.read_cards
+    monkeypatch.setattr(sweep, 'read_cards', lambda gql, b: [dict(c, labels=set(), reviews=0) for c in read(gql, b)])
+    sweep.save({'at': 0, 'prs': {f'{TS}#5': {'head': 'a' * 40, 'tries': sweep.MAX_TRIES, 'at': 0, 'told': True}}})
+    kw = dict(live=set(), parked=no, waiting=no, starter=starter(log), out=lambda l: None)
+    sweep.run(Gql(fail={6}), now=NOW, **kw)
+    sweep.run(Gql(), now=NOW + sweep.EVERY, **kw)
+    assert log == [(1, 'draft')]  # platform #1 starts; tangentswarm #5 stays capped
