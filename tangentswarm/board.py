@@ -147,21 +147,65 @@ def is_flow_repo(repo):
     return bool(b and b.swarm_flow)
 
 
-def worktree_repo(name):
+def _name(repo):
+    return repo.split('/')[-1].lower()
+
+
+def same_name(repo, repos=None):
+    """The other configured repos with repo's name under another owner (one/shared and
+    two/shared): their worker trees ~/ver/shared.<slug> and plain clones would collide."""
+    repos = all_repos() if repos is None else repos
+    return tuple(r for r in repos if r != repo and _name(r) == _name(repo))
+
+
+def all_repos():
+    """Every board's repos, read at call time (tests replace BOARDS)."""
+    return tuple(dict.fromkeys(r for b in BOARDS for r in b.repos))
+
+
+def origin_repo(path):
+    """owner/name of the origin remote of the git tree at path, or None."""
+    import subprocess
+    try:
+        r = subprocess.run(['git', '-C', str(path), 'config', '--get', 'remote.origin.url'], capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r'[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$', (r.stdout or '').strip())
+    return f"{m.group(1)}/{m.group(2)}" if r.returncode == 0 and m else None
+
+
+def worktree_repo(name, path=None, origin=None):
     """The repo of a worker worktree named <repo name>.<slug> (tangentswarm #19, #220), on a
     board that runs the swarm flow, or None. A manager board launches its own workers, so its
-    trees (such as hand-made ~/ver/implish.* trees) are never swarm worker trees."""
-    for r in flow_repos():
-        pre = r.split('/')[-1] + '.'
-        if name.startswith(pre) and len(name) > len(pre):
-            return r
-    return None
+    trees (such as hand-made ~/ver/implish.* trees) are never swarm worker trees.
+
+    Codex on PR #276: two configured repos may share a name under two owners. Then the name
+    alone says nothing: the tree's origin remote (origin(path), default origin_repo) decides,
+    and with no path or no matching origin the answer is None, never the first match."""
+    found = [r for r in flow_repos() if name.lower().startswith(_name(r) + '.') and len(name) > len(_name(r)) + 1]
+    if not found:
+        return None
+    if len(found) == 1 and not same_name(found[0]):
+        return found[0]
+    if path is None:
+        return None
+    o = (origin or origin_repo)(path)
+    return next((r for r in found if o and r.lower() == o.lower()), None)
 
 
 def window_code(repo):
-    """The window code of repo's worker windows, or None for a repo on no board."""
+    """The window code of repo's worker windows, or None for a repo on no board. A repo with no
+    window_code key whose default code (its name) another configured repo also has gets
+    <owner>-<name> (Codex on PR #276: mergecleanup closes windows by code and PR number)."""
     b = for_repo(repo)
-    return b.window_for(repo) if b else None
+    if b is None:
+        return None
+    if repo in b.window_code:
+        return b.window_code[repo]
+    code = b.window_for(repo)
+    taken = {x.window_for(r) for x in BOARDS for r in x.repos if r != repo}
+    return f"{repo.split('/')[0]}-{code}" if code in taken else code
 
 
 # Timeline status-change events carry the column name as it was at the time.

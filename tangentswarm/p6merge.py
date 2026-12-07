@@ -520,7 +520,7 @@ def live_workers(panes=None, root=None, exclude=()):
             continue
         if top.name in exclude:
             continue
-        if board.worktree_repo(top.name):
+        if board.worktree_repo(top.name, top):
             seen.add(top.name)
     return len(seen)
 

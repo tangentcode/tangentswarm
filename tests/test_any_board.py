@@ -444,3 +444,118 @@ def test_the_idle_sweep_starts_any_swarm_flow_repo_through_p6launch(b8):
     ok, note = sweep.start(c, '/b.md', p6queue=lambda repo, n, title, brief=None: queued.append((repo, n, brief)))
     assert ok and queued == [(B4, 3, '/b.md')]
     assert sweep.window_code(B4) == 'b4' and sweep.window_code('x/none') == 'mn'
+
+
+# -- Codex on PR #276 ---------------------------------------------------------------------------
+
+def implish_bot(tmp_path, monkeypatch):
+    b = manager_board(owner_bot={'name': 'ImplishBot', 'url_file': str(tmp_path / 'u')})
+    monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, B6, b])
+    return b
+
+
+def test_a_failed_ready_wake_is_kept_and_the_retry_delivers_it_once(tmp_path, monkeypatch):
+    """Nothing calls wake again for a card that stays in Ready: the failed POST is kept."""
+    implish_bot(tmp_path, monkeypatch)
+    answers = []
+    monkeypatch.setattr(alerts, 'bot_post', lambda payload, bot: answers.pop(0) if answers else True)
+    answers[:] = [False]
+    assert 'kept, and tried again' in readywake.wake(5, IMPLISH, 22, HEAD)
+    assert len(list(readywake.pending_dir().glob('*.json'))) == 1
+    answers[:] = [False]
+    assert readywake.retry_pending() == (0, 1)  # still down: still kept
+    assert readywake.retry_pending() == (1, 0)  # back up: delivered, and the file is gone
+    assert readywake.retry_pending() == (0, 0)
+    assert 'already sent' in readywake.wake(5, IMPLISH, 22, HEAD)  # a late duplicate event
+
+
+def test_a_kept_ready_wake_is_dropped_when_too_old_or_its_bot_is_gone(tmp_path, monkeypatch):
+    implish_bot(tmp_path, monkeypatch)
+    monkeypatch.setattr(alerts, 'bot_post', lambda payload, bot: False)
+    readywake.wake(5, IMPLISH, 22, HEAD)
+    readywake.wake(5, IMPLISH, 23, HEAD)
+    first = sorted(readywake.pending_dir().glob('*.json'))
+    import time
+    assert readywake.retry_pending(now=time.time() + readywake.PENDING_MAX_AGE + 10) == (0, 0)
+    assert not any(p.exists() for p in first)
+    readywake.wake(5, IMPLISH, 24, HEAD)
+    monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, B6, manager_board()])  # the owner_bot key removed
+    assert readywake.retry_pending() == (0, 0) and not list(readywake.pending_dir().glob('*.json'))
+
+
+def test_the_daemon_retries_the_kept_ready_wakes_at_most_once_per_interval():
+    from tangentswarm import promoted
+    p = promoted.Promoter.__new__(promoted.Promoter)
+    calls = []
+    p.retry_ready_wakes(now=1000, retry=lambda: calls.append(1) or (1, 0))
+    p.retry_ready_wakes(now=1010, retry=lambda: calls.append(1) or (0, 0))
+    p.retry_ready_wakes(now=1000 + p6launch.RETRY_EVERY, retry=lambda: calls.append(1) or (0, 0))
+    assert calls == [1, 1]
+
+
+ONE, TWO = 'one/shared', 'two/shared'
+
+
+@pytest.fixture
+def twins(monkeypatch):
+    b = board.Board(8, 'PVT_8', 'F8', opts('o8'), [ONE, TWO, B4], False)
+    monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, b])
+    return b
+
+
+def test_a_worktree_of_a_shared_repo_name_is_told_apart_by_its_origin(twins):
+    origins = {'/ver/shared.a': 'two/shared', '/ver/shared.b': 'one/shared', '/ver/shared.c': None}
+    o = lambda path: origins[str(path)]  # noqa: E731
+    assert board.worktree_repo('shared.a', '/ver/shared.a', origin=o) == TWO
+    assert board.worktree_repo('shared.b', '/ver/shared.b', origin=o) == ONE
+    assert board.worktree_repo('shared.c', '/ver/shared.c', origin=o) is None  # never the first match
+    assert board.worktree_repo('shared.a') is None  # no path: no guess
+    assert board.worktree_repo('b4.x') == B4  # a unique name needs no origin read
+
+
+def test_origin_repo_reads_https_and_ssh_remotes(tmp_path):
+    import subprocess
+    for url in ('https://github.com/two/shared.git', 'git@github.com:two/shared.git', 'https://github.com/two/shared'):
+        d = tmp_path / str(abs(hash(url)))
+        subprocess.run(['git', 'init', '-q', str(d)], check=True)
+        subprocess.run(['git', '-C', str(d), 'remote', 'add', 'origin', url], check=True)
+        assert board.origin_repo(d) == TWO
+    assert board.origin_repo(tmp_path / 'none') is None
+
+
+def test_shared_repo_names_get_owner_window_codes_and_no_no_ai_launch(tmp_path, twins):
+    assert board.window_code(ONE) == 'one-shared' and board.window_code(TWO) == 'two-shared'
+    assert board.window_code(B4) == 'b4'
+    with pytest.raises(ValueError, match='same name as two/shared'):
+        LaunchWorld(tmp_path, twins, repo=ONE).launcher()
+
+
+def test_an_explicit_window_code_is_kept_even_when_names_clash(monkeypatch):
+    b = board.Board(8, 'PVT_8', 'F8', opts('o8'), [ONE, TWO], False, window_code={ONE: 'sh1'})
+    monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, b])
+    assert board.window_code(ONE) == 'sh1' and board.window_code(TWO) == 'shared'
+
+
+def ready_merge_board(monkeypatch, base='dev'):
+    from tangentswarm import readymerge
+    b = board.Board(8, 'PVT_8', 'F8', opts('o8'), [B4], False, base=base)
+    monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, b])
+    return readymerge.ReadyMerge(B4, 5, sleep=lambda s: None)
+
+
+def test_the_ready_merge_takes_the_boards_base(monkeypatch):
+    m = ready_merge_board(monkeypatch)
+    assert m.merge_problem({'baseRefName': 'dev', 'mergeable': 'MERGEABLE'}) is None
+    assert m.merge_problem({'baseRefName': 'main', 'mergeable': 'MERGEABLE'}) == 'it targets main, not dev'
+    m2 = ready_merge_board(monkeypatch, base=None)
+    assert m2.merge_problem({'baseRefName': 'main', 'mergeable': 'MERGEABLE'}) is None
+
+
+def test_the_ready_merge_never_deletes_the_boards_base_branch(monkeypatch):
+    m = ready_merge_board(monkeypatch)
+    calls = []
+    m._sh = lambda argv: calls.append(argv) or ''
+    m.after_merge({'headRefName': 'dev', 'headRepository': {'nameWithOwner': B4}}, HEAD)
+    assert not [c for c in calls if 'DELETE' in c]
+    m.after_merge({'headRefName': 'fix-x', 'headRepository': {'nameWithOwner': B4}}, HEAD)
+    assert [c[-1] for c in calls if 'DELETE' in c] == [f'repos/{B4}/git/refs/heads/fix-x']

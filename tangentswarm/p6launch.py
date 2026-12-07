@@ -193,6 +193,10 @@ class P6Launcher:
                  check_agent=None, running=None, brief=None):
         if not board.is_flow_repo(repo):
             raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
+        twins = board.same_name(repo)
+        if twins:  # Codex on PR #276: ~/ver/<name> and ~/ver/<name>.<slug> would be another repo's too
+            raise ValueError(f"{repo} has the same name as {', '.join(twins)}: its clone and worker trees "
+                             f"(~/ver/{repo.split('/')[1]}.<slug>) cannot be told apart, so no no-AI launch")
         self.pr_repo = pr_repo or repo  # where the PR is asked for; run() refuses another repo
         self.repo, self.n, self.title = repo, int(n), (title or '').strip() or f"Issue #{n}"
         self.name = repo.split('/')[1]
@@ -433,7 +437,7 @@ class P6Launcher:
 
     def window(self, pr, branch):
         from . import worktrees
-        return f"{self.board.window_for(self.repo)}-{pr}-{worktrees.branch_slug(branch)}"
+        return f"{board.window_code(self.repo)}-{pr}-{worktrees.branch_slug(branch)}"
 
     def worktree_path(self, branch):
         from . import registry, worktrees

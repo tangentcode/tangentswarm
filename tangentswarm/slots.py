@@ -177,7 +177,7 @@ def project6_repo(cwd):
     p = Path(cwd or '')
     if p.parent != WORKTREE_PARENT:
         return None
-    return board.worktree_repo(p.name)
+    return board.worktree_repo(p.name, p)
 
 
 def running(sessions=None, alive=None, branch_of=None, where=None):
