@@ -560,6 +560,7 @@ class Executor:
         self.park_queue = park_queue  # tangentswarm #219: the spool submit of a park or a wake
         self.merge_cleanup = merge_cleanup
         self.check_runs = check_runs  # the CI read of a head (the Meth Lab fake, tangentswarm #115)
+        self.workflow_runs = None  # the workflow-run read of a head (tangentswarm #163); None: startupfail.head_runs
         self.p6merge = p6merge
         self.deploy_start = deploy_start
         self.sh = sh
@@ -826,6 +827,8 @@ class Executor:
         full = self.pr_full(a.pr)
         if a.args.get('sha') != full.get('headRefOid'):
             return self.note(f"#{a.pr}: CI on an older head: skip")
+        if a.args.get('conclusion') == 'startup_failure' and self.ci_startup(a.pr, a.args['sha']):
+            return None
         problem = advance.ci_problem((self.check_runs or advance.check_runs)(a.args['sha'], self.repo))
         if problem and problem.startswith('CI is still running'):
             return self.note(f"#{a.pr}: {problem}")
@@ -847,6 +850,27 @@ class Executor:
         if col == board.STAGING:
             return self.cascade(f'CI green on Staging #{a.pr}')
         self.note(f"#{a.pr}: CI green; the card is in {col}: nothing to do")
+
+    def ci_startup(self, n, head):
+        """tangentswarm #163, #165: a run on the head ended in startup_failure, so no test ran
+        and it is never "CI green". Read the head's runs again (a late or duplicate event, or
+        a re-run that started since): when a workflow's newest run still failed to start, tell
+        Michal once per repo, PR and head (no worker relay: a worker cannot fix it) and return
+        True. False when every workflow's newest run started: the usual CI path decides."""
+        from . import startupfail
+        if self.dry:
+            self.note(f"#{n}: a startup_failure on {head[:8]}: would read its runs and tell Michal once")
+            return True
+        try:
+            failed, note = startupfail.check(self.repo, n, head, read=self.workflow_runs)
+        except Exception as e:
+            self.note(f"#{n}: a startup_failure on {head[:8]}, but its runs cannot be read "
+                      f"({type(e).__name__}: {str(e)[:120]}): not green; the MinBot check reads them again")
+            return True
+        if not failed:
+            return False
+        self.note(f"#{n}: GitHub could not start the checks on {head[:8]}: not green, no relay; {note}")
+        return True
 
     def ci_relay_once(self, n, head, text, now=time.time):
         """tangentswarm #258: one "fix CI" brief per repo, PR and head. A duplicate delivery,

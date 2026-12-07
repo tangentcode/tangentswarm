@@ -1138,6 +1138,14 @@ the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
   to the URL in `~/.config/tangentswarm/stall-url` (`SWARM_STALL_URL_FILE`; optional bearer
   key in `stall-key`, `SWARM_STALL_KEY_FILE`). With no URL, swarmbot is woken instead. It is
   sent once per stall; a full Staging resets it.
+- **Checks that GitHub could not start** (tangentswarm #163). When the newest run of a
+  workflow on a PR's head ended in `startup_failure`, no test ran: the cause is usually a
+  broken workflow file, an Actions spending or minutes limit, or a GitHub outage, and a
+  worker cannot fix it. Such a head is never "CI green": the MinBot check fails it, and
+  swarm-webhook gives no worker relay. Michal gets one plain-English notice (the PR, since
+  when, the run link) per repo, PR and head, through the stall notice's URL (or a swarmbot
+  wake). It is marked as sent only after a delivered POST. Every cascade pass checks such a
+  PR again, so a re-run that starts lets it move on.
 
 There is no parking (tangentswarm #101, Michal 2026-11-17: this replaces the Nov 15 rule
 never to move a card into a column with no worker). A conflicting PR out of Ready (the
