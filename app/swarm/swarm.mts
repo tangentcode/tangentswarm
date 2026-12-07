@@ -1,0 +1,30 @@
+// Entry for APP=swarm: the Petri-net swarm control panel on GameSketchLib and the VFS.
+import '/js/swarm/swarm-panels.mjs'
+import '/gs/main'
+import {createFs} from '/js/fs/WebDavFs.mjs'
+import {SwarmClient} from '/js/swarm/swarm-api.mjs'
+import {FixtureSwarm} from '/js/swarm/swarm-fixture.mjs'
+import {SwarmController} from '/js/swarm/swarm-controller.mjs'
+import {SwarmStore} from '/js/swarm/swarm-store.mjs'
+import {pickSource} from '/js/swarm/swarm-source.mjs'
+
+async function userFs() {
+  try {
+    const r = await fetch('/au', {credentials: 'same-origin'})
+    const uid = r.ok ? (await r.json())?.uid : null
+    return uid ? createFs(`/fs/${encodeURIComponent(uid)}`) : null}
+  catch { return null }}
+
+const app = document.createElement('gs-tool-app') as any
+app.id = 'app'
+app.setAttribute('bg', '#e8e8e8')
+app.innerHTML = '<gs-panel title="Detail" at="right" tag="swarm-detail-panel"></gs-panel>'
+  + '<gs-panel title="Event log" at="right" tag="swarm-log-panel"></gs-panel>'
+document.body.append(app)
+const [fs, picked] = await Promise.all([userFs(),
+  pickSource(new SwarmClient(), () => new FixtureSwarm(), new URLSearchParams(location.search).has('fixture'))])
+const ctl = new SwarmController(app, picked.source, new SwarmStore(fs), picked.demo)
+await ctl.start()
+requestAnimationFrame(() => requestAnimationFrame(() =>
+  (app.shadowRoot?.querySelector('gs-toolbar')?.shadowRoot?.querySelector('[data-tool="select"]') as HTMLElement | null)?.click()))
+setInterval(() => { if (!document.hidden && !ctl.busy) void ctl.refresh() }, 15000)

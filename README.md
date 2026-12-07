@@ -1422,10 +1422,18 @@ swarm-hookgate wait                # return once the REST quota has a reserve; s
 
 The `SWARM_HOOK_*` variables override these limits. The state is in `~/.cache/swarm-hook`.
 
+## The swarm page client (tangentswarm #246)
+
+The page at swarm.tangentcode.com is a static Vite build of `app/swarm` and `web/js/swarm`.
+It needs a platform checkout for GameSketchLib and the VFS at build and test time
+(`PLATFORM_DIR`, default `../platform`). `npm test` runs its tests, `npm run build` writes
+`dist/swarm`, and `swarm-page publish --docroot DIR` copies the build to the docroot and
+writes `.deploy-sha`. See [docs/swarm-page.md](docs/swarm-page.md).
+
 ## swarm-api: the Swarm status API (tangentswarm #24)
 
-`swarm-api` is a loopback HTTP service (default `127.0.0.1:8779`) for the platform `swarm`
-app (the Petri-net control panel) and, later, a coordinator. The front proxy on the swarm
+`swarm-api` is a loopback HTTP service (default `127.0.0.1:8779`) for the swarm
+page client (the Petri-net control panel in `app/swarm`, see [docs/swarm-page.md](docs/swarm-page.md)) and, later, a coordinator. The front proxy on the swarm
 host routes `/api/` to it. It answers only `/api/*`; the app (`/`) and the MCP routes
 (`/mcp/*`, `/login`, `/token`, `/authorize`, `/register`, `/revoke`, `/.well-known/`) are not
 its routes. It refuses to bind a non-loopback address.

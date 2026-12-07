@@ -1,0 +1,57 @@
+# AGENTS.md
+
+Guidance for AI agents (swarm workers, Codex and other reviewers) in this repository.
+README.md describes the package. This file gives the rules for changes and reviews.
+
+## Tests
+
+- Run the full suite before you push: `~/.venvs/swarm-tmux/bin/python -m pytest`.
+- Tests use no network. Use the fakes in `tests/` (for example `boardfake.py`, `minbotfake.py`, `fake_shell.py`).
+- NEVER delete or weaken a test unless you are told to.
+
+## Pre-ready self-check
+
+Most Codex rounds on tangentswarm PRs came from the same few classes of bug.
+Before you mark a PR ready, check every changed code path against each class below.
+Then fix the whole class, not only the named instance.
+
+1. **Recheck state right before each action.** A card column, PR head, label, pane or file
+   that you read earlier can be stale when you act on it. Read it again just before the move,
+   merge, push, launch or delete. Skip or retry when it changed. (#68, #117, #138)
+2. **Take the lock for every read-modify-write of shared state files.** Two daemons, a hook and
+   a CLI can run at the same time. Hold one lock (for example `fcntl.flock`) across the read,
+   the change and the write, and write atomically (temp file plus rename). (#66, #71, #103, #117)
+3. **Record the outcome, not the attempt.** Write "done", "merged", "moved", "deployed" or
+   "sent" only after the action succeeded and you checked the result. A failed or partial
+   action must leave state that lets the next pass try again. (#90, #108, #129, #147)
+4. **Qualify keys by repo.** PR numbers, issue numbers, branch names and card ids are not
+   unique across repos and boards. Key state, caches, locks and log lines by owner/repo (and
+   identity where it matters), never by a bare number. (#79, #90, #108, #128)
+5. **Handle out-of-order and duplicate webhooks and events.** A late event can arrive after a
+   newer one, and the same event can arrive twice. Make handlers idempotent, and ignore an event
+   that is older than the state you already have (for example an old head sha). (#66, #71, #103, #117)
+
+### One test per touched class
+
+For each class above that your change touches, add at least one test that fails without the fix:
+
+- an interleaving test for classes 1, 2 and 5: change the state between the read and the
+  action, run two writers, or deliver events out of order or twice;
+- a failure-path test for classes 3 and 4: make the action fail and check that no success
+  is recorded, or use the same number in two repos and check they do not collide.
+
+Name the classes you checked and the tests you added in the PR body or the push summary.
+
+## Review guidelines
+
+For Codex and any other PR reviewer. The goal is a few findings that matter, not many rounds.
+
+- Focus on correctness: bugs that would break users, security holes, data loss, regressions. No style-only, formatting or cleanup nits.
+- Review the PR's changed lines and their direct effects. Don't flag code the PR didn't touch; mention pre-existing issues in at most one summary line as follow-up candidates.
+- On re-review, look only at what changed since the last reviewed commit. Never repeat a finding already posted on this PR, resolved or not.
+- Every finding needs `file:line` evidence and a concrete failure scenario (inputs, steps, what goes wrong). No guesses from a name.
+- Severity: P0/P1 for real breakage, P2 for minor issues. At most 3 P2s per review.
+- Start the summary with the number of findings. When there is nothing to fix, say so plainly.
+- After 3 review rounds on a PR, only P0/P1 findings in lines the PR changed get acted on; the rest go to Michal as one line.
+- Know what failure looks like here: for docs it's "it lies", for config it's "it misroutes", for the swarm it's a wrong card move, a lost or double action, or work done in the wrong repo.
+- Check changed code against the pre-ready self-check classes above: stale state, unlocked read-modify-write, success recorded before the outcome, keys not qualified by repo, and out-of-order or duplicate events.
