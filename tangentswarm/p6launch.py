@@ -52,7 +52,7 @@ from . import board, p6cap, workeragent
 
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issueOrPullRequest(number:$n){
-   ...on Issue{state body labels(first:30){nodes{name}} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
+   ...on Issue{state body labels(first:30){nodes{name}} milestone{title dueOn} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
      nodes{number state headRefName repository{nameWithOwner}}}
     projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
@@ -229,6 +229,7 @@ class P6Launcher:
         self.after = after or {}  # the merge whose pull asked for this launch (kept when it is held)
         self.held_at = held_at    # when the launch was first held (its place in the held queue)
         self._cap, self._slot, self._hold = cap, slot, hold  # tangentswarm #285: the worker cap
+        self.pick = None  # the issue's pick fields (pick_fields), read at launch: its place in the held queue
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, **v):
@@ -530,6 +531,7 @@ class P6Launcher:
         with alerts.once_lock(f"p6launch:{self.repo}#{self.n}"):  # never two launches of one issue at once
             node = self.node(self.n)
             self.spec = node.get('body') or ''
+            self.pick = pick_fields(node)
             state, _, _ = self.issue_item(self.n, node)
             if state and state != 'OPEN':
                 self.note(f"{self.repo}#{self.n} is {state.lower()}: no launch")
@@ -555,7 +557,7 @@ class P6Launcher:
         """Keep this launch in the held queue and raise AtCap: nothing is made."""
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
-                             at=self.held_at)
+                             at=self.held_at, pick=self.pick)
         raise AtCap(f"the worker cap holds the start ({why}); {self.repo}#{self.n} is queued and "
                     "starts when a slot is free")
 
@@ -643,9 +645,65 @@ def held(path=None):
         return {}
 
 
-def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None):
+PICK_FIELDS = ('labels', 'ft', 'due', 'milestone')
+
+
+def pick_fields(node):
+    """{labels, ft, due, milestone} of an issue node (labels{nodes{name}}, milestone{title
+    dueOn}): the fields board.pick_key reads, so the held queue drains in the pick order
+    (tangentswarm #311)."""
+    names = [x.get('name') for x in ((node.get('labels') or {}).get('nodes') or []) if x.get('name')]
+    due, ms = board.soonest_due([node.get('milestone') or {}])
+    return dict(labels=names, ft=board.is_fast_track(names), due=due, milestone=ms)
+
+
+def held_order(recs, fresh=None):
+    """The held records [(key, rec)] in the order they start (tangentswarm #311): the shared
+    pick order (board.pick_key: fast-track by the lowest number, then the milestone due date,
+    then the number), and the hold time (at) only as the tiebreak. fresh: {key: pick fields}
+    read just before (read_pick); a key not in it uses the fields kept at hold time. A record
+    without fields sorts as a plain issue."""
+    fresh = fresh or {}
+
+    def key(kv):
+        k, rec = kv
+        f = fresh.get(k) or {x: rec.get(x) for x in PICK_FIELDS}
+        item = dict(f, number=int(rec.get('issue') or 0))
+        return board.pick_key(item, None), float(rec.get('at') or 0), k
+    return sorted(recs, key=key)
+
+
+PICK_Q = """i{i}: repository(owner:{owner},name:{name}){{issue(number:{n}){{
+ labels(first:30){{nodes{{name}}}} milestone{{title dueOn}}}}}}"""
+
+
+def read_pick(recs, gql=None):
+    """{key: pick fields} of the held records [(key, rec)], read now in one GraphQL query, so
+    a label set or taken off after the hold counts (a fast-track label added later). Raises on
+    a failed read: retry_held then uses the fields kept at hold time."""
+    recs = [(k, r) for k, r in recs if '/' in str(r.get('repo') or '')]
+    if not recs:
+        return {}
+    if gql is None:
+        from .advance import hr_gate
+        gql = hr_gate()['gql']
+    parts = []
+    for i, (_, r) in enumerate(recs):
+        owner, name = r['repo'].split('/', 1)
+        parts.append(PICK_Q.format(i=i, owner=json.dumps(owner), name=json.dumps(name), n=int(r['issue'])))
+    d = gql('query{' + '\n'.join(parts) + '}')
+    out = {}
+    for i, (k, _) in enumerate(recs):
+        node = ((d or {}).get(f'i{i}') or {}).get('issue')
+        if node:
+            out[k] = pick_fields(node)
+    return out
+
+
+def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None, pick=None):
     """Keep one launch that the worker cap held. A launch held again keeps its first place
-    (at). Idempotent: one record per repo and issue."""
+    (at). Idempotent: one record per repo and issue. pick: the issue's pick fields
+    (pick_fields), read at this launch; a launch held again keeps the newest ones."""
     import time
     now = time.time() if now is None else now
 
@@ -658,6 +716,11 @@ def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, 
             rec['pr_repo'] = pr_repo or old.get('pr_repo')
         if brief or old.get('brief'):
             rec['brief'] = str(brief or old.get('brief'))
+        for x in PICK_FIELDS:
+            if pick and x in pick:
+                rec[x] = pick[x]
+            elif x in old:
+                rec[x] = old[x]
         d[k] = rec
     _held_rw(path, add)
 
@@ -668,13 +731,29 @@ def drop_held(repo, n, path=None):
         _held_rw(path, lambda d: d.pop(_held_key(repo, n), None))
 
 
-def retry_held(path=None, live=None, flying=None, submit=None, out=print):
-    """Queue the held launches again, oldest first, while the worker cap has a free slot
+def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None):
+    """Queue the held launches again, in the pick order (held_order: board.pick_key, the hold
+    time only as the tiebreak; tangentswarm #311), while the worker cap has a free slot
     (swarm-promoted, every p6cap retry). free = LIVE_TARGET - live workers - p6launch
-    requests in the spool. A record leaves the queue only after its spool request is
+    requests in the spool. fresh: read_pick, or another reader of the issues' pick fields; it
+    runs outside the lock, only when a slot is free and two or more launches wait, and a read
+    that fails falls back to the fields kept at hold time. None: the kept fields only. A record leaves the queue only after its spool request is
     written, or when its launch ran (drop_held); one whose launch is in the spool is kept
     and skipped. The launch checks the cap
     again under the lock, so a slot taken meanwhile holds it again. Returns (queued, left)."""
+    picks = {}
+    if fresh is not None:
+        try:
+            first = held(path)
+            spool0 = (flying or spooled)()
+            waiting = [(k, r) for k, r in first.items() if (r.get('repo'), int(r.get('issue') or 0)) not in spool0]
+            if len(waiting) > 1 and p6cap.LIVE_TARGET - (live or p6cap.live_workers)() - len(spool0) > 0:
+                picks = fresh(waiting) or {}
+        except Exception as e:  # the kept fields still give the pick order
+            out(f"held launches: cannot read the issues' labels ({type(e).__name__}: {str(e)[:160]}); "
+                "the fields kept at hold time give the order")
+            picks = {}
+
     def run(d):
         if not d:
             return []
@@ -686,7 +765,7 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print):
         spool_now = (flying or spooled)()
         free = p6cap.LIVE_TARGET - n - len(spool_now)
         done = []
-        for k, rec in sorted(d.items(), key=lambda kv: kv[1].get('at') or 0):
+        for k, rec in held_order(d.items(), picks):
             if (rec.get('repo'), int(rec.get('issue') or 0)) in spool_now:
                 # kept, never dropped here (Codex on PR #292): the request in the spool may be
                 # the one that was just held and is ending; its record must outlive it

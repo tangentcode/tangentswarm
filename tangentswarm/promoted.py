@@ -535,7 +535,10 @@ class Promoter:
         try:
             if retry is None and not p6launch.held():
                 return
-            (retry or p6launch.retry_held)(out=lambda line: say(f"p6launch: {line}"))
+            if retry is None:  # tangentswarm #311: the labels are read again just before the order is used
+                p6launch.retry_held(out=lambda line: say(f"p6launch: {line}"), fresh=p6launch.read_pick)
+            else:
+                retry(out=lambda line: say(f"p6launch: {line}"))
         except Exception as e:
             say(f"p6launch held: {type(e).__name__}: {e}")
 

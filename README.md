@@ -1329,8 +1329,10 @@ one lock, held across the check and the start:
 
 - a launch (`P6Launcher.run`: the pull, the idle sweep, `swarm-p6-launch` and any spool
   `p6launch` request) at the cap makes nothing. It goes to the held queue
-  (`p6launch-held.json`), and swarm-promoted queues it again, oldest first, when a slot is
-  free. A held launch counts as in flight for the pull.
+  (`p6launch-held.json`), and swarm-promoted queues it again when a slot is free. The held
+  queue drains in the shared pick order (`board.pick_key`: fast-track first), with the hold
+  time only as the tiebreak (tangentswarm #311). The labels and milestone are read again just
+  before the order is used. A held launch counts as in flight for the pull.
 - a resume of a parked Project 6 worker at the cap is held, and the held wakes retry it.
 - `start_agent` (swarm-mcp, `swarm -c start-agent`) in a Project 6 repo at the cap is refused.
 
