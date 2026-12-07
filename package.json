@@ -1,0 +1,18 @@
+{
+  "name": "tangentswarm-page",
+  "private": true,
+  "description": "The swarm page client (swarm.tangentcode.com): a Petri-net control panel on GameSketchLib.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "happy-dom": "^20.0.11",
+    "terser": "^5.51.2",
+    "typescript": "^5.9.2",
+    "vite": "^6.3.5",
+    "vitest": "^3.2.4"
+  }
+}
