@@ -1503,6 +1503,16 @@ def run_locked(body, flag=None, lock=None, out=print, if_flagged=False, max_pass
 EXIT_RATELIMIT = 75  # EX_TEMPFAIL: the rerun is scheduled
 RERUN_UNIT = 'swarm-cascade-after-ratelimit'
 RERUN_SLACK = 60  # seconds after the reset
+# the PATH the swarm services set (deploy/swarm-api.service, swarm-webhook); tangentswarm #323
+RERUN_PATH = '{h}/bin/ghshim:{h}/bin:/usr/local/bin:/usr/bin:/bin'
+
+
+def rerun_env():
+    """The environment of the rerun unit: pinned to flow-live like every other swarm unit
+    (tangentswarm #323). The user manager does not pass this process's environment on."""
+    from .unitcheck import live_path
+    return {'PYTHONPATH': live_path(), 'PATH': RERUN_PATH.format(h=os.path.expanduser('~')),
+            'SWARM_FLOW_LIVE': live_path()}
 
 
 def rate_limited(e):
@@ -1519,6 +1529,7 @@ def schedule(reset, run=subprocess.run, now=time.time):
                capture_output=True, timeout=30).returncode == 0:
             return f"a rerun is already scheduled ({RERUN_UNIT}.timer)"
         r = run(['systemd-run', '--user', '--collect', f'--unit={RERUN_UNIT}', f'--on-active={delay}s',
+                 *(f'--setenv={k}={v}' for k, v in sorted(rerun_env().items())),
                  str(BIN / 'swarm-advance'), '--cascade', '--if-flagged'],
                 capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
