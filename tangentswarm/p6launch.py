@@ -661,9 +661,11 @@ def pick_fields(node):
 
 
 def held_order(recs, fresh=None):
-    """The held records [(key, rec)] in the order they start (tangentswarm #311): the shared
-    pick order (board.pick_key: fast-track by the lowest number, then the milestone due date,
-    then the number), and the hold time (at) only as the tiebreak. fresh: {key: pick fields}
+    """The held records [(key, rec)] in the order they start (tangentswarm #311): the cross-board
+    order (board.cross_board_key, tangentswarm #355: the methodology board first, then a
+    fast-track issue of another board, then a regular one; inside each, board.pick_key:
+    fast-track by the lowest number, then the milestone due date, then the number), and the
+    hold time (at) only as the tiebreak. fresh: {key: pick fields}
     read just before (read_pick); a key not in it uses the fields kept at hold time. A record
     without fields sorts as a plain issue."""
     fresh = fresh or {}
@@ -671,8 +673,8 @@ def held_order(recs, fresh=None):
     def key(kv):
         k, rec = kv
         f = fresh.get(k) or {x: rec.get(x) for x in PICK_FIELDS}
-        item = dict(f, number=int(rec.get('issue') or 0))
-        return board.pick_key(item, None), float(rec.get('at') or 0), k
+        item = dict(f, number=int(rec.get('issue') or 0), repo=rec.get('repo'))
+        return board.cross_board_key(item, None), float(rec.get('at') or 0), k
     return sorted(recs, key=key)
 
 
@@ -735,7 +737,7 @@ def drop_held(repo, n, path=None):
 
 
 def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None):
-    """Queue the held launches again, in the pick order (held_order: board.pick_key, the hold
+    """Queue the held launches again, in the pick order (held_order: board.cross_board_key, the hold
     time only as the tiebreak; tangentswarm #311), while the worker cap has a free slot
     (swarm-promoted, every p6cap retry). free = LIVE_TARGET - live workers - p6launch
     requests in the spool. fresh: read_pick, or another reader of the issues' pick fields; it

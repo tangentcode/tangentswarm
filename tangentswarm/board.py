@@ -462,6 +462,31 @@ def item_fast_track(item, active=None):
                 or is_active_fast_track(item.get('number'), nums, active))
 
 
+# tangentswarm #355 (Michal 2026-12-07, methodology #274): the cross-board order of the shared
+# worker slots. A free slot goes to (1) a ticket of the methodology board (Project 6), then
+# (2) a fast-track ticket of another board, then (3) a regular ticket of another board.
+# A methodology ticket is not fast-track by this rule: it is first because of its board.
+METHODOLOGY_BOARD = int(_config.get('methodology_board', default=6) or 6)
+
+
+def board_tier(item, active=None):
+    """The cross-board tier of item (tangentswarm #355): 0 for an item of the methodology board
+    (item['repo'] is one of its repos), 1 for a fast-track item of another board
+    (item_fast_track), 2 for every other item. An item with no known repo is not on the
+    methodology board."""
+    b = for_repo(item.get('repo')) if item.get('repo') else None
+    if b is not None and b.number == METHODOLOGY_BOARD:
+        return 0
+    return 1 if item_fast_track(item, active) else 2
+
+
+def cross_board_key(item, active=None):
+    """The pick order across boards (tangentswarm #355): board_tier first, then the shared
+    pick order (pick_key) inside each tier. On one board it is the same as pick_key, except
+    that it never moves a methodology item behind another one."""
+    return board_tier(item, active), pick_key(item, active)
+
+
 # tangentswarm #210 (Michal 2026-12-05 2:54, 3:02 and 3:18 PM ET): after Staging, finished
 # work is routed by this ONE label and nothing else. A PR with it (or with an issue it closes
 # that has it: "If the issue has the label and the PR does not, treat the PR as tagged") goes
