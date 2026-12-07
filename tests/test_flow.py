@@ -915,3 +915,31 @@ def test_a_body_wait_with_another_wait_is_still_counted_in_flight(monkeypatch, t
     g.rows = [('6 deployed + served', False, 'static .deploy-sha LACKS the head')]
     f.advance(flow.load_pull(), prs, g['ScratchRepo']())
     assert not flow.body_blocked(flow.load_pull())
+
+
+@pytest.mark.parametrize('pre_merged', [False, True])
+def test_a_fixed_body_blocked_pull_lands_only_with_a_free_slot(monkeypatch, pre_merged):
+    """Codex on PR #254: a body_blocked pull gave up its slot and the fill filled it. When its
+    body is fixed, it must not land past the targets (hr-gate --apply or the pre-merged fast
+    stage). It holds the next free slot instead (counted in flight again) and waits."""
+    full = {1: card(1, HR), 2: card(2, HR), 3: card(3, ST), 4: card(4, ST), 7: card(7, RD)}
+    f, g = make_flow(full, dry=False, rows=[('1 not draft', True, 'ready')])
+    g['fetch'] = lambda n, refresh=False: {'number': n, 'body': 'Check it on staging: /x.'}
+    for name in ('identity_problem', 'minbot_problem', 'evidence_problem', 'work_health', 'main_problem'):
+        monkeypatch.setattr(f, name, lambda *a, **k: None)
+    landed = []
+    monkeypatch.setattr(f, 'tool', lambda argv: landed.append('apply') or (0, '  moved #7 to Pending'))
+    monkeypatch.setattr(f, 'stage', lambda *a, **k: landed.append('stage'))
+    flow.save_pull(dict(pr=7, head=f'{7:040d}', branch='b7', item='I7', work='w', started=10_000,
+                        body_blocked=True, pre_merged=pre_merged))
+    f.advance(flow.load_pull(), full, g['ScratchRepo']())
+    assert landed == [] and flow.load_pull()['body_blocked'] is False
+    assert any('holds the next free slot and waits' in n for n in f.notes)
+    f.advance(flow.load_pull(), full, g['ScratchRepo']())  # it holds a slot now: the normal path
+    assert landed == ['stage' if pre_merged else 'apply']
+    room = {k: v for k, v in full.items() if k != 4}
+    flow.save_pull(dict(flow.load_pull() or dict(pr=7, head=f'{7:040d}', branch='b7', item='I7', work='w',
+                                                     started=10_000, pre_merged=pre_merged), body_blocked=True))
+    landed.clear()
+    f.advance(flow.load_pull(), room, g['ScratchRepo']())
+    assert landed == ['stage' if pre_merged else 'apply']

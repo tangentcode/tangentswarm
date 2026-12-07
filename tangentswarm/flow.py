@@ -1420,6 +1420,8 @@ class Flow:
             why = (self.identity_problem(d, full) or self.minbot_problem(full) or self.evidence_problem(full)
                    or self.work_health(full) or self.main_problem(scratch, d))
             if not why:
+                if self.no_slot(d, prs):
+                    return
                 return self.stage(d, p, served, full, prs)  # tangentswarm #136: no gate re-run for a Ready PR
             # Codex on PR #138: Ready does not prove 7a/7b (a UI PR may reach Ready while its
             # screenshot job runs): the full gate path below waits for it, as before.
@@ -1452,11 +1454,12 @@ class Flow:
                           "the pull stays open")
         if body and age >= BODY_ALERT_AFTER:
             self.body_alert(n, d['head'], age, body)
-        self.mark_body_blocked(d, verdict == 'wait' and len(jobs) == len(why))
-        if verdict == 'wait':
+        if verdict == 'wait':  # a pass keeps the flag for no_slot; a fail ends the pull
+            self.mark_body_blocked(d, len(jobs) == len(why))
             self.note(f"#{n} pull waiting ({age // 60} min): " + '; '.join(w[:120] for w in why))
             return
         if verdict == 'fail':
+            self.mark_body_blocked(d, False)  # a pull that stays (a fix in place) holds its slot again
             bad = gate_conflicts(rows)
             if bad and p['col'] == board.READY:  # tangentswarm #146: fixed in place, never In Progress
                 self.fix_in_place(p, 'conflict', f"it conflicts with main ({'; '.join(bad)[:200]})")
@@ -1465,6 +1468,8 @@ class Flow:
                 self.fail(p, reason, relay='merge-main', text=merge_main_text(n, reason))
             else:
                 self.leave(p, '; '.join(why))
+            return
+        if self.no_slot(d, prs):
             return
         if self.dry:
             self.change(f"#{n} hr-gate --apply {n} (every condition passes)")
@@ -1636,6 +1641,24 @@ class Flow:
             alerts.alert(text, f"body-blocked:{n}@{head}", pr=n)
         except Exception as e:  # an alert never stops the pass
             self.note(f"#{n}: body alert failed: {type(e).__name__}: {str(e)[:120]}")
+
+    def no_slot(self, d, prs):
+        """tangentswarm #149 (Codex on PR #254): a body_blocked pull gave up its slot, and the
+        fill may have filled it. When its body is fixed it lands only if the targets have room
+        (fill.plan, with the other pulls that hold a slot); else it holds the next free slot
+        again (body_blocked False) and waits. True when it must wait."""
+        if not body_blocked(d):
+            return False
+        n = d['pr']
+        cols = fill.columns_of({k: q for k, q in (prs or {}).items() if k != n}, self.landed)
+        up = {q['number'] for c in (board.STAGING, board.HUMAN_REVIEW) for q in cols.get(c, [])}
+        others = [x for x in self.pulls_in_flight() if x['pr'] != n and not body_blocked(x) and x['pr'] not in up]
+        if fill.plan(cols, others, hr_target=HR_TARGET, staging_target=STAGING_TARGET).pull:
+            return False
+        self.mark_body_blocked(d, False)
+        self.note(f"#{n}: its PR body is fixed, but Human Review and Staging are full: it holds the next free "
+                  "slot and waits")
+        return True
 
     def mark_body_blocked(self, d, blocked):
         """tangentswarm #149: keep the pull record's body_blocked flag (body_blocked()) in
