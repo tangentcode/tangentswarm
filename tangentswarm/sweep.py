@@ -29,6 +29,16 @@ IDLE_HOURS later, it is tried again, up to MAX_TRIES times; then one GAVE_UP lin
 so a person looks. At most MAX_STARTS starts per sweep. The sweep runs from the cascade
 (Cascade.sweep), at most once every EVERY seconds.
 
+Before the picks, the sweep fixes each ready (not draft) PR in In Progress, Needs Input or
+Parked (board.DRAFT_COLS; tangentswarm #266, the sanity rule not-draft). It reads the PR and
+its card again first and skips the PR when either changed. Then:
+  advance  In Progress, and no Codex result names the head: the worker marked a new head
+           ready, so the work is done. The card goes to Auto Review, and "@codex review" is
+           asked for the head (the same as a push to a ready PR in In Progress, #84).
+  draft    every other one (a head that Codex has seen came back, a question in Needs Input,
+           a Parked PR): the PR becomes a draft. An In Progress draft with no worker is then
+           picked as usual and gets one.
+
 State: <alerts state dir>/sweep.json {'at': last sweep, 'prs': {'repo#n': {head, at, tries}}}
 """
 import json
@@ -297,6 +307,74 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None):
     return started
 
 
+# -- tangentswarm #266: a ready PR in a draft column -----------------------------------------
+
+def head_reviewed(gql, c):
+    """True when a Codex result names the PR's head (codexrounds.answered): the head was
+    reviewed already, so a ready PR in In Progress came back for more work."""
+    from . import advance, codexrounds
+    return codexrounds.answered(advance.codex_details(gql, c['n'], c['repo']))
+
+
+def advance_card(c, item, dry=False):
+    """Move card c to Auto Review and ask Codex for its head (tangentswarm #84, #63: once per
+    head). Returns the notes. Raises when the move fails."""
+    from . import webhook
+    ex = webhook.Executor(dry=dry)
+    ex.repo, ex.board_ = c['repo'], board.for_repo(c['repo']) or board.DEFAULT
+    ex.move(c['n'], item, board.AUTO_REVIEW, repo=c['repo'])
+    full = ex.pr_full(c['n'])
+    ex.ask_codex(c['n'], c['head'], full, col=board.AUTO_REVIEW)
+    return ex.done
+
+
+def fix_ready(cards, gql, dry=False, out=print, reread=None, reviewed=None, draft=None, advancer=None):
+    """Fix each ready PR in a DRAFT_COLS column (see the module text). Changes the cards in
+    place (draft, col), so the picks see the fixed state. Returns [(key, 'draft'|'advance')]
+    of the fixes made. Each fix is told only after it worked; a failed one is tried again on
+    the next sweep (nothing is recorded)."""
+    reread = reread or (lambda c: board.pr_card(gql, c['repo'], c['n'],
+                                                next((b for b in board.BOARDS if b.number == c['board']), None)))
+    reviewed = reviewed or (lambda c: head_reviewed(gql, c))
+    draft = draft or (lambda c: board.make_draft(c['n'], c['repo']))
+    advancer = advancer or (lambda c, item: advance_card(c, item, dry=dry))
+    done = []
+    for c in cards:
+        if c['draft'] or c['col'] not in board.DRAFT_COLS:
+            continue
+        key = f"{c['repo']}#{c['n']}"
+        try:
+            now = reread(c)  # class 1: the card or the PR may have changed since the board read
+            if not now or now['state'] != 'OPEN' or now['draft'] or now['col'] != c['col'] or now['head'] != c['head']:
+                out(f"sweep: {key} changed since the board read (now {now and now['col']}, "
+                    f"draft={now and now['draft']}): no fix")
+                continue
+            done_work = c['col'] == board.IN_PROGRESS and not reviewed(c)
+            if done_work:
+                if dry:
+                    out(f"sweep: would move {key} In Progress -> Auto Review: ready, and Codex has not seen "
+                        f"head {c['head'][:8]}")
+                    continue
+                notes = advancer(c, now['item'])
+                c['col'] = board.AUTO_REVIEW
+                done.append((key, 'advance'))
+                out(f"sweep: ADVANCE {key} In Progress -> Auto Review: ready, and Codex has not seen head "
+                    f"{c['head'][:8]} ({'; '.join(notes or [])})")
+                continue
+            if dry:
+                out(f"sweep: would convert {key} to a draft: ready in {c['col']}")
+                continue
+            if not draft(c):
+                out(f"sweep: {key}: the draft conversion failed (see the event log): tried again next sweep")
+                continue
+            c['draft'] = True
+            done.append((key, 'draft'))
+            out(f"sweep: DRAFT {key}: was ready in {c['col']}")
+        except Exception as e:
+            out(f"sweep: {key}: the not-draft fix failed: {type(e).__name__}: {str(e)[:200]}")
+    return done
+
+
 def prune(d, cards, read_repos):
     """Forget the records of PRs that are not open on a board any more. Only a record of a
     repo whose board was read is forgotten (Codex on PR #274): a board that was not read
@@ -307,9 +385,10 @@ def prune(d, cards, read_repos):
 
 
 def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None, waiting=None,
-        starter=None, force=False):
+        starter=None, force=False, fix=None):
     """One sweep of every board (at most once every EVERY s unless force). Returns the started
-    keys, or None when it was not due. A board whose read fails is skipped with one line."""
+    keys, or None when it was not due. A board whose read fails is skipped with one line.
+    fix: keyword arguments of fix_ready (the tests' fakes)."""
     now = time.time() if now is None else now
     d = load()
     if not force and not due(d, now):
@@ -323,6 +402,7 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
             read_repos |= set(b.repos)
         except Exception as e:
             out(f"sweep: board {b.number} not read: {type(e).__name__}: {str(e)[:160]}")
+    fix_ready(cards, gql, dry=dry, out=out, **(fix or {}))
     picks = pick(cards, live_set() if live is None else live, parked or parked_test(),
                  waiting or waiting_test(), now) if cards else []
     started = act(picks, d, now, dry=dry, out=out, starter=starter)

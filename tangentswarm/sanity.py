@@ -83,7 +83,7 @@ ISSUE_COLS = (board.INBOX, board.DISCUSS, board.TRIAGE, board.BACKLOG, board.ACT
 FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT, board.READY, board.STAGING,
              board.HUMAN_REVIEW)
 PR_COLS = FLOW_COLS + (board.DONE, board.CANCELED, board.PARKED)
-DRAFT_COLS = (board.IN_PROGRESS, board.NEEDS_INPUT, board.PARKED)
+DRAFT_COLS = board.DRAFT_COLS
 READY_COLS = (board.AUTO_REVIEW, board.READY, board.STAGING, board.HUMAN_REVIEW)
 DEFERRED = 'Deferred'  # #82: a valid holding column of Project 4 (no option id in the config)
 

@@ -98,7 +98,7 @@ def test_a_card_move_by_a_bot_is_not_michals_decision():
     f.deliver(f.open_pr(9, draft=False))
     f.cards[(P6, 9)]['col'] = board.HUMAN_REVIEW
     # the resume of its parked session (tangentswarm #219) runs for any mover; no relay
-    assert step(f, f.move(9, board.IN_PROGRESS, by='tangentcode-minbot[bot]')) == ['unpark']
+    assert step(f, f.move(9, board.IN_PROGRESS, by='tangentcode-minbot[bot]')) == ['unpark', 'draft']  # #266
     assert f.relays == []
 
 

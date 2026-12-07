@@ -1,6 +1,8 @@
 """tangentswarm #95: every server move into In Progress converts the PR to a draft."""
 import subprocess
 
+import pytest
+
 from tangentswarm import board, flow as F, mainmerge as M, watchdog as WD
 
 PLATFORM = 'tangentcode/platform'
@@ -22,11 +24,20 @@ def test_a_pr_move_into_in_progress_makes_it_a_draft():
 
 def test_other_columns_issues_and_moves_with_no_number_stay_as_they_are():
     calls = []
-    for col in (board.AUTO_REVIEW, board.READY, board.STAGING, board.NEEDS_INPUT, board.BACKLOG):
+    for col in (board.AUTO_REVIEW, board.READY, board.STAGING, board.HUMAN_REVIEW, board.BACKLOG):
         board.move_card(_gate(), 'I7', col, calls.append, n=7)
-    board.move_card(_gate(), 'I7', board.IN_PROGRESS, calls.append, n=None)      # no PR number
-    board.move_card(_gate(), 'I7', board.IN_PROGRESS, calls.append, n=7, kind='issue')
-    assert board.DRAFTED == [] and len(calls) == 7
+    for col in board.DRAFT_COLS:
+        board.move_card(_gate(), 'I7', col, calls.append, n=None)      # no PR number
+        board.move_card(_gate(), 'I7', col, calls.append, n=7, kind='issue')
+    assert board.DRAFTED == [] and len(calls) == 11
+
+
+def test_a_pr_move_into_needs_input_or_parked_makes_it_a_draft():
+    """tangentswarm #266: platform #759 was moved into Needs Input and stayed ready for review."""
+    calls = []
+    board.move_card(_gate(), 'I7', board.NEEDS_INPUT, calls.append, n=7)
+    board.move_card({}, 'I8', board.PARKED, calls.append, n=8, b=B2, repo='o/a')
+    assert board.DRAFTED == [(7, PLATFORM), (8, 'o/a')]
 
 
 def test_the_repo_comes_from_the_caller_on_a_board_with_more_than_one_repo():
@@ -183,3 +194,104 @@ def test_the_watchdog_sweep_drafts_an_open_pr_it_takes_out_of_done(monkeypatch):
     w.sweep_move(32, 'I32', board.IN_PROGRESS, board.BACKLOG, 'an issue card with no PR')
     assert moved == [('I31', board.IN_PROGRESS), ('I32', board.BACKLOG)]
     assert board.DRAFTED == [(31, PLATFORM)]
+
+
+# -- tangentswarm #266: a move into a draft column by anyone (the webhook 'draft' action) --------
+
+def _move(frm, to, who='tangentcode-minbot[bot]', b=board.DEFAULT):
+    return {'action': 'edited', 'sender': {'login': who},
+            'projects_v2_item': {'content_node_id': 'PR_n', 'project_node_id': b.id},
+            'changes': {'field_value': {'field_node_id': b.status_field, 'from': {'id': b.option[frm]},
+                                        'to': {'id': b.option[to]}}}}
+
+
+def _draft_ex(repo=PLATFORM, n=759, col=board.NEEDS_INPUT, draft=False, state='OPEN', b=board.DEFAULT):
+    """An Executor whose gql answers the node read and the fresh PR card read (board.pr_card)."""
+    from tangentswarm import webhook as W
+    pr = {'state': state, 'isDraft': draft, 'headRefOid': 'a' * 40,
+          'projectItems': {'nodes': [{'id': 'other', 'project': {'id': 'PVT_other'},
+                                      'fieldValueByName': {'name': board.IN_PROGRESS}},
+                                     {'id': 'I1', 'project': {'id': b.id},
+                                      'fieldValueByName': {'name': col, 'optionId': b.option[col]}}]}}
+    reads = []
+
+    def gql(q, **v):
+        if 'node(id:' in q:
+            return {'node': {'__typename': 'PullRequest', 'number': n, 'repository': {'nameWithOwner': repo}}}
+        assert q == board.PR_CARD_Q
+        reads.append((v['owner'], v['name'], v['n']))
+        return {'repository': {'pullRequest': pr}}
+    ex = W.Executor(g={'gql': gql}, sh=lambda argv: None)
+    ex.reads, ex.pr = reads, pr
+    return ex
+
+
+def _run(ex, payload):
+    from tangentswarm import webhook as W
+    for a in W.classify('projects_v2_item', payload, poke=False):
+        if a.kind == 'draft':
+            ex.run(a)
+
+
+@pytest.mark.parametrize('frm, to', [(board.IN_PROGRESS, board.NEEDS_INPUT), (board.AUTO_REVIEW, board.IN_PROGRESS),
+                                     (board.HUMAN_REVIEW, board.PARKED)])
+def test_a_move_into_a_draft_column_by_anyone_makes_the_pr_a_draft(frm, to):
+    """platform #759 went into Needs Input by a worker's move and stayed ready."""
+    ex = _draft_ex(col=to)
+    _run(ex, _move(frm, to))
+    assert board.DRAFTED == [(759, PLATFORM)] and ex.reads == [('tangentcode', 'platform', 759)]
+
+
+def test_a_late_move_event_after_the_card_moved_on_does_not_draft():
+    """Class 1 and 5: the In Progress move arrives after the worker handed off to Auto Review."""
+    ex = _draft_ex(col=board.AUTO_REVIEW)
+    _run(ex, _move(board.NEEDS_INPUT, board.IN_PROGRESS))
+    assert board.DRAFTED == [] and 'is in Auto Review now' in ex.done[-1]
+
+
+def test_a_repeated_move_event_drafts_once():
+    """Class 5: the same delivery twice. The second sees a draft and does nothing."""
+    ex = _draft_ex()
+    _run(ex, _move(board.IN_PROGRESS, board.NEEDS_INPUT))
+    ex.pr['isDraft'] = True
+    _run(ex, _move(board.IN_PROGRESS, board.NEEDS_INPUT))
+    assert board.DRAFTED == [(759, PLATFORM)] and 'a draft already' in ex.done[-1]
+
+
+def test_a_closed_pr_or_an_issue_card_is_not_drafted():
+    ex = _draft_ex(state='CLOSED')
+    _run(ex, _move(board.IN_PROGRESS, board.NEEDS_INPUT))
+    assert board.DRAFTED == [] and 'not open' in ex.done[-1]
+    from tangentswarm import webhook as W
+    ex = _draft_ex()
+    ex._g = {'gql': lambda q, **v: {'node': {'__typename': 'Issue', 'number': 9,
+                                              'repository': {'nameWithOwner': PLATFORM}}}}
+    _run(ex, _move(board.TRIAGE, board.NEEDS_INPUT))
+    assert board.DRAFTED == [] and ex.done == ['draft: not a PR of this board']
+
+
+def test_a_project_6_move_drafts_the_pr_of_its_own_repo_and_reads_its_own_board():
+    """Class 4: tangentswarm #254 and platform #254 are two PRs; the read and the draft name the repo."""
+    b6 = next(b for b in board.BOARDS if b.number == 6)
+    repo = b6.repos[0]
+    ex = _draft_ex(repo=repo, n=254, col=board.IN_PROGRESS, b=b6)
+    _run(ex, _move(board.AUTO_REVIEW, board.IN_PROGRESS, b=b6))
+    owner, name = repo.split('/')
+    assert board.DRAFTED == [(254, repo)] and ex.reads == [(owner, name, 254)]
+
+
+def test_a_reject_or_an_answer_gets_no_second_draft_action():
+    from tangentswarm import webhook as W
+    for frm in (board.HUMAN_REVIEW, board.NEEDS_INPUT):
+        kinds = [a.kind for a in W.classify('projects_v2_item', _move(frm, board.IN_PROGRESS, who=W.MICHAL),
+                                            poke=False)]
+        assert 'draft' not in kinds and ('reject' in kinds or 'answered' in kinds)
+
+
+def test_moves_out_of_draft_columns_or_on_another_field_get_no_draft_action():
+    from tangentswarm import webhook as W
+    for frm, to in ((board.IN_PROGRESS, board.AUTO_REVIEW), (board.NEEDS_INPUT, board.BACKLOG)):
+        assert 'draft' not in [a.kind for a in W.classify('projects_v2_item', _move(frm, to), poke=False)]
+    p = _move(board.AUTO_REVIEW, board.IN_PROGRESS)
+    p['changes']['field_value']['field_node_id'] = 'PVTSSF_other'
+    assert 'draft' not in [a.kind for a in W.classify('projects_v2_item', p, poke=False)]

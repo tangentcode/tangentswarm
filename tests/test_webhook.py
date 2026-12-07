@@ -127,9 +127,11 @@ def test_michal_card_moves():
     assert [a.kind for a in W.classify('projects_v2_item', move(board.NEEDS_INPUT, board.IN_PROGRESS))] == ['answered']
     assert [a.kind for a in W.classify('projects_v2_item', move(board.INBOX, board.BACKLOG))] == ['skip']
     # tangentswarm #144: a move into or out of Ready, Staging or Human Review runs the one fill routine
-    for frm, to in ((board.READY, board.BACKLOG), (board.STAGING, board.HUMAN_REVIEW),
-                    (board.STAGING, board.IN_PROGRESS)):
+    for frm, to in ((board.READY, board.BACKLOG), (board.STAGING, board.HUMAN_REVIEW)):
         assert [a.kind for a in W.classify('projects_v2_item', move(frm, to))] == ['cascade'], (frm, to)
+    # tangentswarm #266: a move into In Progress also makes the PR a draft
+    assert [a.kind for a in W.classify('projects_v2_item', move(board.STAGING, board.IN_PROGRESS))] == \
+        ['cascade', 'draft']
     # tangentswarm #208: a card that enters Ready wakes the owner bot, whoever moved it
     for frm in (board.IN_PROGRESS, board.HUMAN_REVIEW, board.STAGING):
         assert [a.kind for a in W.classify('projects_v2_item', move(frm, board.READY))] == ['ready', 'cascade'], frm
@@ -137,8 +139,9 @@ def test_michal_card_moves():
                                                                  {'login': 'tangentcode-minbot[bot]'}))] == ['ready']
     assert [a.kind for a in W.classify('projects_v2_item', move(board.AUTO_REVIEW, board.HUMAN_REVIEW,
                                                                  {'login': 'tangentcode-minbot[bot]'}))] == ['skip']
+    # a bot's move is no rejection (no relay), but tangentswarm #266: In Progress holds drafts
     assert [a.kind for a in W.classify('projects_v2_item', move(board.HUMAN_REVIEW, board.IN_PROGRESS,
-                                                                 {'login': 'tangentcode-minbot[bot]'}))] == ['skip']
+                                                                 {'login': 'tangentcode-minbot[bot]'}))] == ['draft']
     # Codex on PR #26: another project, or another field, never acts
     assert [a.kind for a in W.classify('projects_v2_item', move(board.HUMAN_REVIEW, board.IN_PROGRESS,
                                                                  project='PVT_other'))] == ['skip']
@@ -1440,7 +1443,7 @@ def test_needs_input_to_active_to_in_progress_revives_exactly_once():
 
 
 @pytest.mark.parametrize('to, kind', [(board.ACTIVE, 'answered'), (board.IN_PROGRESS, 'answered'),
-                                      (board.BACKLOG, 'skip'), (board.PARKED, 'skip')])
+                                      (board.BACKLOG, 'skip'), (board.PARKED, 'draft')])  # #266: Parked holds drafts
 def test_only_a_move_out_of_needs_input_into_a_working_column_is_an_answer(to, kind):
     assert [a.kind for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, to))] == [kind]
 
@@ -1449,7 +1452,7 @@ def test_a_new_question_lets_the_next_answer_revive_again():
     ex = _answer_fake()
     ex.run(_michal_says('first answer'))
     acts = W.classify('projects_v2_item', _move_payload(board.IN_PROGRESS, board.NEEDS_INPUT))
-    assert [a.kind for a in acts] == ['asked']
+    assert [a.kind for a in acts] == ['asked', 'draft']
     for a in acts:
         ex.run(a)
     ex.run(_michal_says('second answer'))
@@ -1459,7 +1462,7 @@ def test_a_new_question_lets_the_next_answer_revive_again():
 def test_a_move_into_needs_input_by_the_swarm_also_starts_a_new_question():
     acts = W.classify('projects_v2_item', _move_payload(board.IN_PROGRESS, board.NEEDS_INPUT,
                                                         who={'login': 'tangentcode-minbot[bot]'}))
-    assert [a.kind for a in acts] == ['asked']
+    assert [a.kind for a in acts] == ['asked', 'draft']
 
 
 def test_with_no_worker_the_comment_wakes_swarmbot_and_the_card_stays():
@@ -1492,7 +1495,7 @@ def test_a_tangentstorm_comment_on_needs_input_classifies_as_a_relay():
 
 def test_a_move_from_human_review_into_needs_input_still_refills_first():
     acts = W.classify('projects_v2_item', _move_payload(board.HUMAN_REVIEW, board.NEEDS_INPUT))
-    assert [a.kind for a in acts] == ['cascade', 'asked']
+    assert [a.kind for a in acts] == ['cascade', 'asked', 'draft']
 
 
 # Codex on PR #192: an error before the worker has the answer gives the claim back
