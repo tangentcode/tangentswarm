@@ -132,6 +132,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv('SWARM_FLOW_LIVE', str(tmp_path / 'no-flow-live'))
     monkeypatch.setattr(_wh, 'INBOX', tmp_path / 'webhook-inbox')
     monkeypatch.setattr(_wh, 'SEEN', tmp_path / 'webhook-seen.json')
+    from tangentswarm import replayq  # tangentswarm #308: never the real pending-replay queue
+    monkeypatch.setattr(replayq, 'PENDING', tmp_path / 'webhook-pending')
     monkeypatch.setattr(_wh, 'WAKE_URL_FILE', tmp_path / 'wake-url')
     monkeypatch.setattr(_wh, 'WAKE_KEY_FILE', tmp_path / 'wake-key')
     promoted_woken = []  # tangentswarm #67: never a real SIGUSR1 to the live swarm-promoted in a test

@@ -306,6 +306,16 @@ def start(sha, pr=None, run=run_cmd, log=None):
     return f"deploy of {sha[:8]} started (unit {UNIT_PREFIX}{sha[:12]}; log {log or log_path()})"
 
 
+def is_live(sha, run=run_cmd):
+    """True when the live HEAD already contains sha (tangentswarm #308: a replayed merge event
+    never starts a deploy of a sha that is live). A local git read: False when it cannot tell."""
+    live = live_path()
+    if not sha or len(sha) != 40 or not os.path.isdir(live):
+        return False
+    rc, _ = run(['git', '-C', live, 'merge-base', '--is-ancestor', sha, 'HEAD'], timeout=30)
+    return rc == 0
+
+
 def pass_check(run=run_cmd, begin=None, log=None):
     """swarm-promoted's regular pass: when origin main is not in the live HEAD and no deploy
     of it was tried, start one. git ls-remote only: no API quota. Returns a note or None."""
