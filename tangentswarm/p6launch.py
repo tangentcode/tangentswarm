@@ -651,7 +651,8 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print):
     """Queue the held launches again, oldest first, while the worker cap has a free slot
     (swarm-promoted, every p6cap retry). free = LIVE_TARGET - live workers - p6launch
     requests in the spool. A record leaves the queue only after its spool request is
-    written; one whose launch is already in the spool is dropped. The launch checks the cap
+    written, or when its launch ran (drop_held); one whose launch is in the spool is kept
+    and skipped. The launch checks the cap
     again under the lock, so a slot taken meanwhile holds it again. Returns (queued, left)."""
     def run(d):
         if not d:
@@ -666,7 +667,8 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print):
         done = []
         for k, rec in sorted(d.items(), key=lambda kv: kv[1].get('at') or 0):
             if (rec.get('repo'), int(rec.get('issue') or 0)) in spool_now:
-                d.pop(k)  # its launch is queued already
+                # kept, never dropped here (Codex on PR #292): the request in the spool may be
+                # the one that was just held and is ending; its record must outlive it
                 continue
             if free <= 0:
                 break

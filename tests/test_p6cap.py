@@ -171,13 +171,26 @@ def test_retry_keeps_a_launch_whose_spool_write_failed():
     assert done == [] and left == 1 and f'{TS}#1' in L.held()
 
 
-def test_retry_queues_nothing_at_the_cap_and_drops_a_launch_already_in_the_spool():
+def test_retry_queues_nothing_at_the_cap_and_keeps_a_launch_that_is_in_the_spool():
     L.hold(TS, 1, 'a', now=1.0)
     L.hold(TS, 2, 'b', now=2.0)
     sent = []
     done, left = L.retry_held(live=lambda: p6cap.LIVE_TARGET - 1, flying=lambda: {(TS, 1)},
                               submit=lambda *a, **k: sent.append(k), out=lambda s: None)
-    assert sent == [] and done == [] and set(L.held()) == {f'{TS}#2'}
+    assert sent == [] and done == [] and set(L.held()) == {f'{TS}#1', f'{TS}#2'}
+
+
+def test_a_retry_while_the_held_request_still_ends_keeps_its_record(tmp_path):
+    """Codex on PR #292: the launch writes its held record, then a retry pass runs while its
+    own spool request is still there. The record must outlive that request."""
+    w_ = World(tmp_path)
+    with pytest.raises(L.AtCap):
+        w_.launcher(cap=at_cap).run()
+    L.retry_held(live=lambda: 0, flying=lambda: {(TS, 98)}, submit=lambda *a, **k: None, out=lambda s: None)
+    assert f'{TS}#98' in L.held()  # the original request ends now; the next pass queues it
+    sent = []
+    L.retry_held(live=lambda: 0, flying=set, submit=lambda op, cwd, **k: sent.append(k), out=lambda s: None)
+    assert [(k['repo'], k['issue']) for k in sent] == [(TS, 98)]
 
 
 def test_a_requeued_launch_carries_its_place_into_the_launcher():

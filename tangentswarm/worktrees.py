@@ -552,8 +552,27 @@ def spawn_agent(agent, repo, branch, session='agents', window_name=None, top=Non
     from . import p6cap
     # tangentswarm #285: a start in a Project 6 repo takes the worker cap lock first (the same
     # order as a launch: cap lock, then repo lock), and checks the cap right before the start
-    slot = p6cap.slot() if p6cap.is_p6(repo) else contextlib.nullcontext(True)
-    with slot as got, repo_lock(repo_path):
+    # Codex on PR #292: classify the resolved checkout, so an absolute path is capped too
+    p6 = p6cap.is_p6(os.path.basename(os.path.normpath(str(repo_path))))
+    with (p6cap.slot() if p6 else contextlib.nullcontext(True)) as got:
+        out, wt = _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refuse, p6, got, cap)
+        if out.get('reused'):
+            return out
+        pane_id = out['pane'].get('pane_id')
+        # Codex on PR #292: the cap lock is held until the new agent shows (its startup watch),
+        # so the next start under the lock counts it
+        startup = _watch_startup(pane_id, agent) if pane_id else {'state': 'unknown', 'blocked': None}
+    if (startup.get('blocked') or {}).get('kind') == 'trust_prompt' \
+            and out['trust'].get('status') in ('trusted', 'already_trusted'):
+        out['trust'] = {**out['trust'], 'warning': _trust_miss(agent, wt['path'], out['trust'])}
+    return {**out, 'reused': False, 'worktree': wt, 'startup': startup}
+
+
+def _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refuse, p6, got, cap):
+    """spawn_agent's part under the repo lock: (result, worktree). A reused agent's result has
+    reused=True."""
+    from . import p6cap
+    with repo_lock(repo_path):
         wt = _ensure_locked(repo_path, branch, top)
         live = _live_agents(wt['path'])
         same = [a for a in live if a['agent'] == agent]
@@ -561,7 +580,7 @@ def spawn_agent(agent, repo, branch, session='agents', window_name=None, top=Non
             return {'agent': agent, 'argv': argv, 'cwd': wt['path'], 'session': same[0]['target'].split(':')[0],
                     'window_name': same[0]['window_name'], 'pane': same[0], 'reused': True,
                     'worktree': wt, 'trust': trust.trust_state(agent, wt['path']),
-                    'startup': _watch_startup(same[0]['pane_id'], agent, wait=0)}
+                    'startup': _watch_startup(same[0]['pane_id'], agent, wait=0)}, wt
         if live:
             raise WorktreeError(f"{live[0]['agent']} is already working in {wt['path']} "
                                 f"({live[0]['pane_id']}); one agent per worktree")
@@ -570,20 +589,14 @@ def spawn_agent(agent, repo, branch, session='agents', window_name=None, top=Non
             why = (refuse or workerprocs.refuse_second_claude)(wt['path'])
             if why:
                 raise WorktreeError(why)
-        if p6cap.is_p6(repo):
+        if p6:
             full = (cap or p6cap.full)() if got else "another worker start holds the Project 6 cap lock"
             if full:
                 raise WorktreeError(f"REFUSING: the Project 6 worker cap holds the start ({full}). Ask again "
                                     "when a worker ends, or put the issue in Backlog for the pull")
         # launch_agent finds an existing window by session and name, wherever its shell is and
         # whatever it runs, and refuses it unless it is an idle shell here: never a duplicate
-        out = registry.launch_agent(agent, wt['path'], session=session, window_name=name, run=run)
-    pane_id = out['pane'].get('pane_id')
-    startup = _watch_startup(pane_id, agent) if pane_id else {'state': 'unknown', 'blocked': None}
-    if (startup.get('blocked') or {}).get('kind') == 'trust_prompt' \
-            and out['trust'].get('status') in ('trusted', 'already_trusted'):
-        out['trust'] = {**out['trust'], 'warning': _trust_miss(agent, wt['path'], out['trust'])}
-    return {**out, 'reused': False, 'worktree': wt, 'startup': startup}
+        return registry.launch_agent(agent, wt['path'], session=session, window_name=name, run=run), wt
 
 
 def remove_worktree(repo, branch, delete_branch=False, top=None):
