@@ -55,13 +55,13 @@ ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){proj
    commits(last:1){nodes{commit{committedDate}}}}}}}}}}"""
 
 
-def prs_from_board(gql, b, org='tangentcode'):
+def prs_from_board(gql, b, org=None):
     """[{board, repo, number, title, url, head, since}] of the open PRs of board b's repos in
     Auto Review. since: the start of the stay (epoch s), the later of the Status time and the
     last commit date. A PR with no Status time is skipped."""
     out, cursor = [], None
     while True:
-        d = gql(ITEMS_Q, org=org, n=b.number, c=cursor)
+        d = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)
         items = d['organization']['projectV2']['items']
         for it in items['nodes']:
             c = it.get('content') or {}

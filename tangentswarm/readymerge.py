@@ -18,7 +18,7 @@ The merge, on a fresh read, in this order:
      to Ready at that head (note_approved, from the webhook). Nothing else counts as his
      approval, and board.move_card refuses that move for every tool (#210). The recorded
      route decides it, not a second label read, so the merge and the routing always agree.
-  5. Not a draft, base main, and GitHub says MERGEABLE (UNKNOWN is read again a few times).
+  5. Not a draft, base main (the board's base, tangentswarm #220), and GitHub says MERGEABLE (UNKNOWN is read again a few times).
   6. `gh pr merge --merge --match-head-commit <staged head>`, then a new read must show the PR
      MERGED at that head. It never waits on any other PR in Ready or Human Review.
   7. After the merge: the head branch is deleted (a branch of this repo only, never main). The
@@ -144,6 +144,12 @@ class ReadyMerge:
         self.notes = []
 
     # -- tools ------------------------------------------------------------------------------
+    def base(self):
+        """The base branch of this repo's board (tangentswarm #220, Codex on PR #276: the MinBot
+        gate takes the board's base, so this merge must take the same one; default main)."""
+        b = board.for_repo(self.repo)
+        return b.base_for(self.repo) if b else 'main'
+
     @property
     def ex(self):
         if self._ex is None:
@@ -199,7 +205,7 @@ class ReadyMerge:
         if now != staged_at or (self.head and self.head != staged_at):
             seen = self.head if self.head and self.head != staged_at else now
             return self.send_back(item, f"the head changed after the Staging step (staged {staged_at[:8]}, "
-                                        f"now {seen[:8]}): it goes back to In Progress, not to main")
+                                        f"now {seen[:8]}): it goes back to In Progress, not to {self.base()}")
         # Rule 2: the route the swarm took decides it, not a second label read (the two reads
         # could disagree, Codex on PR #236). A PR sent to Human Review needs Michal's own move.
         if rec.get('to') != board.READY and approved_head(self.repo, self.n) != staged_at:
@@ -209,7 +215,7 @@ class ReadyMerge:
         if why:
             return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
         if self.dry:
-            return self.result('dry', f"would merge {self.repo}#{self.n} at {staged_at[:8]} to main")
+            return self.result('dry', f"would merge {self.repo}#{self.n} at {staged_at[:8]} to {self.base()}")
         try:
             self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge', '--match-head-commit', staged_at])
         except Exception as e:
@@ -217,7 +223,7 @@ class ReadyMerge:
         why = self.confirm_merged(staged_at)
         if why:
             return self.result('queued', why)
-        self.note(f"merged {self.repo}#{self.n} at {staged_at[:8]} to main")
+        self.note(f"merged {self.repo}#{self.n} at {staged_at[:8]} to {self.base()}")
         self.after_merge(pr, staged_at)
         return self.result('merged')
 
@@ -226,8 +232,8 @@ class ReadyMerge:
         for i in range(MERGEABLE_TRIES):
             if pr.get('isDraft'):
                 return 'it is a draft'
-            if pr.get('baseRefName') != 'main':
-                return f"it targets {pr.get('baseRefName')}, not main"
+            if pr.get('baseRefName') != self.base():
+                return f"it targets {pr.get('baseRefName')}, not {self.base()}"
             if pr.get('mergeable') == 'MERGEABLE':
                 return None
             if pr.get('mergeable') != 'UNKNOWN' or i + 1 == MERGEABLE_TRIES:
@@ -261,7 +267,7 @@ class ReadyMerge:
     def after_merge(self, pr, head):
         """Each step on its own: a failed step is a note, and the rest go on."""
         branch, own = pr.get('headRefName') or '', (pr.get('headRepository') or {}).get('nameWithOwner')
-        if branch and own == self.repo and branch != 'main':
+        if branch and own == self.repo and branch not in ('main', self.base()):  # never the base branch
             try:  # GitHub may have deleted it already (delete-branch-on-merge): that is fine
                 self.sh(['gh', 'api', '-X', 'DELETE', f'repos/{self.repo}/git/refs/heads/{branch}'])
                 self.note(f"deleted the branch {branch}")
@@ -269,7 +275,7 @@ class ReadyMerge:
                 self.note(f"branch {branch} not deleted ({type(e).__name__}: {str(e)[:120]}); "
                           "GitHub may have deleted it on merge")
         from . import p6merge
-        if self.repo in p6merge.REPOS:
+        if board.is_flow_repo(self.repo):  # tangentswarm #220: a board that runs the swarm flow
             try:
                 res = (self._p6cleanup or p6merge.run)(self.repo, self.n, head, 'merged', gql=self.gql, sh=self.sh)
                 self.note('Project 6 cleanup: ' + ('; '.join(res.get('notes') or []) or res.get('why') or 'done'))

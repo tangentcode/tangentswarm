@@ -180,7 +180,7 @@ class Launcher:
         """The PR card on Project 4 in In Progress; the issue card Backlog -> Active."""
         if self.dry:
             return f"would put PR #{pr} in In Progress and move issue #{n} Backlog -> Active"
-        item = json.loads(self.sh('gh', 'project', 'item-add', '4', '--owner', 'tangentcode', '--url',
+        item = json.loads(self.sh('gh', 'project', 'item-add', str(board.DEFAULT.number), '--owner', board.DEFAULT.owner, '--url',
                                   f'https://github.com/{REPO}/pull/{pr}', '--format', 'json'))['id']
         self.set_status(item, board.IN_PROGRESS)
         from . import boardcache
