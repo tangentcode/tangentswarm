@@ -67,6 +67,7 @@ class F:
         return ('W' * 40, None) if self.merge_ok else (None, 'conflict in web/x.ts')
 
     def unserved(self, d):
+        self.served_asks = getattr(self, 'served_asks', []) + [d]
         return self.lag
 
     def fail(self, p, reason, relay=None, text=None):
@@ -491,3 +492,21 @@ def test_a_staging_deploy_queues_the_cascade_for_the_pr_in_the_place(monkeypatch
     monkeypatch.delenv('SWARM_STAGING_PLACE')  # the place is off: its record is ignored
     sites['work'] = 'c' * 40
     assert p.deploy_due() is None and S.backstop() is None
+
+
+def test_the_served_check_gets_the_deploy_time():
+    """Codex on PR #235: advance.lagging accepts an older build that holds the head only after
+    DEPLOY_FALLBACK s from 'started'; the place passes its deploy time, never 0."""
+    a = card(5)
+    g, f, out = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}), F(lag='ptw.example (00000000)'), []
+    place(g, f, out, now=5000).run({board.STAGING: [a]})
+    assert f.served_asks[-1] == {'pr': 5, 'head': H, 'work': 'W' * 40, 'started': 5000}
+
+
+def test_lagging_holds_an_older_build_that_holds_the_head_inside_the_grace_period():
+    """The rule the deploy time feeds: a fresh deploy waits for its exact work commit."""
+    g = {'served_all': lambda: [('ptw', 'ptw.example', 'O' * 40, None)], 'contains': lambda head, sha: True}
+    d = {'pr': 5, 'head': H, 'work': 'W' * 40}
+    assert A.lagging(g, dict(d, started=1000), now=lambda: 1000 + A.DEPLOY_FALLBACK - 1, priority=None)
+    assert A.lagging(g, dict(d, started=1000), now=lambda: 1000 + A.DEPLOY_FALLBACK + 1, priority=None) == []
+    assert A.lagging(g, d, now=lambda: 1000, priority=None) == []  # no 'started': accepted at once

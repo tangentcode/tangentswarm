@@ -545,7 +545,10 @@ class Place:
 
     def step_served(self, p, rec):
         n, head = p['number'], p['head']
-        lag = self.f.unserved({'pr': n, 'head': head, 'work': rec.get('work')})
+        # Codex on PR #235: 'started' gives the new deploy its grace period (advance.lagging):
+        # without it an older staging build that already holds the head counts as served
+        lag = self.f.unserved({'pr': n, 'head': head, 'work': rec.get('work'),
+                               'started': rec.get('deployed', self.now())})
         if lag:
             if self.now() - rec.get('deployed', self.now()) > TIMEOUT:
                 return 'fail', f"staging does not serve {head[:8]} after {TIMEOUT // 60} min: {lag}"
