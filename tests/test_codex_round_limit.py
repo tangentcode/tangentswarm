@@ -4,7 +4,10 @@ Needs Input"). A plain count of the logged rounds: at 10 rounds without a clean 
 Codex findings. No network: gh and the Needs Input route are lists that record calls."""
 import time
 
-from tangentswarm import agent_report, alerts, board, codexrounds as CR, eventdb, tick, webhook as W
+import pytest
+
+from tangentswarm import agent_report, alerts, board, codexrounds as CR, cursor_workers, eventdb, stophook, tick, \
+    webhook as W
 
 from test_codex_once import full, iso
 from test_tick import PR, FakeScratch, make_tick, pane
@@ -29,7 +32,7 @@ def ten_rounds(n=7, repo=CR.REPO):
 
 def ask(pr=None, **kw):
     calls, sent = [], []
-    kw.setdefault('route', lambda n, repo, q: sent.append((n, repo, q)) or True)
+    kw.setdefault('route', lambda n, repo, q, branch=None: sent.append((n, repo, q)) or True)
     res = CR.ask(7, H, 'test', pr or full(), sh=calls.append, **kw)
     return res, calls, sent
 
@@ -125,6 +128,7 @@ def test_a_project6_pr_wakes_methbot_with_the_question(monkeypatch):
 
 def test_a_platform_pr_queues_the_needs_input_report_that_stops_the_worker(monkeypatch):
     got = []
+    monkeypatch.setattr(cursor_workers, 'record', lambda n, path=None: None)
     monkeypatch.setattr(agent_report.Reporter, 'resolve', lambda self, n: ('code-7-feat', '/wt', 'feat'))
     monkeypatch.setattr(agent_report, 'accept', lambda state, n, window, question=None, agent=None: got.append(
         (state, n, window, question, agent)) or {'ok': True})
@@ -143,7 +147,7 @@ def test_the_tick_at_the_limit_does_not_mark_ready_or_ask():
 
 def test_the_webhook_at_the_limit_does_not_ask(monkeypatch):
     sent = []
-    monkeypatch.setattr(CR, 'route_limit', lambda n, repo, q: sent.append(n) or True)
+    monkeypatch.setattr(CR, 'route_limit', lambda n, repo, q, branch=None: sent.append(n) or True)
     ten_rounds(n=9)
     ex = Fake(col=board.AUTO_REVIEW, full=dict(full(), isDraft=False))
     ex.run(W.Action('handoff', 9, 'new head', dict(head=H, push=True)))
@@ -152,3 +156,64 @@ def test_the_webhook_at_the_limit_does_not_ask(monkeypatch):
 
 def test_the_module_text_names_the_limit():
     assert 'no cap' not in CR.__doc__ and 'round limit' in CR.__doc__ and CR.LIMIT == 10
+
+
+# --- Codex on PR #193: a PR with no local window, and a failed Needs Input -------------------
+
+def github_route(monkeypatch, line='#7 the worker stopped with a question: ... Moved the card to Needs Input'):
+    """stophook.needs_input recorded; Reporter.resolve and accept must not run."""
+    got = []
+    monkeypatch.setattr(stophook, 'needs_input', lambda cwd, branch, transcript, question=None: got.append(
+        (cwd, branch, transcript, question)) or line)
+    monkeypatch.setattr(agent_report, 'accept', lambda *a, **k: (_ for _ in ()).throw(AssertionError('accept')))
+    return got
+
+
+def test_a_cloud_worker_pr_gets_the_github_only_needs_input(monkeypatch):
+    got = github_route(monkeypatch)
+    monkeypatch.setattr(cursor_workers, 'record', lambda n, path=None: {'branch': 'cloud-7', 'agent': 'bc-1'})
+    monkeypatch.setattr(agent_report.Reporter, 'resolve', lambda self, n: (_ for _ in ()).throw(AssertionError('resolve')))
+    assert CR.route_limit(7, CR.REPO, 'Q?') is True
+    assert got == [(None, 'cloud-7', None, 'Q?')]
+    assert CR.route_limit(7, CR.REPO, 'Q?', 'from-pr') is True and got[-1][1] == 'from-pr'  # the PR read wins
+
+
+@pytest.mark.parametrize('resolve', ['raises', 'no window'])
+def test_a_platform_pr_with_no_local_window_gets_the_github_only_needs_input(monkeypatch, resolve):
+    got = github_route(monkeypatch)
+    monkeypatch.setattr(cursor_workers, 'record', lambda n, path=None: None)
+
+    def res(self, n):
+        if resolve == 'raises':
+            raise RuntimeError('no slot for #7')
+        return ('', '', '')
+    monkeypatch.setattr(agent_report.Reporter, 'resolve', res)
+    assert CR.route_limit(7, CR.REPO, 'Q?', 'feat') is True and got == [(None, 'feat', None, 'Q?')]
+
+
+@pytest.mark.parametrize('line,ok', [('#7 the worker stopped ... Moved the card to Needs Input and posted', True),
+                                     ('feat: the question was already handed to Michal: no handoff', True),
+                                     ('#7: the Claude asks a question, but the card is in Ready: not moved', False),
+                                     (None, False)])
+def test_the_github_only_route_is_true_only_when_the_question_went_through(monkeypatch, line, ok):
+    github_route(monkeypatch, line)
+    got = CR.github_needs_input(7, 'feat', 'Q?')
+    assert (got is True) == ok and (ok or isinstance(got, str))
+    assert 'no branch' in CR.github_needs_input(7, None, 'Q?')
+
+
+def test_the_pr_branch_is_given_to_the_route():
+    ten_rounds()
+    seen = []
+    CR.ask(7, H, 'test', dict(full(), headRefName='feat'), sh=[].append,
+           route=lambda n, repo, q, branch=None: seen.append(branch) or True)
+    assert seen == ['feat']
+
+
+def test_sent_says_whether_the_needs_input_went_through():
+    ten_rounds()
+    st = tick.State(tick.STATE_DIR / 'state.json')
+    assert ask(state=st, route=lambda *a: 'refused')[0]['sent'] is False
+    assert ask(state=st)[0]['sent'] is True
+    assert ask(state=st)[0]['sent'] is True  # already sent
+    assert 'sent' not in ask(state=st, dry=True)[0]

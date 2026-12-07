@@ -109,18 +109,41 @@ def limit_question(n, count, findings):
     return '\n'.join(lines)
 
 
-def route_limit(n, repo, question):
-    """Send PR n to Needs Input with question. A platform PR: the needs-input report of
-    agent_report (the question on the PR and its issue, the card to Needs Input, the worker
-    closed). A Project 6 PR: MethBot gets the question, as for the needs_input tool. Returns
-    True, or the reason it was not sent."""
+def route_limit(n, repo, question, branch=None):
+    """Send PR n to Needs Input with question. Returns True, or the reason it was not sent.
+      - A Project 6 PR: MethBot gets the question, as for the needs_input tool.
+      - A platform PR with a local worker window: the needs-input report of agent_report (the
+        question on the PR and its issue, the card to Needs Input, the worker closed).
+      - A platform PR with no local window (a Cursor cloud worker, tangentswarm #188, or a
+        worker whose window is gone; Codex on PR #193): the GitHub-only Needs Input of
+        stophook.needs_input, as cursor_workers.finish() uses for a cloud worker's question."""
     from . import alerts
     if repo in alerts.METHBOT_REPOS:
         return alerts.tell_methbot('needs-input', repo, n, question=question)
-    from . import agent_report
-    window = agent_report.Reporter().resolve(n)[0]
+    from . import agent_report, cursor_workers
+    rec = cursor_workers.record(n)
+    if rec:
+        return github_needs_input(n, branch or rec.get('branch'), question)
+    try:
+        window = agent_report.Reporter().resolve(n)[0]
+    except Exception:
+        window = None
+    if not window:
+        return github_needs_input(n, branch, question)
     out = agent_report.accept('needs-input', n, window, question=question, agent='codex round limit')
     return True if out.get('ok') else (out.get('error') or 'the needs-input report was refused')
+
+
+def github_needs_input(n, branch, question):
+    """The Needs Input of a PR with no local window, from GitHub state only: the card moves
+    and the question goes on the PR and its issue (stophook.needs_input). True, or why not."""
+    if not branch:
+        return f"#{n}: no branch is known, so the question has no PR to go on"
+    from . import stophook
+    line = stophook.needs_input(None, branch, None, question=question) or ''
+    if 'Moved the card to Needs Input' in line or 'already handed to Michal' in line:
+        return True
+    return line or f"no open PR on the board has the branch {branch}"
 
 
 def limit_key(n, head, repo=REPO):
@@ -134,10 +157,10 @@ def at_limit(n, head, by, full, repo, state, store, route):
     why = f"{count} Codex rounds without a clean pass (the limit is {LIMIT}): sent to Needs Input"
     key = limit_key(n, head, repo)
     if state.done(key):
-        return {'posted': False, 'kind': 'limit', 'why': why + ' (already sent)', 'round': count}
+        return {'posted': False, 'kind': 'limit', 'why': why + ' (already sent)', 'round': count, 'sent': True}
     q = limit_question(n, count, open_findings(full))
     try:
-        sent = (route or route_limit)(n, repo, q)
+        sent = (route or route_limit)(n, repo, q, full.get('headRefName'))
     except Exception as e:
         sent = f"{type(e).__name__}: {str(e)[:200]}"
     if sent is True or sent == 'already sent':
@@ -147,9 +170,9 @@ def at_limit(n, head, by, full, repo, state, store, route):
                                           repo=repo, notes=[q[:2000]], detail={'head': head, 'round': count})
         except Exception:
             pass
-        return {'posted': False, 'kind': 'limit', 'why': why, 'round': count}
+        return {'posted': False, 'kind': 'limit', 'why': why, 'round': count, 'sent': True}
     return {'posted': False, 'kind': 'limit', 'why': f"{why}, but the Needs Input report failed: {sent}",
-            'round': count}
+            'round': count, 'sent': False}
 
 
 def once_key(n, head, repo=REPO):
@@ -325,7 +348,9 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
     head) is the patch id (codexcarry.patch). A carry is not a round, so the limit does not
     stop it. At the round limit (tangentswarm #183) a new round or a re-ask of an answered
     head is never posted: kind 'limit', and the PR goes to Needs Input through route
-    (route_limit; a dry run sends nothing). Returns {'posted', 'kind', 'why', 'round'}."""
+    (route_limit; a dry run sends nothing); 'sent' says whether the Needs Input went through
+    (a caller that remembers the head marks it only then).
+    Returns {'posted', 'kind', 'why', 'round'} (and 'sent' for a non-dry 'limit')."""
     from . import tick
     if full.get('headRefOid') and full['headRefOid'] != head:
         return {'posted': False, 'kind': 'skip', 'why': f"the PR head is {full['headRefOid'][:8]}, not {head[:8]}",

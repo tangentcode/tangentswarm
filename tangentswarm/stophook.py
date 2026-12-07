@@ -493,9 +493,11 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
         from . import codexrounds
         if codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=True, again=force)['kind'] == 'limit':
             res = codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=dry, again=force)
-            mark_seen(key)
-            outcome['state'] = 'question'
+            if res.get('sent'):  # Codex on PR #193: a failed Needs Input stays open to the next Stop
+                mark_seen(key)
+                outcome['state'] = 'question'
             return say(f"#{n} head {head[:7]} pushed. No Codex ask and not marked ready: {res['why']}"
+                       + ('' if res.get('sent') or dry else '; the next Stop tries again')
                        + (' (dry run)' if dry else ''), out)
     did = []
     if full.get('isDraft'):
