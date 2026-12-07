@@ -674,9 +674,10 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
     return done
 
 
-def tell_worker(n, text, sp=None, host=None, out=print):
+def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
     """Send one line to PR n's running Claude (not a revive: no rework slot). Returns True
-    when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188)."""
+    when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188).
+    A parked Claude in the PR's window is resumed first (tangentswarm #219)."""
     from . import cursor_workers
     if cursor_workers.record(n):
         ok, note = cursor_workers.tell(n, one_line(text))
@@ -686,10 +687,20 @@ def tell_worker(n, text, sp=None, host=None, out=print):
     host = host or make_host(sp)
     window, wt, branch, entry = sp.resolve(host, str(n))
     existing = sp.live_pane(host, window)
-    if not (existing and existing.get('agent') == 'claude'):
-        out(f"#{n}: no running Claude in {window}: not told")
-        return False
-    host.tell(existing['pane'], one_line(text))
+    from . import parking as parked
+    with parked.hold((existing or {}).get('pane')) as got:  # a park of this pane ends first
+        if not got:
+            out(f"#{n}: a park or a wake held pane {existing['pane']}: not told")
+            return False
+        existing = sp.live_pane(host, window) if existing else existing
+        if existing and not existing.get('agent') and parked.find(pane=existing['pane']):
+            ok, note = (wake or parked.wake)(existing['pane'])  # tangentswarm #219: resume first
+            out(note)
+            existing = sp.live_pane(host, window) if ok else existing
+        if not (existing and existing.get('agent') == 'claude'):
+            out(f"#{n}: no running Claude in {window}: not told")
+            return False
+        host.tell(existing['pane'], one_line(text))
     _event('tell', pr=n, actor=window, notes=[one_line(text)[:600]])
     return True
 
@@ -713,25 +724,50 @@ def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=N
     return with_pane[0], None
 
 
-def tell_p6(repo, n, branch, text, claudes=None, tell=None):
+def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None):
     """(ok, note): send one line to the live Claude of Project 6 PR repo#n (tangentswarm #99).
-    No resume and no rework slot: a Project 6 worker that is not running is not started.
+    No rework slot. tangentswarm #219: a parked worker session on the PR's branch (parking) is
+    resumed first, and waits for its empty prompt; a worker with no session is not started.
     tell(pane, text): the send (tests); else swarm_parking's Host.tell (an empty prompt first)."""
+    from . import parking as parked
     try:
         text = one_line(text)
     except ValueError as e:
         return False, f"refused: {e}"
+    if branch:
+        parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
     c, why = p6_worker(repo, branch, claudes)
-    if c is None:
+    rec = (find_parked or parked.find)(repo=repo, branch=branch) if c is None and branch else None
+    pane = c['pane'] if c else (rec or {}).get('pane')
+    if not pane:
         return False, why
-    try:
-        if tell:
-            tell(c['pane'], text)
-        else:
-            sp = parking()
-            make_host(sp).tell(c['pane'], text)
-    except Exception as e:
-        return False, f"{c['pane']}: not sent: {type(e).__name__}: {str(e)[:160]}"
+    # Codex on PR #262: under the pane lock, so a park that is closing this Claude ends first
+    # and a park never closes it while the line goes in
+    with parked.hold(pane) as got:
+        if not got:
+            return False, f"{pane}: a park or a wake held the pane: not sent"
+        c, why = p6_worker(repo, branch, claudes)
+        if c is None and branch:
+            rec = (find_parked or parked.find)(repo=repo, branch=branch)
+            if rec:
+                ok, note = (wake or parked.wake)(rec['pane'])
+                if not ok and parked.is_held(note):  # Codex on PR #262: kept, sent on resume
+                    parked.hold_wake(repo, n, branch, text=text, why=note)
+                    return True, (f"{note}; the relay is kept and sent when the session resumes "
+                                  "(parking.retry_held)")
+                if not ok:
+                    return False, f"{why}; the parked session was not resumed: {note}"
+                c, why = p6_worker(repo, branch, claudes)
+        if c is None:
+            return False, why
+        try:
+            if tell:
+                tell(c['pane'], text)
+            else:
+                sp = parking()
+                make_host(sp).tell(c['pane'], text)
+        except Exception as e:
+            return False, f"{c['pane']}: not sent: {type(e).__name__}: {str(e)[:160]}"
     _event('tell', pr=int(n), actor=f"{repo} {c['pane']}", notes=[text[:600]])
     return True, f"sent to the live Claude of {repo}#{n} in {c['pane']} ({c['cwd']})"
 
@@ -1023,6 +1059,9 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             if cur != branch:
                 raise sp.Refused(f"{window}: {wt} is on {cur or 'a detached HEAD'}, expected {branch}")
             if existing:
+                from . import parking as parked  # tangentswarm #219: the line typed at the prompt
+                if not dry:
+                    parked.clear_typed_on(host, existing['pane'])
                 why = sp.idle_shell_problem(host, existing, wt)
                 if why:
                     raise sp.Refused(f"{window}: window {existing['pane']} is not an idle shell in {wt} ({why})")
@@ -1060,6 +1099,8 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                 out(f"failed: #{n}: {why}")
                 return 1
             mark(pane)
+            from . import parking as parked
+            parked.mark_live(wt, 'resumed by swarm-revive')
             if entry:
                 sp.remove_window(window)
             host.tell(pane, text)

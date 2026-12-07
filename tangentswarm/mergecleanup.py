@@ -27,7 +27,8 @@ One cleanup (Cleanup.run) of PR n of repo, on its head branch, in this order:
      another program is busy: retry). Then the processes in the tree get EXIT_WAIT s to end.
   7. `git worktree remove` (worktrees.remove_worktree: it refuses a tree still in use, which
      is busy) and `git branch -D` of the local branch. A slots parked/rework record of the PR
-     in that worktree is dropped, so swarm-revive does not resume a removed tree.
+     in that worktree, and its parked record (parking, tangentswarm #219), are dropped, so
+     nothing resumes a removed tree.
 
 Pending cleanups and the once-flags of the reports are in STORE (JSON, under a lock).
 A busy cleanup is reported once after BUSY_REPORT s, so a stuck worker is never silent. A
@@ -148,12 +149,14 @@ def _report(repo, n, head, text, why):
 
 
 def _drop_slots(n, path):
-    """Drop the platform slots parked/rework record of PR n in this worktree (swarm-revive)."""
-    from . import slots
+    """Drop the platform slots parked/rework record of PR n in this worktree (swarm-revive), and
+    the parked record of the worktree (tangentswarm #219: no resume of a removed tree)."""
+    from . import parking, slots
     with slots.update() as st:
         for k in ('parked', 'rework'):
             if (st[k].get(str(n)) or {}).get('worktree') == path:
                 st[k].pop(str(n), None)
+    parking.drop(str(path), note=f'worktree removed after PR #{n}')
 
 
 class Cleanup:

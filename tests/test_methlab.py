@@ -87,7 +87,8 @@ def test_michal_sends_a_pr_back_from_human_review_with_his_comment():
     f.deliver(f.open_pr(9, draft=False))
     f.cards[(P6, 9)]['col'] = board.HUMAN_REVIEW
     f.deliver(f.comment(9, 'please rename it'))                   # log only on Project 6
-    assert step(f, f.move(9, board.IN_PROGRESS)) == ['cascade', 'reject']
+    # tangentswarm #219: back in In Progress resumes its parked worker session first
+    assert step(f, f.move(9, board.IN_PROGRESS)) == ['unpark', 'cascade', 'reject']
     assert f.pr(9)['isDraft'] and 'please rename it' in f.relays[-1][1]
     assert f.errors() == []
 
@@ -96,7 +97,8 @@ def test_a_card_move_by_a_bot_is_not_michals_decision():
     f = lab()
     f.deliver(f.open_pr(9, draft=False))
     f.cards[(P6, 9)]['col'] = board.HUMAN_REVIEW
-    assert step(f, f.move(9, board.IN_PROGRESS, by='tangentcode-minbot[bot]')) == ['skip']
+    # the resume of its parked session (tangentswarm #219) runs for any mover; no relay
+    assert step(f, f.move(9, board.IN_PROGRESS, by='tangentcode-minbot[bot]')) == ['unpark']
     assert f.relays == []
 
 
