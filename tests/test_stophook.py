@@ -342,12 +342,14 @@ def test_a_pending_needs_input_report_holds_the_handoff(wt):
 
 def test_the_539_case_a_head_handed_off_before_is_handed_off_again_when_forced(wt):
     """tangentswarm #120, platform #539: the head was handed off and Codex-clean; a later
-    finding sent the card back to In Progress as a draft; the worker found it already fixed and
-    pushed nothing. The Stop hook skips the head (once per head), but a forced handoff (the
-    pane watcher, a done report) marks it ready, moves it to Auto Review and runs the next step."""
+    finding sent it back to a draft; the worker found it already fixed and pushed nothing. The
+    card is in Auto Review, so the Stop hook skips the head (once per head), but a forced
+    handoff (the pane watcher, a done report) marks it ready and runs the next step.
+    (tangentswarm #267: with the card back in In Progress the plain Stop hands off too; see
+    the next tests.)"""
     head = run(wt, 'rev-parse', 'HEAD')
     stophook._mark_seen(f'feat@{head}')  # the first handoff of this head
-    g = G(head, codex=True)  # In Progress, draft, Codex clean on the head
+    g = G(head, col=board.AUTO_REVIEW, codex=True)  # Auto Review, draft, Codex clean on the head
     calls, ran = [], []
     kw = dict(g=g, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None,
               minbot=lambda n: ran.append(n) or 'MinBot ran')
@@ -355,8 +357,109 @@ def test_the_539_case_a_head_handed_off_before_is_handed_off_again_when_forced(w
     out = {}
     line = stophook.run(wt, force=True, outcome=out, **kw)
     assert calls == [['gh', 'pr', 'ready', '7', '-R', stophook.REPO]]
-    assert g.moves == [('ITEM7', 'Auto Review')] and ran == [7] and out == {'state': 'handed'}
+    assert g.moves == [] and ran == [7] and out == {'state': 'handed'}
     assert 'Marked the pull request ready' in line
+
+
+@pytest.mark.parametrize('codex', [True, False])
+def test_the_795_case_the_stop_hook_hands_off_a_handled_head_whose_card_is_back_in_in_progress(wt, codex):
+    """tangentswarm #267, platform #795: the head was handed off on Dec 5. On Dec 7 the worker
+    was started again; the card went back to In Progress as a draft, and the worker stopped
+    idle with the same clean, pushed head. The Stop hook skipped it (once per head) and the PR
+    sat in In Progress until the pane watcher ran. Now the plain Stop (no force, as the spool
+    runs it) marks it ready and moves the card, with no pane watcher."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    stophook._mark_seen(f'feat@{head}')  # the Dec 5 handoff of this head
+    stophook._mark_seen(f'{stophook.HANDED}feat@{head}')
+    g = G(head, codex=codex)  # In Progress, draft
+    calls, ran, out = [], [], {}
+    line = stophook.run(wt, g=g, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None,
+                        minbot=lambda n: ran.append(n) or 'MinBot ran', outcome=out)
+    assert calls[0] == ['gh', 'pr', 'ready', '7', '-R', stophook.REPO]
+    assert g.moves == [('ITEM7', 'Auto Review')] and out == {'state': 'handed'}
+    assert ran == ([7] if codex else []) and 'Marked the pull request ready' in line
+    assert stophook.run(wt, g=g, sh=calls.append) is None  # the card left In Progress: once again
+
+
+def test_a_real_handoff_then_a_move_back_to_in_progress_is_handed_off_again(wt):
+    """The same #795 case end to end: the first Stop hands off; the card goes back to In
+    Progress as a draft (the restart); the next plain Stop on the same head hands off again."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    calls = []
+    kw = dict(sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None)
+    assert 'moved the card to Auto Review' in stophook.run(wt, g=G(head), **kw)
+    from tangentswarm import boardcache
+    boardcache.moved('ITEM7', board.IN_PROGRESS)  # the restart: back to In Progress (and a draft)
+    g = G(head, codex=True)  # the PR read: a draft, Codex clean on the head
+    line = stophook.run(wt, g=g, minbot=lambda n: 'MinBot ran', **kw)
+    assert g.moves == [('ITEM7', 'Auto Review')] and 'Marked the pull request ready' in line
+
+
+def test_a_head_left_in_in_progress_on_purpose_stays_skipped(wt):
+    """Codex findings open on the head: the card stays in In Progress and mn-workflow relays
+    them. That is not an undone handoff: later Stops on the head read nothing and log nothing."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    g = G(head, findings=True)
+    g['fetch'](7)['reviews']['nodes'].append({'author': {'login': 'chatgpt-codex-connector'},
+                                              'commit': {'oid': head}, 'comments': {'totalCount': 1}})
+    line, calls = handoff(wt, g)
+    assert 'left to mn-workflow' in line
+    g['fetch'] = lambda n, refresh=False: pytest.fail('no PR read for a head left in In Progress')
+    assert handoff(wt, g) == (None, [])
+
+
+def test_a_handled_head_is_not_read_again_while_its_card_stays_out_of_in_progress(wt):
+    """The once-per-head key still holds while the handoff stands: no PR read, no gh call."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    stophook._mark_seen(f'feat@{head}')
+    g = G(head, col=board.AUTO_REVIEW, draft=False)
+    g['fetch'] = lambda n, refresh=False: pytest.fail('no PR read for a handled head')
+    calls = []
+    assert stophook.run(wt, g=g, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None) is None
+    assert calls == [] and g.moves == []
+
+
+def test_two_writers_of_the_seen_file_lose_no_mark(tmp_path, monkeypatch):
+    """Self-check class 2: hook runs of different worktrees mark the shared SEEN file at the
+    same time. Without the lock, a write from a stale read drops the other run's mark (a lost
+    HANDED mark is a missed handoff)."""
+    import threading
+    path = tmp_path / 'seen.json'
+    real = json.loads
+    gate = threading.Barrier(2, timeout=0.5)
+
+    def slow_loads(text, *a, **k):
+        try:
+            gate.wait()  # both writers have read the file before either writes
+        except threading.BrokenBarrierError:
+            pass
+        return real(text, *a, **k)
+    monkeypatch.setattr(stophook.json, 'loads', slow_loads)
+    path.write_text('{}')
+    ts = [threading.Thread(target=stophook._mark_seen, args=(k, path)) for k in ('a@1', 'b@2')]
+    for x in ts:
+        x.start()
+    for x in ts:
+        x.join(5)
+    monkeypatch.setattr(stophook.json, 'loads', real)
+    assert set(json.loads(path.read_text())) == {'a@1', 'b@2'}
+
+
+def test_a_skipped_stop_hook_still_gets_the_pane_watcher_handoff(wt):
+    """tangentswarm #267: the backup stays. The Stop hook did not run at all (not installed, or
+    its spool request was lost). The pane watcher's handoff (worker_mcp.do_handoff, forced)
+    marks the PR ready, asks Codex and moves the card."""
+    import functools
+    from tangentswarm import worker_mcp
+    head = run(wt, 'rev-parse', 'HEAD')
+    g = G(head)
+    calls = []
+    res = worker_mcp.do_handoff(wt, g=g, run=functools.partial(
+        stophook.run, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None))
+    assert res['done'] and res['state'] == 'handed' and res['head'] == head
+    assert calls == [['gh', 'pr', 'ready', '7', '-R', stophook.REPO],
+                     ['gh', 'pr', 'comment', '7', '-R', stophook.REPO, '--body', '@codex review']]
+    assert g.moves == [('ITEM7', 'Auto Review')]
 
 
 def test_a_forced_handoff_asks_codex_again_on_a_head_with_findings(wt):
