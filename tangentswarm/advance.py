@@ -258,9 +258,11 @@ def ci_problem(runs):
 EMPTY_QUESTION = ("This PR has no changes left, probably because another PR already merged them. "
                   "Close it as superseded?")
 EMPTY_WHY = 'the diff against its base is empty'
-OPEN_PRS_Q = """query($owner:String!,$name:String!){repository(owner:$owner,name:$name){
- pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:ASC}){nodes{number headRefOid
- baseRefName changedFiles commits(last:100){nodes{commit{oid}}}}}}}"""
+OPEN_PRS_Q = """query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){
+ pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
+ pageInfo{hasNextPage endCursor} nodes{number headRefOid baseRefName changedFiles
+ commits(last:100){totalCount nodes{commit{oid}}}}}}}"""
+OPEN_PRS_PAGES = 50  # 5000 open PRs: a read past this fails instead of returning a part (Codex on PR #175)
 
 
 def empty_diff(d):
@@ -270,46 +272,57 @@ def empty_diff(d):
 
 
 def open_pr_commits(repo=None, gql=None):
-    """[{number, head, base, changed, commits}] of the open PRs of repo (one GraphQL read).
-    commits: the set of the last 100 commit ids of the PR, the commits GitHub lists for it,
-    which are the ones not on its base yet."""
+    """[{number, head, base, changed, total, commits}] of ALL the open PRs of repo (one
+    GraphQL read per 100 PRs). commits: the set of the last 100 commit ids of the PR, the
+    commits GitHub lists for it, which are the ones not on its base yet; total: how many
+    commits GitHub lists for it (not capped). Codex on PR #175: a part of the list is never
+    returned as the whole list; a page that cannot be read, or more pages than
+    OPEN_PRS_PAGES, raises."""
     from . import gatechecks
     owner, name = (repo or REPO).split('/')
-    data = (gql or gatechecks._gql)(OPEN_PRS_Q, owner=owner, name=name)
-    nodes = ((((data or {}).get('repository') or {}).get('pullRequests') or {}).get('nodes')) or []
-    return [dict(number=p['number'], head=p.get('headRefOid') or '', base=p.get('baseRefName') or '',
-                 changed=p.get('changedFiles'),
-                 commits={(c.get('commit') or {}).get('oid') for c in (p.get('commits') or {}).get('nodes') or []}
-                 - {None})
-            for p in nodes if p]
+    out, after = [], None
+    for _ in range(OPEN_PRS_PAGES):
+        data = (gql or gatechecks._gql)(OPEN_PRS_Q, owner=owner, name=name, after=after)
+        page = (((data or {}).get('repository') or {}).get('pullRequests')) or {}
+        for p in page.get('nodes') or []:
+            if not p:
+                continue
+            cs = p.get('commits') or {}
+            commits = {(c.get('commit') or {}).get('oid') for c in cs.get('nodes') or []} - {None}
+            out.append(dict(number=p['number'], head=p.get('headRefOid') or '', base=p.get('baseRefName') or '',
+                            changed=p.get('changedFiles'), total=cs.get('totalCount', len(commits)),
+                            commits=commits))
+        info = page.get('pageInfo') or {}
+        if not info.get('hasNextPage'):
+            return out
+        after = info.get('endCursor')
+        if not after:
+            raise RuntimeError('open PR read: GitHub says there is a next page but gives no cursor')
+    raise RuntimeError(f'open PR read: more than {OPEN_PRS_PAGES * 100} open PRs; not checked')
+
+
+def land_order(p):
+    """The key of PR record p in the one order in which PRs that share work land (tangentswarm
+    #174, Codex on PR #175): fewer commits first, then the lower number. A PR whose head is in
+    another PR has fewer commits than it (its commits are a part of the other's), so a PR
+    that merged another open PR's branch lands after it. It is one total order over all the
+    open PRs, so the holds can never make a cycle."""
+    return (p.get('total', len(p.get('commits') or ())), p['number'])
 
 
 def carried(n, prs):
     """The numbers of the other open PRs whose commits PR n carries (tangentswarm #174), in
     order. prs: open_pr_commits(). Two PRs that share a commit (one not on main yet: GitHub
-    lists only those) have one owner of the shared work:
-      - the PR whose head is in the other PR (the other one merged its branch);
-      - else the PR with the lower number (it was opened first; platform #611 and #613);
-      - the same head: the lower number.
-    So of two PRs that share work, only one is held, and the other one can land."""
+    lists only those) have one owner of the shared work: the one that is first in land_order
+    (fewer commits, so the PR whose branch the other merged; else the lower number, the
+    one opened first: platform #611 and #613). One order for all the PRs (Codex on PR #175:
+    a rule per pair held three PRs in a cycle), so the first PR of each group can land.
+    A PR that is not in prs (a whole read: it is not open) carries nothing."""
     me = next((p for p in prs if p['number'] == n), None)
     if not me or not me['commits']:
         return []
-    out = []
-    for o in prs:
-        if o['number'] == n or not (me['commits'] & o['commits']):
-            continue
-        if me['head'] == o['head']:
-            mine = o['number'] < n
-        elif o['head'] in me['commits']:
-            mine = True
-        elif me['head'] in o['commits']:
-            mine = False
-        else:
-            mine = o['number'] < n
-        if mine:
-            out.append(o['number'])
-    return sorted(out)
+    return sorted(o['number'] for o in prs
+                  if o['number'] != n and me['commits'] & o['commits'] and land_order(o) < land_order(me))
 
 
 def carried_why(others):
@@ -357,6 +370,7 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None):
         return 'codex', f"not Codex-clean on {head[:8]}"
     n = d.get('number')
     if n is not None:
+        # Codex on PR #175: open_pr_commits reads every page or raises, so a list is never a part
         others = carried(int(n), prs if prs is not None else open_pr_commits(repo, gql=gql))
         if others:
             return 'carries', carried_why(others)
@@ -374,16 +388,20 @@ def _failed_path():
     return Path(MINBOT_FAILED or (tick.STATE_DIR / 'minbot-failed.json'))
 
 
-def minbot_state(d, resolved=()):
+def minbot_state(d, resolved=(), waits=None):
     """tangentswarm #185: the facts of a codex_details read that a retry of a failed MinBot
     check waits on: the head, the Codex decision on it, the Codex results (each comment's
     time and a hash of its body, since Codex edits its summary comment in place when a
     review ends (Codex on PR #221); each review's commit and comment count) and the open
-    Codex threads (less `resolved`, the ones this run resolved). A JSON-ready dict."""
+    Codex threads (less `resolved`, the ones this run resolved). waits (tangentswarm #174,
+    Codex on PR #175): the open PRs it waits on (carried), for a failure of kind carries;
+    that fact is outside the PR, so the record names it, and the retry sees the change
+    when one of them lands or closes. A JSON-ready dict."""
     import hashlib
     comments = (d.get('comments') or {}).get('nodes') or []
     reviews = (d.get('reviews') or {}).get('nodes') or []
-    return {'head': d.get('headRefOid') or '',
+    extra = {} if waits is None else {'waits': sorted(int(m) for m in waits)}
+    return {**extra, 'head': d.get('headRefOid') or '',
             'decision': codex_decision(d)[0],
             'codex': sorted([c.get('createdAt') or '', hashlib.sha1((c.get('body') or '').encode()).hexdigest()[:12]]
                             for c in comments if _codex(c)),
@@ -590,7 +608,7 @@ class Advance:
                     self.superseded(p, d, board.AUTO_REVIEW)
                 if kind in ('ci', 'carries'):
                     self.ci_check_comment(p, why)
-                self.note_failed(n, d)
+                self.note_failed(n, d, waits=self.waits_of(n) if kind == 'carries' else None)
                 continue
             # tangentswarm #185: Codex is clean on the head (minbot_check), so the open Codex
             # threads from older heads are addressed. Resolve them BEFORE hr-gate row 3 counts
@@ -680,14 +698,32 @@ class Advance:
             self.out(f"#{n} passed in Ready: cascade {queue_cascade()}")
         return 0
 
-    def retry_minbot(self, p, d, was):
+    def waits_of(self, n, prs=None):
+        """The open PRs that PR n waits on (carried), for the failed-check record. prs: a list,
+        a function that reads it, or None (read now). A read that fails, or one that does not
+        list n: [n], a value that a good read never gives, so a later cascade retries."""
+        try:
+            prs = prs() if callable(prs) else prs if prs is not None else open_pr_commits(REPO, gql=self.g.get('gql'))
+            if not any(o['number'] == n for o in prs):
+                return [n]
+            return carried(n, prs)
+        except Exception as e:
+            self.out(f"#{n}: the open PR read failed: {type(e).__name__}: {str(e)[:120]}; retry next cascade")
+            return [n]
+
+    def retry_minbot(self, p, d, was, prs=None):
         """tangentswarm #185 (platform #665 sat in Auto Review for 8 hours after a failed
         MinBot check): retry the MinBot check of an Auto Review PR whose last check failed,
         once its state changed since (minbot_state: a new head, a new Codex result, a resolved
         or new thread). A PR with no failed check, or with nothing new, is left alone. A pass
         moves the card to Ready and flags one more cascade pass, so the fill can pull it."""
         n = p['number']
-        if was is None or was == minbot_state(d):
+        if was is None:
+            return False
+        waits = None
+        if 'waits' in was:  # tangentswarm #174 (Codex on PR #175): it waits on other open PRs
+            waits = self.waits_of(n, prs)
+        if was == minbot_state(d, waits=waits):
             return False
         self.out(f"#{n} changed since its failed MinBot check: retry")
         if self.minbot_pass({board.AUTO_REVIEW: [p]}, details={n: d}):
@@ -768,7 +804,7 @@ class Advance:
         self.out(f"#{n} resolved {len(done)} addressed Codex thread(s) from an older head")
         return done
 
-    def note_failed(self, n, d, resolved=()):
+    def note_failed(self, n, d, resolved=(), waits=None):
         """tangentswarm #185: record the PR state of a failed MinBot check of Auto Review PR n
         (d a codex_details read; the threads this run resolved count as resolved), so the
         cascade retries it once that state changes. d None: the check passed; drop the record.
@@ -776,7 +812,7 @@ class Advance:
         if self.dry:
             return
         try:
-            save_failed(n, None if d is None else minbot_state(d, resolved))
+            save_failed(n, None if d is None else minbot_state(d, resolved, waits=waits))
         except OSError as e:
             self.out(f"#{n} failed MinBot check not recorded: {e}")
 
@@ -1202,6 +1238,12 @@ class Cascade(Advance):
             data = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{{parts}}}}}')['repository']
             details = {int(k[1:]): v for k, v in data.items() if v}
             failed = load_failed()
+            read = []
+
+            def prs():  # tangentswarm #174: one open PR read per cascade, only for a PR that waits
+                if not read:
+                    read.append(open_pr_commits(REPO, gql=self.g.get('gql')))
+                return read[0]
             for p in ar:
                 d = details.get(p['number']) or {}
                 if d.get('state', 'OPEN') != 'OPEN' or d.get('headRefOid') != p.get('head') \
@@ -1209,7 +1251,7 @@ class Cascade(Advance):
                     continue
                 if self.back_to_rework(p, d):
                     continue
-                self.retry_minbot(p, d, failed.get(str(p['number'])))
+                self.retry_minbot(p, d, failed.get(str(p['number'])), prs=prs)
         except Exception as e:
             self.out(f"auto review: skipped: {type(e).__name__}: {str(e)[:200]}")
 

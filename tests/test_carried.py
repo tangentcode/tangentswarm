@@ -63,17 +63,93 @@ def test_prs_with_no_shared_commit_carry_nothing():
     assert A.carried(99, prs) == []  # not open: nothing to compare
 
 
+def page(nodes, after=None):
+    return {'repository': {'pullRequests': {'pageInfo': {'hasNextPage': after is not None, 'endCursor': after},
+                                            'nodes': nodes}}}
+
+
+def node(n, head, *more, changed=3, total=None):
+    oids = [*more, head]
+    return {'number': n, 'headRefOid': head, 'baseRefName': 'main', 'changedFiles': changed,
+            'commits': {'totalCount': len(oids) if total is None else total,
+                        'nodes': [{'commit': {'oid': o}} for o in oids]}}
+
+
 def test_open_pr_commits_reads_the_open_prs_in_one_query():
     seen = []
 
     def gql(q, **v):
         seen.append((q, v))
-        return {'repository': {'pullRequests': {'nodes': [
-            {'number': 611, 'headRefOid': S2, 'baseRefName': 'main', 'changedFiles': 0,
-             'commits': {'nodes': [{'commit': {'oid': S1}}, {'commit': {'oid': S2}}]}}]}}}
+        return page([node(611, S2, S1, changed=0)])
     prs = A.REAL_OPEN_PR_COMMITS('tangentcode/platform', gql=gql)
-    assert prs == [dict(number=611, head=S2, base='main', changed=0, commits={S1, S2})]
-    assert len(seen) == 1 and 'states:OPEN' in seen[0][0] and seen[0][1] == {'owner': 'tangentcode', 'name': 'platform'}
+    assert prs == [dict(number=611, head=S2, base='main', changed=0, total=2, commits={S1, S2})]
+    assert len(seen) == 1 and 'states:OPEN' in seen[0][0]
+    assert seen[0][1] == {'owner': 'tangentcode', 'name': 'platform', 'after': None}
+
+
+def test_open_pr_commits_reads_every_page():
+    """Codex on PR #175: with more than 100 open PRs the read gave the oldest 100 only, so a
+    newer PR that carries an older one passed."""
+    pages = {None: page([node(611, S2, S1)], after='c1'), 'c1': page([node(613, C1, S1, S2)])}
+    seen = []
+    prs = A.REAL_OPEN_PR_COMMITS('o/r', gql=lambda q, **v: seen.append(v['after']) or pages[v['after']])
+    assert seen == [None, 'c1'] and [p['number'] for p in prs] == [611, 613]
+    assert A.carried(613, prs) == [611]
+
+
+def test_open_pr_commits_never_returns_a_part_of_the_list(monkeypatch):
+    with pytest.raises(RuntimeError, match='no cursor'):
+        A.REAL_OPEN_PR_COMMITS('o/r', gql=lambda q, **v: page([node(611, S2)], after=''))
+    monkeypatch.setattr(A, 'OPEN_PRS_PAGES', 2)
+    with pytest.raises(RuntimeError, match='more than 200 open PRs'):
+        A.REAL_OPEN_PR_COMMITS('o/r', gql=lambda q, **v: page([node(611, S2)], after='next'))
+
+
+def test_a_failed_page_is_a_failed_check_not_a_pass_on_a_part(monkeypatch):
+    """A failed second page raises out of minbot_check (hr-gate's head_check makes it a fail)."""
+    def gql(q, after=None, **v):
+        if after:
+            raise RuntimeError('page 2 failed')
+        return page([node(611, S2, S1)], after='c1')
+    monkeypatch.setattr(A, 'open_pr_commits', A.REAL_OPEN_PR_COMMITS)
+    with pytest.raises(RuntimeError, match='page 2 failed'):
+        A.minbot_check(codex_pr(n=613, head=C1), C1, gql=gql)
+
+
+# --- one land order for all the PRs (Codex on PR #175) --------------------------------------
+
+def test_three_overlapping_prs_never_hold_each_other_in_a_cycle():
+    """Codex's case: #1 {x,a,b} head b, #2 {x,c} head c, #3 {x,a} head a. A rule per pair
+    gave 1 -> 3 -> 2 -> 1 and held all three."""
+    X, Aa, B, C = '5' * 40, '6' * 40, '7' * 40, '8' * 40
+    prs = [opr(1, B, X, Aa), opr(2, C, X), opr(3, Aa, X)]
+    held = {n: A.carried(n, prs) for n in (1, 2, 3)}
+    assert held == {1: [2, 3], 2: [], 3: [2]}
+    assert [n for n, w in held.items() if not w] == [2]  # one of them can land now
+
+
+def test_the_holds_never_make_a_cycle_in_any_group():
+    """Each held PR waits only on PRs before it in one order, for every mix of shared work."""
+    import itertools
+    import random
+    rnd = random.Random(175)
+    oids = [f'{i:040x}' for i in range(1, 7)]
+    for _ in range(300):
+        prs = [opr(n, *rnd.sample(oids, rnd.randint(1, 4))) for n in range(1, rnd.randint(2, 6))]
+        held = {p['number']: A.carried(p['number'], prs) for p in prs}
+        for a, b in itertools.permutations(held, 2):
+            assert not (b in held[a] and a in held[b])
+        order = sorted(prs, key=A.land_order)
+        rank = {p['number']: i for i, p in enumerate(order)}
+        assert all(rank[m] < rank[n] for n, ws in held.items() for m in ws)
+
+
+def test_the_commit_count_comes_from_github_not_the_capped_list():
+    """total is GitHub's totalCount: a PR with 150 commits is after one with 101, even when
+    each list holds its last 100 only."""
+    big = dict(opr(611, S2, S1), total=150)
+    small = dict(opr(613, C1, S1), total=101)
+    assert A.carried(611, [big, small]) == [613] and A.carried(613, [big, small]) == []
 
 
 # --- minbot_check: the two new facts ------------------------------------------------------
@@ -245,3 +321,76 @@ def test_a_pulled_pr_whose_gate_says_empty_goes_to_needs_input(world, monkeypatc
     f.advance(dict(pr=611, head=S2, started=f.now()), prs, Scratch())
     assert world['dropped'] == [611] and world['moves'] == [('I611', board.NEEDS_INPUT)]
     assert len(world['posts']) == 1
+
+
+# --- the retry of a held Auto Review PR (Codex on PR #175) ----------------------------------
+
+def cascade(world):
+    """A Cascade with the world's fakes, for its auto_review step (as test_advance.cascade_ar)."""
+    c = A.Cascade.__new__(A.Cascade)
+    c.g, c.dry, c.out, c.why, c.moved = world['g'], False, world['out'].append, [], []
+    c.minbot = lambda *a: world['evidence'].append(a)
+    return c
+
+
+def held_613(world):
+    world['cols'] = {board.AUTO_REVIEW: [dict(number=613, head=C1, item='I613')]}
+    world['details'] = {613: codex_pr(n=613, head=C1)}
+    world['prs'] = [opr(611, S2, S1), opr(613, C1, S1, S2)]
+    world['adv']().minbot_one(613)
+    assert world['moves'] == [] and A.load_failed()['613']['waits'] == [611]
+
+
+def test_a_held_auto_review_pr_is_retried_when_the_pr_it_waits_on_lands(world):
+    """The record named only the PR's own facts, so the retry saw nothing new after #611
+    merged, and #613 sat in Auto Review."""
+    held_613(world)
+    cascade(world).auto_review(world['cols'])  # nothing new: no retry
+    assert world['moves'] == [] and not any('retry' in line for line in world['out'])
+    world['prs'] = [opr(613, C1)]  # #611 merged; its commits are on main now
+    cascade(world).auto_review(world['cols'])
+    assert world['moves'] == [('I613', board.READY)]
+    assert '613' not in A.load_failed()
+
+
+def test_a_held_pr_is_retried_when_the_pr_it_waits_on_closes_without_a_merge(world):
+    held_613(world)
+    world['prs'] = [opr(613, C1, S1, S2)]  # #611 closed; #613 owns the work now
+    cascade(world).auto_review(world['cols'])
+    assert world['moves'] == [('I613', board.READY)]
+
+
+def test_the_retry_reads_the_open_prs_once_and_only_for_a_pr_that_waits(world, monkeypatch):
+    held_613(world)
+    reads = []
+    monkeypatch.setattr(A, 'open_pr_commits', lambda repo=None, gql=None: reads.append(1) or world['prs'])
+    world['cols'][board.AUTO_REVIEW].append(dict(number=7, head=H, item='I7'))
+    world['details'][7] = codex_pr()
+    A.save_failed(7, A.minbot_state(world['details'][7]))  # failed for its own facts: no waits
+    cascade(world).auto_review(world['cols'])
+    assert reads == [1] and world['moves'] == []
+
+
+def test_a_failed_open_pr_read_in_the_retry_tries_again_later(world, monkeypatch):
+    held_613(world)
+
+    def boom(repo=None, gql=None):
+        raise RuntimeError('rate limit')
+    monkeypatch.setattr(A, 'open_pr_commits', boom)
+    cascade(world).auto_review(world['cols'])  # the retry runs; the check fails on the read
+    assert world['moves'] == []
+    monkeypatch.setattr(A, 'open_pr_commits', lambda repo=None, gql=None: [opr(613, C1)])
+    cascade(world).auto_review(world['cols'])
+    assert world['moves'] == [('I613', board.READY)]
+
+
+def test_a_record_without_waits_compares_as_before(world):
+    d = codex_pr()
+    assert 'waits' not in A.minbot_state(d) and A.minbot_state(d, waits=[611])['waits'] == [611]
+
+
+def test_closing_a_pr_that_an_auto_review_pr_waits_on_wakes_the_cascade(monkeypatch):
+    """Neighbor: a close without a merge queued a cascade only from Human Review or Staging."""
+    from tangentswarm import webhook as W
+    A.save_failed(613, dict(A.minbot_state(codex_pr(n=613, head=C1)), waits=[611]))
+    assert W.Executor.waited_on(611) and not W.Executor.waited_on(612)

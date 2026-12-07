@@ -1119,11 +1119,15 @@ the MinBot step, the Staging pull and its pre-merged shortcut (#136), and hr-gat
   changes left, probably because another PR already merged them. Close it as superseded?"
   (platform #611: #613 had pulled in its branch, #613 merged, then #611 merged main).
 - **Commits from another open PR.** The PR has a commit (not on main yet) that another open PR
-  also has (`advance.carried`, one GraphQL read of the open PRs and their last 100 commits).
-  Of two PRs that share work, one owns it: the PR whose head is inside the other one, else
-  the lower number. The other PR is held back from Ready, Staging and Human Review. The
-  reason names the PR that has to land first; in Auto Review and Ready it is also a
-  "MinBot check" comment, once per head.
+  also has (`advance.carried`, a GraphQL read of ALL the open PRs, page by page, and their
+  last 100 commits; a page that fails is a failed read, never a part of the list). Of PRs
+  that share work, the one first in one order for all open PRs owns it (`advance.land_order`):
+  fewer commits first (so a PR whose branch another PR merged lands first), then the lower
+  number. One order means the holds can never make a cycle. The other PRs are held back
+  from Ready, Staging and Human Review. The reason names the PR that has to land first; in
+  Auto Review and Ready it is also a "MinBot check" comment, once per head. The failed-check
+  record of a held Auto Review PR names the PRs it waits on, so the cascade retries it when
+  one of them merges or closes (a close without a merge wakes the cascade for it).
 
 The fill skips a held Ready PR (an exception to "it never skips ahead" below): the PR it
 carries is often behind it in Ready and must be able to land first.
