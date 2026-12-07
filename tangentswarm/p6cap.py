@@ -26,7 +26,6 @@ import os
 import time
 from pathlib import Path
 
-REPOS = ('tangentcode/tangentswarm', 'tangentcode/methodology')
 LIVE_TARGET = int(os.environ.get('SWARM_P6_LIVE_TARGET', '4'))
 SLOT_WAIT = 600  # s a launch waits for another start to end before it is held
 
@@ -59,14 +58,17 @@ def slot(timeout=SLOT_WAIT, path=None, sleep=time.sleep, clock=time.monotonic):
 
 
 def is_p6(repo):
-    """True for a Project 6 repo: owner/name, or the plain checkout name ('tangentswarm')."""
-    return bool(repo) and (repo in REPOS or any(repo == r.split('/')[1] for r in REPOS))
+    """True for a repo of a board that runs the swarm flow (tangentswarm #220: board.flow_repos,
+    read at call time): owner/name, or the plain checkout name ('tangentswarm')."""
+    from . import board
+    repos = board.flow_repos()
+    return bool(repo) and (repo in repos or any(repo.lower() == r.split('/')[1].lower() for r in repos))
 
 
 def live_workers(panes=None, root=None, exclude=()):
     """The number of Project 6 worktrees with a live Claude in a tmux pane. exclude: worktree
     names (<repo>.<slug>) of merged PRs whose worker is still ending (tangentswarm #118)."""
-    from . import registry
+    from . import board, registry
     root = Path(root or registry.agent_root())
     if panes is None:
         import subprocess
@@ -81,8 +83,7 @@ def live_workers(panes=None, root=None, exclude=()):
             continue
         if top.name in exclude:
             continue
-        if any(top.name.startswith(f"{r.split('/')[1]}.") and len(top.name) > len(r.split('/')[1]) + 1
-               for r in REPOS):
+        if board.worktree_repo(top.name, top):
             seen.add(top.name)
     return len(seen)
 

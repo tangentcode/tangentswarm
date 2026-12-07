@@ -54,7 +54,7 @@ def test_slug_is_issue_number_plus_short_title():
 def test_a_launch_makes_the_branch_draft_pr_board_brief_and_worker(tmp_path, monkeypatch):
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     run, started, held = Run(), [], []
     slots.launch_mark([412])
 
@@ -84,7 +84,7 @@ def test_a_launch_makes_the_branch_draft_pr_board_brief_and_worker(tmp_path, mon
 def test_a_rerun_reuses_the_branch_and_the_pr(tmp_path, monkeypatch):
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     run = Run(branch_exists=True, pr_exists=601)
     L.Launcher(g=gate(), run=run, git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 'x')
     assert not any('commit-tree' in c or c[:3] == ['gh', 'pr', 'create'] for c in run.calls)
@@ -113,13 +113,13 @@ def test_the_picker_skips_a_queued_launch(tmp_path):
 def test_the_launch_copies_the_issue_milestone_to_the_pr(tmp_path, monkeypatch):
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     run = Run()
     real = run.__call__
 
     def answer(argv, **k):
         r = real(argv, **k)
-        if argv[:3] == ['gh', 'api', 'repos/tangentcode/platform/issues/412']:
+        if argv[:3] == ['gh', 'api', 'repos/tangentcode/platform/issues/412'] and '.milestone' in argv[-1]:
             r.stdout = '7'
         return r
     L.Launcher(g=gate(), run=answer, git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 't')
@@ -137,7 +137,7 @@ def test_a_launch_is_done_only_when_claude_runs_in_the_pane(tmp_path, monkeypatc
     """MethBot 3:55 AM ET: #537-#542 got a window with only a bash prompt."""
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     run = Run(pane_cmd='bash')
     lz = L.Launcher(g=gate(), run=run, git_dir=tmp_path,
                     launch=lambda branch, pr, brief: ('launched', {'window': 'mn-601-x', 'pane': '%9'}))
@@ -182,7 +182,7 @@ def test_a_setup_failure_after_the_draft_pr_is_recovered_by_the_start_retry(tmp_
     stranded (the picker skips the issue, and retry_starts had no record)."""
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     started = []
     lz = L.Launcher(g=gate(), run=Run(), git_dir=tmp_path,
                     launch=lambda branch, pr, brief: started.append(pr) or ('launched', {'window': 'w', 'pane': '%9'}))
@@ -194,7 +194,7 @@ def test_a_setup_failure_after_the_draft_pr_is_recovered_by_the_start_retry(tmp_
     assert rec['setup'] == 'pending' and rec['queued'] > 0 and '412' not in slots.load()['launching']
     monkeypatch.undo()
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     note = lz.start_existing(601, rec)
     assert started == [601] and 'claude runs' in note and '601' not in slots.load()['unstarted']
     assert (tmp_path / 'briefs' / '601.txt').exists()
@@ -205,7 +205,7 @@ def test_a_failed_brief_send_keeps_the_record_and_the_retry_sends_only_the_brief
     nothing sent the brief again."""
     from tangentswarm import brief, launches
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     lz = L.Launcher(g=gate(), run=Run(), git_dir=tmp_path,
                     launch=lambda branch, pr, brief: ('launched', {'window': 'w', 'pane': '%9', 'unit': 'u.scope',
                                                                    'brief_error': 'prompt not ready'}))
@@ -321,7 +321,7 @@ def test_platform_refuses_any_agent_label_but_claude_and_makes_nothing(tmp_path,
 def test_platform_records_the_agent_in_the_unstarted_record(tmp_path, monkeypatch):
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     run = Run()
     real = run.__call__
 
@@ -339,7 +339,7 @@ def test_a_worker_start_writes_a_start_row_and_a_hold_none(tmp_path, monkeypatch
     """Codex on PR #240: a memory hold delays the start; the row is written when Claude runs."""
     from tangentswarm import brief, eventdb
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     L.Launcher(g=gate(), run=Run(), git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 't')
     assert eventdb.store().rows("event='worker-start'") == []
     lz = L.Launcher(g=gate(), run=Run(), git_dir=tmp_path,
@@ -353,9 +353,106 @@ def test_a_platform_start_with_no_claude_in_the_pane_writes_no_start_row(tmp_pat
     """Codex on PR #240, the neighbor of the Project 6 case: the pane must run Claude first."""
     from tangentswarm import brief, eventdb
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     lz = L.Launcher(g=gate(), run=Run(pane_cmd='bash'), git_dir=tmp_path,
                     launch=lambda *a, **k: ('launched', {'window': 'w', 'pane': '%9', 'unit': 'u'}))
     with pytest.raises(RuntimeError, match='no claude runs in %9'):
         lz.launch(412, 't')
     assert eventdb.store().rows("event='worker-start'") == []
+
+
+# -- tangentswarm #158: a brief file of another task is moved aside -------------------------
+def brief_launcher(tmp_path, monkeypatch, calls=None):
+    from tangentswarm import brief
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: (calls if calls is not None else []).append((n, k)))
+    (tmp_path / 'briefs').mkdir(exist_ok=True)
+    return L.Launcher(g=gate(), run=Run(), git_dir=tmp_path), tmp_path / 'briefs'
+
+
+def test_a_brief_of_another_task_is_moved_aside_and_a_fresh_one_written(tmp_path, monkeypatch):
+    calls = []
+    lz, d = brief_launcher(tmp_path, monkeypatch, calls)
+    old = L.brief_text(377, 'An old task', 'old-branch', 601)
+    (d / '601.txt').write_text(old)
+    path, note = lz.brief(412, 'Board marks', 'board-marks', 601)
+    assert path.read_text() == L.brief_text(412, 'Board marks', 'board-marks', 601)
+    stale = list(d.glob('601.txt.stale-*'))
+    assert len(stale) == 1 and stale[0].read_text() == old and stale[0].name in note
+    assert calls == [(601, {'replace': True})]  # the body section is rewritten from the fresh file
+
+
+def test_a_brief_of_the_same_task_is_kept(tmp_path, monkeypatch):
+    calls = []
+    lz, d = brief_launcher(tmp_path, monkeypatch, calls)
+    mine = L.brief_text(412, 'Board marks', 'board-marks', 601) + '\nA note the coordinator added.\n'
+    (d / '601.txt').write_text(mine)
+    path, note = lz.brief(412, 'Board marks', 'board-marks', 601)
+    assert path.read_text() == mine and not list(d.glob('601.txt.stale-*')) and 'stale' not in note
+    assert calls == [(601, {'replace': True})]
+    lz.brief(412, 'Board marks', 'board-marks', 601, cloud=True)  # a cloud brief of the same task too
+    assert path.read_text() == mine
+
+
+@pytest.mark.parametrize('old', [
+    L.brief_text(412, 'Board marks', 'board-marks-412', 601),  # same issue, another branch
+    L.brief_text(41, 'Board marks', 'board-marks', 601),  # issue #41 is not #412
+    L.brief_text(412, 'Board marks', 'board-marks', 601).replace(f'--repo {L.REPO}', '--repo tangentcode/tangentswarm'),
+    'Your brief for tangentswarm PR #601: on branch board-marks, issue #412.\n',  # not a launcher brief
+    '',
+])
+def test_a_brief_that_does_not_name_this_issue_repo_and_branch_is_replaced(tmp_path, monkeypatch, old):
+    """Brief files are keyed by the bare PR number: the same number in another repo, or
+    another issue or branch, must not keep its file (pre-ready class 4)."""
+    lz, d = brief_launcher(tmp_path, monkeypatch)
+    (d / '601.txt').write_text(old)
+    path, _ = lz.brief(412, 'Board marks', 'board-marks', 601)
+    assert path.read_text() == L.brief_text(412, 'Board marks', 'board-marks', 601)
+    assert [p.read_text() for p in d.glob('601.txt.stale-*')] == [old]
+
+
+def test_a_stale_name_that_is_taken_gets_a_counter(tmp_path, monkeypatch):
+    lz, d = brief_launcher(tmp_path, monkeypatch)
+    monkeypatch.setattr(L.time, 'strftime', lambda fmt: '20261207-120000')
+    for k in (377, 378):
+        (d / '601.txt').write_text(L.brief_text(k, 'old', 'old', 601))
+        lz.brief(412, 'Board marks', 'board-marks', 601)
+    assert sorted(p.name for p in d.glob('601.txt.stale-*')) == [
+        '601.txt.stale-20261207-120000', '601.txt.stale-20261207-120000-2']
+
+
+def test_the_brief_waits_for_the_lock_of_another_writer(tmp_path, monkeypatch):
+    """Pre-ready class 2: the read, the move aside and the write hold one lock, so a writer
+    that holds it is not overwritten in the middle of its own read-modify-write."""
+    import threading
+    lz, d = brief_launcher(tmp_path, monkeypatch)
+    (d / '601.txt').write_text('an old brief')
+    done = threading.Event()
+    with L.brief_lock(d / '601.txt'):
+        t = threading.Thread(target=lambda: (lz.brief(412, 'Board marks', 'board-marks', 601), done.set()))
+        t.start()
+        assert not done.wait(0.3)  # blocked on the lock
+        (d / '601.txt').write_text(L.brief_text(412, 'Board marks', 'board-marks', 601) + 'mine\n')
+    t.join(5)
+    assert done.is_set()
+    assert (d / '601.txt').read_text().endswith('mine\n')  # the writer's brief for this task is kept
+    assert not list(d.glob('601.txt.stale-*'))
+
+
+def test_a_failed_body_edit_is_redone_from_the_kept_file(tmp_path, monkeypatch):
+    """Pre-ready class 3: a stale file moved aside, then the body edit failed. The retry
+    keeps the fresh file, and must still rewrite the stale section in the body."""
+    from tangentswarm import brief
+    from test_brief import FakeGh
+    real = brief.write_brief
+    lz, d = brief_launcher(tmp_path, monkeypatch)
+    monkeypatch.setattr(brief, 'write_brief', real)
+    (d / '601.txt').write_text(L.brief_text(377, 'old', 'old', 601))
+    gh = FakeGh(brief.with_brief('Fixes #412', L.brief_text(377, 'old', 'old', 601)))
+    monkeypatch.setattr(brief, '_gh', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('rate limited')))
+    _, note = lz.brief(412, 'Board marks', 'board-marks', 601)
+    assert 'PR body section not written' in note
+    monkeypatch.setattr(brief, '_gh', gh)
+    _, note = lz.brief(412, 'Board marks', 'board-marks', 601)
+    assert 'not written' not in note and gh.patches == 1
+    assert 'Task #412: Board marks' in gh.body and 'Task #377' not in gh.body

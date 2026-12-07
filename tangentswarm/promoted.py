@@ -463,6 +463,7 @@ class Promoter:
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
+        self.retry_ready_wakes()
         self.retry_p6held()
         self.retry_prestaging()
         self.retry_wakes()
@@ -509,6 +510,20 @@ class Promoter:
         except Exception as e:
             say(f"p6launch retry: {type(e).__name__}: {e}")
 
+    def retry_ready_wakes(self, now=None, retry=None):
+        """Every p6launch.RETRY_EVERY s: send again the Ready wakes of boards with their own
+        owner bot whose POST failed (tangentswarm #220, Codex on PR #276). Never raises."""
+        from . import p6launch, readywake
+        now = time.time() if now is None else now
+        if now - getattr(self, 'ready_retry_at', 0.0) < p6launch.RETRY_EVERY:
+            return
+        self.ready_retry_at = now
+        try:
+            sent, left = (retry or readywake.retry_pending)()
+            if sent or left:
+                say(f"ready wake: {sent} kept wake(s) sent, {left} still kept")
+        except Exception as e:
+            say(f"ready wake retry: {type(e).__name__}: {e}")
     def retry_p6held(self, now=None, retry=None, every=60):
         """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker
         cap held (p6launch.retry_held), while a slot is free. Never raises."""

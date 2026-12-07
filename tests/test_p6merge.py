@@ -309,7 +309,7 @@ def test_a_failed_merge_command_is_an_exception():
 
 def test_not_a_project_6_repo_or_not_a_full_sha_does_nothing():
     w = World([full()])
-    assert 'not a Project 6 repo' in w.run(repo='tangentcode/platform')['why']
+    assert 'not on a board that runs the swarm flow' in w.run(repo='tangentcode/platform')['why']
     assert 'full head sha' in w.run(head='abc')['why']
     assert w.gh == [] and w.posts == []
 

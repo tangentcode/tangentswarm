@@ -25,7 +25,8 @@ Tools:
                    /exit; it is resumed with his answer. Never ask Michal in the pane.
 
 Project 6 worktrees (tangentswarm #19): a worker in ~/ver/tangentswarm.<slug> or
-~/ver/methodology.<slug> works on a tangentcode/tangentswarm or tangentcode/methodology PR.
+~/ver/methodology.<slug> works on a tangentcode/tangentswarm or tangentcode/methodology PR
+(tangentswarm #220: ~/ver/<repo name>.<slug> of any board that runs the swarm flow).
 For it, handoff ("done") verifies, merges and cleans up on the server with no AI (p6merge,
 tangentswarm #89; a failed check is one MethBot exception per PR and head), and needs_input
 wakes MethBot (alerts.tell_methbot, once per question) and logs an events DB row. worker_status and request_review serve platform worktrees only.
@@ -67,8 +68,8 @@ def worktree():
     r = subprocess.run(['git', '-C', start, 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
     top = Path((r.stdout or '').strip() or start)
     if r.returncode or not (slots.is_platform_worktree(top) or project6_repo(top)):
-        raise ToolError(f"not a worker worktree: {top} (only ~/ver/platform.<slug>, ~/ver/tangentswarm.<slug> "
-                        "and ~/ver/methodology.<slug> worktrees have a PR here)")
+        raise ToolError(f"not a worker worktree: {top} (only ~/ver/platform.<slug> and ~/ver/<repo>.<slug> "
+                        "worktrees of a swarm-flow board's repos, such as tangentswarm and methodology, have a PR here)")
     return top
 
 
@@ -136,7 +137,7 @@ def p6_needs_input(wt, repo, pr, question, sh=None, tell=None):
         return {'posted': False, 'why': f"no open {repo} PR has this branch"}
     if int(pr) != found[0]:
         return {'posted': False, 'why': f"#{pr} is not your PR; yours is {repo}#{found[0]}"}
-    sent = (tell or alerts.tell_methbot)('needs-input', repo, found[0], question=question)
+    sent = (tell or alerts.tell_owner_bot)('needs-input', repo, found[0], question=question)
     if sent is True or sent == 'already sent':
         return {'posted': True, 'pr': found[0], 'repo': repo,
                 'next': 'MethBot has the question; end your turn and wait for the answer'}

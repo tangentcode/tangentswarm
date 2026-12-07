@@ -24,7 +24,8 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   no-live-claude         an In Progress PR with no live Claude in a worktree on its branch
                          (not one that waits for a Claude: unstarted or a queued revive, #101;
                          a Claude parked in ~/var/claude-parked.tsv counts as live, #261; so
-                         does a parked session that can be resumed, #219)
+                         does a parked session that can be resumed, #219; never on a board with
+                         flow = "manager": its bot runs its own workers, #220)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -336,6 +337,9 @@ def _claude_rules(cards, claudes, hold_prs, parked=()):
     live |= {(_repo_name(r), b) for r, b in parked if b}  # #219: a parked session is a live worker
     for c in cards:
         if c['kind'] != 'pr' or c['col'] != board.IN_PROGRESS or (c['repo'], c['n']) in hold_prs:
+            continue
+        b = board.by_number(c.get('board'))
+        if b is not None and b.manager:  # tangentswarm #220: the manager bot's workers are not swarm workers
             continue
         if (_repo_name(c['repo']), c['branch']) not in live and (None, c['branch']) not in live:
             out.append(finding('no-live-claude', f"PR {c['repo']}#{c['n']} is in In Progress but no live Claude "

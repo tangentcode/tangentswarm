@@ -213,7 +213,7 @@ def test_a_cloud_launch_skips_the_tcode_capacity_and_starts_a_cursor_agent(tmp_p
     from test_launcher import Run, gate
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     monkeypatch.setattr(slots, 'capacity', lambda **k: pytest.fail('a cloud launch needs no tcode capacity'))
     started = []
 

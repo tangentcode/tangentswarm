@@ -469,12 +469,16 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
     else:
         from . import codexrounds  # tangentswarm #63: the one guarded poster
         res = codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=dry, again=force)
-        if res['kind'] != 'skip':
+        if res['kind'] == 'carry':  # tangentswarm #162: the same patch as a Codex-clean head
+            did.append(f"carried the clean Codex result forward ({res['why']})")
+        elif res['kind'] != 'skip':
             did.append('posted "@codex review"')
         if col == board.IN_PROGRESS:
             if not dry:
                 move_card(g, item, board.AUTO_REVIEW, sh, n=n)
             did.append('moved the card to Auto Review')
+        if res['kind'] == 'carry':  # as for a Codex-clean head: the MinBot check, in Auto Review
+            did.append('ran the MinBot check: ' + (minbot(n) if not dry else f'would run swarm-advance --minbot {n}'))
         if not did:
             mark_seen(key)
             outcome['state'] = 'handed'

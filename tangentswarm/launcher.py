@@ -29,7 +29,10 @@ Each step is idempotent, so a failed launch can run again. The issue counts as n
 (slots.mark_named) only once its draft PR exists; until then it is "launching" (the picker
 skips it for LAUNCHING_TTL, so the next pass does not name it twice).
 """
+import contextlib
+import fcntl
 import json
+import os
 import time
 import re
 import subprocess
@@ -95,6 +98,37 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL):
         "heading, and keep the 'Fixes' line and the swarm brief section as they are. Reply with: what "
         f"changed, the tests you ran and their result. {BODY_RULE} {STATUS_RULE} Then call "
         f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n"), runner, pr)
+
+
+def names_task(text, n, branch):
+    """True when a brief file is the launcher brief of issue n of REPO on branch (tangentswarm
+    #158). Brief files are keyed by the bare PR number, so a file of another repo's PR, or of
+    another issue or branch, must not pass."""
+    first = (text or '').split('\n', 1)[0]
+    return (first.startswith(f"Task #{int(n)}:")
+            and f"--repo {REPO}." in text
+            and re.search(rf"\bon branch {re.escape(branch)},", text) is not None)
+
+
+def stale_path(path):
+    """<PR>.txt.stale-<YYYYmmdd-HHMMSS>, with -2, -3 ... when that name is taken."""
+    base = path.with_name(f"{path.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}")
+    out, k = base, 1
+    while out.exists():
+        k += 1
+        out = base.with_name(f"{base.name}-{k}")
+    return out
+
+
+@contextlib.contextmanager
+def brief_lock(path):
+    """An flock on .<PR>.txt.lock next to the brief, for its read-move-write."""
+    with open(path.with_name(f".{path.name}.lock"), 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 class Launcher:
@@ -172,6 +206,20 @@ class Launcher:
         self.sh('gh', 'api', '-X', 'PATCH', f'repos/{REPO}/issues/{pr}', '-F', f'milestone={ms.strip()}')
         return f"milestone {ms.strip()} set on PR #{pr}"
 
+    def fast_track(self, n, pr):
+        """Copy a fast-track label from issue n to its new PR (tangentswarm #155), whoever put
+        it on the issue. The issue's labels are read again here, just before the write. Adding
+        a label that is there already changes nothing, so a redo is safe."""
+        out = self.sh('gh', 'api', f'repos/{REPO}/issues/{n}', '--jq', '[.labels[].name]')
+        names = [x for x in (json.loads(out) if out.strip() else []) if board.is_fast_track([x])]
+        if not names:
+            return f"issue #{n} has no fast-track label"
+        if self.dry:
+            return f"would put {', '.join(names)} on PR #{pr}"
+        self.sh('gh', 'api', '-X', 'POST', f'repos/{REPO}/issues/{pr}/labels',
+                *[a for x in names for a in ('-f', f'labels[]={x}')])
+        return f"{', '.join(names)} put on PR #{pr}"
+
     def set_status(self, item, col):
         self.sh('gh', 'project', 'item-edit', '--id', item, '--project-id', self.g['project_id'](),
                 '--field-id', self.g['STATUS_FIELD'], '--single-select-option-id', board.OPTION[col])
@@ -180,7 +228,7 @@ class Launcher:
         """The PR card on Project 4 in In Progress; the issue card Backlog -> Active."""
         if self.dry:
             return f"would put PR #{pr} in In Progress and move issue #{n} Backlog -> Active"
-        item = json.loads(self.sh('gh', 'project', 'item-add', '4', '--owner', 'tangentcode', '--url',
+        item = json.loads(self.sh('gh', 'project', 'item-add', str(board.DEFAULT.number), '--owner', board.DEFAULT.owner, '--url',
                                   f'https://github.com/{REPO}/pull/{pr}', '--format', 'json'))['id']
         self.set_status(item, board.IN_PROGRESS)
         from . import boardcache
@@ -194,18 +242,36 @@ class Launcher:
         return note
 
     def brief(self, n, title, branch, pr, cloud=False):
+        """The brief file of this launch, and its section in the PR body. tangentswarm #158
+        (platform PR #601 got the brief of an older PR #601): a file that does not name this
+        issue, repo and branch is moved aside (<PR>.txt.stale-<time>) and a fresh one is
+        written; one for this task is kept. The body section is rewritten from the file when
+        it differs, so a retry after a failed body edit still fixes it."""
         from . import brief
         path = brief.brief_path(pr)
         if self.dry:
             return path, f"would write the {'cloud ' if cloud else ''}brief {path}"
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            path.write_text(brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL))
+        with brief_lock(path):  # read, move aside and write under one lock
+            try:
+                old = path.read_text()
+            except FileNotFoundError:
+                old = None
+            note = f"brief {path}"
+            if old is None or not names_task(old, n, branch):
+                if old is not None:
+                    stale = stale_path(path)
+                    os.replace(path, stale)
+                    note = f"brief {path} (moved a stale brief of another task to {stale.name})"
+                text = brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                tmp.write_text(text)
+                os.replace(tmp, path)
         try:
-            brief.write_brief(pr)
+            brief.write_brief(pr, replace=True)
         except Exception as e:  # the worker still has the file
-            return path, f"brief {path} (PR body section not written: {str(e)[:120]})"
-        return path, f"brief {path}"
+            return path, f"{note} (PR body section not written: {str(e)[:120]})"
+        return path, note
 
     def start(self, branch, pr, path, issue=None, cloud=False):
         """Start the worker. Done only when a claude process runs in its pane (MethBot
@@ -290,10 +356,10 @@ class Launcher:
         return steps
 
     def setup(self, n, title, branch, pr, cloud=False):
-        """Milestone, board cards and brief of a launched PR (each step is safe to redo).
+        """Milestone, fast-track label, board cards and brief of a launched PR (each step is safe to redo).
         Returns (brief path, notes) and marks the unstarted record's setup done."""
         from . import slots
-        notes = [self.milestone(n, pr), self.board(n, pr)]
+        notes = [self.milestone(n, pr), self.fast_track(n, pr), self.board(n, pr)]
         path, note = self.brief(n, title, branch, pr, cloud=cloud)
         notes.append(note)
         if not self.dry:

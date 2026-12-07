@@ -56,7 +56,9 @@ from pathlib import Path
 
 from . import alerts, board, p6cap
 
-REPOS = alerts.METHBOT_REPOS
+# tangentswarm #220: the repos are those of every board that runs the swarm flow
+# (board.flow_repos(), read at call time); a "manager" board's bot merges its own PRs.
+# tangentswarm #285: the worker cap (LIVE_TARGET) is in p6cap.
 MERGEABLE_TRIES = 3     # reads of an UNKNOWN mergeable before it fails
 MERGEABLE_WAIT = 3.0    # s between those reads
 WORKER_LOGIN = 'tangentstorm'  # the workers' gh identity (webhook.MICHAL)
@@ -118,11 +120,13 @@ def unresolved_threads(pr):
 def codex_problem(pr, head):
     """Why Codex is not clean on head, or None (the #75/#81 logic: advance.codex_decision is
     clean, and the head's review-state summary is completed with both findings flags false)."""
-    from . import advance, codexsummary
+    from . import advance, codexcarry, codexsummary
     decision, detail = advance.codex_decision(pr)
     if decision != 'clean':
         return f"Codex is not clean on {head[:8]}: {detail}"
-    summary = codexsummary.on_head((pr.get('comments') or {}).get('nodes') or [], head, advance._codex)
+    # tangentswarm #162: a result carried to the head needs the summary on its "from" head
+    seen = codexcarry.carried(pr) if advance.codex_decision(pr, carry=False)[0] != 'clean' else None
+    summary = codexsummary.on_head((pr.get('comments') or {}).get('nodes') or [], seen or head, advance._codex)
     if summary != codexsummary.CLEAN:
         return (f"Codex is not clean on {head[:8]}: no completed review-state summary of the head with "
                 f"has_any_findings and has_unresolved_findings false ({summary or 'no summary'})")
@@ -162,8 +166,8 @@ def ci_problem(pr, head):
     return None
 
 
-def problems(pr, head):
-    """Every reason PR pr may not merge at head; [] when it may."""
+def problems(pr, head, base='main'):
+    """Every reason PR pr may not merge at head; [] when it may. base: the board's base branch."""
     if not pr:
         return ['the PR could not be read']
     out = []
@@ -171,8 +175,8 @@ def problems(pr, head):
         out.append(f"the PR is {(pr.get('state') or 'not open').lower()}")
     if pr.get('isDraft'):
         out.append('the PR is a draft')
-    if pr.get('baseRefName') and pr.get('baseRefName') != 'main':
-        out.append(f"the PR targets {pr.get('baseRefName')}, not main")
+    if pr.get('baseRefName') and pr.get('baseRefName') != base:
+        out.append(f"the PR targets {pr.get('baseRefName')}, not {base}")
     now = pr.get('headRefOid') or ''
     if now != head:
         out.append(f"the PR head is {now[:8] or 'unknown'}, not the reported {head[:8]}")
@@ -203,7 +207,7 @@ class P6Merge:
                  live=None, backlog=None, sleep=time.sleep, wt=None, st=None, now=time.time, launch=None,
                  inflight=None, retry=None):
         self.repo, self.n, self.head, self.trigger = repo, int(n), head, trigger
-        self._gql, self._sh, self.tell = gql, sh, tell or alerts.tell_methbot
+        self._gql, self._sh, self.tell = gql, sh, tell or alerts.tell_owner_bot
         self.wake = wake or (lambda why, key, pr: alerts.wake_swarmbot(why, key, pr=pr))
         self._cleanup, self._retry = cleanup, retry  # mergecleanup.after_merge and .retry (tangentswarm #118)
         self._live, self._backlog = live, backlog
@@ -227,10 +231,15 @@ class P6Merge:
     def note(self, line):
         self.notes.append(line)
 
+    def base(self):
+        """The base branch of this repo's board (tangentswarm #220; default main)."""
+        b = board.for_repo(self.repo)
+        return b.base_for(self.repo) if b else 'main'
+
     # -- the run ----------------------------------------------------------------------------
     def run(self):
-        if self.repo not in REPOS:
-            return {'merged': False, 'why': f"{self.repo} is not a Project 6 repo"}
+        if not board.is_flow_repo(self.repo):
+            return {'merged': False, 'why': f"{self.repo} is not on a board that runs the swarm flow (no automatic merge)"}
         if not SHA_RE.match(self.head or ''):
             return {'merged': False, 'why': f"the full head sha is needed (got {self.head!r})"}
         st = self.st or alerts.state()
@@ -245,7 +254,7 @@ class P6Merge:
             pr, why = self.verify()
             # merged at this head into main (Codex on PR #90: a merge into another base is not done)
             elsewhere = pr.get('state') == 'MERGED' and pr.get('headRefOid') == self.head \
-                and pr.get('baseRefName') == 'main'
+                and pr.get('baseRefName') == self.base()
             if why and not elsewhere:
                 return self.refuse(why)
             if elsewhere:
@@ -276,7 +285,7 @@ class P6Merge:
                 break
             if i + 1 < MERGEABLE_TRIES:
                 self.sleep(MERGEABLE_WAIT)
-        return pr, problems(pr, self.head)
+        return pr, problems(pr, self.head, self.base())
 
     def confirm_merged(self):
         """None when GitHub shows the PR MERGED at the head (read again a few times), else why
@@ -450,7 +459,7 @@ class P6Merge:
         out = set()
         recs = [dict(repo=self.repo, branch=pr.get('headRefName'))] + list(mergecleanup.load().values())
         for rec in recs:
-            if rec.get('repo') in REPOS and rec.get('branch'):
+            if board.is_flow_repo(rec.get('repo')) and rec.get('branch'):
                 try:
                     out.add(f"{rec['repo'].split('/')[1]}.{worktrees.branch_slug(rec['branch'])}")
                 except Exception:
@@ -466,6 +475,8 @@ class P6Merge:
         could not be queued raises, and after_merge reports it as a cleanup exception."""
         from . import p6launch
         b = board.for_repo(self.repo)
+        if b is None or not b.swarm_flow:  # tangentswarm #220: a manager board launches its own workers
+            return self.note(f"Backlog pull: {self.repo} is not on a board that runs the swarm flow: none pulled")
         live = (self._live or (lambda: live_workers(exclude=self.finished(pr))))()
         queued = (self._inflight or p6launch.in_flight)()
         free = p6cap.LIVE_TARGET - live - len(queued)
@@ -503,7 +514,7 @@ ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){pro
    milestone{title dueOn} labels(first:15){nodes{name}}}}}}}}}"""
 
 
-def backlog_issues(gql, b, org='tangentcode', slow=None):
+def backlog_issues(gql, b, org=None, slow=None):
     """The OPEN issues of board b's repos in its Backlog column, in the strict pick order
     (board.pick_key: fast-track by the lowest number, then the milestone due date, then the
     number). Only Backlog: an issue in Triage (a ticket made from a proposal) is never pulled.
@@ -511,7 +522,7 @@ def backlog_issues(gql, b, org='tangentcode', slow=None):
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218)."""
     out, cursor = [], None
     while True:
-        d = gql(ISSUES_Q, org=org, n=b.number, c=cursor)
+        d = gql(ISSUES_Q, org=org or b.owner, n=b.number, c=cursor)
         items = d['organization']['projectV2']['items']
         for it in items['nodes']:
             c = it.get('content') or {}
