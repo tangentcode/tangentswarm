@@ -300,7 +300,7 @@ def last_question(transcript):
 ASK_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY)
 
 
-def move_card(g, item, col, sh, n=None):
+def move_card(g, item, col, sh, *, n):
     board.move_card(g, item, col, sh, n=n)
 
 

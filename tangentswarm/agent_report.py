@@ -322,7 +322,7 @@ class Reporter:
             moved = col != board.NEEDS_INPUT
             if moved:
                 try:
-                    stophook.move_card(self.g, item, board.NEEDS_INPUT, self.run_sh)
+                    stophook.move_card(self.g, item, board.NEEDS_INPUT, self.run_sh, n=n)
                 except Exception as e:
                     moved = False
                     failed.append(f"the move to Needs Input: {type(e).__name__}: {str(e)[:160]}")

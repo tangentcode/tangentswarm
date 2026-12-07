@@ -24,7 +24,7 @@ def test_other_columns_issues_and_moves_with_no_number_stay_as_they_are():
     calls = []
     for col in (board.AUTO_REVIEW, board.READY, board.STAGING, board.NEEDS_INPUT, board.BACKLOG):
         board.move_card(_gate(), 'I7', col, calls.append, n=7)
-    board.move_card(_gate(), 'I7', board.IN_PROGRESS, calls.append)              # no PR number
+    board.move_card(_gate(), 'I7', board.IN_PROGRESS, calls.append, n=None)      # no PR number
     board.move_card(_gate(), 'I7', board.IN_PROGRESS, calls.append, n=7, kind='issue')
     assert board.DRAFTED == [] and len(calls) == 7
 

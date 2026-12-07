@@ -993,6 +993,32 @@ Memory is read live each time: the slice's MemoryCurrent, MemoryHigh and MemoryM
 and the host's MemAvailable. A launch needs 700 MB under MemoryHigh and more than
 1.5 GB available, the same rule as `swarm-start-scoped`.
 
+### Worker agents: agent:muse, agent:gemini, agent:claude (tangentswarm #231)
+
+A worker is Claude unless an issue label picks another agent. The labels are exactly `agent:muse`,
+`agent:gemini` and `agent:claude` (Michal confirmed them on 2026-12-07); `agent:claude` is allowed
+and picks the default. Two agent labels, or an `agent:<name>` the swarm does not know, refuse
+the launch. The Project 6 launcher (`p6launch`) starts the picked agent in its own scope with the
+same brief; the platform launcher starts Claude only and refuses any other agent label. A cloud
+launch (tangentswarm #188) records its worker as `cursor`, and `cursor_workers.start` writes its
+`worker-start` row once the Cursor agent is launched. Before it
+makes anything, the launcher checks that the agent can live a whole worker life on this host and
+refuses it with every reason when it cannot: it is installed, its prompt detector is verified (the
+brief line and tell-agent), it has the tangentswarm MCP server (needs_input and handoff), and it can
+be resumed after a Needs Input answer (today `claude --resume` only, so every other agent is refused
+until that step serves it). The agent is in the draft PR body (`Worker agent: <name>`), its label is
+copied to the PR, and it is in the launch's event row and the unstarted record. Each launcher writes a
+`worker-start` row when the worker runs. The report counts only PRs with such a row, under the
+agent that row names: a PR opened by hand, a draft whose start is still held, and a PR from
+before this change are in no agent's totals. The time to Auto Review starts at that row.
+
+```sh
+swarm-agents check muse          # why the swarm refuses muse as a worker, if it does
+swarm-agents report --days 30    # per agent: PRs started, merged, Codex rounds to a pass,
+                                 # Needs Input count, hours from the worker start to Auto
+                                 # Review, abandoned, reworked
+```
+
 ### Where finished work goes: the human-review label (tangentswarm #210)
 
 Michal decided this on 2026-12-05. After the Staging step, the `human-review` label alone
@@ -1355,8 +1381,8 @@ Where it runs:
   ~/ver/tangentswarm.flow-live/bin/swarm-unit-check || exit 1
   ```
 
-  The host scripts (`~/bin/swarm-flow-live-deploy`, `/usr/local/sbin/swarm-tmux-deploy`)
-  are host config outside this repo, so this line is added there by hand.
+  The host script (`~/bin/swarm-flow-live-deploy`) is host config outside this repo,
+  so this line is added there by hand.
 
 ### swarm-lock: one gate operation at a time
 

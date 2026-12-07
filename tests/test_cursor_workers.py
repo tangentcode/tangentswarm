@@ -226,6 +226,8 @@ def test_a_cloud_launch_skips_the_tcode_capacity_and_starts_a_cursor_agent(tmp_p
     steps = lz.launch(412, 'Board marks right and wrong', cloud=True)
     path = tmp_path / 'briefs' / '601.txt'
     assert started == [(601, 'board-marks-right-wrong', 412, str(path))] and steps[-1] == 'cloud worker bc_1 started'
+    # tangentswarm #231: the worker agent of a cloud launch is Cursor, not Claude
+    assert steps[0] == 'worker agent cursor'
     text = path.read_text()
     # tangentswarm #190: the local brief with only the cloud runner lines
     from tangentswarm import runners
@@ -251,6 +253,10 @@ def test_start_launches_the_agent_on_the_pr_branch_and_records_it(tmp_path):
     assert note.startswith('cloud worker bc_1 started on fix-it')
     assert CW.start(601, 'fix-it', 412, str(brief), client=c, sh=sh).endswith('already exists (CREATING)')
     assert len([x for x in c.calls if x[0] == 'launch']) == 1
+    # tangentswarm #231: one worker-start row for the real launch, none for the existing agent
+    from tangentswarm import eventdb
+    rows = eventdb.store().rows("event='worker-start'")
+    assert [(r['pr'], r['repo'], r['action'], r['source']) for r in rows] == [(601, CW.REPO, 'cursor', 'cursor')]
 
 
 # -- relays -----------------------------------------------------------------------------
@@ -579,6 +585,8 @@ def test_a_failed_head_read_at_start_launches_no_agent(tmp_path):
     with pytest.raises(RuntimeError):
         CW.start(601, 'fix-it', 412, None, client=c, sh=sh)
     assert not c.calls and '601' in slots.load()['unstarted']
+    from tangentswarm import eventdb
+    assert eventdb.store().rows("event='worker-start'") == []  # tangentswarm #231: no agent ran
 
 
 def test_the_remote_handoff_marks_ready_asks_codex_and_moves_the_card():
