@@ -58,6 +58,7 @@ swarm-methlab = "tangentswarm.methlab:main"
 swarm-merge-cleanup = "tangentswarm.mergecleanup:main"
 swarm-ready-merge = "tangentswarm.readymerge:main"
 swarm-page = "tangentswarm.swarm_page:main"
+swarm-park = "tangentswarm.parking:main"
 
 [tool.setuptools]
 packages = ["tangentswarm", "tangentswarm.cloud", "tangentswarm.queue"]

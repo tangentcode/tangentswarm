@@ -674,9 +674,10 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
     return done
 
 
-def tell_worker(n, text, sp=None, host=None, out=print):
+def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
     """Send one line to PR n's running Claude (not a revive: no rework slot). Returns True
-    when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188)."""
+    when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188).
+    A parked Claude in the PR's window is resumed first (tangentswarm #219)."""
     from . import cursor_workers
     if cursor_workers.record(n):
         ok, note = cursor_workers.tell(n, one_line(text))
@@ -686,6 +687,12 @@ def tell_worker(n, text, sp=None, host=None, out=print):
     host = host or make_host(sp)
     window, wt, branch, entry = sp.resolve(host, str(n))
     existing = sp.live_pane(host, window)
+    if existing and not existing.get('agent'):  # tangentswarm #219: a parked worker is resumed first
+        from . import parking as parked
+        if parked.find(pane=existing['pane']):
+            ok, note = (wake or parked.wake)(existing['pane'])
+            out(note)
+            existing = sp.live_pane(host, window) if ok else existing
     if not (existing and existing.get('agent') == 'claude'):
         out(f"#{n}: no running Claude in {window}: not told")
         return False
@@ -713,15 +720,26 @@ def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=N
     return with_pane[0], None
 
 
-def tell_p6(repo, n, branch, text, claudes=None, tell=None):
+def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None):
     """(ok, note): send one line to the live Claude of Project 6 PR repo#n (tangentswarm #99).
-    No resume and no rework slot: a Project 6 worker that is not running is not started.
+    No rework slot. tangentswarm #219: a parked worker session on the PR's branch (parking) is
+    resumed first, and waits for its empty prompt; a worker with no session is not started.
     tell(pane, text): the send (tests); else swarm_parking's Host.tell (an empty prompt first)."""
+    from . import parking as parked
     try:
         text = one_line(text)
     except ValueError as e:
         return False, f"refused: {e}"
+    if branch:
+        parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
     c, why = p6_worker(repo, branch, claudes)
+    if c is None and branch:
+        rec = (find_parked or parked.find)(repo=repo, branch=branch)
+        if rec:
+            ok, note = (wake or parked.wake)(rec['pane'])
+            if not ok:
+                return False, f"{why}; the parked session was not resumed: {note}"
+            c, why = p6_worker(repo, branch, claudes)
     if c is None:
         return False, why
     try:
@@ -1023,6 +1041,9 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             if cur != branch:
                 raise sp.Refused(f"{window}: {wt} is on {cur or 'a detached HEAD'}, expected {branch}")
             if existing:
+                from . import parking as parked  # tangentswarm #219: the line typed at the prompt
+                if not dry:
+                    parked.clear_typed_on(host, existing['pane'])
                 why = sp.idle_shell_problem(host, existing, wt)
                 if why:
                     raise sp.Refused(f"{window}: window {existing['pane']} is not an idle shell in {wt} ({why})")
@@ -1060,6 +1081,8 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                 out(f"failed: #{n}: {why}")
                 return 1
             mark(pane)
+            from . import parking as parked
+            parked.mark_live(wt, 'resumed by swarm-revive')
             if entry:
                 sp.remove_window(window)
             host.tell(pane, text)

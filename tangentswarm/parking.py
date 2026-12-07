@@ -1,0 +1,754 @@
+"""Park a worker session, and resume it before work reaches it (tangentswarm #219).
+
+Spec: methodology workflow.md, "Park a worker session"
+(https://github.com/tangentcode/methodology/blob/main/workflow.md#park-a-worker-session).
+Michal 2026-12-05 9:00 PM ET: "if a Claude is idle, it should not be running. Every idle
+Claude should be paused." 9:24 PM ET: parking is a swarm step that the board event starts.
+
+  park   A card leaves In Progress (swarm-webhook queues the spool op 'park'), or the idle
+         backup pass finds an idle Claude. When the Claude is idle (no tool or child process
+         other than MCP servers, an empty input box, no dialog, a quiet screen), the session
+         is recorded first, then `/exit` goes in through tell_agent. The tmux window, its
+         bash, the worktree and the branch stay. A pane that Claude was the top process of is
+         kept with remain-on-exit and gets a bash again (respawn-pane, never a kill). Then
+         `claude --resume <session>` is typed at the bash prompt without Enter, so a person
+         can press Enter.
+  wake   Before a relay reaches a worker (tell_agent, the Codex relay, comment forwarding,
+         swarm-revive) or when its card goes back to In Progress: if the pane runs a shell
+         and has a parked record, the typed resume line is cleared (C-u, only when the line
+         is exactly a resume line), Claude is started with --resume in its own scope in
+         swarm-workers.slice (swarm_parking's launch, as swarm-resume does), and the wake
+         waits for its empty prompt. Then the relay is sent.
+  drop   The merge cleanup (Done) drops the record of the worktree it removes.
+
+The record RECORD is ours (tab separated, append only, one row per event): at, event
+(park, live, drop), session, pane, window, cwd, branch, repo, pr, note. The last row of a
+worktree tells its state: 'park' means parked. The first record (LEGACY, written by hand on
+2026-12-05 and by ~/bin/swarm-park-idle) is read too, as park rows.
+
+A parked session that can be resumed (its worktree and its transcript exist) counts as a
+live worker for the sanity check (parked_branches). It does not count toward the Claude cap:
+slots.live_claudes counts only running Claude processes.
+
+    swarm-park PANE [--repo R --pr N] [--wait S]   park the Claude of one pane
+    swarm-park --idle [--dry-run] [--min-idle MIN]  the backup pass (a 5-minute timer)
+    swarm-park --wake PANE [TEXT ...]              resume a parked pane, then send TEXT
+    swarm-park --list                              the parked worker sessions
+"""
+import argparse
+import contextlib
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE_DIR = HOME / '.local' / 'state' / 'swarm-flow'
+RECORD = Path(os.environ.get('SWARM_PARKED_RECORD', str(STATE_DIR / 'parked.tsv')))
+LEGACY = Path(os.environ.get('SWARM_PARKED_LEGACY', str(HOME / 'var' / 'claude-parked.tsv')))
+INTENT = Path(os.environ.get('SWARM_PARK_INTENT', str(STATE_DIR / 'park-intent.json')))
+IDLE_STATE = Path(os.environ.get('SWARM_PARK_IDLE_STATE', str(STATE_DIR / 'park-idle.json')))
+EXCLUDE = Path(os.environ.get('SWARM_PARK_EXCLUDE', str(HOME / '.config' / 'swarm-park-idle' / 'exclude')))
+FIELDS = ('at', 'event', 'session', 'pane', 'window', 'cwd', 'branch', 'repo', 'pr', 'note')
+EVENTS = ('park', 'live', 'drop')
+SESSION = 'agents'
+SHELLS = ('bash', 'zsh', 'sh', 'dash', 'fish')
+PARK_WAIT = int(os.environ.get('SWARM_PARK_WAIT', '600'))       # s a board-event park waits for idle
+SETTLE = float(os.environ.get('SWARM_PARK_SETTLE', '10'))       # s the screen must stay the same
+EXIT_WAIT = 30.0                                                # s for Claude to end after /exit
+POLL = 3.0
+WAKE_LOCK_WAIT = 300                                            # s a wake waits for another resume
+MIN_IDLE = int(os.environ.get('SWARM_PARK_MIN_IDLE', str(15 * 60)))  # s unchanged before the backup parks
+SAMPLE = 5.0                                                    # s of the backup's CPU sample
+CPU_MAX = 3.0                                                   # % of one core over SAMPLE
+CPU_SINCE_MAX = 1.0                                             # % of one core since the last pass
+NEVER_PIDS = {int(x) for x in os.environ.get('SWARM_PARK_NEVER_PIDS', '1303870,1341397').split(',') if x.isdigit()}
+NEVER_SESSIONS = ('leannyc*',)                                  # proofbot
+NEVER_CWDS = ('*/lean-nyc.explainer-*',)
+MCP_RE = re.compile(r'mcp', re.I)
+DIALOG_RE = re.compile(r'(do you want to|esc to cancel|enter to select|press enter to|\(y/n\)|\[y/n\]|'
+                       r'allow once|always allow|trust the files|esc to interrupt|ctrl\+c to)', re.I)
+UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+TYPED_RE = re.compile(r'(?:^|[$#>] )claude --resume (' + UUID + r') *$')
+
+
+def resume_line(sid):
+    return f'claude --resume {sid}'
+
+
+def utc_now():
+    return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())
+
+
+# -- the record ----------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def _locked(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def _cell(v):
+    return ' '.join(str(v if v is not None else '').split())
+
+
+def append(event, path=None, **rec):
+    """Add one row (append only). Returns the row."""
+    if event not in EVENTS:
+        raise ValueError(f'unknown park event {event!r}')
+    path = path or RECORD
+    row = dict({k: '' for k in FIELDS}, **{k: v for k, v in rec.items() if k in FIELDS})
+    row.update(at=rec.get('at') or utc_now(), event=event)
+    with _locked(path):
+        new = not path.exists() or path.stat().st_size == 0
+        with open(path, 'a') as f:
+            if new:
+                f.write('\t'.join(FIELDS) + '\n')
+            f.write('\t'.join(_cell(row[k]) for k in FIELDS) + '\n')
+    return row
+
+
+def _carry(rec, **over):
+    """The identity of a row (not its time, event or note) for a new row, with over on top."""
+    return dict({k: v for k, v in rec.items() if k in FIELDS and k not in ('at', 'event', 'note')}, **over)
+
+
+def read_rows(path=None):
+    try:
+        lines = (path or RECORD).read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines[1:]:
+        cells = line.split('\t')
+        if len(cells) >= 2:
+            out.append(dict(zip(FIELDS, cells + [''] * (len(FIELDS) - len(cells)))))
+    return out
+
+
+def _repo_of(cwd):
+    from . import slots
+    if slots.is_platform_worktree(cwd):
+        return slots.REPO
+    return slots.project6_repo(cwd) or ''
+
+
+def legacy_rows(path=None):
+    """The first record (~/var/claude-parked.tsv: parked_at, session_id, pane, window, cwd,
+    branch, 'PR #n', rss_kb, resume_cmd) as park rows."""
+    try:
+        lines = (path or LEGACY).read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines[1:]:
+        c = line.split('\t')
+        if len(c) < 6 or not re.fullmatch(UUID, c[1]):
+            continue
+        m = re.search(r'(\d+)', c[6]) if len(c) > 6 else None
+        out.append(dict(at=c[0], event='park', session=c[1], pane=c[2], window=c[3], cwd=c[4], branch=c[5],
+                        repo=_repo_of(c[4]), pr=m.group(1) if m else '', note='legacy record'))
+    return out
+
+
+def active(path=None, legacy=None):
+    """{cwd: row} of the parked worker sessions: the last row of each worktree is a park."""
+    rows = legacy_rows(legacy) + read_rows(path)
+    rows.sort(key=lambda r: r.get('at') or '')  # stable: the same time keeps the file order
+    last = {}
+    for r in rows:
+        k = r.get('cwd') or r.get('pane')
+        if k:
+            last[k] = r
+    return {k: r for k, r in last.items() if r['event'] == 'park'}
+
+
+def find(pane=None, cwd=None, repo=None, branch=None, window=None, path=None, legacy=None):
+    """The newest parked row that matches every given key, or None."""
+    want = dict(pane=pane, cwd=cwd, repo=repo, branch=branch, window=window)
+    hits = [r for r in active(path, legacy).values()
+            if all(v is None or r.get(k) == str(v) for k, v in want.items())]
+    return max(hits, key=lambda r: r.get('at') or '') if hits else None
+
+
+def mark_live(cwd, note='', path=None, legacy=None):
+    """Claude runs again in cwd: end its parked state (a 'live' row), if it had one."""
+    rec = find(cwd=cwd, path=path, legacy=legacy)
+    if rec:
+        append('live', path=path, **_carry(rec, note=note))
+    return rec
+
+
+def drop(cwd, note='', path=None, legacy=None):
+    """The worktree is removed (Done): drop its parked record, if it had one."""
+    rec = find(cwd=cwd, path=path, legacy=legacy)
+    if rec:
+        append('drop', path=path, **_carry(rec, note=note or 'worktree removed'))
+    return rec
+
+
+def transcript(cwd, sid, projects=None):
+    from . import slots
+    return (projects or slots.PROJECTS) / re.sub(r'[^A-Za-z0-9]', '-', str(cwd)) / f'{sid}.jsonl'
+
+
+def resumable(rec, projects=None):
+    """True when the parked session can be resumed: its worktree and its transcript exist."""
+    sid, cwd = rec.get('session') or '', rec.get('cwd') or ''
+    return bool(sid and cwd and Path(cwd).is_dir() and transcript(cwd, sid, projects).exists())
+
+
+def parked_branches(path=None, legacy=None, projects=None, slots_state=None, info=None):
+    """{(repo name, branch)} of the parked sessions that can be resumed: live workers for the
+    sanity check. Also the platform parks of slots.json (swarm-revive resumes them)."""
+    from . import sanity, slots
+    info = info or (lambda cwd: sanity.git_info(sanity.worktree_root(cwd) or cwd))
+    recs = list(active(path, legacy).values())
+    st = slots.load() if slots_state is None else slots_state
+    recs += [dict(r, cwd=r.get('worktree') or '') for r in (st.get('parked') or {}).values()]
+    out = set()
+    for r in recs:
+        if not resumable(r, projects):
+            continue
+        repo, branch = info(r['cwd'])
+        branch = branch or r.get('branch')
+        repo = repo or r.get('repo')
+        if branch:
+            out.add((sanity._repo_name(repo), branch))
+    return out
+
+
+# -- intent: a park waits; work that comes back meanwhile cancels it --------------------------
+
+def _key(repo, n):
+    return f"{repo}#{int(str(n).lstrip('#'))}"
+
+
+def intend(repo, n, what, path=None, now=None):
+    """Note what PR n's worker should be now: 'park' (its card left In Progress) or 'wake'
+    (work came back). A waiting park goes on only while the intent is still 'park'."""
+    path = path or INTENT
+    with _locked(path):
+        try:
+            d = json.loads(path.read_text())
+        except (OSError, ValueError):
+            d = {}
+        d[_key(repo, n)] = dict(what=what, at=time.time() if now is None else now)
+        tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(d, sort_keys=True))
+        os.replace(tmp, path)
+
+
+def intent(repo, n, path=None):
+    try:
+        return (json.loads((path or INTENT).read_text()).get(_key(repo, n)) or {}).get('what')
+    except (OSError, ValueError):
+        return None
+
+
+# -- the host: tmux, /proc, Claude's session files --------------------------------------------
+
+class Ops:
+    """Real tmux and /proc. Every method is replaced in tests."""
+
+    def __init__(self):
+        from . import agents
+        self.agents = agents
+
+    def tmux(self, *args):
+        r = subprocess.run(['tmux', *args], capture_output=True, text=True, timeout=30)
+        return r.stdout if r.returncode == 0 else ''
+
+    def show(self, pane, fmt):
+        return self.tmux('display-message', '-p', '-t', pane, fmt).strip()
+
+    def agent(self, pane):
+        try:
+            info = self.agents.pane_agent(pane)
+        except Exception:
+            return None, None
+        return info.get('agent'), info.get('agent_pid')
+
+    def raw(self, pane):
+        return self.tmux('capture-pane', '-p', '-e', '-t', pane)
+
+    def blank(self, raw):
+        return self.agents.claude_prompt_blank(self.agents.input_view(raw))
+
+    def blocking(self, raw):
+        return self.agents.blocking_screen(self.agents.strip_ansi(raw), 'claude')
+
+    def plain(self, raw):
+        return self.agents.strip_ansi(raw)
+
+    def cursor_line(self, pane):
+        y = self.show(pane, '#{cursor_y}')
+        lines = self.tmux('capture-pane', '-p', '-t', pane).split('\n')
+        return lines[int(y)] if y.isdigit() and int(y) < len(lines) else ''
+
+    def procs(self):
+        from . import livestate
+        return livestate.procs()
+
+    def alive(self, pid):
+        try:
+            stat = Path(f'/proc/{pid}/stat').read_text()
+        except OSError:
+            return False
+        return stat.rsplit(')', 1)[1].split()[0] not in ('Z', 'X')
+
+    def cwd_of(self, pid):
+        try:
+            return os.readlink(f'/proc/{pid}/cwd')
+        except OSError:
+            return ''
+
+    def session_of(self, pid, cwd):
+        """The session id of Claude pid: ~/.claude/sessions/<pid>.json, else the newest
+        transcript of its cwd."""
+        from . import slots
+        try:
+            sid = json.loads((slots.SESSIONS / f'{pid}.json').read_text()).get('sessionId')
+        except (OSError, ValueError):
+            sid = None
+        return sid or slots.latest_session(cwd)
+
+    def tell(self, pane, text):
+        self.agents.tell_agent(pane, text, require_empty_prompt=True)
+
+    def sleep(self, s):
+        time.sleep(s)
+
+    def now(self):
+        return time.monotonic()
+
+
+def split_children(table, root):
+    """(MCP server pids, other pids) among the descendants of root."""
+    kids = {}
+    for pid, p in table.items():
+        kids.setdefault(p['ppid'], []).append(pid)
+    mcp, other = [], []
+
+    def walk(p, in_mcp):
+        for c in kids.get(p, []):
+            q = table[c]
+            toks = [os.path.basename(t) for t in (q.get('cmd') or '').split()[:3]]
+            is_mcp = in_mcp or any(MCP_RE.search(t) for t in toks) or bool(MCP_RE.search(q.get('comm') or ''))
+            (mcp if is_mcp else other).append(c)
+            walk(c, is_mcp)
+    walk(root, False)
+    return mcp, other
+
+
+def busy(ops, pane, pid, raw=None, table=None):
+    """Why the Claude (pid) in pane must not be parked now, or None: a child process other than
+    MCP servers (a tool, a test, a shell), work on screen, text in the input box, a dialog."""
+    table = ops.procs() if table is None else table
+    _, other = split_children(table, pid)
+    if other:
+        names = ','.join(sorted({table[c].get('comm') or '?' for c in other}))[:80]
+        return f"busy: {len(other)} child process(es) other than MCP servers ({names})"
+    raw = ops.raw(pane) if raw is None else raw
+    plain = ops.plain(raw)
+    if 'esc to interrupt' in plain:
+        return "busy: 'esc to interrupt' on screen"
+    if not ops.blank(raw):
+        return 'the input box is not empty (typed or pasted text, a menu or a dialog)'
+    if ops.blocking(raw):
+        return 'a blocking screen (login, trust, update or a dialog)'
+    tail = [l for l in plain.split('\n') if l.strip()][-14:]
+    m = DIALOG_RE.search('\n'.join(tail))
+    if m:
+        return f"dialog text on screen: {m.group(0)!r}"
+    return None
+
+
+def _hash(text):
+    return hashlib.sha256((text or '').encode('utf-8', 'replace')).hexdigest()
+
+
+def _event(event, **kw):
+    try:
+        from . import eventdb
+        eventdb.log_event(event, source='parking', **kw)
+    except Exception:
+        pass
+
+
+def _resume_lock(window):
+    """The window's resume lock of swarm_parking (a context manager that yields False when
+    another resume holds it), or a stand-in that always yields True when it is missing."""
+    try:
+        from . import slots
+        sp = slots.parking()
+        return sp.flocked(sp.resume_lock(window), blocking=False)
+    except Exception:
+        return contextlib.nullcontext(True)
+
+
+# -- park ------------------------------------------------------------------------------------
+
+def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None, keep=None, lock=None):
+    """Park the Claude of pane. Waits up to `wait` s for it to be idle, then the screen must
+    stay the same for `settle` s. keep(): a reason to stop waiting and keep it running (work
+    came back), or None. Returns (ok, note)."""
+    ops = ops or Ops()
+    settle = SETTLE if settle is None else settle
+    end = ops.now() + wait
+    while True:
+        agent, pid = ops.agent(pane)
+        if agent != 'claude' or not pid:
+            if not agent and find(pane=pane, path=path):
+                return True, f"{pane}: already parked"
+            return False, f"{pane}: no Claude runs in the foreground ({agent or 'none'})"
+        stop = keep() if keep else None
+        if stop:
+            return False, f"{pane}: not parked: {stop}"
+        raw = ops.raw(pane)
+        why_not = busy(ops, pane, pid, raw)
+        if why_not is None and settle:
+            ops.sleep(settle)
+            raw2 = ops.raw(pane)
+            why_not = busy(ops, pane, pid, raw2) or (
+                'the screen changed while it settled' if _hash(ops.plain(raw)) != _hash(ops.plain(raw2)) else None)
+        if why_not is None:
+            stop = keep() if keep else None
+            if stop:
+                return False, f"{pane}: not parked: {stop}"
+            return _exit(ops, pane, pid, repo, pr, why, path, lock)
+        if ops.now() >= end:
+            return False, f"{pane}: not parked: {why_not}"
+        ops.sleep(POLL)
+
+
+def _exit(ops, pane, pid, repo, pr, why, path, lock=None):
+    window = ops.show(pane, '#{window_name}')
+    with (lock or _resume_lock)(window) as got:
+        if not got:
+            return False, f"{pane}: not parked: a resume of {window} is running"
+        cwd = ops.cwd_of(pid)
+        sid = ops.session_of(pid, cwd)
+        if not sid:
+            return False, f"{pane}: not parked: no session id for {cwd}"
+        from . import sanity
+        root = sanity.worktree_root(cwd) or cwd
+        repo_, branch = sanity.git_info(root) if root else (None, None)
+        rec = dict(session=sid, pane=pane, window=window, cwd=root, branch=branch or '',
+                   repo=repo or _repo_of(root) or repo_ or '', pr=str(pr or ''), note=why)
+        top = str(pid) == ops.show(pane, '#{pane_pid}')
+        if top:  # the pane would close with Claude: keep it, a bash comes back below
+            ops.tmux('set-option', '-p', '-t', pane, 'remain-on-exit', 'on')
+        append('park', path=path, **rec)  # first: the resume needs it even if the /exit fails
+        try:
+            ops.tell(pane, '/exit')
+        except Exception as e:  # the input box can vanish as Claude exits: judge by the process
+            note = str(e).splitlines()[0][:120] if str(e) else type(e).__name__
+        else:
+            note = ''
+        end = ops.now() + EXIT_WAIT
+        while ops.alive(pid) and ops.now() < end:
+            ops.sleep(1)
+        if ops.alive(pid):
+            append('live', path=path, **_carry(rec, note=f'/exit did not end it {note}'.strip()))
+            return False, f"{pane}: sent /exit, but Claude pid {pid} still runs after {EXIT_WAIT:.0f}s"
+        if ops.show(pane, '#{pane_dead}') == '1':
+            ops.tmux('respawn-pane', '-t', pane, '-c', root, 'bash -l')  # no -k: nothing is killed
+        for _ in range(10):
+            if ops.show(pane, '#{pane_current_command}') in SHELLS:
+                break
+            ops.sleep(1)
+        typed = ops.show(pane, '#{pane_current_command}') in SHELLS
+        if typed:
+            ops.tmux('send-keys', '-t', pane, '-l', resume_line(sid))
+    _event('park', pr=int(pr) if str(pr).isdigit() else None, repo=repo or None, actor=window,
+           notes=[f"session {sid}; {why}".strip('; ')])
+    return True, (f"{pane} ({window}) parked: session {sid} recorded; "
+                  + (f"'{resume_line(sid)}' typed at the bash prompt" if typed else 'no bash prompt to type into'))
+
+
+# -- wake ------------------------------------------------------------------------------------
+
+def clear_typed(ops, pane, sid=None):
+    """Clear the typed resume line at the bash prompt (C-u), only when the cursor line ends in
+    exactly a resume line (of sid, when given). Returns True when it was cleared."""
+    m = TYPED_RE.search(ops.cursor_line(pane).rstrip())
+    if not m or (sid and m.group(1) != sid):
+        return False
+    ops.tmux('send-keys', '-t', pane, 'C-u')
+    return True
+
+
+def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=WAKE_LOCK_WAIT):
+    """Resume the parked Claude of pane and wait for its empty prompt. (ok, note): ok is True
+    when Claude runs there now (it already ran, or it was resumed)."""
+    ops = ops or Ops()
+    agent, _ = ops.agent(pane)
+    if agent == 'claude':
+        return True, f"{pane}: Claude runs"
+    if agent:
+        return False, f"{pane}: runs {agent}, not Claude"
+    rec = find(pane=pane, path=path, legacy=legacy)
+    if not rec:
+        return False, f"{pane}: no Claude runs and it has no parked record"
+    if not resumable(rec):
+        return False, f"{pane}: the parked session {rec['session']} cannot be resumed (worktree or transcript gone)"
+    from . import slots
+    sp = sp or slots.parking()
+    host = host or slots.make_host(sp)
+    window = ops.show(pane, '#{window_name}') or rec['window']
+    with sp.flocked(sp.resume_lock(window), timeout=lock_wait) as got:
+        if not got:
+            return False, f"{pane}: another resume of {window} held the lock for {lock_wait}s"
+        agent, _ = ops.agent(pane)
+        if agent == 'claude':  # another wake resumed it while this one waited
+            return True, f"{pane}: Claude runs"
+        clear_typed(ops, pane, rec['session'])
+        why = host.shell_problem(pane, rec['cwd'])
+        if why:
+            return False, f"{pane}: not an idle shell in {rec['cwd']} ({why})"
+        argv, unit = sp.scoped_command(window, resume=False)
+        host.type_line(pane, sp.launch_line(argv + ['--resume', rec['session']]))
+        ok, why = sp.wait_ready(host, pane, unit)
+        if not ok:
+            return False, f"{pane}: resume failed: {why}"
+        append('live', path=path, **_carry(rec, pane=pane, window=window, note='resumed'))
+    _event('resume', pr=int(rec['pr']) if rec.get('pr', '').isdigit() else None, repo=rec.get('repo') or None,
+           actor=window, notes=[f"session {rec['session']}"])
+    return True, f"{pane}: resumed session {rec['session']} in {window}"
+
+
+def wake_if_parked(target, ops=None, wake_fn=None):
+    """Before tell_agent types into target: resume the pane's parked Claude. Returns the wake
+    note, or None when there was nothing to wake. Never raises: tell_agent then refuses a
+    pane that still runs a shell."""
+    ops = ops or Ops()
+    try:
+        info = ops.agents.pane_agent(target)
+    except Exception:
+        return None
+    pane = info.get('pane_id')
+    if info.get('agent') or not pane or not find(pane=pane):
+        return None
+    try:
+        return (wake_fn or wake)(pane, ops=ops)[1]
+    except Exception as e:
+        return f"{pane}: the wake failed: {type(e).__name__}: {str(e)[:160]}"
+
+
+def clear_typed_on(host, pane):
+    """clear_typed through a swarm_parking Host (shell_state, run): for swarm-revive."""
+    state = getattr(host, 'shell_state', None)
+    st = state(pane) if state else None
+    if not st or not TYPED_RE.search((st[2] or '').rstrip()):
+        return False
+    host.run('tmux', 'send-keys', '-t', pane, 'C-u', check=False)
+    return True
+
+
+# -- the spool op 'park' (swarm-webhook queues it; swarm-promoted runs it) --------------------
+
+def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent_path=None):
+    """{op: 'park', mode: 'park'|'wake', repo, pr, branch}: park the PR's Claude, or resume it.
+    A park waits for idle and stops when the intent turns to 'wake' (work came back)."""
+    from . import slots
+    repo, n, branch = req.get('repo') or '', req.get('pr'), req.get('branch') or ''
+    if req.get('mode') == 'wake':
+        rec = find(repo=repo, branch=branch, path=path)
+        if not rec:
+            return {'ok': True, 'note': f"{repo}#{n}: nothing parked on branch {branch}"}
+        ok, note = (wake_fn or wake)(rec['pane'])
+        return {'ok': ok, 'note': note} if ok else {'ok': False, 'error': note}
+    if intent(repo, n, intent_path) == 'wake':
+        return {'ok': True, 'note': f"{repo}#{n}: work came back before the park: not parked"}
+    c, why = (find_worker or slots.p6_worker)(repo, branch)
+    if c is None:
+        return {'ok': True, 'note': f"{repo}#{n}: nothing to park ({why})"}
+
+    def keep():
+        return 'work came back (wake)' if intent(repo, n, intent_path) == 'wake' else None
+    ok, note = (park_fn or park)(c['pane'], repo=repo, pr=n, why=req.get('why') or 'its card left In Progress',
+                                 wait=PARK_WAIT, keep=keep)
+    return {'ok': True, 'note': note, 'parked': ok}
+
+
+# -- the backup: park idle Claudes on a timer (no AI) ---------------------------------------------
+
+def _excludes(path=None):
+    try:
+        lines = (path or EXCLUDE).read_text().splitlines()
+    except OSError:
+        return []
+    return [s for s in (l.split('#', 1)[0].strip() for l in lines) if s]
+
+
+def _never(p, cwd, table, pid, pats):
+    if any(fnmatch.fnmatch(p['session'], g) for g in NEVER_SESSIONS):
+        return f"session {p['session']} is never parked"
+    if cwd and any(fnmatch.fnmatch(cwd, g) for g in NEVER_CWDS):
+        return f"{cwd} is never parked"
+    chain, q = set(), pid
+    while q in table and q not in chain:
+        chain.add(q)
+        q = table[q]['ppid']
+    from . import livestate
+    hit = NEVER_PIDS & (chain | set(livestate.tree(table, pid)))
+    if hit:
+        return f"protected pid {sorted(hit)[0]}"
+    for pat in pats:
+        if pat in (p['pane'], p['window'], p['session']) or fnmatch.fnmatch(p['window'], pat) \
+                or fnmatch.fnmatch(p['session'], pat) or (cwd and fnmatch.fnmatch(cwd, pat)):
+            return f"excluded by {pat!r}"
+    return None
+
+
+def list_panes(ops):
+    fmt = '\t'.join(['#{session_name}', '#{window_name}', '#{pane_id}', '#{pane_dead}', '#{window_panes}',
+                     '#{window_activity}'])
+    out = []
+    for line in ops.tmux('list-panes', '-a', '-F', fmt).splitlines():
+        c = line.split('\t')
+        if len(c) == 6:
+            out.append(dict(session=c[0], window=c[1], pane=c[2], dead=c[3] not in ('', '0'),
+                            panes=int(c[4] or 1), activity=int(c[5] or 0)))
+    return out
+
+
+def _tree_ticks(table, pid):
+    from . import livestate
+    return sum(table[p].get('ticks', 0) for p in livestate.tree(table, pid) if p in table)
+
+
+def idle_pass(ops=None, dry=False, min_idle=MIN_IDLE, out=print, state_path=None, now=None, park_fn=None,
+              sample=SAMPLE, hz=None, excludes=None):
+    """The backup: park every Claude in the agents session that is idle by all of these: no
+    child process other than MCP servers, CPU near zero (over a short sample, and since the
+    last pass), the pane text unchanged for min_idle s, an empty input box, no dialog or
+    spinner. Returns the parked panes."""
+    ops = ops or Ops()
+    now = time.time() if now is None else now
+    hz = hz or os.sysconf('SC_CLK_TCK')
+    state_path = state_path or IDLE_STATE
+    try:
+        state = json.loads(state_path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    pats = _excludes() if excludes is None else excludes
+    table = ops.procs()
+    cands = []
+    for p in list_panes(ops):
+        if p['dead'] or p['session'] != SESSION or p['panes'] != 1:
+            continue
+        agent, pid = ops.agent(p['pane'])
+        if agent != 'claude' or not pid:
+            continue
+        pid = int(pid)
+        cwd = ops.cwd_of(pid)
+        why = _never(p, cwd, table, pid, pats)
+        if why:
+            out(f"keep {p['pane']} {p['window']}: {why}")
+            continue
+        cands.append((p, pid))
+    before = {pid: _tree_ticks(table, pid) for _, pid in cands}
+    if cands and sample:
+        ops.sleep(sample)
+    table2 = ops.procs()
+    new_state, todo = {}, []
+    for p, pid in cands:
+        pane, win = p['pane'], p['window']
+        if pid not in table2:
+            continue
+        raw = ops.raw(pane)
+        h = _hash(ops.plain(raw))
+        prev = state.get(pane) or {}
+        ticks = _tree_ticks(table2, pid)
+        if prev.get('hash') == h and prev.get('pid') == pid:
+            since = prev['since']
+        else:  # first sight: an old window_activity proves the screen was quiet that long
+            since = min(now, p['activity']) if prev.get('pid') != pid and p['activity'] else now
+        new_state[pane] = dict(hash=h, since=since, pid=pid, ticks=ticks, ts=now)
+        pct = 100.0 * (ticks - before[pid]) / hz / max(sample, 0.1)
+        since_pct = (100.0 * (ticks - prev['ticks']) / hz / (now - prev['ts'])
+                     if prev.get('pid') == pid and now - prev.get('ts', now) >= 60 else None)
+        why = busy(ops, pane, pid, raw, table2)
+        if not why and (pct > CPU_MAX or (since_pct is not None and since_pct > CPU_SINCE_MAX)):
+            why = f"CPU not near zero ({pct:.1f}%)"
+        if not why and now - since < min_idle:
+            why = f"the pane changed {(now - since) / 60:.1f} min ago (needs {min_idle / 60:.0f})"
+        if why:
+            out(f"keep {pane} {win}: {why}")
+            continue
+        todo.append((pane, win))
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(new_state, sort_keys=True))
+    done = []
+    for pane, win in todo:
+        if dry:
+            out(f"would park {pane} {win}")
+            continue
+        ok, note = (park_fn or park)(pane, why=f'idle {min_idle // 60} min or more (backup pass)', ops=ops)
+        out(note)
+        if ok:
+            done.append(pane)
+    return done
+
+
+# -- the CLI ---------------------------------------------------------------------------------
+
+def report(out=print, path=None, legacy=None):
+    recs = sorted(active(path, legacy).values(), key=lambda r: r.get('at') or '')
+    for r in recs:
+        out('\t'.join([r['at'], r['pane'], r['window'], r['repo'] + ('#' + r['pr'] if r['pr'] else ''),
+                       r['cwd'], resume_line(r['session'])]))
+    if not recs:
+        out('(nothing parked)')
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='swarm-park', description=__doc__.split('\n', 1)[0])
+    ap.add_argument('pane', nargs='?', help='the pane id (%%N) to park, or with --wake to resume')
+    ap.add_argument('text', nargs='*', help='with --wake: a line to send once Claude is ready')
+    ap.add_argument('--repo', default='')
+    ap.add_argument('--pr', default='')
+    ap.add_argument('--wait', type=int, default=0, help='s to wait for the Claude to be idle')
+    ap.add_argument('--idle', action='store_true', help='the backup pass: park every idle Claude')
+    ap.add_argument('--min-idle', type=float, default=MIN_IDLE / 60, metavar='MIN')
+    ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--wake', action='store_true', help='resume the parked Claude of PANE')
+    ap.add_argument('--list', action='store_true', help='the parked worker sessions')
+    a = ap.parse_args(argv)
+    if a.list:
+        return report()
+    if a.idle:
+        idle_pass(dry=a.dry_run, min_idle=int(a.min_idle * 60))
+        return 0
+    if not a.pane:
+        ap.print_usage()
+        return 2
+    if a.wake:
+        ok, note = wake(a.pane)
+        print(note)
+        if ok and a.text:
+            from . import agents
+            agents.tell_agent(a.pane, ' '.join(a.text))
+            print(f"{a.pane}: sent")
+        return 0 if ok else 1
+    ok, note = park(a.pane, repo=a.repo, pr=a.pr, why='by hand (swarm-park)', wait=a.wait)
+    print(note)
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

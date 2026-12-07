@@ -106,6 +106,10 @@ def _tell_agent(argv):
         print("Usage: swarm -c tell-agent <tmux-target> <text...>", file=sys.stderr)
         return 1
     try:
+        from . import parking  # tangentswarm #219: a parked worker is resumed before it is told
+        note = parking.wake_if_parked(argv[0])
+        if note:
+            print(note, file=sys.stderr)
         agents.tell_agent(argv[0], ' '.join(argv[1:]))
     except agents.AgentNotReady as e:
         print(str(e), file=sys.stderr)

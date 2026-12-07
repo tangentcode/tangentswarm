@@ -67,6 +67,12 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(board, 'DRAFTED', drafted, raising=False)
     from tangentswarm import mergecleanup  # tangentswarm #118: never the real pending store
     monkeypatch.setattr(mergecleanup, 'STORE', tmp_path / 'merge-cleanup.json')
+    from tangentswarm import parking  # tangentswarm #219: never the real parked record or intents
+    monkeypatch.setattr(parking, 'RECORD', tmp_path / 'parked.tsv')
+    monkeypatch.setattr(parking, 'LEGACY', tmp_path / 'claude-parked.tsv')
+    monkeypatch.setattr(parking, 'INTENT', tmp_path / 'park-intent.json')
+    monkeypatch.setattr(parking, 'IDLE_STATE', tmp_path / 'park-idle.json')
+    monkeypatch.setattr(parking, 'EXCLUDE', tmp_path / 'park-exclude')
     from tangentswarm import moves
     monkeypatch.setattr(moves, 'LOG', tmp_path / 'moves.log')
     monkeypatch.setattr(moves, 'SEEN', tmp_path / 'ready-seen.json')
