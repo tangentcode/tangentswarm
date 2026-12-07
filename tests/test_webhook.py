@@ -1185,8 +1185,9 @@ def issue_closed(n=122, reason='completed', repo=TS):
     return {'action': 'closed', 'repository': repo, 'issue': {'number': n, 'state_reason': reason}}
 
 
-def closed_ex(col, b, monkeypatch):
-    """An Executor whose card read finds issue n in col on board b; gh calls go to calls."""
+def closed_ex(col, b, monkeypatch, state='CLOSED', reason=None):
+    """An Executor whose card read finds issue n in col on board b; gh calls go to calls. The
+    issue's state read now gives state and reason (None: the event's reason stands)."""
     from tangentswarm import boardcache
     monkeypatch.setattr(boardcache, 'snapshot', lambda gql, max_age=0: {})
     monkeypatch.setattr(boardcache, 'open_prs', lambda snap: [])
@@ -1196,7 +1197,8 @@ def closed_ex(col, b, monkeypatch):
                                         'fieldValueByName': {'name': col, 'optionId': b.option.get(col)}}]}}
     calls = []
     ex = W.Executor(g={'project_id': lambda: b.id, 'STATUS_FIELD': b.status_field,
-                       'gql': lambda q, **v: {'repository': {'issueOrPullRequest': node}}},
+                       'gql': lambda q, **v: {'repository': {'issueOrPullRequest': node,
+                                                             'issue': {'state': state, 'stateReason': reason}}}},
                     sh=lambda argv: calls.append(argv) or '')
     return ex, calls
 
@@ -1269,6 +1271,24 @@ def test_the_dry_run_moves_nothing(monkeypatch):
     ex.dry = True
     ex.run(W.classify('issues', issue_closed(reason='not_planned'))[0])
     assert calls == [] and any('would take issue #122 off' in d for d in ex.done)
+
+
+@pytest.mark.parametrize('col', [board.TRIAGE, board.ACTIVE])
+def test_a_late_close_event_of_a_reopened_issue_moves_nothing(col, monkeypatch):
+    """Codex on PR #306: the close event arrives after the issue was reopened."""
+    ex, calls = closed_ex(col, p6(), monkeypatch, state='OPEN')
+    for a in W.classify('issues', issue_closed()):
+        ex.run(a)
+    assert calls == [] and ex.errors == [] and any('OPEN now' in d for d in ex.done)
+
+
+def test_the_current_close_reason_wins_over_the_event_reason(monkeypatch):
+    """Closed as completed, then reclosed as not planned: the old event moves the card to Canceled."""
+    b = p6()
+    ex, calls = closed_ex(board.ACTIVE, b, monkeypatch, reason='NOT_PLANNED')
+    for a in W.classify('issues', issue_closed(reason='completed')):
+        ex.run(a)
+    assert ex.errors == [] and calls[0][-1] == b.option[board.CANCELED]
 
 
 # -- tangentswarm #208: a card that enters Ready wakes its board's owner bot -----------------

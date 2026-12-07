@@ -378,6 +378,24 @@ def test_a_handoff_after_michal_kept_the_pr_goes_to_auto_review(hook_world, monk
     assert w.moves == [(815, board.AUTO_REVIEW, 'pr')]
 
 
+def test_a_failed_comment_after_the_gate_move_never_reaches_auto_review(hook_world, monkeypatch):
+    """Codex on PR #306: the gate moved the PR to Needs Input, then its comment failed. The
+    handoff must stop, not move the PR back to Auto Review."""
+    w = hook_world(pr(closes=[iss(802), iss(803)], draft=False))
+    real_sh = w.sh
+
+    def sh(argv):
+        if argv[:3] == ['gh', 'pr', 'comment']:
+            raise RuntimeError('comment failed')
+        return real_sh(argv)
+    ex = Hook(w)
+    ex.sh = sh
+    monkeypatch.setattr(ex, 'ask_codex', lambda *a, **k: None)
+    ex.run(W.Action('handoff', 815, 'ready for review', {'head': 'a' * 40}))
+    assert w.moves == [(815, board.NEEDS_INPUT, 'pr')]
+    assert any('not moved to Auto Review' in d for d in ex.done)
+
+
 def test_a_new_pr_with_two_active_issues_is_flagged_at_open(hook_world):
     w = hook_world(pr(closes=[iss(802), iss(803)]))
     ex = Hook(w, col=None)

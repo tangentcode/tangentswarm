@@ -587,6 +587,8 @@ ANSWER_COLS = (board.ACTIVE, board.IN_PROGRESS)
 # tangentswarm #264: also Active (a closed issue left in Active is a flow PR's second or wrong
 # Active issue: platform #789, #815)
 ISSUE_CLOSE_FROM = (board.TRIAGE, board.DISCUSS, board.ACTIVE)
+ISSUE_STATE_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)'
+                 '{issue(number:$n){state stateReason}}}')
 
 
 CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
@@ -1153,7 +1155,7 @@ class Executor:
             return self.note(f"#{a.pr}: a push to a draft PR in In Progress: left to the Stop hook")
         if col == board.IN_PROGRESS:  # tangentswarm #264: exactly one Active issue before Auto Review
             v = self.one_active(a.pr)
-            if v and v['kind'] in ('two', 'needs_input') and not v.get('done_before'):
+            if v and (v['kind'] == 'error' or v['kind'] in ('two', 'needs_input') and not v.get('done_before')):
                 return self.note(f"#{a.pr}: not moved to Auto Review: {v['why']}")
         if full.get('isDraft') and not self.dry:
             ghretry.mark_ready(self._sh, self.repo, a.pr, sleep=self.gh_sleep,
@@ -1630,7 +1632,16 @@ class Executor:
         item, col = self.card(a.pr)
         if not item or col not in ISSUE_CLOSE_FROM:
             return self.note(f"issue #{a.pr} closed: card in {col or 'no column'}, left alone")
-        to = board.DONE if a.args.get('reason', 'completed') == 'completed' else board.CANCELED
+        # Codex on PR #306: a late or repeated close event of an issue that was reopened since
+        # must not move its card. Read the state and the reason now; the event's are old.
+        owner, name = self.repo.split('/')
+        cur = (((self.g['gql'](ISSUE_STATE_Q, owner=owner, name=name, n=int(a.pr)) or {}).get('repository') or {})
+               .get('issue') or {})
+        if cur.get('state') != 'CLOSED':
+            return self.note(f"issue #{a.pr} close event, but the issue is {cur.get('state') or 'not found'} now: "
+                             "left alone")
+        reason = (cur.get('stateReason') or a.args.get('reason') or 'completed').lower()
+        to = board.DONE if reason == 'completed' else board.CANCELED
         if self.board_.option.get(to):
             return self.move(a.pr, item, to)
         if self.dry:
@@ -1643,16 +1654,17 @@ class Executor:
     def one_active(self, n):
         """tangentswarm #264: read platform PR n now and fix it when it does not belong to
         exactly one Active issue (tangentswarm.oneactive). Returns the verdict, or None (another
-        board, or the check failed: the swarm-tick pass tries again)."""
+        board). A failed check returns kind 'error': the caller moves nothing, and the swarm-tick
+        pass tries again."""
         if not self.platform():
             return None
         from . import oneactive
         try:
             fx = oneactive.Fixer(self.g, self._sh, b=self.board_, repo=self.repo, dry=self.dry, out=self.note)
             v = fx.check(n, oneactive.launched_issues().get(n))
-        except Exception as e:
+        except Exception as e:  # Codex on PR #306: a part done (a move, no comment) must not be undone
             self.note(f"#{n}: one-active check failed: {type(e).__name__}: {str(e)[:160]}")
-            return None
+            return dict(kind='error', why=f"the one-active check failed ({type(e).__name__}); swarm-tick tries again")
         if v['kind'] not in ('ok', 'skip'):
             self.note(f"#{n}: one Active issue: {v['kind']}: {v['why']}" + (' (done before)' if v.get('done_before') else ''))
         return v
