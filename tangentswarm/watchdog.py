@@ -420,7 +420,7 @@ class Watchdog:
     def sanity_pass(self, snap, now, why='run'):
         from . import sanity
         failed = {}
-        found = sanity.gather(self.g, snap, now, failed=failed)
+        found = sanity.gather(self.g, snap, now, failed=failed, record=not self.dry)
         lines, self.sanity_due = sanity.report(
             found, now, apply=not self.dry, alert=lambda text, key, pr=None: self.alert(text, key=key, pr=pr, st=self.st),
             incident=self.incident, unread=set(failed))
