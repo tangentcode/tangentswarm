@@ -341,3 +341,82 @@ def test_the_daemon_sweeps_every_sweep_every_seconds():
     assert runs == [1, 1, 1]
     pm.retry_blocked(now=now + 1, sweep=lambda: runs.append(1) or [])
     assert runs == [1, 1, 1]  # one poke, one sweep
+
+
+# -- Codex on PR #302: a new hold during the check, and a wake lost after the removal ------------
+
+def test_a_new_hold_posted_while_the_blockers_are_read_is_not_lifted():
+    h = Hub().add(TS, 203, state='MERGED').add(TS, 9).add(PTW, 748, labels=['blocked'], comments=[held()])
+    h.before[(TS, 203)] = lambda: h.comment(PTW, 748, held(f'{TS}#9'))  # the blocker read
+    w = Waker()
+    r = B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=w)
+    assert r['state'] == 'held' and 'changed' in r['why']
+    assert h.items[(PTW, 748)]['labels'] == ['blocked'] and w.calls == [] and h.calls == []
+    assert not list(B.wake_dir().glob('*.json')) if B.wake_dir().is_dir() else True
+
+
+def test_a_new_hold_just_before_the_removal_gets_its_label_back_and_no_wake():
+    h = Hub().add(TS, 203, state='MERGED').add(TS, 9).add(PTW, 748, labels=['blocked'], comments=[held()])
+    real = h.sh
+
+    def sh(argv):
+        out = real(argv)
+        if argv[3] == 'DELETE':
+            h.comment(PTW, 748, held(f'{TS}#9'))  # posted after our read, before the label went
+        return out
+    w = Waker()
+    r = B.check(PTW, 748, gql=h.gql, sh=sh, wake=w)
+    assert r['state'] == 'held' and h.items[(PTW, 748)]['labels'] == ['blocked'] and w.calls == []
+    assert B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=w)['state'] == 'held'  # #9 is open
+    assert B.retry_wakes(gql=h.gql, wake=w) == [] and w.calls == []
+
+
+def test_hold_takes_the_same_lock_as_check(monkeypatch):
+    import contextlib
+    from tangentswarm import alerts
+    keys = []
+    real = alerts.once_lock
+
+    @contextlib.contextmanager
+    def lock(key):
+        keys.append(key)
+        with real(key):
+            yield
+    monkeypatch.setattr(alerts, 'once_lock', lock)
+    h = Hub().add(TS, 203, state='MERGED').add(PTW, 748)
+    B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+    B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=Waker())
+    assert keys[0] == f'blocked-check:{PTW}#748' and keys.count(keys[0]) == 2
+
+
+@pytest.mark.parametrize('fail', ['wake', 'read'])
+def test_a_failure_after_the_label_removal_keeps_the_wake_and_the_next_sweep_sends_it_once(fail):
+    h = Hub().add(TS, 203, state='MERGED').add(PTW, 748, labels=['blocked'], comments=[held()])
+    w = Waker()
+    if fail == 'wake':
+        def bad(*a):
+            raise RuntimeError('POST failed')
+        with pytest.raises(RuntimeError):
+            B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=bad)
+    else:
+        real = h.sh
+
+        def sh(argv):
+            out = real(argv)
+            if argv[3] == 'DELETE':
+                h.before[(PTW, 748)] = lambda: (_ for _ in ()).throw(RuntimeError('graphql 502'))
+            return out
+        with pytest.raises(RuntimeError):
+            B.check(PTW, 748, gql=h.gql, sh=sh, wake=w)
+    assert h.items[(PTW, 748)]['labels'] == [] and len(list(B.wake_dir().glob('*.json'))) == 1
+    assert B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=w)['state'] == 'no-hold'
+    B.sweep(gql=h.gql, sh=h.sh, repos=[PTW, TS], wake=w)  # no labeled item: the kept wake goes
+    B.sweep(gql=h.gql, sh=h.sh, repos=[PTW, TS], wake=w)
+    assert [c[:2] for c in w.calls] == [(PTW, 748)] and not list(B.wake_dir().glob('*.json'))
+
+
+def test_a_kept_wake_of_a_closed_item_is_dropped():
+    h = Hub().add(PTW, 748, state='CLOSED')
+    B.keep_wake(PTW, 748, [(TS, 203)], 'h', 'blocked-lift:x#1:C1')
+    w = Waker()
+    assert 'dropped' in B.retry_wakes(gql=h.gql, wake=w)[0] and w.calls == []

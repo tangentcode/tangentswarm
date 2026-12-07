@@ -27,6 +27,7 @@ run again: a lift comment already posted after the latest hold comment is not po
 and the label removal and the wake are tried again on the next pass until they are done.
 """
 import argparse
+import os
 import re
 import sys
 import time
@@ -166,6 +167,16 @@ def hold(repo, n, blockers, reason, gql=None, sh=None, dry=False):
     body = hold_body(blockers, reason)
     if dry:
         return f"would hold {repo}#{n}: blocked by {', '.join(ref(b) for b in blockers)}"
+    from . import alerts
+    with alerts.once_lock(_lock_key(repo, n)):  # never between a check's reads and its lift (Codex on PR #302)
+        return _hold(repo, n, blockers, reason, body, gql, sh)
+
+
+def _lock_key(repo, n):
+    return f"blocked-check:{repo}#{int(n)}"
+
+
+def _hold(repo, n, blockers, reason, body, gql, sh):
     ensure_label(repo, sh)
     sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/comments', '-f', f'body={body}'])
     sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/labels', '-f', f'labels[]={LABEL}'])
@@ -191,7 +202,7 @@ def check(repo, n, gql=None, sh=None, wake=None, dry=False):
     Every step reads fresh state first. Returns {'state', 'why'}: state is lifted, held,
     no-hold or error."""
     from . import alerts
-    with alerts.once_lock(f"blocked-check:{repo}#{int(n)}"):  # the webhook and the daemon: one at a time
+    with alerts.once_lock(_lock_key(repo, n)):  # the webhook, the daemon and hold(): one at a time
         return _check(repo, n, gql or _gql(), sh or _sh, wake, dry)
 
 
@@ -215,22 +226,117 @@ def _check(repo, n, gql, sh, wake, dry):
         return _res('held', f"{what} stays held: {', '.join(open_)} not closed")
     if dry:
         return _res('lifted', f"would lift the hold of {what}: {', '.join(ref(b) for b in blockers)} closed")
-    if not lifted:
+    hold_id = _hold_id(at)
+    changed = f"{what}: the hold changed during the check; the next pass checks it again"
+    # Codex on PR #302: a person or bot may post a new hold (an open blocker) while the blockers
+    # are read. Each step below reads the item again and goes on only for the same hold.
+    now = read_item(gql, repo, n)
+    if _current(now) != (hold_id, blockers):
+        return _res('held', changed)
+    if not hold_state(_comments(now))[2]:
         sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/comments', '-f',
             f'body={lift_body(blockers, states)}'])
-    if is_blocked(_names(read_item(gql, repo, n))):  # read again: a hand may have taken it off
+        now = read_item(gql, repo, n)
+        if _current(now) != (hold_id, blockers):
+            return _res('held', changed)
+    key = f"blocked-lift:{repo}#{int(n)}:{hold_id}"
+    # Codex on PR #302: the wake is kept on disk before the label goes, so a failure after the
+    # removal cannot lose it (the label-free item is not found by the next search)
+    keep_wake(repo, int(n), blockers, item.get('headRefOid'), key)
+    if is_blocked(_names(now)):
         try:
             sh(['gh', 'api', '-X', 'DELETE', f'repos/{repo}/issues/{int(n)}/labels/{LABEL}'])
         except Exception as e:
             if is_blocked(_names(read_item(gql, repo, n))):
                 return _res('error', f"{what}: the label removal failed ({type(e).__name__}: {str(e)[:120]}); "
                                      "the next pass tries again")
-    if is_blocked(_names(read_item(gql, repo, n))):
+    now = read_item(gql, repo, n)
+    if _current(now) != (hold_id, blockers):  # a new hold came in just before the removal: put it back
+        drop_wake(key)
+        if not is_blocked(_names(now)):
+            sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/labels', '-f', f'labels[]={LABEL}'])
+        return _res('held', changed)
+    if is_blocked(_names(now)):
         return _res('error', f"{what}: the {LABEL} label is still on it; the next pass tries again")
-    key = f"blocked-lift:{repo}#{int(n)}:{(at or {}).get('id') or (at or {}).get('createdAt') or ''}"
-    note = (wake or wake_owner)(repo, int(n), blockers, item.get('headRefOid'), key)
+    note = send_wake(key, wake)
     _log('lift', repo, n, [f"{', '.join(ref(b) for b in blockers)} closed", note])
     return _res('lifted', f"{what}: hold lifted ({', '.join(ref(b) for b in blockers)} closed); {note}")
+
+
+def _hold_id(at):
+    return (at or {}).get('id') or (at or {}).get('createdAt') or ''
+
+
+def _current(item):
+    """(hold comment id, blockers) of the latest hold of the item as read now."""
+    blockers, at, _ = hold_state(_comments(item))
+    return _hold_id(at), blockers
+
+
+# -- the kept wakes: on disk from before the label removal until the wake is sent ---------------
+
+def wake_dir():
+    from . import alerts
+    return Path(alerts.STATE).with_name('blocked-wakes')  # read at call time: tests move STATE
+
+
+def _wake_path(key):
+    import hashlib
+    return wake_dir() / (hashlib.sha1(key.encode()).hexdigest()[:20] + '.json')
+
+
+def keep_wake(repo, n, blockers, head, key):
+    """Write the wake (atomic: temp file and rename) before the label is removed."""
+    import json
+    path = _wake_path(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps({'repo': repo, 'n': int(n), 'blockers': [ref(b) for b in blockers],
+                               'head': head, 'key': key}))
+    os.replace(tmp, path)
+
+
+def drop_wake(key):
+    _wake_path(key).unlink(missing_ok=True)
+
+
+def send_wake(key, wake=None):
+    """Send the kept wake of key; it leaves the disk only when the wake returned (sent, or kept
+    by the exception wake). An error leaves it for retry_wakes."""
+    import json
+    path = _wake_path(key)
+    x = json.loads(path.read_text())
+    note = (wake or wake_owner)(x['repo'], int(x['n']), [parse_ref(b) for b in x['blockers']], x.get('head'), key)
+    drop_wake(key)
+    return note
+
+
+def retry_wakes(gql=None, wake=None):
+    """Send each kept wake again (the sweep runs this first). A wake whose item has the label
+    again (the removal failed, or a new hold) stays kept: check() finishes or drops it. A
+    closed item's wake is dropped. Returns the notes."""
+    import json
+    d, out = wake_dir(), []
+    for path in sorted(d.glob('*.json')) if d.is_dir() else []:
+        try:
+            x = json.loads(path.read_text())
+            repo, n, key = x['repo'], int(x['n']), x['key']
+        except (OSError, ValueError, KeyError, TypeError):
+            path.unlink(missing_ok=True)
+            continue
+        try:
+            item = read_item(gql or _gql(), repo, n)
+            if not item or item.get('state') != 'OPEN':
+                drop_wake(key)
+                out.append(f"{repo}#{n}: closed; its kept wake is dropped")
+            elif not is_blocked(_names(item)):
+                out.append(f"{repo}#{n}: kept wake: {send_wake(key, wake)}")
+            elif _current(item)[0] != key.rsplit(':', 1)[-1]:  # a new hold: that one gets its own wake
+                drop_wake(key)
+                out.append(f"{repo}#{n}: held again by a new hold; the old kept wake is dropped")
+        except Exception as e:
+            out.append(f"{repo}#{n}: kept wake failed: {type(e).__name__}: {str(e)[:120]}")
+    return out
 
 
 def wake_owner(repo, n, blockers, head, key, post=None, fallback=None):
@@ -270,6 +376,9 @@ def sweep(gql=None, sh=None, repos=None, blocker=None, wake=None, dry=False, out
     repos = list(repos if repos is not None else board.all_repos())
     want = parse_ref(blocker) if blocker else None
     results = []
+    for line in retry_wakes(gql=gql, wake=wake):  # Codex on PR #302: a wake lost after a removal
+        if out:
+            out(line)
     if not repos:
         return results
     q = f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos)
