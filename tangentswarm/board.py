@@ -57,10 +57,14 @@ class Board:
                    question and a card that enters Ready. Each file is read at call time.
       flow         "swarm" (default: the swarm's MinBot pass, MERGE-READY merge, Backlog pull
                    and launch) or "manager" (a manager bot merges from Ready and launches its
-                   own workers: no automatic merge, no pull, no no-live-claude incident)."""
+                   own workers: no automatic merge, no pull, no no-live-claude incident).
+      hold_merge   tangentswarm #356: [repo, ...] whose PRs the swarm never merges (a done report
+                   or MERGE-READY is refused, and the owner bot gets the exception); Michal
+                   merges them by hand, and the merge event still runs the cleanup. true holds
+                   every repo of the board. Default: none."""
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
-                 checks=None, base=None, owner_bot=None, flow=None):
+                 checks=None, base=None, owner_bot=None, flow=None, hold_merge=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
         self.owner = str(owner or DEFAULT_OWNER)
@@ -71,6 +75,14 @@ class Board:
         self.flow = str(flow or FLOW_SWARM).strip().lower()
         if self.flow not in FLOWS:
             raise ValueError(f"board {number}: flow must be one of {', '.join(FLOWS)} (got {flow!r})")
+        if hold_merge is True:
+            self.hold_merge = frozenset(self.repos)
+        elif hold_merge in (None, False):
+            self.hold_merge = frozenset()
+        elif isinstance(hold_merge, (list, tuple)) and all(isinstance(r, str) for r in hold_merge):
+            self.hold_merge = frozenset(hold_merge)
+        else:  # a typo must not silently turn the hold off
+            raise ValueError(f"board {number}: hold_merge must be true or a list of repos (got {hold_merge!r})")
 
     def __repr__(self):
         return f"Board({self.number}, {', '.join(self.repos)})"
@@ -95,11 +107,16 @@ class Board:
     def base_for(self, repo):
         return self.base.get(repo) or 'main'
 
+    def holds_merge(self, repo):
+        """True when the swarm must not merge repo's PRs (tangentswarm #356: Michal merges them)."""
+        return repo in self.hold_merge
+
 
 def _board(d, options, default_staging):
     return Board(int(d['number']), d.get('id'), d.get('status_field'), options, d.get('repos') or [],
                  d.get('staging', default_staging), owner=d.get('owner'), window_code=d.get('window_code'),
-                 checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'))
+                 checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
+                 hold_merge=d.get('hold_merge'))
 
 
 # Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.

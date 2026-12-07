@@ -58,7 +58,7 @@ window_hours = 24
 number = 6
 id = "PVT_example6"
 status_field = "PVTSSF_example6"
-repos = ["tangentcode/tangentswarm", "tangentcode/methodology"]
+repos = ["tangentcode/tangentswarm", "tangentcode/methodology", "tangentcode/minbot"]
 staging = false
 # tangentswarm #220: a new board needs only its [[boards]] entry. The keys below are optional.
 # owner: the GitHub owner of the project (default "tangentcode"). Its repos may be under
@@ -69,10 +69,15 @@ owner = "tangentcode"
 # no automatic merge, no pull, no no-live-claude incident; human-review issues stay in Triage).
 flow = "swarm"
 # The worker windows are <code>-<PR>-<slug> (default code: the repo name).
-window_code = { "tangentcode/tangentswarm" = "swarm", "tangentcode/methodology" = "meth" }
+window_code = { "tangentcode/tangentswarm" = "swarm", "tangentcode/methodology" = "meth", "tangentcode/minbot" = "minbot" }
 # The test command in the worker brief: one string, or one per repo.
-checks = { "tangentcode/tangentswarm" = "the full suite: ~/.venvs/swarm-tmux/bin/python -m pytest", "tangentcode/methodology" = "the repo's own checks (see its README); they must pass" }
+checks = { "tangentcode/tangentswarm" = "the full suite: ~/.venvs/swarm-tmux/bin/python -m pytest", "tangentcode/methodology" = "the repo's own checks (see its README); they must pass", "tangentcode/minbot" = "python -m unittest discover -s tests (see its README); it must pass" }
 # base = "main"                     # the base branch: one string, or one per repo
+# hold_merge (tangentswarm #356): the repos whose PRs no tool merges (p6merge on a done report
+# or MERGE-READY, and swarm-ready-merge): the merge is refused and the owner bot gets the
+# exception. Michal merges by hand; his merge event still runs the cleanup. true holds every
+# repo of the board. minbot is held: a minbot merge (and its deploy to /opt/minbot) needs his OK.
+hold_merge = ["tangentcode/minbot"]
 # owner_bot: woken for an exception, a worker's question and a card that enters Ready. The
 # files are read at call time; the key goes as a bearer key and is never printed. With no
 # owner_bot, a "swarm" board wakes MethBot (methbot-alert-url, methbot-alert-key) and a
