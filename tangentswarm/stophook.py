@@ -406,14 +406,16 @@ def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident
     """tangentswarm #148: a handoff refused for a main conflict sends the worker the
     merge-main relay itself (swarm-tick, which used to, is gone). Once per head. When no
     worker takes the relay (tell returns False or raises), an incident is opened, so the PR
-    never sits idle with no one told. Returns a short phrase for the log line."""
+    never sits idle with no one told. Returns (done, a short phrase for the log line). done
+    is False when neither the relay nor the incident went through (a failed or capped
+    incident; Codex on PR #255): nothing is marked, so the next run tries again."""
     from . import tick
     if dry:
-        return 'would send the worker a merge-main relay'
+        return True, 'would send the worker a merge-main relay'
     state = state or tick.State(tick.STATE_DIR / 'state.json')
     key = f"merge-main:{n}@{head}"
     if state.done(key):
-        return 'the worker already has a merge-main relay for this head'
+        return True, 'the worker already has a merge-main relay for this head'
     tell = tell or tell_worker
     try:
         sent, why = bool(tell(n, merge_main_text(n, branch, head))), 'no running worker took it'
@@ -421,15 +423,20 @@ def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident
         sent, why = False, f"{type(e).__name__}: {str(e)[:160]}"
     if sent:
         state.mark(key)
-        return 'sent the worker a merge-main relay'
-    res = (incident or open_incident)(key, f"#{n}: no worker took the merge-main relay",
-                   f"The handoff of #{n} ({branch} {head[:8]}) was refused: the head does not merge cleanly onto "
-                   f"origin/main. The Stop hook tried to send its worker a merge-main relay, but {why}.",
-                   fix='Pending: give the worker of the PR a merge-main relay by hand, or start a worker.')
-    if isinstance(res, str) and res.startswith('failed'):
-        return f"the merge-main relay failed ({why}) and the incident failed too ({res})"
-    state.mark(key)  # the incident is the escalation: no new ticket per retry
-    return f"the merge-main relay failed ({why}): opened an incident ({res})"
+        return True, 'sent the worker a merge-main relay'
+    try:
+        res = (incident or open_incident)(
+            key, f"#{n}: no worker took the merge-main relay",
+            f"The handoff of #{n} ({branch} {head[:8]}) was refused: the head does not merge cleanly onto "
+            f"origin/main. The Stop hook tried to send its worker a merge-main relay, but {why}.",
+            fix='Pending: give the worker of the PR a merge-main relay by hand, or start a worker.')
+    except Exception as e:
+        res = f"failed: {type(e).__name__}: {str(e)[:160]}"
+    res = str(res)
+    if res == 'capped' or res.startswith('failed'):  # no ticket: the next run tries again
+        return False, f"the merge-main relay failed ({why}) and no incident was opened ({res}); the next run tries again"
+    state.mark(key)  # the incident is the escalation ('dup': it is open already): no new ticket per retry
+    return True, f"the merge-main relay failed ({why}): opened an incident ({res})"
 
 
 def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen, merges,
@@ -443,8 +450,9 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
         return say(f"#{n} head {head[:7]} pushed; Codex findings are open on this head ({detail}): "
                    "left to mn-workflow", out)
     if not merges():
-        mark_seen(key)
-        what = relay_merge_main(n, branch or key.rsplit('@', 1)[0], head, tell=tell, dry=dry, incident=incident)
+        ok, what = relay_merge_main(n, branch or key.rsplit('@', 1)[0], head, tell=tell, dry=dry, incident=incident)
+        if ok:  # Codex on PR #255: an unsent relay with no incident stays open to the next Stop
+            mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed, but it does not merge cleanly onto origin/main: "
                    f"not marked ready; {what}", out)
     did = []

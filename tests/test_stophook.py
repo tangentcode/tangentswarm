@@ -417,13 +417,28 @@ def test_a_main_conflict_no_worker_takes_opens_an_incident(wt, how):
     assert stophook.INCIDENTS == [f'merge-main:7@{head}']
 
 
-def test_a_failed_incident_is_tried_again_on_the_next_run(wt, monkeypatch):
+@pytest.mark.parametrize('result', ['failed: gh down', 'capped', 'raise'])
+def test_an_incident_that_did_not_open_is_tried_again_on_the_next_plain_stop(wt, monkeypatch, result):
+    """Codex on PR #255: a failed or capped incident (or one that raises) marks nothing, so
+    the next ordinary Stop (no force, as the spool runs it) tries the relay and the incident
+    again. Once the incident opens, later Stops do nothing for this head."""
     tries = []
-    monkeypatch.setattr(stophook, 'open_incident', lambda key, *a, **k: tries.append(key) or 'failed: gh down')
-    _, line, _ = conflict_run(wt, tell=lambda n, text: False)
-    assert 'the incident failed too' in line
-    conflict_run(wt, tell=lambda n, text: False, force=True)
-    assert len(tries) == 2
+
+    def incident(key, *a, **k):
+        tries.append(key)
+        if len(tries) > 1:
+            return 'url'
+        if result == 'raise':
+            raise RuntimeError('gh down')
+        return result
+    monkeypatch.setattr(stophook, 'open_incident', incident)
+    told = []
+    _, line, _ = conflict_run(wt, tell=lambda n, text: told.append(n) or False)
+    assert 'no incident was opened' in line and 'next run tries again' in line
+    _, line, _ = conflict_run(wt, tell=lambda n, text: told.append(n) or False)
+    assert len(tries) == 2 and told == [7, 7] and 'opened an incident (url)' in line
+    assert conflict_run(wt, tell=lambda n, text: told.append(n) or False)[1] is None  # seen now
+    assert len(tries) == 2 and told == [7, 7]
 
 
 def test_a_dry_run_main_conflict_tells_no_one(wt):
