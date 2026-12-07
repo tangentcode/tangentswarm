@@ -58,7 +58,6 @@ KEEP = tuple(x for x in os.environ.get(
     'SWARM_CLEANUP_KEEP', 'tangentswarm.flow-live:tangentswarm.swarm-tick:tangentswarm.agent-dashboard').split(':') if x)
 SKIP_PREFIXES = ('leannyc', 'lean-nyc')  # proofbot's trees
 SHELLS = ('bash', 'zsh', 'sh', 'dash', 'fish')
-WINDOW_CODE = {'tangentcode/platform': 'mn', 'tangentcode/methodology': 'meth', 'tangentcode/tangentswarm': 'swarm'}
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 
 DONE, BUSY, DIRTY, KEPT, OPEN = 'done', 'busy', 'dirty', 'kept', 'open'  # done and open leave the store
@@ -140,11 +139,12 @@ def delivered(result):
 
 
 def _report(repo, n, head, text, why):
-    """One report: a MethBot exception for Project 6, else a swarmbot alert. Each is once per key."""
+    """One report: an exception to the board's owner bot (MethBot for Project 6, tangentswarm
+    #220), else a swarmbot alert. Each is once per key."""
     from . import alerts, eventdb
     eventdb.log_event('merge-cleanup', source='mergecleanup', action=why, pr=int(n), repo=repo, notes=[text])
-    if repo in alerts.METHBOT_REPOS:
-        return alerts.tell_methbot('exception', repo, int(n), head=head or None, reason=text, key=f'cleanup-{why}')
+    if alerts.owner_bot(repo):
+        return alerts.tell_owner_bot('exception', repo, int(n), head=head or None, reason=text, key=f'cleanup-{why}')
     return alerts.alert(text, key=f"merge-cleanup:{why}:{repo}#{n}@{head or ''}", pr=int(n))
 
 
@@ -318,7 +318,8 @@ class Cleanup:
     def close_windows(self, path):
         """Close the PR's windows and every window with a pane in the worktree. False (busy)
         when one of their panes runs a program other than a shell."""
-        code = WINDOW_CODE.get(self.repo)
+        from . import board
+        code = board.window_code(self.repo)  # tangentswarm #220: the board's window_code
         rows = [line.split('\t') for line in (self._tmux(
             ['list-panes', '-a', '-F', '#{window_id}\t#{window_name}\t#{pane_current_path}\t#{pane_current_command}'])
             or '').splitlines()]
@@ -378,7 +379,8 @@ def _gh_prs(repo):
 
 def sweep_repos():
     from . import board
-    return tuple(dict.fromkeys(r for r in board.REPOS if r.startswith('tangentcode/')))
+    # tangentswarm #220: every board's repos, whatever their owner (tangentstorm/b4, tangentproofs/turyn)
+    return tuple(dict.fromkeys(r for b in board.BOARDS for r in b.repos))
 
 
 def sweep(repos=None, top=None, prs=None, out=say, full=True, **kw):

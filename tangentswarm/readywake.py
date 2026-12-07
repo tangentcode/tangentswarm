@@ -13,6 +13,12 @@ Two callers:
 
 The 30-minute re-wake of a card that stays in Ready is the helper's sweep
 (`ready-notify --sweep`, from cron), not this module. A move into Human Review wakes nobody.
+
+tangentswarm #220: a board with its own owner_bot key in config.toml (ImplishBot, tangentbot)
+is woken here with the same plain HTTP call, as the helper knows only its own boards: one
+POST of {"event": "ready", "repo", "pr", "head"} to the bot's URL file, with the key file as
+a bearer key. Both files are read at call time and the key is never printed. It is sent once
+per (board, repo, PR, head), as the helper does.
 """
 import os
 import subprocess
@@ -39,6 +45,10 @@ def wake(board_number, repo, pr, head, dry=False):
     what = f"{repo}#{pr} at {(head or '')[:8]}"
     if not head:
         return f"no Ready wake for {what}: no head"
+    from . import alerts, board
+    b = board.by_number(board_number)
+    if b is not None and b.owner_bot and repo in b.repos:
+        return post_bot(alerts.owner_bot(repo), board_number, repo, pr, head, dry=dry)
     path = helper()
     argv = [str(path), str(board_number), repo, str(pr), head]
     if dry:
@@ -53,3 +63,30 @@ def wake(board_number, repo, pr, head, dry=False):
     if r.returncode != 0:
         return f"Ready wake for {what} failed: exit {r.returncode} {out}".rstrip()
     return f"Ready wake for {what}: {out or 'sent'}"
+
+
+def post_bot(bot, board_number, repo, pr, head, dry=False, post=None, st=None, now=None):
+    """The Ready POST to a board's own owner bot (tangentswarm #220), once per (board, repo,
+    PR, head): the once-key is marked only after a delivered POST. Never raises."""
+    import time
+    from . import alerts
+    what = f"{repo}#{pr} at {head[:8]}"
+    if dry:
+        return f"would wake {bot['name']} for {what}"
+    once = f"ready-wake:{board_number}:{repo}#{pr}@{head}"
+    payload = {'event': 'ready', 'source': 'swarm', 'board': int(board_number), 'repo': repo, 'pr': int(pr),
+               'head': head}
+    try:
+        st = st or alerts.state()
+        with alerts.once_lock(once):
+            if alerts.done_now(st, once):
+                return f"Ready wake for {what}: already sent to {bot['name']}"
+            payload['at'] = alerts.et_stamp(now if now is not None else time.time())
+            if (post or (lambda x: alerts.bot_post(x, bot)))(payload) is False:
+                return f"Ready wake for {what} failed: the POST to {bot['name']} failed (no URL, or every try failed)"
+            st.mark(once)
+    except Exception as e:
+        return f"Ready wake for {what} failed: {type(e).__name__}"
+    alerts.record('ready-wake', f"{repo}#{pr} entered Ready at {head[:8]}: {bot['name']} woken", pr=int(pr),
+                  key=once, repo=repo)
+    return f"Ready wake for {what}: sent to {bot['name']}"

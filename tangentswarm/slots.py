@@ -169,17 +169,15 @@ def _branch_of(cwd):
     return (sanity.git_info(root)[1] or '') if root else ''
 
 
-# Project 6 worker worktrees (tangentswarm #19): ~/ver/tangentswarm.<slug>, ~/ver/methodology.<slug>.
-P6_PREFIX = {'tangentswarm.': 'tangentcode/tangentswarm', 'methodology.': 'tangentcode/methodology'}
-
-
 def project6_repo(cwd):
-    """The Project 6 repo of a worker worktree ~/ver/tangentswarm.<slug> or
-    ~/ver/methodology.<slug> (tangentswarm #19), else None. The main checkouts are not ones."""
+    """The repo of a swarm-flow worker worktree ~/ver/<repo name>.<slug> (tangentswarm #19:
+    tangentswarm and methodology; #220: any repo of a board that runs the swarm flow,
+    board.worktree_repo), else None. The main checkouts are not ones."""
+    from . import board
     p = Path(cwd or '')
     if p.parent != WORKTREE_PARENT:
         return None
-    return next((repo for pre, repo in P6_PREFIX.items() if p.name.startswith(pre) and len(p.name) > len(pre)), None)
+    return board.worktree_repo(p.name)
 
 
 def running(sessions=None, alive=None, branch_of=None, where=None):

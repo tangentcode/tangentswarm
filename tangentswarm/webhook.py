@@ -249,7 +249,8 @@ def p6_merge_ready(repo, user, body, n):
     fallback of its done report): verify and merge at that sha, with no AI (p6merge). None for
     any other comment, repo or author."""
     from . import p6merge
-    if repo not in p6merge.REPOS or login(user) != MICHAL:
+    # tangentswarm #220: only a board that runs the swarm flow; a manager board's bot merges
+    if not board.is_flow_repo(repo) or login(user) != MICHAL:
         return None
     sha = p6merge.merge_ready_sha(body)
     if not sha:
@@ -368,34 +369,38 @@ def _classify(event, p):
     if event == 'pull_request':
         pr = p.get('pull_request') or {}
         n, base = pr.get('number'), (pr.get('base') or {}).get('ref')
+        b = board.for_repo(repo)
+        main = b.base_for(repo) if b else 'main'  # tangentswarm #220: the board's base branch
         if action in ('labeled', 'unlabeled', 'assigned', 'unassigned', 'review_requested',
                       'review_request_removed', 'milestoned', 'demilestoned', 'locked', 'unlocked'):
             return [Action('skip', pr=n, why=f'pull_request {action}')]
         if action == 'closed':
-            if pr.get('merged') and base == 'main':
+            if pr.get('merged') and base == main:
                 head = pr.get('head') or {}
-                # a fork's branch name says nothing about this repo's branches (Codex on PR #42)
-                own = ((head.get('repo') or {}).get('full_name') or REPO) == REPO
-                acts = [Action('merged', n, f"#{n} merged into main", dict(head=head.get('sha'),
+                # a fork's branch name says nothing about this repo's branches (Codex on PR #42);
+                # tangentswarm #220: compared with this event's repo, not with platform
+                own = ((head.get('repo') or {}).get('full_name') or repo) == repo
+                acts = [Action('merged', n, f"#{n} merged into {main}", dict(head=head.get('sha'),
                                                                            branch=head.get('ref') if own else None))]
                 from . import p6merge  # Codex on PR #90: its own action, so a failed board step cannot stop it
-                if repo in p6merge.REPOS and p6merge.SHA_RE.match(head.get('sha') or ''):
+                flow = board.is_flow_repo(repo)  # tangentswarm #220: a board that runs the swarm flow
+                if flow and p6merge.SHA_RE.match(head.get('sha') or ''):
                     acts.append(Action('p6cleanup', n, f"#{n} merged: the Project 6 cleanup", dict(head=head.get('sha'))))
-                elif repo not in p6merge.REPOS:  # tangentswarm #118: platform merges clean up too
-                    mine = ((head.get('repo') or {}).get('full_name') or repo) == repo
+                elif not flow:  # tangentswarm #118: platform merges clean up too
                     acts.append(Action('cleanup', n, f"#{n} merged: end the worker, remove the worktree",
-                                       dict(head=head.get('sha'), branch=head.get('ref') if mine else None)))
-                if repo == 'tangentcode/tangentswarm' and p6merge.SHA_RE.match(head.get('sha') or ''):
+                                       dict(head=head.get('sha'), branch=head.get('ref') if own else None)))
+                from . import deploy
+                if repo == deploy.REPO and p6merge.SHA_RE.match(head.get('sha') or ''):
                     merged = pr.get('merge_commit_sha') or ''  # tangentswarm #113: deploy main after a merge
                     acts.append(Action('deploy', n, f"#{n} merged: deploy tangentswarm main",
                                        dict(sha=merged if p6merge.SHA_RE.match(merged) else head.get('sha'))))
                 return acts
             if pr.get('merged'):
-                return [Action('wake', n, f"#{n} merged into {base}, not main", dict(key=f'merge-base:{n}'))]
+                return [Action('wake', n, f"#{n} merged into {base}, not {main}", dict(key=f'merge-base:{n}'))]
             return [Action('closed', n, f"#{n} closed without a merge")]
         if action in ('opened', 'reopened'):
-            if base not in ('main', 'deploy'):
-                return [Action('wake', n, f"#{n} targets {base}, not main", dict(key=f'base:{n}'))]
+            if base not in (main, 'deploy'):
+                return [Action('wake', n, f"#{n} targets {base}, not {main}", dict(key=f'base:{n}'))]
             return [Action('card', n, f"PR #{n} {action}", dict(draft=bool(pr.get('draft')), what='pr',
                                                                reopened=action == 'reopened'))]
         if pr.get('draft') and action not in ('ready_for_review',):
@@ -1169,7 +1174,9 @@ class Executor:
                 self.drop_premerge_labels(a.pr)
             except Exception as e:
                 self.note(f"#{a.pr}: pre-merge label removal failed: {type(e).__name__}: {str(e)[:160]}")
-        if not self.dry and a.args.get('branch'):
+        # the -vN siblings are platform's pre-merge tips (#39): never on another repo, where the
+        # branch name is now kept too (tangentswarm #220) but delete_vn would read platform's refs
+        if not self.dry and a.args.get('branch') and self.platform():
             try:
                 self.delete_vn(a.pr, a.args['branch'])
             except Exception as e:  # the rest of the merge handling is done; report this part
@@ -1184,7 +1191,7 @@ class Executor:
         it does the cleanup (windows, worktree, branch, deploy note, Backlog pull), never a merge."""
         from . import p6merge
         head = a.args.get('head') or ''
-        if self.repo not in p6merge.REPOS or not p6merge.SHA_RE.match(head):
+        if not board.is_flow_repo(self.repo) or not p6merge.SHA_RE.match(head):
             return
         if self.dry:
             return self.note(f"would run the Project 6 cleanup of {self.repo}#{a.pr} at {head[:8]}")
@@ -1272,7 +1279,7 @@ class Executor:
             return self.move(a.pr, item, to)
         if self.dry:
             return self.note(f"would take issue #{a.pr} off Project {self.board_.number} (no {to} column)")
-        self._sh(['gh', 'project', 'item-delete', str(self.board_.number), '--owner', 'tangentcode', '--id', item])
+        self._sh(['gh', 'project', 'item-delete', str(self.board_.number), '--owner', self.board_.owner, '--id', item])
         from . import boardcache
         boardcache.patch({'op': 'item-gone', 'item': item})
         self.note(f"issue #{a.pr} closed: off Project {self.board_.number} (no {to} column)")
@@ -1292,15 +1299,15 @@ class Executor:
         # Codex on PR #26: a reopened PR left its card in Canceled, where nothing works on it
         if self.dry:
             return self.note(f"would put #{a.pr} on Project {self.board_.number} in {col}")
+        # tangentswarm #220: the board's owner, also for a repo of another owner (tangentstorm/b4)
         item = item or json.loads(self._sh(['gh', 'project', 'item-add', str(self.board_.number), '--owner',
-                                            'tangentcode', '--url', url,
+                                            self.board_.owner, '--url', url,
                                             '--format', 'json']))['id']
         self.move(a.pr, item, col)
         if a.args.get('what') == 'pr':
             from .promoted import BIN
-            try:
-                if self.platform():  # swarm-label-sync knows only platform
-                    self._sh([str(BIN / 'swarm-label-sync'), str(a.pr), '--apply'])
+            try:  # tangentswarm #220: every board's PRs get their issues' labels (#155)
+                self._sh([str(BIN / 'swarm-label-sync'), str(a.pr), '--repo', self.repo, '--apply'])
             except Exception as e:
                 self.note(f"label sync: {str(e)[:120]}")
 

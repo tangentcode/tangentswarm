@@ -269,7 +269,7 @@ class ReadyMerge:
                 self.note(f"branch {branch} not deleted ({type(e).__name__}: {str(e)[:120]}); "
                           "GitHub may have deleted it on merge")
         from . import p6merge
-        if self.repo in p6merge.REPOS:
+        if board.is_flow_repo(self.repo):  # tangentswarm #220: a board that runs the swarm flow
             try:
                 res = (self._p6cleanup or p6merge.run)(self.repo, self.n, head, 'merged', gql=self.gql, sh=self.sh)
                 self.note('Project 6 cleanup: ' + ('; '.join(res.get('notes') or []) or res.get('why') or 'done'))

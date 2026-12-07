@@ -15,12 +15,12 @@ ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){proj
     labels(first:10){nodes{name}}}}}}}}}}}"""
 
 
-def open_prs(gql, b, org='tangentcode'):
+def open_prs(gql, b, org=None):
     """{column key: [{number, repo, head, branch, item, draft, mergeable, closes, due, milestone}]} of
     the OPEN pull requests of board b's repos."""
     cols, cursor = {}, None
     while True:
-        d = gql(ITEMS_Q, org=org, n=b.number, c=cursor)
+        d = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)
         items = d['organization']['projectV2']['items']
         for it in items['nodes']:
             c = it.get('content') or {}

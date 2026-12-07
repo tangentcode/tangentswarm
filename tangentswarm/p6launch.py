@@ -7,13 +7,13 @@ the pull queues one spool request per pick (op 'p6launch'); the swarm-promoted d
 each in its own process, outside swarm-workers.slice, and runs these steps:
 
   1. branch <slug> (launcher.slug of the title; <slug>-<N> when another PR has that name)
-     from origin/main, with one empty "Start work on <repo name> #N" commit, pushed
-  2. a draft PR (base main, body "Fixes #N")
+     from origin/<base> (the board's base, default main), with one empty "Start work on <repo name> #N" commit, pushed
+  2. a draft PR (base <base>, body "Fixes #N")
   3. the PR card on Project 6 in In Progress; the issue card Backlog -> Active
   4. the brief file BRIEF_DIR/<code>-<PR>-<slug>.md
   5. the worktree ~/ver/<repo name>.<slug> (worktrees.ensure_worktree)
-  6. the window <code>-<PR>-<slug> (swarm for tangentswarm, meth for methodology) in the
-     agents session: a bash shell in the worktree, then the worker agent in its own scope in
+  6. the window <code>-<PR>-<slug> (the board's window_code: swarm for tangentswarm, meth for
+     methodology) in the agents session: a bash shell in the worktree, then the worker agent in its own scope in
      swarm-workers.slice, then the brief line when its prompt is ready
 
 The worker agent (tangentswarm #231) is Claude, or the one an agent:<name> label of the issue
@@ -39,10 +39,9 @@ from pathlib import Path
 
 from . import board, workeragent
 
-REPOS = ('tangentcode/tangentswarm', 'tangentcode/methodology')
-WINDOW_CODE = {'tangentcode/tangentswarm': 'swarm', 'tangentcode/methodology': 'meth'}
-CHECKS = {'tangentcode/tangentswarm': 'the full suite: ~/.venvs/swarm-tmux/bin/python -m pytest',
-          'tangentcode/methodology': "the repo's own checks (see its README); they must pass"}
+# tangentswarm #220: the repos, window codes, checks and base branches come from each board's
+# [[boards]] entry in config.toml (board.Board). Any board that runs the swarm flow
+# (Board.swarm_flow) gets the launch; a "manager" board launches its own workers.
 
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issueOrPullRequest(number:$n){
@@ -79,19 +78,21 @@ def brief_dir():
 SPEC_MAX = 20000  # characters of the issue text kept in the brief
 
 
-def brief_text(repo, n, title, branch, pr, wt, spec=''):
+def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
     name = repo.split('/')[1]
+    b = b or board.for_repo(repo) or board.DEFAULT
+    base = b.base_for(repo)
     return (
         f"# {name} PR #{pr} / {name} issue #{n}: {title}\n\n"
         f"You are in {wt} on branch {branch}. The draft PR is #{pr} "
         f"(https://github.com/{repo}/pull/{pr}). You own it.\n\n"
         f"1. Read the spec: gh issue view {n} --repo {repo} --comments. Implement exactly what it asks, "
-        "with tests for each rule and no network in tests. First check whether main already does it; "
+        f"with tests for each rule and no network in tests. First check whether {base} already does it; "
         "if so, report that with evidence through needs_input and stop. Other workers build other "
-        "Project 6 issues in parallel PRs; keep your change focused, and rebase on main if one merges "
-        "first.\n"
-        f"2. Checks: {CHECKS[repo]}. They must pass.\n"
-        "3. Commit and push. No force-push of shared history and never merge main into the branch: "
+        f"Project {b.number} issues in parallel PRs; keep your change focused, and rebase on {base} if one "
+        "merges first.\n"
+        f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass.\n"
+        f"3. Commit and push. No force-push of shared history and never merge {base} into the branch: "
         f"rebase instead, which is fine before it is merged. Run `gh pr ready {pr} -R {repo}`, then "
         "comment `@codex review` ONCE per head. Loop on Codex findings until it is clean. If Codex goes "
         "past about 3 rounds without converging, call needs_input instead of continuing. Keep token use "
@@ -101,7 +102,7 @@ def brief_text(repo, n, title, branch, pr, wt, spec=''):
         "post a PR comment whose first line is exactly `MERGE-READY <full head sha>`. Print MERGE-READY "
         "as the last line too, with the PR URL, the check result, and a short summary. Do not merge. "
         "Report done also when you changed nothing (a finding you found already fixed).\n\n"
-        "If you find the work is already done on main or the PR is irrelevant, say so with evidence "
+        f"If you find the work is already done on {base} or the PR is irrelevant, say so with evidence "
         "through the swarm MCP needs_input tool and stop.\n\n"
         "Rules: no deploys or restarts, and never kill a process you did not start. Do not edit the live "
         "services or ~/bin. Card moves are done from outside. Do not ask questions in the pane. Ask "
@@ -190,8 +191,8 @@ class P6Launcher:
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
                  check_agent=None, running=None, brief=None):
-        if repo not in REPOS:
-            raise ValueError(f"{repo} is not a Project 6 repo")
+        if not board.is_flow_repo(repo):
+            raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
         self.pr_repo = pr_repo or repo  # where the PR is asked for; run() refuses another repo
         self.repo, self.n, self.title = repo, int(n), (title or '').strip() or f"Issue #{n}"
         self.name = repo.split('/')[1]
@@ -377,8 +378,9 @@ class P6Launcher:
         has checked that it is this issue's own)."""
         if self.git('ls-remote', 'origin', f'refs/heads/{branch}', check=False):
             return self.note(f"branch {branch} exists")
-        self.git('fetch', '-q', 'origin', 'main')
-        sha = self.git('commit-tree', 'origin/main^{tree}', '-p', 'origin/main', '-m', self.start_message())
+        base = self.board.base_for(self.repo)
+        self.git('fetch', '-q', 'origin', base)
+        sha = self.git('commit-tree', f'origin/{base}^{{tree}}', '-p', f'origin/{base}', '-m', self.start_message())
         self.git('push', '-q', 'origin', f'{sha}:refs/heads/{branch}')
         return self.note(f"pushed branch {branch} ({sha[:8]}: {self.start_message()})")
 
@@ -389,7 +391,8 @@ class P6Launcher:
                 raise RuntimeError(f"the open PR #{pr} of {branch} does not close {self.repo}#{self.n}")
             self.note(f"draft PR #{pr} exists")
             return pr
-        url = self.sh(['gh', 'pr', 'create', '-R', self.repo, '--draft', '--base', 'main', '--head', branch,
+        url = self.sh(['gh', 'pr', 'create', '-R', self.repo, '--draft', '--base', self.board.base_for(self.repo),
+                       '--head', branch,
                        '--title', self.title, '--body', f'Fixes #{self.n}\n\nWorker agent: {self.agent}'])
         m = re.search(r'/pull/(\d+)', url or '')
         if not m:
@@ -414,7 +417,8 @@ class P6Launcher:
         """The PR card on Project 6 in In Progress; the issue card Backlog -> Active."""
         _, item, col = self.issue_item(pr)
         if not item:
-            out = self.sh(['gh', 'project', 'item-add', str(self.board.number), '--owner', self.repo.split('/')[0],
+            # tangentswarm #220: the board's owner, never the repo's (tangentstorm/b4 is on a tangentcode board)
+            out = self.sh(['gh', 'project', 'item-add', str(self.board.number), '--owner', self.board.owner,
                            '--url', f'https://github.com/{self.repo}/pull/{pr}', '--format', 'json'])
             item = json.loads(out)['id']
         if col != board.IN_PROGRESS:
@@ -425,11 +429,11 @@ class P6Launcher:
             self.move(item, board.ACTIVE, self.n, 'issue')
             self.note(f"issue #{self.n} card Backlog -> Active")
         elif not item:
-            self.note(f"issue #{self.n} has no Project 6 card")
+            self.note(f"issue #{self.n} has no Project {self.board.number} card")
 
     def window(self, pr, branch):
         from . import worktrees
-        return f"{WINDOW_CODE[self.repo]}-{pr}-{worktrees.branch_slug(branch)}"
+        return f"{self.board.window_for(self.repo)}-{pr}-{worktrees.branch_slug(branch)}"
 
     def worktree_path(self, branch):
         from . import registry, worktrees
@@ -445,7 +449,7 @@ class P6Launcher:
             return path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(brief_text(self.repo, self.n, self.title, branch, pr, self.worktree_path(branch),
-                                   spec=self.spec))
+                                   spec=self.spec, b=self.board))
         self.note(f"wrote brief {path}")
         return path
 
@@ -628,7 +632,7 @@ def main(argv=None):
     import argparse
     import sys
     ap = argparse.ArgumentParser(prog='swarm-p6-launch', description=__doc__.split('\n', 1)[0])
-    ap.add_argument('repo', choices=REPOS)
+    ap.add_argument('repo', choices=board.flow_repos())
     ap.add_argument('issue', type=int)
     ap.add_argument('title', nargs='?', default='')
     ap.add_argument('--pr-repo', help="the repo of the PR (default: the issue's; another repo is refused)")
