@@ -13,6 +13,12 @@ PLAT = 'tangentcode/platform'
 
 # -- the label picks the agent ----------------------------------------------------------------
 
+def test_the_labels_are_exactly_the_confirmed_names():
+    """Michal 2026-12-07 (PR #240): agent:muse, agent:gemini and agent:claude, no other."""
+    assert W.LABELS == {'agent:muse': 'muse', 'agent:gemini': 'gemini', 'agent:claude': 'claude'}
+    assert [W.label_of(a) for a in W.AGENTS] == ['agent:claude', 'agent:muse', 'agent:gemini']
+
+
 @pytest.mark.parametrize('labels, agent', [
     ([], 'claude'),
     (None, 'claude'),

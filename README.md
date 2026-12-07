@@ -993,10 +993,11 @@ Memory is read live each time: the slice's MemoryCurrent, MemoryHigh and MemoryM
 and the host's MemAvailable. A launch needs 700 MB under MemoryHigh and more than
 1.5 GB available, the same rule as `swarm-start-scoped`.
 
-### Worker agents: agent:muse, agent:gemini (tangentswarm #231)
+### Worker agents: agent:muse, agent:gemini, agent:claude (tangentswarm #231)
 
-A worker is Claude unless an issue label picks another agent: `agent:muse`, `agent:gemini`
-(`agent:claude` is allowed). Two agent labels, or an `agent:<name>` the swarm does not know, refuse
+A worker is Claude unless an issue label picks another agent. The labels are exactly `agent:muse`,
+`agent:gemini` and `agent:claude` (Michal confirmed them on 2026-12-07); `agent:claude` is allowed
+and picks the default. Two agent labels, or an `agent:<name>` the swarm does not know, refuse
 the launch. The Project 6 launcher (`p6launch`) starts the picked agent in its own scope with the
 same brief; the platform launcher starts Claude only and refuses any other agent label. Before it
 makes anything, the launcher checks that the agent can live a whole worker life on this host and

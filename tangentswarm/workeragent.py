@@ -5,7 +5,7 @@ Michal 2026-12-05 9:52 PM ET: every worker is a Claude today; he wants to test M
 as workers, in a controlled way, and compare them with Claude.
 
   from_labels()  an issue label picks the agent: agent:muse, agent:gemini (agent:claude is
-                 allowed). No label is Claude. Two agent labels, or an agent:<name> the swarm
+                 allowed). Michal confirmed these three names on 2026-12-07 (PR #240). No label is Claude. Two agent labels, or an agent:<name> the swarm
                  does not know, is an UnsupportedAgent error: the launch makes nothing.
   problems()     why the swarm cannot run that agent as a worker on this host. A worker must
                  launch, take the brief line and tell-agent (a verified prompt detector), ask
