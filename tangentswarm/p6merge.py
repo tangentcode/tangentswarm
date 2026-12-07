@@ -19,7 +19,8 @@ Verify, all on the exact reported head (problems() lists every check that fails)
   - every required CI check on the head is green
   - GitHub says the PR is MERGEABLE (UNKNOWN is read again a few times, then fails)
   - a tangentswarm PR that changes a board-flow file (fill.py, promoted.py, ...) also changes a
-    state-matrix test, tests/test_*matrix*.py (statematrix, tangentswarm #243)
+    state-matrix test, tests/test_*matrix*.py (statematrix.pr_problem, tangentswarm #243; the
+    Ready merge path, readymerge, runs the same check)
 A read that may be cut off fails closed: more than 100 review threads or CI checks is a
 reason (so are more than 100 changed files with no matrix test among them), and a Codex
 summary or worker reply that is not in the read is not clean.
@@ -57,7 +58,7 @@ import re
 import time
 from pathlib import Path
 
-from . import alerts, board
+from . import alerts, board, statematrix
 
 # tangentswarm #220: the repos are those of every board that runs the swarm flow
 # (board.flow_repos(), read at call time); a "manager" board's bot merges its own PRs.
@@ -70,7 +71,7 @@ MERGE_READY_RE = re.compile(r'^\s*MERGE-READY\s+([0-9a-f]{40})\b')
 CI_OK = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 
 FIELDS = """number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable
- files(first:100){totalCount nodes{path}}
+ %s
  closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
  comments(last:60){nodes{author{login} body createdAt}}
  reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
@@ -95,7 +96,7 @@ def merge_ready_sha(body):
 def read(gql, repo, n):
     """The PR's FIELDS (one GraphQL read), or {}."""
     owner, name = repo.split('/')
-    q = f'query{{repository(owner:"{owner}",name:"{name}"){{p: pullRequest(number:{int(n)}){{{FIELDS % (int(n), int(n))}}}}}}}'
+    q = f'query{{repository(owner:"{owner}",name:"{name}"){{p: pullRequest(number:{int(n)}){{{FIELDS % (statematrix.FILES_FIELD, int(n), int(n))}}}}}}}'
     d = gql(q)
     return ((d or {}).get('repository') or {}).get('p') or {}
 
@@ -170,19 +171,6 @@ def ci_problem(pr, head):
     return None
 
 
-def matrix_problem(pr, repo):
-    """Why a tangentswarm PR fails the state-matrix rule (tangentswarm #243), or None: it
-    changes a board-flow file and no tests/test_*matrix*.py file. A files list that is cut off
-    fails closed unless a matrix test is in it."""
-    from . import statematrix
-    if repo != statematrix.REPO:
-        return None
-    files = pr.get('files') or {}
-    paths = [(f or {}).get('path') or '' for f in files.get('nodes') or []]
-    total = files.get('totalCount')
-    return statematrix.missing_matrix_test(paths, complete=total is None or total <= len(paths))
-
-
 def problems(pr, head, base='main', repo=None):
     """Every reason PR pr of repo may not merge at head; [] when it may. base: the board's base branch."""
     if not pr:
@@ -209,7 +197,7 @@ def problems(pr, head, base='main', repo=None):
     why = ci_problem(pr, head)
     if why:
         out.append(why)
-    why = matrix_problem(pr, repo)
+    why = statematrix.pr_problem(pr, repo)
     if why:
         out.append(why)
     m = pr.get('mergeable')

@@ -9,8 +9,9 @@ Three parts use this module:
            board-flow file or a board-flow column move (touches_board_flow).
   tests    a board-flow PR has one table-driven test row per reachable matrix cell, in a
            test file whose name contains "matrix" (tests/test_<topic>_matrix.py).
-  verify   p6merge refuses a PR that changes a board-flow file (BOARD_FLOW_FILES) but no
-           matrix test file (missing_matrix_test), before it is merged.
+  verify   every swarm merge path (p6merge, and readymerge for Ready) refuses a PR that
+           changes a board-flow file (BOARD_FLOW_FILES) but no matrix test file
+           (pr_problem: FILES_FIELD goes in the same GraphQL read as the head it merges).
 """
 import re
 
@@ -51,6 +52,21 @@ def missing_matrix_test(paths, complete=True):
         return ("the changed files cannot all be read, and none read is a state-matrix test: "
                 "the board-flow check fails closed (tangentswarm #243)")
     return None
+
+
+FILES_FIELD = 'files(first:100){totalCount nodes{path}}'  # the PR fields pr_problem reads
+
+
+def pr_problem(pr, repo):
+    """Why PR pr of repo (a GraphQL read with FILES_FIELD) may not merge under the matrix
+    rule, or None. Only tangentswarm has the board-flow files. A files list that is cut off
+    fails closed unless a matrix test is in it."""
+    if repo != REPO:
+        return None
+    files = (pr or {}).get('files') or {}
+    paths = [(f or {}).get('path') or '' for f in files.get('nodes') or []]
+    total = files.get('totalCount')
+    return missing_matrix_test(paths, complete=total is None or total <= len(paths))
 
 
 def touches_board_flow(text):

@@ -690,7 +690,9 @@ def with_files(pr, *paths, total=None):
 
 
 def test_the_changed_files_are_read_with_the_head():
-    assert 'files(first:100){totalCount nodes{path}}' in M.FIELDS  # the same read as headRefOid
+    q = []
+    M.read(lambda x: q.append(x) or {}, TS, 90)
+    assert 'files(first:100){totalCount nodes{path}}' in q[0] and 'headRefOid' in q[0]  # one read
 
 
 @pytest.mark.parametrize('paths, total, refused', [
