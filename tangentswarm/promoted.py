@@ -464,6 +464,7 @@ class Promoter:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
         self.retry_ready_wakes()
+        self.retry_p6held()
         self.retry_prestaging()
         self.retry_wakes()
         self.poll_cursor()
@@ -523,6 +524,20 @@ class Promoter:
                 say(f"ready wake: {sent} kept wake(s) sent, {left} still kept")
         except Exception as e:
             say(f"ready wake retry: {type(e).__name__}: {e}")
+    def retry_p6held(self, now=None, retry=None, every=60):
+        """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker
+        cap held (p6launch.retry_held), while a slot is free. Never raises."""
+        from . import p6launch
+        now = time.time() if now is None else now
+        if now - getattr(self, 'p6_held_at', 0.0) < every:
+            return
+        self.p6_held_at = now
+        try:
+            if retry is None and not p6launch.held():
+                return
+            (retry or p6launch.retry_held)(out=lambda line: say(f"p6launch: {line}"))
+        except Exception as e:
+            say(f"p6launch held: {type(e).__name__}: {e}")
 
     def retry_prestaging(self, now=None, every=60):
         """tangentswarm #209 (Codex on PR #229): a pre-staging run that was asked for but did
