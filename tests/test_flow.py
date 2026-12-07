@@ -866,3 +866,80 @@ def test_both_jobs_for_a_gone_worktree_start_one_worker_with_both(monkeypatch, t
     f.advance(flow.load_pull(), prs, g['ScratchRepo']())
     brief_text = started[0].read_text()
     assert len(started) == 1 and 'needs screenshots' in brief_text and 'Not on staging yet.' in brief_text
+
+
+BODY_ROWS = [('7b PR body template', False, "missing heading '## Steps to reproduce'")]
+
+
+def test_a_body_template_wait_is_a_worker_job_with_an_alert(monkeypatch, tick_state, tmp_path):
+    """tangentswarm #149: platform #574 waited 61 min and #695 8 h on 7b, and nothing asked the
+    worker to fix the body. Now the worker gets the job at once (once per head), the pull is
+    marked body_blocked (the fill does not count it in flight), it never times out, and after
+    BODY_ALERT_AFTER s Michal gets one alert."""
+    from tangentswarm import alerts
+    monkeypatch.setattr(flow, 'RELAY_DIR', tmp_path)
+    sent = told(monkeypatch)
+    alerted = []
+    monkeypatch.setattr(alerts, 'alert', lambda text, key, pr=None, **k: alerted.append((key, pr, text)) or True)
+    monkeypatch.setattr(flow.Flow, 'leave', lambda *a, **k: pytest.fail('no leave'))
+    prs = {7: card(7, RD)}
+    f, g = make_flow(prs, dry=False, rows=BODY_ROWS)
+    g['fetch'] = lambda n, refresh=False: {'number': n, 'body': 'Fixes #1\n\n## Before\n\nx\n'}
+    pull_state(7)
+    f.advance(flow.load_pull(), prs, g['ScratchRepo']())
+    f.advance(flow.load_pull(), prs, g['ScratchRepo']())
+    assert len(sent) == 1 and sent[0][0] == 7 and "missing heading '## Steps to reproduce'" in sent[0][1]
+    assert '## Steps to reproduce' in sent[0][1] and 'Do not change code' in sent[0][1]
+    assert alerted == [] and flow.load_pull()['body_blocked'] is True and flow.body_blocked(flow.load_pull())
+    pull_state(7, started=10_000 - flow.PULL_TIMEOUT - 60)  # also past the pull timeout: still waits
+    f.advance(flow.load_pull(), prs, g['ScratchRepo']())
+    assert flow.load_pull()['pr'] == 7 and len(sent) == 1
+    assert [(k, pr) for k, pr, _ in alerted] == [(f"body-blocked:7@{7:040d}", 7)]
+    assert alerted[0][2].startswith('BODY_BLOCKED #7: its pull has waited')
+
+
+def test_a_body_wait_with_another_wait_is_still_counted_in_flight(monkeypatch, tick_state, tmp_path):
+    """A pull that also waits on CI or a deploy holds its slot: only a pull that waits on
+    worker body jobs alone is body_blocked. The flag clears when the body is fixed."""
+    monkeypatch.setattr(flow, 'RELAY_DIR', tmp_path)
+    told(monkeypatch)
+    prs = {7: card(7, RD)}
+    f, g = make_flow(prs, dry=False, rows=BODY_ROWS)
+    g['fetch'] = lambda n, refresh=False: {'number': n, 'body': ''}
+    pull_state(7)
+    f.advance(flow.load_pull(), prs, g['ScratchRepo']())
+    assert flow.body_blocked(flow.load_pull())
+    g.rows = BODY_ROWS + [('6 deployed + served', False, 'static .deploy-sha LACKS the head')]
+    f.advance(flow.load_pull(), prs, g['ScratchRepo']())
+    assert flow.load_pull()['body_blocked'] is False
+    g.rows = [('6 deployed + served', False, 'static .deploy-sha LACKS the head')]
+    f.advance(flow.load_pull(), prs, g['ScratchRepo']())
+    assert not flow.body_blocked(flow.load_pull())
+
+
+@pytest.mark.parametrize('pre_merged', [False, True])
+def test_a_fixed_body_blocked_pull_lands_only_with_a_free_slot(monkeypatch, pre_merged):
+    """Codex on PR #254: a body_blocked pull gave up its slot and the fill filled it. When its
+    body is fixed, it must not land past the targets (hr-gate --apply or the pre-merged fast
+    stage). It holds the next free slot instead (counted in flight again) and waits."""
+    full = {1: card(1, HR), 2: card(2, HR), 3: card(3, ST), 4: card(4, ST), 7: card(7, RD)}
+    f, g = make_flow(full, dry=False, rows=[('1 not draft', True, 'ready')])
+    g['fetch'] = lambda n, refresh=False: {'number': n, 'body': 'Check it on staging: /x.'}
+    for name in ('identity_problem', 'minbot_problem', 'evidence_problem', 'work_health', 'main_problem'):
+        monkeypatch.setattr(f, name, lambda *a, **k: None)
+    landed = []
+    monkeypatch.setattr(f, 'tool', lambda argv: landed.append('apply') or (0, '  moved #7 to Pending'))
+    monkeypatch.setattr(f, 'stage', lambda *a, **k: landed.append('stage'))
+    flow.save_pull(dict(pr=7, head=f'{7:040d}', branch='b7', item='I7', work='w', started=10_000,
+                        body_blocked=True, pre_merged=pre_merged))
+    f.advance(flow.load_pull(), full, g['ScratchRepo']())
+    assert landed == [] and flow.load_pull()['body_blocked'] is False
+    assert any('holds the next free slot and waits' in n for n in f.notes)
+    f.advance(flow.load_pull(), full, g['ScratchRepo']())  # it holds a slot now: the normal path
+    assert landed == ['stage' if pre_merged else 'apply']
+    room = {k: v for k, v in full.items() if k != 4}
+    flow.save_pull(dict(flow.load_pull() or dict(pr=7, head=f'{7:040d}', branch='b7', item='I7', work='w',
+                                                     started=10_000, pre_merged=pre_merged), body_blocked=True))
+    landed.clear()
+    f.advance(flow.load_pull(), room, g['ScratchRepo']())
+    assert landed == ['stage' if pre_merged else 'apply']

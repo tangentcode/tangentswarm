@@ -641,3 +641,19 @@ def test_a_main_move_rechecks_the_ready_prs_already_on_staging(tmp_path, monkeyp
     p.main_pass(cols, [], 'm' * 40)
     assert seen == [[(8, None), (5, board.READY)]]  # #5 has a gate pass in LOG; #6 is BLOCKED
     assert mainmerge._col({'col': board.READY}) == 'Ready' and mainmerge._col({}) == 'Staging'
+
+
+def test_a_waiting_pull_gets_a_timed_cascade(tmp_path):
+    """tangentswarm #149: platform #695's pull waited 6 h 38 min with no cascade pass because
+    no GitHub event came. While a pull waits, the daemon queues one every PULL_RECHECK s."""
+    from tangentswarm import flow
+    p = P.Promoter(g={}, dry_run=False)
+    assert p.pull_due(now=10_000) is None  # no pull in flight
+    flow.save_pull(dict(pr=9, head='9' * 40, work='a' * 40, started=0))
+    why = p.pull_due(now=10_000)
+    assert why == f"pulls in flight (#9): no cascade for {P.PULL_RECHECK // 60} min: a timed re-check"
+    p.queue_cascade(why, now=10_000)
+    assert p.pull_due(now=10_000 + P.PULL_RECHECK - 1) is None
+    assert p.pull_due(now=10_000 + P.PULL_RECHECK) is not None
+    flow.save_pull(None)
+    assert p.pull_due(now=10_000 + 2 * P.PULL_RECHECK) is None
