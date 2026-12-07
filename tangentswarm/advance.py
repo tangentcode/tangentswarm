@@ -1131,11 +1131,11 @@ class Cascade(Advance):
             self.out(f"signal: the new-work slots are full ({facts}): no START_CLAUDE")
 
     def retry_starts(self, unstarted, cap):
-        """Queue a worker start for each launched PR whose window has no Claude (in pick order,
+        """Queue a worker start for each launched PR whose worktree has no Claude (in pick order,
         within the Claude cap; one queued start per PR at a time). Returns the cap left.
         tangentswarm #101: a conflicting PR with no worktree waits here in In Progress, so the
         order is the shared pick order (slots.wait_order), not the record age."""
-        from . import slots, spool
+        from . import launches, slots, spool
         reqs = spool.in_flight(('start', 'launch'))  # live: in the spool now
         flying = {int(r['pr']) for r in reqs if r.get('op') == 'start' and r.get('pr')}
         launching = {int(r['issue']) for r in reqs if r.get('op') == 'launch' and r.get('issue')}
@@ -1144,16 +1144,20 @@ class Cascade(Advance):
             cloud = bool(rec.get('cloud'))  # tangentswarm #188: a Cursor agent needs no tcode capacity
             if int(pr) in flying or int(rec.get('issue') or 0) in launching:
                 continue  # its start or its launch runs (capacity() already counts it)
-            if cap <= 0 and not (brief_only or cloud):  # Codex on PR #26: a brief retry needs no capacity
+            # tangentswarm #151: look, do not assume: a Claude may already run in its worktree
+            # (a resume made it); then the launcher sends it the brief and starts nothing
+            live = not (brief_only or cloud) and rec.get('branch') and launches.claude_live(rec['branch'])
+            if cap <= 0 and not (brief_only or cloud or live):  # Codex on PR #26: a brief retry needs no capacity
                 continue
-            what = 'brief line' if brief_only else 'cloud worker start' if cloud else 'worker start'
+            what = 'brief line' if brief_only else 'cloud worker start' if cloud else 'brief' if live else 'worker start'
             if self.dry:
                 self.out(f"start: would queue the {what} of #{pr} ({rec.get('branch')})")
             else:
                 spool.submit('start', '', pr=int(pr), **({'cloud': True} if cloud else {}))
-                self.out(f"start: queued the {what} of #{pr} "
-                         f"({rec.get('branch')})" + ('' if brief_only or cloud else ': its window has no Claude'))
-            cap -= 0 if brief_only or cloud else 1
+                why = ('' if brief_only or cloud else ': a Claude runs in the worktree; sending the brief' if live
+                       else ': its worktree has no Claude')
+                self.out(f"start: queued the {what} of #{pr} ({rec.get('branch')}){why}")
+            cap -= 0 if brief_only or cloud or live else 1
         return cap
 
     def launch(self, pick, cloud=False):

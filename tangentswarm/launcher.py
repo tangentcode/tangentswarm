@@ -91,12 +91,15 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL):
 
 
 class Launcher:
-    def __init__(self, g=None, dry=False, out=print, run=subprocess.run, git_dir=None, launch=None, cloud=None):
+    def __init__(self, g=None, dry=False, out=print, run=subprocess.run, git_dir=None, launch=None, cloud=None,
+                 live=None, find_pane=None):
         self.dry, self.out, self.run = dry, out, run
         self._g = g
         self.git_dir = Path(git_dir or GIT)
         self._launch = launch
         self._cloud = cloud  # tests: stands in for cursor_workers.start
+        self._live = live  # tests: stands in for launches.claude_live
+        self._find_pane = find_pane  # tests: stands in for mainmerge.find_pane
 
     @property
     def g(self):
@@ -286,7 +289,10 @@ class Launcher:
             return f"PR #{pr} is {state.lower()}: its unstarted record is dropped, no worker start"
         if rec.get('brief_pane'):
             if self.pane_command(rec['brief_pane']) in ('claude', 'node'):
-                launches.send_brief(rec['brief_pane'], rec.get('unit'), rec['brief'])  # raises: retried later
+                if rec.get('unit'):  # the Claude this launch started: wait for it in its scope
+                    launches.send_brief(rec['brief_pane'], rec.get('unit'), rec['brief'])  # raises: retried later
+                else:  # tangentswarm #151: a Claude that a resume or an earlier start made
+                    launches.tell_brief(rec['brief_pane'], rec['brief'])  # raises: retried later
                 slots.unstarted_done(pr)
                 return f"brief line sent to the running Claude in {rec['brief_pane']}"
             with slots.update() as d:  # its Claude is gone: start a worker again
@@ -301,7 +307,33 @@ class Launcher:
             else:
                 path, _ = self.setup(int(rec['issue']), rec.get('title') or f"Issue #{rec['issue']}",
                                      rec['branch'], pr, cloud=cloud)
+        if not cloud and rec.get('branch'):  # after the setup (Codex on PR #253): board and brief first
+            live = (self._live or launches.claude_live)(rec['branch'])
+            if live:
+                return self.brief_to_live(pr, dict(rec, brief=str(path) if path else ''), live)
         return self.start(rec['branch'], pr, path, issue=rec.get('issue'), cloud=cloud)
+
+    def brief_to_live(self, pr, rec, live):
+        """tangentswarm #151 (platform #567, #612): a Claude already runs in the PR's worktree
+        (a resume or an earlier start made it), so swarm-start-scoped refuses every start, and
+        the record was retried forever. Never start a worker here: send the brief line to the
+        live Claude's pane, and the record goes. A busy Claude keeps the record with its pane
+        (brief_pane), so the retry sends only the brief line. With no brief or no pane found,
+        the record goes, with a notice: no start can succeed while that Claude runs."""
+        from . import launches, mainmerge, slots
+        path = rec.get('brief') or ''
+        pane = (self._find_pane or mainmerge.find_pane)({'number': int(pr), 'branch': rec.get('branch')})
+        if not path or not pane:
+            slots.unstarted_done(pr)
+            return (f"a Claude runs in the worktree ({live[:160]}); no worker start. "
+                    + (f"STALE_START: no tmux pane of #{pr} was found, so the brief {path} was not sent; "
+                       "the record is dropped" if path else "The record has no brief: it is dropped"))
+        with slots.update() as d:  # a failed send below is retried as the brief line only
+            if str(pr) in d['unstarted']:
+                d['unstarted'][str(pr)].update(brief_pane=pane, unit=None)
+        launches.tell_brief(pane, path)  # raises: retried later
+        slots.unstarted_done(pr)
+        return f"a Claude runs in the worktree ({pane}): brief line sent, no worker start"
 
 
 def execute_start(req):
