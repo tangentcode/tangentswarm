@@ -582,6 +582,8 @@ class Executor:
     def note(self, text):
         self.done.append(text)
 
+    gh_sleep = staticmethod(time.sleep)  # ghretry's backoff; tests set a fake
+
     def _sh(self, argv):
         if self.sh:
             return self.sh(argv)
@@ -1226,7 +1228,10 @@ class Executor:
                 continue
             # before the close: a same-repo issue is still in the open snapshot
             it, _ = self.card(num) if repo == self.repo else self.card_direct(num, repo)
-            self._sh(['gh', 'issue', 'close', str(num), '-R', repo, '--reason', 'completed'])
+            # tangentswarm #259: REST state first (a "Fixes" close is not closed again), and a
+            # rate limit is retried with a backoff, not taken as a failed close
+            from . import ghretry
+            ghretry.close_issue(self._sh, repo, num, sleep=self.gh_sleep)
             if it:
                 self.move(num, it, board.DONE, repo=repo)
         if not self.dry and self.platform():  # active-gate knows only Project 4

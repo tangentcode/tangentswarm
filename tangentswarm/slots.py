@@ -496,16 +496,35 @@ def _tmux_modules(src=None):
     return [importlib.import_module(f'{TMUX_PKG}.{m}') for m in ('agents', 'registry', 'tmux')]
 
 
+PLATFORM_REPO = 'tangentcode/platform'  # the repo of swarm_parking's Host.pr_branch
+
+
 def make_host(sp):
     """swarm_parking.Host with the deployed tmux modules (see TMUX_SRC); sp.Host() when that
-    checkout is missing."""
+    checkout is missing. Either way its pr_branch reads through REST (rest_pr_branch)."""
     if not (TMUX_SRC / 'tangentswarm' / 'registry.py').exists():
-        return sp.Host()
+        return rest_pr_branch(sp.Host())
     agents, registry, tmux = _tmux_modules()
     h = sp.Host.__new__(sp.Host)
     h.agents, h.tmux, h.registry = agents, tmux, registry
     h.tmux_run = tmux.run_checked
     h.env = dict(os.environ, XDG_RUNTIME_DIR=sp.RUNTIME_DIR)
+    return rest_pr_branch(h)
+
+
+def rest_pr_branch(h, sleep=time.sleep):
+    """tangentswarm #259: host h with a pr_branch that cannot mistake a rate limit for "no
+    PR". swarm_parking's own pr_branch reads `gh pr view` (GraphQL) and gives None for any
+    error, so resolve refused a relay for platform #759 with "not in the registry and gh has
+    no PR #759" while GraphQL was rate-limited. This one reads REST, retries a rate limit with
+    a backoff (ghretry), gives None only for a 404, and raises RateLimited when the limit
+    holds; resolve passes that up, and the relay stays queued (Flow.to_worker)."""
+    from . import ghretry
+
+    def sh(argv):
+        return h.run(*argv).stdout  # Host.run raises with the gh error text
+
+    h.pr_branch = lambda pr: ghretry.pr_branch(sh, PLATFORM_REPO, pr, sleep=sleep)
     return h
 
 

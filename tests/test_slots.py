@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -688,3 +689,30 @@ def test_start_later_needs_a_branch():
     assert slots.start_later(7, '', '/r/x.md') is False and '7' in slots.load()['queued']
     assert slots.start_later(7, 'b7', '/r/x.md') is True
     assert '7' not in slots.load()['queued'] and slots.load()['unstarted']['7']['branch'] == 'b7'
+
+
+def test_the_host_reads_the_pr_branch_through_rest_and_a_rate_limit_is_not_no_pr():
+    """tangentswarm #259: platform #759 was refused as "gh has no PR" while GraphQL was rate-limited."""
+    from tangentswarm import ghretry, gqlmeter
+
+    class H:
+        def __init__(self, *answers):
+            self.answers, self.calls = list(answers), []
+
+        def run(self, *argv, cwd=None, check=True):
+            self.calls.append(list(argv))
+            a = self.answers.pop(0)
+            if isinstance(a, Exception):
+                raise a
+            return subprocess.CompletedProcess(argv, 0, a, '')
+
+    slept = []
+    limit = RuntimeError('gh api ...: gh: API rate limit exceeded for user ID 2150613.')
+    h = slots.rest_pr_branch(H(limit, 'b759\n'), sleep=slept.append)
+    assert h.pr_branch('759') == 'b759' and slept == [ghretry.BACKOFF[0]]
+    assert h.calls[0][:3] == ['gh', 'api', 'repos/tangentcode/platform/pulls/759']
+    h = slots.rest_pr_branch(H(*[limit] * (len(ghretry.BACKOFF) + 1)), sleep=slept.append)
+    with pytest.raises(gqlmeter.RateLimited):
+        h.pr_branch('759')
+    h = slots.rest_pr_branch(H(RuntimeError('gh: Not Found (HTTP 404)')), sleep=slept.append)
+    assert h.pr_branch('759') is None
