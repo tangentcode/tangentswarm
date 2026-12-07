@@ -426,13 +426,12 @@ def test_a_kept_wake_of_a_closed_item_is_dropped():
 def test_a_dry_sweep_neither_sends_nor_drops_a_kept_wake(case):
     """Codex on PR #302: every path of retry_wakes only reports in a dry run."""
     h = Hub().add(TS, 9)
-    if case == 'send':
-        h.add(PTW, 748)
-    elif case == 'closed':
-        h.add(PTW, 748, state='CLOSED')
-    else:
-        h.add(PTW, 748, labels=['blocked'], comments=[held(f'{TS}#9')])
-    B.keep_wake(PTW, 748, [(TS, 203)], 'h', f'blocked-lift:{PTW}#748:old')
+    h.add(PTW, 748, state='CLOSED' if case == 'closed' else 'OPEN', comments=[held()])
+    old = h.items[(PTW, 748)]['comments'][0]['id']
+    if case == 'new-hold':
+        h.comment(PTW, 748, held(f'{TS}#9'))
+        h.items[(PTW, 748)]['labels'].append('blocked')
+    B.keep_wake(PTW, 748, [(TS, 203)], 'h', f'blocked-lift:{PTW}#748:{old}')
     w = Waker()
     rs = B.sweep(gql=h.gql, sh=h.sh, repos=[PTW, TS], wake=w, dry=True, out=lambda line: None)
     notes = B.retry_wakes(gql=h.gql, wake=w, dry=True)
@@ -440,3 +439,36 @@ def test_a_dry_sweep_neither_sends_nor_drops_a_kept_wake(case):
     assert 'would be' in notes[0] and all(r['state'] != 'lifted' or 'would' in r['why'] for r in rs)
     B.retry_wakes(gql=h.gql, wake=w)  # the real run still acts
     assert len(w.calls) == (1 if case == 'send' else 0) and not list(B.wake_dir().glob('*.json'))
+
+
+def test_a_kept_wake_is_not_sent_while_a_new_hold_has_its_comment_but_not_yet_its_label():
+    """Codex on PR #302: hold() posts the comment, then the label. A retry in between must not
+    send the old hold's wake: the latest hold is a new one."""
+    h = Hub().add(TS, 9).add(PTW, 748, comments=[held()])
+    old = h.items[(PTW, 748)]['comments'][0]['id']
+    key = f'blocked-lift:{PTW}#748:{old}'
+    B.keep_wake(PTW, 748, [(TS, 203)], 'h', key)
+    h.comment(PTW, 748, held(f'{TS}#9'))  # the new hold's comment; its label is not on yet
+    w = Waker()
+    notes = B.retry_wakes(gql=h.gql, wake=w)
+    assert w.calls == [] and 'new hold' in notes[0] and not list(B.wake_dir().glob('*.json'))
+
+
+def test_a_kept_wake_waits_for_the_items_lock(monkeypatch):
+    import contextlib
+    from tangentswarm import alerts
+    keys = []
+    real = alerts.once_lock
+
+    @contextlib.contextmanager
+    def lock(key):
+        keys.append(key)
+        with real(key):
+            yield
+    monkeypatch.setattr(alerts, 'once_lock', lock)
+    h = Hub().add(PTW, 748, comments=[held()])
+    old = h.items[(PTW, 748)]['comments'][0]['id']
+    B.keep_wake(PTW, 748, [(TS, 203)], 'h', f'blocked-lift:{PTW}#748:{old}')
+    w = Waker()
+    B.retry_wakes(gql=h.gql, wake=w)
+    assert keys[0] == f'blocked-check:{PTW}#748' and len(w.calls) == 1  # same hold, no label: sent

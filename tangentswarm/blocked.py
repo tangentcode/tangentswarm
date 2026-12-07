@@ -312,11 +312,17 @@ def send_wake(key, wake=None):
 
 
 def retry_wakes(gql=None, wake=None, dry=False):
-    """Send each kept wake again (the sweep runs this first). A wake whose item has the label
-    again (the removal failed, or a new hold) stays kept: check() finishes or drops it. A
-    closed item's wake is dropped. dry: only say what it would do; nothing is sent or dropped
-    (Codex on PR #302). Returns the notes."""
+    """Send each kept wake again (the sweep runs this first). Each one runs under the item's
+    lock (the same as check() and hold()) and on a fresh read (Codex on PR #302):
+      - the item is closed: the wake is dropped;
+      - the latest hold is not the one the wake was kept for (a new hold, even one whose label
+        is not on yet): the wake is dropped; the new hold gets its own wake when it lifts;
+      - the item has the label of that same hold (the removal failed): it stays kept, and
+        check() finishes it;
+      - else the wake is sent.
+    dry: only say what it would do; nothing is sent or dropped. Returns the notes."""
     import json
+    from . import alerts
     d, out = wake_dir(), []
     for path in sorted(d.glob('*.json')) if d.is_dir() else []:
         try:
@@ -326,21 +332,27 @@ def retry_wakes(gql=None, wake=None, dry=False):
             path.unlink(missing_ok=True)
             continue
         try:
-            item = read_item(gql or _gql(), repo, n)
-            would = 'would be ' if dry else ''
-            if not item or item.get('state') != 'OPEN':
-                if not dry:
-                    drop_wake(key)
-                out.append(f"{repo}#{n}: closed; its kept wake {would or 'is '}dropped")
-            elif not is_blocked(_names(item)):
-                out.append(f"{repo}#{n}: kept wake: " + ('would be sent' if dry else send_wake(key, wake)))
-            elif _current(item)[0] != key.rsplit(':', 1)[-1]:  # a new hold: that one gets its own wake
-                if not dry:
-                    drop_wake(key)
-                out.append(f"{repo}#{n}: held again by a new hold; the old kept wake {would or 'is '}dropped")
+            with alerts.once_lock(_lock_key(repo, n)):
+                out += _retry_wake(gql or _gql(), repo, n, key, wake, dry)
         except Exception as e:
             out.append(f"{repo}#{n}: kept wake failed: {type(e).__name__}: {str(e)[:120]}")
     return out
+
+
+def _retry_wake(gql, repo, n, key, wake, dry):
+    item = read_item(gql, repo, n)
+    would = 'would be ' if dry else 'is '
+    if not item or item.get('state') != 'OPEN':
+        if not dry:
+            drop_wake(key)
+        return [f"{repo}#{n}: closed; its kept wake {would}dropped"]
+    if _current(item)[0] != key.rsplit(':', 1)[-1]:
+        if not dry:
+            drop_wake(key)
+        return [f"{repo}#{n}: held again by a new hold; the old kept wake {would}dropped"]
+    if is_blocked(_names(item)):
+        return []
+    return [f"{repo}#{n}: kept wake: " + ('would be sent' if dry else send_wake(key, wake))]
 
 
 def wake_owner(repo, n, blockers, head, key, post=None, fallback=None):
