@@ -13,8 +13,13 @@ each in its own process, outside swarm-workers.slice, and runs these steps:
   4. the brief file BRIEF_DIR/<code>-<PR>-<slug>.md
   5. the worktree ~/ver/<repo name>.<slug> (worktrees.ensure_worktree)
   6. the window <code>-<PR>-<slug> (swarm for tangentswarm, meth for methodology) in the
-     agents session: a bash shell in the worktree, then Claude in its own scope in
+     agents session: a bash shell in the worktree, then the worker agent in its own scope in
      swarm-workers.slice, then the brief line when its prompt is ready
+
+The worker agent (tangentswarm #231) is Claude, or the one an agent:<name> label of the issue
+picks (workeragent.from_labels). An agent the swarm cannot run yet is refused before anything
+is made (workeragent.refuse), with every reason. The agent is in the draft PR body ("Worker
+agent: <name>"), its label is copied to the PR, and it is in the launch's event row.
 
 An issue and the PR that fixes it are always in the same repo (tangentswarm #114: a closing
 link works only within one repo, so tangentswarm #107 stayed open in Active after its PR,
@@ -32,7 +37,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import board
+from . import board, workeragent
 
 REPOS = ('tangentcode/tangentswarm', 'tangentcode/methodology')
 WINDOW_CODE = {'tangentcode/tangentswarm': 'swarm', 'tangentcode/methodology': 'meth'}
@@ -41,7 +46,7 @@ CHECKS = {'tangentcode/tangentswarm': 'the full suite: ~/.venvs/swarm-tmux/bin/p
 
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issueOrPullRequest(number:$n){
-   ...on Issue{state body closedByPullRequestsReferences(first:20, includeClosedPrs:false){
+   ...on Issue{state body labels(first:30){nodes{name}} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
      nodes{number state headRefName repository{nameWithOwner}}}
     projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
@@ -115,13 +120,14 @@ def spec_section(spec):
     return f"\n## The issue text at launch\n\n{spec}\n"
 
 
-def start_claude(window, wt, brief_path):
+def start_claude(window, wt, brief_path, agent='claude'):
     """Start the worker in window (swarm-start-scoped's way, for any repo): an idle bash shell
-    in wt, Claude typed into it in its own scope in swarm-workers.slice (fresh, no
+    in wt, the agent typed into it in its own scope in swarm-workers.slice (fresh, no
     --continue), then the brief line once its prompt is ready. Returns {window, pane, unit}
     and maybe brief_error; raises when nothing could start."""
     import sys
-    from . import launches
+    import uuid
+    from . import launches, workeragent
     sys.path.insert(0, str(launches.BIN))
     import swarm_parking as sp
     host = sp.Host()
@@ -132,14 +138,42 @@ def start_claude(window, wt, brief_path):
         if existing and existing.get('agent'):
             return dict(window=window, pane=existing['pane'], already=existing['agent'])
         pane, _ = sp.shell_for(host, window, str(wt), existing)
-        argv, unit = sp.scoped_command(window, resume=False)
+        if agent == workeragent.DEFAULT:
+            argv, unit = sp.scoped_command(window, resume=False)
+        else:
+            argv, unit = workeragent.scoped_argv(agent, window, uuid.uuid4().hex[:10])
         host.type_line(pane, sp.launch_line(argv))
     out = dict(window=window, pane=pane, unit=unit)
     try:
-        launches.send_brief(pane, unit, str(brief_path))
-    except Exception as e:  # Claude may run; only the first message failed
+        if agent == workeragent.DEFAULT:
+            launches.send_brief(pane, unit, str(brief_path))
+        else:
+            send_brief_to(agent, pane, str(brief_path))
+    except Exception as e:  # the agent may run; only the first message failed
         out['brief_error'] = str(e)
     return out
+
+
+def running_agent(pane):
+    """The registered agent in the foreground of pane ('claude', 'muse' ...), or None."""
+    from . import agents
+    if not pane:
+        return None
+    try:
+        return agents.pane_agent(pane).get('agent')
+    except agents.NotAnAgentPane:
+        return None
+
+
+def send_brief_to(agent, pane, path, watch=None, tell=None):
+    """The brief line to a non-Claude agent once its prompt is blank (agents.watch_startup;
+    swarm_parking.wait_ready knows Claude only)."""
+    from . import agents, launches
+    st = (watch or agents.watch_startup)(pane, agent, wait=120)
+    if st['state'] != 'ready':
+        raise RuntimeError(f"{agent} in {pane} is {st['state']}"
+                           + (f" ({st['blocked']})" if st.get('blocked') else '') + ": no brief line sent")
+    (tell or agents.tell_agent)(pane, launches.brief_line(path), agent=agent)
 
 
 def admit():
@@ -154,7 +188,8 @@ class P6Launcher:
     callable, so the tests run with no network, no tmux and no real git."""
 
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
-                 admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None):
+                 admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
+                 check_agent=None, running=None):
         if repo not in REPOS:
             raise ValueError(f"{repo} is not a Project 6 repo")
         self.pr_repo = pr_repo or repo  # where the PR is asked for; run() refuses another repo
@@ -168,6 +203,10 @@ class P6Launcher:
         self._wt_branch = wt_branch
         self.why = ''  # why owner() found a conflict
         self.spec = ''  # the issue body, read at launch
+        self.agent = None  # the worker agent, from the issue's agent:<name> label (tangentswarm #231)
+        self.labelled = False  # the issue has an agent label (it is copied to the PR)
+        self._check_agent = check_agent
+        self._running = running  # pane -> the registered agent in its foreground, or None
         self.notes = []
 
     # -- tools ------------------------------------------------------------------------------
@@ -350,12 +389,22 @@ class P6Launcher:
             self.note(f"draft PR #{pr} exists")
             return pr
         url = self.sh(['gh', 'pr', 'create', '-R', self.repo, '--draft', '--base', 'main', '--head', branch,
-                       '--title', self.title, '--body', f'Fixes #{self.n}'])
+                       '--title', self.title, '--body', f'Fixes #{self.n}\n\nWorker agent: {self.agent}'])
         m = re.search(r'/pull/(\d+)', url or '')
         if not m:
             raise RuntimeError(f"gh pr create gave no PR URL: {(url or '')[:200]}")
         self.note(f"opened draft PR #{m.group(1)}")
         return int(m.group(1))
+
+    def agent_label(self, pr):
+        """Copy the issue's agent label to the PR (REST: `gh pr edit` fails on the Projects
+        classic deprecation). Claude with no label gets none."""
+        from . import workeragent
+        if self.agent == workeragent.DEFAULT and not self.labelled:
+            return
+        label = workeragent.label_of(self.agent)
+        self.sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{pr}/labels', '-f', f'labels[]={label}'])
+        self.note(f"label {label} on PR #{pr}")
 
     def move(self, item, col, n, kind):
         board.move_card({}, item, col, lambda argv: self.sh(argv), n=n, b=self.board, repo=self.repo, kind=kind)
@@ -409,13 +458,28 @@ class P6Launcher:
         why = (self._refuse or workerprocs.refuse_second_claude)(str(wt))
         if why:
             return self.note(f"no start: {why}")
-        out = (self._start or start_claude)(window, wt, path)
+        out = (self._start or start_claude)(window, wt, path, agent=self.agent)
         if out.get('already'):
             return self.note(f"{window} already runs {out['already']} in {out.get('pane')}: no start")
-        line = f"started Claude in {window} ({out.get('pane')}, scope {out.get('unit')})"
+        ran = (self._running or running_agent)(out.get('pane'))
+        if ran != self.agent:  # Codex on PR #240: a typed launch line is not a running worker
+            raise RuntimeError(f"no {self.agent} runs in {out.get('pane') or window} after the start "
+                               f"(it runs {ran or 'nothing'})"
+                               + (f"; brief: {out['brief_error'][:200]}" if out.get('brief_error') else ''))
+        workeragent.log_start(pr, self.repo, self.agent, source='p6launch')  # the worker runs from now
+        line = f"started {self.agent.capitalize()} in {window} ({out.get('pane')}, scope {out.get('unit')})"
         if out.get('brief_error'):
             raise RuntimeError(f"{line}, but the brief line was not sent: {out['brief_error'][:200]}")
         return self.note(line + "; brief line sent")
+
+    def pick_agent(self, node):
+        """The worker agent of the issue (raises workeragent.UnsupportedAgent: nothing is made)."""
+        from . import workeragent
+        labels = [x.get('name') for x in ((node.get('labels') or {}).get('nodes') or [])]
+        self.agent = workeragent.from_labels(labels)
+        self.labelled = any((x or '').lower().startswith(workeragent.LABEL_PREFIX) for x in labels)
+        (self._check_agent or workeragent.refuse)(self.agent)
+        self.note(f"worker agent {self.agent}")
 
     # -- the run ----------------------------------------------------------------------------
     def run(self):
@@ -432,6 +496,7 @@ class P6Launcher:
                 self.note(f"{self.repo}#{self.n} is {state.lower()}: no launch")
                 return self.notes
             self.same_repo(node)
+            self.pick_agent(node)
             ok, why = (self._admit or admit)()
             if not ok:
                 raise Deferred(f"memory or CPU admission holds the start ({why}); "
@@ -439,6 +504,7 @@ class P6Launcher:
             branch = self.existing_branch(node) or self.pick_branch()
             self.branch(branch)
             pr = self.draft_pr(branch)
+            self.agent_label(pr)
             self.cards(pr)
             path = self.brief(pr, branch)
             wt = self.worktree(branch)
@@ -527,7 +593,8 @@ def execute(req, launcher=None, tell=None):
     after = req.get('after') or {}
     try:
         kw = {'pr_repo': req['pr_repo']} if req.get('pr_repo') else {}
-        notes = (launcher or P6Launcher)(repo, n, title, **kw).run()
+        lz = (launcher or P6Launcher)(repo, n, title, **kw)
+        notes = lz.run()
     except Exception as e:
         deferred = isinstance(e, Deferred)
         text = str(e) if deferred else f"{type(e).__name__}: {str(e)[:300]}"
@@ -541,7 +608,8 @@ def execute(req, launcher=None, tell=None):
                                         f"was not started: {text}"}, tell=tell)
         return {'ok': deferred, 'issue': n, 'repo': repo, 'error' if not deferred else 'deferred': text,
                 'methbot': str(sent)}
-    eventdb.log_event('p6-launch', source='p6launch', action='launched', pr=n, repo=repo, notes=notes)
+    eventdb.log_event('p6-launch', source='p6launch', action='launched', pr=n, repo=repo, notes=notes,
+                      detail={'agent': getattr(lz, 'agent', None), 'issue': n})
     return {'ok': True, 'issue': n, 'repo': repo, 'notes': notes}
 
 
