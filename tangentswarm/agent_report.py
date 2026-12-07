@@ -446,6 +446,8 @@ def exit_idle(c, out, wait=30.0, sleep=time.sleep):
     end = time.monotonic() + wait
     while time.monotonic() < end:
         if not host.pid_alive(apid):
+            from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
+            p6merge.request_pull(f"pane {c['pane']} exited (needs input)")
             return None
         sleep(1)
     return f"sent /exit but Claude pid {apid} is still running after {wait:.0f}s"

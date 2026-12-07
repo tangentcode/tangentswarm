@@ -799,6 +799,7 @@ def test_the_each_second_thread_runs_the_deploy_watch(monkeypatch):
     ran = []
     monkeypatch.setattr(p, 'deploy_watch', lambda: ran.append(1))
     monkeypatch.setattr(p, 'retry_p6launch', lambda: None)
+    monkeypatch.setattr(p, 'p6_pull', lambda: None)  # tangentswarm #282: no tmux, no GitHub here
     p.events = type('E', (), {'mn_pending': False, 'poll': lambda self: []})()
     p.each_second()
     assert ran == [1]
