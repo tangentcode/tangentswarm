@@ -22,7 +22,8 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   not-draft              a ready PR in In Progress, Needs Input or Parked (draft PRs only)
   draft                  a draft PR in Auto Review, Ready, Staging or Human Review
   no-live-claude         an In Progress PR with no live Claude in a worktree on its branch
-                         (not one that waits for a Claude: unstarted or a queued revive, #101)
+                         (not one that waits for a Claude: unstarted or a queued revive, #101;
+                         a Claude parked in ~/var/claude-parked.tsv counts as live, #261)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -230,6 +231,36 @@ def live_claudes(proc=Path('/proc'), uid=None, info=git_info):
     return out
 
 
+PARKED_TSV = Path.home() / 'var' / 'claude-parked.tsv'
+
+
+def parked_claudes(path=None, info=git_info):
+    """[{pid: None, cwd, root, repo, branch, parked: True}] of the Claudes that swarm-park-idle
+    parked in path (~/var/claude-parked.tsv; tangentswarm #261). A parked Claude is resumed with
+    swarm-wake, so it counts as live for no-live-claude. The file is a log: a row is never
+    removed. So a row counts only while its worktree still exists and is still on the branch
+    of the row; the repo comes from that worktree, not from the bare PR number of the row."""
+    try:
+        lines = Path(path or PARKED_TSV).read_text().splitlines()
+    except OSError:
+        return []
+    out, seen = [], set()
+    for line in lines[1:]:
+        cols = line.split('\t')
+        if len(cols) < 6 or not cols[4] or not cols[5]:
+            continue
+        cwd, branch = cols[4], cols[5]
+        root = worktree_root(cwd)
+        if not root:
+            continue
+        repo, now = info(root)
+        if now != branch or (root, branch) in seen:
+            continue
+        seen.add((root, branch))
+        out.append(dict(pid=None, cwd=cwd, root=root, repo=repo, branch=branch, parked=True))
+    return out
+
+
 # -- the rules --------------------------------------------------------------------------------
 
 def check(cards, claudes, hold_issues=(), hold_prs=()):
@@ -286,7 +317,7 @@ def _claude_rules(cards, claudes, hold_prs):
     out = []
     by_root = {}
     for c in claudes:
-        if c.get('root'):
+        if c.get('root') and not c.get('parked'):  # #261: a parked Claude is not a second one
             by_root.setdefault(c['root'], []).append(c)
     for root, cs in sorted(by_root.items()):
         if len(cs) > 1:
@@ -555,7 +586,8 @@ def gather(g, snap, now, claudes=None, failed=None, units=None):
                 raise
             failed[UNITS] = f"{type(e).__name__}: {str(e)[:200]}"
             units = []
-    found = check(cards, live_claudes() if claudes is None else claudes, hold_issues, hold_prs)
+    # #261: a Claude parked in claude-parked.tsv counts as live
+    found = check(cards, live_claudes() + parked_claudes() if claudes is None else claudes, hold_issues, hold_prs)
     return found + unit_findings(units)
 
 
