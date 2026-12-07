@@ -334,13 +334,21 @@ class Watchdog:
         from . import boardcache, needsinput
         cards = {c['number']: c.get('title') or '' for it, c in boardcache.open_prs(snap) + boardcache.open_issues(snap)
                  if boardcache.col(it) == board.NEEDS_INPUT}
+        # tangentswarm #362: only a card the snapshot shows in another column has left Needs
+        # Input; one the cache dropped for a while has not. The cache drops a closed card, so a
+        # close reaches needsinput from the close webhook (boardcache.apply_event).
+        elsewhere = {it['content']['number'] for it in (snap.get('prs') or []) + (snap.get('issues') or [])
+                     if (it.get('content') or {}).get('number') is not None
+                     and ((it['content'].get('repository') or {}).get('nameWithOwner') == needsinput.REPO)
+                     and (it['content'].get('state') != 'OPEN' or boardcache.col(it) != board.NEEDS_INPUT)}
         if self.dry:
             return []
         out = [f"woke swarmbot: #{n} is new in Needs Input"
-               for n in needsinput.new_cards(self.st, cards, self.alert, titles=cards)]
+               for n in needsinput.new_cards(self.st, cards, self.alert, titles=cards, elsewhere=elsewhere)]
         # tangentswarm #187: the owner bot gets the question with priority; Michal after 15 min
         read = lambda n: needsinput.read_question(self.g['gql'], boardcache.REPO, n)  # noqa: E731
-        return out + needsinput.route(self.st, cards, boardcache.REPO, read, escalate=self.alert)
+        return out + needsinput.route(self.st, cards, boardcache.REPO, read, escalate=self.alert,
+                                      elsewhere=elsewhere)
 
     def promote_pass(self, snap, now):
         from . import boardcache

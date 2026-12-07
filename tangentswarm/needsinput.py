@@ -6,37 +6,172 @@ and escalates to Michal once when nobody answers within 15 minutes.
 The question itself goes through agent_report (tangentswarm #53): report_status or the
 worker tool needs_input posts it on the ticket, moves the card and closes the Claude, and a
 pane that asks is routed there by the pane watcher.
+
+tangentswarm #362: a card is pinged (and routed) once per entry into Needs Input. A card the
+board cache drops for a while and adds back has not left. A card leaves only on proof:
+  - the snapshot shows it in another column (elsewhere),
+  - a close webhook for it (closed(), called by boardcache.apply_event: the cache drops a
+    closed card, so the snapshot never shows it closed; Codex on PR #363),
+  - or it is absent from Needs Input for PRUNE_AFTER seconds (new_cards) or GONE_KEEP (route).
+new_cards keeps its seen set in its own file (SEEN_FILE next to the watch state), keyed by
+owner/repo#number, with the entry time ('since') and the last time seen ('at'). The read,
+the pings and the write run under one lock, and a card is marked seen only after its ping
+went out. A close event older than the card's entry is ignored (out of order).
 """
 import contextlib
 import fcntl
 import json
 import os
+import threading
 import time
+from pathlib import Path
 
 REPO = 'tangentcode/platform'
+SEEN_FILE = 'needs-input-seen.json'
+PRUNE_AFTER = float(os.environ.get('SWARM_NEEDS_INPUT_PRUNE', str(14 * 86400)))
 
 
-def new_cards(st, numbers, ping, titles=None, first_run_quiet=True, now=time.time):
-    """Ping (alerts.alert) for each card new in Needs Input (numbers: the PRs and issues there now).
-    The first look only records them. Returns the numbers pinged."""
-    numbers = sorted(set(numbers))
-    if 'needs_input_seen' not in st.data and first_run_quiet:
-        st.data['needs_input_seen'] = numbers
+def key(n, repo=REPO):
+    return f"{repo}#{int(n)}"
+
+
+def _path(st):
+    p = getattr(st, 'path', None)
+    return Path(p).with_name(SEEN_FILE) if p else None
+
+
+def seen_path():
+    """The seen set file of the watcher state (read at call time: tests move STATE)."""
+    from . import alerts
+    return Path(alerts.STATE).with_name(SEEN_FILE)
+
+
+@contextlib.contextmanager
+def _locked(path):
+    if path is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def _entry(v, t):
+    """One seen entry {'since', 'at'}; an older file kept only a number (the last time seen)."""
+    if isinstance(v, dict):
+        return {'since': float(v.get('since') or v.get('at') or t), 'at': float(v.get('at') or t)}
+    return {'since': float(v or t), 'at': float(v or t)}
+
+
+def _legacy(st, t):
+    """The seen set of the old format (a list of platform numbers in the watch state), or None."""
+    old = st.data.get('needs_input_seen')
+    if old is None:
+        return None
+    return {key(n): {'since': t, 'at': t} for n in old if str(n).isdigit()}
+
+
+def _read(path):
+    """The seen file as a dict, None when it is missing, {} when it is unreadable."""
+    try:
+        seen = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+    return seen if isinstance(seen, dict) else {}
+
+
+def _load(st, path, t):
+    """{key: {'since', 'at'}}, or None on the first look."""
+    if path is None:
+        seen = st.data.get('needs_input_seen_v2')
+    else:
+        seen = _read(path)
+    if seen is None or (not seen and path is not None and st.data.get('needs_input_seen')):
+        seen = _legacy(st, t)
+    if seen is None:
+        return None
+    return {k: _entry(v, t) for k, v in seen.items()}
+
+
+def _write(path, seen):
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    tmp.write_text(json.dumps(seen, indent=1, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def _save(st, path, seen):
+    if path is None:
+        st.data['needs_input_seen_v2'] = seen
         st.save()
-        return []
-    seen = set(st.data.get('needs_input_seen') or [])
+        return
+    _write(path, seen)
+
+
+def new_cards(st, numbers, ping, titles=None, first_run_quiet=True, now=time.time, elsewhere=()):
+    """Ping (alerts.alert) for each card new in Needs Input (numbers: the platform PRs and
+    issues there now; elsewhere: those the snapshot shows in another column).
+    The first look only records them. Returns the numbers pinged."""
+    numbers = sorted({int(n) for n in numbers})
+    gone = {key(n) for n in elsewhere} - {key(n) for n in numbers}
+    path = _path(st)
     out = []
-    t = now()
-    for n in numbers:
-        if n in seen:
-            continue
-        title = (titles or {}).get(n, '')
-        ping(f"Needs Input: #{n} {title} https://github.com/{REPO}/issues/{n}".replace('  ', ' '),
-             key=f"needs-input-card:{n}:{int(t)}", pr=n, st=st)
-        out.append(n)
-    st.data['needs_input_seen'] = numbers
-    st.save()
+    with _locked(path):
+        t = now()
+        seen = _load(st, path, t)
+        if seen is None:
+            seen = {}
+            if first_run_quiet:
+                _save(st, path, {key(n): {'since': t, 'at': t} for n in numbers})
+                return []
+        for k in list(seen):
+            if k in gone or t - seen[k]['at'] > PRUNE_AFTER:
+                del seen[k]
+        try:
+            for n in numbers:
+                k = key(n)
+                if k not in seen:
+                    title = (titles or {}).get(n, '')
+                    ping(f"Needs Input: #{n} {title} https://github.com/{REPO}/issues/{n}".replace('  ', ' '),
+                         key=f"needs-input-card:{n}:{int(t)}", pr=n, st=st)
+                    out.append(n)
+                    seen[k] = {'since': t, 'at': t}
+                else:
+                    seen[k]['at'] = t
+        finally:
+            _save(st, path, seen)
     return out
+
+
+def closed(repo, n, at=None, path=None, rpath=None, now=time.time):
+    """A close webhook for repo#n (boardcache.apply_event): the card left Needs Input. Drops it
+    from the seen set and marks its routing entry gone, so a reopen into Needs Input is a new
+    entry. at: the close time (epoch); a close older than the card's entry is a late delivery
+    and is ignored. Never raises. Returns True when something was dropped."""
+    try:
+        k, t = key(n, repo), now()
+        at = t if at is None else float(at)
+        hit = False
+        path = path or seen_path()
+        with _locked(path):
+            seen = _read(path)
+            if seen and k in seen and _entry(seen[k], t)['since'] <= at:
+                del seen[k]
+                _write(path, seen)
+                hit = True
+        with _route_state(rpath or route_path()) as box:
+            e = (box['data'] or {}).get(k)
+            if e and not e.get('gone') and float(e.get('since') or 0) <= at:
+                box['data'][k] = {'gone': t, 'last_qid': e.get('qid') or e.get('prev_qid')}
+                hit = True
+        return hit
+    except Exception:
+        return False
 
 
 # -- tangentswarm #187: route the question to the owner bot, then escalate -------------------
@@ -152,11 +287,14 @@ def _route_state(path):
 
 
 def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_quiet=True, owner_of=None,
-          path=None):
+          path=None, elsewhere=None):
     """One pass over repo's Needs Input cards ({n: title}). read(n): read_question for card n.
     post(payload, bot): the owner bot POST (False when it failed). escalate(text, key=, pr=,
     st=): the alert for Michal (alerts.alert). st: the watcher state (once-keys). The whole
-    pass holds the routing state lock. Returns the lines to log."""
+    pass holds the routing state lock. Returns the lines to log.
+    elsewhere: the numbers the snapshot shows in another column (tangentswarm #362). When it is
+    given, only those have left; a card absent from both (a cache gap) keeps its entry, and
+    is dropped after GONE_KEEP absent. None: every absent card has left."""
     from . import alerts
     post = post or alerts.bot_post
     owner_of = owner_of or owner
@@ -167,10 +305,15 @@ def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_q
         first = box['data'] is None
         track = box['data'] = dict(box['data'] or {})
         now_in = {f"{repo}#{n}" for n in cards}
+        left = None if elsewhere is None else {f"{repo}#{int(n)}" for n in elsewhere}
         for k, e in list(track.items()):
             if not k.startswith(repo + '#'):
                 continue
             if k not in now_in and not e.get('gone'):
+                if left is not None and k not in left:
+                    if t - float(e.get('seen') or e.get('since') or t) > GONE_KEEP:
+                        del track[k]  # absent too long: the cache will not bring it back
+                    continue          # a cache gap: it has not left (tangentswarm #362)
                 # it left Needs Input: keep only its last question, so a quick return waits for a new one
                 track[k] = {'gone': t, 'last_qid': e.get('qid') or e.get('prev_qid')}
             elif e.get('gone') and k not in now_in and t - e['gone'] > GONE_KEEP:
@@ -181,6 +324,7 @@ def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_q
             if e is None or e.get('gone'):
                 track[k] = {'since': t, 'quiet': bool(first and first_run_quiet),
                             'prev_qid': (e or {}).get('last_qid')}
+            track[k]['seen'] = t
         for n in sorted(cards):
             k = f"{repo}#{n}"
             e = track[k]
