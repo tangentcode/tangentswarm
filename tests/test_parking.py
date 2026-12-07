@@ -149,6 +149,16 @@ class FakeOps:
     def plain(self, raw):
         return raw
 
+    def history(self, pane):
+        self.captured = getattr(self, 'captured', 0) + 1
+        return self.hist if hasattr(self, 'hist') else '\x1b[32mscrollback\x1b[0m\n' + self.screen
+
+    def age(self, pid):
+        return getattr(self, 'started', 3600.0)
+
+    def footer_tasks(self, raw):
+        return '1 shell' if raw.endswith('1 shell') else ''
+
     def cursor_line(self, pane):
         if self.cursor is not None:
             return self.cursor
@@ -1008,3 +1018,237 @@ def test_find_of_pr_picks_the_newest_row_by_instant(tmp_path):
     park_row(b, pane='%2', sid=SID2, branch='fix-x-v38', at='2026-12-07T19:30:00-05:00')
     got = parking.find_of_pr(repo=TS, branch='fix-x')
     assert got is not None and got['pane'] == '%2'
+
+
+# -- tangentswarm #367: idle workers are parked within seconds, and their last screen is kept ----------
+
+def test_every_park_saves_the_colored_screen_and_its_record_next_to_the_park_row(tmp_path):
+    from tangentswarm import brief
+    brief.BRIEF_DIR.mkdir(parents=True, exist_ok=True)
+    (brief.BRIEF_DIR / 'swarm-73-fix-x.md').write_text('# tangentswarm PR #73 / tangentswarm issue #367: x\n')
+    wt = worktree(tmp_path)
+    ops = FakeOps(cwd=wt)
+    ok, note = parking.park('%55', repo=TS, pr=73, why='idle', ops=ops, settle=0, lock=open_lock)
+    assert ok, note
+    rec = parking.find(pane='%55')
+    assert rec['ticket'] == '367' and rec['screen'].endswith('.ansi')
+    screen = parking.SCREENS / rec['screen'].rsplit('/', 1)[1]
+    assert screen.read_text() == '\x1b[32mscrollback\x1b[0m\n' + BLANK      # colors and scrollback kept
+    meta = parking.read_meta(screen.with_suffix('.meta'))
+    assert meta['session'] == SID and meta['window'] == 'swarm-73-fix-x' and meta['ticket'] == '367'
+    assert meta['pr'] == '73' and meta['repo'] == TS and meta['worktree'] == wt and meta['pane'] == '%55'
+    assert meta['resume'] == f'claude --resume {SID}'
+    assert meta['parked'] == rec['at'].replace(' UTC', '+00:00').replace(' ', 'T')  # ISO, as #368 reads it
+    assert screen.name.startswith('swarm-73-fix-x-') and ops.captured == 1
+
+
+def test_a_second_screen_in_the_same_second_never_overwrites_the_first(tmp_path):
+    rec = dict(window='w-1-x', session=SID, pane='%1', cwd='/w')
+    a = parking.save_screen('one', rec, at='2026-12-07 23:20:27 UTC')
+    b = parking.save_screen('two', rec, at='2026-12-07 23:20:27 UTC')
+    assert a != b and open(a).read() == 'one' and open(b).read() == 'two'
+    assert parking.read_meta(a[:-len('.ansi')] + '.meta')['parked'] == '2026-12-07T23:20:27+00:00'
+
+
+def test_a_park_that_cannot_save_the_screen_records_nothing_and_sends_no_exit(tmp_path):
+    ops = FakeOps(cwd=worktree(tmp_path))
+    ops.hist = ''                                                    # capture-pane failed
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert not ok and 'last screen was not saved' in note
+    assert ops.told == [] and parking.read_rows() == [] and parking.active() == {}
+
+
+def test_a_failed_exit_keeps_the_screen_but_not_the_parked_state(tmp_path):
+    ops = FakeOps(cwd=worktree(tmp_path), exits=False)
+    ok, _ = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert not ok and parking.active() == {}
+    assert [r['event'] for r in parking.read_rows()] == ['park', 'live']
+    assert parking.read_rows()[1]['screen'] == parking.read_rows()[0]['screen'] != ''
+
+
+def test_an_exit_that_stops_on_the_background_work_menu_parks_nothing_and_stops_nothing(tmp_path):
+    """#367 with #366: background work started between the idle check and the /exit, so the
+    /exit stopped on Claude's menu. This park sends no menu key (the #366 passes answer the
+    menu later, and only with watchers), and the session is recorded live again."""
+    ops = FakeOps(cwd=worktree(tmp_path))
+
+    def tell(pane, text):
+        ops.told.append((pane, text))
+        ops.screen = 'Background work is running\n1. Exit and stop tasks\n2. Move to background\n3. Stay'
+    ops.tell = tell
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert not ok and 'still runs' in note
+    assert not any(c[0] == 'send-keys' for c in ops.calls)          # no '1', no Enter: nothing stopped
+    assert parking.active() == {} and parking.read_rows()[-1]['event'] == 'live'
+    assert parking.read_rows()[-1]['screen']                         # the screen was saved first
+
+
+def test_a_claude_with_a_listed_background_task_is_never_parked(tmp_path):
+    ops = FakeOps(cwd=worktree(tmp_path), screen=BLANK + '\n1 shell')
+    ops.blank = lambda raw: raw.startswith(BLANK)
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert not ok and 'background tasks still listed' in note and ops.told == [] and parking.read_rows() == []
+
+
+def test_the_exit_menu_park_of_366_saves_the_screen_first_too(tmp_path):
+    ops = FakeOps(cwd=worktree(tmp_path), screen='Background work is running\n1. Exit and stop tasks\n3. Stay')
+    tmux = ops.tmux
+
+    def keys(*args):
+        if args[0] == 'send-keys':
+            ops.gone = True
+        return tmux(*args)
+    ops.tmux = keys
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert ok, note
+    rec = parking.read_rows()[0]
+    assert rec['event'] == 'park' and rec['screen'] and ops.captured == 1
+    i_key = next(i for i, c in enumerate(ops.calls) if c[0] == 'send-keys')
+    assert i_key >= 0 and parking.read_meta(rec['screen'][:-len('.ansi')] + '.meta')['session'] == SID
+
+
+def fast_ops(tmp_path, monkeypatch, name='tangentswarm.fix-x', activity=0):
+    monkeypatch.setattr(slots, 'WORKTREE_PARENT', tmp_path / 'ver')
+    return IdleOps([('agents', 'swarm-73-fix-x', '%55', activity)], cwd=worktree(tmp_path, name))
+
+
+def test_the_fast_pass_parks_an_idle_worker_within_seconds(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    ops = fast_ops(tmp_path, monkeypatch, activity=now)        # it just went quiet
+    parked = []
+
+    def park_fn(pane, **kw):
+        parked.append((pane, kw.get('settle'), kw.get('why')))
+        return True, f'{pane} parked'
+    run = dict(ops=ops, out=lambda s: None, sample=0, hz=100, excludes=[], park_fn=park_fn)
+    assert parking.fast_pass(now=now, **run) == []                    # first sight: not quiet yet
+    assert parking.fast_pass(now=now + parking.FAST_EVERY, **run) == []
+    assert parking.fast_pass(now=now + parking.FAST_IDLE, **run) == ['%55']
+    assert parking.FAST_IDLE + parking.FAST_EVERY + parking.FAST_SAMPLE + parking.FAST_SETTLE < 30
+    assert parked == [('%55', parking.FAST_SETTLE, f'idle {parking.FAST_IDLE}s at its prompt (fast pass)')]
+
+
+@pytest.mark.parametrize('change, why', [
+    (dict(screen='* Working (esc to interrupt)'), 'esc to interrupt'),
+    (dict(table={4100: dict(ppid=1, comm='claude', cmd='claude', ticks=0),
+                 4200: dict(ppid=4100, comm='bash', cmd='bash -c pytest', ticks=0)}), 'child process'),
+    (dict(screen=BLANK + '\n1 shell'), 'background tasks'),
+    (dict(started=20.0), 'started less than'),
+])
+def test_the_fast_pass_never_parks_a_working_or_starting_worker(tmp_path, monkeypatch, change, why):
+    now = 1_800_000_000
+    ops = fast_ops(tmp_path, monkeypatch, activity=now - 3600)
+    for k, v in change.items():
+        setattr(ops, k, v)
+    ops.blank = lambda raw: raw.startswith(BLANK)
+    out = []
+    assert parking.fast_pass(now=now, ops=ops, out=out.append, sample=0, hz=100, excludes=[], verbose=True,
+                             park_fn=lambda *a, **k: 1 / 0) == []
+    assert any(why in line for line in out), out
+
+
+def test_the_fast_pass_keeps_a_claude_whose_screen_changes(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    ops = fast_ops(tmp_path, monkeypatch, activity=now)
+    run = dict(ops=ops, out=lambda s: None, sample=0, hz=100, excludes=[], park_fn=lambda *a, **k: 1 / 0)
+    for i in range(6):                                                # new output every pass
+        ops.screen = BLANK if i % 2 else BLANK + ' '
+        ops.blank = lambda raw: raw.strip() == BLANK
+        assert parking.fast_pass(now=now + i * parking.FAST_EVERY, **run) == []
+
+
+def test_the_fast_pass_leaves_claudes_outside_worker_worktrees_to_the_backup(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    ops = fast_ops(tmp_path, monkeypatch, name='notes', activity=now - 3600)   # ~/ver/notes: not a worker
+    assert parking.fast_pass(now=now, ops=ops, out=lambda s: None, sample=0, hz=100, excludes=[],
+                             park_fn=lambda *a, **k: 1 / 0) == []
+    assert parking.idle_pass(ops=ops, now=now, out=lambda s: None, sample=0, hz=100, excludes=[], dry=True,
+                             park_fn=lambda *a, **k: 1 / 0) == []          # the backup still sees it
+
+
+def test_the_fast_pass_logs_only_parks_unless_verbose(tmp_path, monkeypatch):
+    now = 1_800_000_000
+    ops = fast_ops(tmp_path, monkeypatch, activity=now)
+    out = []
+    parking.fast_pass(now=now, ops=ops, out=out.append, sample=0, hz=100, excludes=[], park_fn=lambda *a, **k: 1 / 0)
+    assert out == []                                                  # every 5 s: no 'keep' flood
+
+
+def test_swarm_promoted_runs_the_fast_pass_every_few_seconds_one_at_a_time(monkeypatch):
+    from tangentswarm import promoted
+    monkeypatch.setattr(parking, 'FAST', True)
+    calls = []
+    d = promoted.Promoter.__new__(promoted.Promoter)
+    d.park_idle_workers(now=1000, run=lambda out: calls.append(1), thread=False)
+    d.park_idle_workers(now=1000 + parking.FAST_EVERY / 2, run=lambda out: calls.append(1), thread=False)
+    d.park_idle_workers(now=1000 + parking.FAST_EVERY, run=lambda out: calls.append(1), thread=False)
+    assert calls == [1, 1]
+    monkeypatch.setattr(parking, 'FAST', False)                       # SWARM_PARK_FAST=0 turns it off
+    d.park_idle_workers(now=5000, run=lambda out: calls.append(1), thread=False)
+    assert calls == [1, 1]
+
+
+def test_the_other_close_paths_save_the_screen_first_and_refuse_without_it(tmp_path, monkeypatch):
+    """exit_idle (needs input, the merge cleanup) and slots._park close workers too: each keeps
+    the last screen, and a failed capture sends no /exit (the whole class, #367)."""
+    from tangentswarm import agent_report as R
+
+    class Host:
+        alive, told = True, []
+
+        def agent(self, pane):
+            return 'claude', 4242
+
+        def screen(self, pane):
+            return BLANK, True
+
+        def tell(self, pane, text):
+            self.told.append(text)
+            self.alive = False
+
+        def pid_alive(self, pid):
+            return self.alive
+    host = Host()
+    monkeypatch.setattr(slots, 'parking', lambda: object())
+    monkeypatch.setattr(slots, 'make_host', lambda sp: host)
+    c = dict(pane='%5', session=SID, cwd='/w', window='swarm-9-x', pr=9)
+    assert R.exit_idle(dict(c), print, wait=1, sleep=lambda s: None, history=lambda pane: '') is not None
+    assert host.told == [] and not list(parking.SCREENS.glob('*.ansi')) if parking.SCREENS.exists() else True
+    assert R.exit_idle(dict(c), print, wait=1, sleep=lambda s: None) is None
+    assert host.told == ['/exit']
+    meta = parking.read_meta(next(parking.SCREENS.glob('*.meta')))
+    assert meta['session'] == SID and meta['window'] == 'swarm-9-x' and meta['pr'] == '9'
+
+
+def test_the_strict_park_saves_the_screen_and_refuses_without_it(tmp_path, monkeypatch):
+    import contextlib
+    parked = []
+
+    class SP:
+        class Refused(Exception):
+            pass
+        SESSION = 'agents'
+
+        @staticmethod
+        def flocked(name, timeout=0):
+            return contextlib.nullcontext(True)
+
+        @staticmethod
+        def park_one(h, p, log):
+            parked.append(p['pane'])
+
+    class Host:
+        def panes(self):
+            return [dict(pane='%5', window='mn-12-feat')]
+
+        def screen(self, pane):
+            return BLANK, True
+    monkeypatch.setattr(slots, 'parking', lambda: SP)
+    monkeypatch.setattr(slots, 'make_host', lambda sp: Host())
+    monkeypatch.setattr(parking, 'capture_pane', lambda pane: '')
+    why = slots._park(dict(pane='%5', session=SID, cwd='/w'), print)
+    assert why and 'last screen was not saved' in why and parked == []
+    monkeypatch.setattr(parking, 'capture_pane', lambda pane: 'the screen\n')
+    assert slots._park(dict(pane='%5', session=SID, cwd='/w'), print) is None and parked == ['%5']
+    meta = parking.read_meta(next(parking.SCREENS.glob('*.meta')))
+    assert meta['window'] == 'mn-12-feat' and meta['session'] == SID

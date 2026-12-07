@@ -149,6 +149,12 @@ def isolated_state(tmp_path, monkeypatch):
     from tangentswarm import exitmenu  # tangentswarm #366: the sanity check never reads a real tmux
     monkeypatch.setattr(exitmenu, 'on_menu_panes', lambda ops=None: [])
     monkeypatch.setattr(parking, 'still_wanted', lambda repo, n: None)  # Codex on PR #392: no GitHub read
+    monkeypatch.setattr(parking, 'SCREENS', tmp_path / 'park-screens')  # tangentswarm #367
+    monkeypatch.setattr(parking, 'FAST_STATE', tmp_path / 'park-fast.json')
+    monkeypatch.setattr(parking, 'FAST', False)  # never a real tmux pass from a daemon test
+    monkeypatch.setattr(parking, 'capture_pane', lambda pane: f'last screen of {pane}\n')  # no real tmux
+    from tangentswarm import brief  # parking.ticket_of reads the briefs: never the real ones
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
     from tangentswarm import moves
     monkeypatch.setattr(moves, 'LOG', tmp_path / 'moves.log')
     monkeypatch.setattr(moves, 'SEEN', tmp_path / 'ready-seen.json')

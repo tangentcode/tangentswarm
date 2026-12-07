@@ -536,7 +536,7 @@ def rest_pr_branch(h, sleep=time.sleep):
 
 def _park(c, out):
     """/exit the Claude in pane c['pane'] through swarm_parking.park_one. Sets c['window'].
-    Returns None when parked, else why not."""
+    Its last screen is saved first (parking.save_for). Returns None when parked, else why not."""
     sp = parking()
     host = make_host(sp)
     with sp.flocked('park.lock', timeout=120) as got:
@@ -557,6 +557,11 @@ def _park(c, out):
         bg = still_running(screen)
         if bg:
             return bg
+        from . import parking as parking_mod  # tangentswarm #367: the last screen first; no screen, no park
+        saved, bad = parking_mod.save_for(c, note='parked (swarm_parking.park_one)')
+        if bad:
+            return f"pane {c['pane']}: {bad}; not parked"
+        out(f"park: pane {c['pane']}: last screen saved in {saved}")
         try:
             sp.park_one(host, p, log=lambda s: out('park: ' + s))
         except sp.Refused as e:

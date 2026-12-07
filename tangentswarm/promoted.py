@@ -486,6 +486,7 @@ class Promoter:
         self.p6_pull()
         self.retry_prestaging()
         self.retry_wakes()
+        self.park_idle_workers()
         self.poll_cursor()
         self.cleanup_pass()
         # tangentswarm #31: GitHub events instead of the mn-workflow timer and the Codex poll
@@ -679,6 +680,31 @@ class Promoter:
             return run()
         self.wake_thread = threading.Thread(target=run, name='held-wakes', daemon=True)
         self.wake_thread.start()
+
+    def park_idle_workers(self, now=None, run=None, thread=True):
+        """tangentswarm #367: every parking.FAST_EVERY s, the fast park pass (an idle worker
+        Claude is parked within seconds, its last screen saved), in a thread of its own (a park
+        waits for /exit). One pass at a time. Never raises."""
+        from . import parking
+        if not parking.FAST:
+            return
+        now = time.time() if now is None else now
+        if now - getattr(self, 'fast_park_at', 0.0) < parking.FAST_EVERY:
+            return
+        t = getattr(self, 'fast_park_thread', None)
+        if t and t.is_alive():
+            return
+        self.fast_park_at = now
+
+        def go():
+            try:
+                (run or parking.fast_pass)(out=lambda line: say(f"park: {line}"))
+            except Exception as e:
+                say(f"park: fast pass: {type(e).__name__}: {e}")
+        if not thread:
+            return go()
+        self.fast_park_thread = threading.Thread(target=go, name='fast-park', daemon=True)
+        self.fast_park_thread.start()
 
     def poll_cursor(self, now=None, poll=None, thread=True):
         """Every cursor_workers.POLL_EVERY s: read the status of the live Cursor cloud
