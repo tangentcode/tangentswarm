@@ -464,6 +464,7 @@ class Promoter:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
         self.retry_prestaging()
+        self.retry_wakes()
         self.poll_cursor()
         self.cleanup_pass()
         # tangentswarm #31: GitHub events instead of the mn-workflow timer and the Codex poll
@@ -523,6 +524,31 @@ class Promoter:
         if note:
             say(note)
         return note
+
+    def retry_wakes(self, now=None, retry=None, thread=True):
+        """Every parking.RETRY_EVERY s: the held wakes (tangentswarm #219, Codex on PR #262: a
+        resume that the Claude cap or the slice memory held), in a thread of their own (a
+        resume waits for its prompt). One pass at a time. Never raises."""
+        from . import parking
+        now = time.time() if now is None else now
+        if now - getattr(self, 'wake_retry_at', 0.0) < parking.RETRY_EVERY:
+            return
+        t = getattr(self, 'wake_thread', None)
+        if t and t.is_alive():
+            return
+        self.wake_retry_at = now
+        if not parking.pending():
+            return
+
+        def run():
+            try:
+                (retry or parking.retry_held)(out=lambda line: say(f"park: {line}"))
+            except Exception as e:
+                say(f"park: held wakes: {type(e).__name__}: {e}")
+        if not thread:
+            return run()
+        self.wake_thread = threading.Thread(target=run, name='held-wakes', daemon=True)
+        self.wake_thread.start()
 
     def poll_cursor(self, now=None, poll=None, thread=True):
         """Every cursor_workers.POLL_EVERY s: read the status of the live Cursor cloud

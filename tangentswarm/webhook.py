@@ -35,6 +35,10 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            Progress): relay his comments since the head to the worker. Any move out of
            Human Review first wakes swarm-promoted and queues the cascade (tangentswarm #136).
            A reject relays only the comments posted before the move (tangentswarm #210)
+  park / unpark   a Project 6 card that leaves In Progress (any mover) parks its worker
+           session; one that goes back to In Progress resumes it first (tangentswarm #219,
+           methodology workflow.md "Park a worker session"). Both are the spool op 'park'
+           (tangentswarm.parking); a relay of the same move resumes the worker before it sends
   sendback a Ready -> In Progress move (tangentswarm #210): the board owner bot sent the PR
            back. It comments first, then moves; the comments since the head and before the
            move go to the worker. A move with no such comment is the swarm's own (it relays
@@ -435,7 +439,35 @@ def tip_pr(branch, base, sha, premerge, pulls):
 
 
 def project_move(p):
-    """projects_v2_item: Michal's Status moves on Project 4."""
+    """projects_v2_item: the Status moves. tangentswarm #219 (methodology workflow.md, "Park a
+    worker session"): on a Project 6 board, a card that leaves In Progress parks its worker
+    session ('park'), whoever moved it, and a card that goes back to In Progress resumes it
+    first ('unpark'). Project 4 keeps its own park step (slots.park_ready in the cascade)."""
+    acts = _project_move(p)
+    item = p.get('projects_v2_item') or {}
+    ch = ((p.get('changes') or {}).get('field_value') or {})
+    b = board.for_project(item.get('project_node_id'))
+    if p.get('action') != 'edited' or not ch or b is None or b is board.DEFAULT or \
+            (ch.get('field_node_id') and ch.get('field_node_id') != b.status_field):
+        return acts
+    frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
+    to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
+    node = item.get('content_node_id')
+    if frm == to or not node:
+        return acts
+    if frm == board.IN_PROGRESS:
+        park = Action('park', 0, f"card left In Progress for {to}: park its worker session",
+                      dict(node=node, board=b.number, to=to))
+    elif to == board.IN_PROGRESS:
+        park = Action('unpark', 0, f"card moved {frm} -> In Progress: resume its worker session",
+                      dict(node=node, board=b.number))
+    else:
+        return acts
+    rest = [a for a in acts if a.kind != 'skip']
+    return [park] + rest
+
+
+def _project_move(p):
     item = p.get('projects_v2_item') or {}
     ch = ((p.get('changes') or {}).get('field_value') or {})
     if p.get('action') != 'edited' or not ch:
@@ -517,8 +549,10 @@ class Executor:
     """Runs actions with the swarm's tools. Every tool is injectable for tests."""
 
     def __init__(self, g=None, dry=False, sh=None, enqueue=None, cascade=None, give=None, wake_post=None,
-                 signal_promoted=None, p6merge=None, deploy_start=None, check_runs=None, merge_cleanup=None):
+                 signal_promoted=None, p6merge=None, deploy_start=None, check_runs=None, merge_cleanup=None,
+                 park_queue=None):
         self._g, self.dry = g, dry
+        self.park_queue = park_queue  # tangentswarm #219: the spool submit of a park or a wake
         self.merge_cleanup = merge_cleanup
         self.check_runs = check_runs  # the CI read of a head (the Meth Lab fake, tangentswarm #115)
         self.p6merge = p6merge
@@ -974,6 +1008,31 @@ class Executor:
         if not ok:
             return self.wake(n, f"#{n} sent back from Ready; no worker could take it ({note})", key=f'sendback:{n}')
         self.note(f"#{n}: the owner bot's send-back relayed ({note})")
+
+    def do_park(self, a):
+        """tangentswarm #219: the card left In Progress: park its worker session (the spool op
+        'park' waits for the Claude to be idle, outside this thread)."""
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'PullRequest':
+            return self.note('park: not a PR of this board')
+        self.queue_park(n, 'park', f"its card moved to {a.args.get('to')}")
+
+    def do_unpark(self, a):
+        """tangentswarm #219: the card is back in In Progress: resume its parked worker session.
+        A relay of the same move (reject, answered, sendback) also resumes it before it sends."""
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'PullRequest':
+            return self.note('unpark: not a PR of this board')
+        self.queue_park(n, 'wake', 'its card is back in In Progress')
+
+    def queue_park(self, n, mode, why):
+        from . import parking, spool
+        if self.dry:
+            return self.note(f"would {mode} the worker session of {self.repo}#{n}")
+        parking.intend(self.repo, n, mode)  # first: a park that waits stops at a wake
+        (self.park_queue or spool.submit)('park', str(Path.home()), mode=mode, repo=self.repo, pr=n,
+                                          branch=self.head_branch(n), why=why)
+        self.note(f"{self.repo}#{n}: queued the {mode} of its worker session ({why})")
 
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])
