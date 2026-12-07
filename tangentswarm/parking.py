@@ -80,8 +80,6 @@ MCP_RE = re.compile(r'mcp', re.I)
 DIALOG_RE = re.compile(r'(do you want to|esc to cancel|enter to select|press enter to|\(y/n\)|\[y/n\]|'
                        r'allow once|always allow|trust the files|esc to interrupt|ctrl\+c to)', re.I)
 UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-HINT_WAIT = 3.0                                                 # s for the hint command to read back
-PROMPT_TAILS = ('$ ', '# ')                                     # as registry.PROMPT_TAILS
 TYPED_RE = re.compile(r'(?:^|[$#>] )claude --resume (' + UUID + r') *$')
 
 
@@ -448,6 +446,14 @@ class Ops:
     def cursor_line(self, pane):
         return logical_cursor_line(pane)
 
+    def idle_shell_problem(self, pane, cwd):
+        from . import registry, tmux
+        return registry.shell_problem(pane, cwd, tmux.run_checked)
+
+    def type_checked(self, pane, line):
+        from . import registry, tmux
+        registry.type_launch_line(pane, line, tmux.run_checked)
+
     def procs(self):
         from . import livestate
         return livestate.procs()
@@ -637,7 +643,7 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None):
             ops.sleep(1)
         shown = None
         if ops.show(pane, '#{pane_current_command}') in SHELLS:
-            shown = show_hint(ops, pane, sid)
+            shown = show_hint(ops, pane, root, sid)
     _event('park', pr=int(pr) if str(pr).isdigit() else None, repo=repo or None, actor=window,
            notes=[f"session {sid}; {why}".strip('; ')])
     from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
@@ -653,32 +659,24 @@ def hint_command(sid):
     return f" echo '# parked; to resume: {resume_line(sid)}'"
 
 
-def _input_empty(line):
-    """True when the cursor line is a bare bash prompt (capture-pane trims its last blank)."""
-    return line.rstrip().endswith(tuple(t.rstrip() for t in PROMPT_TAILS))
-
-
-def show_hint(ops, pane, sid, wait=HINT_WAIT):
+def show_hint(ops, pane, cwd, sid):
     """Print the resume hint in the pane's bash, and leave its input line empty (tangentswarm
-    #244: an unsent 'claude --resume' line made swarm-resume refuse the window). Types
-    hint_command only at a bare prompt, presses Enter only when the line reads back as exactly
-    that prompt plus the command, and else takes back only the keys it typed. Returns the note."""
-    before = ops.cursor_line(pane)
-    if not _input_empty(before):
-        return f"resume hint not printed: the input line is not empty ({before.strip()[-40:]!r})"
+    #244: an unsent 'claude --resume' line made swarm-resume refuse the window). Uses the same
+    checks as swarm-resume (Codex on PR #353: a suffix check took 'echo x #' for a prompt):
+    registry.shell_problem must pass (the exact recorded prompt, cursor at its end, nothing
+    below), and registry.type_launch_line presses Enter only when the line reads back as
+    exactly that prompt plus the command. When the read-back fails, only the keys it typed
+    are taken back. Returns the note."""
+    why = ops.idle_shell_problem(pane, cwd)
+    if why:
+        return f"resume hint not printed: not an idle shell ({why})"
     cmd = hint_command(sid)
-    ops.tmux('send-keys', '-t', pane, '-l', cmd)
-    end = ops.now() + wait
-    while True:
-        line = ops.cursor_line(pane).rstrip()
-        if line.endswith(cmd.strip()) and line[:-len(cmd.strip())].rstrip() == before.rstrip():
-            ops.tmux('send-keys', '-t', pane, 'Enter')
-            return f"'{resume_line(sid)}' printed at the bash prompt"
-        if ops.now() >= end:
-            break
-        ops.sleep(0.2)
-    ops.tmux('send-keys', '-t', pane, '-N', str(len(cmd)), 'BSpace')  # only the keys we typed
-    return f"resume hint not printed: the typed command did not read back ({line[-40:]!r})"
+    try:
+        ops.type_checked(pane, cmd)
+    except Exception as e:
+        ops.tmux('send-keys', '-t', pane, '-N', str(len(cmd)), 'BSpace')  # only the keys we typed
+        return f"resume hint not printed: {str(e)[:160]}"
+    return f"'{resume_line(sid)}' printed at the bash prompt"
 
 
 # -- wake ------------------------------------------------------------------------------------
