@@ -1458,6 +1458,31 @@ def test_a_failed_minbot_check_is_retried_by_the_next_cascade_when_the_pr_change
     assert A.load_failed() == {} and revives == []
 
 
+def test_checks_that_did_not_start_block_the_minbot_pass_tell_michal_once_and_retry(ar7, monkeypatch):
+    """tangentswarm #163: platform #614 sat in Auto Review with 24 startup_failure runs and
+    nobody told. The pass blocks, Michal is told once per head, and every cascade pass
+    checks again, so a re-run that starts moves the PR on."""
+    from tangentswarm import startupfail
+    stuck = [{'id': 101, 'workflow_id': 1, 'name': 'Linux rs tests', 'head_sha': H, 'conclusion': 'startup_failure',
+              'created_at': '2026-11-29T12:13:00Z', 'html_url': 'https://github.com/x/y/actions/runs/101'}]
+    runs, sent = {'now': stuck}, []
+    monkeypatch.setattr(startupfail, 'head_runs', lambda head, repo=None: runs['now'])
+    monkeypatch.setattr(startupfail, 'send_notice', lambda text, key, pr=None: sent.append(text) or (True, 'sent'))
+    d = codex_pr()
+    g = Gate(ar7, details={7: d})
+    out, calls = run(g)
+    assert g.moves == [] and calls == [] and len(sent) == 1
+    assert 'GitHub could not start the checks on this head' in out[-1]
+    assert A.load_failed()['7']['startup'] == H
+
+    c, out = cascade_ar(ar7, g)
+    c.auto_review(ar7)  # nothing changed on the PR, but the check runs again: no second notice
+    assert g.moves == [] and len(sent) == 1
+    runs['now'] = stuck + [dict(stuck[0], id=102, conclusion='success', created_at='2026-11-29T13:00:00Z')]
+    c.auto_review(ar7)
+    assert g.moves == [('I7', board.READY)] and A.load_failed() == {}
+
+
 def test_a_resolved_thread_or_a_new_head_makes_the_cascade_retry(ar7):
     d = codex_pr(threads=[head_thread(commit='b' * 40, tid='T1')])
     A.save_failed(7, A.minbot_state(d))

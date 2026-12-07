@@ -69,6 +69,16 @@ STATUS_RULE = ("Never write in the PR body where the PR stands: not whether it i
                "whether it is on staging, and not which commit a site serves. The board column shows that. "
                "The '## Steps to reproduce' section lists only the steps to reproduce the problem and see "
                "the fix, never whether it is deployed. The swarm removes such text and logs an incident.")
+# tangentswarm #307 (Michal 2026-12-07): workers ran their own Codex watchers, and the /exit after
+# their report stopped on Claude's 'Background work is running' menu. Every brief carries this.
+AFTER_REPORT_RULE = ("Do NOT start background tasks or polling loops (sleep loops, Monitor, watchers) to "
+                     "wait for a Codex review or CI: the swarm tells you when one comes in. Do NOT file "
+                     "tickets yourself while you wait. When your work is done, report done and exit "
+                     "cleanly: the swarm parks you and resumes you when there is something to act on. "
+                     "Absolute rule: nothing of yours may run after you report done or file your question. "
+                     "No background tasks, no polling loops, no watchers. Stop every one you started "
+                     "before you report, so you exit with zero background processes. Any runtime after "
+                     "the report is forbidden.")
 SERVED_RE = re.compile(r'^(web|api|app)/')
 
 _MD = re.compile(r'!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)')

@@ -453,8 +453,13 @@ STUCK = 'STUCK_WORKER:'  # give_worker's note for a stuck worker (tangentswarm #
 
 
 def no_worker(said):
-    """True when give_worker failed because the PR has no worktree or window to resume."""
+    """True when give_worker failed because the PR has no worktree or window to resume. A
+    rate-limit error is never "no worker" (tangentswarm #259): the PR may exist, so no worker
+    start is queued for it."""
     s = said or ''
+    from . import gqlmeter
+    if gqlmeter.is_rate_limit(s) or 'RateLimited' in s:
+        return False
     return any(w in s for w in ('no surviving worktree', 'not in the registry', 'is gone'))
 
 

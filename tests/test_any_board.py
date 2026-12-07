@@ -69,7 +69,8 @@ def test_the_example_config_keeps_project_6_on_its_windows_and_checks():
 
 def test_flow_repos_and_worker_worktrees_come_from_the_swarm_flow_boards(monkeypatch, b8):
     monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, B6, b8, manager_board()])
-    assert set(board.flow_repos()) == {'tangentcode/tangentswarm', 'tangentcode/methodology', TANCO, B4, TURYN}
+    assert set(board.flow_repos()) == {'tangentcode/tangentswarm', 'tangentcode/methodology', 'tangentcode/minbot',
+                                      TANCO, B4, TURYN}
     assert board.worktree_repo('b4.fix-x') == B4 and board.worktree_repo('turyn.y') == TURYN
     assert board.worktree_repo('implish.wip') is None  # a manager board's hand-made trees are not workers
     assert board.worktree_repo('b4.') is None and board.worktree_repo('platform.x') is None

@@ -88,6 +88,14 @@ class Client:
             body['model'] = model
         return self.call('POST', '/v0/agents', body)
 
+    def models(self):
+        """The model names a launch may ask for (GET /v0/models: {"models": [...]}). Raises
+        CursorError when the answer has no list: a guess here could launch on the paid default."""
+        names = self.call('GET', '/v0/models').get('models')
+        if not isinstance(names, list):
+            raise CursorError(f"GET /v0/models: no model list: {str(names)[:200]}")
+        return [str(m) for m in names if isinstance(m, str) and m.strip()]
+
     def status(self, agent):
         """{id, status (CREATING, RUNNING, FINISHED, ERROR, EXPIRED), summary, target, ...}"""
         return self.call('GET', f'/v0/agents/{agent}')

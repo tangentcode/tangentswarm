@@ -92,6 +92,27 @@ def test_another_patch_gets_a_codex_review():
     assert res['kind'] == 'ask' and calls[-1][-1] == CR.ASK and rows(CR.CARRY) == []
 
 
+def test_a_carry_at_the_round_limit_is_still_a_carry_and_not_a_needs_input():
+    # tangentswarm #183: a carry is not a round, so the limit does not stop it
+    for k in range(CR.LIMIT - 1):
+        CR.log_round(7, f'{k:040x}', 'test')
+    CR.log_round(7, A, 'test')
+    sent = []
+    res, calls, _ = ask(pr(comments=[receipt(A)]), route=lambda *a, **k: sent.append(a) or True)
+    assert res['kind'] == 'carry' and len(calls) == 1 and calls[0][-1] != CR.ASK and sent == []
+    assert CR.round_count(7) == CR.LIMIT
+
+
+def test_another_patch_at_the_round_limit_goes_to_needs_input_and_never_asks():
+    for k in range(CR.LIMIT - 1):
+        CR.log_round(7, f'{k:040x}', 'test')
+    CR.log_round(7, A, 'test')
+    sent = []
+    res, calls, _ = ask(pr(comments=[receipt(A)]), table={A: 'P1', B: 'P2'},
+                        route=lambda *a, **k: sent.append(a) or True)
+    assert res['kind'] == 'limit' and calls == [] and len(sent) == 1 and rows(CR.CARRY) == []
+
+
 def test_findings_on_the_last_head_get_a_review_and_no_patch_read():
     CR.log_round(7, A, 'test')
     res, calls, of = ask(pr(comments=[summary(A, findings=True)]))

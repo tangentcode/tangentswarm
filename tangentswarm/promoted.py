@@ -49,6 +49,10 @@ it retries every RETRY seconds) and:
   (deploy_watch): a change with pulls in flight queues the cascade at once, and a ptw deploy
   that ended behind origin work is started again (tangentswarm.stagingdeploy).
 
+  tangentswarm #282: the Project 6 Backlog pull (p6merge.backlog_pull) also runs here, not only
+  after a merge: when a park or a Needs Input exit asked for it (p6merge.request_pull), when
+  the live Project 6 worker count fell (checked every 15 s), and every p6merge.PULL_EVERY s.
+
     swarm-promoted                  run the daemon
     swarm-promoted --once [--dry-run]   one check (and promotion) and exit
 """
@@ -464,6 +468,8 @@ class Promoter:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
         self.retry_ready_wakes()
+        self.retry_p6held()
+        self.p6_pull()
         self.retry_prestaging()
         self.retry_wakes()
         self.poll_cursor()
@@ -523,6 +529,83 @@ class Promoter:
                 say(f"ready wake: {sent} kept wake(s) sent, {left} still kept")
         except Exception as e:
             say(f"ready wake retry: {type(e).__name__}: {e}")
+    def retry_p6held(self, now=None, retry=None, every=60):
+        """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker
+        cap held (p6launch.retry_held), while a slot is free. Never raises."""
+        from . import p6launch
+        now = time.time() if now is None else now
+        if now - getattr(self, 'p6_held_at', 0.0) < every:
+            return
+        self.p6_held_at = now
+        try:
+            if retry is None and not p6launch.held():
+                return
+            if retry is None:  # tangentswarm #311: the labels are read again just before the order is used
+                p6launch.retry_held(out=lambda line: say(f"p6launch: {line}"), fresh=p6launch.read_pick)
+            else:
+                retry(out=lambda line: say(f"p6launch: {line}"))
+        except Exception as e:
+            say(f"p6launch held: {type(e).__name__}: {e}")
+
+    def p6_pull(self, now=None, pull=None, live=None, thread=True, live_every=15):
+        """tangentswarm #282: the Project 6 Backlog pull outside a merge, in a thread of its own
+        (the Backlog read is a GitHub call). It runs when a pull was asked for (a park or a
+        Needs Input exit: p6merge.request_pull), when the live worker count fell since the
+        last look (every live_every s: a Claude that ended in any way), and every
+        p6merge.PULL_EVERY s. A pull that did not run or failed is owed, and the next look
+        runs it again. One pass at a time. Never raises."""
+        from . import p6merge
+        now = time.time() if now is None else now
+        due = p6merge.pull_due_path().exists() and now - getattr(self, 'p6_pull_at', 0.0) >= live_every
+        if not due and now - getattr(self, 'p6_live_at', 0.0) < live_every:
+            return  # a request right after a pull waits for the next look: no retry storm
+        busy = getattr(self, 'p6_pull_lock', None) or threading.Lock()
+        self.p6_pull_lock = busy
+        if not busy.acquire(blocking=False):
+            return
+        self.p6_live_at = now
+        count = live or (lambda: p6merge.live_workers(exclude=p6merge.finishing()))
+        run = pull or (lambda why: p6merge.pull_all(self.g['gql'], why=why, out=lambda l: say(f"p6 pull: {l}"),
+                                                    live=count))
+
+        def go():
+            claimed, ok = None, False
+            try:
+                claimed = p6merge.claim_pull()
+                try:
+                    n = count()
+                except Exception as e:
+                    n = None
+                    say(f"p6 pull: cannot count the live workers ({type(e).__name__}: {str(e)[:120]})")
+                seen = getattr(self, 'p6_live_seen', None)
+                why = []
+                if claimed is not None:
+                    why.append('asked for (a park or worker exit)')
+                if n is not None and seen is not None and n < seen:
+                    why.append(f"live workers {seen} -> {n}")
+                if getattr(self, 'p6_pull_owed', False):
+                    why.append('owed by an earlier pass')
+                if now - getattr(self, 'p6_pull_at', 0.0) >= p6merge.PULL_EVERY:
+                    why.append('timed')
+                if n is not None:
+                    self.p6_live_seen = n
+                if not why:
+                    ok = True
+                    return
+                self.p6_pull_owed = True  # until a pull ran with no failure
+                self.p6_pull_at = now
+                ok = bool(run('; '.join(why)))
+                if ok:
+                    self.p6_pull_owed = False
+            except Exception as e:
+                say(f"p6 pull: {type(e).__name__}: {str(e)[:200]}")
+            finally:
+                p6merge.unclaim_pull(claimed, ok)
+                busy.release()
+        if thread:
+            threading.Thread(target=go, name='p6-pull', daemon=True).start()
+        else:
+            go()
 
     def retry_prestaging(self, now=None, every=60):
         """tangentswarm #209 (Codex on PR #229): a pre-staging run that was asked for but did

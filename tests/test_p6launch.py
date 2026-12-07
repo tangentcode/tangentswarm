@@ -231,7 +231,7 @@ class Fake:
     def __init__(self, raise_=None, notes=('ok',)):
         self.raise_, self.notes, self.made = raise_, list(notes), []
 
-    def __call__(self, repo, n, title):
+    def __call__(self, repo, n, title, **kw):
         self.made.append((repo, n, title))
         return self
 

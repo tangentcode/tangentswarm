@@ -20,7 +20,10 @@ The run, on the live checkout ($SWARM_FLOW_LIVE, default ~/ver/tangentswarm.flow
   3. Pass: the live checkout goes to the target (git checkout --detach), the four UNITS are
      restarted, and after SETTLE s each must be active and swarm-unit-check must pass.
   4. Either fails: the live checkout goes back to the previous sha, the UNITS are restarted
-     again and checked again, and one report names the failing sha.
+     again and checked again, and one report names the failing sha. When only the old
+     checkout's swarm-unit-check fails after the rollback, the target's own check is run on
+     the units too; when it passes, the rollback counts (tangentswarm #323: a check bug that
+     the target fixes must not report rollback-failed).
   5. Every run is one JSON line in LOG: time, sha, previous sha, test result, unit-check
      result, result.
 
@@ -106,6 +109,17 @@ def write_log(row, path=None):
         f.write(json.dumps(row) + '\n')
 
 
+SCRUB_PREFIXES = ('SWARM_', 'TANGENTSWARM_')
+
+
+def test_env(environ=None):
+    """tangentswarm #360: the environment for the deploy's test run. The live service settings
+    (SWARM_CURSOR_MODEL, SWARM_P6_LIVE_TARGET, the state paths ...) must not reach the suite, so
+    every SWARM_* and TANGENTSWARM_* variable is dropped. The rest (PATH, HOME ...) stays."""
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in environ.items() if not k.startswith(SCRUB_PREFIXES)}
+
+
 def run_cmd(argv, cwd=None, env=None, timeout=300):
     """(returncode, output tail). Never raises: a timeout or a missing program is rc 124/127."""
     try:
@@ -134,6 +148,7 @@ class Deploy:
         self.python = python or sys.executable
         self.scratch = Path(scratch) if scratch else state_dir() / 'deploy-test'
         self.notes = []
+        self.check_failed = False  # the last restart() failed only at swarm-unit-check
 
     def git(self, *args, timeout=300):
         return self._run(['git', '-C', self.live, *args], timeout=timeout)
@@ -164,7 +179,7 @@ class Deploy:
         if rc:
             return False, f"git worktree add failed: {out[-300:]}"
         try:
-            env = dict(os.environ, PYTHONPATH=str(tree), PYTHONDONTWRITEBYTECODE='1')
+            env = dict(test_env(), PYTHONPATH=str(tree), PYTHONDONTWRITEBYTECODE='1')
             rc, out = self._run([self.python, '-m', 'pytest', '-q', '-x', '-p', 'no:cacheprovider'],
                                 cwd=str(tree), env=env, timeout=TEST_TIMEOUT)
             return rc == 0, out
@@ -191,8 +206,26 @@ class Deploy:
         env = dict(os.environ, TANGENTSWARM_PYTHON=self.python, SWARM_FLOW_LIVE=self.live)
         rc, out = self._run([os.path.join(self.live, 'bin', 'swarm-unit-check')], env=env, timeout=120)
         if rc:
+            self.check_failed = True
             return False, f"swarm-unit-check failed (exit {rc}): {out[-600:]}"
         return True, 'units active, swarm-unit-check ok'
+
+    def target_check(self, target):
+        """(passed, output) of the unit check of target, on the units as they run now. After a
+        rollback the live checkout holds the old check again: a check bug that target fixes
+        (tangentswarm #323: an inactive transient unit) must not make the rollback fail."""
+        tree = self.scratch / f"{target[:12]}-check"
+        self.drop_tree(tree)
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        rc, out = self.git('worktree', 'add', '--detach', str(tree), target)
+        if rc:
+            return False, f"git worktree add failed: {out[-300:]}"
+        try:
+            env = dict(os.environ, PYTHONPATH=str(tree), PYTHONDONTWRITEBYTECODE='1', SWARM_FLOW_LIVE=self.live)
+            rc, out = self._run([self.python, '-m', 'tangentswarm.unitcheck'], cwd=str(tree), env=env, timeout=120)
+            return rc == 0, out
+        finally:
+            self.drop_tree(tree)
 
     def run(self):
         """The deploy. Returns the log row."""
@@ -257,7 +290,13 @@ class Deploy:
             row['result'] = 'rollback-failed'
             row['detail'] = f"{why}; git checkout {prev[:8]} failed: {out[-300:]}"
         else:
+            self.check_failed = False
             ok, back = self.restart()
+            if not ok and self.check_failed:
+                # only the old checkout's unit check failed: ask target's check (tangentswarm #323)
+                ok, out = self.target_check(target)
+                back = (f"{back}; the unit check of {target[:8]} passes" if ok
+                        else f"{back}; the unit check of {target[:8]} fails too: {out[-300:]}")
             row['rollback_check'] = 'pass' if ok else 'fail'
             row['result'] = 'rolled-back' if ok else 'rollback-failed'
             row['detail'] = f"{why}; after the rollback to {prev[:8]}: {back}"
@@ -304,6 +343,16 @@ def start(sha, pr=None, run=run_cmd, log=None):
             return f"a deploy of {sha[:8]} is already running"
         return f"the deploy of {sha[:8]} did not start: {out[-200:]}"
     return f"deploy of {sha[:8]} started (unit {UNIT_PREFIX}{sha[:12]}; log {log or log_path()})"
+
+
+def is_live(sha, run=run_cmd):
+    """True when the live HEAD already contains sha (tangentswarm #308: a replayed merge event
+    never starts a deploy of a sha that is live). A local git read: False when it cannot tell."""
+    live = live_path()
+    if not sha or len(sha) != 40 or not os.path.isdir(live):
+        return False
+    rc, _ = run(['git', '-C', live, 'merge-base', '--is-ancestor', sha, 'HEAD'], timeout=30)
+    return rc == 0
 
 
 def pass_check(run=run_cmd, begin=None, log=None):

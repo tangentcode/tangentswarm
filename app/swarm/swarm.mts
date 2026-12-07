@@ -21,8 +21,10 @@ app.setAttribute('bg', '#e8e8e8')
 app.innerHTML = '<gs-panel title="Detail" at="right" tag="swarm-detail-panel"></gs-panel>'
   + '<gs-panel title="Event log" at="right" tag="swarm-log-panel"></gs-panel>'
 document.body.append(app)
+const q = new URLSearchParams(location.search), want = q.get('board')
+const board = want && /^\d+$/.test(want) ? Number(want) : undefined   // else the first board of GET /api/swarms
 const [fs, picked] = await Promise.all([userFs(),
-  pickSource(new SwarmClient(), () => new FixtureSwarm(), new URLSearchParams(location.search).has('fixture'))])
+  pickSource(new SwarmClient(undefined, '/api', board), () => new FixtureSwarm(), q.has('fixture'))])
 const ctl = new SwarmController(app, picked.source, new SwarmStore(fs), picked.demo)
 await ctl.start()
 requestAnimationFrame(() => requestAnimationFrame(() =>

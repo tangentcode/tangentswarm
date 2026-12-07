@@ -106,6 +106,7 @@ NEXT = {
     'question': 'it waits for an answer from Michal',
     'draft': 'it is a draft; its worker must mark it ready',
     'head': 'its head moved; the re-check uses the new head',
+    'startup': 'Michal is told; the checks must be started again on GitHub',
 }
 
 

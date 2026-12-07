@@ -727,3 +727,18 @@ def test_a_board_flow_pr_without_a_matrix_test_is_refused_and_never_merged():
     assert [p['kind'] for p in w.posts] == ['exception'] and '#243' in w.posts[0]['reason']
     w.prs = [with_files(full(), 'tangentswarm/fill.py', 'tests/test_fill.py', 'tests/test_fill_matrix.py')]
     assert w.run()['merged'] is True and len(w.merges()) == 1  # a refusal records no merge, so the next pass can merge
+
+
+def test_an_issue_that_rest_shows_closed_is_not_closed_again():
+    """tangentswarm #259: the GraphQL snapshot said OPEN, but "Fixes" closed it on the merge."""
+    w = World([full()])
+    sh = w.sh
+
+    def rest(argv):
+        if argv[:2] == ['gh', 'api'] and argv[2].endswith('/issues/89'):
+            w.gh.append(argv)
+            return 'closed\n'
+        return sh(argv)
+    r = w.run(sh=rest)
+    assert r['merged'] is True and w.moves() == ['ITEM90', 'ITEM89']
+    assert not any(a[:3] == ['gh', 'issue', 'close'] for a in w.gh)

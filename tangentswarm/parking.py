@@ -638,6 +638,8 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None):
             ops.tmux('send-keys', '-t', pane, '-l', resume_line(sid))
     _event('park', pr=int(pr) if str(pr).isdigit() else None, repo=repo or None, actor=window,
            notes=[f"session {sid}; {why}".strip('; ')])
+    from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
+    p6merge.request_pull(f"{window} parked")
     return True, (f"{pane} ({window}) parked: session {sid} recorded; "
                   + (f"'{resume_line(sid)}' typed at the bash prompt" if typed else 'no bash prompt to type into'))
 
@@ -683,19 +685,34 @@ def admit(sp, host):
     return None
 
 
-def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=WAKE_LOCK_WAIT, admit_fn=None):
+@contextlib.contextmanager
+def p6_slot(rec, lock_wait=WAKE_LOCK_WAIT, cap_fn=None):
+    """tangentswarm #285: a resume of a Project 6 worker starts a live worker, so it takes the
+    worker cap lock (p6cap.slot) across the check and the resume, like a launch. Yields why it
+    is held, or None. A worktree of another repo yields None with no lock."""
+    from . import p6cap
+    if not p6cap.is_p6(rec.get('repo') or _repo_of(rec.get('cwd'))):
+        yield None
+        return
+    with p6cap.slot(timeout=lock_wait) as got:
+        yield (cap_fn or p6cap.full)() if got else "another worker start holds the Project 6 cap lock"
+
+
+def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=WAKE_LOCK_WAIT, admit_fn=None,
+         cap_fn=None):
     """Resume the parked Claude of pane and wait for its empty prompt. (ok, note): ok is True
     when Claude runs there now (it already ran, or it was resumed). Under the pane lock (hold):
     a park that is closing the Claude ends first (Codex on PR #262). A resume over the Claude
-    cap or the slice memory is held: the session stays parked."""
+    cap or the slice memory is held, and so is one over the Project 6 worker cap (p6cap,
+    tangentswarm #285): the session stays parked."""
     ops = ops or Ops()
     with hold(pane, timeout=lock_wait) as got:
         if not got:
             return False, f"{pane}: a park or another wake held the pane for {lock_wait}s"
-        return _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn)
+        return _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn)
 
 
-def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn):
+def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
     agent, _ = ops.agent(pane)
     if agent == 'claude':
         return True, f"{pane}: Claude runs"
@@ -719,15 +736,18 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn):
         held = (admit_fn or admit)(sp, host)
         if held:
             return False, f"{pane}: held: {held}; the session stays parked"
-        clear_typed(ops, pane, rec['session'])
-        why = host.shell_problem(pane, rec['cwd'])
-        if why:
-            return False, f"{pane}: not an idle shell in {rec['cwd']} ({why})"
-        argv, unit = sp.scoped_command(window, resume=False)
-        host.type_line(pane, sp.launch_line(argv + ['--resume', rec['session']]))
-        ok, why = sp.wait_ready(host, pane, unit)
-        if not ok:
-            return False, f"{pane}: resume failed: {why}"
+        with p6_slot(rec, lock_wait, cap_fn) as held:  # tangentswarm #285: the Project 6 worker cap
+            if held:
+                return False, f"{pane}: held: {held}; the session stays parked"
+            clear_typed(ops, pane, rec['session'])
+            why = host.shell_problem(pane, rec['cwd'])
+            if why:
+                return False, f"{pane}: not an idle shell in {rec['cwd']} ({why})"
+            argv, unit = sp.scoped_command(window, resume=False)
+            host.type_line(pane, sp.launch_line(argv + ['--resume', rec['session']]))
+            ok, why = sp.wait_ready(host, pane, unit)
+            if not ok:
+                return False, f"{pane}: resume failed: {why}"
         append('live', path=path, **_carry(rec, pane=pane, window=window, note='resumed'))
     _event('resume', pr=int(rec['pr']) if rec.get('pr', '').isdigit() else None, repo=rec.get('repo') or None,
            actor=window, notes=[f"session {rec['session']}"])

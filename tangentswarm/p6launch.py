@@ -31,13 +31,20 @@ is reused. A window that already runs an agent, or a worktree with a live Claude
 nothing. Memory admission (launches.admits) is checked first: when it holds, nothing is
 made and the issue stays in Backlog (Deferred). A failed or deferred launch that came from
 a pull is one MethBot exception (once per merge and issue), so a person can follow it.
+
+The worker cap (tangentswarm #285, p6cap): run() is the one launch function of every path
+(the Backlog pull, the idle sweep, swarmbot's and a person's direct launches). Under the cap
+lock (p6cap.slot), held across the check and the start, it counts the live Project 6
+workers. At the cap (p6cap.LIVE_TARGET), nothing is made: the launch is kept in the held
+queue (hold, AtCap), and swarm-promoted queues it again when a slot is free (retry_held).
+A held launch counts as in flight, so the pull does not pick its issue again.
 """
 import json
 import re
 import subprocess
 from pathlib import Path
 
-from . import board, workeragent
+from . import board, p6cap, workeragent
 
 # tangentswarm #220: the repos, window codes, checks and base branches come from each board's
 # [[boards]] entry in config.toml (board.Board). Any board that runs the swarm flow
@@ -45,7 +52,7 @@ from . import board, workeragent
 
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issueOrPullRequest(number:$n){
-   ...on Issue{state body labels(first:30){nodes{name}} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
+   ...on Issue{state body labels(first:30){nodes{name}} milestone{title dueOn} closedByPullRequestsReferences(first:20, includeClosedPrs:false){
      nodes{number state headRefName repository{nameWithOwner}}}
     projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
@@ -55,6 +62,10 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
 
 class Deferred(Exception):
     """Memory admission holds the start: nothing was made, and the issue stays in Backlog."""
+
+
+class AtCap(Exception):
+    """The worker cap is reached: nothing was made, and the launch is in the held queue."""
 
 
 class CrossRepo(RuntimeError):
@@ -79,6 +90,7 @@ SPEC_MAX = 20000  # characters of the issue text kept in the brief
 
 
 def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
+    from .gatechecks import AFTER_REPORT_RULE
     name = repo.split('/')[1]
     b = b or board.for_repo(repo) or board.DEFAULT
     base = b.base_for(repo)
@@ -94,7 +106,8 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
         f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass.\n"
         f"3. Commit and push. No force-push of shared history and never merge {base} into the branch: "
         f"rebase instead, which is fine before it is merged. Run `gh pr ready {pr} -R {repo}`, then "
-        "comment `@codex review` ONCE per head. Loop on Codex findings until it is clean. If Codex goes "
+        "comment `@codex review` ONCE per head, then end your turn: the swarm relays the Codex review to "
+        "you and resumes you. Loop on Codex findings until it is clean. If Codex goes "
         "past about 3 rounds without converging, call needs_input instead of continuing. Keep token use "
         "low: no polling loops. When you fix a finding, fix every place with the same bug and add a test "
         "where code is involved. Reply on and resolve each Codex review thread you address.\n"
@@ -106,7 +119,8 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
         "through the swarm MCP needs_input tool and stop.\n\n"
         "Rules: no deploys or restarts, and never kill a process you did not start. Do not edit the live "
         "services or ~/bin. Card moves are done from outside. Do not ask questions in the pane. Ask "
-        "questions only through the swarm MCP needs_input tool. Write plain, short sentences.\n"
+        "questions only through the swarm MCP needs_input tool. Write plain, short sentences.\n\n"
+        f"{AFTER_REPORT_RULE}\n"
         + matrix_part(repo, title, spec)
         + spec_section(spec))
 
@@ -200,7 +214,8 @@ class P6Launcher:
 
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
-                 check_agent=None, running=None, brief=None):
+                 check_agent=None, running=None, brief=None, after=None, cap=None, slot=None, held_at=None,
+                 hold=None):
         if not board.is_flow_repo(repo):
             raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
         twins = board.same_name(repo)
@@ -224,6 +239,10 @@ class P6Launcher:
         self._running = running  # pane -> the registered agent in its foreground, or None
         self.notes = []
         self.brief_file = Path(brief) if brief else None  # tangentswarm #250: the sweep's brief
+        self.after = after or {}  # the merge whose pull asked for this launch (kept when it is held)
+        self.held_at = held_at    # when the launch was first held (its place in the held queue)
+        self._cap, self._slot, self._hold = cap, slot, hold  # tangentswarm #285: the worker cap
+        self.pick = None  # the issue's pick fields (pick_fields), read at launch: its place in the held queue
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, **v):
@@ -525,9 +544,11 @@ class P6Launcher:
         with alerts.once_lock(f"p6launch:{self.repo}#{self.n}"):  # never two launches of one issue at once
             node = self.node(self.n)
             self.spec = node.get('body') or ''
+            self.pick = pick_fields(node)
             state, _, _ = self.issue_item(self.n, node)
             if state and state != 'OPEN':
                 self.note(f"{self.repo}#{self.n} is {state.lower()}: no launch")
+                drop_held(self.repo, self.n)  # a held launch of a closed issue never starts
                 return self.notes
             self.same_repo(node)
             self.pick_agent(node)
@@ -535,20 +556,38 @@ class P6Launcher:
             if not ok:
                 raise Deferred(f"memory or CPU admission holds the start ({why}); "
                                f"{self.repo}#{self.n} stays in Backlog")
-            branch = self.existing_branch(node) or self.pick_branch()
-            self.branch(branch)
-            pr = self.draft_pr(branch)
-            self.agent_label(pr)
-            self.fast_track(pr)
-            self.cards(pr)
-            path = self.brief(pr, branch)
-            wt = self.worktree(branch)
-            self.note(f"worktree {wt}")
-            self.start(pr, branch, wt, path)
+            # tangentswarm #285: the cap check and the start under one lock, so two launches
+            # (or a launch and a resume) cannot both see a free slot and both start
+            with (self._slot or p6cap.slot)() as got:
+                full = (self._cap or p6cap.full)() if got else "another worker start holds the cap lock"
+                if full:
+                    self.held(full)
+                self.make(node)
+            drop_held(self.repo, self.n)  # it ran: an older held record of it must not start it again
         return self.notes
 
+    def held(self, why):
+        """Keep this launch in the held queue and raise AtCap: nothing is made."""
+        (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
+                             if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
+                             at=self.held_at, pick=self.pick)
+        raise AtCap(f"the worker cap holds the start ({why}); {self.repo}#{self.n} is queued and "
+                    "starts when a slot is free")
 
-def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None):
+    def make(self, node):
+        branch = self.existing_branch(node) or self.pick_branch()
+        self.branch(branch)
+        pr = self.draft_pr(branch)
+        self.agent_label(pr)
+        self.fast_track(pr)
+        self.cards(pr)
+        path = self.brief(pr, branch)
+        wt = self.worktree(branch)
+        self.note(f"worktree {wt}")
+        self.start(pr, branch, wt, path)
+
+
+def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None):
     """Queue one launch for the swarm-promoted daemon (spool op 'p6launch'). after: the
     {repo, pr, head} of the merge whose pull asked for it. pr_repo: the repo the PR is asked
     for (default: the issue's; another one is refused). brief: the brief file the worker
@@ -558,15 +597,210 @@ def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None):
     extra = {'pr_repo': pr_repo} if pr_repo else {}
     if brief:
         extra['brief'] = str(brief)
+    if held_at:
+        extra['held_at'] = held_at
     res = (submit or spool.submit)('p6launch', str(Path.home()), repo=repo, issue=int(n), title=title or '',
                                    after=after or {}, **extra)
     return res.get('queued')
 
 
-def in_flight(spool_dir=None):
-    """{(repo, issue)} of the queued or running p6launch requests."""
+def spooled(spool_dir=None):
+    """{(repo, issue)} of the p6launch requests in the spool (waiting or running)."""
     from . import spool
     return {(d.get('repo'), int(d.get('issue') or 0)) for d in spool.in_flight(ops=('p6launch',), spool=spool_dir)}
+
+
+def in_flight(spool_dir=None, held_path=None):
+    """{(repo, issue)} of the queued or running p6launch requests, and of the launches the
+    worker cap holds (tangentswarm #285: each one waits for a slot)."""
+    return spooled(spool_dir) | {(r['repo'], int(r['issue'])) for r in held(held_path).values()}
+
+
+# -- the held queue: launches the worker cap held (tangentswarm #285) ------------------------
+
+def held_file():
+    from . import alerts
+    return Path(alerts.STATE).parent / 'p6launch-held.json'  # read at call time: tests move STATE
+
+
+def _held_key(repo, n):
+    return f"{repo}#{int(n)}"  # qualified by repo: issue numbers repeat across the Project 6 repos
+
+
+def _held_rw(path, fn):
+    """Run fn on the held queue under its lock, then write it atomically. Returns fn's answer."""
+    import fcntl
+    import os
+    path = Path(path or held_file())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                d = json.loads(path.read_text())
+            except (OSError, ValueError):
+                d = {}
+            out = fn(d)
+            tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+            tmp.write_text(json.dumps(d, sort_keys=True))
+            os.replace(tmp, path)
+            return out
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def held(path=None):
+    """{key: record} of the held launches."""
+    try:
+        d = json.loads(Path(path or held_file()).read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+PICK_FIELDS = ('labels', 'ft', 'due', 'milestone')
+
+
+def pick_fields(node):
+    """{labels, ft, due, milestone} of an issue node (labels{nodes{name}}, milestone{title
+    dueOn}): the fields board.pick_key reads, so the held queue drains in the pick order
+    (tangentswarm #311)."""
+    names = [x.get('name') for x in ((node.get('labels') or {}).get('nodes') or []) if x.get('name')]
+    due, ms = board.soonest_due([node.get('milestone') or {}])
+    return dict(labels=names, ft=board.is_fast_track(names), due=due, milestone=ms)
+
+
+def held_order(recs, fresh=None):
+    """The held records [(key, rec)] in the order they start (tangentswarm #311): the cross-board
+    order (board.cross_board_key, tangentswarm #355: the methodology board first, then a
+    fast-track issue of another board, then a regular one; inside each, board.pick_key:
+    fast-track by the lowest number, then the milestone due date, then the number), and the
+    hold time (at) only as the tiebreak. fresh: {key: pick fields}
+    read just before (read_pick); a key not in it uses the fields kept at hold time. A record
+    without fields sorts as a plain issue."""
+    fresh = fresh or {}
+
+    def key(kv):
+        k, rec = kv
+        f = fresh.get(k) or {x: rec.get(x) for x in PICK_FIELDS}
+        item = dict(f, number=int(rec.get('issue') or 0), repo=rec.get('repo'))
+        return board.cross_board_key(item, None), float(rec.get('at') or 0), k
+    return sorted(recs, key=key)
+
+
+PICK_Q = """i{i}: repository(owner:{owner},name:{name}){{issue(number:{n}){{
+ labels(first:30){{nodes{{name}}}} milestone{{title dueOn}}}}}}"""
+
+
+def read_pick(recs, gql=None):
+    """{key: pick fields} of the held records [(key, rec)], read now in one GraphQL query, so
+    a label set or taken off after the hold counts (a fast-track label added later). Raises on
+    a failed read: retry_held then uses the fields kept at hold time."""
+    recs = [(k, r) for k, r in recs if '/' in str(r.get('repo') or '')]
+    if not recs:
+        return {}
+    if gql is None:
+        from .advance import hr_gate
+        gql = hr_gate()['gql']
+    parts = []
+    for i, (_, r) in enumerate(recs):
+        owner, name = r['repo'].split('/', 1)
+        parts.append(PICK_Q.format(i=i, owner=json.dumps(owner), name=json.dumps(name), n=int(r['issue'])))
+    d = gql('query{' + '\n'.join(parts) + '}')
+    out = {}
+    for i, (k, _) in enumerate(recs):
+        node = ((d or {}).get(f'i{i}') or {}).get('issue')
+        if node:
+            out[k] = pick_fields(node)
+    return out
+
+
+def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None, pick=None):
+    """Keep one launch that the worker cap held. A launch held again keeps its first place
+    (at). Idempotent: one record per repo and issue. pick: the issue's pick fields
+    (pick_fields), read at this launch; a launch held again keeps the newest ones."""
+    import time
+    now = time.time() if now is None else now
+
+    def add(d):
+        k = _held_key(repo, n)
+        old = d.get(k) or {}
+        rec = dict(repo=repo, issue=int(n), title=title or old.get('title') or '', after=after or old.get('after') or {},
+                   at=old.get('at') or at or now, why=str(why)[:200])
+        if pr_repo or old.get('pr_repo'):
+            rec['pr_repo'] = pr_repo or old.get('pr_repo')
+        if brief or old.get('brief'):
+            rec['brief'] = str(brief or old.get('brief'))
+        for x in PICK_FIELDS:
+            if pick and x in pick:
+                rec[x] = pick[x]
+            elif x in old:
+                rec[x] = old[x]
+        d[k] = rec
+    _held_rw(path, add)
+
+
+def drop_held(repo, n, path=None):
+    """Take the held record of repo#n off the queue (its launch ran)."""
+    if _held_key(repo, n) in held(path):
+        _held_rw(path, lambda d: d.pop(_held_key(repo, n), None))
+
+
+def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None):
+    """Queue the held launches again, in the pick order (held_order: board.cross_board_key, the hold
+    time only as the tiebreak; tangentswarm #311), while the worker cap has a free slot
+    (swarm-promoted, every p6cap retry). free = LIVE_TARGET - live workers - p6launch
+    requests in the spool. fresh: read_pick, or another reader of the issues' pick fields; it
+    runs outside the lock, only when a slot is free and two or more launches wait, and a read
+    that fails falls back to the fields kept at hold time. None: the kept fields only. A record leaves the queue only after its spool request is
+    written, or when its launch ran (drop_held); one whose launch is in the spool is kept
+    and skipped. The launch checks the cap
+    again under the lock, so a slot taken meanwhile holds it again. Returns (queued, left)."""
+    picks = {}
+    if fresh is not None:
+        try:
+            first = held(path)
+            spool0 = (flying or spooled)()
+            waiting = [(k, r) for k, r in first.items() if (r.get('repo'), int(r.get('issue') or 0)) not in spool0]
+            if len(waiting) > 1 and p6cap.LIVE_TARGET - (live or p6cap.live_workers)() - len(spool0) > 0:
+                picks = fresh(waiting) or {}
+        except Exception as e:  # the kept fields still give the pick order
+            out(f"held launches: cannot read the issues' labels ({type(e).__name__}: {str(e)[:160]}); "
+                "the fields kept at hold time give the order")
+            picks = {}
+
+    def run(d):
+        if not d:
+            return []
+        try:
+            n = (live or p6cap.live_workers)()
+        except Exception as e:
+            out(f"held launches: cannot count the live workers ({type(e).__name__}: {e}); none queued")
+            return []
+        spool_now = (flying or spooled)()
+        free = p6cap.LIVE_TARGET - n - len(spool_now)
+        done = []
+        for k, rec in held_order(d.items(), picks):
+            if (rec.get('repo'), int(rec.get('issue') or 0)) in spool_now:
+                # kept, never dropped here (Codex on PR #292): the request in the spool may be
+                # the one that was just held and is ending; its record must outlive it
+                continue
+            if free <= 0:
+                break
+            try:
+                queue(rec['repo'], rec['issue'], rec.get('title') or '', after=rec.get('after'), submit=submit,
+                      pr_repo=rec.get('pr_repo'), brief=rec.get('brief'), held_at=rec.get('at'))
+            except Exception as e:  # kept: the next pass tries again
+                out(f"held launch {k}: not queued ({type(e).__name__}: {str(e)[:160]}); kept")
+                continue
+            d.pop(k)
+            done.append(k)
+            free -= 1
+        return done
+    done = _held_rw(path, run) if held(path) else []
+    for k in done:
+        out(f"held launch {k}: queued (a worker slot is free)")
+    return done, len(held(path))
 
 
 def pending_dir():
@@ -634,8 +868,15 @@ def execute(req, launcher=None, tell=None):
         kw = {'pr_repo': req['pr_repo']} if req.get('pr_repo') else {}
         if req.get('brief'):
             kw['brief'] = req['brief']
+        if req.get('held_at'):
+            kw['held_at'] = req['held_at']
+        if after:
+            kw['after'] = after  # kept with the launch when the worker cap holds it
         lz = (launcher or P6Launcher)(repo, n, title, **kw)
         notes = lz.run()
+    except AtCap as e:  # tangentswarm #285: kept in the held queue; no MethBot exception
+        eventdb.log_event('p6-launch', source='p6launch', action='held', pr=n, repo=repo, notes=[str(e)])
+        return {'ok': True, 'issue': n, 'repo': repo, 'held': str(e)}
     except Exception as e:
         deferred = isinstance(e, Deferred)
         text = str(e) if deferred else f"{type(e).__name__}: {str(e)[:300]}"
@@ -671,6 +912,9 @@ def main(argv=None):
             print(line)
     except Deferred as e:
         print(f"deferred: {e}", file=sys.stderr)
+        return 3
+    except AtCap as e:
+        print(f"held: {e}", file=sys.stderr)
         return 3
     except Exception as e:
         print(f"swarm-p6-launch: {type(e).__name__}: {e}", file=sys.stderr)

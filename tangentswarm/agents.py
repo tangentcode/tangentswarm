@@ -43,6 +43,28 @@ def _bar_lines(lines):
             if '─' in line and len(line.replace('─', '').strip()) < 15]
 
 
+# tangentswarm #307: Claude's footer (below the input box) lists the background tasks it still
+# holds, such as "1 shell", "2 shells", "1 shell still running" or "1 background task". /exit
+# with one of them listed stops on the 'Background work is running' menu (exit_menu).
+_BG_TASK = re.compile(r'\b(\d+)\s+(shells?|background\s+tasks?|bash(?:es)?|monitors?|local\s+agents?|tasks?)\b'
+                      r'|\bshells?\s+still\s+running\b|\bbackground\s+(?:work|tasks?)\s+(?:is|are)\s+running\b',
+                      re.IGNORECASE)
+
+
+def background_tasks(screen):
+    """The background tasks Claude's footer lists ('1 shell', ...), or '' when none. Only the
+    lines below the lowest bar count, so a transcript that mentions a shell does not."""
+    lines = (screen or '').rstrip('\n').split('\n')
+    bars = _bar_lines(lines)
+    foot = lines[bars[-1] + 1:] if bars else lines[-3:]
+    found = []
+    for line in foot:
+        for m in _BG_TASK.finditer(line):
+            if m.group(1) is None or int(m.group(1)) > 0:
+                found.append(' '.join(m.group(0).split()))
+    return ', '.join(found)
+
+
 def _claude_input_region(lines):
     """Return (first, end) line indices of Claude Code's input box: from the ❯ line down to
     the lowest ─ bar, so multiline input's continuation lines count. Without two bars, only

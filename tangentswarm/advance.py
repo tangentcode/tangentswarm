@@ -262,7 +262,7 @@ def ci_problem(runs):
     return None
 
 
-def minbot_check(d, head, repo=None, runs=None):
+def minbot_check(d, head, repo=None, runs=None, wf_runs=None):
     """tangentswarm #154: THE MinBot check of PR d (a codex_details read) at head. The
     MinBot step (Advance.minbot_pass, swarm-advance --minbot) and hr-gate condition 4
     (gatechecks.minbot_pass) both run it, so a head that holds these facts passes the gate
@@ -275,6 +275,9 @@ def minbot_check(d, head, repo=None, runs=None):
       threads   no open, not outdated Codex thread on the head
       codex     Codex is clean on the head
       ci        every check run on the head is completed and green
+      startup   no workflow's newest run on the head failed to start (tangentswarm #163:
+                a startup_failure runs no test, so it is never green; wf_runs reads the
+                workflow runs, default startupfail.head_runs)
     Returns None when they all hold, else (kind, why) for the first that does not."""
     now = d.get('headRefOid') or ''
     if not head or now != head:
@@ -294,6 +297,10 @@ def minbot_check(d, head, repo=None, runs=None):
     ci = ci_problem((runs or check_runs)(head, repo or REPO))
     if ci:
         return 'ci', ci
+    from . import startupfail
+    failed = startupfail.failed_to_start((wf_runs or startupfail.head_runs)(head, repo or REPO), head)
+    if failed:
+        return 'startup', startupfail.why(failed)
     return None
 
 
@@ -481,7 +488,11 @@ class Advance:
                 skipped.append(f"#{n} {'head moved' if kind == 'head' else why}")
                 if kind == 'ci':
                     self.ci_check_comment(p, why)
-                self.note_failed(n, d)
+                if kind == 'startup':  # tangentswarm #163: no worker can fix it; tell Michal
+                    self.tell_startup(p)
+                # a startup failure is retried every pass: a re-run that starts changes no
+                # fact of minbot_state, and an undelivered notice must be sent again
+                self.note_failed(n, d, extra={'startup': p['head']} if kind == 'startup' else None)
                 continue
             # tangentswarm #185: Codex is clean on the head (minbot_check), so the open Codex
             # threads from older heads are addressed. Resolve them BEFORE hr-gate row 3 counts
@@ -552,6 +563,8 @@ class Advance:
             kind, why = fail
             if kind == 'ci':
                 self.ci_check_comment(dict(p, head=head), why)
+            if kind == 'startup':
+                self.tell_startup(dict(p, head=head))
             self.out(f"#{n} in Ready: no MinBot pass on {head[:8]}: {why}")
             log('no pass', f"Ready: {why}")
             return 0
@@ -657,7 +670,20 @@ class Advance:
         self.out(f"#{n} resolved {len(done)} addressed Codex thread(s) from an older head")
         return done
 
-    def note_failed(self, n, d, resolved=()):
+    def tell_startup(self, p):
+        """tangentswarm #163: GitHub could not start the checks on p's head. Tell Michal once
+        per repo, PR and head (startupfail.tell_once); a dry run only says so."""
+        from . import startupfail
+        repo, n, head = p.get('repo') or REPO, p['number'], p['head']
+        if self.dry:
+            return self.out(f"#{n}: would tell Michal that GitHub could not start the checks on {head[:8]}")
+        try:
+            failed = startupfail.failed_to_start(startupfail.head_runs(head, repo), head)
+            self.out(f"#{n}: {startupfail.tell_once(repo, n, head, failed)}")
+        except Exception as e:
+            self.out(f"#{n}: startup-failure notice not sent: {type(e).__name__}: {str(e)[:160]}")
+
+    def note_failed(self, n, d, resolved=(), extra=None):
         """tangentswarm #185: record the PR state of a failed MinBot check of Auto Review PR n
         (d a codex_details read; the threads this run resolved count as resolved), so the
         cascade retries it once that state changes. d None: the check passed; drop the record.
@@ -665,7 +691,7 @@ class Advance:
         if self.dry:
             return
         try:
-            save_failed(n, None if d is None else minbot_state(d, resolved))
+            save_failed(n, None if d is None else dict(minbot_state(d, resolved), **(extra or {})))
         except OSError as e:
             self.out(f"#{n} failed MinBot check not recorded: {e}")
 
@@ -1477,6 +1503,16 @@ def run_locked(body, flag=None, lock=None, out=print, if_flagged=False, max_pass
 EXIT_RATELIMIT = 75  # EX_TEMPFAIL: the rerun is scheduled
 RERUN_UNIT = 'swarm-cascade-after-ratelimit'
 RERUN_SLACK = 60  # seconds after the reset
+# the PATH the swarm services set (deploy/swarm-api.service, swarm-webhook); tangentswarm #323
+RERUN_PATH = '{h}/bin/ghshim:{h}/bin:/usr/local/bin:/usr/bin:/bin'
+
+
+def rerun_env():
+    """The environment of the rerun unit: pinned to flow-live like every other swarm unit
+    (tangentswarm #323). The user manager does not pass this process's environment on."""
+    from .unitcheck import live_path
+    return {'PYTHONPATH': live_path(), 'PATH': RERUN_PATH.format(h=os.path.expanduser('~')),
+            'SWARM_FLOW_LIVE': live_path()}
 
 
 def rate_limited(e):
@@ -1493,6 +1529,7 @@ def schedule(reset, run=subprocess.run, now=time.time):
                capture_output=True, timeout=30).returncode == 0:
             return f"a rerun is already scheduled ({RERUN_UNIT}.timer)"
         r = run(['systemd-run', '--user', '--collect', f'--unit={RERUN_UNIT}', f'--on-active={delay}s',
+                 *(f'--setenv={k}={v}' for k, v in sorted(rerun_env().items())),
                  str(BIN / 'swarm-advance'), '--cascade', '--if-flagged'],
                 capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:

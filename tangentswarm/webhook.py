@@ -66,6 +66,13 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
 current state (the Codex result and CI on the head), for events that were missed.
 `swarm-webhook replay --delivery ID` runs them again on a delivery stored in the event DB.
 
+A GitHub rate limit (tangentswarm #308): the action that hit it, and every later action of the
+delivery, is not run and swarmbot is not woken. The delivery goes to the pending-replay queue
+(replayq) from that action, and each later delivery with a real action waits behind it. After
+the reset the worker runs them again oldest first, each from its first action that did not
+run. A deploy is never started for a sha the live checkout already has.
+`swarm-webhook replay --pending [--dry]` runs (or lists) the queue now.
+
 A push to a non-draft PR whose card is in In Progress is a handoff (tangentswarm #84): the
 card goes to Auto Review and "@codex review" is posted for that head. A push to a draft PR
 is left to the Stop hook: a worker often pushes a draft and goes on working.
@@ -560,6 +567,7 @@ class Executor:
         self.park_queue = park_queue  # tangentswarm #219: the spool submit of a park or a wake
         self.merge_cleanup = merge_cleanup
         self.check_runs = check_runs  # the CI read of a head (the Meth Lab fake, tangentswarm #115)
+        self.workflow_runs = None  # the workflow-run read of a head (tangentswarm #163); None: startupfail.head_runs
         self.p6merge = p6merge
         self.deploy_start = deploy_start
         self.sh = sh
@@ -570,6 +578,13 @@ class Executor:
         self.wake_post = wake_post
         self.done = []
         self.errors = []
+        self.limited = None  # tangentswarm #308: the reset time (epoch s, 0: not known) after a rate limit
+        self.held = None  # the index of the first action a rate limit stopped (handle)
+        # tangentswarm #308 (Codex on PR #313): the step ledger. A rate limit can stop an action
+        # after a side effect of it (a relay to the worker, then the card move). steps: the steps
+        # done in this run; steps_before: the ones a held run did, which a replay does not redo
+        self.steps, self.steps_before, self.action_i = set(), set(), 0
+        self.live_check = None  # the 'main is live' check of a deploy; None: deploy.is_live
 
     @property
     def g(self):
@@ -580,6 +595,23 @@ class Executor:
 
     def note(self, text):
         self.done.append(text)
+
+    gh_sleep = staticmethod(time.sleep)  # ghretry's backoff; tests set a fake
+
+    def once(self, step, n, fn, done=lambda r: True, skipped=None):
+        """fn() for one side effect of the current action that must not run twice (tangentswarm
+        #308). A step a held run of this delivery did already is skipped on the replay: the result
+        is skipped. The key is the action's index, the step and the repo-qualified number.
+        A step counts as done only when done(result) is true."""
+        key = f"{self.action_i}:{step}:{self.repo}#{n}"
+        if key in self.steps_before:
+            self.steps.add(key)
+            self.note(f"{self.repo}#{n}: {step} was done before the rate limit: not done again")
+            return skipped
+        r = fn()
+        if done(r):
+            self.steps.add(key)
+        return r
 
     def _sh(self, argv):
         if self.sh:
@@ -644,7 +676,8 @@ class Executor:
         if self.dry:
             return self.note(f"would queue swarm-advance --minbot {n}")
         extra = [] if self.platform() else ['--repo', self.repo]  # #45: another repo's check
-        (self.enqueue or gatelock.enqueue)([str(BIN / 'swarm-advance'), '--minbot', str(n), *extra], by='swarm-webhook')
+        self.once('minbot', n, lambda: (self.enqueue or gatelock.enqueue)(
+            [str(BIN / 'swarm-advance'), '--minbot', str(n), *extra], by='swarm-webhook'))
         self.note(f"queued the MinBot check of #{n}" + ('' if self.platform() else f" ({self.repo})"))
 
     def cascade(self, why):
@@ -654,16 +687,25 @@ class Executor:
         if self.board_ is not board.DEFAULT:  # #45: a board without staging: its own promote step
             from . import gatelock
             from .promoted import BIN
-            (self.enqueue or gatelock.enqueue)([str(BIN / 'swarm-advance'), '--promote-board',
-                                                str(self.board_.number)], by='swarm-webhook')
+            self.once('promote', 0, lambda: (self.enqueue or gatelock.enqueue)(
+                [str(BIN / 'swarm-advance'), '--promote-board', str(self.board_.number)], by='swarm-webhook'))
             return self.note(f"queued the board {self.board_.number} promote ({why})")
-        advance.flag_rerun(by=f'swarm-webhook: {why}')
-        self.note(f"cascade {(self.cascade_fn or advance.queue_cascade)()}")
+
+        def queue():
+            advance.flag_rerun(by=f'swarm-webhook: {why}')
+            return (self.cascade_fn or advance.queue_cascade)()
+        said = self.once('cascade', 0, queue, skipped='queued before the rate limit')
+        self.note(f"cascade {said}")
 
     def to_worker(self, n, text):
-        """(ok, note): the running worker gets the line, or its parked Claude is resumed."""
+        """(ok, note): the running worker gets the line, or its parked Claude is resumed. Once per
+        action and PR: a replay after a rate limit does not send it again (tangentswarm #308)."""
         if self.dry:
             return True, 'would relay to the worker'
+        return self.once('relay', n, lambda: self._to_worker(n, text), done=lambda r: bool(r and r[0]),
+                         skipped=(True, 'sent before the rate limit'))
+
+    def _to_worker(self, n, text):
         if self.give:
             return self.give(n, text)
         if not self.platform():  # #99: the live Claude in a worktree on the PR's head branch
@@ -755,9 +797,16 @@ class Executor:
         fn = getattr(self, 'do_' + a.kind, None)
         if fn is None:
             return self.note(f"skip: {a.why}")
+        if self.limited is not None:  # tangentswarm #308: after a limit the rest waits, in order
+            return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit)")
         try:
             fn(a)
         except Exception as e:  # one action failing never stops the rest
+            from . import gqlmeter
+            if gqlmeter.limited(e):  # tangentswarm #308: held and run again after the reset, no wake
+                self.limited = getattr(e, 'reset', None) or 0
+                return self.note(f"{a.kind} #{a.pr}: GitHub rate limit, held for replay after "
+                                 f"{gqlmeter.when(self.limited)}: {str(e)[:160]}")
             self.errors.append(f"{a.kind} #{a.pr}: {type(e).__name__}: {str(e)[:300]}")
             try:
                 self.wake(a.pr, f"{a.kind} on #{a.pr} failed: {type(e).__name__}: {str(e)[:200]}",
@@ -812,7 +861,7 @@ class Executor:
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: the card is in {col}")
         res = codexrounds.ask(n, head, 'swarm-webhook', full, repo=self.repo, sh=self._sh, dry=self.dry,
                                 retry_only=retry_only)
-        if res['kind'] == 'skip':
+        if res['kind'] in ('skip', 'limit'):  # 'limit': tangentswarm #183, sent to Needs Input instead
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
         if res['kind'] == 'carry':
             self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
@@ -826,6 +875,8 @@ class Executor:
         full = self.pr_full(a.pr)
         if a.args.get('sha') != full.get('headRefOid'):
             return self.note(f"#{a.pr}: CI on an older head: skip")
+        if a.args.get('conclusion') == 'startup_failure' and self.ci_startup(a.pr, a.args['sha']):
+            return None
         problem = advance.ci_problem((self.check_runs or advance.check_runs)(a.args['sha'], self.repo))
         if problem and problem.startswith('CI is still running'):
             return self.note(f"#{a.pr}: {problem}")
@@ -847,6 +898,27 @@ class Executor:
         if col == board.STAGING:
             return self.cascade(f'CI green on Staging #{a.pr}')
         self.note(f"#{a.pr}: CI green; the card is in {col}: nothing to do")
+
+    def ci_startup(self, n, head):
+        """tangentswarm #163, #165: a run on the head ended in startup_failure, so no test ran
+        and it is never "CI green". Read the head's runs again (a late or duplicate event, or
+        a re-run that started since): when a workflow's newest run still failed to start, tell
+        Michal once per repo, PR and head (no worker relay: a worker cannot fix it) and return
+        True. False when every workflow's newest run started: the usual CI path decides."""
+        from . import startupfail
+        if self.dry:
+            self.note(f"#{n}: a startup_failure on {head[:8]}: would read its runs and tell Michal once")
+            return True
+        try:
+            failed, note = startupfail.check(self.repo, n, head, read=self.workflow_runs)
+        except Exception as e:
+            self.note(f"#{n}: a startup_failure on {head[:8]}, but its runs cannot be read "
+                      f"({type(e).__name__}: {str(e)[:120]}): not green; the MinBot check reads them again")
+            return True
+        if not failed:
+            return False
+        self.note(f"#{n}: GitHub could not start the checks on {head[:8]}: not green, no relay; {note}")
+        return True
 
     def ci_relay_once(self, n, head, text, now=time.time):
         """tangentswarm #258: one "fix CI" brief per repo, PR and head. A duplicate delivery,
@@ -1078,8 +1150,9 @@ class Executor:
         if self.dry:
             return self.note(f"would {mode} the worker session of {self.repo}#{n}")
         parking.intend(self.repo, n, mode)  # first: a park that waits stops at a wake
-        (self.park_queue or spool.submit)('park', str(Path.home()), mode=mode, repo=self.repo, pr=n,
-                                          branch=self.head_branch(n), why=why)
+        branch = self.head_branch(n)
+        self.once(mode, n, lambda: (self.park_queue or spool.submit)('park', str(Path.home()), mode=mode, repo=self.repo,
+                                                                      pr=n, branch=branch, why=why))
         self.note(f"{self.repo}#{n}: queued the {mode} of its worker session ({why})")
 
     def do_answered(self, a):
@@ -1202,7 +1275,10 @@ class Executor:
                 continue
             # before the close: a same-repo issue is still in the open snapshot
             it, _ = self.card(num) if repo == self.repo else self.card_direct(num, repo)
-            self._sh(['gh', 'issue', 'close', str(num), '-R', repo, '--reason', 'completed'])
+            # tangentswarm #259: REST state first (a "Fixes" close is not closed again), and a
+            # rate limit is retried with a backoff, not taken as a failed close
+            from . import ghretry
+            ghretry.close_issue(self._sh, repo, num, sleep=self.gh_sleep)
             if it:
                 self.move(num, it, board.DONE, repo=repo)
         if not self.dry and self.platform():  # active-gate knows only Project 4
@@ -1261,6 +1337,9 @@ class Executor:
         sha = a.args.get('sha') or ''
         if self.dry:
             return self.note(f"would start the deploy of tangentswarm main at {sha[:8]}")
+        # tangentswarm #308: a replayed (or late) merge never deploys a sha the live checkout has
+        if (self.live_check or deploy.is_live)(sha):
+            return self.note(f"no deploy: the live checkout already has {sha[:8]}")
         self.note((self.deploy_start or deploy.start)(sha, a.pr))
 
     def drop_premerge_labels(self, n):
@@ -1645,8 +1724,8 @@ def _add(*a, **kw):
         log(decision='eventdb failed', error=f'{type(e).__name__}: {e}')
 
 
-def handle(event, payload, delivery='', ex=None, received=None):
-    """Classify and run one delivery; log the decision. Returns the actions.
+def _arrived(event, payload, received=None):
+    """The steps of a delivery at its arrival, never again on a replay. Returns the actions.
     tangentswarm #116: first the board cache follows the event (boardcache.apply_event), so
     the mover that this event wakes decides from a current cache with no board read. A
     platform merge starts the merge clock (moves.note_merge): the next card move logs the
@@ -1658,14 +1737,34 @@ def handle(event, payload, delivery='', ex=None, received=None):
         if a.kind == 'merged' and ((payload.get('repository') or {}).get('full_name') or '') == REPO:
             from . import moves
             moves.note_merge(a.pr, received=received, merged_at=(payload.get('pull_request') or {}).get('merged_at'))
+    return acts
+
+
+def handle(event, payload, delivery='', ex=None, received=None, start=0, replayed=False, hold=False):
+    """Classify and run one delivery from action start; log the decision. Returns the actions.
+    ex.held is the index of the first action a rate limit stopped (None: all ran). With hold,
+    such a delivery goes to the pending-replay queue (tangentswarm #308). A replayed delivery
+    skips the arrival steps (_arrived) and its rows say 'replayed'."""
+    acts = classify(event, payload, poke=False) if replayed else _arrived(event, payload, received)
     ex = ex or Executor()
-    for a in acts:
+    ex.held = None
+    for i, a in enumerate(acts):
+        if i < start:
+            continue
+        ex.action_i = i
         ex.run(a)
+        if ex.limited is not None and ex.held is None:
+            ex.held = i
     pr = next((a.pr for a in acts if a.pr), None)
-    log(delivery=delivery, event=event, action=payload.get('action'), pr=pr,
-        decisions=[a.as_dict() for a in acts], done=ex.done)
-    _add('handled', delivery, event, payload, decisions=[a.kind for a in acts], notes=ex.done,
-         error='; '.join(ex.errors) or None, pr=pr)
+    if hold and ex.held is not None:
+        from . import replayq
+        with replayq.lock():
+            replayq.hold(event, delivery, payload, received, ex.held, ex.limited, f'{acts[ex.held].kind} #{pr}',
+                         steps=sorted(ex.steps))
+    log(delivery=delivery, event=event, action=payload.get('action'), pr=pr, replayed=replayed or None,
+        start=start or None, held=ex.held, decisions=[a.as_dict() for a in acts], done=ex.done)
+    _add('replayed' if replayed else 'handled', delivery, event, payload, decisions=[a.kind for a in acts],
+         notes=ex.done, error='; '.join(ex.errors) or None, pr=pr)
     return acts
 
 
@@ -1715,6 +1814,23 @@ def recover_unqueued(now=None, min_age=60, max_age=2 * 86400):
     return out
 
 
+def held_behind(event, payload, delivery, received):
+    """tangentswarm #308: while the pending-replay queue has a delivery, a new one with a real
+    action waits behind it (the deliveries run in order). Returns True when it was held."""
+    from . import replayq
+    with replayq.lock():
+        if not replayq.entries() or all(a.kind == 'skip' for a in classify(event, payload, poke=False)):
+            return False
+        acts = _arrived(event, payload, received)
+        replayq.hold(event, delivery, payload, received, 0, None, 'behind a held delivery')
+    pr = next((a.pr for a in acts if a.pr), None)
+    log(delivery=delivery, event=event, action=payload.get('action'), pr=pr, held=0,
+        decision='held for replay behind an earlier delivery (GitHub rate limit)')
+    _add('handled', delivery, event, payload, decisions=[a.kind for a in acts],
+         notes=['held for replay behind an earlier delivery (GitHub rate limit)'], pr=pr)
+    return True
+
+
 def drain(ex_factory=Executor):
     """Handle the inbox files oldest first (one thread)."""
     for f in sorted(INBOX.glob('*.json')) if INBOX.is_dir() else []:
@@ -1722,11 +1838,59 @@ def drain(ex_factory=Executor):
         try:
             d = json.loads(f.read_text())
             delivery = d.get('delivery') or delivery
-            handle(d['event'], d['payload'], delivery, ex_factory(), received=d.get('received'))
+            if not held_behind(d['event'], d['payload'], delivery, d.get('received')):
+                handle(d['event'], d['payload'], delivery, ex_factory(), received=d.get('received'), hold=True)
+        except OSError as e:  # the hold could not be written: the inbox file stays for the next pass
+            log(delivery=delivery, error=f'not handled, kept in the inbox: {type(e).__name__}: {e}')
+            return
         except Exception as e:
             log(delivery=delivery, error=f'{type(e).__name__}: {e}')
             _add('handled', delivery, '', error=f'{type(e).__name__}: {str(e)[:500]}')
         f.unlink(missing_ok=True)
+
+
+def replay_pending(ex_factory=None, now=time.time, force=False):
+    """tangentswarm #308: run the held deliveries oldest first, each from its first action that
+    did not run, once the reset time is past (force: now). A new limit keeps the delivery and
+    stops the pass. Returns [(delivery, notes)] of the deliveries that ran to the end."""
+    from . import replayq
+    ex_factory = ex_factory or Executor
+    out = []
+    with replayq.pass_lock() as got:
+        if not got:
+            return out
+        while True:
+            with replayq.lock():
+                if not force and now() < replayq.until():
+                    break
+                ents = replayq.entries()
+                if not ents:
+                    break
+                path, d = ents[0], replayq.read(ents[0])
+            if d is None:
+                with replayq.lock():
+                    replayq.done(path)
+                continue
+            delivery = d.get('delivery') or path.stem
+            ex = ex_factory()
+            ex.steps_before = set(d.get('steps') or [])  # the side effects a held run did already
+            try:
+                acts = handle(d['event'], d['payload'], delivery, ex, received=d.get('received'),
+                              start=int(d.get('start') or 0), replayed=True)
+            except Exception as e:  # never a loop on one bad file: logged and dropped
+                log(delivery=delivery, error=f'replay failed: {type(e).__name__}: {e}')
+                _add('replayed', delivery, d.get('event') or '', error=f'{type(e).__name__}: {str(e)[:500]}')
+                with replayq.lock():
+                    replayq.done(path)
+                continue
+            with replayq.lock():
+                if ex.held is not None:
+                    replayq.again(path, ex.held, ex.limited, f'{acts[ex.held].kind} again', now(),
+                                  steps=sorted(ex.steps | ex.steps_before))
+                    break
+                replayq.done(path)
+            out.append((delivery, ex.done))
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1820,6 +1984,10 @@ def serve(port=PORT, host='127.0.0.1'):
                     recover_unqueued()
                 except Exception as e:
                     log(decision='recover failed', error=f'{type(e).__name__}: {e}')
+            try:  # tangentswarm #308: held deliveries first, after the reset, in order
+                replay_pending()
+            except Exception as e:
+                log(decision='pending replay failed', error=f'{type(e).__name__}: {e}')
             drain()
             try:
                 flush_wakes()
@@ -1841,11 +2009,22 @@ def main(argv=None):
     ap.add_argument('--pr', type=int, action='append', default=[], help='PR number for replay (repeat for more)')
     ap.add_argument('--delivery', action='append', default=[],
                     help='replay a stored delivery from the event DB (its raw body), by delivery id')
+    ap.add_argument('--pending', action='store_true',
+                    help='replay the deliveries held after a GitHub rate limit now (tangentswarm #308)')
     a = ap.parse_args(argv)
     if a.cmd == 'replay':
-        if not a.pr and not a.delivery:
-            ap.error('replay needs --pr N or --delivery ID')
+        if not a.pr and not a.delivery and not a.pending:
+            ap.error('replay needs --pr N, --delivery ID or --pending')
         rc = 0
+        if a.pending:
+            if a.dry:
+                from . import replayq
+                for p in replayq.entries():
+                    d = replayq.read(p) or {}
+                    print(f"HELD {d.get('delivery')} ({d.get('event')}) from action {d.get('start')}: {d.get('why')}")
+            else:
+                for d, notes in replay_pending(force=True):
+                    print(f"REPLAY {d}: " + ('; '.join(notes) or 'nothing done'))
         for d in a.delivery:
             got = eventdb.store().body_of(d)
             if not got:
