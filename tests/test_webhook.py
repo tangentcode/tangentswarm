@@ -740,6 +740,20 @@ def test_a_reopened_pr_leaves_canceled_for_its_working_column():
     assert ex.calls == [] and 'already has a card' in ex.done[0]
 
 
+def test_a_late_reopen_after_a_new_close_leaves_the_card_in_canceled():
+    """Codex on PR #173 neighbor (class 5): close, reopen, close; the 'reopened' event comes
+    last. The live state is closed: the card stays in Canceled."""
+    opened = {'action': 'reopened', 'repository': REPO, 'pull_request': pr(9, draft=True)}
+    (a,) = W.classify('pull_request', opened)
+    ex = Fake(col=board.CANCELED)
+    ex._g['gql'] = lambda q, **v: {'repository': {'s': {'state': 'CLOSED'}}}
+    ex.run(a)
+    assert ex.calls == [] and any('stale event' in d for d in ex.done)
+    ex._g['gql'] = lambda q, **v: {'repository': {'s': {'state': 'OPEN'}}}
+    ex.run(a)
+    assert ex.calls[0][-1] == board.OPTION[board.IN_PROGRESS]
+
+
 def test_a_merge_deletes_the_vn_siblings_but_not_one_that_heads_an_open_pr():
     """tangentswarm #39 (Michal 2026-11-15 6:27 PM ET)."""
     p = {'action': 'closed', 'repository': REPO,
@@ -1234,6 +1248,17 @@ def test_a_closed_issue_in_triage_on_project_4_goes_to_done(monkeypatch):
     for a in W.classify('issues', issue_closed(repo=REPO)):
         ex.run(a)
     assert ex.errors == [] and calls and calls[0][-1] == board.OPTION[board.DONE]
+
+
+def test_a_late_issue_close_after_a_reopen_leaves_the_card(monkeypatch):
+    """Codex on PR #173 neighbor (class 5): the issue was reopened before its 'closed' event
+    was handled: the card stays in Triage."""
+    ex, calls = closed_ex(board.TRIAGE, p6(), monkeypatch)
+    card_read = ex.g['gql']
+    ex.g['gql'] = lambda q, **v: ({'repository': {'s': {'state': 'OPEN'}}} if 's: issueOrPullRequest' in q else card_read(q, **v))
+    for a in W.classify('issues', issue_closed()):
+        ex.run(a)
+    assert calls == [] and ex.errors == [] and any('stale event' in d for d in ex.done)
 
 
 def test_the_dry_run_moves_nothing(monkeypatch):

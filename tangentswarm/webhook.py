@@ -404,7 +404,10 @@ def _classify(event, p):
                 return acts
             if pr.get('merged'):
                 return [Action('wake', n, f"#{n} merged into {base}, not {main}", dict(key=f'merge-base:{n}'))]
-            return [Action('closed', n, f"#{n} closed without a merge")]
+            head = pr.get('head') or {}
+            own = ((head.get('repo') or {}).get('full_name') or repo) == repo  # tangentswarm #220
+            return [Action('closed', n, f"#{n} closed without a merge",
+                           dict(branch=head.get('ref') if own else None))]
         if action in ('opened', 'reopened'):
             if base not in (main, 'deploy'):
                 return [Action('wake', n, f"#{n} targets {base}, not {main}", dict(key=f'base:{n}'))]
@@ -720,6 +723,27 @@ class Executor:
             pass
         p = {'number': n, 'branch': self.head_branch(n)}  # a deferred start needs the branch
         return flow.Flow(dry_run=False, out=lambda l: None, g=self.g).hand_off(p, text, relay_path)
+
+    def live_state(self, n):
+        """The current state of PR or issue n of this repo (OPEN, CLOSED, MERGED), or None when
+        GitHub gives none. A failed read raises: the caller acts on no guess (Executor.run then
+        wakes swarmbot). Codex on PR #173: a late 'closed' after a reopen, or a late 'reopened'
+        after a new close, must not act on the old payload (AGENTS.md class 5)."""
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{s: issueOrPullRequest(number:{int(n)})'
+                          '{...on PullRequest{state} ...on Issue{state}}}}')
+        return (((d or {}).get('repository') or {}).get('s') or {}).get('state')
+
+    def stale(self, n, want_open, what):
+        """True (and a note) when the live state of n no longer matches the event: a close
+        event for an item that is open again, or a reopen event for one that is closed again."""
+        if self.dry:
+            return False
+        state = self.live_state(n)
+        if state is None or (state == 'OPEN') == want_open:
+            return False
+        self.note(f"{self.repo}#{n}: {what}, but it is {state.lower()} now: a stale event, nothing done")
+        return True
 
     def head_branch(self, n):
         """The head branch name of PR n of this repo, or ''."""
@@ -1293,13 +1317,13 @@ class Executor:
                 self.drop_premerge_labels(a.pr)
             except Exception as e:
                 self.note(f"#{a.pr}: pre-merge label removal failed: {type(e).__name__}: {str(e)[:160]}")
-        # the -vN siblings are platform's pre-merge tips (#39): never on another repo, where the
-        # branch name is now kept too (tangentswarm #220) but delete_vn would read platform's refs
+        # the preview branches are platform's pre-merge tips (#39, #172): never on another repo, where
+        # the branch name is now kept too (tangentswarm #220) but delete_vn would read platform's refs
         if not self.dry and a.args.get('branch') and self.platform():
             try:
                 self.delete_vn(a.pr, a.args['branch'])
             except Exception as e:  # the rest of the merge handling is done; report this part
-                self.note(f"#{a.pr}: -vN cleanup failed: {type(e).__name__}: {str(e)[:160]}")
+                self.note(f"#{a.pr}: preview branch cleanup failed: {type(e).__name__}: {str(e)[:160]}")
         self.note(f"#{a.pr} merged: cascade, Done, linked issues closed")
 
     def do_p6cleanup(self, a):
@@ -1351,19 +1375,25 @@ class Executor:
         flow.set_premerge(n, None)  # under the pre-merge lock (Codex on PR #66)
 
     def delete_vn(self, n, branch):
-        """tangentswarm #39 (Michal 2026-11-15 6:27 PM ET): on a platform merge, delete the
-        PR branch's speculative <branch>-v1, -v2, ... siblings (GitHub's delete-branch-on-merge
-        removes the head branch itself). A sibling that heads another open PR stays, and a
-        protected name is never touched. Returns the deleted names."""
+        """tangentswarm #39 (Michal 2026-11-15 6:27 PM ET) and #172 (Michal 2026-12-01 2:04 PM
+        ET: "delete and reuse the branches"): on a platform merge or close, delete the PR
+        branch's preview branches: its one <branch>-premerge and any old <branch>-v1, -v2, ...
+        (GitHub's delete-branch-on-merge removes the head branch itself). A preview that heads
+        another open PR stays, and a protected name is never touched. Returns the deleted names."""
+        from . import flow
         if not branch or branch in PROTECTED_BRANCHES:
             return []
-        refs = json.loads(self._sh(['gh', 'api', f'repos/{REPO}/git/matching-refs/heads/{branch}-v']) or '[]')
+        refs = json.loads(self._sh(['gh', 'api', f'repos/{REPO}/git/matching-refs/heads/{branch}-']) or '[]')
         names = [r['ref'][len('refs/heads/'):] for r in refs if isinstance(r, dict) and r.get('ref')]
-        vn = [b for b in names if re.fullmatch(re.escape(branch) + r'-v\d+', b) and b not in PROTECTED_BRANCHES]
+        vn = [b for b in names if flow.is_preview(branch, b) and b not in PROTECTED_BRANCHES]
         if not vn:
             return []
         heads = set((self._sh(['gh', 'api', '--paginate', f'repos/{REPO}/pulls?state=open&per_page=100',
                                '--jq', '.[].head.ref']) or '').split())
+        if branch in heads:  # Codex on PR #173: an open PR (reopened, or a new one on the same
+            # branch name) owns these previews now; a late merge or close event never deletes them
+            self.note(f"#{n}: kept the previews of {branch}: it heads an open PR")
+            return []
         done = []
         for b in vn:
             if b in heads:
@@ -1373,16 +1403,28 @@ class Executor:
             done.append(b)
         if done:
             self.note(f"#{n}: deleted {', '.join(done)}")
+        flow.set_pruned(n, None)
         return done
 
     def do_closed(self, a):
         if self.platform():  # tangentswarm #136: a close may free a slot: refill before the card read
             self.wake_promoted(a.pr, f'#{a.pr} closed')
+        # Codex on PR #173: a closed event that arrives after a reopen must not cancel the card,
+        # drop the launch record or delete the pre-merge record and preview branches
+        if self.stale(a.pr, False, 'closed without a merge'):
+            return
         item, col = self.card(a.pr)
         if item and col != board.CANCELED:
             self.move(a.pr, item, board.CANCELED)
         if col in (board.HUMAN_REVIEW, board.STAGING) and self.board_ is board.DEFAULT:
             self.cascade(f"#{a.pr} closed in {col}")  # its slot is free: restock
+        if not self.dry and self.platform() and a.args.get('branch'):
+            try:  # tangentswarm #172: a closed PR keeps no preview branch and no pre-merge record
+                from . import flow
+                flow.set_premerge(a.pr, None)
+                self.delete_vn(a.pr, a.args['branch'])
+            except Exception as e:
+                self.note(f"#{a.pr}: preview branch cleanup failed: {type(e).__name__}: {str(e)[:160]}")
         if not self.dry:  # a canceled launch must not be started again by the start retry
             from . import slots
             if self.platform():  # Codex on PR #47: launch records are platform PR numbers
@@ -1393,6 +1435,8 @@ class Executor:
         Triage or Discuss. Closed as completed: card Done; as not planned (or duplicate): card
         Canceled. A board with no such column: the card goes off the board. A card in any
         other column is left alone (a merge already moved it, or Michal put it there)."""
+        if self.stale(a.pr, False, 'issue closed'):  # Codex on PR #173: a late close after a reopen
+            return
         item, col = self.card(a.pr)
         if not item or col not in ISSUE_CLOSE_FROM:
             return self.note(f"issue #{a.pr} closed: card in {col or 'no column'}, left alone")
@@ -1415,6 +1459,8 @@ class Executor:
         else:
             col = board.IN_PROGRESS if a.args.get('draft') else board.AUTO_REVIEW
             url = f'https://github.com/{self.repo}/pull/{a.pr}'
+        if a.args.get('reopened') and self.stale(a.pr, True, 'reopened'):  # Codex on PR #173
+            return
         item, cur = self.card(a.pr)
         if item and cur and not (a.args.get('reopened') and cur in (board.CANCELED, board.DONE)):
             return self.note(f"#{a.pr} already has a card in {cur}")

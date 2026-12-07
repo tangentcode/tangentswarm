@@ -102,15 +102,15 @@ def test_compose_merges_main_human_review_ready_and_the_candidate_in_that_order(
 
 
 def test_a_candidate_that_conflicts_gets_a_vn_from_the_merged_state_and_is_never_half_merged(world):
-    """Rule 4: #3 conflicts with Human Review #1 in b.txt. b3-v1 = main + #1 + #2 is pushed for
+    """Rule 4: #3 conflicts with Human Review #1 in b.txt. b3-premerge = main + #1 + #2 is pushed for
     its worker; #3 is left out of pre-staging; its own branch is never touched."""
     w, s, h, origin = world
     f = make_flow(world)
     prs = [card(1, HR, h['hr']), card(2, RD, h['rd']), card(3, ST, h['clash'])]
     c = prestaging.compose(f, s, h['main'], prs)
     assert [p['number'] for p, _, _ in c.merged] == [1, 2]
-    assert [p['number'] for p, _ in c.left] == [3] and 'b3-v1' in c.left[0][1]
-    assert remote(origin, 'b3-v1') == c.tip  # the -vN holds the merged state for the worker
+    assert [p['number'] for p, _ in c.left] == [3] and 'b3-premerge' in c.left[0][1]
+    assert remote(origin, 'b3-premerge') == c.tip  # the preview branch holds the merged state for the worker
     assert remote(origin, 'b3') is None
     assert run(w, 'show', f'{c.tip}:b.txt') == 'hr'  # no conflict marker, no half merge
     assert flow.load_premerge()['3']['status'] == 'conflict'
@@ -121,13 +121,13 @@ def test_the_resolved_vn_goes_through_the_loop_again(world):
     f = make_flow(world)
     prs = [card(1, HR, h['hr']), card(3, ST, h['clash'])]
     prestaging.compose(f, s, h['main'], prs)
-    run(w, 'fetch', '-q', str(origin), '+refs/heads/b3-v1:refs/heads/b3-v1')
-    run(w, 'checkout', '-q', 'b3-v1')
+    run(w, 'fetch', '-q', str(origin), '+refs/heads/b3-premerge:refs/heads/b3-premerge')
+    run(w, 'checkout', '-q', 'b3-premerge')
     subprocess.run(['git', 'merge', '-q', '--no-edit', h['clash']], cwd=w, capture_output=True)
     (w / 'b.txt').write_text('hr\nclash\n')
     run(w, 'add', '.')
     run(w, 'commit', '-qm', 'resolve')
-    run(w, 'push', '-q', str(origin), 'b3-v1:refs/heads/b3-v1')
+    run(w, 'push', '-q', str(origin), 'b3-premerge:refs/heads/b3-premerge')
     tip = run(w, 'rev-parse', 'HEAD')
     c = prestaging.compose(make_flow(world), s, h['main'], prs)
     assert [p['number'] for p, _, _ in c.merged] == [1, 3] and c.merged[1][1] == tip
@@ -136,11 +136,11 @@ def test_the_resolved_vn_goes_through_the_loop_again(world):
 
 def test_a_human_review_pr_that_conflicts_with_the_new_main_gets_its_vn(world):
     """Rule 5: after a merge to main a Human Review PR that no longer merges cleanly is
-    updated as a -vN; pre-staging leaves it out until its worker resolves it."""
+    updated on its preview branch; pre-staging leaves it out until its worker resolves it."""
     w, s, h, origin = world
     f = make_flow(world)
     c = prestaging.compose(f, s, h['clash'], [card(1, HR, h['hr']), card(2, RD, h['rd'])])
-    assert [p['number'] for p, _ in c.left] == [1] and remote(origin, 'b1-v1') == h['clash']
+    assert [p['number'] for p, _ in c.left] == [1] and remote(origin, 'b1-premerge') == h['clash']
     assert [p['number'] for p, _, _ in c.merged] == [2]
 
 
@@ -575,19 +575,20 @@ def branch_off(w, name, path):
 
 
 def test_a_resolved_vn_built_on_a_rejected_pr_is_not_reused(world, monkeypatch):
-    """Finding 2: #3's resolved b3-v1 is built on #1 + #2. #2 breaks the smoke test and is
+    """Finding 2: #3's resolved b3-premerge is built on #1 + #2. #2 breaks the smoke test and is
     rejected. The next composition looks at #3 again on the new base (main + #1): its cached
-    tip would carry #2 back in, so #3 gets b3-v2 and is left out; only #2 is rejected."""
+    tip would carry #2 back in, so b3-premerge is rebuilt and #3 is left out; only #2 is rejected."""
     w, s, h, origin = world
     prs = [card(1, HR, h['hr']), card(2, RD, h['rd']), card(3, ST, h['clash'])]
     prestaging.compose(make_flow(world), s, h['main'], prs)
-    run(w, 'fetch', '-q', str(origin), '+refs/heads/b3-v1:refs/heads/b3-v1')
-    run(w, 'checkout', '-q', 'b3-v1')
+    run(w, 'fetch', '-q', str(origin), '+refs/heads/b3-premerge:refs/heads/b3-premerge')
+    run(w, 'checkout', '-q', 'b3-premerge')
     subprocess.run(['git', 'merge', '-q', '--no-edit', h['clash']], cwd=w, capture_output=True)
     (w / 'b.txt').write_text('hr\nclash\n')
     run(w, 'add', '.')
     run(w, 'commit', '-qm', 'resolve')
-    run(w, 'push', '-q', str(origin), 'b3-v1:refs/heads/b3-v1')
+    run(w, 'push', '-q', str(origin), 'b3-premerge:refs/heads/b3-premerge')
+    resolved = run(w, 'rev-parse', 'HEAD')
     run(w, 'checkout', '-q', 'main')
     f = make_flow(world)
     sm = TreeSmoke(w, {'r.txt'})
@@ -597,7 +598,9 @@ def test_a_resolved_vn_built_on_a_rejected_pr_is_not_reused(world, monkeypatch):
     assert last['result'] == 'deployed' and last['rejected'] == [2]
     assert [n for n, _, _ in f.failed] == [2]
     assert files(w, remote(origin, 'work')) == ['a.txt', 'b.txt']
-    assert remote(origin, 'b3-v2')  # a new -vN on main + #1 for its worker
+    # tangentswarm #172: the same b3-premerge is rebuilt on main + #1 for its worker; the
+    # resolved tip with #2 in it is not kept
+    assert remote(origin, 'b3-premerge') not in (None, resolved)
 
 
 # --- Codex on PR #229, round 3: a put-off run is kept and tried again later -------------
@@ -827,7 +830,7 @@ def test_a_dry_run_leaves_a_pending_rebuild_in_place():
     assert prestaging.pending_at() is None
 
 
-# --- Michal through MethBot on PR #229 (option A): Human Review and Staging PRs get the -vN relay
+# --- Michal through MethBot on PR #229 (option A): Human Review and Staging PRs get the preview-branch relay
 
 def relay_flow(world, rcs=None, prestaging_on=True):
     f = make_flow(world)
@@ -851,15 +854,15 @@ def no_moves(monkeypatch):
 
 def test_a_human_review_pr_that_conflicts_with_main_gets_its_vn_relay_and_keeps_its_place(world, no_moves):
     """Rule 5: after a merge to main, Human Review #1 conflicts with it. Pre-staging pushes
-    b1-v1 and its worker gets the relay; the card stays in Human Review."""
+    b1-premerge and its worker gets the relay; the card stays in Human Review."""
     w, s, h, origin = world
     f = relay_flow(world)
     c = prestaging.compose(f, s, h['clash'], [card(1, HR, h['hr'])])
-    assert [p['number'] for p, _ in c.left] == [1] and remote(origin, 'b1-v1') == h['clash']
+    assert [p['number'] for p, _ in c.left] == [1] and remote(origin, 'b1-premerge') == h['clash']
     assert [n for n, _ in f.sent] == [1]
-    assert 'is in Human Review and must stay current with main' in f.sent[0][1] and 'b1-v1 ONLY' in f.sent[0][1]
+    assert 'is in Human Review and must stay current with main' in f.sent[0][1] and 'b1-premerge ONLY' in f.sent[0][1]
     assert no_moves == [] and f.failed == []
-    assert flow.load_premerge()['1']['relayed'] == 'b1-v1'
+    assert flow.load_premerge()['1']['relayed'].startswith('b1-premerge#')
 
 
 def test_the_staging_candidate_that_conflicts_gets_its_vn_relay_named_staging(world, no_moves):
@@ -892,12 +895,12 @@ def test_a_stuck_worker_of_a_human_review_pr_gets_the_relay_queued_and_the_card_
     assert no_moves == [] and 1 not in f.stuck
     q = slots.load()['queued']['1']
     assert q['relay'].endswith('relay-1-premerge.md')
-    assert flow.load_premerge()['1']['relayed'] == 'b1-v1'
+    assert flow.load_premerge()['1']['relayed'].startswith('b1-premerge#')
 
 
 def test_the_vn_relay_of_a_human_review_pr_replaces_a_waiting_merge_main_relay(world, tmp_path):
     """Neighbor case, tangentswarm #151 never both relays: a waiting merge-main relay of #1 is
-    dropped when its -vN relay goes."""
+    dropped when its preview-branch relay goes."""
     from tangentswarm import slots
     w, s, h, origin = world
     slots.queue_revive(1, 'merge main', relay=str(tmp_path / 'relay-1-merge-main.md'))
@@ -908,7 +911,7 @@ def test_the_vn_relay_of_a_human_review_pr_replaces_a_waiting_merge_main_relay(w
 
 
 def test_the_relay_text_of_a_ready_pr_is_as_before():
-    rec = dict(vbranch='b9-v2', head='a' * 40, base='m #1@x', files=['x.txt'])
+    rec = dict(vbranch='b9-premerge', head='a' * 40, base='m #1@x', files=['x.txt'])
     assert flow.vn_text(9, 'b9', rec).startswith('Coordinator: #9 is next in Ready, and its head aaaaaaaa')
     assert flow.vn_text(9, 'b9', rec, col=board.READY) == flow.vn_text(9, 'b9', rec)
 

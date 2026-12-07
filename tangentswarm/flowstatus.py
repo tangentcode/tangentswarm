@@ -19,7 +19,8 @@ tick paid it for 10 or more PRs. The report needs none of those fields. So:
      (title, head, draft, body, labels, milestones, status-change times). The PRs are put
      into hr-gate's in-process PR cache, so hr-gate's own queue and fit logic runs with no
      REST call.
-  2. ONE git ls-remote reads main and every branch head (the -vN tips too).
+  2. ONE git ls-remote reads main and every branch head (the preview tips too: <branch>-premerge,
+     and any old <branch>-vN).
   3. The report is kept under a fingerprint of (board rows, the heads it depends on, the
      Staging queue file, the active fast-track). An unchanged tick prints the kept report
      (one GraphQL query, one ls-remote, a few seconds). Only a change runs the git
@@ -81,8 +82,9 @@ def ls_heads(url, run=subprocess.run):
 
 
 def relevant_heads(heads, prs):
-    """main plus each PR branch and its -vN tips: all the report reads from ls-remote."""
-    pats = [re.compile(re.escape(p.get('headRefName') or '') + r'(-v\d+)?') for p in prs.values()]
+    """main plus each PR branch and its preview tips (<branch>-premerge; an old -vN): all the
+    report reads from ls-remote."""
+    pats = [re.compile(re.escape(p.get('headRefName') or '') + r'(-v\d+|-premerge)?') for p in prs.values()]
     return {k: v for k, v in sorted(heads.items()) if k == 'main' or any(p.fullmatch(k) for p in pats)}
 
 
@@ -159,7 +161,7 @@ def report(g):
         ready = g['ready_next_candidate'](scratch, hr, pending)
         if ready:
             c = ready.get('conflicts')
-            how = "conflict-free" if c == 0 else f"{c} conflict(s); needs or uses a -vN tip"
+            how = "conflict-free" if c == 0 else f"{c} conflict(s); needs or uses a preview tip"
             say(f"ready-next: #{ready['pr']} {ready.get('branch')} ({how})")
         else:
             say("ready-next: (none)")

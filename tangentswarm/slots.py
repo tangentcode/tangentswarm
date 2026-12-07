@@ -884,7 +884,7 @@ CONFLICT_RELAY = re.compile(r'relay-\d+-(premerge|merge-main|mergemain|conflict)
 
 
 def conflict_relay(relay):
-    """'premerge' (resolve on the -vN branch only), 'main' (merge main into the PR branch), or
+    """'premerge' (resolve on the <branch>-premerge preview branch only), 'main' (merge main into the PR branch), or
     None: the kind of a conflict relay file (flow.vn_worker, Flow.fail, mainmerge, the Auto
     Review rework)."""
     m = CONFLICT_RELAY.search(Path(str(relay or '')).name)
@@ -893,7 +893,7 @@ def conflict_relay(relay):
 
 def one_conflict_relay(n, relay, path=None):
     """tangentswarm #151 item 3 (platform #567): one relay per conflict. A PR's worker resolves
-    a conflict either on -vN (premerge, a Ready PR) or by merging main into its branch (an In
+    a conflict either on its preview branch (premerge, a Ready PR) or by merging main into its branch (an In
     Progress PR), never both. When relay (the one being sent) is a conflict relay, a waiting
     relay of the other kind (an unstarted record's brief, a queued revive's relay) is dropped.
     Returns the dropped relay paths."""

@@ -22,11 +22,11 @@ and on a second port (#121, 1:59 PM ET).
      while staging keeps serving, then swaps the docroot. After it, the served .deploy-sha
      must be the pushed commit (confirm).
   4. Next-version branch. A PR that does not merge cleanly onto the PRs before it gets
-     <branch>-vN from the merged state (Flow.premerge_one); its worker resolves it there,
-     and the next run takes the resolved -vN tip.
+     <branch>-premerge from the merged state (Flow.premerge_one); its worker resolves it there,
+     and the next run takes the resolved preview tip.
   5. Stay current. After every merge to main swarm-promoted starts a run (kick): the new
      main + the Human Review and Ready PRs, smoke tested and redeployed. A Human Review PR
-     that no longer merges cleanly gets its -vN in the same way (4).
+     that no longer merges cleanly gets its preview branch in the same way (4).
 
 SWARM_PRESTAGING=1 turns it on (default off until the column routing of #210 lands). Off:
 Flow.push_work pushes as before, and swarm-promoted starts no run.
@@ -182,8 +182,8 @@ class Chain:
 def compose(f, scratch, main, prs, skip=()):
     """Merge each PR in prs onto main, in order (flow.merge_commit: refused on a conflict
     and on a conflict marker). A PR that does not merge cleanly goes through
-    f.premerge_one onto the chain so far: a resolved -vN tip of its worker is used, else a
-    new <branch>-vN holds the chain for its worker and the PR is left out (never
+    f.premerge_one onto the chain so far: a resolved preview tip of its worker is used, else a
+    reset <branch>-premerge holds the chain for its worker and the PR is left out (never
     half-merged). skip: PR numbers left out on purpose (a failed smoke test)."""
     from . import flow
     c = Chain(main)
@@ -465,7 +465,7 @@ class Prestaging:
     def __init__(self, f, smoke=None, out=print, dry_run=False, read=None, wait=None):
         self.f, self.out, self.dry = f, out, dry_run
         # Michal (through MethBot on PR #229): a Human Review or Staging PR that conflicts gets its
-        # -vN relay too (rules 4 and 5), and keeps its place
+        # preview-branch relay too (rules 4 and 5), and keeps its place
         f.vn_cols = (board.READY, board.HUMAN_REVIEW, board.STAGING)
         self.smoke = smoke or Smoke()
         self.read = read or (lambda: read_served(site_sha_file(f.g)))
@@ -555,7 +555,7 @@ class Prestaging:
         skip = {p['number'] for p in prs if self.rejected_heads.get(p['number']) == p['head']}
         while True:
             # Codex on PR #229: a pre-merge kept for this pass may carry a PR dropped since
-            # (a -vN built on it): look at each PR again on the new base
+            # (a preview tip built on it): look at each PR again on the new base
             self.f._premerged, self.f._fm = {}, {}
             c = compose(self.f, scratch, main, prs, skip)
             for p, why in c.left:

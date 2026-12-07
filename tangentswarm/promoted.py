@@ -34,7 +34,7 @@ it retries every RETRY seconds) and:
   4. Only if Human Review is still short and a Staging head has NO gate pass: hr-gate
      --apply N for that head, still under the lock (a full gate, no merge, no push). It
      runs ONCE per leftover (PR, head), then again only after BACKSTOP seconds. The work
-     merge happens ONCE, at Staging entry: there is no pending-promote here and no -vN
+     merge happens ONCE, at Staging entry: there is no pending-promote here and no preview
      re-merge at promotion. A stacked PR, or one that conflicts with a Human Review PR,
      waits; when that PR merges, step 2 rechecks it against main. 
   5. With SWARM_PROMOTE_PULL=1 (off by default): the swarm-flow pull and its advance,
