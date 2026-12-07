@@ -163,6 +163,28 @@ def test_a_codex_clean_receipt_without_the_completed_summary_is_not_clean():
     assert 'no completed review-state summary' in M.problems(full(comments=[receipt]), HEAD)[0]
 
 
+def test_the_env_notice_with_a_clean_receipt_passes_the_merge_check():
+    """tangentswarm #160, the shape of #159 at 5fcc1eaa: the only Codex review comment on the
+    head is the "create an environment" notice (a reply in a resolved thread), with a clean
+    receipt and a clean summary. It passes; a real finding next to it still blocks."""
+    notice = ('To use Codex here, [create an environment for this repo]'
+              '(https://chatgpt.com/codex/cloud/settings/environments).')
+    receipt = {'author': CODEX, 'body': f"Codex Review: Didn't find any major issues.\nReviewed commit: {HEAD[:10]}"}
+
+    def review(*bodies):
+        return {'author': CODEX, 'commit': {'oid': HEAD},
+                'comments': {'totalCount': len(bodies), 'nodes': [{'body': b} for b in bodies]}}
+    pr = full(comments=[summary(), receipt], threads=[thread(resolved=True, replies=[CODEX])])
+    pr['reviews']['nodes'] = [review(notice)]
+    assert M.problems(pr, HEAD) == []
+    pr['reviews']['nodes'] = [review(notice, 'P1: a real bug')]
+    assert 'a Codex review of' in M.problems(pr, HEAD)[0]
+
+
+def test_the_merge_read_asks_for_the_review_comment_bodies():
+    assert 'comments(first:20){totalCount nodes{body}}' in M.FIELDS
+
+
 def test_ok_threads_and_checks_do_not_block():
     pr = full(threads=[thread(resolved=True), thread(outdated=True, oid=OLD, replies=[WORKER])],
               checks=[check(), check('lint', conclusion='SKIPPED'), check('docs', conclusion='FAILURE', required=False),
