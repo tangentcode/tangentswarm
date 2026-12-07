@@ -461,6 +461,17 @@ def project_move(p):
         return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=False)),
                 Action('sendback', 0, f"{login(p.get('sender'))} sent the PR back from Ready",
                        dict(node=node, board=b.number, at=moved_at))]
+    acts = _card_move(p, b, frm, to, node, wake, moved_at)
+    if to == board.NEEDS_INPUT and frm != board.NEEDS_INPUT:
+        # tangentswarm #176: a new question (by anyone's move): the next answer revives again
+        asked = Action('asked', 0, f"card moved {frm} -> {to}: a new question", dict(node=node, board=b.number))
+        return [a for a in acts if a.kind != 'skip'] + [asked]  # the refill (#135) first
+    return acts
+
+
+def _card_move(p, b, frm, to, node, wake, moved_at):
+    """project_move's rules for one Status move of the board b (pure); wake: the #208 Ready
+    wake; moved_at: the move's time (#212)."""
     if login(p.get('sender')) != MICHAL:
         return wake or [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     if frm == board.HUMAN_REVIEW and to == board.IN_PROGRESS:
@@ -468,8 +479,9 @@ def project_move(p):
         return [Action('cascade', 0, 'Human Review has a free slot', dict(board=b.number, freed=True)),
                 Action('reject', 0, 'Michal sent the PR back from Human Review',
                        dict(node=node, board=b.number, at=moved_at))]
-    if frm == board.NEEDS_INPUT and to == board.IN_PROGRESS:
-        return [Action('answered', 0, 'Michal answered the question', dict(node=node, board=b.number))]
+    if frm == board.NEEDS_INPUT and to in ANSWER_COLS:
+        # tangentswarm #176: also Needs Input -> Active (then -> In Progress): one revive, here
+        return [Action('answered', 0, f'Michal answered the question (card to {to})', dict(node=node, board=b.number))]
     # tangentswarm #144: a card that leaves Human Review, Staging or Ready (or reaches one of
     # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
     fill_cols = (board.HUMAN_REVIEW, board.STAGING, board.READY)
@@ -478,6 +490,10 @@ def project_move(p):
         # approval, so a mover queued next already sees it.
         return wake + [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))]
     return [Action('skip', why=f"card moved {frm} -> {to}: his decision")]
+
+
+# tangentswarm #176: the working columns a card that leaves Needs Input can reach; the move is his answer
+ANSWER_COLS = (board.ACTIVE, board.IN_PROGRESS)
 
 
 # tangentswarm #122: the columns a closed issue's card leaves (for Done or Canceled)
@@ -822,6 +838,8 @@ class Executor:
 
     def do_relay(self, a):
         item, col = self.card(a.pr)
+        if col == board.NEEDS_INPUT and a.args.get('author') == MICHAL and not worker_status(a.args.get('body')):
+            return self.answer_by_comment(a, item)
         if col in (board.HUMAN_REVIEW, board.NEEDS_INPUT):
             return self.note(f"#{a.pr}: comment while in {col}: waiting for Michal's card move")
         if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING):
@@ -961,14 +979,89 @@ class Executor:
         n = self.pr_of(a.args['node'])
         if not n:
             return self.wake(0, 'Needs Input answered on an issue with no PR: TRIAGE handoff', key=f"answered:{a.args['node']}")
-        self.draft(n)
-        # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
-        cs = self.comments_since_head(n)
-        said = ' | '.join(' '.join((c.get('body') or '').split())[:600] for c in cs + self.issue_answers(n)) or '(see the issue)'
-        ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal answered: {said} Build it, then push.")
+        def text():
+            self.draft(n)
+            # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
+            cs = self.comments_since_head(n)
+            said = ' | '.join(' '.join((c.get('body') or '').split())[:600]
+                              for c in cs + self.issue_answers(n)) or '(see the issue)'
+            return f"Coordinator: #{n}: Michal answered: {said} Build it, then push."
+        ok, note = self.deliver_answer(n, text)
+        if ok is None:  # tangentswarm #176: his comment (or a first move) revived it already
+            return self.note(f"#{n}: the answer was relayed already: no second revive")
         if not ok:
             return self.wake(n, f"#{n} answered; no worker could take it ({note})", key=f'answered:{n}')
         self.note(f"#{n}: Michal's answer relayed ({note})")
+
+    def answer_by_comment(self, a, item):
+        """tangentswarm #176 (Michal 2026-12-01 2:36 PM ET): his comment on a PR whose card is in
+        Needs Input is his answer: the worker gets that comment, and the card goes to In Progress
+        (a draft). The card move this makes does not revive the worker a second time."""
+        n = a.pr
+        said = ' '.join((a.args.get('body') or '').split())[:600]
+        ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: Michal answered ({a.args.get('url')}): "
+                                                  f"{said} Build it, then push.")
+        if ok is None:
+            return self.note(f"#{n}: comment while in {board.NEEDS_INPUT}: the answer was relayed already")
+        if not ok:
+            return self.wake(n, f"#{n} answered by a comment; no worker could take it ({note})", key=f'answered:{n}')
+        # the worker has the answer: the claim stays even if this move fails (no second revive)
+        if item:  # the move to In Progress also makes the PR a draft (board.move_card, #95)
+            self.move(n, item, board.IN_PROGRESS)
+        self.note(f"#{n}: Michal's comment relayed as his answer ({note})")
+
+    def deliver_answer(self, n, text):
+        """(ok, note) of the one answer relay of PR n's question (tangentswarm #176): ok None when
+        the answer was relayed already. The claim is kept only once the worker has the answer:
+        a worker that does not take it, or any error before that (a failed read of the comments,
+        the draft, the relay itself; Codex on PR #192), gives the claim back, so a replay or
+        his next answer revives the worker."""
+        if not self.claim_answer(n):
+            return None, 'relayed already'
+        try:
+            ok, note = self.to_worker(n, text())
+        except BaseException:
+            self.release_answer(n)
+            raise
+        if not ok:
+            self.release_answer(n)
+        return ok, note
+
+    def do_asked(self, a):
+        """tangentswarm #176: a card came into Needs Input: a new question, so the next answer revives."""
+        n = self.pr_of(a.args['node'])
+        if n:
+            self.release_answer(n)
+        self.note(f"#{n or '?'}: in {board.NEEDS_INPUT}: waiting for Michal's answer")
+
+    def _answer_key(self, n):
+        return f"{self.repo}:{n}"
+
+    def claim_answer(self, n, now=time.time):
+        """True once per question of PR n (tangentswarm #176): his comment and the card move it
+        makes, or his move Needs Input -> Active -> In Progress, revive the worker once. A claim
+        ends when the card comes into Needs Input again, or after WAKE_DEDUPE s."""
+        if self.dry:
+            return True
+        t = now()
+        with _lock:
+            st = _seen()
+            got = st.setdefault('answered', {})
+            for k in [k for k, v in got.items() if t - float(v) >= WAKE_DEDUPE]:
+                del got[k]
+            if self._answer_key(n) in got:
+                return False
+            got[self._answer_key(n)] = t
+            _save_seen(st)
+        return True
+
+    def release_answer(self, n):
+        if self.dry:
+            return
+        with _lock:
+            st = _seen()
+            if (st.get('answered') or {}).pop(self._answer_key(n), None) is not None:
+                _save_seen(st)
 
     def wake_promoted(self, n, why=None):
         """tangentswarm #67: SIGUSR1 to swarm-promoted, so it reads the board and refills Human

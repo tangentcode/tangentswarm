@@ -834,7 +834,7 @@ the swarm-promoted daemon acts on it through the spool op `report`
 | state | what the swarm does |
 |-------|---------------------|
 | `done` | the worktree must be clean and pushed (else the worker is told why); the Stop-hook handoff advances the card; then the Claude is closed with `/exit` once idle. The window stays and the session is kept for `swarm-revive`. |
-| `needs-input` (with `question`) | posts the question on the ticket, moves the card to Needs Input, and closes the Claude. Moving the card back to In Progress resumes it with the answer. Until the report is handled, the Stop-hook handoff does not run. |
+| `needs-input` (with `question`) | posts the question on the ticket, moves the card to Needs Input, and closes the Claude. Michal's comment on the PR resumes it with that comment and moves the card to In Progress (tangentswarm #176); so does his move of the card to Active or In Progress. The worker is resumed once per question. Until the report is handled, the Stop-hook handoff does not run. |
 | `blocked` (with `message`) | posts the blocker on the ticket and moves the card to Needs Input; the Claude keeps running. |
 | `working` | the events DB row only. |
 
@@ -1271,8 +1271,8 @@ out of Done. Each failure opens an incident ticket on Project 6 (methodology #81
 Agents report their own state with `report_status` (below); the pane capture is the
 fallback, and a PR whose agent reported in the last 10 minutes is left to that report.
 The worker MCP tool `needs_input(pr, question)` queues the same needs-input report (the
-question goes on the ticket, the card to Needs Input, the Claude closes); Michal's move
-back to In Progress resumes it with his answer. Every `@codex review` round is logged to
+question goes on the ticket, the card to Needs Input, the Claude closes); Michal's comment on
+the PR, or his move to Active or In Progress, resumes it once with his answer (#176). Every `@codex review` round is logged to
 the events DB, with no cap.
 
 One code path posts `@codex review`: `codexrounds.ask()` (tangentswarm #63). The tick, the
@@ -1345,6 +1345,24 @@ Deferred column of Project 4 are not checked. [docs/sanity-check.md](docs/sanity
 swarm-sanity            # dry run: every finding, and what --apply would do now
 swarm-sanity --apply    # file the incident ticket and tell swarmbot
 swarm-sanity --json     # the findings as JSON
+```
+
+### swarm-sweep: the idle sweep (tangentswarm #250)
+
+A scripted catch-up (no LLM) for PRs that fell out of the loop. The cascade runs it on every
+board, at most once every 30 minutes (`SWARM_SWEEP_EVERY`). It picks a draft PR open more
+than 2 hours (`SWARM_SWEEP_IDLE_HOURS`) with no review and not marked ready, and an In
+Progress card (a conflict bounce-back included). It picks a PR only when it has no live
+Claude on its branch, no parked session, no worker on its way, no activity for 2 hours, and
+no hold (Needs Input, Parked, or a `blocked` or `parked` label). Each pick gets a worker with
+the brief `~/var/briefs/sweep-<repo>-<PR>.md`: finish the work, or pre-check the PR and mark
+it ready. Platform starts go through the cascade's start retry; Project 6 starts go through
+`p6launch`. A PR is tried once per head, again after 2 idle hours, and at most 3 times; then
+one `GAVE_UP` line names it. At most 2 starts per sweep.
+
+```sh
+swarm-sweep             # dry run: what the sweep would start now
+swarm-sweep --apply     # start the workers now
 ```
 
 ### swarm-unit-check: every swarm unit runs from flow-live (methodology #84)
@@ -1422,10 +1440,18 @@ swarm-hookgate wait                # return once the REST quota has a reserve; s
 
 The `SWARM_HOOK_*` variables override these limits. The state is in `~/.cache/swarm-hook`.
 
+## The swarm page client (tangentswarm #246)
+
+The page at swarm.tangentcode.com is a static Vite build of `app/swarm` and `web/js/swarm`.
+It needs a platform checkout for GameSketchLib and the VFS at build and test time
+(`PLATFORM_DIR`, default `../platform`). `npm test` runs its tests, `npm run build` writes
+`dist/swarm`, and `swarm-page publish --docroot DIR` copies the build to the docroot and
+writes `.deploy-sha`. See [docs/swarm-page.md](docs/swarm-page.md).
+
 ## swarm-api: the Swarm status API (tangentswarm #24)
 
-`swarm-api` is a loopback HTTP service (default `127.0.0.1:8779`) for the platform `swarm`
-app (the Petri-net control panel) and, later, a coordinator. The front proxy on the swarm
+`swarm-api` is a loopback HTTP service (default `127.0.0.1:8779`) for the swarm
+page client (the Petri-net control panel in `app/swarm`, see [docs/swarm-page.md](docs/swarm-page.md)) and, later, a coordinator. The front proxy on the swarm
 host routes `/api/` to it. It answers only `/api/*`; the app (`/`) and the MCP routes
 (`/mcp/*`, `/login`, `/token`, `/authorize`, `/register`, `/revoke`, `/.well-known/`) are not
 its routes. It refuses to bind a non-loopback address.

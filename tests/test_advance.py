@@ -49,6 +49,46 @@ def test_codex_clean_fails_on_findings_or_an_open_codex_thread():
     assert A.codex_clean(codex_pr(threads=[dict(thread, isOutdated=True)]))
 
 
+NOTICE = ('To use Codex here, [create an environment for this repo]'
+          '(https://chatgpt.com/codex/cloud/settings/environments).')
+
+
+def codex_review(*bodies, total=None):
+    return {'author': {'login': 'chatgpt-codex-connector[bot]'}, 'commit': {'oid': H},
+            'comments': {'totalCount': len(bodies) if total is None else total,
+                         'nodes': [{'body': b} for b in bodies]}}
+
+
+def test_env_notice_matches_only_the_notice():
+    assert A.env_notice(NOTICE)
+    assert A.env_notice('To use Codex here, create an environment for this repo.')
+    assert not A.env_notice('P1: this breaks. To use Codex here, create an environment for this repo.')
+    assert not A.env_notice(NOTICE + '\n\nAlso: the lock is not held here.')
+    assert not A.env_notice('')
+
+
+def test_the_env_notice_with_a_clean_receipt_is_codex_clean():
+    """tangentswarm #160 (seen on #159, head 5fcc1eaa): Codex's only review comment on the
+    head is the environment notice, and its receipt is clean. That is clean, not findings."""
+    pr = codex_pr(reviews=[codex_review(NOTICE)])
+    assert A.codex_decision(pr)[0] == 'clean'
+    assert A.minbot_check(dict(pr, mergeable='MERGEABLE'), H, runs=lambda h, r: []) is None
+
+
+def test_a_real_finding_next_to_the_env_notice_still_blocks():
+    assert A.codex_decision(codex_pr(reviews=[codex_review(NOTICE, 'P1: a real bug')]))[0] == 'findings'
+    # a comment that was not read (cut-off read, or no bodies read) is a finding: fail closed
+    assert A.codex_decision(codex_pr(reviews=[codex_review(NOTICE, total=2)]))[0] == 'findings'
+    assert A.codex_decision(codex_pr(reviews=[{'author': {'login': 'chatgpt-codex-connector[bot]'},
+                                               'commit': {'oid': H}, 'comments': {'totalCount': 1}}]))[0] == 'findings'
+
+
+def test_a_review_with_only_the_env_notice_is_not_a_clean_result():
+    """No receipt and no summary: the notice alone says Codex did not review, so it waits."""
+    assert A.codex_decision(codex_pr(comments=[], reviews=[codex_review(NOTICE)]))[0] == 'pending'
+    assert A.codex_decision(codex_pr(comments=[], reviews=[codex_review()]))[0] == 'clean'
+
+
 def test_minbot_order_puts_the_active_fast_track_first():
     prs = [dict(number=9), dict(number=4), dict(number=12, closes=[488])]
     assert [p['number'] for p in A.minbot_order(prs, 488)] == [12, 4, 9]
@@ -1216,12 +1256,12 @@ def test_the_cascade_runs_the_revive_queue_after_park(monkeypatch):
     c.out, c.dry, c.prs, c.why, c.g = (lambda line: None), False, {7: {'state': 'OPEN'}}, [], {'gql': None}
     c.clock = lambda: 0
     monkeypatch.setattr(promoted, 'read_columns', lambda gql, max_age=None: {})
-    for name in ('promote', 'unblock', 'auto_review', 'park', 'flush', 'signal'):
+    for name in ('promote', 'unblock', 'auto_review', 'park', 'sweep', 'flush', 'signal'):
         monkeypatch.setattr(A.Cascade, name, lambda self, *a, _n=name: order.append(_n) or True)
     monkeypatch.setattr(A.Cascade, 'fill', lambda self: order.append('fill') or {})
     assert c._run(0) == 0
     assert order == ['promote', 'fill', 'unblock', 'auto_review', 'park', ('queue', {7: {'state': 'OPEN'}}),
-                     'flush', 'signal']
+                     'sweep', 'flush', 'signal']
 
 
 def test_the_thread_feedback_fits_one_revive_line():

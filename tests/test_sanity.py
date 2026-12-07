@@ -514,3 +514,73 @@ def test_a_pr_waiting_for_a_claude_is_no_live_claude_finding(monkeypatch):
             'issues': [node(43, board.ACTIVE, kind='Issue'), node(44, board.ACTIVE, kind='Issue')], 'at': T0}
     got = rules(sanity.gather({'gql': None}, snap, T0, claudes=[], units=[]))
     assert got == [('no-live-claude', 80)]
+
+
+# -- parked Claudes (tangentswarm #261) -------------------------------------------------------
+
+PARKED_HEAD = 'parked_at\tsession_id\tpane\twindow\tcwd\tbranch\tpr\trss_kb\tresume_cmd\n'
+
+
+def parked_row(cwd, branch, pr_='PR #10', sid='s1'):
+    return f'2026-12-06 02:03:06 UTC\t{sid}\t%355\tswarm-10-x\t{cwd}\t{branch}\t{pr_}\t1\tclaude --resume {sid}\n'
+
+
+def test_a_claude_parked_in_claude_parked_tsv_counts_as_live(tmp_path):
+    """#261: swarm-park-idle parked the worker of tangentswarm #192: no no-live-claude finding."""
+    main = git_repo(tmp_path / 'tangentswarm', 'main', url='https://github.com/tangentcode/tangentswarm.git')
+    wt = git_worktree(main, tmp_path / 'tangentswarm.b10', 'b10')
+    tsv = tmp_path / 'claude-parked.tsv'
+    tsv.write_text(PARKED_HEAD + parked_row(wt, 'b10') + parked_row(wt, 'b10', sid='s2'))
+    got = sanity.parked_claudes(tsv)
+    assert [(c['pid'], c['root'], c['repo'], c['branch'], c['parked']) for c in got] == \
+        [(None, str(wt), TS, 'b10', True)]  # one per worktree and branch
+    cards = [issue(1, board.ACTIVE, repo=TS), pr(10, board.IN_PROGRESS, repo=TS, closes=[(1, ())])]
+    assert sanity.check(cards, got) == []
+    assert rules(sanity.check(cards, [])) == [('no-live-claude', 10)]  # not parked: still a finding
+
+
+def test_a_parked_row_counts_in_its_own_repo_only(tmp_path):
+    """Class 4: the row names a bare PR number; the repo comes from its worktree."""
+    main = git_repo(tmp_path / 'platform', 'main')
+    wt = git_worktree(main, tmp_path / 'platform.b10', 'b10')
+    tsv = tmp_path / 'claude-parked.tsv'
+    tsv.write_text(PARKED_HEAD + parked_row(wt, 'b10'))
+    cards = [issue(1, board.ACTIVE, repo=TS), pr(10, board.IN_PROGRESS, repo=TS, closes=[(1, ())])]
+    assert rules(sanity.check(cards, sanity.parked_claudes(tsv))) == [('no-live-claude', 10)]
+
+
+def test_a_stale_parked_row_does_not_count(tmp_path):
+    """The file is a log: a row of a gone worktree, or of a worktree now on another branch, is stale."""
+    main = git_repo(tmp_path / 'tangentswarm', 'main', url='https://github.com/tangentcode/tangentswarm.git')
+    wt = git_worktree(main, tmp_path / 'tangentswarm.other', 'other')
+    tsv = tmp_path / 'claude-parked.tsv'
+    tsv.write_text(PARKED_HEAD + parked_row(wt, 'b10') + parked_row(tmp_path / 'gone', 'b10')
+                   + 'short\trow\n')
+    assert sanity.parked_claudes(tsv) == []
+    assert sanity.parked_claudes(tmp_path / 'missing.tsv') == []
+
+
+def test_a_parked_and_a_resumed_claude_in_one_worktree_are_not_duplicates(tmp_path):
+    main = git_repo(tmp_path / 'tangentswarm', 'main', url='https://github.com/tangentcode/tangentswarm.git')
+    wt = git_worktree(main, tmp_path / 'tangentswarm.b10', 'b10')
+    tsv = tmp_path / 'claude-parked.tsv'
+    tsv.write_text(PARKED_HEAD + parked_row(wt, 'b10'))
+    live = sanity.live_claudes(proc=fake_proc(tmp_path, {10: ('claude', 'claude', wt, 1)}), uid=os.getuid())
+    assert sanity.check([], live + sanity.parked_claudes(tsv)) == []
+
+
+def test_gather_reads_the_parked_claudes(tmp_path, monkeypatch):
+    """#261: gather adds the parked Claudes to the live ones."""
+    from tangentswarm import slots
+    main = git_repo(tmp_path / 'platform', 'main')
+    wt = git_worktree(main, tmp_path / 'platform.b79', 'b79')
+    tsv = tmp_path / 'claude-parked.tsv'
+    tsv.write_text(PARKED_HEAD + parked_row(wt, 'b79'))
+    monkeypatch.setattr(sanity, 'PARKED_TSV', tsv)
+    monkeypatch.setattr(sanity, 'live_claudes', lambda: [])
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    snap = {'prs': [node(79, board.IN_PROGRESS, draft=True, closes=[(43, ())]),
+                    node(80, board.IN_PROGRESS, draft=True, closes=[(44, ())])],
+            'issues': [node(43, board.ACTIVE, kind='Issue'), node(44, board.ACTIVE, kind='Issue')], 'at': T0}
+    assert rules(sanity.gather({'gql': None}, snap, T0, units=[])) == [('no-live-claude', 80)]

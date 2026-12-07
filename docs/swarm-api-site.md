@@ -48,5 +48,6 @@ Turn writes on only after write auth is settled (a separate ticket).
    and `GET /api/swarms/4/places` gives the live columns. `/?fixture` still shows the demo
    data.
 
-The platform `swarm` client must also use the landed API (board numbers, the
-`{board, at, places}` reply, the events log). That change is in the platform repo.
+The swarm page client must also use the landed API (board numbers, the
+`{board, at, places}` reply, the events log). The client is in this repo now
+(`app/swarm`, `web/js/swarm`); see [swarm-page.md](swarm-page.md).

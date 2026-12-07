@@ -70,7 +70,7 @@ CODEX_FIELDS = """number state isDraft headRefOid headRefName baseRefName mergea
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
  comments(last:40){nodes{author{login} body createdAt}}
  commits(last:1){nodes{commit{committedDate}}}
- reviews(last:30){nodes{author{login} commit{oid} comments{totalCount}}}
+ reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
  reviewThreads(last:60){nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}}"""
 
 
@@ -95,8 +95,32 @@ def head_threads(pr):
     return [t for t in _open_codex_threads(pr) if _thread_commit(t) in (head, None)]
 
 
+# tangentswarm #160: Codex posts this notice as a review comment when the repo has no Codex
+# environment (tangentswarm#159, head 5fcc1eaa: a reply in a resolved thread). It is
+# information, not a finding. Only a comment that is the notice and nothing else matches.
+ENV_NOTICE_RE = re.compile(
+    r'^\s*To use Codex here,\s*\[?create an environment for this repo\]?(?:\(\s*\S*\s*\))?\.?\s*$', re.I)
+
+
+def env_notice(body):
+    """True when a Codex comment body is only the "create an environment" notice."""
+    return bool(ENV_NOTICE_RE.match(body or ''))
+
+
+def _notice_only(r):
+    """True when a review's only comments are the environment notice: not a Codex result."""
+    cs = r.get('comments') or {}
+    return _review_comments(r) == 0 and bool(cs.get('totalCount') or cs.get('nodes'))
+
+
 def _review_comments(r):
-    return ((r.get('comments') or {}).get('totalCount') or 0)
+    """The findings comments of a review: every comment that is not the environment notice.
+    A comment that is not in the read (no bodies read, or more than were read) counts, so a
+    cut-off read fails closed."""
+    cs = r.get('comments') or {}
+    nodes = cs.get('nodes') or []
+    total = max(cs.get('totalCount') or 0, len(nodes))
+    return total - sum(1 for c in nodes if env_notice(c.get('body')))
 
 
 def _receipt(body, head):
@@ -108,9 +132,11 @@ def codex_decision(pr):
     on a Codex result (the MinBot pass, swarm-webhook, its replay).
     Findings are only on the head: an open Codex thread on it (or of unknown commit), a Codex
     review of the head with comments, or a review-state summary of the head with findings.
-    Findings win over every clean signal (tangentswarm #75).
+    Findings win over every clean signal (tangentswarm #75). The "create an environment"
+    notice is not a finding (tangentswarm #160, env_notice).
     Clean is a clean receipt, a completed summary of the head with both findings flags false,
-    or a Codex review of the head with no comment. A running summary, null flags or another
+    or a Codex review of the head with no comment. A review of the head with only the notice
+    is no result: it is neither a finding nor clean. A running summary, null flags or another
     sha is never clean (codexsummary.result). An open thread from an OLDER head does not
     count once Codex is clean on the head (MethBot 2026-11-15; Codex on PR #26: the webhook
     relayed already-fixed findings from an older head and demoted the PR); the MinBot pass
@@ -125,6 +151,7 @@ def codex_decision(pr):
                if _codex(r) and (r.get('commit') or {}).get('oid') == head]
     if any(_review_comments(r) for r in reviews):
         return 'findings', f'a Codex review of {head[:8]} has comments'
+    reviews = [r for r in reviews if not _notice_only(r)]
     comments = (pr.get('comments') or {}).get('nodes') or []
     summary = codexsummary.on_head(comments, head, _codex)
     if summary == codexsummary.FINDINGS:
@@ -729,6 +756,9 @@ class Cascade(Advance):
                    window, branch and worktree stay, and its session id is kept so that
                    swarm-revive PR FEEDBACK can resume it in a rework slot. Then the queued
                    revives run while a rework slot is free (slots.run_queued).
+      sweep        (tangentswarm #250, tangentswarm.sweep) on every board: a draft with no
+                   pre-check, or an In Progress card, with no live or parked worker and
+                   idle for sweep.IDLE_HOURS (2) gets a worker. At most every sweep.EVERY s.
       3. signal    (tangentswarm.slots) fewer than NEW_SLOTS new-work Claudes run and Active
                    issues without a PR exist: print one START_CLAUDE line for swarmbot that
                    names the issues to start, in Ready order.
@@ -1062,6 +1092,17 @@ class Cascade(Advance):
         except Exception as e:
             self.out(f"revive queue: skipped: {type(e).__name__}: {str(e)[:200]}")
 
+    def sweep(self):
+        """tangentswarm #250: the idle sweep of every board (tangentswarm.sweep): a draft with
+        no pre-check, or an In Progress card, with no live or parked worker and idle for
+        sweep.IDLE_HOURS, gets a worker. At most once every sweep.EVERY s. Never stops the
+        cascade."""
+        from . import sweep
+        try:
+            sweep.run(self.g['gql'], dry=self.dry, out=self.out)
+        except Exception as e:
+            self.out(f"sweep: skipped: {type(e).__name__}: {str(e)[:200]}")
+
     # -- park --------------------------------------------------------------------
     def park(self, cols):
         """(a) Michal 2026-11-14 8:43 PM ET: the Claude of a PR in Ready exits (its window,
@@ -1231,6 +1272,7 @@ class Cascade(Advance):
         self.auto_review(cols)
         self.park(cols)
         self.revive_queue()  # after park: a parked worker may have freed a rework slot
+        self.sweep()  # before signal: its platform starts go through the start retry there
         self.flush()
         self.signal(cols)
         self.out(f"cascade: done in {int(self.clock() - t0)}s")
