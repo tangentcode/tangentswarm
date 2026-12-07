@@ -813,3 +813,15 @@ def test_concurrent_pending_marks_keep_the_earliest_time():
     for t in ts:
         t.join()
     assert prestaging.pending_at() == 1000
+
+
+# --- Codex on PR #229, round 6 ------------------------------------------------------------
+
+def test_a_dry_run_leaves_a_pending_rebuild_in_place():
+    """A dry run (a look) builds and publishes nothing, so a kept run request stays for the
+    real run; a real run takes it."""
+    prestaging.mark_pending(0, now=1000)
+    prestaging.run_once(dry_run=True, one=lambda d, o: 0, out=lambda l: None)
+    assert prestaging.pending_at() == 1000
+    prestaging.run_once(one=lambda d, o: 0, out=lambda l: None)
+    assert prestaging.pending_at() is None

@@ -636,7 +636,8 @@ def run_once(dry_run=False, out=print, one=None, max_runs=5):
     while True:
         try:
             with run_lock():
-                PENDING.unlink(missing_ok=True)  # this run reads main and the columns now
+                if not dry_run:  # Codex on PR #229: a dry run builds nothing, so it takes no request
+                    PENDING.unlink(missing_ok=True)  # this run reads main and the columns now
                 try:
                     rc = one(dry_run, out)
                 except Exception:
