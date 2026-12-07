@@ -1019,6 +1019,21 @@ swarm-agents report --days 30    # per agent: PRs started, merged, Codex rounds 
                                  # Review, abandoned, reworked
 ```
 
+### Cloud worker model: model:<name> (tangentswarm #256)
+
+A label on the issue picks the model of its Cursor cloud worker, in the same form as the agent
+labels above: `model:<name>`, for example `model:grok-4.7`. With no model label, the launch uses
+`SWARM_CURSOR_MODEL` (or Cursor's default when that is not set). The label only changes a cloud
+launch; a local worker ignores it. `cursor_workers.start` reads the issue's labels again just
+before the launch, so a label changed since the last try counts, and no restart is needed. The
+name must be one that the Cursor API lists (`GET /v0/models`); case is ignored, and the API's
+spelling is sent. When the name is not listed, the label has no name, or the issue has two model
+labels, nothing launches (never on the default instead): the PR card goes to Needs Input with a
+plain-English question that lists the models Cursor knows. The unstarted record stays, so the
+start retry launches once the label is fixed; then move the card back to In Progress. The same
+question is asked once. A failed read of the labels or of the model list launches nothing, and
+the start is retried.
+
 ### Where finished work goes: the human-review label (tangentswarm #210)
 
 Michal decided this on 2026-12-05. After the Staging step, the `human-review` label alone
