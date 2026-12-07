@@ -92,18 +92,23 @@ def patch_body(n, body, repo=REPO):
     _gh('api', '-X', 'PATCH', f"repos/{repo}/pulls/{int(n)}", '--input', '-', input=json.dumps({'body': body}))
 
 
-def write_brief(n, repo=REPO):
-    """Write the brief file into PR n's live body. Returns 'wrote', 'present' or 'no-file'."""
+def write_brief(n, repo=REPO, replace=False):
+    """Write the brief file into PR n's live body. Returns 'wrote', 'present', 'replaced' or
+    'no-file'. replace: a section that differs from the file is rewritten from the file
+    (tangentswarm #158: the launcher, after it moved a stale brief of another task aside)."""
     text = read_brief(n)
     if text is None:
         return 'no-file'
     body = live_body(n, repo)
+    want = section(text)
     if has_brief(body):
-        return 'present'
+        if not replace or SECTION_RE.search(body).group(0).rstrip('\n') == want.rstrip('\n'):
+            return 'present'
     patch_body(n, with_brief(body, text), repo)
-    if not has_brief(live_body(n, repo)):
-        raise RuntimeError(f"#{n}: the brief section is not in the body after the edit")
-    return 'wrote'
+    after = SECTION_RE.search(live_body(n, repo))
+    if not after or after.group(0).rstrip('\n') != want.rstrip('\n'):
+        raise RuntimeError(f"#{n}: the brief section does not match the file after the edit")
+    return 'replaced' if has_brief(body) else 'wrote'
 
 
 def main(argv=None):

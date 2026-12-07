@@ -88,7 +88,7 @@ def test_a_pending_setup_is_finished_before_the_live_claude_gets_its_brief(tmp_p
     worktree. The retry must finish the setup, then send the new brief, and start nothing."""
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     sent, setups = [], []
     monkeypatch.setattr(launches, 'tell_brief', lambda pane, path: sent.append((pane, path)))
     monkeypatch.setattr(L.Launcher, 'milestone', lambda self, n, pr: setups.append('milestone') or 'm')
