@@ -667,6 +667,8 @@ class Promoter:
                     say(line.split('\t', 2)[2].replace('\t', ' '))
                 self.g['log']('apply', n, head[:8], 'PASS', [])
                 moves.log_move(n, 'Staging', name, head, note='gate pass at this head; routed by label (#210)')
+                from . import readymerge  # tangentswarm #212: the head that was on staging
+                readymerge.note_staged(REPO, n, head, to)
                 say(f"moved #{n} Staging -> {name} (gate pass at {head[:8]})")
                 if to == board.READY:
                     from . import readywake  # tangentswarm #208: a backup of the webhook's wake

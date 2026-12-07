@@ -100,6 +100,8 @@ def test_minbot_repo_passes_a_clean_pr_without_the_label_to_ready(monkeypatch):
     assert adv.minbots == [] and moved[0] == ('I47', board.READY)  # no pass comment (tangentswarm #154)
     from tangentswarm import readywake  # tangentswarm #208: the cascade's backup wake, same args as the webhook's
     assert readywake.CALLS == [['6', TS, '47', head]]
+    from tangentswarm import readymerge  # tangentswarm #212: no staging site: this pass is the Staging step
+    assert {k: readymerge.staged(TS, 47)[k] for k in ('head', 'to')} == {'head': 'h' * 40, 'to': board.READY}
     d['mergeable'] = 'CONFLICTING'
     assert not boardflow.minbot_repo(adv, 47, TS) and 'conflicts with main' in adv.lines[-1]
     d['mergeable'] = 'UNKNOWN'  # Codex on PR #47: not confirmed is not a pass
@@ -193,6 +195,8 @@ def test_a_labeled_pr_goes_from_auto_review_to_human_review_and_wakes_nobody(mon
     assert boardflow.minbot_repo(adv, 47, TS)
     assert moved == [('I47', board.AUTO_REVIEW, board.HUMAN_REVIEW)]
     assert readywake.CALLS == [] and 'Auto Review -> Human Review' in adv.lines[-1]
+    from tangentswarm import readymerge  # tangentswarm #212: its merge will need Michal's move
+    assert readymerge.staged(TS, 47)['to'] == board.HUMAN_REVIEW
 
 
 def test_the_label_on_an_issue_the_pr_closes_counts(monkeypatch):

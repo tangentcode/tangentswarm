@@ -1446,6 +1446,9 @@ class Flow:
             from . import moves
             to = 'Human Review' if 'Human Review' in moved[-1] else 'Staging'
             moves.log_move(n, p['col'] if p['col'] != board.STAGING else 'Staging', to, d['head'], note='hr-gate --apply')
+            if to == 'Human Review':  # tangentswarm #212: the head that was on staging
+                from . import readymerge
+                readymerge.note_staged(REPO, n, d['head'], board.HUMAN_REVIEW)
         if rc == 0 or moved:
             drop_pull(n)
 

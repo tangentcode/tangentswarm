@@ -53,6 +53,7 @@ swarm-deploy = "tangentswarm.deploy:main"
 swarm-codex-rounds = "tangentswarm.codexrounds:main"
 swarm-methlab = "tangentswarm.methlab:main"
 swarm-merge-cleanup = "tangentswarm.mergecleanup:main"
+swarm-ready-merge = "tangentswarm.readymerge:main"
 
 [tool.setuptools]
 packages = ["tangentswarm", "tangentswarm.cloud", "tangentswarm.queue"]
