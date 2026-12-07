@@ -580,6 +580,10 @@ class Executor:
         self.errors = []
         self.limited = None  # tangentswarm #308: the reset time (epoch s, 0: not known) after a rate limit
         self.held = None  # the index of the first action a rate limit stopped (handle)
+        # tangentswarm #308 (Codex on PR #313): the step ledger. A rate limit can stop an action
+        # after a side effect of it (a relay to the worker, then the card move). steps: the steps
+        # done in this run; steps_before: the ones a held run did, which a replay does not redo
+        self.steps, self.steps_before, self.action_i = set(), set(), 0
         self.live_check = None  # the 'main is live' check of a deploy; None: deploy.is_live
 
     @property
@@ -593,6 +597,21 @@ class Executor:
         self.done.append(text)
 
     gh_sleep = staticmethod(time.sleep)  # ghretry's backoff; tests set a fake
+
+    def once(self, step, n, fn, done=lambda r: True, skipped=None):
+        """fn() for one side effect of the current action that must not run twice (tangentswarm
+        #308). A step a held run of this delivery did already is skipped on the replay: the result
+        is skipped. The key is the action's index, the step and the repo-qualified number.
+        A step counts as done only when done(result) is true."""
+        key = f"{self.action_i}:{step}:{self.repo}#{n}"
+        if key in self.steps_before:
+            self.steps.add(key)
+            self.note(f"{self.repo}#{n}: {step} was done before the rate limit: not done again")
+            return skipped
+        r = fn()
+        if done(r):
+            self.steps.add(key)
+        return r
 
     def _sh(self, argv):
         if self.sh:
@@ -657,7 +676,8 @@ class Executor:
         if self.dry:
             return self.note(f"would queue swarm-advance --minbot {n}")
         extra = [] if self.platform() else ['--repo', self.repo]  # #45: another repo's check
-        (self.enqueue or gatelock.enqueue)([str(BIN / 'swarm-advance'), '--minbot', str(n), *extra], by='swarm-webhook')
+        self.once('minbot', n, lambda: (self.enqueue or gatelock.enqueue)(
+            [str(BIN / 'swarm-advance'), '--minbot', str(n), *extra], by='swarm-webhook'))
         self.note(f"queued the MinBot check of #{n}" + ('' if self.platform() else f" ({self.repo})"))
 
     def cascade(self, why):
@@ -667,16 +687,25 @@ class Executor:
         if self.board_ is not board.DEFAULT:  # #45: a board without staging: its own promote step
             from . import gatelock
             from .promoted import BIN
-            (self.enqueue or gatelock.enqueue)([str(BIN / 'swarm-advance'), '--promote-board',
-                                                str(self.board_.number)], by='swarm-webhook')
+            self.once('promote', 0, lambda: (self.enqueue or gatelock.enqueue)(
+                [str(BIN / 'swarm-advance'), '--promote-board', str(self.board_.number)], by='swarm-webhook'))
             return self.note(f"queued the board {self.board_.number} promote ({why})")
-        advance.flag_rerun(by=f'swarm-webhook: {why}')
-        self.note(f"cascade {(self.cascade_fn or advance.queue_cascade)()}")
+
+        def queue():
+            advance.flag_rerun(by=f'swarm-webhook: {why}')
+            return (self.cascade_fn or advance.queue_cascade)()
+        said = self.once('cascade', 0, queue, skipped='queued before the rate limit')
+        self.note(f"cascade {said}")
 
     def to_worker(self, n, text):
-        """(ok, note): the running worker gets the line, or its parked Claude is resumed."""
+        """(ok, note): the running worker gets the line, or its parked Claude is resumed. Once per
+        action and PR: a replay after a rate limit does not send it again (tangentswarm #308)."""
         if self.dry:
             return True, 'would relay to the worker'
+        return self.once('relay', n, lambda: self._to_worker(n, text), done=lambda r: bool(r and r[0]),
+                         skipped=(True, 'sent before the rate limit'))
+
+    def _to_worker(self, n, text):
         if self.give:
             return self.give(n, text)
         if not self.platform():  # #99: the live Claude in a worktree on the PR's head branch
@@ -1121,8 +1150,9 @@ class Executor:
         if self.dry:
             return self.note(f"would {mode} the worker session of {self.repo}#{n}")
         parking.intend(self.repo, n, mode)  # first: a park that waits stops at a wake
-        (self.park_queue or spool.submit)('park', str(Path.home()), mode=mode, repo=self.repo, pr=n,
-                                          branch=self.head_branch(n), why=why)
+        branch = self.head_branch(n)
+        self.once(mode, n, lambda: (self.park_queue or spool.submit)('park', str(Path.home()), mode=mode, repo=self.repo,
+                                                                      pr=n, branch=branch, why=why))
         self.note(f"{self.repo}#{n}: queued the {mode} of its worker session ({why})")
 
     def do_answered(self, a):
@@ -1721,6 +1751,7 @@ def handle(event, payload, delivery='', ex=None, received=None, start=0, replaye
     for i, a in enumerate(acts):
         if i < start:
             continue
+        ex.action_i = i
         ex.run(a)
         if ex.limited is not None and ex.held is None:
             ex.held = i
@@ -1728,7 +1759,8 @@ def handle(event, payload, delivery='', ex=None, received=None, start=0, replaye
     if hold and ex.held is not None:
         from . import replayq
         with replayq.lock():
-            replayq.hold(event, delivery, payload, received, ex.held, ex.limited, f'{acts[ex.held].kind} #{pr}')
+            replayq.hold(event, delivery, payload, received, ex.held, ex.limited, f'{acts[ex.held].kind} #{pr}',
+                         steps=sorted(ex.steps))
     log(delivery=delivery, event=event, action=payload.get('action'), pr=pr, replayed=replayed or None,
         start=start or None, held=ex.held, decisions=[a.as_dict() for a in acts], done=ex.done)
     _add('replayed' if replayed else 'handled', delivery, event, payload, decisions=[a.kind for a in acts],
@@ -1841,6 +1873,7 @@ def replay_pending(ex_factory=None, now=time.time, force=False):
                 continue
             delivery = d.get('delivery') or path.stem
             ex = ex_factory()
+            ex.steps_before = set(d.get('steps') or [])  # the side effects a held run did already
             try:
                 acts = handle(d['event'], d['payload'], delivery, ex, received=d.get('received'),
                               start=int(d.get('start') or 0), replayed=True)
@@ -1852,7 +1885,8 @@ def replay_pending(ex_factory=None, now=time.time, force=False):
                 continue
             with replayq.lock():
                 if ex.held is not None:
-                    replayq.again(path, ex.held, ex.limited, f'{acts[ex.held].kind} again', now())
+                    replayq.again(path, ex.held, ex.limited, f'{acts[ex.held].kind} again', now(),
+                                  steps=sorted(ex.steps | ex.steps_before))
                     break
                 replayq.done(path)
             out.append((delivery, ex.done))

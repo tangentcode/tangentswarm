@@ -12,8 +12,10 @@ after the reset:
   order    while the queue has a file, each new delivery with a real action is held behind
            it, so the deliveries run in the order they came.
   replay   after the reset, oldest first, from the first action that did not run: an action
-           that was done is not done again. A new limit keeps the file with the new start and
-           the new reset, and the pass stops.
+           that was done is not done again. Inside the stopped action, a side effect it did
+           before the limit (a relay to the worker, a park, a MinBot or cascade queue) is in the
+           file's steps, and the replay skips it (Executor.once; Codex on PR #313). A new limit
+           keeps the file with the new start, the steps and the new reset, and the pass stops.
 
 Every read-modify-write of the queue holds lock() (a thread lock and an flock), and one pass
 at a time holds pass_lock().
@@ -88,11 +90,12 @@ def find(delivery):
     return next((p for p in entries() if p.name.split('-', 2)[-1] == f'{name}.json'), None)
 
 
-def hold(event, delivery, payload, received, start, reset, why, now=None):
+def hold(event, delivery, payload, received, start, reset, why, now=None, steps=()):
     """Hold a delivery (call it under lock()). Returns its path. A delivery held already keeps
     its file: its start is the first action that did not run, and a redelivery runs nothing.
     reset: the reset time of the limit that stopped it (0: not known), or None when it only
-    waits behind an earlier delivery (no new limit, so no new backoff)."""
+    waits behind an earlier delivery (no new limit, so no new backoff). steps: the side effects
+    the stopped run did (Executor.once keys); the replay does not do them again."""
     now = time.time() if now is None else now
     if reset is not None:
         set_backoff(reset, now)
@@ -101,16 +104,17 @@ def hold(event, delivery, payload, received, start, reset, why, now=None):
         return old
     path = PENDING / f'd-{time.time_ns():020d}-{_name(delivery)}.json'
     _write(path, dict(event=event, delivery=delivery, payload=payload, received=received, start=start,
-                      held=now, tries=0, why=why))
+                      held=now, tries=0, why=why, steps=list(steps)))
     return path
 
 
-def again(path, start, reset, why, now=None):
-    """A replay hit the limit again: keep the file with the new start (call it under lock())."""
+def again(path, start, reset, why, now=None, steps=()):
+    """A replay hit the limit again: keep the file with the new start and every step done so
+    far (call it under lock())."""
     d = read(path)
     if d is None:
         return
-    d.update(start=start, tries=int(d.get('tries') or 0) + 1, why=why)
+    d.update(start=start, tries=int(d.get('tries') or 0) + 1, why=why, steps=list(steps))
     _write(Path(path), d)
     set_backoff(reset, now)
 

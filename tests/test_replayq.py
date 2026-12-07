@@ -199,3 +199,100 @@ def test_the_cli_lists_and_replays_the_queue(world, capsys, monkeypatch):
     monkeypatch.setattr(W, 'Executor', world.Ex)
     assert W.main(['replay', '--pending']) == 0
     assert 'REPLAY d1: a done' in capsys.readouterr().out and world.ran == [('d1', 'a')]
+
+
+# -- the step ledger: a side effect done before the limit is not done again (Codex on PR #313) --
+
+from tangentswarm import board  # noqa: E402
+from test_webhook import Fake, codex_pr  # noqa: E402
+
+
+class Limits:
+    """sh raises RateLimited on the card move (gh project item-edit / the GraphQL mutation)
+    while on is True. Every executor of one test shares it."""
+    def __init__(self):
+        self.on = True
+        self.relays, self.cascades, self.queued, self.moves, self.parks = [], [], [], [], []
+
+    def ex(self, col=board.AUTO_REVIEW, full=None):
+        lim = self
+        e = Fake(col=col, full=full)
+        e.relays, e.cascades, e.queued = lim.relays, lim.cascades, lim.queued
+        e.park_queue = lambda *a, **kw: lim.parks.append(kw)
+
+        def sh(argv):
+            if lim.on:
+                raise gqlmeter.RateLimited('API rate limit already exceeded for installation ID 1', RESET)
+            lim.moves.append(argv)
+            return '{"id": "NEW"}'
+        e.sh = sh
+        return e
+
+
+def run_held(monkeypatch, acts, make):
+    monkeypatch.setattr(W, 'classify', lambda event, p, poke=True: [W.Action(**a) for a in acts])
+    monkeypatch.setattr(boardcache, 'apply_event', lambda event, p: None)
+    W.handle('x', {}, 'd1', make(), hold=True)
+    return replayq.read(replayq.entries()[0])
+
+
+@pytest.mark.parametrize('act,full', [
+    (dict(kind='relay', pr=541, args=dict(author='someone', body='please fix', url='u')), None),
+    (dict(kind='codex', pr=541), codex_pr(findings=True)),
+])
+def test_a_relay_before_a_limited_card_move_is_not_sent_again(monkeypatch, act, full):
+    lim = Limits()
+    held = run_held(monkeypatch, [act], lambda: lim.ex(full=full))
+    assert len(lim.relays) == 1 and lim.moves == []  # sent, then the move hit the limit
+    assert held['start'] == 0 and held['steps'] == [f'0:relay:{W.REPO}#541']
+    lim.on = False
+    W.replay_pending(lambda: lim.ex(full=full), now=lambda: RESET + 60)
+    assert len(lim.relays) == 1  # not sent twice
+    assert lim.moves and lim.moves[-1][-1] == board.OPTION[board.IN_PROGRESS]  # the move is done now
+    assert replayq.entries() == []
+
+
+def test_a_merge_queues_its_cascade_once_when_the_done_move_is_limited(monkeypatch):
+    lim = Limits()
+    act = dict(kind='merged', pr=541, args=dict(head='a' * 40))
+    held = run_held(monkeypatch, [act], lambda: lim.ex(col=board.STAGING))
+    assert lim.cascades == [1] and f'0:cascade:{W.REPO}#0' in held['steps']
+    lim.on = False
+    W.replay_pending(lambda: lim.ex(col=board.STAGING), now=lambda: RESET + 60)
+    assert lim.cascades == [1] and any(m[-1] == board.OPTION[board.DONE] for m in lim.moves)
+
+
+def test_a_minbot_queue_and_a_park_in_the_ledger_are_not_queued_again():
+    lim = Limits()
+    e = lim.ex()
+    e.steps_before = {f'0:minbot:{W.REPO}#7', f'0:park:tangentcode/tangentswarm#7'}
+    e.minbot(7)
+    assert lim.queued == [] and 'not done again' in e.done[0]
+    e.repo = 'tangentcode/tangentswarm'
+    e._g['gql'] = lambda q, **v: {'repository': {'pullRequest': {'headRefName': 'b'}}}
+    e.queue_park(7, 'park', 'test')
+    assert lim.parks == []
+    e.queue_park(7, 'wake', 'test')  # another step: done
+    assert [p['mode'] for p in lim.parks] == ['wake']
+    e.steps_before = set()
+    e.minbot(7)
+    assert lim.queued == [['--minbot', '7', '--repo', 'tangentcode/tangentswarm']]
+
+
+def test_a_second_limit_keeps_the_steps_of_the_first_run(monkeypatch):
+    lim = Limits()
+    act = dict(kind='relay', pr=541, args=dict(author='someone', body='please fix', url='u'))
+    run_held(monkeypatch, [act], lambda: lim.ex())
+    W.replay_pending(lambda: lim.ex(), now=lambda: RESET + 60)  # still limited
+    held = replayq.read(replayq.entries()[0])
+    assert held['tries'] == 1 and held['steps'] == [f'0:relay:{W.REPO}#541'] and len(lim.relays) == 1
+    lim.on = False
+    W.replay_pending(lambda: lim.ex(), now=lambda: RESET + 2 * 3600)
+    assert len(lim.relays) == 1 and replayq.entries() == []
+
+
+def test_a_failed_relay_is_not_in_the_ledger():
+    lim = Limits()
+    e = lim.ex()
+    e.give = lambda n, text: (False, 'no worker')
+    assert e.to_worker(5, 'x') == (False, 'no worker') and e.steps == set()
