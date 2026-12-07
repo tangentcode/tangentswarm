@@ -334,10 +334,16 @@ def _claude_rules(cards, claudes, hold_prs, parked=()):
     if parked is None:  # #219: the parked record was not read: no orphan can be told apart
         return out
     live |= {(_repo_name(r), b) for r, b in parked if b}  # #219: a parked session is a live worker
+    # tangentswarm #168: a Claude on a speculative copy <branch>-v38 runs in the worktree named after
+    # its PR's branch (~/ver/<repo>.<branch slug>, it never changes): it is that PR's live worker
+    from .stophook import branch_slug, folder_slug
+    live |= {(_repo_name(c.get('repo')), folder_slug(c.get('root') or c.get('cwd'))) for c in claudes
+             if folder_slug(c.get('root') or c.get('cwd'))}
     for c in cards:
         if c['kind'] != 'pr' or c['col'] != board.IN_PROGRESS or (c['repo'], c['n']) in hold_prs:
             continue
-        if (_repo_name(c['repo']), c['branch']) not in live and (None, c['branch']) not in live:
+        keys = {c['branch'], branch_slug(c['branch'])}
+        if not any((_repo_name(c['repo']), b) in live or (None, b) in live for b in keys):
             out.append(finding('no-live-claude', f"PR {c['repo']}#{c['n']} is in In Progress but no live Claude "
                                                  f"runs in a worktree on its branch {c['branch']}, and it has "
                                                  "no parked session to resume",

@@ -830,3 +830,45 @@ def test_a_bare_wake_is_not_dropped_when_a_relay_was_kept_meanwhile():
     key = f'{TS}#73'
     parking.hold_wake(TS, 73, 'fix-x', text='late')
     assert parking.ack(key, path=None, only_if_empty=True) is False and parking.pending()[key]['texts']
+
+
+# -- tangentswarm #168: a worker parked on a speculative copy is found by its folder ----------------
+
+def test_find_of_pr_finds_a_session_parked_on_a_vN_copy_by_its_folder(tmp_path):
+    wt = worktree(tmp_path)                                   # ~/ver/tangentswarm.fix-x
+    park_row(wt, branch='fix-x-v38')                          # the park records the checked-out branch
+    assert parking.find(repo=TS, branch='fix-x') is None      # the old exact compare
+    assert parking.find_of_pr(repo=TS, branch='fix-x')['cwd'] == wt
+    assert parking.find_of_pr(repo='tangentcode/platform', branch='fix-x') is None  # another repo
+    assert parking.find_of_pr(repo=TS, branch='fix') is None  # never a suffix strip
+
+
+def test_a_wake_and_a_relay_reach_a_worker_parked_on_a_vN_copy(tmp_path, monkeypatch):
+    park_row(worktree(tmp_path), branch='fix-x-v38')
+    woke = []
+    out = parking.execute(dict(op='park', mode='wake', repo=TS, pr=73, branch='fix-x'),
+                          find_worker=lambda repo, branch: (None, 'none'),
+                          wake_fn=lambda pane: woke.append(pane) or (True, 'resumed'))
+    assert out == {'ok': True, 'note': 'resumed'} and woke == ['%55']
+    live, told = [], []
+    monkeypatch.setattr(slots, 'p6_worker', lambda repo, branch, claudes=None, **kw:
+                        (live[0], None) if live else (None, f"no live Claude on branch {branch}"))
+    ok, note = slots.tell_p6(TS, 73, 'fix-x', 'go', tell=lambda p, t: told.append((p, t)),
+                             wake=lambda pane: live.append({'pane': pane, 'cwd': '/w'}) or (True, 'resumed'))
+    assert ok and told == [('%55', 'go')]
+
+
+def test_a_held_wake_resumes_a_worker_parked_on_a_vN_copy(tmp_path):
+    park_row(worktree(tmp_path), branch='fix-x-v38')
+    parking.hold_wake(TS, 73, 'fix-x', text='go', why='held: cap')
+    woke, told = [], []
+    parking.retry_held(wake_fn=lambda pane: woke.append(pane) or (True, 'resumed'),
+                       tell_fn=lambda repo, n, branch, text: told.append(text) or (True, 'sent'), out=lambda s: None)
+    assert woke == ['%55'] and told == ['go']
+
+
+def test_parked_branches_also_names_the_folder_of_a_vN_copy(tmp_path):
+    wt = worktree(tmp_path)
+    park_row(wt, branch='fix-x-v38')
+    got = parking.parked_branches(slots_state={}, info=lambda cwd: ('tangentcode/tangentswarm', 'fix-x-v38'))
+    assert got == {('tangentswarm', 'fix-x-v38'), ('tangentswarm', 'fix-x')}

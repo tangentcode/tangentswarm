@@ -869,7 +869,7 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
     if branch:
         parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
     c, why = p6_worker(repo, branch, claudes, recover=True)
-    rec = (find_parked or parked.find)(repo=repo, branch=branch) if c is None and branch else None
+    rec = (find_parked or parked.find_of_pr)(repo=repo, branch=branch) if c is None and branch else None
     pane = c['pane'] if c else (rec or {}).get('pane')
     if not pane:
         return False, why
@@ -880,7 +880,7 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
             return False, f"{pane}: a park or a wake held the pane: not sent"
         c, why = p6_worker(repo, branch, claudes, recover=True)
         if c is None and branch:
-            rec = (find_parked or parked.find)(repo=repo, branch=branch)
+            rec = (find_parked or parked.find_of_pr)(repo=repo, branch=branch)
             if rec:
                 ok, note = (wake or parked.wake)(rec['pane'])
                 if not ok and parked.is_held(note):  # Codex on PR #262: kept, sent on resume
