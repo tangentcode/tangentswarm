@@ -106,7 +106,7 @@ def test_an_unfinished_worktree_is_left_alone(wt, case, want):
     assert want in line and calls == []
 
 
-def test_open_codex_findings_and_a_main_conflict_are_left_to_the_tick(wt):
+def test_open_codex_findings_are_left_alone_and_a_main_conflict_is_not_marked_ready(wt):
     head = run(wt, 'rev-parse', 'HEAD')
     g = G(head, findings=True)
     g['fetch'](7)['reviews']['nodes'].append({'author': {'login': 'chatgpt-codex-connector'},
@@ -381,3 +381,84 @@ def test_a_forced_handoff_that_cannot_finish_says_so(wt):
     line = stophook.run(wt, g=G(head), sh=[].append, merges=lambda c, h: False, sleep=lambda s: None,
                         force=True, outcome=out)
     assert out == {} and 'does not merge cleanly' in line
+
+
+# --- tangentswarm #148: a main conflict gets a merge-main relay or an incident ----------
+
+def conflict_run(wt, tell=None, force=False, dry=False):
+    head = run(wt, 'rev-parse', 'HEAD')
+    calls = []
+    line = stophook.run(wt, g=G(head), sh=calls.append, merges=lambda c, h: False, sleep=lambda s: None,
+                        tell=tell, force=force, dry=dry)
+    return head, line, calls
+
+
+def test_a_main_conflict_sends_the_worker_a_merge_main_relay_once_per_head(wt):
+    told = []
+    head, line, calls = conflict_run(wt, tell=lambda n, text: told.append((n, text)) or True)
+    assert calls == [] and stophook.INCIDENTS == []  # never marked ready, no incident
+    assert told and told[0][0] == 7 and 'git merge origin/main' in told[0][1] and head[:8] in told[0][1]
+    assert 'NO rebase' in told[0][1] and 'feat' in told[0][1]
+    assert 'not marked ready; sent the worker a merge-main relay' in line and 'swarm-tick' not in line
+    _, line, _ = conflict_run(wt, tell=lambda n, text: told.append((n, text)) or True, force=True)
+    assert len(told) == 1 and 'already has a merge-main relay' in line
+
+
+@pytest.mark.parametrize('how', ['no worker', 'tell raises'])
+def test_a_main_conflict_no_worker_takes_opens_an_incident(wt, how):
+    def tell(n, text):
+        if how == 'tell raises':
+            raise RuntimeError('tmux gone')
+        return False
+    head, line, calls = conflict_run(wt, tell=tell)
+    assert calls == [] and stophook.INCIDENTS == [f'merge-main:7@{head}']
+    assert 'opened an incident' in line and ('tmux gone' in line if how == 'tell raises' else True)
+    conflict_run(wt, tell=tell, force=True)  # a retry opens no second ticket
+    assert stophook.INCIDENTS == [f'merge-main:7@{head}']
+
+
+def test_a_failed_incident_is_tried_again_on_the_next_run(wt, monkeypatch):
+    tries = []
+    monkeypatch.setattr(stophook, 'open_incident', lambda key, *a, **k: tries.append(key) or 'failed: gh down')
+    _, line, _ = conflict_run(wt, tell=lambda n, text: False)
+    assert 'the incident failed too' in line
+    conflict_run(wt, tell=lambda n, text: False, force=True)
+    assert len(tries) == 2
+
+
+def test_a_dry_run_main_conflict_tells_no_one(wt):
+    told = []
+    _, line, _ = conflict_run(wt, tell=lambda n, text: told.append(n) or True, dry=True)
+    assert told == [] and stophook.INCIDENTS == [] and 'would send the worker a merge-main relay' in line
+
+
+@pytest.mark.parametrize('result', [True, False, None, 'raise'])
+def test_every_main_conflict_ends_in_a_relay_or_an_incident(wt, result):
+    """The rule of tangentswarm #148: whatever the worker tell does, a refused handoff for a
+    main conflict always sends a merge-main relay or opens an incident."""
+    told = []
+
+    def tell(n, text):
+        told.append(n)
+        if result == 'raise':
+            raise OSError('no pane')
+        return result
+    conflict_run(wt, tell=tell)
+    assert told == [7]
+    assert bool(result is True) != bool(stophook.INCIDENTS)
+
+
+def test_the_remote_handoff_relays_a_merge_main_for_a_conflicting_head(monkeypatch):
+    told = []
+    monkeypatch.setattr(stophook, 'tell_worker', lambda n, text: told.append((n, text)) or True)
+    g = G('c' * 40, branch='fix-it')
+    g['fetch'](7)['mergeable'] = 'CONFLICTING'
+    calls = []
+    line = stophook.hand_off_remote('fix-it', g=g, sh=calls.append)
+    assert calls == [] and told and 'fix-it' in told[0][1] and 'sent the worker a merge-main relay' in line
+
+
+def test_no_live_handoff_text_names_swarm_tick():
+    import inspect
+    assert 'swarm-tick relays' not in inspect.getsource(stophook)
+    assert 'left to swarm-tick' not in inspect.getsource(stophook)
