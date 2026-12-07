@@ -724,6 +724,27 @@ class Executor:
         p = {'number': n, 'branch': self.head_branch(n)}  # a deferred start needs the branch
         return flow.Flow(dry_run=False, out=lambda l: None, g=self.g).hand_off(p, text, relay_path)
 
+    def live_state(self, n):
+        """The current state of PR or issue n of this repo (OPEN, CLOSED, MERGED), or None when
+        GitHub gives none. A failed read raises: the caller acts on no guess (Executor.run then
+        wakes swarmbot). Codex on PR #173: a late 'closed' after a reopen, or a late 'reopened'
+        after a new close, must not act on the old payload (AGENTS.md class 5)."""
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{s: issueOrPullRequest(number:{int(n)})'
+                          '{...on PullRequest{state} ...on Issue{state}}}}')
+        return (((d or {}).get('repository') or {}).get('s') or {}).get('state')
+
+    def stale(self, n, want_open, what):
+        """True (and a note) when the live state of n no longer matches the event: a close
+        event for an item that is open again, or a reopen event for one that is closed again."""
+        if self.dry:
+            return False
+        state = self.live_state(n)
+        if state is None or (state == 'OPEN') == want_open:
+            return False
+        self.note(f"{self.repo}#{n}: {what}, but it is {state.lower()} now: a stale event, nothing done")
+        return True
+
     def head_branch(self, n):
         """The head branch name of PR n of this repo, or ''."""
         owner, name = self.repo.split('/')
@@ -1369,6 +1390,10 @@ class Executor:
             return []
         heads = set((self._sh(['gh', 'api', '--paginate', f'repos/{REPO}/pulls?state=open&per_page=100',
                                '--jq', '.[].head.ref']) or '').split())
+        if branch in heads:  # Codex on PR #173: an open PR (reopened, or a new one on the same
+            # branch name) owns these previews now; a late merge or close event never deletes them
+            self.note(f"#{n}: kept the previews of {branch}: it heads an open PR")
+            return []
         done = []
         for b in vn:
             if b in heads:
@@ -1384,6 +1409,10 @@ class Executor:
     def do_closed(self, a):
         if self.platform():  # tangentswarm #136: a close may free a slot: refill before the card read
             self.wake_promoted(a.pr, f'#{a.pr} closed')
+        # Codex on PR #173: a closed event that arrives after a reopen must not cancel the card,
+        # drop the launch record or delete the pre-merge record and preview branches
+        if self.stale(a.pr, False, 'closed without a merge'):
+            return
         item, col = self.card(a.pr)
         if item and col != board.CANCELED:
             self.move(a.pr, item, board.CANCELED)
@@ -1406,6 +1435,8 @@ class Executor:
         Triage or Discuss. Closed as completed: card Done; as not planned (or duplicate): card
         Canceled. A board with no such column: the card goes off the board. A card in any
         other column is left alone (a merge already moved it, or Michal put it there)."""
+        if self.stale(a.pr, False, 'issue closed'):  # Codex on PR #173: a late close after a reopen
+            return
         item, col = self.card(a.pr)
         if not item or col not in ISSUE_CLOSE_FROM:
             return self.note(f"issue #{a.pr} closed: card in {col or 'no column'}, left alone")
@@ -1428,6 +1459,8 @@ class Executor:
         else:
             col = board.IN_PROGRESS if a.args.get('draft') else board.AUTO_REVIEW
             url = f'https://github.com/{self.repo}/pull/{a.pr}'
+        if a.args.get('reopened') and self.stale(a.pr, True, 'reopened'):  # Codex on PR #173
+            return
         item, cur = self.card(a.pr)
         if item and cur and not (a.args.get('reopened') and cur in (board.CANCELED, board.DONE)):
             return self.note(f"#{a.pr} already has a card in {cur}")

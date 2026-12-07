@@ -269,6 +269,59 @@ def test_a_close_without_a_merge_deletes_its_preview_branch_and_record():
     assert deleted(calls) == ['gone-premerge', 'gone-v2'] and list(flow.load_premerge()) == ['9']
 
 
+def live(state):
+    """A gql fake for Executor.live_state: the PR or issue is in state now."""
+    def gql(q, **v):
+        if state is Exception:
+            raise RuntimeError('gql down')
+        return {'repository': {'s': {'state': state} if state else None}}
+    return gql
+
+
+def closed_event(n=541, ref='gone'):
+    p = {'action': 'closed', 'repository': REPO, 'pull_request': dict(pr(n), head={'sha': 'a' * 40, 'ref': ref})}
+    (a,) = W.classify('pull_request', p)
+    return a
+
+
+def test_a_late_close_after_a_reopen_keeps_the_previews_record_card_and_launch():
+    """Codex on PR #173 (class 5): the PR was reopened before its 'closed' event was handled.
+    The handler reads the live state: open, so nothing of the reopened PR is touched."""
+    from tangentswarm import slots
+    sh, calls = gh_fake(['gone-premerge'])
+    ex = Fake(col=board.IN_PROGRESS)
+    ex.sh, ex._g['gql'] = sh, live('OPEN')
+    flow.save_premerge({'541': dict(vbranch='gone-premerge')})
+    slots.unstarted_add(541, branch='gone', brief='', issue=5)
+    ex.run(closed_event())
+    assert calls == [] and list(flow.load_premerge()) == ['541'] and '541' in slots.load()['unstarted']
+    assert ex.errors == [] and any('stale event' in d for d in ex.done)
+    ex._g['gql'] = live('CLOSED')  # still closed: the cleanup runs
+    ex.run(closed_event())
+    assert deleted(calls) == ['gone-premerge'] and flow.load_premerge() == {}
+
+
+def test_a_close_whose_state_cannot_be_read_deletes_nothing():
+    """Class 3: a failed state read is no guess that the PR is closed: no delete, a wake."""
+    sh, calls = gh_fake(['gone-premerge'])
+    ex = Fake(col=board.READY)
+    ex.sh, ex._g['gql'] = sh, live(Exception)
+    flow.save_premerge({'541': dict(vbranch='gone-premerge')})
+    ex.run(closed_event())
+    assert deleted(calls) == [] and list(flow.load_premerge()) == ['541'] and ex.wakes
+
+
+def test_previews_of_a_branch_that_heads_an_open_pr_are_never_deleted():
+    """Neighbor (Codex on PR #173): a late merge or close of PR 540 on 'ptw-quiz', while an open
+    PR (540 reopened, or a new PR on the same branch name) has 'ptw-quiz' as its head: its
+    previews belong to that open PR."""
+    sh, calls = gh_fake(['ptw-quiz-premerge', 'ptw-quiz-v3'], 'ptw-quiz\nother')
+    ex = Fake(col=board.DONE)
+    ex.sh = sh
+    assert ex.delete_vn(540, 'ptw-quiz') == [] and deleted(calls) == []
+    assert any('kept the previews of ptw-quiz' in d for d in ex.done)
+
+
 # --- the one-time cleanup ---------------------------------------------------------
 
 PRS = [dict(number=643, state='open', branch='quiz'), dict(number=500, state='closed', branch='old'),
