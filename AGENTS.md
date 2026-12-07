@@ -54,6 +54,19 @@ For each class above that your change touches, add at least one test that fails 
 
 Name the classes you checked and the tests you added in the PR body or the push summary.
 
+### Board-flow changes: the state matrix
+
+A change to a board-flow file (`fill.py`, `promoted.py`, `boardflow.py`, `stagingplace.py`,
+`prestaging.py`, `watchdog.py` or `readymerge.py` in `tangentswarm/`) needs a state-matrix
+test (#243). The matrix: each column empty, partly full and full; unlabeled and
+`human-review` PRs at the head of Ready; Project 4 and Project 6; each feature flag on and off.
+
+- Add one table-driven test row for each matrix cell that the change can reach, in a test
+  file whose name contains `matrix` (for example `tests/test_fill_matrix.py`).
+- In the PR body, list the cells that the tests cover in a `## State matrix` section.
+- The swarm does not merge a PR that changes a board-flow file when no
+  `tests/test_*matrix*.py` file changed (`tangentswarm/statematrix.py`).
+
 ## Review guidelines
 
 For Codex and any other PR reviewer. The goal is a few findings that matter, not many rounds.

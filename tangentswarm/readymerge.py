@@ -18,7 +18,10 @@ The merge, on a fresh read, in this order:
      to Ready at that head (note_approved, from the webhook). Nothing else counts as his
      approval, and board.move_card refuses that move for every tool (#210). The recorded
      route decides it, not a second label read, so the merge and the routing always agree.
-  5. Not a draft, base main (the board's base, tangentswarm #220), and GitHub says MERGEABLE (UNKNOWN is read again a few times).
+  5. Not a draft, base main (the board's base, tangentswarm #220), and GitHub says MERGEABLE
+     (UNKNOWN is read again a few times). A tangentswarm PR that changes a board-flow file
+     also changes a state-matrix test (statematrix.pr_problem, tangentswarm #243), on the
+     same read.
   6. `gh pr merge --merge --match-head-commit <staged head>`, then a new read must show the PR
      MERGED at that head. It never waits on any other PR in Ready or Human Review.
   7. After the merge: the head branch is deleted (a branch of this repo only, never main). The
@@ -43,12 +46,13 @@ import sys
 import time
 from pathlib import Path
 
-from . import board
+from . import board, statematrix
 
 MERGEABLE_TRIES = 3
 MERGEABLE_WAIT = 3.0
 
-FIELDS = """number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable"""
+FIELDS = ("number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable "
+          + statematrix.FILES_FIELD)
 
 
 # -- the records: the staged head and Michal's approval ------------------------------------
@@ -231,8 +235,12 @@ class ReadyMerge:
         return self.result('merged')
 
     def merge_problem(self, pr):
-        """Why GitHub would not merge it now, or None. UNKNOWN mergeable is read again."""
+        """Why it may not merge now, or None. UNKNOWN mergeable is read again; each read
+        is checked again in full, the state-matrix rule too (tangentswarm #243)."""
         for i in range(MERGEABLE_TRIES):
+            why = statematrix.pr_problem(pr, self.repo)
+            if why:
+                return why
             if pr.get('isDraft'):
                 return 'it is a draft'
             if pr.get('baseRefName') != self.base():
