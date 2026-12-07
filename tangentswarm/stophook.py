@@ -18,7 +18,12 @@ Now the Stop hook does the handoff at once; the pane watcher (panewatch) is the 
 The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
   1. The worktree is clean (tracked files) and its HEAD is the pushed branch head
      (git ls-remote). Else: nothing (the Claude has not finished).
-  2. Once per branch head: the same head on a later Stop does nothing.
+  2. Once per branch head: the same head on a later Stop does nothing, unless the last run
+     of this head handed it off and the card is in In Progress again (tangentswarm #267,
+     platform #795: the worker was started again on a head handed off two days before; the
+     card was back in In Progress as a draft, and the hook skipped it until the pane
+     watcher ran the handoff). A head left in In Progress on purpose (Codex findings, a
+     main conflict) stays skipped.
   3. The open PR of the branch, from the board snapshot (column by option id). Only a card
      in In Progress or Auto Review is handled.
   4. Codex findings open AND Codex already reviewed this exact head: nothing (mn-workflow
@@ -61,6 +66,7 @@ LOG = Path(os.environ.get('SWARM_STOP_HOOK_LOG', str(STATE_DIR / 'stop-hook.log'
 SEEN = Path(os.environ.get('SWARM_STOP_HOOK_SEEN', str(STATE_DIR / 'stop-hook-seen.json')))
 LOCKS = Path(os.environ.get('SWARM_STOP_HOOK_LOCKS', str(Path.home() / '.cache' / 'swarm-stop-hook-locks')))
 REPO = 'tangentcode/platform'
+HANDED = 'handed:'  # SEEN key prefix: this head's last run ended in a handoff
 HEAD_TRIES, HEAD_WAIT = 4, 5  # GitHub may show the new head a few seconds after the push
 
 
@@ -99,25 +105,48 @@ def git(cwd, *args, timeout=120):
 
 
 def seen(key, path=None):
+    return seen_at(key, path) is not None
+
+
+def seen_at(key, path=None):
+    """When key was marked (a time), or None."""
     try:
-        return key in json.loads((path or SEEN).read_text())
-    except (OSError, ValueError):
-        return False
+        t = json.loads((path or SEEN).read_text()).get(key)
+        return float(t) if t is not None else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def handed_back(key, col):
+    """tangentswarm #267: the head of key was handed off (its last run ended in a handoff,
+    HANDED + key), and the card is in In Progress again (a restarted worker, a move back):
+    the once-per-head key must not stop the next Stop."""
+    done, last = seen_at(HANDED + key), seen_at(key)
+    return col == board.IN_PROGRESS and done is not None and last is not None and done >= last
 
 
 def _mark_seen(key, path=None, keep=400):
+    """Mark key now. The hook runs of all worktrees share this file: one lock across the
+    read, the change and the write (tangentswarm #267: a lost HANDED mark is a missed
+    handoff), and a temp file of this process only."""
+    import fcntl
     path = path or SEEN
-    try:
-        d = json.loads(path.read_text())
-    except (OSError, ValueError):
-        d = {}
-    d[key] = time.time()
-    while len(d) > keep:
-        del d[next(iter(d))]
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(d))
-    os.replace(tmp, path)
+    with open(path.with_name(path.name + '.lock'), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            d = json.loads(path.read_text())
+        except (OSError, ValueError):
+            d = {}
+        if not isinstance(d, dict):
+            d = {}
+        d.pop(key, None)  # to the end: the oldest marks go first
+        d[key] = time.time()
+        while len(d) > keep:
+            del d[next(iter(d))]
+        tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(d))
+        os.replace(tmp, path)
 
 
 def pushed_head(cwd):
@@ -329,11 +358,16 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
     if branch is None or len(head) != 40:
         return say(f"{cwd.name}: not finished: {head}", out) if branch else None
     key = f"{branch}@{head}"
-    if seen(key) and not force:
-        return None
+    again = seen(key) and not force
     mark_seen = (lambda k: None) if dry else _mark_seen  # a dry run records nothing
     g = g if g is not None else hr_gate()
-    found = find_pr(g, branch)
+    if again:  # one snapshot read, no second read for a PR that is gone
+        from . import boardcache
+        found = find_pr(g, branch, max_age=boardcache.MAX_AGE)
+        if not (found and handed_back(key, found[2])):
+            return None  # this head was handled before, and no handoff of it was undone since
+    else:
+        found = find_pr(g, branch)
     if not found:
         return say(f"{branch} head {head[:7]} pushed, but no open PR on the board has this branch", out)
     n, item, col, _ = found
@@ -481,6 +515,7 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
             did.append('ran the MinBot check: ' + (minbot(n) if not dry else f'would run swarm-advance --minbot {n}'))
         if not did:
             mark_seen(key)
+            mark_seen(HANDED + key)
             outcome['state'] = 'handed'
             return say(f"#{n} head {head[:7]} pushed; already ready, in Auto Review and asked for a Codex review", out)
         what = ', '.join(did[:-1]) + (', and ' if len(did) > 1 else '') + did[-1]
@@ -488,6 +523,7 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
             f" (Codex threads from an older head are open: {detail}; Codex re-reviews this head)"
             if pushed_after else '')
     mark_seen(key)
+    mark_seen(HANDED + key)
     outcome['state'] = 'handed'
     return say(line + (' (dry run)' if dry else ''), out)
 
