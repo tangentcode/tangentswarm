@@ -211,6 +211,66 @@ def test_red_ci_on_the_head_goes_back_to_the_worker(monkeypatch):
     assert ex2.relays == [] and 'older head' in ex2.done[0]
 
 
+RED_RUNS = [{'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'failure'}]
+
+
+@pytest.mark.parametrize('col', [board.AUTO_REVIEW, board.READY])
+def test_a_ci_success_after_a_not_green_block_requeues_minbot_and_never_relays(monkeypatch, col):
+    """tangentswarm #258 (platform #759): three CI success events after a "CI is not green"
+    block moved the card to In Progress and relayed a "fix CI" brief three times."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=col, full=codex_pr(head='c' * 40, clean=True))
+    for _ in range(3):
+        ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'success'}))
+    assert ex.relays == [] and ex.calls == [] and ex.wakes == []
+    assert ex.queued == [['--minbot', '9']] * 3
+    assert 'no relay' in ex.done[0]
+
+
+def test_a_ci_success_with_red_runs_outside_auto_review_does_nothing(monkeypatch):
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.STAGING, full=codex_pr(head='c' * 40))
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'success'}))
+    assert ex.relays == [] and ex.calls == [] and ex.queued == [] and ex.cascades == []
+
+
+def test_a_duplicate_ci_failure_on_one_head_relays_once(monkeypatch):
+    """tangentswarm #258: the same red event twice (or two red jobs on one head) is one brief."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    for _ in range(2):
+        ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    assert len(ex.relays) == 1 and len(ex.calls) == 1 and 'already relayed' in ex.done[-1]
+    ex.full = codex_pr(head='d' * 40)  # a new head that is red again gets its own brief
+    ex.run(W.Action('ci', 9, args={'sha': 'd' * 40, 'conclusion': 'failure'}))
+    assert len(ex.relays) == 2
+
+
+def test_a_ci_failure_with_no_worker_is_not_recorded_as_relayed(monkeypatch):
+    """Class 3: no worker took the brief, so the next red event on the head tries again."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40), worker=False)
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    assert ex.relays and ex.calls == []
+    ex2 = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    ex2.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    assert len(ex2.relays) == 1 and ex2.calls[0][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_the_ci_relay_key_is_qualified_by_repo(monkeypatch):
+    """Class 4: PR 9 of another repo at the same head sha is its own brief."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    ex.run(W.Action('ci', 9, args={'repo': 'tangentcode/other', 'sha': 'c' * 40, 'conclusion': 'failure'}))
+    assert len(ex.relays) == 2
+
+
 def test_green_ci_in_auto_review_runs_minbot_and_in_staging_the_cascade(monkeypatch):
     from tangentswarm import advance
     monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: [{'name': 'x', 'status': 'completed', 'conclusion': 'success'}])

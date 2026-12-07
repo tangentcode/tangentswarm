@@ -710,10 +710,12 @@ class Executor:
         if col == board.READY and self.platform():
             from . import flow
             if flow.fixing(n):  # tangentswarm #146: a Ready PR fixed in place is never moved back
-                return self.note(f"#{n} relayed to its worker ({said}); it is fixed in place: the card stays in Ready")
+                self.note(f"#{n} relayed to its worker ({said}); it is fixed in place: the card stays in Ready")
+                return True
         if item and col not in (board.IN_PROGRESS, board.NEEDS_INPUT):
             self.move(n, item, board.IN_PROGRESS)
         self.note(f"#{n} relayed to its worker ({said})")
+        return True
 
     def log_once(self, n, why, key, now=time.time):
         """One note and one log line per key for WAKE_DEDUPE s, and no wake (tangentswarm #99)."""
@@ -822,15 +824,50 @@ class Executor:
         if problem and problem.startswith('CI is still running'):
             return self.note(f"#{a.pr}: {problem}")
         item, col = self.card(a.pr)
+        if problem and a.args.get('conclusion') == 'success':
+            # tangentswarm #258 (platform #759): a success event after a "CI is not green" block
+            # re-queues the MinBot check (it reads the runs again and blocks or passes). It never
+            # moves the card or relays a "fix CI" brief: the red run's own event does that.
+            if col in (board.AUTO_REVIEW, board.READY):
+                self.note(f"#{a.pr}: a CI success, but {problem}: no relay; the MinBot check runs again")
+                return self.minbot(a.pr)
+            return self.note(f"#{a.pr}: a CI success, but {problem}; the card is in {col}: no relay")
         if problem:
             text = (f"Coordinator: #{a.pr}: {problem} (head {a.args['sha'][:8]}). Read the failed job log "
                     f"(gh pr checks {a.pr}), fix the root cause, push. {self.root_cause()}")
-            return self.back_to_work(a.pr, text, 'CI failed')
+            return self.ci_relay_once(a.pr, a.args['sha'], text)
         if col in (board.AUTO_REVIEW, board.READY):  # tangentswarm #154: a Ready fix in place too
             return self.minbot(a.pr)
         if col == board.STAGING:
             return self.cascade(f'CI green on Staging #{a.pr}')
         self.note(f"#{a.pr}: CI green; the card is in {col}: nothing to do")
+
+    def ci_relay_once(self, n, head, text, now=time.time):
+        """tangentswarm #258: one "fix CI" brief per repo, PR and head. A duplicate delivery,
+        or a second red job on the same head, gives no second relay or move. The key is claimed
+        under the SEEN lock before the relay (two deliveries at once relay once) and is
+        released when no worker took the relay, so the next red event tries again."""
+        key = f"{self.repo}:cifix:{n}@{head}"
+        if not self.dry:
+            t = now()
+            with _lock:
+                st = _seen()
+                sent = st.setdefault('cifix', {})
+                for k in [k for k, v in sent.items() if t - float(v) >= WAKE_DEDUPE]:
+                    del sent[k]
+                if key in sent:
+                    return self.note(f"#{n}: the CI failure on {head[:8]} was already relayed: no second relay")
+                sent[key] = t
+                _save_seen(st)
+        ok = False
+        try:
+            ok = self.back_to_work(n, text, 'CI failed')
+        finally:
+            if not ok and not self.dry:
+                with _lock:
+                    st = _seen()
+                    if (st.get('cifix') or {}).pop(key, None) is not None:
+                        _save_seen(st)
 
     def do_tip_ci(self, a):
         """tangentswarm #149: a run on a <branch>-vN pre-merge tip has no open PR, so it was
