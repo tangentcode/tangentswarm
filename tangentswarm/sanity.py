@@ -23,7 +23,6 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   draft                  a draft PR in Auto Review, Ready, Staging or Human Review
   no-live-claude         an In Progress PR with no live Claude in a worktree on its branch
                          (not one that waits for a Claude: unstarted or a queued revive, #101)
-  human-review-over-two  more than two PRs in Human Review
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -78,7 +77,6 @@ FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT, board.READ
 PR_COLS = FLOW_COLS + (board.DONE, board.CANCELED, board.PARKED)
 DRAFT_COLS = (board.IN_PROGRESS, board.NEEDS_INPUT, board.PARKED)
 READY_COLS = (board.AUTO_REVIEW, board.READY, board.STAGING, board.HUMAN_REVIEW)
-HR_MAX = 2
 DEFERRED = 'Deferred'  # #82: a valid holding column of Project 4 (no option id in the config)
 
 
@@ -100,7 +98,6 @@ RULES = {
     'not-draft': 'In Progress, Needs Input and Parked hold draft pull requests.',
     'draft': 'Auto Review holds pull requests that are marked ready; a draft does not go past In Progress.',
     'no-live-claude': 'In Progress holds draft pull requests that a worker works on now.',
-    'human-review-over-two': 'Human Review holds never more than two pull requests.',
     'active-work2': 'Active holds only issues without the work2 label.',
     'active-pr-count': 'An Active issue has exactly one open linked pull request in a flow column.',
     'flow-pr-active-count': 'A pull request in a flow column belongs to exactly one Active issue.',
@@ -276,7 +273,6 @@ def check(cards, claudes, hold_issues=(), hold_prs=()):
                                              f"{' ...' if len(names) > 10 else ''}", scope=f"project {b}:{col}",
                            board_no=b))
     out += _claude_rules(cards, claudes, hold_prs)
-    out += _hr_rule(cards)
     out += _active_rules(cards, hold_issues)
     return sorted(out, key=lambda f: f['key'])
 
@@ -307,20 +303,6 @@ def _claude_rules(cards, claudes, hold_prs):
             out.append(finding('no-live-claude', f"PR {c['repo']}#{c['n']} is in In Progress but no live Claude "
                                                  f"runs in a worktree on its branch {c['branch']}",
                                c['repo'], c['n'], board_no=c['board']))
-    return out
-
-
-def _hr_rule(cards):
-    out = []
-    by_board = {}
-    for c in cards:
-        if c['kind'] == 'pr' and c['col'] == board.HUMAN_REVIEW:
-            by_board.setdefault(c['board'], []).append(c)
-    for b, cs in sorted(by_board.items()):
-        if len(cs) > HR_MAX:
-            names = ', '.join(f"{c['repo']}#{c['n']}" for c in sorted(cs, key=lambda c: (c['repo'], c['n'])))
-            out.append(finding('human-review-over-two', f"Human Review of project {b} holds {len(cs)} PRs: {names}",
-                               board_no=b))
     return out
 
 

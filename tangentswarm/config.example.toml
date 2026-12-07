@@ -44,9 +44,17 @@ hours = 24
 # gets a MinBot re-check and is reported to Michal (swarm-autosit).
 auto_review_hours = 4
 
+[slow_track]
+# tangentswarm #218: the fill starts Backlog issues labeled slow-track only in the last
+# window_hours before the token allowance resets (or while `swarm-slow-track on` is set).
+# reset is ONE value: weekday, local time and time zone (the Grok plan's weekly reset).
+reset = "Fri 23:00 America/New_York"
+window_hours = 24
+
 [[boards]]
-# More boards that run the same flow (tangentswarm #45). No staging site: Ready goes to
-# Human Review directly.
+# More boards that run the same flow (tangentswarm #45). No staging site: the Staging step
+# is skipped, and the MinBot pass sends a human-review PR to Human Review and any other PR
+# to Ready (tangentswarm #210).
 number = 6
 id = "PVT_example6"
 status_field = "PVTSSF_example6"

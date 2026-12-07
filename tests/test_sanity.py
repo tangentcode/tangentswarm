@@ -130,12 +130,12 @@ def test_a_stale_origin_or_a_moved_repo_does_not_hide_a_live_claude():
         [('no-live-claude', 10)]  # another repo name on the same branch name
 
 
-def test_human_review_never_holds_more_than_two_per_board():
+def test_human_review_has_no_cap_so_no_finding():
+    """tangentswarm #210: the human-review-over-two rule is gone (Human Review has no cap)."""
     cards = [pr(n, board.HUMAN_REVIEW, closes=None) for n in (1, 2)] + \
             [pr(n, board.HUMAN_REVIEW, closes=None, repo=TS, b=6) for n in (3, 4, 5)]
-    got = sanity.check(cards, [])
-    assert [(f['rule'], f['board']) for f in got] == [('human-review-over-two', 6)]
-    assert 'holds 3 PRs' in got[0]['text'] and f'{TS}#5' in got[0]['text']
+    assert sanity.check(cards, []) == []
+    assert 'human-review-over-two' not in sanity.RULES
 
 
 def test_active_holds_open_issues_with_exactly_one_flow_pr_and_no_work2():

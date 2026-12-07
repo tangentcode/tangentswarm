@@ -200,11 +200,24 @@ def make_flow(prs, dry=True, **kw):
     return f, g
 
 
-def test_promote_when_human_review_drops_to_one(monkeypatch):
-    prs = {1: card(1, HR), 2: card(2, ST), 3: card(3, ST), 4: card(4, ST)}
-    f, _ = make_flow(prs)
-    f.step()
-    assert f.did[0].startswith('would: pending-promote --apply (Human Review 1/2, Staging 3)')
+def test_the_step_moves_every_gated_staging_pr_on_by_its_label(monkeypatch, tmp_path):
+    """tangentswarm #210: no Human Review slot to wait for, and no pending-promote (it still
+    fills Human Review to two): each gated Staging PR leaves, human-review to Human Review,
+    else Ready. #4 has no gate pass and stays."""
+    from tangentswarm import promoted
+    prs = {1: card(1, HR), 2: dict(card(2, ST), labels=['human-review']), 3: card(3, ST), 4: card(4, ST)}
+    f, g = make_flow(prs)
+    log = tmp_path / 'gate.log'
+    log.write_text(''.join(f"2026-12-06T10:00:00Z\tapply\t#{n}\t{'0' * 8}\tPASS\tfail=-\n" for n in (2, 3)))
+    g['LOG'] = str(log)
+    said = []
+    monkeypatch.setattr(promoted, 'say', said.append)
+    monkeypatch.setattr(promoted.Promoter, 'queue', lambda self: [])
+    monkeypatch.setattr(promoted.Promoter, 'hr_conflict', lambda self, p, hr: None)
+    assert f.promote(f.columns()[1])
+    assert f.did[0].startswith('would: Staging 3: moved on #2, #3 (left: #4 head 00000000 has no gate pass)')
+    assert 'would move #2 Staging -> Human Review (gate pass at 00000000)' in said
+    assert 'would move #3 Staging -> Ready (gate pass at 00000000)' in said
 
 
 def test_full_staging_pulls_nothing_and_touches_no_ready_pr(monkeypatch):

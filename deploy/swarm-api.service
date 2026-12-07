@@ -1,0 +1,23 @@
+# swarm-api: the Swarm status API behind swarm.tangentcode.com/api/ (tangentswarm #215).
+# A memnar user unit, same PYTHONPATH pattern as swarm-webhook and swarm-promoted, so it
+# imports tangentswarm from flow-live (swarm-unit-check checks that).
+# Install: cp deploy/swarm-api.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#          && systemctl --user enable --now swarm-api   (needs Michal's OK; see docs/swarm-api-site.md)
+[Unit]
+Description=swarm-api: Swarm status API for the control panel, loopback only, read-only (tangentswarm #215)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+Environment=PATH=%h/bin/ghshim:%h/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+# No human actions until write auth is settled: the site login is a shared password.
+Environment=TANGENTSWARM_API_READ_ONLY=1
+ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.status_api --host 127.0.0.1 --port 8779 --read-only
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
