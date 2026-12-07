@@ -29,7 +29,10 @@ Each step is idempotent, so a failed launch can run again. The issue counts as n
 (slots.mark_named) only once its draft PR exists; until then it is "launching" (the picker
 skips it for LAUNCHING_TTL, so the next pass does not name it twice).
 """
+import contextlib
+import fcntl
 import json
+import os
 import time
 import re
 import subprocess
@@ -95,6 +98,37 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL):
         "heading, and keep the 'Fixes' line and the swarm brief section as they are. Reply with: what "
         f"changed, the tests you ran and their result. {BODY_RULE} {STATUS_RULE} Then call "
         f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n"), runner, pr)
+
+
+def names_task(text, n, branch):
+    """True when a brief file is the launcher brief of issue n of REPO on branch (tangentswarm
+    #158). Brief files are keyed by the bare PR number, so a file of another repo's PR, or of
+    another issue or branch, must not pass."""
+    first = (text or '').split('\n', 1)[0]
+    return (first.startswith(f"Task #{int(n)}:")
+            and f"--repo {REPO}." in text
+            and re.search(rf"\bon branch {re.escape(branch)},", text) is not None)
+
+
+def stale_path(path):
+    """<PR>.txt.stale-<YYYYmmdd-HHMMSS>, with -2, -3 ... when that name is taken."""
+    base = path.with_name(f"{path.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}")
+    out, k = base, 1
+    while out.exists():
+        k += 1
+        out = base.with_name(f"{base.name}-{k}")
+    return out
+
+
+@contextlib.contextmanager
+def brief_lock(path):
+    """An flock on .<PR>.txt.lock next to the brief, for its read-move-write."""
+    with open(path.with_name(f".{path.name}.lock"), 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 class Launcher:
@@ -194,18 +228,36 @@ class Launcher:
         return note
 
     def brief(self, n, title, branch, pr, cloud=False):
+        """The brief file of this launch, and its section in the PR body. tangentswarm #158
+        (platform PR #601 got the brief of an older PR #601): a file that does not name this
+        issue, repo and branch is moved aside (<PR>.txt.stale-<time>) and a fresh one is
+        written; one for this task is kept. The body section is rewritten from the file when
+        it differs, so a retry after a failed body edit still fixes it."""
         from . import brief
         path = brief.brief_path(pr)
         if self.dry:
             return path, f"would write the {'cloud ' if cloud else ''}brief {path}"
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            path.write_text(brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL))
+        with brief_lock(path):  # read, move aside and write under one lock
+            try:
+                old = path.read_text()
+            except FileNotFoundError:
+                old = None
+            note = f"brief {path}"
+            if old is None or not names_task(old, n, branch):
+                if old is not None:
+                    stale = stale_path(path)
+                    os.replace(path, stale)
+                    note = f"brief {path} (moved a stale brief of another task to {stale.name})"
+                text = brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                tmp.write_text(text)
+                os.replace(tmp, path)
         try:
-            brief.write_brief(pr)
+            brief.write_brief(pr, replace=True)
         except Exception as e:  # the worker still has the file
-            return path, f"brief {path} (PR body section not written: {str(e)[:120]})"
-        return path, f"brief {path}"
+            return path, f"{note} (PR body section not written: {str(e)[:120]})"
+        return path, note
 
     def start(self, branch, pr, path, issue=None, cloud=False):
         """Start the worker. Done only when a claude process runs in its pane (MethBot
