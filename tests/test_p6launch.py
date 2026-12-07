@@ -648,3 +648,30 @@ def test_running_agent_reads_the_pane(monkeypatch):
         raise agents.NotAnAgentPane('gone')
     monkeypatch.setattr(agents, 'pane_agent', gone)
     assert L.running_agent('%1') is None
+
+
+# -- tangentswarm #250: the idle sweep starts a worker with its own brief ----------------------
+
+def test_a_given_brief_is_used_in_place_of_the_launch_brief(tmp_path):
+    w = World(tmp_path, remote={SLUG}, prs={SLUG: (108, 'Fixes #98')}, pr_col=board.IN_PROGRESS,
+              issue_col=board.ACTIVE)
+    given = tmp_path / 'sweep-tangentswarm-108.md'
+    given.write_text('pick up idle work')
+    notes = w.launcher(brief=str(given)).run()
+    assert w.starts == [(f'swarm-108-{SLUG}', f'/ver/tangentswarm.{SLUG}', str(given))]
+    assert not (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').exists()
+    assert f'brief {given} (given)' in notes and w.writes() == []
+
+
+def test_the_brief_goes_through_the_queue_and_execute(tmp_path):
+    rid = L.queue(TS, 98, TITLE, brief=tmp_path / 'b.md')
+    req = json.loads((spool.SPOOL / f'{rid}.req.json').read_text())
+    assert req['brief'] == str(tmp_path / 'b.md')
+    seen = []
+
+    def make(repo, n, title, **kw):
+        seen.append(kw)
+        return Fake()
+    L.execute({'repo': TS, 'issue': 98, 'title': TITLE, 'brief': '/b.md'}, launcher=make)
+    L.execute({'repo': TS, 'issue': 98, 'title': TITLE}, launcher=make)
+    assert seen == [{'brief': '/b.md'}, {}]
