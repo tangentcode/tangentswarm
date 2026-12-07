@@ -114,7 +114,7 @@ def test_run_keeps_the_report_until_something_changes(tmp_path):
     first = F.run(g, cache_path=cache, heads_of=lambda url: heads, now=when)
     assert g.runs == 1 and g['_pr_cache'][1]['headRefOid'] == 'f1'
     assert first[0] == 'flow-status 6:00 AM ET'
-    assert first[1:3] == ['Human Review: 1/2', '  #1 feat f1  PR 1  [OK independent]']
+    assert first[1:3] == ['Human Review: 1 (no cap)', '  #1 feat f1  PR 1  [OK independent]']
 
     again = F.run(g, cache_path=cache, heads_of=lambda url: heads, now=when)
     assert g.runs == 1                                   # no git work, no PR reads
@@ -125,6 +125,25 @@ def test_run_keeps_the_report_until_something_changes(tmp_path):
     assert g.runs == 2                                   # main moved: recompute
     F.run(g, fresh=True, cache_path=cache, heads_of=lambda url: dict(heads, main='m2'), now=when)
     assert g.runs == 3                                   # --fresh ignores the kept report
+
+
+def test_the_invariant_never_counts_human_review():
+    """tangentswarm #210: fewer than two (or more than two) in Human Review is never VIOLATED;
+    a Human Review PR that does not merge with main or the others is."""
+    assert F.invariant([]) == ('OK', 'invariant holds')
+    assert F.invariant([(n, True, 'OK independent') for n in range(1, 6)]) == ('OK', 'invariant holds')
+    status, why = F.invariant([(1, True, 'OK independent'), (2, False, 'FAIL conflicts with #1')])
+    assert status == 'VIOLATED' and '#2 FAIL conflicts with #1' in why
+    assert F.invariant([(1, None, 'ERROR (x)')]) == ('OK', 'invariant holds for the PRs checked; not checked: #1')
+
+
+def test_the_report_does_not_use_hr_gates_two_slot_invariant(tmp_path):
+    gql, _ = pages([node('Human Review', pr(1, 'feat', 'f1'))])
+    g = FakeGate(gql)
+    g['invariant_status'] = lambda *a: ('VIOLATED', 'Human Review holds 1/2 while work is in progress')
+    lines = F.run(g, cache_path=tmp_path / 'fs.json', heads_of=lambda url: {'main': 'm1', 'feat': 'f1'},
+                  now=datetime(2026, 12, 6, 6, 0, tzinfo=timezone.utc))
+    assert 'invariant: OK  invariant holds' in lines and not any('VIOLATED' in l or '/2' in l for l in lines)
 
 
 def test_install_points_hr_gate_readers_at_the_one_query(tmp_path):

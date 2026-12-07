@@ -31,8 +31,13 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
   relay    a human comment on a PR in work: relay it to the worker, card In Progress
   reject / answered   Michal's card moves (Human Review -> In Progress, Needs Input -> In
            Progress): relay his comments since the head to the worker. Any move out of
-           Human Review first wakes swarm-promoted and queues the cascade (tangentswarm #136)
-  merged   SIGUSR1 to swarm-promoted first (tangentswarm #67: Human Review refills at once),
+           Human Review first wakes swarm-promoted and queues the cascade (tangentswarm #136).
+           A reject relays only the comments posted before the move (tangentswarm #210)
+  sendback a Ready -> In Progress move (tangentswarm #210): the board owner bot sent the PR
+           back. It comments first, then moves; the comments since the head and before the
+           move go to the worker. A move with no such comment is the swarm's own (it relays
+           its own reason) and is not relayed again
+  merged   SIGUSR1 to swarm-promoted first (tangentswarm #67: Staging moves on at once),
            then the cascade, card Done, close each linked issue and its card Done, park the
            worker, active-gate sweeps
   closed   SIGUSR1 to swarm-promoted first, card Canceled; a close in Human Review or
@@ -176,6 +181,36 @@ def is_codex(user=None, body=''):
 
 def is_bot_self(user):
     return 'minbot' in login(user)
+
+
+# tangentswarm #210: authors whose PR comments are not a send-back reason (Codex reviews go
+# through their own relay, CI bots say nothing a worker must act on). Compared with
+# bare_login: REST gives an app as "github-actions[bot]", GraphQL as "github-actions"
+# (Codex on PR #233).
+NOT_REVIEWERS = {'chatgpt-codex-connector', 'github-actions', 'codecov'}
+
+
+def bare_login(obj):
+    """login() without the "[bot]" suffix that REST adds to an app's login."""
+    name = login(obj)
+    return name[:-len('[bot]')] if name.endswith('[bot]') else name
+
+
+def comment_relayed(repo, c):
+    """True when the issue_comment rule (classify) relays comment c of repo itself: then a
+    send-back must not relay it again. A board owner bot's comment and Michal's comment on a
+    Project 6 repo are not relayed there. An app is a bot by its GraphQL type (Bot) or its
+    REST "[bot]" suffix: GraphQL gives the bare login (Codex on PR #233: methbot)."""
+    user, body = c.get('author') or c.get('user'), c.get('body') or ''
+    if is_codex(user, body) or ours(body):
+        return True  # never a send-back reason
+    app = (user or {}).get('__typename') == 'Bot' or login(user).endswith('[bot]')
+    return not (is_bot_self(user) or app or no_relay_skip(repo, user, body, 0))
+
+
+SENDBACK_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  pullRequest(number:$n){commits(last:1){nodes{commit{committedDate}}}
+  comments(last:40){nodes{author{__typename login} body createdAt}}}}}"""
 
 
 def ours(body):
@@ -393,20 +428,34 @@ def project_move(p):
         return [Action('skip', why='projects_v2_item: not the Status field')]
     frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
     to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
-    if login(p.get('sender')) != MICHAL:
-        return [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     node = item.get('content_node_id')
+    # tangentswarm #208: a card that enters Ready wakes its board's owner bot, whoever moved it
+    # (Michal's hand move from Human Review, or the swarm's own move). Human Review wakes nobody.
+    # tangentswarm #212: only Michal's own move from Human Review to Ready approves the PR
+    approved = frm == board.HUMAN_REVIEW and login(p.get('sender')) == MICHAL
+    wake = [Action('ready', 0, f"card entered Ready from {frm}", dict(node=node, board=b.number, approved=approved))] \
+        if to == board.READY and frm != board.READY else []
+    moved_at = item.get('updated_at') or ''
+    if frm == board.READY and to == board.IN_PROGRESS:  # tangentswarm #210: the owner bot sent it back
+        return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=False)),
+                Action('sendback', 0, f"{login(p.get('sender'))} sent the PR back from Ready",
+                       dict(node=node, board=b.number, at=moved_at))]
+    if login(p.get('sender')) != MICHAL:
+        return wake or [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     if frm == board.HUMAN_REVIEW and to == board.IN_PROGRESS:
         # tangentswarm #135: the refill first (as for a merge, #67/#116), then the slow relay
         return [Action('cascade', 0, 'Human Review has a free slot', dict(board=b.number, freed=True)),
-                Action('reject', 0, 'Michal sent the PR back from Human Review', dict(node=node, board=b.number))]
+                Action('reject', 0, 'Michal sent the PR back from Human Review',
+                       dict(node=node, board=b.number, at=moved_at))]
     if frm == board.NEEDS_INPUT and to == board.IN_PROGRESS:
         return [Action('answered', 0, 'Michal answered the question', dict(node=node, board=b.number))]
     # tangentswarm #144: a card that leaves Human Review, Staging or Ready (or reaches one of
     # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
     fill_cols = (board.HUMAN_REVIEW, board.STAGING, board.READY)
     if frm in fill_cols or to in fill_cols or to == board.DONE:
-        return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))]
+        # tangentswarm #212 (Codex on PR #236): the ready action first. It records Michal's
+        # approval, so a mover queued next already sees it.
+        return wake + [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))]
     return [Action('skip', why=f"card moved {frm} -> {to}: his decision")]
 
 
@@ -781,11 +830,25 @@ class Executor:
         from . import advance
         return advance.codex_details(self.g['gql'], n, self.repo)
 
-    def comments_since_head(self, n):
-        full = self.pr_full(n)
+    def comments_since_head(self, n, before=None, anyone=False):
+        """Michal's comments on PR n after its head commit (anyone: every author but the swarm's
+        own text and Codex). before: an ISO time (the card move); tangentswarm #210: only the
+        comments posted before the move reach the worker. anyone reads the comments with
+        their author's type (author_read): an app's GraphQL login has no "[bot]" suffix
+        (Codex on PR #233), and the platform read (hr-gate fetch) does not give the type."""
+        full = self.author_read(n) if anyone else self.pr_full(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         return [c for c in (full.get('comments') or {}).get('nodes') or []
-                if login(c.get('author')) == MICHAL and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))]
+                if (login(c.get('author')) == MICHAL if not anyone else bare_login(c.get('author')) not in NOT_REVIEWERS)
+                and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))
+                and (not before or (c.get('createdAt') or '') <= before)]
+
+    def author_read(self, n):
+        """PR n's last commit time and its last comments, each author with __typename (Bot or
+        User), in one GraphQL read of this PR's repo."""
+        owner, name = (self.repo or REPO).split('/')
+        d = self.g['gql'](SENDBACK_Q, owner=owner, name=name, n=int(n))
+        return ((d or {}).get('repository') or {}).get('pullRequest') or {}
 
     def issue_answers(self, n):
         """Michal's comments on the issues PR n closes, after the last needs_input question
@@ -806,19 +869,57 @@ class Executor:
                 out += [c for c in cs[asked[-1] + 1:] if login(c.get('author')) == MICHAL and not ours(c.get('body'))]
         return out
 
+    def do_ready(self, a):
+        """tangentswarm #208: the card entered Ready: wake its board's owner bot for the PR's
+        head (readywake). An issue card, or a PR of another repo, wakes nobody."""
+        from . import readywake
+        d = self.g['gql']('query($id:ID!){node(id:$id){__typename ...on PullRequest{number headRefOid '
+                          'repository{nameWithOwner}}}}', id=a.args['node'])
+        nd = (d or {}).get('node') or {}
+        repo = (nd.get('repository') or {}).get('nameWithOwner')
+        if nd.get('__typename') != 'PullRequest' or repo not in self.board_.repos:
+            return self.note('ready: not a PR of this board: no wake')
+        self.repo = repo
+        if a.args.get('approved') and not self.dry:  # tangentswarm #212: the merge needs this record
+            from . import readymerge
+            readymerge.note_approved(repo, nd.get('number'), nd.get('headRefOid'))
+            self.note(f"{repo}#{nd.get('number')}: Michal approved it at {(nd.get('headRefOid') or '')[:8]}")
+        self.note(readywake.wake(self.board_.number, repo, nd.get('number'), nd.get('headRefOid'), dry=self.dry))
+
     def do_reject(self, a):
         n = self.pr_of(a.args['node'])
         if not n:
             return self.note('reject: not a PR')
         self.draft(n)
         # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
-        cs = self.comments_since_head(n)
+        cs = self.comments_since_head(n, before=a.args.get('at'))
         said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs) or '(no comment: see the PR)'
         ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal sent it back from Human Review: {said} "
                                      f"{self.root_cause()}")
         if not ok:
             return self.wake(n, f"#{n} rejected; no worker could take it ({note})", key=f'reject:{n}')
         self.note(f"#{n}: Michal's rejection relayed ({note})")
+
+    def do_sendback(self, a):
+        """tangentswarm #210: the board owner bot sent the PR back from Ready (it comments
+        first, then moves). Relay its comments since the head and before the move to the
+        worker. A comment the comment relay already sent (comment_relayed) is not sent again.
+        No such comment: the move is the swarm's own (it relayed its own reason)."""
+        n = self.pr_of(a.args['node'])
+        if not n:
+            return self.note('sendback: not a PR')
+        cs = [c for c in self.comments_since_head(n, before=a.args.get('at'), anyone=True)
+              if not comment_relayed(self.repo, c)]
+        if not cs:
+            return self.note(f"#{n}: Ready -> In Progress with no bot comment since the head: the swarm's own "
+                             "move, or the comment relay already sent it; no relay")
+        self.draft(n)
+        said = ' | '.join(f"{login(c.get('author'))}: " + ' '.join((c.get('body') or '').split())[:400] for c in cs)
+        ok, note = self.to_worker(n, f"Coordinator: #{n}: the board owner bot sent it back from Ready: {said} "
+                                     f"{self.root_cause()}")
+        if not ok:
+            return self.wake(n, f"#{n} sent back from Ready; no worker could take it ({note})", key=f'sendback:{n}')
+        self.note(f"#{n}: the owner bot's send-back relayed ({note})")
 
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])

@@ -3,7 +3,8 @@
 The swarmbot loop ran flow-status, then decided by hand which card to move. This does
 the first useful step, nearest Human Review first:
 
-  1. promote   Human Review has a free slot and a Staging PR passes the cheap check
+  1. promote   a Staging PR passes the cheap check (tangentswarm #210: it moves on by its
+               label, human-review to Human Review with no cap, else Ready)
                (tangentswarm.promoted fast path: gate pass at this head, open, not a
                draft, not stacked, no later human comment, staging serves the head,
                clean merge with main and each Human Review head): move it.
@@ -259,6 +260,64 @@ def minbot_check(d, head, repo=None, runs=None):
     return None
 
 
+MINBOT_FAILED = None  # the failed-check store; None: tick.STATE_DIR / 'minbot-failed.json'
+
+
+def _failed_path():
+    from . import tick
+    return Path(MINBOT_FAILED or (tick.STATE_DIR / 'minbot-failed.json'))
+
+
+def minbot_state(d, resolved=()):
+    """tangentswarm #185: the facts of a codex_details read that a retry of a failed MinBot
+    check waits on: the head, the Codex decision on it, the Codex results (each comment's
+    time and a hash of its body, since Codex edits its summary comment in place when a
+    review ends (Codex on PR #221); each review's commit and comment count) and the open
+    Codex threads (less `resolved`, the ones this run resolved). A JSON-ready dict."""
+    import hashlib
+    comments = (d.get('comments') or {}).get('nodes') or []
+    reviews = (d.get('reviews') or {}).get('nodes') or []
+    return {'head': d.get('headRefOid') or '',
+            'decision': codex_decision(d)[0],
+            'codex': sorted([c.get('createdAt') or '', hashlib.sha1((c.get('body') or '').encode()).hexdigest()[:12]]
+                            for c in comments if _codex(c)),
+            'reviews': sorted([(r.get('commit') or {}).get('oid') or '', _review_comments(r)]
+                              for r in reviews if _codex(r)),
+            'threads': sorted(t.get('id') or '' for t in _open_codex_threads(d) if t.get('id') not in resolved)}
+
+
+def load_failed():
+    """{str(n): minbot_state} of the Auto Review PRs whose last MinBot check failed."""
+    try:
+        data = json.loads(_failed_path().read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_failed(n, state):
+    """Record (state) or drop (None) the failed MinBot check of PR n. The MinBot step, the
+    webhook and the cascade share the file: a locked read-merge-write of one key."""
+    import fcntl
+    path = _failed_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            data = load_failed()
+            if state is None:
+                if str(n) not in data:
+                    return
+                data.pop(str(n))
+            else:
+                data[str(n)] = state
+            tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+            tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
+            os.replace(tmp, path)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
 def minbot_facts(head):
     """The one-line summary of a passed minbot_check (hr-gate's row 4 text, the event row)."""
     return (f"MinBot check passed on {head[:8]}: not a draft, no open question, no conflict with "
@@ -317,8 +376,7 @@ class Advance:
         from . import promoted
         hr, st = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
         if not promoted.needs_promotion(cols):
-            self.why.append(f"Human Review {len(hr)}/{promoted.HR_TARGET}"
-                            + ('' if len(hr) >= promoted.HR_TARGET else ', Staging empty'))
+            self.why.append(f"Human Review {len(hr)} (no cap), Staging empty")
             return False
         lines = []
         p = promoted.Promoter(g=self.g, dry_run=self.dry)
@@ -330,19 +388,21 @@ class Advance:
         self.moved = list(moved or [])
         if moved:
             for line in lines:
-                if 'Human Review' in line and ('moved' in line or 'would move' in line):
+                if 'Staging ->' in line and ('moved' in line or 'would move' in line):
                     self.out(line)
             return True
-        self.why.append(f"Human Review {len(hr)}/{promoted.HR_TARGET} but no Staging PR passes the cheap check ("
+        self.why.append(f"Staging {len(st)}: no Staging PR passes the cheap check ("
                         + '; '.join(f"#{n}: {w}" for n, _, w in p.left)[:300] + ')')
         return False
 
     # 2 ---------------------------------------------------------------------
     def pull(self, cols):
         from . import fill, flow, promoted
-        st, ready = cols.get(board.STAGING, []), cols.get(board.READY, [])
+        staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging, waiting for its merge
+        st = cols.get(board.STAGING, [])
+        ready = [p for p in cols.get(board.READY, []) if p['number'] not in staged]
         running = flow.load_pull()
-        need = fill.plan(cols, hr_target=promoted.HR_TARGET, staging_target=flow.STAGING_MIN).pull
+        need = fill.plan(cols, staging_target=flow.STAGING_MIN).pull
         if not running and (not need or not ready):  # tangentswarm #144: the one fill routine
             self.why.append(f"Staging {len(st)}/{flow.STAGING_MIN}, Ready {len(ready)}")
             return False
@@ -356,17 +416,20 @@ class Advance:
         return False
 
     # 3 ---------------------------------------------------------------------
-    def minbot_pass(self, cols):
+    def minbot_pass(self, cols, details=None):
         """The MinBot step on Auto Review: minbot_check (the same check as hr-gate condition
-        4), then hr-gate rows 1, 2, 3 and 5. A pass moves the card to Ready and resolves the
-        addressed Codex threads; no comment is needed (tangentswarm #154). A conflict or an
-        open Codex thread on the head sends the PR back to rework; a red job gets the
-        "MinBot check" comment once per head."""
+        4), then hr-gate rows 1, 2, 3 and 5. The addressed Codex threads (older heads, Codex
+        clean on the head) are resolved before the hr-gate rows run (tangentswarm #185). A
+        pass moves the card to Ready; no comment is needed (tangentswarm #154). A conflict or
+        an open Codex thread on the head sends the PR back to rework; a red job gets the
+        "MinBot check" comment once per head. A failed check is recorded (note_failed), so
+        the cascade retries it when the PR changes. `details` is a codex_details read of the
+        PRs that the caller already has (the cascade)."""
         ar = cols.get(board.AUTO_REVIEW, [])
         if not ar:
             self.why.append('Auto Review empty')
             return False
-        details = self.details(ar)
+        details = self.details(ar) if details is None else details
         skipped = []
         for p in minbot_order(ar, board.active_fast_track()):
             n, d = p['number'], details.get(p['number']) or {}
@@ -381,13 +444,19 @@ class Advance:
                 skipped.append(f"#{n} {'head moved' if kind == 'head' else why}")
                 if kind == 'ci':
                     self.ci_check_comment(p, why)
+                self.note_failed(n, d)
                 continue
+            # tangentswarm #185: Codex is clean on the head (minbot_check), so the open Codex
+            # threads from older heads are addressed. Resolve them BEFORE hr-gate row 3 counts
+            # them, or the check fails on them for ever (platform #665).
+            gone = self.resolve_addressed(n, d)
             why = self.full_check(n)
             if why:
                 skipped.append(f"#{n} {why}")
+                self.note_failed(n, d, resolved=gone)
                 continue
             self.apply_pass(p, d)
-            self.resolve_addressed(n, d)
+            self.note_failed(n, None)
             return True
         self.why.append('Auto Review: ' + ', '.join(skipped))
         return False
@@ -449,12 +518,12 @@ class Advance:
             self.out(f"#{n} in Ready: no MinBot pass on {head[:8]}: {why}")
             log('no pass', f"Ready: {why}")
             return 0
+        self.resolve_addressed(n, d)  # tangentswarm #185: before hr-gate row 3 counts them
         why = self.full_check(n)
         if why:
             self.out(f"#{n} in Ready: no MinBot pass on {head[:8]}: {why}")
             log('no pass', f"Ready: {why}")
             return 0
-        self.resolve_addressed(n, d)
         self.out(f"{'would pass' if self.dry else 'passed'} the MinBot check of #{n} at {head[:8]}: "
                  "the card stays in Ready")
         log('pass', f"Ready at {head[:8]}: stays in Ready")
@@ -462,6 +531,23 @@ class Advance:
             flag_rerun(by=f'MinBot pass #{n} in Ready')
             self.out(f"#{n} passed in Ready: cascade {queue_cascade()}")
         return 0
+
+    def retry_minbot(self, p, d, was):
+        """tangentswarm #185 (platform #665 sat in Auto Review for 8 hours after a failed
+        MinBot check): retry the MinBot check of an Auto Review PR whose last check failed,
+        once its state changed since (minbot_state: a new head, a new Codex result, a resolved
+        or new thread). A PR with no failed check, or with nothing new, is left alone. A pass
+        moves the card to Ready and flags one more cascade pass, so the fill can pull it."""
+        n = p['number']
+        if was is None or was == minbot_state(d):
+            return False
+        self.out(f"#{n} changed since its failed MinBot check: retry")
+        if self.minbot_pass({board.AUTO_REVIEW: [p]}, details={n: d}):
+            if not self.dry:
+                flag_rerun(by=f'MinBot retry pass #{n}')
+            return True
+        self.out(f"#{n} stays in Auto Review: " + (self.why[-1] if self.why else 'no MinBot pass'))
+        return False
 
     def back_to_rework(self, p, d):
         """tangentswarm #102 (methodology #106: platform #528 and #546 sat in Auto Review for
@@ -514,23 +600,37 @@ class Advance:
         return '; '.join(bad) if bad else None
 
     def resolve_addressed(self, n, d):
-        """After the pass: resolve the open Codex threads from older heads (the worker pushed
-        the fix; Codex is clean on the new head)."""
+        """Resolve the open Codex threads from older heads (the worker pushed the fix; Codex
+        is clean on the new head). The MinBot step runs it before hr-gate, whose row 3 counts
+        every open Codex thread (tangentswarm #185). Returns the ids it resolved."""
         ids = addressed_threads(d)
         if not ids:
-            return
+            return []
         if self.dry:
             self.out(f"#{n} would resolve {len(ids)} addressed Codex thread(s) from an older head")
-            return
-        done = 0
+            return []
+        done = []
         for tid in ids:
             try:
                 self.g['gql']('mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}',
                               id=tid)
-                done += 1
+                done.append(tid)
             except Exception as e:
                 self.out(f"#{n} thread {tid} not resolved: {type(e).__name__}: {str(e)[:120]}")
-        self.out(f"#{n} resolved {done} addressed Codex thread(s) from an older head")
+        self.out(f"#{n} resolved {len(done)} addressed Codex thread(s) from an older head")
+        return done
+
+    def note_failed(self, n, d, resolved=()):
+        """tangentswarm #185: record the PR state of a failed MinBot check of Auto Review PR n
+        (d a codex_details read; the threads this run resolved count as resolved), so the
+        cascade retries it once that state changes. d None: the check passed; drop the record.
+        A dry run records nothing."""
+        if self.dry:
+            return
+        try:
+            save_failed(n, None if d is None else minbot_state(d, resolved))
+        except OSError as e:
+            self.out(f"#{n} failed MinBot check not recorded: {e}")
 
     def ci_check_comment(self, p, why):
         """Post the "MinBot check" comment once per head when a job failed (#30 mockup)."""
@@ -551,10 +651,13 @@ class Advance:
         minbot_check on the head itself, so nothing waits on a comment."""
         n, head = p['number'], p['head']
         if not self.dry:
-            board.move_card(self.g, p['item'], board.READY, n=n)
+            board.move_card(self.g, p['item'], board.READY, n=n, frm=board.AUTO_REVIEW)
             from . import moves
             moves.log_move(n, 'Auto Review', 'Ready', head, note='swarm-advance MinBot pass')
         self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: Auto Review -> Ready")
+        if not self.dry:
+            from . import readywake  # tangentswarm #208: a backup of the webhook's wake (once per head)
+            self.out(readywake.wake(board.DEFAULT.number, REPO, n, head))
         self.shots_on_ready(n, head)
 
     def shots_on_ready(self, n, head):
@@ -590,7 +693,8 @@ class Advance:
 class Cascade(Advance):
     """swarm-advance --cascade: the whole just-in-time cascade in one serial run.
 
-      1. promote   Human Review has a free slot: the fast path moves the next Staging PR.
+      1. promote   the fast path moves each gated Staging PR on, by its label (tangentswarm
+                   #210): human-review to Human Review (no cap), else Ready.
       2. fill      Staging stocking (Michal 2026-11-15; before: 2026-11-14 7:16 PM ET).
                    (A) Each pull in flight gets ONE served check, never a wait: when its
                    priority staging site serves it, a pre-merged Ready PR moves into Staging
@@ -609,8 +713,7 @@ class Cascade(Advance):
                    A pre-merge whose queue ahead only lost PRs that merged into main as
                    their heads is kept as is (Flow.assumed: no probe, no write).
                    (C) While fill.plan (tangentswarm #144, the one fill routine) says the
-                   board needs pulls (the Human Review slots Staging cannot fill, plus
-                   Staging short of FLOOR: default 2; --floor, SWARM_STAGING_FLOOR or
+                   board needs pulls (Staging short of FLOOR: default 2; --floor, SWARM_STAGING_FLOOR or
                    SWARM_STAGING_TARGET; less the pulls in flight), the
                    Ready PRs are pulled in strict pick order, up to the target, as their
                    preview tips in ONE work push (Flow.pull_batch), so one redeploy covers all
@@ -621,6 +724,8 @@ class Cascade(Advance):
                    2026-11-14 8:43 PM). Each move goes to the move log (tangentswarm.moves).
       auto review  (tangentswarm #102) an Auto Review PR held by an open Codex thread on its
                    head or a conflict with main goes back to rework (back_to_rework).
+                   (tangentswarm #185) an Auto Review PR whose last MinBot check failed gets
+                   the check again once it changed (retry_minbot).
       park         (tangentswarm.slots) the Claude of each PR in Ready exits; its tmux
                    window, branch and worktree stay, and its session id is kept so that
                    swarm-revive PR FEEDBACK can resume it in a rework slot. Then the queued
@@ -702,13 +807,11 @@ class Cascade(Advance):
         return ended
 
     def _staged(self, cols, nums):
-        """Dry run: count the PRs a gate would move (from Ready) into Staging, or into Human
-        Review where Flow.stage said so (fill.landing, tangentswarm #144)."""
+        """Dry run: count the PRs a gate would move from Ready into Staging (fill.landing:
+        always Staging, tangentswarm #210)."""
         done = [q for q in cols.get(board.READY, []) if q['number'] in nums]
-        up = [q for q in done if self.f.landed.get(q['number']) == board.HUMAN_REVIEW]
         return dict(cols, **{board.READY: [q for q in cols.get(board.READY, []) if q not in done],
-                             board.HUMAN_REVIEW: cols.get(board.HUMAN_REVIEW, []) + up,
-                             board.STAGING: cols.get(board.STAGING, []) + [q for q in done if q not in up]})
+                             board.STAGING: cols.get(board.STAGING, []) + done})
 
     # -- 2. fill ------------------------------------------------------------------
     def fill(self):
@@ -721,13 +824,14 @@ class Cascade(Advance):
         the queue with this pass's pulls in it (tangentswarm #69). The promote ran
         first in this pass, so a promote frees a slot and the next pull starts in the same
         pass; the pull's redeploy never holds the lock."""
-        from . import flow
+        from . import fill, flow
         prs, cols = self.columns()
         cols = self.main_check(cols)
-        if self.dry and self.moved:  # the promote step only said "would move"
+        if self.dry and self.moved:  # the promote step only said "would move" (by label, #210)
             up = [p for p in cols.get(board.STAGING, []) if p['number'] in self.moved]
             cols[board.STAGING] = [p for p in cols.get(board.STAGING, []) if p not in up]
-            cols[board.HUMAN_REVIEW] = cols.get(board.HUMAN_REVIEW, []) + up
+            for p in up:
+                cols.setdefault(board.after_staging(p), []).append(p)
         with self.g['ScratchRepo']() as scratch:
             ended = self.gate_pulls(prs, scratch) if flow.load_pulls() else []
             if ended and self.dry:
@@ -740,7 +844,8 @@ class Cascade(Advance):
             flying = ({d['pr'] for d in flow.load_pulls()} - (set(ended) if self.dry else set())
                       - {p['number'] for p in st})
             fl = f" + {len(flying)} in flight ({', '.join('#' + str(n) for n in sorted(flying))})" if flying else ''
-            ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in flying]
+            staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging already
+            ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in flying | staged]
             if getattr(self, 'waiting', None):  # tangentswarm #144, #146: the top PR is fixed in place
                 self.out(f"fill: #{self.waiting} (the top Ready PR) is fixed in place (pre-merging): the fill "
                          "waits; nothing behind it is pulled or pre-merged in this pass")
@@ -759,13 +864,12 @@ class Cascade(Advance):
 
     def _fill_pull(self, prs, cols, scratch, st, fl, ready, flying):
         """(C) of fill: the pull. tangentswarm #144: the one fill routine (fill.plan) sets the
-        room: the Human Review slots that no Staging PR fills plus the Staging gap, less the
-        pulls in flight. A pulled PR lands where fill.landing says (Flow.stage): straight into
-        Human Review while it has such a slot, else Staging. Fixed WIP: never past the
-        targets, also for a fast-track PR (it goes first in the order). Returns the columns
-        after it."""
-        from . import fill, promoted
-        pl = fill.plan(cols, flying, hr_target=promoted.HR_TARGET, staging_target=FLOOR)
+        room: the Staging gap, less the
+        pulls in flight. A pulled PR lands in Staging (fill.landing, tangentswarm #210: never
+        straight into Human Review). Fixed WIP: never past the target, also for a fast-track
+        PR (it goes first in the order). Returns the columns after it."""
+        from . import fill
+        pl = fill.plan(cols, flying, staging_target=FLOOR)
         if not pl.pull:
             self.out(f"fill: Staging {len(st)}{fl}, target {FLOOR}: no pull needed")
             return cols
@@ -783,8 +887,7 @@ class Cascade(Advance):
         getattr(self, 'pulled', []).extend(nums)
         ft = ' (fast-track)' if any(board.item_fast_track(p, board.active_fast_track()) for p in batch) else ''
         self.out(f"fill: {', '.join('#' + str(n) for n in nums)} pulled in one work merge{ft}: "
-                 f"Staging {len(st)}{fl} + {len(batch)}, target {FLOOR}"
-                 + (f"; {min(pl.direct, len(batch))} go straight to Human Review" if pl.direct else ''))
+                 f"Staging {len(st)}{fl} + {len(batch)}, target {FLOOR}")
         if self.dry:  # nothing was pushed: show the rest of the chain, then count them in Staging
             work = getattr(self.f, 'last_work', None)
             served = [p for p in batch if self.touches_served(p['number'])]
@@ -794,13 +897,10 @@ class Cascade(Advance):
                 self.out("would gate each one when its priority staging site serves the batch (no wait; the "
                          "daemon queues a cascade on a .deploy-sha change)"
                          + (f" (now lagging: {', '.join(h for _, h, _, _ in lag)})" if lag else ''))
-            direct = batch[:pl.direct]
             for p in batch:
-                to = 'Human Review' if p in direct else 'Staging'
-                self.out(f"would run hr-gate --apply {p['number']} (Ready -> {to} when it passes)")
+                self.out(f"would run hr-gate --apply {p['number']} (Ready -> Staging when it passes)")
             return dict(cols, **{board.READY: [q for q in cols.get(board.READY, []) if q not in batch],
-                                 board.HUMAN_REVIEW: cols.get(board.HUMAN_REVIEW, []) + direct,
-                                 board.STAGING: st + batch[len(direct):]})
+                                 board.STAGING: st + batch})
         # one check now, no wait (a PR without served files is gated at once)
         if self.gate_pulls(prs, scratch, only=set(nums)):
             prs, cols = self.columns()
@@ -817,14 +917,16 @@ class Cascade(Advance):
         PR (Michal 2026-11-18 2:09 PM ET: "we should just do the first ticket. In ready.").
         A new head pushed for the fix stays in Ready (swarm-webhook handoff) and must be Codex
         clean before it moves on (Flow.fixed_head). Nothing else in Ready is checked (tangentswarm
-        #111). Returns cols (the top PR stays in Ready)."""
+        #111). tangentswarm #207: when its worker is stuck (stuck.check), Flow.fix_in_place moves
+        the card to In Progress and the fill does not wait. Returns cols (the top PR stays in
+        Ready, or goes to In Progress when its worker is stuck)."""
         from . import fill, flow
         self.waiting = None
         fixes = flow.load_fixes()
         elsewhere = {q['number'] for c, qs in cols.items() if c != board.READY for q in qs}
         for k in [k for k in fixes if k.isdigit() and int(k) in elsewhere and not self.dry]:
             flow.drop_fix(int(k))  # it left Ready (a Codex finding, a merge): no fix in place now
-        p = fill.top(cols, {d['pr'] for d in flow.load_pulls()})
+        p = fill.top(cols, {d['pr'] for d in flow.load_pulls()}, fill.staged_by_log(cols, self.g))
         if p is None:
             return cols
         n = p['number']
@@ -845,6 +947,11 @@ class Cascade(Advance):
         self.out(f"NEEDS_FIX #{n} {' '.join(files) or '(files unknown)'}")
         self.f.fix_in_place(p, 'conflict', f"it conflicts with main in {', '.join(files) or 'files unknown'}", files)
         self.flush()
+        if n in getattr(self.f, 'stuck', ()):  # tangentswarm #207: its worker is stuck: the card went to In Progress
+            self.out(f"main check: #{n} conflicts with origin/main and its worker is stuck: the card went to "
+                     "In Progress; the fill does not wait on it")
+            return dict(cols, **{board.READY: [q for q in cols.get(board.READY, []) if q['number'] != n],
+                                 board.IN_PROGRESS: cols.get(board.IN_PROGRESS, []) + [p]})
         self.waiting = n
         self.out(f"main check: #{n} conflicts with origin/main: it stays in Ready (pre-merging) and its worker "
                  "fixes it in place; the fill waits (no PR further down Ready is checked or pulled)")
@@ -858,9 +965,10 @@ class Cascade(Advance):
         conflict with origin/main itself is fixed in place (main_check)."""
         from . import fill, flow, promoted
         hr, st = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
-        ready = [p for p in cols.get(board.READY, []) if not p.get('draft')]
-        need = fill.plan(cols, hr_target=promoted.HR_TARGET, staging_target=FLOOR).pull
-        if pulled or flow.load_pulls() or (hr and st) or not need:  # tangentswarm #144: no pull was wanted
+        staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging already
+        ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in staged]
+        need = fill.plan(cols, staging_target=FLOOR).pull
+        if pulled or flow.load_pulls() or not need:  # tangentswarm #144: no pull was wanted
             return
         if getattr(self, 'waiting', None):  # tangentswarm #146: the fill waits on the top PR's fix (said)
             return
@@ -881,34 +989,28 @@ class Cascade(Advance):
 
     def stall(self, cols):
         """tangentswarm #146 (Michal 2026-11-18 2:17 PM ET: "you need to tell me right away,
-        explain what's happening that is preventing the flow"): Human Review is short of its
-        target and no pull in flight fills it. One plain-English notice through the stall
-        webhook (tangentswarm.stall) names the blocked PR and why, once per stall; a log line
-        alone is not enough. Returns the notice text, or None."""
-        from . import fill, flow, promoted, stall
-        hr, st = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
-        on_board = {q['number'] for q in hr + st}
+        explain what's happening that is preventing the flow"): Staging is short of its target
+        (FLOOR), Ready holds a PR that is not on staging yet, and no pull in flight fills the
+        gap. One plain-English notice through the stall webhook (tangentswarm.stall) names
+        the blocked PR and why, once per stall. tangentswarm #210: Human Review has no target,
+        so its count is never a stall. Returns the notice text, or None."""
+        from . import fill, flow, stall
+        st = cols.get(board.STAGING, [])
+        on_board = {q['number'] for q in st}
         flying = {d['pr'] for d in flow.load_pulls()} - on_board
         if self.dry:
             flying |= set(getattr(self, 'pulled', []) or []) - on_board
-        target = promoted.HR_TARGET
-        if len(hr) + len(flying) >= target:
+        top = fill.top(cols, flying, fill.staged_by_log(cols, self.g))
+        if len(st) + len(flying) >= FLOOR or top is None:
             if not self.dry:
                 stall.clear()
             return None
-        top = fill.top(cols, flying)
-        if st:
-            n, why = None, (f"Staging has {len(st)} PR(s) but the promote did not move them up "
-                            "(see the cascade log)")
-        elif top is None:
-            n, why = None, 'Ready is empty'
-        else:
-            n = top['number']
-            why = self.f.blocked.get(n) or 'it is not merge-ready yet (see the cascade log)'
-        text = (f"The flow into Human Review is stalled: Human Review has {len(hr)} of {target}"
+        n = top['number']
+        why = self.f.blocked.get(n) or 'it is not merge-ready yet (see the cascade log)'
+        text = (f"The flow into Staging is stalled: Staging has {len(st)} of {FLOOR}"
                 + (f", {len(flying)} on the way" if flying else '') + '. '
-                + (f"#{n} (the top Ready PR) blocks it: {why}." if n else f"{why}."))
-        key = stall.key(n, top and top.get('head'), why)
+                + f"#{n} (the top Ready PR) blocks it: {why}.")
+        key = stall.key(n, top.get('head'), why)
         if self.dry:
             self.out(f"STALL_NOTICE (would send): {text}")
             return text
@@ -923,8 +1025,10 @@ class Cascade(Advance):
     # -- Auto Review: back to rework (tangentswarm #102) -----------------------------
     def auto_review(self, cols):
         """Each Auto Review PR that stays only because of an open Codex thread on its head or
-        a conflict with main goes back to rework (Advance.back_to_rework). One GraphQL read
-        for all of them. A failure here never stops the cascade."""
+        a conflict with main goes back to rework (Advance.back_to_rework). Each other one whose
+        last MinBot check failed gets the check again when it changed since (retry_minbot,
+        tangentswarm #185). One GraphQL read for all of them. A failure here never stops the
+        cascade."""
         ar = cols.get(board.AUTO_REVIEW, [])
         if not ar:
             return
@@ -933,12 +1037,15 @@ class Cascade(Advance):
             parts = ' '.join(f'p{p["number"]}: pullRequest(number:{int(p["number"])}){{{CODEX_FIELDS}}}' for p in ar)
             data = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{{parts}}}}}')['repository']
             details = {int(k[1:]): v for k, v in data.items() if v}
+            failed = load_failed()
             for p in ar:
                 d = details.get(p['number']) or {}
                 if d.get('state', 'OPEN') != 'OPEN' or d.get('headRefOid') != p.get('head') \
                         or d.get('isDraft') or open_question(d):
                     continue
-                self.back_to_rework(p, d)
+                if self.back_to_rework(p, d):
+                    continue
+                self.retry_minbot(p, d, failed.get(str(p['number'])))
         except Exception as e:
             self.out(f"auto review: skipped: {type(e).__name__}: {str(e)[:200]}")
 
@@ -998,59 +1105,77 @@ class Cascade(Advance):
                  f"ready={ready}/{READY_TARGET} backlog_without_pr={len(issues)} "
                  f"claudes={live}/{slots.MAX_CLAUDES} launching={len(flying)} "
                  f"unstarted={len(unstarted)}")
-        if n and not cap:
-            self.out(f"signal: {n} new-work slot(s) free, but no capacity: {why_none or 'cap used'} "
+        want, n = n, min(n, cap)
+        # tangentswarm #188: a fast-track issue that gets no tcode slot starts as a Cursor
+        # cloud agent, when a key is set on this host (cursor_workers.cloud_picks)
+        from . import cursor_workers
+        # Codex on #195: look past the issues that need a local worker, then cap at the free slots
+        cloud = cursor_workers.cloud_picks(issues[n:], st)[:want - n] if want > n else []
+        if want and not n and not cloud:
+            self.out(f"signal: {want} new-work slot(s) free, but no capacity: {why_none or 'cap used'} "
                      f"({facts})")
             return
-        n = min(n, cap)
         if n:
             pick = issues[:n]
             self.out(f"START_CLAUDE n={n} issues={','.join('#' + str(i['number']) for i in pick)} {facts} "
                      f"keys={';'.join(slots.key_text(i) for i in pick)}")
             self.launch(pick)
-        elif not issues:
+        if cloud:
+            self.out(f"START_CURSOR n={len(cloud)} issues={','.join('#' + str(i['number']) for i in cloud)}: "
+                     f"fast-track with no tcode slot ({why_none or 'cap used'}); {facts}")
+            self.launch(cloud, cloud=True)
+        if n or cloud:
+            return
+        if not issues:
             self.out(f"signal: no Backlog issue without a PR ({facts}): no START_CLAUDE")
         else:
             self.out(f"signal: the new-work slots are full ({facts}): no START_CLAUDE")
 
     def retry_starts(self, unstarted, cap):
-        """Queue a worker start for each launched PR whose window has no Claude (in pick order,
+        """Queue a worker start for each launched PR whose worktree has no Claude (in pick order,
         within the Claude cap; one queued start per PR at a time). Returns the cap left.
         tangentswarm #101: a conflicting PR with no worktree waits here in In Progress, so the
         order is the shared pick order (slots.wait_order), not the record age."""
-        from . import slots, spool
+        from . import launches, slots, spool
         reqs = spool.in_flight(('start', 'launch'))  # live: in the spool now
         flying = {int(r['pr']) for r in reqs if r.get('op') == 'start' and r.get('pr')}
         launching = {int(r['issue']) for r in reqs if r.get('op') == 'launch' and r.get('issue')}
         for pr, rec in slots.wait_order(unstarted, getattr(self, 'prs', None)):
             brief_only = bool(rec.get('brief_pane'))  # its Claude runs: only the brief line is sent
+            cloud = bool(rec.get('cloud'))  # tangentswarm #188: a Cursor agent needs no tcode capacity
             if int(pr) in flying or int(rec.get('issue') or 0) in launching:
                 continue  # its start or its launch runs (capacity() already counts it)
-            if cap <= 0 and not brief_only:  # Codex on PR #26: a brief retry needs no capacity
+            # tangentswarm #151: look, do not assume: a Claude may already run in its worktree
+            # (a resume made it); then the launcher sends it the brief and starts nothing
+            live = not (brief_only or cloud) and rec.get('branch') and launches.claude_live(rec['branch'])
+            if cap <= 0 and not (brief_only or cloud or live):  # Codex on PR #26: a brief retry needs no capacity
                 continue
+            what = 'brief line' if brief_only else 'cloud worker start' if cloud else 'brief' if live else 'worker start'
             if self.dry:
-                self.out(f"start: would queue the worker start of #{pr} ({rec.get('branch')})")
+                self.out(f"start: would queue the {what} of #{pr} ({rec.get('branch')})")
             else:
-                spool.submit('start', '', pr=int(pr))
-                self.out(f"start: queued the {'brief line' if brief_only else 'worker start'} of #{pr} "
-                         f"({rec.get('branch')})" + ('' if brief_only else ': its window has no Claude'))
-            cap -= 0 if brief_only else 1
+                spool.submit('start', '', pr=int(pr), **({'cloud': True} if cloud else {}))
+                why = ('' if brief_only or cloud else ': a Claude runs in the worktree; sending the brief' if live
+                       else ': its worktree has no Claude')
+                self.out(f"start: queued the {what} of #{pr} ({rec.get('branch')}){why}")
+            cap -= 0 if brief_only or cloud or live else 1
         return cap
 
-    def launch(self, pick):
+    def launch(self, pick, cloud=False):
         """MethBot 2026-11-15 3:35 AM ET: nothing consumed START_CLAUDE. Queue each named issue
         for tangentswarm.launcher (branch, draft PR "Fixes #N", brief, worker), which the
         swarm-promoted daemon runs outside the serial lock. The picker skips a queued issue
-        until its launch ends; it counts as named only once its draft PR exists."""
+        until its launch ends; it counts as named only once its draft PR exists. cloud: the
+        worker is a Cursor cloud agent (tangentswarm #188)."""
         from . import slots, spool
         if self.dry:
             for i in pick:
-                self.out(f"launch: would queue #{i['number']} ({i['title'][:60]})")
+                self.out(f"launch: would queue #{i['number']} ({i['title'][:60]})" + (' as a cloud worker' if cloud else ''))
             return
         queued = []
         for i in pick:
             try:
-                spool.submit('launch', '', issue=i['number'], title=i['title'])
+                spool.submit('launch', '', issue=i['number'], title=i['title'], **({'cloud': True} if cloud else {}))
                 queued.append(i['number'])
             except (OSError, ValueError) as e:
                 self.out(f"launch: #{i['number']} NOT queued: {e}")

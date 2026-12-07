@@ -1,8 +1,14 @@
-"""flow-status: two-slot Human Review, conflict-sorted Staging, ready-next invariant.
+"""flow-status: Human Review (no cap), conflict-sorted Staging, ready-next, the invariant.
 
-    flow-status            report Human Review N/2, the Staging (Pending) queue sorted by
-                           conflict count, the ready-next candidate, In Progress, Auto
-                           Review, and whether the invariant is OK or VIOLATED
+    flow-status            report Human Review (each PR checked against the others), the
+                           Staging (Pending) queue sorted by conflict count, the ready-next
+                           candidate, In Progress, Auto Review, and whether the invariant
+                           is OK or VIOLATED
+
+tangentswarm #210 (Michal 2026-12-05): Human Review has no cap and no slot count, so its
+count is never a violation (hr-gate's own invariant_status still wants exactly two; it is
+not used). The invariant is invariant() below: every Human Review PR merges cleanly with
+main and with every other Human Review PR.
     flow-status --fresh    ignore the report cache
 
 A run took 75-96 s: hr-gate's fetch() built each PR from about 8 REST calls (files,
@@ -112,21 +118,19 @@ def report(g):
         except Exception:
             return ''
 
-    target, ip_max, hr_target = g['PENDING_TARGET'], g['IN_PROGRESS_MAX'], g['HR_TARGET']
+    target, ip_max = g['PENDING_TARGET'], g['IN_PROGRESS_MAX']
     with g['ScratchRepo']() as scratch:
         hr = g['list_hr_prs']()
-        nhr = len(hr)
-        if not hr:
-            say(f"Human Review: 0/{hr_target} (empty)")
-        else:
-            say(f"Human Review: {nhr}/{hr_target}")
-            for p in hr:
-                try:
-                    ok, kind, why, base = g['hr_fit'](p['pr'], hr, scratch, in_hr=True)
-                    tag = ('OK ' if ok else 'FAIL ') + why
-                except RuntimeError as e:
-                    tag = f"ERROR ({e})"
-                say(f"  #{p['number']} {p['branch']} {p['head'][:8]}  {title_of(p['number'])}  [{tag}]")
+        nhr, fits = len(hr), []
+        say(f"Human Review: {nhr} (no cap)" + ('' if hr else ' (empty)'))
+        for p in hr:
+            try:
+                ok, kind, why, base = g['hr_fit'](p['pr'], hr, scratch, in_hr=True)
+                tag = ('OK ' if ok else 'FAIL ') + why
+            except RuntimeError as e:
+                ok, tag = None, f"ERROR ({e})"
+            fits.append((p['number'], ok, tag))
+            say(f"  #{p['number']} {p['branch']} {p['head'][:8]}  {title_of(p['number'])}  [{tag}]")
 
         raw_pending = g['queue_from_board_or_file']()
         pending = g['conflict_sorted_pending'](scratch, raw_pending, hr) if raw_pending else []
@@ -162,14 +166,25 @@ def report(g):
         else:
             say("ready-next: (none)")
 
-        status, why = g['invariant_status'](hr, pending, ip_n, len(ar), ready)
+        status, why = invariant(fits)
         say(f"invariant: {status}  {why}")
-        if status == 'VIOLATED' and nhr == 0:
-            nxt = f"#{ready['pr']}" if ready else "none named"
-            say(f"TELL THE REVIEWER: Human Review is empty. Next PR: {nxt}. ETA: unknown until it is gated.")
         if refill:
             say("refill needed")
     return out
+
+
+def invariant(fits):
+    """(OK|VIOLATED, reason) for Human Review (tangentswarm #210). fits: [(PR number, ok,
+    tag)] from hr-gate's hr_fit for each Human Review PR against main and the others (ok None:
+    the check could not run). The count is never a violation: no cap, no target, and an
+    empty Human Review is fine (finished work without the label goes to Ready)."""
+    bad = [f"#{n} {tag}" for n, ok, tag in fits if ok is False]
+    if bad:
+        return "VIOLATED", "a Human Review PR does not merge cleanly with main and the others: " + '; '.join(bad)
+    unknown = [f"#{n}" for n, ok, _ in fits if ok is None]
+    if unknown:
+        return "OK", "invariant holds for the PRs checked; not checked: " + ', '.join(unknown)
+    return "OK", "invariant holds"
 
 
 def load_cache(path=None):

@@ -73,23 +73,32 @@ def notify(text, k, pr=None, post=None, wake=None, now=time.time):
     if _load().get('key') == k:
         return 'notice already sent'
     t = now()
+    ok, note = send(text, k, pr=pr, post=post, wake=wake, now=t)
+    if not ok:
+        return note
+    _save({'key': k, 'at': t, 'text': text})
+    return note
+
+
+def send(text, k, pr=None, post=None, wake=None, now=None, kind='stall'):
+    """Deliver one notice to Michal: the stall webhook, or a swarmbot wake when no webhook is
+    set. No dedupe here (the caller keeps its own). Returns (delivered, note for the log)."""
+    from . import alerts
+    t = time.time() if now is None else now
     if _url_set():
         from . import webhook
-        payload = {'source': 'swarm', 'kind': 'stall', 'pr': pr, 'text': text, 'at': alerts.et_stamp(t)}
+        payload = {'source': 'swarm', 'kind': kind, 'pr': pr, 'text': text, 'at': alerts.et_stamp(t)}
         ok = (post or webhook.post_wake)(payload, url_file=STALL_URL_FILE, key_file=STALL_KEY_FILE,
                                          background=False)
         if ok is False:
-            alerts.record('stall-failed', text, pr=pr, key=k, now=t)
-            return 'the POST to the stall webhook failed; the next pass tries again'
-        alerts.record('stall', text, pr=pr, key=k, now=t)
-        note = 'sent to the stall webhook'
-    else:
-        if (wake or wake_now)(text, f"stall:{k}", pr=pr, kind='stall', now=t) is False:
-            return (f'no stall webhook ({STALL_URL_FILE}) and the swarmbot wake POST failed; '
-                    'the next pass tries again')
-        note = f'no stall webhook ({STALL_URL_FILE}): swarmbot woken'
-    _save({'key': k, 'at': t, 'text': text})
-    return note
+            alerts.record(f'{kind}-failed', text, pr=pr, key=k, now=t)
+            return False, 'the POST to the stall webhook failed; the next pass tries again'
+        alerts.record(kind, text, pr=pr, key=k, now=t)
+        return True, 'sent to the stall webhook'
+    if (wake or wake_now)(text, f"{kind}:{k}", pr=pr, kind=kind, now=t) is False:
+        return False, (f'no stall webhook ({STALL_URL_FILE}) and the swarmbot wake POST failed; '
+                       'the next pass tries again')
+    return True, f'no stall webhook ({STALL_URL_FILE}): swarmbot woken'
 
 
 def wake_now(text, key, pr=None, kind='stall', now=None, post=None):

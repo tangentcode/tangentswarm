@@ -993,11 +993,43 @@ Memory is read live each time: the slice's MemoryCurrent, MemoryHigh and MemoryM
 and the host's MemAvailable. A launch needs 700 MB under MemoryHigh and more than
 1.5 GB available, the same rule as `swarm-start-scoped`.
 
-### swarm-flow: the just-in-time Human Review flow
+### Where finished work goes: the human-review label (tangentswarm #210)
+
+Michal decided this on 2026-12-05. After the Staging step, the `human-review` label alone
+picks the next column (`board.after_staging`):
+
+- The PR, or an issue it closes, has `human-review`: **Human Review**. There is no cap and
+  no slot count. Michal tests the PR on staging and approves it by moving the card to
+  Ready. No tool makes that move: `board.move_card` refuses Human Review -> Ready
+  (`HumanApprovalOnly`), and every tool move into Ready names its source column.
+- No label: **Ready**. The card's entry wakes the board owner bot (tangentswarm #208),
+  which merges it to main or sends it back.
+
+A board without a staging site (Project 6 and the boards in `[[boards]]` with no `staging`)
+skips the Staging step: the MinBot pass routes the card from Auto Review by the same rule.
+There is no automatic Ready -> Human Review move on any board.
+
+Every PR in Human Review must merge cleanly with every other one (tangentswarm #178, now
+for all of them). On Project 4 the fast path test-merges a labeled Staging PR with each
+Human Review head before the move; a conflict keeps it in Staging until that PR leaves.
+
+A Ready -> In Progress move is the board owner bot sending the PR back. It comments first,
+then moves. swarm-webhook relays the comments since the head and before the move to the
+worker. A reject from Human Review relays only the comments before the move too.
+
+Until tangentswarm #211 puts the Staging step before Ready on Project 4, its pull from
+Ready, the Staging floor, the pre-merge of the top Ready PR and the `merge-ready` and
+`pre-merging` labels stay (Michal's decision on PR #233). A Ready PR that already passed
+Staging at its head is on staging and waits for its merge: the pull never takes it again
+(`fill.staged`). The live `~/bin/hr-gate` and `~/bin/pending-promote` are not in this repo
+and still have their own cap of two; the swarm no longer runs `pending-promote` for the
+promote step.
+
+### swarm-flow: the just-in-time flow
 
 `swarm-flow` enforces methodology#56. Columns are matched by option id
 (`tangentswarm.board`): Ready (finished, never merged, gated or checked), Staging (3 to 5
-fully prepared PRs) and Human Review (exactly 2).
+fully prepared PRs) and Human Review (the `human-review` PRs on staging, no cap).
 
 ```sh
 swarm-flow step [--dry-run]   # one step under the serial lock (exit 75 = busy)
@@ -1007,7 +1039,8 @@ swarm-flow status             # Human Review, Staging, Ready, and the running pu
 
 One step:
 
-1. **Promote.** Human Review has fewer than 2: `pending-promote --apply` (never `--fill`).
+1. **Promote.** Each gated Staging PR leaves by its label (the swarm-promoted fast path,
+   not `pending-promote`): Human Review or Ready.
 2. **Pull.** Staging is below its target (`SWARM_STAGING_TARGET`, default 2) and no pull
    runs: take the NEXT Ready PR in the shared pick order (`board.pick_key`: fast-track by
    the lowest number, then the soonest milestone due date, then the lowest number). If it
@@ -1022,8 +1055,8 @@ The main check also looks only at the top Ready PR. The rest of Ready is never r
 a merge does not touch their labels, branches or columns. When a PR ahead of the top one
 merges into main as its head, the top one keeps its preview tip with no probe and no write
 (`Flow.assumed`). A PR ahead that is sent back, gets a new head, or leaves the queue makes
-it re-check. Human Review holds 2; each Staging to Human Review move queues the cascade at
-once, and the cascade pulls the next Ready PR in pick order into Staging. Future main is main plus every queued PR (Human Review, then Staging,
+it re-check. Each move out of Staging queues the cascade at once, and the cascade pulls the
+next Ready PR that is not on staging yet, in pick order, into Staging. Future main is main plus every queued PR (Human Review, then Staging,
 then pulls in flight). Each PR has ONE preview branch, `<branch>-premerge` (tangentswarm
 #172, Michal 2026-12-01 2:04-2:05 PM ET: "delete and reuse the branches"). Future main + the
 PR head is force-pushed to it. A clean one gets the label `merge-ready`. A real conflict
@@ -1084,13 +1117,14 @@ the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
   Review, and a Codex finding or red CI on it is relayed with no move). The new head must be
   Codex clean before the fill goes on. When the tests pass on its new preview tip, the record is
   dropped, the label becomes `merge-ready`, and the PR moves up.
-- **A stall notice at once.** When Human Review is short of 2 after a cascade pass and no
-  pull in flight fills it, the cascade sends one plain-English notice that names the
-  blocked PR and why ("#580 (the top Ready PR) blocks it: it conflicts with main in
-  web/x.ts", or "Ready is empty"). It is a JSON POST `{source, kind: "stall", pr, text, at}`
+- **A stall notice at once.** When Staging is short of its target after a cascade pass, Ready
+  holds a PR that is not on staging yet, and no pull in flight fills the gap, the cascade
+  sends one plain-English notice that names the blocked PR and why ("#580 (the top Ready
+  PR) blocks it: it conflicts with main in web/x.ts"). Human Review's count is never a
+  stall (tangentswarm #210). It is a JSON POST `{source, kind: "stall", pr, text, at}`
   to the URL in `~/.config/tangentswarm/stall-url` (`SWARM_STALL_URL_FILE`; optional bearer
   key in `stall-key`, `SWARM_STALL_KEY_FILE`). With no URL, swarmbot is woken instead. It is
-  sent once per stall; a full Human Review resets it.
+  sent once per stall; a full Staging resets it.
 
 There is no parking (tangentswarm #101, Michal 2026-11-17: this replaces the Nov 15 rule
 never to move a card into a column with no worker). A conflicting PR out of Ready (the
@@ -1107,29 +1141,61 @@ GitHub hook runs `swarm-flow event` on `projects_v2_item` and merge events.
 
 ### Fast-track (methodology#60)
 
-First keep the flow full (Human Review 2, Staging 2, more Ready; fixed WIP targets,
-never pulled past). Within that, a PR
+First keep the flow full (Staging 2, more Ready; fixed WIP targets, never pulled past;
+Human Review has no target since tangentswarm #210). Within that, a PR
 labeled `fast-track` or `high priority` (on the PR or on an issue it closes) jumps the
 queue at every step: pane order in swarm-tick, the Ready head, the
 FIRST Staging slot (it stacks on main + Human Review only; the Staging PRs behind it are
-re-stacked at their own promotion), and the next free Human Review slot. The serial lock
+re-stacked at their own promotion), and the next move out of Staging. The serial lock
 and every gate still apply. `tangentswarm.board.priority_rank()` is the rule; the live
 hr-gate's queue order uses the same one.
 
-### swarm-promoted: refill Human Review in seconds
+Only ONE fast-track ticket is active at a time (`board.update_active`, kept by
+swarm-promoted). A stalled active ticket does not hold the place with no end
+(tangentswarm #201). From In Progress on, if no card that carries it moves and no head
+is pushed for `SWARM_FASTTRACK_STALL` seconds (default 7200), the place goes to the next
+fast-track candidate, and Michal gets a notice (the stall webhook, or a swarmbot wake).
+The notice is queued in the state file and sent by its own thread after the pass, never
+inside a refill or the serial lock; an undelivered notice is tried again.
+The stalled ticket can take the place again after a card move or a push. With no other
+candidate it keeps the place, and Michal is told once. No label changes.
+
+### Slow-track (tangentswarm #218)
+
+The `slow-track` label is the opposite of `fast-track`. It keeps low-priority work in
+reserve, so the swarm does not spend tokens on it during the week. Both Backlog pickers
+(`slots.backlog_issues` for Project 4 and `p6merge.backlog_issues` for Project 6) use
+`slowtrack.order`:
+
+- While slow-track pickup is off, the fill does not start a Backlog issue with the label.
+  It stays in Backlog.
+- While it is on, slow-track issues come after every other Backlog issue.
+- Pickup turns on by itself in the last `window_hours` (24) before the token reset. The
+  reset is one config value, `[slow_track] reset = "Fri 23:00 America/New_York"`, so the
+  window is Thursday 23:00 to Friday 23:00 ET.
+- `swarm-slow-track on` ("burn them") and `swarm-slow-track off` override the window at
+  any time. `swarm-slow-track auto` clears the override. `swarm-slow-track` shows the state.
+- The label only affects the start of new work. A slow-track PR in flight keeps its place:
+  `board.pick_key` does not read the label.
+- swarm-label-sync copies the label from the issue to its PR, like `fast-track`.
+
+### swarm-promoted: move gated Staging PRs on in seconds
 
 A systemd user service with no LLM in the path. Every 30 seconds (or at once on
 `SIGUSR1`, for example from a webhook receiver after a merge) it reads the Status of
-every open PR from the board cache. When Human Review holds fewer than 2 and Staging is
-not empty, it takes the serial lock (retrying every 5 seconds while busy) and:
+every open PR from the board cache. When a Staging PR has a gate pass at its head, or an
+ungated head is due for its re-gate, it takes the serial lock (retrying every 5 seconds
+while busy) and:
 
-1. **Fast path (tangentswarm #116):** if hr-gate passed the Staging PR at its current
-   head (an hr-gate PASS or PENDING line with no failure), it moves that card to Human
-   Review first and writes the hr-gate PASS line. Nothing else is checked again: every
+1. **Fast path (tangentswarm #116, #210):** if hr-gate passed the Staging PR at its current
+   head (an hr-gate PASS or PENDING line with no failure), it moves that card on by its
+   label (Human Review with `human-review`, else Ready, with no cap) and writes the hr-gate
+   PASS line. Nothing else is checked again: every
    Human Review check ran before the PR entered Staging. After the move, one GraphQL read
    confirms the head; a PR whose head moved, or that became a draft, goes back to Staging.
    The main SHA, the deploy-lag check and the cascade check run after the move.
-2. **Slow path:** `pending-promote --apply` if Human Review is still short.
+2. **Slow path:** `hr-gate --apply N` for a leftover head with no gate pass (once per head,
+   then every `SWARM_PROMOTE_BACKSTOP` seconds).
    `SWARM_PROMOTE_PULL=1` runs a full `swarm-flow step` instead (it also pulls).
 
 Every second it also reads the new lines of the relay's GitHub event log
@@ -1183,7 +1249,7 @@ did not change for a minute has finished or stopped. It then acts on a worker pa
 - a menu, a frozen busy screen, or a trust dialog that stays: swarmbot diagnoses
 
 It also wakes swarmbot (an `alert` row in the events DB) for a new Needs Input card on any
-board, a Codex outage (one alert per outage) and Human Review empty while Staging holds PRs
+board, a Codex outage (one alert per outage) and Staging PRs that do not move on to Human Review or Ready
 (with the reason and a suggested fix). These never go to MethBot (tangentswarm #19). It kills hung test runs in
 worker worktrees and wakes swarmbot with the process and the pane capture. Every hour it
 sweeps issue cards with no PR back to Backlog and moves Done PRs whose head is not on main
@@ -1353,7 +1419,7 @@ its routes. It refuses to bind a non-loopback address.
 
 Read (per swarm; `{b}` is the board number): `GET /api/swarms`, `/api/swarms/{b}/places`
 (each column with its open cards and a count), `/transitions` (the steps, who fires each,
-the rules and the limits such as Human Review at 2), `/events` (the events DB, each row
+the rules and the limits; Human Review has none), `/events` (the events DB, each row
 handled, unhandled, pending, dropped or error; `?since=&limit=&source=&pr=`), `/messages`
 (the swarm-hub messages; read = handled) and `/lease` (the coordinator lease: none until
 #23 adds one; and the serial gate lock's holder note and queue). `GET /api/health` needs
@@ -1381,6 +1447,12 @@ Auth:
   another resource (an MCP token) does not count.
 - A write must be `Content-Type: application/json` and, when the browser sends `Origin`,
   same-origin (`Host` or `X-Forwarded-Host`). There is no CORS.
+
+Read-only mode: `swarm-api --read-only` (or `TANGENTSWARM_API_READ_ONLY=1`) refuses every
+human action with 403, and `/api/whoami` shows `can_write: false`. The site unit
+`deploy/swarm-api.service` runs this way behind swarm.tangentcode.com's basic auth; see
+[docs/swarm-api-site.md](docs/swarm-api-site.md) for the unit, the nginx block and the
+steps (tangentswarm #215).
 
 ## swarm-webhook, the events DB and swarm-events
 

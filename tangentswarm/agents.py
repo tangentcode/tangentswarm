@@ -251,6 +251,9 @@ BLOCKING_SCREENS = [
     ('login', {'codex'}, ('Sign in with ChatGPT', 'Provide your own API key')),
     ('api_key_prompt', {'claude'}, ('Detected a custom API key', 'Do you want to use this API key?')),
     ('bypass_permissions_confirm', {'claude'}, ('Bypass Permissions mode', 'Yes, I accept')),
+    # tangentswarm #207: /exit with a background task still running (a leftover waiter shell)
+    # stops on this menu. The worker is stuck, not a user typing.
+    ('exit_menu', {'claude'}, ('Background work is running', 'Exit and stop tasks')),
     ('update_prompt', {'codex'}, ('Update available', 'Update now')),
     ('trust_prompt', {'grok'}, ('Do you trust the contents of this directory?', 'Yes, proceed')),
     ('login', {'grok'}, ('Approve in your browser to finish signing in',)),
@@ -266,6 +269,8 @@ BLOCKING_HINTS = {
                       "answer it once by hand",
     'bypass_permissions_confirm': "the agent wants the bypass-permissions mode confirmed by hand",
     'update_prompt': "the agent is offering an update; answer it once by hand or update it",
+    'exit_menu': "the worker is stuck on Claude's /exit menu ('Background work is running'): a "
+                 "background task keeps it open; answer the menu by hand or stop that task",
 }
 
 

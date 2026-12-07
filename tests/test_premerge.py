@@ -617,3 +617,25 @@ def test_a_resolved_tip_is_never_kept_without_a_check(world):
     merge_into_main(w, s, h['hr1'], '#1')
     f2, _ = make(world)
     assert f2.assumed(s, flow.load_premerge()['9'], f2.future_main(s, {RD: []})[0], h['z']) is None
+
+
+def test_a_staged_ready_pr_stays_in_future_main_so_the_next_pull_keeps_it_on_staging(world, tmp_path):
+    """tangentswarm #210, Codex on PR #233: an unlabeled PR leaves Staging for Ready and stays
+    on staging until it merges or is sent back. Future main keeps it (after Human Review,
+    before Staging); the work push of the next pull is future main + that pull, so it stays.
+    A Ready PR with no gate pass at its head is not on staging and is not in future main."""
+    w, s, h, origin = world
+    log = tmp_path / 'gate.log'
+    log.write_text(f"2026-12-06T10:00:00Z\tapply\t#5\t{h['z'][:8]}\tPASS\tfail=-\n")
+    cols = {HR: [card(1, HR, h['hr1'])], ST: [card(2, ST, h['st2'])],
+            RD: [card(5, RD, h['z']), card(9, RD, h['c'])]}
+    f, _ = make(world)
+    f.g['LOG'] = str(log)
+    key, fm, why = f.future_main(s, cols)
+    assert key.split()[1:] == [f"#1@{h['hr1'][:12]}", f"#5@{h['z'][:12]}", f"#2@{h['st2'][:12]}"]
+    assert fm and why is None
+    assert run(w, 'show', f'{fm}:z.txt') == 'z'  # its change is in the tree the next work push uses
+    log.write_text('')  # sent back or a new head: no gate pass at its head, so not on staging
+    f, _ = make(world)
+    f.g['LOG'] = str(log)
+    assert '#5@' not in f.future_main(s, cols)[0]

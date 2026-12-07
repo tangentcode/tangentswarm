@@ -53,6 +53,12 @@ Auth (see AuthConfig). Every /api/ route except /api/health needs one of:
 
 A browser write must also be JSON (Content-Type: application/json) and, when the
 browser sends Origin, same-origin. There is no CORS.
+
+Read-only mode (tangentswarm #215): with --read-only or $TANGENTSWARM_API_READ_ONLY=1 no
+identity may write. Every human-action route answers 403 and /api/whoami shows can_write
+false, so the panel hides its triage and answer buttons. The site unit
+(deploy/swarm-api.service) runs this way until write auth is settled: the site's basic-auth
+login is a shared password, not a person.
 """
 from __future__ import annotations
 
@@ -107,6 +113,7 @@ class AuthConfig:
     humans: tuple = ()                     # empty: every proxy user may write
     resource_url: str | None = None        # a token with another resource does not count
     store_factory: object = None           # () -> auth.AuthStore
+    read_only: bool = False                # True: no identity may write (tangentswarm #215)
 
     @classmethod
     def load(cls, env=None):
@@ -124,7 +131,8 @@ class AuthConfig:
         if secret is not None and len(secret) < 32:
             raise ApiError(500, f'the proxy secret in {path} is shorter than 32 characters')
         humans = tuple(h for h in (env.get('TANGENTSWARM_API_HUMANS') or '').replace(',', ' ').split() if h)
-        return cls(proxy_secret=secret, humans=humans, resource_url=env.get('TANGENTSWARM_API_RESOURCE_URL'))
+        return cls(proxy_secret=secret, humans=humans, resource_url=env.get('TANGENTSWARM_API_RESOURCE_URL'),
+                   read_only=_flag(env.get('TANGENTSWARM_API_READ_ONLY')))
 
     def store(self):
         return (self.store_factory or A.AuthStore)()
@@ -146,12 +154,31 @@ class Identity:
                 'can_write': self.can_write}
 
 
+def _flag(v):
+    """An env flag: 1, true, yes or on (any case) is True; unset or empty is False. Any other
+    value is an error, so a typo cannot quietly turn read-only mode off."""
+    v = (v or '').strip().lower()
+    if v in ('', '0', 'false', 'no', 'off'):
+        return False
+    if v in ('1', 'true', 'yes', 'on'):
+        return True
+    raise ApiError(500, f'TANGENTSWARM_API_READ_ONLY must be 1 or 0, not {v!r}')
+
+
 def _same(a, b):
     return hmac.compare_digest(a.encode('utf-8', 'surrogateescape'), b.encode('utf-8', 'surrogateescape'))
 
 
 def authenticate(headers, cfg: AuthConfig):
-    """The caller's Identity, or None. headers: {lower-case name: value}."""
+    """The caller's Identity, or None. headers: {lower-case name: value}. In read-only mode
+    the identity never has the act scope, so can_write is False for everyone."""
+    who = _authenticate(headers, cfg)
+    if who is not None and cfg.read_only:
+        who.scopes = [s for s in who.scopes if s != SCOPE_ACT]
+    return who
+
+
+def _authenticate(headers, cfg):
     user = (headers.get(USER_HEADER) or '').strip()
     secret = headers.get(SECRET_HEADER)
     if cfg.proxy_secret and secret is not None and _same(secret.strip(), cfg.proxy_secret):
@@ -330,10 +357,14 @@ def _t(name, frm, to, by, rule, human=False, action=None):
 
 
 def transitions(b):
-    """The legal steps of board b: who fires each (a tool, or a human), and the rule."""
-    from . import boardflow, flow
+    """The legal steps of board b: who fires each (a tool, or a human), and the rule.
+    tangentswarm #210: finished work leaves Staging (or, on a board without staging, Auto
+    Review) by the human-review label only: the label to Human Review (no cap), else Ready.
+    Only a human moves Human Review -> Ready (the approval); the owner bot merges from Ready
+    or sends the PR back. Human Review has no limit."""
+    from . import flow
     work = (board.AUTO_REVIEW, board.READY) + ((board.STAGING,) if b.staging else ())
-    hr = flow.HR_TARGET if b.staging else boardflow.HR_TARGET
+    label = f"the PR or an issue it closes has the {board.HUMAN_REVIEW_LABEL} label"
     ts = [
         _t('new issue', ['(none)'], board.TRIAGE, 'swarm-webhook', 'a new issue gets its card in Triage'),
         _t('issue closed: completed', [board.TRIAGE, board.DISCUSS], board.DONE, 'swarm-webhook',
@@ -361,28 +392,39 @@ def transitions(b):
            True, f'POST /api/swarms/{b.number}/cards/{{n}}/answer {{"body": "..."}}'),
         _t('back to work', list(work), board.IN_PROGRESS, 'swarm-webhook',
            'Codex findings on the head, red CI, a merge conflict or a human comment: relayed to the worker'),
-        _t('MinBot pass', [board.AUTO_REVIEW], board.READY, 'swarm-advance --minbot',
-           'not a draft, mergeable, Codex clean on the exact head, CI green, no open question'),
     ]
+    gate = 'not a draft, mergeable, Codex clean on the exact head, CI green, no open question'
     if b.staging:
         ts += [
+            _t('MinBot pass', [board.AUTO_REVIEW], board.READY, 'swarm-advance --minbot', gate),
             _t('pull', [board.READY], board.STAGING, 'swarm-flow',
-               f'Staging holds fewer than {flow.STAGING_MIN}: the top Ready PR that stacks cleanly is merged '
-               f'into work and gated (never more than {flow.STAGING_MAX})'),
-            _t('promote', [board.STAGING], board.HUMAN_REVIEW, 'pending-promote',
-               f'Human Review holds fewer than {hr}: the top Staging PR (board.pick_key)'),
+               f'Staging holds fewer than {flow.STAGING_MIN}: the top Ready PR that is not on staging yet and '
+               f'stacks cleanly is merged into work and gated (never more than {flow.STAGING_MAX})'),
+            _t('to Human Review', [board.STAGING], board.HUMAN_REVIEW, 'swarm-promoted',
+               f'a gated Staging PR: {label} (no cap)'),
+            _t('to Ready', [board.STAGING], board.READY, 'swarm-promoted',
+               f'a gated Staging PR: no {board.HUMAN_REVIEW_LABEL} label; the board owner bot is woken'),
         ]
-    else:
-        ts.append(_t('promote', [board.READY], board.HUMAN_REVIEW, 'swarm-advance --promote-board',
-                     f'Human Review holds fewer than {hr}: the top Ready PR, after the MinBot gate again'))
+    else:  # no staging site: the Staging step is skipped
+        ts += [
+            _t('to Human Review', [board.AUTO_REVIEW], board.HUMAN_REVIEW, 'swarm-advance --minbot',
+               f'{gate}; {label} (no cap)'),
+            _t('to Ready', [board.AUTO_REVIEW], board.READY, 'swarm-advance --minbot',
+               f'{gate}; no {board.HUMAN_REVIEW_LABEL} label; the board owner bot is woken'),
+        ]
     ts += [
+        _t('approve', [board.HUMAN_REVIEW], board.READY, 'human',
+           'the human tested it on staging and moves the card: the only approval; no tool makes this move',
+           True),
         _t('reject', [board.HUMAN_REVIEW], board.IN_PROGRESS, 'human',
            "a human sends the PR back; swarm-webhook relays the comments since the head", True),
-        _t('merged', [board.HUMAN_REVIEW], board.DONE, 'swarm-webhook',
-           'the PR is merged: card Done, its issues closed, the worker parked'),
+        _t('send back', [board.READY], board.IN_PROGRESS, 'board owner bot',
+           "the owner bot comments, then moves the card; swarm-webhook relays the comments since the head"),
+        _t('merged', [board.READY], board.DONE, 'board owner bot / swarm-webhook',
+           'the owner bot merges the PR from Ready: card Done, its issues closed, the worker parked'),
         _t('closed', ['(any)'], board.CANCELED, 'swarm-webhook', 'the PR is closed without a merge'),
     ]
-    limits = {board.HUMAN_REVIEW: {'target': hr}}
+    limits = {}
     if b.staging:
         limits[board.STAGING] = {'target': flow.STAGING_TARGET, 'min': flow.STAGING_MIN, 'max': flow.STAGING_MAX}
     return {'board': b.number, 'transitions': ts, 'limits': limits}
@@ -620,7 +662,7 @@ def _swarms(ctx, who, qs, body):
 @route('GET', r'/api/swarms/(?P<b>\d+)/places')
 def _places(ctx, who, qs, body, b):
     bd = swarm(int(b))
-    # the active fast-track ticket is a Project 4 number (boardflow.promote passes None elsewhere)
+    # the active fast-track ticket is a Project 4 number (other boards pass None)
     active = board.active_fast_track() if bd is board.DEFAULT else None
     return {'board': bd.number, 'at': time.time(), 'active_fast_track': active,
             'places': places(bd, ctx.src.cards(bd), active)}
@@ -697,6 +739,8 @@ class Api:
                                  {'WWW-Authenticate': 'Bearer realm="tangentswarm-api"'})
             body = {}
             if write:
+                if self.auth.read_only:
+                    raise ApiError(403, 'this swarm-api runs read-only: human actions are off')
                 if not who.can_write:
                     raise ApiError(403, f'a human action needs a signed-in human (or a {SCOPE_ACT} token '
                                         'issued with --subject)')
@@ -792,6 +836,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-api', description='the Swarm status API (loopback only)')
     ap.add_argument('--host', default='127.0.0.1', choices=LOOPBACK)
     ap.add_argument('--port', type=int, default=DEFAULT_PORT)
+    ap.add_argument('--read-only', action='store_true',
+                    help='refuse every human action (also $TANGENTSWARM_API_READ_ONLY=1)')
     a = ap.parse_args(argv)
     eventdb.set_source('api')
     try:
@@ -799,9 +845,12 @@ def main(argv=None):
     except ApiError as e:
         print(f'swarm-api: {e.message}', file=sys.stderr)
         return 2
+    if a.read_only:
+        api.auth.read_only = True
     srv = serve(api, a.host, a.port)
     print(f"[swarm-api] http://{a.host}:{srv.server_address[1]}/api/ "
-          f"(work login {'on' if api.auth.proxy_secret else 'off: no proxy secret'}, tokens with {SCOPE_STATUS})",
+          f"(work login {'on' if api.auth.proxy_secret else 'off: no proxy secret'}, tokens with {SCOPE_STATUS}"
+          f"{', read-only' if api.auth.read_only else ''})",
           file=sys.stderr, flush=True)
     try:
         srv.serve_forever()

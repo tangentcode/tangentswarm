@@ -303,7 +303,7 @@ def work_problem(marker_files, redeploy=None):
 def check_served(paths, entering, static_sha, has_head, err=None, tips=(), contains=None, work_bad=None):
     """(ok, why) for condition 6. has_head(sha) -> bool: the deployed commit contains the head.
     entering: the card is not already in Human Review (strict). Else lenient (a re-gate).
-    tips: [(name, sha)] the stack tips condition 9 picked (a -vN branch). The staging pull
+    tips: [(name, sha)] the stack tips condition 9 picked (a <branch>-premerge preview branch). The staging pull
     merges that tip into work, not the plain head, so a deployed commit that contains the
     tip serves the PR. contains(tip_sha, static_sha) -> bool checks it.
     work_bad: work_problem()'s reason; it fails entry before any SHA check."""
@@ -363,7 +363,7 @@ def check_served_sites(paths, entering, sites, has_head, tips=(), contains=None,
     """(ok, why) for condition 6. sites: [(host, static_sha, err)].
 
     tangentswarm #116: only the PR's priority site (host `priority`; by default the configured
-    default priority site, see priority_host) must serve the head (or the -vN tip condition 9
+    default priority site, see priority_host) must serve the head (or the preview tip condition 9
     picked). The other sites roll out in the background: a lag there is named after
     "rolling out", never a failure. When the priority host is not among `sites` (or the
     config names none), EVERY site must serve it (platform #493, the rule before #116).
@@ -401,7 +401,7 @@ def check_served_sites(paths, entering, sites, has_head, tips=(), contains=None,
 # itself (advance.minbot_check, the same function as the MinBot step) on the PR's current
 # head. It no longer looks for a "MinBot pass" comment that names the head: platform #613,
 # fixed in place in Ready on head f89bf1d8, had clean Codex and green CI but no comment, and
-# every fill dropped it. A sha that is not the PR head (the -vN tip condition 9 picked, or
+# every fill dropped it. A sha that is not the PR head (the preview tip condition 9 picked, or
 # the plain parent of a stacked tip) is not the head Codex reviewed, so for it the old
 # comment ("### MinBot pass" with "Commit: `<sha>`", or "### MinBot pass on <sha>") is
 # still read; the MinBot step posts no new ones.
@@ -411,7 +411,7 @@ _HEX = re.compile(r'\b[0-9a-f]{8,40}\b')
 
 
 def minbot_pass(comments, shas, pr=None, gql=None, check=None):
-    """(ok, why) for condition 4. shas: [(label, sha)] such as [('head', H)] or the -vN tip.
+    """(ok, why) for condition 4. shas: [(label, sha)] such as [('head', H)] or the preview tip.
     pr: hr-gate's PR read. hr-gate calls minbot_pass(pr["comments"]["nodes"], shas) with
     no pr, so it is found in the caller's frame (caller_pr). When a sha is the PR head,
     the result is the MinBot check on that head (check, default head_check). Else a MinBot

@@ -3,7 +3,7 @@
 When a swarm Claude finishes and has pushed, nothing advanced its pull request until the
 15-minute swarm-tick ran. On 2026-11-14/15 that cost 387 minutes: platform #495 sat 192
 minutes Codex-clean in In Progress, #513 123 minutes and #514 71 minutes not marked ready.
-Now the Stop hook does the handoff at once; swarm-tick stays as the slow backstop.
+Now the Stop hook does the handoff at once; the pane watcher (panewatch) is the backstop.
 
     swarm-stop-hook                 the hook (stdin: the Stop event JSON). It returns at once:
                                     it only writes a request into the spool (tangentswarm.spool).
@@ -24,8 +24,10 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
   4. Codex findings open AND Codex already reviewed this exact head: nothing (mn-workflow
      relays them). Findings from an older head, with a new push Codex has not reviewed: the
      handoff goes on, so Codex reviews the fix (MethBot 2026-11-15: #518, #524, #525 sat
-     61-75 min as idle drafts). A head that does
-     not merge cleanly onto origin/main: nothing (the tick relays a merge-main).
+     61-75 min as idle drafts). A head that does not merge cleanly onto origin/main: not
+     marked ready; the hook itself sends the worker a merge-main relay, once per head, and
+     opens an incident when no worker takes it (tangentswarm #148: swarm-tick, which used
+     to send that relay, is gone).
   4b. A dev server or other background process still runs in the worktree: no handoff; the
      worker is asked to stop it (workerprocs), and its next Stop runs the handoff.
   5. Mark the PR ready (if it is a draft); move the card In Progress -> Auto Review.
@@ -204,7 +206,7 @@ def move_card(g, item, col, sh, n=None):
     board.move_card(g, item, col, sh, n=n)
 
 
-def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, merges=None):
+def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, merges=None, question=None):
     """A Claude that stops with a question for Michal (a final "?", or partial scope, or
     waiting for a decision) goes to Needs Input, ALWAYS before any handoff, even with a clean,
     pushed head (platform #541, 2026-11-15: the hook marked it ready, asked Codex, the MinBot
@@ -212,14 +214,18 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     moves from In Progress or Auto Review to Needs Input; the question is posted on the PR and
     on its issue (with QUESTION_MARK, which the MinBot pass reads; tangentswarm #156: the
     comment stands on its own and a brief-only PR body gets a summary); once per question and
-    target. Never ready."""
+    target. Never ready. question: the question text itself (a Cursor cloud agent, tangentswarm
+    #188: no transcript; cwd is None, so only GitHub's mergeable state says it conflicts)."""
     import hashlib
     from . import questioncard as qc
-    q = last_question(transcript)
+    q = question or last_question(transcript)
     if not q:
         return None
     key = f"q:{branch}:{hashlib.sha1(q.encode()).hexdigest()[:12]}"
     g = g if g is not None else hr_gate()
+    if sh is None:  # Codex on #195: a caller with no runner (the cloud poll) posts for real, as run() does
+        from . import tick
+        sh = lambda argv: tick.sh(argv, check=True)
     found = find_pr(g, branch, issues=True)
     if not found:
         return None
@@ -228,26 +234,29 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     todo = [t for t in every if not seen(key + t[2])]
     if not todo:
         return say(f"{branch}: the question was already handed to Michal: no handoff", out)
-    partial = len(todo) < len(every)  # a retry: the move and one post went through before
+    # a retry: the move (and maybe a post) went through before, but not every post (Codex on
+    # #195: a failure after the move must not leave the question unposted for good)
+    partial = len(todo) < len(every) or seen(key + ':moved')
     if col not in (board.IN_PROGRESS, board.AUTO_REVIEW) and not (col == board.NEEDS_INPUT and partial):
         return say(f"#{n}: the Claude asks a question, but the card is in {col}: not moved", out)
     where = ' and '.join(f"{'issue ' if noun == 'issue' else ''}#{num}" for noun, num, _ in todo)
     if not dry:
         if col != board.NEEDS_INPUT:
             move_card(g, item, board.NEEDS_INPUT, sh, n=n)
+        _mark_seen(key + ':moved')
         pr = qc.info(g, n, REPO)
         try:
             qc.summarize(n, pr, issues, REPO, sh)
         except Exception as e:
             say(f"#{n}: the summary was not added to the PR body: {type(e).__name__}: {str(e)[:160]}", out)
-        _, head = pushed_head(cwd)
+        _, head = pushed_head(cwd) if cwd else (None, '')
         conflict = qc.conflicts(pr, cwd, head, merges or merges_onto_main)
         body = qc.body(QUESTION_MARK, n, q, pr, issues, conflict)
         for noun, num, suffix in todo:
             sh(qc.comment_argv(noun, num, REPO, body))
             _mark_seen(key + suffix)
     short = ' '.join(q.split())[-160:]
-    return say(f"#{n} the Claude stopped with a question: ...{short} Moved the card to Needs Input and posted "
+    return say(f"#{n} the {'Claude' if cwd else 'worker'} stopped with a question: ...{short} Moved the card to Needs Input and posted "
                f"the question on {where}; not marked ready." + (' (dry run)' if dry else ''), out)
 
 
@@ -349,17 +358,103 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
         sleep(HEAD_WAIT)
     else:
         return say(f"#{n} head {head[:7]} pushed, but GitHub still shows {str(full.get('headRefOid'))[:7]}: "
-                   "left to swarm-tick", out)
+                   "the pane watcher tries again", out)
+    return _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen,
+                 lambda: merges(cwd, head), branch=branch, tell=tell)
+
+
+def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_check, outcome=None):
+    """The handoff of a worker with no worktree on tcode (a Cursor cloud agent, tangentswarm
+    #188), from GitHub state only: the same steps as run() with force (the agent says it is
+    done), for the open PR of branch. A head that GitHub reports CONFLICTING is not marked
+    ready; an unknown mergeable state is left to the MinBot check."""
+    from . import agent_report, tick
+    sh = sh or (lambda argv: tick.sh(argv, check=True))
+    outcome = outcome if outcome is not None else {}
+    g = g if g is not None else hr_gate()
+    found = find_pr(g, branch)
+    if not found:
+        return say(f"{branch}: the cloud worker finished, but no open PR on the board has this branch", out)
+    n, item, col, _ = found
+    if agent_report.pending_input(n):
+        return say(f"#{n}: the cloud worker finished, but a needs-input report is not handled yet: no handoff", out)
+    if col not in (board.IN_PROGRESS, board.AUTO_REVIEW):
+        return say(f"#{n}: the cloud worker finished; the card is in {col}: nothing to do", out)
+    full = g['fetch'](n, refresh=True)
+    head = full.get('headRefOid') or ''
+    if len(head) != 40:
+        return say(f"#{n}: the cloud worker finished, but GitHub shows no head: no handoff", out)
+    mark_seen = (lambda k: None) if dry else _mark_seen
+    return _hand(n, item, col, head, full, f"{branch}@{head}", g, sh, dry, out, minbot, True, outcome, mark_seen,
+                 lambda: full.get('mergeable') != 'CONFLICTING', branch=branch)
+
+
+def open_incident(key, title, what, **kw):
+    from . import alerts
+    return alerts.incident(key, title, what, **kw)
+
+
+def merge_main_text(n, branch, head):
+    """The merge-main relay for a finished worker whose head conflicts with origin/main."""
+    return (f"Coordinator: PR #{n} head {branch} {head[:8]} does not merge cleanly onto origin/main, so it was "
+            f"not marked ready. On branch {branch} run git fetch origin, then git merge origin/main (a merge "
+            "commit; NO rebase, NO force-push). Resolve the conflicts, run the directly relevant tests, and push "
+            f"{branch}. Then report done again; the handoff runs on the new head.")
+
+
+def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident=None):
+    """tangentswarm #148: a handoff refused for a main conflict sends the worker the
+    merge-main relay itself (swarm-tick, which used to, is gone). Once per head. When no
+    worker takes the relay (tell returns False or raises), an incident is opened, so the PR
+    never sits idle with no one told. Returns (done, a short phrase for the log line). done
+    is False when neither the relay nor the incident went through (a failed or capped
+    incident; Codex on PR #255): nothing is marked, so the next run tries again."""
+    from . import tick
+    if dry:
+        return True, 'would send the worker a merge-main relay'
+    state = state or tick.State(tick.STATE_DIR / 'state.json')
+    key = f"merge-main:{n}@{head}"
+    if state.done(key):
+        return True, 'the worker already has a merge-main relay for this head'
+    tell = tell or tell_worker
+    try:
+        sent, why = bool(tell(n, merge_main_text(n, branch, head))), 'no running worker took it'
+    except Exception as e:
+        sent, why = False, f"{type(e).__name__}: {str(e)[:160]}"
+    if sent:
+        state.mark(key)
+        return True, 'sent the worker a merge-main relay'
+    try:
+        res = (incident or open_incident)(
+            key, f"#{n}: no worker took the merge-main relay",
+            f"The handoff of #{n} ({branch} {head[:8]}) was refused: the head does not merge cleanly onto "
+            f"origin/main. The Stop hook tried to send its worker a merge-main relay, but {why}.",
+            fix='Pending: give the worker of the PR a merge-main relay by hand, or start a worker.')
+    except Exception as e:
+        res = f"failed: {type(e).__name__}: {str(e)[:160]}"
+    res = str(res)
+    if res == 'capped' or res.startswith('failed'):  # no ticket: the next run tries again
+        return False, f"the merge-main relay failed ({why}) and no incident was opened ({res}); the next run tries again"
+    state.mark(key)  # the incident is the escalation ('dup': it is open already): no new ticket per retry
+    return True, f"the merge-main relay failed ({why}): opened an incident ({res})"
+
+
+def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen, merges,
+          branch=None, tell=None, incident=None):
+    """The shared end of a handoff: Codex state, the merge check, ready, Auto Review, Codex."""
+    from . import tick
     status, detail = tick.codex_status(full)
     pushed_after = status == 'findings' and not tick.codex_reviewed_head(full)
     if status == 'findings' and not pushed_after and not force:
         mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed; Codex findings are open on this head ({detail}): "
                    "left to mn-workflow", out)
-    if not merges(cwd, head):
-        mark_seen(key)
+    if not merges():
+        ok, what = relay_merge_main(n, branch or key.rsplit('@', 1)[0], head, tell=tell, dry=dry, incident=incident)
+        if ok:  # Codex on PR #255: an unsent relay with no incident stays open to the next Stop
+            mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed, but it does not merge cleanly onto origin/main: "
-                   "not marked ready (swarm-tick relays a merge-main)", out)
+                   f"not marked ready; {what}", out)
     did = []
     if full.get('isDraft'):
         if not dry:
