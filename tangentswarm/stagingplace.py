@@ -47,7 +47,7 @@ from pathlib import Path
 
 from . import board, proc
 
-LABEL = 'human-review'
+LABEL = board.HUMAN_REVIEW_LABEL
 TESTS = tuple(os.environ.get('SWARM_STAGING_TESTS', 'rs.yml mna.yml').split())
 TIMEOUT = int(os.environ.get('SWARM_PLACE_TIMEOUT', str(90 * 60)))
 START_LATE = int(os.environ.get('SWARM_PLACE_START_LATE', str(20 * 60)))  # a dispatched run never seen
@@ -67,16 +67,14 @@ def enabled(env=None):
 # -- labels and admission (pure) ----------------------------------------------------------
 
 def tagged(p):
-    """True if card p or an issue it closes has the human-review label. Michal 3:18 PM ET:
-    if the issue has the label and the PR does not, the PR counts as tagged."""
-    names = list(p.get('labels') or ())
-    names += [l for c in p.get('closes') or () if isinstance(c, dict) for l in c.get('labels') or ()]
-    return any(str(l).strip().lower() == LABEL for l in names)
+    """True if card p or an issue it closes has the human-review label (the one rule of
+    tangentswarm #210: board.item_human_review)."""
+    return board.item_human_review(p)
 
 
 def destination(p):
-    """The column a PR goes to when it passes the place: Human Review with the label, else Ready."""
-    return board.HUMAN_REVIEW if tagged(p) else board.READY
+    """The column a PR goes to when it passes the place (board.after_staging, #210)."""
+    return board.after_staging(p)
 
 
 def admit(cols, waiting, active=None):
@@ -361,12 +359,13 @@ class Place:
 
     # -- moves ----------------------------------------------------------------------------
     def _move(self, p, to, frm, note):
+        """frm: the column the card leaves (board.move_card refuses Human Review -> Ready)."""
         from . import moves
         n, head = p['number'], p.get('head') or ''
         if self.dry:
             self.out(f"place: would move #{n} {frm} -> {to}: {note}")
             return
-        board.move_card(self.g, p['item'], to, n=n, repo=self.repo)
+        board.move_card(self.g, p['item'], to, n=n, repo=self.repo, frm=frm)
         moves.log_move(n, frm, to, head, note=f"Staging place: {note}"[:120])
         self.out(f"place: #{n} {frm} -> {to}: {note}")
 

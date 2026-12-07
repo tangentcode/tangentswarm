@@ -1901,7 +1901,13 @@ class Flow:
     # -- the step ---------------------------------------------------------------
     def step(self, promote=True):
         """One step. promote=False skips step 1: the swarm-promoted daemon moves gated
-        Staging PRs on itself (cheap check), so it only needs the pull and its advance."""
+        Staging PRs on itself (cheap check), so it only needs the pull and its advance.
+        With the Staging place on (tangentswarm #211) it does nothing: no pull, no hr-gate
+        --apply, no promote. Only the place moves a card into or out of Staging."""
+        from . import stagingplace
+        if stagingplace.enabled():
+            self.out('the Staging place runs (SWARM_STAGING_PLACE=1): no pull, no hr-gate --apply, no promote')
+            return 0
         prs, cols = self.columns()
         staging = cols.get(board.STAGING, [])
         if len(staging) > STAGING_MAX:

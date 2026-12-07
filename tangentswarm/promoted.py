@@ -628,6 +628,9 @@ class Promoter:
 
     def regate(self):
         """Leftover Staging heads with no gate pass: the only ones the slow path re-gates."""
+        from . import stagingplace
+        if stagingplace.enabled():  # tangentswarm #211: only the place gates a Staging PR
+            return []
         return [(n, h, w) for n, h, w in self.left if w.endswith('has no gate pass')]
 
     def slow_due(self, now=None):

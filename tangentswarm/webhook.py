@@ -1154,11 +1154,17 @@ class Executor:
 
     def do_edited(self, a):
         """An edit of a Staging PR's body or screenshots: hr-gate --apply again at once (#40
-        item 5), queued under the serial lock. Any other column: a cascade, as before."""
+        item 5), queued under the serial lock. Any other column: a cascade, as before. With the
+        Staging place on (tangentswarm #211): always the cascade, which runs the place: hr-gate
+        --apply would move the PR out of Staging by its own route."""
         from . import gatelock
         from .promoted import BIN
+        from . import stagingplace
         _, col = self.card(a.pr)
         if col != board.STAGING:
+            return self.cascade(a.why)
+        if stagingplace.enabled():  # tangentswarm #211: the place alone moves its PR out of Staging
+            self.note(f"#{a.pr} in the Staging place was edited: the cascade runs the place")
             return self.cascade(a.why)
         if self.dry:
             return self.note(f"would queue hr-gate --apply {a.pr} (Staging PR edited)")
