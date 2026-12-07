@@ -756,6 +756,9 @@ class Cascade(Advance):
                    window, branch and worktree stay, and its session id is kept so that
                    swarm-revive PR FEEDBACK can resume it in a rework slot. Then the queued
                    revives run while a rework slot is free (slots.run_queued).
+      sweep        (tangentswarm #250, tangentswarm.sweep) on every board: a draft with no
+                   pre-check, or an In Progress card, with no live or parked worker and
+                   idle for sweep.IDLE_HOURS (2) gets a worker. At most every sweep.EVERY s.
       3. signal    (tangentswarm.slots) fewer than NEW_SLOTS new-work Claudes run and Active
                    issues without a PR exist: print one START_CLAUDE line for swarmbot that
                    names the issues to start, in Ready order.
@@ -1089,6 +1092,17 @@ class Cascade(Advance):
         except Exception as e:
             self.out(f"revive queue: skipped: {type(e).__name__}: {str(e)[:200]}")
 
+    def sweep(self):
+        """tangentswarm #250: the idle sweep of every board (tangentswarm.sweep): a draft with
+        no pre-check, or an In Progress card, with no live or parked worker and idle for
+        sweep.IDLE_HOURS, gets a worker. At most once every sweep.EVERY s. Never stops the
+        cascade."""
+        from . import sweep
+        try:
+            sweep.run(self.g['gql'], dry=self.dry, out=self.out)
+        except Exception as e:
+            self.out(f"sweep: skipped: {type(e).__name__}: {str(e)[:200]}")
+
     # -- park --------------------------------------------------------------------
     def park(self, cols):
         """(a) Michal 2026-11-14 8:43 PM ET: the Claude of a PR in Ready exits (its window,
@@ -1258,6 +1272,7 @@ class Cascade(Advance):
         self.auto_review(cols)
         self.park(cols)
         self.revive_queue()  # after park: a parked worker may have freed a rework slot
+        self.sweep()  # before signal: its platform starts go through the start retry there
         self.flush()
         self.signal(cols)
         self.out(f"cascade: done in {int(self.clock() - t0)}s")

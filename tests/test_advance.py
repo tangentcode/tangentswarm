@@ -1256,12 +1256,12 @@ def test_the_cascade_runs_the_revive_queue_after_park(monkeypatch):
     c.out, c.dry, c.prs, c.why, c.g = (lambda line: None), False, {7: {'state': 'OPEN'}}, [], {'gql': None}
     c.clock = lambda: 0
     monkeypatch.setattr(promoted, 'read_columns', lambda gql, max_age=None: {})
-    for name in ('promote', 'unblock', 'auto_review', 'park', 'flush', 'signal'):
+    for name in ('promote', 'unblock', 'auto_review', 'park', 'sweep', 'flush', 'signal'):
         monkeypatch.setattr(A.Cascade, name, lambda self, *a, _n=name: order.append(_n) or True)
     monkeypatch.setattr(A.Cascade, 'fill', lambda self: order.append('fill') or {})
     assert c._run(0) == 0
     assert order == ['promote', 'fill', 'unblock', 'auto_review', 'park', ('queue', {7: {'state': 'OPEN'}}),
-                     'flush', 'signal']
+                     'sweep', 'flush', 'signal']
 
 
 def test_the_thread_feedback_fits_one_revive_line():

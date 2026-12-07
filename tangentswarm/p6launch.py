@@ -189,7 +189,7 @@ class P6Launcher:
 
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
-                 check_agent=None, running=None):
+                 check_agent=None, running=None, brief=None):
         if repo not in REPOS:
             raise ValueError(f"{repo} is not a Project 6 repo")
         self.pr_repo = pr_repo or repo  # where the PR is asked for; run() refuses another repo
@@ -208,6 +208,7 @@ class P6Launcher:
         self._check_agent = check_agent
         self._running = running  # pane -> the registered agent in its foreground, or None
         self.notes = []
+        self.brief_file = Path(brief) if brief else None  # tangentswarm #250: the sweep's brief
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, **v):
@@ -435,6 +436,9 @@ class P6Launcher:
         return Path(self.agent_root or registry.agent_root()) / f"{self.name}.{worktrees.branch_slug(branch)}"
 
     def brief(self, pr, branch):
+        if self.brief_file:  # tangentswarm #250: the idle sweep starts the worker with its own brief
+            self.note(f"brief {self.brief_file} (given)")
+            return self.brief_file
         path = (self.briefs or brief_dir()) / f"{self.window(pr, branch)}.md"
         if path.exists():
             self.note(f"brief {path} exists")
@@ -513,12 +517,16 @@ class P6Launcher:
         return self.notes
 
 
-def queue(repo, n, title, after=None, submit=None, pr_repo=None):
+def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None):
     """Queue one launch for the swarm-promoted daemon (spool op 'p6launch'). after: the
     {repo, pr, head} of the merge whose pull asked for it. pr_repo: the repo the PR is asked
-    for (default: the issue's; another one is refused). Returns the request id."""
+    for (default: the issue's; another one is refused). brief: the brief file the worker
+    starts with, in place of the launch brief (the idle sweep, tangentswarm #250). Returns
+    the request id."""
     from . import spool
     extra = {'pr_repo': pr_repo} if pr_repo else {}
+    if brief:
+        extra['brief'] = str(brief)
     res = (submit or spool.submit)('p6launch', str(Path.home()), repo=repo, issue=int(n), title=title or '',
                                    after=after or {}, **extra)
     return res.get('queued')
@@ -585,7 +593,7 @@ RETRY_EVERY = 300  # s between retries of the kept MethBot exceptions
 
 
 def execute(req, launcher=None, tell=None):
-    """The spool op 'p6launch' (daemon side): {repo, issue, title, after, pr_repo?}. A failed,
+    """The spool op 'p6launch' (daemon side): {repo, issue, title, after, pr_repo?, brief?}. A failed,
     refused (CrossRepo) or deferred launch asked for by a pull is one MethBot exception on the
     merged PR and head (key launch:<repo>#<issue>)."""
     from . import eventdb
@@ -593,6 +601,8 @@ def execute(req, launcher=None, tell=None):
     after = req.get('after') or {}
     try:
         kw = {'pr_repo': req['pr_repo']} if req.get('pr_repo') else {}
+        if req.get('brief'):
+            kw['brief'] = req['brief']
         lz = (launcher or P6Launcher)(repo, n, title, **kw)
         notes = lz.run()
     except Exception as e:
