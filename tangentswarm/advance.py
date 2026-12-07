@@ -230,13 +230,62 @@ CI_BAD = ('failure', 'cancelled', 'timed_out', 'action_required', 'startup_failu
 
 
 def check_runs(head, repo=None):
-    """[{name, status, conclusion}] of the latest check runs on the exact head (REST, the
-    minbot App quota through the gh shim). tangentswarm #205: a timeout or a truncated
-    --paginate reply is read again with a backoff, and stays a RuntimeError (never a red CI)."""
+    """[{name, status, conclusion, event, ...}] of every check run on the exact head (REST,
+    the minbot App quota through the gh shim). tangentswarm #257: all runs, not filter=latest,
+    and each run carries the event of its workflow run (pull_request, workflow_dispatch, ...;
+    None for a check that is not from a workflow run we can see), so ci_problem can pick the
+    run that counts for each check. tangentswarm #205: a timeout or a truncated --paginate
+    reply is read again with a backoff, and stays a RuntimeError (never a red CI)."""
+    repo = repo or REPO
     pages = proc.read_json('gh', 'api', '--paginate', '--slurp',
-                           f'repos/{repo or REPO}/commits/{head}/check-runs?per_page=100&filter=latest',
+                           f'repos/{repo}/commits/{head}/check-runs?per_page=100&filter=all',
                            who='swarm-advance', what=f"check runs of {head[:8]}")
-    return [c for page in pages or [] for c in page.get('check_runs', [])]
+    runs = [c for page in pages or [] for c in page.get('check_runs', [])]
+    pages = proc.read_json('gh', 'api', '--paginate', '--slurp',
+                           f'repos/{repo}/actions/runs?head_sha={head}&per_page=100',
+                           who='swarm-advance', what=f"workflow runs of {head[:8]}")
+    events = {x.get('check_suite_id'): x.get('event') for page in pages or []
+              for x in page.get('workflow_runs', []) if x.get('check_suite_id')}
+    for c in runs:
+        c['event'] = events.get((c.get('check_suite') or {}).get('id'))
+    return runs
+
+
+DISPATCH = 'workflow_dispatch'
+PR_EVENT = 'pull_request'
+
+
+def _newest(c):
+    """Codex on PR #288: a queued rerun has no started_at yet, so the order is the check run
+    id (GitHub gives a newer run a higher id), and started_at only when a run has no id."""
+    return (c.get('id') or 0, c.get('started_at') or '')
+
+
+def counted_runs(runs):
+    """tangentswarm #257: the one run of each check (by name) that the CI verdict reads.
+    Platform PR #759 (head 4dd00284, Dec 7 12:06 PM ET) was blocked by a manual
+    workflow_dispatch "Linux mna tests" run that was cancelled before any step ran, while the
+    pull_request runs on the head passed. The rules:
+      - a workflow_dispatch run never counts;
+      - when a check has pull_request runs, only those count;
+      - a cancelled run counts only when the check has no other run left (a check whose
+        every run was cancelled is still not green);
+      - of what is left, the newest run (id, then started_at) counts.
+    A run with no event (a fake, a check that is not from a workflow run) is kept as it is."""
+    by_name = {}
+    for k, c in enumerate(runs):
+        if c.get('event') == DISPATCH:
+            continue
+        by_name.setdefault(c.get('name'), []).append((k, c))
+    out = []
+    for name, cs in by_name.items():
+        prs = [x for x in cs if x[1].get('event') == PR_EVENT]
+        cs = prs or cs
+        live = [x for x in cs if x[1].get('conclusion') != 'cancelled']
+        cs = live or cs
+        # newest first; on a tie the earlier list place wins (the API lists newest first)
+        out.append(max(cs, key=lambda x: (_newest(x[1]), -x[0])))
+    return [c for _, c in sorted(out, key=lambda x: x[0])]
 
 
 def ci_problem(runs):
@@ -245,7 +294,9 @@ def ci_problem(runs):
     a MinBot pass at 10:20 PM ET still said "CI green (5 checks)"); a job still running is
     not green yet. Skipped and neutral jobs are fine here: the MinBot check does not start
     the tests (with SWARM_STAGING_PLACE=1 the Staging place does, tangentswarm #211). hr-gate
-    row 5 needs real Linux mna and rs runs, and a skipped one fails it (row_text, #203)."""
+    row 5 needs real Linux mna and rs runs, and a skipped one fails it (row_text, #203).
+    tangentswarm #257: only the run of each check that counted_runs picks is read."""
+    runs = counted_runs(runs)
     bad = [f'"{c.get("name")}" {c.get("conclusion")}' for c in runs
            if c.get('status') == 'completed' and c.get('conclusion') in CI_BAD]
     if bad:
