@@ -9,8 +9,11 @@ the worker MCP and the webhook cannot post two asks for one head:
   - skip when an ask for the head is less than ASK_WAIT s old and still pending;
   - ask again (a logged retry, not a new round) only after a Codex "Something went wrong"
     reply to the last ask, or when the last ask is ASK_WAIT s old with no answer.
-An ask is known from the events DB (a round or retry row with the head), the shared
+An ask is known from the events DB (a round, retry or carry row with the head), the shared
 once-key in the tick state, or a person's "@codex review" on GitHub after the head commit.
+Before a first ask, a head with the same patch as the last reviewed head, where Codex was
+clean, gets no ask: the clean result carries forward with a marker comment and a codex-carry
+row "skipped: same patch" (tangentswarm #162, codexcarry).
 
     swarm-codex-rounds [--days 7] [--top 10]   the PRs with the most rounds, with each
                                                round's head and result
@@ -28,6 +31,7 @@ REPO = 'tangentcode/platform'
 ROUND = 'codex-round'
 RETRY = 'codex-retry'
 RESULT = 'codex-result'
+CARRY = 'codex-carry'
 ASK = '@codex review'
 CODEX = 'chatgpt-codex-connector'
 ASK_WAIT = int(os.environ.get('SWARM_CODEX_ASK_WAIT', '1800'))  # the watchdog's CODEX_SILENT
@@ -61,11 +65,14 @@ def _ts(iso):
 
 
 def asks_logged(n, head, repo=REPO, store=None):
-    """The times of the logged asks (rounds and retries) of PR n for head, oldest first. A
-    row with no repo is a platform row (before tangentswarm #63)."""
+    """The times of the logged asks (rounds, retries and carries) of PR n for head, oldest
+    first. A row with no repo is a platform row (before tangentswarm #63). A carry counts as an
+    ask: a second poster does not carry or ask again, and when the carry is not seen in a read
+    the ask comes as a retry after the wait."""
     out = []
     try:
-        rows = (store or _store()).rows("stage='event' AND event IN (?, ?) AND pr=?", (ROUND, RETRY, int(n)))
+        rows = (store or _store()).rows("stage='event' AND event IN (?, ?, ?) AND pr=?",
+                                        (ROUND, RETRY, CARRY, int(n)))
     except Exception:
         return out
     for r in rows:
@@ -202,13 +209,16 @@ class _lock:
 
 
 def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None, dry=False, wait=ASK_WAIT,
-        retry_only=False, again=False):
+        retry_only=False, again=False, patch_of=None):
     """The one way to post "@codex review" (tangentswarm #63). full is the PR read (head,
     commits, comments, reviews). Under the lock: read the earlier asks, decide(), and on
     'ask' or 'retry' post, mark the once-key and log the row with the head. A dry run
     decides only. retry_only: never a first ask (a Codex reply can only lead to a retry).
     again: the worker says this head is done although Codex already answered it (a finding
-    it found already fixed, tangentswarm #120): ask once more. Returns {'posted', 'kind', 'why', 'round'}."""
+    it found already fixed, tangentswarm #120): ask once more. A first ask for a head with
+    the same patch as the last reviewed, Codex-clean head is a carry instead (tangentswarm
+    #162): kind 'carry', the marker comment posted, no "@codex review". patch_of(repo, base,
+    head) is the patch id (codexcarry.patch). Returns {'posted', 'kind', 'why', 'round'}."""
     from . import tick
     if full.get('headRefOid') and full['headRefOid'] != head:
         return {'posted': False, 'kind': 'skip', 'why': f"the PR head is {full['headRefOid'][:8]}, not {head[:8]}",
@@ -227,9 +237,19 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         kind, why = decide(full, max(times) if times else None, now, wait, again=again)
         if retry_only and kind == 'ask':
             kind, why = 'skip', 'no earlier ask for this head to retry'
+        if kind == 'ask':
+            from . import codexcarry
+            frm, pid, cwhy = codexcarry.find(n, head, full, repo, store or _store(), patch_of)
+            if frm:
+                kind, why = 'carry', f"skipped: {cwhy}"
         if kind == 'skip' or dry:
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
         sh = sh or (lambda argv: tick.sh(argv, check=True))
+        if kind == 'carry':
+            sh(['gh', 'pr', 'comment', str(n), '-R', repo, '--body', codexcarry.body(head, frm, pid)])
+            state.mark(key)
+            log_carry(n, head, frm, pid, by, store=store, now=now, repo=repo)
+            return {'posted': False, 'kind': kind, 'why': why, 'round': None}
         sh(['gh', 'pr', 'comment', str(n), '-R', repo, '--body', ASK])
         state.mark(key)
         if kind == 'ask':
@@ -262,6 +282,16 @@ def log_retry(n, head, by, why, store=None, now=None, repo=REPO):
     except Exception:
         pass
     return k
+
+
+def log_carry(n, head, frm, pid, by, store=None, now=None, repo=REPO):
+    """Log a carried clean result: head has the same patch as frm (not a round)."""
+    try:
+        (store or _store()).add_event('codex', CARRY, action='skipped: same patch', pr=int(n), actor=by, repo=repo,
+                                      notes=[f"skipped: same patch on {(head or '')[:8]} as {(frm or '')[:8]}"],
+                                      detail={'head': head, 'from': frm, 'patch': pid, 'by': by}, now=now)
+    except Exception:
+        pass
 
 
 def result(n, head, status, detail='', store=None, now=None):

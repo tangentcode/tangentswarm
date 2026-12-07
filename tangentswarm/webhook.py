@@ -115,7 +115,7 @@ HANDLED = ('ping', 'projects_v2_item', 'issue_comment', 'pull_request_review', '
 def log_only(event):
     return event in LOG_ONLY or event not in HANDLED
 OUR_MARKS = ('<!-- swarm-needs-input -->', '### MinBot', 'MinBot pass', 'MinBot check',
-             '<!-- swarm-brief', 'Coordinator: #')
+             '<!-- swarm-brief', 'Coordinator: #', '<!-- swarm-codex-carry')
 
 # First-line markers of a worker's status comment (tangentswarm #76; local_step.py reads the same words).
 WORKER_STATUS = ('MERGE-READY', 'NEEDS-INPUT', 'BLOCKED', 'STEP-DONE')
@@ -802,7 +802,9 @@ class Executor:
         """ "@codex review" for head through the one guarded poster (tangentswarm #63): every
         ask and retry is logged with its head; a skip is a note. A card in Done, Canceled,
         Parked or Needs Input gets no ask (Codex on PR #92: a late Codex error reply on
-        stopped work); ask() itself skips a PR that is not open."""
+        stopped work); ask() itself skips a PR that is not open. A head with the same patch
+        as a Codex-clean head gets no ask: the clean result carries forward (tangentswarm #162),
+        and the MinBot check and a cascade are queued, the same as for a Codex clean result."""
         from . import codexrounds
         if col is None:
             _, col = self.card(n)
@@ -812,6 +814,10 @@ class Executor:
                                 retry_only=retry_only)
         if res['kind'] == 'skip':
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
+        if res['kind'] == 'carry':
+            self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
+            self.minbot(n)
+            return self.cascade(f'Codex clean carried to #{n}')
         retry = f" ({res['why']}: retry)" if res['kind'] == 'retry' else ''
         self.note(f'#{n}: posted "@codex review" for {head[:8]}{retry}')
 
