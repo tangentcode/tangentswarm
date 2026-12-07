@@ -1360,6 +1360,24 @@ swarm-sanity --apply    # file the incident ticket and tell swarmbot
 swarm-sanity --json     # the findings as JSON
 ```
 
+### swarm-sweep: the idle sweep (tangentswarm #250)
+
+A scripted catch-up (no LLM) for PRs that fell out of the loop. The cascade runs it on every
+board, at most once every 30 minutes (`SWARM_SWEEP_EVERY`). It picks a draft PR open more
+than 2 hours (`SWARM_SWEEP_IDLE_HOURS`) with no review and not marked ready, and an In
+Progress card (a conflict bounce-back included). It picks a PR only when it has no live
+Claude on its branch, no parked session, no worker on its way, no activity for 2 hours, and
+no hold (Needs Input, Parked, or a `blocked` or `parked` label). Each pick gets a worker with
+the brief `~/var/briefs/sweep-<repo>-<PR>.md`: finish the work, or pre-check the PR and mark
+it ready. Platform starts go through the cascade's start retry; Project 6 starts go through
+`p6launch`. A PR is tried once per head, again after 2 idle hours, and at most 3 times; then
+one `GAVE_UP` line names it. At most 2 starts per sweep.
+
+```sh
+swarm-sweep             # dry run: what the sweep would start now
+swarm-sweep --apply     # start the workers now
+```
+
 ### swarm-unit-check: every swarm unit runs from flow-live (methodology #84)
 
 In methodology #84, two MCP units ran from `~/srv/swarm-tmux` while the other swarm units

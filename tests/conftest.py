@@ -184,4 +184,18 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(alerts, 'ALERT_URL_FILE', tmp_path / 'alert-url')
     monkeypatch.setattr(alerts, 'ALERT_KEY_FILE', tmp_path / 'alert-key')
     monkeypatch.setattr(panewatch, 'REPORT', tmp_path / 'panes.json')
+    # tangentswarm #209: pre-staging is off, its state is scratch, and never a real systemd-run
+    from tangentswarm import prestaging
+    monkeypatch.delenv('SWARM_PRESTAGING', raising=False)
+    monkeypatch.setattr(prestaging, 'STATE', tmp_path / 'prestaging.json')
+    monkeypatch.setattr(prestaging, 'DATA', tmp_path / 'prestaging-data')
+    monkeypatch.setattr(prestaging, 'LOCK', tmp_path / 'prestaging.lock')
+    monkeypatch.setattr(prestaging, 'SMOKE_LOCK', tmp_path / 'prestaging-smoke.lock')
+    monkeypatch.setattr(prestaging, 'PENDING', tmp_path / 'prestaging.pending')
+    monkeypatch.setattr(prestaging, 'HOST_LOCK', str(tmp_path / 'no-host-lock'))
+    kicked = []
+    monkeypatch.setattr(prestaging, 'REAL_KICK', prestaging.kick, raising=False)
+    monkeypatch.setattr(prestaging, 'kick', lambda why, run=None: kicked.append(why) or f"kicked (test) ({why})")
+    monkeypatch.setattr(prestaging, 'KICKED', kicked, raising=False)
+    monkeypatch.setattr(gatelock, 'LOCK', tmp_path / 'swarm-serial.lock')  # never the live gate lock
     yield tmp_path
