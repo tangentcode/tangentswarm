@@ -224,6 +224,77 @@ def test_a_failed_move_is_retried_when_the_question_is_already_posted(wt, monkey
     assert 'moved the card to Needs Input now' in rep.lines[-1] and len(owned) == 1
 
 
+def _reporter(g, calls, owned=None):
+    return agent_report.Reporter(g=g, sh=calls.append, merges=lambda c, h: True,
+                                 pushed_head=lambda w: ('feat-v38', 'uncommitted'),
+                                 owner=(lambda t, k, pr=None: owned.append((k, t)) or True) if owned is not None
+                                 else (lambda *a, **k: pytest.fail('no report')))
+
+
+def test_a_duplicate_report_after_the_answer_does_not_move_the_card_back(wt, monkeypatch):
+    """Codex on #171: the question went out and the card went to Needs Input. Michal answered and
+    the card went back to In Progress. A duplicate report of that question moves nothing, posts
+    nothing, and does_needs_input does not close the worker that got the answer."""
+    on_copy(wt)
+    moves, calls, closed = [], [], []
+    monkeypatch.setattr(stophook, 'move_card', lambda g, item, col, sh, n=None: moves.append(col))
+    rep = _reporter(board_g(pr_node(7, 'feat', board.IN_PROGRESS)), calls)
+    r = {'pr': 7, 'state': 'needs-input', 'question': 'Which port?'}
+    assert rep.post(r, wt, 'feat-v38', 'ITEM7', [3], 'question', 'Which port?', stophook.QUESTION_MARK)
+    assert moves == [board.NEEDS_INPUT] and len(calls) >= 2
+    posted = list(calls)
+    rep = _reporter(board_g(pr_node(7, 'feat', board.IN_PROGRESS)), calls)  # answered: back in In Progress
+    rep.close = lambda *a, **k: closed.append(1)
+    rep.do_needs_input(r, wt, 'feat-v38', 'ITEM7', board.IN_PROGRESS, [3])
+    assert moves == [board.NEEDS_INPUT] and calls == posted and closed == []
+    assert '(answered): not moved again' in rep.lines[-1]
+
+
+def test_an_old_question_with_only_post_marks_is_not_moved_again(wt, monkeypatch):
+    """A question posted before the move marks existed: nothing says its move failed, so a
+    duplicate report never moves the card (only MOVE_FAILED retries a move)."""
+    on_copy(wt)
+    monkeypatch.setattr(stophook, 'move_card', lambda *a, **k: pytest.fail('no move'))
+    calls = []
+    rep = _reporter(board_g(pr_node(7, 'feat', board.IN_PROGRESS)), calls)
+    import hashlib
+    key = f"q:feat-v38:{hashlib.sha1(b'Which port?').hexdigest()[:12]}"
+    from tangentswarm import questioncard as qc
+    for t in qc.targets(7, [3]):
+        stophook._mark_seen(key + t[2])
+    assert rep.post({'pr': 7, 'state': 'needs-input'}, wt, 'feat-v38', 'ITEM7', [3], 'question', 'Which port?',
+                    stophook.QUESTION_MARK)
+    assert calls == [] and rep.lines[-1] == '#7: this question was already posted'
+
+
+def test_the_stop_hook_does_not_move_an_answered_question_back_on_a_post_retry(wt, tmp_path, monkeypatch):
+    """The same class in the Stop hook: the move went through, the post failed, Michal answered
+    (he saw the card in Needs Input) and the card went back to In Progress. The next Stop retries
+    the post, but must not move the card back."""
+    on_copy(wt)
+    t = tmp_path / 't.jsonl'
+    import json
+    t.write_text(json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+        {'type': 'text', 'text': 'Should the button live in the toolbar?'}]}}) + '\n')
+    moves, calls = [], []
+    monkeypatch.setattr(stophook, 'move_card', lambda g, item, col, sh, n=None: moves.append(col))
+
+    def sh(argv):
+        if argv[2:3] == ['comment']:
+            raise RuntimeError('gh: 502')
+        calls.append(argv)
+    fetch = lambda n, refresh=False: {'number': 7, 'title': 'T', 'body': 'Fixes #3\n\nA change.'}  # noqa: E731
+    g = board_g(pr_node(7, 'feat', board.IN_PROGRESS))
+    g['fetch'] = fetch
+    with pytest.raises(RuntimeError):
+        stophook.needs_input(wt, 'feat-v38', t, g=g, sh=sh, merges=lambda c, h: True)
+    assert moves == [board.NEEDS_INPUT]
+    g = board_g(pr_node(7, 'feat', board.IN_PROGRESS))  # answered: back in In Progress
+    g['fetch'] = fetch
+    line = stophook.needs_input(wt, 'feat-v38', t, g=g, sh=sh, merges=lambda c, h: True)
+    assert moves == [board.NEEDS_INPUT] and '(answered): not moved again' in line
+
+
 def test_an_already_posted_question_with_the_card_in_needs_input_does_nothing(wt, monkeypatch):
     on_copy(wt)
     monkeypatch.setattr(stophook, 'move_card', lambda *a, **k: pytest.fail('no move'))

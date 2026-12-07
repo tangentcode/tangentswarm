@@ -300,6 +300,18 @@ def last_question(transcript):
 ASK_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY)
 
 
+# The marks of one question's card move, next to its post marks in SEEN (Codex on #171). The
+# Stop hook and agent_report's Reporter use the same question key, so they share them.
+MOVED, MOVE_FAILED = ':moved', ':move-failed'
+
+
+def answered(key, col):
+    """True when the card of question key went to Needs Input before (or was there when it was
+    asked) and has left it since: Michal answered and the card moved on. A late retry or a
+    duplicate report of that question must not move the card back (Codex on #171)."""
+    return col != board.NEEDS_INPUT and seen(key + MOVED)
+
+
 def move_card(g, item, col, sh, *, n):
     board.move_card(g, item, col, sh, n=n)
 
@@ -333,16 +345,19 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     todo = [t for t in every if not seen(key + t[2])]
     if not todo:
         return say(f"{branch}: the question was already handed to Michal: no handoff", out)
+    if answered(key, col):  # Codex on #171: a post retry after the answer never moves the card back
+        return say(f"#{n}: the question went to Needs Input before and the card is now in {col} "
+                   "(answered): not moved again, not posted again", out)
     # a retry: the move (and maybe a post) went through before, but not every post (Codex on
     # #195: a failure after the move must not leave the question unposted for good)
-    partial = len(todo) < len(every) or seen(key + ':moved')
+    partial = len(todo) < len(every) or seen(key + MOVED)
     if col not in ASK_COLS and not (col == board.NEEDS_INPUT and partial):  # #168: from Ready too
         return say(f"#{n}: the Claude asks a question, but the card is in {col}: not moved", out)
     where = ' and '.join(f"{'issue ' if noun == 'issue' else ''}#{num}" for noun, num, _ in todo)
     if not dry:
         if col != board.NEEDS_INPUT:
             move_card(g, item, board.NEEDS_INPUT, sh, n=n)
-        _mark_seen(key + ':moved')
+        _mark_seen(key + MOVED)
         pr = qc.info(g, n, REPO)
         try:
             qc.summarize(n, pr, issues, REPO, sh)

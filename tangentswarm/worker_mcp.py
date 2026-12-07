@@ -282,6 +282,8 @@ def do_needs_input(wt, pr, question, accept=None, window_of=None, g=None, ask_an
     ok, lines = (ask_anyway or agent_report.ask_anyway)(g, wt, n, issues, item, question, out.get('error'))
     return dict(out, posted=bool(ok), pr=n, fallback=lines,
                 next='the question is on the ticket and the card is in Needs Input; end your turn' if ok else
+                'this question was asked before and Michal has answered it (the card left Needs Input): '
+                'read the answer on the PR or the issue and go on' if ok is None else
                 'the question could not be posted; swarmbot has it; end your turn')
 
 
