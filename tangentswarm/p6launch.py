@@ -90,6 +90,7 @@ SPEC_MAX = 20000  # characters of the issue text kept in the brief
 
 
 def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
+    from .gatechecks import AFTER_REPORT_RULE
     name = repo.split('/')[1]
     b = b or board.for_repo(repo) or board.DEFAULT
     base = b.base_for(repo)
@@ -105,7 +106,8 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
         f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass.\n"
         f"3. Commit and push. No force-push of shared history and never merge {base} into the branch: "
         f"rebase instead, which is fine before it is merged. Run `gh pr ready {pr} -R {repo}`, then "
-        "comment `@codex review` ONCE per head. Loop on Codex findings until it is clean. If Codex goes "
+        "comment `@codex review` ONCE per head, then end your turn: the swarm relays the Codex review to "
+        "you and resumes you. Loop on Codex findings until it is clean. If Codex goes "
         "past about 3 rounds without converging, call needs_input instead of continuing. Keep token use "
         "low: no polling loops. When you fix a finding, fix every place with the same bug and add a test "
         "where code is involved. Reply on and resolve each Codex review thread you address.\n"
@@ -117,7 +119,8 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
         "through the swarm MCP needs_input tool and stop.\n\n"
         "Rules: no deploys or restarts, and never kill a process you did not start. Do not edit the live "
         "services or ~/bin. Card moves are done from outside. Do not ask questions in the pane. Ask "
-        "questions only through the swarm MCP needs_input tool. Write plain, short sentences.\n"
+        "questions only through the swarm MCP needs_input tool. Write plain, short sentences.\n\n"
+        f"{AFTER_REPORT_RULE}\n"
         + spec_section(spec))
 
 

@@ -72,7 +72,7 @@ def slug(title, n=None):
 def brief_text(n, title, branch, pr, runner=runners.LOCAL):
     """The brief of a worker. tangentswarm #190: a cloud agent gets this same text, with only
     the runner lines of runners.SWAPS changed (runner='cloud')."""
-    from .gatechecks import SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    from .gatechecks import AFTER_REPORT_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     BODY_RULE = prbody.RULE
     return runners.for_runner((
         f"Task #{n}: {title}\n\n"
@@ -97,7 +97,8 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL):
         "When you are done, commit and push, then fill in the PR body: write text under each template "
         "heading, and keep the 'Fixes' line and the swarm brief section as they are. Reply with: what "
         f"changed, the tests you ran and their result. {BODY_RULE} {STATUS_RULE} Then call "
-        f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n"), runner, pr)
+        f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n\n"
+        f"{AFTER_REPORT_RULE}\n"), runner, pr)
 
 
 def names_task(text, n, branch):
