@@ -292,6 +292,71 @@ def test_green_ci_on_a_ready_fix_in_place_runs_the_minbot_check(monkeypatch):
     assert ex.queued == [['--minbot', '9']]
 
 
+STARTUP_RUNS = [{'id': 101, 'workflow_id': 1, 'name': 'Linux rs tests', 'head_sha': 'c' * 40,
+                 'status': 'completed', 'conclusion': 'startup_failure', 'created_at': '2026-11-29T12:13:00Z',
+                 'html_url': 'https://github.com/tangentcode/platform/actions/runs/101'}]
+
+
+def startup_sends(monkeypatch, ok=True):
+    from tangentswarm import startupfail
+    sent = []
+    monkeypatch.setattr(startupfail, 'send_notice', lambda text, key, pr=None: sent.append((text, key)) or (ok, 'sent'))
+    return sent
+
+
+@pytest.mark.parametrize('event', ['check_suite', 'workflow_run'])
+def test_a_startup_failure_is_never_ci_green_and_tells_michal_once(monkeypatch, event):
+    """tangentswarm #163, #165: a check_suite startup_failure was logged as "CI green", and
+    platform #614 sat in Auto Review with nobody told. Two deliveries: one notice, no relay."""
+    sent = startup_sends(monkeypatch)
+    payload = {'action': 'completed', 'repository': REPO,
+               event: {'conclusion': 'startup_failure', 'head_sha': 'c' * 40, 'pull_requests': [{'number': 9}]}}
+    acts = W.classify(event, payload)
+    assert [a.kind for a in acts] == ['ci'] and acts[0].args['conclusion'] == 'startup_failure'
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40, clean=True))
+    ex.workflow_runs = lambda head, repo: STARTUP_RUNS
+    ex.run(acts[0])
+    ex.run(acts[0])
+    assert ex.queued == [] and ex.relays == [] and ex.calls == [] and ex.cascades == []
+    assert len(sent) == 1 and 'tangentcode/platform#9' in sent[0][0]
+    assert 'actions/runs/101' in sent[0][0]
+    assert not any('CI green' in d for d in ex.done) and 'already told' in ex.done[-1]
+
+
+def test_a_late_startup_failure_after_a_run_that_started_takes_the_usual_path(monkeypatch):
+    """Class 5: the workflow was re-run and started; the old startup_failure event comes late."""
+    from tangentswarm import advance
+    sent = startup_sends(monkeypatch)
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: [{'name': 'x', 'status': 'completed', 'conclusion': 'success'}])
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    ex.workflow_runs = lambda head, repo: STARTUP_RUNS + [dict(STARTUP_RUNS[0], id=102, conclusion='success',
+                                                                created_at='2026-11-29T13:00:00Z')]
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'startup_failure'}))
+    assert sent == [] and ex.queued == [['--minbot', '9']]
+
+
+def test_a_startup_failure_with_an_unreadable_run_list_is_not_green(monkeypatch):
+    sent = startup_sends(monkeypatch)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+
+    def broken(head, repo):
+        raise RuntimeError('HTTP 502')
+    ex.workflow_runs = broken
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'startup_failure'}))
+    assert sent == [] and ex.queued == [] and 'cannot be read' in ex.done[-1]
+
+
+def test_an_undelivered_startup_notice_is_sent_on_the_next_event(monkeypatch):
+    """Class 3: a failed send records nothing."""
+    sent = startup_sends(monkeypatch, ok=False)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    ex.workflow_runs = lambda head, repo: STARTUP_RUNS
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'startup_failure'}))
+    sent2 = startup_sends(monkeypatch, ok=True)
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'startup_failure'}))
+    assert len(sent) == 1 and len(sent2) == 1
+
+
 CODEX_REVIEW = ['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review']
 
 
