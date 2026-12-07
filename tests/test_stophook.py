@@ -657,6 +657,8 @@ def test_the_stop_hook_handoff_rides_out_a_graphql_burst_limit(wt):
         if k and left[k]:
             left[k] -= 1
             raise RuntimeError(limit)
+        if argv[-1] == '.state + " " + .head.sha':
+            return f'open {head}'
         return 'true' if argv[-1] == '.draft' else ''
     move = g['move']
 
@@ -666,6 +668,9 @@ def test_the_stop_hook_handoff_rides_out_a_graphql_burst_limit(wt):
             raise RuntimeError(f"gh project item-edit...: {limit}")
         move(item, col)
     g['move'] = flaky_move
+    gql = g['gql']
+    g['gql'] = lambda q, **v: ({'node': {'fieldValueByName': {'name': 'In Progress', 'optionId': board.OPTION[board.IN_PROGRESS]}}}
+                               if q == board.ITEM_COL_Q else gql(q, **v))
     line = stophook.run(wt, g=g, sh=sh, merges=lambda cwd, h: True, sleep=slept.append)
     ready, ask = ['gh', 'pr', 'ready', '7', '-R', stophook.REPO], ghretry.comment_argv(stophook.REPO, 7, '@codex review')
     assert calls.count(ready) == 2 and calls.count(ask) == 2 and g.moves == [('ITEM7', 'Auto Review')]

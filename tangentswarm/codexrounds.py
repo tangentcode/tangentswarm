@@ -337,7 +337,7 @@ class _lock:
 
 
 def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None, dry=False, wait=ASK_WAIT,
-        retry_only=False, again=False, patch_of=None, route=None, sleep=time.sleep):
+        retry_only=False, again=False, patch_of=None, route=None, sleep=time.sleep, still=None):
     """The one way to post "@codex review" (tangentswarm #63). full is the PR read (head,
     commits, comments, reviews). Under the lock: read the earlier asks, decide(), and on
     'ask' or 'retry' post, mark the once-key and log the row with the head. A dry run
@@ -354,7 +354,9 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
     Returns {'posted', 'kind', 'why', 'round'} (and 'sent' for a non-dry 'limit').
     tangentswarm #284: the comment goes through REST (ghretry.comment: no GraphQL points) and a
     rate-limited post is tried again after each backoff delay (sleep); the once-key and the
-    round row are written only after the post succeeded."""
+    round row are written only after the post succeeded. Before each retry the PR is read
+    again through REST (Codex on PR #329): a PR that is not open any more or has another head
+    gets no post (ghretry.Stale); still() is the caller's own check (the card column)."""
     from . import ghretry, tick
     if full.get('headRefOid') and full['headRefOid'] != head:
         return {'posted': False, 'kind': 'skip', 'why': f"the PR head is {full['headRefOid'][:8]}, not {head[:8]}",
@@ -387,12 +389,17 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         if kind == 'skip' or dry:
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
         sh = sh or (lambda argv: tick.sh(argv, check=True))
+
+        def unchanged():
+            if ghretry.pr_head(sh, repo, n) != ('open', head):
+                return False
+            return still is None or still()
         if kind == 'carry':
-            ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid), sleep=sleep)
+            ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid), sleep=sleep, still=unchanged)
             state.mark(key)
             log_carry(n, head, frm, pid, by, store=store, now=now, repo=repo)
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
-        ghretry.comment(sh, repo, n, ASK, sleep=sleep)
+        ghretry.comment(sh, repo, n, ASK, sleep=sleep, still=unchanged)
         state.mark(key)
         if kind == 'ask':
             k = log_round(n, head, by, store=store, now=now, repo=repo)

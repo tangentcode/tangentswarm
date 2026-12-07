@@ -21,6 +21,8 @@ handoff of #175 (gh pr ready, gh pr comment and gh pr view all failed; REST kept
   is_draft     the draft state of a PR through REST.
   mark_ready   gh pr ready with the backoff (REST cannot clear the draft flag). After each
                rate-limit error REST says whether the PR is ready by now; ready is a success.
+  still        (Codex on PR #329) every retry first rechecks its prerequisites (the card
+               column, the PR head); a change raises Stale and the call is not retried.
 
 sh(argv) is a tick.sh-like call: it gives stdout and raises on a non-zero exit, with the
 error text in the exception.
@@ -36,21 +38,46 @@ def _limited(e):
     return isinstance(e, gqlmeter.RateLimited) or gqlmeter.is_rate_limit(str(e))
 
 
-def retry(fn, sleep=time.sleep, backoff=BACKOFF):
-    """fn() with a backoff on rate-limit errors. Other errors are raised at once."""
-    for wait in (*backoff, None):
+class Stale(RuntimeError):
+    """The state a retried call depends on changed during the backoff (Codex on PR #329): the
+    call is not tried again, so it never overwrites a newer card move, draft or head."""
+
+
+def retry(fn, sleep=time.sleep, backoff=BACKOFF, still=None):
+    """fn() with a backoff on rate-limit errors. Other errors are raised at once.
+
+    still (tangentswarm #284, Codex on PR #329): called after each backoff delay, before fn()
+    is tried again. False: the call's prerequisites changed meanwhile (the card moved, the
+    head changed): Stale is raised and fn() is not tried again. A rate-limited still() is no
+    answer: the next delay is waited, as for fn()."""
+    waits = list(backoff)
+    while True:
         try:
             return fn()
         except Exception as e:
             if not _limited(e):
                 raise
-            if wait is None:
-                if isinstance(e, gqlmeter.RateLimited):
-                    raise
+            last = e
+        while True:
+            if not waits:
+                if isinstance(last, gqlmeter.RateLimited):
+                    raise last
                 raise gqlmeter.RateLimited(
-                    f"GitHub rate limit after {len(backoff) + 1} tries: {str(e)[:160]}",
-                    getattr(e, 'reset', None)) from e
-            sleep(wait)
+                    f"GitHub rate limit after {len(backoff) + 1} tries: {str(last)[:160]}",
+                    getattr(last, 'reset', None)) from last
+            sleep(waits.pop(0))
+            if still is None:
+                break
+            try:
+                ok = still()
+            except Exception as e:
+                if not _limited(e):
+                    raise
+                last = e
+                continue
+            if not ok:
+                raise Stale(f"changed during the rate-limit backoff: not tried again ({str(last)[:120]})")
+            break
 
 
 def _text(out):
@@ -76,11 +103,12 @@ def comment_body(argv):
     return None
 
 
-def comment(sh, repo, n, body, sleep=time.sleep, backoff=BACKOFF):
+def comment(sh, repo, n, body, sleep=time.sleep, backoff=BACKOFF, still=None):
     """Post body on PR or issue repo#n through REST, with the backoff on a rate limit.
     GitHub refuses a rate-limited write before it makes the comment, so a retry does not post
-    it twice. Raises RateLimited when the limit holds after the backoff."""
-    return retry(lambda: sh(comment_argv(repo, n, body)), sleep, backoff)
+    it twice. Raises RateLimited when the limit holds after the backoff, and Stale when
+    still() says no before a retry."""
+    return retry(lambda: sh(comment_argv(repo, n, body)), sleep, backoff, still)
 
 
 def is_draft(sh, repo, n, sleep=time.sleep, backoff=BACKOFF):
@@ -90,31 +118,32 @@ def is_draft(sh, repo, n, sleep=time.sleep, backoff=BACKOFF):
     return {'true': True, 'false': False}.get(out.strip())
 
 
-def mark_ready(sh, repo, n, sleep=time.sleep, backoff=BACKOFF):
+def pr_head(sh, repo, n):
+    """(state, head sha) of PR repo#n through REST, one try: ('open', 'abc...')."""
+    out = _text(sh(['gh', 'api', f'repos/{repo}/pulls/{n}', '--jq', '.state + " " + .head.sha'])).split()
+    return (out[0], out[1]) if len(out) == 2 else (None, None)
+
+
+def mark_ready(sh, repo, n, sleep=time.sleep, backoff=BACKOFF, still=None):
     """Mark PR repo#n ready for review. 'ready', or 'already ready' when a rate-limited
     gh pr ready finds through REST that the PR is no longer a draft (an earlier try or another
     process did it). REST has no way to clear the draft flag, so gh pr ready (GraphQL) is
-    tried again after each backoff delay. Raises RateLimited when the limit holds after the
-    backoff, and other errors as they are."""
-    for wait in (*backoff, None):
+    tried again after each backoff delay, and only while still() says yes (a card moved back
+    to In Progress is a draft again on purpose: Stale). Raises RateLimited when the limit
+    holds after the backoff, and other errors as they are."""
+    def attempt():
         try:
             sh(['gh', 'pr', 'ready', str(n), '-R', repo])
             return 'ready'
         except Exception as e:
-            if not _limited(e):
-                raise
-            try:
-                if is_draft(sh, repo, n, sleep, ()) is False:  # one REST read, no own backoff
-                    return 'already ready'
-            except Exception:
-                pass
-            if wait is None:
-                if isinstance(e, gqlmeter.RateLimited):
-                    raise
-                raise gqlmeter.RateLimited(
-                    f"GitHub rate limit after {len(backoff) + 1} tries: {str(e)[:160]}",
-                    getattr(e, 'reset', None)) from e
-            sleep(wait)
+            if _limited(e):
+                try:
+                    if is_draft(sh, repo, n, sleep, ()) is False:  # one REST read, no own backoff
+                        return 'already ready'
+                except Exception:
+                    pass
+            raise
+    return retry(attempt, sleep, backoff, still)
 
 
 def not_found(e):

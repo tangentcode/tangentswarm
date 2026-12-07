@@ -166,7 +166,9 @@ class Fake(W.Executor):
         self.calls, self.queued, self.cascades, self.relays, self.wakes = [], [], [], [], []
         self.col, self.full = col, full or {}
         self._g['fetch'] = lambda n, refresh=False: self.full
-        self._g['gql'] = lambda q, **v: {'repository': {'p': self.full, 'pullRequest': self.full}}
+        self._g['gql'] = lambda q, **v: (
+            {'node': {'fieldValueByName': {'name': self.col, 'optionId': board.OPTION.get(self.col)}}}
+            if q == board.ITEM_COL_Q else {'repository': {'p': self.full, 'pullRequest': self.full}})
 
     def card(self, n):
         return ('ITEM', self.col)

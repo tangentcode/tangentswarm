@@ -5,6 +5,8 @@ import json
 import threading
 import time
 
+import pytest
+
 from tangentswarm import ghretry
 from tangentswarm import board, codexrounds as CR, eventdb, tick, webhook as W
 
@@ -247,9 +249,11 @@ def test_again_asks_once_more_on_a_head_codex_already_answered():
 LIMIT = 'gh: API rate limit already exceeded for user ID 2150613. (HTTP 403)'
 
 
-def limited_sh(calls, fail):
-    """A fake sh: the first fail[k] calls whose argv starts with key k raise a rate limit."""
+def limited_sh(calls, fail, head=None):
+    """A fake sh: the first fail[k] calls whose argv starts with key k raise a rate limit.
+    The REST head read answers head[0] (a list: a test changes it during the backoff)."""
     left = dict(fail)
+    head = head if head is not None else [H]
 
     def sh(argv):
         calls.append(argv)
@@ -257,6 +261,10 @@ def limited_sh(calls, fail):
             if tuple(argv[:len(k)]) == k and left[k] > 0:
                 left[k] -= 1
                 raise RuntimeError(f"{' '.join(argv[:3])}...: {LIMIT}")
+        if argv[-1] == '.state + " " + .head.sha':  # the REST recheck before a retry
+            return f"open {head[0]}"
+        if argv[-1] == '.draft':
+            return 'true'
         return '{"id": "NEW"}'
     return sh
 
@@ -267,7 +275,7 @@ POST = ('gh', 'api', '-X', 'POST')
 def test_a_rate_limited_ask_is_retried_and_recorded_once():
     calls, slept = [], []
     res = CR.ask(7, H, 'test', full(), sh=limited_sh(calls, {POST: 2}), sleep=slept.append)
-    assert res['posted'] and res['round'] == 1 and calls == [ASK] * 3
+    assert res['posted'] and res['round'] == 1 and calls.count(ASK) == 3 and calls[-1] == ASK
     assert slept == list(ghretry.BACKOFF[:2]) and len(rows(CR.ROUND)) == 1
 
 
@@ -310,3 +318,42 @@ def test_a_webhook_handoff_whose_limit_holds_fails_and_a_redelivery_asks_once():
     ex2.run(W.Action('handoff', 7, args={'push': True}))
     ex2.run(W.Action('handoff', 7, args={'push': True}))  # a duplicate delivery (class 5)
     assert ex2.calls.count(ASK) == 1 and len(rows(CR.ROUND)) == 1
+
+
+# class 1 (Codex on PR #329): the state a retry depends on is read again after the backoff
+
+def test_an_ask_is_not_retried_after_the_head_changed_during_the_backoff():
+    calls, head = [], [H]
+    with pytest.raises(ghretry.Stale):
+        CR.ask(7, H, 'test', full(), sh=limited_sh(calls, {POST: 1}, head), sleep=lambda s: head.__setitem__(0, 'b' * 40))
+    assert calls.count(ASK) == 1 and rows(CR.ROUND) == []
+    assert not tick.State(tick.STATE_DIR / 'state.json').done(CR.once_key(7, H))
+
+
+def test_a_handoff_move_is_not_retried_after_a_person_moved_the_card():
+    """The first move is rate-limited; during the backoff Michal moves the card to Needs
+    Input. The retry reads the item again and does not overwrite his move."""
+    ex = Fake(col=board.IN_PROGRESS, full=dict(codex_pr(), isDraft=False))
+    ex.gh_sleep = lambda s: setattr(ex, 'col', board.NEEDS_INPUT)
+    ex.sh = limited_sh(ex.calls, {('gh', 'project', 'item-edit'): 1})
+    ex.run(W.Action('handoff', 7, args={'head': H}))
+    assert len([c for c in ex.calls if c[:3] == ['gh', 'project', 'item-edit']]) == 1
+    assert ex.errors and 'Stale' in ex.errors[0] and ASK not in ex.calls
+
+
+def test_mark_ready_is_not_retried_after_the_card_went_back_to_in_progress():
+    """A card moved back to In Progress (a reject) is a draft on purpose: no second ready."""
+    ex = Fake(col=board.AUTO_REVIEW, full=dict(codex_pr(), isDraft=True))
+    ex.gh_sleep = lambda s: setattr(ex, 'col', board.IN_PROGRESS)
+    ex.sh = limited_sh(ex.calls, {('gh', 'pr', 'ready'): 1})
+    ex.run(W.Action('handoff', 7, args={'push': True}))
+    assert ex.calls.count(['gh', 'pr', 'ready', '7', '-R', W.REPO]) == 1
+    assert ex.errors and 'Stale' in ex.errors[0] and ASK not in ex.calls
+
+
+def test_an_ask_is_not_retried_after_the_card_moved_to_needs_input():
+    ex = Fake(col=board.AUTO_REVIEW, full=dict(codex_pr(), isDraft=False))
+    ex.gh_sleep = lambda s: setattr(ex, 'col', board.NEEDS_INPUT)
+    ex.sh = limited_sh(ex.calls, {POST: 1})
+    ex.run(W.Action('handoff', 7, args={'push': True}))
+    assert ex.calls.count(ASK) == 1 and ex.errors and 'Stale' in ex.errors[0] and rows(CR.ROUND) == []

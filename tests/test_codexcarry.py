@@ -313,7 +313,7 @@ def test_the_stop_hook_carries_moves_the_card_and_runs_the_minbot_check(monkeypa
     from tangentswarm import stophook
     monkeypatch.setattr(CC, 'patch', patches({A: 'P', B: 'P'}))
     moves, calls, ran, out = [], [], [], []
-    monkeypatch.setattr(stophook, 'move_card', lambda g, item, col, sh, n, sleep=None: moves.append((col, list(ran))))
+    monkeypatch.setattr(stophook, 'move_card', lambda g, item, col, sh, n, sleep=None, expect=None: moves.append((col, list(ran))))
     CR.log_round(7, A, 'test')
     stophook._hand(7, 'ITEM', board.IN_PROGRESS, B, pr(comments=[receipt(A)]), f'x@{B}', {}, calls.append,
                    False, out.append, lambda n: ran.append(n) or 'pass', True, {}, lambda k: None, lambda: True)

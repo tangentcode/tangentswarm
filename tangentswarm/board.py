@@ -566,7 +566,25 @@ def is_active_fast_track(number, closes=(), active=None):
 HR_GATE_COLS = {IN_PROGRESS, AUTO_REVIEW, STAGING, HUMAN_REVIEW, DONE, BACKLOG}  # hr-gate's OPT names
 
 
-def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=None, sleep=None):
+ITEM_COL_Q = ('query($id:ID!){node(id:$id){...on ProjectV2Item{fieldValueByName(name:"Status")'
+              '{...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}')
+
+
+def item_column(g, item):
+    """The column of card item, read from the item itself (not the board cache). A
+    rate-limit error is raised."""
+    d = g['gql'](ITEM_COL_Q, id=item)
+    return column(((d or {}).get('node') or {}).get('fieldValueByName'))
+
+
+def still_in(g, item, cols):
+    """A ghretry still() check: True while card item is in one of cols. No item: True
+    (nothing to check)."""
+    cols = tuple(cols)
+    return lambda: item is None or item_column(g, item) in cols
+
+
+def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=None, sleep=None, expect=None):
     """Move a card to column col, by option id. hr-gate's move() knows only its own
     OPT names (no Ready, Needs Input, Triage...): platform #537/#540/#542/#543 at 11:03 AM ET
     2026-11-15 got their MinBot pass comment, then KeyError 'Ready', and stayed in Auto
@@ -585,7 +603,10 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
 
     tangentswarm #284: sleep (the handoff's movers give it) tries a rate-limited move again
     after each ghretry.BACKOFF delay; a move is the same move when it is tried again. The
-    event row is written once, with the final outcome. sleep None: one try."""
+    event row is written once, with the final outcome. sleep None: one try. expect (Codex
+    on PR #329): the columns the card may be in for the move to still be wanted; before each
+    retry the item is read again, and a card that left them (a person or another handler
+    moved it during the backoff) is not moved: ghretry.Stale."""
     from . import eventdb
     if col == READY and frm == HUMAN_REVIEW:
         raise HumanApprovalOnly(f"refused: a tool may not move #{n} Human Review -> Ready "
@@ -598,7 +619,8 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
             _move(g, item, col, sh, b)
         else:
             from . import ghretry
-            ghretry.retry(lambda: _move(g, item, col, sh, b), sleep)
+            still = still_in(g, item, (*expect, col)) if expect else None
+            ghretry.retry(lambda: _move(g, item, col, sh, b), sleep, still=still)
     except Exception as e:  # Codex on PR #33: the row says what happened, not what was tried
         eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
                           detail={'item': item, 'col': col, 'board': (b or DEFAULT).number},

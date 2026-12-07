@@ -654,14 +654,14 @@ class Executor:
                 return it['id'], board.column(it.get('fieldValueByName'))
         return None, None
 
-    def move(self, n, item, col, repo=None, retry=False):
+    def move(self, n, item, col, repo=None, retry=False, expect=None):
         """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
-        each ghretry.BACKOFF delay."""
+        each ghretry.BACKOFF delay, while the card is still in expect (or col)."""
         name = f"#{n}" if not repo or repo == self.repo else f"{repo}#{n}"
         if self.dry:
             return self.note(f"would move {name} to {col}")
         board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
-                        sleep=self.gh_sleep if retry else None)
+                        sleep=self.gh_sleep if retry else None, expect=expect)
         self.note(f"{name} -> {col}")
 
     def draft(self, n):
@@ -874,20 +874,23 @@ class Executor:
         if a.args.get('commit') is None and full.get('headRefOid'):
             self.ask_codex(a.pr, full['headRefOid'], full, retry_only=True)  # "Something went wrong": retry
 
-    def ask_codex(self, n, head, full, retry_only=False, col=None):
+    def ask_codex(self, n, head, full, retry_only=False, col=None, item=None):
         """ "@codex review" for head through the one guarded poster (tangentswarm #63): every
         ask and retry is logged with its head; a skip is a note. A card in Done, Canceled,
         Parked or Needs Input gets no ask (Codex on PR #92: a late Codex error reply on
         stopped work); ask() itself skips a PR that is not open. A head with the same patch
         as a Codex-clean head gets no ask: the clean result carries forward (tangentswarm #162),
-        and the MinBot check and a cascade are queued, the same as for a Codex clean result."""
+        and the MinBot check and a cascade are queued, the same as for a Codex clean result.
+        A rate-limited ask is retried only while the card is still in col or Auto Review
+        (Codex on PR #329)."""
         from . import codexrounds
         if col is None:
-            _, col = self.card(n)
+            item, col = self.card(n)
         if col in (board.DONE, board.CANCELED, board.PARKED, board.NEEDS_INPUT):
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: the card is in {col}")
         res = codexrounds.ask(n, head, 'swarm-webhook', full, repo=self.repo, sh=self._sh, dry=self.dry,
-                                retry_only=retry_only, sleep=self.gh_sleep)
+                                retry_only=retry_only, sleep=self.gh_sleep,
+                                still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)) if item else None)
         if res['kind'] in ('skip', 'limit'):  # 'limit': tangentswarm #183, sent to Needs Input instead
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
         if res['kind'] == 'carry':
@@ -1006,17 +1009,18 @@ class Executor:
             # the payload said ready, but the PR is a draft now: a draft in work is the Stop hook's
             return self.note(f"#{a.pr}: a push to a draft PR in In Progress: left to the Stop hook")
         if full.get('isDraft') and not self.dry:
-            ghretry.mark_ready(self._sh, self.repo, a.pr, sleep=self.gh_sleep)
+            ghretry.mark_ready(self._sh, self.repo, a.pr, sleep=self.gh_sleep,
+                              still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)))
         if col == board.READY and a.args.get('push') and self.platform():
             from . import flow
             if flow.fixing(a.pr):  # tangentswarm #146: a fix in place keeps the card in Ready
-                self.ask_codex(a.pr, head, full, col=col)
+                self.ask_codex(a.pr, head, full, col=col, item=item)
                 self.cascade(f'#{a.pr} fixed in place in Ready: new head {(head or "")[:8]}')
                 return self.note(f"#{a.pr}: new head {(head or '')[:8]} of a fix in place: the card stays in Ready "
                                  "(pre-merging); Codex reviews it")
         if col != board.AUTO_REVIEW:
-            self.move(a.pr, item, board.AUTO_REVIEW, retry=True)
-        self.ask_codex(a.pr, head, full, col=col)
+            self.move(a.pr, item, board.AUTO_REVIEW, retry=True, expect=(col,))
+        self.ask_codex(a.pr, head, full, col=col, item=item)
         if col in (board.READY, board.STAGING, board.HUMAN_REVIEW):
             self.cascade(f'#{a.pr} left {col} with a new head')
 

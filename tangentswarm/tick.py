@@ -794,10 +794,12 @@ class Tick:
         if pr['draft']:
             if not self.dry:  # tangentswarm #284: a rate limit is tried again after a backoff
                 from . import ghretry
-                ghretry.mark_ready(lambda argv: sh(argv, check=True), REPO, n)
+                ghretry.mark_ready(lambda argv: sh(argv, check=True), REPO, n,
+                                   still=board.still_in(self.g, pr['item'], (board.IN_PROGRESS, board.AUTO_REVIEW)))
             self.change(f"#{n} marked ready (Claude finished, head {head[:8]} pushed)")
         if not self.dry:
-            board.move_card(self.g, pr['item'], board.AUTO_REVIEW, n=pr.get('number'), sleep=time.sleep)
+            board.move_card(self.g, pr['item'], board.AUTO_REVIEW, n=pr.get('number'), sleep=time.sleep,
+                            expect=(board.IN_PROGRESS,))
         self.change(f"#{n} card In Progress -> Auto Review")
         if codex_clean:
             return

@@ -152,3 +152,33 @@ def test_a_card_move_without_sleep_is_tried_once():
     with pytest.raises(RuntimeError):
         board.move_card(g, 'I7', board.AUTO_REVIEW, gh, n=7)
     assert len(gh.calls) == 1
+
+
+def test_retry_stops_with_stale_when_still_says_no():
+    gh = Gh(RuntimeError(LIMIT), '')
+    with pytest.raises(ghretry.Stale):
+        ghretry.retry(lambda: gh(['x']), gh.sleep, still=lambda: False)
+    assert len(gh.calls) == 1 and gh.slept == [ghretry.BACKOFF[0]]
+
+
+def test_a_rate_limited_recheck_waits_again_and_does_not_count_as_a_change():
+    gh = Gh(RuntimeError(LIMIT), 'ok')
+    checks = [RuntimeError(LIMIT), True]
+
+    def still():
+        c = checks.pop(0)
+        if isinstance(c, Exception):
+            raise c
+        return c
+    assert ghretry.retry(lambda: gh(['x']), gh.sleep, still=still) == 'ok'
+    assert gh.slept == list(ghretry.BACKOFF[:2]) and len(gh.calls) == 2
+
+
+def test_a_card_move_is_not_retried_when_the_card_left_its_column():
+    from tangentswarm import board
+    g = {'project_id': lambda: 'P', 'STATUS_FIELD': 'F',
+         'gql': lambda q, **v: {'node': {'fieldValueByName': {'name': 'Parked', 'optionId': board.OPTION[board.PARKED]}}}}
+    gh = Gh(RuntimeError(LIMIT), '')
+    with pytest.raises(ghretry.Stale):
+        board.move_card(g, 'I7', board.AUTO_REVIEW, gh, n=7, sleep=gh.sleep, expect=(board.IN_PROGRESS,))
+    assert len(gh.calls) == 1

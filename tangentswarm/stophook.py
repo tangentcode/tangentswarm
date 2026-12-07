@@ -231,8 +231,8 @@ def last_question(transcript):
     return None
 
 
-def move_card(g, item, col, sh, *, n, sleep=None):
-    board.move_card(g, item, col, sh, n=n, sleep=sleep)
+def move_card(g, item, col, sh, *, n, sleep=None, expect=None):
+    board.move_card(g, item, col, sh, n=n, sleep=sleep, expect=expect)
 
 
 def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, merges=None, question=None):
@@ -479,8 +479,10 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
           branch=None, tell=None, incident=None, sleep=time.sleep):
     """The shared end of a handoff: Codex state, the merge check, ready, Auto Review, Codex.
     tangentswarm #284: ready, the "@codex review" comment (REST) and the card move try a
-    rate-limited call again after each ghretry.BACKOFF delay (sleep)."""
+    rate-limited call again after each ghretry.BACKOFF delay (sleep), only while the card is
+    still in col or Auto Review (Codex on PR #329: a person's move during the backoff wins)."""
     from . import ghretry, tick
+    still = board.still_in(g, item, (col, board.AUTO_REVIEW))
     status, detail = tick.codex_status(full)
     pushed_after = status == 'findings' and not tick.codex_reviewed_head(full)
     if status == 'findings' and not pushed_after and not force:
@@ -506,24 +508,25 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
     did = []
     if full.get('isDraft'):
         if not dry:
-            ghretry.mark_ready(sh, REPO, n, sleep=sleep)
+            ghretry.mark_ready(sh, REPO, n, sleep=sleep, still=still)
         did.append('marked the pull request ready')
     if status == 'clean':
         if col == board.IN_PROGRESS and not dry:
-            move_card(g, item, board.AUTO_REVIEW, sh, n=n, sleep=sleep)
+            move_card(g, item, board.AUTO_REVIEW, sh, n=n, sleep=sleep, expect=(board.IN_PROGRESS,))
         last = minbot(n) if not dry else f'would run swarm-advance --minbot {n}'
         what = (', '.join(did) + ', and ' if did else '') + 'ran the MinBot check'
         line = f"#{n} head {head[:7]} is already Codex-clean. {what[0].upper() + what[1:]}: {last}"
     else:
         from . import codexrounds  # tangentswarm #63: the one guarded poster
-        res = codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=dry, again=force, sleep=sleep)
+        res = codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=dry, again=force, sleep=sleep,
+                              still=still)
         if res['kind'] == 'carry':  # tangentswarm #162: the same patch as a Codex-clean head
             did.append(f"carried the clean Codex result forward ({res['why']})")
         elif res['kind'] not in ('skip', 'limit'):
             did.append('posted "@codex review"')
         if col == board.IN_PROGRESS:
             if not dry:
-                move_card(g, item, board.AUTO_REVIEW, sh, n=n, sleep=sleep)
+                move_card(g, item, board.AUTO_REVIEW, sh, n=n, sleep=sleep, expect=(board.IN_PROGRESS,))
             did.append('moved the card to Auto Review')
         if res['kind'] == 'carry':  # as for a Codex-clean head: the MinBot check, in Auto Review
             did.append('ran the MinBot check: ' + (minbot(n) if not dry else f'would run swarm-advance --minbot {n}'))
