@@ -1355,8 +1355,8 @@ Where it runs:
   ~/ver/tangentswarm.flow-live/bin/swarm-unit-check || exit 1
   ```
 
-  The host scripts (`~/bin/swarm-flow-live-deploy`, `/usr/local/sbin/swarm-tmux-deploy`)
-  are host config outside this repo, so this line is added there by hand.
+  The host script (`~/bin/swarm-flow-live-deploy`) is host config outside this repo,
+  so this line is added there by hand.
 
 ### swarm-lock: one gate operation at a time
 
