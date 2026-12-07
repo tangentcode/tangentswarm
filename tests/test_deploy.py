@@ -17,10 +17,11 @@ class Fake:
     is-active and swarm-unit-check, as a list (one per call; the last one repeats)."""
 
     def __init__(self, head=OLD, main=NEW, contains=None, dirty='', tests=(True,), active=('active',),
-                 check=(True,)):
+                 check=(True,), target_check=(False,)):
         self.head, self.main, self.dirty = head, main, dirty
         self.contains = contains or {(NEW, MERGED), (NEW, OLD)}  # (new, old): new contains old
-        self.res = {'tests': list(tests), 'active': list(active), 'check': list(check)}
+        self.res = {'tests': list(tests), 'active': list(active), 'check': list(check),
+                    'target_check': list(target_check)}
         self.calls, self.envs = [], []
 
     def pop(self, k):
@@ -45,6 +46,8 @@ class Fake:
         if argv[1:3] == ['-m', 'pytest']:
             ok = self.pop('tests')
             return (0, '5 passed') if ok else (1, 'FAILED tests/test_x.py::test_y')
+        if argv[1:3] == ['-m', 'tangentswarm.unitcheck']:  # the target's own check (#323)
+            return (0, 'ok') if self.pop('target_check') else (1, 'FAIL swarm-webhook')
         if argv[:3] == ['systemctl', '--user', 'restart']:
             return 0, ''
         if argv[:3] == ['systemctl', '--user', 'is-active']:
@@ -123,6 +126,37 @@ def test_a_failed_rollback_is_reported_as_such(tmp_path):
     f = Fake(check=(False,))
     row, reports = deploy(f, tmp_path=tmp_path)
     assert row['result'] == 'rollback-failed' and row['rollback_check'] == 'fail' and len(reports) == 1
+
+
+def test_a_rollback_whose_old_check_fails_counts_when_the_target_check_passes(tmp_path):
+    """tangentswarm #323: the old check failed on an inactive transient unit after the rollback
+    too. The target's fixed check runs on the rolled-back units: rolled-back, not rollback-failed."""
+    f = Fake(check=(False,), target_check=(True,))
+    row, reports = deploy(f, tmp_path=tmp_path)
+    assert row['result'] == 'rolled-back' and row['rollback_check'] == 'pass' and f.head == OLD
+    assert f'the unit check of {NEW[:8]} passes' in row['detail']
+    (tc,) = [c for c in f.calls if c[1:3] == ['-m', 'tangentswarm.unitcheck']]
+    i = f.calls.index(tc)
+    env = f.envs[i]
+    (add,) = [c for c in f.git('worktree') if c[1] == 'add' and c[-2].endswith('-check')]
+    assert add[-1] == NEW and env['PYTHONPATH'] == add[-2] and env['SWARM_FLOW_LIVE'] == LIVE
+    # its scratch tree is removed again
+    assert any(c[:2] == ['worktree', 'remove'] and c[-1] == add[-2] for c in f.git('worktree'))
+    assert len(reports) == 1 and 'rolled-back' in reports[0][0]
+
+
+def test_a_rollback_whose_target_check_also_fails_is_rollback_failed(tmp_path):
+    f = Fake(check=(False,), target_check=(False,))
+    row, reports = deploy(f, tmp_path=tmp_path)
+    assert row['result'] == 'rollback-failed' and row['rollback_check'] == 'fail'
+    assert f'the unit check of {NEW[:8]} fails too' in row['detail']
+
+
+def test_a_unit_down_after_the_rollback_never_asks_the_target_check(tmp_path):
+    f = Fake(active=('active', 'failed'), check=(False,), target_check=(True,))
+    row, reports = deploy(f, tmp_path=tmp_path)
+    assert row['result'] == 'rollback-failed' and 'not active' in row['detail']
+    assert not [c for c in f.calls if c[1:3] == ['-m', 'tangentswarm.unitcheck']]
 
 
 def test_a_live_head_that_has_main_already_is_not_deployed_again(tmp_path):

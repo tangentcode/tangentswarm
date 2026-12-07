@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 
 import pytest
@@ -76,7 +77,8 @@ def test_a_minbot_rate_limit_error_text_also_stops_the_cascade(tmp_path, monkeyp
     assert A.run_locked(body, flag=tmp_path / 'f', lock=tmp_path / 'l', out=lambda s: None, env={}) == 75
 
 
-def test_schedule_starts_one_timer_and_keeps_a_waiting_one():
+def test_schedule_starts_one_timer_and_keeps_a_waiting_one(monkeypatch):
+    monkeypatch.setenv('SWARM_FLOW_LIVE', '/x/flow-live')
     calls = []
 
     def run(argv, **kw):
@@ -87,6 +89,12 @@ def test_schedule_starts_one_timer_and_keeps_a_waiting_one():
         f"one rerun scheduled in 660s ({A.RERUN_UNIT}.timer)"
     assert calls[1][:5] == ['systemd-run', '--user', '--collect', f'--unit={A.RERUN_UNIT}', '--on-active=660s']
     assert calls[1][-2:] == ['--cascade', '--if-flagged']
+    # tangentswarm #323: the rerun unit is pinned to flow-live like every other swarm unit
+    live = '/x/flow-live'
+    home = os.path.expanduser('~')
+    assert f'--setenv=PYTHONPATH={live}' in calls[1] and f'--setenv=SWARM_FLOW_LIVE={live}' in calls[1]
+    assert f'--setenv=PATH={home}/bin/ghshim:{home}/bin:/usr/local/bin:/usr/bin:/bin' in calls[1]
+    assert calls[1].index(f'--setenv=PYTHONPATH={live}') < calls[1].index(str(P.BIN / 'swarm-advance'))
     active = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, '', '')  # noqa: E731
     assert REAL_SCHEDULE(1000.0, run=active, now=lambda: 400.0).startswith('a rerun is already scheduled')
 
