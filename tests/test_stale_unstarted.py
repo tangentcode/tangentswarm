@@ -70,14 +70,34 @@ def test_a_resume_turns_the_unstarted_record_into_a_brief_for_its_pane():
     """#567: the resume in a rework slot left the unstarted record. Now it keeps the brief for
     the resumed pane only; a record with no brief goes."""
     slots.start_later(567, 'b', '/tmp/relay-567-merge-main.md')
-    slots.unstarted_add(568, branch='c', brief='', issue=9, setup='pending')
+    slots.unstarted_add(568, branch='c', brief='', setup='done')
     slots.unstarted_add(569, branch='d', brief='/b/569.txt', cloud=True)
+    slots.unstarted_add(570, branch='e', brief='', issue=9, setup='pending')
     with slots.update() as d:
-        for n in (567, 568, 569):
+        for n in (567, 568, 569, 570):
             slots.claude_runs(d, n, '%276')
     st = slots.load()['unstarted']
     assert st['567']['brief_pane'] == '%276' and st['567']['unit'] is None
     assert '568' not in st and 'brief_pane' not in st['569']  # a cloud worker has no pane
+    # Codex on PR #253: a setup that is not done stays for the start retry to finish
+    assert st['570']['setup'] == 'pending' and 'brief_pane' not in st['570']
+
+
+def test_a_pending_setup_is_finished_before_the_live_claude_gets_its_brief(tmp_path, monkeypatch):
+    """Codex on PR #253: a launch failed in setup (board, brief), then a Claude came up in the
+    worktree. The retry must finish the setup, then send the new brief, and start nothing."""
+    from tangentswarm import brief
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    sent, setups = [], []
+    monkeypatch.setattr(launches, 'tell_brief', lambda pane, path: sent.append((pane, path)))
+    monkeypatch.setattr(L.Launcher, 'milestone', lambda self, n, pr: setups.append('milestone') or 'm')
+    monkeypatch.setattr(L.Launcher, 'board', lambda self, n, pr: setups.append('board') or 'b')
+    slots.unstarted_add(601, branch='b', issue=412, title='t', brief='', setup='pending')
+    note = lz().start_existing(601, slots.load()['unstarted']['601'])
+    assert setups == ['milestone', 'board'] and 'brief line sent, no worker start' in note
+    assert sent == [('%276', str(tmp_path / 'briefs' / '601.txt'))]
+    assert slots.load()['unstarted'] == {}
 
 
 def test_the_retry_says_a_claude_runs_and_uses_no_capacity(monkeypatch):

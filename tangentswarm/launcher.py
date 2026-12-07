@@ -297,10 +297,6 @@ class Launcher:
                 return f"brief line sent to the running Claude in {rec['brief_pane']}"
             with slots.update() as d:  # its Claude is gone: start a worker again
                 d['unstarted'].get(str(pr), {}).pop('brief_pane', None)
-        if not cloud and rec.get('branch'):
-            live = (self._live or launches.claude_live)(rec['branch'])
-            if live:
-                return self.brief_to_live(pr, rec, live)
         path = rec.get('brief') or None
         if rec.get('setup', 'done') != 'done' or not path:
             if rec.get('issue') is None:
@@ -311,6 +307,10 @@ class Launcher:
             else:
                 path, _ = self.setup(int(rec['issue']), rec.get('title') or f"Issue #{rec['issue']}",
                                      rec['branch'], pr, cloud=cloud)
+        if not cloud and rec.get('branch'):  # after the setup (Codex on PR #253): board and brief first
+            live = (self._live or launches.claude_live)(rec['branch'])
+            if live:
+                return self.brief_to_live(pr, dict(rec, brief=str(path) if path else ''), live)
         return self.start(rec['branch'], pr, path, issue=rec.get('issue'), cloud=cloud)
 
     def brief_to_live(self, pr, rec, live):

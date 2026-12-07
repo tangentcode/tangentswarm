@@ -328,9 +328,11 @@ def claude_runs(d, n, pane):
     a Claude in pane. Its unstarted record must not start another worker (swarm-start-scoped
     refuses: one Claude per worktree, and the retry ran forever). A record with a brief keeps
     it for this pane only (brief_pane: the start retry sends the brief line); one with no brief
-    goes. d: the slots state inside update()."""
+    goes. A record whose setup is not done stays as it is (Codex on PR #253): the start retry
+    finishes the setup, then sends the brief to the live Claude (Launcher.brief_to_live).
+    d: the slots state inside update()."""
     rec = d['unstarted'].get(str(n))
-    if rec is None or rec.get('cloud'):
+    if rec is None or rec.get('cloud') or rec.get('setup', 'done') != 'done':
         return
     if rec.get('brief'):
         rec.update(brief_pane=pane, unit=None, setup='done')
