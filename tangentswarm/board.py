@@ -363,11 +363,13 @@ def is_active_fast_track(number, closes=(), active=None):
 HR_GATE_COLS = {IN_PROGRESS, AUTO_REVIEW, STAGING, HUMAN_REVIEW, DONE, BACKLOG}  # hr-gate's OPT names
 
 
-def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr', frm=None):
+def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=None):
     """Move a card to column col, by option id. hr-gate's move() knows only its own
     OPT names (no Ready, Needs Input, Triage...): platform #537/#540/#542/#543 at 11:03 AM ET
     2026-11-15 got their MinBot pass comment, then KeyError 'Ready', and stayed in Auto
-    Review. Every mover goes through here. b: the card's board (default: Project 4, the
+    Review. Every mover goes through here. n is required (None only when no number is known):
+    the event row's PR number is what swarm-agents report counts (Codex on tangentswarm PR #240:
+    a report_status Needs Input move had no number, so the report missed it). b: the card's board (default: Project 4, the
     only one hr-gate knows).
 
     tangentswarm #95: In Progress PRs are drafts. A move of PR n into In Progress also
@@ -381,15 +383,19 @@ def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr', frm=N
     if col == READY and frm == HUMAN_REVIEW:
         raise HumanApprovalOnly(f"refused: a tool may not move #{n} Human Review -> Ready "
                                 "(only Michal's own move approves it, tangentswarm #210)")
+    # the row names the repo (tangentswarm #231: swarm-agents report tells a Project 6
+    # tangentswarm PR from a methodology PR with the same number)
+    row_repo = repo or _only_repo(b)
     try:
         _move(g, item, col, sh, b)
     except Exception as e:  # Codex on PR #33: the row says what happened, not what was tried
         eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
                           detail={'item': item, 'col': col, 'board': (b or DEFAULT).number},
-                          error=f'{type(e).__name__}: {str(e)[:300]}')
+                          error=f'{type(e).__name__}: {str(e)[:300]}', repo=row_repo)
         raise
     eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
-                      detail={'item': item, 'col': col, 'board': (b or DEFAULT).number})  # tangentswarm #32
+                      detail={'item': item, 'col': col, 'board': (b or DEFAULT).number},
+                      repo=row_repo)  # tangentswarm #32
     if col == IN_PROGRESS and n is not None and kind == 'pr':
         make_draft(n, repo or _only_repo(b), sh)
 

@@ -15,7 +15,7 @@ def test_the_boards_come_from_config():
     assert board.for_repo(TS) is B6 and board.for_repo('tangentcode/other') is None
     assert board.for_project(B6.id) is B6 and board.column({'optionId': B6.option[board.READY]}) == board.READY
     calls = []
-    board.move_card({}, 'I9', board.HUMAN_REVIEW, calls.append, b=B6)
+    board.move_card({}, 'I9', board.HUMAN_REVIEW, calls.append, n=None, b=B6)
     assert calls == [['gh', 'project', 'item-edit', '--id', 'I9', '--project-id', B6.id, '--field-id',
                       B6.status_field, '--single-select-option-id', B6.option[board.HUMAN_REVIEW]]]
 

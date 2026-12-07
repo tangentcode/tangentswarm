@@ -180,6 +180,8 @@ def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=No
         d.setdefault('cursor', {})[str(pr)] = rec
         d['unstarted'].pop(str(pr), None)
     _event('start', action='cloud', pr=pr, actor=agent, notes=[f"branch {branch}", rec['url']])
+    from . import workeragent
+    workeragent.log_start(pr, REPO, workeragent.CURSOR, source='cursor')  # tangentswarm #231: it runs from now
     return f"cloud worker {agent} started on {branch} (Cursor; {rec['url'] or 'no url'})"
 
 
