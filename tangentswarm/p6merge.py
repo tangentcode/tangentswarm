@@ -78,6 +78,7 @@ CI_OK = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 
 FIELDS = """number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable
  %s
+ labels(first:50){nodes{name}}
  closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
  comments(last:60){nodes{author{login} body createdAt}}
  reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
@@ -186,6 +187,9 @@ def problems(pr, head, base='main', repo=None):
         out.append(f"the PR is {(pr.get('state') or 'not open').lower()}")
     if pr.get('isDraft'):
         out.append('the PR is a draft')
+    from . import blocked
+    if blocked.is_blocked(x.get('name') for x in (pr.get('labels') or {}).get('nodes') or []):
+        out.append(f"the PR has the {blocked.LABEL} label (a bot holds the merge; see its \"Blocked by:\" comment)")
     if pr.get('baseRefName') and pr.get('baseRefName') != base:
         out.append(f"the PR targets {pr.get('baseRefName')}, not {base}")
     now = pr.get('headRefOid') or ''

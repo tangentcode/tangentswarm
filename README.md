@@ -1207,6 +1207,33 @@ old `held.json`; the next passes find each conflict again.
 Only the pulled PR is merged, deployed or gated. swarm-tick runs one step per pass; the
 GitHub hook runs `swarm-flow event` on `projects_v2_item` and merge events.
 
+### The blocked label: a merge held on purpose (tangentswarm #245)
+
+A bot that holds the merge of a PR (or an issue) until another item lands puts the `blocked`
+label on it, together with a comment that names the blocker and the reason. `swarm-blocked`
+does both, comment first:
+
+```sh
+swarm-blocked hold tangentcode/platform 748 --by tangentcode/tangentswarm#203 \
+    --reason "Merging first leaves PRs with manual-dispatch CI only."
+swarm-blocked check OWNER/REPO N             # lift one hold if its blockers closed
+swarm-blocked sweep [--blocker OWNER/REPO#N] # the same for every open blocked item
+swarm-blocked labels                         # create or update the label on every swarm repo
+```
+
+The comment has one `Blocked by: owner/repo#N` line per blocker; the latest comment with such
+a line names the current blockers. The label description points readers to that comment.
+The board card shows the label, as it shows every label of the PR.
+
+- `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
+- The flow leaves a `blocked` PR out of its columns, as it does a parked one: no pull to
+  Staging and no `hr-gate --apply` from the cascade.
+- When every blocker is closed or merged, the sweep posts one comment that the hold is
+  lifted, takes the label off, and wakes the board's owner bot (or swarmbot) to final-check
+  and merge. swarm-promoted runs the sweep at once after swarm-webhook sees a close or merge
+  in a swarm repo, and every 5 minutes. A failed step leaves the hold, and the next sweep
+  finishes it without a second comment.
+
 ### Fast-track (methodology#60)
 
 First keep the flow full (Staging 2, more Ready; fixed WIP targets, never pulled past;

@@ -474,6 +474,7 @@ class Promoter:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
         self.retry_ready_wakes()
+        self.retry_blocked()
         self.retry_p6held()
         self.p6_pull()
         self.retry_prestaging()
@@ -535,6 +536,23 @@ class Promoter:
                 say(f"ready wake: {sent} kept wake(s) sent, {left} still kept")
         except Exception as e:
             say(f"ready wake retry: {type(e).__name__}: {e}")
+    def retry_blocked(self, now=None, sweep=None):
+        """tangentswarm #245: lift the `blocked` holds whose blockers closed. At once after the
+        webhook's poke (a close or merge in a swarm repo), and every blocked.SWEEP_EVERY s (a
+        missed event, or a blocker outside the swarm repos). Never raises."""
+        from . import blocked
+        now = time.time() if now is None else now
+        last = getattr(self, 'blocked_at', 0.0)
+        if now - last < blocked.SWEEP_EVERY and blocked.poked_at() <= last:
+            return
+        self.blocked_at = now
+        try:
+            for r in (sweep or blocked.sweep)():
+                if r['state'] in ('lifted', 'error'):
+                    say(f"blocked: {r['state']}: {r['why']}")
+        except Exception as e:
+            say(f"blocked sweep: {type(e).__name__}: {e}")
+
     def retry_p6held(self, now=None, retry=None, every=60):
         """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker
         cap held (p6launch.retry_held), while a slot is free. Never raises."""
