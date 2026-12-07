@@ -16,7 +16,9 @@ while nothing launched. Now the cascade launches the issues it names, through th
   5. launches.launch: swarm-start-scoped (worktree, window <code>-<PR>-<branch>, the Stop
      hook, memory admission; a memory hold queues it for swarm-tick) and the brief line
 
-Each step is idempotent, so a failed launch can run again. The issue counts as named
+A cloud launch (tangentswarm #188: a fast-track issue with no tcode slot) makes the same
+branch, draft PR, board cards and brief, then starts a Cursor cloud agent
+(cursor_workers.start) in place of step 5. Each step is idempotent, so a failed launch can run again. The issue counts as named
 (slots.mark_named) only once its draft PR exists; until then it is "launching" (the picker
 skips it for LAUNCHING_TTL, so the next pass does not name it twice).
 """
@@ -89,11 +91,12 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL):
 
 
 class Launcher:
-    def __init__(self, g=None, dry=False, out=print, run=subprocess.run, git_dir=None, launch=None):
+    def __init__(self, g=None, dry=False, out=print, run=subprocess.run, git_dir=None, launch=None, cloud=None):
         self.dry, self.out, self.run = dry, out, run
         self._g = g
         self.git_dir = Path(git_dir or GIT)
         self._launch = launch
+        self._cloud = cloud  # tests: stands in for cursor_workers.start
 
     @property
     def g(self):
@@ -180,26 +183,32 @@ class Launcher:
         boardcache.invalidate()
         return note
 
-    def brief(self, n, title, branch, pr):
+    def brief(self, n, title, branch, pr, cloud=False):
         from . import brief
         path = brief.brief_path(pr)
         if self.dry:
-            return path, f"would write the brief {path}"
+            return path, f"would write the {'cloud ' if cloud else ''}brief {path}"
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            path.write_text(brief_text(n, title, branch, pr))
+            path.write_text(brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL))
         try:
             brief.write_brief(pr)
         except Exception as e:  # the worker still has the file
             return path, f"brief {path} (PR body section not written: {str(e)[:120]})"
         return path, f"brief {path}"
 
-    def start(self, branch, pr, path, issue=None):
+    def start(self, branch, pr, path, issue=None, cloud=False):
         """Start the worker. Done only when a claude process runs in its pane (MethBot
         2026-11-15 3:55 AM ET: #537-#542 got a window with only a bash prompt) and has the
         brief line; then the unstarted record goes. A memory hold keeps the record (no held
         list, tangentswarm #40). A Claude that runs without the brief line keeps
-        the record (slots.brief_pending) for the retry. Raises otherwise."""
+        the record (slots.brief_pending) for the retry. Raises otherwise. cloud: a Cursor
+        cloud agent is the worker (tangentswarm #188); a failed start keeps the record."""
+        if cloud:
+            if self.dry:
+                return f"would start a Cursor cloud agent on {branch}"
+            from . import cursor_workers
+            return (self._cloud or cursor_workers.start)(pr, branch, issue, str(path) if path else None)
         if self.dry:
             return f"would start the worker: swarm-start-scoped {branch}, then send the brief line"
         from . import launches, slots
@@ -223,12 +232,13 @@ class Launcher:
     def pane_command(self, pane):
         return self.sh('tmux', 'display-message', '-p', '-t', pane, '#{pane_current_command}', check=False)
 
-    def launch(self, n, title):
+    def launch(self, n, title, cloud=False):
         """Launch issue n. Returns the steps done; raises with the failed step's text, or
         Deferred when there is no live capacity (then nothing is made, and the issue stays in
-        Backlog, which is the queue: tangentswarm #40)."""
+        Backlog, which is the queue: tangentswarm #40). cloud: the worker is a Cursor cloud
+        agent (tangentswarm #188), which needs no tcode capacity."""
         from . import slots
-        if not self.dry:
+        if not self.dry and not cloud:
             free, why = slots.capacity(mine=1)  # this launch's own spool request is counted
             if free <= 0:
                 raise Deferred(f"no capacity for issue #{n}: {why}; it stays in Backlog")
@@ -244,19 +254,19 @@ class Launcher:
             slots.mark_named([n])
             with slots.update() as d:
                 d['unstarted'][str(pr)] = dict(branch=branch, issue=n, title=title, brief='', setup='pending',
-                                               at=time.time(), queued=time.time())
+                                               at=time.time(), queued=time.time(), **({'cloud': True} if cloud else {}))
             slots.launch_done(n)
-        path, notes = self.setup(n, title, branch, pr)
+        path, notes = self.setup(n, title, branch, pr, cloud=cloud)
         steps += notes
-        steps.append(self.start(branch, pr, path, issue=n))
+        steps.append(self.start(branch, pr, path, issue=n, cloud=cloud))
         return steps
 
-    def setup(self, n, title, branch, pr):
+    def setup(self, n, title, branch, pr, cloud=False):
         """Milestone, board cards and brief of a launched PR (each step is safe to redo).
         Returns (brief path, notes) and marks the unstarted record's setup done."""
         from . import slots
         notes = [self.milestone(n, pr), self.board(n, pr)]
-        path, note = self.brief(n, title, branch, pr)
+        path, note = self.brief(n, title, branch, pr, cloud=cloud)
         notes.append(note)
         if not self.dry:
             with slots.update() as d:
@@ -268,6 +278,7 @@ class Launcher:
         """Retry the worker start of a launched PR with no Claude; an unfinished setup is
         redone first."""
         from . import launches, slots
+        cloud = bool(rec.get('cloud'))
         state = self.sh('gh', 'pr', 'view', str(pr), '-R', REPO, '--json', 'state', '--jq', '.state',
                         check=False).strip()
         if state and state != 'OPEN':  # Codex on PR #26: a closed launch must not start again
@@ -289,8 +300,8 @@ class Launcher:
                     raise RuntimeError(f"PR #{pr}: setup is not done and the record names no issue")
             else:
                 path, _ = self.setup(int(rec['issue']), rec.get('title') or f"Issue #{rec['issue']}",
-                                     rec['branch'], pr)
-        return self.start(rec['branch'], pr, path, issue=rec.get('issue'))
+                                     rec['branch'], pr, cloud=cloud)
+        return self.start(rec['branch'], pr, path, issue=rec.get('issue'), cloud=cloud)
 
 
 def execute_start(req):
@@ -319,12 +330,12 @@ class Deferred(Exception):
 
 
 def execute(req):
-    """The spool op 'launch' (daemon side): {issue, title}."""
+    """The spool op 'launch' (daemon side): {issue, title, cloud}."""
     from . import slots
     n, title = int(req['issue']), req.get('title') or f'Issue #{req["issue"]}'
     from . import eventdb
     try:
-        steps = Launcher().launch(n, title)
+        steps = Launcher().launch(n, title, **({'cloud': True} if req.get('cloud') else {}))
     except Deferred as e:
         slots.launch_done(n)  # the picker may name it again when capacity is free
         from .stophook import say

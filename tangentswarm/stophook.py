@@ -204,7 +204,7 @@ def move_card(g, item, col, sh, n=None):
     board.move_card(g, item, col, sh, n=n)
 
 
-def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, merges=None):
+def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, merges=None, question=None):
     """A Claude that stops with a question for Michal (a final "?", or partial scope, or
     waiting for a decision) goes to Needs Input, ALWAYS before any handoff, even with a clean,
     pushed head (platform #541, 2026-11-15: the hook marked it ready, asked Codex, the MinBot
@@ -212,14 +212,18 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     moves from In Progress or Auto Review to Needs Input; the question is posted on the PR and
     on its issue (with QUESTION_MARK, which the MinBot pass reads; tangentswarm #156: the
     comment stands on its own and a brief-only PR body gets a summary); once per question and
-    target. Never ready."""
+    target. Never ready. question: the question text itself (a Cursor cloud agent, tangentswarm
+    #188: no transcript; cwd is None, so only GitHub's mergeable state says it conflicts)."""
     import hashlib
     from . import questioncard as qc
-    q = last_question(transcript)
+    q = question or last_question(transcript)
     if not q:
         return None
     key = f"q:{branch}:{hashlib.sha1(q.encode()).hexdigest()[:12]}"
     g = g if g is not None else hr_gate()
+    if sh is None:  # Codex on #195: a caller with no runner (the cloud poll) posts for real, as run() does
+        from . import tick
+        sh = lambda argv: tick.sh(argv, check=True)
     found = find_pr(g, branch, issues=True)
     if not found:
         return None
@@ -228,26 +232,29 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     todo = [t for t in every if not seen(key + t[2])]
     if not todo:
         return say(f"{branch}: the question was already handed to Michal: no handoff", out)
-    partial = len(todo) < len(every)  # a retry: the move and one post went through before
+    # a retry: the move (and maybe a post) went through before, but not every post (Codex on
+    # #195: a failure after the move must not leave the question unposted for good)
+    partial = len(todo) < len(every) or seen(key + ':moved')
     if col not in (board.IN_PROGRESS, board.AUTO_REVIEW) and not (col == board.NEEDS_INPUT and partial):
         return say(f"#{n}: the Claude asks a question, but the card is in {col}: not moved", out)
     where = ' and '.join(f"{'issue ' if noun == 'issue' else ''}#{num}" for noun, num, _ in todo)
     if not dry:
         if col != board.NEEDS_INPUT:
             move_card(g, item, board.NEEDS_INPUT, sh, n=n)
+        _mark_seen(key + ':moved')
         pr = qc.info(g, n, REPO)
         try:
             qc.summarize(n, pr, issues, REPO, sh)
         except Exception as e:
             say(f"#{n}: the summary was not added to the PR body: {type(e).__name__}: {str(e)[:160]}", out)
-        _, head = pushed_head(cwd)
+        _, head = pushed_head(cwd) if cwd else (None, '')
         conflict = qc.conflicts(pr, cwd, head, merges or merges_onto_main)
         body = qc.body(QUESTION_MARK, n, q, pr, issues, conflict)
         for noun, num, suffix in todo:
             sh(qc.comment_argv(noun, num, REPO, body))
             _mark_seen(key + suffix)
     short = ' '.join(q.split())[-160:]
-    return say(f"#{n} the Claude stopped with a question: ...{short} Moved the card to Needs Input and posted "
+    return say(f"#{n} the {'Claude' if cwd else 'worker'} stopped with a question: ...{short} Moved the card to Needs Input and posted "
                f"the question on {where}; not marked ready." + (' (dry run)' if dry else ''), out)
 
 
@@ -350,13 +357,46 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
     else:
         return say(f"#{n} head {head[:7]} pushed, but GitHub still shows {str(full.get('headRefOid'))[:7]}: "
                    "left to swarm-tick", out)
+    return _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen,
+                 lambda: merges(cwd, head))
+
+
+def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_check, outcome=None):
+    """The handoff of a worker with no worktree on tcode (a Cursor cloud agent, tangentswarm
+    #188), from GitHub state only: the same steps as run() with force (the agent says it is
+    done), for the open PR of branch. A head that GitHub reports CONFLICTING is not marked
+    ready; an unknown mergeable state is left to the MinBot check."""
+    from . import agent_report, tick
+    sh = sh or (lambda argv: tick.sh(argv, check=True))
+    outcome = outcome if outcome is not None else {}
+    g = g if g is not None else hr_gate()
+    found = find_pr(g, branch)
+    if not found:
+        return say(f"{branch}: the cloud worker finished, but no open PR on the board has this branch", out)
+    n, item, col, _ = found
+    if agent_report.pending_input(n):
+        return say(f"#{n}: the cloud worker finished, but a needs-input report is not handled yet: no handoff", out)
+    if col not in (board.IN_PROGRESS, board.AUTO_REVIEW):
+        return say(f"#{n}: the cloud worker finished; the card is in {col}: nothing to do", out)
+    full = g['fetch'](n, refresh=True)
+    head = full.get('headRefOid') or ''
+    if len(head) != 40:
+        return say(f"#{n}: the cloud worker finished, but GitHub shows no head: no handoff", out)
+    mark_seen = (lambda k: None) if dry else _mark_seen
+    return _hand(n, item, col, head, full, f"{branch}@{head}", g, sh, dry, out, minbot, True, outcome, mark_seen,
+                 lambda: full.get('mergeable') != 'CONFLICTING')
+
+
+def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen, merges):
+    """The shared end of a handoff: Codex state, the merge check, ready, Auto Review, Codex."""
+    from . import tick
     status, detail = tick.codex_status(full)
     pushed_after = status == 'findings' and not tick.codex_reviewed_head(full)
     if status == 'findings' and not pushed_after and not force:
         mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed; Codex findings are open on this head ({detail}): "
                    "left to mn-workflow", out)
-    if not merges(cwd, head):
+    if not merges():
         mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed, but it does not merge cleanly onto origin/main: "
                    "not marked ready (swarm-tick relays a merge-main)", out)

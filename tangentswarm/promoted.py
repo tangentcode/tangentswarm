@@ -50,6 +50,7 @@ import argparse
 import os
 import signal
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -440,6 +441,7 @@ class Promoter:
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
+        self.poll_cursor()
         self.cleanup_pass()
         # tangentswarm #31: GitHub events instead of the mn-workflow timer and the Codex poll
         try:
@@ -481,6 +483,33 @@ class Promoter:
                 say(f"p6launch: {sent} kept MethBot exception(s) sent, {left} still kept")
         except Exception as e:
             say(f"p6launch retry: {type(e).__name__}: {e}")
+
+    def poll_cursor(self, now=None, poll=None, thread=True):
+        """Every cursor_workers.POLL_EVERY s: read the status of the live Cursor cloud
+        workers (tangentswarm #188) in a thread of its own, so a slow Cursor API never holds
+        the spool. One poll at a time. Never raises."""
+        from . import cursor_workers
+        now = time.time() if now is None else now
+        if now - getattr(self, 'cursor_poll_at', 0.0) < cursor_workers.POLL_EVERY:
+            return
+        self.cursor_poll_at = now
+        run = poll or (lambda: cursor_workers.poll(out=lambda l: say(f"cloud: {l}")))
+        busy = getattr(self, 'cursor_lock', None) or threading.Lock()
+        self.cursor_lock = busy
+        if not busy.acquire(blocking=False):
+            return
+
+        def go():
+            try:
+                run()
+            except Exception as e:
+                say(f"cloud poll: {type(e).__name__}: {str(e)[:200]}")
+            finally:
+                busy.release()
+        if thread:
+            threading.Thread(target=go, name='cursor-poll', daemon=True).start()
+        else:
+            go()
 
     def queue_cascade(self, why, now=None):
         from . import advance

@@ -1112,17 +1112,28 @@ class Cascade(Advance):
                  f"ready={ready}/{READY_TARGET} backlog_without_pr={len(issues)} "
                  f"claudes={live}/{slots.MAX_CLAUDES} launching={len(flying)} "
                  f"unstarted={len(unstarted)}")
-        if n and not cap:
-            self.out(f"signal: {n} new-work slot(s) free, but no capacity: {why_none or 'cap used'} "
+        want, n = n, min(n, cap)
+        # tangentswarm #188: a fast-track issue that gets no tcode slot starts as a Cursor
+        # cloud agent, when a key is set on this host (cursor_workers.cloud_picks)
+        from . import cursor_workers
+        # Codex on #195: look past the issues that need a local worker, then cap at the free slots
+        cloud = cursor_workers.cloud_picks(issues[n:], st)[:want - n] if want > n else []
+        if want and not n and not cloud:
+            self.out(f"signal: {want} new-work slot(s) free, but no capacity: {why_none or 'cap used'} "
                      f"({facts})")
             return
-        n = min(n, cap)
         if n:
             pick = issues[:n]
             self.out(f"START_CLAUDE n={n} issues={','.join('#' + str(i['number']) for i in pick)} {facts} "
                      f"keys={';'.join(slots.key_text(i) for i in pick)}")
             self.launch(pick)
-        elif not issues:
+        if cloud:
+            self.out(f"START_CURSOR n={len(cloud)} issues={','.join('#' + str(i['number']) for i in cloud)}: "
+                     f"fast-track with no tcode slot ({why_none or 'cap used'}); {facts}")
+            self.launch(cloud, cloud=True)
+        if n or cloud:
+            return
+        if not issues:
             self.out(f"signal: no Backlog issue without a PR ({facts}): no START_CLAUDE")
         else:
             self.out(f"signal: the new-work slots are full ({facts}): no START_CLAUDE")
@@ -1138,33 +1149,36 @@ class Cascade(Advance):
         launching = {int(r['issue']) for r in reqs if r.get('op') == 'launch' and r.get('issue')}
         for pr, rec in slots.wait_order(unstarted, getattr(self, 'prs', None)):
             brief_only = bool(rec.get('brief_pane'))  # its Claude runs: only the brief line is sent
+            cloud = bool(rec.get('cloud'))  # tangentswarm #188: a Cursor agent needs no tcode capacity
             if int(pr) in flying or int(rec.get('issue') or 0) in launching:
                 continue  # its start or its launch runs (capacity() already counts it)
-            if cap <= 0 and not brief_only:  # Codex on PR #26: a brief retry needs no capacity
+            if cap <= 0 and not (brief_only or cloud):  # Codex on PR #26: a brief retry needs no capacity
                 continue
+            what = 'brief line' if brief_only else 'cloud worker start' if cloud else 'worker start'
             if self.dry:
-                self.out(f"start: would queue the worker start of #{pr} ({rec.get('branch')})")
+                self.out(f"start: would queue the {what} of #{pr} ({rec.get('branch')})")
             else:
-                spool.submit('start', '', pr=int(pr))
-                self.out(f"start: queued the {'brief line' if brief_only else 'worker start'} of #{pr} "
-                         f"({rec.get('branch')})" + ('' if brief_only else ': its window has no Claude'))
-            cap -= 0 if brief_only else 1
+                spool.submit('start', '', pr=int(pr), **({'cloud': True} if cloud else {}))
+                self.out(f"start: queued the {what} of #{pr} "
+                         f"({rec.get('branch')})" + ('' if brief_only or cloud else ': its window has no Claude'))
+            cap -= 0 if brief_only or cloud else 1
         return cap
 
-    def launch(self, pick):
+    def launch(self, pick, cloud=False):
         """MethBot 2026-11-15 3:35 AM ET: nothing consumed START_CLAUDE. Queue each named issue
         for tangentswarm.launcher (branch, draft PR "Fixes #N", brief, worker), which the
         swarm-promoted daemon runs outside the serial lock. The picker skips a queued issue
-        until its launch ends; it counts as named only once its draft PR exists."""
+        until its launch ends; it counts as named only once its draft PR exists. cloud: the
+        worker is a Cursor cloud agent (tangentswarm #188)."""
         from . import slots, spool
         if self.dry:
             for i in pick:
-                self.out(f"launch: would queue #{i['number']} ({i['title'][:60]})")
+                self.out(f"launch: would queue #{i['number']} ({i['title'][:60]})" + (' as a cloud worker' if cloud else ''))
             return
         queued = []
         for i in pick:
             try:
-                spool.submit('launch', '', issue=i['number'], title=i['title'])
+                spool.submit('launch', '', issue=i['number'], title=i['title'], **({'cloud': True} if cloud else {}))
                 queued.append(i['number'])
             except (OSError, ValueError) as e:
                 self.out(f"launch: #{i['number']} NOT queued: {e}")
