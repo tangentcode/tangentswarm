@@ -5,8 +5,9 @@ thread of the swarm-promoted daemon):
 
   - the pane watcher (tangentswarm.panewatch): capture, compare, classify, act
   - a new Needs Input card (any board) wakes swarmbot (item 4c; never MethBot: tangentswarm #19)
-  - Human Review empty while Staging holds PRs for PROMOTE_GRACE: one alert (a swarmbot wake) with
-    the fast path's reason for each Staging PR and a suggested fix (item 4a)
+  - Staging holds PRs that do not leave for PROMOTE_GRACE: one alert (a swarmbot wake) with
+    the fast path's reason for each Staging PR and a suggested fix (item 4a). tangentswarm
+    #210: Human Review has no target, so an empty Human Review is not a stall by itself
   - hung test or automation processes in worker worktrees are killed, and swarmbot is
     woken to diagnose with the process facts and the pane capture (item 4d)
 Every CODEX_EVERY s: a PR in Auto Review whose "@codex review" got no Codex answer for
@@ -139,7 +140,7 @@ def outage_update(st, found, now):
             "One alert for this outage; the next one comes after Codex answers again.")
 
 
-# -- Human Review empty while Staging is not (item 4a) ---------------------------------------
+# -- Staging PRs that do not leave (item 4a) -------------------------------------------------
 
 FIXES = [
     (r'has no gate pass|head moved', 'run hr-gate --apply {n} (the daemon slow path runs it once per head)'),
@@ -161,19 +162,25 @@ def fix_for(n, why):
 
 
 def promote_stall(hr, staging, left, since, now, grace=None):
-    """(text or None, since). hr: Human Review count; staging: Staging PR numbers; left:
-    {n: why} from the daemon's last fast path. The text is the alert with a diagnosis."""
-    if hr or not staging:
-        return None, None
-    since = since or now
-    if now - since < (PROMOTE_GRACE if grace is None else grace):
-        return None, since
+    """(text or None, since). hr: Human Review count (not used since tangentswarm #210: a
+    Staging PR leaves for Human Review or Ready, by its label, and neither has a target);
+    staging: Staging PR numbers; left: {n: why} from the daemon's last fast path; since:
+    {n: when this check first saw n in Staging} (Codex on PR #233: a clock per PR, so a PR
+    that just arrived after its predecessors moved on is not reported as stalled). The text
+    names only the PRs in Staging for grace seconds or more, with a diagnosis."""
+    since = {n: t for n, t in (since or {}).items() if n in staging} if isinstance(since, dict) else {}
+    for n in staging:
+        since.setdefault(n, now)
+    g = PROMOTE_GRACE if grace is None else grace
+    stuck = sorted(n for n in staging if now - since[n] >= g)
+    if not stuck:
+        return None, since or None
     rows = []
-    for n in sorted(staging):
+    for n in stuck:
         why = left.get(n) or 'no fast-path result (the gate lock was busy, or a GitHub limit)'
         rows.append(f"#{n}: {why} -> fix: {fix_for(n, why) if n in left else 'check swarm-promoted (journalctl --user -u swarm-promoted)'}")
-    return (f"Human Review is empty and Staging holds {len(staging)} PR(s) for {int((now - since) // 60)} min: "
-            "promote stalled. " + ' | '.join(rows)), since
+    return (f"Staging holds {len(stuck)} PR(s) that did not move on to Human Review or Ready for "
+            f"{int((now - min(since[n] for n in stuck)) // 60)} min: promote stalled. " + ' | '.join(rows)), since
 
 
 # -- sweeps (item 6) -------------------------------------------------------------------------
@@ -328,11 +335,13 @@ class Watchdog:
                                                cols.get(board.STAGING, []), left, self.stall_since, now)
         if not text:
             return []
-        key = 'promote-stall:' + ','.join(str(n) for n in sorted(cols.get(board.STAGING, [])))
+        g = PROMOTE_GRACE
+        key = 'promote-stall:' + ','.join(str(n) for n in sorted(self.stall_since)
+                                          if now - self.stall_since[n] >= g)
         if self.dry:
             return [f"would alert swarmbot: {text}"]
         if self.alert(text, key=key, st=self.st):
-            self.incident(key, 'Human Review empty while Staging holds PRs', text)
+            self.incident(key, 'Staging PRs do not move on', text)
             return [f"alerted swarmbot: {text}"]
         return []
 

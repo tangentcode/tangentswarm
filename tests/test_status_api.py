@@ -257,18 +257,25 @@ def test_transitions_name_rules_limits_and_human_actions(tmp_path):
     from tangentswarm import flow
     e = Env(tmp_path)
     st, obj = e.get('/api/swarms/4/transitions')
-    assert st == 200 and obj['limits'][board.HUMAN_REVIEW] == {'target': flow.HR_TARGET}
+    assert st == 200 and board.HUMAN_REVIEW not in obj['limits']  # tangentswarm #210: no cap
     assert obj['limits'][board.STAGING]['max'] == flow.STAGING_MAX
     names = {t['name']: t for t in obj['transitions']}
-    assert names['promote']['from'] == [board.STAGING] and names['pull']['to'] == board.STAGING
+    assert names['pull']['to'] == board.STAGING and 'promote' not in names
+    assert (names['to Human Review']['from'], names['to Ready']['from']) == ([board.STAGING], [board.STAGING])
+    assert 'human-review' in names['to Human Review']['rule'] and 'no cap' in names['to Human Review']['rule']
+    assert names['merged']['from'] == [board.READY] and names['send back']['from'] == [board.READY]
     human = {t['name'] for t in obj['transitions'] if t['human']}
-    assert {'triage: approve', 'triage: backlog', 'triage: active', 'triage: discuss', 'answer', 'reject'} <= human
+    assert {'triage: approve', 'triage: backlog', 'triage: active', 'triage: discuss', 'answer', 'reject',
+            'approve'} <= human
+    approve = [t for t in obj['transitions'] if t['from'] == [board.HUMAN_REVIEW] and t['to'] == board.READY]
+    assert [t['by'] for t in approve] == ['human']  # no tool moves Human Review -> Ready
     assert names['triage: active']['action'].endswith('{"action": "active"}')
     assert board.ACTIVE not in names['triage: active']['from']
     st, obj = e.get('/api/swarms/6/transitions')
     names = {t['name']: t for t in obj['transitions']}
-    assert 'pull' not in names and names['promote']['from'] == [board.READY]
-    assert board.STAGING not in obj['limits'] and obj['limits'][board.HUMAN_REVIEW] == {'target': 2}
+    assert 'pull' not in names and 'promote' not in names  # no staging site: the Staging step is skipped
+    assert (names['to Human Review']['from'], names['to Ready']['from']) == ([board.AUTO_REVIEW], [board.AUTO_REVIEW])
+    assert obj['limits'] == {}
 
 
 def test_events_audit_marks_handled_unhandled_dropped_and_errors(tmp_path):

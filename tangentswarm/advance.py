@@ -3,7 +3,8 @@
 The swarmbot loop ran flow-status, then decided by hand which card to move. This does
 the first useful step, nearest Human Review first:
 
-  1. promote   Human Review has a free slot and a Staging PR passes the cheap check
+  1. promote   a Staging PR passes the cheap check (tangentswarm #210: it moves on by its
+               label, human-review to Human Review with no cap, else Ready)
                (tangentswarm.promoted fast path: gate pass at this head, open, not a
                draft, not stacked, no later human comment, staging serves the head,
                clean merge with main and each Human Review head): move it.
@@ -375,8 +376,7 @@ class Advance:
         from . import promoted
         hr, st = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
         if not promoted.needs_promotion(cols):
-            self.why.append(f"Human Review {len(hr)}/{promoted.HR_TARGET}"
-                            + ('' if len(hr) >= promoted.HR_TARGET else ', Staging empty'))
+            self.why.append(f"Human Review {len(hr)} (no cap), Staging empty")
             return False
         lines = []
         p = promoted.Promoter(g=self.g, dry_run=self.dry)
@@ -388,19 +388,21 @@ class Advance:
         self.moved = list(moved or [])
         if moved:
             for line in lines:
-                if 'Human Review' in line and ('moved' in line or 'would move' in line):
+                if 'Staging ->' in line and ('moved' in line or 'would move' in line):
                     self.out(line)
             return True
-        self.why.append(f"Human Review {len(hr)}/{promoted.HR_TARGET} but no Staging PR passes the cheap check ("
+        self.why.append(f"Staging {len(st)}: no Staging PR passes the cheap check ("
                         + '; '.join(f"#{n}: {w}" for n, _, w in p.left)[:300] + ')')
         return False
 
     # 2 ---------------------------------------------------------------------
     def pull(self, cols):
         from . import fill, flow, promoted
-        st, ready = cols.get(board.STAGING, []), cols.get(board.READY, [])
+        staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging, waiting for its merge
+        st = cols.get(board.STAGING, [])
+        ready = [p for p in cols.get(board.READY, []) if p['number'] not in staged]
         running = flow.load_pull()
-        need = fill.plan(cols, hr_target=promoted.HR_TARGET, staging_target=flow.STAGING_MIN).pull
+        need = fill.plan(cols, staging_target=flow.STAGING_MIN).pull
         if not running and (not need or not ready):  # tangentswarm #144: the one fill routine
             self.why.append(f"Staging {len(st)}/{flow.STAGING_MIN}, Ready {len(ready)}")
             return False
@@ -649,7 +651,7 @@ class Advance:
         minbot_check on the head itself, so nothing waits on a comment."""
         n, head = p['number'], p['head']
         if not self.dry:
-            board.move_card(self.g, p['item'], board.READY, n=n)
+            board.move_card(self.g, p['item'], board.READY, n=n, frm=board.AUTO_REVIEW)
             from . import moves
             moves.log_move(n, 'Auto Review', 'Ready', head, note='swarm-advance MinBot pass')
         self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: Auto Review -> Ready")
@@ -691,7 +693,8 @@ class Advance:
 class Cascade(Advance):
     """swarm-advance --cascade: the whole just-in-time cascade in one serial run.
 
-      1. promote   Human Review has a free slot: the fast path moves the next Staging PR.
+      1. promote   the fast path moves each gated Staging PR on, by its label (tangentswarm
+                   #210): human-review to Human Review (no cap), else Ready.
       2. fill      Staging stocking (Michal 2026-11-15; before: 2026-11-14 7:16 PM ET).
                    (A) Each pull in flight gets ONE served check, never a wait: when its
                    priority staging site serves it, a pre-merged Ready PR moves into Staging
@@ -709,8 +712,7 @@ class Cascade(Advance):
                    A pre-merge whose queue ahead only lost PRs that merged into main as
                    their heads is kept as is (Flow.assumed: no probe, no write).
                    (C) While fill.plan (tangentswarm #144, the one fill routine) says the
-                   board needs pulls (the Human Review slots Staging cannot fill, plus
-                   Staging short of FLOOR: default 2; --floor, SWARM_STAGING_FLOOR or
+                   board needs pulls (Staging short of FLOOR: default 2; --floor, SWARM_STAGING_FLOOR or
                    SWARM_STAGING_TARGET; less the pulls in flight), the
                    Ready PRs are pulled in strict pick order, up to the target, as their
                    -vN tips in ONE work push (Flow.pull_batch), so one redeploy covers all
@@ -804,13 +806,11 @@ class Cascade(Advance):
         return ended
 
     def _staged(self, cols, nums):
-        """Dry run: count the PRs a gate would move (from Ready) into Staging, or into Human
-        Review where Flow.stage said so (fill.landing, tangentswarm #144)."""
+        """Dry run: count the PRs a gate would move from Ready into Staging (fill.landing:
+        always Staging, tangentswarm #210)."""
         done = [q for q in cols.get(board.READY, []) if q['number'] in nums]
-        up = [q for q in done if self.f.landed.get(q['number']) == board.HUMAN_REVIEW]
         return dict(cols, **{board.READY: [q for q in cols.get(board.READY, []) if q not in done],
-                             board.HUMAN_REVIEW: cols.get(board.HUMAN_REVIEW, []) + up,
-                             board.STAGING: cols.get(board.STAGING, []) + [q for q in done if q not in up]})
+                             board.STAGING: cols.get(board.STAGING, []) + done})
 
     # -- 2. fill ------------------------------------------------------------------
     def fill(self):
@@ -823,13 +823,14 @@ class Cascade(Advance):
         the queue with this pass's pulls in it (tangentswarm #69). The promote ran
         first in this pass, so a promote frees a slot and the next pull starts in the same
         pass; the pull's redeploy never holds the lock."""
-        from . import flow
+        from . import fill, flow
         prs, cols = self.columns()
         cols = self.main_check(cols)
-        if self.dry and self.moved:  # the promote step only said "would move"
+        if self.dry and self.moved:  # the promote step only said "would move" (by label, #210)
             up = [p for p in cols.get(board.STAGING, []) if p['number'] in self.moved]
             cols[board.STAGING] = [p for p in cols.get(board.STAGING, []) if p not in up]
-            cols[board.HUMAN_REVIEW] = cols.get(board.HUMAN_REVIEW, []) + up
+            for p in up:
+                cols.setdefault(board.after_staging(p), []).append(p)
         with self.g['ScratchRepo']() as scratch:
             ended = self.gate_pulls(prs, scratch) if flow.load_pulls() else []
             if ended and self.dry:
@@ -842,7 +843,8 @@ class Cascade(Advance):
             flying = ({d['pr'] for d in flow.load_pulls()} - (set(ended) if self.dry else set())
                       - {p['number'] for p in st})
             fl = f" + {len(flying)} in flight ({', '.join('#' + str(n) for n in sorted(flying))})" if flying else ''
-            ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in flying]
+            staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging already
+            ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in flying | staged]
             if getattr(self, 'waiting', None):  # tangentswarm #144, #146: the top PR is fixed in place
                 self.out(f"fill: #{self.waiting} (the top Ready PR) is fixed in place (pre-merging): the fill "
                          "waits; nothing behind it is pulled or pre-merged in this pass")
@@ -861,13 +863,12 @@ class Cascade(Advance):
 
     def _fill_pull(self, prs, cols, scratch, st, fl, ready, flying):
         """(C) of fill: the pull. tangentswarm #144: the one fill routine (fill.plan) sets the
-        room: the Human Review slots that no Staging PR fills plus the Staging gap, less the
-        pulls in flight. A pulled PR lands where fill.landing says (Flow.stage): straight into
-        Human Review while it has such a slot, else Staging. Fixed WIP: never past the
-        targets, also for a fast-track PR (it goes first in the order). Returns the columns
-        after it."""
-        from . import fill, promoted
-        pl = fill.plan(cols, flying, hr_target=promoted.HR_TARGET, staging_target=FLOOR)
+        room: the Staging gap, less the
+        pulls in flight. A pulled PR lands in Staging (fill.landing, tangentswarm #210: never
+        straight into Human Review). Fixed WIP: never past the target, also for a fast-track
+        PR (it goes first in the order). Returns the columns after it."""
+        from . import fill
+        pl = fill.plan(cols, flying, staging_target=FLOOR)
         if not pl.pull:
             self.out(f"fill: Staging {len(st)}{fl}, target {FLOOR}: no pull needed")
             return cols
@@ -885,8 +886,7 @@ class Cascade(Advance):
         getattr(self, 'pulled', []).extend(nums)
         ft = ' (fast-track)' if any(board.item_fast_track(p, board.active_fast_track()) for p in batch) else ''
         self.out(f"fill: {', '.join('#' + str(n) for n in nums)} pulled in one work merge{ft}: "
-                 f"Staging {len(st)}{fl} + {len(batch)}, target {FLOOR}"
-                 + (f"; {min(pl.direct, len(batch))} go straight to Human Review" if pl.direct else ''))
+                 f"Staging {len(st)}{fl} + {len(batch)}, target {FLOOR}")
         if self.dry:  # nothing was pushed: show the rest of the chain, then count them in Staging
             work = getattr(self.f, 'last_work', None)
             served = [p for p in batch if self.touches_served(p['number'])]
@@ -896,13 +896,10 @@ class Cascade(Advance):
                 self.out("would gate each one when its priority staging site serves the batch (no wait; the "
                          "daemon queues a cascade on a .deploy-sha change)"
                          + (f" (now lagging: {', '.join(h for _, h, _, _ in lag)})" if lag else ''))
-            direct = batch[:pl.direct]
             for p in batch:
-                to = 'Human Review' if p in direct else 'Staging'
-                self.out(f"would run hr-gate --apply {p['number']} (Ready -> {to} when it passes)")
+                self.out(f"would run hr-gate --apply {p['number']} (Ready -> Staging when it passes)")
             return dict(cols, **{board.READY: [q for q in cols.get(board.READY, []) if q not in batch],
-                                 board.HUMAN_REVIEW: cols.get(board.HUMAN_REVIEW, []) + direct,
-                                 board.STAGING: st + batch[len(direct):]})
+                                 board.STAGING: st + batch})
         # one check now, no wait (a PR without served files is gated at once)
         if self.gate_pulls(prs, scratch, only=set(nums)):
             prs, cols = self.columns()
@@ -928,7 +925,7 @@ class Cascade(Advance):
         elsewhere = {q['number'] for c, qs in cols.items() if c != board.READY for q in qs}
         for k in [k for k in fixes if k.isdigit() and int(k) in elsewhere and not self.dry]:
             flow.drop_fix(int(k))  # it left Ready (a Codex finding, a merge): no fix in place now
-        p = fill.top(cols, {d['pr'] for d in flow.load_pulls()})
+        p = fill.top(cols, {d['pr'] for d in flow.load_pulls()}, fill.staged_by_log(cols, self.g))
         if p is None:
             return cols
         n = p['number']
@@ -967,9 +964,10 @@ class Cascade(Advance):
         conflict with origin/main itself is fixed in place (main_check)."""
         from . import fill, flow, promoted
         hr, st = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
-        ready = [p for p in cols.get(board.READY, []) if not p.get('draft')]
-        need = fill.plan(cols, hr_target=promoted.HR_TARGET, staging_target=FLOOR).pull
-        if pulled or flow.load_pulls() or (hr and st) or not need:  # tangentswarm #144: no pull was wanted
+        staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging already
+        ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in staged]
+        need = fill.plan(cols, staging_target=FLOOR).pull
+        if pulled or flow.load_pulls() or not need:  # tangentswarm #144: no pull was wanted
             return
         if getattr(self, 'waiting', None):  # tangentswarm #146: the fill waits on the top PR's fix (said)
             return
@@ -990,34 +988,28 @@ class Cascade(Advance):
 
     def stall(self, cols):
         """tangentswarm #146 (Michal 2026-11-18 2:17 PM ET: "you need to tell me right away,
-        explain what's happening that is preventing the flow"): Human Review is short of its
-        target and no pull in flight fills it. One plain-English notice through the stall
-        webhook (tangentswarm.stall) names the blocked PR and why, once per stall; a log line
-        alone is not enough. Returns the notice text, or None."""
-        from . import fill, flow, promoted, stall
-        hr, st = cols.get(board.HUMAN_REVIEW, []), cols.get(board.STAGING, [])
-        on_board = {q['number'] for q in hr + st}
+        explain what's happening that is preventing the flow"): Staging is short of its target
+        (FLOOR), Ready holds a PR that is not on staging yet, and no pull in flight fills the
+        gap. One plain-English notice through the stall webhook (tangentswarm.stall) names
+        the blocked PR and why, once per stall. tangentswarm #210: Human Review has no target,
+        so its count is never a stall. Returns the notice text, or None."""
+        from . import fill, flow, stall
+        st = cols.get(board.STAGING, [])
+        on_board = {q['number'] for q in st}
         flying = {d['pr'] for d in flow.load_pulls()} - on_board
         if self.dry:
             flying |= set(getattr(self, 'pulled', []) or []) - on_board
-        target = promoted.HR_TARGET
-        if len(hr) + len(flying) >= target:
+        top = fill.top(cols, flying, fill.staged_by_log(cols, self.g))
+        if len(st) + len(flying) >= FLOOR or top is None:
             if not self.dry:
                 stall.clear()
             return None
-        top = fill.top(cols, flying)
-        if st:
-            n, why = None, (f"Staging has {len(st)} PR(s) but the promote did not move them up "
-                            "(see the cascade log)")
-        elif top is None:
-            n, why = None, 'Ready is empty'
-        else:
-            n = top['number']
-            why = self.f.blocked.get(n) or 'it is not merge-ready yet (see the cascade log)'
-        text = (f"The flow into Human Review is stalled: Human Review has {len(hr)} of {target}"
+        n = top['number']
+        why = self.f.blocked.get(n) or 'it is not merge-ready yet (see the cascade log)'
+        text = (f"The flow into Staging is stalled: Staging has {len(st)} of {FLOOR}"
                 + (f", {len(flying)} on the way" if flying else '') + '. '
-                + (f"#{n} (the top Ready PR) blocks it: {why}." if n else f"{why}."))
-        key = stall.key(n, top and top.get('head'), why)
+                + f"#{n} (the top Ready PR) blocks it: {why}.")
+        key = stall.key(n, top.get('head'), why)
         if self.dry:
             self.out(f"STALL_NOTICE (would send): {text}")
             return text

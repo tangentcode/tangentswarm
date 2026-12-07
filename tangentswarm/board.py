@@ -315,6 +315,36 @@ def item_fast_track(item, active=None):
                 or is_active_fast_track(item.get('number'), nums, active))
 
 
+# tangentswarm #210 (Michal 2026-12-05 2:54, 3:02 and 3:18 PM ET): after Staging, finished
+# work is routed by this ONE label and nothing else. A PR with it (or with an issue it closes
+# that has it: "If the issue has the label and the PR does not, treat the PR as tagged") goes
+# to Human Review, with no cap and no slot count. Michal approves it by moving its card to
+# Ready; no tool makes that move. A PR without it goes straight to Ready, where the board
+# owner bot merges it. The swarm never sets the label (Michal decides it at triage).
+HUMAN_REVIEW_LABEL = 'human-review'
+
+
+def item_human_review(item):
+    """True when the item (a card dict: labels, closes as {number, labels} dicts or numbers)
+    or an issue it closes has the human-review label. Card builders that fold the closing
+    issues' labels into item['labels'] (boards.open_prs) are covered by the same test."""
+    closes = item.get('closes') or ()
+    names = list(item.get('labels') or ())
+    names += [l for c in closes if isinstance(c, dict) for l in c.get('labels') or ()]
+    names = [(l.get('name') if isinstance(l, dict) else l) or '' for l in names]
+    return any(str(l).strip().lower() == HUMAN_REVIEW_LABEL for l in names)
+
+
+def after_staging(item):
+    """tangentswarm #210: the column a finished PR goes to after the Staging step (or after
+    the MinBot pass on a board without staging): Human Review with the label, else Ready."""
+    return HUMAN_REVIEW if item_human_review(item) else READY
+
+
+class HumanApprovalOnly(RuntimeError):
+    """A tool tried the Human Review -> Ready move, which only Michal makes (#210)."""
+
+
 def soonest_due(milestones):
     """(due YYYY-MM-DD or '', title or '') of the soonest dated milestone in [{title, dueOn}],
     else the first undated title. A PR's milestones are its own and its closing issues'."""
@@ -333,7 +363,7 @@ def is_active_fast_track(number, closes=(), active=None):
 HR_GATE_COLS = {IN_PROGRESS, AUTO_REVIEW, STAGING, HUMAN_REVIEW, DONE, BACKLOG}  # hr-gate's OPT names
 
 
-def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr'):
+def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr', frm=None):
     """Move a card to column col, by option id. hr-gate's move() knows only its own
     OPT names (no Ready, Needs Input, Triage...): platform #537/#540/#542/#543 at 11:03 AM ET
     2026-11-15 got their MinBot pass comment, then KeyError 'Ready', and stayed in Auto
@@ -342,8 +372,15 @@ def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr'):
 
     tangentswarm #95: In Progress PRs are drafts. A move of PR n into In Progress also
     converts the PR to a draft (make_draft). repo: the PR's repo (default: the board's
-    only repo). kind: 'issue' for an issue card, which has no draft state."""
+    only repo). kind: 'issue' for an issue card, which has no draft state.
+
+    tangentswarm #210: frm is the column the card leaves. Every tool move into Ready names
+    it, and Human Review -> Ready is refused (HumanApprovalOnly): that move is Michal's
+    approval, and only his own move on the board makes it."""
     from . import eventdb
+    if col == READY and frm == HUMAN_REVIEW:
+        raise HumanApprovalOnly(f"refused: a tool may not move #{n} Human Review -> Ready "
+                                "(only Michal's own move approves it, tangentswarm #210)")
     try:
         _move(g, item, col, sh, b)
     except Exception as e:  # Codex on PR #33: the row says what happened, not what was tried

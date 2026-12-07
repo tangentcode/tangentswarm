@@ -84,19 +84,7 @@ def pr(n, **kw):
     return dict(number=n, repo=TS, head='h' * 40, item=f'I{n}', draft=False, closes=[], **kw)
 
 
-def test_promote_fills_human_review_in_pick_order(monkeypatch, clean_now):
-    cols = {board.HUMAN_REVIEW: [pr(1)], board.READY: [pr(30), pr(20, due='2026-11-20', milestone='m'), pr(25)]}
-    adv = Adv(cols)
-    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
-    moved = []
-    monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, n=None, b=None: moved.append((item, col, b.number)))
-    monkeypatch.setattr(board, 'active_fast_track', lambda path=None: 30)  # a platform ticket number
-    assert boardflow.promote(adv, B6) == [20]  # one slot: the soonest due date first, not platform's #30
-    assert moved == [('I20', board.HUMAN_REVIEW, 6)]
-    assert boardflow.promote(adv, board.DEFAULT) == []  # a staging board: the cascade's job
-
-
-def test_minbot_repo_passes_a_clean_pr_to_ready_then_promotes(monkeypatch):
+def test_minbot_repo_passes_a_clean_pr_without_the_label_to_ready(monkeypatch):
     from tangentswarm import advance as A
     cols = {board.AUTO_REVIEW: [pr(47)]}
     adv = Adv(cols)
@@ -107,7 +95,7 @@ def test_minbot_repo_passes_a_clean_pr_to_ready_then_promotes(monkeypatch):
     monkeypatch.setattr(A, 'check_runs', lambda h, repo=None: [{'name': 'tests', 'status': 'completed',
                                                                'conclusion': 'success'}])
     moved = []
-    monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, n=None, b=None: moved.append((item, col)))
+    monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, n=None, b=None, frm=None: moved.append((item, col)))
     assert boardflow.minbot_repo(adv, 47, TS)
     assert adv.minbots == [] and moved[0] == ('I47', board.READY)  # no pass comment (tangentswarm #154)
     from tangentswarm import readywake  # tangentswarm #208: the cascade's backup wake, same args as the webhook's
@@ -131,14 +119,6 @@ def test_every_read_and_cleanup_of_another_repo_uses_that_repo(monkeypatch):
     slots.unstarted_add(47, branch='platform-47', brief='', issue=1)
     Fake6(col=board.IN_PROGRESS).run(W.Action('closed', 47, args={'repo': TS}))
     assert '47' in slots.load()['unstarted']
-
-
-def test_a_project_6_pr_is_fast_track_by_its_own_labels(monkeypatch, clean_now):
-    cols = {board.READY: [pr(30), pr(40, ft=True)]}
-    adv = Adv(cols)
-    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
-    monkeypatch.setattr(board, 'move_card', lambda *a, **k: None)
-    assert boardflow.promote(adv, B6) == [40, 30]
 
 
 def test_same_number_ci_failures_in_two_repos_both_wake(monkeypatch):
@@ -168,18 +148,6 @@ def test_same_number_codex_findings_in_two_repos_are_both_logged():
     assert [d.split('#')[0] for d in done] == [TS, 'tangentcode/methodology']
 
 
-def test_a_ready_pr_that_conflicts_now_is_not_promoted(monkeypatch, clean_now):
-    """Codex on PR #47: a merge after its MinBot pass made it conflict with main."""
-    cols = {board.READY: [pr(20, due='2026-11-20', milestone='m', mergeable='CONFLICTING'), pr(30)]}
-    adv = Adv(cols)
-    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
-    monkeypatch.setattr(board, 'move_card', lambda *a, **k: None)
-    from tangentswarm import advance as A
-    monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: dict(
-        codex_pr('h' * 40, clean=True), baseRefName='main', mergeable='CONFLICTING' if n == 20 else 'MERGEABLE'))
-    assert boardflow.promote(adv, B6) == [30] and any('#20 stays in Ready: conflicts' in l for l in adv.lines)
-
-
 def test_a_busy_lock_requeues_the_repo_and_board_arguments(monkeypatch, tmp_path):
     """Codex on PR #47: a requeue lost --repo and --promote-board."""
     from tangentswarm import advance as A, gatelock
@@ -202,9 +170,69 @@ def test_a_busy_lock_requeues_the_repo_and_board_arguments(monkeypatch, tmp_path
     assert queued == [['--minbot', '47', '--repo', TS], ['--promote-board', '6']]
 
 
-def test_a_board_pass_retries_unknown_mergeability(monkeypatch, tmp_path, clean_now):
-    """Codex on PR #47: a promote that met UNKNOWN had no retry; the daemon queues a board
-    pass every BOARD_EVERY s, and the pass checks Auto Review and promotes."""
+# --- tangentswarm #210: the label routes finished work; Human Review has no cap -------------
+
+def gate_cols(monkeypatch, cols, det=None, runs='success'):
+    """An Adv over cols, with every PR read clean at head h... unless det overrides it."""
+    from tangentswarm import advance as A
+    adv = Adv(cols)
+    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
+    monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: (det or {}).get(n) or dict(
+        codex_pr('h' * 40, clean=True), isDraft=False, mergeable='MERGEABLE', body='', baseRefName='main'))
+    monkeypatch.setattr(A, 'check_runs', lambda h, repo=None: [{'name': 't', 'status': 'completed',
+                                                               'conclusion': runs}])
+    moved = []
+    monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, n=None, b=None, frm=None:
+                        moved.append((item, frm, col)))
+    return adv, moved
+
+
+def test_a_labeled_pr_goes_from_auto_review_to_human_review_and_wakes_nobody(monkeypatch):
+    from tangentswarm import readywake
+    adv, moved = gate_cols(monkeypatch, {board.AUTO_REVIEW: [pr(47, labels=['human-review'])]})
+    assert boardflow.minbot_repo(adv, 47, TS)
+    assert moved == [('I47', board.AUTO_REVIEW, board.HUMAN_REVIEW)]
+    assert readywake.CALLS == [] and 'Auto Review -> Human Review' in adv.lines[-1]
+
+
+def test_the_label_on_an_issue_the_pr_closes_counts(monkeypatch):
+    """Michal 3:18 PM ET: "If the issue has the label and the PR does not, treat the PR as tagged"."""
+    card = dict(pr(47, labels=[]), closes=[dict(number=9, labels=['human-review'])])
+    adv, moved = gate_cols(monkeypatch, {board.AUTO_REVIEW: [card]})
+    assert boardflow.minbot_repo(adv, 47, TS) and moved[0][2] == board.HUMAN_REVIEW
+
+
+def test_human_review_has_no_cap(monkeypatch):
+    hr = [pr(n, labels=['human-review']) for n in (1, 2, 3, 4)]
+    ar = [pr(n, labels=['human-review']) for n in (40, 41, 42)]
+    adv, moved = gate_cols(monkeypatch, {board.HUMAN_REVIEW: hr, board.AUTO_REVIEW: ar})
+    assert boardflow.board_pass(adv, B6) == [40, 41, 42]
+    assert [m[2] for m in moved] == [board.HUMAN_REVIEW] * 3
+
+
+def test_the_board_pass_never_moves_ready_to_human_review(monkeypatch):
+    """The old promote filled Human Review to two from Ready. Nothing does that now: a Ready
+    PR waits for the owner bot's merge, and a Human Review PR waits for Michal."""
+    cols = {board.HUMAN_REVIEW: [], board.READY: [pr(30), pr(31, labels=['human-review'])]}
+    adv, moved = gate_cols(monkeypatch, cols)
+    assert boardflow.board_pass(adv, B6) == [] and moved == []
+    assert not hasattr(boardflow, 'promote') and not hasattr(boardflow, 'HR_TARGET')
+    queued = []
+
+    class Args:
+        promote_board, board_pass, minbot, repo = 6, False, None, None
+    monkeypatch.setattr(boardflow, 'board_pass', lambda a, b: queued.append(b.number) or [])
+    assert boardflow.main(Args, adv) == 0 and queued == [6]  # --promote-board runs the board pass
+
+
+def test_a_staging_board_gets_no_board_pass(monkeypatch):
+    adv, moved = gate_cols(monkeypatch, {board.AUTO_REVIEW: [pr(47)]})
+    assert boardflow.board_pass(adv, board.DEFAULT) == [] and moved == []
+
+
+def test_a_board_pass_retries_unknown_mergeability(monkeypatch):
+    """Codex on PR #47: a check that met UNKNOWN had no retry; the daemon queues a board pass
+    every BOARD_EVERY s, and the pass checks Auto Review again."""
     from tangentswarm import gatelock, promoted as P
     queued = []
     monkeypatch.setattr(gatelock, 'enqueue', lambda argv, by='', qdir=None: queued.append(argv[1:]))
@@ -212,52 +240,25 @@ def test_a_board_pass_retries_unknown_mergeability(monkeypatch, tmp_path, clean_
     p = P.Promoter.__new__(P.Promoter)
     assert p.board_passes(now=1000) == [6] and queued == [['--promote-board', '6', '--board-pass']]
     assert p.board_passes(now=1000 + 10) == []  # not again before BOARD_EVERY
-    cols = {board.AUTO_REVIEW: [pr(47)], board.READY: [pr(30)]}
-    adv = Adv(cols)
-    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
-    checked = []
-    monkeypatch.setattr(boardflow, 'minbot_repo', lambda a, n, repo, promote_after=True: checked.append((n, repo, promote_after)))
-    monkeypatch.setattr(board, 'move_card', lambda *a, **k: None)
-    assert boardflow.board_pass(adv, B6) == [30] and checked == [(47, TS, False)]  # promote once, after all checks
+    det = {47: dict(codex_pr('h' * 40, clean=True), isDraft=False, mergeable='UNKNOWN', body='', baseRefName='main')}
+    adv, moved = gate_cols(monkeypatch, {board.AUTO_REVIEW: [pr(47)]}, det)
+    assert boardflow.board_pass(adv, B6) == [] and moved == [] and 'not confirmed' in adv.lines[-1]
+    det.clear()
+    assert boardflow.board_pass(adv, B6) == [47] and moved == [('I47', board.AUTO_REVIEW, board.READY)]
 
 
-def test_a_ready_pr_with_red_ci_now_is_not_promoted(monkeypatch):
-    """Codex on PR #47: a CI rerun failed after the PR reached Ready."""
-    from tangentswarm import advance as A
-    cols = {board.READY: [pr(20, due='2026-11-20', milestone='m'), pr(30)]}
-    cols[board.READY][0]['head'] = 'r' * 40
-    adv = Adv(cols)
-    monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: dict(
-        codex_pr('r' * 40 if n == 20 else 'h' * 40, clean=True), baseRefName='main', mergeable='MERGEABLE'))
-    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
-    monkeypatch.setattr(board, 'move_card', lambda *a, **k: None)
-    monkeypatch.setattr(A, 'check_runs', lambda h, repo=None: [{'name': 't', 'status': 'completed',
-                                                               'conclusion': 'failure' if h[0] == 'r' else 'success'}])
-    assert boardflow.promote(adv, B6) == [30] and any('#20 stays in Ready: CI is not green' in l for l in adv.lines)
+def test_every_gate_condition_keeps_the_pr_in_auto_review(monkeypatch):
+    """The MinBot gate of a board without staging (Codex on PR #47 found each one)."""
+    ok = dict(codex_pr('h' * 40, clean=True), isDraft=False, mergeable='MERGEABLE', body='', baseRefName='main')
+    cases = [(dict(ok, mergeable='CONFLICTING'), 'conflicts'),
+             (dict(ok, baseRefName='deploy'), 'targets deploy, not main'),
+             (dict(codex_pr('h' * 40, findings=True), isDraft=False, mergeable='MERGEABLE', body='',
+                   baseRefName='main'), 'open Codex thread'),
+             (dict(ok, body='## Question for Michal\nOld or new colors?'), 'open question for Michal')]
+    for d, why in cases:
+        adv, moved = gate_cols(monkeypatch, {board.AUTO_REVIEW: [pr(47, labels=['human-review'])]}, {47: d})
+        assert not boardflow.minbot_repo(adv, 47, TS) and moved == [], why
+        assert why in adv.lines[-1] and 'stays in Auto Review' in adv.lines[-1]
+    adv, moved = gate_cols(monkeypatch, {board.AUTO_REVIEW: [pr(47)]}, runs='failure')
+    assert not boardflow.minbot_repo(adv, 47, TS) and 'CI is not green' in adv.lines[-1]
 
-
-def test_promote_and_the_pass_need_base_main_and_codex_clean_now(monkeypatch):
-    """Codex on PR #47: a PR on another base, or with findings after its pass, stays."""
-    from tangentswarm import advance as A
-    monkeypatch.setattr(board, 'move_card', lambda *a, **k: None)
-    adv = Adv({board.READY: [pr(20, due='2026-11-20', milestone='m'), pr(30)]})
-    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
-    det = {20: dict(codex_pr('h' * 40, findings=True), baseRefName='main', mergeable='MERGEABLE'),
-           30: dict(codex_pr('h' * 40, clean=True), baseRefName='main', mergeable='MERGEABLE')}
-    monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: det[n])
-    assert boardflow.promote(adv, B6) == [30] and any('#20 stays in Ready: has 1 open Codex thread(s)' in l for l in adv.lines)
-    det[30] = dict(det[30], baseRefName='deploy')
-    adv.lines.clear()
-    assert boardflow.promote(adv, B6) == [] and any('targets deploy, not main' in l for l in adv.lines)
-
-
-def test_promote_runs_the_same_gate_as_the_minbot_check(monkeypatch, clean_now):
-    """Codex on PR #47: an open question for Michal added in Ready must keep the PR there."""
-    from tangentswarm import advance as A
-    monkeypatch.setattr(board, 'move_card', lambda *a, **k: None)
-    adv = Adv({board.READY: [pr(30)]})
-    monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
-    monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: dict(
-        codex_pr('h' * 40, clean=True), baseRefName='main', mergeable='MERGEABLE',
-        body='## Question for Michal\nOld or new colors?'))
-    assert boardflow.promote(adv, B6) == [] and any('open question for Michal' in l for l in adv.lines)

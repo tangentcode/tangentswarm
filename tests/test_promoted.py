@@ -1,4 +1,9 @@
-"""swarm-promoted: Human Review below 2 -> move the gated Staging head first, then the slow step."""
+"""swarm-promoted: move each gated Staging head on first, then the slow step.
+
+tangentswarm #210: a Staging PR leaves by its label, to Human Review (no cap) or Ready. The
+fast-path mechanics below (pick order, re-reads, dry runs) are about Staging PRs that go to
+Human Review, so the autouse fixture `routed_to_hr` gives every card the label; the routing
+itself is tested in test_movefast.py and at the end of this file."""
 import pytest
 
 from tangentswarm import board, promoted as P
@@ -21,6 +26,14 @@ HR, ST = board.OPTION[board.HUMAN_REVIEW], board.OPTION[board.STAGING]
 
 
 @pytest.fixture(autouse=True)
+def routed_to_hr(monkeypatch):
+    """Every Staging card here has the human-review label, and merges cleanly with each
+    Human Review PR (no git)."""
+    monkeypatch.setattr(board, 'item_human_review', lambda item: True)
+    monkeypatch.setattr(P.Promoter, '_pair_clean', lambda self, a, b: True)
+
+
+@pytest.fixture(autouse=True)
 def own_queue(tmp_path, monkeypatch):
     monkeypatch.setattr(P.gatelock, 'QUEUE_DIR', tmp_path / 'queue')
     return tmp_path / 'queue'
@@ -34,9 +47,24 @@ def test_read_columns_counts_open_prs_by_option_id_only():
     assert P.needs_promotion(cols)
 
 
-def test_no_promotion_when_human_review_is_full_or_staging_empty():
-    assert not P.needs_promotion({board.HUMAN_REVIEW: [1, 2], board.STAGING: [3]})
+def test_no_promotion_only_when_staging_is_empty():
+    """tangentswarm #210: Human Review has no cap, so a full one does not stop a Staging PR."""
+    assert P.needs_promotion({board.HUMAN_REVIEW: [1, 2, 3, 4], board.STAGING: [3]})
     assert not P.needs_promotion({board.HUMAN_REVIEW: [1]})
+
+
+def test_the_poll_takes_the_lock_only_for_a_gated_head_or_a_due_re_gate(tmp_path):
+    """No lock churn: an ungated head is re-gated once, then every BACKSTOP s; a head the
+    last pass left for another reason waits BACKSTOP s too (a merge or an event moves it)."""
+    p = P.Promoter(g=G(tmp_path))
+    gated = {board.STAGING: [dict(number=5, head=H5, item='I5')]}   # PENDING with no failed row: a pass
+    blocked = {board.STAGING: [dict(number=6, head=H6, item='I6')]}  # BLOCKED: no gate pass
+    assert p.promotion_due(gated, now=1000) and p.promotion_due(blocked, now=1000)
+    p.tried[(6, H6)] = 1000
+    assert not p.promotion_due(blocked, now=1001) and p.promotion_due(blocked, now=1000 + P.BACKSTOP)
+    p.waited[(5, H5)] = 1000
+    assert not p.promotion_due(gated, now=1001) and p.promotion_due(gated, now=1000 + P.BACKSTOP)
+    assert not p.promotion_due({board.HUMAN_REVIEW: [1]}, now=1000)
 
 
 LOG = ("2026-11-13T19:00:00-05:00\tapply\t#5\t55555555\tPENDING\tfail=-\tcaller=x\n"
@@ -194,9 +222,9 @@ def test_once_busy_then_retry_skips_the_outer_read(tmp_path, monkeypatch):
     assert p.once(retry=True) == 'busy' and len(reads) == 1
 
 
-def test_once_idle_when_human_review_full(tmp_path):
+def test_once_idle_when_staging_is_empty(tmp_path):
     g = G(tmp_path)
-    g['gql'] = lambda q, **v: page(item(1, HR, 'a'), item(2, HR, 'b'), item(5, ST, H5))
+    g['gql'] = lambda q, **v: page(item(1, HR, 'a'), item(2, HR, 'b'))
     assert P.Promoter(g=g).once() == 'idle'
 
 
@@ -229,8 +257,9 @@ def test_needs_pull_only_when_on_and_staging_short_with_ready(monkeypatch):
     assert P.needs_pull({}, {'pr': 4})  # a running pull must advance
     full = {board.HUMAN_REVIEW: [5, 6]}
     assert not P.needs_pull(dict(full, **{board.READY: [1], board.STAGING: [1, 2, 3]}), None)
-    # tangentswarm #144: two of the three Staging PRs fill Human Review, so Staging is short again
-    assert P.needs_pull({board.READY: [1], board.STAGING: [1, 2, 3]}, None)
+    # tangentswarm #210: Human Review's count does not matter; only the Staging gap does
+    assert not P.needs_pull({board.READY: [1], board.STAGING: [1, 2, 3]}, None)
+    assert P.needs_pull({board.HUMAN_REVIEW: [5, 6, 7], board.READY: [1], board.STAGING: [1]}, None)
     assert not P.needs_pull({}, None)
 
 
@@ -264,14 +293,14 @@ def test_once_does_not_rerun_the_slow_path_for_the_same_blocked_head(tmp_path, m
 
 def test_once_rechecks_staging_only_when_main_moves(tmp_path, monkeypatch):
     g = G(tmp_path)
-    g['gql'] = lambda q, **v: page(item(1, HR, 'a'), item(2, HR, 'b'), item(5, ST, H5))
+    g['gql'] = lambda q, **v: page(item(1, HR, 'a'), item(2, HR, 'b'))
     p = P.Promoter(g=g)
     mains, passes = ['1' * 40], []
     monkeypatch.setattr(p, 'main_sha', lambda: mains[0])
     monkeypatch.setattr(p, 'main_pass', lambda cols, moved, main: passes.append(main))
     monkeypatch.setattr(P.gatelock, 'gate_lock', lambda name: P._null())
     assert p.once() == 'promoted' and passes == ['1' * 40]  # first sight of main
-    assert p.once() == 'idle' and len(passes) == 1          # Human Review full, main unchanged
+    assert p.once() == 'idle' and len(passes) == 1          # nothing in Staging, main unchanged
     mains[0] = '2' * 40
     assert p.once() == 'promoted' and passes[-1] == '2' * 40
 
@@ -280,7 +309,7 @@ def test_no_held_merge_main_retry_without_a_new_main(tmp_path, monkeypatch):
     """tangentswarm #101 (drop parking): the recheck never holds a Staging PR, so the daemon
     has no merge-main retry: with main unchanged it stays idle."""
     g = G(tmp_path)
-    g['gql'] = lambda q, **v: page(item(1, HR, 'a'), item(2, HR, 'b'), item(5, ST, H5))
+    g['gql'] = lambda q, **v: page(item(1, HR, 'a'), item(2, HR, 'b'))
     p = P.Promoter(g=g)
     passes = []
     monkeypatch.setattr(p, 'main_sha', lambda: '1' * 40)
@@ -337,17 +366,14 @@ def test_once_drains_queued_requests_under_its_lock(tmp_path, monkeypatch, own_q
     assert P.gatelock.queued(own_queue) == []
 
 
-def test_an_empty_human_review_queues_the_cascade_at_once_then_after_a_backoff(tmp_path):
-    """Michal 9:10 PM ET: Human Review 0 must run the cascade (it escalates if it cannot fill)."""
-    from tangentswarm import advance
+def test_an_empty_human_review_queues_no_cascade_and_a_main_move_does(tmp_path):
+    """tangentswarm #210: Human Review has no target (the old "Human Review dropped to 0"
+    cascade is gone); a main move still queues one."""
     p = P.Promoter(g={}, dry_run=False)
     hr1 = {board.HUMAN_REVIEW: [{'number': 1}]}
     assert p.cascade_due(hr1, False, now=0) is None
-    assert p.cascade_due({}, False, now=10) == 'Human Review dropped to 0 (was 1)'
-    p.queue_cascade('Human Review dropped to 0 (was 1)', now=10)
-    assert advance.RERUN.exists()  # the queue call itself is stubbed (conftest): no real cascade
-    assert p.cascade_due({}, False, now=20) is None                       # still empty: wait
-    assert p.cascade_due({}, False, now=10 + P.CASCADE_EMPTY_HR) == 'Human Review is empty'
+    assert p.cascade_due({}, False, now=10) is None
+    assert p.cascade_due({}, False, now=10 + P.CASCADE_EMPTY_HR) is None
     p.last_main = 'a' * 40
     assert p.cascade_due(hr1, True, now=30) == 'main moved'
 
@@ -594,3 +620,21 @@ def test_the_slow_path_sees_the_slots_freed_during_the_fast_path(tmp_path, monke
     assert g.moves == [('I5', board.HUMAN_REVIEW)] and p.hr_count == 0 and slow == [[7]]
 
 
+
+
+def test_a_main_move_rechecks_the_ready_prs_already_on_staging(tmp_path, monkeypatch):
+    """tangentswarm #210, Codex on PR #233 (a neighbor of the future-main finding): a Ready PR
+    that passed Staging at its head is on staging, so a new main rechecks it like a Staging
+    PR. A Ready PR with no gate pass at its head is not on staging and is not rechecked."""
+    from tangentswarm import mainmerge
+    g = G(tmp_path, details={})
+    p = P.Promoter(g=g)
+    seen = []
+    monkeypatch.setattr(mainmerge, 'recheck', lambda staging, main, *a, **k: seen.append(
+        [(q['number'], q.get('col')) for q in staging]) or [])
+    monkeypatch.setattr(P, 'read_details', lambda gql, ns: {})
+    cols = {board.STAGING: [dict(number=8, head='8' * 40, item='I8')],
+            board.READY: [dict(number=5, head=H5, item='I5'), dict(number=6, head=H6, item='I6')]}
+    p.main_pass(cols, [], 'm' * 40)
+    assert seen == [[(8, None), (5, board.READY)]]  # #5 has a gate pass in LOG; #6 is BLOCKED
+    assert mainmerge._col({'col': board.READY}) == 'Ready' and mainmerge._col({}) == 'Staging'

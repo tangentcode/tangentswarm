@@ -52,8 +52,9 @@ reset = "Fri 23:00 America/New_York"
 window_hours = 24
 
 [[boards]]
-# More boards that run the same flow (tangentswarm #45). No staging site: Ready goes to
-# Human Review directly.
+# More boards that run the same flow (tangentswarm #45). No staging site: the Staging step
+# is skipped, and the MinBot pass sends a human-review PR to Human Review and any other PR
+# to Ready (tangentswarm #210).
 number = 6
 id = "PVT_example6"
 status_field = "PVTSSF_example6"

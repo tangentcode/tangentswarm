@@ -25,8 +25,8 @@ bot holding it together by hand. Each pass:
   3b. (Retired by tangentswarm #40: there is no held-launch list; the Backlog column is
      the queue, and the cascade retries a launched PR's worker start.)
   4. Runs `active-gate --sweep --demote` and `active-gate --promote-missing`.
-  5. Runs one swarm-flow step (tangentswarm.flow): promote Staging -> Human Review when
-     Human Review has fewer than 2, and pull one Ready PR into Staging.
+  5. Runs one swarm-flow step (tangentswarm.flow): move each gated Staging PR on by its
+     label (Human Review or Ready, tangentswarm #210), and pull one Ready PR into Staging.
   6. Closes every tmux window in session `agents` that belongs to a MERGED or CLOSED
      PR (the numbered name, a legacy name without the number, or a pane in that
      branch's worktree), except a window whose foreground command is claude or node,
