@@ -197,6 +197,9 @@ class ReadyMerge:
         now = pr.get('headRefOid') or ''
         if self.why_back:
             return self.send_back(item, self.why_back)
+        if self.b.holds_merge(self.repo):  # tangentswarm #356: Michal merges this repo by hand
+            return self.result('refused', f"{self.repo} has hold_merge: no tool merges its PRs; Michal merges "
+                                          f"#{self.n} by hand: it stays in Ready")
         rec = staged(self.repo, self.n)
         staged_at = rec.get('head')
         if not staged_at:

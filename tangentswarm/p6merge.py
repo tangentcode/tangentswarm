@@ -238,6 +238,11 @@ class P6Merge:
         b = board.for_repo(self.repo)
         return b.base_for(self.repo) if b else 'main'
 
+    def held(self):
+        """True when this repo's board holds its PRs from the automatic merge (tangentswarm #356)."""
+        b = board.for_repo(self.repo)
+        return bool(b and b.holds_merge(self.repo))
+
     # -- the run ----------------------------------------------------------------------------
     def run(self):
         if not board.is_flow_repo(self.repo):
@@ -257,6 +262,10 @@ class P6Merge:
             # merged at this head into main (Codex on PR #90: a merge into another base is not done)
             elsewhere = pr.get('state') == 'MERGED' and pr.get('headRefOid') == self.head \
                 and pr.get('baseRefName') == self.base()
+            if not elsewhere and self.held():
+                # tangentswarm #356: Michal merges this repo's PRs by hand; his merge event
+                # comes back here as 'merged' (elsewhere) and runs the cleanup
+                why = [f"{self.repo} has hold_merge: the swarm never merges its PRs; Michal merges by hand"] + why
             if why and not elsewhere:
                 return self.refuse(why)
             if elsewhere:

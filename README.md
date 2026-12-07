@@ -1304,9 +1304,9 @@ and only when Codex is clean on its "from" head in the same read. Codex findings
 still win. When a read does not show the marker, the ask comes as a retry after the wait.
 
 MethBot gets POSTs only for the Project 6 repos (`tangentcode/tangentswarm`,
-`tangentcode/methodology`; tangentswarm #19, #89): one POST to the URL in
+`tangentcode/methodology`, `tangentcode/minbot`; tangentswarm #19, #89, #356): one POST to the URL in
 `~/.config/tangentswarm/methbot-alert-url` with the bearer key in `methbot-alert-key`.
-`needs_input` from a worker in `~/ver/tangentswarm.<slug>` or `~/ver/methodology.<slug>` sends
+`needs_input` from a worker in `~/ver/<repo name>.<slug>` (for example `~/ver/minbot.<slug>`) sends
 `{"source":"swarm","kind":"needs-input","repo":...,"pr":N,"question":...,"at":ET time}`.
 
 That worker's `handoff` (done, clean and pushed, the head shown on its open PR) has no AI
@@ -1322,6 +1322,14 @@ tells swarmbot that a tangentswarm deploy is needed (only a note), and sends Met
 `pull` POST with the next Project 6 Backlog issues for about 4 live workers, in pick order.
 A check that fails sends one `exception` POST with the reasons, once per PR and head, and
 there is no merge. Each POST is also a `methbot-<kind>` row in the events DB.
+
+A repo in the board's `hold_merge` list (tangentswarm #356: `tangentcode/minbot`) is never
+merged by a tool: a done report or `MERGE-READY` gets the same `exception` POST with the
+reason "hold_merge", and `swarm-ready-merge` refuses it (a send-back still works). Michal
+merges it by hand. His merge event runs p6merge with the `merged` trigger, which does the
+card moves and the worker cleanup with no second merge. A new Project 6 repo needs a plain
+main checkout at `~/ver/<repo name>` for the launch, and the long-running services read the
+config only at start.
 
 The worker cap (tangentswarm #285, `tangentswarm.p6cap`) holds on every start of a Project 6
 worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 4) is its one source. Under
