@@ -100,18 +100,31 @@ class FakeOps:
     input box). Each tmux call is kept."""
 
     def __init__(self, pane='%55', pid=4100, cwd='/w', top=False, screen=BLANK, procs=None, exits=True,
-                 dead_after=False, sid=SID, agent='claude', cursor=''):
+                 dead_after=False, sid=SID, agent='claude', cursor=None, prompt='memnar@tcode:~/ver/x$ ',
+                 echo=True):
         self.pane, self.pid, self.cwd, self.top = pane, pid, cwd, top
         self.screen, self.exits, self.dead_after, self.sid = screen, exits, dead_after, sid
         self.table = procs if procs is not None else {pid: dict(ppid=1, comm='claude', cmd='claude', ticks=0)}
         self._agent, self.cursor = agent, cursor
         self.calls, self.told, self.slept, self.t = [], [], [], 0.0
         self.gone = False
+        self.prompt, self.buf, self.ran, self.echo = prompt, '', [], echo   # the bash input line
 
     def tmux(self, *args):
         self.calls.append(args)
         if args[0] == 'respawn-pane':
             self.dead_after = False
+        if args[0] == 'send-keys':
+            keys = args[3:]
+            if keys[:1] == ('-l',) and self.echo:
+                self.buf += keys[1]
+            elif keys == ('Enter',):
+                self.ran.append(self.buf)
+                self.buf = ''
+            elif keys == ('C-u',):
+                self.buf = ''
+            elif keys[:1] == ('-N',) and keys[2] == 'BSpace':
+                self.buf = self.buf[:len(self.buf) - int(keys[1])]
         return ''
 
     def show(self, pane, fmt):
@@ -135,7 +148,9 @@ class FakeOps:
         return raw
 
     def cursor_line(self, pane):
-        return self.cursor
+        if self.cursor is not None:
+            return self.cursor
+        return (self.prompt + self.buf).rstrip(' ')  # capture-pane trims the last blanks
 
     def procs(self):
         return self.table
@@ -166,7 +181,7 @@ def open_lock(window):
     return contextlib.nullcontext(True)
 
 
-def test_park_records_first_then_exits_and_types_the_resume_line_without_enter(tmp_path):
+def test_park_records_first_then_exits_and_prints_the_resume_hint(tmp_path):
     wt = worktree(tmp_path)
     ops = FakeOps(cwd=wt)
     ok, note = parking.park('%55', repo=TS, pr=73, why='its card moved to Auto Review', ops=ops, settle=1,
@@ -176,7 +191,11 @@ def test_park_records_first_then_exits_and_types_the_resume_line_without_enter(t
     rec = parking.find(pane='%55')
     assert rec['session'] == SID and rec['repo'] == TS and rec['pr'] == '73' and rec['cwd'] == wt
     assert rec['window'] == 'swarm-73-fix-x'
-    assert ops.calls[-1] == ('send-keys', '-t', '%55', '-l', f'claude --resume {SID}')  # -l, no Enter
+    hint = parking.hint_command(SID)
+    assert ops.calls[-2:] == [('send-keys', '-t', '%55', '-l', hint), ('send-keys', '-t', '%55', 'Enter')]
+    assert ops.ran == [hint] and f'claude --resume {SID}' in hint     # it ran: the hint is output
+    assert ops.buf == '' and not parking.TYPED_RE.search(ops.cursor_line('%55'))   # #244: empty input
+    assert 'printed' in note
     assert not any(c[0] == 'respawn-pane' for c in ops.calls)
     assert not any(c[0] == 'kill-pane' or c[0] == 'kill-window' for c in ops.calls)
 
@@ -189,7 +208,7 @@ def test_a_claude_that_is_the_pane_process_keeps_its_pane_and_gets_a_bash_back(t
     assert ('set-option', '-p', '-t', '%55', 'remain-on-exit', 'on') in ops.calls
     respawn = [c for c in ops.calls if c[0] == 'respawn-pane']
     assert respawn == [('respawn-pane', '-t', '%55', '-c', wt, 'bash -l')]  # no -k: nothing killed
-    assert ops.calls.index(respawn[0]) < ops.calls.index(('send-keys', '-t', '%55', '-l', f'claude --resume {SID}'))
+    assert ops.calls.index(respawn[0]) < ops.calls.index(('send-keys', '-t', '%55', '-l', parking.hint_command(SID)))
 
 
 @pytest.mark.parametrize('screen, procs, why', [
@@ -830,3 +849,56 @@ def test_a_bare_wake_is_not_dropped_when_a_relay_was_kept_meanwhile():
     key = f'{TS}#73'
     parking.hold_wake(TS, 73, 'fix-x', text='late')
     assert parking.ack(key, path=None, only_if_empty=True) is False and parking.pending()[key]['texts']
+
+
+# -- tangentswarm #244: parking leaves no unsent input ----------------------------------------------
+
+def test_park_types_nothing_into_a_prompt_that_already_holds_text(tmp_path):
+    ops = FakeOps(cwd=worktree(tmp_path))
+    ops.buf = 'git status'                                     # someone typed here
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert ok and 'not printed' in note
+    assert ops.buf == 'git status' and ops.ran == []           # untouched, nothing ran
+    assert not any(c[:4] == ('send-keys', '-t', '%55', '-l') for c in ops.calls)
+
+
+def test_park_takes_back_its_keys_when_the_hint_does_not_read_back(tmp_path):
+    """The typed keys never show at the prompt (stale read, a slow pane): no Enter, and only
+    the keys it typed are taken back, so the line is not left with a half command."""
+    ops = FakeOps(cwd=worktree(tmp_path), echo=False)
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert ok and 'did not read back' in note
+    assert ('send-keys', '-t', '%55', 'Enter') not in ops.calls and ops.ran == []
+    assert ops.calls[-1] == ('send-keys', '-t', '%55', '-N', str(len(parking.hint_command(SID))), 'BSpace')
+
+
+def test_swarm_resume_idle_check_passes_after_a_park(tmp_path):
+    """After a park the cursor line is the bare known prompt, which is what registry.shell_problem
+    (swarm-resume's idle check) accepts; the old unsent resume line was refused."""
+    from tangentswarm import registry
+    ops = FakeOps(cwd=worktree(tmp_path))
+    assert parking.park('%55', ops=ops, settle=0, lock=open_lock)[0]
+    prompt = ops.prompt
+
+    def check(line):
+        x = len(prompt) if line == prompt.rstrip() else len(line)
+        st = dict(pane_id='%55', pane_current_command='bash', window_panes='1', history_size='5',
+                  pane_height='3', pane_width='200', cursor_y='2', cursor_x=str(x), pane_current_path='/w')
+
+        class R:
+            stdout = ''
+
+        def run(argv):
+            r = R()
+            if argv[-1] == registry.SHELL_STATE_FORMAT:
+                r.stdout = '\t'.join(st[k] for k in registry.SHELL_FIELDS) + '\n'
+            elif 'display-message' in argv:                        # the recorded prompt
+                r.stdout = prompt + '\n'
+            else:
+                a, b = int(argv[argv.index('-S') + 1]), int(argv[argv.index('-E') + 1])
+                r.stdout = ('# parked\n' + line + '\n') if a <= 1 and b >= 2 else ''
+            return r
+        return registry.shell_problem('%55', '/w', run)
+    assert check(ops.cursor_line('%55')) is None
+    assert check(prompt + parking.resume_line(SID)) is not None   # the old unsent line: refused
+    assert check(prompt + 'rm -rf build') is not None             # any other text: refused

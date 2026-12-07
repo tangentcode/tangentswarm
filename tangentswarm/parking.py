@@ -11,14 +11,14 @@ Claude should be paused." 9:24 PM ET: parking is a swarm step that the board eve
          is recorded first, then `/exit` goes in through tell_agent. The tmux window, its
          bash, the worktree and the branch stay. A pane that Claude was the top process of is
          kept with remain-on-exit and gets a bash again (respawn-pane, never a kill). Then
-         `claude --resume <session>` is typed at the bash prompt without Enter, so a person
-         can press Enter.
+         the bash prints `# parked; to resume: claude --resume <session>` (an echo that runs),
+         so a person can copy it and the input line stays empty for swarm-resume (#244).
   wake   Before a relay reaches a worker (tell_agent, the Codex relay, comment forwarding,
          swarm-revive) or when its card goes back to In Progress: if the pane runs a shell
-         and has a parked record, the typed resume line is cleared (C-u, only when the line
-         is exactly a resume line), Claude is started with --resume in its own scope in
-         swarm-workers.slice (swarm_parking's launch, as swarm-resume does), and the wake
-         waits for its empty prompt. Then the relay is sent.
+         and has a parked record, a typed resume line (left by a park before #244) is
+         cleared (C-u, only when the line is exactly a resume line), Claude is started with
+         --resume in its own scope in swarm-workers.slice (swarm_parking's launch, as
+         swarm-resume does), and the wake waits for its empty prompt. Then the relay is sent.
   drop   The merge cleanup (Done) drops the record of the worktree it removes.
 
 The record RECORD is ours (tab separated, append only, one row per event): at, event
@@ -80,6 +80,8 @@ MCP_RE = re.compile(r'mcp', re.I)
 DIALOG_RE = re.compile(r'(do you want to|esc to cancel|enter to select|press enter to|\(y/n\)|\[y/n\]|'
                        r'allow once|always allow|trust the files|esc to interrupt|ctrl\+c to)', re.I)
 UUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+HINT_WAIT = 3.0                                                 # s for the hint command to read back
+PROMPT_TAILS = ('$ ', '# ')                                     # as registry.PROMPT_TAILS
 TYPED_RE = re.compile(r'(?:^|[$#>] )claude --resume (' + UUID + r') *$')
 
 
@@ -110,7 +112,7 @@ _held = threading.local()
 @contextlib.contextmanager
 def hold(pane, timeout=None):
     """The pane's lock (Codex on PR #262): a park holds it from its last idle check until the
-    resume line is typed; a relay or a wake holds it while it resumes and sends. So a relay
+    resume hint is printed; a relay or a wake holds it while it resumes and sends. So a relay
     never types into a Claude that a park is closing, and a park never closes one that a relay
     just told. Re-entrant in one thread. Yields False when timeout (s, default WAKE_LOCK_WAIT;
     0: no wait) ends first."""
@@ -586,7 +588,7 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
 
 
 def _exit(ops, pane, pid, repo, pr, why, path, lock=None, keep=None):
-    """Record, /exit, a bash back, the resume line typed; under the pane lock (hold) and the
+    """Record, /exit, a bash back, the resume hint printed; under the pane lock (hold) and the
     window's resume lock. None: the lock is busy or the Claude became busy (park waits on)."""
     with hold(pane, timeout=0) as mine:
         if not mine or busy(ops, pane, pid):
@@ -633,15 +635,50 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None):
             if ops.show(pane, '#{pane_current_command}') in SHELLS:
                 break
             ops.sleep(1)
-        typed = ops.show(pane, '#{pane_current_command}') in SHELLS
-        if typed:
-            ops.tmux('send-keys', '-t', pane, '-l', resume_line(sid))
+        shown = None
+        if ops.show(pane, '#{pane_current_command}') in SHELLS:
+            shown = show_hint(ops, pane, sid)
     _event('park', pr=int(pr) if str(pr).isdigit() else None, repo=repo or None, actor=window,
            notes=[f"session {sid}; {why}".strip('; ')])
     from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
     p6merge.request_pull(f"{window} parked")
     return True, (f"{pane} ({window}) parked: session {sid} recorded; "
-                  + (f"'{resume_line(sid)}' typed at the bash prompt" if typed else 'no bash prompt to type into'))
+                  + (shown or 'no bash prompt to print the resume hint at'))
+
+
+def hint_command(sid):
+    """The command that prints the resume hint (tangentswarm #244). The leading space keeps it
+    out of a bash history that ignores space-led lines. Its output, not unsent input, holds
+    'claude --resume <sid>', so the input line is empty again once it ran."""
+    return f" echo '# parked; to resume: {resume_line(sid)}'"
+
+
+def _input_empty(line):
+    """True when the cursor line is a bare bash prompt (capture-pane trims its last blank)."""
+    return line.rstrip().endswith(tuple(t.rstrip() for t in PROMPT_TAILS))
+
+
+def show_hint(ops, pane, sid, wait=HINT_WAIT):
+    """Print the resume hint in the pane's bash, and leave its input line empty (tangentswarm
+    #244: an unsent 'claude --resume' line made swarm-resume refuse the window). Types
+    hint_command only at a bare prompt, presses Enter only when the line reads back as exactly
+    that prompt plus the command, and else takes back only the keys it typed. Returns the note."""
+    before = ops.cursor_line(pane)
+    if not _input_empty(before):
+        return f"resume hint not printed: the input line is not empty ({before.strip()[-40:]!r})"
+    cmd = hint_command(sid)
+    ops.tmux('send-keys', '-t', pane, '-l', cmd)
+    end = ops.now() + wait
+    while True:
+        line = ops.cursor_line(pane).rstrip()
+        if line.endswith(cmd.strip()) and line[:-len(cmd.strip())].rstrip() == before.rstrip():
+            ops.tmux('send-keys', '-t', pane, 'Enter')
+            return f"'{resume_line(sid)}' printed at the bash prompt"
+        if ops.now() >= end:
+            break
+        ops.sleep(0.2)
+    ops.tmux('send-keys', '-t', pane, '-N', str(len(cmd)), 'BSpace')  # only the keys we typed
+    return f"resume hint not printed: the typed command did not read back ({line[-40:]!r})"
 
 
 # -- wake ------------------------------------------------------------------------------------
