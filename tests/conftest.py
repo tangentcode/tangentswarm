@@ -38,6 +38,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     for var in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
         monkeypatch.delenv(var, raising=False)
+    from tangentswarm import p6cap  # the host sets SWARM_P6_LIVE_TARGET (10 on tcode since 2026-12-07); tests assume 4
+    monkeypatch.setattr(p6cap, 'LIVE_TARGET', 4)
     from tangentswarm import worktrees
     monkeypatch.setattr(worktrees, '_watch_startup',
                         lambda pane, agent, wait=None: {'state': 'unwatched', 'blocked': None})
