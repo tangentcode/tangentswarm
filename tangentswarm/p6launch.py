@@ -107,7 +107,17 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
         "Rules: no deploys or restarts, and never kill a process you did not start. Do not edit the live "
         "services or ~/bin. Card moves are done from outside. Do not ask questions in the pane. Ask "
         "questions only through the swarm MCP needs_input tool. Write plain, short sentences.\n"
+        + matrix_part(repo, title, spec)
         + spec_section(spec))
+
+
+def matrix_part(repo, title, spec):
+    """The state-matrix section for a tangentswarm issue that touches the board flow
+    (tangentswarm #243), else ''. The board-flow files are only in tangentswarm."""
+    from . import statematrix
+    if repo != statematrix.REPO or not statematrix.touches_board_flow(f"{title}\n{spec}"):
+        return ''
+    return statematrix.matrix_section()
 
 
 def spec_section(spec):

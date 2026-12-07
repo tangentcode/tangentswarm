@@ -675,3 +675,19 @@ def test_the_brief_goes_through_the_queue_and_execute(tmp_path):
     L.execute({'repo': TS, 'issue': 98, 'title': TITLE, 'brief': '/b.md'}, launcher=make)
     L.execute({'repo': TS, 'issue': 98, 'title': TITLE}, launcher=make)
     assert seen == [{'brief': '/b.md'}, {}]
+
+
+# -- tangentswarm #243: a board-flow issue gets the state-matrix section in its brief ----------
+
+def test_a_board_flow_issue_gets_the_state_matrix_in_its_brief(tmp_path):
+    w = World(tmp_path)
+    w.body = 'With Final Review full, fill.py requests two pulls.'
+    w.launcher().run()
+    text = (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').read_text()
+    assert '## State matrix (board-flow change)' in text and 'tests/test_*matrix*.py' in text
+
+
+def test_an_issue_off_the_board_flow_gets_no_state_matrix(tmp_path):
+    w = World(tmp_path)
+    w.launcher().run()
+    assert '## State matrix' not in (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').read_text()

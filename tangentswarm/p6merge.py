@@ -18,8 +18,11 @@ Verify, all on the exact reported head (problems() lists every check that fails)
   - no unresolved review thread; an outdated thread counts too, unless the worker replied
   - every required CI check on the head is green
   - GitHub says the PR is MERGEABLE (UNKNOWN is read again a few times, then fails)
+  - a tangentswarm PR that changes a board-flow file (fill.py, promoted.py, ...) also changes a
+    state-matrix test, tests/test_*matrix*.py (statematrix, tangentswarm #243)
 A read that may be cut off fails closed: more than 100 review threads or CI checks is a
-reason, and a Codex summary or worker reply that is not in the read is not clean.
+reason (so are more than 100 changed files with no matrix test among them), and a Codex
+summary or worker reply that is not in the read is not clean.
 A PR that is already MERGED at the head into main gets the cleanup with no merge; one
 merged into another base is a reason.
 
@@ -67,6 +70,7 @@ MERGE_READY_RE = re.compile(r'^\s*MERGE-READY\s+([0-9a-f]{40})\b')
 CI_OK = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 
 FIELDS = """number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable
+ files(first:100){totalCount nodes{path}}
  closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
  comments(last:60){nodes{author{login} body createdAt}}
  reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
@@ -166,8 +170,21 @@ def ci_problem(pr, head):
     return None
 
 
-def problems(pr, head, base='main'):
-    """Every reason PR pr may not merge at head; [] when it may. base: the board's base branch."""
+def matrix_problem(pr, repo):
+    """Why a tangentswarm PR fails the state-matrix rule (tangentswarm #243), or None: it
+    changes a board-flow file and no tests/test_*matrix*.py file. A files list that is cut off
+    fails closed unless a matrix test is in it."""
+    from . import statematrix
+    if repo != statematrix.REPO:
+        return None
+    files = pr.get('files') or {}
+    paths = [(f or {}).get('path') or '' for f in files.get('nodes') or []]
+    total = files.get('totalCount')
+    return statematrix.missing_matrix_test(paths, complete=total is None or total <= len(paths))
+
+
+def problems(pr, head, base='main', repo=None):
+    """Every reason PR pr of repo may not merge at head; [] when it may. base: the board's base branch."""
     if not pr:
         return ['the PR could not be read']
     out = []
@@ -190,6 +207,9 @@ def problems(pr, head, base='main'):
     if threads:
         out.append(f"{len(threads)} unresolved review thread(s)")
     why = ci_problem(pr, head)
+    if why:
+        out.append(why)
+    why = matrix_problem(pr, repo)
     if why:
         out.append(why)
     m = pr.get('mergeable')
@@ -285,7 +305,7 @@ class P6Merge:
                 break
             if i + 1 < MERGEABLE_TRIES:
                 self.sleep(MERGEABLE_WAIT)
-        return pr, problems(pr, self.head, self.base())
+        return pr, problems(pr, self.head, self.base(), self.repo)
 
     def confirm_merged(self):
         """None when GitHub shows the PR MERGED at the head (read again a few times), else why
