@@ -44,6 +44,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -95,11 +96,36 @@ def load_state(path=None):
 
 
 def save_state(d, path=None):
+    """Write the state file whole (atomic replace). A caller that changes what it read uses
+    update_state, so no other writer's change is lost."""
     path = Path(path or STATE)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix('.tmp')
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")  # one per writer
     tmp.write_text(json.dumps(d, indent=1, sort_keys=True) + '\n')
     tmp.replace(path)
+
+
+@contextlib.contextmanager
+def state_lock(path=None):
+    """Codex on PR #229: every read-modify-write of the pre-staging state (the smoke results,
+    the last run, the pending mark) holds this lock, in every process. Short; it blocks."""
+    lock = Path(path or STATE)
+    lock = lock.with_name(lock.name + '.lock')
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def update_state(change, path=None):
+    """Read the state, change(d) it in place and write it, under state_lock."""
+    with state_lock(path):
+        d = load_state(path)
+        change(d)
+        save_state(d, path)
 
 
 def smoked(tree, path=None, now=None):
@@ -112,11 +138,11 @@ def smoked(tree, path=None, now=None):
 
 
 def keep_smoke(tree, ok, why, now=None, path=None):
-    d = load_state(path)
-    s = d.get('smoked') or {}
-    s[tree] = dict(ok=bool(ok), why=why or '', at=time.time() if now is None else now)
-    d['smoked'] = dict(sorted(s.items(), key=lambda kv: kv[1].get('at', 0))[-KEEP:])
-    save_state(d, path)
+    def change(d):
+        s = d.get('smoked') or {}
+        s[tree] = dict(ok=bool(ok), why=why or '', at=time.time() if now is None else now)
+        d['smoked'] = dict(sorted(s.items(), key=lambda kv: kv[1].get('at', 0))[-KEEP:])
+    update_state(change, path)
 
 
 # ---------------------------------------------------------------------------
@@ -290,7 +316,10 @@ class Smoke:
             load = self.load()
             if load > MAX_LOAD:  # not a result: nothing is kept, the next run tries again
                 return None, f"tcode load {load:.1f} is over {MAX_LOAD:g}: no build now"
-            why = self.checkout(scratch, sha) or self.build_and_check()
+            try:
+                why = self.checkout(scratch, sha) or self.build_and_check()
+            except Deferred as e:  # not a result: nothing is kept, the run is put off
+                return None, str(e)
             keep_smoke(tree, why is None, why, path=self.state)
         return why is None, why or 'passed'
 
@@ -363,25 +392,35 @@ def smoke_lock(wait, path=None, sleep=None, clock=None):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+class Deferred(Exception):
+    """The smoke test cannot run now (a lock stays busy): not a result, nothing is kept."""
+
+
 @contextlib.contextmanager
-def host_lock(wait):
-    """The host's one-vite-build-at-a-time lock (ptw-staging-deploy takes it too), when this
-    user can open it; else no lock."""
+def host_lock(wait, path=None, sleep=None, clock=None):
+    """The host's one-vite-build-at-a-time lock (ptw-staging-deploy and redeploy.sh take it),
+    held exclusive for the build. No lock file at all: no host deploy here, no lock. Codex on
+    PR #229: a lock file this user cannot open, or one still busy after wait s, raises
+    Deferred: the build never runs beside another one."""
+    sleep, clock = sleep or time.sleep, clock or time.monotonic
+    path = path or HOST_LOCK
     try:
-        f = open(HOST_LOCK)
-    except OSError:
+        f = open(path)
+    except FileNotFoundError:
         yield
         return
+    except OSError as e:
+        raise Deferred(f"cannot open the host build lock {path}: {e.strerror}")
     with f:
-        end = time.monotonic() + wait
+        end = clock() + wait
         while True:
             try:
-                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)  # a reader lock never blocks the root writer's wait forever
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
-                if time.monotonic() >= end:
-                    break
-                time.sleep(5)
+                if clock() >= end:
+                    raise Deferred(f"the host build lock {path} is still busy after {wait}s (another deploy builds)")
+                sleep(5)
         try:
             yield
         finally:
@@ -629,9 +668,7 @@ def _one_run(dry_run, out):
     for line in f.did + f.notes:
         out(line)
     if not dry_run:
-        d = load_state()
-        d['last'] = dict(last, at=time.time())
-        save_state(d)
+        update_state(lambda d: d.update(last=dict(last, at=time.time())))
     out(f"result: {last['result']}" + (f" ({last['why']})" if last.get('why') else ''))
     return 0 if last['result'] in ('deployed', 'dry-run', 'waiting') else 1
 
@@ -663,12 +700,14 @@ def mark_pending(delay=0, now=None):
     """Keep a run request, due after delay s. An earlier due time already kept stays (a
     request for now is never put off by a deferred one)."""
     due = (time.time() if now is None else now) + delay
-    old = pending_at()
-    if old is not None and old <= due:
-        return
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError), state_lock():  # Codex on PR #229: read and write as one step
+        old = pending_at()
+        if old is not None and old <= due:
+            return
         PENDING.parent.mkdir(parents=True, exist_ok=True)
-        PENDING.write_text(f"{due!r}\n")  # exact: a rounded-up time is not due yet
+        tmp = PENDING.with_name(f"{PENDING.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(f"{due!r}\n")  # exact: a rounded-up time is not due yet
+        tmp.replace(PENDING)  # a reader never sees a half-written time
 
 
 def pending_at():

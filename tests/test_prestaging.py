@@ -719,3 +719,97 @@ def test_kept_results_do_not_use_the_build_budget_so_a_put_off_search_goes_on(wo
         assert ps.deferred and len(seen) < 2 or seen[-1] > seen[-2]  # real progress each run
     assert last['result'] == 'deployed' and failed == [11] and len(seen) == 3
     assert 'q0.txt' not in files(w, remote(origin, 'work')) and 'q7.txt' in files(w, remote(origin, 'work'))
+
+
+# --- Codex on PR #229, round 5 ------------------------------------------------------------
+
+def test_a_busy_host_lock_puts_the_build_off_and_never_builds_beside_it(tmp_path, monkeypatch):
+    """Another deploy holds the host build lock past the wait: no build runs, the result is
+    'not now' (None) and nothing is kept, so the run is put off and tried again."""
+    import fcntl
+    lock = tmp_path / 'host.lock'
+    lock.write_text('')
+    monkeypatch.setattr(prestaging, 'HOST_LOCK', str(lock))
+    monkeypatch.setattr(prestaging, 'BUILD_TIMEOUT', 0)
+    sm, calls = smoke_with(tmp_path)
+    with open(lock) as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        ok, why = sm(None, 'sha', 'treeH')
+    assert ok is None and 'still busy' in why and calls['build'] == 0
+    assert prestaging.smoked('treeH') is None
+
+
+def test_the_host_lock_is_held_exclusive_during_the_build(tmp_path, monkeypatch):
+    import fcntl
+    lock = tmp_path / 'host.lock'
+    lock.write_text('')
+    with prestaging.host_lock(0, path=str(lock)):
+        with open(lock) as other:  # another reader cannot share it while we build
+            with pytest.raises(OSError):
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    assert not (tmp_path / 'none.lock').exists()
+    with prestaging.host_lock(0, path=str(tmp_path / 'none.lock')):  # no lock file: no host deploy here
+        pass
+
+
+def test_a_host_lock_that_cannot_be_opened_puts_the_build_off(tmp_path):
+    lock = tmp_path / 'host.lock'
+    lock.write_text('')
+    lock.chmod(0)
+    try:
+        if os_can_read(lock):
+            pytest.skip('running as a user that can read any file')
+        with pytest.raises(prestaging.Deferred):
+            with prestaging.host_lock(0, path=str(lock)):
+                pytest.fail('no build without the lock')
+    finally:
+        lock.chmod(0o644)
+
+
+def os_can_read(path):
+    try:
+        open(path).close()
+        return True
+    except OSError:
+        return False
+
+
+def test_concurrent_state_writers_lose_nothing():
+    """The smoke results (Flow.push_work's smoke test) and the last run (_one_run) are written
+    by different processes and threads at the same time: every write is kept, and no writer
+    fails on a shared temp file."""
+    import threading
+    errors = []
+
+    def smokes(i):
+        try:
+            for j in range(15):
+                prestaging.keep_smoke(f"t{i}-{j}", True, None)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    def lasts():
+        try:
+            for j in range(15):
+                prestaging.update_state(lambda d: d.update(last={'n': j}))
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+    ts = [threading.Thread(target=smokes, args=(i,)) for i in range(3)] + [threading.Thread(target=lasts)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert errors == []
+    d = prestaging.load_state()
+    assert len(d['smoked']) == 45 and d['last'] == {'n': 14}
+    assert not list(prestaging.STATE.parent.glob('*.tmp'))
+
+
+def test_concurrent_pending_marks_keep_the_earliest_time():
+    import threading
+    ts = [threading.Thread(target=prestaging.mark_pending, args=(d,), kwargs={'now': 1000}) for d in (300, 0, 120, 60)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert prestaging.pending_at() == 1000
