@@ -323,6 +323,21 @@ def brief_pending(pr, pane, unit, brief, branch='', issue=None, path=None, now=N
             rec['issue'] = issue
 
 
+def claude_runs(d, n, pane):
+    """tangentswarm #151 (platform #567): a resume (or a feedback to a running Claude) gave PR n
+    a Claude in pane. Its unstarted record must not start another worker (swarm-start-scoped
+    refuses: one Claude per worktree, and the retry ran forever). A record with a brief keeps
+    it for this pane only (brief_pane: the start retry sends the brief line); one with no brief
+    goes. d: the slots state inside update()."""
+    rec = d['unstarted'].get(str(n))
+    if rec is None or rec.get('cloud'):
+        return
+    if rec.get('brief'):
+        rec.update(brief_pane=pane, unit=None, setup='done')
+    else:
+        d['unstarted'].pop(str(n), None)
+
+
 def unstarted_done(pr, path=None):
     with update(path) as d:
         d['unstarted'].pop(str(pr), None)
@@ -803,6 +818,36 @@ def queue_revive(n, text, why='', path=None, now=None, branch=None, relay=None):
         st['queued'][str(n)] = rec
 
 
+CONFLICT_RELAY = re.compile(r'relay-\d+-(premerge|merge-main|mergemain|conflict)(-\d+)?\.md$')
+
+
+def conflict_relay(relay):
+    """'premerge' (resolve on the -vN branch only), 'main' (merge main into the PR branch), or
+    None: the kind of a conflict relay file (flow.vn_worker, Flow.fail, mainmerge, the Auto
+    Review rework)."""
+    m = CONFLICT_RELAY.search(Path(str(relay or '')).name)
+    return None if not m else 'premerge' if m.group(1) == 'premerge' else 'main'
+
+
+def one_conflict_relay(n, relay, path=None):
+    """tangentswarm #151 item 3 (platform #567): one relay per conflict. A PR's worker resolves
+    a conflict either on -vN (premerge, a Ready PR) or by merging main into its branch (an In
+    Progress PR), never both. When relay (the one being sent) is a conflict relay, a waiting
+    relay of the other kind (an unstarted record's brief, a queued revive's relay) is dropped.
+    Returns the dropped relay paths."""
+    kind = conflict_relay(relay)
+    if kind is None:
+        return []
+    n, dropped = int(str(n).lstrip('#')), []
+    with update(path) as st:  # saved only when a record went
+        for table, k in (('unstarted', 'brief'), ('queued', 'relay')):
+            rec = st[table].get(str(n))
+            if rec and conflict_relay(rec.get(k)) not in (None, kind):
+                st[table].pop(str(n))
+                dropped.append(str(rec[k]))
+    return dropped
+
+
 def start_later(n, branch, brief, path=None):
     """Record a worker start for PR n with brief (a relay file) as its brief: the cascade's
     start retry starts it when capacity frees (tangentswarm #101). The relay goes with the
@@ -950,6 +995,7 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                                            head=head, started=et_now(), feedback=text[:200],
                                            reason=revive_reason(text))
                 d['parked'].pop(str(n), None)
+                claude_runs(d, n, pane)
 
         with sp.flocked(sp.resume_lock(window), blocking=False) as got:
             if not got:

@@ -1314,11 +1314,18 @@ class Flow:
         token = rec.get('vbranch') + (f"@{rec['bad_tip']}" if rec.get('bad_tip') else '')
         if rec.get('relayed') == token:
             return True
+        if p.get('col') and p['col'] != board.READY:  # tangentswarm #151: -vN is for a Ready PR only
+            self.note(f"#{n} is in {p['col']}, not Ready: no pre-merge relay for {rec['vbranch']}")
+            return False
         text = vn_text(n, p.get('branch') or '', rec)
         if self.dry:
             self.change(f"#{n} would give its worker the pre-merge conflict on {rec['vbranch']}")
             return False
         relay_path = RELAY_DIR / f"relay-{n}-premerge.md"
+        from . import slots
+        dropped = slots.one_conflict_relay(n, relay_path)  # tangentswarm #151: never both relays
+        if dropped:
+            self.note(f"#{n}: {Path(relay_path).name} replaces the waiting relay {', '.join(dropped)}")
         try:
             relay_path.write_text(text + '\n')
         except OSError:
@@ -1654,6 +1661,9 @@ class Flow:
         waiting is False when its Claude has the relay now."""
         from . import slots
         n = p['number']
+        dropped = slots.one_conflict_relay(n, relay_path)  # tangentswarm #151: never both relays
+        if dropped:
+            self.note(f"#{n}: {Path(relay_path).name} replaces the waiting relay {', '.join(dropped)}")
         rc, said = self.give_worker(n, text, queue=True)
         if rc == 0:
             return False, said

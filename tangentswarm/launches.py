@@ -168,11 +168,22 @@ def clean_env(env=None):
     return env
 
 
+def worktree_of(branch):
+    """The worktree path that swarm-start-scoped uses for branch."""
+    return HOME / 'ver' / ('platform.' + branch.replace('/', '-'))
+
+
+def claude_live(branch, refuse=None):
+    """The refusal text when a Claude already runs in the worktree of branch, else None
+    (tangentswarm #151: a start there is refused, so it must not be retried)."""
+    from . import workerprocs
+    return (refuse or workerprocs.refuse_second_claude)(worktree_of(branch))
+
+
 def start_scoped(branch, window=None, refuse=None):
     """Run swarm-start-scoped. Returns (rc, json dict or {'refused': text}). A worktree that
     already has a live Claude is refused before anything runs (tangentswarm #40 item 8)."""
-    from . import workerprocs
-    why = (refuse or workerprocs.refuse_second_claude)(HOME / 'ver' / ('platform.' + branch.replace('/', '-')))
+    why = claude_live(branch, refuse)
     if why:
         return 1, {'refused': why}
     r = subprocess.run([str(BIN / 'swarm-start-scoped'), branch, *([window] if window else [])],
@@ -200,6 +211,14 @@ def send_brief(pane, unit, path):
     if not ok:
         raise RuntimeError(why)
     host.tell(pane, brief_line(path))
+
+
+def tell_brief(pane, path):
+    """Send the brief line to a Claude that the swarm did not start in this launch (no scope
+    unit to wait on; tangentswarm #151). tell_agent waits for its empty prompt and raises when
+    it is busy, so the start retry sends it later."""
+    from .agents import tell_agent
+    tell_agent(pane, brief_line(path))
 
 
 def launch(branch, window=None, pr=None, brief=None, start=start_scoped, send=send_brief):
