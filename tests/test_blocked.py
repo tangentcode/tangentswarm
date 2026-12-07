@@ -420,3 +420,23 @@ def test_a_kept_wake_of_a_closed_item_is_dropped():
     B.keep_wake(PTW, 748, [(TS, 203)], 'h', 'blocked-lift:x#1:C1')
     w = Waker()
     assert 'dropped' in B.retry_wakes(gql=h.gql, wake=w)[0] and w.calls == []
+
+
+@pytest.mark.parametrize('case', ['send', 'closed', 'new-hold'])
+def test_a_dry_sweep_neither_sends_nor_drops_a_kept_wake(case):
+    """Codex on PR #302: every path of retry_wakes only reports in a dry run."""
+    h = Hub().add(TS, 9)
+    if case == 'send':
+        h.add(PTW, 748)
+    elif case == 'closed':
+        h.add(PTW, 748, state='CLOSED')
+    else:
+        h.add(PTW, 748, labels=['blocked'], comments=[held(f'{TS}#9')])
+    B.keep_wake(PTW, 748, [(TS, 203)], 'h', f'blocked-lift:{PTW}#748:old')
+    w = Waker()
+    rs = B.sweep(gql=h.gql, sh=h.sh, repos=[PTW, TS], wake=w, dry=True, out=lambda line: None)
+    notes = B.retry_wakes(gql=h.gql, wake=w, dry=True)
+    assert w.calls == [] and h.calls == [] and len(list(B.wake_dir().glob('*.json'))) == 1
+    assert 'would be' in notes[0] and all(r['state'] != 'lifted' or 'would' in r['why'] for r in rs)
+    B.retry_wakes(gql=h.gql, wake=w)  # the real run still acts
+    assert len(w.calls) == (1 if case == 'send' else 0) and not list(B.wake_dir().glob('*.json'))

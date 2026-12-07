@@ -311,10 +311,11 @@ def send_wake(key, wake=None):
     return note
 
 
-def retry_wakes(gql=None, wake=None):
+def retry_wakes(gql=None, wake=None, dry=False):
     """Send each kept wake again (the sweep runs this first). A wake whose item has the label
     again (the removal failed, or a new hold) stays kept: check() finishes or drops it. A
-    closed item's wake is dropped. Returns the notes."""
+    closed item's wake is dropped. dry: only say what it would do; nothing is sent or dropped
+    (Codex on PR #302). Returns the notes."""
     import json
     d, out = wake_dir(), []
     for path in sorted(d.glob('*.json')) if d.is_dir() else []:
@@ -326,14 +327,17 @@ def retry_wakes(gql=None, wake=None):
             continue
         try:
             item = read_item(gql or _gql(), repo, n)
+            would = 'would be ' if dry else ''
             if not item or item.get('state') != 'OPEN':
-                drop_wake(key)
-                out.append(f"{repo}#{n}: closed; its kept wake is dropped")
+                if not dry:
+                    drop_wake(key)
+                out.append(f"{repo}#{n}: closed; its kept wake {would or 'is '}dropped")
             elif not is_blocked(_names(item)):
-                out.append(f"{repo}#{n}: kept wake: {send_wake(key, wake)}")
+                out.append(f"{repo}#{n}: kept wake: " + ('would be sent' if dry else send_wake(key, wake)))
             elif _current(item)[0] != key.rsplit(':', 1)[-1]:  # a new hold: that one gets its own wake
-                drop_wake(key)
-                out.append(f"{repo}#{n}: held again by a new hold; the old kept wake is dropped")
+                if not dry:
+                    drop_wake(key)
+                out.append(f"{repo}#{n}: held again by a new hold; the old kept wake {would or 'is '}dropped")
         except Exception as e:
             out.append(f"{repo}#{n}: kept wake failed: {type(e).__name__}: {str(e)[:120]}")
     return out
@@ -376,7 +380,7 @@ def sweep(gql=None, sh=None, repos=None, blocker=None, wake=None, dry=False, out
     repos = list(repos if repos is not None else board.all_repos())
     want = parse_ref(blocker) if blocker else None
     results = []
-    for line in retry_wakes(gql=gql, wake=wake):  # Codex on PR #302: a wake lost after a removal
+    for line in retry_wakes(gql=gql, wake=wake, dry=dry):  # Codex on PR #302: a wake lost after a removal
         if out:
             out(line)
     if not repos:
