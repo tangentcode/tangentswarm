@@ -1482,6 +1482,12 @@ It needs a platform checkout for GameSketchLib and the VFS at build and test tim
 `dist/swarm`, and `swarm-page publish --docroot DIR` copies the build to the docroot and
 writes `.deploy-sha`. See [docs/swarm-page.md](docs/swarm-page.md).
 
+A usage strip above the board shows one tile per AI account (plan, used/limit bar, reset time
+in ET, fetch age). It reads `GET /api/usage` and its button calls `POST /api/usage/refresh`
+(#232); the button stays off until the next real refresh is allowed. A row with an error or
+no numbers shows "unknown" and the reason. Data older than 30 minutes is marked stale. Until
+`/api/usage` answers, the strip shows labelled demo data (#248).
+
 ## swarm-api: the Swarm status API (tangentswarm #24)
 
 `swarm-api` is a loopback HTTP service (default `127.0.0.1:8779`) for the swarm

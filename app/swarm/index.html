@@ -6,7 +6,9 @@
   <title>Swarm</title>
   <style>
     html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; font-family:system-ui, sans-serif }
-    gs-tool-app { position:absolute; inset:0 }
+    body { display:flex; flex-direction:column }
+    swarm-usage-strip { flex:none; max-height:40vh; overflow:auto }
+    gs-tool-app { display:block; position:relative; flex:1 1 auto; min-height:0 }
   </style>
 </head>
 <body>
