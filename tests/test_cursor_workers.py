@@ -714,6 +714,16 @@ def test_a_failed_head_read_is_retried_not_handed_off():
         CW.branch_head('fix-it', sh=lambda argv: '')
 
 
+def test_the_cloud_fallback_brief_names_the_stacked_base(tmp_path):
+    """Codex on PR #296 (tangentswarm #164): with no brief file, the cloud brief is built from the
+    unstarted record, which names the branch the PR builds on."""
+    slots.unstarted_add(601, branch='fix-it', cloud=True, on=[600, 'avo-parser'])
+    c = Fake()
+    CW.start(601, 'fix-it', 412, None, client=c, sh=labels_sh([]), now=5.0)
+    _, prompt, _ = c.calls[0]
+    assert 'cut from origin/avo-parser' in prompt and '(base avo-parser,' in prompt
+
+
 def test_a_failed_head_read_at_start_launches_no_agent(tmp_path):
     slots.unstarted_add(601, branch='fix-it', cloud=True)
     c = Fake()

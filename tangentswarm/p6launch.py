@@ -9,6 +9,10 @@ each in its own process, outside swarm-workers.slice, and runs these steps:
   1. branch <slug> (launcher.slug of the title; <slug>-<N> when another PR has that name)
      from origin/<base> (the board's base, default main), with one empty "Start work on <repo name> #N" commit, pushed
   2. a draft PR (base <base>, body "Fixes #N")
+     tangentswarm #164: an issue body with a line "Builds on #X", where #X is an open PR of the
+     same repo, gets its branch from origin/<X's branch> and a draft PR that targets that
+     branch, with "Builds on #X" and a compare link in its body (stacked.py). So the PR shows
+     only its own commits and files.
   3. the PR card on Project 6 in In Progress; the issue card Backlog -> Active
   4. the brief file BRIEF_DIR/<code>-<PR>-<slug>.md
   5. the worktree ~/ver/<repo name>.<slug> (worktrees.ensure_worktree)
@@ -44,7 +48,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import board, p6cap, workeragent
+from . import board, p6cap, stacked, workeragent
 
 # tangentswarm #220: the repos, window codes, checks and base branches come from each board's
 # [[boards]] entry in config.toml (board.Board). Any board that runs the swarm flow
@@ -89,15 +93,19 @@ def brief_dir():
 SPEC_MAX = 20000  # characters of the issue text kept in the brief
 
 
-def brief_text(repo, n, title, branch, pr, wt, spec='', b=None):
+def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
+    """on: (PR, branch) that the PR builds on (tangentswarm #164), or None."""
     from .gatechecks import AFTER_REPORT_RULE
     name = repo.split('/')[1]
     b = b or board.for_repo(repo) or board.DEFAULT
-    base = b.base_for(repo)
+    base = on[1] if on else b.base_for(repo)
+    built = (f"This PR builds on #{on[0]}: its base is {on[1]}, so it shows only its own commits. "
+             f"Keep it on {on[1]}; when #{on[0]} merges, rebase on {b.base_for(repo)}.\n\n") if on else ''
     return (
         f"# {name} PR #{pr} / {name} issue #{n}: {title}\n\n"
         f"You are in {wt} on branch {branch}. The draft PR is #{pr} "
         f"(https://github.com/{repo}/pull/{pr}). You own it.\n\n"
+        + built +
         f"1. Read the spec: gh issue view {n} --repo {repo} --comments. Implement exactly what it asks, "
         f"with tests for each rule and no network in tests. First check whether {base} already does it; "
         "if so, report that with evidence through needs_input and stop. Other workers build other "
@@ -243,6 +251,7 @@ class P6Launcher:
         self.held_at = held_at    # when the launch was first held (its place in the held queue)
         self._cap, self._slot, self._hold = cap, slot, hold  # tangentswarm #285: the worker cap
         self.pick = None  # the issue's pick fields (pick_fields), read at launch: its place in the held queue
+        self.on = None  # (PR, branch) the issue builds on (tangentswarm #164), read at launch
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, **v):
@@ -406,12 +415,37 @@ class P6Launcher:
         raise RuntimeError(f"{self.repo}#{self.n} already has open PR #{pr} on {branch or 'an unknown branch'}, "
                            "which this launcher cannot reuse: no second PR or worker is started")
 
+    def builds_on(self):
+        """(PR, branch) when the issue body says "Builds on #X" and #X is an open PR of this
+        repo, else None (tangentswarm #164). Read right before the branch is made."""
+        x = stacked.builds_on(self.spec, self.repo)
+        if not x:
+            return None
+
+        def read(path):
+            out = self.sh(['gh', 'api', path], check=False)
+            try:
+                return json.loads(out) if (out or '').strip() else None
+            except ValueError:
+                return None
+        ref = stacked.parent_branch(read, self.repo, x)
+        if not ref:
+            self.note(f"the issue builds on #{x}, but it is not an open PR of {self.repo}: "
+                      f"the PR targets {self.board.base_for(self.repo)}")
+            return None
+        self.note(f"builds on #{x}: branch and PR on {ref}")
+        return x, ref
+
+    def base(self):
+        return self.on[1] if self.on else self.board.base_for(self.repo)
+
     def branch(self, branch):
-        """Push one empty start commit on origin/main, unless the branch exists (pick_branch
-        has checked that it is this issue's own)."""
+        """Push one empty start commit on origin/<base>, unless the branch exists (pick_branch
+        has checked that it is this issue's own). The base is the branch of the PR the issue
+        builds on, if any (tangentswarm #164)."""
         if self.git('ls-remote', 'origin', f'refs/heads/{branch}', check=False):
             return self.note(f"branch {branch} exists")
-        base = self.board.base_for(self.repo)
+        base = self.base()
         self.git('fetch', '-q', 'origin', base)
         sha = self.git('commit-tree', f'origin/{base}^{{tree}}', '-p', f'origin/{base}', '-m', self.start_message())
         self.git('push', '-q', 'origin', f'{sha}:refs/heads/{branch}')
@@ -424,9 +458,11 @@ class P6Launcher:
                 raise RuntimeError(f"the open PR #{pr} of {branch} does not close {self.repo}#{self.n}")
             self.note(f"draft PR #{pr} exists")
             return pr
-        url = self.sh(['gh', 'pr', 'create', '-R', self.repo, '--draft', '--base', self.board.base_for(self.repo),
-                       '--head', branch,
-                       '--title', self.title, '--body', f'Fixes #{self.n}\n\nWorker agent: {self.agent}'])
+        body = f'Fixes #{self.n}\n\nWorker agent: {self.agent}'
+        if self.on:
+            body += '\n\n' + stacked.body_note(self.repo, self.on[0], self.on[1], branch)
+        url = self.sh(['gh', 'pr', 'create', '-R', self.repo, '--draft', '--base', self.base(),
+                       '--head', branch, '--title', self.title, '--body', body])
         m = re.search(r'/pull/(\d+)', url or '')
         if not m:
             raise RuntimeError(f"gh pr create gave no PR URL: {(url or '')[:200]}")
@@ -494,7 +530,7 @@ class P6Launcher:
             return path
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(brief_text(self.repo, self.n, self.title, branch, pr, self.worktree_path(branch),
-                                   spec=self.spec, b=self.board))
+                                   spec=self.spec, b=self.board, on=self.on))
         self.note(f"wrote brief {path}")
         return path
 
@@ -576,6 +612,7 @@ class P6Launcher:
 
     def make(self, node):
         branch = self.existing_branch(node) or self.pick_branch()
+        self.on = self.builds_on()
         self.branch(branch)
         pr = self.draft_pr(branch)
         self.agent_label(pr)

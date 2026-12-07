@@ -44,7 +44,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, codexsummary, gatelock, gqlmeter, proc
+from . import board, codexsummary, gatelock, gqlmeter, proc, stacked
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
 REPO = 'tangentcode/platform'
@@ -73,7 +73,8 @@ CODEX_FIELDS = """number state isDraft headRefOid headRefName baseRefName mergea
  comments(last:40){nodes{author{login} body createdAt}}
  commits(last:1){nodes{commit{committedDate}}}
  reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
- reviewThreads(last:60){nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}}"""
+ reviewThreads(last:60){nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}}
+ """ + stacked.FIELDS
 
 
 def _codex(node):
@@ -272,6 +273,8 @@ def minbot_check(d, head, repo=None, runs=None, wf_runs=None):
       draft     the PR is not a draft
       question  no open question for Michal on the PR or its linked issue
       conflict  GitHub does not say it conflicts with main
+      stacked   the PR is not stacked on unmerged work: it does not have many times more
+                commits against its base than its own (tangentswarm #164, stacked.problem)
       threads   no open, not outdated Codex thread on the head
       codex     Codex is clean on the head
       ci        every check run on the head is completed and green
@@ -289,6 +292,10 @@ def minbot_check(d, head, repo=None, runs=None, wf_runs=None):
         return 'question', q
     if d.get('mergeable') == 'CONFLICTING':
         return 'conflict', 'conflicts with main (GitHub mergeable)'
+    b = board.for_repo(repo) if repo else None
+    why = stacked.problem(d, base=b.base_for(repo) if b else 'main')
+    if why:
+        return 'stacked', why
     threads = head_threads(d)
     if threads:
         return 'threads', f"has {len(threads)} open Codex thread(s) on {head[:8]}"
@@ -486,7 +493,7 @@ class Advance:
         for p in minbot_order(ar, board.active_fast_track()):
             n, d = p['number'], details.get(p['number']) or {}
             fail = minbot_check(d, p['head'])
-            if fail and fail[0] in ('conflict', 'threads'):
+            if fail and fail[0] in ('conflict', 'stacked', 'threads'):
                 back = self.back_to_rework(p, d)
                 if back:
                     skipped.append(f"#{n} {back}")
@@ -613,16 +620,20 @@ class Advance:
         """tangentswarm #102 (methodology #106: platform #528 and #546 sat in Auto Review for
         hours with an open Codex thread on the head, #539 with a conflict with main): an Auto
         Review PR that stays only because of an open, not outdated Codex thread on its head,
-        or because GitHub says it conflicts with main, goes back to rework. Its Claude is
-        revived with the finding text, or with "merge origin/main and resolve the conflicts";
+        or because GitHub says it conflicts with main, or because it is stacked on unmerged work
+        (tangentswarm #164, stacked.problem), goes back to rework. Its Claude is revived with the
+        finding text, "merge origin/main and resolve the conflicts", or stacked.rework_text;
         the card moves to In Progress, and the PR becomes a draft (board.move_card). tangentswarm
         #101 (drop parking): when no Claude can take it now, the feedback waits for a Claude
         (Flow.to_worker: a queued revive, or a worker start with the relay as its brief), and
         the card moves too. One revive per head and reason. Returns the skip note, or None
-        when neither reason holds."""
+        when no reason holds."""
         n, head = p['number'], p.get('head') or ''
+        stack = stacked.problem(d)
         if d.get('mergeable') == 'CONFLICTING':
             kind, why, text = 'conflict', 'conflicts with main (GitHub mergeable)', conflict_rework_text(n, head)
+        elif stack:  # tangentswarm #164: stacked on unmerged work
+            kind, why, text = 'stacked', stack, stacked.rework_text(REPO, n, head, stack)
         else:
             threads = head_threads(d)
             if not threads:

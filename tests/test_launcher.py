@@ -90,6 +90,72 @@ def test_a_rerun_reuses_the_branch_and_the_pr(tmp_path, monkeypatch):
     assert not any('commit-tree' in c or c[:3] == ['gh', 'pr', 'create'] for c in run.calls)
 
 
+class StackedRun(Run):
+    """tangentswarm #164: issue #412's body says "Builds on #600"; PR #600 is `pull`."""
+    def __init__(self, pull, body='Builds on #600', **kw):
+        super().__init__(**kw)
+        self.pull, self.body = pull, body
+
+    def __call__(self, argv, **k):
+        out = None
+        if argv[:3] == ['gh', 'api', f'repos/{L.REPO}/issues/412'] and '.body' in argv:
+            out = self.body
+        elif argv == ['gh', 'api', f'repos/{L.REPO}/pulls/600']:
+            out = json.dumps(self.pull) if self.pull else ''
+        if out is None:
+            return super().__call__(argv, **k)
+        self.calls.append(argv)
+
+        class R:
+            returncode, stdout, stderr = 0, out, ''
+        return R()
+
+
+@pytest.mark.parametrize('pull, base', [
+    ({'state': 'open', 'head': {'ref': 'avo-parser', 'repo': {'full_name': L.REPO}}}, 'avo-parser'),
+    ({'state': 'closed', 'head': {'ref': 'avo-parser', 'repo': {'full_name': L.REPO}}}, 'main'),
+    (None, 'main'),
+])
+def test_an_issue_that_builds_on_an_open_pr_targets_its_branch(tmp_path, monkeypatch, pull, base):
+    """tangentswarm #164 (platform #614: built on work, PR on main, 636 commits shown)."""
+    from tangentswarm import brief
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    run = StackedRun(pull)
+    L.Launcher(g=gate(), run=run, git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 'Board marks')
+    g = ['git', '-C', str(tmp_path)]
+    assert g + ['fetch', '-q', 'origin', base] in run.calls
+    assert g + ['commit-tree', f'origin/{base}^{{tree}}', '-p', f'origin/{base}', '-m', 'Start #412'] in run.calls
+    create, = [c for c in run.calls if c[:3] == ['gh', 'pr', 'create']]
+    assert create[create.index('--base') + 1] == base
+    body = create[create.index('--body') + 1]
+    if base == 'main':
+        assert body == L.prbody.template(412)
+    else:
+        assert body.startswith('Fixes #412\n\nBuilds on #600 (`avo-parser`).')
+        assert f'https://github.com/{L.REPO}/compare/avo-parser...board-marks' in body
+        assert all(h in body for h in L.prbody.HEADINGS)  # the template is kept
+    # Codex on PR #296: the brief names the real base, and the record keeps it for a setup retry
+    text = (tmp_path / 'briefs' / '601.txt').read_text()
+    assert f'cut from origin/{base}' in text and f'(base {base},' in text
+    assert ('builds on' in text) == (base != 'main')
+    assert slots.load()['unstarted']['601'].get('on') == ([600, base] if base != 'main' else None)
+
+
+def test_a_setup_retry_writes_the_stacked_brief(tmp_path, monkeypatch):
+    """Codex on PR #296: retry_starts -> start_existing redoes the setup of a stacked launch;
+    its brief must name the parent's branch, not main."""
+    from tangentswarm import brief
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    slots.unstarted_add(601, branch='board-marks', issue=412, setup='pending', on=[600, 'avo-parser'])
+    lz = L.Launcher(g=gate(), run=Run(), git_dir=tmp_path, launch=lambda *a, **k: ('held', {}))
+    lz.start_existing(601, slots.load()['unstarted']['601'])
+    text = (tmp_path / 'briefs' / '601.txt').read_text()
+    assert 'cut from origin/avo-parser, the branch of PR #600' in text and '(base avo-parser,' in text
+    assert 'When #600 merges, GitHub moves its base to main' in text
+
+
 def test_a_failed_launch_frees_the_issue_for_the_picker(monkeypatch):
     slots.launch_mark([412])
 

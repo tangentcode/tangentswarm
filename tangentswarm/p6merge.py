@@ -21,6 +21,8 @@ Verify, all on the exact reported head (problems() lists every check that fails)
   - a tangentswarm PR that changes a board-flow file (fill.py, promoted.py, ...) also changes a
     state-matrix test, tests/test_*matrix*.py (statematrix.pr_problem, tangentswarm #243; the
     Ready merge path, readymerge, runs the same check)
+  - the PR is not stacked on unmerged work: not many times more commits against main than its
+    own (tangentswarm #164, stacked.problem)
 A read that may be cut off fails closed: more than 100 review threads or CI checks is a
 reason (so are more than 100 changed files with no matrix test among them), and a Codex
 summary or worker reply that is not in the read is not clean.
@@ -62,7 +64,7 @@ import re
 import time
 from pathlib import Path
 
-from . import alerts, board, p6cap, statematrix
+from . import alerts, board, p6cap, stacked, statematrix
 
 # tangentswarm #220: the repos are those of every board that runs the swarm flow
 # (board.flow_repos(), read at call time); a "manager" board's bot merges its own PRs.
@@ -83,7 +85,7 @@ FIELDS = """number state isDraft baseRefName headRefOid headRefName headReposito
   nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid}}}}}
  commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
   ...on CheckRun{name status conclusion isRequired(pullRequestNumber:%d)}
-  ...on StatusContext{context state isRequired(pullRequestNumber:%d)}}}}}}}"""
+  ...on StatusContext{context state isRequired(pullRequestNumber:%d)}}}}}}}""" + ' ' + stacked.FIELDS
 
 CARD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issueOrPullRequest(number:$n){...on PullRequest{projectItems(first:20){nodes{id project{id}}}}
@@ -193,6 +195,9 @@ def problems(pr, head, base='main', repo=None):
     why = codex_problem(pr, head)
     if why:
         out.append(why)
+    why = stacked.problem(pr, base=base)  # tangentswarm #164
+    if why:
+        out.append(f"the PR is {why}")
     if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
         out.append('more than 100 review threads: they cannot all be read')  # Codex on PR #90: no part read
     threads = unresolved_threads(pr)

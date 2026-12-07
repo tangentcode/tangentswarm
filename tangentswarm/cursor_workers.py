@@ -259,7 +259,8 @@ def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=No
         text = open(brief_path).read()
     else:  # tangentswarm #190: the local brief, with the cloud runner lines
         from .launcher import brief_text
-        text = brief_text(issue, f"Issue #{issue}", branch, pr, runner=runners.CLOUD)
+        on = (slots.load(path).get('unstarted', {}).get(str(pr)) or {}).get('on')  # tangentswarm #164
+        text = brief_text(issue, f"Issue #{issue}", branch, pr, runner=runners.CLOUD, on=tuple(on) if on else None)
     if issue:
         text += f"\n\n## Issue #{issue}\n\n" + issue_text(issue, sh)
     head = branch_head(branch, sh)  # before the launch: a failed read must not leave an agent with no record
