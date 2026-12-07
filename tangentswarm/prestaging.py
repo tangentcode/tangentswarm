@@ -464,12 +464,16 @@ def confirm(sha, read, wait=None, sleep=time.sleep, clock=time.monotonic):
 class Prestaging:
     def __init__(self, f, smoke=None, out=print, dry_run=False, read=None, wait=None):
         self.f, self.out, self.dry = f, out, dry_run
+        # Michal (through MethBot on PR #229): a Human Review or Staging PR that conflicts gets its
+        # -vN relay too (rules 4 and 5), and keeps its place
+        f.vn_cols = (board.READY, board.HUMAN_REVIEW, board.STAGING)
         self.smoke = smoke or Smoke()
         self.read = read or (lambda: read_served(site_sha_file(f.g)))
         self.wait = wait
         self.builds = 0
         self.reread = None  # run(): the columns read again (the queue check at publish)
         self.deferred = False  # Codex on PR #229: the run was put off; try it again after DEFER s
+        self.rejected_heads = {}  # {PR: the head this run sent back}
 
     def tree(self, scratch, sha):
         from . import flow
@@ -546,7 +550,9 @@ class Prestaging:
 
     def build(self, scratch, snap, prs, rejected):
         """Compose, smoke test, drop a breaking PR and compose again, publish."""
-        main, skip = snap['main'], set(rejected)
+        main = snap['main']
+        # a PR rejected in this run stays out only at the head that failed (a new head is tried)
+        skip = {p['number'] for p in prs if self.rejected_heads.get(p['number']) == p['head']}
         while True:
             # Codex on PR #229: a pre-merge kept for this pass may carry a PR dropped since
             # (a -vN built on it): look at each PR again on the new base
@@ -571,11 +577,33 @@ class Prestaging:
             if k is None:  # staging keeps what it serves
                 return dict(result='not-deployed', tip=c.tip, why=w or why)
             p = c.merged[k][0]
-            self.out(f"#{p['number']} breaks the smoke test: it goes back to In Progress; rebuild without it")
-            self.reject(p, why)
+            with gatelock.gate_lock('swarm-prestaging reject'):
+                # Codex on PR #229: the card may have a new head or another column by now: then
+                # its old failure is not a reason to send it back; build again from fresh columns
+                moved = self.card_moved(p)
+                if moved:
+                    return dict(result='stale', tip=c.tip, why=moved)
+                self.out(f"#{p['number']} breaks the smoke test: it goes back to In Progress; rebuild without it")
+                self.reject(p, why)
             skip.add(p['number'])
             rejected.append(p['number'])
+            self.rejected_heads[p['number']] = p['head']
         return self.publish(scratch, c, snap, prs)
+
+    def card_moved(self, p):
+        """Why PR p of the snapshot is not as it was (a new head, another column, off the
+        board), or None. Read from fresh columns (reread); without reread: None."""
+        reread = getattr(self, 'reread', None)
+        if reread is None:
+            return None
+        now = next((q for col in reread().values() for q in col if q['number'] == p['number']), None)
+        if now is None:
+            return f"#{p['number']} left the queue"
+        if now.get('head') != p['head']:
+            return f"#{p['number']} has a new head {str(now.get('head'))[:8]}"
+        if now.get('col') != p.get('col'):
+            return f"#{p['number']} moved to {now.get('col')}"
+        return None
 
     def moved(self, scratch, snap, prs):
         """Why the snapshot is stale now, or None (read under the gate lock)."""

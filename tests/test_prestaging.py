@@ -825,3 +825,159 @@ def test_a_dry_run_leaves_a_pending_rebuild_in_place():
     assert prestaging.pending_at() == 1000
     prestaging.run_once(one=lambda d, o: 0, out=lambda l: None)
     assert prestaging.pending_at() is None
+
+
+# --- Michal through MethBot on PR #229 (option A): Human Review and Staging PRs get the -vN relay
+
+def relay_flow(world, rcs=None, prestaging_on=True):
+    f = make_flow(world)
+    f.sent = []
+
+    def give(n, text, priority=False):
+        f.sent.append((n, text))
+        return (rcs.pop(0) if rcs else (0, 'sent to its Claude'))
+    f.give_worker = give
+    if prestaging_on:
+        prestaging.Prestaging(f, smoke=lambda *a: (True, 'passed'), out=lambda l: None)
+    return f
+
+
+@pytest.fixture
+def no_moves(monkeypatch):
+    moved = []
+    monkeypatch.setattr(board, 'move_card', lambda g, item, col, **kw: moved.append((item, col)))
+    return moved
+
+
+def test_a_human_review_pr_that_conflicts_with_main_gets_its_vn_relay_and_keeps_its_place(world, no_moves):
+    """Rule 5: after a merge to main, Human Review #1 conflicts with it. Pre-staging pushes
+    b1-v1 and its worker gets the relay; the card stays in Human Review."""
+    w, s, h, origin = world
+    f = relay_flow(world)
+    c = prestaging.compose(f, s, h['clash'], [card(1, HR, h['hr'])])
+    assert [p['number'] for p, _ in c.left] == [1] and remote(origin, 'b1-v1') == h['clash']
+    assert [n for n, _ in f.sent] == [1]
+    assert 'is in Human Review and must stay current with main' in f.sent[0][1] and 'b1-v1 ONLY' in f.sent[0][1]
+    assert no_moves == [] and f.failed == []
+    assert flow.load_premerge()['1']['relayed'] == 'b1-v1'
+
+
+def test_the_staging_candidate_that_conflicts_gets_its_vn_relay_named_staging(world, no_moves):
+    """Rule 4: the Staging candidate conflicts with Human Review #1; its worker gets the relay,
+    and the text says Staging, never the internal key Pending."""
+    w, s, h, origin = world
+    f = relay_flow(world)
+    prestaging.compose(f, s, h['main'], [card(1, HR, h['hr']), card(3, ST, h['clash'])])
+    assert [n for n, _ in f.sent] == [3]
+    assert 'is in Staging' in f.sent[0][1] and 'Pending' not in f.sent[0][1]
+    assert no_moves == []
+
+
+def test_without_prestaging_a_human_review_pr_still_gets_no_vn_relay(world):
+    """tangentswarm #151 stays for the normal flow: only pre-staging widens vn_cols."""
+    w, s, h, origin = world
+    f = relay_flow(world, prestaging_on=False)
+    assert f.vn_cols == (board.READY,)
+    prestaging.compose(f, s, h['clash'], [card(1, HR, h['hr'])])
+    assert f.sent == [] and any('not Ready: no pre-merge relay' in x for x in f.notes)
+
+
+def test_a_stuck_worker_of_a_human_review_pr_gets_the_relay_queued_and_the_card_stays(world, no_moves):
+    """Neighbor case: a Ready PR with a stuck worker goes to In Progress (#207), but a Human
+    Review or Staging PR keeps its place: the relay waits for a Claude in the revive queue."""
+    from tangentswarm import slots
+    w, s, h, origin = world
+    f = relay_flow(world, rcs=[(1, 'STUCK_WORKER: its Claude is in a dialog')])
+    prestaging.compose(f, s, h['clash'], [card(1, HR, h['hr'])])
+    assert no_moves == [] and 1 not in f.stuck
+    q = slots.load()['queued']['1']
+    assert q['relay'].endswith('relay-1-premerge.md')
+    assert flow.load_premerge()['1']['relayed'] == 'b1-v1'
+
+
+def test_the_vn_relay_of_a_human_review_pr_replaces_a_waiting_merge_main_relay(world, tmp_path):
+    """Neighbor case, tangentswarm #151 never both relays: a waiting merge-main relay of #1 is
+    dropped when its -vN relay goes."""
+    from tangentswarm import slots
+    w, s, h, origin = world
+    slots.queue_revive(1, 'merge main', relay=str(tmp_path / 'relay-1-merge-main.md'))
+    f = relay_flow(world)
+    prestaging.compose(f, s, h['clash'], [card(1, HR, h['hr'])])
+    assert '1' not in slots.load()['queued'] and [n for n, _ in f.sent] == [1]
+    assert any('replaces the waiting relay' in x for x in f.notes)
+
+
+def test_the_relay_text_of_a_ready_pr_is_as_before():
+    rec = dict(vbranch='b9-v2', head='a' * 40, base='m #1@x', files=['x.txt'])
+    assert flow.vn_text(9, 'b9', rec).startswith('Coordinator: #9 is next in Ready, and its head aaaaaaaa')
+    assert flow.vn_text(9, 'b9', rec, col=board.READY) == flow.vn_text(9, 'b9', rec)
+
+
+# --- Codex on PR #229, round 7 ------------------------------------------------------------
+
+def test_a_pr_with_a_new_head_since_the_snapshot_is_not_sent_back_for_its_old_failure(world, monkeypatch):
+    """The candidate breaks the smoke test, but its worker pushed a fixed head during the
+    build: it is not sent back; the run reads the columns again and builds the new head."""
+    w, s, h, origin = world
+    f = make_flow(world)
+    fixed = branch_off(w, 'cand-fix', 'fixed.txt')
+    cols = cols_for(h)
+    now = {HR: cols[HR], RD: cols[RD], ST: [card(3, ST, h['cand'])]}
+
+    def reread():
+        return now
+    sm = TreeSmoke(w, {'c.txt'})
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    tests = []
+
+    def smoke(scratch, sha, tree):
+        tests.append(sha)
+        if len(tests) == 1:  # during the first build the worker pushes the fix
+            now[ST] = [card(3, ST, fixed)]
+        return sm(scratch, sha, tree)
+    out = []
+    last = prestaging.Prestaging(f, smoke=smoke, out=out.append).run(cols, s, reread=reread)
+    assert f.failed == [] and last['rejected'] == []
+    assert any('#3 has a new head' in l for l in out)
+    assert last['result'] == 'deployed' and 'fixed.txt' in files(w, remote(origin, 'work'))
+
+
+@pytest.mark.parametrize('change,want', [('col', 'moved to'), ('gone', 'left the queue')])
+def test_a_pr_that_moved_since_the_snapshot_is_not_sent_back(world, monkeypatch, change, want):
+    w, s, h, origin = world
+    f = make_flow(world)
+    cols = cols_for(h)
+    now = {k: list(v) for k, v in cols.items()}
+    sm = TreeSmoke(w, {'c.txt'})
+
+    def smoke(scratch, sha, tree):
+        if change == 'col':
+            now[ST] = []
+            now[HR] = now[HR] + [card(3, HR, h['cand'])]
+        else:
+            now[ST] = []
+        return sm(scratch, sha, tree)
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    out = []
+    prestaging.Prestaging(f, smoke=smoke, out=out.append).run(cols, s, reread=lambda: now)
+    assert any(want in l for l in out)  # the old snapshot's failure sent nothing back
+    if change == 'gone':
+        assert f.failed == []  # off the queue: nothing to send back
+    else:  # rebuilt from the fresh columns: the same failing head, now in Human Review
+        assert [n for n, _, _ in f.failed] == [3]
+
+
+def test_a_rejected_pr_is_skipped_only_at_the_head_that_failed(world, monkeypatch):
+    """Neighbor case: after a stale snapshot the run builds again from fresh columns; the PR
+    it sent back stays out at its failed head, but a new head of it is tried."""
+    w, s, h, origin = world
+    f = make_flow(world)
+    ps = prestaging.Prestaging(f, smoke=lambda *a: (True, 'passed'), out=lambda l: None)
+    ps.rejected_heads = {3: h['cand']}
+    monkeypatch.setattr(prestaging, 'confirm', lambda sha, read, wait=None: (True, sha))
+    snap, prs = ps.snapshot(s, cols_for(h))
+    assert 'c.txt' not in files(w, ps.build(s, snap, prs, [])['tip'])
+    ps2 = prestaging.Prestaging(make_flow(world), smoke=lambda *a: (True, 'passed'), out=lambda l: None)
+    ps2.rejected_heads = {3: 'f' * 40}
+    snap, prs = ps2.snapshot(s, cols_for(h))
+    assert 'c.txt' in files(w, ps2.build(s, snap, prs, [])['tip'])

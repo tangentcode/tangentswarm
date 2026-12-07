@@ -410,16 +410,20 @@ def ready_order(ready, conflicts=None, active=None):
     return sorted(ready, key=lambda p: board.pick_key(p, active))
 
 
-def vn_text(n, branch, rec):
+def vn_text(n, branch, rec, col=None):
     """The relay for a pre-merge conflict (tangentswarm #65): resolve it on the speculative
-    -vN branch only; the PR's own branch stays as it is (clean against main)."""
+    -vN branch only; the PR's own branch stays as it is (clean against main). col: the card's
+    column; a Human Review or Staging PR is told where it is (tangentswarm #209)."""
     vn, files = rec['vbranch'], ', '.join(rec.get('files') or []) or 'files unknown'
     if rec.get('bad_tip'):
         return (f"Coordinator: #{n}: your {vn} tip {rec['bad_tip'][:8]} still has conflict markers (<<<<<<< or "
                 f">>>>>>>). Finish the merge on {vn} only: remove every marker, run the tests, commit, and git push "
                 f"origin {vn}. Never change {branch}. No rebase, no force-push. Report the new {vn} tip.")
-    return (f"Coordinator: #{n} is next in Ready, and its head {rec['head'][:8]} conflicts with future main "
-            f"(main + the Human Review and Staging PRs: {rec.get('base')}) in {files}. Resolve it on the NEW "
+    name = 'Staging' if col == board.STAGING else col  # STAGING keeps the internal key "Pending"
+    where = ('is next in Ready' if col in (None, board.READY) else
+             f"is in {name} and must stay current with main to keep its place (the card does not move)")
+    return (f"Coordinator: #{n} {where}, and its head {rec['head'][:8]} conflicts with future main "
+            f"(main + the PRs ahead of it: {rec.get('base')}) in {files}. Resolve it on the NEW "
             f"speculative branch {vn} ONLY. Never merge main, work or staging into {branch}, and do not change {branch}. "
             f"Steps: commit or stash nothing new on {branch}; git fetch origin; git switch -c {vn} origin/{vn} "
             f"(it holds future main); git merge {rec['head']} (your head); resolve the conflicts; run the tests; "
@@ -598,6 +602,7 @@ class Flow:
         self.stuck = set()  # PRs this Flow moved to In Progress for a stuck worker (tangentswarm #207)
         self._tested = {}  # {(n, tip): why or None}: the tip tests, once per pass
         self.smoke = None  # tangentswarm #209: the pre-staging smoke test (default prestaging.Smoke())
+        self.vn_cols = (board.READY,)  # the columns whose -vN conflict goes to the worker (vn_worker)
         from .conflictmap import ConflictMap
         self.cmap = ConflictMap()  # merge-tree answers per SHA pair
         self.g = g if g is not None else runpy.run_path(str(BIN / 'hr-gate'), run_name='swarm_flow')
@@ -1369,10 +1374,13 @@ class Flow:
         token = rec.get('vbranch') + (f"@{rec['bad_tip']}" if rec.get('bad_tip') else '')
         if rec.get('relayed') == token:
             return True
-        if p.get('col') and p['col'] != board.READY:  # tangentswarm #151: -vN is for a Ready PR only
+        # tangentswarm #151: -vN is for a Ready PR only. tangentswarm #209 (Michal, through MethBot
+        # on PR #229): pre-staging also gives it to Human Review and Staging PRs (vn_cols), so they
+        # stay current with main and keep their place
+        if p.get('col') and p['col'] not in self.vn_cols:
             self.note(f"#{n} is in {p['col']}, not Ready: no pre-merge relay for {rec['vbranch']}")
             return False
-        text = vn_text(n, p.get('branch') or '', rec)
+        text = vn_text(n, p.get('branch') or '', rec, col=p.get('col'))
         if self.dry:
             self.change(f"#{n} would give its worker the pre-merge conflict on {rec['vbranch']}")
             return False
@@ -1386,7 +1394,12 @@ class Flow:
         except OSError:
             pass
         rc, said = self.give_worker(n, text, priority=True)
-        if rc != 0 and said.startswith(STUCK):
+        if rc != 0 and said.startswith(STUCK) and p.get('col', board.READY) != board.READY:
+            # tangentswarm #209: a Human Review or Staging PR keeps its place: the relay waits for
+            # a Claude in the revive queue, and the card is not moved
+            slots.queue_revive(n, text, why=said, branch=pr_branch(p), relay=str(relay_path))
+            rc, said = 0, f"its worker is stuck; the relay waits for a Claude ({said[:120]}); the card stays in {p['col']}"
+        elif rc != 0 and said.startswith(STUCK):
             self.stuck_worker(p, text, relay_path, said)
             return False
         if rc != 0 and no_worker(said):
