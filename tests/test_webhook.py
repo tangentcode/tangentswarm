@@ -1214,7 +1214,7 @@ def test_an_issue_close_is_an_issue_closed_action_with_its_reason():
     assert W.classify('issues', no_reason)[0].args['reason'] == 'completed'
 
 
-@pytest.mark.parametrize('col', [board.TRIAGE, board.DISCUSS])
+@pytest.mark.parametrize('col', [board.TRIAGE, board.DISCUSS, board.ACTIVE])  # Active: tangentswarm #264
 @pytest.mark.parametrize('reason, to', [('completed', board.DONE), ('not_planned', board.CANCELED),
                                         ('duplicate', board.CANCELED)])
 def test_a_closed_issue_in_triage_or_discuss_goes_to_done_or_canceled(col, reason, to, monkeypatch):
@@ -1227,7 +1227,7 @@ def test_a_closed_issue_in_triage_or_discuss_goes_to_done_or_canceled(col, reaso
     assert calls[0][calls[0].index('--id') + 1] == 'IT1' and calls[0][-1] == b.option[to]
 
 
-@pytest.mark.parametrize('col', [board.BACKLOG, board.ACTIVE, board.DONE, board.CANCELED, board.PARKED])
+@pytest.mark.parametrize('col', [board.BACKLOG, board.DONE, board.CANCELED, board.PARKED])
 def test_a_closed_issue_in_another_column_is_left_alone(col, monkeypatch):
     ex, calls = closed_ex(col, p6(), monkeypatch)
     for a in W.classify('issues', issue_closed()):

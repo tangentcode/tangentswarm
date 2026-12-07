@@ -10,7 +10,8 @@
   active-gate --sweep        same as a dry run of every Active card
   active-gate --sweep --demote
                              also move each failing card: a closed issue to
-                             Done; a work2 issue to Inbox; a draft card to
+                             Done (Canceled when it was closed as not
+                             planned or a duplicate, tangentswarm #264); a work2 issue to Inbox; a draft card to
                              Triage; a PR card to In Progress. An Active
                              issue with no linked PR or open sub-issue is
                              not demoted: Michal moving it to Active is the
@@ -146,7 +147,7 @@ ISSUE_Q = """
 query($n:Int!){
   repository(owner:"tangentcode", name:"platform"){
     issue(number:$n){
-      id number title state
+      id number title state stateReason
       labels(first:30){nodes{name}}
       subIssues(first:50){nodes{number state title} pageInfo{hasNextPage}}
       closedByPullRequestsReferences(first:30){
@@ -329,7 +330,7 @@ def truncated_lists(issue):
 def eval_issue(issue, pr_board=None):
     """Return (rows, ok, kind) for an issue object from ISSUE_Q.
 
-    kind is 'closed', 'work2', 'deferred', 'pending', or 'unlinked' for demote
+    kind is 'closed', 'canceled' (closed as not planned or a duplicate), 'work2', 'deferred', 'pending', or 'unlinked' for demote
     routing. Unlinked and pending Active issues are reported as needs-launch
     and are not demoted. 'deferred' is an open issue with no open sub-issue
     whose linked open PRs are all in Deferred: the sweep moves it to Deferred. rows is a list of (name, ok, why). A linked open PR counts
@@ -411,7 +412,8 @@ def eval_issue(issue, pr_board=None):
     allok = all(ok for _, ok, _ in rows)
     pending = bool(labels & PENDING_LABELS)
     if not is_open:
-        kind = "closed"
+        # tangentswarm #264: closed as not planned (or a duplicate) goes to Canceled, not Done
+        kind = "canceled" if issue.get("stateReason") in ("NOT_PLANNED", "DUPLICATE") else "closed"
     elif work2:
         kind = "work2"
     elif not link_ok and not cut and deferred_pr_nums(all_linked, pr_board):
@@ -520,6 +522,8 @@ def evaluate_item(item, pr_board=None):
 def demote_status(kind):
     if kind == "closed":
         return "Done"
+    if kind == "canceled":
+        return "Canceled"
     if kind == "work2":
         return "Inbox"
     if kind == "deferred":

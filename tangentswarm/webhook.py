@@ -48,9 +48,9 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            worker, active-gate sweeps
   closed   SIGUSR1 to swarm-promoted first, card Canceled; a close in Human Review or
            Staging queues the cascade (tangentswarm #136: its slot refills at once)
-  issue_closed  an issue closed while its card is in Triage or Discuss (tangentswarm #122): card
-           Done (completed) or Canceled (not planned, duplicate); off the board if the board has
-           no such column
+  issue_closed  an issue closed while its card is in Triage, Discuss (tangentswarm #122) or Active
+           (tangentswarm #264): card Done (completed) or Canceled (not planned, duplicate); off
+           the board if the board has no such column
   p6merge  a worker's `MERGE-READY <sha>` comment on a Project 6 PR: verify, merge and clean
            up at that sha with no AI (p6merge, tangentswarm #89)
   p6cleanup  a Project 6 merge event, after 'merged': p6merge at the merged head, never a merge
@@ -59,7 +59,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            branch (mergecleanup; a busy worker is retried by swarm-promoted, a dirty tree reported once)
   deploy   a tangentcode/tangentswarm merge into main: start the deploy of main in its own
            unit (tangentswarm.deploy, #113: tests, restart, unit check, rollback)
-  card     a new PR or issue: Project 4 card with the right Status
+  card     a new PR or issue: Project 4 card with the right Status. A new platform PR is then
+           checked for exactly one Active issue (tangentswarm #264, tangentswarm.oneactive)
   wake     an exception (EXCEPTIONS): one deduped, rate-limited POST to swarmbot's wake URL
 
 `swarm-webhook replay --pr N [--pr M ...] [--dry]` runs the same handlers on a PR from its
@@ -135,7 +136,7 @@ HANDLED = ('ping', 'projects_v2_item', 'issue_comment', 'pull_request_review', '
 
 def log_only(event):
     return event in LOG_ONLY or event not in HANDLED
-OUR_MARKS = ('<!-- swarm-needs-input -->', '### MinBot', 'MinBot pass', 'MinBot check',
+OUR_MARKS = ('<!-- swarm-needs-input -->', '<!-- swarm-one-active', '### MinBot', 'MinBot pass', 'MinBot check',
              '<!-- swarm-brief', 'Coordinator: #', '<!-- swarm-codex-carry', '<!-- swarm-blocked-label -->',
              '<!-- swarm-blocked-lifted -->')
 
@@ -582,8 +583,10 @@ def _card_move(p, b, frm, to, node, wake, moved_at):
 ANSWER_COLS = (board.ACTIVE, board.IN_PROGRESS)
 
 
-# tangentswarm #122: the columns a closed issue's card leaves (for Done or Canceled)
-ISSUE_CLOSE_FROM = (board.TRIAGE, board.DISCUSS)
+# tangentswarm #122: the columns a closed issue's card leaves (for Done or Canceled).
+# tangentswarm #264: also Active (a closed issue left in Active is a flow PR's second or wrong
+# Active issue: platform #789, #815)
+ISSUE_CLOSE_FROM = (board.TRIAGE, board.DISCUSS, board.ACTIVE)
 
 
 CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
@@ -1148,6 +1151,10 @@ class Executor:
         if col == board.IN_PROGRESS and a.args.get('push') and full.get('isDraft'):
             # the payload said ready, but the PR is a draft now: a draft in work is the Stop hook's
             return self.note(f"#{a.pr}: a push to a draft PR in In Progress: left to the Stop hook")
+        if col == board.IN_PROGRESS:  # tangentswarm #264: exactly one Active issue before Auto Review
+            v = self.one_active(a.pr)
+            if v and v['kind'] in ('two', 'needs_input') and not v.get('done_before'):
+                return self.note(f"#{a.pr}: not moved to Auto Review: {v['why']}")
         if full.get('isDraft') and not self.dry:
             ghretry.mark_ready(self._sh, self.repo, a.pr, sleep=self.gh_sleep,
                               still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)))
@@ -1615,7 +1622,7 @@ class Executor:
 
     def do_issue_closed(self, a):
         """tangentswarm #122 (Michal 2026-11-17 11:52 AM ET): a closed issue must not stay in
-        Triage or Discuss. Closed as completed: card Done; as not planned (or duplicate): card
+        Triage or Discuss; tangentswarm #264: nor in Active. Closed as completed: card Done; as not planned (or duplicate): card
         Canceled. A board with no such column: the card goes off the board. A card in any
         other column is left alone (a merge already moved it, or Michal put it there)."""
         if self.stale(a.pr, False, 'issue closed'):  # Codex on PR #173: a late close after a reopen
@@ -1632,6 +1639,23 @@ class Executor:
         from . import boardcache
         boardcache.patch({'op': 'item-gone', 'item': item})
         self.note(f"issue #{a.pr} closed: off Project {self.board_.number} (no {to} column)")
+
+    def one_active(self, n):
+        """tangentswarm #264: read platform PR n now and fix it when it does not belong to
+        exactly one Active issue (tangentswarm.oneactive). Returns the verdict, or None (another
+        board, or the check failed: the swarm-tick pass tries again)."""
+        if not self.platform():
+            return None
+        from . import oneactive
+        try:
+            fx = oneactive.Fixer(self.g, self._sh, b=self.board_, repo=self.repo, dry=self.dry, out=self.note)
+            v = fx.check(n, oneactive.launched_issues().get(n))
+        except Exception as e:
+            self.note(f"#{n}: one-active check failed: {type(e).__name__}: {str(e)[:160]}")
+            return None
+        if v['kind'] not in ('ok', 'skip'):
+            self.note(f"#{n}: one Active issue: {v['kind']}: {v['why']}" + (' (done before)' if v.get('done_before') else ''))
+        return v
 
     def do_card(self, a):
         """A new PR (draft -> In Progress, ready -> Auto Review) or issue (Triage) gets its card.
@@ -1657,6 +1681,7 @@ class Executor:
                 return self.note(f"#{a.pr} already has a card in {cur}")
         self.move(a.pr, item, col)
         if a.args.get('what') == 'pr':
+            self.one_active(a.pr)  # tangentswarm #263/#264: a PR with no or two Active issues, at open
             from .promoted import BIN
             try:  # tangentswarm #220: every board's PRs get their issues' labels (#155)
                 self._sh([str(BIN / 'swarm-label-sync'), str(a.pr), '--repo', self.repo, '--apply'])

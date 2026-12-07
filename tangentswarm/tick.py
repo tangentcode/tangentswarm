@@ -25,6 +25,8 @@ bot holding it together by hand. Each pass:
   3b. (Retired by tangentswarm #40: there is no held-launch list; the Backlog column is
      the queue, and the cascade retries a launched PR's worker start.)
   4. Runs `active-gate --sweep --demote` and `active-gate --promote-missing`.
+  4b. Each flow-column PR that does not belong to exactly one Active issue: flag it to Needs
+     Input, or retarget it to its refiled issue (tangentswarm #264, tangentswarm.oneactive).
   5. Runs one swarm-flow step (tangentswarm.flow): move each gated Staging PR on by its
      label (Human Review or Ready, tangentswarm #210), and pull one Ready PR into Staging.
   6. Closes every tmux window in session `agents` that belongs to a MERGED or CLOSED
@@ -889,6 +891,23 @@ class Tick:
             if rc == 2:
                 self.note(None, None, f"{argv[0].name} error: {out.strip().splitlines()[-1][:150] if out.strip() else rc}")
 
+    # step 4b: one Active issue per flow PR (tangentswarm #264) -------------
+    def one_active_pass(self):
+        from . import boardcache, oneactive
+        try:
+            snap = boardcache.snapshot(self.g['gql'])
+            done = oneactive.run(self.g, lambda argv: sh(argv, check=True).stdout, snap, dry=self.dry)
+        except Exception as e:  # the board read failed: the next pass tries again
+            self.note(None, None, f"one-active pass error: {type(e).__name__}: {str(e)[:150]}")
+            return
+        for n, v in done:
+            if v['kind'] == 'error':
+                self.note(n, None, f"one-active check failed: {v['why']}")
+            elif v['kind'] == 'skip':
+                continue
+            for line in v.get('did') or []:
+                self.change(f"#{line} (one Active issue: {v['why']})")
+
     # step 5: the just-in-time flow (methodology#56) --------------------------
     def flow_pass(self):
         """Promote into Human Review and pull one Ready PR into Staging (swarm-flow step)."""
@@ -960,6 +979,7 @@ class Tick:
         with self.g['ScratchRepo']() as scratch:
             self.panes_pass(scratch)
         self.active_pass()
+        self.one_active_pass()
         self.flow_pass()
         self.closable()
         if not self.dry:
