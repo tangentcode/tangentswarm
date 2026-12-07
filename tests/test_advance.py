@@ -1174,6 +1174,20 @@ def test_a_conflict_with_main_sends_the_pr_back_to_rework(ar7, revives):
     assert out[-1].endswith('#7 conflicts with main (GitHub mergeable): sent back to rework')
 
 
+def test_a_stacked_pr_sends_the_pr_back_to_rework(ar7, revives):
+    """tangentswarm #164: platform #614 targeted main but was built on work (636 commits, 27
+    its own). It goes back to rework with the two fixes, not to Ready."""
+    from test_stacked import stack
+    g = Gate(ar7, details={7: dict(codex_pr(), **stack(own=3, foreign=30, head=H))})
+    g['fetch'] = lambda n, refresh=False: pytest.fail('no full read for a PR that goes back to rework')
+    out, calls = run(g)
+    assert g.moves == [('I7', board.IN_PROGRESS)] and board.DRAFTED == [(7, A.REPO)]
+    (n, text, kw), = revives
+    assert 'is stacked on unmerged work: 33 commits' in text and 'git cherry-pick' in text
+    assert out[-1].endswith('#7 stacked on unmerged work: 33 commits against main, but only 3 are its own: '
+                            'sent back to rework')
+
+
 def test_a_held_revive_is_queued_and_the_card_still_moves(ar7, revives):
     revives.rcs.append(3)
     g = Gate(ar7, details={7: dict(codex_pr(), mergeable='CONFLICTING')})

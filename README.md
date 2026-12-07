@@ -1127,16 +1127,35 @@ names, and reports the counts.
 
 **One MinBot check (tangentswarm #154, Michal 2026-12-01).** `advance.minbot_check` is the
 one check of a PR at a head: the head is the one Codex reviewed, the PR is not a draft, no
-open question for Michal on the PR or its linked issue, no conflict with main, no open Codex
-thread on the head, Codex clean on the head, and every CI job on the head green. Three
+open question for Michal on the PR or its linked issue, no conflict with main, not stacked on
+unmerged work (tangentswarm #164, below), no open Codex thread on the head, Codex clean on the head, and every CI job on the head green. Three
 places run it: the MinBot step (`swarm-advance --minbot N`, for a card in Auto Review or in
 Ready), hr-gate condition 4 (`gatechecks.minbot_pass` on the current head), and the fast
 Ready -> Staging move. No "MinBot pass" comment is posted, and nothing waits on one. So a PR
 fixed in place in Ready passes condition 4 as soon as its facts hold, with no visit to Auto
 Review. In Auto Review a pass moves the card to Ready and resolves the addressed Codex
-threads; a conflict or an open thread on the head sends it back to rework. In Ready a pass
+threads; a conflict, a stacked PR or an open thread on the head sends it back to rework. In Ready a pass
 only resolves the addressed threads and queues the cascade. Green CI on a Ready head queues
 the check. Every run writes one `minbot-check` event row.
+
+**A PR built on unmerged work shows only its own changes (tangentswarm #164).** Platform
+PR #614 was built on the work branch but targeted main: GitHub showed 636 commits and 779
+changed files, of which 27 commits were its own, and Codex reviewed the whole work branch.
+Two rules (`tangentswarm/stacked.py`):
+
+- The launchers. An issue body with a line `Builds on #X` (or `Depends on #X`), where #X is an
+  open PR of the same repo, gets its start commit on origin/<X's branch> and a draft PR that
+  targets that branch. The PR body says `Builds on #X` and gives a link that compares against
+  that branch. So the new PR shows only its own commits and files. A reference to another
+  repo, or a PR that is closed, merged or from a fork, gives the usual PR on main. The merge
+  checks still refuse a base other than main, so the PR merges only after #X does.
+- The merge check. A PR's own commits are the first-parent chain from its head back to its
+  start commit (`Start #N` or `Start work on <repo> #N`). `minbot_check` (fact `stacked`) and
+  the Project 6 merge check fail a PR that has at least `SWARM_STACKED_MIN` (10) commits that
+  are not its own and at least `SWARM_STACKED_RATIO` (3) times as many commits as its own. In
+  Auto Review it goes back to rework with the two fixes: put only its own commits on main, or
+  set its base to the branch it builds on. A PR with no start commit in its last 100 commits
+  is not judged.
 
 **Only the top Ready PR (tangentswarm #146, Michal 2026-11-18 2:09-2:18 PM ET).** The fill
 looks only at the first Ready PR in the pick order (fast-track, milestone, lowest number).
