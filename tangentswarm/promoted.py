@@ -71,6 +71,9 @@ RETRY = int(os.environ.get('SWARM_PROMOTE_RETRY', '5'))
 # An empty Human Review queues the cascade at once when it drops to 0, then again after this
 # many seconds while it stays empty (the cascade escalates: NEEDS_REWORK, STALLED).
 CASCADE_EMPTY_HR = int(os.environ.get('SWARM_CASCADE_EMPTY_HR', '900'))
+# tangentswarm #149: while a pull waits, a cascade every PULL_RECHECK s, so a quiet webhook
+# never freezes the fill (platform #695 waited 6 h 38 min with no pass).
+PULL_RECHECK = int(os.environ.get('SWARM_PULL_RECHECK', '300'))
 PULL = os.environ.get('SWARM_PROMOTE_PULL') == '1'  # also run the Staging pull
 REPO = 'tangentcode/platform'
 BACKSTOP = int(os.environ.get('SWARM_PROMOTE_BACKSTOP', '900'))  # retry a leftover head at most this often
@@ -277,7 +280,7 @@ class Promoter:
         self.tried = {}   # {(n, head): time} the slow path last ran for this leftover head
         self.last_main = None  # main SHA the last main-merge recheck ran for
         self.last_hr = None    # Human Review count at the last check
-        self.cascade_at = 0.0  # when this daemon last queued a cascade for an empty Human Review
+        self.cascade_at = 0.0  # when this daemon last queued a cascade (an empty Human Review, a timed pull re-check)
         self.last_deploy = None  # the staging .deploy-sha values at the last check
         self.work_seen = (None, 0.0)  # (origin work SHA, when this daemon first saw it)
         self.lag_woken = set()  # work SHAs whose lag already woke swarmbot (once per SHA)
@@ -319,6 +322,19 @@ class Promoter:
         if main_moved and self.last_main is not None:
             return "main moved"
         return None
+
+    def pull_due(self, now=None):
+        """tangentswarm #149: why to queue a cascade for the pulls in flight on a timer, or
+        None: a pull waits and this daemon queued no cascade for PULL_RECHECK s. A pull that
+        waits on its worker or a check otherwise gets no pass until an unrelated event.
+        A file read only."""
+        from . import flow
+        now = time.time() if now is None else now
+        pulls = flow.load_pulls()
+        if not pulls or now - self.cascade_at < PULL_RECHECK:
+            return None
+        names = ', '.join(f"#{d['pr']}" for d in pulls)
+        return f"pulls in flight ({names}): no cascade for {PULL_RECHECK // 60} min: a timed re-check"
 
     def work_sha(self):
         """origin work's SHA via git ls-remote (no API quota), or None on an error."""
@@ -844,7 +860,7 @@ class Promoter:
             self.board_passes()
             self.deploy_lag()
             self.deploy_pass()
-        why = self.cascade_due(cols, main_moved) or self.deploy_due()
+        why = self.cascade_due(cols, main_moved) or self.deploy_due() or self.pull_due()
         if why:
             self.queue_cascade(why)
         if main_moved:

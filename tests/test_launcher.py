@@ -296,3 +296,66 @@ def test_the_brief_tells_verification_workers_to_use_a_throwaway_user_or_scratch
     assert 'throwaway user or a scratch root' in SCRATCH_RULE
     assert 'never write, change, or delete files in the real staging tree of the human' in SCRATCH_RULE
     assert SCRATCH_RULE.isascii() and text.isascii()
+
+
+@pytest.mark.parametrize('labels', [['agent:muse'], ['agent:gemini'], ['agent:muse', 'agent:gemini']])
+def test_platform_refuses_any_agent_label_but_claude_and_makes_nothing(tmp_path, labels):
+    """tangentswarm #231: swarm-start-scoped starts Claude only; the pilot runs on Project 6."""
+    from tangentswarm import workeragent
+    run = Run()
+    real = run.__call__
+
+    def answer(argv, **k):
+        r = real(argv, **k)
+        if argv[:3] == ['gh', 'issue', 'view']:
+            r.stdout = json.dumps(labels)
+        return r
+    lz = L.Launcher(g=gate(), run=answer, git_dir=tmp_path,
+                    launch=lambda *a, **k: (_ for _ in ()).throw(AssertionError('started')))
+    with pytest.raises(workeragent.UnsupportedAgent):
+        lz.launch(412, 't')
+    assert [c[:3] for c in run.calls] == [['gh', 'issue', 'view']]
+    assert '412' not in slots.load()['unstarted'] and not slots.load()['unstarted']
+
+
+def test_platform_records_the_agent_in_the_unstarted_record(tmp_path, monkeypatch):
+    from tangentswarm import brief
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    run = Run()
+    real = run.__call__
+
+    def answer(argv, **k):
+        r = real(argv, **k)
+        if argv[:3] == ['gh', 'issue', 'view']:
+            r.stdout = json.dumps(['agent:claude'])
+        return r
+    steps = L.Launcher(g=gate(), run=answer, git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 't')
+    assert steps[0] == 'worker agent claude'
+    assert slots.load()['unstarted']['601']['agent'] == 'claude'
+
+
+def test_a_worker_start_writes_a_start_row_and_a_hold_none(tmp_path, monkeypatch):
+    """Codex on PR #240: a memory hold delays the start; the row is written when Claude runs."""
+    from tangentswarm import brief, eventdb
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    L.Launcher(g=gate(), run=Run(), git_dir=tmp_path, launch=lambda *a, **k: ('held', {})).launch(412, 't')
+    assert eventdb.store().rows("event='worker-start'") == []
+    lz = L.Launcher(g=gate(), run=Run(), git_dir=tmp_path,
+                    launch=lambda *a, **k: ('launched', {'window': 'w', 'pane': '%9', 'unit': 'u'}))
+    lz.start_existing(601, slots.load()['unstarted']['601'])
+    rows = eventdb.store().rows("event='worker-start'")
+    assert [(r['pr'], r['repo'], r['action']) for r in rows] == [(601, L.REPO, 'claude')]
+
+
+def test_a_platform_start_with_no_claude_in_the_pane_writes_no_start_row(tmp_path, monkeypatch):
+    """Codex on PR #240, the neighbor of the Project 6 case: the pane must run Claude first."""
+    from tangentswarm import brief, eventdb
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
+    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    lz = L.Launcher(g=gate(), run=Run(pane_cmd='bash'), git_dir=tmp_path,
+                    launch=lambda *a, **k: ('launched', {'window': 'w', 'pane': '%9', 'unit': 'u'}))
+    with pytest.raises(RuntimeError, match='no claude runs in %9'):
+        lz.launch(412, 't')
+    assert eventdb.store().rows("event='worker-start'") == []
