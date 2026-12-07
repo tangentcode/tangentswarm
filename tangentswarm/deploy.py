@@ -109,6 +109,17 @@ def write_log(row, path=None):
         f.write(json.dumps(row) + '\n')
 
 
+SCRUB_PREFIXES = ('SWARM_', 'TANGENTSWARM_')
+
+
+def test_env(environ=None):
+    """tangentswarm #360: the environment for the deploy's test run. The live service settings
+    (SWARM_CURSOR_MODEL, SWARM_P6_LIVE_TARGET, the state paths ...) must not reach the suite, so
+    every SWARM_* and TANGENTSWARM_* variable is dropped. The rest (PATH, HOME ...) stays."""
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in environ.items() if not k.startswith(SCRUB_PREFIXES)}
+
+
 def run_cmd(argv, cwd=None, env=None, timeout=300):
     """(returncode, output tail). Never raises: a timeout or a missing program is rc 124/127."""
     try:
@@ -168,7 +179,7 @@ class Deploy:
         if rc:
             return False, f"git worktree add failed: {out[-300:]}"
         try:
-            env = dict(os.environ, PYTHONPATH=str(tree), PYTHONDONTWRITEBYTECODE='1')
+            env = dict(test_env(), PYTHONPATH=str(tree), PYTHONDONTWRITEBYTECODE='1')
             rc, out = self._run([self.python, '-m', 'pytest', '-q', '-x', '-p', 'no:cacheprovider'],
                                 cwd=str(tree), env=env, timeout=TEST_TIMEOUT)
             return rc == 0, out
