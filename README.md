@@ -1590,12 +1590,17 @@ a column it does not belong in into a valid column:
 - An open issue in Parked or Canceled goes to Triage.
 - An open issue in another pull-request column goes to Active when an open PR closes it,
   else to Backlog.
-- An open issue in Done is closed as completed when a merged PR closes it. Else it goes to
-  Active or Backlog, as above.
+- An open issue in Done is closed as completed when a PR merged into the repo's base
+  branch closes it. A PR merged only into another branch leaves it for a person. With no
+  merged PR it goes to Active or Backlog, as above.
 - A closed issue in Done stays. A closed issue in another column follows tangentswarm #122:
   Done when completed, Canceled when not planned or a duplicate.
 - A pull request in an issue column goes to its PR column: a draft to In Progress, a ready PR
-  to Auto Review, a merged PR to Done, a closed PR to Canceled.
+  to Auto Review, a PR merged into the base branch to Done, a PR merged into another branch
+  to In Progress, a closed PR to Canceled.
+
+When an issue has more closing PRs than one read shows, a rule that needs them leaves the
+card alone.
 
 An issue with a launch in flight is left alone. Each card is read again just before the
 action, and the action runs only when the card has not changed. There is no state file: a

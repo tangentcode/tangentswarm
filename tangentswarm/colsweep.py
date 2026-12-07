@@ -16,17 +16,20 @@ The rules (target):
                        Michal decides again)
   open-issue-pr-col    an open issue in another PR column -> Active when an open PR closes
                        it, else Backlog
-  open-issue-done      an open issue in Done: a merged PR closes it -> the issue is closed as
-                       completed (the card stays in Done); no merged PR -> Active when an open
-                       PR closes it, else Backlog
+  open-issue-done      an open issue in Done: a PR merged into the repo's base branch closes it
+                       -> the issue is closed as completed (the card stays in Done); a PR
+                       merged only into another branch -> left alone, a person looks; no
+                       merged PR -> Active when an open PR closes it, else Backlog
   closed-issue         a closed issue in any column but Done follows tangentswarm #122:
                        Done when closed as completed, Canceled when not planned or a
                        duplicate. A closed issue in Done is fine. A closed issue in Canceled
                        as not planned is fine.
   pr-issue-col         a pull request in an issue column -> its PR column: open draft -> In
-                       Progress, open and ready -> Auto Review, merged -> Done, closed -> Canceled
+                       Progress, open and ready -> Auto Review, merged into the base branch
+                       -> Done, merged into another branch -> In Progress, closed -> Canceled
 
-An open issue with a launch in flight (a platform launch record, a queued or running
+A rule that needs an issue's closing PRs leaves the card alone when the list of those PRs
+has more pages than one read shows. An open issue with a launch in flight (a platform launch record, a queued or running
 p6launch) is left alone this pass. A board with no option id for the target column is left
 alone, with one line.
 
@@ -58,9 +61,9 @@ PLATFORM = 'tangentcode/platform'
 
 _CONTENT = """content{__typename
    ...on Issue{number state stateReason url repository{nameWithOwner}
-    closedByPullRequestsReferences(first:10, includeClosedPrs:true){nodes{number state merged
-     repository{nameWithOwner}}}}
-   ...on PullRequest{number state merged isDraft url repository{nameWithOwner}}}"""
+    closedByPullRequestsReferences(first:50, includeClosedPrs:true){pageInfo{hasNextPage} nodes{number state
+     merged baseRefName repository{nameWithOwner}}}}
+   ...on PullRequest{number state merged isDraft baseRefName url repository{nameWithOwner}}}"""
 _STATUS = 'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id %s %s}}}}}""" % (_STATUS, _CONTENT)
@@ -70,19 +73,23 @@ ITEM_Q = """query($id:ID!){node(id:$id){...on ProjectV2Item{id %s %s}}}""" % (_S
 def card_of(it, b):
     """The card dict of a project item node of board b, or None (no content, a draft item, or
     a repo the board does not run): {board, item, repo, n, kind, col, state, reason, merged,
-    draft, url, prs: [(number, state, merged)] (an issue's PRs in its repo)}."""
+    draft, base (a PR's base branch), main (the repo's base branch, board.base_for), url,
+    prs: [(number, state, merged, base)] (an issue's closing PRs in its repo), prs_partial
+    (True when the closing PR list has more pages than were read)}."""
     c = (it or {}).get('content') or {}
     kind = c.get('__typename')
     repo = (c.get('repository') or {}).get('nameWithOwner')
     if kind not in ('Issue', 'PullRequest') or repo not in b.repos or c.get('number') is None:
         return None
-    prs = [(int(p['number']), p.get('state'), bool(p.get('merged')))
-           for p in (c.get('closedByPullRequestsReferences') or {}).get('nodes') or []
+    refs = c.get('closedByPullRequestsReferences') or {}
+    prs = [(int(p['number']), p.get('state'), bool(p.get('merged')), p.get('baseRefName'))
+           for p in refs.get('nodes') or []
            if (p.get('repository') or {}).get('nameWithOwner') == repo and p.get('number') is not None]
     return dict(board=b.number, item=it.get('id'), repo=repo, n=int(c['number']),
                 kind='issue' if kind == 'Issue' else 'pr', col=board.column(it.get('fieldValueByName')),
                 state=c.get('state'), reason=c.get('stateReason'), merged=bool(c.get('merged')),
-                draft=bool(c.get('isDraft')), url=c.get('url') or '', prs=prs)
+                draft=bool(c.get('isDraft')), base=c.get('baseRefName'), main=b.base_for(repo),
+                url=c.get('url') or '', prs=prs, prs_partial=bool((refs.get('pageInfo') or {}).get('hasNextPage')))
 
 
 def read_cards(gql, b):
@@ -102,12 +109,20 @@ def read_card(gql, item, b):
 
 
 def _open_issue_target(c):
-    return board.ACTIVE if any(s == 'OPEN' for _, s, _ in c['prs']) else board.BACKLOG
+    return board.ACTIVE if any(s == 'OPEN' for _, s, _, _ in c['prs']) else board.BACKLOG
+
+
+PARTIAL = 'more PRs close it than one read shows (Codex on PR #309): left alone, a person looks'
 
 
 def decide(c):
     """(rule, action, target, why) for a card in a column it does not belong in, else None.
-    action: 'move' (target: a column) or 'close' (close the issue as completed). Pure."""
+    action: 'move' (target: a column), 'close' (close the issue as completed) or 'skip' (the
+    card is in a wrong column, but the sweep cannot tell the right one: a line only). Pure.
+
+    Codex on PR #309: a PR merged into a branch other than the repo's base branch is not done
+    (as watchdog.done_target: In Progress), and a rule that needs an issue's closing PRs
+    never acts on a list that was cut short."""
     col, n = c['col'], c['n']
     if col is None or col == board.NEEDS_INPUT:
         return None  # no Status: the sanity check reports it; Needs Input holds both kinds
@@ -123,13 +138,23 @@ def decide(c):
         if col in HOLD_ISSUE_COLS:
             return 'open-issue-parked', 'move', board.TRIAGE, f"open issue #{n} sits in {col}"
         if col in PR_FLOW_COLS:
+            if c.get('prs_partial'):
+                return 'open-issue-pr-col', 'skip', None, f"open issue #{n} sits in {col}; {PARTIAL}"
             return ('open-issue-pr-col', 'move', _open_issue_target(c),
                     f"open issue #{n} sits in {col}, a pull-request column")
         if col == board.DONE:
-            merged = [p for p, _, m in c['prs'] if m]
+            merged = [p for p, _, m, base in c['prs'] if m and base == c['main']]
             if merged:
                 return ('open-issue-done', 'close', board.DONE,
-                        f"open issue #{n} sits in Done and merged PR #{merged[0]} closes it")
+                        f"open issue #{n} sits in Done and PR #{merged[0]}, merged into {c['main']}, closes it")
+            if c.get('prs_partial'):
+                return 'open-issue-done', 'skip', None, f"open issue #{n} sits in Done; {PARTIAL}"
+            elsewhere = [(p, base) for p, _, m, base in c['prs'] if m]
+            if elsewhere:
+                p, base = elsewhere[0]
+                return ('open-issue-done', 'skip', None,
+                        f"open issue #{n} sits in Done; PR #{p} was merged into {base}, not {c['main']}: "
+                        "left alone, a person looks")
             return ('open-issue-done', 'move', _open_issue_target(c),
                     f"open issue #{n} sits in Done and no merged PR closes it")
         return None
@@ -137,9 +162,12 @@ def decide(c):
         return None
     if c['state'] == 'OPEN':
         to = board.IN_PROGRESS if c['draft'] else board.AUTO_REVIEW
+    elif not c['merged']:
+        to = board.CANCELED
     else:
-        to = board.DONE if c['merged'] else board.CANCELED
-    state = 'merged' if c['merged'] else ('open' if c['state'] == 'OPEN' else 'closed')
+        to = board.DONE if c.get('base') == c['main'] else board.IN_PROGRESS
+    state = (f"merged (into {c.get('base')})" if c['merged'] else
+             'open' if c['state'] == 'OPEN' else 'closed')
     return 'pr-issue-col', 'move', to, f"{state} PR #{n} sits in {col}, an issue column"
 
 
@@ -195,6 +223,8 @@ def act(gql, c, b, d, apply, move, close, record):
     """Run the action d = decide(c) after a fresh read of the card. Returns the line to log."""
     rule, action, to, why = d
     name = f"{c['repo']}#{c['n']}"
+    if action == 'skip':
+        return f"{name} ({rule}): {why}"
     what = f"close {name}" if action == 'close' else f"move {name} {c['col']} -> {to}"
     if action == 'move' and not b.option.get(to):
         return f"{name} ({rule}): {why}; Project {b.number} has no {to} column: left alone"

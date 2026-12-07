@@ -11,19 +11,20 @@ METH = 'tangentcode/methodology'
 B = board.Board(6, 'P6', 'SF', {c: f'opt-{c}' for c in board.COLUMNS}, [TS, METH], False)
 
 
-def issue(n, col, state='OPEN', reason=None, prs=(), repo=TS):
+def issue(n, col, state='OPEN', reason=None, prs=(), repo=TS, partial=False):
     return {'id': f'I-{repo}-{n}', 'fieldValueByName': {'name': col, 'optionId': B.option[col]} if col else None,
             'content': {'__typename': 'Issue', 'number': n, 'state': state, 'stateReason': reason,
                         'url': f'https://github.com/{repo}/issues/{n}', 'repository': {'nameWithOwner': repo},
-                        'closedByPullRequestsReferences': {'nodes': [
-                            {'number': p, 'state': s, 'merged': s == 'MERGED', 'repository': {'nameWithOwner': repo}}
-                            for p, s in prs]}}}
+                        'closedByPullRequestsReferences': {'pageInfo': {'hasNextPage': partial}, 'nodes': [
+                            {'number': p[0], 'state': p[1], 'merged': p[1] == 'MERGED',
+                             'baseRefName': p[2] if len(p) > 2 else 'main', 'repository': {'nameWithOwner': repo}}
+                            for p in prs]}}}
 
 
-def pr(n, col, state='OPEN', draft=False, repo=TS):
+def pr(n, col, state='OPEN', draft=False, repo=TS, base='main'):
     return {'id': f'P-{repo}-{n}', 'fieldValueByName': {'name': col, 'optionId': B.option[col]},
             'content': {'__typename': 'PullRequest', 'number': n, 'state': state, 'merged': state == 'MERGED',
-                        'isDraft': draft, 'url': f'https://github.com/{repo}/pull/{n}',
+                        'isDraft': draft, 'baseRefName': base, 'url': f'https://github.com/{repo}/pull/{n}',
                         'repository': {'nameWithOwner': repo}}}
 
 
@@ -111,7 +112,7 @@ def test_an_open_issue_in_done_with_a_merged_pr_is_closed_and_stays_in_done(lock
     """platform #353: an open issue in Done. The work is done (a merged PR closes it): close it."""
     f = Fake([issue(353, board.DONE, prs=[(400, 'MERGED')])])
     lines = f.run(tmp=lock)
-    assert f.closed == [(TS, 353)] and f.moves == [] and 'merged PR #400' in lines[0]
+    assert f.closed == [(TS, 353)] and f.moves == [] and 'PR #400, merged into main' in lines[0]
     f.closed.clear()
     assert f.run(tmp=lock) == ['every card is in a valid column'] and f.closed == []
 
@@ -302,3 +303,52 @@ def test_the_watchdog_runs_the_column_sweep_with_the_sweep():
     w = WD.Watchdog(g={'gql': None}, colsweep=lambda now: calls.append(now) or ['x'], out=lambda line: None,
                     panes=type('P', (), {'latest': {}})())
     assert w.colsweep_pass(5.0) == ['x'] and calls == [5.0]
+
+
+# -- Codex on PR #309 ----------------------------------------------------------------------
+
+@pytest.mark.parametrize('col', [board.DISCUSS, board.BACKLOG])
+def test_a_pr_merged_into_another_branch_goes_to_in_progress_not_done(col, lock):
+    """P1: a PR merged into a feature branch has not reached main (as watchdog.done_target)."""
+    f = Fake([pr(704, col, state='MERGED', base='feature'), pr(705, col, state='MERGED')])
+    f.run(tmp=lock)
+    assert f.moves == [(TS, 704, col, board.IN_PROGRESS), (TS, 705, col, board.DONE)]
+
+
+def test_the_base_branch_comes_from_the_board_config(lock):
+    b = board.Board(9, 'P9', 'SF', B.option, [TS], False, base='develop')
+    f = Fake([pr(1, board.DISCUSS, state='MERGED', base='develop'), pr(2, board.DISCUSS, state='MERGED'),
+              issue(3, board.DONE, prs=[(4, 'MERGED', 'develop')]), issue(5, board.DONE, prs=[(6, 'MERGED')])], b=b)
+    lines = f.run(tmp=lock)
+    assert f.moves == [(TS, 1, board.DISCUSS, board.DONE), (TS, 2, board.DISCUSS, board.IN_PROGRESS)]
+    assert f.closed == [(TS, 3)] and any('#5' in ln and 'person looks' in ln for ln in lines)
+
+
+def test_an_open_issue_in_done_whose_pr_merged_into_another_branch_is_not_closed(lock):
+    """The same class: a merge into a feature branch is not done work."""
+    f = Fake([issue(353, board.DONE, prs=[(400, 'MERGED', 'feature')])])
+    lines = f.run(tmp=lock)
+    assert f.closed == [] and f.moves == [] and f.records == []
+    assert 'merged into feature, not main' in lines[0]
+
+
+@pytest.mark.parametrize('col', [board.IN_PROGRESS, board.DONE])
+def test_a_cut_short_closing_pr_list_leaves_the_card(col, lock):
+    """P1: an issue with more closing PRs than one read shows may have an open PR the read
+    missed: no Backlog move, no close decision on a part of the list."""
+    f = Fake([issue(5, col, prs=[(n, 'CLOSED') for n in range(50)], partial=True)])
+    lines = f.run(tmp=lock)
+    assert f.moves == [] and f.closed == [] and 'a person looks' in lines[0]
+
+
+def test_a_cut_short_list_with_a_merged_pr_into_main_still_closes(lock):
+    """A merged PR into main in the part read is proof enough: the work is done."""
+    f = Fake([issue(5, board.DONE, prs=[(9, 'MERGED')], partial=True)])
+    f.run(tmp=lock)
+    assert f.closed == [(TS, 5)]
+
+
+def test_a_cut_short_list_does_not_hold_an_issue_in_parked(lock):
+    f = Fake([issue(5, board.PARKED, partial=True)])
+    f.run(tmp=lock)
+    assert f.moves == [(TS, 5, board.PARKED, board.TRIAGE)]
