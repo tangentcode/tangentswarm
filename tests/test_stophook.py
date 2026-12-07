@@ -580,3 +580,63 @@ def test_no_live_handoff_text_names_swarm_tick():
     import inspect
     assert 'swarm-tick relays' not in inspect.getsource(stophook)
     assert 'left to swarm-tick' not in inspect.getsource(stophook)
+
+
+def test_the_stop_hook_at_the_limit_neither_marks_ready_nor_asks_nor_moves(wt, monkeypatch):
+    """tangentswarm #183: at 10 Codex rounds the PR goes to Needs Input, never ready."""
+    from tangentswarm import codexrounds as CR
+    sent = []
+    monkeypatch.setattr(CR, 'route_limit', lambda n, repo, q, branch=None: sent.append(n) or True)
+    for k in range(CR.LIMIT):
+        CR.log_round(7, f'{k:040x}', 'test')
+    head = run(wt, 'rev-parse', 'HEAD')
+    g = G(head, findings=True)
+    line, calls = handoff(wt, g)
+    assert calls == [] and g.moves == [] and sent == [7]
+    assert 'No Codex ask and not marked ready' in line and '10 Codex rounds' in line
+
+
+def test_a_failed_limit_needs_input_is_tried_again_on_the_next_plain_stop(wt, monkeypatch):
+    """Codex on PR #193: a refused or raising Needs Input route marks nothing, so the next
+    ordinary Stop (no force) tries again; once it goes through, the head is seen."""
+    from tangentswarm import codexrounds as CR
+    tries = []
+
+    def route(n, repo, q, branch=None):
+        tries.append(n)
+        if len(tries) == 1:
+            raise RuntimeError('gh down')
+        return 'refused' if len(tries) == 2 else True
+    monkeypatch.setattr(CR, 'route_limit', route)
+    for k in range(CR.LIMIT):
+        CR.log_round(7, f'{k:040x}', 'test')
+    head = run(wt, 'rev-parse', 'HEAD')
+    g = G(head, findings=True)
+    for want in ('gh down', 'refused'):
+        out = {}
+        line = stophook.run(wt, g=g, sh=[].append, merges=lambda c, h: True, sleep=lambda s: None, outcome=out)
+        assert want in line and 'the next Stop tries again' in line and out == {}
+    out = {}
+    line = stophook.run(wt, g=g, sh=[].append, merges=lambda c, h: True, sleep=lambda s: None, outcome=out)
+    assert 'tries again' not in line and out == {'state': 'question'} and len(tries) == 3
+    assert stophook.run(wt, g=g, sh=[].append, merges=lambda c, h: True, sleep=lambda s: None) is None
+    assert len(tries) == 3 and g.moves == []
+
+
+def test_the_cloud_handoff_at_the_limit_goes_to_needs_input_never_ready(monkeypatch):
+    """Codex on PR #193: a cloud worker (no worktree) at the limit: no ready, no ask, the
+    GitHub-only route; a failed route marks nothing."""
+    from tangentswarm import codexrounds as CR
+    for k in range(CR.LIMIT):
+        CR.log_round(7, f'{k:040x}', 'test')
+    sent = []
+    monkeypatch.setattr(CR, 'route_limit', lambda n, repo, q, branch=None: sent.append(branch) or ok[0])
+    head = 'c' * 40
+    g = G(head, findings=True, branch='cloud-7')
+    g['fetch'] = lambda n, refresh=False: dict(G(head, findings=True)['fetch'](n), headRefName='cloud-7')
+    ok, calls, out = ['refused'], [], {}
+    line = stophook.hand_off_remote('cloud-7', g=g, sh=calls.append, outcome=out)
+    assert calls == [] and g.moves == [] and out == {} and 'tries again' in line
+    ok[0] = True
+    line = stophook.hand_off_remote('cloud-7', g=g, sh=calls.append, outcome=out)
+    assert calls == [] and g.moves == [] and out == {'state': 'question'} and sent == ['cloud-7', 'cloud-7']
