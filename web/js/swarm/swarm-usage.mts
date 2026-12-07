@@ -22,6 +22,8 @@ export const STALE_MS = 30 * 60 * 1000
 export const DEBOUNCE_MS = 3 * 60 * 1000
 /** Fill ratio from which a bar is marked near the limit. */
 export const NEAR = 0.8
+/** How long GET /api/usage may take before it counts as failed. */
+export const LOAD_TIMEOUT_MS = 10000
 
 const num = (v: unknown): number | null => typeof v === 'number' && Number.isFinite(v) ? v : null
 const ms = (iso: string | null | undefined): number | null => {
@@ -51,12 +53,20 @@ export function nextRefreshMs(report: UsageReport | null): number | null {
 
 export class UsageClient implements UsageSource {
   readonly live = true
-  constructor(private fetchFn: Fetch = (u, i) => fetch(u, i), readonly root = '/api') {}
+  /** timeoutMs: a GET that takes longer fails, so a stalled API falls back to demo data or shows an error. */
+  constructor(private fetchFn: Fetch = (u, i) => fetch(u, i), readonly root = '/api', readonly timeoutMs = LOAD_TIMEOUT_MS) {}
 
   async load(): Promise<UsageReport> {
-    const r = await this.fetchFn(`${this.root}/usage`, {credentials: 'same-origin', headers: {Accept: 'application/json'}})
-    if (!r.ok) throw new Error(`GET ${this.root}/usage: ${r.status}`)
-    return adaptUsage(await r.json())}
+    const url = `${this.root}/usage`, ctl = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const late = new Promise<never>((_, no) => { timer = setTimeout(() => {
+      ctl.abort(); no(new Error(`GET ${url}: no answer in ${this.timeoutMs / 1000} s`))}, this.timeoutMs) })
+    try {
+      return await Promise.race([late, (async () => {
+        const r = await this.fetchFn(url, {credentials: 'same-origin', headers: {Accept: 'application/json'}, signal: ctl.signal})
+        if (!r.ok) throw new Error(`GET ${url}: ${r.status}`)
+        return adaptUsage(await r.json())})()])}
+    finally { clearTimeout(timer) }}
 
   /** A debounced refresh (429) is not an error: it says when the next real one is allowed. */
   async refresh(): Promise<RefreshResult> {
@@ -91,6 +101,12 @@ export async function pickUsage(live: UsageSource, demo: () => UsageSource, forc
   if (forceDemo) return {source: demo(), demo: 'Demo usage (?fixture is set).'}
   try { await live.load(); return {source: live, demo: ''} }
   catch (e) { return {source: demo(), demo: `Demo usage: GET /api/usage (tangentswarm#232) did not answer: ${(e as Error).message ?? e}`}}}
+
+/** Start the strip on its own: the caller does not wait, so a slow usage API never holds up the board. */
+export async function startUsage(strip: SwarmUsageStrip, live: UsageSource, demo: () => UsageSource, forceDemo = false): Promise<void> {
+  const p = await pickUsage(live, demo, forceDemo)
+  strip.demo = p.demo
+  strip.source = p.source}
 
 /** A time in US Eastern time, for example "Dec 7, 3:05 PM ET". */
 export function fmtET(t: number): string {

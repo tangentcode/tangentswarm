@@ -1,7 +1,9 @@
 // Tests for the AI usage strip: tiles for normal, near-limit, unknown and stale data; the API client;
 // the debounced refresh button; and late or failed answers.
 import {describe, it, expect, afterEach} from 'vitest'
-import {adaptUsage, fixtureUsage, FixtureUsage, fmtET, nextRefreshMs, pickUsage, tileView, UsageClient,
+import {readFileSync} from 'node:fs'
+import {resolve} from 'node:path'
+import {adaptUsage, fixtureUsage, FixtureUsage, fmtET, nextRefreshMs, pickUsage, startUsage, tileView, UsageClient,
   DEBOUNCE_MS, type RefreshResult, type SwarmUsageStrip, type UsageReport, type UsageRow, type UsageSource} from './swarm-usage.mjs'
 
 const NOW = Date.parse('2026-12-07T20:00:00Z')   // 3:00 PM ET
@@ -201,3 +203,38 @@ describe('usage API client', () => {
     const up = new UsageClient(async () => json(rows))
     expect(await pickUsage(up, () => new FixtureUsage())).toEqual({source: up, demo: ''})
     expect((await pickUsage(up, () => new FixtureUsage(), true)).demo).toBe('Demo usage (?fixture is set).')})})
+
+describe('usage start does not hold up the board (Codex on #326)', () => {
+  afterEach(() => { document.body.innerHTML = '' })
+  const hang = (_u: string, i?: RequestInit) => new Promise<Response>((_, no) =>
+    i?.signal?.addEventListener('abort', () => no(new Error('aborted'))))
+
+  it('a GET /api/usage that never answers fails after the timeout and aborts the request', async () => {
+    let signal: AbortSignal | undefined
+    const c = new UsageClient((u, i) => { signal = i?.signal ?? undefined; return hang(u, i) }, '/api', 20)
+    await expect(c.load()).rejects.toThrow('GET /api/usage: no answer in 0.02 s')
+    expect(signal?.aborted).toBe(true)})
+
+  it('a stalled usage API falls back to demo data in the strip', async () => {
+    const el = document.createElement('swarm-usage-strip') as SwarmUsageStrip
+    document.body.append(el)
+    await startUsage(el, new UsageClient(hang, '/api', 20), () => new FixtureUsage())
+    await flush(); await flush()
+    expect(el.source!.live).toBe(false)
+    expect(el.demo).toContain('no answer in 0.02 s')
+    expect(tile(el, 'Claude')).not.toBeNull()})
+
+  it('a stalled reload shows an error and keeps the last tiles', async () => {
+    let stall = false
+    const c = new UsageClient((u, i) => stall ? hang(u, i) : Promise.resolve(json([{provider: 'A', used: 1, limit: 2, fetched_at: iso(0)}])), '/api', 20)
+    const el = await strip(c)
+    stall = true
+    await el.load()
+    expect(el.shadowRoot!.querySelector('.error')!.textContent).toContain('no answer')
+    expect(tile(el, 'A')).not.toBeNull()})
+
+  it('the page entry starts usage without awaiting it, outside the board start', () => {
+    const src = readFileSync(resolve(import.meta.dirname, '../../../app/swarm/swarm.mts'), 'utf8')
+    expect(src).toMatch(/^void startUsage\(/m)
+    const board = src.slice(src.indexOf('await Promise.all('), src.indexOf('const ctl ='))
+    expect(board).not.toMatch(/usage/i)})})
