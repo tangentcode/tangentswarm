@@ -840,9 +840,15 @@ class Cascade(Advance):
             elif ended:
                 prs, cols = self.columns()
             st = cols.get(board.STAGING, [])
-            flying = ({d['pr'] for d in flow.load_pulls()} - (set(ended) if self.dry else set())
+            pulls = flow.load_pulls()
+            flying = ({d['pr'] for d in pulls} - (set(ended) if self.dry else set())
                       - {p['number'] for p in st})
-            fl = f" + {len(flying)} in flight ({', '.join('#' + str(n) for n in sorted(flying))})" if flying else ''
+            # tangentswarm #149: a pull that waits only on its worker's PR body job holds no slot
+            held = {d['pr'] for d in pulls if flow.body_blocked(d)} & flying
+            fl = f" + {len(flying - held)} in flight ({', '.join('#' + str(n) for n in sorted(flying - held))})" \
+                if flying - held else ''
+            if held:
+                fl += f" ({', '.join('#' + str(n) for n in sorted(held))} waits on its PR body: not counted)"
             staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging already
             ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in flying | staged]
             if getattr(self, 'waiting', None):  # tangentswarm #144, #146: the top PR is fixed in place
@@ -850,7 +856,7 @@ class Cascade(Advance):
                          "waits; nothing behind it is pulled or pre-merged in this pass")
                 self.pulled = getattr(self, 'pulled', [])
                 return cols
-            cols = self._fill_pull(prs, cols, scratch, st, fl, ready, flying)
+            cols = self._fill_pull(prs, cols, scratch, st, fl, ready, flying - held)
             # tangentswarm #65 (Michal 2026-11-16 3:22 PM ET): every pass keeps the top Ready
             # PRs pre-merged onto future main, so a freed Staging slot refills at once.
             # tangentswarm #69: AFTER the pull, so the pre-merge uses the queue with the pulled
