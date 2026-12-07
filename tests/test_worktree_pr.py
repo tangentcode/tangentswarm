@@ -364,3 +364,69 @@ def test_attach_prs_and_p6_worker_find_a_worker_on_a_vN_copy():
     p6 = [dict(cwd='/h/ver/tangentswarm.feat', branch='feat-v2', pane='%3')]
     c, why = slots.p6_worker('tangentcode/tangentswarm', 'feat', claudes=p6)
     assert c['pane'] == '%3' and why is None
+
+
+# -- Codex on #171: a worktree found by its folder also resumes ------------------------------------
+
+def _repo(tmp_path, folder, branch):
+    import subprocess
+    w = tmp_path / folder
+    subprocess.run(['git', 'init', '-q', '-b', 'b7', str(w)], check=True)
+    subprocess.run(['git', '-C', str(w), '-c', 'user.name=t', '-c', 'user.email=t@e', 'commit', '-q',
+                    '--allow-empty', '-m', 'x'], check=True)
+    if branch != 'b7':
+        subprocess.run(['git', '-C', str(w), 'checkout', '-q', '-b', branch], check=True)
+    return str(w)
+
+
+def _revive(w):
+    from test_slots import FakeHost, FakeSP
+    sp, host, out = FakeSP(w, live={'pane': '%50', 'agent': None}), FakeHost(), []
+    rc = slots.revive(7, 'the answer', out=out.append, sp=sp, host=host, claudes=[])
+    return rc, host, out
+
+
+def test_the_answer_resumes_a_worker_parked_on_a_vN_copy(tmp_path):
+    """needs_input closed the Claude of #7 in platform.b7 on b7-v38. The answer resumes it there
+    (resolve() gives the PR branch b7; the worktree is #7's by its folder)."""
+    w = _repo(tmp_path, 'platform.b7', 'b7-v38')
+    slots.save({'parked': {'7': dict(session='sid-7', worktree=w)}, 'rework': {}})
+    rc, host, out = _revive(w)
+    assert rc == 0 and host.told == [('%50', 'the answer')] and host.typed
+    assert slots.load()['rework']['7']['worktree'] == w
+
+
+def test_a_worktree_assigned_to_pr_7_resumes_on_any_named_branch(tmp_path):
+    w = _repo(tmp_path, 'platform.renamed', 'b7-v2')  # the folder does not match: the assignment counts
+    slots.save({'parked': {'7': dict(session='sid-7', worktree=w)}, 'rework': {}})
+    assert _revive(w)[0] == 0
+
+
+@pytest.mark.parametrize('folder,branch,parked_as', [
+    ('platform.other', 'b7-v38', None),   # not named after b7, not assigned: another worktree
+    ('platform.b7', 'b7-v38', '9'),       # assigned to another PR: never resumed for #7
+])
+def test_a_worktree_of_another_pr_is_still_refused(tmp_path, folder, branch, parked_as):
+    w = _repo(tmp_path, folder, branch)
+    if parked_as:
+        slots.save({'parked': {parked_as: dict(session='sid-9', worktree=w)}, 'rework': {}})
+    rc, host, out = _revive(w)
+    assert rc == 1 and host.typed == [] and f'is on {branch}, expected b7' in out[-1]
+
+
+def test_a_detached_head_is_still_refused(tmp_path):
+    import subprocess
+    w = _repo(tmp_path, 'platform.b7', 'b7')
+    subprocess.run(['git', '-C', w, 'checkout', '-q', '--detach'], check=True)
+    rc, host, out = _revive(w)
+    assert rc == 1 and host.typed == [] and 'a detached HEAD, expected b7' in out[-1]
+
+
+def test_owns_worktree_follows_the_find_pr_order():
+    assert stophook.owns_worktree('/h/ver/platform.feat', 7, 'feat', assigned=[])
+    assert stophook.owns_worktree('/h/ver/platform.feat', 7, 'feat', assigned=[7])
+    assert not stophook.owns_worktree('/h/ver/platform.feat', 7, 'feat', assigned=[9])  # assigned wins
+    assert stophook.owns_worktree('/h/ver/platform.x', 7, 'feat', assigned=[7])
+    assert not stophook.owns_worktree('/h/ver/platform.x', 7, 'feat', assigned=[])
+    assert not stophook.owns_worktree('/h/ver/platform', 7, 'feat', assigned=[])
+    assert stophook.owns_worktree('/h/ver/platform.a-b', 7, 'a/b', assigned=[])  # '/' becomes '-'

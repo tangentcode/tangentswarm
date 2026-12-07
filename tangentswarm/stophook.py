@@ -189,6 +189,18 @@ def assigned_prs(cwd, slots_path=None, registry=None):
     return nums
 
 
+def owns_worktree(cwd, n, branch, assigned=None, slots_path=None):
+    """True when the worktree cwd belongs to PR n (head branch branch), whatever branch it has
+    checked out (tangentswarm #168, Codex on #171): the swarm assigned it to n, or, with no
+    assignment, its folder is named after the PR branch. The same order as pr_matchers, so a
+    worktree that find_pr gives to PR n is also one that revive may resume for n."""
+    nums = assigned_prs(cwd, slots_path) if assigned is None else [int(k) for k in assigned]
+    if nums:
+        return int(n) in nums
+    slug = folder_slug(cwd)
+    return bool(slug) and slug == branch_slug(branch)
+
+
 def pr_matchers(cwd=None, branch=None, assigned=None):
     """[(how, test(number, head branch))] in the order find_pr tries them. With cwd
     (tangentswarm #168): the PR the swarm assigned to the worktree, then the PR whose branch

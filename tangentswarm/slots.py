@@ -1159,7 +1159,11 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             if not Path(wt).is_dir():
                 raise sp.Refused(f"{window}: worktree {wt} is gone")
             cur = _git(wt, 'symbolic-ref', '--short', '-q', 'HEAD')
-            if cur != branch:
+            from .stophook import owns_worktree
+            if cur != branch and not (cur and owns_worktree(wt, n, branch, slots_path=path)):
+                # tangentswarm #168 (Codex on #171): the worktree of PR n (assigned to it, or named
+                # after its branch) resumes on a -vN copy too, as resolve() found it. A detached
+                # HEAD, or a worktree of another PR, is still refused.
                 raise sp.Refused(f"{window}: {wt} is on {cur or 'a detached HEAD'}, expected {branch}")
             if existing:
                 check = lambda: sp.idle_shell_problem(host, existing, wt)  # noqa: E731
