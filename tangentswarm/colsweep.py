@@ -1,0 +1,265 @@
+"""swarm-colsweep: move cards that sit in a column they do not belong in (tangentswarm #265). No AI.
+
+Parking is no longer part of the flow, but issue cards still sat in Parked (platform #161,
+#163). Open issues sat in Done (platform #353), and a pull request sat in Discuss, an issue
+column (platform PR #704). This sweep reads every swarm board (board.BOARDS; never a board
+with flow = "manager": its manager bot runs its own flow, tangentswarm #220) and puts each
+such card in a valid column. The column groups are the ones of tangentswarm.sanity:
+
+  issue columns   Inbox, Triage, Discuss, Backlog, Active
+  PR columns      In Progress, Auto Review, Ready, Staging, Human Review, Parked
+  both            Needs Input (tangentswarm.questioncard), Done, Canceled
+
+The rules (target):
+
+  open-issue-parked    an open issue in Parked or Canceled -> Triage (it was put on hold:
+                       Michal decides again)
+  open-issue-pr-col    an open issue in another PR column -> Active when an open PR closes
+                       it, else Backlog
+  open-issue-done      an open issue in Done: a merged PR closes it -> the issue is closed as
+                       completed (the card stays in Done); no merged PR -> Active when an open
+                       PR closes it, else Backlog
+  closed-issue         a closed issue in any column but Done follows tangentswarm #122:
+                       Done when closed as completed, Canceled when not planned or a
+                       duplicate. A closed issue in Done is fine. A closed issue in Canceled
+                       as not planned is fine.
+  pr-issue-col         a pull request in an issue column -> its PR column: open draft -> In
+                       Progress, open and ready -> Auto Review, merged -> Done, closed -> Canceled
+
+An open issue with a launch in flight (a platform launch record, a queued or running
+p6launch) is left alone this pass. A board with no option id for the target column is left
+alone, with one line.
+
+No state file: each pass reads the board again, so a failed move or close is tried again on
+the next pass, and a later pass finds nothing to move. Before each action the card is read
+again (one node query), the rule is applied to the fresh card, and the action runs only when
+the column and the target are still the same. One lock (colsweep.lock beside the alerts
+state) keeps the watchdog thread and swarm-colsweep --apply from running a pass at the same
+time.
+
+The watchdog thread of swarm-promoted runs it every watchdog.SWEEP_EVERY s.
+
+    swarm-colsweep            dry run: print the moves
+    swarm-colsweep --apply    move the cards and close the issues
+"""
+import argparse
+import contextlib
+import fcntl
+import sys
+import time
+from pathlib import Path
+
+from . import board
+
+ISSUE_COLS = (board.INBOX, board.TRIAGE, board.DISCUSS, board.BACKLOG, board.ACTIVE)
+PR_FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING, board.HUMAN_REVIEW)
+HOLD_ISSUE_COLS = (board.PARKED, board.CANCELED)  # an open issue here was put on hold: Triage
+PLATFORM = 'tangentcode/platform'
+
+_CONTENT = """content{__typename
+   ...on Issue{number state stateReason url repository{nameWithOwner}
+    closedByPullRequestsReferences(first:10, includeClosedPrs:true){nodes{number state merged
+     repository{nameWithOwner}}}}
+   ...on PullRequest{number state merged isDraft url repository{nameWithOwner}}}"""
+_STATUS = 'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
+ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
+ items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id %s %s}}}}}""" % (_STATUS, _CONTENT)
+ITEM_Q = """query($id:ID!){node(id:$id){...on ProjectV2Item{id %s %s}}}""" % (_STATUS, _CONTENT)
+
+
+def card_of(it, b):
+    """The card dict of a project item node of board b, or None (no content, a draft item, or
+    a repo the board does not run): {board, item, repo, n, kind, col, state, reason, merged,
+    draft, url, prs: [(number, state, merged)] (an issue's PRs in its repo)}."""
+    c = (it or {}).get('content') or {}
+    kind = c.get('__typename')
+    repo = (c.get('repository') or {}).get('nameWithOwner')
+    if kind not in ('Issue', 'PullRequest') or repo not in b.repos or c.get('number') is None:
+        return None
+    prs = [(int(p['number']), p.get('state'), bool(p.get('merged')))
+           for p in (c.get('closedByPullRequestsReferences') or {}).get('nodes') or []
+           if (p.get('repository') or {}).get('nameWithOwner') == repo and p.get('number') is not None]
+    return dict(board=b.number, item=it.get('id'), repo=repo, n=int(c['number']),
+                kind='issue' if kind == 'Issue' else 'pr', col=board.column(it.get('fieldValueByName')),
+                state=c.get('state'), reason=c.get('stateReason'), merged=bool(c.get('merged')),
+                draft=bool(c.get('isDraft')), url=c.get('url') or '', prs=prs)
+
+
+def read_cards(gql, b):
+    """Every card of board b's repos, any state."""
+    out, cursor = [], None
+    while True:
+        items = gql(ITEMS_Q, org=b.owner, n=b.number, c=cursor)['organization']['projectV2']['items']
+        out += [c for c in (card_of(it, b) for it in items['nodes']) if c]
+        if not items['pageInfo']['hasNextPage']:
+            return out
+        cursor = items['pageInfo']['endCursor']
+
+
+def read_card(gql, item, b):
+    """The card of project item id item, read again now, or None (gone)."""
+    return card_of(((gql(ITEM_Q, id=item) or {}).get('node')), b)
+
+
+def _open_issue_target(c):
+    return board.ACTIVE if any(s == 'OPEN' for _, s, _ in c['prs']) else board.BACKLOG
+
+
+def decide(c):
+    """(rule, action, target, why) for a card in a column it does not belong in, else None.
+    action: 'move' (target: a column) or 'close' (close the issue as completed). Pure."""
+    col, n = c['col'], c['n']
+    if col is None or col == board.NEEDS_INPUT:
+        return None  # no Status: the sanity check reports it; Needs Input holds both kinds
+    if c['kind'] == 'issue':
+        if c['state'] != 'OPEN':
+            if col == board.DONE:
+                return None
+            to = board.DONE if (c['reason'] or 'COMPLETED') == 'COMPLETED' else board.CANCELED
+            if col == to:
+                return None
+            how = 'completed' if to == board.DONE else str(c['reason']).lower().replace('_', ' ')
+            return 'closed-issue', 'move', to, f"issue #{n} is closed ({how}) but its card is in {col}"
+        if col in HOLD_ISSUE_COLS:
+            return 'open-issue-parked', 'move', board.TRIAGE, f"open issue #{n} sits in {col}"
+        if col in PR_FLOW_COLS:
+            return ('open-issue-pr-col', 'move', _open_issue_target(c),
+                    f"open issue #{n} sits in {col}, a pull-request column")
+        if col == board.DONE:
+            merged = [p for p, _, m in c['prs'] if m]
+            if merged:
+                return ('open-issue-done', 'close', board.DONE,
+                        f"open issue #{n} sits in Done and merged PR #{merged[0]} closes it")
+            return ('open-issue-done', 'move', _open_issue_target(c),
+                    f"open issue #{n} sits in Done and no merged PR closes it")
+        return None
+    if col not in ISSUE_COLS:
+        return None
+    if c['state'] == 'OPEN':
+        to = board.IN_PROGRESS if c['draft'] else board.AUTO_REVIEW
+    else:
+        to = board.DONE if c['merged'] else board.CANCELED
+    state = 'merged' if c['merged'] else ('open' if c['state'] == 'OPEN' else 'closed')
+    return 'pr-issue-col', 'move', to, f"{state} PR #{n} sits in {col}, an issue column"
+
+
+def hold_test(now=None):
+    """held(card): True for an open issue with a launch in flight (a platform launch record,
+    or a queued or running p6launch)."""
+    from . import p6launch, slots
+    from .watchdog import launching_issues
+    now = time.time() if now is None else now
+    plat = launching_issues(slots.load(), now)
+    flying = p6launch.in_flight()
+
+    def held(c):
+        if c['kind'] != 'issue' or c['state'] != 'OPEN':
+            return False
+        return c['n'] in plat if c['repo'] == PLATFORM else (c['repo'], c['n']) in flying
+    return held
+
+
+def lock_path():
+    from . import alerts
+    return Path(alerts.STATE).with_name('colsweep.lock')  # read at call time: tests move STATE
+
+
+@contextlib.contextmanager
+def _locked(path=None):
+    path = path or lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def default_move(g, sh=None):
+    def move(c, to, b):
+        board.move_card(g, c['item'], to, sh, n=c['n'], b=b, repo=c['repo'], kind=c['kind'], frm=c['col'])
+    return move
+
+
+def default_close(sh=None):
+    def close(c, why):
+        from . import tick
+        (sh or (lambda argv: tick.sh(argv, check=True)))(
+            ['gh', 'issue', 'close', str(c['n']), '-R', c['repo'], '--reason', 'completed', '--comment',
+             f"Closed by the column sweep (tangentswarm #265): {why}."])
+    return close
+
+
+def act(gql, c, b, d, apply, move, close, record):
+    """Run the action d = decide(c) after a fresh read of the card. Returns the line to log."""
+    rule, action, to, why = d
+    name = f"{c['repo']}#{c['n']}"
+    what = f"close {name}" if action == 'close' else f"move {name} {c['col']} -> {to}"
+    if action == 'move' and not b.option.get(to):
+        return f"{name} ({rule}): {why}; Project {b.number} has no {to} column: left alone"
+    if not apply:
+        return f"would {what} ({rule}): {why}"
+    fresh = read_card(gql, c['item'], b)  # AGENTS.md class 1: the card can move between the read and now
+    if not fresh or fresh['col'] != c['col'] or fresh['state'] != c['state'] or decide(fresh) != d:
+        now = 'gone' if not fresh else f"now in {fresh['col']} ({str(fresh['state']).lower()})"
+        return f"{name} ({rule}): changed since the read ({now}): skipped; the next pass looks again"
+    try:
+        if action == 'close':
+            close(fresh, why)
+        else:
+            move(fresh, to, b)
+    except Exception as e:  # nothing is recorded: the next pass tries again
+        return f"{name} ({rule}): {what} failed: {type(e).__name__}: {str(e)[:200]}"
+    done = f"closed {name}" if action == 'close' else f"moved {name} {c['col']} -> {to}"
+    record(f"{done} ({rule}): {why}", c)
+    return f"{done} ({rule}): {why}"
+
+
+def _record(text, c):
+    from . import alerts
+    alerts.record('colsweep', text, pr=c['n'], repo=c['repo'])
+
+
+def run(gql, apply=False, boards=None, held=None, move=None, close=None, record=None, g=None, sh=None,
+        lock=None):
+    """One pass over every board. Returns the lines to log. A board whose read fails is
+    skipped with one line."""
+    move = move or default_move(g if g is not None else {'gql': gql}, sh)
+    close = close or default_close(sh)
+    record = record or _record
+    with _locked(lock):
+        held = held or hold_test()
+        lines = []
+        for b in board.BOARDS if boards is None else boards:
+            if b.manager:  # tangentswarm #220: a manager bot runs its own flow
+                continue
+            try:
+                cards = read_cards(gql, b)
+            except Exception as e:
+                lines.append(f"Project {b.number} not read: {type(e).__name__}: {str(e)[:160]}")
+                continue
+            for c in cards:
+                d = decide(c)
+                if not d:
+                    continue
+                if held(c):
+                    lines.append(f"{c['repo']}#{c['n']} ({d[0]}): {d[3]}; a launch is in flight: left alone")
+                    continue
+                lines.append(act(gql, c, b, d, apply, move, close, record))
+        return lines or ['every card is in a valid column']
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='swarm-colsweep', description=__doc__.split('\n', 1)[0])
+    ap.add_argument('--apply', action='store_true', help='move the cards and close the issues')
+    a = ap.parse_args(argv)
+    from .advance import hr_gate
+    g = hr_gate()
+    for ln in run(g['gql'], apply=a.apply, g=g):
+        print(ln)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
