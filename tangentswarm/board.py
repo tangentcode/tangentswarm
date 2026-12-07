@@ -4,9 +4,12 @@ by option id, never by name.
 The board renames columns (Pending is now shown as Staging). Option ids stay the same,
 so every reader maps a status value's optionId to the stable internal key below.
 """
+import contextlib
+import fcntl
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 from . import config as _config
@@ -91,19 +94,46 @@ def priority_rank(fast_track, priority_milestone):
 
 # Only ONE fast-track ticket is active at a time (methodology PR #63). Several tickets may
 # carry the label; the active one keeps the fast-track rank until it enters Human Review,
-# is done or canceled, or loses the label. Then the candidate furthest along the board
+# is done or canceled, loses the label, or stalls (FT_STALL below). Then the candidate furthest along the board
 # (lowest number on a tie) becomes active. A ticket is an issue or a PR: a PR counts as
 # the issues it closes and itself. The swarm-promoted daemon keeps FT_STATE current; the
 # other readers (swarm-tick, swarm-flow, hr-gate) read it with active_fast_track().
 FT_STATE = Path(os.environ.get('SWARM_FASTTRACK_STATE',
                                str(Path.home() / '.local' / 'state' / 'swarm-fasttrack.json')))
 FT_STAGES = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, READY, STAGING)
+# tangentswarm #201: platform #646 held the place for four days in Auto Review. The active
+# ticket is stalled when, from In Progress on, no card that carries it moved and no head was
+# pushed for FT_STALL seconds. Then the place goes to the next fast-track candidate (pick_active
+# order) and Michal is told. A stalled ticket is not a candidate again until a card that
+# carries it moves or gets a push. With no other candidate it keeps the place, and Michal is
+# told once. No label changes.
+FT_STALL = int(os.environ.get('SWARM_FASTTRACK_STALL', '7200'))
+FT_CLOCK_STAGES = (IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, READY, STAGING)
+_SHOWN = {STAGING: 'Staging'}  # internal key -> board name
+
+
+def _ft_tickets(it):
+    """The fast-track tickets an item carries: itself if labeled, and each labeled issue it closes."""
+    tickets = [it['number']] if is_fast_track(it.get('labels') or ()) else []
+    return tickets + [c['number'] for c in it.get('closes') or () if is_fast_track(c.get('labels') or ())]
 
 
 def ft_candidates(items):
     """{ticket number: stage index} for fast-track tickets that may be active.
     items: [{number, kind ('Issue'|'PullRequest'), state, col, labels, closes: [{number, labels}]}]."""
     out = {}
+    released = _ft_released(items)
+    for it in items:
+        if it.get('state') != 'OPEN' or it.get('col') not in FT_STAGES:
+            continue
+        stage = FT_STAGES.index(it['col'])
+        for t in _ft_tickets(it):
+            if t not in released:
+                out[t] = max(out.get(t, -1), stage)
+    return out
+
+
+def _ft_released(items):
     # Codex on PR #26: an issue card stays in Active while its PR moves on, so the issue was
     # still a candidate after its PR reached Human Review. A ticket whose PR is past Staging
     # (Human Review) is released, with the issues that PR closes.
@@ -112,16 +142,19 @@ def ft_candidates(items):
         if it.get('state') == 'OPEN' and it.get('kind') == 'PullRequest' and it.get('col') == HUMAN_REVIEW:
             released.add(it['number'])
             released.update(c['number'] for c in it.get('closes') or ())
+    return released
+
+
+def ft_progress(items):
+    """{ticket: signature} (tangentswarm #201). The signature is the sorted [number, column,
+    head] of every open card that carries the ticket: a card move or a push changes it."""
+    out = {}
     for it in items:
         if it.get('state') != 'OPEN' or it.get('col') not in FT_STAGES:
             continue
-        stage = FT_STAGES.index(it['col'])
-        tickets = [it['number']] if is_fast_track(it.get('labels') or ()) else []
-        tickets += [c['number'] for c in it.get('closes') or () if is_fast_track(c.get('labels') or ())]
-        for t in tickets:
-            if t not in released:
-                out[t] = max(out.get(t, -1), stage)
-    return out
+        for t in _ft_tickets(it):
+            out.setdefault(t, []).append([it['number'], it['col'], it.get('head') or ''])
+    return {t: sorted(v) for t, v in out.items()}
 
 
 def pick_active(cands, prev):
@@ -142,18 +175,113 @@ def active_fast_track(path=None):
         return None
 
 
-def update_active(items, path=None):
-    """Recompute and save the active fast-track ticket. Returns (active, previous)."""
+def _ft_load(path):
+    try:
+        d = json.loads(path.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+@contextlib.contextmanager
+def _ft_lock(path):
+    """One writer of the fast-track state at a time: the daemon pass, the notice sender
+    thread and other processes that read the columns (Codex on PR #224)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix('.lock'), 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _ft_save(path, d):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(d))
+    os.replace(tmp, path)
+
+
+def _span(secs):
+    m = int(secs // 60)
+    return f"{m // 60} h {m % 60} min" if m >= 60 else f"{m} min"
+
+
+def stall_notice(t, col, secs, nxt):
+    """The plain notice to Michal when the active fast-track ticket t is stalled (#201)."""
+    head = (f"Fast-track #{t} is stalled: no card move and no push for {_span(secs)}"
+            f" (it is in {_SHOWN.get(col, col)}).")
+    if nxt is not None:
+        return (f"{head} The fast-track place goes to #{nxt}. #{t} can take it again after"
+                f" a card move or a push. Please unblock #{t} or remove its fast-track label.")
+    return f"{head} No other fast-track ticket waits, so it keeps the place. Please unblock it."
+
+
+def update_active(items, path=None, now=None):
+    """Recompute and save the active fast-track ticket. Returns (active, previous).
+    A stalled active ticket (FT_STALL) gives the place to the next candidate, and the
+    notice for Michal is queued in the state file ('untold'; ft_tell sends it)."""
     path = path or FT_STATE
+    now = time.time() if now is None else now
+    with _ft_lock(path):
+        return _update_active(items, path, now)
+
+
+def _update_active(items, path, now):
+    old = _ft_load(path)
     prev = active_fast_track(path)
-    cands = ft_candidates(items)
-    act = pick_active(cands, prev)
-    if act != prev or not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix('.tmp')
-        tmp.write_text(json.dumps({'active': act, 'candidates': sorted(cands)}))
-        os.replace(tmp, path)
+    cands, prog = ft_candidates(items), ft_progress(items)
+    # A stalled ticket stays out while its cards are unchanged; a move or a push frees it.
+    stalled = {}
+    for k, sig in (old.get('stalled') or {}).items():
+        if k.isdigit() and int(k) in cands and prog.get(int(k)) == sig:
+            stalled[int(k)] = sig
+    free = {t: s for t, s in cands.items() if t not in stalled}
+    act = pick_active(free, prev)
+    since, told, untold = old.get('since'), old.get('told'), list(old.get('untold') or [])
+    if act != prev or old.get('sig') != prog.get(act) or not isinstance(since, (int, float)):
+        since, told = now, False
+    if act is not None and FT_STAGES[cands[act]] in FT_CLOCK_STAGES and now - since >= FT_STALL:
+        col = FT_STAGES[cands[act]]
+        others = {t: s for t, s in free.items() if t != act}
+        nxt = pick_active(others, None)
+        if nxt is not None:
+            untold.append({'pr': act, 'key': f"ft-stall:{act}:{since:.0f}",
+                           'text': stall_notice(act, col, now - since, nxt)})
+            stalled[act] = prog.get(act)
+            act, since, told = nxt, now, False
+        elif not told:
+            untold.append({'pr': act, 'key': f"ft-stall:{act}:{since:.0f}",
+                           'text': stall_notice(act, col, now - since, None)})
+            told = True
+    new = {'active': act, 'candidates': sorted(cands), 'sig': prog.get(act), 'since': since,
+           'told': told, 'stalled': {str(t): s for t, s in stalled.items()}, 'untold': untold}
+    if new != old or not path.exists():
+        _ft_save(path, new)
     return act, prev
+
+
+def ft_tell(send, path=None):
+    """Send each queued stall notice with send(text, key, pr) -> bool. A notice that was not
+    delivered stays queued for the next pass. Returns the texts sent. It may block on the
+    network: swarm-promoted runs it in its own thread (promoted.tell_stalls), never in a pass."""
+    path = path or FT_STATE
+    d = _ft_load(path)
+    sent = []
+    for n in d.get('untold') or []:
+        try:
+            ok = send(n['text'], n['key'], n.get('pr'))
+        except Exception:
+            ok = False
+        if ok:
+            sent.append(n)
+    if sent:
+        with _ft_lock(path):
+            d = _ft_load(path)  # keep any notice queued meanwhile
+            d['untold'] = [n for n in d.get('untold') or [] if n not in sent]
+            _ft_save(path, d)
+    return [n['text'] for n in sent]
 
 
 def pick_key(item, active=None):
@@ -187,6 +315,36 @@ def item_fast_track(item, active=None):
                 or is_active_fast_track(item.get('number'), nums, active))
 
 
+# tangentswarm #210 (Michal 2026-12-05 2:54, 3:02 and 3:18 PM ET): after Staging, finished
+# work is routed by this ONE label and nothing else. A PR with it (or with an issue it closes
+# that has it: "If the issue has the label and the PR does not, treat the PR as tagged") goes
+# to Human Review, with no cap and no slot count. Michal approves it by moving its card to
+# Ready; no tool makes that move. A PR without it goes straight to Ready, where the board
+# owner bot merges it. The swarm never sets the label (Michal decides it at triage).
+HUMAN_REVIEW_LABEL = 'human-review'
+
+
+def item_human_review(item):
+    """True when the item (a card dict: labels, closes as {number, labels} dicts or numbers)
+    or an issue it closes has the human-review label. Card builders that fold the closing
+    issues' labels into item['labels'] (boards.open_prs) are covered by the same test."""
+    closes = item.get('closes') or ()
+    names = list(item.get('labels') or ())
+    names += [l for c in closes if isinstance(c, dict) for l in c.get('labels') or ()]
+    names = [(l.get('name') if isinstance(l, dict) else l) or '' for l in names]
+    return any(str(l).strip().lower() == HUMAN_REVIEW_LABEL for l in names)
+
+
+def after_staging(item):
+    """tangentswarm #210: the column a finished PR goes to after the Staging step (or after
+    the MinBot pass on a board without staging): Human Review with the label, else Ready."""
+    return HUMAN_REVIEW if item_human_review(item) else READY
+
+
+class HumanApprovalOnly(RuntimeError):
+    """A tool tried the Human Review -> Ready move, which only Michal makes (#210)."""
+
+
 def soonest_due(milestones):
     """(due YYYY-MM-DD or '', title or '') of the soonest dated milestone in [{title, dueOn}],
     else the first undated title. A PR's milestones are its own and its closing issues'."""
@@ -205,7 +363,7 @@ def is_active_fast_track(number, closes=(), active=None):
 HR_GATE_COLS = {IN_PROGRESS, AUTO_REVIEW, STAGING, HUMAN_REVIEW, DONE, BACKLOG}  # hr-gate's OPT names
 
 
-def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr'):
+def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr', frm=None):
     """Move a card to column col, by option id. hr-gate's move() knows only its own
     OPT names (no Ready, Needs Input, Triage...): platform #537/#540/#542/#543 at 11:03 AM ET
     2026-11-15 got their MinBot pass comment, then KeyError 'Ready', and stayed in Auto
@@ -214,8 +372,15 @@ def move_card(g, item, col, sh=None, n=None, b=None, repo=None, kind='pr'):
 
     tangentswarm #95: In Progress PRs are drafts. A move of PR n into In Progress also
     converts the PR to a draft (make_draft). repo: the PR's repo (default: the board's
-    only repo). kind: 'issue' for an issue card, which has no draft state."""
+    only repo). kind: 'issue' for an issue card, which has no draft state.
+
+    tangentswarm #210: frm is the column the card leaves. Every tool move into Ready names
+    it, and Human Review -> Ready is refused (HumanApprovalOnly): that move is Michal's
+    approval, and only his own move on the board makes it."""
     from . import eventdb
+    if col == READY and frm == HUMAN_REVIEW:
+        raise HumanApprovalOnly(f"refused: a tool may not move #{n} Human Review -> Ready "
+                                "(only Michal's own move approves it, tangentswarm #210)")
     try:
         _move(g, item, col, sh, b)
     except Exception as e:  # Codex on PR #33: the row says what happened, not what was tried

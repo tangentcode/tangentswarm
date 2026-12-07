@@ -187,22 +187,23 @@ def _save(path, d):
     os.replace(tmp, path)
 
 
-def deliver(body, k, now):
+def deliver(body, k, now, kind='sitting'):
     """Send the report: a POST to the stall webhook, or with no URL there a swarmbot wake
     (stall.wake_now). Both wait for the answer, so delivered is True only after a 2xx.
-    Returns (delivered, note)."""
+    kind: the payload kind and the events DB row kind ('auto-review-sitting' for
+    tangentswarm.autosit). Returns (delivered, note)."""
     from . import alerts, stall
     if stall._url_set():
         from . import webhook
-        payload = {'source': 'swarm', 'kind': 'sitting', 'text': body, 'at': alerts.et_stamp(now)}
+        payload = {'source': 'swarm', 'kind': kind, 'text': body, 'at': alerts.et_stamp(now)}
         ok = webhook.post_wake(payload, url_file=stall.STALL_URL_FILE, key_file=stall.STALL_KEY_FILE,
                                background=False)
         if ok is False:
-            alerts.record('sitting-failed', body, key=k, now=now)
+            alerts.record(f'{kind}-failed', body, key=k, now=now)
             return False, 'the POST to the stall webhook failed; the next run tries again'
-        alerts.record('sitting', body, key=k, now=now)
+        alerts.record(kind, body, key=k, now=now)
         return True, 'sent to the stall webhook'
-    if not stall.wake_now(body, f"sitting:{k}", kind='sitting', now=now):  # Codex on PR #194
+    if not stall.wake_now(body, f"{kind}:{k}", kind=kind, now=now):  # Codex on PR #194
         return False, (f'no stall webhook ({stall.STALL_URL_FILE}) and the swarmbot wake POST failed; '
                        'the next run tries again')
     return True, f'no stall webhook ({stall.STALL_URL_FILE}): swarmbot woken'

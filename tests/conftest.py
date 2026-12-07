@@ -44,8 +44,23 @@ def isolated_state(tmp_path, monkeypatch):
     for var in list(os.environ):
         if var.startswith(('TANGENTSWARM_AUTH_', 'TANGENTSWARM_API_KEY', 'TANGENTSWARM_AGENT_')):
             monkeypatch.delenv(var, raising=False)
+    for var in ('CURSOR_API_KEY', 'SWARM_CURSOR_KEY_FILE'):  # tangentswarm #188: never the real key
+        monkeypatch.delenv(var, raising=False)
+    from tangentswarm import cursor_api
+
+    def no_cursor(*a, **k):
+        raise AssertionError('a test called the real Cursor API')
+    monkeypatch.setattr(cursor_api, 'urlopen', no_cursor)
     from tangentswarm import board
     monkeypatch.setattr(board, 'FT_STATE', tmp_path / 'swarm-fasttrack.json')
+    import subprocess
+    from tangentswarm import readywake  # tangentswarm #208: never a real Ready wake in a test
+    (tmp_path / 'ready-notify').write_text('')
+    monkeypatch.setenv('READY_NOTIFY', str(tmp_path / 'ready-notify'))
+    ready_calls = []
+    monkeypatch.setattr(readywake, 'run', lambda argv: ready_calls.append(argv[1:]) or
+                        subprocess.CompletedProcess(argv, 0, 'status=200', ''))
+    monkeypatch.setattr(readywake, 'CALLS', ready_calls, raising=False)
     drafted = []  # tangentswarm #95: never a real gh pr ready --undo in a test
     monkeypatch.setattr(board, 'REAL_MAKE_DRAFT', board.make_draft, raising=False)
     monkeypatch.setattr(board, 'make_draft', lambda n, repo, sh=None: drafted.append((n, repo)) or True)
@@ -135,6 +150,11 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(stophook, 'LOG', tmp_path / 'stop-hook.log')
     monkeypatch.setattr(stophook, 'SEEN', tmp_path / 'stop-hook-seen.json')
     monkeypatch.setattr(stophook, 'LOCKS', tmp_path / 'stop-hook-locks')
+    told, incidents = [], []  # tangentswarm #148: never a real pane tell or incident ticket from the hook
+    monkeypatch.setattr(stophook, 'tell_worker', lambda n, text: told.append((n, text)) is None and False)
+    monkeypatch.setattr(stophook, 'open_incident', lambda key, title, what, **kw: incidents.append(key) or 'url')
+    monkeypatch.setattr(stophook, 'TOLD', told, raising=False)
+    monkeypatch.setattr(stophook, 'INCIDENTS', incidents, raising=False)
     monkeypatch.setattr(flow, 'STATE', tmp_path / 'pull.json')
     monkeypatch.setattr(flow, 'LOG', tmp_path / 'flow.log')
     monkeypatch.setattr(advance, 'schedule', lambda reset, **kw: 'not scheduled (test)')
@@ -150,6 +170,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(slots, 'STATE', tmp_path / 'slots.json')
     monkeypatch.setattr(slots, 'SESSIONS', tmp_path / 'claude-sessions')
     monkeypatch.setattr(slots, 'PROJECTS', tmp_path / 'claude-projects')
+    from tangentswarm import slowtrack
+    monkeypatch.setattr(slowtrack, 'STATE', tmp_path / 'slow-track.json')  # never the real override
     from tangentswarm import alerts, panewatch
     monkeypatch.setattr(alerts, 'STATE', tmp_path / 'watch.json')
     monkeypatch.setattr(alerts, 'ALERT_URL_FILE', tmp_path / 'alert-url')

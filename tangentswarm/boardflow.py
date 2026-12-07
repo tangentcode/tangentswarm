@@ -4,64 +4,29 @@
   minbot_repo   the MinBot check of one Auto Review PR of such a repo: not a draft, merges
                 cleanly (GitHub mergeable), Codex clean on the exact head, CI green on the
                 head, no open question for Michal (advance.minbot_check, tangentswarm #154).
-                A pass moves the card to Ready (no pass comment), then promote() runs.
-  promote       Ready -> Human Review while Human Review holds fewer than HR_TARGET, in the
-                shared pick order (board.pick_key). There is no Staging step: the repo has no
-                staging site, and MethBot takes PRs out of Human Review and merges them.
+                A pass routes the card by its label (tangentswarm #210, board.after_staging):
+                human-review on the PR or an issue it closes: Human Review, with no cap;
+                no label: Ready, where the board owner bot merges it. The board has no
+                staging site, so the Staging step is skipped.
+
+There is no automatic Ready -> Human Review move and no Human Review target any more
+(tangentswarm #210: the old promote filled Human Review to two from Ready). A PR leaves
+Human Review for Ready only by Michal's own move: that move is his approval.
 
 Run as `swarm-advance --minbot N --repo OWNER/NAME` and `swarm-advance --promote-board N`
-(queued by swarm-webhook), under the serial lock.
+(queued by swarm-webhook), under the serial lock. --promote-board runs the board pass.
 """
 from . import board, boards
-
-HR_TARGET = 2
 
 
 def _say(adv, line):
     adv.out(line)
 
 
-def promote(adv, b):
-    """Move Ready PRs to Human Review in pick order while it holds fewer than HR_TARGET.
-    Returns the moved PR numbers."""
-    if b.staging:
-        _say(adv, f"board {b.number} has a staging site: its promote is the cascade's")
-        return []
-    cols = boards.open_prs(adv.g['gql'], b)
-    hr = len(cols.get(board.HUMAN_REVIEW, []))
-    # Codex on PR #47: the active fast-track ticket is a Project 4 number; on this board a
-    # PR is fast-track by its own labels (or its issues'), never by a matching number
-    ready = sorted((p for p in cols.get(board.READY, []) if not p['draft']),
-                   key=lambda p: board.pick_key(p, None))
-    moved = []
-    for p in ready:
-        if hr >= HR_TARGET:
-            break
-        from . import advance as A
-        try:  # the whole MinBot gate again, on a fresh read: anything may have changed since the pass
-            why = gate_problem(A.codex_details(adv.g['gql'], p['number'], p['repo']), p['head'], p['repo'])
-        except Exception as e:
-            why = f"not readable now: {type(e).__name__}"
-        if why:
-            _say(adv, f"{p['repo']}#{p['number']} stays in Ready: {why}")
-            continue
-        if adv.dry:
-            _say(adv, f"would move {p['repo']}#{p['number']} Ready -> Human Review (board {b.number})")
-        else:
-            board.move_card(adv.g, p['item'], board.HUMAN_REVIEW, n=p['number'], b=b)
-            _say(adv, f"{p['repo']}#{p['number']} Ready -> Human Review (board {b.number}, {hr + 1}/{HR_TARGET})")
-        moved.append(p['number'])
-        hr += 1
-    if not moved:
-        _say(adv, f"board {b.number}: Human Review {hr}/{HR_TARGET}, Ready {len(ready)}: nothing to promote")
-    return moved
-
-
 def gate_problem(d, head, repo):
     """Why PR d (advance.codex_details) does not pass the MinBot gate at this head, or None.
-    The ONE gate of a board without staging: the MinBot check runs it to reach Ready, and
-    promote() runs it again on a fresh read before Human Review (Codex on PR #47 found, one
-    round at a time, each condition promote() did not repeat). It is advance.minbot_check
+    The ONE gate of a board without staging: the MinBot check runs it before the card leaves
+    Auto Review (for Ready or Human Review, tangentswarm #210). It is advance.minbot_check
     (tangentswarm #154: the same check as the platform MinBot step and hr-gate condition
     4), plus two facts this board needs: the PR targets main, and GitHub has confirmed that
     it merges cleanly (UNKNOWN is not a pass)."""
@@ -79,9 +44,9 @@ def gate_problem(d, head, repo):
     return None
 
 
-def minbot_repo(adv, n, repo, promote_after=True):
-    """The MinBot check of PR n in repo. Returns True when it passed (card to Ready); then
-    promote() runs, unless the caller promotes once after a batch (promote_after False)."""
+def minbot_repo(adv, n, repo):
+    """The MinBot check of PR n in repo. Returns True when it passed: the card went to Ready,
+    or to Human Review when it has the human-review label (tangentswarm #210)."""
     from . import advance as A
     b = board.for_repo(repo)
     if b is None:
@@ -98,24 +63,31 @@ def minbot_repo(adv, n, repo, promote_after=True):
     if why:
         _say(adv, f"{repo}#{n} stays in Auto Review: {why}")
         return False
+    to = board.after_staging(card)  # tangentswarm #210: the label routes it, nothing else
     if adv.dry:
-        _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> Ready")
+        _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}")
         return True
-    board.move_card(adv.g, card['item'], board.READY, n=n, b=b)  # no pass comment (tangentswarm #154)
-    _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> Ready")
-    if promote_after:
-        promote(adv, b)
+    board.move_card(adv.g, card['item'], to, n=n, b=b, frm=board.AUTO_REVIEW)  # no pass comment (#154)
+    from . import readymerge  # tangentswarm #212: no staging site: this pass is the Staging step
+    readymerge.note_staged(repo, n, card['head'], to)
+    _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}"
+         + (' (human-review: Michal tests it and moves it to Ready)' if to == board.HUMAN_REVIEW else ''))
+    if to == board.READY:
+        from . import readywake  # tangentswarm #208: a backup of the webhook's wake (once per head)
+        _say(adv, readywake.wake(b.number, repo, n, head))
     return True
 
 
 def board_pass(adv, b):
     """The periodic pass of a board without staging (swarm-promoted queues it every
-    BOARD_EVERY s): the MinBot check of each Auto Review PR, then promote. It retries what an
-    event could not finish, such as GitHub's mergeable still UNKNOWN (Codex on PR #47)."""
-    for p in boards.open_prs(adv.g['gql'], b).get(board.AUTO_REVIEW, []):
-        if not p['draft']:  # Codex on PR #47: check them all first, then promote in pick order
-            minbot_repo(adv, p['number'], p['repo'], promote_after=False)
-    return promote(adv, b)
+    BOARD_EVERY s): the MinBot check of each Auto Review PR. It retries what an event could
+    not finish, such as GitHub's mergeable still UNKNOWN (Codex on PR #47). Returns the PRs
+    that passed."""
+    if b.staging:
+        _say(adv, f"board {b.number} has a staging site: its flow is the cascade's")
+        return []
+    return [p['number'] for p in boards.open_prs(adv.g['gql'], b).get(board.AUTO_REVIEW, [])
+            if not p['draft'] and minbot_repo(adv, p['number'], p['repo'])]
 
 
 def main(a, adv):
@@ -124,10 +96,7 @@ def main(a, adv):
         if b is None:
             _say(adv, f"board {a.promote_board} is not configured")
             return 2
-        if getattr(a, 'board_pass', False):
-            board_pass(adv, b)
-        else:
-            promote(adv, b)
+        board_pass(adv, b)  # tangentswarm #210: there is no Ready -> Human Review promote now
         return 0
     minbot_repo(adv, a.minbot, a.repo)
     return 0

@@ -17,6 +17,8 @@ Of the usual 5 to 8 running Claudes:
                (backlog_issues) takes only the Backlog column, never Parked, Triage or the
                NEVER_START list (#377 is held). Order: launch_key, a pure sort (fast-track
                label, then the nearest milestone due date, then the lowest number).
+               A slow-track issue waits in reserve until slow-track pickup is on, and then
+               comes last (slowtrack, tangentswarm #218).
 
 A running Claude is found from ~/.claude/sessions/<pid>.json (pid, sessionId, cwd, tmux
 pane); only live Claudes in platform worktrees (~/ver/platform.*) count. A rework Claude is
@@ -29,6 +31,9 @@ State: ~/.local/state/swarm-flow/slots.json
   queued  {PR: {text, why, at}} a revive held for a rework slot (tangentswarm #102), or a
           conflicting In Progress PR that waits for a Claude (tangentswarm #101); the cascade
           runs it after its park step, in pick order, when a slot is free (run_queued)
+  cursor  {PR: {agent, branch, status, ...}} a Cursor cloud agent worker (tangentswarm #188,
+          tangentswarm.cursor_workers): tell_worker and revive send it a follow-up instead
+  cursor_ended  {PR: record} a cloud worker whose agent ended; the PR goes back to the local path
 
     swarm-slots              the running Claudes by slot, and the parked sessions
     swarm-slots --park [--dry-run]   park the Claude of each PR in Ready now
@@ -85,7 +90,8 @@ def load(path=None):
     return {'parked': dict(d.get('parked') or {}), 'rework': dict(d.get('rework') or {}),
             'relayed': dict(d.get('relayed') or {}), 'named': dict(d.get('named') or {}),
             'launching': dict(d.get('launching') or {}), 'unstarted': dict(d.get('unstarted') or {}),
-            'told': dict(d.get('told') or {}), 'queued': dict(d.get('queued') or {})}
+            'told': dict(d.get('told') or {}), 'queued': dict(d.get('queued') or {}),
+            'cursor': dict(d.get('cursor') or {}), 'cursor_ended': dict(d.get('cursor_ended') or {})}
 
 
 def save(d, path=None):
@@ -261,12 +267,14 @@ def taken_issues(snap, prs=None):
     return taken | {i for p in (prs or {}).values() if p.get('state', 'OPEN') == 'OPEN' for i in p.get('closes') or ()}
 
 
-def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launching=None):
+def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launching=None, slow=None):
     """The launch picker (Michal 2026-11-15 12:16 AM ET: START_CLAUDE named Parked #344 while
     Backlog held the approved issues). Open platform issues in the BACKLOG column (by option
     id; so never Triage, Inbox, Discuss, Active or Parked) that no open PR closes, without the
     label "parked" or "triage", not in NEVER_START, and not named by START_CLAUDE in the last
     LAUNCH_GRACE s (named: {number: time}; its Claude has no PR yet). Sorted by launch_key.
+    A slow-track issue is left out unless slow-track pickup is on (slow, default
+    slowtrack.enabled()); then it comes after every other issue (tangentswarm #218).
     snap: the board snapshot (boardcache); prs: board PRs ({n: {closes}})."""
     from . import boardcache
     now = time.time() if now is None else now
@@ -284,7 +292,8 @@ def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launchi
         m = c.get('milestone') or {}
         out.append(dict(number=n, title=c.get('title') or '', labels=labels, milestone=m.get('title'),
                         due=m.get('dueOn'), ft=board.is_active_fast_track(n, (), active_ft)))
-    return sorted(out, key=launch_key)
+    from . import slowtrack  # tangentswarm #218: slow-track issues wait in reserve
+    return slowtrack.order(out, launch_key, slow)
 
 
 def launch_mark(numbers, path=None, now=None):
@@ -312,6 +321,23 @@ def brief_pending(pr, pane, unit, brief, branch='', issue=None, path=None, now=N
                    unit=unit, at=time.time() if now is None else now, queued=0)
         if issue is not None:
             rec['issue'] = issue
+
+
+def claude_runs(d, n, pane):
+    """tangentswarm #151 (platform #567): a resume (or a feedback to a running Claude) gave PR n
+    a Claude in pane. Its unstarted record must not start another worker (swarm-start-scoped
+    refuses: one Claude per worktree, and the retry ran forever). A record with a brief keeps
+    it for this pane only (brief_pane: the start retry sends the brief line); one with no brief
+    goes. A record whose setup is not done stays as it is (Codex on PR #253): the start retry
+    finishes the setup, then sends the brief to the live Claude (Launcher.brief_to_live).
+    d: the slots state inside update()."""
+    rec = d['unstarted'].get(str(n))
+    if rec is None or rec.get('cloud') or rec.get('setup', 'done') != 'done':
+        return
+    if rec.get('brief'):
+        rec.update(brief_pane=pane, unit=None, setup='done')
+    else:
+        d['unstarted'].pop(str(n), None)
 
 
 def unstarted_done(pr, path=None):
@@ -355,9 +381,10 @@ def claude_load(spool=None):
     """What a new Claude start is admitted against (MAX_CLAUDES), from live state only
     (tangentswarm #44, Michal 2026-11-15 7:17 PM ET: never from reservations or held
     lists): the Claudes that run now, plus the launch and start requests waiting or
-    running in the spool (each is a Claude about to start)."""
+    running in the spool (each is a Claude about to start). A cloud request starts a Cursor
+    agent, not a Claude on this host (tangentswarm #188): it does not count."""
     from . import spool as _spool
-    return live_claudes() + len(_spool.in_flight(spool=spool))
+    return live_claudes() + len([r for r in _spool.in_flight(spool=spool) if not r.get('cloud')])
 
 
 def mem_available(meminfo=None):
@@ -649,7 +676,12 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
 
 def tell_worker(n, text, sp=None, host=None, out=print):
     """Send one line to PR n's running Claude (not a revive: no rework slot). Returns True
-    when it was sent."""
+    when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188)."""
+    from . import cursor_workers
+    if cursor_workers.record(n):
+        ok, note = cursor_workers.tell(n, one_line(text))
+        out(note)
+        return ok
     sp = sp or parking()
     host = host or make_host(sp)
     window, wt, branch, entry = sp.resolve(host, str(n))
@@ -788,6 +820,36 @@ def queue_revive(n, text, why='', path=None, now=None, branch=None, relay=None):
         st['queued'][str(n)] = rec
 
 
+CONFLICT_RELAY = re.compile(r'relay-\d+-(premerge|merge-main|mergemain|conflict)(-\d+)?\.md$')
+
+
+def conflict_relay(relay):
+    """'premerge' (resolve on the -vN branch only), 'main' (merge main into the PR branch), or
+    None: the kind of a conflict relay file (flow.vn_worker, Flow.fail, mainmerge, the Auto
+    Review rework)."""
+    m = CONFLICT_RELAY.search(Path(str(relay or '')).name)
+    return None if not m else 'premerge' if m.group(1) == 'premerge' else 'main'
+
+
+def one_conflict_relay(n, relay, path=None):
+    """tangentswarm #151 item 3 (platform #567): one relay per conflict. A PR's worker resolves
+    a conflict either on -vN (premerge, a Ready PR) or by merging main into its branch (an In
+    Progress PR), never both. When relay (the one being sent) is a conflict relay, a waiting
+    relay of the other kind (an unstarted record's brief, a queued revive's relay) is dropped.
+    Returns the dropped relay paths."""
+    kind = conflict_relay(relay)
+    if kind is None:
+        return []
+    n, dropped = int(str(n).lstrip('#')), []
+    with update(path) as st:  # saved only when a record went
+        for table, k in (('unstarted', 'brief'), ('queued', 'relay')):
+            rec = st[table].get(str(n))
+            if rec and conflict_relay(rec.get(k)) not in (None, kind):
+                st[table].pop(str(n))
+                dropped.append(str(rec[k]))
+    return dropped
+
+
 def start_later(n, branch, brief, path=None):
     """Record a worker start for PR n with brief (a relay file) as its brief: the cascade's
     start retry starts it when capacity frees (tangentswarm #101). The relay goes with the
@@ -804,13 +866,16 @@ def start_later(n, branch, brief, path=None):
 
 def waiting(path=None, st=None):
     """{PR number} of the PRs that wait for a Claude: a queued revive or an unstarted worker
-    (tangentswarm #101). An In Progress card of such a PR is valid with no live Claude. A
+    (tangentswarm #101), or a PR whose worker is a Cursor cloud agent that has not ended
+    (tangentswarm #188). An In Progress card of such a PR is valid with no live Claude. A
     queued revive refused QUEUE_REFUSALS times in a row does not count: it is still retried,
     but swarm-tick and the sanity check flag it, so a person looks at it.
     st: the slots state when the caller has it."""
     st = load(path) if st is None else st
     queued = [k for k, r in (st.get('queued') or {}).items() if int(r.get('refused') or 0) < QUEUE_REFUSALS]
-    return {int(k) for k in queued + list(st.get('unstarted') or {}) if str(k).isdigit()}
+    from . import cursor_workers  # tangentswarm #188: a cloud worker has no Claude on tcode
+    return {int(k) for k in queued + list(st.get('unstarted') or {}) if str(k).isdigit()} | \
+        cursor_workers.has_worker(st)
 
 
 def unqueue(n, path=None):
@@ -856,6 +921,8 @@ def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None):
         lines = []
         rc = (revive_fn or revive)(n, rec.get('text') or '', out=lines.append, path=path)
         last = lines[-1] if lines else f'rc={rc}'
+        from . import stuck  # tangentswarm #207: not ready for 10 min, or the /exit menu
+        why = stuck.check(n, '' if rc == 0 else last)
         if rc == 3:
             out(f"revive queue: #{n} still held ({last}); {len(q) - len(done)} wait")
             break
@@ -875,6 +942,9 @@ def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None):
             if str(n) in st['queued']:
                 st['queued'][str(n)]['refused'] = int(st['queued'][str(n)].get('refused') or 0) + 1
                 st['queued'][str(n)]['why'] = str(last)[:200]
+        if why:
+            out(f"STUCK_WORKER #{n}: {why} ({last}); it stays queued and the queue goes on")
+            continue
         out(f"NEEDS_WORKER #{n}: the queued revive was refused ({last}); it stays queued")
     return done
 
@@ -894,6 +964,11 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
     except ValueError as e:
         out(f"refused: {e}")
         return 1
+    from . import cursor_workers  # tangentswarm #188: a cloud worker gets a follow-up, no slot
+    if cursor_workers.record(n, path):
+        ok, note = cursor_workers.tell(n, text, path=path, dry=dry)
+        out(note if ok else f"refused: {note}")
+        return 0 if ok else 1
     sp = sp or parking()
     try:
         host = host or make_host(sp)
@@ -922,6 +997,7 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                                            head=head, started=et_now(), feedback=text[:200],
                                            reason=revive_reason(text))
                 d['parked'].pop(str(n), None)
+                claude_runs(d, n, pane)
 
         with sp.flocked(sp.resume_lock(window), blocking=False) as got:
             if not got:
@@ -992,6 +1068,18 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
     except sp.Refused as e:
         out(f"refused: {e}")
         return 1
+    except Exception as e:
+        if not is_not_ready(e):
+            raise
+        out(f"not ready: {e}")  # tangentswarm #207: a refusal, so the queue goes on (stuck.check)
+        return 1
+
+
+def is_not_ready(e):
+    """True for the AgentNotReady family of agents.py: the Claude runs but its prompt is not
+    empty, or it is on a dialog. Host.tell raises it from the deployed tmux modules (another
+    package name), so the class is matched by name."""
+    return any(c.__name__ == 'AgentNotReady' for c in type(e).__mro__)
 
 
 # -- CLI ------------------------------------------------------------------------------
@@ -1012,6 +1100,9 @@ def report(out=print, path=None):
         out(f"parked {label} {r.get('window') or r.get('pane')} session {r.get('session')} since {r.get('parked_at')}")
     for k, r in sorted(st['queued'].items(), key=lambda kv: float(kv[1].get('at') or 0)):
         out(f"queued revive #{k}: {(r.get('why') or 'held')[:100]}")
+    if st['cursor']:
+        from . import cursor_workers
+        cursor_workers.report(out, path)
     return 0
 
 
