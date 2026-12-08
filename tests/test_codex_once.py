@@ -313,7 +313,8 @@ def test_a_webhook_handoff_whose_limit_holds_fails_and_a_redelivery_asks_once():
     ex.gh_sleep = lambda s: None
     ex.sh = limited_sh(ex.calls, {POST: 99})
     ex.run(W.Action('handoff', 7, args={'push': True}))
-    assert ex.errors and 'RateLimited' in ex.errors[0] and rows(CR.ROUND) == []
+    # tangentswarm #308: a limit that holds is held for a replay after the reset, not an error
+    assert ex.limited is not None and ex.errors == [] and rows(CR.ROUND) == []
     ex2 = Fake(col=board.AUTO_REVIEW, full=dict(codex_pr(), isDraft=False))
     ex2.run(W.Action('handoff', 7, args={'push': True}))
     ex2.run(W.Action('handoff', 7, args={'push': True}))  # a duplicate delivery (class 5)
@@ -349,6 +350,14 @@ def test_mark_ready_is_not_retried_after_the_card_went_back_to_in_progress():
     ex.run(W.Action('handoff', 7, args={'push': True}))
     assert ex.calls.count(['gh', 'pr', 'ready', '7', '-R', W.REPO]) == 1
     assert ex.errors and 'Stale' in ex.errors[0] and ASK not in ex.calls
+
+
+def test_a_stale_retry_is_an_error_not_a_held_rate_limit():
+    """A Stale is not held for a replay (tangentswarm #308): its text has no rate-limit words."""
+    from tangentswarm import gqlmeter
+    assert not gqlmeter.limited(ghretry.Stale('x')) and not gqlmeter.is_rate_limit(
+        str(pytest.raises(ghretry.Stale, ghretry.retry, lambda: (_ for _ in ()).throw(RuntimeError(LIMIT)),
+                          lambda s: None, still=lambda: False).value))
 
 
 def test_an_ask_is_not_retried_after_the_card_moved_to_needs_input():

@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import agent_report, alerts, board, codexrounds as CR, cursor_workers, eventdb, stophook, tick, \
     webhook as W
 
@@ -15,7 +16,7 @@ from test_webhook import Fake
 
 H = 'a' * 40
 CODEX = {'login': 'chatgpt-codex-connector'}
-ASK = ['gh', 'pr', 'comment', '7', '-R', CR.REPO, '--body', '@codex review']
+ASK = ghretry.comment_argv(CR.REPO, 7, '@codex review')
 P1 = ('**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  '
       'Count rounds per repo**\n\nThe count mixes repos.')
 

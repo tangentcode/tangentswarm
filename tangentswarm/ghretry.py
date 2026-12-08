@@ -76,7 +76,9 @@ def retry(fn, sleep=time.sleep, backoff=BACKOFF, still=None):
                 last = e
                 continue
             if not ok:
-                raise Stale(f"changed during the rate-limit backoff: not tried again ({str(last)[:120]})")
+                # no GitHub error text in the message: a Stale is not a rate limit, so the
+                # webhook does not hold it for a replay (tangentswarm #308, gqlmeter.limited)
+                raise Stale("the card or the PR changed during the backoff after a GitHub limit: not tried again")
             break
 
 
