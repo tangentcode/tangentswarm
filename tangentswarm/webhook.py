@@ -815,7 +815,7 @@ class Executor:
             return self.give(n, text)
         if not self.platform():  # #99: the live Claude in a worktree on the PR's head branch
             from . import slots
-            return slots.tell_p6(self.repo, n, self.head_branch(n), text)
+            return slots.tell_p6(self.repo, n, self.head_branch(n), text, keep=True)  # #335: kept when not ready
         # tangentswarm #135: Flow.hand_off takes the board PR record and a relay file (#109)
         from . import flow
         relay_path = flow.RELAY_DIR / f"relay-{n}-webhook.md"

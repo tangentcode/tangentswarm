@@ -1020,16 +1020,23 @@ def _delivered(sent):
     return sent is True or sent == 'already sent'
 
 
-def _send(x, tell=None):
+def _send(x, tell=None, head_fn=None):
     from . import alerts
+    if not x.get('head') and x.get('resolve_head'):  # Codex on PR #392: the head is read at send time
+        from . import parking
+        head = (head_fn or parking.pr_head)(x['repo'], int(x['pr']))
+        if not head:
+            return f"the head sha of {x['repo']}#{x['pr']} could not be read: kept for the next try"
+        x = dict(x, head=head)
     return (tell or alerts.tell_methbot)('exception', x['repo'], int(x['pr']), head=x['head'], key=x['key'],
                                          reason=x['reason'])
 
 
-def tell_kept(x, tell=None):
+def tell_kept(x, tell=None, head_fn=None):
     """One MethBot exception {repo, pr, head, key, reason}. It is written to pending_dir first
     and leaves it only once delivered, so a POST that fails is not lost when the spool request
-    ends (Codex on PR #108); retry_pending sends it again. Returns tell's answer."""
+    ends (Codex on PR #108); retry_pending sends it again. x with resolve_head and no head:
+    the head sha is read when it is sent (head_fn, for tests). Returns tell's answer."""
     import hashlib
     path = pending_dir() / (hashlib.sha1(f"{x['repo']}#{x['pr']}@{x['head']}:{x['key']}".encode())
                             .hexdigest()[:20] + '.json')
@@ -1037,13 +1044,13 @@ def tell_kept(x, tell=None):
     tmp = path.with_name(f'.{path.name}.tmp')
     tmp.write_text(json.dumps(x))
     tmp.replace(path)
-    sent = _send(x, tell)
+    sent = _send(x, tell, head_fn)
     if _delivered(sent):
         path.unlink(missing_ok=True)
     return sent
 
 
-def retry_pending(tell=None):
+def retry_pending(tell=None, head_fn=None):
     """Send each kept exception again (the daemon calls this every RETRY_EVERY s). A delivered
     one leaves the dir; an unreadable file is dropped. Returns (sent, left)."""
     d = pending_dir()
@@ -1054,7 +1061,7 @@ def retry_pending(tell=None):
         except (OSError, ValueError):
             path.unlink(missing_ok=True)
             continue
-        if _delivered(_send(x, tell)):
+        if _delivered(_send(x, tell, head_fn)):
             path.unlink(missing_ok=True)
             sent += 1
         else:

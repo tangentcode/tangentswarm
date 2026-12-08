@@ -148,6 +148,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(parking, 'PENDING', tmp_path / 'park-pending.json')
     from tangentswarm import exitmenu  # tangentswarm #366: the sanity check never reads a real tmux
     monkeypatch.setattr(exitmenu, 'on_menu_panes', lambda ops=None: [])
+    monkeypatch.setattr(parking, 'still_wanted', lambda repo, n: None)  # Codex on PR #392: no GitHub read
     from tangentswarm import moves
     monkeypatch.setattr(moves, 'LOG', tmp_path / 'moves.log')
     monkeypatch.setattr(moves, 'SEEN', tmp_path / 'ready-seen.json')
