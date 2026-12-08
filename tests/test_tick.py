@@ -396,3 +396,16 @@ def test_hr_pass_holds_a_body_that_states_where_the_pr_stands(monkeypatch):
                evaluate=lambda full, **k: ([], None), normal_gates_pass=lambda rows: True)
     t.hr_pass(FakeScratch())
     assert t.did == [] and '#130' in t.notes[0][1]
+
+
+def test_stale_summary_flags_from_older_head_threads_with_a_clean_receipt_are_clean():
+    """tangentswarm #413 (platform #835): the summary of the head has both flags true, but they
+    come from an older-head thread, and the receipt for the head is clean. tick reads it the
+    same way as advance.codex_decision."""
+    old = {'isResolved': False, 'isOutdated': False,
+           'comments': {'nodes': [{'author': CODEX, 'originalCommit': {'oid': 'b' * 40}}]}}
+    rec = {'author': CODEX, 'createdAt': 'x', 'body': "**Reviewed commit:** `aaaaaaaa`\nDidn't find any major issues"}
+    flags = summary(any_findings=True, unresolved=True)
+    assert tick.codex_status(pr(threads=[old], comments=[flags, rec])) == ('clean', 'clean receipt on head')
+    assert tick.codex_status(pr(threads=[old], comments=[flags]))[0] == 'findings'  # no receipt
+    assert tick.codex_status(pr(comments=[flags, rec]))[0] == 'findings'  # no older-head thread

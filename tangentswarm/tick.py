@@ -263,6 +263,8 @@ def codex_status(pr):
     A review-state summary of the head with findings is findings too, and it wins over every
     clean signal (tangentswarm #75). The summary is read by codexsummary.result, the same
     parser as advance.codex_decision: a running summary or null flags is never clean.
+    tangentswarm #413: not when its flags only come from older-head threads and the receipt
+    for the head is clean (advance.stale_summary).
     Clean (Michal 2026-11-15: #518/#520/#521 were sent back to In Progress at 12:53 AM ET
     because a reader took Codex's review-summary comment as findings):
       - a completed codex-review-state summary for the head with both findings flags false, or
@@ -284,7 +286,9 @@ def codex_status(pr):
     comments = pr['comments']['nodes']
     summary = codexsummary.on_head(comments, head, is_codex)
     if summary == codexsummary.FINDINGS:
-        return 'findings', 'review-state findings on head'
+        from . import advance  # tangentswarm #413: flags only from older-head threads are stale
+        if not advance.stale_summary(pr):
+            return 'findings', 'review-state findings on head'
     for c in comments:
         body = c.get('body') or ''
         if is_codex(c) and 'Reviewed commit' in body and head[:8] in body and "Didn't find any major issues" in body:

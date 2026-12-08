@@ -137,7 +137,8 @@ def codex_decision(pr, carry=True):
     sha is never clean (codexsummary.result). An open thread from an OLDER head does not
     count once Codex is clean on the head (MethBot 2026-11-15; Codex on PR #26: the webhook
     relayed already-fixed findings from an older head and demoted the PR); the MinBot pass
-    resolves it (addressed_threads).
+    resolves it (addressed_threads). tangentswarm #413: a summary of the head with findings
+    flags is clean when they only come from older-head threads (stale_summary).
     tangentswarm #162: with no Codex result on the head, a swarm carry marker for the head is
     clean when Codex is clean on its "from" head in this read (codexcarry.carried). carry=False
     reads real Codex results only."""
@@ -155,7 +156,9 @@ def codex_decision(pr, carry=True):
     comments = (pr.get('comments') or {}).get('nodes') or []
     summary = codexsummary.on_head(comments, head, _codex)
     if summary == codexsummary.FINDINGS:
-        return 'findings', f'the Codex summary of {head[:8]} has findings'
+        if not stale_summary(pr):
+            return 'findings', f'the Codex summary of {head[:8]} has findings'
+        return 'clean', f'Codex clean on {head[:8]} (receipt); the summary flags are from older-head threads'
     if summary == codexsummary.CLEAN or reviews \
             or any(_codex(c) and _receipt(c.get('body') or '', head) for c in comments):
         return 'clean', f'Codex clean on {head[:8]}'
@@ -165,6 +168,40 @@ def codex_decision(pr, carry=True):
         if frm:
             return 'clean', f'Codex clean on {frm[:8]}, carried to {head[:8]} (same patch)'
     return 'pending', f'no Codex result on {head[:8]}'
+
+
+def stale_summary(pr):
+    """tangentswarm #413 (platform #835, head b905ead5): Codex's review-state summary of the
+    head said has_any_findings and has_unresolved_findings true, but its receipt for the same
+    head was clean. The flags are for the whole PR: they came from unresolved Codex threads on
+    the older head f14e6418. The summary then said findings, so the MinBot pass did not resolve
+    those threads (addressed_threads needs Codex clean), and back_to_rework did not fire (no
+    thread on the head): a deadlock.
+    True when the summary findings are only that: a clean Codex receipt names the head, no
+    Codex review of the head has a comment, every unresolved Codex thread (outdated or not) has
+    a known commit that is not the head, and at least one Codex thread is from an older head
+    (resolved or not: Codex does not edit the flags when the MinBot pass resolves the thread).
+    Anything else keeps the summary's findings (fail closed)."""
+    head = pr.get('headRefOid') or ''
+    if not head:
+        return False
+    comments = (pr.get('comments') or {}).get('nodes') or []
+    if not any(_codex(c) and _receipt(c.get('body') or '', head) for c in comments):
+        return False
+    if any(_codex(r) and (r.get('commit') or {}).get('oid') == head and _review_comments(r)
+           for r in (pr.get('reviews') or {}).get('nodes') or []):
+        return False
+    older = False
+    for t in (pr.get('reviewThreads') or {}).get('nodes') or []:
+        if not _codex(((t.get('comments') or {}).get('nodes') or [{}])[0]):
+            continue
+        commit = _thread_commit(t)
+        if commit in (head, None):
+            if not t.get('isResolved'):
+                return False
+            continue
+        older = True
+    return older
 
 
 def codex_clean(pr):
@@ -959,6 +996,12 @@ class Advance:
         if self.dry:
             self.out(f"#{n} would resolve {len(ids)} addressed Codex thread(s) from an older head")
             return []
+        # tangentswarm #413: when Codex's summary of the head still has findings flags (they
+        # are for the whole PR), say in each thread why the MinBot pass resolves it.
+        head = d.get('headRefOid') or ''
+        stale = codexsummary.on_head((d.get('comments') or {}).get('nodes') or [], head, _codex) \
+            == codexsummary.FINDINGS
+        commits = {t.get('id'): _thread_commit(t) for t in (d.get('reviewThreads') or {}).get('nodes') or []}
         done = []
         for tid in ids:
             try:
@@ -967,8 +1010,25 @@ class Advance:
                 done.append(tid)
             except Exception as e:
                 self.out(f"#{n} thread {tid} not resolved: {type(e).__name__}: {str(e)[:120]}")
+                continue
+            if stale:  # after the resolve: a failed resolve is retried, and never gets two notes
+                self.resolve_note(n, tid, head, commits.get(tid))
         self.out(f"#{n} resolved {len(done)} addressed Codex thread(s) from an older head")
         return done
+
+    def resolve_note(self, n, tid, head, old):
+        """tangentswarm #413: the MinBot note in an older-head Codex thread that the MinBot pass
+        resolved while Codex's summary of the head still has findings flags. A failure is said,
+        never fatal: the thread stays resolved."""
+        body = (f"MinBot: Codex is clean on the head {head[:8]} (its receipt names it). This thread "
+                f"is from the older head {(old or '?')[:8]}. The Codex summary still has findings "
+                "flags, but they come from older-head threads like this one, so the MinBot pass "
+                "resolves it (tangentswarm #413).")
+        try:
+            self.g['gql']('mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply('
+                          'input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}', id=tid, body=body)
+        except Exception as e:
+            self.out(f"#{n} thread {tid}: no MinBot note: {type(e).__name__}: {str(e)[:120]}")
 
     def tell_startup(self, p):
         """tangentswarm #163: GitHub could not start the checks on p's head. Tell Michal once

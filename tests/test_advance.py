@@ -1271,3 +1271,136 @@ def test_a_queued_rerun_with_no_start_time_is_newer_than_an_older_finished_run()
     failed = [_run('t', 'failure', 'pull_request', '2026-12-07T10:00:00Z', 1),
               _run('t', None, 'pull_request', None, 2, status='queued')]
     assert A.ci_problem(failed) == 'CI is still running: "t"'
+
+
+# --- tangentswarm #413: a clean receipt on the head, stale summary flags from older-head threads ---
+
+OLD = 'b' * 40
+
+
+def stale_flags(head=H, any_findings=True, unresolved=True):
+    """Codex's summary of the head as on platform #835 (head b905ead5): both flags true,
+    though the receipt for the same head is clean. The flags are for the whole PR."""
+    return {'author': CODEX, 'createdAt': '2026-12-08T07:27:57Z',
+            'body': '<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 '
+                    '{"code_review":{"commit_sha":"%s","has_any_findings":%s,"has_unresolved_findings":%s,'
+                    '"status":"completed"}} -->' % (head, json.dumps(any_findings), json.dumps(unresolved))}
+
+
+def pr835(threads=None, comments=None, reviews=()):
+    """The platform #835 shape: a stale summary and a clean receipt on the head, one open and
+    one outdated unresolved Codex thread on the older head."""
+    if threads is None:
+        threads = [head_thread(commit=OLD, tid='OPEN'), head_thread(commit=OLD, outdated=True, tid='OUTDATED')]
+    if comments is None:
+        comments = [stale_flags(), receipt(H)]
+    return dict(codex_pr(comments=comments, reviews=reviews, threads=threads), mergeable='MERGEABLE')
+
+
+def test_a_clean_receipt_outweighs_summary_flags_from_older_head_threads():
+    """tangentswarm #413: the summary flags came from the older-head threads. Codex is clean on
+    the head, and the MinBot pass resolves the open older-head thread."""
+    pr = pr835()
+    assert A.stale_summary(pr)
+    assert A.codex_decision(pr)[0] == 'clean' and A.codex_clean(pr)
+    assert A.addressed_threads(pr) == ['OPEN']
+    assert A.minbot_check(pr, H, runs=lambda h, r: [], prs=[]) is None
+
+
+def test_the_summary_stays_clean_after_the_minbot_pass_resolved_the_threads():
+    """Codex does not edit the flags when a thread is resolved: a resolved older-head thread
+    still explains them, so the PR does not deadlock again after the resolve (duplicate pass)."""
+    threads = [dict(head_thread(commit=OLD, tid='OPEN'), isResolved=True),
+               dict(head_thread(commit=OLD, outdated=True, tid='OUTDATED'), isResolved=True)]
+    pr = pr835(threads=threads)
+    assert A.codex_decision(pr)[0] == 'clean' and A.addressed_threads(pr) == []
+
+
+@pytest.mark.parametrize('why, pr', [
+    ('no receipt for the head', pr835(comments=[stale_flags()])),
+    ('the receipt is for the older head', pr835(comments=[stale_flags(), receipt(OLD)])),
+    ('the receipt is not from Codex', pr835(comments=[stale_flags(), receipt(H, login='someone')])),
+    ('no Codex thread at all', pr835(threads=[])),
+    ('an open thread on the head', pr835(threads=[head_thread(commit=OLD, tid='OPEN'), head_thread(tid='HEAD')])),
+    ('an outdated unresolved thread on the head',
+     pr835(threads=[head_thread(commit=OLD, tid='OPEN'), head_thread(outdated=True, tid='HEAD')])),
+    ('a thread of unknown commit',
+     pr835(threads=[head_thread(commit=OLD, tid='OPEN'),
+                    dict(head_thread(tid='X'), comments={'nodes': [{'author': CODEX, 'originalCommit': None}]})])),
+    ('a Codex review of the head with comments', pr835(reviews=[codex_review('P1: a real bug')])),
+])
+def test_summary_flags_stay_findings_unless_older_head_threads_explain_them(why, pr):
+    """Fail closed: only the #835 shape makes stale flags clean."""
+    assert not A.stale_summary(pr), why
+    assert A.codex_decision(pr)[0] != 'clean', why
+    assert A.addressed_threads(pr) == [], why
+
+
+def note_gql(d, fail=()):
+    """A gql fake that records (kind, thread id) of each mutation, marks a resolved thread
+    resolved, and raises for a kind in fail."""
+    calls = []
+
+    def gql(q, **v):
+        kind = 'resolve' if 'resolveReviewThread' in q else 'note' if 'addPullRequestReviewThreadReply' in q else q
+        if kind in fail:
+            raise RuntimeError(f'{kind} failed')
+        calls.append((kind, v['id']) if kind != 'note' else (kind, v['id'], v['body']))
+        if kind == 'resolve':
+            for t in d['reviewThreads']['nodes']:
+                if t['id'] == v['id']:
+                    t['isResolved'] = True
+    return gql, calls
+
+
+def test_the_minbot_pass_resolves_a_stale_flag_thread_with_a_note():
+    """tangentswarm #413: resolve first, then the note, which names both heads."""
+    d = pr835()
+    gql, calls = note_gql(d)
+    out = []
+    adv = A.Advance(g={'gql': gql}, out=out.append, minbot=lambda *a: None)
+    assert adv.resolve_addressed(7, d) == ['OPEN']
+    assert [c[:2] for c in calls] == [('resolve', 'OPEN'), ('note', 'OPEN')]
+    assert H[:8] in calls[1][2] and OLD[:8] in calls[1][2] and 'MinBot' in calls[1][2]
+    # a second pass (a duplicate MinBot event) has nothing left to resolve: no second note
+    assert adv.resolve_addressed(7, d) == [] and len(calls) == 2
+
+
+def test_a_failed_resolve_posts_no_note_and_records_no_resolve():
+    d = pr835()
+    gql, calls = note_gql(d, fail=('resolve',))
+    out = []
+    assert A.Advance(g={'gql': gql}, out=out.append, minbot=lambda *a: None).resolve_addressed(7, d) == []
+    assert calls == [] and not d['reviewThreads']['nodes'][0]['isResolved']
+    assert out[-1] == '#7 resolved 0 addressed Codex thread(s) from an older head'
+
+
+def test_a_failed_note_keeps_the_resolve():
+    d = pr835()
+    gql, calls = note_gql(d, fail=('note',))
+    out = []
+    assert A.Advance(g={'gql': gql}, out=out.append, minbot=lambda *a: None).resolve_addressed(7, d) == ['OPEN']
+    assert calls == [('resolve', 'OPEN')] and any('no MinBot note' in line for line in out)
+
+
+def test_no_note_when_the_summary_is_clean():
+    """An older-head thread with a clean summary is the #185 case: resolved with no note, as before."""
+    d = codex_pr(threads=[head_thread(commit=OLD, tid='OPEN')])
+    gql, calls = note_gql(d)
+    A.Advance(g={'gql': gql}, out=lambda line: None, minbot=lambda *a: None).resolve_addressed(7, d)
+    assert calls == [('resolve', 'OPEN')]
+
+
+def test_the_835_deadlock_passes_the_minbot_step(board_read):
+    """tangentswarm #413 end to end: the Auto Review PR with stale flags is resolved and passes,
+    where before it neither passed nor went back to rework."""
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
+            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
+    board_read(cols)
+    d = pr835()
+    g = Gate(cols, details={7: d})
+    row3_counts_open_threads(g, d)
+    out, calls = run(g)
+    assert g.mutations == ['OPEN', 'OPEN'] and g.moves == [] and waits()  # resolve, then the note
+    assert d['reviewThreads']['nodes'][0]['isResolved']
+    assert A.load_failed() == {}
