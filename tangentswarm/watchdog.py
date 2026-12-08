@@ -47,6 +47,7 @@ PLATFORM_GIT = HOME / 'ver' / 'platform'
 CODEX_EVERY = int(os.environ.get('SWARM_CODEX_CHECK', '300'))
 CODEX_SILENT = int(os.environ.get('SWARM_CODEX_SILENT', '1800'))
 SWEEP_EVERY = int(os.environ.get('SWARM_SWEEP_EVERY', '3600'))
+RUNS_EVERY = int(os.environ.get('SWARM_RUNS_EVERY', '900'))  # tangentswarm #322: the failed-run pass
 PROMOTE_GRACE = int(os.environ.get('SWARM_PROMOTE_GRACE', '600'))
 SNAP_AGE = int(os.environ.get('SWARM_WATCH_SNAP_AGE', '120'))
 CODEX = 'chatgpt-codex-connector'
@@ -252,7 +253,7 @@ def merge_on_main(commit, n, git=None):
 class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
                  wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=merge_on_main,
-                 sitting=None, autosit=None):
+                 sitting=None, autosit=None, runs=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -272,6 +273,8 @@ class Watchdog:
         self.stall_since = None
         self.last_codex = 0.0
         self.last_sweep = 0.0
+        self.runs = runs  # the failed-run pass (tangentswarm #322); None: runalerts.sweep
+        self.last_runs = 0.0
         self.last_sanity = 0.0
         self.sanity_fp = None
         self.sanity_due = None
@@ -307,6 +310,9 @@ class Watchdog:
         if now - self.last_sweep >= SWEEP_EVERY:
             self.last_sweep = now
             self.step('sweep', self.sweep_pass, snap, now)
+        if now - self.last_runs >= RUNS_EVERY:
+            self.last_runs = now
+            self.step('runs', self.runs_pass)
         self.step('sanity', self.sanity_tick, snap, now)
         self.step('sitting', self.sitting_tick, now)
         self.step('auto-review-sitting', self.autosit_tick, now)
@@ -448,6 +454,14 @@ class Watchdog:
         if self.autosit is not None:
             return self.autosit(now)
         return [f"auto-review-sitting: {ln}" for ln in autosit.run(self.g['gql'], now, apply=not self.dry)]
+
+    def runs_pass(self):
+        """tangentswarm #322: the shared run check on each swarm-flow repo, for a run whose
+        webhook event was lost. Each failed run is alerted once; a dry run reads nothing."""
+        if self.dry:
+            return []
+        from . import runalerts
+        return (self.runs or runalerts.sweep)()
 
     def sweep_pass(self, snap, now):
         from . import boardcache, slots

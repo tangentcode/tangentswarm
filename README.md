@@ -1217,6 +1217,19 @@ the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
   when, the run link) per repo, PR and head, through the stall notice's URL (or a swarmbot
   wake). It is marked as sent only after a delivered POST. Every cascade pass checks such a
   PR again, so a re-run that starts lets it move on.
+- **Failed workflow runs: one alert per run** (tangentswarm #322, Michal 2026-12-07). A
+  failed run (failure, timed_out, startup_failure) with no PR on a swarm-flow repo is
+  alerted once, through the stall notice's URL (or a swarmbot wake), and never again. Every
+  path uses the same check (`tangentswarm/runalerts.py`): the webhook's `workflow_run`
+  event, the swarm-watch pass every `SWARM_RUNS_EVERY` s (900), and bots and hooks through
+  `python -m tangentswarm.runalerts check REPO` (exit 1 when it alerted a new failure;
+  `status REPO` lists the open ones). The record of alerted run ids, keyed by repo, is
+  `~/.local/state/swarm-flow/run-alerts.json` (`SWARM_RUN_ALERTS`); a run is marked only
+  after a delivered notice. The failed runs of a gone workflow (deleted, or its file is no
+  longer on the default branch) are reported once per workflow, with "the workflow is
+  gone". A later success of the same workflow on the same branch resolves a failure, and a
+  failure older than that success is not alerted. A new failure is still alerted on the
+  first pass that sees it.
 
 There is no parking (tangentswarm #101, Michal 2026-11-17: this replaces the Nov 15 rule
 never to move a card into a column with no worker). A conflicting PR out of Ready (the

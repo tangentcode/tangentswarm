@@ -150,6 +150,14 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(flow, 'REAL_TIP_RUNS', flow.tip_runs, raising=False)
     monkeypatch.setattr(flow, 'dispatch_tests', no_gh)
     monkeypatch.setattr(flow, 'tip_runs', no_gh)
+    from tangentswarm import runalerts  # tangentswarm #322: never a real run read or the real record
+    monkeypatch.setattr(runalerts, 'RECORD', tmp_path / 'run-alerts.json')
+
+    def no_runs_read(path, sh=None, paginate=False):
+        if sh is not None:
+            return [sh(path)]
+        raise RuntimeError('a test called the real gh api run read')
+    monkeypatch.setattr(runalerts, '_gh', no_runs_read)
     from tangentswarm import stall
     monkeypatch.setattr(stall, 'STALL_URL_FILE', tmp_path / 'stall-url')
     monkeypatch.setattr(stall, 'STALL_KEY_FILE', tmp_path / 'stall-key')
