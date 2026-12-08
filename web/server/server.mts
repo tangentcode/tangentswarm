@@ -62,13 +62,16 @@ const LIMITS = path.join(HERE, 'dump_limits.py');
 const CACHE_MS = Number(process.env.STATUS_CACHE_MS || 2000);
 const LIMITS_CACHE_MS = Math.max(60000, Number(process.env.STATUS_LIMITS_CACHE_MS || 60000));
 const DUMP_TIMEOUT_MS = 20000;
+// dump_limits.py reads its sources in parallel; the slowest chain (gh user, then minbot) can
+// take 40 s and agy usage 30 s, so its deadline must outlast them (Codex P2 on PR #387).
+const LIMITS_TIMEOUT_MS = 75000;
 
 const ROUTES = new Set([
   '/status/api/windows', '/status/api/limits', '/status/api/health', '/status/api/pane',
   '/status/api/parked-screen', '/status/api/transcript', '/status/api/boards', '/status/api/uptime',
 ]);
 
-function runDump(script = DUMP) {
+function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS) {
   return new Promise((resolve) => {
     const child = spawn(PYTHON, [script], {
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -76,7 +79,7 @@ function runDump(script = DUMP) {
     });
     let out = '';
     let err = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), DUMP_TIMEOUT_MS);
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', (e) => {
@@ -98,13 +101,13 @@ function runDump(script = DUMP) {
   });
 }
 
-function makeCache(script, ttl) {
+function makeCache(script, ttl, timeoutMs = DUMP_TIMEOUT_MS) {
   let cache = null;      // {at, status, body}
   let inflight = null;   // Promise shared by concurrent requests
   return function get() {
     if (cache && Date.now() - cache.at < ttl) return Promise.resolve(cache);
     if (inflight) return inflight;
-    inflight = runDump(script).then((r) => {
+    inflight = runDump(script, timeoutMs).then((r) => {
       cache = { at: Date.now(), ...r };
       inflight = null;
       return cache;
@@ -114,7 +117,7 @@ function makeCache(script, ttl) {
 }
 
 const getSnapshot = makeCache(DUMP, CACHE_MS);
-const getLimits = makeCache(LIMITS, LIMITS_CACHE_MS);
+const getLimits = makeCache(LIMITS, LIMITS_CACHE_MS, LIMITS_TIMEOUT_MS);
 
 // ---- ticket titles and PRs (GitHub REST, cached) ---------------------------------------
 const GH_API = 'https://api.github.com';
@@ -718,8 +721,10 @@ const BOARD_Q = `query($org:String!,$n:Int!,$c:String){
     ...on PullRequest{number title url state isDraft repository{nameWithOwner} labels(first:10){nodes{name}}}
     ...on DraftIssue{title}}}}}}}`;
 
-const boardCache = new Map();    // board number -> {at, board, error}
-const boardInflight = new Map(); // board number -> Promise
+// Keyed by owner/number: two owners can both have a project 6 (Codex P2 on PR #387).
+const boardKey = (owner, number) => `${String(owner || '').toLowerCase()}/${number}`;
+const boardCache = new Map();    // owner/number -> {at, board, error}
+const boardInflight = new Map(); // owner/number -> Promise
 let gqlPausedUntil = 0;
 const getBoardList = makeCache(BOARDS_SCRIPT, 60000);
 
@@ -727,7 +732,8 @@ const getBoardList = makeCache(BOARDS_SCRIPT, 60000);
   try {
     const d = JSON.parse(fs.readFileSync(BOARDS_CACHE, 'utf8'));
     for (const b of d.boards || []) {
-      if (b && Number.isInteger(b.number) && b.board) boardCache.set(b.number, { at: b.at, board: b.board, error: '' });
+      const owner = b && (b.owner || (b.board && b.board.owner));
+      if (b && Number.isInteger(b.number) && b.board && owner) boardCache.set(boardKey(owner, b.number), { at: b.at, board: b.board, error: '' });
     }
   } catch { /* no cache yet */ }
 }());
@@ -735,7 +741,7 @@ const getBoardList = makeCache(BOARDS_SCRIPT, 60000);
 function saveBoardsCache() {
   const boards = [...boardCache.entries()]
     .filter(([, v]) => v.board)
-    .map(([number, v]) => ({ number, at: v.at, board: v.board }));
+    .map(([, v]) => ({ number: v.board.number, owner: v.board.owner, at: v.at, board: v.board }));
   try {
     fs.mkdirSync(path.dirname(BOARDS_CACHE), { recursive: true });
     const tmp = `${BOARDS_CACHE}.${process.pid}.tmp`;
@@ -826,21 +832,22 @@ async function fetchBoard(b) {
 }
 
 function boardEntry(b) {
-  const hit = boardCache.get(b.number);
+  const key = boardKey(b.owner, b.number);
+  const hit = boardCache.get(key);
   const fresh = hit && hit.board && Date.now() - hit.at < BOARDS_TTL_MS;
-  if (!fresh && !boardInflight.has(b.number)) {
+  if (!fresh && !boardInflight.has(key)) {
     const pr = fetchBoard(b)
-      .then((board) => { boardCache.set(b.number, { at: Date.now(), board, error: '' }); saveBoardsCache(); })
+      .then((board) => { boardCache.set(key, { at: Date.now(), board, error: '' }); saveBoardsCache(); })
       .catch((e) => {
-        const old = boardCache.get(b.number) || {};
-        boardCache.set(b.number, { ...old, error: e.message });
-        console.error(`board ${b.number}: ${e.message}`);
+        const old = boardCache.get(key) || {};
+        boardCache.set(key, { ...old, error: e.message });
+        console.error(`board ${key}: ${e.message}`);
       })
-      .finally(() => boardInflight.delete(b.number));
-    boardInflight.set(b.number, pr);
+      .finally(() => boardInflight.delete(key));
+    boardInflight.set(key, pr);
   }
   // first read ever: wait for it; afterwards serve the cache and refresh in the background
-  return hit && hit.board ? Promise.resolve() : boardInflight.get(b.number) || Promise.resolve();
+  return hit && hit.board ? Promise.resolve() : boardInflight.get(key) || Promise.resolve();
 }
 
 let p4Memo = null;   // {mtimeMs, size, value}: the snapshot is parsed again only when it changes
@@ -875,9 +882,9 @@ function boardColumnIndex() {
   const key = `${[...boardCache.entries()].map(([n, v]) => `${n}:${v.at}`).join(',')}|${p4Memo ? p4Memo.mtimeMs : 0}`;
   if (colMemo && colMemo.key === key) return colMemo.index;
   const index = new Map();   // 'owner/repo#n' (lower case) -> {status, board}
-  for (const [n, v] of boardCache) {
+  for (const [, v] of boardCache) {
     for (const c of (v.board && v.board.cards) || []) {
-      if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: c.status, board: n });
+      if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: c.status, board: v.board.number });
     }
   }
   for (const c of (p4 && p4.cards) || []) {
@@ -939,7 +946,7 @@ async function getBoards(params) {
   const workers = workerIndex(windows);
   const p4 = readP4Snapshot();
   const out = pick.map((b) => {
-    const hit = boardCache.get(b.number) || {};
+    const hit = boardCache.get(boardKey(b.owner, b.number)) || {};
     const g = hit.board;
     let cards = g ? g.cards.map((c) => ({ ...c })) : [];
     let snapshotAt = null;

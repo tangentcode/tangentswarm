@@ -312,8 +312,10 @@ def main():
         f_claude = ex.submit(claude)
         f_gemini = ex.submit(gemini)
         f_codex = ex.submit(codex)
-        g = github_user()
-        m = github_minbot(g)
+        # the gh chain runs in the pool too, so the slowest source bounds the whole read
+        # (Codex P2 on PR #387); the server waits LIMITS_TIMEOUT_MS for it
+        f_gh = ex.submit(lambda: (lambda g: (g, github_minbot(g)))(github_user()))
+        g, m = f_gh.result()
         accts = [f_claude.result(), f_gemini.result(), g, m, f_codex.result(), anthropic_api_key()]
     print(json.dumps({
         "ok": True,
