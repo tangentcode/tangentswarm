@@ -194,6 +194,24 @@ def test_class_1_a_card_that_left_backlog_before_the_hold_is_not_moved():
     assert any('not Backlog: not moved' in d for d in ex.done)
 
 
+def test_class_1_a_late_delivery_does_not_park_a_worker_his_newer_move_resumed(monkeypatch):
+    """Codex on PR #437 (P1): on Project 6, Michal moved the card back to In Progress before the
+    Needs Input -> Backlog delivery ran. The hold reads the column first: no park intent, no
+    park, no label, no move."""
+    from tangentswarm import parking
+    intents = []
+    monkeypatch.setattr(parking, 'intend', lambda *a, **k: intents.append(a))
+    b6 = board.Board(6, 'P6', 'SF', board.OPTION, [W.REPO], False)
+    ex = hold_fake(Hold(labels={'blocked'}), live=board.IN_PROGRESS, b=b6)
+    ex.head_branch = lambda n: 'fix-x'
+    ex.node_kind = 'PullRequest'
+    ex.hold_blocked(541, 'test')
+    assert intents == [] and ex.parks == [] and ex.calls == [] and ex.relays == []
+    ex.live = board.BACKLOG  # the same hold on a card still in Backlog parks it
+    ex.hold_blocked(541, 'test')
+    assert len(intents) == 1 and len(ex.parks) == 1 and len(moved_to(ex, board.BLOCKED)) == 1
+
+
 def test_class_5_a_duplicate_delivery_moves_and_resumes_nothing_twice():
     ex = hold_fake(Hold(labels={'blocked'}))
     ex.run(answered())

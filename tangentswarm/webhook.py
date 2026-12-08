@@ -1596,17 +1596,19 @@ class Executor:
         on unlanded tickets, so the move is a hold, not an answer. Nothing is relayed: the
         worker is not resumed (a Project 6 worker session is parked), the item gets the
         `blocked` label, and the card goes to Blocked. The unblock step (#431) takes it back
-        to the flow when its last blocker lands. The column is read again from the item just
-        before the move; a card that left Backlog since stays put."""
+        to the flow when its last blocker lands. The column is read again from the item first,
+        before any step (Codex on PR #437: a late delivery must not park a worker that his newer
+        move to In Progress resumed): a card that left Backlog since is left alone."""
         self.note(f"{self.repo}#{n}: Needs Input -> Backlog is a hold, not an answer: {why}")
+        item, col = self.card_direct(n)
+        if not item or col != board.BACKLOG:
+            return self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.BACKLOG}: not moved, "
+                             "nothing parked")
         if self.board_ is not board.DEFAULT and getattr(self, 'node_kind', None) == 'PullRequest':
             self.queue_park(n, 'park', f"its card waits in {board.BLOCKED} for its blockers")
         if not self.board_.option.get(board.BLOCKED):
             return self.note(f"{self.repo}#{n}: board {self.board_.number} has no {board.BLOCKED} column: "
                              f"the card stays in {board.BACKLOG}")
-        item, col = self.card_direct(n)
-        if not item or col != board.BACKLOG:
-            return self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.BACKLOG}: not moved")
         if self.dry:
             self.note(f"would add the {BLOCKED_LABEL} label to {self.repo}#{n}")
         else:
