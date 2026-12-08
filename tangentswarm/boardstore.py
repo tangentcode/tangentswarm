@@ -105,6 +105,8 @@ class Store:
                     frm TEXT, dest TEXT, at REAL, event INTEGER, source TEXT, actor TEXT);
                 CREATE TABLE IF NOT EXISTS checks(id INTEGER PRIMARY KEY, board INTEGER, at REAL, at_et TEXT,
                     cursor INTEGER, cards INTEGER, match INTEGER, first TEXT, diffs TEXT, during TEXT);
+                CREATE TABLE IF NOT EXISTS content(node TEXT PRIMARY KEY, repo TEXT, number INTEGER,
+                    open INTEGER, state_at REAL);
                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
                 CREATE TRIGGER IF NOT EXISTS moves_no_update BEFORE UPDATE ON moves
                     BEGIN SELECT RAISE(ABORT, 'moves is append-only'); END;
@@ -187,16 +189,38 @@ def _newer(at, mine):
     return mine is None or at is None or at >= mine
 
 
+def _adopt(db, item):
+    """Codex on PR #349: a close, reopen, repo or number that came in before the card did is
+    kept by content node id (the content table). Give it to the card, unless the card holds a
+    newer state."""
+    c = db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()
+    k = db.execute('SELECT * FROM content WHERE node=?', (c['content'],)).fetchone() if c and c['content'] else None
+    if not k:
+        return
+    db.execute('UPDATE cards SET repo=coalesce(repo, ?), number=coalesce(number, ?) WHERE item=?',
+               (k['repo'], k['number'], item))
+    if k['open'] is not None and (k['state_at'] is None or _newer(k['state_at'], c['state_at'])):
+        db.execute('UPDATE cards SET open=?, state_at=? WHERE item=?', (k['open'], k['state_at'], item))
+
+
+def _older(mine, t0):
+    """True when a field stamped mine is older than t0 (or has no stamp): the seed may write it."""
+    return mine is None or mine < t0
+
+
 def _ensure(db, item, bnum, ev, content=None, kind=None):
-    """The card row of item; a new card has no place yet."""
+    """The card row of item; a new card has no place yet. It adopts the kept content state."""
     r = db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()
     if r:
-        if content or kind:
+        if (content and content != r['content']) or (kind and kind != r['kind']):
             db.execute('UPDATE cards SET content=coalesce(?, content), kind=coalesce(?, kind) WHERE item=?',
                        (content, kind, item))
+            _adopt(db, item)
+            r = db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()
         return dict(r), False
     db.execute('INSERT INTO cards(item, board, content, kind, event) VALUES(?, ?, ?, ?, ?)',
                (item, bnum, content, kind, ev))
+    _adopt(db, item)
     return dict(db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()), True
 
 
@@ -244,12 +268,13 @@ def _fold_item(db, row, by_id):
     at = _ts(it.get('updated_at')) or row['received']
     action = p.get('action') or ''
     content, kind = it.get('content_node_id'), it.get('content_type')
-    if action in ('deleted', 'archived'):
-        card = db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()
-        return bool(card) and _set(db, dict(card), 'gone', 1, at)
-    if action not in ('created', 'converted', 'restored', 'edited'):
+    if action not in ('created', 'converted', 'restored', 'edited', 'deleted', 'archived'):
         return False  # reordered: no place changes
+    # Codex on PR #349: a removal of a card the store does not have yet is kept as a tombstone
+    # (gone, with its stamp), so an older create or edit delivered later cannot bring it back.
     card, _ = _ensure(db, item, b.number, row['id'], content, kind)
+    if action in ('deleted', 'archived'):
+        return _set(db, card, 'gone', 1, at)
     if action == 'restored':
         return _set(db, card, 'gone', 0, at)
     if action != 'edited':
@@ -270,24 +295,44 @@ def _fold_content(db, row):
     if not node:
         return False
     repo = (p.get('repository') or {}).get('full_name') or row.get('repo')
+    db.execute('INSERT OR IGNORE INTO content(node) VALUES(?)', (node,))
+    db.execute('UPDATE content SET repo=coalesce(repo, ?), number=coalesce(number, ?) WHERE node=?',
+               (repo, obj.get('number'), node))
     db.execute('UPDATE cards SET repo=coalesce(repo, ?), number=coalesce(number, ?) WHERE content=?',
                (repo, obj.get('number'), node))
     action = p.get('action') or ''
     if action not in ('closed', 'reopened'):
         return False
     at = _ts(obj.get('closed_at') if action == 'closed' else obj.get('updated_at')) or row['received']
+    # Codex on PR #349: kept by content node id, so a card that arrives later adopts it (_adopt)
+    k = db.execute('SELECT state_at FROM content WHERE node=?', (node,)).fetchone()
+    if _newer(at, k['state_at']):
+        db.execute('UPDATE content SET open=?, state_at=? WHERE node=?', (int(action == 'reopened'), at, node))
     hit = False
     for card in db.execute('SELECT * FROM cards WHERE content=?', (node,)).fetchall():
         hit = _set(db, dict(card), 'open', action == 'reopened', at) or hit
     return hit
 
 
-def _fold_swarm_move(db, row):
-    """A move the swarm made (board.move_card, hr-gate): only for a card the store has."""
+def _fold_swarm_move(db, row, numbers=()):
+    """A move the swarm made (board.move_card, hr-gate). A card the store does not have yet is
+    made when the row names a board the store knows (Codex on PR #349: an event is never
+    dropped only because its card came later). An hr-gate row names no board: the webhook of
+    the same move brings that card."""
     d = _body(row)
     item = d.get('item')
-    card = db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone() if item else None
-    if not card or (d.get('board') and int(d['board']) != card['board']):
+    if not item:
+        return False
+    card = db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()
+    try:
+        bnum = int(d['board']) if d.get('board') else None
+    except (TypeError, ValueError):
+        return False
+    if card is None:
+        if bnum not in numbers:
+            return False
+        card, _ = _ensure(db, item, bnum, row['id'])
+    if bnum and bnum != card['board']:
         return False
     card = dict(card)
     if row.get('repo') and row.get('pr') and card['repo'] is None:
@@ -297,7 +342,7 @@ def _fold_swarm_move(db, row):
 
 def fold(db, row, by_id):
     if row['stage'] == 'event':
-        return _fold_swarm_move(db, row)
+        return _fold_swarm_move(db, row, {b.number for b in by_id.values()})
     if row['event'] == 'projects_v2_item':
         return _fold_item(db, row, by_id)
     return _fold_content(db, row)
@@ -325,25 +370,30 @@ def update(store, events):
 
 # -- the GitHub side ---------------------------------------------------------------------------
 
-def _query(b):
-    return ('query($c:String){organization(login:"%s"){projectV2(number:%d){items(first:100, after:$c, '
-            'query:"is:open"){pageInfo{hasNextPage endCursor} nodes{id isArchived '
+def _query(b, everything=False):
+    filt = '' if everything else ', query:"is:open"'
+    return ('query($c:String){organization(login:"%s"){projectV2(number:%d){items(first:100, after:$c'
+            '%s){pageInfo{hasNextPage endCursor} nodes{id isArchived '
             'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}} '
             'content{__typename ...on PullRequest{id number state repository{nameWithOwner}} '
-            '...on Issue{id number state repository{nameWithOwner}}}}}}}}' % (b.owner, b.number))
+            '...on Issue{id number state repository{nameWithOwner}}}}}}}}' % (b.owner, b.number, filt))
 
 
-def read_github(gql, b):
-    """{item id: {item, place, content, kind, repo, number}}: the open PRs and issues on board b."""
+def read_github(gql, b, everything=False):
+    """{item id: {item, place, content, kind, repo, number, open, archived}}: the open PRs and
+    issues on board b; with everything, every item of the board (the seed)."""
     out, cur = {}, None
     while True:
-        page = gql(_query(b), c=cur)['organization']['projectV2']['items']
+        page = gql(_query(b, everything), c=cur)['organization']['projectV2']['items']
         for node in page['nodes']:
             c = node.get('content') or {}
-            if node.get('isArchived') or c.get('__typename') not in KINDS or c.get('state') != 'OPEN':
+            kind = c.get('__typename')
+            is_open = kind not in KINDS or c.get('state') == 'OPEN'
+            if not everything and (node.get('isArchived') or kind not in KINDS or not is_open):
                 continue
             out[node['id']] = {'item': node['id'], 'place': board.column(node.get('fieldValueByName')),
-                               'content': c.get('id'), 'kind': c['__typename'],
+                               'content': c.get('id'), 'kind': kind, 'open': is_open,
+                               'archived': bool(node.get('isArchived')),
                                'repo': (c.get('repository') or {}).get('nameWithOwner'), 'number': c.get('number')}
         if not page['pageInfo']['hasNextPage']:
             return out
@@ -351,21 +401,32 @@ def read_github(gql, b):
 
 
 def seed(store, events, gql, b, now=time.time):
-    """Start board b from a GitHub read: its cards are replaced by the open cards GitHub has,
-    stamped with the read's start. Events that arrive while the read runs are folded after it,
-    under their own stamps. The moves history stays."""
+    """Start board b from a read of every item GitHub has on it, stamped with the read's start
+    t0: each field (place, open state, on the board) is written only when the store holds it
+    with an older stamp. Codex on PR #349: another update or check can fold events while the
+    read runs and move the shared cursor; a field it changed at or after t0 is newer than the
+    read and is kept. A card GitHub does not have at all is marked gone at t0 (a tombstone:
+    an older event cannot bring it back). Returns the number of open cards."""
     update(store, events)
     t0 = now()
-    gh = read_github(gql, b)  # outside the transaction: no lock held across the network
+    gh = read_github(gql, b, everything=True)  # outside the transaction: no lock across the network
     with store.tx() as db:
-        db.execute('DELETE FROM cards WHERE board=?', (b.number,))
         for g in gh.values():
-            db.execute('INSERT INTO cards(item, board, content, kind, repo, number, place, place_at, open, state_at, '
-                       'gone) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0)',
-                       (g['item'], b.number, g['content'], g['kind'], g['repo'], g['number'], g['place'], t0, t0))
+            card, _ = _ensure(db, g['item'], b.number, None, g['content'], g['kind'])
+            db.execute('UPDATE cards SET repo=coalesce(?, repo), number=coalesce(?, number) WHERE item=?',
+                       (g['repo'], g['number'], g['item']))
+            if _older(card['place_at'], t0):
+                db.execute('UPDATE cards SET place=?, place_at=? WHERE item=?', (g['place'], t0, g['item']))
+            if _older(card['state_at'], t0):
+                db.execute('UPDATE cards SET open=?, state_at=? WHERE item=?', (int(g['open']), t0, g['item']))
+            if _older(card['gone_at'], t0):
+                db.execute('UPDATE cards SET gone=?, gone_at=? WHERE item=?', (int(g['archived']), t0, g['item']))
+        for card in db.execute('SELECT * FROM cards WHERE board=?', (b.number,)).fetchall():
+            if card['item'] not in gh and _older(card['gone_at'], t0):
+                db.execute('UPDATE cards SET gone=1, gone_at=? WHERE item=?', (t0, card['item']))
         store.set_meta(f'seeded:{b.number}', t0)
     update(store, events)
-    return len(gh)
+    return sum(1 for g in gh.values() if g['open'] and not g['archived'] and g['kind'] in KINDS)
 
 
 def _label(c):

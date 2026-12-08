@@ -165,7 +165,8 @@ def test_swarm_moves_apply_only_to_known_cards_on_their_board_and_only_when_they
     boardstore.update(st, ev)
     c = st.card('I1')
     assert (c['place'], c['repo'], c['number']) == (board.READY, 'tangentcode/platform', 7)
-    assert st.card('NEW') is None
+    # Codex on PR #349: a swarm move of a card the store does not have yet makes the card
+    assert (st.card('NEW')['place'], st.card('NEW')['board']) == (board.DONE, 4)
     # hr-gate rows carry no board number
     ev.add_event('hr-gate', 'move', action=board.HUMAN_REVIEW, detail={'item': 'I1', 'col': board.HUMAN_REVIEW},
                  now=T + 8)
@@ -317,3 +318,88 @@ def test_cli_update_show_and_status(ev, tmp_path, capsys):
     assert 'board 4: never checked' in capsys.readouterr().out
     with pytest.raises(SystemExit):
         boardstore.main(['--db', db, '--events', evp, 'show', '--board', '99'])
+
+
+# -- Codex on PR #349: an event for a card that is not in the store yet is never lost ----------
+
+def test_a_removal_before_the_card_arrives_is_kept(ev, st):
+    """A delete stamped T+20 delivered before an edit stamped T+10: the card stays off the board."""
+    item(ev, 'I1', 'deleted', T + 20)
+    item(ev, 'I1', 'edited', T + 10, to=board.READY)
+    item(ev, 'I2', 'archived', T + 20)
+    item(ev, 'I2', 'created', T + 5)
+    boardstore.update(st, ev)
+    assert st.card('I1')['gone'] == 1 and st.card('I2')['gone'] == 1
+    assert all(not p['cards'] for p in st.view(4)['places'])
+    item(ev, 'I2', 'restored', T + 30)  # a newer restore brings it back
+    boardstore.update(st, ev)
+    assert st.card('I2')['gone'] == 0
+
+
+def test_a_close_before_the_card_arrives_is_kept(ev, st):
+    """A PR close stamped T+20 delivered before its item edit stamped T+10: the card is closed."""
+    content(ev, 'pull_request', 'closed', 'C1', 12, 'tangentcode/platform', T + 20)
+    content(ev, 'pull_request', 'reopened', 'C1', 12, 'tangentcode/platform', T + 15)  # older: ignored
+    item(ev, 'I1', 'edited', T + 10, to=board.READY, content='C1')
+    boardstore.update(st, ev)
+    c = st.card('I1')
+    assert (c['open'], c['repo'], c['number'], c['place']) == (0, 'tangentcode/platform', 12, board.READY)
+    assert all(not p['cards'] for p in st.view(4)['places'])
+    content(ev, 'pull_request', 'reopened', 'C1', 12, 'tangentcode/platform', T + 40)
+    boardstore.update(st, ev)
+    assert st.card('I1')['open'] == 1
+
+
+def test_a_card_converted_to_new_content_takes_that_content_state(ev, st):
+    item(ev, 'I1', 'created', T, content=None, kind='DraftIssue')
+    content(ev, 'issues', 'closed', 'C9', 9, 'tangentcode/platform', T + 5)
+    item(ev, 'I1', 'converted', T + 6, content='C9', kind='Issue')
+    boardstore.update(st, ev)
+    c = st.card('I1')
+    assert (c['kind'], c['open'], c['number']) == ('Issue', 0, 9)
+
+
+def test_a_move_folded_by_another_updater_during_the_seed_read_is_kept(ev, tmp_path):
+    """Another store folds a Ready move while the seed reads GitHub (and moves the cursor):
+    the seed does not replace it with the older read."""
+    path = str(tmp_path / 'store.sqlite')
+    a, b = boardstore.Store(path), boardstore.Store(path)
+    read = gh_board(board4(('I1', board.BACKLOG, 1), ('I2', board.BACKLOG, 2)))
+
+    def gql(q, c=None):
+        item(ev, 'I1', 'edited', T + 5, to=board.READY, frm=board.BACKLOG, content='CI1')
+        content(ev, 'pull_request', 'closed', 'CI2', 2, 'tangentcode/platform', T + 5)
+        boardstore.update(b, ev)  # the other updater folds both and moves the cursor
+        return read(q, c)
+    boardstore.seed(a, ev, gql, B4, now=lambda: T)
+    assert a.card('I1')['place'] == board.READY
+    assert a.card('I2')['open'] == 0
+    assert boardstore.update(a, ev) == 0
+
+
+def test_seed_reads_every_item_and_tombstones_cards_github_does_not_have(ev, st):
+    item(ev, 'OLD', 'edited', T - 100, to=board.READY)  # in the store, gone from GitHub
+    boardstore.update(st, ev)
+    rows = board4(('I1', board.BACKLOG, 1)) + [('I2', board.DONE, 'Issue', 'tangentcode/platform', 2, 'CI2')]
+
+    def gql(q, c=None):
+        assert 'is:open' not in q  # the seed reads closed items too
+        out = gh_board(rows)(q, c)
+        for n in out['organization']['projectV2']['items']['nodes']:
+            if n['id'] == 'I2':
+                n['content']['state'] = 'CLOSED'
+        return out
+    assert boardstore.seed(st, ev, gql, B4, now=lambda: T) == 1
+    assert st.card('OLD')['gone'] == 1
+    assert (st.card('I2')['open'], st.card('I2')['place']) == (0, board.DONE)
+    item(ev, 'OLD', 'edited', T - 50, to=board.AUTO_REVIEW)  # older than the seed: stays gone
+    boardstore.update(st, ev)
+    assert st.card('OLD')['gone'] == 1
+    res = boardstore.check(st, ev, gh_board(board4(('I1', board.BACKLOG, 1))), B4, now=lambda: T + 1000)
+    assert res['match'], res['diffs']
+
+
+def test_an_hr_gate_move_of_an_unknown_card_is_left_to_its_webhook(ev, st):
+    ev.add_event('hr-gate', 'move', action=board.DONE, detail={'item': 'X', 'col': board.DONE}, now=T)
+    boardstore.update(st, ev)
+    assert st.card('X') is None

@@ -22,9 +22,9 @@ The code is `tangentswarm/boardstore.py`. The tests are `tests/test_boardstore.p
 - Each check also writes one `store-check` row (source `board-store`) to the events DB.
 
 Tables: `places` (the Status columns of each board), `cards` (one row per project item,
-keyed by its item node id), `moves` (append-only: each place change), `checks`
-(append-only: each comparison and its result) and `meta` (the events cursor and the seed
-time of each board).
+keyed by its item node id), `content` (the open state, repo and number of each PR or issue,
+by content node id), `moves` (append-only: each place change), `checks` (append-only: each
+comparison and its result) and `meta` (the events cursor and the seed time of each board).
 
 ## What changes a card
 
@@ -34,7 +34,7 @@ time of each board).
 | webhook `projects_v2_item` edited (Status field) | the card moves to the new place |
 | webhook `projects_v2_item` deleted, archived / restored | the card leaves / comes back |
 | webhook `pull_request`, `issues` closed / reopened | the card is closed / open |
-| swarm `move` rows (`board.move_card`, hr-gate) | the card moves, if the store has it |
+| swarm `move` rows (`board.move_card`, hr-gate) | the card moves (a `board.move_card` row makes a card the store does not have yet; an hr-gate row names no board, so its webhook brings the card) |
 
 Rules:
 
@@ -42,6 +42,9 @@ Rules:
   stamp is ignored: an out-of-order or late delivery never undoes a newer change.
 - A delivery that GitHub sent twice (reason `duplicate`) is not read. A repeated move to the
   same place writes no `moves` row.
+- An event for a card the store does not have yet is never dropped. A delete or archive
+  makes a tombstone (gone, with its stamp). A close or reopen is kept by content node id
+  (the `content` table) and a card that arrives later takes it.
 - A failed swarm move (a row with an error) changes nothing.
 - Cards are keyed by item node id. Open and closed states are matched by content node id,
   never by number, so `tangentswarm#5` and `methodology#5` never collide.
@@ -57,9 +60,12 @@ swarm-board-store show  [--board 4] [--json]   # the board as the store has it
 swarm-board-store status                 # the last check of each board
 ```
 
-`check` refuses a board that was never seeded (exit 2). The seed is the start state; after
-it, only events change the store. The check never copies GitHub's places into the store:
-a difference stays until someone reseeds, so the record of each check is honest.
+`check` refuses a board that was never seeded (exit 2). The seed reads every item of the
+board (closed ones too) and is the start state; after it, only events change the store. The
+seed writes a field only when the store holds it with a stamp older than the start of the
+read, so a change that another `update` or `check` folded while the read ran is kept. A card
+that GitHub does not have at all becomes a tombstone. The check never copies GitHub's places
+into the store: a difference stays until someone reseeds, so the record of each check is honest.
 
 A card that changed within `SKEW` seconds (default 10, `$SWARM_BOARD_STORE_SKEW`) of the
 start of the GitHub read is not counted as a difference: the read may have seen either side.
