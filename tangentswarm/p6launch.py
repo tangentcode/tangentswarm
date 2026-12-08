@@ -495,10 +495,7 @@ class P6Launcher:
         """The PR card on Project 6 in In Progress; the issue card Backlog -> Active."""
         _, item, col = self.issue_item(pr)
         if not item:
-            # tangentswarm #220: the board's owner, never the repo's (tangentstorm/b4 is on a tangentcode board)
-            out = self.sh(['gh', 'project', 'item-add', str(self.board.number), '--owner', self.board.owner,
-                           '--url', f'https://github.com/{self.repo}/pull/{pr}', '--format', 'json'])
-            item = json.loads(out)['id']
+            item, col = self.add_card(pr)
         if col != board.IN_PROGRESS:
             self.move(item, board.IN_PROGRESS, pr, 'pr')
         self.note(f"PR #{pr} card in In Progress")
@@ -508,6 +505,26 @@ class P6Launcher:
             self.note(f"issue #{self.n} card Backlog -> Active")
         elif not item:
             self.note(f"issue #{self.n} has no Project {self.board.number} card")
+
+    def add_card(self, pr):
+        """(item id, column) of PR pr after it is added to the board. tangentswarm #315: GitHub's
+        "Content already exists in this project" means the webhook (or a bot) added the card
+        between the read and the add. That is success: the existing item is read again and the
+        launch goes on, so it does not stop after the draft PR with its held record kept."""
+        from . import harmless
+        try:  # tangentswarm #220: the board's owner, never the repo's (tangentstorm/b4 is on a tangentcode board)
+            out = self.sh(['gh', 'project', 'item-add', str(self.board.number), '--owner', self.board.owner,
+                           '--url', f'https://github.com/{self.repo}/pull/{pr}', '--format', 'json'])
+            return json.loads(out)['id'], None
+        except Exception as e:
+            if not harmless.is_(e, harmless.ALREADY_ON_BOARD):
+                raise
+        _, item, col = self.issue_item(pr)
+        if not item:  # it is on the board but its item is not found: a real error
+            raise RuntimeError(f"PR #{pr}: {harmless.ALREADY_ON_BOARD}, but no item of Project "
+                               f"{self.board.number} was found")
+        self.note(f"PR #{pr}: {harmless.ALREADY_ON_BOARD} (item {item}, {col or 'no Status'})")
+        return item, col
 
     def window(self, pr, branch):
         from . import worktrees

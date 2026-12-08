@@ -755,3 +755,50 @@ def test_an_issue_off_the_board_flow_gets_no_state_matrix(tmp_path):
     w = World(tmp_path)
     w.launcher().run()
     assert '## State matrix' not in (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').read_text()
+
+
+class RaceWorld(World):
+    """tangentswarm #315: the webhook adds the PR card between the launch's read and its
+    item-add, so item-add fails with "Content already exists in this project"."""
+
+    def __init__(self, tmp_path, race_col=board.BACKLOG, error='Content already exists in this project', **kw):
+        super().__init__(tmp_path, **kw)
+        self.race_col, self.error = race_col, error
+
+    def sh(self, argv, check=True):
+        if argv[:3] == ['gh', 'project', 'item-add']:
+            self.gh.append(argv)
+            self.pr_col = self.race_col  # the webhook's card is there now (None: not found)
+            raise RuntimeError(f"gh project item-add: {self.error}")
+        return super().sh(argv, check=check)
+
+
+@pytest.mark.parametrize('race_col', [board.BACKLOG, board.IN_PROGRESS])
+def test_item_add_already_exists_is_success_and_the_held_record_is_dropped(tmp_path, race_col):
+    L.hold(TS, 98, TITLE, why='at cap')
+    assert L.held()
+    w = RaceWorld(tmp_path, race_col=race_col)
+    notes = w.launcher().run()
+    assert [a for a in w.gh if a[:3] == ['gh', 'project', 'item-add']]  # the add was tried
+    moves = [('PR108', B6.option[board.IN_PROGRESS])] if race_col != board.IN_PROGRESS else []
+    assert w.moves() == moves + [('ISSUE98', B6.option[board.ACTIVE])]
+    assert f'PR #108: already on the board (item PR108, {race_col})' in notes
+    assert len(w.starts) == 1  # the launch went on to the worker
+    assert L.held() == {}  # tangentswarm #315: the held record is dropped
+
+
+def test_item_add_already_exists_but_no_item_found_fails_and_keeps_the_held_record(tmp_path):
+    L.hold(TS, 98, TITLE, why='at cap')
+    w = RaceWorld(tmp_path, race_col=None)
+    with pytest.raises(RuntimeError, match='already on the board, but no item'):
+        w.launcher().run()
+    assert w.starts == [] and w.moves() == []
+    assert f'{TS}#98' in L.held()  # no success recorded: a retry launches it again
+
+
+def test_another_item_add_error_still_fails_the_launch(tmp_path):
+    L.hold(TS, 98, TITLE, why='at cap')
+    w = RaceWorld(tmp_path, race_col=None, error='Could not resolve to a node')
+    with pytest.raises(RuntimeError, match='Could not resolve'):
+        w.launcher().run()
+    assert w.starts == [] and f'{TS}#98' in L.held()

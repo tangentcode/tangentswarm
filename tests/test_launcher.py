@@ -522,3 +522,57 @@ def test_a_failed_body_edit_is_redone_from_the_kept_file(tmp_path, monkeypatch):
     _, note = lz.brief(412, 'Board marks', 'board-marks', 601)
     assert 'not written' not in note and gh.patches == 1
     assert 'Task #412: Board marks' in gh.body and 'Task #377' not in gh.body
+
+
+class RaceRun(Run):
+    """tangentswarm #315: item-add fails with "Content already exists in this project"."""
+    def __init__(self, error='Content already exists in this project', **k):
+        super().__init__(**k)
+        self.error = error
+
+    def __call__(self, argv, **k):
+        if argv[:3] == ['gh', 'project', 'item-add']:
+            self.calls.append(argv)
+            err = self.error
+
+            class R:
+                returncode, stdout, stderr = 1, '', err
+            return R()
+        return super().__call__(argv, **k)
+
+
+def race_gate(with_pr=True):
+    from boardfake import answer
+    g = gate()
+    issue = g['gql']('q')['organization']['projectV2']['issues']['nodes'][0]
+    pr = {'id': 'WEBHOOKITEM', 'fieldValueByName': {'name': 'Backlog', 'optionId': board.OPTION[board.BACKLOG]},
+          'content': {'__typename': 'PullRequest', 'number': 601, 'title': 't', 'state': 'OPEN',
+                      'repository': {'nameWithOwner': L.REPO}, 'labels': {'nodes': []}}}
+    g['gql'] = lambda q, **v: answer([issue] + ([pr] if with_pr else []))
+    return g
+
+
+def test_board_item_add_already_exists_uses_the_existing_card():
+    run = RaceRun()
+    lz = L.Launcher(g=race_gate(), run=run, git_dir='/x')
+    note = lz.board(412, 601)
+    edits = [c for c in run.calls if c[:3] == ['gh', 'project', 'item-edit']]
+    assert [(e[e.index('--id') + 1], e[-1]) for e in edits] == [
+        ('WEBHOOKITEM', board.OPTION[board.IN_PROGRESS]), ('ISSUEITEM', board.OPTION[board.ACTIVE])]
+    assert note == 'PR #601 in In Progress; issue #412 Backlog -> Active'
+
+
+def test_board_item_add_already_exists_with_no_card_found_fails():
+    run = RaceRun()
+    lz = L.Launcher(g=race_gate(with_pr=False), run=run, git_dir='/x')
+    with pytest.raises(RuntimeError, match='already on the board, but no item'):
+        lz.board(412, 601)
+    assert not [c for c in run.calls if c[:3] == ['gh', 'project', 'item-edit']]
+
+
+def test_board_item_add_other_error_still_fails():
+    run = RaceRun(error='Could not resolve to a node')
+    lz = L.Launcher(g=race_gate(), run=run, git_dir='/x')
+    with pytest.raises(RuntimeError, match='Could not resolve'):
+        lz.board(412, 601)
+    assert not [c for c in run.calls if c[:3] == ['gh', 'project', 'item-edit']]
