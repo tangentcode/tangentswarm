@@ -119,3 +119,22 @@ hold_merge = ["tangentcode/minbot"]
 # port = 8782                       # never the production swarm-webhook port (8772)
 # secret_files = ["~/.config/tangentswarm/methlab-webhook-secret"]
 # state_dir = "~/.local/state/methlab"
+
+[web]
+# web/ (the swarm status page server, web/server/server.mjs). Every key is optional.
+# host = "127.0.0.1"
+# port = 8781
+# Saved screens of parked workers (<key>.meta and <key>.ansi). Unset: no Parked section.
+parked_dir = "~/srv/parked-screens"
+# claude_projects = "~/.claude/projects"            # Claude Code transcripts
+# boards_cache = "~/.local/state/tangentswarm/web/boards-cache.json"
+# Account limits panel. Commands without a path are looked up on PATH.
+# gh = "gh"
+# gh_label = "gh login"
+# agy = "agy"
+# codex = "codex"
+# claude_credentials = "~/.claude/.credentials.json"
+# minbot = "/opt/minbot/venv/bin/minbot"           # unset: the minbot row says "not configured"
+# minbot_user = "minbot"
+# minbot_label = "minbot app"
+# talk_key = "~/path/to/anthropic.key"              # unset: the Talk key row says "not configured"

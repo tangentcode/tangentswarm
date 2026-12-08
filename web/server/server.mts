@@ -1,0 +1,1055 @@
+// web/server: read-only JSON API (and live push) for the swarm status page, served under /status/.
+// Settings: config.mts ([web] table of the tangentswarm config). How to run: web/README.md.
+//
+// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards} (and health).
+// It runs fixed commands only. The two dumps run under the swarm venv python with no arguments:
+//   dump_status.py  reads the tmux windows the same way `swarm-tmux-status` does
+//   dump_limits.py  reads AI-account and GitHub token limits (see its docstring)
+// No request input reaches either command, and there is no endpoint that writes to or
+// controls tmux.
+//
+// /status/api/windows also carries a `ticket_info` per row: the ticket title and the PR of
+// the window's branch, read from the GitHub REST API (no GraphQL) with the gh token. Results
+// are cached (titles 10 min, PR lists 5 min) and refreshed with ETags, so a repeat read is a
+// 304 that does not count against the REST quota. Lookups run one at a time in the
+// background; a rate-limit answer pauses all lookups until the reset time.
+//
+// /status/api/pane?id=%NNN returns one pane's screen in color as escaped HTML. The id must
+// be one of the pane ids in the current windows snapshot. It runs one fixed command with no
+// shell: tmux capture-pane -e -p -t <id>, and caps the output at PANE_MAX_BYTES.
+//
+// Parked workers (read-only, no tmux, no GitHub beyond the cached ticket lookup):
+//   /status/api/windows lists them under `parked` (from the configured parked_dir, *.meta).
+//   /status/api/parked-screen?key=<meta name>  the saved .ansi screen as escaped HTML.
+//   /status/api/transcript?parked=<key> | ?pane=%NNN [&before=N&limit=N]  one page of the
+//   Claude transcript (<claude_projects>/<worktree>/<session>.jsonl). Keys and panes must
+//   be in the current snapshot; file paths are built from the snapshot, never the request.
+//
+// /status/api/boards[?board=N|all]: every swarm project board as columns and cards (see the
+// boards section below for its sources and its GitHub budget). Read-only: no card moves.
+//
+// /status/api/uptime: server time, time zone and load averages (the numbers `uptime` shows),
+// read from the kernel through os.loadavg(); no command runs.
+//
+// /status/api/ws: a WebSocket (RFC 6455, no library) that pushes the same JSON as the HTTP
+// endpoints while the page is open: windows, limits, uptime, the screen of the one pane the
+// client asks for, and boards when the client has the Boards view open. Each topic is sent
+// only when it changed. The push timers run only while at least one client is connected.
+// The HTTP endpoints stay as the fallback. Client messages (text, at most WS_MAX_IN bytes):
+//   {"type":"pane","id":"%NNN"|null}   {"type":"boards","on":true|false}
+// The board data keeps its own TTL (BOARDS_TTL_MS), so a push never adds GitHub calls.
+//
+// The /status prefix is handled here, so nginx can proxy_pass without a rewrite:
+//   location ^~ /status/api/ { proxy_pass http://127.0.0.1:8781; }
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import os from 'node:os';
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { createPushHub } from './ws.mts';
+import { boardKey, createBoardStore } from './board-store.mts';
+import { loadConfig, PYTHON } from './config.mts';
+
+// The Python readers live in web/server. This file runs from web/server (vitest) or bundled
+// from web/dist-server (npm run build:server), so resolve them from the parent of either.
+const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server');
+const CONFIG = loadConfig();
+const HOST = CONFIG.host;
+const PORT = CONFIG.port;
+const DUMP = path.join(HERE, 'dump_status.py');
+const LIMITS = path.join(HERE, 'dump_limits.py');
+const CACHE_MS = Number(process.env.STATUS_CACHE_MS || 2000);
+const LIMITS_CACHE_MS = Math.max(60000, Number(process.env.STATUS_LIMITS_CACHE_MS || 60000));
+const DUMP_TIMEOUT_MS = 20000;
+// dump_limits.py reads its sources in parallel; the slowest chain (gh user, then minbot) can
+// take 40 s and agy usage 30 s, so its deadline must outlast them (Codex P2 on PR #387).
+const LIMITS_TIMEOUT_MS = 75000;
+
+const ROUTES = new Set([
+  '/status/api/windows', '/status/api/limits', '/status/api/health', '/status/api/pane',
+  '/status/api/parked-screen', '/status/api/transcript', '/status/api/boards', '/status/api/uptime',
+]);
+
+function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const child = spawn(PYTHON, [script], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env },
+    });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      resolve({ status: 500, body: JSON.stringify({ ok: false, error: `spawn: ${e.message}` }) });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      try {
+        const data = JSON.parse(out);
+        resolve({ status: data.ok ? 200 : 503, body: JSON.stringify(data) });
+      } catch {
+        resolve({
+          status: 500,
+          body: JSON.stringify({ ok: false, error: `dump failed (exit ${code})`, detail: err.slice(-500) }),
+        });
+      }
+    });
+  });
+}
+
+function makeCache(script, ttl, timeoutMs = DUMP_TIMEOUT_MS) {
+  let cache = null;      // {at, status, body}
+  let inflight = null;   // Promise shared by concurrent requests
+  return function get() {
+    if (cache && Date.now() - cache.at < ttl) return Promise.resolve(cache);
+    if (inflight) return inflight;
+    inflight = runDump(script, timeoutMs).then((r) => {
+      cache = { at: Date.now(), ...r };
+      inflight = null;
+      return cache;
+    });
+    return inflight;
+  };
+}
+
+const getSnapshot = makeCache(DUMP, CACHE_MS);
+const getLimits = makeCache(LIMITS, LIMITS_CACHE_MS, LIMITS_TIMEOUT_MS);
+
+// ---- ticket titles and PRs (GitHub REST, cached) ---------------------------------------
+const GH_API = 'https://api.github.com';
+const TITLE_TTL_MS = Math.max(300000, Number(process.env.STATUS_TITLE_TTL_MS || 600000));
+const PRS_TTL_MS = Math.max(300000, Number(process.env.STATUS_PRS_TTL_MS || 300000));
+const GH_GAP_MS = 250;            // pause between two GitHub calls
+const GH_MAX_ENTRIES = 5000;
+const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const TICKET_NAME_RE = /^[a-z][a-z0-9]*-(\d{1,7})(?:-|$)/i;
+
+let ghToken = null;               // {value, at}
+let ghPausedUntil = 0;
+const ghCache = new Map();        // api path -> {at, etag, data}
+const ghQueue = [];               // [path, ttl] waiting for a fetch
+const ghQueued = new Set();
+let ghRunning = false;
+
+function readToken() {
+  if (process.env.GH_TOKEN) return Promise.resolve(process.env.GH_TOKEN);
+  if (ghToken && Date.now() - ghToken.at < 3600000) return Promise.resolve(ghToken.value);
+  return new Promise((resolve) => {
+    // fixed argv, no shell
+    const child = spawn('gh', ['auth', 'token'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), 10000);
+    child.stdout.on('data', (d) => { out += d; });
+    child.on('error', () => { clearTimeout(timer); resolve(''); });
+    child.on('close', () => {
+      clearTimeout(timer);
+      const value = out.trim();
+      if (value) ghToken = { value, at: Date.now() };
+      resolve(value);
+    });
+  });
+}
+
+// Cached value for an API path (undefined when never read). Queues a refresh when stale.
+function ghCached(apiPath, ttl) {
+  const e = ghCache.get(apiPath);
+  if ((!e || Date.now() - e.at >= ttl) && !ghQueued.has(apiPath)) {
+    ghQueued.add(apiPath);
+    ghQueue.push(apiPath);
+    if (!ghRunning) runQueue();
+  }
+  return e ? e.data : undefined;
+}
+
+async function runQueue() {
+  ghRunning = true;
+  try {
+    while (ghQueue.length) {
+      const wait = ghPausedUntil - Date.now();
+      if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 60000)));
+      if (Date.now() < ghPausedUntil) continue;
+      const apiPath = ghQueue.shift();
+      let retry = false;
+      try {
+        retry = await ghFetch(apiPath);
+      } catch (e) {
+        console.error(`github ${apiPath}: ${e.message}`);
+      }
+      if (retry) ghQueue.push(apiPath);   // stays in ghQueued: try again after the pause
+      else ghQueued.delete(apiPath);
+      await new Promise((r) => setTimeout(r, GH_GAP_MS));
+    }
+  } finally {
+    ghRunning = false;
+  }
+}
+
+async function ghFetch(apiPath) {
+  const token = await readToken();
+  const old = ghCache.get(apiPath);
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'swarm-status-page',
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (old && old.etag) headers['If-None-Match'] = old.etag;
+  const res = await fetch(GH_API + apiPath, { headers, signal: AbortSignal.timeout(15000) });
+  if (res.status === 304 && old) {
+    old.at = Date.now();
+    return;
+  }
+  if (res.status === 200) {
+    const data = await res.json();
+    if (ghCache.size >= GH_MAX_ENTRIES && !old) ghCache.delete(ghCache.keys().next().value);
+    ghCache.set(apiPath, { at: Date.now(), etag: res.headers.get('etag') || '', data });
+    return;
+  }
+  const limited = res.status === 429 || (res.status === 403 && (
+    res.headers.get('retry-after') || res.headers.get('x-ratelimit-remaining') === '0'
+    || /rate limit/i.test(await res.text().catch(() => ''))));
+  if (limited) {
+    // primary or secondary rate limit: back off, keep the old value
+    const retry = Number(res.headers.get('retry-after'));
+    const reset = Number(res.headers.get('x-ratelimit-reset'));
+    let until = Date.now() + 60000;
+    if (retry > 0) until = Math.max(until, Date.now() + retry * 1000);
+    else if (res.headers.get('x-ratelimit-remaining') === '0' && reset > 0) until = Math.max(until, reset * 1000);
+    ghPausedUntil = Math.max(ghPausedUntil, until);
+    console.error(`github rate limit (${res.status}) on ${apiPath}; pause until ${new Date(ghPausedUntil).toISOString()}`);
+    return true;
+  }
+  if (res.status === 404 || res.status === 410 || res.status === 403) {
+    ghCache.set(apiPath, { at: Date.now(), etag: '', data: null });
+    return;
+  }
+  throw new Error(`HTTP ${res.status}`);
+}
+
+function prSummary(p) {
+  if (!p) return null;
+  return {
+    number: p.number,
+    title: p.title || '',
+    url: p.html_url || '',
+    state: p.merged_at ? 'merged' : (p.state || ''),
+    draft: !!p.draft,
+  };
+}
+
+// The open PRs of a repo (up to 300), or undefined while not read yet.
+function openPrs(repo) {
+  const all = [];
+  for (let page = 1; page <= 3; page += 1) {
+    const data = ghCached(`/repos/${repo}/pulls?state=open&per_page=100&page=${page}`, PRS_TTL_MS);
+    if (data === undefined) return page === 1 ? undefined : all;
+    if (!Array.isArray(data)) return all;
+    all.push(...data);
+    if (data.length < 100) break;
+  }
+  return all;
+}
+
+function ticketInfo(w) {
+  const repo = REPO_RE.test(w.repo || '') ? w.repo : '';
+  const m = TICKET_NAME_RE.exec(w.name || '');
+  const number = m ? Number(m[1]) : null;
+  const branch = w.branch || '';
+  const info = { repo, number, title: '', url: '', pr: null, loading: false };
+  if (!repo) return info;
+  if (number) {
+    const issue = ghCached(`/repos/${repo}/issues/${number}`, TITLE_TTL_MS);
+    if (issue === undefined) info.loading = true;
+    if (issue) {
+      info.title = issue.title || '';
+      info.url = issue.html_url || '';
+      info.state = issue.state || '';
+    }
+  }
+  if (branch) {
+    const prs = openPrs(repo);
+    if (prs === undefined) info.loading = true;
+    const owner = repo.split('/')[0];
+    const hit = (prs || []).find((p) => p.head && p.head.ref === branch
+      && (!p.head.repo || (p.head.repo.full_name || '').toLowerCase() === repo.toLowerCase()));
+    if (hit) {
+      info.pr = prSummary(hit);
+    } else if (prs !== undefined) {
+      // no open PR: the newest closed or merged PR of the branch, if any
+      const q = `/repos/${repo}/pulls?state=all&per_page=5&head=${encodeURIComponent(`${owner}:${branch}`)}`;
+      const list = ghCached(q, TITLE_TTL_MS);
+      if (list === undefined) info.loading = true;
+      if (Array.isArray(list) && list.length) info.pr = prSummary(list[0]);
+    }
+  }
+  if (!info.pr && number) {
+    // the ticket number can itself be a PR
+    const issue = ghCache.get(`/repos/${repo}/issues/${number}`);
+    if (issue && issue.data && issue.data.pull_request) {
+      info.pr = { number, title: issue.data.title || '', url: issue.data.html_url || '', state: issue.data.state || '', draft: !!issue.data.draft };
+    }
+  }
+  return info;
+}
+
+function withTickets(snap) {
+  if (snap.status !== 200) return snap.body;
+  try {
+    const data = JSON.parse(snap.body);
+    // repo of a row whose worktree is gone: the repo of other rows with the same name prefix
+    const prefixRepo = new Map();
+    for (const r of [...(data.windows || []), ...(data.parked || [])]) {
+      const m = TICKET_NAME_RE.exec(r.name || '');
+      if (m && REPO_RE.test(r.repo || '')) prefixRepo.set(r.name.split('-')[0].toLowerCase(), r.repo);
+    }
+    const withRepo = (r) => {
+      if (r.repo || !TICKET_NAME_RE.test(r.name || '')) return r;
+      return { ...r, repo: prefixRepo.get(r.name.split('-')[0].toLowerCase()) || '' };
+    };
+    for (const w of data.windows || []) w.ticket_info = ticketInfo(withRepo(w));
+    for (const r of data.parked || []) r.ticket_info = ticketInfo(withRepo(r));
+    try {
+      const index = boardColumnIndex();
+      for (const r of [...(data.windows || []), ...(data.parked || [])]) r.board_column = boardColumnOf(r, index);
+    } catch (e) {
+      console.error(`board columns: ${e.message}`);
+    }
+    data.github_paused_until = ghPausedUntil > Date.now() ? Math.round(ghPausedUntil / 1000) : null;
+    return JSON.stringify(data);
+  } catch {
+    return snap.body;
+  }
+}
+
+// ---- one pane in color ---------------------------------------------------------------------
+const PANE_ID_RE = /^%\d{1,7}$/;
+const PANE_MAX_BYTES = 256 * 1024;
+const PANE_CACHE_MS = 1000;
+const paneCache = new Map();      // pane id -> {at, promise}
+
+function capturePane(id) {
+  return new Promise((resolve) => {
+    // fixed argv, no shell; the id is checked against the snapshot first
+    const child = spawn('tmux', ['capture-pane', '-e', '-p', '-t', id], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    let size = 0;
+    let truncated = false;
+    let err = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), 5000);
+    child.stdout.on('data', (d) => {
+      if (truncated) return;
+      if (size + d.length > PANE_MAX_BYTES) {
+        chunks.push(d.subarray(0, PANE_MAX_BYTES - size));
+        size = PANE_MAX_BYTES;
+        truncated = true;
+        child.kill('SIGKILL');
+        return;
+      }
+      chunks.push(d);
+      size += d.length;
+    });
+    child.stderr.on('data', (d) => { if (err.length < 2000) err += d; });
+    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, error: `spawn: ${e.message}` }); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0 && !truncated) return resolve({ ok: false, error: `tmux exit ${code}`, detail: err.slice(-300) });
+      resolve({ ok: true, text: Buffer.concat(chunks).toString('utf8'), truncated });
+    });
+  });
+}
+
+async function getPane(id) {
+  if (!id || !PANE_ID_RE.test(id)) {
+    return { status: 400, body: JSON.stringify({ ok: false, error: 'bad pane id' }) };
+  }
+  const snap = await getSnapshot();
+  let ids = new Set();
+  try {
+    const data = JSON.parse(snap.body);
+    ids = new Set((data.windows || []).map((w) => w.pane).filter(Boolean));
+  } catch { /* no snapshot: no pane is allowed */ }
+  if (!ids.has(id)) {
+    return { status: 404, body: JSON.stringify({ ok: false, error: 'unknown pane' }) };
+  }
+  const hit = paneCache.get(id);
+  if (hit && Date.now() - hit.at < PANE_CACHE_MS) return hit.promise;
+  const promise = capturePane(id).then((r) => {
+    if (!r.ok) return { status: 503, body: JSON.stringify(r) };
+    return {
+      status: 200,
+      body: JSON.stringify({ ok: true, id, html: ansiToHtml(r.text), truncated: r.truncated, generated_at: Math.round(Date.now() / 1000) }),
+    };
+  });
+  for (const [k, v] of paneCache) if (Date.now() - v.at >= PANE_CACHE_MS) paneCache.delete(k);
+  paneCache.set(id, { at: Date.now(), promise });
+  return promise;
+}
+
+// ---- ANSI SGR to escaped HTML ---------------------------------------------------------------
+const BASE16 = [
+  '#1e1e1e', '#cd3131', '#0dbc79', '#e5e510', '#2472c8', '#bc3fbc', '#11a8cd', '#e5e5e5',
+  '#666666', '#f14c4c', '#23d18b', '#f5f543', '#3b8eea', '#d670d6', '#29b8db', '#ffffff',
+];
+const DEFAULT_FG = '#e6e6e6';
+const DEFAULT_BG = '#0b0d10';
+
+function hex2(n) { return Math.max(0, Math.min(255, n | 0)).toString(16).padStart(2, '0'); }
+function rgb(r, g, b) { return `#${hex2(r)}${hex2(g)}${hex2(b)}`; }
+function xterm256(n) {
+  if (n < 16) return BASE16[n];
+  if (n < 232) {
+    const v = [0, 95, 135, 175, 215, 255];
+    const k = n - 16;
+    return rgb(v[Math.floor(k / 36)], v[Math.floor(k / 6) % 6], v[k % 6]);
+  }
+  const g = 8 + (n - 232) * 10;
+  return rgb(g, g, g);
+}
+
+export function escHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// Reads an extended color (38/48/58) from params at i. Returns [color or null, next index].
+function extColor(params, i) {
+  const mode = params[i + 1];
+  if (mode === 5 && params.length > i + 2) return [xterm256(params[i + 2] & 255), i + 3];
+  if (mode === 2 && params.length > i + 4) return [rgb(params[i + 2], params[i + 3], params[i + 4]), i + 5];
+  return [null, params.length];
+}
+
+function applySgr(st, raw) {
+  // "38:2::r:g:b" (colon form) -> same as "38;2;r;g;b"
+  const params = [];
+  for (const part of (raw === '' ? '0' : raw).split(';')) {
+    if (part.includes(':')) {
+      const sub = part.split(':').map((x) => (x === '' ? null : Number(x)));
+      if ((sub[0] === 38 || sub[0] === 48 || sub[0] === 58) && sub[1] === 2 && sub.length >= 6) {
+        params.push(sub[0], 2, sub[3], sub[4], sub[5]);
+      } else {
+        params.push(...sub.filter((x) => x !== null));
+      }
+    } else {
+      params.push(part === '' ? 0 : Number(part));
+    }
+  }
+  for (let i = 0; i < params.length;) {
+    const p = params[i];
+    if (p === 38 || p === 48 || p === 58) {
+      const [c, next] = extColor(params, i);
+      if (c && p === 38) st.fg = c;
+      if (c && p === 48) st.bg = c;
+      i = next;
+      continue;
+    }
+    if (p === 0) Object.assign(st, { fg: null, bg: null, bold: false, dim: false, italic: false, under: false, inverse: false, strike: false, hidden: false });
+    else if (p === 1) st.bold = true;
+    else if (p === 2) st.dim = true;
+    else if (p === 3) st.italic = true;
+    else if (p === 4) st.under = true;
+    else if (p === 7) st.inverse = true;
+    else if (p === 8) st.hidden = true;
+    else if (p === 9) st.strike = true;
+    else if (p === 21 || p === 24) st.under = false;
+    else if (p === 22) { st.bold = false; st.dim = false; }
+    else if (p === 23) st.italic = false;
+    else if (p === 27) st.inverse = false;
+    else if (p === 28) st.hidden = false;
+    else if (p === 29) st.strike = false;
+    else if (p >= 30 && p <= 37) st.fg = BASE16[p - 30];
+    else if (p === 39) st.fg = null;
+    else if (p >= 40 && p <= 47) st.bg = BASE16[p - 40];
+    else if (p === 49) st.bg = null;
+    else if (p >= 90 && p <= 97) st.fg = BASE16[p - 90 + 8];
+    else if (p >= 100 && p <= 107) st.bg = BASE16[p - 100 + 8];
+    i += 1;
+  }
+}
+
+function styleOf(st) {
+  let fg = st.fg;
+  let bg = st.bg;
+  if (st.inverse) { [fg, bg] = [bg || DEFAULT_BG, fg || DEFAULT_FG]; }
+  if (st.hidden) fg = bg || DEFAULT_BG;
+  const css = [];
+  if (fg) css.push(`color:${fg}`);
+  if (bg) css.push(`background:${bg}`);
+  if (st.bold) css.push('font-weight:bold');
+  if (st.dim) css.push('opacity:.6');
+  if (st.italic) css.push('font-style:italic');
+  const deco = [st.under && 'underline', st.strike && 'line-through'].filter(Boolean).join(' ');
+  if (deco) css.push(`text-decoration:${deco}`);
+  return css.join(';');
+}
+
+// Every character of the text is escaped. Only SGR sequences become styles (colors are
+// built from numbers, never copied from the input); all other escape sequences and
+// control characters are dropped.
+export function ansiToHtml(text) {
+  const st = { fg: null, bg: null };
+  const re = /\x1b\[([0-9;:?<=>]*)([ -\/]*[@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[PX^_][^\x1b]*(?:\x1b\\)?|\x1b[ -\/]*[0-~]?|[\x00-\x08\x0b-\x1f\x7f]/g;
+  let out = '';
+  let open = '';
+  let last = 0;
+  const emit = (chunk) => {
+    if (!chunk) return;
+    const style = styleOf(st);
+    if (style !== open) {
+      if (open) out += '</span>';
+      if (style) out += `<span style="${style}">`;
+      open = style;
+    }
+    out += escHtml(chunk);
+  };
+  let m;
+  while ((m = re.exec(text))) {
+    emit(text.slice(last, m.index));
+    last = re.lastIndex;
+    if (m[2] === 'm' && /^[0-9;:]*$/.test(m[1])) applySgr(st, m[1]);
+  }
+  emit(text.slice(last));
+  if (open) out += '</span>';
+  return out;
+}
+
+// ---- parked workers: saved screens and Claude transcripts (read-only) ------------------
+
+const PARKED_DIR = CONFIG.parkedDir;          // '' when not configured: no parked screens
+const PROJECTS_DIR = CONFIG.claudeProjects;
+const PARKED_KEY_RE = /^[A-Za-z0-9_.-]{1,200}$/;
+const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SCREEN_MAX_BYTES = 512 * 1024;
+const TRANSCRIPT_MAX_BYTES = 200 * 1024 * 1024;
+const ENTRY_MAX_CHARS = 20000;
+const PAGE_DEFAULT = 300;
+const PAGE_MAX = 1000;
+const transcriptCache = new Map();   // file -> {size, mtimeMs, entries}
+
+async function snapshotData() {
+  const snap = await getSnapshot();
+  try { return JSON.parse(snap.body); } catch { return {}; }
+}
+
+function jsonReply(status, obj) {
+  return { status, body: JSON.stringify(obj) };
+}
+
+// The saved screen of a parked worker. The key must be one the snapshot lists.
+async function getParkedScreen(key) {
+  if (!key || !PARKED_KEY_RE.test(key)) return jsonReply(400, { ok: false, error: 'bad key' });
+  if (!path.isAbsolute(PARKED_DIR)) return jsonReply(404, { ok: false, error: 'no parked_dir configured' });
+  const data = await snapshotData();
+  const row = (data.parked || []).find((r) => r.key === key);
+  if (!row) return jsonReply(404, { ok: false, error: 'unknown parked session' });
+  const file = path.join(PARKED_DIR, `${key}.ansi`);
+  let fh;
+  try {
+    fh = await fs.promises.open(file, 'r');
+    const { size } = await fh.stat();
+    const len = Math.min(size, SCREEN_MAX_BYTES);
+    const buf = Buffer.alloc(len);
+    await fh.read(buf, 0, len, size - len);   // the tail: the newest lines
+    let text = buf.toString('utf8');
+    if (size > len) text = text.slice(text.indexOf('\n') + 1);
+    return jsonReply(200, {
+      ok: true, key, html: ansiToHtml(text), truncated: size > len, parked_at: row.parked_at,
+    });
+  } catch (e) {
+    return jsonReply(404, { ok: false, error: e.code === 'ENOENT' ? 'no saved screen' : 'cannot read screen' });
+  } finally {
+    if (fh) await fh.close();
+  }
+}
+
+function projectDir(worktree) {
+  if (!worktree || !worktree.startsWith('/')) return null;
+  if (!path.isAbsolute(PROJECTS_DIR || '')) return null;
+  const dir = path.join(PROJECTS_DIR, worktree.replace(/[/.]/g, '-'));
+  return path.dirname(dir) === PROJECTS_DIR ? dir : null;
+}
+
+async function newestSession(dir) {
+  let best = null;
+  let names = [];
+  try { names = await fs.promises.readdir(dir); } catch { return null; }
+  for (const n of names) {
+    if (!n.endsWith('.jsonl') || !SESSION_ID_RE.test(n.slice(0, -6))) continue;
+    try {
+      const st = await fs.promises.stat(path.join(dir, n));
+      if (st.isFile() && (!best || st.mtimeMs > best.mtimeMs)) best = { id: n.slice(0, -6), mtimeMs: st.mtimeMs };
+    } catch { /* gone */ }
+  }
+  return best ? best.id : null;
+}
+
+function cut(text) {
+  const s = String(text ?? '');
+  return s.length > ENTRY_MAX_CHARS
+    ? { text: s.slice(0, ENTRY_MAX_CHARS), cut: s.length - ENTRY_MAX_CHARS }
+    : { text: s, cut: 0 };
+}
+
+function resultText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return JSON.stringify(content ?? '');
+  return content.map((c) => {
+    if (c && c.type === 'text') return c.text || '';
+    if (c && c.type === 'image') return '[image]';
+    return `[${(c && c.type) || 'item'}]`;
+  }).join('\n');
+}
+
+// One transcript line -> zero or more display entries.
+function entriesOf(d) {
+  if (!d || d.isSidechain || (d.type !== 'user' && d.type !== 'assistant')) return [];
+  const m = d.message || {};
+  const ts = d.timestamp || '';
+  const out = [];
+  const add = (kind, text, extra = {}) => out.push({ kind, ts, ...cut(text), ...extra });
+  if (typeof m.content === 'string') {
+    add(d.isMeta ? 'meta' : d.type, m.content);
+    return out;
+  }
+  for (const c of Array.isArray(m.content) ? m.content : []) {
+    if (!c) continue;
+    if (c.type === 'text' && c.text) add(d.isMeta ? 'meta' : d.type, c.text);
+    else if (c.type === 'tool_use') add('tool_use', JSON.stringify(c.input ?? {}, null, 2), { name: c.name || 'tool', id: c.id || '' });
+    else if (c.type === 'tool_result') add('tool_result', resultText(c.content), { id: c.tool_use_id || '', error: !!c.is_error });
+  }
+  return out;
+}
+
+async function readTranscript(file) {
+  const st = await fs.promises.stat(file);
+  if (!st.isFile()) throw Object.assign(new Error('not a file'), { code: 'ENOENT' });
+  const hit = transcriptCache.get(file);
+  if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit;
+  const entries = [];
+  const stream = fs.createReadStream(file, { encoding: 'utf8', end: TRANSCRIPT_MAX_BYTES - 1 });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (!line || (line.indexOf('"type":"user"') < 0 && line.indexOf('"type":"assistant"') < 0)) continue;
+    let d;
+    try { d = JSON.parse(line); } catch { continue; }
+    entries.push(...entriesOf(d));
+  }
+  const value = { size: st.size, mtimeMs: st.mtimeMs, entries, capped: st.size > TRANSCRIPT_MAX_BYTES };
+  transcriptCache.delete(file);
+  transcriptCache.set(file, value);
+  while (transcriptCache.size > 6) transcriptCache.delete(transcriptCache.keys().next().value);
+  return value;
+}
+
+// ?parked=<key> or ?pane=%NNN; &before=<entry index>&limit=<n>. Only sessions of rows in
+// the snapshot can be read, and the path is built from them, never from the request.
+async function getTranscript(params) {
+  const data = await snapshotData();
+  let worktree = '';
+  let session = '';
+  let label = '';
+  const key = params.get('parked');
+  const pane = params.get('pane');
+  if (key) {
+    if (!PARKED_KEY_RE.test(key)) return jsonReply(400, { ok: false, error: 'bad key' });
+    const row = (data.parked || []).find((r) => r.key === key);
+    if (!row) return jsonReply(404, { ok: false, error: 'unknown parked session' });
+    ({ worktree, session } = row);
+    label = row.name;
+  } else if (pane) {
+    if (!PANE_ID_RE.test(pane)) return jsonReply(400, { ok: false, error: 'bad pane id' });
+    const row = (data.windows || []).find((w) => w.pane === pane);
+    if (!row) return jsonReply(404, { ok: false, error: 'unknown pane' });
+    worktree = row.worktree;
+    label = row.name;
+  } else {
+    return jsonReply(400, { ok: false, error: 'parked or pane is required' });
+  }
+  const dir = projectDir(worktree);
+  if (!dir) return jsonReply(404, { ok: false, error: 'no Claude project for this worktree' });
+  if (!session) session = await newestSession(dir);
+  if (!session || !SESSION_ID_RE.test(session)) return jsonReply(404, { ok: false, error: 'no transcript found' });
+  let t;
+  try {
+    t = await readTranscript(path.join(dir, `${session}.jsonl`));
+  } catch (e) {
+    return jsonReply(404, { ok: false, error: e.code === 'ENOENT' ? 'no transcript found' : 'cannot read transcript' });
+  }
+  const total = t.entries.length;
+  let before = Number.parseInt(params.get('before') ?? '', 10);
+  if (!Number.isFinite(before) || before < 0 || before > total) before = total;
+  let limit = Number.parseInt(params.get('limit') ?? '', 10);
+  if (!Number.isFinite(limit) || limit < 1) limit = PAGE_DEFAULT;
+  limit = Math.min(limit, PAGE_MAX);
+  const start = Math.max(0, before - limit);
+  return jsonReply(200, {
+    ok: true, label, session, total, start, end: before, capped: t.capped,
+    size: t.size, modified_at: Math.round(t.mtimeMs / 1000),
+    entries: t.entries.slice(start, before),
+  });
+}
+
+// ---- boards: kanban view of every swarm project board (read-only) -------------------------
+// Sources, cheapest first:
+//   1. Project 4's own snapshot (tangentswarm.boardcache.PATH). The
+//      swarm keeps it current from webhook events, but it holds only OPEN items.
+//   2. One paginated ProjectV2 items query per board (100 items a page), with the gh token.
+//      The answer is cached in memory and on disk (BOARDS_CACHE) for BOARDS_TTL_MS, so a
+//      restart does not read the boards again. The query also reads rateLimit{cost}.
+//      A rate-limit answer pauses all board queries until the reset; the old cache is kept.
+// The browser reads /status/api/boards only when the Boards view is opened or its Reload
+// button is pressed: no polling. There is no mutation anywhere: no card moves.
+const BOARDS_SCRIPT = path.join(HERE, 'dump_boards.py');
+const BOARDS_TTL_MS = Math.max(300000, Number(process.env.STATUS_BOARDS_TTL_MS || 900000));
+const BOARDS_CACHE = CONFIG.boardsCache;
+const P4_SNAPSHOT = CONFIG.boardSnapshot;
+const BOARD_MAX_PAGES = 30;
+const BOARD_LABELS = new Set(['fast-track', 'human-review', 'slow-track', 'blocked']);
+const OWNER_RE = /^[A-Za-z0-9-]{1,39}$/;
+
+const BOARD_Q = `query($org:String!,$n:Int!,$c:String){
+ rateLimit{cost remaining resetAt}
+ organization(login:$org){projectV2(number:$n){title url
+  field(name:"Status"){...on ProjectV2SingleSelectField{options{name}}}
+  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id
+   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name}}
+   content{__typename
+    ...on Issue{number title url state repository{nameWithOwner} labels(first:10){nodes{name}}}
+    ...on PullRequest{number title url state isDraft repository{nameWithOwner} labels(first:10){nodes{name}}}
+    ...on DraftIssue{title}}}}}}}`;
+
+let gqlPausedUntil = 0;
+const getBoardList = makeCache(BOARDS_SCRIPT, 60000);
+// One entry per owner/number (board-store.mts): two owners can both have a project 6.
+const boards = createBoardStore({
+  fetchBoard: (b) => fetchBoard(b),
+  ttlMs: BOARDS_TTL_MS,
+  save: saveBoardsCache,
+  log: (m) => console.error(m),
+});
+const boardCache = boards.cache;
+const boardEntry = boards.entry;
+
+(function loadBoardsCache() {
+  try {
+    boards.load(JSON.parse(fs.readFileSync(BOARDS_CACHE, 'utf8')));
+  } catch { /* no cache yet */ }
+}());
+
+function saveBoardsCache(list) {
+  try {
+    fs.mkdirSync(path.dirname(BOARDS_CACHE), { recursive: true });
+    const tmp = `${BOARDS_CACHE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ boards: list }));
+    fs.renameSync(tmp, BOARDS_CACHE);   // atomic: a reader sees the old or the new file
+  } catch (e) {
+    console.error(`boards cache write: ${e.message}`);
+  }
+}
+
+function cardOf(it) {
+  const c = it.content || {};
+  const status = (it.fieldValueByName && it.fieldValueByName.name) || '';
+  const labels = ((c.labels && c.labels.nodes) || []).map((l) => l.name).filter((n) => BOARD_LABELS.has(n));
+  const kind = c.__typename === 'PullRequest' ? 'pr' : c.__typename === 'Issue' ? 'issue' : 'draft';
+  return {
+    id: it.id || '',
+    status,
+    kind,
+    repo: (c.repository && c.repository.nameWithOwner) || '',
+    number: c.number || null,
+    title: c.title || '',
+    url: /^https:\/\/github\.com\//.test(c.url || '') ? c.url : '',
+    state: c.state || '',
+    draft: !!c.isDraft,
+    labels,
+  };
+}
+
+async function gqlPost(token, variables) {
+  const res = await fetch(`${GH_API}/graphql`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'swarm-status-page',
+    },
+    body: JSON.stringify({ query: BOARD_Q, variables }),
+    signal: AbortSignal.timeout(30000),
+  });
+  const text = await res.text();
+  let body = {};
+  try { body = JSON.parse(text); } catch { /* not JSON */ }
+  const limited = res.status === 429 || (res.status === 403 && /rate limit/i.test(text))
+    || (body.errors || []).some((e) => e.type === 'RATE_LIMITED' || /rate limit/i.test(e.message || ''));
+  if (limited) {
+    const reset = Number(res.headers.get('x-ratelimit-reset'));
+    const retry = Number(res.headers.get('retry-after'));
+    let until = Date.now() + 120000;
+    if (retry > 0) until = Math.max(until, Date.now() + retry * 1000);
+    if (reset > 0) until = Math.max(until, reset * 1000);
+    gqlPausedUntil = Math.max(gqlPausedUntil, until);
+    throw new Error(`GitHub GraphQL rate limit: board queries paused until ${new Date(gqlPausedUntil).toISOString()}`);
+  }
+  if (!res.ok) throw new Error(`GitHub GraphQL HTTP ${res.status}`);
+  if (body.errors && body.errors.length && !body.data) throw new Error(`GitHub GraphQL: ${body.errors[0].message}`);
+  return body.data;
+}
+
+async function fetchBoard(b) {
+  if (Date.now() < gqlPausedUntil) {
+    throw new Error(`GitHub GraphQL rate limit: board queries paused until ${new Date(gqlPausedUntil).toISOString()}`);
+  }
+  const token = await readToken();
+  if (!token) throw new Error('no GitHub token (gh auth token)');
+  const cards = [];
+  let options = [];
+  let title = '';
+  let url = '';
+  let cost = 0;
+  let cursor = null;
+  for (let page = 0; page < BOARD_MAX_PAGES; page += 1) {
+    const d = await gqlPost(token, { org: b.owner, n: b.number, c: cursor });
+    cost += (d.rateLimit && d.rateLimit.cost) || 0;
+    const p = d.organization && d.organization.projectV2;
+    if (!p) throw new Error(`project ${b.owner}/${b.number} not found`);
+    if (page === 0) {
+      title = p.title || '';
+      url = /^https:\/\/github\.com\//.test(p.url || '') ? p.url : '';
+      options = ((p.field && p.field.options) || []).map((o) => o.name);
+    }
+    for (const it of p.items.nodes || []) cards.push(cardOf(it));
+    if (!p.items.pageInfo.hasNextPage) break;
+    cursor = p.items.pageInfo.endCursor;
+  }
+  console.log(`board ${b.number}: ${cards.length} items, GraphQL cost ${cost}`);
+  return { number: b.number, owner: b.owner, repos: b.repos, title, url, options, cards, cost };
+}
+
+let p4Memo = null;   // {mtimeMs, size, value}: the snapshot is parsed again only when it changes
+function readP4Snapshot() {
+  try {
+    const st = fs.statSync(P4_SNAPSHOT);
+    if (p4Memo && p4Memo.mtimeMs === st.mtimeMs && p4Memo.size === st.size) return p4Memo.value;
+    const d = JSON.parse(fs.readFileSync(P4_SNAPSHOT, 'utf8'));
+    const items = [...(d.prs || []), ...(d.issues || [])];
+    const value = { at: Math.round(Number(d.at) || 0), cards: items.map(cardOf) };
+    p4Memo = { mtimeMs: st.mtimeMs, size: st.size, value };
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+// Job 4: the board column of each worker's card, from the same cached board data as the
+// Boards view (boardCache, plus the Project 4 snapshot, which wins for the open items it
+// holds). A stale board is read again in the background under the same TTL and single
+// flight as the Boards view; there is never a GitHub call per worker.
+let colMemo = null;  // {key, index}
+function boardColumnIndex() {
+  getBoardList().then((list) => {
+    let cfg = {};
+    try { cfg = JSON.parse(list.body); } catch { /* no config: no refresh */ }
+    for (const b of cfg.boards || []) {
+      if (Number.isInteger(b.number) && OWNER_RE.test(b.owner || '')) boardEntry(b);
+    }
+  }).catch(() => {});
+  const p4 = readP4Snapshot();
+  const key = `${[...boardCache.entries()].map(([n, v]) => `${n}:${v.at}`).join(',')}|${p4Memo ? p4Memo.mtimeMs : 0}`;
+  if (colMemo && colMemo.key === key) return colMemo.index;
+  const index = new Map();   // 'owner/repo#n' (lower case) -> {status, board}
+  for (const [, v] of boardCache) {
+    for (const c of (v.board && v.board.cards) || []) {
+      if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: c.status, board: v.board.number });
+    }
+  }
+  for (const c of (p4 && p4.cards) || []) {
+    if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: c.status, board: 4 });
+  }
+  colMemo = { key, index };
+  return index;
+}
+
+// The card of a row: its PR first, then the ticket number of its window name, both in its repo.
+function boardColumnOf(r, index) {
+  const t = r.ticket_info || {};
+  if (!t.repo) return null;
+  for (const n of [t.pr && t.pr.number, t.number]) {
+    if (!n) continue;
+    const hit = index.get(`${t.repo.toLowerCase()}#${n}`);
+    if (hit) return { ...hit, repo: t.repo, number: n };
+  }
+  return null;
+}
+
+// Live worker or parked marker per repo#number, from the windows snapshot.
+function workerIndex(data) {
+  const idx = new Map();
+  const add = (repo, n, v) => {
+    if (!repo || !n) return;
+    const k = `${repo.toLowerCase()}#${n}`;
+    const old = idx.get(k);
+    if (!old || (old.kind === 'parked' && v.kind === 'live')) idx.set(k, v);
+  };
+  for (const w of data.windows || []) {
+    const t = w.ticket_info || {};
+    const v = { kind: 'live', state: w.state, window: w.name, pane: w.pane };
+    add(t.repo, t.number, v);
+    if (t.pr) add(t.repo, t.pr.number, v);
+  }
+  for (const r of data.parked || []) {
+    const t = r.ticket_info || {};
+    const v = { kind: 'parked', window: r.name, key: r.key, parked_at: r.parked_at };
+    add(t.repo, t.number, v);
+    if (t.pr) add(t.repo, t.pr.number, v);
+  }
+  return idx;
+}
+
+async function getBoards(params) {
+  const list = await getBoardList();
+  let cfg;
+  try { cfg = JSON.parse(list.body); } catch { cfg = {}; }
+  if (!cfg.ok) return jsonReply(503, { ok: false, error: cfg.error || 'cannot read the board config' });
+  const boards = (cfg.boards || []).filter((b) => Number.isInteger(b.number) && OWNER_RE.test(b.owner || ''));
+  const want = params.get('board');
+  const pick = want && want !== 'all' ? boards.filter((b) => String(b.number) === want) : boards;
+  if (!pick.length) return jsonReply(404, { ok: false, error: 'unknown board' });
+  await Promise.all(pick.map(boardEntry));
+  const snap = await getSnapshot();
+  let windows = {};
+  try { windows = JSON.parse(withTickets(snap)); } catch { /* no markers */ }
+  const workers = workerIndex(windows);
+  const p4 = readP4Snapshot();
+  const out = pick.map((b) => {
+    const hit = boardCache.get(boardKey(b.owner, b.number)) || {};
+    const g = hit.board;
+    let cards = g ? g.cards.map((c) => ({ ...c })) : [];
+    let snapshotAt = null;
+    if (b.number === 4 && p4) {
+      // the event-patched snapshot is newer than our query for the open items it holds
+      const byId = new Map(cards.map((c) => [c.id, c]));
+      for (const s of p4.cards) {
+        const c = byId.get(s.id);
+        if (c) Object.assign(c, { status: s.status, title: s.title || c.title, state: s.state || c.state, draft: s.draft, labels: s.labels });
+        else cards.push({ ...s, url: s.url || (s.repo && s.number ? `https://github.com/${s.repo}/${s.kind === 'pr' ? 'pull' : 'issues'}/${s.number}` : '') });
+      }
+      snapshotAt = p4.at;
+    }
+    for (const c of cards) {
+      const w = c.repo && c.number ? workers.get(`${c.repo.toLowerCase()}#${c.number}`) : null;
+      if (w) c.worker = w;
+    }
+    const columns = (g && g.options.length ? g.options : b.columns).slice();
+    for (const c of cards) if (c.status && !columns.includes(c.status)) columns.push(c.status);
+    if (cards.some((c) => !c.status)) columns.push('No status');
+    for (const c of cards) if (!c.status) c.status = 'No status';
+    return {
+      number: b.number,
+      owner: b.owner,
+      repos: b.repos,
+      title: (g && g.title) || `Project ${b.number}`,
+      url: (g && g.url) || '',
+      columns,
+      cards,
+      fetched_at: hit.at ? Math.round(hit.at / 1000) : null,
+      snapshot_at: snapshotAt,
+      error: hit.error || '',
+      source: g ? (snapshotAt ? 'board query + swarm snapshot (open items)' : 'board query') : (snapshotAt ? 'swarm snapshot only (open items)' : 'none'),
+    };
+  });
+  return jsonReply(200, {
+    ok: true,
+    generated_at: Math.round(Date.now() / 1000),
+    ttl_s: Math.round(BOARDS_TTL_MS / 1000),
+    paused_until: gqlPausedUntil > Date.now() ? Math.round(gqlPausedUntil / 1000) : null,
+    boards: out,
+  });
+}
+
+// ---- uptime -----------------------------------------------------------------------------------
+const SERVER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+function getUptime() {
+  return {
+    status: 200,
+    body: JSON.stringify({
+      ok: true,
+      now: Date.now() / 1000,
+      tz: SERVER_TZ,
+      load: os.loadavg().map((x) => Math.round(x * 100) / 100),
+      uptime_s: Math.round(os.uptime()),
+      cpus: os.cpus().length,
+    }),
+  };
+}
+
+// ---- WebSocket push (ws.mts) --------------------------------------------------------------
+const hub = createPushHub({
+  topics: {
+    uptime: async () => getUptime().body,
+    windows: async () => withTickets(await getSnapshot()),
+    limits: async () => (await getLimits()).body,
+    pane: async (id) => (await getPane(id)).body,
+    boards: async () => (await getBoards(new URLSearchParams())).body,
+  },
+});
+
+function send(res, status, body, method) {
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(method === 'HEAD' ? undefined : body);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const p = url.pathname.replace(/\/+$/, '') || '/';
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    return send(res, 405, JSON.stringify({ ok: false, error: 'read-only: GET only' }), req.method);
+  }
+  if (!ROUTES.has(p)) {
+    return send(res, 404, JSON.stringify({ ok: false, error: 'not found' }), req.method);
+  }
+  if (p === '/status/api/health') {
+    return send(res, 200, JSON.stringify({ ok: true, service: 'swarm-status-page' }), req.method);
+  }
+  if (p === '/status/api/pane') {
+    const r = await getPane(url.searchParams.get('id'));
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/parked-screen') {
+    const r = await getParkedScreen(url.searchParams.get('key'));
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/transcript') {
+    const r = await getTranscript(url.searchParams);
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/boards') {
+    const r = await getBoards(url.searchParams);
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/uptime') {
+    const r = getUptime();
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/limits') {
+    const snap = await getLimits();
+    return send(res, snap.status, snap.body, req.method);
+  }
+  const snap = await getSnapshot();
+  return send(res, snap.status, withTickets(snap), req.method);
+});
+
+server.on('upgrade', (req, sock) => hub.handleUpgrade(req, sock));
+
+server.listen(PORT, HOST, () => {
+  console.log(`swarm-status-page API on http://${HOST}:${PORT}/status/api/windows`);
+});

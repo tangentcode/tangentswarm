@@ -1,0 +1,52 @@
+"""Settings of the web/ pages: the [web] table of the tangentswarm config.
+
+The config is ~/.config/tangentswarm/config.toml (or $TANGENTSWARM_CONFIG), read with
+tangentswarm.config, like the rest of the swarm. tangentswarm/config.example.toml shows the
+[web] keys. Paths that the package already owns come from the package:
+  board snapshot  tangentswarm.boardcache.PATH  ($SWARM_BOARD_SNAPSHOT)
+  GraphQL log     tangentswarm.gqlmeter.LOG     ($SWARM_GQL_LOG)
+  tmux session    tangentswarm.tmux_status.SESSION ($SWARM_TMUX_SESSION)
+
+The tangentswarm package is imported from $TANGENTSWARM_SRC when it is set, else from the
+checkout that holds this file (web/ is in the tangentswarm repo).
+"""
+import os
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SRC = os.environ.get('TANGENTSWARM_SRC') or str(REPO)
+if SRC not in sys.path:
+    sys.path.insert(0, SRC)
+
+from tangentswarm import config as _config  # noqa: E402
+from tangentswarm import paths as _paths  # noqa: E402
+
+DEFAULT_HOST = '127.0.0.1'
+DEFAULT_PORT = 8781
+
+
+def get(key, default=None):
+    """One [web] value, or default when it is not set."""
+    v = _config.get('web', key, default=None)
+    return default if v in (None, '') else v
+
+
+def path(key, default=None):
+    """A [web] path with "~" expanded, or default (also expanded) when it is not set."""
+    v = get(key, default)
+    return os.path.expanduser(str(v)) if v not in (None, '') else None
+
+
+def settings():
+    """What the Node server needs, as plain JSON values."""
+    from tangentswarm import boardcache, tmux_status
+    return {
+        'host': str(get('host', DEFAULT_HOST)),
+        'port': int(get('port', DEFAULT_PORT)),
+        'parked_dir': path('parked_dir'),
+        'claude_projects': path('claude_projects', '~/.claude/projects'),
+        'board_snapshot': str(boardcache.PATH),
+        'boards_cache': path('boards_cache', str(_paths.state_dir() / 'web' / 'boards-cache.json')),
+        'tmux_session': tmux_status.SESSION,
+    }

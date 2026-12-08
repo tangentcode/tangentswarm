@@ -5,3 +5,10 @@ dist/
 .venv/
 .pytest_cache/
 node_modules/
+
+# web/: build output and local state
+web/node_modules/
+web/dist/
+web/dist-root/
+web/var/
+web/dist-server/
