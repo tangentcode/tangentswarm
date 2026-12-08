@@ -1036,6 +1036,13 @@ copied to the PR, and it is in the launch's event row and the unstarted record. 
 agent that row names: a PR opened by hand, a draft whose start is still held, and a PR from
 before this change are in no agent's totals. The time to Auto Review starts at that row.
 
+Each head that got a Codex review is a round (tangentswarm #273). When a worker posts its own
+`@codex review`, the swarm logs no round at the ask. So when the Codex result of a head comes in
+and no round row names that head, `codexrounds.result` logs the round first, with the actor
+`unlogged ask`. These rounds also count toward the round limit. A clean result carried from
+another head with the same patch (#162) is not a Codex review, so it logs no round. A `codex-result` row names its
+repo, so a methodology PR and a tangentswarm PR with the same number do not mix.
+
 ```sh
 swarm-agents check muse          # why the swarm refuses muse as a worker, if it does
 swarm-agents report --days 30    # per agent: PRs started, merged, Codex rounds to a pass,

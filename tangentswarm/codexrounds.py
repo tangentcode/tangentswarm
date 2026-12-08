@@ -40,6 +40,7 @@ ROUND = 'codex-round'
 RETRY = 'codex-retry'
 RESULT = 'codex-result'
 CARRY = 'codex-carry'
+UNLOGGED = 'unlogged ask'  # the actor of a round logged at its result (tangentswarm #273)
 ASK = '@codex review'
 CODEX = 'chatgpt-codex-connector'
 ASK_WAIT = int(os.environ.get('SWARM_CODEX_ASK_WAIT', '1800'))  # the watchdog's CODEX_SILENT
@@ -443,34 +444,67 @@ def log_carry(n, head, frm, pid, by, store=None, now=None, repo=REPO):
         pass
 
 
-def result(n, head, status, detail='', store=None, now=None):
-    """Log Codex's answer for a head (clean or findings, with the detail)."""
+def round_logged(n, head, repo=REPO, store=None):
+    """True when a round row of PR n in repo names head (a row with no repo is a platform row)."""
+    for r in rounds(n, store):
+        if (r.get('repo') or REPO) != repo:
+            continue
+        try:
+            if json.loads(r['body'] or '{}').get('head') == head:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def result(n, head, status, detail='', store=None, now=None, repo=REPO, reviewed=True):
+    """Log Codex's answer for a head of PR n in repo (clean or findings, with the detail).
+    tangentswarm #273: a head that got a Codex review is a round even when no round row was
+    logged for it (a worker posted its own "@codex review" before the swarm's ask, so ask()
+    saw it on GitHub and logged none). Then a round row is logged first, under the ask lock,
+    so ask() and a duplicate result event do not log a second round for the head. The result
+    row names its repo. reviewed=False: Codex did not review head itself (a clean result
+    carried from a head with the same patch, tangentswarm #162): no round is logged, so a carry
+    never counts toward the round limit and codexcarry.last_head() keeps the reviewed head
+    (Codex on PR #380)."""
+    store = store or _store()
     try:
-        (store or _store()).add_event('codex', RESULT, action=status, pr=int(n), notes=[detail or status],
-                                      detail={'head': head, 'status': status, 'detail': detail}, now=now)
+        with _lock():
+            if head and reviewed and not round_logged(n, head, repo, store):
+                log_round(n, head, UNLOGGED, store=store, now=now, repo=repo)
+    except Exception:
+        pass
+    try:
+        store.add_event('codex', RESULT, action=status, pr=int(n), repo=repo, notes=[detail or status],
+                        detail={'head': head, 'status': status, 'detail': detail, 'reviewed': bool(reviewed)},
+                        now=now)
     except Exception:
         pass
 
 
 def report(days=7, top=10, store=None, now=None):
-    """[{pr, rounds, results: [(round, head, status, detail)]}] for the PRs with the most
+    """[{repo, pr, rounds, results: [(round, head, status, detail)]}] for the PRs with the most
     rounds in the last `days` days, most rounds first. The results after round 1 show what
-    round 1 did not catch."""
+    round 1 did not catch. PRs are keyed by repo and number; a result row with no repo (before
+    tangentswarm #273) matches by its head only."""
     now = time.time() if now is None else now
     store = store or _store()
     since = now - days * 86400
-    by_pr = {}
+    reqs, res = {}, {}
     for r in store.rows("stage='event' AND event IN (?, ?) AND received >= ?", (ROUND, RESULT, since)):
         d = json.loads(r['body'] or '{}')
-        by_pr.setdefault(r['pr'], []).append((r['event'], d))
+        if r['event'] == ROUND:
+            reqs.setdefault((r.get('repo') or REPO, r['pr']), []).append(d)
+        else:
+            res[(r.get('repo'), r['pr'], d.get('head'))] = d
     out = []
-    for n, rows in by_pr.items():
-        reqs = [d for s, d in rows if s == ROUND]
-        res = {d.get('head'): d for s, d in rows if s == RESULT}
-        out.append({'pr': n, 'rounds': len(reqs),
-                    'results': [(i + 1, d.get('head'), (res.get(d.get('head')) or {}).get('status', 'no answer'),
-                                 (res.get(d.get('head')) or {}).get('detail', '')) for i, d in enumerate(reqs)]})
-    return sorted(out, key=lambda x: (-x['rounds'], x['pr']))[:top]
+    for (repo, n), ds in reqs.items():
+        def got(h):
+            return res.get((repo, n, h)) or res.get((None, n, h)) or {}
+        out.append({'repo': repo, 'pr': n, 'rounds': len(ds),
+                    'results': [(i + 1, d.get('head'), got(d.get('head')).get('status', 'no answer'),
+                                 got(d.get('head')).get('detail', '')) for i, d in enumerate(ds)]})
+    return sorted(out, key=lambda x: (-x['rounds'], x['pr'], x['repo']))[:top]
 
 
 def main(argv=None):
@@ -479,7 +513,8 @@ def main(argv=None):
     ap.add_argument('--top', type=int, default=10)
     a = ap.parse_args(argv)
     for row in report(a.days, a.top):
-        print(f"#{row['pr']}: {row['rounds']} round(s)")
+        where = '' if row['repo'] == REPO else row['repo']
+        print(f"{where}#{row['pr']}: {row['rounds']} round(s)")
         for k, head, status, detail in row['results']:
             print(f"  round {k} {(head or '?')[:8]}: {status}" + (f" ({detail})" if detail else ''))
     return 0
