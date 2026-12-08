@@ -520,7 +520,7 @@ def test_a_main_conflict_no_worker_takes_opens_an_incident(wt, how):
     assert stophook.INCIDENTS == [f'merge-main:7@{head}']
 
 
-@pytest.mark.parametrize('result', ['failed: gh down', 'capped', 'raise'])
+@pytest.mark.parametrize('result', ['failed: gh down', 'capped', 'limited: until 10:00:00 ET (in 60s)', 'raise'])
 def test_an_incident_that_did_not_open_is_tried_again_on_the_next_plain_stop(wt, monkeypatch, result):
     """Codex on PR #255: a failed or capped incident (or one that raises) marks nothing, so
     the next ordinary Stop (no force, as the spool runs it) tries the relay and the incident

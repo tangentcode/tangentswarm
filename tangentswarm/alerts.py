@@ -225,22 +225,114 @@ def incident_body(what, why, fix, prevent=None):
             f"## Fix\n{fix or 'Pending.'}\n\n## Prevention\n{prevent or 'Pending: swarmbot proposes it.'}\n")
 
 
+BACKOFF = int(os.environ.get('SWARM_INCIDENT_BACKOFF', '900'))  # a limit with no known reset
+
+
+def backoff_path():
+    return Path(STATE).parent / 'incident-backoff'  # read at call time: tests move STATE
+
+
+def incident_backoff(now=None):
+    """The epoch time until which incident filing waits for a GitHub rate limit
+    (tangentswarm #333), or None when there is no wait."""
+    now = time.time() if now is None else now
+    try:
+        until = float(json.loads(backoff_path().read_text()).get('until') or 0)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    return until if until > now else None
+
+
+def back_off(until, why=''):
+    """Wait until epoch until before the next incident gh call (tangentswarm #333). The
+    read, the max and the write run under one lock; the write is atomic. A later time wins."""
+    p = backoff_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p.with_name(p.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                old = float(json.loads(p.read_text()).get('until') or 0)
+            except (OSError, ValueError, AttributeError, TypeError):
+                old = 0
+            if until > old:
+                tmp = p.with_name(f'{p.name}.{os.getpid()}.tmp')
+                tmp.write_text(json.dumps({'until': until, 'why': why[:300]}))
+                os.replace(tmp, p)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def _reset(sh):
+    """Epoch seconds of the GraphQL quota reset from `gh api rate_limit` (a REST read), or None."""
+    try:
+        return float(json.loads(sh(['gh', 'api', 'rate_limit']))['resources']['graphql']['reset'])
+    except Exception:
+        return None
+
+
 def incident(key, title, what, why=None, fix=None, prevent=None, st=None, sh=None, now=time.time):
     """Open one incident ticket on the methodology board (Project 6), once per key and at
-    most INCIDENTS_PER_HOUR an hour. Returns the issue URL, 'dup', 'capped' or 'failed: ...'.
-    The check, the gh calls and the mark run under once_lock (Codex on PR #71)."""
+    most INCIDENTS_PER_HOUR an hour. Returns the issue URL, 'dup', 'capped', 'limited: ...'
+    or 'failed: ...'. The check, the gh calls and the mark run under once_lock (Codex on PR #71).
+
+    tangentswarm #333: a rate limit (gqlmeter.limited: 'unknown owner type' too) stops every
+    incident gh call until the reset (incident_backoff). The issue URL is kept as soon as the
+    issue exists, so a retry after a failed project add reuses it and never opens a second
+    issue. The add is addProjectV2ItemById by node id: no owner lookup."""
     st = st or state()
     once = f"incident:{key}"
     with once_lock(once):
         return _incident(once, key, title, what, why, fix, prevent, st, sh, now)
 
 
+def _created(st, once):
+    """The URL of the issue this once-key already opened (a retry reuses it), or None."""
+    k = f"incident-issue:{once}"
+    url = st.data['done'].get(k)
+    if not url:
+        try:
+            url = (json.loads(Path(st.path).read_text()).get('done') or {}).get(k)
+        except (OSError, ValueError, AttributeError, TypeError):
+            url = None
+    return url if isinstance(url, str) and url.startswith('http') else None
+
+
+def project_add(url, sh, project=None):
+    """Add the issue at url to the project by node ids (addProjectV2ItemById): no owner-type
+    lookup, which GitHub rate-limits as 'unknown owner type' (tangentswarm #333). Adding an
+    item that is already there is a no-op."""
+    from . import board
+    project = project or INCIDENT_PROJECT
+    m = url.rstrip('/').split('/')
+    repo, n = f"{m[-4]}/{m[-3]}", m[-1]
+    content = sh(['gh', 'api', f'repos/{repo}/issues/{n}', '--jq', '.node_id']).strip()
+    b = board.by_number(project)
+    pid = b.id if b and b.id else None
+    if not pid:
+        q = ('query($o:String!,$n:Int!){repositoryOwner(login:$o){'
+             '... on Organization{projectV2(number:$n){id}} ... on User{projectV2(number:$n){id}}}}')
+        pid = sh(['gh', 'api', 'graphql', '-f', f'query={q}', '-f', f'o={board.owner_of(project)}',
+                  '-F', f'n={project}', '--jq', '.data.repositoryOwner.projectV2.id']).strip()
+    if not content or not pid:
+        raise RuntimeError(f"no node id for {url} or project {project}")
+    m = 'mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}'
+    sh(['gh', 'api', 'graphql', '-f', f'query={m}', '-f', f'p={pid}', '-f', f'c={content}'])
+
+
 def _incident(once, key, title, what, why, fix, prevent, st, sh, now):
+    from . import gqlmeter
     if done_now(st, once):
         return 'dup'
     t = now()
+    until = incident_backoff(t)
+    if until:
+        record('incident-limited', f"{title}: waits for the rate limit until {gqlmeter.when(until)}"[:500],
+               key=key, now=t)
+        return f"limited: until {gqlmeter.when(until)}"
+    url = _created(st, once)
     recent = [x for x in st.data.get('incident_times', []) if t - x < 3600]
-    if len(recent) >= INCIDENTS_PER_HOUR:
+    if not url and len(recent) >= INCIDENTS_PER_HOUR:  # a retry of an issue it opened is no new ticket
         record('incident-capped', f"{title}: {what}"[:500], key=key, now=t)
         return 'capped'
     if sh is None:
@@ -248,14 +340,23 @@ def _incident(once, key, title, what, why, fix, prevent, st, sh, now):
         sh = lambda argv: tick.sh(argv, check=True).stdout  # noqa: E731
     stamp = et_stamp(t, '%Y-%m-%d %-I:%M %p ET')  # #105: the host clock is UTC
     try:
-        url = sh(['gh', 'issue', 'create', '--repo', INCIDENT_REPO, '--title', f"Incident {stamp}: {title}",
-                  '--body', incident_body(what, why, fix, prevent)]).strip().splitlines()[-1]
-        from . import board
-        sh(['gh', 'project', 'item-add', INCIDENT_PROJECT, '--owner', board.owner_of(INCIDENT_PROJECT), '--url', url])
+        if not url:
+            url = sh(['gh', 'issue', 'create', '--repo', INCIDENT_REPO, '--title', f"Incident {stamp}: {title}",
+                      '--body', incident_body(what, why, fix, prevent)]).strip().splitlines()[-1]
+            st.data['done'][f"incident-issue:{once}"] = url  # the issue exists: a retry reuses it
+            st.data['incident_times'] = recent + [t]
+            st.save()
+        project_add(url, sh)
     except Exception as e:
+        if gqlmeter.is_rate_limit(str(e)):
+            reset = _reset(sh)
+            until = reset if reset and reset > t else t + BACKOFF
+            back_off(until, f"{type(e).__name__}: {e}")
+            record('incident-limited', f"{title}: {type(e).__name__}: {e}; waits until {gqlmeter.when(until)}"[:500],
+                   key=key, now=t)
+            return f"limited: until {gqlmeter.when(until)}: {str(e)[:160]}"
         record('incident-failed', f"{title}: {type(e).__name__}: {e}"[:500], key=key, now=t)
         return f"failed: {type(e).__name__}: {str(e)[:160]}"
-    st.data['incident_times'] = recent + [t]
     st.mark(once)
     record('incident', f"{title}: {url}", key=key, now=t)
     return url

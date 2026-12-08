@@ -28,7 +28,8 @@ from pathlib import Path
 
 PASS_ENV = 'SWARM_GQL_PASS'  # a cascade pass id; child processes (hr-gate) inherit it
 LOG = Path(os.environ.get('SWARM_GQL_LOG', str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'gql.log')))
-RATE_RE = re.compile(r'(?:API )?rate limit (?:already )?exceeded|secondary rate limit', re.I)
+# tangentswarm #333: gh's 'unknown owner type' is a hidden rate limit on the owner lookup
+RATE_RE = re.compile(r'(?:API )?rate limit (?:already )?exceeded|secondary rate limit|unknown owner type', re.I)
 TALLY = {'calls': 0, 'points': 0, 'remaining': None, 'reset': None, 'by': {}}
 
 

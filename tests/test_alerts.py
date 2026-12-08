@@ -1,5 +1,6 @@
 """Alerts to Michal, swarmbot wakes and incident tickets (tangentswarm #40)."""
-from tangentswarm import alerts, eventdb, webhook
+from incidentfake import FakeGh
+from tangentswarm import alerts, eventdb, gqlmeter, webhook
 
 
 HEAD = 'a' * 40
@@ -164,15 +165,16 @@ def test_a_swarmbot_wake_carries_the_detail():
 
 def test_an_incident_ticket_is_opened_once_per_key_and_capped_per_hour(monkeypatch):
     monkeypatch.setattr(alerts, 'INCIDENTS_PER_HOUR', 2)
-    calls = []
-    sh = lambda argv: calls.append(argv) or 'https://github.com/tangentcode/methodology/issues/90\n'  # noqa: E731
+    sh = FakeGh(90)
+    calls = sh.calls
     t = [1000.0]
     url = alerts.incident('a', 'menu in mn-7', 'blocked', sh=sh, now=lambda: t[0])
     assert url.endswith('/issues/90')
     assert calls[0][:4] == ['gh', 'issue', 'create', '--repo'] and calls[0][4] == alerts.INCIDENT_REPO
     body = calls[0][calls[0].index('--body') + 1]
     assert all(h in body for h in ('## What happened', '## Why', '## Fix', '## Prevention'))
-    assert calls[1][:3] == ['gh', 'project', 'item-add'] and calls[1][3] == '6'
+    assert sh.steps()[-1] == 'add' and 'c=I_90' in calls[-1]  # tangentswarm #333: by node id, no item-add
+    assert not any(c[:3] == ['gh', 'project', 'item-add'] for c in calls)
     assert alerts.incident('a', 'menu in mn-7', 'blocked', sh=sh, now=lambda: t[0]) == 'dup'
     alerts.incident('b', 'x', 'y', sh=sh, now=lambda: t[0])
     assert alerts.incident('c', 'x', 'y', sh=sh, now=lambda: t[0]) == 'capped'
@@ -216,12 +218,11 @@ def test_a_stale_state_does_not_repeat_an_alert_or_an_incident():
     assert alerts.alert('Codex outage', key='k9', st=a, post=sent.append) is True
     assert alerts.alert('Codex outage', key='k9', st=b, post=sent.append) is False
     assert len(sent) == 1
-    calls = []
-    sh = lambda argv: calls.append(argv) or 'https://github.com/tangentcode/methodology/issues/91\n'  # noqa: E731
+    sh = FakeGh(91)
     c, d = alerts.state(), alerts.state()
     assert alerts.incident('z', 't', 'w', st=c, sh=sh).endswith('/issues/91')
     assert alerts.incident('z', 't', 'w', st=d, sh=sh) == 'dup'
-    assert len(calls) == 2  # one issue create and one item-add
+    assert sh.steps().count('create') == 1 and sh.steps().count('add') == 1
 
 
 def test_methbot_exception_and_pull_post_the_reason_once_per_pr_head_and_key():
@@ -246,9 +247,69 @@ def test_methbot_exception_and_pull_post_the_reason_once_per_pr_head_and_key():
 
 def test_the_incident_title_stamp_is_eastern_time_whatever_the_host_clock():
     """tangentswarm #105: the host clock is UTC; a localtime stamp labeled ET was 5 h off."""
-    calls = []
-    sh = lambda argv: calls.append(argv) or 'https://github.com/tangentcode/methodology/issues/91\n'  # noqa: E731
+    sh = FakeGh(91)
+    calls = sh.calls
     alerts.incident('et', 'x', 'y', sh=sh, now=lambda: 1794903060.0)  # 2026-11-17 08:11 UTC
     title = calls[0][calls[0].index('--title') + 1]
     assert title.startswith('Incident 2026-11-17 3:11 AM ET:')
     assert alerts.et_stamp(1794903060.0) == '2026-11-17T03:11:00-05:00'
+
+
+# -- tangentswarm #333: rate limits, backoff and no duplicate issue --------------------------------
+
+def test_unknown_owner_type_is_a_rate_limit():
+    """gh's 'unknown owner type' is a hidden rate limit on the owner lookup."""
+    assert gqlmeter.is_rate_limit('failed to run git: unknown owner type')
+    assert gqlmeter.is_rate_limit('GraphQL: API rate limit already exceeded for user ID 1')
+    assert not gqlmeter.is_rate_limit('Could not resolve to an Issue')
+
+
+def test_a_failed_project_add_reuses_the_issue_on_retry():
+    """The issue exists once create returns: a retry adds that issue and never opens a second one."""
+    sh = FakeGh(242, fail={'add': ['HTTP 502: bad gateway']})
+    t = [5000.0]
+    got = alerts.incident('dup333', 'x', 'y', sh=sh, now=lambda: t[0])
+    assert got.startswith('failed:') and sh.steps().count('create') == 1
+    other = alerts.state()  # a second process: the issue is in the state file
+    url = alerts.incident('dup333', 'x', 'y', st=other, sh=sh, now=lambda: t[0])
+    assert url.endswith('/issues/242') and sh.steps().count('create') == 1 and sh.steps().count('add') == 2
+    assert alerts.incident('dup333', 'x', 'y', sh=sh, now=lambda: t[0]) == 'dup'
+
+
+def test_a_rate_limit_backs_off_every_incident_until_the_reset():
+    """22 rate-limit errors in one night: after one, no incident gh call runs before the reset."""
+    t = [10_000.0]
+    sh = FakeGh(250, fail={'add': ['gh: unknown owner type']}, reset=t[0] + 1800)
+    got = alerts.incident('lim1', 'x', 'y', sh=sh, now=lambda: t[0])
+    assert got.startswith('limited:') and alerts.incident_backoff(t[0]) == t[0] + 1800
+    n = len(sh.calls)
+    t[0] += 600
+    assert alerts.incident('lim1', 'x', 'y', sh=sh, now=lambda: t[0]).startswith('limited:')
+    assert alerts.incident('lim2', 'other', 'y', sh=sh, now=lambda: t[0]).startswith('limited:')
+    assert len(sh.calls) == n  # no gh call while it waits
+    t[0] += 1201
+    assert alerts.incident_backoff(t[0]) is None
+    assert alerts.incident('lim1', 'x', 'y', sh=sh, now=lambda: t[0]).endswith('/issues/250')
+    assert sh.steps().count('create') == 1  # the retry reused the issue
+
+
+def test_a_rate_limit_with_no_known_reset_waits_the_default_backoff():
+    sh = FakeGh(260, fail={'create': ['GraphQL: API rate limit already exceeded for user ID 1']})
+    assert alerts.incident('lim3', 'x', 'y', sh=sh, now=lambda: 100.0).startswith('limited:')
+    assert alerts.incident_backoff(100.0) == 100.0 + alerts.BACKOFF
+    assert 'add' not in sh.steps()
+
+
+def test_a_later_backoff_wins_and_an_earlier_one_never_shortens_it():
+    alerts.back_off(500.0, 'a')
+    alerts.back_off(300.0, 'b')  # a stale writer
+    assert alerts.incident_backoff(0) == 500.0
+
+
+def test_a_retry_after_the_cap_is_not_capped_when_its_issue_exists(monkeypatch):
+    """A retry of an issue it already opened adds no new ticket, so the hourly cap does not hold it."""
+    monkeypatch.setattr(alerts, 'INCIDENTS_PER_HOUR', 1)
+    sh = FakeGh(270, fail={'add': ['HTTP 502']})
+    assert alerts.incident('cap1', 'x', 'y', sh=sh, now=lambda: 50.0).startswith('failed:')
+    assert alerts.incident('cap1', 'x', 'y', sh=sh, now=lambda: 60.0).endswith('/issues/270')
+    assert alerts.incident('cap2', 'x', 'y', sh=sh, now=lambda: 70.0) == 'capped'

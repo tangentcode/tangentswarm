@@ -17,7 +17,7 @@ events, at server startup, and once an hour as a backstop. No 5-minute polling."
     watchdog reads that snapshot each minute anyway, so this is not a new GitHub read.
 - Once an hour (`SANITY_EVERY`, default 3600 s), as a backstop.
 - When the grace of a pending finding ends, or when a capped incident ticket can be tried
-  again (`SANITY_RETRY`, default 600 s).
+  again (`SANITY_RETRY`, default 600 s; after a rate limit, at its reset).
 
 ## What it checks
 
@@ -84,7 +84,14 @@ Add a rule to `sanity.check`, its row here, and a test.
 2. One report per pass (#82). If a pass has six new findings, it opens one incident
    ticket that lists all six, on the methodology board, Project 6 (`alerts.incident`: at
    most `SWARM_INCIDENTS_PER_HOUR` an hour). A capped or failed ticket is tried again on
-   the next pass.
+   the next pass (#333):
+   - The retry uses the same ticket key. If the issue was already opened, the retry adds
+     that issue to the board and opens no second issue. New findings wait for the next pass.
+   - The board add is `addProjectV2ItemById` by node id, with no owner lookup.
+   - A GitHub rate limit (also gh's `unknown owner type`, a hidden limit on the owner
+     lookup) stops every incident gh call until the GraphQL reset
+     (`~/.local/state/swarm-flow/incident-backoff`; `SWARM_INCIDENT_BACKOFF`, default 900 s,
+     when the reset is not known). The next pass runs after the reset.
 3. Then the pass wakes swarmbot once (`alerts.alert`), with one message that lists all the
    new findings and names the ticket.
 4. Each finding is reported once (#82). The state in
