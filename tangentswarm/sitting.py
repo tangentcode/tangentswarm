@@ -49,7 +49,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board
+from . import board, boards
 from . import config as _config
 
 WATCH_COLS = (board.NEEDS_INPUT, board.TRIAGE, board.DISCUSS, board.HUMAN_REVIEW)
@@ -103,8 +103,7 @@ def cards_from_board(gql, b, org=None):
                     or repo not in b.repos or col not in WATCH_COLS):
                 continue
             if b.manager and col == board.TRIAGE and c.get('__typename') == 'Issue' \
-                    and not board.item_human_review({'labels': [l.get('name') for l in
-                                                                (c.get('labels') or {}).get('nodes') or []]}):
+                    and not boards.issue_tagged(c):
                 continue  # tangentswarm #220: the board manager approves an untagged Triage issue, not Michal
             since = ts(st.get('updatedAt'))
             if since is None:

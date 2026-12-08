@@ -44,7 +44,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, codexsummary, gatelock, gqlmeter, proc, stacked
+from . import board, boards, codexsummary, gatelock, gqlmeter, proc, stacked
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
 REPO = 'tangentcode/platform'
@@ -1116,7 +1116,7 @@ class Cascade(Advance):
             up = [p for p in cols.get(board.STAGING, []) if p['number'] in self.moved]
             cols[board.STAGING] = [p for p in cols.get(board.STAGING, []) if p not in up]
             for p in up:
-                cols.setdefault(board.after_staging(p), []).append(p)
+                cols.setdefault(boards.review_route(self.g['gql'], p, REPO), []).append(p)
         with self.g['ScratchRepo']() as scratch:
             ended = self.gate_pulls(prs, scratch) if flow.load_pulls() else []
             if ended and self.dry:

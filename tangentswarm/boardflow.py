@@ -81,7 +81,7 @@ def minbot_repo(adv, n, repo, card=None):
     if why:
         _say(adv, f"{repo}#{n} stays in Auto Review: {why}")
         return False
-    to = board.after_staging(card)  # tangentswarm #210: the label routes it, nothing else
+    to = boards.review_route(adv.g['gql'], card)  # tangentswarm #210, #242: the label routes it
     if adv.dry:
         _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}")
         return True
