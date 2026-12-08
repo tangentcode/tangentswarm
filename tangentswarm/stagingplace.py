@@ -204,6 +204,15 @@ def occupant():
     return load()['current']
 
 
+def last_result(n):
+    """(when, note) of the last promote pass on PR n in the place (tangentswarm #443), or
+    (None, None) when the place does not hold n or no pass checked it yet."""
+    cur = occupant() or {}
+    if cur.get('pr') != n:
+        return None, None
+    return cur.get('checked'), cur.get('note')
+
+
 def backstop():
     """Why the daemon must run the cascade again soon, or None (Codex on PR #235: the cascade
     never waits, so a test run, a redeploy or a Ready PR that leaves needs a later pass)."""
@@ -307,7 +316,13 @@ class Place:
 
     def __init__(self, g, f, dry_run=False, out=print, now=time.time, repo=None):
         from .advance import REPO
-        self.g, self.f, self.dry, self.out, self.now = g, f, dry_run, out, now
+        self.g, self.f, self.dry, self.now = g, f, dry_run, now
+        self.last_line, self.no_result = '', False
+
+        def say(line):  # the last line is the promote result note of the pass (#443)
+            self.last_line = line
+            out(line)
+        self.out = say
         self.repo = repo or REPO
         self.d = load()
 
@@ -410,6 +425,7 @@ class Place:
     def work(self, p):
         """One check of the PR in Staging. Returns the column it left for, or None (it holds)."""
         n, head = p['number'], p.get('head') or ''
+        self.last_line, self.no_result = '', False
         p = dict(p, branch=self.branch(p))  # Codex on PR #235: a board card has no branch
         rec = self.d.get('current')
         if not rec or rec.get('pr') != n:  # a card the place did not take in (old flow, a hand move)
@@ -423,13 +439,24 @@ class Place:
             step = rec.get('step', 'tests')
             res = getattr(self, 'step_' + step)(p, rec)
             if res == 'hold':
+                self.checked(rec)
                 return None
             if res == 'next':
                 continue
             if isinstance(res, tuple) and res[0] == 'fail':
                 return self.send_back(p, res[1])
             return res  # a column: it left
+        self.checked(rec)
         return None
+
+    def checked(self, rec):
+        """tangentswarm #443: the promote result of this pass. A PR in Staging whose record
+        has no recent 'checked' time had no promote pass (the lock was busy, a rate limit hit,
+        a queued run was lost): the watchdog wakes the owner bot (watchdog.promote_stall)."""
+        if not self.no_result:
+            rec['checked'] = int(self.now())
+        if self.last_line:
+            rec['note'] = self.last_line[:200]
 
     def branch(self, p):
         """The head branch of PR p: its card, else GitHub (flow.pr_branch), else ''."""
@@ -450,6 +477,10 @@ class Place:
             want = self.applying(n, head)
             runs = self.g.get('place_runs', head_runs)(self.repo, head, want)
         except Exception as e:
+            from . import gqlmeter
+            if gqlmeter.limited(e):  # tangentswarm #443: the cascade queues itself for the reset
+                raise
+            self.no_result = True  # a hold, but not a promote result: the stall clock runs on
             self.out(f"place: #{n} tests not read: {type(e).__name__}: {str(e)[:160]}")
             return 'hold'
         verdict, x = tests_verdict(want, runs)
