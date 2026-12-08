@@ -138,8 +138,43 @@ def test_two_writers_of_one_request_never_share_a_temp_file(tmp_path, monkeypatc
         return real(self, text, *a, **k)
     monkeypatch.setattr(type(tmp_path), 'write_text', spy)
     gatelock.enqueue(ARGV, by='me', qdir=tmp_path, now=2)
-    assert len(seen) == 2 and len(reqs(tmp_path)) == 1
+    assert len(seen) == 2 and [r['by'] for r in reqs(tmp_path)] == ['other']  # the first one stays
     assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_a_fresh_request_published_during_a_retry_write_is_never_overwritten(tmp_path, knobs, monkeypatch):
+    """Codex on PR #444 (class 1/2/5): a new event queues the command after the retry looked
+    for the file but before it published its own. The fresh request (no backoff, no tries)
+    wins; the retry does not overwrite it with its old retry budget."""
+    gatelock.enqueue(ARGV, by='old', qdir=tmp_path, now=100, tries=gatelock.RETRY_TRIES - 1)
+    real = type(tmp_path).write_text
+    fired = []
+
+    def spy(self, text, *a, **k):
+        if self.suffix == '.tmp' and '"tries"' in text and not fired:
+            fired.append(1)
+            gatelock.enqueue(ARGV, by='new event', qdir=tmp_path, now=190)
+        return real(self, text, *a, **k)
+    monkeypatch.setattr(type(tmp_path), 'write_text', spy)
+    gatelock.drain(lambda a: 75, lambda s: None, qdir=tmp_path, now=200)
+    left = reqs(tmp_path)
+    assert fired and len(left) == 1
+    assert left[0]['by'] == 'new event' and 'after' not in left[0] and 'tries' not in left[0]
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_the_retry_backoff_counts_from_the_end_of_the_failed_run(tmp_path, knobs):
+    """Codex on PR #444 (class 3): a run longer than its backoff (up to run_held's timeout)
+    got a retry time already in the past, and the next drain dropped it as stale. The backoff
+    now counts from the end of the run, so the retry runs."""
+    gatelock.enqueue(ARGV, qdir=tmp_path, now=100)
+    long_run = 1800 + 60  # longer than QUEUE_MAX_AGE plus the backoff
+    gatelock.drain(lambda a: 75, lambda s: None, qdir=tmp_path, now=200, max_age=1800,
+                   clock=lambda: 200 + long_run)
+    left = reqs(tmp_path)
+    assert left[0]['after'] == 200 + long_run + gatelock.RETRY_BASE
+    later = 200 + long_run + gatelock.RETRY_BASE + 60
+    assert gatelock.drain(lambda a: 0, lambda s: None, qdir=tmp_path, now=later, max_age=1800) == [(ARGV, 0)]
 
 
 def test_a_requeue_that_cannot_write_says_so(tmp_path, knobs, monkeypatch):

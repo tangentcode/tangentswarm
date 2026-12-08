@@ -180,11 +180,17 @@ def enqueue(argv, by='', qdir=None, now=None, after=None, tries=0):
             req['after'] = float(after)
         if tries:
             req['tries'] = int(tries)
-        # one temp file per writer: two callers that queue the same argv at once never write
-        # into the same temp file
+        # one temp file per writer, and a no-clobber publication (Codex on PR #444): link()
+        # fails when the request exists, so a request queued by another caller between our
+        # look and our publication is kept, never overwritten
         tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(req))
-        os.replace(tmp, path)
+        try:
+            tmp.write_text(json.dumps(req))
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
     return path
 
 
@@ -212,11 +218,14 @@ def queued(qdir=None, now=None):
     return sorted(out, key=lambda pr: pr[1].get('at', 0))
 
 
-def drain(run, say, qdir=None, now=None, max_age=None):
+def drain(run, say, qdir=None, now=None, max_age=None, clock=None):
     """Run every queued request that is due (the caller holds the lock). The file is removed
     before the run, so a request queued again during the run waits for the next drain.
     Returns [(argv, rc)]. A request older than max_age, or not for QUEUE_TOOLS, is dropped.
-    A request with a not-before time stays queued until then; its age counts from then."""
+    A request with a not-before time stays queued until then; its age counts from then.
+    clock: the time after a run (default: time.time, or now when now is given); a retry's
+    backoff counts from the end of the failed run (Codex on PR #444)."""
+    clock = clock or (time.time if now is None else (lambda: now))
     now = time.time() if now is None else now
     max_age = QUEUE_MAX_AGE if max_age is None else max_age
     done = []
@@ -240,7 +249,7 @@ def drain(run, say, qdir=None, now=None, max_age=None):
             say(f"queue: {' '.join(argv)} did not finish: {type(e).__name__}: {str(e)[:160]}")
         say(f"queue: ran {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'}): rc={rc}")
         if rc is None or rc == EXIT_BUSY:
-            say('queue: ' + requeue(argv, req, now, qdir))
+            say('queue: ' + requeue(argv, req, max(now, clock()), qdir))
         done.append((argv, rc))
     return done
 
