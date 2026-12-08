@@ -331,3 +331,111 @@ def test_a_card_absent_past_gone_keep_is_dropped(w):
     w.run({}, elsewhere=[])
     import json
     assert f'{P}#7' not in json.loads(NI.route_path().read_text())
+
+
+# -- tangentswarm #410: the start hold and a once-key without the stint clock ----------------
+
+def _hold_on():
+    from tangentswarm import sanity
+    sanity.start_hold_path().parent.mkdir(parents=True, exist_ok=True)
+    sanity.start_hold_path().write_text('')
+
+
+def test_the_start_hold_suppresses_the_no_owner_bot_escalation(w):
+    w.bots = {}
+    _hold_on()
+    w.run({})
+    w.ask(7)
+    w.run({7: ''})
+    for _ in range(3):
+        w.t += NI.ESCALATE_AFTER + 120
+        assert w.run({7: ''}) == []
+    assert w.alerts == []
+    __import__('tangentswarm.sanity').sanity.start_hold_path().unlink()
+    w.run({7: ''})                               # the hold is lifted: Michal gets it once
+    w.run({7: ''})
+    assert len(w.alerts) == 1 and 'has no owner bot' in w.alerts[0][0]
+
+
+def test_the_start_hold_keeps_a_repo_that_it_does_not_hold(w):
+    w.bots = {}
+    _hold_on()
+    w.run({}, repo=OTHER)
+    w.ask(7, repo=OTHER)
+    w.run({7: ''}, repo=OTHER)
+    w.t += NI.ESCALATE_AFTER
+    w.run({7: ''}, repo=OTHER)
+    assert len(w.alerts) == 1
+
+
+def test_the_start_hold_keeps_the_escalation_of_a_repo_with_an_owner_bot(w):
+    w.run({}, held=True)
+    w.ask(7)
+    w.run({7: ''}, held=True)
+    w.t += NI.ESCALATE_AFTER
+    w.run({7: ''}, held=True)
+    assert len(w.alerts) == 1 and 'MinBot has not answered' in w.alerts[0][0]
+
+
+def _reset_clock():
+    """The routing entries are lost (a fresh stint for every card), as in the Dec 8 report."""
+    NI.route_path().write_text('{}')
+
+
+@pytest.mark.parametrize('with_question', [True, False])
+def test_a_reset_of_the_stint_clock_does_not_escalate_again(w, with_question):  # class 5
+    w.bots = {}
+    w.run({}, held=False)
+    if with_question:
+        w.ask(7)
+    for _ in range(3):
+        w.run({7: ''}, held=False)               # a new stint starts its clock
+        w.t += NI.TEXT_WAIT
+        w.run({7: ''}, held=False)               # the wake (no owner bot: only a log line)
+        w.t += NI.ESCALATE_AFTER + 60
+        w.run({7: ''}, held=False)
+        _reset_clock()
+    assert len(w.alerts) == 1
+    assert w.alerts[0][1] == f"needs-input-escalate:{P}#7:" + (w.q[(P, 7)]['id'] if with_question else 'no-question')
+
+
+def test_a_reset_after_the_card_left_keeps_the_old_question_key(w):  # class 5
+    w.bots = {}
+    w.run({}, held=False)
+    w.ask(7, ago=10)
+    w.run({7: ''}, held=False)
+    w.t += NI.ESCALATE_AFTER
+    w.run({7: ''}, held=False)
+    w.run({}, held=False)                        # it left; the entry keeps the last question id
+    w.t += NI.OLD_QUESTION * 2
+    w.run({7: ''}, held=False)                   # back: the old question is not this stint's
+    w.t += NI.TEXT_WAIT + NI.ESCALATE_AFTER
+    w.run({7: ''}, held=False)
+    w.t += NI.ESCALATE_AFTER
+    w.run({7: ''}, held=False)
+    assert len(w.alerts) == 1                    # same card, same question: the page is sent once
+
+
+def test_a_reset_of_the_stint_clock_does_not_wake_the_owner_again(w):  # class 5
+    w.run({}, held=False)
+    w.ask(7)
+    for _ in range(3):
+        w.run({7: ''}, held=False)
+        w.t += NI.OLD_QUESTION + NI.TEXT_WAIT    # the question now looks like an older stint's
+        w.run({7: ''}, held=False)
+        _reset_clock()
+    assert len(w.posts) == 1
+
+
+def test_a_hold_set_during_the_pass_stops_the_next_escalation(w):  # class 1, Codex on PR #425
+    w.bots = {}
+    w.run({})
+    w.ask(7)
+    w.ask(8)
+    w.run({7: '', 8: ''})
+    w.t += NI.ESCALATE_AFTER
+    read = lambda n: (_hold_on() if n == 7 and w.alerts == [] else None) or w.q.get((P, n))  # noqa: E731
+    NI.route(alerts.state(), {7: '', 8: ''}, P, read, post=w.post,
+             escalate=lambda text, key, pr=None, st=None: w.alerts.append((text, key)),
+             now=lambda: w.t, owner_of=lambda r: None)
+    assert [k for _, k in w.alerts] == [f"needs-input-escalate:{P}#7:{w.q[(P, 7)]['id']}"]  # 8 waits for the hold
