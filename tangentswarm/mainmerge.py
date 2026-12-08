@@ -59,7 +59,7 @@ def conflicts(staging, main, clean, cache):
 
 
 def _col(p):
-    return 'Ready' if p.get('col') == board.READY else 'Staging'
+    return {board.READY: 'Ready', board.HUMAN_REVIEW: 'Human Review'}.get(p.get('col'), 'Staging')
 
 
 def relay_text(n, branch, head, main):
@@ -127,13 +127,15 @@ def deliver(pr, text, find=find_pane, tell=None, clear=None):
 
 
 def recheck(staging, main, clean, move, say, details=None, dry=False, cache_path=None,
-            send=deliver, now=None, give=None):
+            send=deliver, now=None, give=None, repo=None):
     """Relay a merge-main to each Staging PR that conflicts with the new main, and move it to
     In Progress. give(pr, text, relay path) -> (ok, note) is the revive-capable handoff
     (Flow.hand_off): its Claude gets the relay now, or the relay waits for a Claude, and the
     card moves in both cases (tangentswarm #101: drop parking). Without give, send() to a
     live pane only; when that fails, the card stays in Staging (NEEDS_WORKER) and nothing is
-    held. Returns the PR numbers that conflict."""
+    held. Returns the PR numbers that conflict. repo (owner/name): the move's reason is
+    recorded first (movewhy, tangentswarm #157), so the reject relay of a Human Review card
+    carries it."""
     cache = load_cache(cache_path)
     bad = conflicts(staging, main, clean, cache)
     save_cache(cache, cache_path)
@@ -154,7 +156,17 @@ def recheck(staging, main, clean, move, say, details=None, dry=False, cache_path
             say(f"NEEDS_WORKER #{n}: conflicts with main {main[:8]}; no live Claude took the merge-main relay "
                 f"{path.name} ({how}); the card stays in {_col(p)}")
             continue
-        move(p['item'], board.IN_PROGRESS, n)
+        if repo:
+            from . import movewhy
+            movewhy.note(repo, n, p['head'], f"the swarm moved it {_col(p)} -> In Progress: head {p['head'][:8]} "
+                                             f"conflicts with main {main[:8]}; merge origin/main into {branch} "
+                                             f"(a merge commit, no rebase) and push")
+        try:
+            move(p['item'], board.IN_PROGRESS, n)
+        except Exception:
+            if repo:
+                movewhy.forget(repo, n, p['head'])
+            raise
         say(f"moved #{n} {_col(p)} -> In Progress: conflicts with main {main[:8]}; merge-main relay {path.name} {how}")
     if staging and not bad:
         say(f"main {main[:8]}: every PR on staging still merges cleanly ({len(staging)})")

@@ -81,6 +81,7 @@ PULL_RECHECK = int(os.environ.get('SWARM_PULL_RECHECK', '300'))
 PULL = os.environ.get('SWARM_PROMOTE_PULL') == '1'  # also run the Staging pull
 REPO = 'tangentcode/platform'
 BACKSTOP = int(os.environ.get('SWARM_PROMOTE_BACKSTOP', '900'))  # retry a leftover head at most this often
+SOON = 'waits: '  # tangentswarm #157: a head_check reason the next poll retries (not BACKSTOP)
 BOARD_EVERY = int(os.environ.get('SWARM_BOARD_EVERY', '300'))  # s between passes of a board without staging (#45)
 DEPLOY_LAG = int(os.environ.get('SWARM_DEPLOY_LAG', '600'))  # s before a staging deploy lag wakes swarmbot (#37)
 LAG_EVERY = 60  # s between deploy-lag checks
@@ -724,13 +725,21 @@ class Promoter:
         return gatelock.drain(gatelock.run_held, say)
 
     def main_pass(self, cols, moved, main):
-        """Main moved: recheck only "merges cleanly with main" for the Staging PRs left, and
-        for the Ready PRs already on staging (tangentswarm #210: they wait there for their
-        merge; a conflict with main would also block the future main of every later pull)."""
+        """Main moved: recheck only "merges cleanly with main" for the Staging PRs left, for
+        the Ready PRs already on staging (tangentswarm #210: they wait there for their merge;
+        a conflict with main would also block the future main of every later pull), and for
+        every Human Review PR (tangentswarm #157, platform #591: Michal merges it, so a merge
+        to main that makes it conflict sends it back to In Progress with a merge-main relay).
+        A PR this pass moved on is checked in the column it went to, also when a lagging
+        read still shows it in Staging."""
         from . import fill, flow, mainmerge
         staged = fill.staged(cols, gate_times(self.log_text()))
-        staging = [p for p in cols.get(board.STAGING, []) if p['number'] not in moved]
+        staging = [p if p['number'] not in moved else dict(p, col=board.after_staging(p))
+                   for p in cols.get(board.STAGING, [])]
         staging += [dict(p, col=board.READY) for p in cols.get(board.READY, []) if p['number'] in staged]
+        staging += [dict(p, col=board.HUMAN_REVIEW) for p in cols.get(board.HUMAN_REVIEW, [])]
+        seen = set()  # a lagging read can show a card in two columns: check it once
+        staging = [p for p in staging if not (p['number'] in seen or seen.add(p['number']))]
         if not staging:
             return []
         details = read_details(self.g['gql'], [p['number'] for p in staging])
@@ -740,7 +749,7 @@ class Promoter:
                 return flow.merge_commit(scratch, m, head, 'probe main') is not None
             give = flow.Flow(dry_run=self.dry, out=lambda l: None, g=self.g).hand_off  # (ok, note); now or waiting
             return mainmerge.recheck(staging, main, clean, lambda item, col, n=None: board.move_card(self.g, item, col, n=n), say,
-                                     details=details, dry=self.dry, give=give)
+                                     details=details, dry=self.dry, give=give, repo=REPO)
 
     def prestaging_kick(self, main):
         """tangentswarm #209: after a merge to main, rebuild pre-staging from the new main plus
@@ -810,13 +819,60 @@ class Promoter:
         """None if Staging PR p may move to Human Review now, else why not. tangentswarm #116
         (Michal 2026-11-17: "they should have been checked before they went into ready. This is
         what ready means."): every Human Review check ran when the PR entered Staging, and
-        hr-gate logged the pass with the head. A move only confirms that the head in the
-        board cache is still the gated head. No other check runs here."""
+        hr-gate logged the pass with the head. A move confirms that the head in the board
+        cache is still the gated head. tangentswarm #157 (platform #591) adds two checks, as a
+        gate pass can be older than main: a head that lacks its preview-branch resolution
+        waits (resolution_hold), and ONE GitHub read must say it merges cleanly (merge_hold)."""
         n, head = p['number'], p['head'] or ''
+        why = self.resolution_hold(p)  # first: a held head is not re-gated either (regate)
+        if why:
+            return why
         if (f'#{n}', head[:8]) not in gated:
             return f'head {head[:8]} has no gate pass'
         if p.get('draft'):  # the cache follows converted_to_draft, and confirm() writes what it found
             return 'is a draft'
+        return self.merge_hold(p)
+
+    def resolution_hold(self, p):
+        """tangentswarm #157 (platform #591): why Staging PR p waits, or None. Its pre-merge
+        was its worker's resolution on the preview branch (flow.resolved_off_branch), so the
+        PR head lacks it. While a PR it was resolved against is still on the board (Ready,
+        Staging or Human Review), the head is held: it needs a merge of main once that PR
+        merges (the main recheck relays it) or a new head. Then the gate decides again."""
+        from . import flow
+        n, head = p['number'], p.get('head') or ''
+        off = flow.resolved_off_branch(n, head)
+        if not off:
+            return None
+        vb, tip, ahead = off
+        cols = self.board or {}
+        open_ = {q['number'] for c in (board.READY, board.STAGING, board.HUMAN_REVIEW) for q in cols.get(c, [])}
+        still = [k for k in ahead if k in open_]
+        if not still:
+            return None
+        return (f"needs main merge: head {head[:8]} lacks the resolution on {vb} {tip[:8]}; "
+                f"it waits for {', '.join(f'#{k}' for k in still)} to merge")
+
+    def merge_hold(self, p):
+        """tangentswarm #157 (platform #591, moved 5 s after a merge to main made it conflict):
+        ONE read of PR p on GitHub. None when GitHub says it merges cleanly; else why it
+        waits. CONFLICTING or DIRTY refuses the move (the main recheck relays the merge);
+        UNKNOWN, another head or a failed read is a wait that the next pass retries soon."""
+        n = int(p['number'])
+        owner, name = REPO.split('/')
+        q = (f'query{{repository(owner:"{owner}",name:"{name}"){{p{n}: pullRequest(number:{n})'
+             f'{{state headRefOid mergeable mergeStateStatus}}}}}}')
+        try:
+            d = (self.g['gql'](q)['repository'] or {}).get(f'p{n}') or {}
+        except Exception as e:
+            return f"{SOON}the mergeability read failed ({type(e).__name__}: {str(e)[:80]})"
+        m, s = d.get('mergeable'), d.get('mergeStateStatus')
+        if d.get('headRefOid') and d['headRefOid'] != p.get('head'):
+            return f"{SOON}GitHub has head {d['headRefOid'][:8]}, not {(p.get('head') or '')[:8]}"
+        if m == 'CONFLICTING' or s == 'DIRTY':
+            return f"conflicts with main (GitHub mergeable {m}, mergeStateStatus {s})"
+        if m != 'MERGEABLE':
+            return f"{SOON}GitHub mergeable is {m or 'not known'}"
         return None
 
     def fast_path(self, cols, reread=None):
@@ -896,8 +952,8 @@ class Promoter:
                 say(f"re-read after #{n} failed: {type(e).__name__}: {e}; the last read is used")
         now = time.time()
         for n, h, why in self.left:
-            if not why.endswith('has no gate pass'):
-                self.waited[(n, h)] = now
+            if not why.endswith('has no gate pass') and not why.startswith(SOON):
+                self.waited[(n, h)] = now  # SOON (tangentswarm #157): GitHub UNKNOWN is retried on the next poll
         if done and not self.dry:
             self.confirm(done)
         return moved

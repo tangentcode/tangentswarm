@@ -181,7 +181,8 @@ class G(dict):
 
         def gql(q, **v):
             self.order.append('gql')
-            return {'repository': {f'p{n}': dict(number=n, state='OPEN', isDraft=False, headRefOid=h)
+            return {'repository': {f'p{n}': dict(number=n, state='OPEN', isDraft=False, headRefOid=h,
+                                                 mergeable='MERGEABLE', mergeStateStatus='CLEAN')
                                    for n, h in after.items()}}
         self.update(LOG=str(tmp_path / 'hr.log'), read_queue_file=lambda: [], gql=gql,
                     move=lambda i, c: self.order.append(('move', i, c)), log=lambda *a: None)
@@ -199,9 +200,13 @@ def staging(*prs, labels=('human-review',)):
 
 
 @pytest.fixture(autouse=True)
-def hr_merges_clean(monkeypatch):
-    """tangentswarm #210: the Human Review merge check, with no git: every pair is clean."""
+def hr_merges_clean(monkeypatch, request):
+    """tangentswarm #210: the Human Review merge check, with no git: every pair is clean.
+    tangentswarm #157: GitHub says each Staging PR merges cleanly with main (merge_hold),
+    unless the test is marked real_merge_read."""
     monkeypatch.setattr(P.Promoter, '_pair_clean', lambda self, a, b: True)
+    if not request.node.get_closest_marker('real_merge_read'):
+        monkeypatch.setattr(P.Promoter, 'merge_hold', lambda self, p: None)
 
 
 def test_an_unlabeled_staging_pr_goes_to_ready_and_wakes_the_owner_bot(tmp_path):
@@ -241,11 +246,14 @@ def test_a_tool_never_moves_human_review_to_ready():
         board.move_card(g, 'I5', RD, n=5, frm=HR)
 
 
-def test_a_move_reads_nothing_from_github_before_it_and_confirms_after(tmp_path):
+@pytest.mark.real_merge_read
+def test_a_move_reads_only_the_merge_state_before_it_and_confirms_after(tmp_path):
+    """tangentswarm #157 (platform #591): one read of the PR's mergeability before the move
+    (merge_hold); everything else is confirmed after the move."""
     g = G(tmp_path, after={5: H5})
     cols = staging((5, H5))
     assert P.Promoter(g=g).fast_path(cols, reread=lambda: cols) == [5]
-    assert g.order == [('move', 'I5', HR), 'gql']  # the move first; the one confirm read after it
+    assert g.order == ['gql', ('move', 'I5', HR), 'gql']  # the merge read; the move; the one confirm read
 
 
 def test_the_move_only_confirms_the_gated_head(tmp_path):

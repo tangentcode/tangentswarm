@@ -1200,12 +1200,29 @@ class Executor:
         self.draft(n)
         # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
         cs = self.comments_since_head(n, before=a.args.get('at'))
-        said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs) or '(no comment: see the PR)'
-        ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal sent it back from Human Review: {said} "
-                                     f"{self.root_cause()}{self.codex_passed(n)}")
+        said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs)
+        why = None if said else self.swarm_reason(n)
+        if why:
+            text = (f"Coordinator: #{n}: it is back in In Progress from Human Review: {why}. "
+                    f"{self.root_cause()}{self.codex_passed(n)}")
+        else:
+            text = (f"Coordinator: #{n}: Michal sent it back from Human Review: {said or '(no comment: see the PR)'} "
+                    f"{self.root_cause()}{self.codex_passed(n)}")
+        ok, note = self.to_worker(n, text)
         if not ok:
             return self.wake(n, f"#{n} rejected; no worker could take it ({note})", key=f'reject:{n}')
         self.note(f"#{n}: Michal's rejection relayed ({note})")
+
+    def swarm_reason(self, n):
+        """tangentswarm #157 (platform #591): the reason the swarm recorded (movewhy) when it
+        moved PR n back to In Progress itself, for the PR's current head; or None. A failed
+        head read gives None: the relay then says there is no comment, as before."""
+        from . import movewhy
+        try:
+            head = (self.pr_full(n) or {}).get('headRefOid')
+        except Exception:
+            return None
+        return movewhy.reason(self.repo, n, head=head) if head else None
 
     def do_sendback(self, a):
         """tangentswarm #210: the board owner bot sent the PR back from Ready (it comments
