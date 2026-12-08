@@ -426,3 +426,200 @@ def test_a_failed_escalation_is_retried_not_marked_done(worker, monkeypatch, wt_
     out = r.run(120)
     assert len(r.wakes) == 1 and ('woke swarmbot' in out[0] or 'swarmbot told' in out[0])
     assert r.run(180) == [] and len(r.wakes) == 1 and len(r.told) == (1 if wt_extra else 0)
+
+
+# -- tangentswarm #180: one combined incident per pass, each finding filed once -------------
+
+class Multi:
+    """A PaneWatch over three menu panes, with a fake incident filer."""
+
+    def __init__(self, worker, results=None, ids=('%1', '%2', '%3'), st=None):
+        self.ids, self.wakes, self.incidents = list(ids), [], []
+        self.results = list(results or [])  # the incident hook's answers in order; then a URL
+
+        def incident(key, title, what, **kw):
+            self.incidents.append((key, title, what, kw.get('fix')))
+            got = self.results.pop(0) if self.results else f'https://github.com/o/r/issues/{len(self.incidents)}'
+            if isinstance(got, BaseException):
+                raise got
+            return got
+        self.w = PW.PaneWatch(
+            sh=lambda argv, timeout=30: None,
+            panes=lambda: [dict(id=i, widx=i[1:], window=f'mn-{i[1:]}-feat', command='claude', path=worker['top'],
+                                pane_pid='100') for i in self.ids],
+            cap=lambda pid: (MENU.replace('rm -rf build', f'rm -rf build{pid}'), True),
+            facts=lambda path: dict(worker), is_claude=lambda p: True, reported=lambda n: False,
+            tell=lambda p, t: None, transcript=lambda wt: None, route=lambda *a: 'routed',
+            wake=lambda why, key, pr=None, detail=None: self.wakes.append(key), incident=incident,
+            st=st or alerts.state(), shell_root=lambda pid: True, spawn=sync)
+
+    def run(self, now):
+        return self.w.once({}, now)
+
+
+def test_several_stuck_panes_in_one_pass_file_one_incident(worker):
+    """Methodology #148-#152: five incidents of one pass. Now one, with every finding."""
+    m = Multi(worker)
+    m.run(0)
+    m.run(60)
+    assert len(m.wakes) == 3 and len(m.incidents) == 1
+    key, title, what, fix = m.incidents[0]
+    assert key.startswith('panewatch:') and title.startswith('pane watcher: 3 findings: menu in mn-1-feat')
+    assert all(f'menu in mn-{i}-feat' in what for i in '123') and 'build%3' in what
+    assert fix == 'Each finding above says what the pane watcher did.'
+
+
+def test_the_next_pass_never_files_the_same_findings_again(worker):
+    m = Multi(worker)
+    m.run(0)
+    m.run(60)
+    m.run(120)
+    m.run(180)
+    assert len(m.incidents) == 1
+    m2 = Multi(worker)  # a restarted watcher (or swarm-watch --once) reads the same state
+    m2.run(240)
+    m2.run(300)
+    assert m2.incidents == []
+
+
+def test_a_new_finding_in_a_later_pass_is_its_own_incident_with_only_itself(worker):
+    m = Multi(worker, ids=('%1', '%2'))
+    m.run(0)
+    m.run(60)
+    m.ids.append('%3')
+    m.run(120)
+    m.run(180)
+    assert len(m.incidents) == 2 and 'build%3' in m.incidents[1][2] and 'build%1' not in m.incidents[1][2]
+    assert m.incidents[1][1] == 'menu in mn-3-feat'
+
+
+@pytest.mark.parametrize('fail', ['capped', 'failed: gh: HTTP 502', 'limited: until 3:00 PM ET',
+                                  RuntimeError('boom')])
+def test_a_failed_incident_records_no_finding_and_is_retried_with_the_same_key(worker, fail):
+    """Class 3: a finding counts as filed only after its incident was filed. The retry keeps the
+    incident key, so alerts.incident reuses an issue it opened (tangentswarm #333)."""
+    m = Multi(worker, results=[fail], ids=('%1', '%2'))
+    m.run(0)
+    out = m.run(60)
+    assert len(m.incidents) == 1 and 'pane watcher incident not filed' in out[-1]
+    assert not m.w.filed('menu:%1:' + PW.screen_hash(MENU.replace('rm -rf build', 'rm -rf build%1')))
+    m.ids.append('%3')  # a new finding while the retry waits: not mixed into the tried incident
+    m.run(60 + PW.INCIDENT_RETRY - 1)
+    assert len(m.incidents) == 1  # waits for the retry time
+    m.run(60 + PW.INCIDENT_RETRY)
+    assert len(m.incidents) == 2 and m.incidents[1][0] == m.incidents[0][0]
+    assert m.incidents[1][2] == m.incidents[0][2] and 'build%3' not in m.incidents[1][2]
+    m.run(120 + PW.INCIDENT_RETRY)
+    assert len(m.incidents) == 3 and m.incidents[2][1] == 'menu in mn-3-feat'
+    m.run(180 + PW.INCIDENT_RETRY)
+    assert len(m.incidents) == 3
+
+
+def test_a_finding_filed_by_another_watcher_meanwhile_is_left_out(worker):
+    """Class 1 and 5: the queue is checked against the state file right before the filing. A
+    second watcher process that filed the same finding after this one queued it wins."""
+    m = Multi(worker, results=['failed: x'], ids=('%1',))
+    m.run(0)
+    m.run(60)  # queued as a tried incident
+    other = Multi(worker, ids=('%2',))
+    k1 = 'menu:%1:' + PW.screen_hash(MENU.replace('rm -rf build', 'rm -rf build%1'))
+    other.w.st.mark('watch-incident:' + k1)  # the other process filed %1
+    with PW.queue_locked() as d:  # and the tried batch was dropped there
+        d['tried'] = None
+        d['queued'] = [{'key': k1, 'title': 't', 'what': 'w', 'fix': None, 'at': 0}]
+        PW.save_queue(d)
+    m.ids = []
+    m.run(60 + PW.INCIDENT_RETRY)
+    assert len(m.incidents) == 1  # nothing new to file: %1 was filed by the other watcher
+
+
+def test_the_same_finding_twice_in_one_pass_is_listed_once(worker):
+    m = Multi(worker, ids=('%1',))
+    m.w.finding('k', 'a title', 'what')
+    m.w.finding('k', 'a title', 'what')
+    m.run(0)
+    assert len(m.incidents) == 1 and m.incidents[0][1] == 'a title'
+
+
+def test_a_dry_pass_files_no_incident(worker):
+    m = Multi(worker)
+    m.w.dry = True
+    m.run(0)
+    m.run(60)
+    assert m.incidents == [] and m.wakes == []
+
+
+def test_a_tried_incident_whose_findings_another_watcher_filed_is_dropped(worker):
+    """Class 1: the tried batch is checked against the state file right before the retry."""
+    m = Multi(worker, results=['failed: x'], ids=('%1',))
+    m.run(0)
+    m.run(60)
+    k1 = 'menu:%1:' + PW.screen_hash(MENU.replace('rm -rf build', 'rm -rf build%1'))
+    alerts.state().mark('watch-incident:' + k1)  # another process filed it
+    m.run(60 + PW.INCIDENT_RETRY)
+    assert len(m.incidents) == 1
+    with PW.queue_locked() as d:
+        assert d.get('tried') is None and d['queued'] == []
+
+
+class Crash(BaseException):
+    """The watcher process stops (a kill, a restart) in the middle of a call."""
+
+
+def test_a_watcher_that_stops_during_the_filing_retries_the_same_batch_and_key(worker):
+    """Codex on PR #344: the batch and its incident key are saved before the filing. A watcher
+    stopped after the issue was opened retries the same batch with the same key, so
+    alerts.incident reuses the issue, and no finding of the batch is lost."""
+    m = Multi(worker, ids=('%1',))
+    m.run(0)
+    m.w.finding('old', 'an older finding', 'w', now=0)  # queued by an earlier pass
+    m.results = [Crash()]
+    with pytest.raises(Crash):
+        m.run(60)
+    key, _, what, _ = m.incidents[0]
+    assert 'build%1' in what and 'an older finding' in what
+    m2 = Multi(worker, ids=('%1', '%2'))  # the restarted watcher; a new pane finding meanwhile
+    m2.run(120)
+    m2.run(180)
+    assert m2.incidents[0][0] == key and m2.incidents[0][2] == what  # the same key: the issue is reused
+    assert 'build%2' in m2.incidents[1][2] and 'build%1' not in m2.incidents[1][2]
+
+
+def test_a_finding_is_on_disk_before_the_action_is_marked(worker, monkeypatch):
+    """Codex on PR #344: the action's own key is marked, so it never runs again. A finding
+    kept only in memory was lost when the watcher stopped before the end of the pass."""
+    m = Multi(worker, ids=('%1',))
+    real = m.w.mark
+
+    def mark(key):
+        if key.startswith('watch-diagnose:'):
+            raise Crash()
+        real(key)
+    m.w.mark = mark
+    m.run(0)
+    with pytest.raises(Crash):
+        m.run(60)
+    assert m.incidents == []
+    with PW.queue_locked() as d:
+        assert [f['title'] for f in d['queued']] == ['menu in mn-1-feat']
+    m2 = Multi(worker, ids=())
+    m2.run(120)
+    assert len(m2.incidents) == 1 and 'build%1' in m2.incidents[0][2]
+
+
+def test_every_finding_of_an_incident_fits_in_its_body_and_the_rest_wait(worker):
+    """Codex on PR #344: a body cut at its limit dropped findings that were still marked filed.
+    An incident takes at most INCIDENT_MAX_FINDINGS, each with its key in the body."""
+    m = Multi(worker, ids=())
+    n = PW.INCIDENT_MAX_FINDINGS * 2 + 5
+    for i in range(n):
+        m.w.finding(f'k{i}', f'menu in w{i}', 'x' * 3200, fix='woke swarmbot', now=i)
+    for t in (0, 60, 120, 180):
+        m.run(t)
+    assert len(m.incidents) == 3
+    keys = []
+    for _, _, what, _ in m.incidents:
+        assert len(what) <= PW.INCIDENT_BODY_MAX
+        keys += [k for k in (f'k{i}' for i in range(n)) if f'Finding key `{k}`.' in what]
+    assert sorted(keys) == sorted(f'k{i}' for i in range(n))
+    assert all(m.w.filed(f'k{i}') for i in range(n))
