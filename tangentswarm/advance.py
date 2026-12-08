@@ -414,6 +414,26 @@ def plain_linux_why(why):
     return text + (m.group(2) or '')
 
 
+MISSING_LINUX = re.compile(r'CI PR merged: missing Linux [a-z/]+ checks on this exact head$')
+
+
+def linux_left_to_place(why):
+    """tangentswarm #412 (platform #758): True when hr-gate row 5 fails only because no real
+    Linux mna or rs run is on the head: every Linux job it names was skipped (no `run-ci`
+    label, #203), or there is no Linux check at all. The Staging place runs those tests on
+    the exact head (its step 1) and runs row 5 again at its gate (step 4), so the MinBot
+    check in Auto Review does not wait for them. A red, cancelled or running Linux job, or
+    other GitHub failures, still fail the row."""
+    why = why or ''
+    if why.startswith(NO_LINUX) or MISSING_LINUX.match(why):
+        return True
+    m = re.match(r'Linux GitHub (.*?)(; other GitHub failures: .*)?$', why)
+    if not m or m.group(2):
+        return False
+    jobs = [j.rsplit('=', 1) for j in m.group(1).split(', ')]
+    return all(len(j) == 2 and j[1].lower() == 'skipped' for j in jobs)
+
+
 def row_text(name, why):
     """One failed hr-gate row for the Auto Review note: 'name: why'. Row 5 is in plain words
     (plain_linux_why) and named "5 Linux CI", since "CI green" on a failed row reads as a pass."""
@@ -693,7 +713,7 @@ class Advance:
             # threads from older heads are addressed. Resolve them BEFORE hr-gate row 3 counts
             # them, or the check fails on them for ever (platform #665).
             gone = self.resolve_addressed(n, d)
-            why = self.full_check(n)
+            why = self.full_check(n, place=True)
             if why:
                 skipped.append(f"#{n} {why}")
                 self.note_failed(n, d, resolved=gone)
@@ -873,12 +893,23 @@ class Advance:
         self.out(f"NEEDS_REWORK #{n} {why}: Auto Review -> In Progress, draft")
         return f"{why}: sent back to rework"
 
-    def full_check(self, n):
-        """None if hr-gate conditions 1, 2, 3 and 5 pass on the head, else the failed rows."""
+    def full_check(self, n, place=False):
+        """None if hr-gate conditions 1, 2, 3 and 5 pass on the head, else the failed rows.
+        place: the PR is in Auto Review and a pass makes it wait for the Staging place, which
+        runs the Linux tests itself. Then a row 5 that fails only for skipped or absent Linux
+        runs (linux_left_to_place) does not count (tangentswarm #412). A Ready PR has been
+        through the place, so there row 5 counts in full."""
         full = self.g['fetch'](n, refresh=True)
         with self.g['ScratchRepo']() as scratch:
             rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](), scratch=scratch)
-        bad = [row_text(name, why) for name, ok, why in rows if name.startswith(MINBOT_ROWS) and not ok]
+        bad = []
+        for name, ok, why in rows:
+            if not name.startswith(MINBOT_ROWS) or ok:
+                continue
+            if place and name.startswith(LINUX_ROW) and linux_left_to_place(why):
+                self.out(f"#{n} 5 Linux CI: {plain_linux_why(why)[:120]}; the Staging place runs them")
+                continue
+            bad.append(row_text(name, why))
         return '; '.join(bad) if bad else None
 
     def resolve_addressed(self, n, d):
