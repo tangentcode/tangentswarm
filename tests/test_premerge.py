@@ -7,6 +7,8 @@ import pytest
 
 from tangentswarm import board, flow, slots
 
+from premergeworld import Scratch, run  # noqa: F401 (other test modules import run from here)
+
 RD, ST, HR, IP = board.READY, board.STAGING, board.HUMAN_REVIEW, board.IN_PROGRESS
 
 
@@ -33,49 +35,6 @@ def test_the_active_ticket_and_the_label_regex_count_as_fast_track():
 
 
 # --- a real repo: main, a Human Review head, and Ready heads ----------------------
-
-class Scratch:
-    def __init__(self, path):
-        self.dir, self.main = str(path), None
-
-    def ensure_main(self):
-        return self.main
-
-    def ensure(self, *a):
-        pass
-
-
-def run(cwd, *a):
-    return subprocess.run(['git', *a], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
-
-
-@pytest.fixture
-def world(tmp_path):
-    w = tmp_path / 'w'
-    w.mkdir()
-    run(w, 'init', '-q', '-b', 'main')
-    run(w, 'config', 'user.email', 't@example.com')
-    run(w, 'config', 'user.name', 't')
-    (w / 'a.txt').write_text('1\n')
-    run(w, 'add', '.')
-    run(w, 'commit', '-qm', 'base')
-    main = run(w, 'rev-parse', 'HEAD')
-
-    def branch(name, path, text, base=main):
-        run(w, 'checkout', '-q', '-b', name, base)
-        (w / path).write_text(text)
-        run(w, 'add', '.')
-        run(w, 'commit', '-qm', name)
-        return run(w, 'rev-parse', 'HEAD')
-    h = dict(main=main, hr1=branch('hr1', 'b.txt', 'hr1\n'), c=branch('c', 'b.txt', 'C\n'),
-             z=branch('z', 'z.txt', 'z\n'), st2=branch('st2', 's.txt', 's\n'))
-    origin = tmp_path / 'origin.git'
-    run(tmp_path, 'init', '-q', '--bare', str(origin))
-    run(w, 'push', '-q', str(origin), f"{h['hr1']}:refs/heads/work", f"{main}:refs/heads/main")
-    s = Scratch(w / '.git')
-    s.main = main
-    return w, s, h, origin
-
 
 def card(n, col, head, labels=()):
     return dict(number=n, state='OPEN', draft=False, branch=f'b{n}', head=head, title='t', col=col, item=f'I{n}',
@@ -114,32 +73,32 @@ def resolve_on(w, origin, vn, head):
 
 def test_a_conflicting_next_pr_blocks_the_pull_until_its_worker_resolves_the_vn(world):
     """Strict order: #7 conflicts with future main (main + #1 in Human Review), so #9 behind it
-    is not pulled. #7's worker gets ONE relay to resolve it on b7-v1 (= future main), never on
-    b7. Once the worker pushes b7-v1 with the head merged in, #7 is merge-ready and both go."""
+    is not pulled. #7's worker gets ONE relay to resolve it on b7-premerge (= future main), never on
+    b7. Once the worker pushes b7-premerge with the head merged in, #7 is merge-ready and both go."""
     w, s, h, origin = world
     f, sent = make(world)
     p7, p9 = card(7, RD, h['c']), card(9, RD, h['z'])
     cols = {HR: [card(1, HR, h['hr1'], ['merge-ready'])], RD: [p7, p9]}
     assert f.pull_batch({}, cols, s, room=2) == []
     assert any(n == '#7 is next in the pick order and is not merge-ready: nothing behind it is pulled' for n in f.notes)
-    fm = remote(s, origin, 'b7-v1')
+    fm = remote(s, origin, 'b7-premerge')
     assert fm and remote(s, origin, 'b7') is None  # the PR's own branch is never touched
     assert subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', h['hr1'], fm]).returncode == 0
     assert len(sent) == 1 and sent[0][0] == 7 and sent[0][2] is True
-    assert 'b7-v1 ONLY' in sent[0][1] and 'Never merge main, work or staging into b7' in sent[0][1]
+    assert 'b7-premerge ONLY' in sent[0][1] and 'Never merge main, work or staging into b7' in sent[0][1]
     assert (7, 'add', ['pre-merging']) in flow.LABELS_WRITTEN
     assert p7['own_labels'] == ['pre-merging']
     # the next cascade at the same head and future main: no second relay
     f.premerge(cols, s)
     assert len(sent) == 1
-    # the worker resolves it on b7-v1
-    tip = resolve_on(w, origin, 'b7-v1', h['c'])
+    # the worker resolves it on b7-premerge
+    tip = resolve_on(w, origin, 'b7-premerge', h['c'])
     f.premerge(cols, s)
     assert (7, 'add', ['merge-ready']) in flow.LABELS_WRITTEN and (7, 'remove', ['pre-merging']) in flow.LABELS_WRITTEN
     batch = f.pull_batch({}, cols, s, room=2)
     assert [p['number'] for p in batch] == [7, 9]
     assert flow.load_pulls()[0]['tip'] == tip
-    assert remote(s, origin, 'b9-v1')  # #9 was pre-merged mechanically, no worker
+    assert remote(s, origin, 'b9-premerge')  # #9 was pre-merged mechanically, no worker
     assert len(sent) == 1
 
 
@@ -151,18 +110,18 @@ def test_a_clean_pr_is_pre_merged_mechanically_and_kept_when_future_main_changes
     p9 = card(9, RD, h['z'], ['pre-merging'])
     cols = {HR: [card(1, HR, h['hr1'])], RD: [p9]}
     tips = f.premerge(cols, s)
-    v1 = remote(s, origin, 'b9-v1')
+    v1 = remote(s, origin, 'b9-premerge')
     assert tips == {9: v1} and sent == []
     assert (9, 'add', ['merge-ready']) in flow.LABELS_WRITTEN and (9, 'remove', ['pre-merging']) in flow.LABELS_WRITTEN
     assert (1, 'add', ['merge-ready']) in flow.LABELS_WRITTEN  # Human Review must carry merge-ready
     f.premerge(cols, s)
-    assert remote(s, origin, 'b9-v2') is None  # same future main: no rebuild
+    assert remote(s, origin, 'b9-premerge') == v1  # same future main: no rebuild
     cols[ST] = [card(2, ST, h['st2'], ['merge-ready'])]  # the queue changed: future main changed
     f2, _ = make(world)
     tips = f2.premerge(cols, s)
-    assert tips == {9: v1} and remote(s, origin, 'b9-v2') is None  # v1 still merges: kept
-    assert flow.load_premerge()['9']['vbranch'] == 'b9-v1'
-    assert any(d.startswith('did: #9 keeps b9-v1') for d in f2.did)
+    assert tips == {9: v1} and remote(s, origin, 'b9-premerge') == v1  # v1 still merges: kept
+    assert flow.load_premerge()['9']['vbranch'] == 'b9-premerge'
+    assert any(d.startswith('did: #9 keeps b9-premerge') for d in f2.did)
     f3, _ = make(world)
     f3.premerge(cols, s)
     assert not any('keeps' in d for d in f3.did)  # checked once per future main
@@ -179,17 +138,17 @@ def test_the_step_pull_of_a_kept_vn_puts_future_main_and_the_tip_in_work(world):
     w, s, h, origin = world
     f, _ = make(world)
     f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(9, RD, h['z'])]}, s)
-    v1 = remote(s, origin, 'b9-v1')
+    v1 = remote(s, origin, 'b9-premerge')
     f2, _ = make(world)
     f2.fail = lambda *a, **k: pytest.fail('no relay')
     cols = {HR: [card(1, HR, h['hr1'])], ST: [card(2, ST, h['st2'])], RD: [card(9, RD, h['z'])]}
     assert f2.pull({}, cols, s, limit=5)['number'] == 9
-    assert flow.load_pulls()[0]['tip'] == v1 and remote(s, origin, 'b9-v2') is None
+    assert flow.load_pulls()[0]['tip'] == v1 and remote(s, origin, 'b9-premerge') == v1
     work = remote(s, origin, 'work')
     assert [run(w, 'show', f'{work}:{x}') for x in ('b.txt', 's.txt', 'z.txt')] == ['hr1', 's', 'z']
 
 
-def test_a_vn_built_on_a_pr_that_left_the_queue_is_rebuilt_as_v2(world):
+def test_a_preview_built_on_a_pr_that_left_the_queue_is_rebuilt_on_the_same_branch(world):
     """The -vN carries #1 (Human Review); #1 is sent back, so the tip is not kept: a new -vN
     on the new future main, without #1."""
     w, s, h, origin = world
@@ -198,7 +157,7 @@ def test_a_vn_built_on_a_pr_that_left_the_queue_is_rebuilt_as_v2(world):
     v1 = f.premerge(cols, s)[9]
     f2, _ = make(world)
     tips = f2.premerge({ST: [card(2, ST, h['st2'])], RD: [card(9, RD, h['z'])]}, s)
-    v2 = remote(s, origin, 'b9-v2')
+    v2 = remote(s, origin, 'b9-premerge')  # tangentswarm #172: the same branch, rebuilt
     assert v2 and tips == {9: v2} and v2 != v1
     assert subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', h['hr1'], v2]).returncode != 0
     assert subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', h['st2'], v2]).returncode == 0
@@ -214,7 +173,7 @@ def test_unchanged_pr_head_pairs_across_two_passes_build_no_new_vn(world):
     cols2 = {HR: [card(1, HR, h['hr1'])], ST: [card(2, ST, h['st2'])], RD: [card(9, RD, h['z'])]}
     f2, _ = make(world)
     assert f2.premerge(cols2, s) == {9: v1}
-    assert remote(s, origin, 'b9-v2') is None and not any('pre-merged onto' in d for d in f2.did)
+    assert remote(s, origin, 'b9-premerge') == v1 and not any('pre-merged onto' in d for d in f2.did)
 
 
 def test_a_pulled_fast_track_pr_keeps_its_future_main_place_until_staging(world):
@@ -248,7 +207,7 @@ def test_a_pulled_fast_track_pr_keeps_its_future_main_place_until_staging(world)
     flow.save_pulls([])
     f, _ = make(world)
     cols3 = {HR: cols[HR], ST: [card(2, ST, h['st2']), card(15, ST, ft, ['fast-track'])], RD: [card(9, RD, h['z'])]}
-    assert f.premerge(cols3, s) == {9: v1} and remote(s, origin, 'b9-v2') is None
+    assert f.premerge(cols3, s) == {9: v1} and remote(s, origin, 'b9-premerge') == v1
     assert not any('#9' in d for d in f.did if 'label' not in d)
 
 
@@ -266,11 +225,11 @@ def test_a_pre_merge_after_a_pull_in_the_same_pass_uses_the_queue_with_the_pull(
     assert [p['number'] for p in f.pull_batch({}, cols, s, room=1)] == [9]
     tips = f.premerge(cols, s)
     assert list(tips) == [11]
-    v11 = remote(s, origin, 'b11-v1')
+    v11 = remote(s, origin, 'b11-premerge')
     assert tips[11] == v11
     assert subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', h['z'], v11]).returncode == 0
     f2, _ = make(world)
-    assert f2.premerge(cols, s) == {11: v11} and remote(s, origin, 'b11-v2') is None
+    assert f2.premerge(cols, s) == {11: v11} and remote(s, origin, 'b11-premerge') == v11
     assert not any('keeps' in d or 'pre-merged onto' in d for d in f2.did)
 
 
@@ -291,7 +250,7 @@ def test_only_the_top_ready_prs_are_pre_merged(world, monkeypatch):
     f, _ = make(world)
     cols = {RD: [card(9, RD, h['z']), card(8, RD, h['st2'])]}
     assert list(f.premerge(cols, s)) == [8]
-    assert remote(s, origin, 'b9-v1') is None
+    assert remote(s, origin, 'b9-premerge') is None
 
 
 def test_a_pr_sent_back_loses_the_pre_merge_labels(world):
@@ -307,12 +266,13 @@ def test_no_worker_gives_needs_worker_and_the_next_pass_tries_again(world):
     cols = {HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}
     f.premerge(cols, s)
     assert len(sent) == 1
-    assert any(n.startswith('NEEDS_WORKER #7: its pre-merge on b7-v1 conflicts; no worker took the relay')
+    assert any(n.startswith('NEEDS_WORKER #7: its pre-merge on b7-premerge conflicts; no worker took the relay')
                for n in f.notes)
     assert flow.load_premerge()['7']['relayed'] == ''
+    seed = flow.load_premerge()['7']['seed']
     f.premerge(cols, s)
-    assert len(sent) == 2 and flow.load_premerge()['7']['relayed'] == 'b7-v1'
-    assert remote(s, origin, 'b7-v2') is None  # the same -vN: nothing changed
+    assert len(sent) == 2 and flow.load_premerge()['7']['relayed'].startswith('b7-premerge#')
+    assert remote(s, origin, 'b7-premerge') == seed  # the same build: nothing changed
 
 
 def test_a_dry_run_pushes_nothing_and_writes_no_label(world):
@@ -320,7 +280,7 @@ def test_a_dry_run_pushes_nothing_and_writes_no_label(world):
     f, sent = make(world, dry=True)
     cols = {HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c']), card(9, RD, h['z'])]}
     f.premerge(cols, s)
-    assert remote(s, origin, 'b7-v1') is None and remote(s, origin, 'b9-v1') is None
+    assert remote(s, origin, 'b7-premerge') is None and remote(s, origin, 'b9-premerge') is None
     assert flow.LABELS_WRITTEN == [] and sent == [] and flow.load_premerge() == {}
     assert any('would add label pre-merging' in d for d in f.did)
 
@@ -401,20 +361,20 @@ def test_a_merge_to_main_removes_the_pre_merge_labels_and_record():
 
 
 def test_future_main_takes_a_queued_pr_as_its_resolved_vn_tip(world):
-    """#7 was resolved on b7-v1 and pulled into Staging: future main for the next Ready PR
+    """#7 was resolved on b7-premerge and pulled into Staging: future main for the next Ready PR
     is built from that tip, not from #7's raw head (which conflicts with #1)."""
     w, s, h, origin = world
     f, _ = make(world)
     cols = {HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}
     f.premerge(cols, s)
-    tip = resolve_on(w, origin, 'b7-v1', h['c'])
+    tip = resolve_on(w, origin, 'b7-premerge', h['c'])
     f.premerge(cols, s)
     assert flow.load_premerge()['7']['tip'] == tip
     cols = {HR: [card(1, HR, h['hr1'])], ST: [card(7, ST, h['c'])], RD: [card(9, RD, h['z'])]}
     f2, _ = make(world)
     key, fm, why = f2.future_main(s, cols)
     assert why is None and subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', tip, fm]).returncode == 0
-    assert f2.premerge(cols, s)[9] == remote(s, origin, 'b9-v1')
+    assert f2.premerge(cols, s)[9] == remote(s, origin, 'b9-premerge')
 
 
 # --- Codex on PR #66 -------------------------------------------------------------
@@ -426,13 +386,13 @@ def test_a_head_missing_from_the_scratch_repo_is_not_a_conflict(world):
     f, sent = make(world)
     cols = {HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, '1' * 40)]}
     assert f.premerge(cols, s) == {7: None}
-    assert remote(s, origin, 'b7-v1') is None and sent == [] and flow.LABELS_WRITTEN == [(1, 'add', ['merge-ready'])]
+    assert remote(s, origin, 'b7-premerge') is None and sent == [] and flow.LABELS_WRITTEN == [(1, 'add', ['merge-ready'])]
     assert any(n.startswith('#7: head 11111111 is not in the scratch repo') for n in f.notes)
     key, fm, why = f.future_main(s, {HR: [card(1, HR, '2' * 40)]})
     assert fm is None and 'is not in the scratch repo' in why
 
 
-def test_a_ready_record_whose_tip_is_gone_is_rebuilt_as_the_next_vn(world):
+def test_a_ready_record_whose_tip_is_gone_is_rebuilt_on_its_preview_branch(world):
     w, s, h, origin = world
     f, _ = make(world)
     cols = {HR: [card(1, HR, h['hr1'])], RD: [card(9, RD, h['z'])]}
@@ -441,7 +401,7 @@ def test_a_ready_record_whose_tip_is_gone_is_rebuilt_as_the_next_vn(world):
     recs['9']['tip'] = '3' * 40  # its tip cannot be fetched any more
     flow.save_premerge(recs)
     tips = f.premerge(cols, s)
-    assert tips == {9: remote(s, origin, 'b9-v2')} and flow.load_premerge()['9']['vbranch'] == 'b9-v2'
+    assert tips == {9: remote(s, origin, 'b9-premerge')} and flow.load_premerge()['9']['vbranch'] == 'b9-premerge'
 
 
 def test_a_tip_that_conflicts_only_with_stale_work_gives_work_the_future_main_tree(world):
@@ -460,7 +420,7 @@ def test_a_tip_that_conflicts_only_with_stale_work_gives_work_the_future_main_tr
     batch = f.pull_batch({}, cols, s, room=2)
     assert [p['number'] for p in batch] == [9, 11] and sent == []
     new = remote(s, origin, 'work')
-    v9 = remote(s, origin, 'b9-v1')
+    v9 = remote(s, origin, 'b9-premerge')
     assert subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', old, new]).returncode == 0
     assert run(w, 'show', f'{new}:z.txt') == 'z' and run(w, 'show', f'{new}:s.txt') == 's'
     assert run(w, 'show', f'{new}:z.txt') == 'z'  # the sent-back PR's stale z.txt is gone
@@ -550,13 +510,13 @@ def test_a_worker_tip_with_conflict_markers_is_never_merge_ready_or_pushed_to_wo
     p7 = card(7, RD, h['c'])
     cols = {HR: [card(1, HR, h['hr1'])], RD: [p7]}
     f.premerge(cols, s)
-    run(w, 'fetch', '-q', str(origin), '+refs/heads/b7-v1:refs/heads/b7-v1')
-    run(w, 'checkout', '-q', 'b7-v1')
+    run(w, 'fetch', '-q', str(origin), '+refs/heads/b7-premerge:refs/heads/b7-premerge')
+    run(w, 'checkout', '-q', 'b7-premerge')
     subprocess.run(['git', 'merge', '-q', '--no-edit', h['c']], cwd=w, capture_output=True)
     run(w, 'add', '.')
     run(w, 'commit', '-qm', 'merge with the markers left in')
     bad = run(w, 'rev-parse', 'HEAD')
-    run(w, 'push', '-q', str(origin), 'b7-v1:refs/heads/b7-v1')
+    run(w, 'push', '-q', str(origin), 'b7-premerge:refs/heads/b7-premerge')
     assert f.premerge(cols, s) == {7: None}
     assert len(sent) == 2 and 'still has conflict markers' in sent[1][1]
     f.premerge(cols, s)
@@ -565,7 +525,7 @@ def test_a_worker_tip_with_conflict_markers_is_never_merge_ready_or_pushed_to_wo
     (w / 'b.txt').write_text('hr1\nC\n')
     run(w, 'add', '.')
     run(w, 'commit', '-qm', 'resolved')
-    run(w, 'push', '-q', str(origin), 'b7-v1:refs/heads/b7-v1')
+    run(w, 'push', '-q', str(origin), 'b7-premerge:refs/heads/b7-premerge')
     f.premerge(cols, s)  # the next cascade pass
     assert [p['number'] for p in f.pull_batch({}, cols, s, room=1)] == [7]
     assert run(w, 'show', f"{remote(s, origin, 'work')}:b.txt") == 'hr1\nC'
@@ -575,7 +535,7 @@ def test_a_worker_tip_with_conflict_markers_is_never_merge_ready_or_pushed_to_wo
     flow.save_premerge(recs)
     flow.save_pulls([])  # #7 is back in Ready, not in flight
     f2, _ = make(world)
-    good = remote(s, origin, 'b7-v1')
+    good = remote(s, origin, 'b7-premerge')
     assert f2.premerge(cols, s) == {7: good} and good != bad  # the bad cached tip is skipped
     assert f2.work_commit(s, h['hr1'], bad, [bad], 'm') is None
     assert any('work NOT pushed' in n and 'conflict marker' in n for n in f2.notes)
@@ -597,7 +557,7 @@ def no_probe(f):
 
 
 def test_a_merge_of_the_pr_ahead_keeps_the_top_pre_merge_with_no_probe_and_no_write(world):
-    """#1 (Human Review) merges into main as its head. #9's b9-v1 was built on main + #1, so
+    """#1 (Human Review) merges into main as its head. #9's b9-premerge was built on main + #1, so
     nothing changed for it: no probe merge, no new -vN, no record write, no did line."""
     w, s, h, origin = world
     f, _ = make(world)
@@ -607,7 +567,7 @@ def test_a_merge_of_the_pr_ahead_keeps_the_top_pre_merge_with_no_probe_and_no_wr
     f2 = no_probe(make(world)[0])
     mr = ['merge-ready']
     assert f2.premerge({ST: [card(2, ST, h['st2'], mr)], RD: [card(9, RD, h['z'], mr)]}, s) == {9: v1}
-    assert flow.load_premerge()['9'] == rec and remote(s, origin, 'b9-v2') is None
+    assert flow.load_premerge()['9'] == rec and remote(s, origin, 'b9-premerge') == v1
     assert f2.did == [] and f2.notes == []  # no label, branch or record change
 
 

@@ -10,7 +10,10 @@ while nothing launched. Now the cascade launches the issues it names, through th
      (pushed; an existing branch is reused)
   2. a draft PR (base main, body prbody.template(N): "Fixes #N" and the empty PR body
      template, tangentswarm #167), put on Project 4 in In Progress; an open PR
-     for the branch is reused
+     for the branch is reused. tangentswarm #164: an issue body with a line "Builds on #X",
+     where #X is an open PR of the repo, gets its branch from origin/<X's branch> and a
+     draft PR that targets that branch, with "Builds on #X" and a compare link in its body
+     (stacked.py), so the PR shows only its own commits and files
   3. the issue's milestone is copied to the PR; the issue card moves Backlog -> Active
   4. the brief file (tangentswarm.brief) and its section in the PR body
   5. launches.launch: swarm-start-scoped (worktree, window <code>-<PR>-<branch>, the Stop
@@ -29,13 +32,16 @@ Each step is idempotent, so a failed launch can run again. The issue counts as n
 (slots.mark_named) only once its draft PR exists; until then it is "launching" (the picker
 skips it for LAUNCHING_TTL, so the next pass does not name it twice).
 """
+import contextlib
+import fcntl
 import json
+import os
 import time
 import re
 import subprocess
 from pathlib import Path
 
-from . import board, prbody, runners, workeragent
+from . import board, prbody, runners, stacked, workeragent
 from .runners import REPORT_RULE  # tangentswarm #53; it lives in runners (#190)
 
 REPO = 'tangentcode/platform'
@@ -66,11 +72,17 @@ def slug(title, n=None):
     return out or f"issue-{n}"
 
 
-def brief_text(n, title, branch, pr, runner=runners.LOCAL):
+def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
     """The brief of a worker. tangentswarm #190: a cloud agent gets this same text, with only
-    the runner lines of runners.SWAPS changed (runner='cloud')."""
-    from .gatechecks import SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    the runner lines of runners.SWAPS changed (runner='cloud'). on: (PR, branch) that the PR
+    builds on (tangentswarm #164), or None."""
+    from .gatechecks import AFTER_REPORT_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     BODY_RULE = prbody.RULE
+    base = on[1] if on else 'main'
+    cut = (f"cut from origin/{base}, the branch of PR #{on[0]}, which this PR builds on" if on
+           else "cut from origin/main")
+    stack = (f"This PR targets {base}, so it shows only its own commits; keep it there. When #{on[0]} "
+             "merges, GitHub moves its base to main; then merge origin/main. ") if on else ''
     return runners.for_runner((
         f"Task #{n}: {title}\n\n"
         f"Read the issue first, with its comments: gh issue view {n} --comments --repo {REPO}. "
@@ -81,8 +93,8 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL):
         "what the PR is for, the choice in plain English, the options with what each one changes, and your "
         "pick; never only 'see the issue'.\n\n"
         f"{REPORT_RULE.format(pr=pr)}\n\n"
-        f"Rules: you are in your own worktree on branch {branch}, cut from origin/main; draft PR #{pr} "
-        f"(base main, 'Fixes #{n}', with the PR body template) already exists and is in In Progress. Never "
+        f"Rules: you are in your own worktree on branch {branch}, {cut}; draft PR #{pr} "
+        f"(base {base}, 'Fixes #{n}', with the PR body template) already exists and is in In Progress. {stack}Never "
         f"post on GitHub: no gh comments or reviews, and no PR edits except the PR body text described "
         f"below; just commit and push to {branch}. Do not rebase and do not "
         "force-push. Keep comments sparse; every new code file starts with a 1-2 line file-purpose "
@@ -94,7 +106,39 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL):
         "When you are done, commit and push, then fill in the PR body: write text under each template "
         "heading, and keep the 'Fixes' line and the swarm brief section as they are. Reply with: what "
         f"changed, the tests you ran and their result. {BODY_RULE} {STATUS_RULE} Then call "
-        f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n"), runner, pr)
+        f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n\n"
+        f"{AFTER_REPORT_RULE}\n"), runner, pr)
+
+
+def names_task(text, n, branch):
+    """True when a brief file is the launcher brief of issue n of REPO on branch (tangentswarm
+    #158). Brief files are keyed by the bare PR number, so a file of another repo's PR, or of
+    another issue or branch, must not pass."""
+    first = (text or '').split('\n', 1)[0]
+    return (first.startswith(f"Task #{int(n)}:")
+            and f"--repo {REPO}." in text
+            and re.search(rf"\bon branch {re.escape(branch)},", text) is not None)
+
+
+def stale_path(path):
+    """<PR>.txt.stale-<YYYYmmdd-HHMMSS>, with -2, -3 ... when that name is taken."""
+    base = path.with_name(f"{path.name}.stale-{time.strftime('%Y%m%d-%H%M%S')}")
+    out, k = base, 1
+    while out.exists():
+        k += 1
+        out = base.with_name(f"{base.name}-{k}")
+    return out
+
+
+@contextlib.contextmanager
+def brief_lock(path):
+    """An flock on .<PR>.txt.lock next to the brief, for its read-move-write."""
+    with open(path.with_name(f".{path.name}.lock"), 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 class Launcher:
@@ -134,32 +178,56 @@ class Launcher:
                        '--jq', '.[0].body', check=False)
         return b if closes(body, n) else f"{b}-{n}"
 
-    def branch(self, n, branch):
-        """Push the scaffold branch (one empty "Start #N" commit on origin/main), unless it exists."""
+    def builds_on(self, n):
+        """(PR, branch) when issue n's body says "Builds on #X" and #X is an open PR of REPO,
+        else None (tangentswarm #164). Read right before the branch is made."""
+        x = stacked.builds_on(self.sh('gh', 'api', f'repos/{REPO}/issues/{int(n)}', '--jq', '.body', check=False),
+                              REPO)
+        if not x:
+            return None
+
+        def read(path):
+            out = self.sh('gh', 'api', path, check=False)
+            try:
+                return json.loads(out) if out.strip() else None
+            except ValueError:
+                return None
+        ref = stacked.parent_branch(read, REPO, x)
+        return (x, ref) if ref else None
+
+    def branch(self, n, branch, on=None):
+        """Push the scaffold branch (one empty "Start #N" commit on origin/main, or on the
+        branch of the PR it builds on: on = (PR, branch)), unless it exists."""
         have = self.git('ls-remote', 'origin', f'refs/heads/{branch}', check=False)
         if have.strip():
             return f"branch {branch} exists"
-        self.git('fetch', '-q', 'origin', 'main')
+        base = on[1] if on else 'main'
+        self.git('fetch', '-q', 'origin', base)
         if self.dry:
-            return f"would push branch {branch}: one empty 'Start #{n}' commit on origin/main"
-        sha = self.git('commit-tree', 'origin/main^{tree}', '-p', 'origin/main', '-m', f'Start #{n}')
+            return f"would push branch {branch}: one empty 'Start #{n}' commit on origin/{base}"
+        sha = self.git('commit-tree', f'origin/{base}^{{tree}}', '-p', f'origin/{base}', '-m', f'Start #{n}')
         self.git('push', '-q', 'origin', f'{sha}:refs/heads/{branch}')
-        return f"pushed branch {branch} ({sha[:8]}: Start #{n})"
+        return f"pushed branch {branch} ({sha[:8]}: Start #{n}" + (f", on {base} of #{on[0]})" if on else ")")
 
-    def draft_pr(self, n, title, branch):
-        """(PR number, note): the open PR of the branch, or a new draft PR with the template body."""
+    def draft_pr(self, n, title, branch, on=None):
+        """(PR number, note): the open PR of the branch, or a new draft PR with the template body.
+        on = (PR, branch): the new PR targets that branch and its body says so (tangentswarm #164)."""
         found = self.sh('gh', 'pr', 'list', '-R', REPO, '--head', branch, '--state', 'open',
                         '--json', 'number', '--jq', '.[0].number', check=False)
         if found.strip().isdigit():
             return int(found), f"draft PR #{found.strip()} exists"
         if self.dry:
             return 0, f"would open a draft PR: {title!r}, Fixes #{n}"
-        url = self.sh('gh', 'pr', 'create', '-R', REPO, '--draft', '--base', 'main', '--head', branch,
-                      '--title', title, '--body', prbody.template(n))
+        body = prbody.template(n)
+        if on:
+            body = body.replace(f'Fixes #{int(n)}\n', f'Fixes #{int(n)}\n\n' + stacked.body_note(REPO, on[0], on[1], branch)
+                                + '\n', 1)
+        url = self.sh('gh', 'pr', 'create', '-R', REPO, '--draft', '--base', on[1] if on else 'main', '--head', branch,
+                      '--title', title, '--body', body)
         m = re.search(r'/pull/(\d+)', url)
         if not m:
             raise RuntimeError(f"gh pr create gave no PR URL: {url[:200]}")
-        return int(m.group(1)), f"opened draft PR #{m.group(1)}"
+        return int(m.group(1)), f"opened draft PR #{m.group(1)}" + (f" on {on[1]} (builds on #{on[0]})" if on else '')
 
     def milestone(self, n, pr):
         """Copy the issue's milestone to the PR (REST; swarm-label-sync cannot write
@@ -172,6 +240,20 @@ class Launcher:
         self.sh('gh', 'api', '-X', 'PATCH', f'repos/{REPO}/issues/{pr}', '-F', f'milestone={ms.strip()}')
         return f"milestone {ms.strip()} set on PR #{pr}"
 
+    def fast_track(self, n, pr):
+        """Copy a fast-track label from issue n to its new PR (tangentswarm #155), whoever put
+        it on the issue. The issue's labels are read again here, just before the write. Adding
+        a label that is there already changes nothing, so a redo is safe."""
+        out = self.sh('gh', 'api', f'repos/{REPO}/issues/{n}', '--jq', '[.labels[].name]')
+        names = [x for x in (json.loads(out) if out.strip() else []) if board.is_fast_track([x])]
+        if not names:
+            return f"issue #{n} has no fast-track label"
+        if self.dry:
+            return f"would put {', '.join(names)} on PR #{pr}"
+        self.sh('gh', 'api', '-X', 'POST', f'repos/{REPO}/issues/{pr}/labels',
+                *[a for x in names for a in ('-f', f'labels[]={x}')])
+        return f"{', '.join(names)} put on PR #{pr}"
+
     def set_status(self, item, col):
         self.sh('gh', 'project', 'item-edit', '--id', item, '--project-id', self.g['project_id'](),
                 '--field-id', self.g['STATUS_FIELD'], '--single-select-option-id', board.OPTION[col])
@@ -180,7 +262,7 @@ class Launcher:
         """The PR card on Project 4 in In Progress; the issue card Backlog -> Active."""
         if self.dry:
             return f"would put PR #{pr} in In Progress and move issue #{n} Backlog -> Active"
-        item = json.loads(self.sh('gh', 'project', 'item-add', '4', '--owner', 'tangentcode', '--url',
+        item = json.loads(self.sh('gh', 'project', 'item-add', str(board.DEFAULT.number), '--owner', board.DEFAULT.owner, '--url',
                                   f'https://github.com/{REPO}/pull/{pr}', '--format', 'json'))['id']
         self.set_status(item, board.IN_PROGRESS)
         from . import boardcache
@@ -193,19 +275,38 @@ class Launcher:
         boardcache.invalidate()
         return note
 
-    def brief(self, n, title, branch, pr, cloud=False):
+    def brief(self, n, title, branch, pr, cloud=False, on=None):
+        """The brief file of this launch, and its section in the PR body. tangentswarm #158
+        (platform PR #601 got the brief of an older PR #601): a file that does not name this
+        issue, repo and branch is moved aside (<PR>.txt.stale-<time>) and a fresh one is
+        written; one for this task is kept. The body section is rewritten from the file when
+        it differs, so a retry after a failed body edit still fixes it."""
         from . import brief
         path = brief.brief_path(pr)
         if self.dry:
             return path, f"would write the {'cloud ' if cloud else ''}brief {path}"
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            path.write_text(brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL))
+        with brief_lock(path):  # read, move aside and write under one lock
+            try:
+                old = path.read_text()
+            except FileNotFoundError:
+                old = None
+            note = f"brief {path}"
+            if old is None or not names_task(old, n, branch):
+                if old is not None:
+                    stale = stale_path(path)
+                    os.replace(path, stale)
+                    note = f"brief {path} (moved a stale brief of another task to {stale.name})"
+                text = brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL,
+                                  on=on)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                tmp.write_text(text)
+                os.replace(tmp, path)
         try:
-            brief.write_brief(pr)
+            brief.write_brief(pr, replace=True)
         except Exception as e:  # the worker still has the file
-            return path, f"brief {path} (PR body section not written: {str(e)[:120]})"
-        return path, f"brief {path}"
+            return path, f"{note} (PR body section not written: {str(e)[:120]})"
+        return path, note
 
     def start(self, branch, pr, path, issue=None, cloud=False):
         """Start the worker. Done only when a claude process runs in its pane (MethBot
@@ -270,8 +371,9 @@ class Launcher:
         if cloud:  # tangentswarm #188: the worker of a cloud launch is a Cursor cloud agent
             agent = workeragent.CURSOR
         branch = self.pick_branch(n, title)
-        steps = [f"worker agent {agent}", self.branch(n, branch)]
-        pr, note = self.draft_pr(n, title, branch)
+        on = self.builds_on(n)  # tangentswarm #164
+        steps = [f"worker agent {agent}", self.branch(n, branch, on)]
+        pr, note = self.draft_pr(n, title, branch, on)
         steps.append(note)
         if not self.dry:
             # Codex on PR #26: from here the PR exists and the picker skips the issue, so the
@@ -282,19 +384,21 @@ class Launcher:
             with slots.update() as d:
                 d['unstarted'][str(pr)] = dict(branch=branch, issue=n, title=title, brief='', setup='pending',
                                                at=time.time(), queued=time.time(), agent=agent,
-                                               **({'cloud': True} if cloud else {}))
+                                               **({'cloud': True} if cloud else {}),
+                                               **({'on': list(on)} if on else {}))  # a setup retry needs it
             slots.launch_done(n)
-        path, notes = self.setup(n, title, branch, pr, cloud=cloud)
+        path, notes = self.setup(n, title, branch, pr, cloud=cloud, on=on)
         steps += notes
         steps.append(self.start(branch, pr, path, issue=n, cloud=cloud))
         return steps
 
-    def setup(self, n, title, branch, pr, cloud=False):
-        """Milestone, board cards and brief of a launched PR (each step is safe to redo).
-        Returns (brief path, notes) and marks the unstarted record's setup done."""
+    def setup(self, n, title, branch, pr, cloud=False, on=None):
+        """Milestone, fast-track label, board cards and brief of a launched PR (each step is safe to redo).
+        Returns (brief path, notes) and marks the unstarted record's setup done. on: (PR,
+        branch) that the PR builds on (tangentswarm #164), for the brief."""
         from . import slots
-        notes = [self.milestone(n, pr), self.board(n, pr)]
-        path, note = self.brief(n, title, branch, pr, cloud=cloud)
+        notes = [self.milestone(n, pr), self.fast_track(n, pr), self.board(n, pr)]
+        path, note = self.brief(n, title, branch, pr, cloud=cloud, on=on)
         notes.append(note)
         if not self.dry:
             with slots.update() as d:
@@ -331,7 +435,8 @@ class Launcher:
                     raise RuntimeError(f"PR #{pr}: setup is not done and the record names no issue")
             else:
                 path, _ = self.setup(int(rec['issue']), rec.get('title') or f"Issue #{rec['issue']}",
-                                     rec['branch'], pr, cloud=cloud)
+                                     rec['branch'], pr, cloud=cloud,
+                                     on=tuple(rec['on']) if rec.get('on') else None)
         if not cloud and rec.get('branch'):  # after the setup (Codex on PR #253): board and brief first
             live = (self._live or launches.claude_live)(rec['branch'])
             if live:

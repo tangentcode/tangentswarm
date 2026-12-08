@@ -34,7 +34,7 @@ it retries every RETRY seconds) and:
   4. Only if Human Review is still short and a Staging head has NO gate pass: hr-gate
      --apply N for that head, still under the lock (a full gate, no merge, no push). It
      runs ONCE per leftover (PR, head), then again only after BACKSTOP seconds. The work
-     merge happens ONCE, at Staging entry: there is no pending-promote here and no -vN
+     merge happens ONCE, at Staging entry: there is no pending-promote here and no preview
      re-merge at promotion. A stacked PR, or one that conflicts with a Human Review PR,
      waits; when that PR merges, step 2 rechecks it against main. 
   5. With SWARM_PROMOTE_PULL=1 (off by default): the swarm-flow pull and its advance,
@@ -48,6 +48,10 @@ it retries every RETRY seconds) and:
   after the move. Every second the daemon also reads the staging .deploy-sha files
   (deploy_watch): a change with pulls in flight queues the cascade at once, and a ptw deploy
   that ended behind origin work is started again (tangentswarm.stagingdeploy).
+
+  tangentswarm #282: the Project 6 Backlog pull (p6merge.backlog_pull) also runs here, not only
+  after a merge: when a park or a Needs Input exit asked for it (p6merge.request_pull), when
+  the live Project 6 worker count fell (checked every 15 s), and every p6merge.PULL_EVERY s.
 
     swarm-promoted                  run the daemon
     swarm-promoted --once [--dry-run]   one check (and promotion) and exit
@@ -286,6 +290,7 @@ class Promoter:
         self.lag_woken = set()  # work SHAs whose lag already woke swarmbot (once per SHA)
         self.lag_checked = 0.0
         self.p6_retry_at = 0.0
+        self.prestaging_retry_at = 0.0  # tangentswarm #209: the last look at a pending pre-staging run
         self.cleanup = None      # tangentswarm #118: the merge cleanup sweeper (made on first use)
         self.events = None       # tangentswarm.events reader (made on first use)
         self.board, self.hr_count = None, 0  # fast_path's latest board read and Human Review slots in use
@@ -321,6 +326,10 @@ class Promoter:
             return f"Staging {st}/{fill.STAGING_TARGET} and Ready has a PR to pull"
         if main_moved and self.last_main is not None:
             return "main moved"
+        from . import stagingplace  # tangentswarm #211: fill.plan has no signal while the place runs
+        place = stagingplace.backstop()
+        if place and now - self.cascade_at >= stagingplace.EVERY:
+            return place
         return None
 
     def pull_due(self, now=None):
@@ -391,10 +400,12 @@ class Promoter:
             return None
         with self._deploy_lock:  # deploy_watch (each second) and side_work (each poll) share it
             prev, self.last_deploy = self.last_deploy, key
+        from . import stagingplace
         pulls = flow.load_pulls()
-        if not pulls or key == prev:
+        cur = stagingplace.occupant()  # tangentswarm #211: the PR in the Staging place waits on a deploy too
+        if (not pulls and not cur) or key == prev:
             return None
-        names = ', '.join(f"#{d['pr']}" for d in pulls)
+        names = ', '.join([f"#{d['pr']}" for d in pulls] + ([f"#{cur.get('pr')} in the Staging place"] if cur else []))
         if prev is None:
             return f"pulls in flight ({names}): first .deploy-sha check"
         new = ', '.join(f"{k} {sha[:8] if sha else '-'}" for k, sha in key if (k, sha) not in prev)
@@ -462,6 +473,12 @@ class Promoter:
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
+        self.retry_ready_wakes()
+        self.retry_blocked()
+        self.retry_p6held()
+        self.p6_pull()
+        self.retry_prestaging()
+        self.retry_wakes()
         self.poll_cursor()
         self.cleanup_pass()
         # tangentswarm #31: GitHub events instead of the mn-workflow timer and the Codex poll
@@ -504,6 +521,157 @@ class Promoter:
                 say(f"p6launch: {sent} kept MethBot exception(s) sent, {left} still kept")
         except Exception as e:
             say(f"p6launch retry: {type(e).__name__}: {e}")
+
+    def retry_ready_wakes(self, now=None, retry=None):
+        """Every p6launch.RETRY_EVERY s: send again the Ready wakes of boards with their own
+        owner bot whose POST failed (tangentswarm #220, Codex on PR #276). Never raises."""
+        from . import p6launch, readywake
+        now = time.time() if now is None else now
+        if now - getattr(self, 'ready_retry_at', 0.0) < p6launch.RETRY_EVERY:
+            return
+        self.ready_retry_at = now
+        try:
+            sent, left = (retry or readywake.retry_pending)()
+            if sent or left:
+                say(f"ready wake: {sent} kept wake(s) sent, {left} still kept")
+        except Exception as e:
+            say(f"ready wake retry: {type(e).__name__}: {e}")
+    def retry_blocked(self, now=None, sweep=None):
+        """tangentswarm #245: lift the `blocked` holds whose blockers closed. At once after the
+        webhook's poke (a close or merge in a swarm repo), and every blocked.SWEEP_EVERY s (a
+        missed event, or a blocker outside the swarm repos). Never raises."""
+        from . import blocked
+        now = time.time() if now is None else now
+        last = getattr(self, 'blocked_at', 0.0)
+        if now - last < blocked.SWEEP_EVERY and blocked.poked_at() <= last:
+            return
+        self.blocked_at = now
+        try:
+            for r in (sweep or blocked.sweep)():
+                if r['state'] in ('lifted', 'error'):
+                    say(f"blocked: {r['state']}: {r['why']}")
+        except Exception as e:
+            say(f"blocked sweep: {type(e).__name__}: {e}")
+
+    def retry_p6held(self, now=None, retry=None, every=60):
+        """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker
+        cap held (p6launch.retry_held), while a slot is free. Never raises."""
+        from . import p6launch
+        now = time.time() if now is None else now
+        if now - getattr(self, 'p6_held_at', 0.0) < every:
+            return
+        self.p6_held_at = now
+        try:
+            if retry is None and not p6launch.held():
+                return
+            if retry is None:  # tangentswarm #311: the labels are read again just before the order is used
+                p6launch.retry_held(out=lambda line: say(f"p6launch: {line}"), fresh=p6launch.read_pick)
+            else:
+                retry(out=lambda line: say(f"p6launch: {line}"))
+        except Exception as e:
+            say(f"p6launch held: {type(e).__name__}: {e}")
+
+    def p6_pull(self, now=None, pull=None, live=None, thread=True, live_every=15):
+        """tangentswarm #282: the Project 6 Backlog pull outside a merge, in a thread of its own
+        (the Backlog read is a GitHub call). It runs when a pull was asked for (a park or a
+        Needs Input exit: p6merge.request_pull), when the live worker count fell since the
+        last look (every live_every s: a Claude that ended in any way), and every
+        p6merge.PULL_EVERY s. A pull that did not run or failed is owed, and the next look
+        runs it again. One pass at a time. Never raises."""
+        from . import p6merge
+        now = time.time() if now is None else now
+        due = p6merge.pull_due_path().exists() and now - getattr(self, 'p6_pull_at', 0.0) >= live_every
+        if not due and now - getattr(self, 'p6_live_at', 0.0) < live_every:
+            return  # a request right after a pull waits for the next look: no retry storm
+        busy = getattr(self, 'p6_pull_lock', None) or threading.Lock()
+        self.p6_pull_lock = busy
+        if not busy.acquire(blocking=False):
+            return
+        self.p6_live_at = now
+        count = live or (lambda: p6merge.live_workers(exclude=p6merge.finishing()))
+        run = pull or (lambda why: p6merge.pull_all(self.g['gql'], why=why, out=lambda l: say(f"p6 pull: {l}"),
+                                                    live=count))
+
+        def go():
+            claimed, ok = None, False
+            try:
+                claimed = p6merge.claim_pull()
+                try:
+                    n = count()
+                except Exception as e:
+                    n = None
+                    say(f"p6 pull: cannot count the live workers ({type(e).__name__}: {str(e)[:120]})")
+                seen = getattr(self, 'p6_live_seen', None)
+                why = []
+                if claimed is not None:
+                    why.append('asked for (a park or worker exit)')
+                if n is not None and seen is not None and n < seen:
+                    why.append(f"live workers {seen} -> {n}")
+                if getattr(self, 'p6_pull_owed', False):
+                    why.append('owed by an earlier pass')
+                if now - getattr(self, 'p6_pull_at', 0.0) >= p6merge.PULL_EVERY:
+                    why.append('timed')
+                if n is not None:
+                    self.p6_live_seen = n
+                if not why:
+                    ok = True
+                    return
+                self.p6_pull_owed = True  # until a pull ran with no failure
+                self.p6_pull_at = now
+                ok = bool(run('; '.join(why)))
+                if ok:
+                    self.p6_pull_owed = False
+            except Exception as e:
+                say(f"p6 pull: {type(e).__name__}: {str(e)[:200]}")
+            finally:
+                p6merge.unclaim_pull(claimed, ok)
+                busy.release()
+        if thread:
+            threading.Thread(target=go, name='p6-pull', daemon=True).start()
+        else:
+            go()
+
+    def retry_prestaging(self, now=None, every=60):
+        """tangentswarm #209 (Codex on PR #229): a pre-staging run that was asked for but did
+        not run (its unit did not start, or no run took the pending mark) is started again,
+        once a minute at most. Never raises."""
+        from . import prestaging
+        now = time.time() if now is None else now
+        if now - self.prestaging_retry_at < every:
+            return None
+        self.prestaging_retry_at = now
+        try:
+            note = prestaging.retry_pending()
+        except Exception as e:
+            note = f"pre-staging retry: {type(e).__name__}: {e}"
+        if note:
+            say(note)
+        return note
+
+    def retry_wakes(self, now=None, retry=None, thread=True):
+        """Every parking.RETRY_EVERY s: the held wakes (tangentswarm #219, Codex on PR #262: a
+        resume that the Claude cap or the slice memory held), in a thread of their own (a
+        resume waits for its prompt). One pass at a time. Never raises."""
+        from . import parking
+        now = time.time() if now is None else now
+        if now - getattr(self, 'wake_retry_at', 0.0) < parking.RETRY_EVERY:
+            return
+        t = getattr(self, 'wake_thread', None)
+        if t and t.is_alive():
+            return
+        self.wake_retry_at = now
+        if not parking.pending():
+            return
+
+        def run():
+            try:
+                (retry or parking.retry_held)(out=lambda line: say(f"park: {line}"))
+            except Exception as e:
+                say(f"park: held wakes: {type(e).__name__}: {e}")
+        if not thread:
+            return run()
+        self.wake_thread = threading.Thread(target=run, name='held-wakes', daemon=True)
+        self.wake_thread.start()
 
     def poll_cursor(self, now=None, poll=None, thread=True):
         """Every cursor_workers.POLL_EVERY s: read the status of the live Cursor cloud
@@ -568,6 +736,20 @@ class Promoter:
             return mainmerge.recheck(staging, main, clean, lambda item, col, n=None: board.move_card(self.g, item, col, n=n), say,
                                      details=details, dry=self.dry, give=give)
 
+    def prestaging_kick(self, main):
+        """tangentswarm #209: after a merge to main, rebuild pre-staging from the new main plus
+        the Human Review and Ready PRs, smoke test it and redeploy staging (its own unit).
+        Not at the first look (last_main None: no merge seen) and not while pre-staging is off."""
+        from . import prestaging
+        if self.last_main is None or not prestaging.enabled():
+            return None
+        if self.dry:
+            say(f"main moved to {main[:8]}: would start a pre-staging run")
+            return None
+        note = prestaging.kick(f"main moved to {main[:8]}")
+        say(note)
+        return note
+
     def promotion_due(self, cols, now=None):
         """True when the poll should take the lock for the fast path (tangentswarm #210: with
         no Human Review cap, a Staging PR is not a reason by itself, or the daemon would take
@@ -589,6 +771,9 @@ class Promoter:
 
     def regate(self):
         """Leftover Staging heads with no gate pass: the only ones the slow path re-gates."""
+        from . import stagingplace
+        if stagingplace.enabled():  # tangentswarm #211: only the place gates a Staging PR
+            return []
         return [(n, h, w) for n, h, w in self.left if w.endswith('has no gate pass')]
 
     def slow_due(self, now=None):
@@ -907,6 +1092,7 @@ class Promoter:
                         self.queue_cascade(f"promoted {', '.join('#' + str(n) for n in moved)}: restock Staging")
                 if main and main_moved:
                     self.main_pass(cols, moved, main)
+                    self.prestaging_kick(main)
                     self.last_main = main
                 if any(a[0].endswith('pending-promote') for a, _ in drained):
                     self.mark_tried()  # a queued pending-promote just ran: that was the slow path

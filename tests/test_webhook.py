@@ -8,6 +8,7 @@ import urllib.request
 
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import board, webhook as W
 
 REPO = {'full_name': 'tangentcode/platform'}
@@ -165,7 +166,9 @@ class Fake(W.Executor):
         self.calls, self.queued, self.cascades, self.relays, self.wakes = [], [], [], [], []
         self.col, self.full = col, full or {}
         self._g['fetch'] = lambda n, refresh=False: self.full
-        self._g['gql'] = lambda q, **v: {'repository': {'p': self.full, 'pullRequest': self.full}}
+        self._g['gql'] = lambda q, **v: (
+            {'node': {'fieldValueByName': {'name': self.col, 'optionId': board.OPTION.get(self.col)}}}
+            if q == board.ITEM_COL_Q else {'repository': {'p': self.full, 'pullRequest': self.full}})
 
     def card(self, n):
         return ('ITEM', self.col)
@@ -211,6 +214,66 @@ def test_red_ci_on_the_head_goes_back_to_the_worker(monkeypatch):
     assert ex2.relays == [] and 'older head' in ex2.done[0]
 
 
+RED_RUNS = [{'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'failure'}]
+
+
+@pytest.mark.parametrize('col', [board.AUTO_REVIEW, board.READY])
+def test_a_ci_success_after_a_not_green_block_requeues_minbot_and_never_relays(monkeypatch, col):
+    """tangentswarm #258 (platform #759): three CI success events after a "CI is not green"
+    block moved the card to In Progress and relayed a "fix CI" brief three times."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=col, full=codex_pr(head='c' * 40, clean=True))
+    for _ in range(3):
+        ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'success'}))
+    assert ex.relays == [] and ex.calls == [] and ex.wakes == []
+    assert ex.queued == [['--minbot', '9']] * 3
+    assert 'no relay' in ex.done[0]
+
+
+def test_a_ci_success_with_red_runs_outside_auto_review_does_nothing(monkeypatch):
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.STAGING, full=codex_pr(head='c' * 40))
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'success'}))
+    assert ex.relays == [] and ex.calls == [] and ex.queued == [] and ex.cascades == []
+
+
+def test_a_duplicate_ci_failure_on_one_head_relays_once(monkeypatch):
+    """tangentswarm #258: the same red event twice (or two red jobs on one head) is one brief."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    for _ in range(2):
+        ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    assert len(ex.relays) == 1 and len(ex.calls) == 1 and 'already relayed' in ex.done[-1]
+    ex.full = codex_pr(head='d' * 40)  # a new head that is red again gets its own brief
+    ex.run(W.Action('ci', 9, args={'sha': 'd' * 40, 'conclusion': 'failure'}))
+    assert len(ex.relays) == 2
+
+
+def test_a_ci_failure_with_no_worker_is_not_recorded_as_relayed(monkeypatch):
+    """Class 3: no worker took the brief, so the next red event on the head tries again."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40), worker=False)
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    assert ex.relays and ex.calls == []
+    ex2 = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    ex2.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    assert len(ex2.relays) == 1 and ex2.calls[0][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_the_ci_relay_key_is_qualified_by_repo(monkeypatch):
+    """Class 4: PR 9 of another repo at the same head sha is its own brief."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    ex.run(W.Action('ci', 9, args={'repo': 'tangentcode/other', 'sha': 'c' * 40, 'conclusion': 'failure'}))
+    assert len(ex.relays) == 2
+
+
 def test_green_ci_in_auto_review_runs_minbot_and_in_staging_the_cascade(monkeypatch):
     from tangentswarm import advance
     monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: [{'name': 'x', 'status': 'completed', 'conclusion': 'success'}])
@@ -232,7 +295,72 @@ def test_green_ci_on_a_ready_fix_in_place_runs_the_minbot_check(monkeypatch):
     assert ex.queued == [['--minbot', '9']]
 
 
-CODEX_REVIEW = ['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review']
+STARTUP_RUNS = [{'id': 101, 'workflow_id': 1, 'name': 'Linux rs tests', 'head_sha': 'c' * 40,
+                 'status': 'completed', 'conclusion': 'startup_failure', 'created_at': '2026-11-29T12:13:00Z',
+                 'html_url': 'https://github.com/tangentcode/platform/actions/runs/101'}]
+
+
+def startup_sends(monkeypatch, ok=True):
+    from tangentswarm import startupfail
+    sent = []
+    monkeypatch.setattr(startupfail, 'send_notice', lambda text, key, pr=None: sent.append((text, key)) or (ok, 'sent'))
+    return sent
+
+
+@pytest.mark.parametrize('event', ['check_suite', 'workflow_run'])
+def test_a_startup_failure_is_never_ci_green_and_tells_michal_once(monkeypatch, event):
+    """tangentswarm #163, #165: a check_suite startup_failure was logged as "CI green", and
+    platform #614 sat in Auto Review with nobody told. Two deliveries: one notice, no relay."""
+    sent = startup_sends(monkeypatch)
+    payload = {'action': 'completed', 'repository': REPO,
+               event: {'conclusion': 'startup_failure', 'head_sha': 'c' * 40, 'pull_requests': [{'number': 9}]}}
+    acts = W.classify(event, payload)
+    assert [a.kind for a in acts] == ['ci'] and acts[0].args['conclusion'] == 'startup_failure'
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40, clean=True))
+    ex.workflow_runs = lambda head, repo: STARTUP_RUNS
+    ex.run(acts[0])
+    ex.run(acts[0])
+    assert ex.queued == [] and ex.relays == [] and ex.calls == [] and ex.cascades == []
+    assert len(sent) == 1 and 'tangentcode/platform#9' in sent[0][0]
+    assert 'actions/runs/101' in sent[0][0]
+    assert not any('CI green' in d for d in ex.done) and 'already told' in ex.done[-1]
+
+
+def test_a_late_startup_failure_after_a_run_that_started_takes_the_usual_path(monkeypatch):
+    """Class 5: the workflow was re-run and started; the old startup_failure event comes late."""
+    from tangentswarm import advance
+    sent = startup_sends(monkeypatch)
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: [{'name': 'x', 'status': 'completed', 'conclusion': 'success'}])
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    ex.workflow_runs = lambda head, repo: STARTUP_RUNS + [dict(STARTUP_RUNS[0], id=102, conclusion='success',
+                                                                created_at='2026-11-29T13:00:00Z')]
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'startup_failure'}))
+    assert sent == [] and ex.queued == [['--minbot', '9']]
+
+
+def test_a_startup_failure_with_an_unreadable_run_list_is_not_green(monkeypatch):
+    sent = startup_sends(monkeypatch)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+
+    def broken(head, repo):
+        raise RuntimeError('HTTP 502')
+    ex.workflow_runs = broken
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'startup_failure'}))
+    assert sent == [] and ex.queued == [] and 'cannot be read' in ex.done[-1]
+
+
+def test_an_undelivered_startup_notice_is_sent_on_the_next_event(monkeypatch):
+    """Class 3: a failed send records nothing."""
+    sent = startup_sends(monkeypatch, ok=False)
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(head='c' * 40))
+    ex.workflow_runs = lambda head, repo: STARTUP_RUNS
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'startup_failure'}))
+    sent2 = startup_sends(monkeypatch, ok=True)
+    ex.run(W.Action('ci', 9, args={'sha': 'c' * 40, 'conclusion': 'startup_failure'}))
+    assert len(sent) == 1 and len(sent2) == 1
+
+
+CODEX_REVIEW = ghretry.comment_argv(W.REPO, 7, '@codex review')
 
 
 def test_a_push_to_a_non_draft_pr_in_in_progress_goes_to_auto_review_with_codex_for_the_head():
@@ -290,7 +418,7 @@ def test_a_new_head_past_in_progress_returns_to_auto_review():
     ex = Fake(col=board.HUMAN_REVIEW, full=dict(codex_pr(), isDraft=False))
     ex.run(W.Action('handoff', 7, args={'push': True}))
     assert ex.calls[0][-1] == board.OPTION[board.AUTO_REVIEW]
-    assert ['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review'] in ex.calls and ex.cascades == [1]
+    assert ghretry.comment_argv(W.REPO, 7, '@codex review') in ex.calls and ex.cascades == [1]
 
 
 def test_a_human_comment_in_human_review_waits_for_michals_move():
@@ -613,6 +741,20 @@ def test_a_reopened_pr_leaves_canceled_for_its_working_column():
     ex = Fake(col=board.AUTO_REVIEW)  # a plain "opened" never moves an existing card
     ex.run(W.Action('card', 9, args=dict(draft=True, what='pr', reopened=False)))
     assert ex.calls == [] and 'already has a card' in ex.done[0]
+
+
+def test_a_late_reopen_after_a_new_close_leaves_the_card_in_canceled():
+    """Codex on PR #173 neighbor (class 5): close, reopen, close; the 'reopened' event comes
+    last. The live state is closed: the card stays in Canceled."""
+    opened = {'action': 'reopened', 'repository': REPO, 'pull_request': pr(9, draft=True)}
+    (a,) = W.classify('pull_request', opened)
+    ex = Fake(col=board.CANCELED)
+    ex._g['gql'] = lambda q, **v: {'repository': {'s': {'state': 'CLOSED'}}}
+    ex.run(a)
+    assert ex.calls == [] and any('stale event' in d for d in ex.done)
+    ex._g['gql'] = lambda q, **v: {'repository': {'s': {'state': 'OPEN'}}}
+    ex.run(a)
+    assert ex.calls[0][-1] == board.OPTION[board.IN_PROGRESS]
 
 
 def test_a_merge_deletes_the_vn_siblings_but_not_one_that_heads_an_open_pr():
@@ -1111,6 +1253,17 @@ def test_a_closed_issue_in_triage_on_project_4_goes_to_done(monkeypatch):
     assert ex.errors == [] and calls and calls[0][-1] == board.OPTION[board.DONE]
 
 
+def test_a_late_issue_close_after_a_reopen_leaves_the_card(monkeypatch):
+    """Codex on PR #173 neighbor (class 5): the issue was reopened before its 'closed' event
+    was handled: the card stays in Triage."""
+    ex, calls = closed_ex(board.TRIAGE, p6(), monkeypatch)
+    card_read = ex.g['gql']
+    ex.g['gql'] = lambda q, **v: ({'repository': {'s': {'state': 'OPEN'}}} if 's: issueOrPullRequest' in q else card_read(q, **v))
+    for a in W.classify('issues', issue_closed()):
+        ex.run(a)
+    assert calls == [] and ex.errors == [] and any('stale event' in d for d in ex.done)
+
+
 def test_the_dry_run_moves_nothing(monkeypatch):
     ex, calls = closed_ex(board.TRIAGE, p6(missing=(board.CANCELED,)), monkeypatch)
     ex.dry = True
@@ -1213,3 +1366,176 @@ def test_a_dry_run_records_no_approval():
     ex.dry = True
     ex.run(W.Action('ready', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number, approved=True)))
     assert readymerge.approved_head(W.REPO, 541) is None
+
+
+# -- tangentswarm #176: Michal's comment on a Needs Input card is his answer ----------------
+
+def _move_payload(frm, to, who=MICHAL, node='PR_x'):
+    return {'action': 'edited', 'sender': who,
+            'projects_v2_item': {'content_node_id': node, 'project_node_id': board.PROJECT_ID},
+            'changes': {'field_value': {'field_node_id': board.STATUS_FIELD, 'from': {'id': board.OPTION[frm]},
+                                        'to': {'id': board.OPTION[to]}}}}
+
+
+def _answer_fake(col=board.NEEDS_INPUT, worker=True):
+    ex = _node_fake('PullRequest')
+    ex.col = col
+    ex.give = lambda n, text: (ex.relays.append((n, text)) or (worker, 'sent'))
+    return ex
+
+
+def _michal_says(body='Option B is the correct answer'):
+    return W.Action('relay', 541, args={'author': W.MICHAL, 'url': 'https://x/c1', 'body': body})
+
+
+def test_a_michal_comment_on_a_needs_input_card_revives_the_worker_and_moves_it_to_in_progress():
+    ex = _answer_fake()
+    ex.run(_michal_says())
+    assert ex.errors == [] and ex.wakes == []
+    (n, text), = ex.relays
+    assert n == 541 and 'Michal answered (https://x/c1): Option B is the correct answer' in text
+    assert board.DRAFTED == [(541, W.REPO)]
+    assert ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+    assert any('relayed as his answer' in d for d in ex.done)
+
+
+def test_the_card_move_the_comment_makes_does_not_revive_a_second_time():
+    ex = _answer_fake()
+    ex.run(_michal_says())
+    for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.IN_PROGRESS)):
+        ex.run(a)
+    assert len(ex.relays) == 1 and any('relayed already' in d for d in ex.done)
+
+
+def test_needs_input_to_active_to_in_progress_revives_exactly_once():
+    ex = _answer_fake(col=board.ACTIVE)
+    for frm, to in ((board.NEEDS_INPUT, board.ACTIVE), (board.ACTIVE, board.IN_PROGRESS)):
+        for a in W.classify('projects_v2_item', _move_payload(frm, to)):
+            ex.run(a)
+    assert ex.errors == [] and len(ex.relays) == 1 and 'Michal answered' in ex.relays[0][1]
+    # a comment while the card is still in Needs Input after the move is no second revive either
+    ex.col = board.NEEDS_INPUT
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1
+
+
+@pytest.mark.parametrize('to, kind', [(board.ACTIVE, 'answered'), (board.IN_PROGRESS, 'answered'),
+                                      (board.BACKLOG, 'skip'), (board.PARKED, 'skip')])
+def test_only_a_move_out_of_needs_input_into_a_working_column_is_an_answer(to, kind):
+    assert [a.kind for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, to))] == [kind]
+
+
+def test_a_new_question_lets_the_next_answer_revive_again():
+    ex = _answer_fake()
+    ex.run(_michal_says('first answer'))
+    acts = W.classify('projects_v2_item', _move_payload(board.IN_PROGRESS, board.NEEDS_INPUT))
+    assert [a.kind for a in acts] == ['asked']
+    for a in acts:
+        ex.run(a)
+    ex.run(_michal_says('second answer'))
+    assert [t.split('): ')[1].split(' Build')[0] for _, t in ex.relays] == ['first answer', 'second answer']
+
+
+def test_a_move_into_needs_input_by_the_swarm_also_starts_a_new_question():
+    acts = W.classify('projects_v2_item', _move_payload(board.IN_PROGRESS, board.NEEDS_INPUT,
+                                                        who={'login': 'tangentcode-minbot[bot]'}))
+    assert [a.kind for a in acts] == ['asked']
+
+
+def test_with_no_worker_the_comment_wakes_swarmbot_and_the_card_stays():
+    ex = _answer_fake(worker=False)
+    ex.run(_michal_says())
+    assert ex.calls == [] and len(ex.wakes) == 1 and board.DRAFTED == []
+    ex.give = lambda n, text: (ex.relays.append((n, text)) or (True, 'sent'))
+    for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.IN_PROGRESS)):
+        ex.run(a)
+    assert len(ex.relays) == 2  # the failed relay did not use up the answer
+
+
+@pytest.mark.parametrize('author, body', [('someone', 'a reviewer note'), (W.MICHAL, 'NEEDS-INPUT which clock?')])
+def test_another_comment_on_a_needs_input_card_still_waits(author, body):
+    ex = _answer_fake()
+    ex.run(W.Action('relay', 541, args={'author': author, 'url': 'u', 'body': body}))
+    assert ex.relays == [] and ex.calls == [] and "waiting for Michal's card move" in ex.done[0]
+
+
+def test_a_michal_comment_in_human_review_still_does_not_move_the_card():
+    ex = _answer_fake(col=board.HUMAN_REVIEW)
+    ex.run(_michal_says())
+    assert ex.relays == [] and ex.calls == [] and 'waiting for Michal' in ex.done[0]
+
+
+def test_a_tangentstorm_comment_on_needs_input_classifies_as_a_relay():
+    acts = W.classify('issue_comment', comment('tangentcode/platform', 'Option B', n=541))
+    assert [(a.kind, a.args['author']) for a in acts] == [('relay', W.MICHAL)]
+
+
+def test_a_move_from_human_review_into_needs_input_still_refills_first():
+    acts = W.classify('projects_v2_item', _move_payload(board.HUMAN_REVIEW, board.NEEDS_INPUT))
+    assert [a.kind for a in acts] == ['cascade', 'asked']
+
+
+# Codex on PR #192: an error before the worker has the answer gives the claim back
+def _boom(*a, **k):
+    raise RuntimeError('GraphQL: transient')
+
+
+def _answered_action():
+    return W.Action('answered', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number))
+
+
+@pytest.mark.parametrize('where', ['comments_since_head', 'draft', 'to_worker'])
+def test_a_failed_answer_move_releases_the_claim_so_a_replay_revives(where):
+    ex = _answer_fake(col=board.IN_PROGRESS)
+    real = getattr(ex, where)
+    setattr(ex, where, _boom)
+    ex.run(_answered_action())
+    assert ex.relays == [] and len(ex.errors) == 1 and 'transient' in ex.errors[0]
+    setattr(ex, where, real)
+    ex.run(_answered_action())  # the replay of the same delivery
+    assert len(ex.relays) == 1 and 'Michal answered' in ex.relays[0][1]
+
+
+def test_a_failed_answer_comment_releases_the_claim_so_a_replay_revives():
+    ex = _answer_fake()
+    ex.to_worker = _boom
+    ex.run(_michal_says())
+    assert ex.relays == [] and ex.calls == [] and len(ex.errors) == 1
+    del ex.to_worker
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1 and ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_a_failed_card_move_after_the_relay_keeps_the_claim():
+    """The worker has the answer: a replay must not revive it a second time."""
+    ex = _answer_fake()
+    ex.move = _boom
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1 and len(ex.errors) == 1
+    del ex.move
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1 and any('relayed already' in d for d in ex.done)
+
+
+def test_a_merge_does_not_close_an_issue_that_fixes_closed_and_retries_a_rate_limit():
+    """tangentswarm #259: the merged handler read the REST state first; a rate-limited close is
+    retried with a backoff, and the card moves only after the close."""
+    ex = Fake(col=board.HUMAN_REVIEW, full={'closingIssuesReferences': {'nodes': [
+        {'number': 418, 'repository': {'nameWithOwner': W.REPO}},
+        {'number': 419, 'repository': {'nameWithOwner': W.REPO}}]}})
+    state = {'418': 'closed', '419': 'open'}
+    limited = ['gh: API rate limit exceeded (HTTP 403)']
+    slept = []
+
+    def sh(argv):
+        ex.calls.append(argv)
+        if argv[:2] == ['gh', 'api'] and '/issues/' in argv[2]:
+            return state[argv[2].rsplit('/', 1)[1]] + '\n'
+        if argv[:3] == ['gh', 'issue', 'close'] and limited:
+            raise RuntimeError(limited.pop())
+        return '{"id": "NEW"}'
+    ex.sh, ex.gh_sleep = sh, slept.append
+    ex.run(W.Action('merged', 540))
+    closes = [c for c in ex.calls if c[:3] == ['gh', 'issue', 'close']]
+    assert [c[3] for c in closes] == ['419', '419'] and len(slept) == 1
+    assert [c[-1] for c in ex.calls if c[:3] == ['gh', 'project', 'item-edit']].count(board.OPTION[board.DONE]) == 3

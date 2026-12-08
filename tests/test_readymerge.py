@@ -234,3 +234,46 @@ def test_concurrent_staged_and_approval_records_are_never_lost():
             assert R.staged_head(PTW, b + i) == f's{i:039d}' and R.approved_head(PTW, b + i) == f'a{i:039d}'
 
 
+
+
+# -- tangentswarm #243: the Ready merge path has the state-matrix rule too ---------------------
+
+def files(p, *paths, total=None):
+    return dict(p, files={'totalCount': len(paths) if total is None else total,
+                          'nodes': [{'path': x} for x in paths]})
+
+
+def test_the_changed_files_are_in_the_read_of_the_head():
+    assert 'files(first:100){totalCount nodes{path}}' in R.FIELDS and 'headRefOid' in R.FIELDS
+
+
+@pytest.mark.parametrize('paths, total, merged', [
+    (('tangentswarm/fill.py',), None, False),
+    (('tangentswarm/readymerge.py', 'tests/test_readymerge.py'), None, False),
+    (('tangentswarm/fill.py', 'tests/test_fill_matrix.py'), None, True),
+    (('README.md',), None, True),
+    (('README.md',), 150, False),  # cut off with no matrix test: fails closed
+])
+def test_a_tangentswarm_board_flow_pr_needs_a_matrix_test_to_merge_from_ready(paths, total, merged):
+    R.note_staged(TS, 7, S, board.READY)
+    m = make([files(pr(repo=TS), *paths, total=total)], repo=TS)
+    res = m.run()
+    if merged:
+        assert res['state'] == 'merged', res
+        return
+    assert res['state'] == 'refused' and '#243' in res['why'] and 'stays in Ready' in res['why']
+    assert m.calls == [] and m.p6 == [] and m.ex.moves == []  # no merge, no cleanup, no move
+
+
+def test_the_ready_matrix_rule_is_for_tangentswarm_only():
+    # the same path in a platform PR is not the tangentswarm module
+    R.note_staged(PTW, 7, S, board.READY)
+    assert make([files(pr(), 'tangentswarm/fill.py')]).run()['state'] == 'merged'
+
+
+def test_a_second_read_for_an_unknown_mergeable_is_checked_for_the_matrix_too():
+    R.note_staged(TS, 7, S, board.READY)
+    m = make([files(pr(repo=TS, mergeable='UNKNOWN'), 'README.md'),
+              files(pr(repo=TS), 'tangentswarm/fill.py')], repo=TS)
+    res = m.run()
+    assert res['state'] == 'refused' and '#243' in res['why'] and m.calls == []

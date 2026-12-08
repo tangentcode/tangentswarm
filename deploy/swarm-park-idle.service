@@ -1,0 +1,21 @@
+# swarm-park-idle: the backup park pass (tangentswarm #219), no AI tokens. It replaces
+# ~/bin/swarm-park-idle (claude-park-idle.service), with the same conditions; the board event
+# (swarm-webhook -> spool op 'park') is the step that must run, this is only the backup.
+# Install: cp deploy/swarm-park-idle.service deploy/swarm-park-idle.timer ~/.config/systemd/user/
+#          && systemctl --user daemon-reload && systemctl --user disable --now claude-park-idle.timer
+#          && systemctl --user enable --now swarm-park-idle.timer   (needs Michal's OK)
+[Unit]
+Description=swarm-park-idle: park idle swarm Claudes (backup of the board-event park; tangentswarm #219)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+Environment=PATH=%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.parking --idle
+Nice=10
+CPUWeight=10
+IOWeight=10
+CPUSchedulingPolicy=idle
+MemoryMax=300M
+TimeoutStartSec=300

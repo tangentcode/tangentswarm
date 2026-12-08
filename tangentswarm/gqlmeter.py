@@ -13,8 +13,9 @@ call() here:
            the last query showed remaining 0, else from `gh api rate_limit` (a REST read,
            free of GraphQL points). There is no retry and no fallback to another token.
 
-    python -m tangentswarm.gqlmeter [--since MINUTES] [--passes]   points per program (or per
-                                       cascade pass) and query shape
+    python -m tangentswarm.gqlmeter [--since MINUTES] [--passes] [--merge]   points per program
+                                       (or per cascade pass) and query shape (--merge: one line
+                                       for the same query on different PRs)
 """
 import json
 import os
@@ -27,7 +28,8 @@ from pathlib import Path
 
 PASS_ENV = 'SWARM_GQL_PASS'  # a cascade pass id; child processes (hr-gate) inherit it
 LOG = Path(os.environ.get('SWARM_GQL_LOG', str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'gql.log')))
-RATE_RE = re.compile(r'(?:API )?rate limit (?:already )?exceeded|secondary rate limit', re.I)
+# tangentswarm #333: gh's 'unknown owner type' is a hidden rate limit on the owner lookup
+RATE_RE = re.compile(r'(?:API )?rate limit (?:already )?exceeded|secondary rate limit|unknown owner type', re.I)
 TALLY = {'calls': 0, 'points': 0, 'remaining': None, 'reset': None, 'by': {}}
 
 
@@ -160,8 +162,15 @@ def since_mark(mark):
     return TALLY['calls'] - mark['calls'], TALLY['points'] - mark['points']
 
 
-def summary(lines, since=None, by_pass=False):
-    """{program (or pass id): {shape: [calls, points]}} from log lines newer than since."""
+def merged(k):
+    """A shape with its hash and numbers taken out: the same query for two PRs (aliases p657,
+    p811) is one line (tangentswarm #308: what spends the installation's budget)."""
+    return re.sub(r'(?<![A-Za-z0-9])p\d+(?![A-Za-z0-9])', 'p', k.split('#')[0])
+
+
+def summary(lines, since=None, by_pass=False, merge=False):
+    """{program (or pass id): {shape: [calls, points]}} from log lines newer than since.
+    merge: shapes that differ only in numbers are one (merged())."""
     out = {}
     for line in lines:
         f = line.split('\t')
@@ -173,7 +182,7 @@ def summary(lines, since=None, by_pass=False):
         key = (f[7] if len(f) > 7 else '') if by_pass else f[1]
         if by_pass and not key:
             continue
-        c = out.setdefault(key, {}).setdefault(f[2], [0, 0])
+        c = out.setdefault(key, {}).setdefault(merged(f[2]) if merge else f[2], [0, 0])
         c[0] += 1
         c[1] += int(f[3] or 0)
     return out
@@ -184,12 +193,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='python -m tangentswarm.gqlmeter', description=__doc__.split('\n')[0])
     ap.add_argument('--since', type=float, default=60, help='minutes back (default 60)')
     ap.add_argument('--passes', action='store_true', help='per cascade pass (with its hr-gate children)')
+    ap.add_argument('--merge', action='store_true', help='one line per query, not per PR (tangentswarm #308)')
     a = ap.parse_args(argv)
     try:
         lines = LOG.read_text().splitlines()
     except OSError:
         lines = []
-    s = summary(lines, time.time() - a.since * 60, by_pass=a.passes)
+    s = summary(lines, time.time() - a.since * 60, by_pass=a.passes, merge=a.merge)
     total = 0
     for prog, by in sorted(s.items(), key=lambda kv: -sum(v[1] for v in kv[1].values())):
         pts = sum(v[1] for v in by.values())

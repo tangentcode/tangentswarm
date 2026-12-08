@@ -1174,6 +1174,20 @@ def test_a_conflict_with_main_sends_the_pr_back_to_rework(ar7, revives):
     assert out[-1].endswith('#7 conflicts with main (GitHub mergeable): sent back to rework')
 
 
+def test_a_stacked_pr_sends_the_pr_back_to_rework(ar7, revives):
+    """tangentswarm #164: platform #614 targeted main but was built on work (636 commits, 27
+    its own). It goes back to rework with the two fixes, not to Ready."""
+    from test_stacked import stack
+    g = Gate(ar7, details={7: dict(codex_pr(), **stack(own=3, foreign=30, head=H))})
+    g['fetch'] = lambda n, refresh=False: pytest.fail('no full read for a PR that goes back to rework')
+    out, calls = run(g)
+    assert g.moves == [('I7', board.IN_PROGRESS)] and board.DRAFTED == [(7, A.REPO)]
+    (n, text, kw), = revives
+    assert 'is stacked on unmerged work: 33 commits' in text and 'git cherry-pick' in text
+    assert out[-1].endswith('#7 stacked on unmerged work: 33 commits against main, but only 3 are its own: '
+                            'sent back to rework')
+
+
 def test_a_held_revive_is_queued_and_the_card_still_moves(ar7, revives):
     revives.rcs.append(3)
     g = Gate(ar7, details={7: dict(codex_pr(), mergeable='CONFLICTING')})
@@ -1256,12 +1270,12 @@ def test_the_cascade_runs_the_revive_queue_after_park(monkeypatch):
     c.out, c.dry, c.prs, c.why, c.g = (lambda line: None), False, {7: {'state': 'OPEN'}}, [], {'gql': None}
     c.clock = lambda: 0
     monkeypatch.setattr(promoted, 'read_columns', lambda gql, max_age=None: {})
-    for name in ('promote', 'unblock', 'auto_review', 'park', 'flush', 'signal'):
+    for name in ('promote', 'unblock', 'auto_review', 'park', 'sweep', 'flush', 'signal'):
         monkeypatch.setattr(A.Cascade, name, lambda self, *a, _n=name: order.append(_n) or True)
     monkeypatch.setattr(A.Cascade, 'fill', lambda self: order.append('fill') or {})
     assert c._run(0) == 0
     assert order == ['promote', 'fill', 'unblock', 'auto_review', 'park', ('queue', {7: {'state': 'OPEN'}}),
-                     'flush', 'signal']
+                     'sweep', 'flush', 'signal']
 
 
 def test_the_thread_feedback_fits_one_revive_line():
@@ -1456,6 +1470,31 @@ def test_a_failed_minbot_check_is_retried_by_the_next_cascade_when_the_pr_change
     assert g.moves == [('I7', board.READY)] and A.RERUN.exists()
     assert out[0] == '#7 changed since its failed MinBot check: retry'
     assert A.load_failed() == {} and revives == []
+
+
+def test_checks_that_did_not_start_block_the_minbot_pass_tell_michal_once_and_retry(ar7, monkeypatch):
+    """tangentswarm #163: platform #614 sat in Auto Review with 24 startup_failure runs and
+    nobody told. The pass blocks, Michal is told once per head, and every cascade pass
+    checks again, so a re-run that starts moves the PR on."""
+    from tangentswarm import startupfail
+    stuck = [{'id': 101, 'workflow_id': 1, 'name': 'Linux rs tests', 'head_sha': H, 'conclusion': 'startup_failure',
+              'created_at': '2026-11-29T12:13:00Z', 'html_url': 'https://github.com/x/y/actions/runs/101'}]
+    runs, sent = {'now': stuck}, []
+    monkeypatch.setattr(startupfail, 'head_runs', lambda head, repo=None: runs['now'])
+    monkeypatch.setattr(startupfail, 'send_notice', lambda text, key, pr=None: sent.append(text) or (True, 'sent'))
+    d = codex_pr()
+    g = Gate(ar7, details={7: d})
+    out, calls = run(g)
+    assert g.moves == [] and calls == [] and len(sent) == 1
+    assert 'GitHub could not start the checks on this head' in out[-1]
+    assert A.load_failed()['7']['startup'] == H
+
+    c, out = cascade_ar(ar7, g)
+    c.auto_review(ar7)  # nothing changed on the PR, but the check runs again: no second notice
+    assert g.moves == [] and len(sent) == 1
+    runs['now'] = stuck + [dict(stuck[0], id=102, conclusion='success', created_at='2026-11-29T13:00:00Z')]
+    c.auto_review(ar7)
+    assert g.moves == [('I7', board.READY)] and A.load_failed() == {}
 
 
 def test_a_resolved_thread_or_a_new_head_makes_the_cascade_retry(ar7):

@@ -13,6 +13,12 @@ There is no automatic Ready -> Human Review move and no Human Review target any 
 (tangentswarm #210: the old promote filled Human Review to two from Ready). A PR leaves
 Human Review for Ready only by Michal's own move: that move is his approval.
 
+tangentswarm #220: the per-board flow switch (Board.flow). Both flows get this MinBot pass and
+its label routing. A "swarm" board also gets the MERGE-READY merge, the Backlog pull and the
+no-AI launch (p6merge, p6launch); a "manager" board gets none of them: its manager bot merges
+from Ready and launches its own workers, and the sanity check raises no no-live-claude for it.
+On every board a human-review issue stays in Triage until Michal moves it (board.triage_hold).
+
 Run as `swarm-advance --minbot N --repo OWNER/NAME` and `swarm-advance --promote-board N`
 (queued by swarm-webhook), under the serial lock. --promote-board runs the board pass.
 """
@@ -34,8 +40,10 @@ def gate_problem(d, head, repo):
     now = d.get('headRefOid') or ''
     if now != head:
         return f"head moved to {now[:8]}"
-    if d.get('baseRefName') != 'main':  # mergeable is against the PR's own base
-        return f"targets {d.get('baseRefName')}, not main"
+    b = board.for_repo(repo)
+    base = b.base_for(repo) if b else 'main'  # tangentswarm #220: the board's base branch
+    if d.get('baseRefName') != base:  # mergeable is against the PR's own base
+        return f"targets {d.get('baseRefName')}, not {base}"
     fail = A.minbot_check(d, head, repo)
     if fail:
         return 'is a draft' if fail[0] == 'draft' else fail[1]
@@ -44,16 +52,26 @@ def gate_problem(d, head, repo):
     return None
 
 
-def minbot_repo(adv, n, repo):
+def minbot_repo(adv, n, repo, card=None):
     """The MinBot check of PR n in repo. Returns True when it passed: the card went to Ready,
-    or to Human Review when it has the human-review label (tangentswarm #210)."""
+    or to Human Review when it has the human-review label (tangentswarm #210).
+
+    tangentswarm #332: card is the PR's card from the board pass's one board read. Then this
+    check does not read the whole board again: it re-reads only that card (one small query),
+    so the column, head and labels it acts on are current. With no card (the --minbot event
+    path) it reads the board to find the card."""
     from . import advance as A
     b = board.for_repo(repo)
     if b is None:
         _say(adv, f"{repo} is not on a swarm board: no MinBot check")
         return False
-    card = next((p for p in boards.open_prs(adv.g['gql'], b).get(board.AUTO_REVIEW, []) if p['number'] == n
-                 and p['repo'] == repo), None)
+    if card is None:
+        card = next((p for p in boards.open_prs(adv.g['gql'], b).get(board.AUTO_REVIEW, []) if p['number'] == n
+                     and p['repo'] == repo), None)
+    else:
+        col, card = boards.item_card(adv.g['gql'], b, card['item'])
+        if card is None or col != board.AUTO_REVIEW or card['number'] != n or card['repo'] != repo:
+            card = None  # it left Auto Review (or closed) after the board read
     if card is None:
         _say(adv, f"{repo}#{n} is not in Auto Review: no MinBot check")
         return False
@@ -86,8 +104,9 @@ def board_pass(adv, b):
     if b.staging:
         _say(adv, f"board {b.number} has a staging site: its flow is the cascade's")
         return []
+    # tangentswarm #332: one board read per pass; each check re-reads only its own card
     return [p['number'] for p in boards.open_prs(adv.g['gql'], b).get(board.AUTO_REVIEW, [])
-            if not p['draft'] and minbot_repo(adv, p['number'], p['repo'])]
+            if not p['draft'] and minbot_repo(adv, p['number'], p['repo'], card=p)]
 
 
 def main(a, adv):

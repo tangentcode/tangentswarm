@@ -389,8 +389,68 @@ def test_a_record_without_waits_compares_as_before(world):
     assert 'waits' not in A.minbot_state(d) and A.minbot_state(d, waits=[611])['waits'] == [611]
 
 
-def test_closing_a_pr_that_an_auto_review_pr_waits_on_wakes_the_cascade(monkeypatch):
+def test_closing_a_pr_that_an_auto_review_pr_waits_on_wakes_the_cascade():
     """Neighbor: a close without a merge queued a cascade only from Human Review or Staging."""
     from tangentswarm import webhook as W
+    from test_webhook import Fake
     A.save_failed(613, dict(A.minbot_state(codex_pr(n=613, head=C1)), waits=[611]))
-    assert W.Executor.waited_on(611) and not W.Executor.waited_on(612)
+    ex = Fake(col=board.IN_PROGRESS)
+    ex.run(W.Action('closed', 611))
+    assert ex.cascades == [1]
+    ex = Fake(col=board.IN_PROGRESS)
+    ex.run(W.Action('closed', 612))  # nothing waits on #612
+    assert ex.cascades == []
+
+
+def test_a_close_of_the_same_number_in_another_repo_wakes_nothing():
+    """AGENTS.md class 4: the failed-check store holds platform PRs; #611 of another repo is
+    another PR."""
+    from tangentswarm import webhook as W
+    from test_webhook import Fake
+    A.save_failed(613, dict(A.minbot_state(codex_pr(n=613, head=C1)), waits=[611]))
+    ex = Fake(col=board.IN_PROGRESS)
+    ex.repo = 'tangentcode/other'
+    assert not ex.waited_on(611)
+    ex.repo = W.REPO
+    assert ex.waited_on(611)
+
+
+def test_the_record_names_the_prs_from_the_read_that_failed_the_check(world, monkeypatch):
+    """Codex on PR #175 (b23fa5ab): #611 landed between the check's read and a second read
+    for the record, so the record said waits [] and no retry ever came. One read now serves
+    both."""
+    world['cols'] = {board.AUTO_REVIEW: [dict(number=613, head=C1, item='I613')]}
+    world['details'] = {613: codex_pr(n=613, head=C1)}
+    reads = iter([[opr(611, S2, S1), opr(613, C1, S1, S2)], [opr(613, C1)]])  # #611 lands after read 1
+    calls = []
+    monkeypatch.setattr(A, 'open_pr_commits', lambda repo=None, gql=None: calls.append(1) or next(reads))
+    world['adv']().minbot_one(613)
+    assert world['moves'] == [] and calls == [1]
+    assert A.load_failed()['613']['waits'] == [611]
+    cascade(world).auto_review(world['cols'])  # the next read has no #611: retry, pass
+    assert world['moves'] == [('I613', board.READY)] and calls == [1, 1]
+
+
+def test_one_minbot_pass_reads_the_open_prs_once_for_all_its_prs(world, monkeypatch):
+    world['cols'] = {board.AUTO_REVIEW: [dict(number=613, head=C1, item='I613'), dict(number=612, head=S3, item='I612')]}
+    world['details'] = {613: codex_pr(n=613, head=C1), 612: codex_pr(n=612, head=S3, isDraft=True)}
+    calls = []
+    monkeypatch.setattr(A, 'open_pr_commits',
+                        lambda repo=None, gql=None: calls.append(1) or [opr(611, S2, S1), opr(613, C1, S1, S2), opr(612, S3)])
+    world['adv']().minbot_pass(world['cols'])
+    assert calls == [1] and A.load_failed()['613']['waits'] == [611]
+
+
+def test_a_failed_read_in_the_pass_is_not_kept_for_the_next_call(world, monkeypatch):
+    seen = []
+
+    def flaky(repo=None, gql=None):
+        seen.append(1)
+        if len(seen) == 1:
+            raise RuntimeError('rate limit')
+        return [opr(7, H)]
+    monkeypatch.setattr(A, 'open_pr_commits', flaky)
+    read = world['adv']().open_prs_once()
+    with pytest.raises(RuntimeError):
+        read()
+    assert read() == [opr(7, H)] and read() == [opr(7, H)] and len(seen) == 2

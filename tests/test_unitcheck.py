@@ -123,6 +123,38 @@ def test_a_running_template_instance_is_checked_and_a_dead_one_is_not():
     assert all(r['ok'] for u, r in res.items() if u in GOOD)
 
 
+def test_an_inactive_transient_unit_waiting_on_its_timer_is_skipped():
+    """tangentswarm #323: list-unit-files shows the scheduled swarm-cascade-after-ratelimit unit as
+    'transient' while it waits on its timer. It has no PYTHONPATH, and it must not fail the check."""
+    units = dict(GOOD)
+    units['swarm-cascade-after-ratelimit.service'] = unit(
+        state='transient', active='inactive', wd=H, env='', argv=f'{H}/bin/swarm-advance --cascade --if-flagged')
+    sc = Systemctl(units)
+    res = {r['unit']: r for r in U.check(run=sc, live=LIVE, has=has)}
+    assert 'swarm-cascade-after-ratelimit.service' not in res and all(r['ok'] for r in res.values())
+    # Transient=yes from show is enough too (a unit file row with another state)
+    units['swarm-cascade-after-ratelimit.service'] = dict(units['swarm-cascade-after-ratelimit.service'],
+                                                          UnitFileState='static', Transient='yes')
+    assert 'swarm-cascade-after-ratelimit.service' not in run_check(units)
+
+
+def test_a_running_transient_unit_is_checked_by_its_process(tmp_path):
+    """tangentswarm #323: a running transient unit counts, and its live process is checked."""
+    name = 'swarm-cascade-after-ratelimit.service'
+    argv = [f'{VENV}/python', f'{H}/bin/swarm-advance', '--cascade', '--if-flagged']
+    units = {name: unit(state='transient', active='active', wd=H, env='',
+                        argv=f'{H}/bin/swarm-advance --cascade --if-flagged', pid=77)}
+    (tmp_path / 'a').mkdir()
+    bad = fake_proc(tmp_path / 'a', 77, argv, H, {'PYTHONPATH': OLD})
+    r = run_check(units, proc=bad)[name]
+    assert not r['ok'] and all(p.startswith('process 77:') for p in r['problems'])
+    assert any(f'imports tangentswarm from {OLD}' in p for p in r['problems'])
+    (tmp_path / 'b').mkdir()
+    good = fake_proc(tmp_path / 'b', 77, argv, H, {'PYTHONPATH': LIVE})
+    r = run_check(units, proc=good)[name]
+    assert r['ok'], r  # the live process imports flow-live: the unit's own Environment is not asked
+
+
 def test_a_disabled_unit_that_runs_is_checked():
     units = {'swarm-mcp-http.service': unit(state='disabled', active='active', wd=OLD, env='',
                                             argv=f'{VENV}/swarm-mcp --http')}

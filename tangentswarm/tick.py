@@ -63,7 +63,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import board, brief, codexsummary, flow, gatelock
+from . import board, brief, codexcarry, codexsummary, flow, gatelock
 
 ET = ZoneInfo('America/New_York')
 HOME = Path.home()
@@ -264,7 +264,8 @@ def codex_status(pr):
     because a reader took Codex's review-summary comment as findings):
       - a completed codex-review-state summary for the head with both findings flags false, or
       - the "Didn't find any major issues" receipt for the head, or
-      - a Codex review of the head with no open inline thread.
+      - a Codex review of the head with no open inline thread, or
+      - a swarm carry marker for the head from a Codex-clean head (tangentswarm #162).
     Else pending."""
     head = pr['headRefOid']
     def is_codex(node):
@@ -289,12 +290,16 @@ def codex_status(pr):
         return 'clean', 'review-state clean on head'
     if any(is_codex(r) and (r.get('commit') or {}).get('oid') == head for r in pr['reviews']['nodes']):
         return 'clean', 'Codex reviewed the head; no open inline thread'
+    frm = codexcarry.carried(pr)
+    if frm:
+        return 'clean', f'Codex clean on {frm[:8]}, carried to the head (same patch)'
     return 'pending', 'no Codex result on head'
 
 
 def codex_reviewed_head(pr):
     """True when Codex has given a result for the exact head: a review of the head, a
-    completed review-state summary of it or a receipt that names it."""
+    completed review-state summary of it or a receipt that names it, or a clean result
+    carried to the head (tangentswarm #162)."""
     head = pr['headRefOid']
     for r in pr['reviews']['nodes']:
         if ((r.get('author') or {}).get('login') or '').startswith(CODEX) and \
@@ -308,7 +313,7 @@ def codex_reviewed_head(pr):
             return True
         if codexsummary.result(body, head) in (codexsummary.CLEAN, codexsummary.FINDINGS):
             return True  # tangentswarm #75: a running summary of the head is not a result yet
-    return False
+    return bool(codexcarry.carried(pr))
 
 
 ROW_REASONS = {
@@ -451,6 +456,7 @@ def board_prs_open(g, max_age=None, stale_ok=False):
                                 branch=c['headRefName'], head=c['headRefOid'], title=c['title'],
                                 body=c.get('body') or '', updated=c.get('updatedAt'),
                                 col=boardcache.col(it), item=it['id'], closes=nums, labels=names, own_labels=boardcache._names(c),
+                                close_labels=[l for i in cl for l in boardcache._names(i)],
                                 due=boardcache.pr_due(c)[0], milestone=boardcache.pr_due(c)[1],
                                 ft=ft, rank=board.priority_rank(ft, milestone_rank(miles) == 0),
                                 parked=c['number'] in g['PARKED'] | EXTRA_PARKED or 'parked' in labels)
@@ -599,6 +605,8 @@ def attach_prs(panes, prs):
 # the pass
 
 class Tick:
+    gh_sleep = staticmethod(time.sleep)  # ghretry's backoff (tangentswarm #284); tests set a fake
+
     def __init__(self, dry_run=False, verbose=False, out=print):
         self.dry = dry_run
         self.verbose = verbose
@@ -780,19 +788,31 @@ class Tick:
                 log(f"skip\t#{n} changed during the pass (head {live['headRefOid'][:8]}, card {col})")
                 return
             full = live
+        from . import codexrounds  # tangentswarm #63: the one guarded poster
+        if not codex_clean and codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=True)['kind'] == 'limit':
+            res = codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=self.dry)
+            self.change(f"#{n} not marked ready and no \"@codex review\" for head {head[:8]}: {res['why']}")
+            return  # tangentswarm #183: at the round limit the PR goes to Needs Input
         if pr['draft']:
-            if not self.dry:
-                sh(['gh', 'pr', 'ready', str(n), '-R', REPO], check=True)
+            if not self.dry:  # tangentswarm #284: a rate limit is tried again after a backoff
+                from . import ghretry
+                ghretry.mark_ready(lambda argv: sh(argv, check=True), REPO, n, sleep=self.gh_sleep,
+                                   still=board.still_in(self.g, pr['item'], (board.IN_PROGRESS, board.AUTO_REVIEW)))
             self.change(f"#{n} marked ready (Claude finished, head {head[:8]} pushed)")
         if not self.dry:
-            board.move_card(self.g, pr['item'], board.AUTO_REVIEW, n=pr.get('number'))
+            board.move_card(self.g, pr['item'], board.AUTO_REVIEW, n=pr.get('number'), sleep=self.gh_sleep,
+                            expect=(board.IN_PROGRESS,))
         self.change(f"#{n} card In Progress -> Auto Review")
         if codex_clean:
             return
-        from . import codexrounds  # tangentswarm #63: the one guarded poster
-        res = codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=self.dry)
-        if res['kind'] == 'skip':
+        # Codex on PR #329: a rate-limited ask is retried only while the card is still in In
+        # Progress or Auto Review (a person's move to Needs Input, Parked or Done wins)
+        res = codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=self.dry, sleep=self.gh_sleep,
+                              still=board.still_in(self.g, pr['item'], (board.IN_PROGRESS, board.AUTO_REVIEW)))
+        if res['kind'] in ('skip', 'limit'):
             return
+        if res['kind'] == 'carry':  # tangentswarm #162: the hr-gate step takes the clean head
+            return self.change(f"#{n} Codex review of head {head[:8]} {res['why']}")
         retry = f" ({res['why']}: retry)" if res['kind'] == 'retry' else ''
         self.change(f"#{n} posted \"@codex review\" for head {head[:8]}{retry}")
 

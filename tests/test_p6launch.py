@@ -142,6 +142,70 @@ def test_a_backlog_issue_gets_branch_pr_cards_brief_worktree_window_and_claude(t
     assert [r['action'] for r in rows] == [board.IN_PROGRESS, board.ACTIVE]
 
 
+class Stacked(World):
+    """tangentswarm #164: the issue body says "Builds on #90"; PR #90 is `pull`."""
+
+    def __init__(self, tmp_path, pull, body='Builds on #90', **kw):
+        super().__init__(tmp_path, **kw)
+        self.body, self.pull = body, pull
+
+    def sh(self, argv, check=True):
+        if argv[:2] == ['gh', 'api'] and len(argv) == 3:
+            self.gh.append(argv)
+            return json.dumps(self.pull(argv[2])) if self.pull(argv[2]) else ''
+        return super().sh(argv, check=check)
+
+
+def open_pull(ref='parser-pr', state='open', repo=TS):
+    return lambda path: ({'state': state, 'head': {'ref': ref, 'repo': {'full_name': repo}}}
+                         if path == f'repos/{TS}/pulls/90' else None)
+
+
+def test_an_issue_that_builds_on_an_open_pr_is_launched_on_its_branch(tmp_path):
+    """tangentswarm #164: the new PR targets the parent's branch, so it shows only its own
+    commits and files; its body and brief say so, with a compare link."""
+    w = Stacked(tmp_path, open_pull())
+    notes = w.launcher().run()
+    assert ['gh', 'api', f'repos/{TS}/pulls/90'] in w.gh
+    assert ['fetch', '-q', 'origin', 'parser-pr'] in w.gits
+    assert ['commit-tree', 'origin/parser-pr^{tree}', '-p', 'origin/parser-pr', '-m',
+            'Start work on tangentswarm #98'] in w.gits
+    create, = [a for a in w.gh if a[:3] == ['gh', 'pr', 'create']]
+    assert create[create.index('--base') + 1] == 'parser-pr'
+    body = create[create.index('--body') + 1]
+    assert body.startswith('Fixes #98\n\nWorker agent: claude\n\nBuilds on #90 (`parser-pr`).')
+    assert f'https://github.com/{TS}/compare/parser-pr...{SLUG}' in body
+    assert 'builds on #90: branch and PR on parser-pr' in notes
+    text = (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').read_text()
+    assert 'This PR builds on #90: its base is parser-pr' in text and 'rebase on main' in text
+
+
+@pytest.mark.parametrize('pull, body', [
+    (open_pull(state='closed'), 'Builds on #90'),                   # merged: build on main
+    (open_pull(repo='someone/tangentswarm'), 'Builds on #90'),      # a fork's branch
+    (open_pull(), 'Builds on tangentcode/methodology#90'),          # another repo (class 4)
+    (lambda path: None, 'Builds on #90'),                           # the read failed
+])
+def test_a_parent_that_is_not_an_open_pr_of_the_repo_launches_on_main(tmp_path, pull, body):
+    w = Stacked(tmp_path, pull, body=body)
+    w.launcher().run()
+    assert ['commit-tree', 'origin/main^{tree}', '-p', 'origin/main', '-m', 'Start work on tangentswarm #98'] in w.gits
+    create, = [a for a in w.gh if a[:3] == ['gh', 'pr', 'create']]
+    assert create[create.index('--base') + 1] == 'main' and 'Builds on' not in create[create.index('--body') + 1]
+
+
+def test_the_parent_is_read_at_launch_not_before(tmp_path):
+    """Class 1: the parent PR is read right before the branch is made, so a parent that merged
+    after the issue was written gets a PR on main."""
+    states = ['open']
+    w = Stacked(tmp_path, lambda path: {'state': states[0], 'head': {'ref': 'parser-pr', 'repo': {'full_name': TS}}})
+    lz = w.launcher()
+    states[0] = 'closed'  # the parent merges between the pick and the launch
+    lz.run()
+    create, = [a for a in w.gh if a[:3] == ['gh', 'pr', 'create']]
+    assert create[create.index('--base') + 1] == 'main'
+
+
 def test_methodology_uses_meth_windows_and_its_own_checks(tmp_path):
     w = World(tmp_path, repo=METH)
     w.launcher().run()
@@ -231,7 +295,7 @@ class Fake:
     def __init__(self, raise_=None, notes=('ok',)):
         self.raise_, self.notes, self.made = raise_, list(notes), []
 
-    def __call__(self, repo, n, title):
+    def __call__(self, repo, n, title, **kw):
         self.made.append((repo, n, title))
         return self
 
@@ -648,3 +712,46 @@ def test_running_agent_reads_the_pane(monkeypatch):
         raise agents.NotAnAgentPane('gone')
     monkeypatch.setattr(agents, 'pane_agent', gone)
     assert L.running_agent('%1') is None
+
+
+# -- tangentswarm #250: the idle sweep starts a worker with its own brief ----------------------
+
+def test_a_given_brief_is_used_in_place_of_the_launch_brief(tmp_path):
+    w = World(tmp_path, remote={SLUG}, prs={SLUG: (108, 'Fixes #98')}, pr_col=board.IN_PROGRESS,
+              issue_col=board.ACTIVE)
+    given = tmp_path / 'sweep-tangentswarm-108.md'
+    given.write_text('pick up idle work')
+    notes = w.launcher(brief=str(given)).run()
+    assert w.starts == [(f'swarm-108-{SLUG}', f'/ver/tangentswarm.{SLUG}', str(given))]
+    assert not (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').exists()
+    assert f'brief {given} (given)' in notes and w.writes() == []
+
+
+def test_the_brief_goes_through_the_queue_and_execute(tmp_path):
+    rid = L.queue(TS, 98, TITLE, brief=tmp_path / 'b.md')
+    req = json.loads((spool.SPOOL / f'{rid}.req.json').read_text())
+    assert req['brief'] == str(tmp_path / 'b.md')
+    seen = []
+
+    def make(repo, n, title, **kw):
+        seen.append(kw)
+        return Fake()
+    L.execute({'repo': TS, 'issue': 98, 'title': TITLE, 'brief': '/b.md'}, launcher=make)
+    L.execute({'repo': TS, 'issue': 98, 'title': TITLE}, launcher=make)
+    assert seen == [{'brief': '/b.md'}, {}]
+
+
+# -- tangentswarm #243: a board-flow issue gets the state-matrix section in its brief ----------
+
+def test_a_board_flow_issue_gets_the_state_matrix_in_its_brief(tmp_path):
+    w = World(tmp_path)
+    w.body = 'With Final Review full, fill.py requests two pulls.'
+    w.launcher().run()
+    text = (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').read_text()
+    assert '## State matrix (board-flow change)' in text and 'tests/test_*matrix*.py' in text
+
+
+def test_an_issue_off_the_board_flow_gets_no_state_matrix(tmp_path):
+    w = World(tmp_path)
+    w.launcher().run()
+    assert '## State matrix' not in (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').read_text()

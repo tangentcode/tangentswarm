@@ -348,12 +348,16 @@ async def tell_agent(target: str, text: str, new_conversation: bool = False,
     Enter again while it is still there (checking after 0.5s, 1s, 2s and 4s). It fails, with the
     screen's last lines, if the text never showed up, is still unsent after the retries, or
     the box never came back blank (a dialog may be open; Enter is never pressed into one).
-    It refuses, typing nothing, while the agent is on a first-run or blocking screen (trust,
+    A parked worker (its Claude closed with /exit, the session recorded) is resumed first and
+    gets the text once its prompt is ready (tangentswarm #219). It refuses, typing nothing, while the agent is on a first-run or blocking screen (trust,
     theme, login, ...), even with require_empty_prompt=false. Returns enter_presses and
     submit_verified."""
-    try:
-        return await anyio.to_thread.run_sync(lambda: agents.tell_agent(
+    def send():
+        from . import parking  # tangentswarm #219: a parked worker is resumed before it is told
+        return parking.tell_target(target, lambda: agents.tell_agent(
             target, text, new_conversation=new_conversation, require_empty_prompt=require_empty_prompt))
+    try:
+        return await anyio.to_thread.run_sync(send)
     except agents.AgentNotReady as e:
         raise RuntimeError(str(e))
     except tmux.TmuxError as e:

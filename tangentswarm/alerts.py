@@ -4,7 +4,8 @@ of Project 6 (tangentswarm #19).
 
 MethBot (Michal 2026-11-16: "The webhook should only receive those two specific things")
 gets one POST to the URL in ALERT_URL_FILE (with an optional bearer key in ALERT_KEY_FILE)
-for these events, and only for the Project 6 repos (METHBOT_REPOS):
+for these events, and only for the repos of a board that has an owner bot (owner_bot below,
+tangentswarm #220: each board's own bot; MethBot is the default of a "swarm" flow board):
   needs-input  a worker asks a question through the worker MCP needs_input tool
   exception    a done report or MERGE-READY comment that the swarm could not merge, with the
                reasons (tangentswarm #89: the merge itself has no AI; once per PR and head,
@@ -32,7 +33,6 @@ STATE = Path(os.environ.get('SWARM_WATCH_STATE', str(HOME / '.local' / 'state' /
 INCIDENT_REPO = 'tangentcode/methodology'
 INCIDENT_PROJECT = '6'
 INCIDENTS_PER_HOUR = int(os.environ.get('SWARM_INCIDENTS_PER_HOUR', '6'))
-METHBOT_REPOS = ('tangentcode/tangentswarm', 'tangentcode/methodology')  # Project 6
 METHBOT_KINDS = ('done', 'needs-input', 'exception', 'pull')
 
 
@@ -98,6 +98,37 @@ def et_stamp(t, fmt=None):
         return time.strftime(fmt or '%Y-%m-%dT%H:%M:%S', time.localtime(t))
 
 
+def owner_bot(repo):
+    """The owner bot of repo's board (tangentswarm #220), or None: {name, url_file, key_file}
+    with the files as Paths, read at call time. A board's owner_bot key wins; a board with no
+    such key that runs the swarm flow (Board.swarm_flow: Project 6) wakes MethBot at
+    ALERT_URL_FILE and ALERT_KEY_FILE ('default': True); any other board has no bot."""
+    from . import board
+    b = board.for_repo(repo) if repo else None
+    if b is None:
+        return None
+    if b.owner_bot:
+        bot = b.owner_bot
+        return {'name': bot.get('name') or f"the board {b.number} owner bot", 'board': b.number,
+                'url_file': Path(os.path.expanduser(str(bot['url_file']))),
+                'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
+                'default': False}
+    if b.swarm_flow:
+        return {'name': 'MethBot', 'board': b.number, 'url_file': ALERT_URL_FILE, 'key_file': ALERT_KEY_FILE,
+                'default': True}
+    return None
+
+
+def bot_post(payload, bot):
+    """The POST to bot's URL with its bearer key (owner_bot). MethBot's goes through
+    methbot_post. True on a 2xx; False with no URL or after the last failed try."""
+    if bot.get('default'):
+        return methbot_post(payload)
+    from . import webhook
+    return webhook.post_wake(payload, url_file=bot['url_file'], key_file=bot.get('key_file') or Path('/nonexistent'),
+                             background=False)
+
+
 def methbot_post(payload):
     """The real POST to MethBot's URL with its bearer key: synchronous, with webhook.post_wake's
     retries. A worker MCP report runs in a short-lived spool serve process, so a POST in a
@@ -109,7 +140,8 @@ def methbot_post(payload):
 
 def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, now=time.time, reason=None,
                  key=''):
-    """Wake MethBot for one of its events (tangentswarm #19, #89), only for a Project 6 repo.
+    """Wake the owner bot of repo's board (owner_bot: MethBot on Project 6) for one of its
+    events (tangentswarm #19, #89, #220), only for a repo whose board has one.
     kind 'done' needs the full head sha and is sent once per repo, PR and head; kind
     'needs-input' needs the question and is sent once per repo, PR and question; kinds
     'exception' and 'pull' need the full head sha and the reason text, and are sent once per
@@ -119,8 +151,9 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
     PR #71). post answers False for a failed POST (anything else is delivered)."""
     if kind not in METHBOT_KINDS:
         return f"not a MethBot event: {kind!r}"
-    if repo not in METHBOT_REPOS:
-        return f"{repo or 'no repo'} is not a Project 6 repo: MethBot is not woken"
+    bot = owner_bot(repo)
+    if bot is None:
+        return f"{repo or 'no repo'} has no board owner bot: no bot is woken"
     pr = int(pr)
     payload = {'source': 'swarm', 'kind': kind, 'repo': repo, 'pr': pr}
     if kind == 'done':
@@ -151,9 +184,9 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
             return 'already sent'
         t = now()
         payload['at'] = et_stamp(t)
-        if (post or methbot_post)(payload) is False:
+        if (post or (lambda x: bot_post(x, bot)))(payload) is False:
             record(f'methbot-{kind}-failed', text, pr=pr, key=once, now=t, repo=repo)
-            return 'the POST to MethBot failed (no URL, or every try failed; see the webhook log)'
+            return f"the POST to {bot['name']} failed (no URL, or every try failed; see the webhook log)"
         st.mark(once)
     record(f'methbot-{kind}', text, pr=pr, key=once, now=t, repo=repo)
     return True
@@ -192,22 +225,114 @@ def incident_body(what, why, fix, prevent=None):
             f"## Fix\n{fix or 'Pending.'}\n\n## Prevention\n{prevent or 'Pending: swarmbot proposes it.'}\n")
 
 
+BACKOFF = int(os.environ.get('SWARM_INCIDENT_BACKOFF', '900'))  # a limit with no known reset
+
+
+def backoff_path():
+    return Path(STATE).parent / 'incident-backoff'  # read at call time: tests move STATE
+
+
+def incident_backoff(now=None):
+    """The epoch time until which incident filing waits for a GitHub rate limit
+    (tangentswarm #333), or None when there is no wait."""
+    now = time.time() if now is None else now
+    try:
+        until = float(json.loads(backoff_path().read_text()).get('until') or 0)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+    return until if until > now else None
+
+
+def back_off(until, why=''):
+    """Wait until epoch until before the next incident gh call (tangentswarm #333). The
+    read, the max and the write run under one lock; the write is atomic. A later time wins."""
+    p = backoff_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p.with_name(p.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                old = float(json.loads(p.read_text()).get('until') or 0)
+            except (OSError, ValueError, AttributeError, TypeError):
+                old = 0
+            if until > old:
+                tmp = p.with_name(f'{p.name}.{os.getpid()}.tmp')
+                tmp.write_text(json.dumps({'until': until, 'why': why[:300]}))
+                os.replace(tmp, p)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def _reset(sh):
+    """Epoch seconds of the GraphQL quota reset from `gh api rate_limit` (a REST read), or None."""
+    try:
+        return float(json.loads(sh(['gh', 'api', 'rate_limit']))['resources']['graphql']['reset'])
+    except Exception:
+        return None
+
+
 def incident(key, title, what, why=None, fix=None, prevent=None, st=None, sh=None, now=time.time):
     """Open one incident ticket on the methodology board (Project 6), once per key and at
-    most INCIDENTS_PER_HOUR an hour. Returns the issue URL, 'dup', 'capped' or 'failed: ...'.
-    The check, the gh calls and the mark run under once_lock (Codex on PR #71)."""
+    most INCIDENTS_PER_HOUR an hour. Returns the issue URL, 'dup', 'capped', 'limited: ...'
+    or 'failed: ...'. The check, the gh calls and the mark run under once_lock (Codex on PR #71).
+
+    tangentswarm #333: a rate limit (gqlmeter.limited: 'unknown owner type' too) stops every
+    incident gh call until the reset (incident_backoff). The issue URL is kept as soon as the
+    issue exists, so a retry after a failed project add reuses it and never opens a second
+    issue. The add is addProjectV2ItemById by node id: no owner lookup."""
     st = st or state()
     once = f"incident:{key}"
     with once_lock(once):
         return _incident(once, key, title, what, why, fix, prevent, st, sh, now)
 
 
+def _created(st, once):
+    """The URL of the issue this once-key already opened (a retry reuses it), or None."""
+    k = f"incident-issue:{once}"
+    url = st.data['done'].get(k)
+    if not url:
+        try:
+            url = (json.loads(Path(st.path).read_text()).get('done') or {}).get(k)
+        except (OSError, ValueError, AttributeError, TypeError):
+            url = None
+    return url if isinstance(url, str) and url.startswith('http') else None
+
+
+def project_add(url, sh, project=None):
+    """Add the issue at url to the project by node ids (addProjectV2ItemById): no owner-type
+    lookup, which GitHub rate-limits as 'unknown owner type' (tangentswarm #333). Adding an
+    item that is already there is a no-op."""
+    from . import board
+    project = project or INCIDENT_PROJECT
+    m = url.rstrip('/').split('/')
+    repo, n = f"{m[-4]}/{m[-3]}", m[-1]
+    content = sh(['gh', 'api', f'repos/{repo}/issues/{n}', '--jq', '.node_id']).strip()
+    b = board.by_number(project)
+    pid = b.id if b and b.id else None
+    if not pid:
+        q = ('query($o:String!,$n:Int!){repositoryOwner(login:$o){'
+             '... on Organization{projectV2(number:$n){id}} ... on User{projectV2(number:$n){id}}}}')
+        pid = sh(['gh', 'api', 'graphql', '-f', f'query={q}', '-f', f'o={board.owner_of(project)}',
+                  '-F', f'n={project}', '--jq', '.data.repositoryOwner.projectV2.id']).strip()
+    if not content or not pid:
+        raise RuntimeError(f"no node id for {url} or project {project}")
+    m = 'mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}'
+    sh(['gh', 'api', 'graphql', '-f', f'query={m}', '-f', f'p={pid}', '-f', f'c={content}'])
+
+
 def _incident(once, key, title, what, why, fix, prevent, st, sh, now):
+    from . import gqlmeter
     if done_now(st, once):
         return 'dup'
     t = now()
+    until = incident_backoff(t)
+    if until:
+        record('incident-limited', f"{title}: waits for the rate limit until {gqlmeter.when(until)}"[:500],
+               key=key, now=t)
+        return f"limited: until {gqlmeter.when(until)}"
+    url = _created(st, once)
     recent = [x for x in st.data.get('incident_times', []) if t - x < 3600]
-    if len(recent) >= INCIDENTS_PER_HOUR:
+    if not url and len(recent) >= INCIDENTS_PER_HOUR:  # a retry of an issue it opened is no new ticket
         record('incident-capped', f"{title}: {what}"[:500], key=key, now=t)
         return 'capped'
     if sh is None:
@@ -215,13 +340,26 @@ def _incident(once, key, title, what, why, fix, prevent, st, sh, now):
         sh = lambda argv: tick.sh(argv, check=True).stdout  # noqa: E731
     stamp = et_stamp(t, '%Y-%m-%d %-I:%M %p ET')  # #105: the host clock is UTC
     try:
-        url = sh(['gh', 'issue', 'create', '--repo', INCIDENT_REPO, '--title', f"Incident {stamp}: {title}",
-                  '--body', incident_body(what, why, fix, prevent)]).strip().splitlines()[-1]
-        sh(['gh', 'project', 'item-add', INCIDENT_PROJECT, '--owner', 'tangentcode', '--url', url])
+        if not url:
+            url = sh(['gh', 'issue', 'create', '--repo', INCIDENT_REPO, '--title', f"Incident {stamp}: {title}",
+                      '--body', incident_body(what, why, fix, prevent)]).strip().splitlines()[-1]
+            st.data['done'][f"incident-issue:{once}"] = url  # the issue exists: a retry reuses it
+            st.data['incident_times'] = recent + [t]
+            st.save()
+        project_add(url, sh)
     except Exception as e:
+        if gqlmeter.is_rate_limit(str(e)):
+            reset = _reset(sh)
+            until = reset if reset and reset > t else t + BACKOFF
+            back_off(until, f"{type(e).__name__}: {e}")
+            record('incident-limited', f"{title}: {type(e).__name__}: {e}; waits until {gqlmeter.when(until)}"[:500],
+                   key=key, now=t)
+            return f"limited: until {gqlmeter.when(until)}: {str(e)[:160]}"
         record('incident-failed', f"{title}: {type(e).__name__}: {e}"[:500], key=key, now=t)
         return f"failed: {type(e).__name__}: {str(e)[:160]}"
-    st.data['incident_times'] = recent + [t]
     st.mark(once)
     record('incident', f"{title}: {url}", key=key, now=t)
     return url
+
+
+tell_owner_bot = tell_methbot  # tangentswarm #220: the same call for every board's owner bot

@@ -22,7 +22,12 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   not-draft              a ready PR in In Progress, Needs Input or Parked (draft PRs only)
   draft                  a draft PR in Auto Review, Ready, Staging or Human Review
   no-live-claude         an In Progress PR with no live Claude in a worktree on its branch
-                         (not one that waits for a Claude: unstarted or a queued revive, #101)
+                         (not one that waits for a Claude: unstarted or a queued revive, #101;
+                         a Claude parked in ~/var/claude-parked.tsv counts as live, #261; so
+                         does a parked session that can be resumed, #219; never on a board with
+                         flow = "manager": its bot runs its own workers, #220; not a PR that this
+                         check saw in Needs Input in the last SANITY_NI_GRACE s, and not a
+                         platform PR while the platform start hold is on, #286)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -46,7 +51,8 @@ A finding is reported only when it is still there SANITY_GRACE s after it was fi
 swarmbot alert per pass for the new findings, and one incident ticket per
 pass that lists all its new findings (#82: one report per run, not one per finding;
 alerts.incident: methodology, Project 6, at most INCIDENTS_PER_HOUR an hour; a capped or
-failed ticket is tried again on the next pass). A finding is told and filed once only. A
+failed ticket is tried again on the next pass, with the same key so that it reuses an issue it
+already opened, and after a GitHub rate limit not before the reset, tangentswarm #333). A finding is told and filed once only. A
 finding that goes away is forgotten; if it comes back later, it is new again.
 
     swarm-sanity            dry run: print every finding and what --apply would do now
@@ -67,6 +73,8 @@ from pathlib import Path
 from . import board
 
 GRACE = int(os.environ.get('SANITY_GRACE', '600'))
+# tangentswarm #286: a PR that left Needs Input waits for its resume; this long it is not stuck
+NI_GRACE = int(os.environ.get('SANITY_NI_GRACE', '3600'))
 EVERY = int(os.environ.get('SANITY_EVERY', '3600'))
 RETRY = int(os.environ.get('SANITY_RETRY', '600'))
 WORK2 = 'work2'
@@ -230,12 +238,98 @@ def live_claudes(proc=Path('/proc'), uid=None, info=git_info):
     return out
 
 
+PARKED_TSV = Path.home() / 'var' / 'claude-parked.tsv'
+
+
+def parked_claudes(path=None, info=git_info):
+    """[{pid: None, cwd, root, repo, branch, parked: True}] of the Claudes that swarm-park-idle
+    parked in path (~/var/claude-parked.tsv; tangentswarm #261). A parked Claude is resumed with
+    swarm-wake, so it counts as live for no-live-claude. The file is a log: a row is never
+    removed. So a row counts only while its worktree still exists and is still on the branch
+    of the row; the repo comes from that worktree, not from the bare PR number of the row."""
+    try:
+        lines = Path(path or PARKED_TSV).read_text().splitlines()
+    except OSError:
+        return []
+    out, seen = [], set()
+    for line in lines[1:]:
+        cols = line.split('\t')
+        if len(cols) < 6 or not cols[4] or not cols[5]:
+            continue
+        cwd, branch = cols[4], cols[5]
+        root = worktree_root(cwd)
+        if not root:
+            continue
+        repo, now = info(root)
+        if now != branch or (root, branch) in seen:
+            continue
+        seen.add((root, branch))
+        out.append(dict(pid=None, cwd=cwd, root=root, repo=repo, branch=branch, parked=True))
+    return out
+
+
+# -- Needs Input exits and the start hold (tangentswarm #286) ---------------------------------
+
+HOLD_REPOS = ('tangentcode/platform',)  # the start hold holds platform starts only; Project 6 runs
+
+
+def start_hold_path():
+    """The platform start hold file (~/.config/tangentswarm/platform-start.hold, or
+    $SWARM_START_HOLD). Read at call time: tests move HOME."""
+    return Path(os.environ.get('SWARM_START_HOLD') or
+                Path.home() / '.config' / 'tangentswarm' / 'platform-start.hold')
+
+
+def start_held():
+    """True while the platform start hold is on (swarm-advance and swarm-phaser-queue start no
+    platform Claude then): an In Progress platform PR with no Claude waits, it is not stuck."""
+    try:
+        return start_hold_path().exists()
+    except OSError:
+        return False
+
+
+def _ni_key(repo, n):
+    return f"{repo}#{n}"  # keyed by repo: platform #79 is not tangentswarm #79
+
+
+def needs_input_seen(cards, now, record=False, path=None, grace=None):
+    """{(repo, n)} of the PRs that this check saw in Needs Input in the last grace seconds
+    (NI_GRACE), this pass included. A PR that just left Needs Input waits for its resume, so
+    no-live-claude does not flag it yet. record: save this pass's Needs Input PRs in the state
+    file (sanity.json, key needs_input), under its lock; a dry run reads it and writes nothing.
+    A PR keeps its latest time, so a late or repeated pass never moves a time back."""
+    grace = NI_GRACE if grace is None else grace
+    path = path or state_path()
+    with _locked(path) as d:
+        seen = {k: float(t) for k, t in (d.get('needs_input') or {}).items()}
+        for c in cards:
+            if c['kind'] == 'pr' and c['col'] == board.NEEDS_INPUT:
+                k = _ni_key(c['repo'], c['n'])
+                seen[k] = max(now, seen.get(k, now))
+        seen = {k: t for k, t in seen.items() if now - t < grace}
+        if record:
+            d['needs_input'] = seen
+            _save(path, d)
+    out = set()
+    for k in seen:
+        repo, _, n = k.rpartition('#')
+        if n.isdigit():
+            out.add((repo, int(n)))
+    return out
+
+
 # -- the rules --------------------------------------------------------------------------------
 
-def check(cards, claudes, hold_issues=(), hold_prs=()):
+def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False):
     """[finding] for the cards and the live Claudes. hold_issues: {(repo, n)} of issues with
     a launch in flight (Active before its draft PR); hold_prs: {(repo, n)} of PRs whose Claude
-    is starting now. Keyed by repo (Codex on PR #79: platform #79 must not hold tangentswarm #79)."""
+    is starting now. Keyed by repo (Codex on PR #79: platform #79 must not hold tangentswarm #79).
+    parked: {(repo name, branch)} of the parked sessions that can be resumed (tangentswarm #219,
+    methodology workflow.md "Park a worker session"): each counts as a live worker. None: the
+    parked record was not read, so no-live-claude is not checked in this pass.
+    left_ni: {(repo, n)} of PRs seen in Needs Input in the last NI_GRACE s (#286). held: the
+    platform start hold is on (#286): a platform PR waits for its start, it is not stuck."""
     out, unknown = [], {}
     for c in cards:
         what = f"{'PR' if c['kind'] == 'pr' else 'issue'} {c['repo']}#{c['n']}"
@@ -272,7 +366,7 @@ def check(cards, claudes, hold_issues=(), hold_prs=()):
                                              f"{len(names)} open card(s): {', '.join(sorted(names)[:10])}"
                                              f"{' ...' if len(names) > 10 else ''}", scope=f"project {b}:{col}",
                            board_no=b))
-    out += _claude_rules(cards, claudes, hold_prs)
+    out += _claude_rules(cards, claudes, hold_prs, parked, left_ni, held)
     out += _active_rules(cards, hold_issues)
     return sorted(out, key=lambda f: f['key'])
 
@@ -282,11 +376,11 @@ def _repo_name(repo):
     return repo.rsplit('/', 1)[-1].lower() if repo else None
 
 
-def _claude_rules(cards, claudes, hold_prs):
+def _claude_rules(cards, claudes, hold_prs, parked=(), left_ni=(), held=False):
     out = []
     by_root = {}
     for c in claudes:
-        if c.get('root'):
+        if c.get('root') and not c.get('parked'):  # #261: a parked Claude is not a second one
             by_root.setdefault(c['root'], []).append(c)
     for root, cs in sorted(by_root.items()):
         if len(cs) > 1:
@@ -296,12 +390,23 @@ def _claude_rules(cards, claudes, hold_prs):
     # #94: compare by repo name, not owner/name: a moved repo or a stale origin (tangentstorm/x
     # for tangentcode/x) must not hide a live Claude
     live = {(_repo_name(c.get('repo')), c.get('branch')) for c in claudes if c.get('branch')}
+    if parked is None:  # #219: the parked record was not read: no orphan can be told apart
+        return out
+    live |= {(_repo_name(r), b) for r, b in parked if b}  # #219: a parked session is a live worker
     for c in cards:
         if c['kind'] != 'pr' or c['col'] != board.IN_PROGRESS or (c['repo'], c['n']) in hold_prs:
             continue
+        b = board.by_number(c.get('board'))
+        if b is not None and b.manager:  # tangentswarm #220: the manager bot's workers are not swarm workers
+            continue
+        if (c['repo'], c['n']) in left_ni:  # #286: it just left Needs Input; its resume can take a while
+            continue
+        if held and c['repo'] in HOLD_REPOS:  # #286: the start hold keeps its Claude from starting
+            continue
         if (_repo_name(c['repo']), c['branch']) not in live and (None, c['branch']) not in live:
             out.append(finding('no-live-claude', f"PR {c['repo']}#{c['n']} is in In Progress but no live Claude "
-                                                 f"runs in a worktree on its branch {c['branch']}",
+                                                 f"runs in a worktree on its branch {c['branch']}, and it has "
+                                                 "no parked session to resume",
                                c['repo'], c['n'], board_no=c['board']))
     return out
 
@@ -449,9 +554,19 @@ def report(findings, now, apply=False, alert=None, incident=None, path=None, gra
         unfiled = [f for f in ready if not recs[f['key']]['filed']]
         tell = [f for f in ready if not recs[f['key']]['told']]
         got = None
+        # tangentswarm #333: a ticket that was tried and not filed keeps its key, so a retry
+        # reuses the issue it may already have opened. Its findings go first, on their own;
+        # new findings wait for the next pass.
+        tried = next((recs[f['key']]['ikey'] for f in unfiled if recs[f['key']].get('ikey')), None)
+        if tried:
+            rest = [f for f in unfiled if recs[f['key']].get('ikey') != tried]
+            unfiled = [f for f in unfiled if recs[f['key']].get('ikey') == tried]
+            if rest:
+                due.append(now + RETRY)
+                lines.append(f"waits for the retry of an earlier ticket: {len(rest)} finding(s)")
         if unfiled:
-            ikey = 'sanity:' + hashlib.sha1('|'.join(f"{f['key']}@{recs[f['key']]['first']}" for f in unfiled)
-                                            .encode()).hexdigest()[:16]
+            ikey = tried or 'sanity:' + hashlib.sha1('|'.join(f"{f['key']}@{recs[f['key']]['first']}" for f in unfiled)
+                                                     .encode()).hexdigest()[:16]
             if not apply:
                 lines.append(f"would file one incident for {len(unfiled)} finding(s): "
                              + ' | '.join(f['text'] for f in unfiled))
@@ -464,7 +579,10 @@ def report(findings, now, apply=False, alert=None, incident=None, path=None, gra
                         recs[f['key']]['filed'] = got
                     lines.append(f"incident {got}: {len(unfiled)} finding(s)")
                 else:
-                    due.append(now + RETRY)
+                    for f in unfiled:
+                        recs[f['key']]['ikey'] = ikey
+                    # tangentswarm #333: a rate limit waits until its reset, not RETRY
+                    due.append(max(now + RETRY, alerts.incident_backoff(now) or 0))
                     lines.append(f"incident not filed ({got}); retry: {len(unfiled)} finding(s)")
         if tell:
             filed = f" Incident ticket: {got}." if got and str(got).startswith('http') else ''
@@ -527,11 +645,12 @@ def unit_findings(results):
             for r in results if not r['ok']]
 
 
-def gather(g, snap, now, claudes=None, failed=None, units=None):
+def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False):
     """Every card (Project 4 from the snapshot, the other boards read now), the live Claudes,
     and the holds; then the findings. A board whose read fails is skipped, and its number and
     error go in failed ({board: error}), so the other checks still run (Codex on PR #79).
-    units: unitcheck.check results; None reads them now (a failed read goes in failed[UNITS])."""
+    units: unitcheck.check results; None reads them now (a failed read goes in failed[UNITS]).
+    record: save the PRs seen in Needs Input now (#286); False in a dry run."""
     from . import boardcache, slots, watchdog
     cards = cards_from_snap(snap)
     for b in board.BOARDS[1:]:
@@ -555,7 +674,20 @@ def gather(g, snap, now, claudes=None, failed=None, units=None):
                 raise
             failed[UNITS] = f"{type(e).__name__}: {str(e)[:200]}"
             units = []
-    found = check(cards, live_claudes() if claudes is None else claudes, hold_issues, hold_prs)
+    if parked is None:  # tangentswarm #219: a parked session that can be resumed is a live worker
+        from . import parking
+        try:
+            parked = parking.parked_branches(slots_state=st)
+        except Exception as e:
+            if failed is None:
+                raise
+            failed['parked'] = f"{type(e).__name__}: {str(e)[:200]}"
+            parked = None  # unknown: no-live-claude is not checked (it would flag parked workers)
+    # #261: a Claude parked in claude-parked.tsv counts as live too
+    # #286: a PR that just left Needs Input, or a platform PR behind the start hold, waits for a Claude
+    left_ni = needs_input_seen(cards, now, record=record)
+    found = check(cards, live_claudes() + parked_claudes() if claudes is None else claudes, hold_issues, hold_prs,
+                  parked, left_ni, start_held())
     return found + unit_findings(units)
 
 
@@ -569,7 +701,7 @@ def main(argv=None):
     g = hr_gate()
     now = time.time()
     failed = {}
-    found = gather(g, boardcache.snapshot(g['gql']), now, failed=failed)
+    found = gather(g, boardcache.snapshot(g['gql']), now, failed=failed, record=a.apply)
     for b, err in sorted(failed.items(), key=str):
         print(f"{where(b)} not read: {err}", file=sys.stderr)
     if a.json:

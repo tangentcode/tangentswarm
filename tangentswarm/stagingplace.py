@@ -1,0 +1,611 @@
+"""The Staging place (tangentswarm #211, Michal 2026-12-05 3:02 PM ET: "it just does one at a
+time"). The methodology rule is "The Staging place".
+
+The Staging column holds zero or one PR: the one the swarm puts on staging now. The CI
+column of tangentswarm #203 is folded into it.
+
+Entry (admit). A PR that passed the MinBot check in Auto Review does not move to Ready. It
+waits in Auto Review for the place, on that head (note_waiting). The place takes the next
+waiting PR only when the Staging column is empty:
+  - a PR with the `human-review` label (on the PR or on an issue it closes) may enter
+    whenever the Staging column is empty;
+  - a PR without the label (the AI path) enters only when no other PR without the label is
+    in Staging or Ready. It leaves Ready by being merged to main or sent back; only then
+    does the next one start. No pooling.
+Queue order: the shared pick order (board.pick_key): fast-track, milestone, lowest number.
+A PR with the label does not wait for a PR without it.
+
+The steps for the one PR in Staging, under the shared lock, one check per cascade pass (no
+waits in the lock):
+  1. tests   The Linux test workflows (TESTS) on the exact head: a manual run (gh workflow
+             run on the PR branch), judged by the head SHA of the run. A workflow whose
+             pull_request path filters skip every changed file does not apply and does not
+             block. Every workflow that applies must end in success: a skipped run is not a
+             pass. Red: the card goes to In Progress, with one comment that names the failed job.
+  2. deploy  Pre-staging: a new staging tree, built from scratch: main, then each Human Review
+             and Ready head (pick order), then this head (build_tree). It goes to the
+             staging branch (work) as a fast-forward commit with that tree, so a PR that was
+             sent back is not in staging any more (Codex on PR #235). The push redeploys
+             staging. A conflict of this head sends the card to In Progress.
+  3. served  Wait until the staging site serves the head. With pre-staging on (#209), the
+             push in step 2 goes through Flow.push_work, which pushes only a tree that passed
+             the smoke test; a refused push holds the place (TIMEOUT), and swarm-prestaging
+             sends back the PR that breaks it. place_smoke is an extra check for tests.
+  4. gate    hr-gate's rows on the same head. A pass moves the card out at once: with the
+             label to Human Review, without it to Ready. A hard failure sends the card to
+             In Progress with the reason. A wait (CI, served, screenshots, body) holds; a
+             wait that is not a worker job fails after TIMEOUT.
+A new head in Staging sends the card back to Auto Review (Codex and the MinBot check must see
+the new head). When the PR leaves, the next waiting PR starts in the same pass.
+
+The place runs only with SWARM_STAGING_PLACE=1 (read at call time). Then the old fill (Ready
+-> Staging pulls, Staging -> Human Review promotes) stands down: fill.plan returns no moves.
+"""
+import json
+import os
+import re
+import time
+from pathlib import Path
+
+from . import board, proc
+
+LABEL = board.HUMAN_REVIEW_LABEL
+TESTS = tuple(os.environ.get('SWARM_STAGING_TESTS', 'rs.yml mna.yml').split())
+TIMEOUT = int(os.environ.get('SWARM_PLACE_TIMEOUT', str(90 * 60)))
+START_LATE = int(os.environ.get('SWARM_PLACE_START_LATE', str(20 * 60)))  # a dispatched run never seen
+PATH = Path(os.environ.get('SWARM_PLACE_STATE',
+                           str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'place.json')))
+OK = ('success',)
+HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
+# the daemon's backstop: a cascade at least this often while the place holds or a PR waits
+EVERY = int(os.environ.get('SWARM_PLACE_EVERY', '300'))
+
+
+def enabled(env=None):
+    """True when the Staging place runs (SWARM_STAGING_PLACE=1)."""
+    return (env if env is not None else os.environ).get('SWARM_STAGING_PLACE', '').strip().lower() in (
+        '1', 'on', 'true', 'yes')
+
+
+# -- labels and admission (pure) ----------------------------------------------------------
+
+def tagged(p):
+    """True if card p or an issue it closes has the human-review label (the one rule of
+    tangentswarm #210: board.item_human_review)."""
+    return board.item_human_review(p)
+
+
+def destination(p):
+    """The column a PR goes to when it passes the place (board.after_staging, #210)."""
+    return board.after_staging(p)
+
+
+def admit(cols, waiting, active=None):
+    """(card, why) of the next PR to take into the Staging place, or (None, why not).
+    cols: {column: [cards]}. waiting: {str(n): {head}} of the Auto Review PRs that passed the
+    MinBot check on that head. active: the active fast-track ticket (board.pick_key)."""
+    st = cols.get(board.STAGING) or []
+    if st:
+        return None, 'the Staging place holds ' + ', '.join(f"#{_n(p)}" for p in st)
+    ai = [p for p in (cols.get(board.READY) or []) if isinstance(p, dict) and not tagged(p)]
+    cands = [p for p in cols.get(board.AUTO_REVIEW) or []
+             if isinstance(p, dict) and not p.get('draft')
+             and (waiting.get(str(p['number'])) or {}).get('head') == p.get('head')]
+    if not cands:
+        return None, 'no Auto Review PR waits for the place'
+    held = []
+    for p in sorted(cands, key=lambda q: board.pick_key(q, active)):
+        if tagged(p):
+            return p, f"#{p['number']} has the {LABEL} label and the place is empty"
+        if not ai:
+            return p, f"#{p['number']} takes the AI path: no other PR without the label is in Staging or Ready"
+        held.append(p['number'])
+    return None, (', '.join(f"#{n}" for n in held) + ' wait(s) for '
+                  + ', '.join(f"#{p['number']}" for p in ai) + ' in Ready to merge to main or go back')
+
+
+def _n(p):
+    return p['number'] if isinstance(p, dict) else p
+
+
+# -- path filters (pure) ------------------------------------------------------------------
+
+def glob_re(pat):
+    """A GitHub Actions path filter pattern as a regex: ** any path, * no slash, ? one char."""
+    out, i = [], 0
+    while i < len(pat):
+        c = pat[i]
+        if pat.startswith('**', i):
+            i += 2
+            if pat.startswith('/', i):  # "**/" also matches no directory
+                out.append('(?:.*/)?')
+                i += 1
+            else:
+                out.append('.*')
+            continue
+        out.append('[^/]*' if c == '*' else '[^/]' if c == '?' else re.escape(c))
+        i += 1
+    return re.compile('^' + ''.join(out) + '$')
+
+
+def _match(patterns, path):
+    """GitHub order: the last pattern that matches decides; a !pattern excludes."""
+    hit = False
+    for pat in patterns:
+        neg = pat.startswith('!')
+        if glob_re(pat[1:] if neg else pat).match(path):
+            hit = not neg
+    return hit
+
+
+def applies(doc, files):
+    """True if the workflow (doc: the parsed YAML) runs for a PR that changes files. Only its
+    pull_request path filters count: no pull_request trigger, or no filter, applies. A
+    `paths` filter applies when a file matches; `paths-ignore` when a file is not ignored."""
+    on = (doc or {}).get('on', (doc or {}).get(True)) if isinstance(doc, dict) else None
+    if not isinstance(on, dict):
+        return True
+    pr = on.get('pull_request')
+    if not isinstance(pr, dict):
+        return True
+    files = list(files or ())
+    if pr.get('paths'):
+        return any(_match([str(x) for x in pr['paths']], f) for f in files)
+    if pr.get('paths-ignore'):
+        return any(not _match([str(x) for x in pr['paths-ignore']], f) for f in files)
+    return True
+
+
+# -- the test verdict (pure) --------------------------------------------------------------
+
+def tests_verdict(want, runs):
+    """('green', None) | ('start', [workflows]) | ('wait', why) | ('red', (workflow, run)).
+    want: the workflows that apply. runs: {workflow: the newest manual run on the head, or
+    None}. A completed run that did not succeed is red: a skipped run is not a pass."""
+    missing = [w for w in want if not runs.get(w)]
+    red = [(w, runs[w]) for w in want if runs.get(w) and runs[w].get('status') == 'completed'
+           and runs[w].get('conclusion') not in OK]
+    if red:
+        return 'red', red[0]
+    if missing:
+        return 'start', missing
+    running = [w for w in want if runs[w].get('status') != 'completed']
+    if running:
+        return 'wait', 'tests still running: ' + ', '.join(running)
+    return 'green', None
+
+
+# -- state --------------------------------------------------------------------------------
+
+def load():
+    try:
+        d = json.loads(PATH.read_text())
+    except (OSError, ValueError):
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    d.setdefault('waiting', {})
+    d.setdefault('current', None)
+    return d
+
+
+def save(d):
+    PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PATH.with_name(f'{PATH.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(d, indent=1, sort_keys=True))
+    os.replace(tmp, PATH)
+
+
+def note_waiting(n, head, now=None):
+    """The MinBot check passed for Auto Review PR n on head: it waits for the place."""
+    d = load()
+    old = d['waiting'].get(str(n)) or {}
+    if old.get('head') != head:
+        d['waiting'][str(n)] = {'head': head, 'since': int(now if now is not None else time.time())}
+        save(d)
+
+
+def occupant():
+    """The record of the PR in the place ({pr, head, step, ...}), or None (the place is off or
+    empty). swarm-promoted watches staging deploys for it, as for a pull in flight."""
+    return load()['current'] if enabled() else None
+
+
+def backstop():
+    """Why the daemon must run the cascade again soon, or None (Codex on PR #235: the cascade
+    never waits, so a test run, a redeploy or a Ready PR that leaves needs a later pass)."""
+    if not enabled():
+        return None
+    d = load()
+    cur = d['current']
+    if cur:
+        return f"the Staging place holds #{cur.get('pr')} (step {cur.get('step', '?')})"
+    if d['waiting']:
+        return ', '.join(f"#{k}" for k in sorted(d['waiting'], key=int)) + ' wait(s) for the Staging place'
+    return None
+
+
+def waiting_on(n, head):
+    """The waiting record of PR n if it waits for the place on head, else None (tangentswarm
+    #200: the Auto Review timer tells a waiting PR from a stuck one)."""
+    rec = load()['waiting'].get(str(n))
+    return rec if rec and head and rec.get('head') == head else None
+
+
+# -- the pre-staging tree ----------------------------------------------------------------
+
+def build_tree(scratch, main, peers, n, head):
+    """(commit, skipped, why): main, then each peer (n, head) in order, then PR n at head,
+    each merged in (flow.merge_commit: never a conflict marker). A peer that does not merge
+    is skipped (its own pre-merge rules fix it); PR n that does not merge gives (None,
+    skipped, why)."""
+    from .flow import merge_commit
+    cur, skipped = main, []
+    for q, h in peers:
+        nxt = merge_commit(scratch, cur, h, f"pre-staging: + #{q}")
+        if nxt is None:
+            skipped.append(q)
+            continue
+        cur = nxt
+    why = []
+    out = merge_commit(scratch, cur, head, f"pre-staging: + #{n}", why=why)
+    return out, skipped, (why[0] if why else 'conflict') if out is None else None
+
+
+# -- GitHub reads (the live defaults; tests pass fakes in g) -------------------------------
+
+def workflow_doc(repo, wf, ref):
+    """The parsed YAML of workflow wf at ref, or None when it cannot be read (then it applies)."""
+    import yaml
+    r = proc.sh('gh', 'api', '-H', 'Accept: application/vnd.github.raw',
+                f'repos/{repo}/contents/.github/workflows/{wf}?ref={ref}', check=False, who='swarm-place')
+    if r.returncode:
+        return None
+    try:
+        return yaml.safe_load(r.stdout or '')
+    except yaml.YAMLError:
+        return None
+
+
+def head_runs(repo, head, workflows):
+    """{workflow: the newest workflow_dispatch run on head, or None} (each workflow's own run
+    list, filtered here by head_sha: the API's head_sha filter lags, tangentswarm #186)."""
+    out = {}
+    for wf in workflows:
+        r = proc.sh('gh', 'api', f'repos/{repo}/actions/workflows/{wf}/runs?event=workflow_dispatch&per_page=100',
+                    check=False, who='swarm-place')
+        if r.returncode:
+            raise RuntimeError(f"runs of {wf}: {(r.stderr or r.stdout).strip()[:160]}")
+        runs = [w for w in json.loads(r.stdout or '{}').get('workflow_runs') or [] if w.get('head_sha') == head]
+        runs.sort(key=lambda w: (w.get('created_at') or '', w.get('id') or 0), reverse=True)
+        out[wf] = runs[0] if runs else None
+    return out
+
+
+def failed_job(repo, run):
+    """The name of the first job of run that did not succeed, or ''."""
+    r = proc.sh('gh', 'api', f"repos/{repo}/actions/runs/{run.get('id')}/jobs?per_page=100",
+                check=False, who='swarm-place')
+    if r.returncode:
+        return ''
+    jobs = json.loads(r.stdout or '{}').get('jobs') or []
+    bad = [j for j in jobs if j.get('status') == 'completed' and j.get('conclusion') not in OK]
+    return (bad[0].get('name') or '') if bad else ''
+
+
+def dispatch(repo, branch, workflows):
+    from .flow import dispatch_tests
+    return dispatch_tests(branch, workflows, repo=repo)
+
+
+def comment(repo, n, head, body):
+    """One PR comment as minbot (the swarm's GitHub App)."""
+    from .advance import MINBOT
+    r = proc.sh(MINBOT, '--apply', 'evidence', str(n), '--repo', repo, '--title', 'Staging place',
+                '--commit', head, '--body', body, check=False, who='swarm-place')
+    return None if r.returncode == 0 else ((r.stderr or r.stdout or '').strip()[:200] or f'rc={r.returncode}')
+
+
+# -- the driver ---------------------------------------------------------------------------
+
+class Place:
+    """One pass of the Staging place in the cascade. g: the hr-gate namespace (gql, fetch,
+    evaluate, list_hr_prs, ScratchRepo); f: a flow.Flow for the staging merge, the served
+    check and the worker relays. g may also carry fakes: place_runs, place_dispatch,
+    place_doc, place_job, place_comment, place_smoke."""
+
+    def __init__(self, g, f, dry_run=False, out=print, now=time.time, repo=None):
+        from .advance import REPO
+        self.g, self.f, self.dry, self.out, self.now = g, f, dry_run, out, now
+        self.repo = repo or REPO
+        self.d = load()
+
+    def _save(self):
+        if not self.dry:
+            save(self.d)
+
+    def run(self, cols, active=None):
+        """Advance the PR in Staging; when it leaves, take the next one in. Returns the moves
+        [(n, to)] of this pass."""
+        cols = {k: list(v or []) for k, v in cols.items()}
+        self.cols, self.active = cols, active
+        moved = []
+        ar = {str(p['number']) for p in cols.get(board.AUTO_REVIEW) or [] if isinstance(p, dict)}
+        gone = [k for k in self.d['waiting'] if k not in ar]
+        for k in gone:  # a PR that left Auto Review waits no more
+            self.d['waiting'].pop(k)
+        for _ in range(4):  # each failure frees the place; the next PR starts in the same pass
+            st = [p for p in cols.get(board.STAGING) or [] if isinstance(p, dict)]
+            if len(st) > 1:
+                self.out(f"place: VIOLATED: Staging holds {len(st)} cards ("
+                         + ', '.join(f"#{p['number']}" for p in st) + "); no new PR enters until one leaves")
+                st = sorted(st, key=lambda q: board.pick_key(q, active))[:1]
+            if st:
+                p = st[0]
+                to = self.work(p)
+                if to is None:
+                    break
+                moved.append((p['number'], to))
+                cols[board.STAGING] = [q for q in cols.get(board.STAGING) or [] if _n(q) != p['number']]
+                cols.setdefault(to, []).append(p)
+                continue
+            self.d['current'] = None  # the place is empty
+            p, why = admit(cols, self.d['waiting'], active)
+            self.out(f"place: {why}")
+            if p is None:
+                break
+            self.enter(p)
+            moved.append((p['number'], board.STAGING))
+            cols[board.AUTO_REVIEW] = [q for q in cols.get(board.AUTO_REVIEW) or [] if _n(q) != p['number']]
+            cols.setdefault(board.STAGING, []).append(dict(p, col=board.STAGING))
+        self._save()
+        return moved
+
+    # -- moves ----------------------------------------------------------------------------
+    def _move(self, p, to, frm, note):
+        """frm: the column the card leaves (board.move_card refuses Human Review -> Ready)."""
+        from . import moves
+        n, head = p['number'], p.get('head') or ''
+        if self.dry:
+            self.out(f"place: would move #{n} {frm} -> {to}: {note}")
+            return
+        board.move_card(self.g, p['item'], to, n=n, repo=self.repo, frm=frm)
+        moves.log_move(n, frm, to, head, note=f"Staging place: {note}"[:120])
+        self.out(f"place: #{n} {frm} -> {to}: {note}")
+
+    def enter(self, p):
+        n = p['number']
+        self._move(p, board.STAGING, 'Auto Review', 'the place is free')
+        self.d['waiting'].pop(str(n), None)
+        self.d['current'] = {'pr': n, 'head': p['head'], 'step': 'tests', 'started': int(self.now())}
+
+    def leave(self, p, to, note):
+        """The PR leaves the place for to (Human Review, Ready or Auto Review)."""
+        self._move(p, to, 'Staging', note)
+        self.d['current'] = None
+        if to == board.READY and not self.dry:
+            from . import readywake  # tangentswarm #208: the board owner bot reviews and merges
+            self.out(readywake.wake(board.DEFAULT.number, self.repo, p['number'], p['head']))
+
+    def send_back(self, p, reason):
+        """Red tests, a conflict, a failed smoke test or a failed gate: one PR comment with the
+        reason, the card to In Progress, the reason to its worker. The place is free."""
+        n, head = p['number'], p.get('head') or ''
+        text = (f"Coordinator: #{n} left the Staging place: {reason}. Fix the root cause, push, and "
+                "report the head commit and test counts.")
+        if self.dry:
+            self.out(f"place: would send #{n} back to In Progress: {reason[:200]}")
+            self.d['current'] = None
+            return board.IN_PROGRESS
+        err = self.g.get('place_comment', comment)(self.repo, n, head,
+                                                    f"{reason}.\nThe card goes back to In Progress (Staging place, "
+                                                    "mechanical).")
+        if err:
+            self.out(f"place: #{n} comment not posted: {err}")
+        self.f.fail(dict(p, col=board.STAGING), reason, relay='staging', text=text)
+        for line in self.f.did[-1:]:
+            self.out('place: ' + line)
+        self.d['current'] = None
+        return board.IN_PROGRESS
+
+    # -- the steps ------------------------------------------------------------------------
+    def work(self, p):
+        """One check of the PR in Staging. Returns the column it left for, or None (it holds)."""
+        n, head = p['number'], p.get('head') or ''
+        p = dict(p, branch=self.branch(p))  # Codex on PR #235: a board card has no branch
+        rec = self.d.get('current')
+        if not rec or rec.get('pr') != n:  # a card the place did not take in (old flow, a hand move)
+            rec = self.d['current'] = {'pr': n, 'head': head, 'step': 'tests', 'started': int(self.now())}
+        if rec.get('head') != head:
+            self.d['waiting'].pop(str(n), None)
+            self.leave(p, board.AUTO_REVIEW, f"head moved in Staging ({rec['head'][:8]} -> {head[:8]}): "
+                                             "Codex and the MinBot check must see the new head")
+            return board.AUTO_REVIEW
+        for _ in range(4):
+            step = rec.get('step', 'tests')
+            res = getattr(self, 'step_' + step)(p, rec)
+            if res == 'hold':
+                return None
+            if res == 'next':
+                continue
+            if isinstance(res, tuple) and res[0] == 'fail':
+                return self.send_back(p, res[1])
+            return res  # a column: it left
+        return None
+
+    def branch(self, p):
+        """The head branch of PR p: its card, else GitHub (flow.pr_branch), else ''."""
+        if p.get('branch'):
+            return p['branch']
+        from .flow import pr_branch
+        try:
+            return self.g.get('place_branch', pr_branch)(p) or ''
+        except Exception:
+            return ''
+
+    def step_tests(self, p, rec):
+        n, head = p['number'], p['head']
+        if not TESTS:
+            rec['step'] = 'deploy'
+            return 'next'
+        try:
+            want = self.applying(n, head)
+            runs = self.g.get('place_runs', head_runs)(self.repo, head, want)
+        except Exception as e:
+            self.out(f"place: #{n} tests not read: {type(e).__name__}: {str(e)[:160]}")
+            return 'hold'
+        verdict, x = tests_verdict(want, runs)
+        if verdict == 'green':
+            self.out(f"place: #{n} tests green on {head[:8]}: {', '.join(want) or 'no workflow applies'}")
+            rec['step'] = 'deploy'
+            return 'next'
+        if verdict == 'red':
+            wf, run = x
+            job = self.g.get('place_job', failed_job)(self.repo, run)
+            return 'fail', (f"the test run {wf} on {head[:8]} ended {run.get('conclusion') or '?'}"
+                            + (f" (job \"{job}\")" if job else '') + (f": {run['html_url']}" if run.get('html_url') else ''))
+        if verdict == 'wait':
+            self.out(f"place: #{n} {x}")
+            return 'hold'
+        # start: the workflows with no manual run on the head
+        started = rec.get('dispatched') or {}
+        late = [w for w in x if started.get(w) and self.now() - started[w] > START_LATE]
+        if late:
+            return 'fail', f"the test run {', '.join(late)} on {head[:8]} did not start in {START_LATE // 60} min"
+        todo = [w for w in x if not started.get(w)]
+        if not todo:
+            self.out(f"place: #{n} tests started, not reported yet: {', '.join(x)}")
+            return 'hold'
+        if self.dry:
+            self.out(f"place: would start {', '.join(todo)} on #{n} {head[:8]}")
+            return 'hold'
+        branch = p.get('branch') or ''
+        errs = (self.g.get('place_dispatch', dispatch)(self.repo, branch, todo) if branch
+                else [f"the head branch of #{n} cannot be read"])
+        if errs:
+            first = rec.setdefault('dispatch_failed', int(self.now()))
+            if self.now() - first > START_LATE:  # Codex on PR #235: never hold the place for ever
+                return 'fail', (f"the tests on {head[:8]} could not start for {START_LATE // 60} min: "
+                                + '; '.join(errs)[:200])
+            self.out(f"place: #{n} tests did not start: {'; '.join(errs)}; the next pass tries again")
+            return 'hold'
+        rec.pop('dispatch_failed', None)
+        rec['dispatched'] = dict(started, **{w: int(self.now()) for w in todo})
+        self.out(f"place: #{n} tests started on {head[:8]}: {', '.join(todo)}")
+        return 'hold'
+
+    def applying(self, n, head):
+        """The TESTS workflows whose pull_request path filters do not skip PR n's files."""
+        full = self.g['fetch'](n)
+        files = [f.get('path') or '' for f in ((full.get('files') or {}).get('nodes') or [])]
+        doc = self.g.get('place_doc', workflow_doc)
+        return [w for w in TESTS if applies(doc(self.repo, w, head), files)]
+
+    def peers(self, n):
+        """[(n, head)] of the Human Review and Ready PRs (pick order): pre-staging holds them."""
+        cols = getattr(self, 'cols', {})
+        out = []
+        for c in (board.HUMAN_REVIEW, board.READY):
+            cards = [q for q in cols.get(c) or [] if isinstance(q, dict) and q.get('head') and q['number'] != n]
+            out += [(q['number'], q['head']) for q in sorted(cards, key=lambda q: board.pick_key(q, self.active))]
+        return out
+
+    def prestage(self, scratch, p, peers):
+        """Build the pre-staging tree (build_tree) and push it to work as one fast-forward
+        commit (Flow.work_commit: work's old content is never kept). The push goes through
+        Flow.push_work, the one push to work: with pre-staging on (#209) only a tree that
+        passed its smoke test reaches staging. (work commit, None), (None, why) for a
+        conflict of this PR, or (None, HOLD + why) when the push was refused (the smoke test
+        failed or did not run: swarm-prestaging finds the PR that breaks it)."""
+        from .flow import WORK, Flow
+        n, head = p['number'], p['head']
+        scratch.ensure_main()
+        main = Flow.sha_of(scratch, scratch.main)
+        scratch.ensure(head, *[h for _, h in peers])
+        tree, skipped, why = build_tree(scratch, main, peers, n, head)
+        if skipped:
+            self.out(f"place: pre-staging skips {', '.join('#' + str(q) for q in skipped)}: "
+                     "not clean onto main and the PRs ahead")
+        if tree is None:
+            return None, f"{head[:8]} conflicts with main + Human Review + Ready: {why}"
+        work = self.f.fetch_work(scratch)
+        merged = self.f.work_commit(scratch, work, tree, [head],
+                                    f"Staging: {WORK} = main + Human Review + Ready + #{n}\n\n"
+                                    f"Staging place (tangentswarm #211), head {head}.")
+        if merged is None:
+            return None, f"the pre-staging tree of {head[:8]} has a conflict marker"
+        if not self.dry and not self.f.push_work(scratch, merged, f"#{n}"):  # Codex on PR #235
+            return None, HOLD + (self.f.push_refused or f"{WORK} NOT pushed")
+        return merged, None
+
+    def step_deploy(self, p, rec):
+        n, head = p['number'], p['head']
+        with self.g['ScratchRepo']() as scratch:
+            merged, why = self.g.get('place_prestage', self.prestage)(scratch, p, self.peers(n))
+        if merged is None and str(why).startswith(HOLD):
+            first = rec.setdefault('push_refused', int(self.now()))
+            if self.now() - first > TIMEOUT:
+                return 'fail', f"staging could not take {head[:8]} for {TIMEOUT // 60} min: {why[len(HOLD):]}"
+            self.out(f"place: #{n} waits: {why[len(HOLD):]}")
+            return 'hold'
+        if merged is None:
+            return 'fail', f"it does not merge into staging: {why}"
+        rec.pop('push_refused', None)
+        rec.update(step='served', work=merged, deployed=int(self.now()))
+        self.out(f"place: #{n} {head[:8]} merged into staging ({merged[:8]}); staging redeploys")
+        return 'next'
+
+    def step_served(self, p, rec):
+        n, head = p['number'], p['head']
+        # Codex on PR #235: 'started' gives the new deploy its grace period (advance.lagging):
+        # without it an older staging build that already holds the head counts as served
+        lag = self.f.unserved({'pr': n, 'head': head, 'work': rec.get('work'),
+                               'started': rec.get('deployed', self.now())})
+        if lag:
+            if self.now() - rec.get('deployed', self.now()) > TIMEOUT:
+                return 'fail', f"staging does not serve {head[:8]} after {TIMEOUT // 60} min: {lag}"
+            self.out(f"place: #{n} waits for staging to serve {head[:8]}: {lag}")
+            return 'hold'
+        why = self.g.get('place_smoke', lambda repo, n, head: None)(self.repo, n, head)
+        if why:
+            return 'fail', f"the smoke test failed: {why}"
+        rec.update(step='gate', gate_at=int(self.now()))
+        return 'next'
+
+    def step_gate(self, p, rec):
+        from .flow import BODY_ALERT_AFTER, BODY_ROW, WORKER_JOB_ROWS, gate_verdict, worker_job_list
+        n, head = p['number'], p['head']
+        full = self.g['fetch'](n, refresh=True)
+        now = full.get('headRefOid') or head
+        if now != rec['head']:  # Codex on PR #235: the card read can lag a push
+            self.d['waiting'].pop(str(n), None)
+            self.leave(dict(p, head=now), board.AUTO_REVIEW,
+                       f"head moved in Staging ({rec['head'][:8]} -> {now[:8]}): Codex and the "
+                       "MinBot check must see the new head")
+            return board.AUTO_REVIEW
+        with self.g['ScratchRepo']() as scratch:
+            rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](refresh=True), scratch=scratch)
+        verdict, why = gate_verdict(rows)
+        held, status_job = self.f.status_hold(n, full, head) if verdict != 'fail' else (None, None)
+        if held:  # tangentswarm #130 (Codex on PR #235): a body that says where the PR stands holds
+            verdict, why = 'wait', why + [held]
+        if verdict == 'pass':
+            to = destination(p)
+            if not self.dry:
+                self.g['log']('apply', n, head[:8], 'PASS', [])
+            self.leave(p, to, f"tests, staging and the gate pass on {head[:8]}"
+                       + (f"; {LABEL} label" if to == board.HUMAN_REVIEW else ''))
+            return to
+        if verdict == 'fail':
+            return 'fail', 'the gate failed: ' + '; '.join(why)[:300]
+        jobs_now = worker_job_list(n, why, status_job)  # the same jobs as Flow.advance (Codex on PR #235)
+        if jobs_now:  # every open job in one relay (Flow.worker_jobs)
+            self.f.worker_jobs(n, head, jobs_now, p)
+        jobs = [w for w in why if w.startswith(WORKER_JOB_ROWS)]
+        age = int(self.now() - rec.get('gate_at', self.now()))
+        body = [w for w in why if w.startswith(BODY_ROW)]
+        if body and age >= BODY_ALERT_AFTER:  # tangentswarm #149: the only slot waits on a body: tell Michal
+            self.f.body_alert(n, head, age, body)
+        if age > TIMEOUT and len(jobs) < len(why):
+            return 'fail', f"the gate still waits after {age // 60} min: " + '; '.join(why)[:300]
+        self.out(f"place: #{n} gate waits: " + '; '.join(w[:120] for w in why))
+        return 'hold'

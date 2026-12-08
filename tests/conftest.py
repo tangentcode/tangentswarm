@@ -4,6 +4,11 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# tangentswarm #360: modules read SWARM_* / TANGENTSWARM_* settings at import (cursor_workers.MODEL
+# from SWARM_CURSOR_MODEL). The live units set some of them, and a run started from a service
+# inherits them. Drop them all before any tangentswarm import, so the suite never depends on the
+# caller's environment. A test that needs one sets it with monkeypatch.setenv.
+SCRUBBED_ENV = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(('SWARM_', 'TANGENTSWARM_'))}
 # the private infra config: the tests use the placeholders of config.example.toml, never the real file
 os.environ['TANGENTSWARM_CONFIG'] = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                                  'tangentswarm', 'config.example.toml')
@@ -27,6 +32,13 @@ def codex_reads(monkeypatch):
     return reads
 
 
+@pytest.fixture
+def world(tmp_path):
+    """The pre-merge scratch repo (premergeworld.make_world): (w, s, h, origin)."""
+    from premergeworld import make_world
+    return make_world(tmp_path)
+
+
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     """Keep logs, auth db and config out of the real home directory. HOME points at an
@@ -38,6 +50,14 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     for var in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
         monkeypatch.delenv(var, raising=False)
+    from tangentswarm import p6cap  # the host sets SWARM_P6_LIVE_TARGET (10 on tcode since 2026-12-07); tests assume 4
+    monkeypatch.setattr(p6cap, 'LIVE_TARGET', 4)
+    # tangentswarm #360: the host sets SWARM_CURSOR_MODEL (grok-4.7 on tcode); tests assume no model
+    from tangentswarm import cursor_workers
+    monkeypatch.setattr(cursor_workers, 'MODEL', None)
+    for var in list(os.environ):  # a SWARM_* set after the import-time scrub (a test module, a plugin)
+        if var.startswith('SWARM_'):
+            monkeypatch.delenv(var, raising=False)
     from tangentswarm import worktrees
     monkeypatch.setattr(worktrees, '_watch_startup',
                         lambda pane, agent, wait=None: {'state': 'unwatched', 'blocked': None})
@@ -67,6 +87,14 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(board, 'DRAFTED', drafted, raising=False)
     from tangentswarm import mergecleanup  # tangentswarm #118: never the real pending store
     monkeypatch.setattr(mergecleanup, 'STORE', tmp_path / 'merge-cleanup.json')
+    from tangentswarm import parking  # tangentswarm #219: never the real parked record or intents
+    monkeypatch.setattr(parking, 'RECORD', tmp_path / 'parked.tsv')
+    monkeypatch.setattr(parking, 'LEGACY', tmp_path / 'claude-parked.tsv')
+    monkeypatch.setattr(parking, 'INTENT', tmp_path / 'park-intent.json')
+    monkeypatch.setattr(parking, 'IDLE_STATE', tmp_path / 'park-idle.json')
+    monkeypatch.setattr(parking, 'EXCLUDE', tmp_path / 'park-exclude')
+    monkeypatch.setattr(parking, 'LOCKS', tmp_path / 'park-locks')
+    monkeypatch.setattr(parking, 'PENDING', tmp_path / 'park-pending.json')
     from tangentswarm import moves
     monkeypatch.setattr(moves, 'LOG', tmp_path / 'moves.log')
     monkeypatch.setattr(moves, 'SEEN', tmp_path / 'ready-seen.json')
@@ -85,6 +113,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(advance, 'CASCADE_LOG', tmp_path / 'cascade.log')
     from tangentswarm import flow
     monkeypatch.setattr(flow, 'RELAY_DIR', tmp_path)
+    from tangentswarm import stagingplace  # tangentswarm #211: off unless a test turns it on
+    monkeypatch.setattr(stagingplace, 'PATH', tmp_path / 'place.json')
+    monkeypatch.delenv('SWARM_STAGING_PLACE', raising=False)
     monkeypatch.setattr(flow, 'HELD', tmp_path / 'held.json')
     monkeypatch.setattr(flow, 'head_branch', lambda n: '')  # never a real gh pr view in a test
     monkeypatch.setattr(flow, 'PREMERGE_STATE', tmp_path / 'premerge.json')
@@ -94,6 +125,8 @@ def isolated_state(tmp_path, monkeypatch):
     # tangentswarm #146: never a real workflow run, check-run read or fix state in a test; the
     # tip tests are off unless a test turns them on (with fakes in its g)
     monkeypatch.setattr(flow, 'FIX_STATE', tmp_path / 'fix-in-place.json')
+    monkeypatch.setattr(flow, 'PRUNED_STATE', tmp_path / 'preview-pruned.json')
+    monkeypatch.setattr(flow, 'open_pr_heads', lambda repo=flow.REPO: set())  # never a real gh api in a test
     monkeypatch.setattr(flow, 'PREMERGE_TESTS', ())
 
     def no_gh(*a, **k):
@@ -122,6 +155,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv('SWARM_FLOW_LIVE', str(tmp_path / 'no-flow-live'))
     monkeypatch.setattr(_wh, 'INBOX', tmp_path / 'webhook-inbox')
     monkeypatch.setattr(_wh, 'SEEN', tmp_path / 'webhook-seen.json')
+    from tangentswarm import replayq  # tangentswarm #308: never the real pending-replay queue
+    monkeypatch.setattr(replayq, 'PENDING', tmp_path / 'webhook-pending')
     monkeypatch.setattr(_wh, 'WAKE_URL_FILE', tmp_path / 'wake-url')
     monkeypatch.setattr(_wh, 'WAKE_KEY_FILE', tmp_path / 'wake-key')
     promoted_woken = []  # tangentswarm #67: never a real SIGUSR1 to the live swarm-promoted in a test
@@ -140,6 +175,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: [])  # no real GitHub read in a test
     monkeypatch.setattr(advance, 'REAL_OPEN_PR_COMMITS', advance.open_pr_commits, raising=False)
     monkeypatch.setattr(advance, 'open_pr_commits', lambda repo=None, gql=None: [])  # tangentswarm #174
+    from tangentswarm import startupfail as _sf  # tangentswarm #163: no real workflow-run read in a test
+    monkeypatch.setattr(_sf, 'head_runs', lambda head, repo=None: [])
     from tangentswarm import gatechecks as _gc  # tangentswarm #154: head_check's own GraphQL read
 
     def _no_gql(q, **v):
@@ -177,4 +214,21 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(alerts, 'ALERT_URL_FILE', tmp_path / 'alert-url')
     monkeypatch.setattr(alerts, 'ALERT_KEY_FILE', tmp_path / 'alert-key')
     monkeypatch.setattr(panewatch, 'REPORT', tmp_path / 'panes.json')
+    # tangentswarm #285: the worker cap never reads the real tmux panes; a test sets its own count
+    from tangentswarm import p6cap
+    monkeypatch.setattr(p6cap, 'live_workers', lambda **kw: 0)
+    # tangentswarm #209: pre-staging is off, its state is scratch, and never a real systemd-run
+    from tangentswarm import prestaging
+    monkeypatch.delenv('SWARM_PRESTAGING', raising=False)
+    monkeypatch.setattr(prestaging, 'STATE', tmp_path / 'prestaging.json')
+    monkeypatch.setattr(prestaging, 'DATA', tmp_path / 'prestaging-data')
+    monkeypatch.setattr(prestaging, 'LOCK', tmp_path / 'prestaging.lock')
+    monkeypatch.setattr(prestaging, 'SMOKE_LOCK', tmp_path / 'prestaging-smoke.lock')
+    monkeypatch.setattr(prestaging, 'PENDING', tmp_path / 'prestaging.pending')
+    monkeypatch.setattr(prestaging, 'HOST_LOCK', str(tmp_path / 'no-host-lock'))
+    kicked = []
+    monkeypatch.setattr(prestaging, 'REAL_KICK', prestaging.kick, raising=False)
+    monkeypatch.setattr(prestaging, 'kick', lambda why, run=None: kicked.append(why) or f"kicked (test) ({why})")
+    monkeypatch.setattr(prestaging, 'KICKED', kicked, raising=False)
+    monkeypatch.setattr(gatelock, 'LOCK', tmp_path / 'swarm-serial.lock')  # never the live gate lock
     yield tmp_path

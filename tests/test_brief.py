@@ -161,3 +161,28 @@ def test_tick_brief_pass_reports_gh_failure(briefs, monkeypatch):
     t = make_tick({1: pr(1)}, dry=False)
     t.brief_pass()
     assert t.did == [] and 'failed to write the brief' in t.notes[0][1]
+
+
+def test_write_brief_replace_rewrites_a_differing_section_only(briefs, monkeypatch):
+    """tangentswarm #158: the launcher rewrites a stale section from the fresh file."""
+    (briefs / '7.txt').write_text(BRIEF)
+    gh = FakeGh(brief.with_brief('Fixes #440', 'the brief of an older PR #7'))
+    monkeypatch.setattr(brief, '_gh', gh)
+    assert brief.write_brief(7, replace=True) == 'replaced'
+    assert 'older PR' not in gh.body and 'Task #440' in gh.body and gh.body.count(brief.START) == 1
+    assert brief.write_brief(7, replace=True) == 'present' and gh.patches == 1
+
+
+def test_write_brief_replace_raises_when_another_edit_wins(briefs, monkeypatch):
+    """Pre-ready class 3: report no success when the body does not hold the file's section."""
+    (briefs / '7.txt').write_text(BRIEF)
+    gh = FakeGh(brief.with_brief('Fixes #440', 'old'))
+
+    def racing(*args, input=None):
+        out = gh(*args, input=input)
+        if args[:3] == ('api', '-X', 'PATCH'):
+            gh.body = brief.with_brief('Fixes #440', 'someone else')
+        return out
+    monkeypatch.setattr(brief, '_gh', racing)
+    with pytest.raises(RuntimeError, match='does not match'):
+        brief.write_brief(7, replace=True)

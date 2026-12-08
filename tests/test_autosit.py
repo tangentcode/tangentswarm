@@ -273,3 +273,21 @@ def test_the_watchdog_runs_it_at_startup_and_then_every_half_hour():
     assert w.autosit_tick(T0 + autosit.EVERY - 1) == []
     assert w.autosit_tick(T0 + autosit.EVERY) == ['x']
     assert calls == [T0, T0 + autosit.EVERY] and autosit.EVERY == 1800
+
+
+def test_a_pr_that_waits_for_the_staging_place_is_not_stuck(monkeypatch):
+    """tangentswarm #211: a PR that passed its MinBot check on its head waits in Auto Review for
+    the Staging place. The timer logs it as waiting: no re-check, no report."""
+    from tangentswarm import stagingplace
+    monkeypatch.setenv('SWARM_STAGING_PLACE', '1')
+    stagingplace.note_waiting(646, HEAD)
+    g = Gql({4: [node(646, T0), node(662, T0)]})
+    r = Rig()
+    lines = r.run(g, T0 + 5 * H)
+    assert r.queued == [['--minbot', '662']]
+    assert '#646' not in r.bodies[0] and '#662' in r.bodies[0]
+    assert any(l.startswith('tangentcode/platform#646: waits for the Staging place') for l in lines)
+    monkeypatch.delenv('SWARM_STAGING_PLACE')  # the place is off: the same PR is a stall
+    r = Rig()
+    r.run(Gql({4: [node(646, T0)]}), T0 + 50 * H)
+    assert r.queued == [['--minbot', '646']]

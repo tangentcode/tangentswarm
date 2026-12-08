@@ -25,7 +25,8 @@ Tools:
                    /exit; it is resumed with his answer. Never ask Michal in the pane.
 
 Project 6 worktrees (tangentswarm #19): a worker in ~/ver/tangentswarm.<slug> or
-~/ver/methodology.<slug> works on a tangentcode/tangentswarm or tangentcode/methodology PR.
+~/ver/methodology.<slug> works on a tangentcode/tangentswarm or tangentcode/methodology PR
+(tangentswarm #220: ~/ver/<repo name>.<slug> of any board that runs the swarm flow).
 For it, handoff ("done") verifies, merges and cleans up on the server with no AI (p6merge,
 tangentswarm #89; a failed check is one MethBot exception per PR and head), and needs_input
 wakes MethBot (alerts.tell_methbot, once per question) and logs an events DB row. worker_status and request_review serve platform worktrees only.
@@ -39,6 +40,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import anyio
@@ -54,7 +56,9 @@ handoff: it marks the PR ready, asks Codex for a review and moves the card to Au
 (the same as the Stop hook). request_review only posts "@codex review" for your head.
 In a tangentswarm or methodology worktree (Project 6), handoff reports done (the swarm
 verifies and merges the PR) and needs_input sends the question to MethBot; worker_status and request_review are platform-only there.
-Never ask Michal a question in your pane: call needs_input(pr, question), then end your turn."""
+Never ask Michal a question in your pane: call needs_input(pr, question), then end your turn.
+Never start background tasks, polling loops or watchers to wait for a Codex review or CI: the
+swarm tells you and resumes you. Nothing of yours may run after handoff or needs_input."""
 
 REPO = 'tangentcode/platform'
 _G = {}
@@ -67,8 +71,8 @@ def worktree():
     r = subprocess.run(['git', '-C', start, 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
     top = Path((r.stdout or '').strip() or start)
     if r.returncode or not (slots.is_platform_worktree(top) or project6_repo(top)):
-        raise ToolError(f"not a worker worktree: {top} (only ~/ver/platform.<slug>, ~/ver/tangentswarm.<slug> "
-                        "and ~/ver/methodology.<slug> worktrees have a PR here)")
+        raise ToolError(f"not a worker worktree: {top} (only ~/ver/platform.<slug> and ~/ver/<repo>.<slug> "
+                        "worktrees of a swarm-flow board's repos, such as tangentswarm and methodology, have a PR here)")
     return top
 
 
@@ -136,10 +140,11 @@ def p6_needs_input(wt, repo, pr, question, sh=None, tell=None):
         return {'posted': False, 'why': f"no open {repo} PR has this branch"}
     if int(pr) != found[0]:
         return {'posted': False, 'why': f"#{pr} is not your PR; yours is {repo}#{found[0]}"}
-    sent = (tell or alerts.tell_methbot)('needs-input', repo, found[0], question=question)
+    sent = (tell or alerts.tell_owner_bot)('needs-input', repo, found[0], question=question)
     if sent is True or sent == 'already sent':
         return {'posted': True, 'pr': found[0], 'repo': repo,
-                'next': 'MethBot has the question; end your turn and wait for the answer'}
+                'next': 'MethBot has the question; end your turn now and run nothing after it (no background '
+                        'task, polling loop or watcher): the answer resumes you'}
     return {'posted': False, 'pr': found[0], 'repo': repo, 'why': f"MethBot not woken: {sent}"}
 
 
@@ -206,7 +211,8 @@ def do_handoff(wt=None, transcript=None, g=None, run=None):
     return {'done': bool(outcome.get('state')), 'state': outcome.get('state'), 'head': head, 'log': line}
 
 
-def do_request_review(wt=None, sh=None):
+def do_request_review(wt=None, sh=None, sleep=None):
+    """sleep: ghretry's backoff wait (tangentswarm #284; None: time.sleep)."""
     from . import stophook
     wt = wt or worktree()
     p6_only(wt, 'request_review')
@@ -216,12 +222,14 @@ def do_request_review(wt=None, sh=None):
     found = stophook.find_pr(gate(), branch)
     if not found:
         return {'posted': False, 'why': 'no open PR on the board has this branch'}
-    n = found[0]
+    n, item, col = found[0], found[1], found[2]
     full = gate()['fetch'](n, refresh=True)
     if full.get('headRefOid') != head:
         return {'posted': False, 'why': f"GitHub does not show head {head[:8]} yet; try again in a minute"}
-    from . import codexrounds  # tangentswarm #63: the one guarded poster
-    res = codexrounds.ask(n, head, 'worker request_review', full, sh=sh)
+    from . import board, codexrounds  # tangentswarm #63: the one guarded poster
+    # Codex on PR #329: a rate-limited ask is retried only while the card has not moved
+    res = codexrounds.ask(n, head, 'worker request_review', full, sh=sh, sleep=sleep or time.sleep,
+                          still=board.still_in(gate(), item, (col, board.AUTO_REVIEW)))
     if not res['posted']:
         return {'posted': False, 'why': f"#{n} head {head[:8]}: {res['why']}"}
     return {'posted': True, 'pr': n, 'head': head, 'kind': res['kind']}

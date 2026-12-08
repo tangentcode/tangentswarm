@@ -35,6 +35,10 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            Progress): relay his comments since the head to the worker. Any move out of
            Human Review first wakes swarm-promoted and queues the cascade (tangentswarm #136).
            A reject relays only the comments posted before the move (tangentswarm #210)
+  park / unpark   a Project 6 card that leaves In Progress (any mover) parks its worker
+           session; one that goes back to In Progress resumes it first (tangentswarm #219,
+           methodology workflow.md "Park a worker session"). Both are the spool op 'park'
+           (tangentswarm.parking); a relay of the same move resumes the worker before it sends
   sendback a Ready -> In Progress move (tangentswarm #210): the board owner bot sent the PR
            back. It comments first, then moves; the comments since the head and before the
            move go to the worker. A move with no such comment is the swarm's own (it relays
@@ -61,6 +65,13 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
 `swarm-webhook replay --pr N [--pr M ...] [--dry]` runs the same handlers on a PR from its
 current state (the Codex result and CI on the head), for events that were missed.
 `swarm-webhook replay --delivery ID` runs them again on a delivery stored in the event DB.
+
+A GitHub rate limit (tangentswarm #308): the action that hit it, and every later action of the
+delivery, is not run and swarmbot is not woken. The delivery goes to the pending-replay queue
+(replayq) from that action, and each later delivery with a real action waits behind it. After
+the reset the worker runs them again oldest first, each from its first action that did not
+run. A deploy is never started for a sha the live checkout already has.
+`swarm-webhook replay --pending [--dry]` runs (or lists) the queue now.
 
 A push to a non-draft PR whose card is in In Progress is a handoff (tangentswarm #84): the
 card goes to Auto Review and "@codex review" is posted for that head. A push to a draft PR
@@ -111,7 +122,8 @@ HANDLED = ('ping', 'projects_v2_item', 'issue_comment', 'pull_request_review', '
 def log_only(event):
     return event in LOG_ONLY or event not in HANDLED
 OUR_MARKS = ('<!-- swarm-needs-input -->', '### MinBot', 'MinBot pass', 'MinBot check',
-             '<!-- swarm-brief', 'Coordinator: #')
+             '<!-- swarm-brief', 'Coordinator: #', '<!-- swarm-codex-carry', '<!-- swarm-blocked-label -->',
+             '<!-- swarm-blocked-lifted -->')
 
 # First-line markers of a worker's status comment (tangentswarm #76; local_step.py reads the same words).
 WORKER_STATUS = ('MERGE-READY', 'NEEDS-INPUT', 'BLOCKED', 'STEP-DONE')
@@ -245,7 +257,8 @@ def p6_merge_ready(repo, user, body, n):
     fallback of its done report): verify and merge at that sha, with no AI (p6merge). None for
     any other comment, repo or author."""
     from . import p6merge
-    if repo not in p6merge.REPOS or login(user) != MICHAL:
+    # tangentswarm #220: only a board that runs the swarm flow; a manager board's bot merges
+    if not board.is_flow_repo(repo) or login(user) != MICHAL:
         return None
     sha = p6merge.merge_ready_sha(body)
     if not sha:
@@ -279,10 +292,19 @@ def classify(event, p, poke=True):
         sanity.poke()  # a board change: the watchdog runs the sanity check (tangentswarm #43)
     acts = _classify(event, p)
     repo = ((p.get('repository') or {}).get('full_name') or '')
+    if poke and closes_item(event, p) and board.for_repo(repo) is not None:
+        from . import blocked
+        blocked.poke()  # tangentswarm #245: it may be a blocker: swarm-promoted sweeps the holds at once
     if repo:
         for a in acts:
             a.args.setdefault('repo', repo)
     return acts
+
+
+def closes_item(event, p):
+    """True for the close or merge of an issue or PR: it may be the blocker of a `blocked`
+    item (tangentswarm #245)."""
+    return event in ('pull_request', 'issues') and p.get('action') == 'closed'
 
 
 def _classify(event, p):
@@ -364,34 +386,41 @@ def _classify(event, p):
     if event == 'pull_request':
         pr = p.get('pull_request') or {}
         n, base = pr.get('number'), (pr.get('base') or {}).get('ref')
+        b = board.for_repo(repo)
+        main = b.base_for(repo) if b else 'main'  # tangentswarm #220: the board's base branch
         if action in ('labeled', 'unlabeled', 'assigned', 'unassigned', 'review_requested',
                       'review_request_removed', 'milestoned', 'demilestoned', 'locked', 'unlocked'):
             return [Action('skip', pr=n, why=f'pull_request {action}')]
         if action == 'closed':
-            if pr.get('merged') and base == 'main':
+            if pr.get('merged') and base == main:
                 head = pr.get('head') or {}
-                # a fork's branch name says nothing about this repo's branches (Codex on PR #42)
-                own = ((head.get('repo') or {}).get('full_name') or REPO) == REPO
-                acts = [Action('merged', n, f"#{n} merged into main", dict(head=head.get('sha'),
+                # a fork's branch name says nothing about this repo's branches (Codex on PR #42);
+                # tangentswarm #220: compared with this event's repo, not with platform
+                own = ((head.get('repo') or {}).get('full_name') or repo) == repo
+                acts = [Action('merged', n, f"#{n} merged into {main}", dict(head=head.get('sha'),
                                                                            branch=head.get('ref') if own else None))]
                 from . import p6merge  # Codex on PR #90: its own action, so a failed board step cannot stop it
-                if repo in p6merge.REPOS and p6merge.SHA_RE.match(head.get('sha') or ''):
+                flow = board.is_flow_repo(repo)  # tangentswarm #220: a board that runs the swarm flow
+                if flow and p6merge.SHA_RE.match(head.get('sha') or ''):
                     acts.append(Action('p6cleanup', n, f"#{n} merged: the Project 6 cleanup", dict(head=head.get('sha'))))
-                elif repo not in p6merge.REPOS:  # tangentswarm #118: platform merges clean up too
-                    mine = ((head.get('repo') or {}).get('full_name') or repo) == repo
+                elif not flow:  # tangentswarm #118: platform merges clean up too
                     acts.append(Action('cleanup', n, f"#{n} merged: end the worker, remove the worktree",
-                                       dict(head=head.get('sha'), branch=head.get('ref') if mine else None)))
-                if repo == 'tangentcode/tangentswarm' and p6merge.SHA_RE.match(head.get('sha') or ''):
+                                       dict(head=head.get('sha'), branch=head.get('ref') if own else None)))
+                from . import deploy
+                if repo == deploy.REPO and p6merge.SHA_RE.match(head.get('sha') or ''):
                     merged = pr.get('merge_commit_sha') or ''  # tangentswarm #113: deploy main after a merge
                     acts.append(Action('deploy', n, f"#{n} merged: deploy tangentswarm main",
                                        dict(sha=merged if p6merge.SHA_RE.match(merged) else head.get('sha'))))
                 return acts
             if pr.get('merged'):
-                return [Action('wake', n, f"#{n} merged into {base}, not main", dict(key=f'merge-base:{n}'))]
-            return [Action('closed', n, f"#{n} closed without a merge")]
+                return [Action('wake', n, f"#{n} merged into {base}, not {main}", dict(key=f'merge-base:{n}'))]
+            head = pr.get('head') or {}
+            own = ((head.get('repo') or {}).get('full_name') or repo) == repo  # tangentswarm #220
+            return [Action('closed', n, f"#{n} closed without a merge",
+                           dict(branch=head.get('ref') if own else None))]
         if action in ('opened', 'reopened'):
-            if base not in ('main', 'deploy'):
-                return [Action('wake', n, f"#{n} targets {base}, not main", dict(key=f'base:{n}'))]
+            if base not in (main, 'deploy'):
+                return [Action('wake', n, f"#{n} targets {base}, not {main}", dict(key=f'base:{n}'))]
             return [Action('card', n, f"PR #{n} {action}", dict(draft=bool(pr.get('draft')), what='pr',
                                                                reopened=action == 'reopened'))]
         if pr.get('draft') and action not in ('ready_for_review',):
@@ -435,7 +464,35 @@ def tip_pr(branch, base, sha, premerge, pulls):
 
 
 def project_move(p):
-    """projects_v2_item: Michal's Status moves on Project 4."""
+    """projects_v2_item: the Status moves. tangentswarm #219 (methodology workflow.md, "Park a
+    worker session"): on a Project 6 board, a card that leaves In Progress parks its worker
+    session ('park'), whoever moved it, and a card that goes back to In Progress resumes it
+    first ('unpark'). Project 4 keeps its own park step (slots.park_ready in the cascade)."""
+    acts = _project_move(p)
+    item = p.get('projects_v2_item') or {}
+    ch = ((p.get('changes') or {}).get('field_value') or {})
+    b = board.for_project(item.get('project_node_id'))
+    if p.get('action') != 'edited' or not ch or b is None or b is board.DEFAULT or \
+            (ch.get('field_node_id') and ch.get('field_node_id') != b.status_field):
+        return acts
+    frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
+    to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
+    node = item.get('content_node_id')
+    if frm == to or not node:
+        return acts
+    if frm == board.IN_PROGRESS:
+        park = Action('park', 0, f"card left In Progress for {to}: park its worker session",
+                      dict(node=node, board=b.number, to=to))
+    elif to == board.IN_PROGRESS:
+        park = Action('unpark', 0, f"card moved {frm} -> In Progress: resume its worker session",
+                      dict(node=node, board=b.number))
+    else:
+        return acts
+    rest = [a for a in acts if a.kind != 'skip']
+    return [park] + rest
+
+
+def _project_move(p):
     item = p.get('projects_v2_item') or {}
     ch = ((p.get('changes') or {}).get('field_value') or {})
     if p.get('action') != 'edited' or not ch:
@@ -461,6 +518,17 @@ def project_move(p):
         return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=False)),
                 Action('sendback', 0, f"{login(p.get('sender'))} sent the PR back from Ready",
                        dict(node=node, board=b.number, at=moved_at))]
+    acts = _card_move(p, b, frm, to, node, wake, moved_at)
+    if to == board.NEEDS_INPUT and frm != board.NEEDS_INPUT:
+        # tangentswarm #176: a new question (by anyone's move): the next answer revives again
+        asked = Action('asked', 0, f"card moved {frm} -> {to}: a new question", dict(node=node, board=b.number))
+        return [a for a in acts if a.kind != 'skip'] + [asked]  # the refill (#135) first
+    return acts
+
+
+def _card_move(p, b, frm, to, node, wake, moved_at):
+    """project_move's rules for one Status move of the board b (pure); wake: the #208 Ready
+    wake; moved_at: the move's time (#212)."""
     if login(p.get('sender')) != MICHAL:
         return wake or [Action('skip', why=f"card move by {login(p.get('sender'))}")]
     if frm == board.HUMAN_REVIEW and to == board.IN_PROGRESS:
@@ -468,8 +536,9 @@ def project_move(p):
         return [Action('cascade', 0, 'Human Review has a free slot', dict(board=b.number, freed=True)),
                 Action('reject', 0, 'Michal sent the PR back from Human Review',
                        dict(node=node, board=b.number, at=moved_at))]
-    if frm == board.NEEDS_INPUT and to == board.IN_PROGRESS:
-        return [Action('answered', 0, 'Michal answered the question', dict(node=node, board=b.number))]
+    if frm == board.NEEDS_INPUT and to in ANSWER_COLS:
+        # tangentswarm #176: also Needs Input -> Active (then -> In Progress): one revive, here
+        return [Action('answered', 0, f'Michal answered the question (card to {to})', dict(node=node, board=b.number))]
     # tangentswarm #144: a card that leaves Human Review, Staging or Ready (or reaches one of
     # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
     fill_cols = (board.HUMAN_REVIEW, board.STAGING, board.READY)
@@ -478,6 +547,10 @@ def project_move(p):
         # approval, so a mover queued next already sees it.
         return wake + [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=frm == board.HUMAN_REVIEW))]
     return [Action('skip', why=f"card moved {frm} -> {to}: his decision")]
+
+
+# tangentswarm #176: the working columns a card that leaves Needs Input can reach; the move is his answer
+ANSWER_COLS = (board.ACTIVE, board.IN_PROGRESS)
 
 
 # tangentswarm #122: the columns a closed issue's card leaves (for Done or Canceled)
@@ -501,10 +574,13 @@ class Executor:
     """Runs actions with the swarm's tools. Every tool is injectable for tests."""
 
     def __init__(self, g=None, dry=False, sh=None, enqueue=None, cascade=None, give=None, wake_post=None,
-                 signal_promoted=None, p6merge=None, deploy_start=None, check_runs=None, merge_cleanup=None):
+                 signal_promoted=None, p6merge=None, deploy_start=None, check_runs=None, merge_cleanup=None,
+                 park_queue=None):
         self._g, self.dry = g, dry
+        self.park_queue = park_queue  # tangentswarm #219: the spool submit of a park or a wake
         self.merge_cleanup = merge_cleanup
         self.check_runs = check_runs  # the CI read of a head (the Meth Lab fake, tangentswarm #115)
+        self.workflow_runs = None  # the workflow-run read of a head (tangentswarm #163); None: startupfail.head_runs
         self.p6merge = p6merge
         self.deploy_start = deploy_start
         self.sh = sh
@@ -515,6 +591,13 @@ class Executor:
         self.wake_post = wake_post
         self.done = []
         self.errors = []
+        self.limited = None  # tangentswarm #308: the reset time (epoch s, 0: not known) after a rate limit
+        self.held = None  # the index of the first action a rate limit stopped (handle)
+        # tangentswarm #308 (Codex on PR #313): the step ledger. A rate limit can stop an action
+        # after a side effect of it (a relay to the worker, then the card move). steps: the steps
+        # done in this run; steps_before: the ones a held run did, which a replay does not redo
+        self.steps, self.steps_before, self.action_i = set(), set(), 0
+        self.live_check = None  # the 'main is live' check of a deploy; None: deploy.is_live
 
     @property
     def g(self):
@@ -525,6 +608,23 @@ class Executor:
 
     def note(self, text):
         self.done.append(text)
+
+    gh_sleep = staticmethod(time.sleep)  # ghretry's backoff; tests set a fake
+
+    def once(self, step, n, fn, done=lambda r: True, skipped=None):
+        """fn() for one side effect of the current action that must not run twice (tangentswarm
+        #308). A step a held run of this delivery did already is skipped on the replay: the result
+        is skipped. The key is the action's index, the step and the repo-qualified number.
+        A step counts as done only when done(result) is true."""
+        key = f"{self.action_i}:{step}:{self.repo}#{n}"
+        if key in self.steps_before:
+            self.steps.add(key)
+            self.note(f"{self.repo}#{n}: {step} was done before the rate limit: not done again")
+            return skipped
+        r = fn()
+        if done(r):
+            self.steps.add(key)
+        return r
 
     def _sh(self, argv):
         if self.sh:
@@ -564,11 +664,14 @@ class Executor:
                 return it['id'], board.column(it.get('fieldValueByName'))
         return None, None
 
-    def move(self, n, item, col, repo=None):
+    def move(self, n, item, col, repo=None, retry=False, expect=None):
+        """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
+        each ghretry.BACKOFF delay, while the card is still in expect (or col)."""
         name = f"#{n}" if not repo or repo == self.repo else f"{repo}#{n}"
         if self.dry:
             return self.note(f"would move {name} to {col}")
-        board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo)
+        board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
+                        sleep=self.gh_sleep if retry else None, expect=expect)
         self.note(f"{name} -> {col}")
 
     def draft(self, n):
@@ -589,7 +692,8 @@ class Executor:
         if self.dry:
             return self.note(f"would queue swarm-advance --minbot {n}")
         extra = [] if self.platform() else ['--repo', self.repo]  # #45: another repo's check
-        (self.enqueue or gatelock.enqueue)([str(BIN / 'swarm-advance'), '--minbot', str(n), *extra], by='swarm-webhook')
+        self.once('minbot', n, lambda: (self.enqueue or gatelock.enqueue)(
+            [str(BIN / 'swarm-advance'), '--minbot', str(n), *extra], by='swarm-webhook'))
         self.note(f"queued the MinBot check of #{n}" + ('' if self.platform() else f" ({self.repo})"))
 
     def cascade(self, why):
@@ -599,16 +703,25 @@ class Executor:
         if self.board_ is not board.DEFAULT:  # #45: a board without staging: its own promote step
             from . import gatelock
             from .promoted import BIN
-            (self.enqueue or gatelock.enqueue)([str(BIN / 'swarm-advance'), '--promote-board',
-                                                str(self.board_.number)], by='swarm-webhook')
+            self.once('promote', 0, lambda: (self.enqueue or gatelock.enqueue)(
+                [str(BIN / 'swarm-advance'), '--promote-board', str(self.board_.number)], by='swarm-webhook'))
             return self.note(f"queued the board {self.board_.number} promote ({why})")
-        advance.flag_rerun(by=f'swarm-webhook: {why}')
-        self.note(f"cascade {(self.cascade_fn or advance.queue_cascade)()}")
+
+        def queue():
+            advance.flag_rerun(by=f'swarm-webhook: {why}')
+            return (self.cascade_fn or advance.queue_cascade)()
+        said = self.once('cascade', 0, queue, skipped='queued before the rate limit')
+        self.note(f"cascade {said}")
 
     def to_worker(self, n, text):
-        """(ok, note): the running worker gets the line, or its parked Claude is resumed."""
+        """(ok, note): the running worker gets the line, or its parked Claude is resumed. Once per
+        action and PR: a replay after a rate limit does not send it again (tangentswarm #308)."""
         if self.dry:
             return True, 'would relay to the worker'
+        return self.once('relay', n, lambda: self._to_worker(n, text), done=lambda r: bool(r and r[0]),
+                         skipped=(True, 'sent before the rate limit'))
+
+    def _to_worker(self, n, text):
         if self.give:
             return self.give(n, text)
         if not self.platform():  # #99: the live Claude in a worktree on the PR's head branch
@@ -623,6 +736,27 @@ class Executor:
             pass
         p = {'number': n, 'branch': self.head_branch(n)}  # a deferred start needs the branch
         return flow.Flow(dry_run=False, out=lambda l: None, g=self.g).hand_off(p, text, relay_path)
+
+    def live_state(self, n):
+        """The current state of PR or issue n of this repo (OPEN, CLOSED, MERGED), or None when
+        GitHub gives none. A failed read raises: the caller acts on no guess (Executor.run then
+        wakes swarmbot). Codex on PR #173: a late 'closed' after a reopen, or a late 'reopened'
+        after a new close, must not act on the old payload (AGENTS.md class 5)."""
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{s: issueOrPullRequest(number:{int(n)})'
+                          '{...on PullRequest{state} ...on Issue{state}}}}')
+        return (((d or {}).get('repository') or {}).get('s') or {}).get('state')
+
+    def stale(self, n, want_open, what):
+        """True (and a note) when the live state of n no longer matches the event: a close
+        event for an item that is open again, or a reopen event for one that is closed again."""
+        if self.dry:
+            return False
+        state = self.live_state(n)
+        if state is None or (state == 'OPEN') == want_open:
+            return False
+        self.note(f"{self.repo}#{n}: {what}, but it is {state.lower()} now: a stale event, nothing done")
+        return True
 
     def head_branch(self, n):
         """The head branch name of PR n of this repo, or ''."""
@@ -655,10 +789,12 @@ class Executor:
         if col == board.READY and self.platform():
             from . import flow
             if flow.fixing(n):  # tangentswarm #146: a Ready PR fixed in place is never moved back
-                return self.note(f"#{n} relayed to its worker ({said}); it is fixed in place: the card stays in Ready")
+                self.note(f"#{n} relayed to its worker ({said}); it is fixed in place: the card stays in Ready")
+                return True
         if item and col not in (board.IN_PROGRESS, board.NEEDS_INPUT):
             self.move(n, item, board.IN_PROGRESS)
         self.note(f"#{n} relayed to its worker ({said})")
+        return True
 
     def log_once(self, n, why, key, now=time.time):
         """One note and one log line per key for WAKE_DEDUPE s, and no wake (tangentswarm #99)."""
@@ -698,9 +834,16 @@ class Executor:
         fn = getattr(self, 'do_' + a.kind, None)
         if fn is None:
             return self.note(f"skip: {a.why}")
+        if self.limited is not None:  # tangentswarm #308: after a limit the rest waits, in order
+            return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit)")
         try:
             fn(a)
         except Exception as e:  # one action failing never stops the rest
+            from . import gqlmeter
+            if gqlmeter.limited(e):  # tangentswarm #308: held and run again after the reset, no wake
+                self.limited = getattr(e, 'reset', None) or 0
+                return self.note(f"{a.kind} #{a.pr}: GitHub rate limit, held for replay after "
+                                 f"{gqlmeter.when(self.limited)}: {str(e)[:160]}")
             self.errors.append(f"{a.kind} #{a.pr}: {type(e).__name__}: {str(e)[:300]}")
             try:
                 self.wake(a.pr, f"{a.kind} on #{a.pr} failed: {type(e).__name__}: {str(e)[:200]}",
@@ -741,20 +884,29 @@ class Executor:
         if a.args.get('commit') is None and full.get('headRefOid'):
             self.ask_codex(a.pr, full['headRefOid'], full, retry_only=True)  # "Something went wrong": retry
 
-    def ask_codex(self, n, head, full, retry_only=False, col=None):
+    def ask_codex(self, n, head, full, retry_only=False, col=None, item=None):
         """ "@codex review" for head through the one guarded poster (tangentswarm #63): every
         ask and retry is logged with its head; a skip is a note. A card in Done, Canceled,
         Parked or Needs Input gets no ask (Codex on PR #92: a late Codex error reply on
-        stopped work); ask() itself skips a PR that is not open."""
+        stopped work); ask() itself skips a PR that is not open. A head with the same patch
+        as a Codex-clean head gets no ask: the clean result carries forward (tangentswarm #162),
+        and the MinBot check and a cascade are queued, the same as for a Codex clean result.
+        A rate-limited ask is retried only while the card is still in col or Auto Review
+        (Codex on PR #329)."""
         from . import codexrounds
         if col is None:
-            _, col = self.card(n)
+            item, col = self.card(n)
         if col in (board.DONE, board.CANCELED, board.PARKED, board.NEEDS_INPUT):
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: the card is in {col}")
         res = codexrounds.ask(n, head, 'swarm-webhook', full, repo=self.repo, sh=self._sh, dry=self.dry,
-                                retry_only=retry_only)
-        if res['kind'] == 'skip':
+                                retry_only=retry_only, sleep=self.gh_sleep,
+                                still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)) if item else None)
+        if res['kind'] in ('skip', 'limit'):  # 'limit': tangentswarm #183, sent to Needs Input instead
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
+        if res['kind'] == 'carry':
+            self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
+            self.minbot(n)
+            return self.cascade(f'Codex clean carried to #{n}')
         retry = f" ({res['why']}: retry)" if res['kind'] == 'retry' else ''
         self.note(f'#{n}: posted "@codex review" for {head[:8]}{retry}')
 
@@ -763,19 +915,77 @@ class Executor:
         full = self.pr_full(a.pr)
         if a.args.get('sha') != full.get('headRefOid'):
             return self.note(f"#{a.pr}: CI on an older head: skip")
+        if a.args.get('conclusion') == 'startup_failure' and self.ci_startup(a.pr, a.args['sha']):
+            return None
         problem = advance.ci_problem((self.check_runs or advance.check_runs)(a.args['sha'], self.repo))
         if problem and problem.startswith('CI is still running'):
             return self.note(f"#{a.pr}: {problem}")
         item, col = self.card(a.pr)
+        if problem and a.args.get('conclusion') == 'success':
+            # tangentswarm #258 (platform #759): a success event after a "CI is not green" block
+            # re-queues the MinBot check (it reads the runs again and blocks or passes). It never
+            # moves the card or relays a "fix CI" brief: the red run's own event does that.
+            if col in (board.AUTO_REVIEW, board.READY):
+                self.note(f"#{a.pr}: a CI success, but {problem}: no relay; the MinBot check runs again")
+                return self.minbot(a.pr)
+            return self.note(f"#{a.pr}: a CI success, but {problem}; the card is in {col}: no relay")
         if problem:
             text = (f"Coordinator: #{a.pr}: {problem} (head {a.args['sha'][:8]}). Read the failed job log "
                     f"(gh pr checks {a.pr}), fix the root cause, push. {self.root_cause()}")
-            return self.back_to_work(a.pr, text, 'CI failed')
+            return self.ci_relay_once(a.pr, a.args['sha'], text)
         if col in (board.AUTO_REVIEW, board.READY):  # tangentswarm #154: a Ready fix in place too
             return self.minbot(a.pr)
         if col == board.STAGING:
             return self.cascade(f'CI green on Staging #{a.pr}')
         self.note(f"#{a.pr}: CI green; the card is in {col}: nothing to do")
+
+    def ci_startup(self, n, head):
+        """tangentswarm #163, #165: a run on the head ended in startup_failure, so no test ran
+        and it is never "CI green". Read the head's runs again (a late or duplicate event, or
+        a re-run that started since): when a workflow's newest run still failed to start, tell
+        Michal once per repo, PR and head (no worker relay: a worker cannot fix it) and return
+        True. False when every workflow's newest run started: the usual CI path decides."""
+        from . import startupfail
+        if self.dry:
+            self.note(f"#{n}: a startup_failure on {head[:8]}: would read its runs and tell Michal once")
+            return True
+        try:
+            failed, note = startupfail.check(self.repo, n, head, read=self.workflow_runs)
+        except Exception as e:
+            self.note(f"#{n}: a startup_failure on {head[:8]}, but its runs cannot be read "
+                      f"({type(e).__name__}: {str(e)[:120]}): not green; the MinBot check reads them again")
+            return True
+        if not failed:
+            return False
+        self.note(f"#{n}: GitHub could not start the checks on {head[:8]}: not green, no relay; {note}")
+        return True
+
+    def ci_relay_once(self, n, head, text, now=time.time):
+        """tangentswarm #258: one "fix CI" brief per repo, PR and head. A duplicate delivery,
+        or a second red job on the same head, gives no second relay or move. The key is claimed
+        under the SEEN lock before the relay (two deliveries at once relay once) and is
+        released when no worker took the relay, so the next red event tries again."""
+        key = f"{self.repo}:cifix:{n}@{head}"
+        if not self.dry:
+            t = now()
+            with _lock:
+                st = _seen()
+                sent = st.setdefault('cifix', {})
+                for k in [k for k, v in sent.items() if t - float(v) >= WAKE_DEDUPE]:
+                    del sent[k]
+                if key in sent:
+                    return self.note(f"#{n}: the CI failure on {head[:8]} was already relayed: no second relay")
+                sent[key] = t
+                _save_seen(st)
+        ok = False
+        try:
+            ok = self.back_to_work(n, text, 'CI failed')
+        finally:
+            if not ok and not self.dry:
+                with _lock:
+                    st = _seen()
+                    if (st.get('cifix') or {}).pop(key, None) is not None:
+                        _save_seen(st)
 
     def do_tip_ci(self, a):
         """tangentswarm #149: a run on a <branch>-vN pre-merge tip has no open PR, so it was
@@ -794,34 +1004,40 @@ class Executor:
 
     def do_handoff(self, a):
         """A new head on a non-draft PR in In Progress or past it (or ready_for_review): to
-        Auto Review, with "@codex review" once per head (tangentswarm #84, #63)."""
+        Auto Review, with "@codex review" once per head (tangentswarm #84, #63). tangentswarm
+        #284: the PR read, ready, the comment (REST) and the move try a rate-limited call again
+        after each ghretry.BACKOFF delay, so a short GraphQL burst limit does not fail it."""
+        from . import ghretry
         item, col = self.card(a.pr)
         if col is None and a.args.get('push'):
             return self.note(f"#{a.pr}: a push with no card: not moved")
         if col in (board.NEEDS_INPUT, board.DONE, board.CANCELED, board.PARKED):
             return self.note(f"#{a.pr}: card in {col}: not moved")
-        full = self.pr_full(a.pr)
+        full = ghretry.retry(lambda: self.pr_full(a.pr), self.gh_sleep)
         head = full.get('headRefOid')
         if col == board.IN_PROGRESS and a.args.get('push') and full.get('isDraft'):
             # the payload said ready, but the PR is a draft now: a draft in work is the Stop hook's
             return self.note(f"#{a.pr}: a push to a draft PR in In Progress: left to the Stop hook")
         if full.get('isDraft') and not self.dry:
-            self._sh(['gh', 'pr', 'ready', str(a.pr), '-R', self.repo])
+            ghretry.mark_ready(self._sh, self.repo, a.pr, sleep=self.gh_sleep,
+                              still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)))
         if col == board.READY and a.args.get('push') and self.platform():
             from . import flow
             if flow.fixing(a.pr):  # tangentswarm #146: a fix in place keeps the card in Ready
-                self.ask_codex(a.pr, head, full, col=col)
+                self.ask_codex(a.pr, head, full, col=col, item=item)
                 self.cascade(f'#{a.pr} fixed in place in Ready: new head {(head or "")[:8]}')
                 return self.note(f"#{a.pr}: new head {(head or '')[:8]} of a fix in place: the card stays in Ready "
                                  "(pre-merging); Codex reviews it")
         if col != board.AUTO_REVIEW:
-            self.move(a.pr, item, board.AUTO_REVIEW)
-        self.ask_codex(a.pr, head, full, col=col)
+            self.move(a.pr, item, board.AUTO_REVIEW, retry=True, expect=(col,))
+        self.ask_codex(a.pr, head, full, col=col, item=item)
         if col in (board.READY, board.STAGING, board.HUMAN_REVIEW):
             self.cascade(f'#{a.pr} left {col} with a new head')
 
     def do_relay(self, a):
         item, col = self.card(a.pr)
+        if col == board.NEEDS_INPUT and a.args.get('author') == MICHAL and not worker_status(a.args.get('body')):
+            return self.answer_by_comment(a, item)
         if col in (board.HUMAN_REVIEW, board.NEEDS_INPUT):
             return self.note(f"#{a.pr}: comment while in {col}: waiting for Michal's card move")
         if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING):
@@ -957,18 +1173,119 @@ class Executor:
             return self.wake(n, f"#{n} sent back from Ready; no worker could take it ({note})", key=f'sendback:{n}')
         self.note(f"#{n}: the owner bot's send-back relayed ({note})")
 
+    def do_park(self, a):
+        """tangentswarm #219: the card left In Progress: park its worker session (the spool op
+        'park' waits for the Claude to be idle, outside this thread)."""
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'PullRequest':
+            return self.note('park: not a PR of this board')
+        self.queue_park(n, 'park', f"its card moved to {a.args.get('to')}")
+
+    def do_unpark(self, a):
+        """tangentswarm #219: the card is back in In Progress: resume its parked worker session.
+        A relay of the same move (reject, answered, sendback) also resumes it before it sends."""
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'PullRequest':
+            return self.note('unpark: not a PR of this board')
+        self.queue_park(n, 'wake', 'its card is back in In Progress')
+
+    def queue_park(self, n, mode, why):
+        from . import parking, spool
+        if self.dry:
+            return self.note(f"would {mode} the worker session of {self.repo}#{n}")
+        parking.intend(self.repo, n, mode)  # first: a park that waits stops at a wake
+        branch = self.head_branch(n)
+        self.once(mode, n, lambda: (self.park_queue or spool.submit)('park', str(Path.home()), mode=mode, repo=self.repo,
+                                                                      pr=n, branch=branch, why=why))
+        self.note(f"{self.repo}#{n}: queued the {mode} of its worker session ({why})")
+
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])
         if not n:
             return self.wake(0, 'Needs Input answered on an issue with no PR: TRIAGE handoff', key=f"answered:{a.args['node']}")
-        self.draft(n)
-        # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
-        cs = self.comments_since_head(n)
-        said = ' | '.join(' '.join((c.get('body') or '').split())[:600] for c in cs + self.issue_answers(n)) or '(see the issue)'
-        ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal answered: {said} Build it, then push.")
+        def text():
+            self.draft(n)
+            # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
+            cs = self.comments_since_head(n)
+            said = ' | '.join(' '.join((c.get('body') or '').split())[:600]
+                              for c in cs + self.issue_answers(n)) or '(see the issue)'
+            return f"Coordinator: #{n}: Michal answered: {said} Build it, then push."
+        ok, note = self.deliver_answer(n, text)
+        if ok is None:  # tangentswarm #176: his comment (or a first move) revived it already
+            return self.note(f"#{n}: the answer was relayed already: no second revive")
         if not ok:
             return self.wake(n, f"#{n} answered; no worker could take it ({note})", key=f'answered:{n}')
         self.note(f"#{n}: Michal's answer relayed ({note})")
+
+    def answer_by_comment(self, a, item):
+        """tangentswarm #176 (Michal 2026-12-01 2:36 PM ET): his comment on a PR whose card is in
+        Needs Input is his answer: the worker gets that comment, and the card goes to In Progress
+        (a draft). The card move this makes does not revive the worker a second time."""
+        n = a.pr
+        said = ' '.join((a.args.get('body') or '').split())[:600]
+        ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: Michal answered ({a.args.get('url')}): "
+                                                  f"{said} Build it, then push.")
+        if ok is None:
+            return self.note(f"#{n}: comment while in {board.NEEDS_INPUT}: the answer was relayed already")
+        if not ok:
+            return self.wake(n, f"#{n} answered by a comment; no worker could take it ({note})", key=f'answered:{n}')
+        # the worker has the answer: the claim stays even if this move fails (no second revive)
+        if item:  # the move to In Progress also makes the PR a draft (board.move_card, #95)
+            self.move(n, item, board.IN_PROGRESS)
+        self.note(f"#{n}: Michal's comment relayed as his answer ({note})")
+
+    def deliver_answer(self, n, text):
+        """(ok, note) of the one answer relay of PR n's question (tangentswarm #176): ok None when
+        the answer was relayed already. The claim is kept only once the worker has the answer:
+        a worker that does not take it, or any error before that (a failed read of the comments,
+        the draft, the relay itself; Codex on PR #192), gives the claim back, so a replay or
+        his next answer revives the worker."""
+        if not self.claim_answer(n):
+            return None, 'relayed already'
+        try:
+            ok, note = self.to_worker(n, text())
+        except BaseException:
+            self.release_answer(n)
+            raise
+        if not ok:
+            self.release_answer(n)
+        return ok, note
+
+    def do_asked(self, a):
+        """tangentswarm #176: a card came into Needs Input: a new question, so the next answer revives."""
+        n = self.pr_of(a.args['node'])
+        if n:
+            self.release_answer(n)
+        self.note(f"#{n or '?'}: in {board.NEEDS_INPUT}: waiting for Michal's answer")
+
+    def _answer_key(self, n):
+        return f"{self.repo}:{n}"
+
+    def claim_answer(self, n, now=time.time):
+        """True once per question of PR n (tangentswarm #176): his comment and the card move it
+        makes, or his move Needs Input -> Active -> In Progress, revive the worker once. A claim
+        ends when the card comes into Needs Input again, or after WAKE_DEDUPE s."""
+        if self.dry:
+            return True
+        t = now()
+        with _lock:
+            st = _seen()
+            got = st.setdefault('answered', {})
+            for k in [k for k, v in got.items() if t - float(v) >= WAKE_DEDUPE]:
+                del got[k]
+            if self._answer_key(n) in got:
+                return False
+            got[self._answer_key(n)] = t
+            _save_seen(st)
+        return True
+
+    def release_answer(self, n):
+        if self.dry:
+            return
+        with _lock:
+            st = _seen()
+            if (st.get('answered') or {}).pop(self._answer_key(n), None) is not None:
+                _save_seen(st)
 
     def wake_promoted(self, n, why=None):
         """tangentswarm #67: SIGUSR1 to swarm-promoted, so it reads the board and refills Human
@@ -1002,7 +1319,10 @@ class Executor:
                 continue
             # before the close: a same-repo issue is still in the open snapshot
             it, _ = self.card(num) if repo == self.repo else self.card_direct(num, repo)
-            self._sh(['gh', 'issue', 'close', str(num), '-R', repo, '--reason', 'completed'])
+            # tangentswarm #259: REST state first (a "Fixes" close is not closed again), and a
+            # rate limit is retried with a backoff, not taken as a failed close
+            from . import ghretry
+            ghretry.close_issue(self._sh, repo, num, sleep=self.gh_sleep)
             if it:
                 self.move(num, it, board.DONE, repo=repo)
         if not self.dry and self.platform():  # active-gate knows only Project 4
@@ -1017,11 +1337,13 @@ class Executor:
                 self.drop_premerge_labels(a.pr)
             except Exception as e:
                 self.note(f"#{a.pr}: pre-merge label removal failed: {type(e).__name__}: {str(e)[:160]}")
-        if not self.dry and a.args.get('branch'):
+        # the preview branches are platform's pre-merge tips (#39, #172): never on another repo, where
+        # the branch name is now kept too (tangentswarm #220) but delete_vn would read platform's refs
+        if not self.dry and a.args.get('branch') and self.platform():
             try:
                 self.delete_vn(a.pr, a.args['branch'])
             except Exception as e:  # the rest of the merge handling is done; report this part
-                self.note(f"#{a.pr}: -vN cleanup failed: {type(e).__name__}: {str(e)[:160]}")
+                self.note(f"#{a.pr}: preview branch cleanup failed: {type(e).__name__}: {str(e)[:160]}")
         self.note(f"#{a.pr} merged: cascade, Done, linked issues closed")
 
     def do_p6cleanup(self, a):
@@ -1032,7 +1354,7 @@ class Executor:
         it does the cleanup (windows, worktree, branch, deploy note, Backlog pull), never a merge."""
         from . import p6merge
         head = a.args.get('head') or ''
-        if self.repo not in p6merge.REPOS or not p6merge.SHA_RE.match(head):
+        if not board.is_flow_repo(self.repo) or not p6merge.SHA_RE.match(head):
             return
         if self.dry:
             return self.note(f"would run the Project 6 cleanup of {self.repo}#{a.pr} at {head[:8]}")
@@ -1059,6 +1381,9 @@ class Executor:
         sha = a.args.get('sha') or ''
         if self.dry:
             return self.note(f"would start the deploy of tangentswarm main at {sha[:8]}")
+        # tangentswarm #308: a replayed (or late) merge never deploys a sha the live checkout has
+        if (self.live_check or deploy.is_live)(sha):
+            return self.note(f"no deploy: the live checkout already has {sha[:8]}")
         self.note((self.deploy_start or deploy.start)(sha, a.pr))
 
     def drop_premerge_labels(self, n):
@@ -1070,19 +1395,25 @@ class Executor:
         flow.set_premerge(n, None)  # under the pre-merge lock (Codex on PR #66)
 
     def delete_vn(self, n, branch):
-        """tangentswarm #39 (Michal 2026-11-15 6:27 PM ET): on a platform merge, delete the
-        PR branch's speculative <branch>-v1, -v2, ... siblings (GitHub's delete-branch-on-merge
-        removes the head branch itself). A sibling that heads another open PR stays, and a
-        protected name is never touched. Returns the deleted names."""
+        """tangentswarm #39 (Michal 2026-11-15 6:27 PM ET) and #172 (Michal 2026-12-01 2:04 PM
+        ET: "delete and reuse the branches"): on a platform merge or close, delete the PR
+        branch's preview branches: its one <branch>-premerge and any old <branch>-v1, -v2, ...
+        (GitHub's delete-branch-on-merge removes the head branch itself). A preview that heads
+        another open PR stays, and a protected name is never touched. Returns the deleted names."""
+        from . import flow
         if not branch or branch in PROTECTED_BRANCHES:
             return []
-        refs = json.loads(self._sh(['gh', 'api', f'repos/{REPO}/git/matching-refs/heads/{branch}-v']) or '[]')
+        refs = json.loads(self._sh(['gh', 'api', f'repos/{REPO}/git/matching-refs/heads/{branch}-']) or '[]')
         names = [r['ref'][len('refs/heads/'):] for r in refs if isinstance(r, dict) and r.get('ref')]
-        vn = [b for b in names if re.fullmatch(re.escape(branch) + r'-v\d+', b) and b not in PROTECTED_BRANCHES]
+        vn = [b for b in names if flow.is_preview(branch, b) and b not in PROTECTED_BRANCHES]
         if not vn:
             return []
         heads = set((self._sh(['gh', 'api', '--paginate', f'repos/{REPO}/pulls?state=open&per_page=100',
                                '--jq', '.[].head.ref']) or '').split())
+        if branch in heads:  # Codex on PR #173: an open PR (reopened, or a new one on the same
+            # branch name) owns these previews now; a late merge or close event never deletes them
+            self.note(f"#{n}: kept the previews of {branch}: it heads an open PR")
+            return []
         done = []
         for b in vn:
             if b in heads:
@@ -1092,11 +1423,16 @@ class Executor:
             done.append(b)
         if done:
             self.note(f"#{n}: deleted {', '.join(done)}")
+        flow.set_pruned(n, None)
         return done
 
     def do_closed(self, a):
         if self.platform():  # tangentswarm #136: a close may free a slot: refill before the card read
             self.wake_promoted(a.pr, f'#{a.pr} closed')
+        # Codex on PR #173: a closed event that arrives after a reopen must not cancel the card,
+        # drop the launch record or delete the pre-merge record and preview branches
+        if self.stale(a.pr, False, 'closed without a merge'):
+            return
         item, col = self.card(a.pr)
         if item and col != board.CANCELED:
             self.move(a.pr, item, board.CANCELED)
@@ -1104,16 +1440,26 @@ class Executor:
             self.cascade(f"#{a.pr} closed in {col}")  # its slot is free: restock
         elif self.waited_on(a.pr):  # tangentswarm #174 (Codex on PR #175): a held PR may go on now
             self.cascade(f"#{a.pr} closed: an Auto Review PR waited on it")
+        if not self.dry and self.platform() and a.args.get('branch'):
+            try:  # tangentswarm #172: a closed PR keeps no preview branch and no pre-merge record
+                from . import flow
+                flow.set_premerge(a.pr, None)
+                self.delete_vn(a.pr, a.args['branch'])
+            except Exception as e:
+                self.note(f"#{a.pr}: preview branch cleanup failed: {type(e).__name__}: {str(e)[:160]}")
         if not self.dry:  # a canceled launch must not be started again by the start retry
             from . import slots
             if self.platform():  # Codex on PR #47: launch records are platform PR numbers
                 slots.unstarted_done(a.pr)
 
-    @staticmethod
-    def waited_on(n):
+    def waited_on(self, n):
         """True when the failed MinBot check of an Auto Review PR waits on PR n (it carries
-        n's commits, tangentswarm #174), so the close of n must wake the cascade's retry."""
+        n's commits, tangentswarm #174), so the close of n must wake the cascade's retry. The
+        failed-check store holds platform PRs only, so a PR of another repo with the same
+        number never matches (AGENTS.md class 4)."""
         from . import advance
+        if not self.platform():
+            return False
         try:
             return any(int(n) in (rec.get('waits') or ()) for rec in advance.load_failed().values()
                        if isinstance(rec, dict))
@@ -1125,6 +1471,8 @@ class Executor:
         Triage or Discuss. Closed as completed: card Done; as not planned (or duplicate): card
         Canceled. A board with no such column: the card goes off the board. A card in any
         other column is left alone (a merge already moved it, or Michal put it there)."""
+        if self.stale(a.pr, False, 'issue closed'):  # Codex on PR #173: a late close after a reopen
+            return
         item, col = self.card(a.pr)
         if not item or col not in ISSUE_CLOSE_FROM:
             return self.note(f"issue #{a.pr} closed: card in {col or 'no column'}, left alone")
@@ -1133,7 +1481,7 @@ class Executor:
             return self.move(a.pr, item, to)
         if self.dry:
             return self.note(f"would take issue #{a.pr} off Project {self.board_.number} (no {to} column)")
-        self._sh(['gh', 'project', 'item-delete', str(self.board_.number), '--owner', 'tangentcode', '--id', item])
+        self._sh(['gh', 'project', 'item-delete', str(self.board_.number), '--owner', self.board_.owner, '--id', item])
         from . import boardcache
         boardcache.patch({'op': 'item-gone', 'item': item})
         self.note(f"issue #{a.pr} closed: off Project {self.board_.number} (no {to} column)")
@@ -1147,31 +1495,39 @@ class Executor:
         else:
             col = board.IN_PROGRESS if a.args.get('draft') else board.AUTO_REVIEW
             url = f'https://github.com/{self.repo}/pull/{a.pr}'
+        if a.args.get('reopened') and self.stale(a.pr, True, 'reopened'):  # Codex on PR #173
+            return
         item, cur = self.card(a.pr)
         if item and cur and not (a.args.get('reopened') and cur in (board.CANCELED, board.DONE)):
             return self.note(f"#{a.pr} already has a card in {cur}")
         # Codex on PR #26: a reopened PR left its card in Canceled, where nothing works on it
         if self.dry:
             return self.note(f"would put #{a.pr} on Project {self.board_.number} in {col}")
+        # tangentswarm #220: the board's owner, also for a repo of another owner (tangentstorm/b4)
         item = item or json.loads(self._sh(['gh', 'project', 'item-add', str(self.board_.number), '--owner',
-                                            'tangentcode', '--url', url,
+                                            self.board_.owner, '--url', url,
                                             '--format', 'json']))['id']
         self.move(a.pr, item, col)
         if a.args.get('what') == 'pr':
             from .promoted import BIN
-            try:
-                if self.platform():  # swarm-label-sync knows only platform
-                    self._sh([str(BIN / 'swarm-label-sync'), str(a.pr), '--apply'])
+            try:  # tangentswarm #220: every board's PRs get their issues' labels (#155)
+                self._sh([str(BIN / 'swarm-label-sync'), str(a.pr), '--repo', self.repo, '--apply'])
             except Exception as e:
                 self.note(f"label sync: {str(e)[:120]}")
 
     def do_edited(self, a):
         """An edit of a Staging PR's body or screenshots: hr-gate --apply again at once (#40
-        item 5), queued under the serial lock. Any other column: a cascade, as before."""
+        item 5), queued under the serial lock. Any other column: a cascade, as before. With the
+        Staging place on (tangentswarm #211): always the cascade, which runs the place: hr-gate
+        --apply would move the PR out of Staging by its own route."""
         from . import gatelock
         from .promoted import BIN
+        from . import stagingplace
         _, col = self.card(a.pr)
         if col != board.STAGING:
+            return self.cascade(a.why)
+        if stagingplace.enabled():  # tangentswarm #211: the place alone moves its PR out of Staging
+            self.note(f"#{a.pr} in the Staging place was edited: the cascade runs the place")
             return self.cascade(a.why)
         if self.dry:
             return self.note(f"would queue hr-gate --apply {a.pr} (Staging PR edited)")
@@ -1456,8 +1812,8 @@ def _add(*a, **kw):
         log(decision='eventdb failed', error=f'{type(e).__name__}: {e}')
 
 
-def handle(event, payload, delivery='', ex=None, received=None):
-    """Classify and run one delivery; log the decision. Returns the actions.
+def _arrived(event, payload, received=None):
+    """The steps of a delivery at its arrival, never again on a replay. Returns the actions.
     tangentswarm #116: first the board cache follows the event (boardcache.apply_event), so
     the mover that this event wakes decides from a current cache with no board read. A
     platform merge starts the merge clock (moves.note_merge): the next card move logs the
@@ -1469,14 +1825,34 @@ def handle(event, payload, delivery='', ex=None, received=None):
         if a.kind == 'merged' and ((payload.get('repository') or {}).get('full_name') or '') == REPO:
             from . import moves
             moves.note_merge(a.pr, received=received, merged_at=(payload.get('pull_request') or {}).get('merged_at'))
+    return acts
+
+
+def handle(event, payload, delivery='', ex=None, received=None, start=0, replayed=False, hold=False):
+    """Classify and run one delivery from action start; log the decision. Returns the actions.
+    ex.held is the index of the first action a rate limit stopped (None: all ran). With hold,
+    such a delivery goes to the pending-replay queue (tangentswarm #308). A replayed delivery
+    skips the arrival steps (_arrived) and its rows say 'replayed'."""
+    acts = classify(event, payload, poke=False) if replayed else _arrived(event, payload, received)
     ex = ex or Executor()
-    for a in acts:
+    ex.held = None
+    for i, a in enumerate(acts):
+        if i < start:
+            continue
+        ex.action_i = i
         ex.run(a)
+        if ex.limited is not None and ex.held is None:
+            ex.held = i
     pr = next((a.pr for a in acts if a.pr), None)
-    log(delivery=delivery, event=event, action=payload.get('action'), pr=pr,
-        decisions=[a.as_dict() for a in acts], done=ex.done)
-    _add('handled', delivery, event, payload, decisions=[a.kind for a in acts], notes=ex.done,
-         error='; '.join(ex.errors) or None, pr=pr)
+    if hold and ex.held is not None:
+        from . import replayq
+        with replayq.lock():
+            replayq.hold(event, delivery, payload, received, ex.held, ex.limited, f'{acts[ex.held].kind} #{pr}',
+                         steps=sorted(ex.steps))
+    log(delivery=delivery, event=event, action=payload.get('action'), pr=pr, replayed=replayed or None,
+        start=start or None, held=ex.held, decisions=[a.as_dict() for a in acts], done=ex.done)
+    _add('replayed' if replayed else 'handled', delivery, event, payload, decisions=[a.kind for a in acts],
+         notes=ex.done, error='; '.join(ex.errors) or None, pr=pr)
     return acts
 
 
@@ -1526,6 +1902,23 @@ def recover_unqueued(now=None, min_age=60, max_age=2 * 86400):
     return out
 
 
+def held_behind(event, payload, delivery, received):
+    """tangentswarm #308: while the pending-replay queue has a delivery, a new one with a real
+    action waits behind it (the deliveries run in order). Returns True when it was held."""
+    from . import replayq
+    with replayq.lock():
+        if not replayq.entries() or all(a.kind == 'skip' for a in classify(event, payload, poke=False)):
+            return False
+        acts = _arrived(event, payload, received)
+        replayq.hold(event, delivery, payload, received, 0, None, 'behind a held delivery')
+    pr = next((a.pr for a in acts if a.pr), None)
+    log(delivery=delivery, event=event, action=payload.get('action'), pr=pr, held=0,
+        decision='held for replay behind an earlier delivery (GitHub rate limit)')
+    _add('handled', delivery, event, payload, decisions=[a.kind for a in acts],
+         notes=['held for replay behind an earlier delivery (GitHub rate limit)'], pr=pr)
+    return True
+
+
 def drain(ex_factory=Executor):
     """Handle the inbox files oldest first (one thread)."""
     for f in sorted(INBOX.glob('*.json')) if INBOX.is_dir() else []:
@@ -1533,11 +1926,59 @@ def drain(ex_factory=Executor):
         try:
             d = json.loads(f.read_text())
             delivery = d.get('delivery') or delivery
-            handle(d['event'], d['payload'], delivery, ex_factory(), received=d.get('received'))
+            if not held_behind(d['event'], d['payload'], delivery, d.get('received')):
+                handle(d['event'], d['payload'], delivery, ex_factory(), received=d.get('received'), hold=True)
+        except OSError as e:  # the hold could not be written: the inbox file stays for the next pass
+            log(delivery=delivery, error=f'not handled, kept in the inbox: {type(e).__name__}: {e}')
+            return
         except Exception as e:
             log(delivery=delivery, error=f'{type(e).__name__}: {e}')
             _add('handled', delivery, '', error=f'{type(e).__name__}: {str(e)[:500]}')
         f.unlink(missing_ok=True)
+
+
+def replay_pending(ex_factory=None, now=time.time, force=False):
+    """tangentswarm #308: run the held deliveries oldest first, each from its first action that
+    did not run, once the reset time is past (force: now). A new limit keeps the delivery and
+    stops the pass. Returns [(delivery, notes)] of the deliveries that ran to the end."""
+    from . import replayq
+    ex_factory = ex_factory or Executor
+    out = []
+    with replayq.pass_lock() as got:
+        if not got:
+            return out
+        while True:
+            with replayq.lock():
+                if not force and now() < replayq.until():
+                    break
+                ents = replayq.entries()
+                if not ents:
+                    break
+                path, d = ents[0], replayq.read(ents[0])
+            if d is None:
+                with replayq.lock():
+                    replayq.done(path)
+                continue
+            delivery = d.get('delivery') or path.stem
+            ex = ex_factory()
+            ex.steps_before = set(d.get('steps') or [])  # the side effects a held run did already
+            try:
+                acts = handle(d['event'], d['payload'], delivery, ex, received=d.get('received'),
+                              start=int(d.get('start') or 0), replayed=True)
+            except Exception as e:  # never a loop on one bad file: logged and dropped
+                log(delivery=delivery, error=f'replay failed: {type(e).__name__}: {e}')
+                _add('replayed', delivery, d.get('event') or '', error=f'{type(e).__name__}: {str(e)[:500]}')
+                with replayq.lock():
+                    replayq.done(path)
+                continue
+            with replayq.lock():
+                if ex.held is not None:
+                    replayq.again(path, ex.held, ex.limited, f'{acts[ex.held].kind} again', now(),
+                                  steps=sorted(ex.steps | ex.steps_before))
+                    break
+                replayq.done(path)
+            out.append((delivery, ex.done))
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1631,6 +2072,10 @@ def serve(port=PORT, host='127.0.0.1'):
                     recover_unqueued()
                 except Exception as e:
                     log(decision='recover failed', error=f'{type(e).__name__}: {e}')
+            try:  # tangentswarm #308: held deliveries first, after the reset, in order
+                replay_pending()
+            except Exception as e:
+                log(decision='pending replay failed', error=f'{type(e).__name__}: {e}')
             drain()
             try:
                 flush_wakes()
@@ -1652,11 +2097,22 @@ def main(argv=None):
     ap.add_argument('--pr', type=int, action='append', default=[], help='PR number for replay (repeat for more)')
     ap.add_argument('--delivery', action='append', default=[],
                     help='replay a stored delivery from the event DB (its raw body), by delivery id')
+    ap.add_argument('--pending', action='store_true',
+                    help='replay the deliveries held after a GitHub rate limit now (tangentswarm #308)')
     a = ap.parse_args(argv)
     if a.cmd == 'replay':
-        if not a.pr and not a.delivery:
-            ap.error('replay needs --pr N or --delivery ID')
+        if not a.pr and not a.delivery and not a.pending:
+            ap.error('replay needs --pr N, --delivery ID or --pending')
         rc = 0
+        if a.pending:
+            if a.dry:
+                from . import replayq
+                for p in replayq.entries():
+                    d = replayq.read(p) or {}
+                    print(f"HELD {d.get('delivery')} ({d.get('event')}) from action {d.get('start')}: {d.get('why')}")
+            else:
+                for d, notes in replay_pending(force=True):
+                    print(f"REPLAY {d}: " + ('; '.join(notes) or 'nothing done'))
         for d in a.delivery:
             got = eventdb.store().body_of(d)
             if not got:

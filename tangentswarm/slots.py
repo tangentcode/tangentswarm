@@ -169,17 +169,15 @@ def _branch_of(cwd):
     return (sanity.git_info(root)[1] or '') if root else ''
 
 
-# Project 6 worker worktrees (tangentswarm #19): ~/ver/tangentswarm.<slug>, ~/ver/methodology.<slug>.
-P6_PREFIX = {'tangentswarm.': 'tangentcode/tangentswarm', 'methodology.': 'tangentcode/methodology'}
-
-
 def project6_repo(cwd):
-    """The Project 6 repo of a worker worktree ~/ver/tangentswarm.<slug> or
-    ~/ver/methodology.<slug> (tangentswarm #19), else None. The main checkouts are not ones."""
+    """The repo of a swarm-flow worker worktree ~/ver/<repo name>.<slug> (tangentswarm #19:
+    tangentswarm and methodology; #220: any repo of a board that runs the swarm flow,
+    board.worktree_repo), else None. The main checkouts are not ones."""
+    from . import board
     p = Path(cwd or '')
     if p.parent != WORKTREE_PARENT:
         return None
-    return next((repo for pre, repo in P6_PREFIX.items() if p.name.startswith(pre) and len(p.name) > len(pre)), None)
+    return board.worktree_repo(p.name, p)
 
 
 def running(sessions=None, alive=None, branch_of=None, where=None):
@@ -498,16 +496,35 @@ def _tmux_modules(src=None):
     return [importlib.import_module(f'{TMUX_PKG}.{m}') for m in ('agents', 'registry', 'tmux')]
 
 
+PLATFORM_REPO = 'tangentcode/platform'  # the repo of swarm_parking's Host.pr_branch
+
+
 def make_host(sp):
     """swarm_parking.Host with the deployed tmux modules (see TMUX_SRC); sp.Host() when that
-    checkout is missing."""
+    checkout is missing. Either way its pr_branch reads through REST (rest_pr_branch)."""
     if not (TMUX_SRC / 'tangentswarm' / 'registry.py').exists():
-        return sp.Host()
+        return rest_pr_branch(sp.Host())
     agents, registry, tmux = _tmux_modules()
     h = sp.Host.__new__(sp.Host)
     h.agents, h.tmux, h.registry = agents, tmux, registry
     h.tmux_run = tmux.run_checked
     h.env = dict(os.environ, XDG_RUNTIME_DIR=sp.RUNTIME_DIR)
+    return rest_pr_branch(h)
+
+
+def rest_pr_branch(h, sleep=time.sleep):
+    """tangentswarm #259: host h with a pr_branch that cannot mistake a rate limit for "no
+    PR". swarm_parking's own pr_branch reads `gh pr view` (GraphQL) and gives None for any
+    error, so resolve refused a relay for platform #759 with "not in the registry and gh has
+    no PR #759" while GraphQL was rate-limited. This one reads REST, retries a rate limit with
+    a backoff (ghretry), gives None only for a 404, and raises RateLimited when the limit
+    holds; resolve passes that up, and the relay stays queued (Flow.to_worker)."""
+    from . import ghretry
+
+    def sh(argv):
+        return h.run(*argv).stdout  # Host.run raises with the gh error text
+
+    h.pr_branch = lambda pr: ghretry.pr_branch(sh, PLATFORM_REPO, pr, sleep=sleep)
     return h
 
 
@@ -523,6 +540,13 @@ def _park(c, out):
         if not p:
             return f"pane {c['pane']} is not in the {sp.SESSION} tmux session"
         c['window'] = p['window']
+        from .agent_report import still_running
+        try:  # tangentswarm #307: park_one's /exit would stop on Claude's exit menu
+            bg = still_running(host.screen(c['pane'])[0])
+        except Exception as e:
+            return f"pane {c['pane']}: screen not read ({e}); not parked"
+        if bg:
+            return bg
         try:
             sp.park_one(host, p, log=lambda s: out('park: ' + s))
         except sp.Refused as e:
@@ -674,9 +698,10 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
     return done
 
 
-def tell_worker(n, text, sp=None, host=None, out=print):
+def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
     """Send one line to PR n's running Claude (not a revive: no rework slot). Returns True
-    when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188)."""
+    when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188).
+    A parked Claude in the PR's window is resumed first (tangentswarm #219)."""
     from . import cursor_workers
     if cursor_workers.record(n):
         ok, note = cursor_workers.tell(n, one_line(text))
@@ -686,10 +711,20 @@ def tell_worker(n, text, sp=None, host=None, out=print):
     host = host or make_host(sp)
     window, wt, branch, entry = sp.resolve(host, str(n))
     existing = sp.live_pane(host, window)
-    if not (existing and existing.get('agent') == 'claude'):
-        out(f"#{n}: no running Claude in {window}: not told")
-        return False
-    host.tell(existing['pane'], one_line(text))
+    from . import parking as parked
+    with parked.hold((existing or {}).get('pane')) as got:  # a park of this pane ends first
+        if not got:
+            out(f"#{n}: a park or a wake held pane {existing['pane']}: not told")
+            return False
+        existing = sp.live_pane(host, window) if existing else existing
+        if existing and not existing.get('agent') and parked.find(pane=existing['pane']):
+            ok, note = (wake or parked.wake)(existing['pane'])  # tangentswarm #219: resume first
+            out(note)
+            existing = sp.live_pane(host, window) if ok else existing
+        if not (existing and existing.get('agent') == 'claude'):
+            out(f"#{n}: no running Claude in {window}: not told")
+            return False
+        host.tell(existing['pane'], one_line(text))
     _event('tell', pr=n, actor=window, notes=[one_line(text)[:600]])
     return True
 
@@ -713,25 +748,50 @@ def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=N
     return with_pane[0], None
 
 
-def tell_p6(repo, n, branch, text, claudes=None, tell=None):
+def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None):
     """(ok, note): send one line to the live Claude of Project 6 PR repo#n (tangentswarm #99).
-    No resume and no rework slot: a Project 6 worker that is not running is not started.
+    No rework slot. tangentswarm #219: a parked worker session on the PR's branch (parking) is
+    resumed first, and waits for its empty prompt; a worker with no session is not started.
     tell(pane, text): the send (tests); else swarm_parking's Host.tell (an empty prompt first)."""
+    from . import parking as parked
     try:
         text = one_line(text)
     except ValueError as e:
         return False, f"refused: {e}"
+    if branch:
+        parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
     c, why = p6_worker(repo, branch, claudes)
-    if c is None:
+    rec = (find_parked or parked.find)(repo=repo, branch=branch) if c is None and branch else None
+    pane = c['pane'] if c else (rec or {}).get('pane')
+    if not pane:
         return False, why
-    try:
-        if tell:
-            tell(c['pane'], text)
-        else:
-            sp = parking()
-            make_host(sp).tell(c['pane'], text)
-    except Exception as e:
-        return False, f"{c['pane']}: not sent: {type(e).__name__}: {str(e)[:160]}"
+    # Codex on PR #262: under the pane lock, so a park that is closing this Claude ends first
+    # and a park never closes it while the line goes in
+    with parked.hold(pane) as got:
+        if not got:
+            return False, f"{pane}: a park or a wake held the pane: not sent"
+        c, why = p6_worker(repo, branch, claudes)
+        if c is None and branch:
+            rec = (find_parked or parked.find)(repo=repo, branch=branch)
+            if rec:
+                ok, note = (wake or parked.wake)(rec['pane'])
+                if not ok and parked.is_held(note):  # Codex on PR #262: kept, sent on resume
+                    parked.hold_wake(repo, n, branch, text=text, why=note)
+                    return True, (f"{note}; the relay is kept and sent when the session resumes "
+                                  "(parking.retry_held)")
+                if not ok:
+                    return False, f"{why}; the parked session was not resumed: {note}"
+                c, why = p6_worker(repo, branch, claudes)
+        if c is None:
+            return False, why
+        try:
+            if tell:
+                tell(c['pane'], text)
+            else:
+                sp = parking()
+                make_host(sp).tell(c['pane'], text)
+        except Exception as e:
+            return False, f"{c['pane']}: not sent: {type(e).__name__}: {str(e)[:160]}"
     _event('tell', pr=int(n), actor=f"{repo} {c['pane']}", notes=[text[:600]])
     return True, f"sent to the live Claude of {repo}#{n} in {c['pane']} ({c['cwd']})"
 
@@ -824,7 +884,7 @@ CONFLICT_RELAY = re.compile(r'relay-\d+-(premerge|merge-main|mergemain|conflict)
 
 
 def conflict_relay(relay):
-    """'premerge' (resolve on the -vN branch only), 'main' (merge main into the PR branch), or
+    """'premerge' (resolve on the <branch>-premerge preview branch only), 'main' (merge main into the PR branch), or
     None: the kind of a conflict relay file (flow.vn_worker, Flow.fail, mainmerge, the Auto
     Review rework)."""
     m = CONFLICT_RELAY.search(Path(str(relay or '')).name)
@@ -833,7 +893,7 @@ def conflict_relay(relay):
 
 def one_conflict_relay(n, relay, path=None):
     """tangentswarm #151 item 3 (platform #567): one relay per conflict. A PR's worker resolves
-    a conflict either on -vN (premerge, a Ready PR) or by merging main into its branch (an In
+    a conflict either on its preview branch (premerge, a Ready PR) or by merging main into its branch (an In
     Progress PR), never both. When relay (the one being sent) is a conflict relay, a waiting
     relay of the other kind (an unstarted record's brief, a queued revive's relay) is dropped.
     Returns the dropped relay paths."""
@@ -1023,6 +1083,9 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             if cur != branch:
                 raise sp.Refused(f"{window}: {wt} is on {cur or 'a detached HEAD'}, expected {branch}")
             if existing:
+                from . import parking as parked  # tangentswarm #219: the line typed at the prompt
+                if not dry:
+                    parked.clear_typed_on(host, existing['pane'])
                 why = sp.idle_shell_problem(host, existing, wt)
                 if why:
                     raise sp.Refused(f"{window}: window {existing['pane']} is not an idle shell in {wt} ({why})")
@@ -1060,6 +1123,8 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                 out(f"failed: #{n}: {why}")
                 return 1
             mark(pane)
+            from . import parking as parked
+            parked.mark_live(wt, 'resumed by swarm-revive')
             if entry:
                 sp.remove_window(window)
             host.tell(pane, text)

@@ -309,7 +309,7 @@ def test_a_failed_merge_command_is_an_exception():
 
 def test_not_a_project_6_repo_or_not_a_full_sha_does_nothing():
     w = World([full()])
-    assert 'not a Project 6 repo' in w.run(repo='tangentcode/platform')['why']
+    assert 'not on a board that runs the swarm flow' in w.run(repo='tangentcode/platform')['why']
     assert 'full head sha' in w.run(head='abc')['why']
     assert w.gh == [] and w.posts == []
 
@@ -680,3 +680,65 @@ def test_a_failed_merged_step_does_not_stop_the_project_6_cleanup(broken):
         ex.run(a)
     assert any(e.startswith('merged #90') and f'{broken} down' in e for e in ex.errors)
     assert ran == [(TS, 90, HEAD, 'merged')]
+
+
+# -- tangentswarm #243: a board-flow change needs a state-matrix test ---------------------------
+
+def with_files(pr, *paths, total=None):
+    pr['files'] = {'totalCount': len(paths) if total is None else total, 'nodes': [{'path': p} for p in paths]}
+    return pr
+
+
+def test_the_changed_files_are_read_with_the_head():
+    q = []
+    M.read(lambda x: q.append(x) or {}, TS, 90)
+    assert 'files(first:100){totalCount nodes{path}}' in q[0] and 'headRefOid' in q[0]  # one read
+
+
+@pytest.mark.parametrize('paths, total, refused', [
+    (('tangentswarm/fill.py',), None, True),
+    (('tangentswarm/fill.py', 'tests/test_fill.py'), None, True),
+    (('tangentswarm/fill.py', 'tests/test_fill_matrix.py'), None, False),
+    (('README.md',), None, False),
+    (('README.md',), 150, True),                       # cut off with no matrix test: fails closed
+    (('README.md', 'tests/test_fill_matrix.py'), 150, False),
+])
+def test_a_board_flow_pr_without_a_matrix_test_may_not_merge(paths, total, refused):
+    out = M.problems(with_files(full(), *paths, total=total), HEAD, repo=TS)
+    assert bool(out) is refused
+    assert all('#243' in x for x in out)
+
+
+def test_the_matrix_rule_is_for_tangentswarm_only():
+    # the same path in another repo is not the tangentswarm module
+    assert M.problems(with_files(full(), 'tangentswarm/fill.py'), HEAD, repo=METH) == []
+    assert M.problems(with_files(full(), 'tangentswarm/fill.py'), HEAD, repo=TS) != []
+
+
+def test_a_pr_with_no_files_field_is_not_refused_by_the_matrix_rule():
+    assert M.problems(full(), HEAD, repo=TS) == []
+
+
+def test_a_board_flow_pr_without_a_matrix_test_is_refused_and_never_merged():
+    w = World([with_files(full(), 'tangentswarm/fill.py', 'tests/test_fill.py')])
+    r = w.run()
+    assert r['merged'] is False and 'no state-matrix test' in r['why']
+    assert w.merges() == [] and w.removed == [] and w.launched == []
+    assert [p['kind'] for p in w.posts] == ['exception'] and '#243' in w.posts[0]['reason']
+    w.prs = [with_files(full(), 'tangentswarm/fill.py', 'tests/test_fill.py', 'tests/test_fill_matrix.py')]
+    assert w.run()['merged'] is True and len(w.merges()) == 1  # a refusal records no merge, so the next pass can merge
+
+
+def test_an_issue_that_rest_shows_closed_is_not_closed_again():
+    """tangentswarm #259: the GraphQL snapshot said OPEN, but "Fixes" closed it on the merge."""
+    w = World([full()])
+    sh = w.sh
+
+    def rest(argv):
+        if argv[:2] == ['gh', 'api'] and argv[2].endswith('/issues/89'):
+            w.gh.append(argv)
+            return 'closed\n'
+        return sh(argv)
+    r = w.run(sh=rest)
+    assert r['merged'] is True and w.moves() == ['ITEM90', 'ITEM89']
+    assert not any(a[:3] == ['gh', 'issue', 'close'] for a in w.gh)

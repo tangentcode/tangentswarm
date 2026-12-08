@@ -834,7 +834,7 @@ the swarm-promoted daemon acts on it through the spool op `report`
 | state | what the swarm does |
 |-------|---------------------|
 | `done` | the worktree must be clean and pushed (else the worker is told why); the Stop-hook handoff advances the card; then the Claude is closed with `/exit` once idle. The window stays and the session is kept for `swarm-revive`. |
-| `needs-input` (with `question`) | posts the question on the ticket, moves the card to Needs Input, and closes the Claude. Moving the card back to In Progress resumes it with the answer. Until the report is handled, the Stop-hook handoff does not run. |
+| `needs-input` (with `question`) | posts the question on the ticket, moves the card to Needs Input, and closes the Claude. Michal's comment on the PR resumes it with that comment and moves the card to In Progress (tangentswarm #176); so does his move of the card to Active or In Progress. The worker is resumed once per question. Until the report is handled, the Stop-hook handoff does not run. |
 | `blocked` (with `message`) | posts the blocker on the ticket and moves the card to Needs Input; the Claude keeps running. |
 | `working` | the events DB row only. |
 
@@ -1019,6 +1019,21 @@ swarm-agents report --days 30    # per agent: PRs started, merged, Codex rounds 
                                  # Review, abandoned, reworked
 ```
 
+### Cloud worker model: model:<name> (tangentswarm #256)
+
+A label on the issue picks the model of its Cursor cloud worker, in the same form as the agent
+labels above: `model:<name>`, for example `model:grok-4.7`. With no model label, the launch uses
+`SWARM_CURSOR_MODEL` (or Cursor's default when that is not set). The label only changes a cloud
+launch; a local worker ignores it. `cursor_workers.start` reads the issue's labels again just
+before the launch, so a label changed since the last try counts, and no restart is needed. The
+name must be one that the Cursor API lists (`GET /v0/models`); case is ignored, and the API's
+spelling is sent. When the name is not listed, the label has no name, or the issue has two model
+labels, nothing launches (never on the default instead): the PR card goes to Needs Input with a
+plain-English question that lists the models Cursor knows. The unstarted record stays, so the
+start retry launches once the label is fixed; then move the card back to In Progress. The same
+question is asked once. A failed read of the labels or of the model list launches nothing, and
+the start is retried.
+
 ### Where finished work goes: the human-review label (tangentswarm #210)
 
 Michal decided this on 2026-12-05. After the Staging step, the `human-review` label alone
@@ -1079,16 +1094,29 @@ The cascade (`swarm-advance --cascade`) pre-merges the top Ready PR every pass
 (tangentswarm #65; tangentswarm #111 and #146: only the top one, always).
 The main check also looks only at the top Ready PR. The rest of Ready is never re-checked:
 a merge does not touch their labels, branches or columns. When a PR ahead of the top one
-merges into main as its head, the top one keeps its `-vN` with no probe and no write
+merges into main as its head, the top one keeps its preview tip with no probe and no write
 (`Flow.assumed`). A PR ahead that is sent back, gets a new head, or leaves the queue makes
 it re-check. Each move out of Staging queues the cascade at once, and the cascade pulls the
 next Ready PR that is not on staging yet, in pick order, into Staging. Future main is main plus every queued PR (Human Review, then Staging,
-then pulls in flight). A new `<branch>-vN` = future main + the PR head is pushed. A clean
-one gets the label `merge-ready`. A real conflict gets `pre-merging`, and the PR's worker
-resolves it on that `-vN` only; nothing is ever merged into the PR's own branch. A new head
-or a new future main builds the next `-vN`. The pull takes the `-vN` tips in strict order
-and stops at the first PR that is not merge-ready. Staging and Human Review PRs carry
-`merge-ready`; a merge to main removes both labels.
+then pulls in flight). Each PR has ONE preview branch, `<branch>-premerge` (tangentswarm
+#172, Michal 2026-12-01 2:04-2:05 PM ET: "delete and reuse the branches"). Future main + the
+PR head is force-pushed to it. A clean one gets the label `merge-ready`. A real conflict
+gets `pre-merging`; the preview branch then holds future main, and the PR's worker resolves
+it on that branch only; nothing is ever merged into the PR's own branch. A new head or a new
+future main rebuilds the SAME branch from the current future main (no `-v1`..`-vN` copies;
+the old tip is not kept). `premerge.json` tracks its current tip. The pull takes the
+preview tips in strict order and stops at the first PR that is not merge-ready. Staging and
+Human Review PRs carry `merge-ready`; a merge to main removes both labels.
+
+Preview branch cleanup (tangentswarm #172): when a PR enters Human Review, every preview
+branch of it except the one its `premerge.json` record names is deleted (once per PR;
+`preview-pruned.json`). A merge or a close of the PR deletes its preview branches and its
+record. A rebuild that moves a PR from an old `<branch>-vN` to `<branch>-premerge` deletes
+that `-vN`. A branch that heads an open PR is never deleted. The old `-vN` branches left
+from before #172 are deleted once, by hand, after the deploy: `swarm-preview-cleanup`
+(a dry run with the counts) and then `swarm-preview-cleanup --apply`. It deletes every
+`-vN` of a merged or closed PR and every `-vN` of an open PR except the one its record
+names, and reports the counts.
 3. **Advance the pull.** Evaluate hr-gate on the pulled head. All pass: `hr-gate --apply`
    puts it into Staging. CI running or screenshots missing: wait (90 minutes at most). A
    real conflict at the final mergeability check (row 2: the head conflicts with
@@ -1099,14 +1127,14 @@ and stops at the first PR that is not merge-ready. Staging and Human Review PRs 
 
 **One MinBot check (tangentswarm #154, Michal 2026-12-01).** `advance.minbot_check` is the
 one check of a PR at a head: the head is the one Codex reviewed, the PR is not a draft, no
-open question for Michal on the PR or its linked issue, no conflict with main, no open Codex
-thread on the head, Codex clean on the head, and every CI job on the head green. Three
+open question for Michal on the PR or its linked issue, no conflict with main, not stacked on
+unmerged work (tangentswarm #164, below), no open Codex thread on the head, Codex clean on the head, and every CI job on the head green. Three
 places run it: the MinBot step (`swarm-advance --minbot N`, for a card in Auto Review or in
 Ready), hr-gate condition 4 (`gatechecks.minbot_pass` on the current head), and the fast
 Ready -> Staging move. No "MinBot pass" comment is posted, and nothing waits on one. So a PR
 fixed in place in Ready passes condition 4 as soon as its facts hold, with no visit to Auto
 Review. In Auto Review a pass moves the card to Ready and resolves the addressed Codex
-threads; a conflict or an open thread on the head sends it back to rework. In Ready a pass
+threads; a conflict, a stacked PR or an open thread on the head sends it back to rework. In Ready a pass
 only resolves the addressed threads and queues the cascade. Green CI on a Ready head queues
 the check. Every run writes one `minbot-check` event row.
 
@@ -1132,25 +1160,44 @@ the MinBot step, the Staging pull and its pre-merged shortcut (#136), and hr-gat
 The fill skips a held Ready PR (an exception to "it never skips ahead" below): the PR it
 carries is often behind it in Ready and must be able to land first.
 
+**A PR built on unmerged work shows only its own changes (tangentswarm #164).** Platform
+PR #614 was built on the work branch but targeted main: GitHub showed 636 commits and 779
+changed files, of which 27 commits were its own, and Codex reviewed the whole work branch.
+Two rules (`tangentswarm/stacked.py`):
+
+- The launchers. An issue body with a line `Builds on #X` (or `Depends on #X`), where #X is an
+  open PR of the same repo, gets its start commit on origin/<X's branch> and a draft PR that
+  targets that branch. The PR body says `Builds on #X` and gives a link that compares against
+  that branch. So the new PR shows only its own commits and files. A reference to another
+  repo, or a PR that is closed, merged or from a fork, gives the usual PR on main. The merge
+  checks still refuse a base other than main, so the PR merges only after #X does.
+- The merge check. A PR's own commits are the first-parent chain from its head back to its
+  start commit (`Start #N` or `Start work on <repo> #N`). `minbot_check` (fact `stacked`) and
+  the Project 6 merge check fail a PR that has at least `SWARM_STACKED_MIN` (10) commits that
+  are not its own and at least `SWARM_STACKED_RATIO` (3) times as many commits as its own. In
+  Auto Review it goes back to rework with the two fixes: put only its own commits on main, or
+  set its base to the branch it builds on. A PR with no start commit in its last 100 commits
+  is not judged.
+
 **Only the top Ready PR (tangentswarm #146, Michal 2026-11-18 2:09-2:18 PM ET).** The fill
 looks only at the first Ready PR in the pick order (fast-track, milestone, lowest number).
 No PR further down Ready is checked against main, pre-merged or reworked until it reaches
 the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
 
 - **Updated onto main after every merge.** A merge into main queues the cascade, and the
-  top PR gets a new `<branch>-vN` on the new main (a kept `-vN` that does not hold the new
-  main is not kept). Its tests run again on the `-vN` tip: the workflows in
+  top PR's preview branch is rebuilt on the new main (a kept tip that does not hold the new
+  main is not kept). Its tests run again on the preview tip: the workflows in
   `SWARM_PREMERGE_TESTS` (default `rs.yml mna.yml`; empty turns this off) start once per tip
-  with `gh workflow run --ref <branch>-vN`, and each pass reads the check runs on the tip.
+  with `gh workflow run --ref <branch>-premerge`, and each pass reads the check runs on the tip.
   It moves up only when they are green. While they run, the PR carries `pre-merging`.
 - **Fixed in place, never In Progress.** If the top Ready PR conflicts with main (the main
-  check, the step pull, or the row-2 check at the move) or its tests fail on the `-vN`, the
+  check, the step pull, or the row-2 check at the move) or its tests fail on the preview tip, the
   card stays in Ready with the label `pre-merging`, and its worker gets one fix relay per
   head (or per failed tip): merge origin/main into the branch, fix, test, push. A worker
   start is queued when it has no worktree. The fix-in-place record (`fix-in-place.json`
   beside `pull.json`) keeps a new head in Ready (swarm-webhook does not move it to Auto
   Review, and a Codex finding or red CI on it is relayed with no move). The new head must be
-  Codex clean before the fill goes on. When the tests pass on its new `-vN`, the record is
+  Codex clean before the fill goes on. When the tests pass on its new preview tip, the record is
   dropped, the label becomes `merge-ready`, and the PR moves up.
 - **A stall notice at once.** When Staging is short of its target after a cascade pass, Ready
   holds a PR that is not on staging yet, and no pull in flight fills the gap, the cascade
@@ -1160,6 +1207,14 @@ the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
   to the URL in `~/.config/tangentswarm/stall-url` (`SWARM_STALL_URL_FILE`; optional bearer
   key in `stall-key`, `SWARM_STALL_KEY_FILE`). With no URL, swarmbot is woken instead. It is
   sent once per stall; a full Staging resets it.
+- **Checks that GitHub could not start** (tangentswarm #163). When the newest run of a
+  workflow on a PR's head ended in `startup_failure`, no test ran: the cause is usually a
+  broken workflow file, an Actions spending or minutes limit, or a GitHub outage, and a
+  worker cannot fix it. Such a head is never "CI green": the MinBot check fails it, and
+  swarm-webhook gives no worker relay. Michal gets one plain-English notice (the PR, since
+  when, the run link) per repo, PR and head, through the stall notice's URL (or a swarmbot
+  wake). It is marked as sent only after a delivered POST. Every cascade pass checks such a
+  PR again, so a re-run that starts lets it move on.
 
 There is no parking (tangentswarm #101, Michal 2026-11-17: this replaces the Nov 15 rule
 never to move a card into a column with no worker). A conflicting PR out of Ready (the
@@ -1173,6 +1228,33 @@ old `held.json`; the next passes find each conflict again.
 
 Only the pulled PR is merged, deployed or gated. swarm-tick runs one step per pass; the
 GitHub hook runs `swarm-flow event` on `projects_v2_item` and merge events.
+
+### The blocked label: a merge held on purpose (tangentswarm #245)
+
+A bot that holds the merge of a PR (or an issue) until another item lands puts the `blocked`
+label on it, together with a comment that names the blocker and the reason. `swarm-blocked`
+does both, comment first:
+
+```sh
+swarm-blocked hold tangentcode/platform 748 --by tangentcode/tangentswarm#203 \
+    --reason "Merging first leaves PRs with manual-dispatch CI only."
+swarm-blocked check OWNER/REPO N             # lift one hold if its blockers closed
+swarm-blocked sweep [--blocker OWNER/REPO#N] # the same for every open blocked item
+swarm-blocked labels                         # create or update the label on every swarm repo
+```
+
+The comment has one `Blocked by: owner/repo#N` line per blocker; the latest comment with such
+a line names the current blockers. The label description points readers to that comment.
+The board card shows the label, as it shows every label of the PR.
+
+- `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
+- The flow leaves a `blocked` PR out of its columns, as it does a parked one: no pull to
+  Staging and no `hr-gate --apply` from the cascade.
+- When every blocker is closed or merged, the sweep posts one comment that the hold is
+  lifted, takes the label off, and wakes the board's owner bot (or swarmbot) to final-check
+  and merge. swarm-promoted runs the sweep at once after swarm-webhook sees a close or merge
+  in a swarm repo, and every 5 minutes. A failed step leaves the hold, and the next sweep
+  finishes it without a second comment.
 
 ### Fast-track (methodology#60)
 
@@ -1194,6 +1276,24 @@ The notice is queued in the state file and sent by its own thread after the pass
 inside a refill or the serial lock; an undelivered notice is tried again.
 The stalled ticket can take the place again after a card move or a push. With no other
 candidate it keeps the place, and Michal is told once. No label changes.
+
+### Cross-board order (tangentswarm #355, methodology #274)
+
+The boards that run the swarm flow share one worker cap (`p6cap`). A free worker slot goes
+to, in this order:
+
+1. a ticket of the methodology board (Project 6),
+2. a fast-track ticket of another board,
+3. a regular ticket of another board.
+
+A methodology ticket is not labeled fast-track: it is first because of its board.
+`board.cross_board_key` is the rule (`board.pick_key` inside each step). The Backlog pull
+(`p6merge.pull_all`) reads every swarm-flow board and fills the free slots in this order in
+ONE pull; before, the board listed first in config.toml took every free slot. The held
+launches (`p6launch.retry_held`) start in the same order. When the methodology board
+cannot be read, nothing is pulled in that pass; another board that cannot be read is
+skipped with one line. Slow-track tickets still come after all others. The board number is
+`methodology_board` in config.toml (default 6).
 
 ### Slow-track (tangentswarm #218)
 
@@ -1293,9 +1393,18 @@ out of Done. Each failure opens an incident ticket on Project 6 (methodology #81
 Agents report their own state with `report_status` (below); the pane capture is the
 fallback, and a PR whose agent reported in the last 10 minutes is left to that report.
 The worker MCP tool `needs_input(pr, question)` queues the same needs-input report (the
-question goes on the ticket, the card to Needs Input, the Claude closes); Michal's move
-back to In Progress resumes it with his answer. Every `@codex review` round is logged to
-the events DB, with no cap.
+question goes on the ticket, the card to Needs Input, the Claude closes); Michal's comment on
+the PR, or his move to Active or In Progress, resumes it once with his answer (#176). Every `@codex review` round is logged to
+the events DB.
+
+The round limit is 10 Codex rounds per PR (tangentswarm #183; methodology `review.md`,
+"Round limit"). It is a plain count of the logged rounds, with no AI. When a PR has 10
+rounds and Codex is not clean, `codexrounds.ask()` does not ask Codex again and the PR is
+not marked ready. It sends the PR to Needs Input once per head, with a plain question that
+says it has had 10 rounds without a clean pass and lists the open Codex findings. The
+worker stops as for any Needs Input (a Project 6 PR wakes MethBot instead). A retry of the
+same head after a Codex error or a timeout is not a new round. `SWARM_CODEX_ROUND_LIMIT`
+changes the limit. A carried clean result (same patch, tangentswarm #162) is not a round.
 
 One code path posts `@codex review`: `codexrounds.ask()` (tangentswarm #63). The tick, the
 Stop hook, the worker MCP and the webhook all call it. It holds an interprocess lock and
@@ -1304,10 +1413,23 @@ or is reviewing, and a head with a pending ask younger than `SWARM_CODEX_ASK_WAI
 It asks again only after a Codex "Something went wrong" reply or that timeout. A re-ask is
 a `codex-retry` row in the events DB, not a new round.
 
+A rebase or a merge of main gives a new head but often the same change (tangentswarm #162,
+`tangentswarm.codexcarry`). Before a first ask for a head, `ask()` takes the last head that
+was asked or carried. When Codex is clean on that head, no Codex thread is open, and the
+PR's patch is the same on both heads, it posts no `@codex review`. It posts a marker comment
+(`<!-- swarm-codex-carry ... -->`) and logs a `codex-carry` row "skipped: same patch". The
+patch is GitHub's compare of each head against its merge-base with the base branch: the
+file names and the added, removed and context lines, without the hunk line numbers. A
+conflict fix in the PR's lines, a change of main next to them, or a patch GitHub does not
+give in full gets a Codex review. The Codex readers (`advance.codex_decision`,
+`tick.codex_status`, `p6merge`, the watchdog) take the marker as clean only from the swarm,
+and only when Codex is clean on its "from" head in the same read. Codex findings on the head
+still win. When a read does not show the marker, the ask comes as a retry after the wait.
+
 MethBot gets POSTs only for the Project 6 repos (`tangentcode/tangentswarm`,
-`tangentcode/methodology`; tangentswarm #19, #89): one POST to the URL in
+`tangentcode/methodology`, `tangentcode/minbot`; tangentswarm #19, #89, #356): one POST to the URL in
 `~/.config/tangentswarm/methbot-alert-url` with the bearer key in `methbot-alert-key`.
-`needs_input` from a worker in `~/ver/tangentswarm.<slug>` or `~/ver/methodology.<slug>` sends
+`needs_input` from a worker in `~/ver/<repo name>.<slug>` (for example `~/ver/minbot.<slug>`) sends
 `{"source":"swarm","kind":"needs-input","repo":...,"pr":N,"question":...,"at":ET time}`.
 
 That worker's `handoff` (done, clean and pushed, the head shown on its open PR) has no AI
@@ -1323,6 +1445,27 @@ tells swarmbot that a tangentswarm deploy is needed (only a note), and sends Met
 `pull` POST with the next Project 6 Backlog issues for about 4 live workers, in pick order.
 A check that fails sends one `exception` POST with the reasons, once per PR and head, and
 there is no merge. Each POST is also a `methbot-<kind>` row in the events DB.
+
+A repo in the board's `hold_merge` list (tangentswarm #356: `tangentcode/minbot`) is never
+merged by a tool: a done report or `MERGE-READY` gets the same `exception` POST with the
+reason "hold_merge", and `swarm-ready-merge` refuses it (a send-back still works). Michal
+merges it by hand. His merge event runs p6merge with the `merged` trigger, which does the
+card moves and the worker cleanup with no second merge. A new Project 6 repo needs a plain
+main checkout at `~/ver/<repo name>` for the launch, and the long-running services read the
+config only at start.
+
+The worker cap (tangentswarm #285, `tangentswarm.p6cap`) holds on every start of a Project 6
+worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 4) is its one source. Under
+one lock, held across the check and the start:
+
+- a launch (`P6Launcher.run`: the pull, the idle sweep, `swarm-p6-launch` and any spool
+  `p6launch` request) at the cap makes nothing. It goes to the held queue
+  (`p6launch-held.json`), and swarm-promoted queues it again when a slot is free. The held
+  queue drains in the shared pick order (`board.pick_key`: fast-track first), with the hold
+  time only as the tiebreak (tangentswarm #311). The labels and milestone are read again just
+  before the order is used. A held launch counts as in flight for the pull.
+- a resume of a parked Project 6 worker at the cap is held, and the held wakes retry it.
+- `start_agent` (swarm-mcp, `swarm -c start-agent`) in a Project 6 repo at the cap is refused.
 
 ```sh
 swarm-watch --panes              # the latest capture class of every pane
@@ -1367,6 +1510,24 @@ Deferred column of Project 4 are not checked. [docs/sanity-check.md](docs/sanity
 swarm-sanity            # dry run: every finding, and what --apply would do now
 swarm-sanity --apply    # file the incident ticket and tell swarmbot
 swarm-sanity --json     # the findings as JSON
+```
+
+### swarm-sweep: the idle sweep (tangentswarm #250)
+
+A scripted catch-up (no LLM) for PRs that fell out of the loop. The cascade runs it on every
+board, at most once every 30 minutes (`SWARM_SWEEP_EVERY`). It picks a draft PR open more
+than 2 hours (`SWARM_SWEEP_IDLE_HOURS`) with no review and not marked ready, and an In
+Progress card (a conflict bounce-back included). It picks a PR only when it has no live
+Claude on its branch, no parked session, no worker on its way, no activity for 2 hours, and
+no hold (Needs Input, Parked, or a `blocked` or `parked` label). Each pick gets a worker with
+the brief `~/var/briefs/sweep-<repo>-<PR>.md`: finish the work, or pre-check the PR and mark
+it ready. Platform starts go through the cascade's start retry; Project 6 starts go through
+`p6launch`. A PR is tried once per head, again after 2 idle hours, and at most 3 times; then
+one `GAVE_UP` line names it. At most 2 starts per sweep.
+
+```sh
+swarm-sweep             # dry run: what the sweep would start now
+swarm-sweep --apply     # start the workers now
 ```
 
 ### swarm-unit-check: every swarm unit runs from flow-live (methodology #84)
@@ -1451,6 +1612,12 @@ It needs a platform checkout for GameSketchLib and the VFS at build and test tim
 (`PLATFORM_DIR`, default `../platform`). `npm test` runs its tests, `npm run build` writes
 `dist/swarm`, and `swarm-page publish --docroot DIR` copies the build to the docroot and
 writes `.deploy-sha`. See [docs/swarm-page.md](docs/swarm-page.md).
+
+A usage strip above the board shows one tile per AI account (plan, used/limit bar, reset time
+in ET, fetch age). It reads `GET /api/usage` and its button calls `POST /api/usage/refresh`
+(#232); the button stays off until the next real refresh is allowed. A row with an error or
+no numbers shows "unknown" and the reason. Data older than 30 minutes is marked stale. Until
+`/api/usage` answers, the strip shows labelled demo data (#248).
 
 ## swarm-api: the Swarm status API (tangentswarm #24)
 

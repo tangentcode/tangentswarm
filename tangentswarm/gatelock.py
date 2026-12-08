@@ -55,6 +55,13 @@ HELD_ENV = 'SWARM_SERIAL_HELD'
 OLD_HELD_ENV = 'HR_GATE_LOCK_HELD'
 
 
+def detached_env(env, prefixes=('SWARM_', 'TANGENTSWARM_')):
+    """The settings a detached unit (systemd-run --setenv) gets from its caller: every var
+    with one of the prefixes, but never a lock-held marker. The unit runs on its own after
+    the caller ends, so it holds no lock (Codex on PR #229)."""
+    return {k: v for k, v in env.items() if k.startswith(prefixes) and k not in (HELD_ENV, OLD_HELD_ENV)}
+
+
 def already_held(env):
     return env.get(HELD_ENV) == '1' or bool(env.get(OLD_HELD_ENV))
 

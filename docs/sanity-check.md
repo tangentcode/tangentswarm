@@ -17,7 +17,7 @@ events, at server startup, and once an hour as a backstop. No 5-minute polling."
     watchdog reads that snapshot each minute anyway, so this is not a new GitHub read.
 - Once an hour (`SANITY_EVERY`, default 3600 s), as a backstop.
 - When the grace of a pending finding ends, or when a capped incident ticket can be tried
-  again (`SANITY_RETRY`, default 600 s).
+  again (`SANITY_RETRY`, default 600 s; after a rate limit, at its reset).
 
 ## What it checks
 
@@ -38,7 +38,7 @@ Active rules do not run there.
 | `open-pr-in-canceled` | An open pull request is in Canceled | Canceled holds closed pull requests |
 | `not-draft` | A pull request in In Progress, Needs Input, or Parked is not a draft | These columns hold draft pull requests |
 | `draft` | A pull request in Auto Review, Ready, Staging, or Human Review is a draft | Auto Review holds pull requests that are marked ready |
-| `no-live-claude` | A pull request in In Progress has no live Claude in a worktree on its head branch (same repo name; the owner is not compared, so a moved repo or a stale origin still counts; a worktree in a rebase counts on the branch it rebases) | In Progress: a worker works on each one now |
+| `no-live-claude` | A pull request in In Progress has no live Claude in a worktree on its head branch (same repo name; the owner is not compared, so a moved repo or a stale origin still counts; a worktree in a rebase counts on the branch it rebases; a Claude parked in `~/var/claude-parked.tsv` counts as live while its worktree is still on that branch). Never on a board with `flow = "manager"` (tangentswarm #220): its bot runs its own workers. Not for a pull request that the check saw in Needs Input in the last `SANITY_NI_GRACE` seconds (default 3600; tangentswarm #286): its resume can take a while. The check keeps these times in `sanity.json` (key `needs_input`, by repo and number). Not for a platform pull request while the start hold `~/.config/tangentswarm/platform-start.hold` (or `$SWARM_START_HOLD`) exists: the hold keeps its Claude from starting | In Progress: a worker works on each one now |
 | `active-work2` | An Active issue has the `work2` label | Active holds issues without `work2` |
 | `active-pr-count` | An Active issue does not have exactly one open pull request in a flow column or in Deferred that closes it | Exactly one open linked pull request in a flow column |
 | `flow-pr-active-count` | A pull request in a flow column does not belong to exactly one Active issue (no closing link, or zero or two of its non-`work2` issues in Active). A pull request that closes only `work2` issues is correct. An issue in Deferred owns its pull request. When an issue card of the pull request is in a wrong column, the finding is on that issue card, not here | A pull request in a flow column belongs to exactly one Active issue |
@@ -84,7 +84,14 @@ Add a rule to `sanity.check`, its row here, and a test.
 2. One report per pass (#82). If a pass has six new findings, it opens one incident
    ticket that lists all six, on the methodology board, Project 6 (`alerts.incident`: at
    most `SWARM_INCIDENTS_PER_HOUR` an hour). A capped or failed ticket is tried again on
-   the next pass.
+   the next pass (#333):
+   - The retry uses the same ticket key. If the issue was already opened, the retry adds
+     that issue to the board and opens no second issue. New findings wait for the next pass.
+   - The board add is `addProjectV2ItemById` by node id, with no owner lookup.
+   - A GitHub rate limit (also gh's `unknown owner type`, a hidden limit on the owner
+     lookup) stops every incident gh call until the GraphQL reset
+     (`~/.local/state/swarm-flow/incident-backoff`; `SWARM_INCIDENT_BACKOFF`, default 900 s,
+     when the reset is not known). The next pass runs after the reset.
 3. Then the pass wakes swarmbot once (`alerts.alert`), with one message that lists all the
    new findings and names the ticket.
 4. Each finding is reported once (#82). The state in

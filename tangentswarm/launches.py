@@ -196,10 +196,10 @@ def start_scoped(branch, window=None, refuse=None):
 
 
 def brief_line(path):
-    from .gatechecks import SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    from .gatechecks import AFTER_REPORT_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     return (f"Your brief is in {path}. Read the whole file first, then follow it. "
             "It names your branch, the issue, the tests and how to report. " + SCRATCH_RULE + " " + SHOTS_RULE
-            + " " + STATUS_RULE)
+            + " " + STATUS_RULE + " " + AFTER_REPORT_RULE)
 
 
 def send_brief(pane, unit, path):
