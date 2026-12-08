@@ -91,6 +91,7 @@ def load(path=None):
             'relayed': dict(d.get('relayed') or {}), 'named': dict(d.get('named') or {}),
             'launching': dict(d.get('launching') or {}), 'unstarted': dict(d.get('unstarted') or {}),
             'told': dict(d.get('told') or {}), 'queued': dict(d.get('queued') or {}),
+            'stuck': dict(d.get('stuck') or {}),
             'cursor': dict(d.get('cursor') or {}), 'cursor_ended': dict(d.get('cursor_ended') or {})}
 
 
@@ -199,15 +200,22 @@ def running(sessions=None, alive=None, branch_of=None, where=None):
         pane = tm.rsplit('.', 1)[-1] if tm.startswith(TMUX_SESSION + ':') else ''
         out.append(dict(pid=pid, session=d.get('sessionId') or '', cwd=d['cwd'], pane=pane,
                         status=d.get('status') or '', branch=branch_of(d['cwd'])))
+    stuck = stuck_panes()
+    for c in out:  # tangentswarm #168: a stuck worker is not a live worker of its PR
+        c['stuck'] = bool(c['pane']) and c['pane'] in stuck
     return out
 
 
 def attach_prs(claudes, prs):
-    """Set c['pr'] and c['col'] from the open PR whose head branch the worktree is on (None:
-    no PR yet)."""
-    by_branch = {p.get('branch'): n for n, p in prs.items() if p.get('state', 'OPEN') == 'OPEN'}
+    """Set c['pr'] and c['col'] from the open PR whose head branch the worktree is on, else
+    (tangentswarm #168: a worker on a speculative -vN copy) the PR whose branch the worktree
+    folder is named after (None: no PR yet)."""
+    from .stophook import branch_slug, folder_slug
+    open_ = {n: p for n, p in prs.items() if p.get('state', 'OPEN') == 'OPEN'}
+    by_branch = {p.get('branch'): n for n, p in open_.items()}
+    by_slug = {branch_slug(p.get('branch')): n for n, p in open_.items() if p.get('branch')}
     for c in claudes:
-        c['pr'] = by_branch.get(c.get('branch'))
+        c['pr'] = by_branch.get(c.get('branch')) or by_slug.get(folder_slug(c.get('cwd')))
         c['col'] = (prs.get(c['pr']) or {}).get('col')
     return claudes
 
@@ -223,7 +231,7 @@ def kinds(claudes, state):
     for c in claudes:
         r = rw.get(str(c.get('pr'))) or {}
         mine = r and (r.get('worktree') == c.get('cwd') or (r.get('session') and r.get('session') == c.get('session')))
-        out['rework' if mine else 'done' if c.get('col') in DONE_COLS else 'new'].append(c)
+        out['rework' if mine else 'done' if c.get('col') in DONE_COLS or c.get('stuck') else 'new'].append(c)
     return out
 
 
@@ -696,6 +704,32 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
     return done
 
 
+def resolve(sp, host, n):
+    """(window, worktree, branch, registry entry or None) of PR n: swarm_parking.resolve, with
+    the worktree found by its folder name when swarm_parking matches only the checked-out
+    branch (tangentswarm #168: a worker on a speculative copy <branch>-v38 has no worktree "on
+    branch <branch>", so its PR was refused "no surviving worktree has branch"). The folder
+    ~/ver/platform.<branch slug> never changes. No suffix stripping. The branch is the PR's
+    own branch. ~/bin/swarm_parking.py itself still has the exact compare (it is not in
+    this repo)."""
+    try:
+        return sp.resolve(host, str(n))
+    except sp.Refused as e:
+        if 'no surviving worktree has branch' not in str(e):
+            raise
+        branch = host.pr_branch(str(n))
+        if not branch:
+            raise
+        from .stophook import branch_slug
+        name = 'platform.' + branch_slug(branch)
+        wt = next((p for p in host.worktrees().values() if Path(p).name == name), None)
+        if not wt:
+            raise
+        live = sp.pick_live_window(host.panes(), pr=str(n), branch=branch, wt=wt)
+        window = live['window'] if live else sp.canonical_window_name(wt, branch, str(n), host)
+        return window, str(wt), branch, None
+
+
 def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
     """Send one line to PR n's running Claude (not a revive: no rework slot). Returns True
     when it was sent. A PR with a Cursor cloud worker gets a follow-up (tangentswarm #188).
@@ -707,7 +741,7 @@ def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
         return ok
     sp = sp or parking()
     host = host or make_host(sp)
-    window, wt, branch, entry = sp.resolve(host, str(n))
+    window, wt, branch, entry = resolve(sp, host, n)
     existing = sp.live_pane(host, window)
     from . import parking as parked
     with parked.hold((existing or {}).get('pane')) as got:  # a park of this pane ends first
@@ -722,21 +756,119 @@ def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
         if not (existing and existing.get('agent') == 'claude'):
             out(f"#{n}: no running Claude in {window}: not told")
             return False
-        host.tell(existing['pane'], one_line(text))
+        pane = existing['pane']  # tangentswarm #168: a non-empty input is cleared once, then stuck
+        why = clear_and_retry(n, pane, window, tell_attempt(host.tell, pane, one_line(text)),
+                              lambda: clear_input(host, pane), out)
+        if why:
+            out(f"#{n}: not told: {why}")
+            return False
     _event('tell', pr=n, actor=window, notes=[one_line(text)[:600]])
     return True
 
 
-def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=None):
+# -- tangentswarm #168: a relay refused because the input box is not empty ----------------------
+# An unsent line (for example `claude --resume ...` left in the shell after /exit) made every
+# relay to platform #643 fail with "the input buffer is not empty", pass after pass. Now the
+# input is cleared once and the relay tried again; refused again, the worker is marked stuck
+# (it stops counting as a live worker of its PR: running() flags it, kinds() gives it no
+# new-work slot, p6_worker skips it) and swarmbot gets one report. A later relay does not
+# clear a stuck pane again; it only checks it, and a pane that is empty again is unstuck.
+
+NOT_EMPTY = ('input buffer', 'empty prompt', 'prompt is not empty')
+
+
+def input_not_empty(why):
+    """True when a refusal means only that the pane's input is not empty."""
+    return any(w in str(why or '') for w in NOT_EMPTY)
+
+
+def clear_input(host, pane):
+    """Clear the typed text of pane's input line once: Ctrl-E (end of line), then Ctrl-U
+    (delete to the line start), in bash readline and in Claude Code's input box."""
+    host.run('tmux', 'send-keys', '-t', pane, 'C-e', 'C-u', check=False)
+
+
+def tell_attempt(send, pane, text):
+    """An attempt for clear_and_retry: send(pane, text) (a Host.tell), None when sent; the refusal text when the
+    prompt is not empty; any other error is raised as before."""
+    def attempt():
+        try:
+            send(pane, text)
+        except Exception as e:
+            if input_not_empty(str(e)):
+                return f"{type(e).__name__}: {str(e)[:200]}"
+            raise
+        return None
+    return attempt
+
+
+def stuck_panes(path=None):
+    return {r.get('pane') for r in load(path)['stuck'].values() if r.get('pane')}
+
+
+def clear_and_retry(n, pane, window, attempt, clear, out=print, path=None, owner=None):
+    """Run attempt() (None when it went through, else why not). A refusal for a non-empty
+    input: clear the input once and try again; refused again: mark PR n's worker stuck and
+    report it once to swarmbot. clear(): clears the pane's input (clear_input). Returns None
+    when it went through, else why not."""
+    why = attempt()
+    if not why:
+        unstick(n, path)
+        return None
+    if not input_not_empty(why):
+        return why
+    rec = load(path)['stuck'].get(str(n)) or {}
+    if rec.get('pane') == pane:
+        return f"the worker of #{n} in {pane} is stuck: its input is not empty ({why}); swarmbot was told"
+    clear()
+    out(f"#{n}: the input of {pane} was not empty ({why[:160]}): cleared it once; trying again")
+    why = attempt()
+    if not why:
+        unstick(n, path)
+        return None
+    if not input_not_empty(why):
+        return why
+    with update(path) as st:
+        st['stuck'][str(n)] = dict(pane=pane, window=window, why=str(why)[:300], at=et_now())
+    text = (f"#{n}: the worker in {window} ({pane}) is stuck: its input is still not empty after one clear "
+            f"({why}). Relays to it fail; it no longer counts as a live worker of #{n}. Please look at the pane.")
+    try:
+        from . import alerts
+        sent = (owner or alerts.alert)(text, f"stuck:{n}:{pane}", pr=int(n) if str(n).isdigit() else None)
+    except Exception as e:
+        sent = f"not reported: {type(e).__name__}: {str(e)[:120]}"
+    _event('stuck', pr=int(n) if str(n).isdigit() else None, actor=window, notes=[text[:600]])
+    out(text + (' Reported to swarmbot.' if sent is True else f' ({sent})' if isinstance(sent, str) else ''))
+    return f"the worker of #{n} in {pane} is stuck: its input is not empty after one clear ({why})"
+
+
+def unstick(n, path=None):
+    if str(n) in load(path)['stuck']:
+        with update(path) as st:
+            st['stuck'].pop(str(n), None)
+
+
+def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=None, recover=False):
     """The live Claude of a Project 6 PR (tangentswarm #99): the one in a worktree of repo
     whose branch is the PR's head branch and that runs in a pane of the agents session.
-    (claude, None), or (None, why not)."""
+    (claude, None), or (None, why not). A stuck Claude is not live. recover=True (a relay,
+    tell_p6): with no other Claude, the stuck one is returned, so that clear_and_retry checks
+    its pane once and unsticks it when its input is empty again (Codex on #171)."""
     if not branch:
         return None, 'the PR head branch is unknown'
     if claudes is None:
         claudes = running(sessions, alive, branch_of, where=lambda cwd: project6_repo(cwd) == repo)
-    mine = [c for c in claudes if c.get('branch') == branch]
+    from .stophook import branch_slug, folder_slug
+
+    def of_pr(c):  # tangentswarm #168: on the PR branch, or in the worktree named after it (a -vN copy)
+        return c.get('branch') == branch or folder_slug(c.get('cwd')) == branch_slug(branch)
+    stuck = [c for c in claudes if of_pr(c) and c.get('stuck')]
+    mine = [c for c in claudes if of_pr(c) and not c.get('stuck')]
+    if not mine and recover:
+        mine = stuck
     if not mine:
+        if stuck:  # tangentswarm #168: its input box would not clear; swarmbot has it
+            return None, f"the Claude of branch {branch} in {stuck[0].get('pane')} is stuck (its input is not empty)"
         return None, f"no live Claude in a {repo} worktree on branch {branch}"
     with_pane = [c for c in mine if c.get('pane')]
     if not with_pane:
@@ -746,7 +878,7 @@ def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=N
     return with_pane[0], None
 
 
-def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None):
+def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None, clear=None):
     """(ok, note): send one line to the live Claude of Project 6 PR repo#n (tangentswarm #99).
     No rework slot. tangentswarm #219: a parked worker session on the PR's branch (parking) is
     resumed first, and waits for its empty prompt; a worker with no session is not started.
@@ -758,8 +890,8 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
         return False, f"refused: {e}"
     if branch:
         parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
-    c, why = p6_worker(repo, branch, claudes)
-    rec = (find_parked or parked.find)(repo=repo, branch=branch) if c is None and branch else None
+    c, why = p6_worker(repo, branch, claudes, recover=True)
+    rec = (find_parked or parked.find_of_pr)(repo=repo, branch=branch) if c is None and branch else None
     pane = c['pane'] if c else (rec or {}).get('pane')
     if not pane:
         return False, why
@@ -768,9 +900,9 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
     with parked.hold(pane) as got:
         if not got:
             return False, f"{pane}: a park or a wake held the pane: not sent"
-        c, why = p6_worker(repo, branch, claudes)
+        c, why = p6_worker(repo, branch, claudes, recover=True)
         if c is None and branch:
-            rec = (find_parked or parked.find)(repo=repo, branch=branch)
+            rec = (find_parked or parked.find_of_pr)(repo=repo, branch=branch)
             if rec:
                 ok, note = (wake or parked.wake)(rec['pane'])
                 if not ok and parked.is_held(note):  # Codex on PR #262: kept, sent on resume
@@ -779,17 +911,23 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
                                   "(parking.retry_held)")
                 if not ok:
                     return False, f"{why}; the parked session was not resumed: {note}"
-                c, why = p6_worker(repo, branch, claudes)
+                c, why = p6_worker(repo, branch, claudes, recover=True)
         if c is None:
             return False, why
         try:
             if tell:
-                tell(c['pane'], text)
+                send, clear = tell, (clear or (lambda: None))
             else:
-                sp = parking()
-                make_host(sp).tell(c['pane'], text)
+                host = make_host(parking())
+                send, clear = host.tell, (clear or (lambda: clear_input(host, c['pane'])))
+            # tangentswarm #168: a non-empty input is cleared once; refused again: stuck, swarmbot told.
+            # A stuck Claude (recover=True) gets one check with no clear, and is unstuck when it takes it.
+            why = clear_and_retry(f"{repo}#{n}", c['pane'], c['pane'], tell_attempt(send, c['pane'], text), clear,
+                                  out=lambda s: None)
         except Exception as e:
             return False, f"{c['pane']}: not sent: {type(e).__name__}: {str(e)[:160]}"
+        if why:
+            return False, f"{c['pane']}: not sent: {why}"
     _event('tell', pr=int(n), actor=f"{repo} {c['pane']}", notes=[text[:600]])
     return True, f"sent to the live Claude of {repo}#{n} in {c['pane']} ({c['cwd']})"
 
@@ -1055,7 +1193,7 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
     sp = sp or parking()
     try:
         host = host or make_host(sp)
-        window, wt, branch, entry = sp.resolve(host, str(n))
+        window, wt, branch, entry = resolve(sp, host, n)
         wt = str(wt)
         st = load(path)
         claudes = running() if claudes is None else claudes
@@ -1090,7 +1228,10 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                 if dry:
                     out(f"would send the feedback to the running Claude of #{n} in {existing['pane']}")
                     return 0
-                host.tell(existing['pane'], text)
+                why = clear_and_retry(n, existing['pane'], window, tell_attempt(host.tell, existing['pane'], text),
+                                      lambda: clear_input(host, existing['pane']), out, path)
+                if why:
+                    raise sp.Refused(f"{window}: {why}")
                 mark(existing['pane'])
                 out(f"#{n}: Claude already runs in {window} ({existing['pane']}); feedback sent; it holds a rework slot")
                 return 0
@@ -1103,13 +1244,20 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             if not Path(wt).is_dir():
                 raise sp.Refused(f"{window}: worktree {wt} is gone")
             cur = _git(wt, 'symbolic-ref', '--short', '-q', 'HEAD')
-            if cur != branch:
+            from .stophook import owns_worktree
+            if cur != branch and not (cur and owns_worktree(wt, n, branch, slots_path=path)):
+                # tangentswarm #168 (Codex on #171): the worktree of PR n (assigned to it, or named
+                # after its branch) resumes on a -vN copy too, as resolve() found it. A detached
+                # HEAD, or a worktree of another PR, is still refused.
                 raise sp.Refused(f"{window}: {wt} is on {cur or 'a detached HEAD'}, expected {branch}")
             if existing:
                 from . import parking as parked  # tangentswarm #219: the line typed at the prompt
                 if not dry:
                     parked.clear_typed_on(host, existing['pane'])
-                why = sp.idle_shell_problem(host, existing, wt)
+                # tangentswarm #168: anything else in the input is cleared once, then the worker is stuck
+                check = lambda: sp.idle_shell_problem(host, existing, wt)  # noqa: E731
+                why = check() if dry else clear_and_retry(n, existing['pane'], window, check,
+                                                          lambda: clear_input(host, existing['pane']), out, path)
                 if why:
                     raise sp.Refused(f"{window}: window {existing['pane']} is not an idle shell in {wt} ({why})")
             argv, unit = sp.scoped_command(window, resume=False)
@@ -1146,6 +1294,7 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                 out(f"failed: #{n}: {why}")
                 return 1
             mark(pane)
+            unstick(n, path)  # a new Claude in the window: the old stuck input is gone
             from . import parking as parked
             parked.mark_live(wt, 'resumed by swarm-revive')
             if entry:

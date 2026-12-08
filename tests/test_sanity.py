@@ -621,6 +621,16 @@ def test_gather_reads_the_parked_claudes(tmp_path, monkeypatch):
     assert rules(sanity.gather({'gql': None}, snap, T0, units=[])) == [('no-live-claude', 80)]
 
 
+def test_a_claude_on_a_vN_copy_is_the_live_worker_of_its_pr():
+    """tangentswarm #168: the worker of #10 (branch b10) checked out b10-v38 in ~/ver/platform.b10."""
+    cards = [issue(1, board.ACTIVE), pr(10, board.IN_PROGRESS, closes=[(1, ())])]
+    assert sanity.check(cards, [claude(1, '/h/ver/platform.b10', 'b10-v38')]) == []
+    assert rules(sanity.check(cards, [claude(1, '/h/ver/platform.other', 'b10-v38')])) == [('no-live-claude', 10)]
+    assert rules(sanity.check(cards, [claude(1, '/h/ver/platform.b10', 'b10-v38', repo=TS)])) == \
+        [('no-live-claude', 10)]  # another repo's folder of the same name
+    assert sanity.check(cards, [], parked={('platform', 'b10')}) == []  # parked_branches gives the folder
+
+
 # -- Needs Input exits and the start hold (tangentswarm #286) ---------------------------------
 
 def test_a_pr_that_just_left_needs_input_is_no_live_claude_finding_keyed_by_repo():

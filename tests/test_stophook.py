@@ -14,29 +14,6 @@ def run(cwd, *a):
     return subprocess.run(['git', *a], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
 
 
-@pytest.fixture
-def wt(tmp_path, monkeypatch):
-    """A worker worktree ~/ver/platform.feat (on branch feat, pushed to a bare origin)."""
-    monkeypatch.setattr(slots, 'WORKTREE_PARENT', tmp_path)
-    monkeypatch.setattr(tick, 'STATE_DIR', tmp_path / 'tick-state')
-    origin = tmp_path / 'origin.git'
-    run(tmp_path, 'init', '-q', '--bare', '-b', 'main', str(origin))
-    w = tmp_path / 'platform.feat'
-    run(tmp_path, 'clone', '-q', str(origin), str(w))
-    run(w, 'config', 'user.email', 't@example.com')
-    run(w, 'config', 'user.name', 't')
-    (w / 'a.txt').write_text('1\n')
-    run(w, 'add', '.')
-    run(w, 'commit', '-qm', 'base')
-    run(w, 'push', '-q', 'origin', 'HEAD:main')
-    run(w, 'checkout', '-q', '-b', 'feat')
-    (w / 'b.txt').write_text('feat\n')
-    run(w, 'add', '.')
-    run(w, 'commit', '-qm', 'feat')
-    run(w, 'push', '-q', 'origin', 'feat')
-    return w
-
-
 def pr_node(n, branch, col, draft=True):
     return {'id': f'ITEM{n}', 'fieldValueByName': {'name': col, 'optionId': board.OPTION[col]},
             'content': {'__typename': 'PullRequest', 'number': n, 'state': 'OPEN', 'isDraft': draft,

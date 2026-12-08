@@ -225,6 +225,20 @@ def find(pane=None, cwd=None, repo=None, branch=None, window=None, path=None, le
     return max(hits, key=lambda r: r.get('at') or '') if hits else None
 
 
+def find_of_pr(repo=None, branch=None, path=None, legacy=None):
+    """The newest parked row of the PR whose head branch is branch (tangentswarm #168): on that
+    branch, else in the worktree named after it (~/ver/<repo>.<branch slug>). A park records the
+    checked-out branch, so a worker parked on a speculative copy <branch>-v38 is found by its
+    folder, as stophook.find_pr finds its PR. No suffix stripping."""
+    from .stophook import branch_slug, folder_slug
+    rec = find(repo=repo, branch=branch, path=path, legacy=legacy)
+    if rec or not branch:
+        return rec
+    hits = [r for r in active(path, legacy).values()
+            if (repo is None or r.get('repo') == str(repo)) and folder_slug(r.get('cwd')) == branch_slug(branch)]
+    return max(hits, key=lambda r: r.get('at') or '') if hits else None
+
+
 def mark_live(cwd, note='', path=None, legacy=None):
     """Claude runs again in cwd: end its parked state (a 'live' row), if it had one."""
     rec = find(cwd=cwd, path=path, legacy=legacy)
@@ -254,8 +268,10 @@ def resumable(rec, projects=None):
 
 def parked_branches(path=None, legacy=None, projects=None, slots_state=None, info=None):
     """{(repo name, branch)} of the parked sessions that can be resumed: live workers for the
-    sanity check. Also the platform parks of slots.json (swarm-revive resumes them)."""
+    sanity check. Each also gives (repo name, the branch slug of its worktree folder), so a session
+    parked on a -vN copy counts for its PR (tangentswarm #168). Also the platform parks of slots.json (swarm-revive resumes them)."""
     from . import sanity, slots
+    from .stophook import folder_slug
     info = info or (lambda cwd: sanity.git_info(sanity.worktree_root(cwd) or cwd))
     recs = list(active(path, legacy).values())
     st = slots.load() if slots_state is None else slots_state
@@ -269,6 +285,9 @@ def parked_branches(path=None, legacy=None, projects=None, slots_state=None, inf
         repo = repo or r.get('repo')
         if branch:
             out.add((sanity._repo_name(repo), branch))
+        slug = folder_slug(r['cwd'])  # tangentswarm #168: a session parked on a -vN copy counts for its PR
+        if slug:
+            out.add((sanity._repo_name(repo), slug))
     return out
 
 
@@ -381,7 +400,7 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
             if ack(key, path=path, only_if_empty=True):
                 out(f"held wake {key}: its card left In Progress again: dropped")
             continue
-        parked = find(repo=repo, branch=branch)
+        parked = find_of_pr(repo=repo, branch=branch)  # #168: a -vN copy too
         if parked:
             ok, note = (wake_fn or wake)(parked['pane'])
             if not ok:
@@ -847,7 +866,7 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
         if c:  # a park that is closing this Claude ends first (Codex on PR #262)
             with hold(c['pane']):
                 pass
-        rec = find(repo=repo, branch=branch, path=path)
+        rec = find_of_pr(repo=repo, branch=branch, path=path)  # #168: a -vN copy too
         if not rec:
             return {'ok': True, 'note': f"{repo}#{n}: nothing parked on branch {branch}"}
         ok, note = (wake_fn or wake)(rec['pane'])

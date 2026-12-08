@@ -97,6 +97,21 @@ def p6_pr(repo, branch, sh=None):
     return None
 
 
+def p6_pr_of(repo, wt, branch, sh=None):
+    """(number, head sha, head branch) of the open PR of the Project 6 worktree wt, or None
+    (tangentswarm #168): the branch its folder is named after first (it never changes), then
+    the checked-out branch. A worker on a speculative -vN copy still finds its PR."""
+    from . import stophook
+    tried = []
+    for b in (stophook.folder_slug(wt), branch):
+        if b and b not in tried:
+            tried.append(b)
+            found = p6_pr(repo, b, sh)
+            if found:
+                return found[0], found[1], b
+    return None
+
+
 def p6_only(wt, tool):
     """Refuse a platform-only tool in a Project 6 worktree."""
     repo = project6_repo(wt)
@@ -113,10 +128,13 @@ def p6_done(wt, repo, sh=None, merge=None):
     branch, head = stophook.pushed_head(wt)
     if not branch or len(head or '') != 40:
         return {'done': False, 'why': f"not finished: {head}"}
-    found = p6_pr(repo, branch, sh)
+    found = p6_pr_of(repo, wt, branch, sh)
     if not found:
-        return {'done': False, 'why': f"no open {repo} PR has branch {branch}"}
-    n, pr_head = found
+        return {'done': False, 'why': f"no open {repo} PR has branch {branch} or this worktree ({Path(wt).name})"}
+    n, pr_head, pr_branch = found
+    if pr_branch != branch:
+        return {'done': False, 'pr': n, 'why': f"the worktree is on {branch}, not the PR branch {pr_branch}: "
+                                               f"check out {pr_branch}, push, and call handoff again"}
     if pr_head != head:
         return {'done': False, 'pr': n, 'why': f"GitHub does not show head {head[:8]} on #{n} yet; try again in a minute"}
     res = (merge or p6merge.run)(repo, n, head, 'done', wt=wt)
@@ -135,9 +153,9 @@ def p6_needs_input(wt, repo, pr, question, sh=None, tell=None):
     if not question:
         return {'posted': False, 'why': 'needs_input needs the question'}
     branch, _ = stophook.pushed_head(wt)
-    found = p6_pr(repo, branch, sh) if branch else None
+    found = p6_pr_of(repo, wt, branch, sh)  # tangentswarm #168: by the worktree, also on a -vN copy
     if not found:
-        return {'posted': False, 'why': f"no open {repo} PR has this branch"}
+        return {'posted': False, 'why': f"no open {repo} PR has this branch or this worktree ({Path(wt).name})"}
     if int(pr) != found[0]:
         return {'posted': False, 'why': f"#{pr} is not your PR; yours is {repo}#{found[0]}"}
     sent = (tell or alerts.tell_owner_bot)('needs-input', repo, found[0], question=question)
@@ -174,10 +192,8 @@ def status(wt=None, g=None, checks_of=checks):
     _, local = stophook.git(wt, 'rev-parse', 'HEAD')
     out = {'worktree': str(wt), 'branch': branch, 'head': local,
            'pushed': bool(branch) and head == local, 'not_pushed_why': None if head == local else head}
-    if not branch:
-        return out
     g = g or gate()
-    found = stophook.find_pr(g, branch)
+    found = stophook.find_pr(g, branch, cwd=wt)  # tangentswarm #168: by the worktree, also on a -vN copy
     if not found:
         return dict(out, pr=None, note='no open PR on the board has this branch')
     n, _, col, draft = found
@@ -219,9 +235,9 @@ def do_request_review(wt=None, sh=None, sleep=None):
     branch, head = stophook.pushed_head(wt)
     if not branch or len(head) != 40:
         return {'posted': False, 'why': f"push first: {head}"}
-    found = stophook.find_pr(gate(), branch)
+    found = stophook.find_pr(gate(), branch, cwd=wt)
     if not found:
-        return {'posted': False, 'why': 'no open PR on the board has this branch'}
+        return {'posted': False, 'why': 'no open PR on the board has this branch or this worktree'}
     n, item, col = found[0], found[1], found[2]
     full = gate()['fetch'](n, refresh=True)
     if full.get('headRefOid') != head:
@@ -235,23 +251,53 @@ def do_request_review(wt=None, sh=None, sleep=None):
     return {'posted': True, 'pr': n, 'head': head, 'kind': res['kind']}
 
 
-def do_needs_input(wt, pr, question, accept=None, window_of=None, g=None):
+def do_needs_input(wt, pr, question, accept=None, window_of=None, g=None, ask_anyway=None, owner=None):
     """The needs_input tool, daemon side: the PR must be this worktree's own open PR. It is
     the report_status needs-input of swarm-agent (tangentswarm #53), for a worker that has
-    only this stdio server: queued, so the worker's turn can end and the close can run."""
+    only this stdio server: queued, so the worker's turn can end and the close can run.
+
+    tangentswarm #168: the PR is found from the worktree (stophook.find_pr with cwd: the PR
+    the swarm assigned to it, then its folder name, then the branch), so a worker on a
+    speculative -vN copy still reaches its PR. When the report cannot be queued (no window
+    for the PR, the spool refused it), the question is posted directly and the card still
+    moves to Needs Input (agent_report.ask_anyway); every failure is reported once to
+    swarmbot. A failed ask never leaves the card where it was."""
     from . import agent_report, stophook
     repo = project6_repo(wt)
     if repo:
         return p6_needs_input(wt, repo, pr, question)
+    g = g or gate()
     branch, _ = stophook.pushed_head(wt)
-    found = stophook.find_pr(g or gate(), branch) if branch else None
+    found = stophook.find_pr(g, branch, issues=True, cwd=wt)
     if not found:
-        return {'posted': False, 'why': 'no open PR on the board has this branch'}
-    if int(pr) != found[0]:
-        return {'posted': False, 'why': f"#{pr} is not your PR; yours is #{found[0]}"}
-    window = (window_of or (lambda n: agent_report.Reporter().resolve(n)[0]))(found[0])
-    out = (accept or agent_report.accept)('needs-input', found[0], window, question=question, agent='needs_input tool')
-    return dict(out, posted=bool(out.get('ok')))
+        why = f"no open PR on the board has branch {branch} or worktree {Path(wt).name}"
+        sent = (owner or agent_report.owner_alert)(
+            f"#{pr} needs_input from {Path(wt).name}: {why}; the question was not posted: {question}",
+            f"ask-failed:{Path(wt).name}:{hash_of(question)}", int(pr))
+        return {'posted': False, 'why': why + ('; swarmbot has the question' if sent else '')}
+    n, item, _, _, issues = found
+    if int(pr) != n:
+        return {'posted': False, 'why': f"#{pr} is not your PR; yours is #{n}"}
+    try:
+        window = (window_of or (lambda n: agent_report.Reporter().resolve(n)[0]))(n)
+        out = (accept or agent_report.accept)('needs-input', n, window, question=question, agent='needs_input tool')
+    except agent_report.ReportError as e:  # the question itself was refused: the worker fixes it
+        return {'posted': False, 'ok': False, 'error': str(e)}
+    except Exception as e:
+        out = {'ok': False, 'error': f'{type(e).__name__}: {str(e)[:300]}'}
+    if out.get('ok'):
+        return dict(out, posted=True)
+    ok, lines = (ask_anyway or agent_report.ask_anyway)(g, wt, n, issues, item, question, out.get('error'))
+    return dict(out, posted=bool(ok), pr=n, fallback=lines,
+                next='the question is on the ticket and the card is in Needs Input; end your turn' if ok else
+                'this question was asked before and Michal has answered it (the card left Needs Input): '
+                'read the answer on the PR or the issue and go on' if ok is None else
+                'the question could not be posted; swarmbot has it; end your turn')
+
+
+def hash_of(text):
+    import hashlib
+    return hashlib.sha1((text or '').encode()).hexdigest()[:12]
 
 
 def via_daemon(op, **extra):

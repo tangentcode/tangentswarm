@@ -11,7 +11,7 @@ from pathlib import Path
 
 from tangentswarm import spool, worker_mcp as W
 
-from test_stophook import G, run, wt  # noqa: F401  (the worktree fixture)
+from test_stophook import G, run
 
 SRC = str(Path(__file__).resolve().parents[1])
 
