@@ -256,6 +256,13 @@ def isolated_state(tmp_path, monkeypatch):
     told, incidents = [], []  # tangentswarm #148: never a real pane tell or incident ticket from the hook
     monkeypatch.setattr(stophook, 'tell_worker', lambda n, text: told.append((n, text)) is None and False)
     monkeypatch.setattr(stophook, 'open_incident', lambda key, title, what, **kw: incidents.append(key) or 'url')
+    # tangentswarm #403: never a real resume or worker start from the hook's merge-main fallbacks
+    resumed, started = [], []
+    monkeypatch.setattr(stophook, 'resume_worker', lambda n, text: (resumed.append(n), (False, 'no parked session'))[1])
+    monkeypatch.setattr(stophook, 'start_worker',
+                        lambda n, branch, head, text: (started.append(n), (False, 'no start (test)'))[1])
+    monkeypatch.setattr(stophook, 'RESUMED', resumed, raising=False)
+    monkeypatch.setattr(stophook, 'STARTED', started, raising=False)
     monkeypatch.setattr(stophook, 'TOLD', told, raising=False)
     monkeypatch.setattr(stophook, 'INCIDENTS', incidents, raising=False)
     monkeypatch.setattr(flow, 'STATE', tmp_path / 'pull.json')

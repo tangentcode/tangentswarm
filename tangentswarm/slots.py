@@ -199,11 +199,20 @@ def running(sessions=None, alive=None, branch_of=None, where=None):
         tm = d.get('tmux') or ''  # "agents:@<window>.%<pane>"
         pane = tm.rsplit('.', 1)[-1] if tm.startswith(TMUX_SESSION + ':') else ''
         out.append(dict(pid=pid, session=d.get('sessionId') or '', cwd=d['cwd'], pane=pane,
-                        status=d.get('status') or '', branch=branch_of(d['cwd'])))
+                        status=d.get('status') or '', branch=branch_of(d['cwd']),
+                        started=_started(d)))
     stuck = stuck_panes()
     for c in out:  # tangentswarm #168: a stuck worker is not a live worker of its PR
         c['stuck'] = bool(c['pane']) and c['pane'] in stuck
     return out
+
+
+def _started(d):
+    """The start time (epoch s) of a Claude session file: its startedAt is in ms. 0 when unknown."""
+    try:
+        return float(d.get('startedAt') or 0) / 1000
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def attach_prs(claudes, prs):
