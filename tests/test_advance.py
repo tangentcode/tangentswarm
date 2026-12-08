@@ -1221,9 +1221,35 @@ def test_check_runs_reads_all_runs_and_tags_each_with_its_workflow_event(monkeyp
     monkeypatch.setattr(A.proc, 'sh', sh)
     runs = REAL_CHECK_RUNS(H, 'o/r')
     assert [c['event'] for c in runs] == ['pull_request', 'workflow_dispatch', None]
+    assert [(c['run_id'], c['run_attempt']) for c in runs] == [(None, None)] * 3  # these fakes carry no id
     assert 'filter=all' in calls[0][-1] and f'repos/o/r/commits/{H}/' in calls[0][-1]
     assert f'repos/o/r/actions/runs?head_sha={H}' in calls[1][-1]
     assert A.ci_problem(runs) is None
+
+
+def test_check_runs_tags_each_check_with_its_workflow_run_id_and_attempt(monkeypatch):
+    """tangentswarm #429: the webhook reruns a cancelled run by its workflow run id."""
+    checks = [{'check_runs': [{'id': 2, 'name': 't', 'status': 'completed', 'conclusion': 'cancelled',
+                               'check_suite': {'id': 20}}]}]
+    wruns = [{'workflow_runs': [{'id': 4787, 'run_attempt': 2, 'check_suite_id': 20, 'event': 'pull_request'}]}]
+
+    def sh(*a, **k):
+        out = checks if '/check-runs' in a[-1] else wruns
+        return type('R', (), dict(returncode=0, stdout=json.dumps(out), stderr=''))()
+    monkeypatch.setattr(A.proc, 'sh', sh)
+    runs = REAL_CHECK_RUNS(H, 'o/r')
+    assert [(c['run_id'], c['run_attempt'], c['event']) for c in runs] == [(4787, 2, 'pull_request')]
+    assert A.cancelled_only(runs) == runs
+
+
+def test_cancelled_only_is_empty_when_a_counted_run_really_failed_or_none_was_cancelled():
+    can = _run('a', 'cancelled', 'pull_request', '2026-12-07T10:00:00Z', 1)
+    assert A.cancelled_only([can, _run('b', 'success', 'pull_request', '2026-12-07T10:00:00Z', 2)]) == [can]
+    assert A.cancelled_only([can, _run('b', 'failure', 'pull_request', '2026-12-07T10:00:00Z', 2)]) == []
+    assert A.cancelled_only([can, _run('b', 'timed_out', 'pull_request', '2026-12-07T10:00:00Z', 2)]) == []
+    assert A.cancelled_only([_run('b', 'success', 'pull_request', '2026-12-07T10:00:00Z', 2)]) == []
+    # a newer passing run of the same check counts, so nothing is left to rerun (platform #759)
+    assert A.cancelled_only([can, _run('a', 'success', 'pull_request', '2026-12-07T11:00:00Z', 3)]) == []
 
 
 def test_check_runs_raises_when_the_workflow_run_read_fails(monkeypatch):

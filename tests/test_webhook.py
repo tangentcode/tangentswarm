@@ -298,7 +298,147 @@ def test_green_ci_on_a_ready_fix_in_place_runs_the_minbot_check(monkeypatch):
     assert ex.queued == [['--minbot', '9']]
 
 
-STARTUP_RUNS = [{'id': 101, 'workflow_id': 1, 'name': 'Linux rs tests', 'head_sha': 'c' * 40,
+# tangentswarm #429 (platform #759): a cancelled run is never a reason for a "fix CI" brief,
+# an In Progress move or Needs Input. A newer passing run wins; else the run is rerun.
+
+C40 = 'c' * 40
+CANCELLED = [{'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'cancelled', 'event': 'pull_request',
+              'id': 2, 'run_id': 4787, 'run_attempt': 1},
+             {'name': 'Linux rs tests', 'status': 'completed', 'conclusion': 'success', 'event': 'pull_request',
+              'id': 3, 'run_id': 4788, 'run_attempt': 1}]
+
+
+def rerun_fake(col=board.AUTO_REVIEW, run=None, fail=None):
+    """A Fake whose gh api answers the run read with run and records each rerun POST."""
+    ex = Fake(col=col, full=codex_pr(head=C40))
+    ex.reruns = []
+    live = dict(dict(id=4787, head_sha=C40, status='completed', conclusion='cancelled', run_attempt=1), **(run or {}))
+
+    def sh(argv):
+        ex.calls.append(argv)
+        if argv[:4] == ['gh', 'api', '-X', 'POST']:
+            if fail:
+                raise fail
+            ex.reruns.append(argv[-1])
+            return ''
+        if argv[:2] == ['gh', 'api'] and '/actions/runs/' in argv[-1]:
+            return json.dumps(live)
+        return '{"id": "NEW"}'
+    ex.sh = sh
+    return ex
+
+
+def moves(ex):
+    return [c for c in ex.calls if c[:2] != ['gh', 'api']]
+
+
+@pytest.mark.parametrize('col', [board.AUTO_REVIEW, board.READY, board.IN_PROGRESS])
+def test_a_cancelled_run_is_rerun_and_the_card_stays(monkeypatch, col):
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
+    ex = rerun_fake(col=col)
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert ex.reruns == ['repos/tangentcode/platform/actions/runs/4787/rerun']
+    assert ex.relays == [] and moves(ex) == [] and ex.wakes == [] and ex.queued == [] and ex.errors == []
+    assert f'the card stays in {col}' in ex.done[-1]
+
+
+def test_a_newer_passing_run_of_the_cancelled_check_counts_and_nothing_is_rerun(monkeypatch):
+    """Platform #759 on Dec 8: run 47870633610 cancelled, the newer run 47871305159 passed."""
+    from tangentswarm import advance
+    newer = dict(CANCELLED[0], id=5, conclusion='success', run_id=4799)
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED + [newer])
+    ex = rerun_fake()
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert ex.reruns == [] and ex.relays == [] and moves(ex) == [] and ex.queued == [['--minbot', '9']]
+
+
+def test_a_cancelled_run_next_to_a_real_failure_still_goes_back_to_the_worker(monkeypatch):
+    from tangentswarm import advance
+    red = dict(CANCELLED[1], conclusion='failure')
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: [CANCELLED[0], red])
+    ex = rerun_fake()
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'failure'}))
+    assert ex.reruns == [] and len(ex.relays) == 1 and moves(ex)[0][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_the_check_suite_and_workflow_run_events_of_one_cancel_rerun_once(monkeypatch):
+    """Class 5: the same cancel arrives twice (check_suite, then workflow_run)."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
+    ex, ex2 = rerun_fake(), rerun_fake()
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    ex2.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert len(ex.reruns) == 1 and ex2.reruns == [] and any('rerun already' in d for d in ex2.done)
+    assert ex2.relays == [] and moves(ex2) == []
+
+
+def test_a_run_that_changed_since_the_check_read_is_not_rerun(monkeypatch):
+    """Class 1: between the check read and the rerun the run started again, or the head moved."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
+    for run in (dict(status='queued', conclusion=None, run_attempt=2), dict(head_sha='d' * 40)):
+        ex = rerun_fake(run=run)
+        ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+        assert ex.reruns == [] and ex.relays == [] and moves(ex) == [] and 'no rerun' in ex.done[0]
+
+
+def test_a_failed_rerun_is_not_recorded_so_the_next_event_tries_again(monkeypatch):
+    """Class 3: the rerun POST fails, so no rerun is recorded and the replay reruns it."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
+    bad = rerun_fake(fail=RuntimeError('HTTP 500'))
+    bad.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert bad.reruns == [] and bad.errors and bad.relays == [] and moves(bad) == []
+    ok = rerun_fake()
+    ok.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert len(ok.reruns) == 1
+
+
+def test_the_rerun_key_is_qualified_by_repo(monkeypatch):
+    """Class 4: run id 4787 in another repo is its own rerun."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
+    ex = rerun_fake()
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    ex.run(W.Action('ci', 9, args={'repo': 'tangentcode/other', 'sha': C40, 'conclusion': 'cancelled'}))
+    assert ex.reruns == ['repos/tangentcode/platform/actions/runs/4787/rerun',
+                         'repos/tangentcode/other/actions/runs/4787/rerun']
+
+
+def test_a_rerun_attempt_that_is_cancelled_again_is_rerun_until_the_cap(monkeypatch):
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
+    below = rerun_fake(run=dict(run_attempt=W.CI_RERUN_MAX - 1))
+    below.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert len(below.reruns) == (1 if W.CI_RERUN_MAX > 1 else 0)
+    at = rerun_fake(run=dict(run_attempt=W.CI_RERUN_MAX))
+    at.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert at.reruns == [] and at.relays == [] and moves(at) == [] and 'not rerun again' in at.done[0]
+    monkeypatch.setattr(W, 'CI_RERUN_MAX', 7)
+    seven = rerun_fake(run=dict(run_attempt=6))
+    seven.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert len(seven.reruns) == 1
+
+
+@pytest.mark.parametrize('col', [board.DONE, board.CANCELED, board.PARKED])
+def test_a_cancelled_run_on_a_stopped_card_is_not_rerun(monkeypatch, col):
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
+    ex = rerun_fake(col=col)
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert ex.calls == [] and ex.relays == [] and 'no rerun' in ex.done[0]
+
+
+def test_a_cancelled_check_with_no_workflow_run_is_not_relayed(monkeypatch):
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: [dict(CANCELLED[0], run_id=None)])
+    ex = rerun_fake()
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert ex.calls == [] and ex.relays == [] and 'not from a workflow run' in ex.done[0]
+
+
+STARTUP_RUNS =[{'id': 101, 'workflow_id': 1, 'name': 'Linux rs tests', 'head_sha': 'c' * 40,
                  'status': 'completed', 'conclusion': 'startup_failure', 'created_at': '2026-11-29T12:13:00Z',
                  'html_url': 'https://github.com/tangentcode/platform/actions/runs/101'}]
 
