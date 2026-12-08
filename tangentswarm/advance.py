@@ -1457,10 +1457,20 @@ class Cascade(Advance):
         cap, why_none = slots.capacity()
         unstarted = st['unstarted']
         cap = self.retry_starts(unstarted, cap)  # launched PRs with no Claude first
-        n, target = slots.start_plan(len(k['new']) + len(unstarted) + len(flying), issues, ready, READY_TARGET)
+        busy = len(k['new']) + len(unstarted) + len(flying)
+        blocked = []
+        if slots.start_plan(busy, issues, ready, READY_TARGET)[0] > 0:
+            # tangentswarm #189: an issue with an open blocker is not picked (cached reads, only
+            # when a slot is free); the launch reads its blockers again before it makes anything
+            from . import blockers
+            issues = blockers.unblocked(issues, lambda i: slots.REPO, out=blocked.append)
+            for line in blocked:
+                self.out(f"signal: {line}")
+        n, target = slots.start_plan(busy, issues, ready, READY_TARGET)
         facts = (f"new={len(k['new'])}/{target} rework={len(k['rework'])}/{slots.REWORK_SLOTS} "
                  f"ready={ready}/{READY_TARGET} backlog_without_pr={len(issues)} "
-                 f"claudes={live}/{slots.MAX_CLAUDES} launching={len(flying)} "
+                 + (f"blocked={len(blocked)} " if blocked else '')
+                 + f"claudes={live}/{slots.MAX_CLAUDES} launching={len(flying)} "
                  f"unstarted={len(unstarted)}")
         want, n = n, min(n, cap)
         # tangentswarm #188: a fast-track issue that gets no tcode slot starts as a Cursor

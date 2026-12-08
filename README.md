@@ -1043,6 +1043,30 @@ swarm-agents report --days 30    # per agent: PRs started, merged, Codex rounds 
                                  # Review, abandoned, reworked
 ```
 
+### Where a ticket runs, and tickets that wait for a blocker (tangentswarm #189)
+
+Two fields on a Project board show where each ticket is worked: `Runner` (single select:
+`tmux` for a local worker in a tmux window, `cursor-cloud` for a Cursor cloud agent; empty
+means `tmux`) and `Worker` (text: `agents:<window>`, or the cloud agent's page). Both launchers
+set them on the issue card and the PR card (`tangentswarm/runnerfield.py`). The swarm's own
+records (`slots.json`) stay the source that its steps read; the fields only show them. A board
+without the fields is skipped with a note. To make the fields on a board:
+
+```sh
+swarm-runner-fields ensure --board 6   # make Runner and Worker if the board lacks them
+swarm-runner-fields show --board 6     # the field ids the swarm reads
+```
+
+A ticket with an open blocker is not launched (`tangentswarm/blockers.py`). The source is
+GitHub's native issue dependencies ("Blocked by"), read through REST
+(`/repos/{owner}/{repo}/issues/{n}/dependencies/blocked_by`). No "Depends on #N" text is read
+for this. Both Backlog pickers skip a blocked issue, through a cache (`SWARM_BLOCKED_BY_TTL`,
+default 600 s, keyed by `owner/repo#n`). They read only when a slot is free, and no further than
+the last pick. Each launcher reads again right before it makes anything, so a blocker added
+after the pick still holds the launch. When the blocker closes, the next pick launches the
+ticket from main as usual. A failed read (not a 404) holds the ticket for that pass.
+`SWARM_BLOCKED_BY=0` turns the hold off.
+
 ### Cloud worker model: model:<name> (tangentswarm #256)
 
 A label on the issue picks the model of its Cursor cloud worker, in the same form as the agent
@@ -1194,7 +1218,9 @@ Two rules (`tangentswarm/stacked.py`):
   targets that branch. The PR body says `Builds on #X` and gives a link that compares against
   that branch. So the new PR shows only its own commits and files. A reference to another
   repo, or a PR that is closed, merged or from a fork, gives the usual PR on main. The merge
-  checks still refuse a base other than main, so the PR merges only after #X does.
+  checks still refuse a base other than main, so the PR merges only after #X does. An issue
+  with an open native "Blocked by" issue is never launched (tangentswarm #189, above), so it
+  never gets a stacked PR: it starts from main once its blocker closes.
 - The merge check. A PR's own commits are the first-parent chain from its head back to its
   start commit (`Start #N` or `Start work on <repo> #N`). `minbot_check` (fact `stacked`) and
   the Project 6 merge check fail a PR that has at least `SWARM_STACKED_MIN` (10) commits that

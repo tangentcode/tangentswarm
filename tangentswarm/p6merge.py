@@ -631,13 +631,20 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
             return res
         issues = (backlog or (lambda: backlog_issues(gql, b)))()
         n, queued, free, why = free_now()  # again: the Backlog read can take seconds
-        picks = [i for i in issues if (i['repo'], int(i['number'])) not in queued][:max(free, 0)]
+        # tangentswarm #189: an issue with an open blocker is not picked (cached reads, and no
+        # read past the last pick); the launch reads its blockers again before it makes anything
+        from . import blockers
+        skipped = []
+        picks = blockers.unblocked([i for i in issues if (i['repo'], int(i['number'])) not in queued],
+                                   lambda i: i['repo'], limit=max(free, 0), out=skipped.append)
         res['ran'] = True
+        res['blocked'] = skipped
         if free <= 0:
             res['note'] = f"Backlog pull: {why}: none pulled"
             return res
         if not picks:
-            res['note'] = f"Backlog pull: {n} live workers, no Project 6 Backlog issue to start"
+            res['note'] = f"Backlog pull: {n} live workers, no Project 6 Backlog issue to start" + (
+                f" ({len(skipped)} blocked: {'; '.join(x.split(': ', 1)[-1] for x in skipped)[:300]})" if skipped else '')
             return res
         for i in picks:
             name = f"{i['repo']}#{i['number']}"

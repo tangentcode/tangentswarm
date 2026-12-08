@@ -119,6 +119,10 @@ def isolated_state(tmp_path, monkeypatch):
     def no_cursor(*a, **k):
         raise AssertionError('a test called the real Cursor API')
     monkeypatch.setattr(cursor_api, 'urlopen', no_cursor)
+    # tangentswarm #189: the blocked_by read never runs gh in a test; by default no issue has a
+    # blocker. A test that needs blockers sets blockers._gh (or passes sh) itself.
+    from tangentswarm import blockers
+    monkeypatch.setattr(blockers, '_gh', lambda argv: '[[]]')
     from tangentswarm import board
     monkeypatch.setattr(board, 'FT_STATE', tmp_path / 'swarm-fasttrack.json')
     move_slept = []  # tangentswarm #299: a rate-limited board move waits on this fake, never for real
