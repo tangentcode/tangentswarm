@@ -1413,6 +1413,12 @@ class Executor:
         if self.dry:
             return self.note(f"would {mode} the worker session of {self.repo}#{n}")
         parking.intend(self.repo, n, mode)  # first: a park that waits stops at a wake
+        if mode == 'wake':
+            from . import p6launch
+            rec = p6launch.held_pr(self.repo, n)
+            if rec:  # tangentswarm #388: no session was ever started, so a wake could never fire
+                return self.note(f"{self.repo}#{n}: no wake: its first start is held ({rec.get('why')}); "
+                                 "the held launch starts its worker when a slot is free")
         branch = self.head_branch(n)
         self.once(mode, n, lambda: (self.park_queue or spool.submit)('park', str(Path.home()), mode=mode, repo=self.repo,
                                                                       pr=n, branch=branch, why=why))
