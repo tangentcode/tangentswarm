@@ -24,6 +24,15 @@ Read endpoints (one swarm = one configured board; {b} is its project number):
   GET  /api/swarms/{b}/messages            the swarm-hub messages, marked handled (read) or
                                            unhandled (?since=ID&limit=N)
   GET  /api/swarms/{b}/lease               the coordinator lease and the serial gate lock
+  GET  /api/usage                          the cached AI account usage rows (tangentswarm #232,
+                                           tangentswarm.usage), with fetched_at and
+                                           next_refresh_at
+
+Usage refresh (any signed-in identity, same-origin; not a human action):
+
+  POST /api/usage/refresh                  fetch the usage again, unless the cache is younger
+                                           than $SWARM_USAGE_MIN_AGE_MIN minutes (default 3):
+                                           then nothing is fetched. {refreshed, ...the report}
 
 Human-action endpoints (JSON body; a human identity only, see below):
 
@@ -77,6 +86,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from . import auth as A
 from . import board, eventdb, paths
+from . import usage as U
 
 DEFAULT_PORT = int(os.environ.get('SWARM_API_PORT', '8779'))
 LOOPBACK = ('127.0.0.1', '::1', 'localhost')
@@ -250,7 +260,7 @@ def default_gql(q, **v):
 class Sources:
     """Where the API reads and writes. Every member can be replaced (tests inject fakes)."""
 
-    def __init__(self, gql=None, gate=None, sh=None, events=None, hub=None, lock=None, queued=None):
+    def __init__(self, gql=None, gate=None, sh=None, events=None, hub=None, lock=None, queued=None, usage=None):
         self.gql = gql or default_gql
         self._gate = gate                  # () -> the hr-gate namespace (Project 4 moves)
         self.sh = sh                       # argv -> run a gh write (default tick.sh, which logs it)
@@ -258,11 +268,17 @@ class Sources:
         self.hub = hub                     # the hub client module (queue.client)
         self.lock = lock                   # gatelock.LOCK path
         self.queued = queued               # () -> gatelock.queued()
+        self._usage = usage                # usage.Cache (tangentswarm #232)
         self._cards = {}                   # board number -> (time, cards): another board's last read
         self.clock = time.monotonic
 
     def events(self):
         return self._events() if self._events else eventdb.store()
+
+    def usage(self):
+        if self._usage is None:
+            self._usage = U.Cache()
+        return self._usage
 
     def hub_client(self):
         if self.hub is None:
@@ -713,6 +729,19 @@ def _answer_message(ctx, who, qs, body, b, mid):
     return answer_message(ctx.src.hub_client(), int(mid), body.get('body'), who)
 
 
+@route('GET', r'/api/usage')
+def _usage(ctx, who, qs, body):
+    cache = ctx.src.usage()
+    return cache.public(cache.read())
+
+
+@route('POST', r'/api/usage/refresh')
+def _usage_refresh(ctx, who, qs, body):
+    cache = ctx.src.usage()
+    rep, did = cache.refresh()
+    return dict(cache.public(rep), refreshed=did)
+
+
 class Api:
     """handle(method, target, headers, body bytes) -> (status, {header: value}, JSON-able)."""
 
@@ -750,6 +779,8 @@ class Api:
                     raise ApiError(403, f'a human action needs a signed-in human (or a {SCOPE_ACT} token '
                                         'issued with --subject)')
                 body = self._json_body(h, raw)
+            elif method != 'GET':
+                self._same_origin(h)
             qs = {k: v[0] for k, v in parse_qs(parts.query).items()}
             return self._ok(fn(self, who, qs, body, **rm.groupdict()))
         except ApiError as e:
@@ -762,14 +793,7 @@ class Api:
         ctype = (h.get('content-type') or '').split(';')[0].strip().lower()
         if ctype != 'application/json':
             raise ApiError(415, 'a human action needs Content-Type: application/json')
-        origin = h.get('origin')
-        if origin and origin != 'null':
-            o = urlsplit(origin)
-            fwd = (h.get('x-forwarded-host') or '').split(',')[0].strip()
-            if o.netloc not in {x for x in (h.get('host'), fwd) if x}:
-                raise ApiError(403, f'cross-origin request from {origin}')
-        elif origin == 'null':
-            raise ApiError(403, 'cross-origin request from an opaque origin')
+        Api._same_origin(h)
         if len(raw or b'') > MAX_BODY:
             raise ApiError(413, 'body too large')
         try:
@@ -779,6 +803,18 @@ class Api:
         if not isinstance(body, dict):
             raise ApiError(400, 'the body must be a JSON object')
         return body
+
+    @staticmethod
+    def _same_origin(h):
+        """A browser POST must come from the site itself (an Origin header, when sent, names its host)."""
+        origin = h.get('origin')
+        if origin and origin != 'null':
+            o = urlsplit(origin)
+            fwd = (h.get('x-forwarded-host') or '').split(',')[0].strip()
+            if o.netloc not in {x for x in (h.get('host'), fwd) if x}:
+                raise ApiError(403, f'cross-origin request from {origin}')
+        elif origin == 'null':
+            raise ApiError(403, 'cross-origin request from an opaque origin')
 
     @staticmethod
     def _ok(obj):
