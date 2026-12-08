@@ -246,3 +246,45 @@ def test_a_failed_answer_read_still_resumes_the_worker():
     ex._g['gql'] = gql
     ex.run(webhook.Action('answered', 0, 'x', dict(node='N')))
     assert ex.relays and ex.errors == [] and any('not read' in d for d in ex.done)
+
+
+def _legacy_state(numbers):
+    st = alerts.state()
+    st.data['needs_input_seen'] = numbers
+    st.save()
+    return st
+
+
+def test_a_close_that_empties_the_migrated_seen_file_is_kept():
+    """Codex on PR #363: the old list must not come back once the seen file exists, even
+    empty. Case 1: a close empties the file after the migration."""
+    pings, ping = _pinger()
+    st = _legacy_state([5])
+    assert NI.new_cards(st, [5], ping) == []                 # migrated, no ping
+    assert _close_event(5, '2027-01-15T08:00:00Z')
+    assert NI.seen_path().read_text().strip() == '{}'
+    assert NI.new_cards(alerts.state(), [5], ping) == [5]    # reopened: a new entry
+
+
+def test_a_departure_that_empties_the_migrated_seen_file_is_kept():
+    """Case 2: new_cards itself empties the file (the card is seen elsewhere)."""
+    pings, ping = _pinger()
+    st = _legacy_state([5])
+    NI.new_cards(st, [], ping, elsewhere=[5])
+    assert NI.new_cards(alerts.state(), [5], ping) == [5] and pings == [5]
+
+
+def test_a_close_before_the_migration_is_kept():
+    """Case 3: the close arrives before any seen file exists; the old list still has #5."""
+    pings, ping = _pinger()
+    _legacy_state([5, 6])
+    assert NI.closed(NI.REPO, 5, at=1.0)                     # any close ends an old-list entry
+    assert NI.new_cards(alerts.state(), [5, 6], ping) == [5] and pings == [5]
+
+
+def test_an_unreadable_seen_file_falls_back_to_the_old_list():
+    pings, ping = _pinger()
+    st = _legacy_state([5])
+    NI.seen_path().parent.mkdir(parents=True, exist_ok=True)
+    NI.seen_path().write_text('{not json')
+    assert NI.new_cards(st, [5, 6], ping) == [6] and pings == [6]

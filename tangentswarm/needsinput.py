@@ -63,7 +63,8 @@ def _locked(path):
 def _entry(v, t):
     """One seen entry {'since', 'at'}; an older file kept only a number (the last time seen)."""
     if isinstance(v, dict):
-        return {'since': float(v.get('since') or v.get('at') or t), 'at': float(v.get('at') or t)}
+        since = v.get('since') if v.get('since') is not None else (v.get('at') or t)
+        return {'since': float(since), 'at': float(v.get('at') or t)}
     return {'since': float(v or t), 'at': float(v or t)}
 
 
@@ -72,28 +73,40 @@ def _legacy(st, t):
     old = st.data.get('needs_input_seen')
     if old is None:
         return None
-    return {key(n): {'since': t, 'at': t} for n in old if str(n).isdigit()}
+    # since 0: the entry time is unknown, so any close event ends the entry
+    return {key(n): {'since': 0, 'at': t} for n in old if str(n).isdigit()}
+
+
+_BAD = object()  # the seen file exists but cannot be read
 
 
 def _read(path):
-    """The seen file as a dict, None when it is missing, {} when it is unreadable."""
+    """The seen file as a dict, None when it is missing, _BAD when it is unreadable."""
     try:
         seen = json.loads(path.read_text())
     except FileNotFoundError:
         return None
     except (OSError, ValueError):
-        return {}
-    return seen if isinstance(seen, dict) else {}
+        return _BAD
+    return seen if isinstance(seen, dict) else _BAD
 
 
 def _load(st, path, t):
-    """{key: {'since', 'at'}}, or None on the first look."""
+    """{key: {'since', 'at'}}, or None on the first look. A seen file that exists is the
+    whole truth, even when it is empty (Codex on PR #363): the old list of the watch state is
+    read only while there is no seen file (or it is unreadable), so a close or a departure
+    that emptied the file does not bring the old entries back."""
     if path is None:
         seen = st.data.get('needs_input_seen_v2')
+        if not isinstance(seen, dict):
+            seen = None
     else:
         seen = _read(path)
-    if seen is None or (not seen and path is not None and st.data.get('needs_input_seen')):
-        seen = _legacy(st, t)
+    if seen is None or seen is _BAD:
+        bad = seen is _BAD
+        seen = _legacy(st, t) if st is not None else None
+        if seen is None and bad:
+            seen = {}
     if seen is None:
         return None
     return {k: _entry(v, t) for k, v in seen.items()}
@@ -159,8 +172,14 @@ def closed(repo, n, at=None, path=None, rpath=None, now=time.time):
         hit = False
         path = path or seen_path()
         with _locked(path):
-            seen = _read(path)
-            if seen and k in seen and _entry(seen[k], t)['since'] <= at:
+            st = None
+            if path == seen_path():
+                from . import alerts
+                st = alerts.state()
+            # the same load as new_cards: before the first seen file, the old list counts, so a
+            # close before the migration is kept (the file written here is authoritative)
+            seen = _load(st, path, t) if st is not None else _read(path)
+            if isinstance(seen, dict) and k in seen and _entry(seen[k], t)['since'] <= at:
                 del seen[k]
                 _write(path, seen)
                 hit = True
