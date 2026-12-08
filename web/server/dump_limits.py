@@ -16,6 +16,10 @@ Sources:
                                so sudo is refused there; then the last GraphQL reading in the
                                swarm gql.log for the minbot reset bucket is shown, marked stale.
   Codex CLI                    `codex login status`.
+  Grok, Muse                   the rows of tangentswarm.usage (swarm-usage): its cache file and the
+                               rows MethBot pushes to /api/usage/push, read with
+                               usage.Cache.public (a file read: no fetch, no command). A missing
+                               row or a row with an error is "unknown"; no number is guessed.
   Anthropic API key (Talk)     existence/readability of the key file only; the key is never read.
   slow-track queue             tangentswarm.slowtrack (config + state file) and the local board
                                snapshot cache (tangentswarm.boardcache.PATH). No GitHub call.
@@ -33,7 +37,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
-from tangentswarm import boardcache, gqlmeter  # noqa: E402
+from tangentswarm import boardcache, gqlmeter, usage  # noqa: E402
 
 # Commands and files, from the [web] table of the tangentswarm config (webconfig.py).
 # A command without a path is looked up on PATH. An unset optional source is shown as
@@ -84,8 +88,11 @@ def window(label, remaining=None, limit=None, unit="", reset=None, blocked=None,
     return w
 
 
-def account(name, api, source, status="ok", windows=None, reason=None):
-    a = {"name": name, "api": api, "source": source, "status": status, "windows": windows or []}
+def account(name, api, source, status="ok", windows=None, reason=None, short=None, plan=None):
+    a = {"name": name, "short": short or name, "api": api, "source": source, "status": status,
+         "windows": windows or []}
+    if plan:
+        a["plan"] = plan
     if reason:
         a["reason"] = reason
     flags = [w.get("blocked") for w in a["windows"] if w.get("blocked") is not None]
@@ -139,7 +146,7 @@ def claude():
             used = float(l.get("percent") or 0)
             ws.append(window("weekly (%s)" % model, round(100 - used, 1), 100, "%", iso_epoch(l.get("resets_at")),
                              blocked=used >= 100))
-    return account(name, api, src, "ok", ws)
+    return account(name, api, src, "ok", ws, short="Claude", plan=oauth.get("subscriptionType"))
 
 
 # ---------------------------------------------------------------- Gemini (agy)
@@ -169,7 +176,7 @@ def gh_windows(data):
     for key, label in (("core", "REST core"), ("graphql", "GraphQL")):
         r = res.get(key)
         if isinstance(r, dict):
-            ws.append(window(label, r.get("remaining"), r.get("limit"), "calls", r.get("reset")))
+            ws.append(dict(window(label, r.get("remaining"), r.get("limit"), "calls", r.get("reset")), key=key))
     return ws
 
 
@@ -227,6 +234,7 @@ def github_minbot(user_acct):
     if cands:
         at, r, rem = max(cands)
         w = window("GraphQL (last logged)", rem, None, "calls", r, note="points left, from swarm gql.log; limit and REST not logged")
+        w["key"] = "graphql"
         a = account(name, api, "swarm gql.log (last GraphQL reading in the reset bucket that is not the gh login's)",
                     "stale", [w], reason="live read unavailable to this service (%s: NoNewPrivileges blocks sudo)" % why)
         a["as_of"] = at
@@ -256,6 +264,45 @@ def anthropic_api_key():
                        reason="key file is not readable by the user of this service; "
                               "Anthropic usage reports also need an admin key")
     return account(name, api, src, "unknown", reason="no free usage/limit endpoint for a regular Anthropic API key")
+
+
+# ---------------------------------------------------------------- Grok, Muse (swarm-usage rows)
+USAGE_ROWS = (("Grok", "Grok (Grok Bot account)", "xAI Grok subscription, pushed by a MethBot routine"),
+              ("Muse", "Muse (muse CLI)", "Muse subscription (`muse usage --json`)"))
+
+
+def usage_rows():
+    """{provider: row} from the swarm-usage cache and the pushed rows. A file read only."""
+    c = usage.Cache()
+    return {r.get("provider"): r for r in c.public(c.read()).get("providers") or [] if isinstance(r, dict)}
+
+
+def from_usage(provider, name, api, rows):
+    """One account from a tangentswarm.usage row. No row, or a row with an error: unknown."""
+    r = rows.get(provider)
+    src = "swarm-usage cache (tangentswarm.usage)"
+    if not r:
+        why = "no push yet (POST /api/usage/push)" if provider in usage.PUSH_PROVIDERS.values() else "no swarm-usage row yet"
+        return account(name, api, src, "unknown", reason=why, short=provider)
+    src = "%s (%s)" % (r.get("source") or src, "swarm-usage")
+    if r.get("error") or not isinstance(r.get("used"), (int, float)) or not isinstance(r.get("limit"), (int, float)):
+        return account(name, api, src, "unknown", reason=r.get("error") or "no number in the row",
+                       short=provider, plan=r.get("plan"))
+    used, limit = float(r["used"]), float(r["limit"])
+    w = window(r.get("window") or "usage", round(limit - used, 1), limit, r.get("unit") or "",
+               iso_epoch(r.get("resets_at")), blocked=used >= limit)
+    a = account(name, api, src, "ok", [w], short=provider, plan=r.get("plan"))
+    a["as_of"] = iso_epoch(r.get("fetched_at"))
+    return a
+
+
+def usage_accounts():
+    try:
+        rows = usage_rows()
+    except Exception as e:  # an unreadable cache: every row unknown, the page still loads
+        return [account(n, api, "swarm-usage cache", "unknown", reason="cannot read: %s" % e.__class__.__name__, short=p)
+                for p, n, api in USAGE_ROWS]
+    return [from_usage(p, n, api, rows) for p, n, api in USAGE_ROWS]
 
 
 # ---------------------------------------------------------------- slow-track queue
@@ -306,6 +353,12 @@ def slow_track():
     return q
 
 
+def with_short(a, short):
+    """The short label of the bar strip (Claude, GitHub, ...)."""
+    a["short"] = short
+    return a
+
+
 def main():
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=4) as ex:
@@ -316,7 +369,10 @@ def main():
         # (Codex P2 on PR #387); the server waits LIMITS_TIMEOUT_MS for it
         f_gh = ex.submit(lambda: (lambda g: (g, github_minbot(g)))(github_user()))
         g, m = f_gh.result()
-        accts = [f_claude.result(), f_gemini.result(), g, m, f_codex.result(), anthropic_api_key()]
+        grok, muse = usage_accounts()
+        accts = [with_short(f_claude.result(), "Claude"), grok, muse, with_short(f_gemini.result(), "Gemini"),
+                 with_short(g, "GitHub"), with_short(m, "GitHub app"), with_short(f_codex.result(), "Codex"),
+                 with_short(anthropic_api_key(), "API key")]
     print(json.dumps({
         "ok": True,
         "generated_at": time.time(),

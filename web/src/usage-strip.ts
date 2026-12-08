@@ -1,0 +1,111 @@
+// <usage-strip>: one tiny 0-100% bar per account, at the very top of the status page
+// (tangentswarm #434). update(data) takes an /status/api/limits answer; the bar math is in
+// usage-bars.ts. A bar is an outline with a clear background and a fill for the used share.
+// GitHub has two lines in one bar (REST core and GraphQL), the smaller one in front.
+// An account with no number is an empty outline marked "unknown".
+// A click on a bar opens its detail (plan, windows, reset times, source) under the strip;
+// a second click, or Escape, closes it.
+import { barOf, type Bar, type LimitAccount } from './usage-bars.ts';
+
+export interface LimitsAnswer {
+  ok: boolean;
+  generated_at?: number;
+  accounts?: LimitAccount[];
+}
+
+function esc(s: unknown): string {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
+}
+
+function etTime(epochS: number | null | undefined): string {
+  if (!epochS) return '';
+  return `${new Date(epochS * 1000).toLocaleString('en-US', {
+    timeZone: 'America/New_York', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+  })} ET`;
+}
+
+// The width of a fill is built from a number only, never from the answer's text.
+function width(p: number): string {
+  return `${(Math.round(p * 10) / 10).toFixed(1)}%`;
+}
+
+export function barHtml(b: Bar, i: number, open: boolean): string {
+  const fills = b.lines.map((l) => `<span class="ufill u-${esc(l.shade)}" style="width:${width(l.pct)}"></span>`).join('');
+  const tip = b.unknown ? `${b.label}: unknown` : `${b.label}: ${b.lines.map((l) => `${l.label} ${l.used}% used`).join(', ')}`;
+  const cls = ['ubar', b.unknown ? 'unknown' : '', b.blocked ? 'blocked' : '', open ? 'open' : ''].filter(Boolean).join(' ');
+  return `<button type="button" class="${cls}" data-i="${i}" title="${esc(tip)}" aria-expanded="${open}">`
+    + `<span class="ulabel">${esc(b.label)}</span><span class="utrack">${fills}</span>`
+    + `<span class="upct">${esc(b.text)}</span></button>`;
+}
+
+export function detailHtml(a: LimitAccount): string {
+  const ws = (a.windows || []).map((w) => {
+    const rem = w.remaining === null || w.remaining === undefined ? 'unknown'
+      : w.unit === '%' ? `${w.remaining}% left` : `${w.remaining}${w.limit ? ` / ${w.limit}` : ''} ${w.unit || ''} left`;
+    return `<div class="udw"><span>${esc(w.label)}</span><span>${esc(rem)}</span>`
+      + `<span class="muted">${w.reset_at ? `resets ${esc(etTime(w.reset_at))}` : ''}</span></div>`;
+  }).join('');
+  return `<div class="udhead"><strong>${esc(a.name)}</strong>${a.plan ? ` <span class="muted">plan ${esc(a.plan)}</span>` : ''}`
+    + `${a.api ? ` <span class="muted small">${esc(a.api)}</span>` : ''}</div>`
+    + `${a.reason ? `<div class="reason small">${esc(a.reason)}</div>` : ''}`
+    + (ws || '<div class="muted small">no window with a number</div>')
+    + `<div class="muted small">source: ${esc(a.source || 'none')}${a.as_of ? ` · as of ${esc(etTime(a.as_of))}` : ''}</div>`;
+}
+
+export class UsageStrip extends HTMLElement {
+  private accounts: LimitAccount[] = [];
+  private openName: string | null = null;
+  private at = 0;
+
+  connectedCallback(): void {
+    this.addEventListener('click', this.onClick);
+    this.addEventListener('keydown', this.onKey);
+    if (!this.innerHTML) this.innerHTML = '<div class="ubars"><span class="muted small">limits loading…</span></div>';
+  }
+
+  disconnectedCallback(): void {
+    this.removeEventListener('click', this.onClick);
+    this.removeEventListener('keydown', this.onKey);
+  }
+
+  // Keep the newest answer only: an HTTP answer can arrive after a newer push.
+  update(data: LimitsAnswer | null | undefined): void {
+    if (!data || !data.ok || !Array.isArray(data.accounts)) return;
+    const t = Number(data.generated_at);
+    if (Number.isFinite(t)) {
+      if (t < this.at) return;
+      this.at = t;
+    }
+    this.accounts = data.accounts;
+    this.draw();
+  }
+
+  get openAccount(): string | null {
+    return this.openName;
+  }
+
+  draw(): void {
+    const bars = this.accounts.map((a, i) => barHtml(barOf(a), i, a.name === this.openName)).join('');
+    const open = this.accounts.find((a) => a.name === this.openName);
+    if (!open) this.openName = null;
+    this.innerHTML = `<div class="ubars">${bars}</div>${open ? `<div class="udetail">${detailHtml(open)}</div>` : ''}`;
+  }
+
+  private onClick = (e: Event): void => {
+    const b = (e.target as Element).closest('button.ubar') as HTMLElement | null;
+    if (!b) return;
+    const a = this.accounts[Number(b.dataset.i)];
+    if (!a) return;
+    this.openName = this.openName === a.name ? null : a.name;
+    this.draw();
+  };
+
+  private onKey = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape' && this.openName) {
+      this.openName = null;
+      this.draw();
+    }
+  };
+}
+
+if (!customElements.get('usage-strip')) customElements.define('usage-strip', UsageStrip);

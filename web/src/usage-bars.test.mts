@@ -1,0 +1,138 @@
+// tangentswarm #434: the bar math of the usage strip, and the <usage-strip> element.
+import {describe, expect, it} from 'vitest'
+import {barOf, clampPct, usedPct} from './usage-bars.ts'
+import './usage-strip.ts'
+
+const pctWin = (label: string, remaining: number | null, extra = {}) =>
+  ({label, remaining, limit: 100, unit: '%', reset_at: null, blocked: null, ...extra})
+const ghWin = (key: string, remaining: number | null, limit: number | null) =>
+  ({label: key === 'core' ? 'REST core' : 'GraphQL', key, remaining, limit, unit: 'calls', reset_at: 2000, blocked: null})
+
+describe('usedPct', () => {
+  it('is the used share of the limit', () => {
+    expect(usedPct(pctWin('5-hour', 58))).toBe(42)
+    expect(usedPct(ghWin('core', 1250, 5000))).toBe(75)
+    expect(usedPct(ghWin('graphql', 4000, 5000))).toBeCloseTo(20)
+  })
+  it('counts a % window with no limit against 100', () => {
+    expect(usedPct({...pctWin('x', 30), limit: null})).toBe(70)
+  })
+  it('is null when a number is missing: no guess', () => {
+    expect(usedPct(pctWin('x', null))).toBeNull()
+    expect(usedPct(ghWin('graphql', 3000, null))).toBeNull()   // the stale minbot reading has no limit
+    expect(usedPct(ghWin('core', 10, 0))).toBeNull()
+  })
+  it('keeps an over-quota share, and the width is clamped', () => {
+    expect(usedPct(pctWin('x', -20))).toBe(120)
+    expect(clampPct(120)).toBe(100)
+    expect(clampPct(-5)).toBe(0)
+  })
+})
+
+describe('barOf', () => {
+  it('shows the window nearest its limit as one line', () => {
+    const b = barOf({name: 'Claude Code (swarm Claudes)', short: 'Claude', windows: [pctWin('5-hour', 80), pctWin('weekly', 35)]})
+    expect(b.label).toBe('Claude')
+    expect(b.lines).toHaveLength(1)
+    expect(b.lines[0]).toMatchObject({label: 'weekly', pct: 65, used: 65, shade: 'main'})
+    expect(b.text).toBe('65%')
+    expect(b.unknown).toBe(false)
+  })
+
+  it('normalizes the two GitHub limits to 100% each, the smaller one in front', () => {
+    // REST core 1,000 of 5,000 used (20%), GraphQL 4,500 of 5,000 used (90%)
+    const b = barOf({name: 'GitHub: gh login', short: 'GitHub', windows: [ghWin('core', 4000, 5000), ghWin('graphql', 500, 5000)]})
+    expect(b.lines.map((l) => [l.shade, l.pct])).toEqual([['graphql', 90], ['core', 20]])
+    // the last line is drawn last, so on top: it is the smaller one
+    expect(b.lines[b.lines.length - 1].pct).toBeLessThan(b.lines[0].pct)
+    expect(b.text).toBe('20% / 90%')
+  })
+
+  it('normalizes each GitHub line to its own limit', () => {
+    // same calls used (2,500), different limits: 50% and 25%
+    const b = barOf({name: 'GitHub: app', windows: [ghWin('core', 2500, 5000), ghWin('graphql', 7500, 10000)]})
+    expect(b.lines.map((l) => [l.shade, l.pct])).toEqual([['core', 50], ['graphql', 25]])
+  })
+
+  it('keeps one GitHub line when the other has no number', () => {
+    const b = barOf({name: 'GitHub: app', windows: [ghWin('graphql', 1000, 5000), ghWin('core', null, 5000)]})
+    expect(b.lines.map((l) => l.shade)).toEqual(['graphql'])
+    expect(b.text).toBe('80%')
+  })
+
+  it('is an unknown outline when no window has a number', () => {
+    for (const a of [
+      {name: 'Grok', short: 'Grok', status: 'unknown', windows: []},
+      {name: 'Muse', windows: [pctWin('x', null)]},
+      {name: 'GitHub: app', windows: [ghWin('graphql', 3000, null)]},
+    ]) {
+      const b = barOf(a)
+      expect(b.unknown).toBe(true)
+      expect(b.lines).toEqual([])
+      expect(b.text).toBe('unknown')
+    }
+  })
+
+  it('marks a bar at or over its limit blocked', () => {
+    expect(barOf({name: 'x', windows: [pctWin('w', 0)]}).blocked).toBe(true)
+    expect(barOf({name: 'x', windows: [pctWin('w', 1)]}).blocked).toBe(false)
+    expect(barOf({name: 'x', blocked: true, windows: []}).blocked).toBe(true)
+  })
+})
+
+describe('<usage-strip>', () => {
+  const answer = (t: number, grokLeft: number | null) => ({
+    ok: true, generated_at: t, accounts: [
+      {name: 'Grok (Grok Bot account)', short: 'Grok', plan: 'SuperGrok', source: 'pushed', windows: grokLeft === null ? [] : [pctWin('usage', grokLeft, {reset_at: 2000})]},
+      {name: 'GitHub: gh login', short: 'GitHub', source: 'gh', windows: [ghWin('core', 4000, 5000), ghWin('graphql', 500, 5000)]},
+      {name: 'Muse (muse CLI)', short: 'Muse', reason: 'no usage data (server_sent_no_usage)', source: 'muse', windows: []},
+    ]})
+
+  it('draws one tiny bar per account, the fills from numbers, and the unknown outline', () => {
+    const el = document.createElement('usage-strip') as any
+    document.body.append(el)
+    el.update(answer(100, 70))
+    const bars = el.querySelectorAll('button.ubar')
+    expect(bars).toHaveLength(3)
+    expect(bars[0].textContent).toContain('Grok')
+    expect((bars[0].querySelector('.ufill') as HTMLElement).style.width).toBe('30.0%')
+    const gh = [...bars[1].querySelectorAll('.ufill')].map((f: any) => [f.className, f.style.width])
+    expect(gh).toEqual([['ufill u-graphql', '90.0%'], ['ufill u-core', '20.0%']])
+    expect(bars[2].classList.contains('unknown')).toBe(true)
+    expect(bars[2].querySelectorAll('.ufill')).toHaveLength(0)
+    expect(bars[2].textContent).toContain('unknown')
+    el.remove()
+  })
+
+  it('opens the detail on a click, closes it on a second click, and drops an older answer', () => {
+    const el = document.createElement('usage-strip') as any
+    document.body.append(el)
+    el.update(answer(100, 70))
+    expect(el.querySelector('.udetail')).toBeNull()
+    el.querySelector('button.ubar[data-i="0"]').click()
+    expect(el.openAccount).toBe('Grok (Grok Bot account)')
+    expect(el.querySelector('.udetail').textContent).toContain('plan SuperGrok')
+    expect(el.querySelector('.udetail').textContent).toContain('source: pushed')
+    el.update(answer(50, 10))   // a late HTTP answer after a newer push
+    expect((el.querySelector('.ufill') as HTMLElement).style.width).toBe('30.0%')
+    el.update(answer(200, null))  // the detail stays open across a live update
+    expect(el.querySelector('.udetail')).not.toBeNull()
+    expect(el.querySelector('button.ubar').classList.contains('unknown')).toBe(true)
+    el.querySelector('button.ubar[data-i="0"]').click()
+    expect(el.querySelector('.udetail')).toBeNull()
+    el.querySelector('button.ubar[data-i="2"]').click()
+    expect(el.querySelector('.udetail').textContent).toContain('server_sent_no_usage')
+    el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}))
+    expect(el.querySelector('.udetail')).toBeNull()
+    el.remove()
+  })
+
+  it('escapes the text of an answer', () => {
+    const el = document.createElement('usage-strip') as any
+    document.body.append(el)
+    el.update({ok: true, generated_at: 1, accounts: [{name: '<img src=x>', short: '<b>x</b>', windows: []}]})
+    expect(el.querySelector('img')).toBeNull()
+    expect(el.querySelector('b')).toBeNull()
+    el.remove()
+  })
+})

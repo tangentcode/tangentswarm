@@ -211,3 +211,28 @@ header { position: relative; padding-right: 230px; }
 .uptime { display: block; position: absolute; top: 18px; right: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
 .uptime::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--muted); vertical-align: 1px; }
 .uptime[link="live"]::before { background: #2da44e; }
+
+/* usage strip at the very top (tangentswarm #434): tiny 0-100% bars, one per account */
+.usage-strip { display: block; padding: 3px 18px; border-bottom: 1px solid var(--line); font-size: 11px; }
+.ubars { display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: center; }
+.ubar {
+  display: inline-flex; align-items: center; gap: 5px; padding: 1px 2px;
+  background: none; border: 0; color: var(--fg); font: inherit; cursor: pointer;
+}
+.ubar:hover .ulabel, .ubar.open .ulabel { color: var(--fg); }
+.ulabel { color: var(--muted); }
+.utrack {
+  position: relative; display: inline-block; width: 64px; height: 8px;
+  border: 1px solid var(--muted); border-radius: 2px; background: transparent; overflow: hidden;
+}
+.ufill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--working); }
+.ufill.u-core { background: #2f6f9f; }
+.ufill.u-graphql { background: #8cc8ff; top: 2px; bottom: 2px; }
+.ubar.blocked .utrack { border-color: var(--error); }
+.ubar.blocked .ufill.u-main { background: var(--error); }
+.ubar.unknown .utrack { border-style: dashed; }
+.upct { color: var(--muted); font-variant-numeric: tabular-nums; }
+.ubar.unknown .upct { font-style: italic; }
+.udetail { margin: 4px 0 2px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--head); font-size: 12px; max-width: 760px; }
+.udw { display: grid; grid-template-columns: minmax(8em, 1fr) minmax(8em, 1fr) minmax(12em, 1.5fr); gap: 2px 10px; }
+.limits-all > summary { cursor: pointer; }

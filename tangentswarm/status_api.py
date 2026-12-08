@@ -34,6 +34,19 @@ Usage refresh (any signed-in identity, same-origin; not a human action):
                                            than $SWARM_USAGE_MIN_AGE_MIN minutes (default 3):
                                            then nothing is fetched. {refreshed, ...the report}
 
+Usage push (the push key, not a login; tangentswarm #434):
+
+  POST /api/usage/push                     {"provider": "grok", "used", "limit", "unit",
+                                           "resets_at", "plan", optional "window" and
+                                           "observed_at"}: the usage row of a provider with
+                                           no host source, posted by a MethBot routine.
+                                           Authorization: Bearer <the key in
+                                           ~/.config/tangentswarm/usage-push-key> (chmod 600,
+                                           32+ characters; $TANGENTSWARM_USAGE_PUSH_KEY_FILE
+                                           overrides the path). No key file: 503. A push
+                                           observed before the stored row changes nothing.
+                                           {accepted, row}
+
 Human-action endpoints (JSON body; a human identity only, see below):
 
   POST /api/swarms/{b}/cards/{n}/triage    {"action": "approve"|"backlog"|"active"|"discuss",
@@ -150,7 +163,7 @@ class AuthConfig:
 
 @dataclass
 class Identity:
-    kind: str                  # 'human' (proxy login) or 'token'
+    kind: str                  # 'human' (proxy login), 'token' or 'push' (usage push key)
     name: str                  # the login, or the token's client id
     human: str | None          # the human this identity is or represents (None: a machine only)
     scopes: list = field(default_factory=list)
@@ -658,11 +671,12 @@ def answer_message(hub, mid, body, who):
 ROUTES = []
 
 
-def route(method, pattern, write=False):
+def route(method, pattern, write=False, push=False):
+    """push: the caller signs with the usage push key (usage.push_key), not a login."""
     rx = re.compile('^' + pattern + '$')
 
     def deco(fn):
-        ROUTES.append((method, rx, write, fn))
+        ROUTES.append((method, rx, write, push, fn))
         return fn
     return deco
 
@@ -749,12 +763,44 @@ def _usage_refresh(ctx, who, qs, body):
     return dict(cache.public(rep), refreshed=did)
 
 
+@route('POST', r'/api/usage/push', push=True)
+def _usage_push(ctx, who, qs, body):
+    cache = ctx.src.usage()
+    try:
+        r = U.parse_push(body, cache.clock())
+    except U.PushError as e:
+        raise ApiError(400, str(e)) from None
+    stored, accepted = cache.push(r)
+    return {'accepted': accepted, 'row': U.pushed_view(stored, cache.clock())}
+
+
+def push_key_path(env=None):
+    env = os.environ if env is None else env
+    v = env.get('TANGENTSWARM_USAGE_PUSH_KEY_FILE')
+    return Path(os.path.expanduser(v)) if v else paths.config_dir() / U.PUSH_KEY_FILE
+
+
+def push_identity(h, path=None):
+    """The push caller, or None. The key file is read on each push, so a new key needs no restart."""
+    try:
+        key = U.push_key(path or push_key_path())
+    except (ValueError, OSError) as e:
+        raise ApiError(503, f'usage push is off: {e}') from None
+    if key is None:
+        raise ApiError(503, 'usage push is off: no push key file')
+    auth = (h.get('authorization') or '').strip()
+    if auth[:7].lower() != 'bearer ' or not _same(auth[7:].strip(), key):
+        return None
+    return Identity('push', 'usage-push', None, [])
+
+
 class Api:
     """handle(method, target, headers, body bytes) -> (status, {header: value}, JSON-able)."""
 
-    def __init__(self, src: Sources | None = None, auth: AuthConfig | None = None):
+    def __init__(self, src: Sources | None = None, auth: AuthConfig | None = None, push_key_file=None):
         self.src = src or Sources()
         self.auth = auth if auth is not None else AuthConfig.load()
+        self.push_key_file = push_key_file     # None: push_key_path()
 
     def handle(self, method, target, headers, raw=b''):
         h = {k.lower(): v for k, v in (headers or {}).items()}
@@ -765,14 +811,21 @@ class Api:
                 raise ApiError(404, 'not found: this service serves /api/ only')
             if path == '/api/health':
                 return self._ok({'ok': True})
-            matched = [(m, rx.match(path), w, fn) for m, rx, w, fn in ROUTES if rx.match(path)]
+            matched = [(m, rx.match(path), w, p, fn) for m, rx, w, p, fn in ROUTES if rx.match(path)]
             if not matched:
                 raise ApiError(404, f'no route {path}')
-            hit = next(((rm, w, fn) for m, rm, w, fn in matched if m == method), None)
+            hit = next(((rm, w, p, fn) for m, rm, w, p, fn in matched if m == method), None)
             if hit is None:
                 return self._err(405, f'{method} is not allowed on {path}',
                                  {'Allow': ', '.join(sorted({m for m, *_ in matched}))})
-            rm, write, fn = hit
+            rm, write, push, fn = hit
+            if push:
+                who = push_identity(h, self.push_key_file)
+                if who is None:
+                    return self._err(401, 'send Authorization: Bearer <the usage push key>',
+                                     {'WWW-Authenticate': 'Bearer realm="tangentswarm-usage-push"'})
+                qs = {k: v[0] for k, v in parse_qs(parts.query).items()}
+                return self._ok(fn(self, who, qs, self._json_body(h, raw, 'a usage push'), **rm.groupdict()))
             who = authenticate(h, self.auth)
             if who is None:
                 return self._err(401, 'sign in with the work login, or send Authorization: Bearer <token> '
@@ -796,10 +849,10 @@ class Api:
             return self._err(502, f'{type(e).__name__}: {str(e)[:300]}')
 
     @staticmethod
-    def _json_body(h, raw):
+    def _json_body(h, raw, what='a human action'):
         ctype = (h.get('content-type') or '').split(';')[0].strip().lower()
         if ctype != 'application/json':
-            raise ApiError(415, 'a human action needs Content-Type: application/json')
+            raise ApiError(415, f'{what} needs Content-Type: application/json')
         Api._same_origin(h)
         if len(raw or b'') > MAX_BODY:
             raise ApiError(413, 'body too large')

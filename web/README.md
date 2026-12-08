@@ -32,7 +32,18 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   a growing delay. The protocol is described at the top of `server/ws.mts`.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
-- `src/` is the page (`main.ts`, `server-clock.ts`, `style.css`). It fetches
+- The usage strip (`src/usage-strip.ts`, bar math in `src/usage-bars.ts`) is a row of tiny
+  0-100% bars at the very top, one per account of `/status/api/limits`. GitHub shows its REST
+  core and GraphQL limits as two lines in one bar, each normalized to its own limit, the
+  smaller one in front. An account with no number is an empty dashed outline marked
+  "unknown". A click on a bar opens its detail; the full account cards stay folded under
+  "All account details".
+- Grok and Muse come from the swarm-usage rows (`tangentswarm/usage.py`), read by
+  `dump_limits.py` as a file read. Grok has no host source: a MethBot routine POSTs its row to
+  swarm-api `POST /api/usage/push` with the key in `~/.config/tangentswarm/usage-push-key`
+  (chmod 600, 32+ characters). With no key file the push answers 503 and Grok stays "unknown".
+  This page itself still serves only `GET`/`HEAD`.
+- `src/` is the page (`main.ts`, `server-clock.ts`, `usage-strip.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 
 ### Config
@@ -117,4 +128,6 @@ must pass `Host`.
 ### Tests
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
-`web/server/ws.test.mts` and `web/src/server-clock.test.mts`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
+`web/server/ws.test.mts`, `web/src/server-clock.test.mts` and `web/src/usage-bars.test.mts`
+(the bar math and the strip). `pytest tests/test_usage_push.py` tests the Grok push and the
+Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.

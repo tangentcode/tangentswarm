@@ -44,8 +44,13 @@ Sources (checked on tcode, 2026-12-08). No reader ever scrapes a browser session
           reset_time (ISO; 1970-01-01 when the bucket was never used)}]}]}}}. The row shows the
           "Gemini Models" group: used = 100 * (1 - remaining_fraction). agy gives no plan name.
           The old Gemini CLI (gemini) has no account usage command; its /stats counts one session.
-  Grok, Cursor: no row. `grok usage` prints the tokens of one session, not the account, and the
-          Cursor usage page needs a browser session.
+  Grok    pushed (tangentswarm #434). `grok usage` prints the tokens of one session, not the account,
+          so there is no host source. A MethBot routine reads the Grok Bot account usage tool and
+          POSTs the row to /api/usage/push (status_api.py) with the push key
+          (~/.config/tangentswarm/usage-push-key, chmod 600). push() keeps the newest row per
+          provider in usage-pushed.json next to the cache, and public() shows it like a read row.
+          A row whose resets_at has passed shows as unknown: the old number is no longer true.
+  Cursor: no row. Its usage page needs a browser session.
 
 Credentials are read from files on the host only. A credential file that group or others can
 read is refused. A token never goes into a row, an error or a log line.
@@ -71,6 +76,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -97,6 +103,10 @@ class NoSource(Exception):
 
 class UsageError(Exception):
     """A source exists but did not give usage. The message is safe to show (no token)."""
+
+
+class PushError(ValueError):
+    """A pushed row is not valid. The message is safe to show."""
 
 
 def iso(t):
@@ -327,6 +337,99 @@ def collect(host=None, readers=READERS):
 
 
 # ---------------------------------------------------------------------------
+# pushed rows (tangentswarm #434): providers with no host source, posted by a routine
+
+PUSH_PROVIDERS = {'grok': 'Grok'}
+PUSH_SOURCE = 'pushed to /api/usage/push'
+PUSH_KEY_FILE = 'usage-push-key'
+PUSH_KEY_MIN = 32
+
+
+def _epoch(v):
+    """An ISO time (Z or an offset) or epoch seconds -> epoch seconds, else None."""
+    if _num(v) is not None:
+        return float(v)
+    if not isinstance(v, str) or not v.strip():
+        return None
+    try:
+        d = datetime.fromisoformat(v.strip().replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.timestamp()
+
+
+def _text(body, k, n):
+    v = body.get(k)
+    if v is None:
+        return None
+    if not isinstance(v, str) or len(v) > n:
+        raise PushError(f'{k} must be a string of at most {n} characters')
+    return v.strip() or None
+
+
+def parse_push(body, now):
+    """The row of a POST /api/usage/push body: {provider, used, limit, unit, resets_at, plan}
+    and optionally window and observed_at (when the routine read the numbers; default now).
+    Raises PushError with a safe message."""
+    if not isinstance(body, dict):
+        raise PushError('the body must be a JSON object')
+    prov = PUSH_PROVIDERS.get(str(body.get('provider') or '').strip().lower())
+    if prov is None:
+        raise PushError(f"provider must be one of: {', '.join(sorted(PUSH_PROVIDERS))}")
+    used, limit = _num(body.get('used')), _num(body.get('limit'))
+    if used is None or used < 0:
+        raise PushError('used must be a number, 0 or more')
+    if limit is None or limit <= 0:
+        raise PushError('limit must be a number above 0')
+    resets = None
+    if body.get('resets_at') is not None:
+        resets = _epoch(body.get('resets_at'))
+        if resets is None:
+            raise PushError('resets_at must be an ISO time or epoch seconds')
+    observed = now
+    if body.get('observed_at') is not None:
+        observed = _epoch(body.get('observed_at'))
+        if observed is None:
+            raise PushError('observed_at must be an ISO time or epoch seconds')
+        observed = min(observed, now)   # a clock ahead of ours cannot win over later pushes
+    r = row(prov, plan=_text(body, 'plan', 80), used=round(used, 1), limit=limit,
+            unit=_text(body, 'unit', 16) or '', resets_at=iso(resets), fetched_at=iso(observed),
+            source=PUSH_SOURCE, window=_text(body, 'window', 40))
+    r['observed_ts'] = observed
+    r['pushed_at'] = iso(now)
+    return r
+
+
+def pushed_view(r, now):
+    """A stored pushed row as the page shows it. After resets_at the number is no longer true:
+    the row is unknown (no used), never a guess."""
+    out = {k: v for k, v in r.items() if k != 'observed_ts'}
+    reset = _epoch(r.get('resets_at'))
+    if reset is not None and reset <= now:
+        out['used'] = None
+        out['error'] = f"the window reset at {r.get('resets_at')}, after the last push ({r.get('fetched_at')})"
+    return out
+
+
+def push_key(path=None):
+    """The push key from ~/.config/tangentswarm/usage-push-key, or None when there is no file.
+    A file that group or others can read, or a short key, is an error (ValueError)."""
+    p = Path(path) if path else paths.config_dir() / PUSH_KEY_FILE
+    try:
+        st = p.stat()
+    except FileNotFoundError:
+        return None
+    if st.st_mode & 0o077:
+        raise ValueError(f'{p} is readable by group/others; chmod 600 it')
+    key = p.read_text().strip()
+    if len(key) < PUSH_KEY_MIN:
+        raise ValueError(f'the push key in {p} is shorter than {PUSH_KEY_MIN} characters')
+    return key
+
+
+# ---------------------------------------------------------------------------
 # cache and debounce
 
 def min_age_s(env=None):
@@ -376,13 +479,14 @@ class Cache:
         finally:
             os.close(fd)
 
-    def _write(self, rep):
-        tmp = self.path.with_name(f'.{self.path.name}.{os.getpid()}.tmp')
+    def _write(self, rep, path=None):
+        path = path or self.path
+        tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(fd, 'w') as f:
                 json.dump(rep, f, indent=1)
-            os.replace(tmp, self.path)
+            os.replace(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
@@ -404,12 +508,48 @@ class Cache:
             self._write(rep)
             return rep, True
 
+    @property
+    def pushed_path(self):
+        """The pushed rows, next to the cache (tangentswarm #434)."""
+        return self.path.with_name('usage-pushed.json')
+
+    def read_pushed(self):
+        """{provider: stored row} of the pushed rows ({} when there are none)."""
+        try:
+            d = json.loads(self.pushed_path.read_text())
+        except (OSError, ValueError):
+            return {}
+        rows = d.get('rows') if isinstance(d, dict) else None
+        return {k: v for k, v in rows.items() if isinstance(v, dict)} if isinstance(rows, dict) else {}
+
+    def push(self, r):
+        """Store a row from parse_push. -> (stored row, accepted). Under usage.lock: read the
+        pushed rows again; a row observed before the stored one (a late or replayed push) changes
+        nothing. The file is written atomically, so a failed write keeps the old row."""
+        with self._locked():
+            rows = self.read_pushed()
+            old = rows.get(r['provider'])
+            if old and (_num(old.get('observed_ts')) or 0) > r['observed_ts']:
+                return old, False
+            rows[r['provider']] = r
+            self._write({'rows': rows}, self.pushed_path)
+            return r, True
+
     def public(self, rep):
         """The report for GET /api/usage: the rows, when they were fetched, and when the next
-        real refresh is allowed."""
+        real refresh is allowed. A pushed row takes the place of a read row of its provider."""
         rep = rep or {}
         ts = _num(rep.get('fetched_ts'))
-        return {'providers': rep.get('providers') or [], 'fetched_at': rep.get('fetched_at'),
+        rows = list(rep.get('providers') or [])
+        now = self.clock()
+        for name, r in sorted(self.read_pushed().items()):
+            view = pushed_view(r, now)
+            i = next((i for i, x in enumerate(rows) if isinstance(x, dict) and x.get('provider') == name), None)
+            if i is None:
+                rows.append(view)
+            else:
+                rows[i] = view
+        return {'providers': rows, 'fetched_at': rep.get('fetched_at'),
                 'next_refresh_at': iso(ts + self.min_age) if ts is not None else None}
 
 
