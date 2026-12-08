@@ -18,5 +18,6 @@ ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.usage
 Nice=10
 CPUWeight=10
 IOWeight=10
-MemoryMax=300M
+# agy usage --json (the Gemini reader, #377) peaks near 250 MB; muse and python run beside it.
+MemoryMax=600M
 TimeoutStartSec=180

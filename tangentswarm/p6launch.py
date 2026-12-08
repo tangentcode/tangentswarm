@@ -308,13 +308,17 @@ class P6Launcher:
         return node.get('state'), None, None
 
     def open_pr(self, branch):
-        """(number, body) of the open PR of branch, or (None, '')."""
+        """(number, body) of the open PR of branch, or (None, ''). A failed read raises
+        (tangentswarm #373): on 2026-12-07 a rate-limited `gh pr list` read as "no PR", and the
+        launch went on to `gh pr create` for branches that had draft PRs. No answer is not "none":
+        the launch stops, and its next run reads again."""
         out = self.sh(['gh', 'pr', 'list', '-R', self.repo, '--head', branch, '--state', 'open',
-                       '--json', 'number,body', '--jq', '.[0] // empty'], check=False)
+                       '--json', 'number,body', '--jq', '.[0] // empty'], check=True)
         try:
-            d = json.loads(out) if out.strip() else {}
+            d = json.loads(out) if (out or '').strip() else {}
         except ValueError:
-            d = {}
+            raise RuntimeError(f"the open-PR check of {self.repo} {branch} gave no JSON: {out[:200]!r}; "
+                               "the launch stops, so no second PR is opened") from None
         return (int(d['number']), d.get('body') or '') if d.get('number') else (None, '')
 
     def closes(self, body):

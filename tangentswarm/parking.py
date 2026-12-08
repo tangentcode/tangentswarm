@@ -91,6 +91,25 @@ def utc_now():
     return time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())
 
 
+def at_key(r):
+    """The 'at' of a row as epoch seconds, for a sort (tangentswarm #373). The record mixes
+    '... UTC', '...Z', '+00:00' and '-05:00' times: as text, an older -05:00 row sorted after a
+    newer UTC row, so swarm-park --wake found the stale row. A time with no zone is UTC. An
+    unreadable or empty time sorts first (0.0)."""
+    from datetime import datetime, timezone
+    t = str((r or {}).get('at') or '').strip()
+    if not t:
+        return 0.0
+    t = re.sub(r'\s*(?:UTC|Z)$', '+00:00', t)
+    try:
+        d = datetime.fromisoformat(t)
+    except ValueError:
+        return 0.0
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.timestamp()
+
+
 # -- the record ----------------------------------------------------------------------------
 
 @contextlib.contextmanager
@@ -208,7 +227,7 @@ def legacy_rows(path=None):
 def active(path=None, legacy=None):
     """{cwd: row} of the parked worker sessions: the last row of each worktree is a park."""
     rows = legacy_rows(legacy) + read_rows(path)
-    rows.sort(key=lambda r: r.get('at') or '')  # stable: the same time keeps the file order
+    rows.sort(key=at_key)  # stable: the same time keeps the file order
     last = {}
     for r in rows:
         k = r.get('cwd') or r.get('pane')
@@ -222,7 +241,7 @@ def find(pane=None, cwd=None, repo=None, branch=None, window=None, path=None, le
     want = dict(pane=pane, cwd=cwd, repo=repo, branch=branch, window=window)
     hits = [r for r in active(path, legacy).values()
             if all(v is None or r.get(k) == str(v) for k, v in want.items())]
-    return max(hits, key=lambda r: r.get('at') or '') if hits else None
+    return max(hits, key=at_key) if hits else None
 
 
 def find_of_pr(repo=None, branch=None, path=None, legacy=None):
@@ -236,7 +255,7 @@ def find_of_pr(repo=None, branch=None, path=None, legacy=None):
         return rec
     hits = [r for r in active(path, legacy).values()
             if (repo is None or r.get('repo') == str(repo)) and folder_slug(r.get('cwd')) == branch_slug(branch)]
-    return max(hits, key=lambda r: r.get('at') or '') if hits else None
+    return max(hits, key=at_key) if hits else None
 
 
 def mark_live(cwd, note='', path=None, legacy=None):
@@ -1011,7 +1030,7 @@ def idle_pass(ops=None, dry=False, min_idle=MIN_IDLE, out=print, state_path=None
 # -- the CLI ---------------------------------------------------------------------------------
 
 def report(out=print, path=None, legacy=None):
-    recs = sorted(active(path, legacy).values(), key=lambda r: r.get('at') or '')
+    recs = sorted(active(path, legacy).values(), key=at_key)
     for r in recs:
         out('\t'.join([r['at'], r['pane'], r['window'], r['repo'] + ('#' + r['pr'] if r['pr'] else ''),
                        r['cwd'], resume_line(r['session'])]))

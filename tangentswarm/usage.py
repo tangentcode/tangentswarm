@@ -19,7 +19,10 @@ Sources (checked on tcode, 2026-12-08). No reader ever scrapes a browser session
   Codex   GET https://chatgpt.com/backend-api/wham/usage, the endpoint that the Codex CLI's
           /status reads. The token is tokens.access_token (and tokens.account_id) in
           ~/.codex/auth.json (chmod 600), written by `codex login`. An API-key login has no plan
-          usage: "no source". tcode has no ~/.codex/auth.json today, so Codex shows "no source".
+          usage: "no source". The Codex CLI renews the token when it runs; a stale token gives
+          "HTTP 401". tcode has no ~/.codex/auth.json today (`codex login status`: "Not logged
+          in", 2026-12-08), so Codex shows "no source" until someone runs `codex login` there
+          with the ChatGPT account (#376).
   Muse    `muse usage --json`, the Muse CLI's own command (no model turn), run on the host.
           It prints {"allowance": SubscriptionUsage or null, "reason", "hint"}. The shape of
           SubscriptionUsage comes from `muse schema generate-json-schema --experimental`:
@@ -33,8 +36,14 @@ Sources (checked on tcode, 2026-12-08). No reader ever scrapes a browser session
           too, and no session log under ~/.local/share/muse ever held a usage event. So the row
           keeps the honest error "no usage data (server_sent_no_usage)" until the server sends
           numbers; the reader then fills used, limit and resets_at with no change.
-  Gemini  no source: the Gemini CLI has no account usage command (its /stats counts one
-          session only), and tcode has no Gemini CLI login (~/.gemini holds no credentials).
+  Gemini  `agy usage --json`, the account quota command of the Antigravity CLI (agy, the Gemini
+          agent on tcode; no model turn), run on the host (checked 2026-12-08, tangentswarm #377).
+          agy reads its own login, ~/.gemini/antigravity-cli/antigravity-oauth-token (chmod 600);
+          this reader never opens that file. It prints {"status": "SUCCESS", "command": {"data":
+          {"groups": [{name, buckets: [{id, window ("weekly" or "5h"), remaining_fraction (0..1),
+          reset_time (ISO; 1970-01-01 when the bucket was never used)}]}]}}}. The row shows the
+          "Gemini Models" group: used = 100 * (1 - remaining_fraction). agy gives no plan name.
+          The old Gemini CLI (gemini) has no account usage command; its /stats counts one session.
   Grok, Cursor: no row. `grok usage` prints the tokens of one session, not the account, and the
           Cursor usage page needs a browser session.
 
@@ -248,8 +257,48 @@ def read_muse(host):
     return _pick('Muse', a.get('tier'), 'muse usage --json', wins)
 
 
+AGY_WINDOWS = {'weekly': '7-day', '5h': '5-hour'}
+AGY_GROUP = 'Gemini Models'
+
+
+def _agy_reset(v):
+    """agy's reset_time, or None when it is not a time (agy gives the epoch for a bucket never used)."""
+    if not isinstance(v, str) or not v or v.startswith('1970-01-01'):
+        return None
+    return v
+
+
 def read_gemini(host):
-    raise NoSource('the Gemini CLI has no account usage command')
+    exe = host.which('agy') or next((str(p) for p in [host.home / '.local/bin/agy'] if p.exists()), None)
+    if not exe:
+        raise NoSource('no agy CLI')
+    rc, out = host.run([exe, 'usage', '--json'])
+    if rc != 0:
+        raise UsageError(f'agy usage --json exited {rc}')
+    try:
+        d = json.loads(out)
+    except ValueError:
+        raise UsageError('agy usage --json did not print JSON') from None
+    if not isinstance(d, dict):
+        raise UsageError('agy usage --json did not print an object')
+    if d.get('status') != 'SUCCESS':
+        st = d.get('status')
+        raise UsageError(f"agy usage status {st if isinstance(st, str) and st.isidentifier() else 'not SUCCESS'}")
+    data = (d.get('command') or {}).get('data') if isinstance(d.get('command'), dict) else None
+    groups = (data or {}).get('groups') if isinstance(data, dict) else None
+    group = next((g for g in groups or [] if isinstance(g, dict) and g.get('name') == AGY_GROUP), None)
+    if group is None:
+        raise UsageError(f'agy usage has no {AGY_GROUP} group')
+    wins = []
+    for b in group.get('buckets') or []:
+        if not isinstance(b, dict):
+            continue
+        left = _num(b.get('remaining_fraction'))
+        w = b.get('window')
+        lb = AGY_WINDOWS.get(w) or (w if isinstance(w, str) and w else 'window')
+        wins.append((lb, None if left is None else max(0.0, min(100.0, 100 * (1 - left))),
+                     _agy_reset(b.get('reset_time'))))
+    return _pick('Gemini', None, 'agy usage --json', wins)
 
 
 READERS = (('Claude', read_claude), ('Codex', read_codex), ('Muse', read_muse), ('Gemini', read_gemini))

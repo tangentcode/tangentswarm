@@ -1627,3 +1627,35 @@ def test_codex_and_ci_relays_never_carry_the_passed_rule(monkeypatch):
     (n, text), = ex.relays
     assert 'Linux mna tests' in text and 'CODEX-PASSED' not in text
 
+
+
+# -- tangentswarm #275: a reject or a send-back writes one 'sendback' event row --------------------
+
+
+def _sendback_rows():
+    from tangentswarm import eventdb, workeragent
+    return [(r['action'], r['pr'], r['repo']) for r in eventdb.store().rows('event=?', (workeragent.SENDBACK,))]
+
+
+def test_a_reject_writes_a_sendback_row_with_its_repo():
+    ex = _node_fake('PullRequest')
+    ex.run(W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
+    assert _sendback_rows() == [('reject', 541, W.REPO)]
+
+
+def test_a_sendback_writes_a_row_even_when_the_comment_relay_sent_the_comments():
+    """The owner bot's comment can reach the worker by the comment relay first: the move is still
+    a send-back, so the row is written though no relay goes out here."""
+    ex = _node_fake('PullRequest')
+    ex.run(W.Action('sendback', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
+    assert _sendback_rows() == [('sendback', 541, W.REPO)] and not ex.relays
+
+
+@pytest.mark.parametrize('name', ['reject', 'sendback'])
+def test_an_issue_card_or_a_dry_run_writes_no_sendback_row(name):
+    ex = _node_fake('Issue')
+    ex.run(W.Action(name, 0, 'x', dict(node='I_x', board=board.DEFAULT.number)))
+    ex = _node_fake('PullRequest')
+    ex.dry = True
+    ex.run(W.Action(name, 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
+    assert _sendback_rows() == []

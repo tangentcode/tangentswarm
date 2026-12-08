@@ -40,15 +40,19 @@ def write_cred(home, rel, data, mode=0o600):
 class Fake:
     """A host with fixture answers: http by URL, a muse command, a fixed clock."""
 
-    def __init__(self, tmp_path, http=None, muse=None, which=True):
+    def __init__(self, tmp_path, http=None, muse=None, which=True, agy=None):
         self.home = tmp_path / 'home'
         self.home.mkdir(exist_ok=True)
         self.answers = dict(http or {})
         self.calls, self.ran = [], []
         self.muse = muse   # (exit code, stdout) or None: no muse CLI
+        self.agy = agy     # (exit code, stdout) or None: no agy CLI
         self.host = U.Host(home=self.home, http=self.http, run=self.run,
-                           which=lambda n: '/usr/bin/muse' if which and muse is not None else None,
+                           which=lambda n: f'/usr/bin/{n}' if which and self.cmds().get(n) is not None else None,
                            now=lambda: NOW)
+
+    def cmds(self):
+        return {'muse': self.muse, 'agy': self.agy}
 
     def http(self, url, headers):
         self.calls.append((url, dict(headers)))
@@ -61,7 +65,7 @@ class Fake:
 
     def run(self, argv):
         self.ran.append(argv)
-        return self.muse
+        return self.cmds()[os.path.basename(argv[0])]
 
 
 def claude_cred(home, **kw):
@@ -155,6 +159,46 @@ def test_codex_api_key_login_has_no_source(tmp_path):
     assert not f.calls
 
 
+def test_codex_near_limit_shows_the_weekly_window_when_it_is_fuller(tmp_path):
+    near = {'plan_type': 'plus', 'rate_limit': {
+        'primary_window': {'used_percent': 40, 'limit_window_seconds': 18000, 'reset_at': NOW + 600},
+        'secondary_window': {'used_percent': 99.46, 'limit_window_seconds': 604800, 'reset_at': NOW + 2 * 86400}}}
+    f = Fake(tmp_path, {U.CODEX_URL: near})
+    write_cred(f.home, '.codex/auth.json', {'tokens': {'access_token': TOKEN}})
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert (r['plan'], r['used'], r['limit'], r['window'], r['error']) == ('plus', 99.5, 100, '7-day', None)
+    assert r['resets_at'] == U.iso(NOW + 2 * 86400)
+    assert 'ChatGPT-Account-Id' not in f.calls[0][1]
+
+
+def test_codex_without_a_login_file_has_no_source(tmp_path):
+    f = Fake(tmp_path, {U.CODEX_URL: CODEX_ANSWER})
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert r['error'] == U.NO_SOURCE and r['used'] is None and not f.calls
+
+
+@pytest.mark.parametrize('answer, error', [
+    (U.UsageError('HTTP 401'), 'HTTP 401'),
+    (U.UsageError('fetch failed: timeout'), 'fetch failed: timeout'),
+    (['not', 'an', 'object'], 'the answer is not an object'),
+    ({'plan_type': 'pro', 'rate_limit': None}, 'the answer has no usage window'),
+    ({'plan_type': 'pro', 'rate_limit': {'primary_window': {'used_percent': None}}}, 'the answer has no usage window'),
+])
+def test_codex_error_shapes_are_honest_errors_without_the_token(tmp_path, answer, error):
+    f = Fake(tmp_path, {U.CODEX_URL: answer})
+    write_cred(f.home, '.codex/auth.json', {'tokens': {'access_token': TOKEN, 'account_id': 'acct-1'}})
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert r['error'] == error and r['used'] is None and r['resets_at'] is None
+    assert TOKEN not in json.dumps(r)
+
+
+def test_codex_login_file_others_can_read_is_refused(tmp_path):
+    f = Fake(tmp_path, {U.CODEX_URL: CODEX_ANSWER})
+    write_cred(f.home, '.codex/auth.json', {'tokens': {'access_token': TOKEN}}, mode=0o640)
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert 'chmod 600' in r['error'] and not f.calls
+
+
 # -- Muse --------------------------------------------------------------------------------------
 
 def test_muse_reads_its_own_usage_command(tmp_path):
@@ -226,8 +270,78 @@ def test_muse_found_in_local_bin_when_not_on_path(tmp_path):
 
 # -- Gemini ------------------------------------------------------------------------------------
 
-def test_gemini_has_no_source(tmp_path):
-    assert U.read_one('Gemini', U.read_gemini, Fake(tmp_path).host)['error'] == U.NO_SOURCE
+def agy_answer(weekly_left=0.9739791750907898, five_left=1, status='SUCCESS', group='Gemini Models',
+               five_reset='2027-01-15T08:36:09Z'):
+    """The shape of `agy usage --json` on tcode (2026-12-08), with the numbers as arguments."""
+    def bucket(i, w, left, reset):
+        return {'id': i, 'name': 'Limit Remaining', 'window': w, 'remaining_fraction': left, 'reset_time': reset}
+    return json.dumps({
+        'conversation_id': '', 'status': status, 'response': 'Gemini Models\tWeekly Limit Remaining\t97%\n',
+        'usage': {'input_tokens': 0, 'output_tokens': 0},
+        'command': {'name': 'usage', 'data': {'description': 'Within each group ...', 'groups': [
+            {'name': group, 'buckets': [bucket('gemini-weekly', 'weekly', weekly_left, '2027-01-19T03:08:10Z'),
+                                        bucket('gemini-5h', '5h', five_left, five_reset)]},
+            {'name': 'Claude and GPT models', 'buckets': [
+                bucket('3p-weekly', 'weekly', 0.01, '2027-01-19T00:00:00Z'),
+                bucket('3p-5h', '5h', 1, '1970-01-01T00:00:00Z')]}]}}})
+
+
+def test_gemini_reads_agy_usage_and_shows_the_gemini_group(tmp_path):
+    f = Fake(tmp_path, agy=(0, agy_answer()))
+    r = U.read_one('Gemini', U.read_gemini, f.host)
+    assert f.ran == [['/usr/bin/agy', 'usage', '--json']]
+    assert r['error'] is None
+    # the weekly bucket is nearest to its limit; the 99%-used Claude/GPT group is not Gemini
+    assert (r['used'], r['limit'], r['unit'], r['window']) == (2.6, 100, '%', '7-day')
+    assert r['resets_at'] == '2027-01-19T03:08:10Z'
+    assert r['source'] == 'agy usage --json' and r['plan'] is None
+    assert [(w['window'], w['used']) for w in r['windows']] == [('7-day', pytest.approx(2.602, abs=1e-3)),
+                                                                ('5-hour', 0)]
+
+
+def test_gemini_near_the_limit_shows_the_fullest_window(tmp_path):
+    f = Fake(tmp_path, agy=(0, agy_answer(weekly_left=0.5, five_left=0.03)))
+    r = U.read_one('Gemini', U.read_gemini, f.host)
+    assert (r['used'], r['window'], r['resets_at']) == (97.0, '5-hour', '2027-01-15T08:36:09Z')
+    f = Fake(tmp_path, agy=(0, agy_answer(weekly_left=0, five_left=0.5)))
+    assert U.read_one('Gemini', U.read_gemini, f.host)['used'] == 100
+
+
+def test_gemini_bucket_never_used_has_no_reset_time(tmp_path):
+    f = Fake(tmp_path, agy=(0, agy_answer(weekly_left=1, five_left=0.9, five_reset='1970-01-01T00:00:00Z')))
+    r = U.read_one('Gemini', U.read_gemini, f.host)
+    assert (r['window'], r['resets_at']) == ('5-hour', None)
+
+
+@pytest.mark.parametrize('answer, error', [
+    ((4, ''), 'agy usage --json exited 4'),
+    ((0, 'Please sign in'), 'agy usage --json did not print JSON'),
+    ((0, '[]'), 'agy usage --json did not print an object'),
+    ((0, agy_answer(status='UNAUTHENTICATED')), 'agy usage status UNAUTHENTICATED'),
+    ((0, agy_answer(status='bad token sk-ant-xyz')), 'agy usage status not SUCCESS'),
+    ((0, agy_answer(group='Other Models')), 'agy usage has no Gemini Models group'),
+    ((0, agy_answer(weekly_left=None, five_left='x')), 'the answer has no usage window'),
+    ((0, json.dumps({'status': 'SUCCESS'})), 'agy usage has no Gemini Models group'),
+])
+def test_gemini_failure_and_bad_output_are_errors(tmp_path, answer, error):
+    r = U.read_one('Gemini', U.read_gemini, Fake(tmp_path, agy=answer).host)
+    assert r['error'] == error
+    assert r['used'] is None and r['resets_at'] is None
+
+
+def test_gemini_without_agy_has_no_source(tmp_path):
+    f = Fake(tmp_path)
+    assert U.read_one('Gemini', U.read_gemini, f.host)['error'] == U.NO_SOURCE
+    assert not f.ran
+
+
+def test_agy_found_in_local_bin_when_not_on_path(tmp_path):
+    f = Fake(tmp_path, agy=(0, agy_answer()), which=False)
+    exe = f.home / '.local/bin/agy'
+    exe.parent.mkdir(parents=True)
+    exe.write_text('')
+    r = U.read_one('Gemini', U.read_gemini, f.host)
+    assert f.ran == [[str(exe), 'usage', '--json']] and r['error'] is None
 
 
 # -- cache and debounce ------------------------------------------------------------------------
