@@ -9,6 +9,10 @@ LLM run did fixed steps. Now the swarm does them. Triggers:
                 merge the run could not confirm (a merge queue) or one done by hand, or only
                 the MethBot POSTs still pending
 
+A done report whose every failing check is only a wait for review (waits(): a draft, no Codex
+result on the head yet, required CI still running) is no exception (tangentswarm #270): hold()
+makes the PR ready, asks Codex, moves the card to Auto Review and parks the worker.
+
 Verify, all on the exact reported head (problems() lists every check that fails):
   - the PR is open, not a draft, and its base is main
   - head == the reported sha
@@ -178,6 +182,30 @@ def ci_problem(pr, head):
     return None
 
 
+def waits(pr, head):
+    """The reasons of problems(pr, head) that are only a wait for review (tangentswarm #270): the
+    PR is a draft, Codex has no result on the head yet (no review, or a running or missing
+    summary), required CI still runs. A failed check, Codex findings or anything else is not
+    a wait."""
+    if not pr or pr.get('state') != 'OPEN' or (pr.get('headRefOid') or '') != head:
+        return []
+    from . import advance
+    out = ['the PR is a draft'] if pr.get('isDraft') else []
+    why = codex_problem(pr, head)
+    if why and advance.codex_decision(pr)[0] in ('pending', 'clean'):  # clean with no completed summary: running
+        out.append(why)
+    why = ci_problem(pr, head)
+    if why and why.startswith('required CI is still running'):
+        out.append(why)
+    return out
+
+
+def only_waits(pr, head, why):
+    """True when there are reasons and each one is a wait (waits())."""
+    w = set(waits(pr, head))
+    return bool(why) and all(x in w for x in why)
+
+
 def problems(pr, head, base='main', repo=None):
     """Every reason PR pr of repo may not merge at head; [] when it may. base: the board's base branch."""
     if not pr:
@@ -226,13 +254,14 @@ class P6Merge:
 
     def __init__(self, repo, n, head, trigger, gql=None, sh=None, tell=None, wake=None, cleanup=None,
                  live=None, backlog=None, sleep=time.sleep, wt=None, st=None, now=time.time, launch=None,
-                 inflight=None, retry=None):
+                 inflight=None, retry=None, ask=None, park=None):
         self.repo, self.n, self.head, self.trigger = repo, int(n), head, trigger
         self._gql, self._sh, self.tell = gql, sh, tell or alerts.tell_owner_bot
         self.wake = wake or (lambda why, key, pr: alerts.wake_swarmbot(why, key, pr=pr))
         self._cleanup, self._retry = cleanup, retry  # mergecleanup.after_merge and .retry (tangentswarm #118)
         self._live, self._backlog = live, backlog
         self._launch, self._inflight = launch, inflight
+        self._ask, self._park = ask, park  # codexrounds.ask and the park request (hold, tangentswarm #270)
         self.sleep, self.wt, self.st, self.now = sleep, wt, st, now
         self.notes = []
 
@@ -286,6 +315,8 @@ class P6Merge:
                 # comes back here as 'merged' (elsewhere) and runs the cleanup
                 why = [f"{self.repo} has hold_merge: the swarm never merges its PRs; Michal merges by hand"] + why
             if why and not elsewhere:
+                if self.trigger == 'done' and only_waits(pr, self.head, why):
+                    return self.hold(pr, why)  # tangentswarm #270: it only waits for review
                 return self.refuse(why)
             if elsewhere:
                 self.note(f"{self.repo}#{self.n} was already merged at {self.head[:8]}: cleanup only")
@@ -334,6 +365,61 @@ class P6Merge:
                 self.sleep(MERGEABLE_WAIT)
         return (f"gh pr merge ran, but GitHub does not show the PR merged at {self.head[:8]} (it is {state}; "
                 "a merge queue?): no cleanup yet; the next report of this head, or the merge event, finishes it")
+
+    def hold(self, pr, why):
+        """tangentswarm #270: a done report whose every reason is a wait (waits(): a draft, no
+        Codex result on the head yet, required CI still running) is no exception. Before, every
+        check failed, MethBot got one exception, and the PR stayed a draft in In Progress with
+        no Codex ask and an idle worker (2026-12-07: #171, #173, #175, #192, #193). Now: the PR
+        is made ready, "@codex review" is asked once for the head, the card goes to Auto Review,
+        and the worker is parked (parking, tangentswarm #219: the session is recorded, /exit,
+        the worktree stays). From there the normal flow runs: Codex clean -> the MinBot check ->
+        Ready -> MethBot's merge; Codex findings -> back to In Progress, which wakes the parked
+        worker with them. Each step is reported; one that fails does not stop the rest."""
+        from . import eventdb
+        if pr.get('isDraft'):
+            try:
+                self.sh(['gh', 'pr', 'ready', str(self.n), '-R', self.repo])
+                self.note(f"{self.repo}#{self.n} marked ready")
+            except Exception as e:
+                self.note(f"gh pr ready failed: {type(e).__name__}: {str(e)[:160]}")
+        try:
+            from . import advance, codexrounds
+            full = advance.codex_details(self.gql, self.n, self.repo)  # a fresh read for the ask
+            res = (self._ask or codexrounds.ask)(self.n, self.head, 'p6merge', full, repo=self.repo, sh=self.sh)
+            self.note(f'posted "@codex review" for {self.head[:8]}' if res.get('posted')
+                      else f"no Codex ask for {self.head[:8]}: {res.get('why')}")
+        except Exception as e:
+            self.note(f"Codex ask failed: {type(e).__name__}: {str(e)[:160]}")
+        try:
+            item = self.card(self.n)
+            if item:
+                b = board.for_repo(self.repo)
+                board.move_card({}, item, board.AUTO_REVIEW, self.sh, n=self.n, b=b, repo=self.repo)
+                self.note(f"PR #{self.n} card -> {board.AUTO_REVIEW}")
+            else:
+                self.note(f"PR #{self.n} has no card on its board")
+        except Exception as e:
+            self.note(f"card move failed: {type(e).__name__}: {str(e)[:160]}")
+        try:  # the card move parks it too (swarm-webhook 'park'); a second request finds it parked
+            self.note((self._park or self.request_park)(pr))
+        except Exception as e:
+            self.note(f"park request failed: {type(e).__name__}: {str(e)[:160]}")
+        text = '; '.join(why)
+        eventdb.log_event('p6-merge', source='p6merge', action='ready', pr=self.n, repo=self.repo,
+                          notes=[text] + self.notes, detail={'head': self.head, 'trigger': self.trigger})
+        return {'merged': False, 'ready': True, 'pr': self.n, 'repo': self.repo, 'head': self.head,
+                'notes': self.notes, 'why': f"it waits for review ({text}): " + '; '.join(self.notes)}
+
+    def request_park(self, pr):
+        """Queue the park of this PR's worker (the spool op 'park', as swarm-webhook does when a
+        card leaves In Progress). The park waits until the worker is idle: it is in its own
+        handoff call now."""
+        from . import parking, spool
+        parking.intend(self.repo, self.n, 'park')
+        spool.submit('park', str(Path.home()), mode='park', repo=self.repo, pr=self.n,
+                     branch=pr.get('headRefName') or '', why='its done report waits for review (tangentswarm #270)')
+        return f"queued the park of the worker of {self.repo}#{self.n}"
 
     def refuse(self, why):
         """No merge: one exception to MethBot (once per PR and head) and an events row."""

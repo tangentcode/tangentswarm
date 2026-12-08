@@ -1466,6 +1466,14 @@ tells swarmbot that a tangentswarm deploy is needed (only a note), and sends Met
 A check that fails sends one `exception` POST with the reasons, once per PR and head, and
 there is no merge. Each POST is also a `methbot-<kind>` row in the events DB.
 
+A done report that only waits for review is no exception (tangentswarm #270). When every
+failing check is a wait (the PR is a draft, Codex has no result on the head yet, required CI
+still runs), p6merge makes the PR ready, posts `@codex review` once for the head, moves the
+card to Auto Review and queues the park of the worker (the `park` spool op of #219). Then the
+normal flow goes on: Codex clean leads to the MinBot check and Ready, and Codex findings move
+the card back to In Progress, which wakes the parked worker with them. Any other failing
+check is still one `exception`.
+
 A repo in the board's `hold_merge` list (tangentswarm #356: `tangentcode/minbot`) is never
 merged by a tool: a done report or `MERGE-READY` gets the same `exception` POST with the
 reason "hold_merge", and `swarm-ready-merge` refuses it (a send-back still works). Michal

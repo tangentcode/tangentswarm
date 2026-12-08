@@ -283,7 +283,8 @@ def test_a_pr_merged_elsewhere_at_the_head_is_cleaned_up_with_no_merge():
 # -- any check fails: no merge, one MethBot exception per PR and head -----------------------
 
 def test_a_failed_check_posts_one_exception_per_pr_and_head_and_never_merges():
-    w = World([full(draft=True)])
+    red = [check(conclusion='FAILURE')]  # tangentswarm #270: a draft alone only waits; red CI does not
+    w = World([full(draft=True, checks=red)])
     r = w.run()
     assert r['merged'] is False and 'the PR is a draft' in r['why'] and r['methbot'] is True
     assert w.merges() == [] and w.tmuxed == [] and w.removed == [] and w.wakes == []
@@ -291,7 +292,7 @@ def test_a_failed_check_posts_one_exception_per_pr_and_head_and_never_merges():
     assert w.posts[0]['repo'] == TS and w.posts[0]['pr'] == 90 and 'the PR is a draft' in w.posts[0]['reason']
     again = w.run(trigger='comment')
     assert again['merged'] is False and len(w.posts) == 1  # deduped per PR and head
-    w.prs = [full(head=OLD, draft=True)]
+    w.prs = [full(head=OLD, draft=True, checks=red)]
     assert w.run(head=OLD)['merged'] is False and len(w.posts) == 2  # a new head is a new exception
     assert [x['action'] for x in eventdb.store().rows("source='p6merge'")] == ['refused'] * 3
 
@@ -745,3 +746,102 @@ def test_an_issue_that_rest_shows_closed_is_not_closed_again():
     r = w.run(sh=rest)
     assert r['merged'] is True and w.moves() == ['ITEM90', 'ITEM89']
     assert not any(a[:3] == ['gh', 'issue', 'close'] for a in w.gh)
+
+
+# -- tangentswarm #270: a done report that only waits for review ---------------------------------
+
+RUNNING = check(status='IN_PROGRESS', conclusion=None)
+
+
+def hold_tools():
+    asked, parked = [], []
+
+    def ask(n, head, by, full_, repo=None, sh=None):
+        asked.append((n, head, by, repo))
+        return {'posted': True, 'kind': 'ask', 'why': 'first ask for this head', 'round': 1}
+    return asked, parked, dict(ask=ask, park=lambda pr: parked.append(pr.get('headRefName')) or 'queued the park')
+
+
+def test_waits_are_a_draft_no_codex_result_and_running_ci_only():
+    pr = full(draft=True, comments=[], checks=[RUNNING])
+    why = M.problems(pr, HEAD)
+    assert len(why) == 3 and M.waits(pr, HEAD) == why and M.only_waits(pr, HEAD, why)
+    running = full(comments=[summary(status='running', anyf=None, unres=None)])
+    assert M.only_waits(running, HEAD, M.problems(running, HEAD))  # a Codex review that still runs
+    for pr in (full(draft=True, comments=[], checks=[check(conclusion='FAILURE')]),  # red CI
+               full(draft=True, comments=[summary(anyf=True, unres=True)]),          # Codex findings
+               full(draft=True, comments=[], mergeable='CONFLICTING'),               # a conflict
+               full(draft=True, comments=[], base='work'),                           # another base
+               full(draft=True, state='CLOSED')):                                    # not open
+        assert not M.only_waits(pr, HEAD, M.problems(pr, HEAD))
+    assert not M.only_waits(full(), HEAD, [])  # no reason is not a wait
+
+
+@pytest.mark.parametrize('checks', [None, [RUNNING]])
+def test_a_draft_with_no_codex_result_is_made_ready_and_parked_with_no_exception(checks):
+    w = World([full(draft=True, comments=[], checks=checks)])
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['merged'] is False and r['ready'] is True and 'methbot' not in r
+    assert w.posts == [] and w.merges() == [] and w.removed == [] and w.wakes == []
+    assert ['gh', 'pr', 'ready', '90', '-R', TS] in w.gh
+    assert asked == [(90, HEAD, 'p6merge', TS)] and parked == ['p6-done-automerge']
+    edits = [a for a in w.gh if a[:3] == ['gh', 'project', 'item-edit']]
+    assert len(edits) == 1 and 'ITEM90' in edits[0] and B6.option[board.AUTO_REVIEW] in edits[0]
+    assert [x['action'] for x in eventdb.store().rows("source='p6merge'")] == ['ready']
+
+
+def test_a_ready_pr_with_no_codex_result_is_not_readied_again():
+    w = World([full(comments=[])])
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is True and w.posts == [] and len(asked) == 1 and len(parked) == 1
+    assert not any(a[:3] == ['gh', 'pr', 'ready'] for a in w.gh)
+
+
+def test_a_failed_step_of_the_hold_does_not_stop_the_others():
+    w = World([full(draft=True, comments=[])])
+    asked, parked, tools = hold_tools()
+
+    def boom(argv):
+        w.gh.append(argv)
+        if argv[:3] == ['gh', 'pr', 'ready']:
+            raise RuntimeError('rate limit')
+        return ''
+    w.sh = boom
+    r = w.run(**tools)
+    assert r['ready'] is True and w.posts == [] and 'gh pr ready failed' in r['why']
+    assert len(asked) == 1 and len(parked) == 1 and any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)
+
+
+@pytest.mark.parametrize('pr', [
+    full(draft=True, comments=[], checks=[check(conclusion='FAILURE')]),  # the issue's test: a draft plus red CI
+    full(draft=True, comments=[summary(anyf=True, unres=True)]),          # Codex findings are no wait
+    full(draft=True, comments=[], mergeable='CONFLICTING'),
+])
+def test_a_draft_with_another_failing_check_is_still_an_exception(pr):
+    w = World([pr])
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['merged'] is False and r['methbot'] is True and 'ready' not in r
+    assert len(w.posts) == 1 and w.posts[0]['kind'] == 'exception' and 'the PR is a draft' in w.posts[0]['reason']
+    assert asked == [] and parked == [] and not any(a[:3] == ['gh', 'pr', 'ready'] for a in w.gh)
+
+
+@pytest.mark.parametrize('trigger', ['comment', 'merged'])
+def test_only_a_done_report_holds(trigger):
+    w = World([full(draft=True, comments=[])])
+    asked, parked, tools = hold_tools()
+    r = w.run(trigger=trigger, **tools)
+    assert r.get('ready') is None and asked == [] and parked == []
+
+
+def test_the_park_request_is_the_spool_op_park(monkeypatch):
+    from tangentswarm import parking, spool
+    sent = []
+    monkeypatch.setattr(spool, 'submit', lambda op, cwd, **kw: sent.append((op, kw)) or {'queued': 1})
+    m = M.P6Merge(TS, 90, HEAD, 'done')
+    note = m.request_park({'headRefName': 'p6-x'})
+    assert 'queued the park' in note and parking.intent(TS, 90) == 'park'
+    assert sent == [('park', dict(mode='park', repo=TS, pr=90, branch='p6-x',
+                                  why='its done report waits for review (tangentswarm #270)'))]
