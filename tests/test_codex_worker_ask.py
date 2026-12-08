@@ -106,3 +106,49 @@ def test_a_result_after_the_swarms_own_ask_logs_no_extra_round():
     CR.ask(13, 'a' * 40, 't', {}, repo=TS, sh=lambda argv: None, store=s)
     CR.result(13, 'a' * 40, 'clean', 'Codex clean', store=s, repo=TS)
     assert CR.round_count(13, TS, s) == 1
+
+
+# -- Codex on PR #380: a carried clean result is not a Codex review of the head ---------------
+
+from test_codexcarry import A, B, C, marker, patches, receipt  # noqa: E402
+from test_codexcarry import pr as cpr  # noqa: E402
+
+
+class Fake6(Fake):
+    def card(self, n):
+        return ('ITEM6', self.col)
+
+
+def test_a_carried_clean_result_logs_no_round_even_when_replayed():
+    s = eventdb.store()
+    CR.log_round(14, A, 'swarm-webhook', store=s, repo=TS)
+    CR.log_carry(14, B, A, 'P1', 'swarm-webhook', store=s, repo=TS)
+    for _ in range(3):  # a replay or a duplicate event of the carried head
+        Fake6(col=board.AUTO_REVIEW, full=cpr(head=B, comments=[receipt(A), marker(B, A)])).run(
+            WH.Action('codex', 14, args={'repo': TS}))
+    assert CR.round_count(14, TS, s) == 1
+    res = s.rows("event=? AND pr=14", (CR.RESULT,))
+    assert len(res) == 3 and all(json.loads(r['body'])['reviewed'] is False for r in res)
+
+
+def test_the_next_same_patch_head_still_carries_from_the_codex_reviewed_head():
+    s = eventdb.store()
+    CR.log_round(15, A, 'swarm-webhook', store=s, repo=TS)
+    CR.log_carry(15, B, A, 'P1', 'swarm-webhook', store=s, repo=TS)
+    Fake6(col=board.AUTO_REVIEW, full=cpr(head=B, comments=[receipt(A), marker(B, A)])).run(
+        WH.Action('codex', 15, args={'repo': TS}))
+    from tangentswarm import codexcarry
+    assert codexcarry.last_head(15, TS, s) == A
+    full = cpr(head=C, comments=[receipt(A), marker(B, A)])
+    calls = []
+    res = CR.ask(15, C, 'test', full, repo=TS, sh=calls.append, store=s, patch_of=patches({A: 'P1', C: 'P1'}))
+    assert res['kind'] == 'carry' and CR.round_count(15, TS, s) == 1
+
+
+def test_a_carried_head_that_codex_then_reviews_itself_is_a_round():
+    s = eventdb.store()
+    CR.log_round(16, A, 'swarm-webhook', store=s, repo=TS)
+    CR.log_carry(16, B, A, 'P1', 'swarm-webhook', store=s, repo=TS)
+    Fake6(col=board.AUTO_REVIEW, full=cpr(head=B, comments=[receipt(A), marker(B, A), receipt(B)])).run(
+        WH.Action('codex', 16, args={'repo': TS}))
+    assert CR.round_count(16, TS, s) == 2

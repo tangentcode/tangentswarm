@@ -1039,7 +1039,8 @@ before this change are in no agent's totals. The time to Auto Review starts at t
 Each head that got a Codex review is a round (tangentswarm #273). When a worker posts its own
 `@codex review`, the swarm logs no round at the ask. So when the Codex result of a head comes in
 and no round row names that head, `codexrounds.result` logs the round first, with the actor
-`unlogged ask`. These rounds also count toward the round limit. A `codex-result` row names its
+`unlogged ask`. These rounds also count toward the round limit. A clean result carried from
+another head with the same patch (#162) is not a Codex review, so it logs no round. A `codex-result` row names its
 repo, so a methodology PR and a tangentswarm PR with the same number do not mix.
 
 ```sh

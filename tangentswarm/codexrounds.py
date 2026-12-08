@@ -457,23 +457,27 @@ def round_logged(n, head, repo=REPO, store=None):
     return False
 
 
-def result(n, head, status, detail='', store=None, now=None, repo=REPO):
+def result(n, head, status, detail='', store=None, now=None, repo=REPO, reviewed=True):
     """Log Codex's answer for a head of PR n in repo (clean or findings, with the detail).
     tangentswarm #273: a head that got a Codex review is a round even when no round row was
     logged for it (a worker posted its own "@codex review" before the swarm's ask, so ask()
     saw it on GitHub and logged none). Then a round row is logged first, under the ask lock,
     so ask() and a duplicate result event do not log a second round for the head. The result
-    row names its repo."""
+    row names its repo. reviewed=False: Codex did not review head itself (a clean result
+    carried from a head with the same patch, tangentswarm #162): no round is logged, so a carry
+    never counts toward the round limit and codexcarry.last_head() keeps the reviewed head
+    (Codex on PR #380)."""
     store = store or _store()
     try:
         with _lock():
-            if head and not round_logged(n, head, repo, store):
+            if head and reviewed and not round_logged(n, head, repo, store):
                 log_round(n, head, UNLOGGED, store=store, now=now, repo=repo)
     except Exception:
         pass
     try:
         store.add_event('codex', RESULT, action=status, pr=int(n), repo=repo, notes=[detail or status],
-                        detail={'head': head, 'status': status, 'detail': detail}, now=now)
+                        detail={'head': head, 'status': status, 'detail': detail, 'reviewed': bool(reviewed)},
+                        now=now)
     except Exception:
         pass
 
