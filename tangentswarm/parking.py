@@ -730,7 +730,8 @@ def p6_slot(rec, lock_wait=WAKE_LOCK_WAIT, cap_fn=None):
         yield None
         return
     with p6cap.slot(timeout=lock_wait) as got:
-        yield (cap_fn or p6cap.full)() if got else "another worker start holds the Project 6 cap lock"
+        # tangentswarm #317: cap_fn only adds a hold; the gate (cap, memory, load) always runs
+        yield ((cap_fn and cap_fn()) or p6cap.full()) if got else "another worker start holds the Project 6 cap lock"
 
 
 def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=WAKE_LOCK_WAIT, admit_fn=None,
