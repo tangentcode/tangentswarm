@@ -3,12 +3,15 @@
 Each window in the swarm session (default `agents`) gets one class, from tmux state only:
 
   working   Claude runs and is busy ("esc to interrupt" shows under its input box)
+  blocked   Claude runs but sits on a screen that needs attention: its /exit menu
+            ('Background work is running', tangentswarm #366), a login, trust or update
+            screen (agents.blocking_screen). It is not idle: nothing reaches it.
   idle      Claude runs but does no work
   shell     no Claude, only a shell prompt
   program   no Claude, another program runs in the foreground (shown with its name)
 
 A row shows the class, the window, the ticket/PR from the window name and the last activity
-line. The default view lists every window with a Claude, working or idle (#119); `a` toggles
+line. The default view lists every window with a Claude, working, blocked or idle (#119); `a` toggles
 all windows, shells and programs included. An idle row says why it is idle: how long it has
 been idle (the Claude session record), its PR, draft state and board column (the board
 snapshot file, never fetched here) and what it last said. There should be no idle Claudes. Up/down (or
@@ -34,7 +37,7 @@ BUSY_RE = re.compile(r'esc to interrupt|ctrl\+c to interrupt', re.I)
 SPINNER_RE = re.compile(r'^[^\w\s●⎿]\s+\S.*…')   # '✻ Thinking… (12s · esc to interrupt)'
 TICKET_RE = re.compile(r'^([A-Za-z]+)-(\d+)(?:-(.*))?$')
 ESC_RE = re.compile(r'\x1b(?:\[[0-9;:?]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|.)', re.S)
-CLASSES = ('working', 'idle', 'shell', 'program')
+CLASSES = ('working', 'blocked', 'idle', 'shell', 'program')
 ZOOM_HISTORY = 200
 
 
@@ -59,7 +62,7 @@ def is_claude(command, screen):
     some installs show) and the screen has Claude's input box."""
     if command in CLAUDE_COMMANDS:
         return True
-    return command == 'node' and claude_box(screen.split('\n')) is not None
+    return command == 'node' and (claude_box(screen.split('\n')) is not None or bool(blocked(screen)))
 
 
 def is_busy(screen):
@@ -74,10 +77,18 @@ def is_busy(screen):
     return any(BUSY_RE.search(line) for line in area)
 
 
+def blocked(screen):
+    """The blocking screen a Claude sits on ({'kind', 'hint', ...}), or None."""
+    from . import agents
+    return agents.blocking_screen(screen, 'claude')
+
+
 def classify(command, screen):
     """The class of one pane from its foreground command and its screen text."""
     if is_claude(command, screen):
-        return 'working' if is_busy(screen) else 'idle'
+        if is_busy(screen):
+            return 'working'
+        return 'blocked' if blocked(screen) else 'idle'
     if command in SHELLS:
         return 'shell'
     return 'program'
@@ -90,6 +101,9 @@ def last_activity(screen, cls):
     """One line that says what the pane does. For Claude: the first line of its last
     transcript entry (a message or a tool call, marked ●) above the input box. For a shell:
     the last line that is not the prompt. For a program: the last non-empty line."""
+    if cls == 'blocked':
+        b = blocked(screen)
+        return f"{b['kind']}: {b['hint']}" if b else ''
     lines = [line.strip() for line in screen.rstrip('\n').split('\n')]
     if cls in ('working', 'idle'):
         box = claude_box(lines)
@@ -134,14 +148,14 @@ class Window:
         return ticket(self.name)
 
 
-RANK = {'working': 0, 'idle': 1, 'program': 2, 'shell': 3}
+RANK = {'working': 0, 'blocked': 1, 'idle': 2, 'program': 3, 'shell': 4}
 
 
 def window_rows(panes, screens):
     """One Window per tmux window. `panes` are tmux.list_panes() dicts; `screens` maps a
     pane id to its plain screen text. A window with several panes reports its busiest
-    pane: working Claude, then idle Claude, then a program, then a shell; ties go to the
-    active pane, then the lowest pane index."""
+    pane: working Claude, then blocked Claude, then idle Claude, then a program, then a shell;
+    ties go to the active pane, then the lowest pane index."""
     by_window = {}
     for p in panes:
         if p.get('dead'):
@@ -240,8 +254,8 @@ def read_zoom(pane, history=ZOOM_HISTORY):
 
 # -- view state (no curses) -------------------------------------------------------------------
 
-LABEL = {'working': 'WORKING', 'idle': 'IDLE', 'shell': 'shell', 'program': 'program'}
-CLAUDE_CLASSES = ('working', 'idle')
+LABEL = {'working': 'WORKING', 'blocked': 'BLOCKED', 'idle': 'IDLE', 'shell': 'shell', 'program': 'program'}
+CLAUDE_CLASSES = ('working', 'blocked', 'idle')
 CARD_NAMES = {'Pending': 'Staging'}   # board.STAGING keeps the internal key "Pending"
 
 
@@ -312,7 +326,7 @@ class View:
     error: str = ''
 
     def visible(self):
-        """The rows of the current view: the windows with a Claude (working or idle), or all
+        """The rows of the current view: the windows with a Claude (working, blocked or idle), or all
         windows with show_all. A window with only a shell or a program is not an agent."""
         return [w for w in self.windows if self.show_all or w.cls in CLAUDE_CLASSES]
 
@@ -366,7 +380,8 @@ class View:
     def header(self):
         n = self.counts()
         mode = 'all windows' if self.show_all else 'Claude windows'
-        return (f"swarm tmux: {self.session} - {n['working']} working, {n['idle']} idle, "
+        stuck = f"{n['blocked']} BLOCKED, " if n['blocked'] else ''   # tangentswarm #366
+        return (f"swarm tmux: {self.session} - {n['working']} working, {stuck}{n['idle']} idle, "
                 f"{n['shell']} shell, {n['program']} program - {mode}")
 
     def table(self, width):

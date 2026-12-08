@@ -49,6 +49,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import exitmenu
+
 HOME = Path.home()
 STATE_DIR = HOME / '.local' / 'state' / 'swarm-flow'
 RECORD = Path(os.environ.get('SWARM_PARKED_RECORD', str(STATE_DIR / 'parked.tsv')))
@@ -612,6 +614,14 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
         if stop:
             return False, f"{pane}: not parked: {stop}"
         raw = ops.raw(pane)
+        if exitmenu.on_menu(ops.plain(raw)):  # tangentswarm #366: Claude's /exit menu
+            done, why_not = _menu_park(ops, pane, pid, raw, repo, pr, why, path, lock, keep, settle)
+            if done is not None:
+                return done
+            if ops.now() >= end:
+                return False, f"{pane}: not parked: {why_not}"
+            ops.sleep(POLL)
+            continue
         why_not = busy(ops, pane, pid, raw)
         if why_not is None and settle:
             ops.sleep(settle)
@@ -631,19 +641,89 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
         ops.sleep(POLL)
 
 
-def _exit(ops, pane, pid, repo, pr, why, path, lock=None, keep=None):
+def menu_problem(ops, pane, pid, raw=None, table=None):
+    """tangentswarm #366: why the /exit menu of pane must not be answered now, or None: the
+    screen is not the menu any more, the menu has no 'Exit and stop tasks' line, or Claude
+    still runs work that is not a watcher (exitmenu.problem)."""
+    raw = ops.raw(pane) if raw is None else raw
+    if not exitmenu.on_menu(ops.plain(raw)):
+        return "it left Claude's /exit menu"
+    if not exitmenu.keys(ops.plain(raw)):
+        return f"no '{exitmenu.EXIT_OPTION}' line on Claude's /exit menu"
+    why = exitmenu.problem(ops.procs() if table is None else table, pid)
+    return f"on Claude's /exit menu: {why}" if why else None
+
+
+def _menu_park(ops, pane, pid, raw, repo, pr, why, path, lock, keep, settle):
+    """(result or None, why not) for a Claude on the /exit menu: it must still be on the menu
+    with only watchers after settle s (the menu text may count time, so the screen need not
+    stay the same), then _exit answers the menu instead of typing /exit."""
+    why_not = menu_problem(ops, pane, pid, raw)
+    if why_not is None and settle:
+        ops.sleep(settle)
+        why_not = menu_problem(ops, pane, pid)
+    if why_not is not None:
+        return None, why_not
+    stop = keep() if keep else None
+    if stop:
+        return (False, f"{pane}: not parked: {stop}"), stop
+    done = _exit(ops, pane, pid, repo, pr, why, path, lock, keep, menu=True)
+    return done, 'a relay or a wake holds the pane, or it left the /exit menu'
+
+
+def _exit(ops, pane, pid, repo, pr, why, path, lock=None, keep=None, menu=False):
     """Record, /exit, a bash back, the resume hint printed; under the pane lock (hold) and the
     window's resume lock. None: the lock is busy or the Claude became busy (park waits on)."""
     with hold(pane, timeout=0) as mine:
-        if not mine or busy(ops, pane, pid):
+        if not mine or (menu_problem(ops, pane, pid) if menu else busy(ops, pane, pid)):
             return None
         stop = keep() if keep else None
         if stop:
             return False, f"{pane}: not parked: {stop}"
-        return _exit_locked(ops, pane, pid, repo, pr, why, path, lock)
+        return _exit_locked(ops, pane, pid, repo, pr, why, path, lock, menu)
 
 
-def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None):
+def _send_exit(ops, pane, pid, menu):
+    """Type /exit, or (menu) answer Claude's /exit menu with 'Exit and stop tasks'. The menu is
+    read again right before each key (tangentswarm #366). Returns a note: '' when sent; a note
+    that starts with 'menu not answered' only when no key was sent. Once a key was sent, the
+    caller judges the outcome by the Claude process alone (Codex on PR #393: the digit may
+    already have ended Claude, or the menu may close while Claude shuts down)."""
+    if not menu:
+        try:
+            ops.tell(pane, '/exit')
+        except Exception as e:  # the input box can vanish as Claude exits: judge by the process
+            return str(e).splitlines()[0][:120] if str(e) else type(e).__name__
+        return ''
+    key, why = _menu_key(ops, pane, pid)
+    if why:
+        return f"menu not answered: {why}"
+    if key != 'Enter':  # a digit may only move the menu cursor: confirm once it is on the line
+        ops.sleep(1)
+        if ops.alive(pid):
+            key, why = _menu_key(ops, pane, pid, only='Enter')
+            if why:  # Codex on PR #393: no Enter now, but the digit was sent: judge by the process
+                return f"(no confirming Enter: {why})"
+    return ''
+
+
+def _menu_key(ops, pane, pid, only=None):
+    """Send one menu key, after the full check (menu_problem: the screen and the process table,
+    read now). Every key that answers the menu goes through here (Codex on PR #393: the
+    confirming Enter once skipped the process check). only: send only this key, else none.
+    Returns (key sent or None, why not or None)."""
+    raw = ops.raw(pane)
+    why = menu_problem(ops, pane, pid, raw)
+    if why:
+        return None, why
+    key = exitmenu.keys(ops.plain(raw))
+    if only and key != only:
+        return None, None
+    ops.tmux('send-keys', '-t', pane, key)
+    return key, None
+
+
+def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None, menu=False):
     window = ops.show(pane, '#{window_name}')
     with (lock or _resume_lock)(window) as got:
         if not got:
@@ -660,19 +740,20 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None):
         top = str(pid) == ops.show(pane, '#{pane_pid}')
         if top:  # the pane would close with Claude: keep it, a bash comes back below
             ops.tmux('set-option', '-p', '-t', pane, 'remain-on-exit', 'on')
+        if menu:
+            rec['note'] = f"{why}; answered Claude's /exit menu ({exitmenu.EXIT_OPTION})".strip('; ')
         append('park', path=path, **rec)  # first: the resume needs it even if the /exit fails
-        try:
-            ops.tell(pane, '/exit')
-        except Exception as e:  # the input box can vanish as Claude exits: judge by the process
-            note = str(e).splitlines()[0][:120] if str(e) else type(e).__name__
-        else:
-            note = ''
+        note = _send_exit(ops, pane, pid, menu)
+        if note.startswith('menu not answered'):  # no key was sent: Claude runs on as it was
+            append('live', path=path, **_carry(rec, note=note))
+            return False, f"{pane}: not parked: {note}"
         end = ops.now() + EXIT_WAIT
         while ops.alive(pid) and ops.now() < end:
             ops.sleep(1)
         if ops.alive(pid):
-            append('live', path=path, **_carry(rec, note=f'/exit did not end it {note}'.strip()))
-            return False, f"{pane}: sent /exit, but Claude pid {pid} still runs after {EXIT_WAIT:.0f}s"
+            what = f"answered the /exit menu ({exitmenu.EXIT_OPTION})" if menu else 'sent /exit'
+            append('live', path=path, **_carry(rec, note=f'{what} did not end it {note}'.strip()))
+            return False, f"{pane}: {what}, but Claude pid {pid} still runs after {EXIT_WAIT:.0f}s {note}".rstrip()
         if ops.show(pane, '#{pane_dead}') == '1':
             ops.tmux('respawn-pane', '-t', pane, '-c', root, 'bash -l')  # no -k: nothing is killed
         for _ in range(10):
@@ -683,7 +764,7 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None):
         if ops.show(pane, '#{pane_current_command}') in SHELLS:
             shown = show_hint(ops, pane, root, sid)
     _event('park', pr=int(pr) if str(pr).isdigit() else None, repo=repo or None, actor=window,
-           notes=[f"session {sid}; {why}".strip('; ')])
+           notes=[f"session {sid}; {rec['note']}".strip('; ')])
     from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
     p6merge.request_pull(f"{window} parked")
     return True, (f"{pane} ({window}) parked: session {sid} recorded; "
@@ -959,15 +1040,42 @@ def _tree_ticks(table, pid):
 
 
 def idle_pass(ops=None, dry=False, min_idle=MIN_IDLE, out=print, state_path=None, now=None, park_fn=None,
-              sample=SAMPLE, hz=None, excludes=None):
+              sample=SAMPLE, hz=None, excludes=None, alert=None):
     """The backup: park every Claude in the agents session that is idle by all of these: no
     child process other than MCP servers, CPU near zero (over a short sample, and since the
     last pass), the pane text unchanged for min_idle s, an empty input box, no dialog or
-    spinner. Returns the parked panes."""
+    spinner. A Claude on the /exit menu (tangentswarm #366) is parked once the menu stayed
+    exitmenu.MENU_WAIT s and it runs only watchers; one on it for exitmenu.ALERT_AFTER s or
+    more is told to the board owner (alert: stall.send's form), once per spell. Returns the
+    parked panes. One pass at a time (the state file's lock)."""
+    state_path = state_path or IDLE_STATE
+    with _locked(state_path):
+        return _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, excludes, alert)
+
+
+def _menu_alert(ops, p, pid, since, why, now, alert):
+    """Tell the board owner that pane p sits on the /exit menu. True when it was delivered."""
+    from . import sanity
+    cwd = ops.cwd_of(pid)
+    root = sanity.worktree_root(cwd) if cwd else None
+    repo, branch = sanity.git_info(root) if root else (None, None)
+    where = ' '.join(x for x in (repo or '', branch or root or cwd or '') if x)
+    text = exitmenu.alert_text(p['pane'], p['window'], where, int(now - since) // 60, why)
+    if alert is None:
+        from . import stall
+        alert = stall.send
+    try:
+        ok, note = alert(text, f"exit-menu:{p['pane']}:{pid}@{int(since)}", pr=None, now=now, kind='exit-menu')
+    except Exception as e:
+        ok, note = False, f"{type(e).__name__}: {str(e)[:160]}"
+    _event('exit-menu', actor=p['window'], notes=[text[:600]], action='alerted' if ok else 'alert-failed')
+    return bool(ok), note
+
+
+def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, excludes, alert):
     ops = ops or Ops()
     now = time.time() if now is None else now
     hz = hz or os.sysconf('SC_CLK_TCK')
-    state_path = state_path or IDLE_STATE
     try:
         state = json.loads(state_path.read_text())
     except (OSError, ValueError):
@@ -992,7 +1100,7 @@ def idle_pass(ops=None, dry=False, min_idle=MIN_IDLE, out=print, state_path=None
     if cands and sample:
         ops.sleep(sample)
     table2 = ops.procs()
-    new_state, todo = {}, []
+    new_state, todo, menus = {}, [], []
     for p, pid in cands:
         pane, win = p['pane'], p['window']
         if pid not in table2:
@@ -1006,6 +1114,24 @@ def idle_pass(ops=None, dry=False, min_idle=MIN_IDLE, out=print, state_path=None
         else:  # first sight: an old window_activity proves the screen was quiet that long
             since = min(now, p['activity']) if prev.get('pid') != pid and p['activity'] else now
         new_state[pane] = dict(hash=h, since=since, pid=pid, ticks=ticks, ts=now)
+        if exitmenu.on_menu(ops.plain(raw)):  # tangentswarm #366: Claude's /exit menu
+            # the spell: from the first pass that saw this Claude on the menu (the menu text may
+            # count time, so the screen hash is not used); one alert per spell
+            if prev.get('pid') == pid and prev.get('menu_since'):
+                since = prev['menu_since']
+                if prev.get('told'):
+                    new_state[pane]['told'] = True
+            new_state[pane]['menu_since'] = since
+            why = menu_problem(ops, pane, pid, raw, table2)
+            if not why and now - since < exitmenu.MENU_WAIT:
+                why = f"on Claude's /exit menu for {(now - since) / 60:.1f} min (answered after " \
+                      f"{exitmenu.MENU_WAIT / 60:.0f})"
+            menus.append((p, pid, since))
+            if why:
+                out(f"keep {pane} {win}: {why}")
+                continue
+            todo.append((pane, win))
+            continue
         pct = 100.0 * (ticks - before[pid]) / hz / max(sample, 0.1)
         since_pct = (100.0 * (ticks - prev['ticks']) / hz / (now - prev['ts'])
                      if prev.get('pid') == pid and now - prev.get('ts', now) >= 60 else None)
@@ -1018,18 +1144,46 @@ def idle_pass(ops=None, dry=False, min_idle=MIN_IDLE, out=print, state_path=None
             out(f"keep {pane} {win}: {why}")
             continue
         todo.append((pane, win))
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(new_state, sort_keys=True))
-    done = []
+    _write_state(state_path, new_state)
+    done, notes = [], {}
+    menu_panes = {p['pane'] for p, _, _ in menus}
     for pane, win in todo:
         if dry:
             out(f"would park {pane} {win}")
             continue
-        ok, note = (park_fn or park)(pane, why=f'idle {min_idle // 60} min or more (backup pass)', ops=ops)
+        why = ("on Claude's /exit menu with only watchers running (backup pass)" if pane in menu_panes
+               else f'idle {min_idle // 60} min or more (backup pass)')
+        ok, note = (park_fn or park)(pane, why=why, ops=ops)
         out(note)
+        notes[pane] = note
         if ok:
             done.append(pane)
+    told = False
+    for p, pid, since in menus:
+        pane = p['pane']
+        if pane in done or new_state[pane].get('told') or now - since < exitmenu.ALERT_AFTER:
+            continue
+        if not exitmenu.on_menu(ops.plain(ops.raw(pane))):  # read again: it may have left the menu
+            continue
+        why = notes.get(pane) or menu_problem(ops, pane, pid) or 'it was not answered yet'
+        if dry:
+            out(f"would tell the board owner: {pane} {p['window']} on the /exit menu ({why})")
+            continue
+        ok, note = _menu_alert(ops, p, pid, since, why, now, alert)
+        out(f"exit menu {pane} {p['window']}: " + ('owner told' if ok else f'owner alert failed ({note})'))
+        if ok:  # recorded only once delivered: a failed alert is tried again on the next pass
+            new_state[pane]['told'] = True
+            told = True
+    if told:
+        _write_state(state_path, new_state)
     return done
+
+
+def _write_state(path, d):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f'.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(d, sort_keys=True))
+    os.replace(tmp, path)
 
 
 # -- the CLI ---------------------------------------------------------------------------------

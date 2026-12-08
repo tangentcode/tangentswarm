@@ -548,6 +548,20 @@ def not_closed(n, why):
     return f"#{n}: the Claude was not closed: {why}"
 
 
+def close_menu(c, screen, park_fn=None):
+    """tangentswarm #366: a Claude that sits on its /exit menu ('Background work is running') is
+    closed by the park step (parking.park): it answers 'Exit and stop tasks' only when the
+    Claude runs nothing but watchers, and records the session for swarm-resume. Returns False
+    when screen is not the menu, None when it was closed, else why not."""
+    from . import exitmenu
+    if not exitmenu.on_menu(screen):
+        return False
+    if park_fn is None:
+        from .parking import park as park_fn
+    ok, note = park_fn(c['pane'], pr=str(c.get('pr') or ''), why="the close found Claude on its /exit menu")
+    return None if ok else note
+
+
 def exit_idle(c, out, wait=30.0, sleep=time.sleep):
     """/exit the Claude in pane c['pane'] when it is idle at an empty prompt, whatever its
     worktree (needs-input may leave work uncommitted; claude --resume brings it back).
@@ -559,6 +573,9 @@ def exit_idle(c, out, wait=30.0, sleep=time.sleep):
     if agent != 'claude' or not apid:
         return f"pane {c['pane']} is not running Claude in the foreground ({agent or 'none'})"
     screen, blank = host.screen(c['pane'])
+    menu = close_menu(c, screen)
+    if menu is not False:
+        return menu
     if 'esc to interrupt' in screen:
         return "busy (shows 'esc to interrupt')"
     if not blank:

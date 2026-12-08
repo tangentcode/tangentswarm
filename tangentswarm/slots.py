@@ -546,11 +546,15 @@ def _park(c, out):
         if not p:
             return f"pane {c['pane']} is not in the {sp.SESSION} tmux session"
         c['window'] = p['window']
-        from .agent_report import still_running
+        from .agent_report import close_menu, still_running
         try:  # tangentswarm #307: park_one's /exit would stop on Claude's exit menu
-            bg = still_running(host.screen(c['pane'])[0])
+            screen = host.screen(c['pane'])[0]
         except Exception as e:
             return f"pane {c['pane']}: screen not read ({e}); not parked"
+        menu = close_menu(c, screen)  # tangentswarm #366: it already sits on that menu
+        if menu is not False:
+            return menu
+        bg = still_running(screen)
         if bg:
             return bg
         try:
