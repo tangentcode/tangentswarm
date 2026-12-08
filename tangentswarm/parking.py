@@ -361,21 +361,137 @@ def _pending_rw(path, fn):
     return out
 
 
-def hold_wake(repo, n, branch, text=None, why='', path=None, now=None):
+def hold_wake(repo, n, branch, text=None, why='', path=None, now=None, not_ready=False):
     """Keep the wake of PR n (Codex on PR #262: a board-triggered or relayed wake that capacity
     held was consumed once and lost). text: a relay to send once it resumes (the last
-    PENDING_TEXTS are kept, in order)."""
+    PENDING_TEXTS are kept, in order). tangentswarm #335: a text that is kept already is not
+    kept twice (a duplicate Codex event). not_ready: the relay failed because the worker's
+    prompt was not empty; the not-ready spell starts now, if none runs (retry_held tells the
+    coordinator when it lasts). Returns True when the text was added, False when it was kept
+    already (or no text was given)."""
+    t = time.time() if now is None else now
+
     def add(d):
         k = _key(repo, n)
-        rec = d.get(k) or dict(repo=repo, pr=int(str(n).lstrip('#')), branch=branch, texts=[],
-                               at=time.time() if now is None else now)
+        rec = d.get(k) or dict(repo=repo, pr=int(str(n).lstrip('#')), branch=branch, texts=[], at=t)
         rec['branch'] = branch or rec.get('branch') or ''
         rec['why'] = str(why)[:200]
-        if text:  # each relay has an id: a retry acknowledges only the ones it sent
+        if not_ready:
+            rec.setdefault('not_ready_since', t)
+        added = bool(text) and not any(x.get('text') == text for x in rec.get('texts') or [])
+        if added:  # each relay has an id: a retry acknowledges only the ones it sent
             rec['texts'] = (rec.get('texts') or [])[-(PENDING_TEXTS - 1):] + [
                 dict(id=f"{time.time_ns()}-{os.getpid()}-{threading.get_ident()}", text=text)]
         d[k] = rec
-    _pending_rw(path, add)
+        return added
+    return _pending_rw(path, add)
+
+
+def is_kept(repo, n, text, path=None):
+    """True when the relay text of PR n is kept already (tangentswarm #335)."""
+    rec = pending(path).get(_key(repo, n)) or {}
+    return any(x.get('text') == text for x in rec.get('texts') or [])
+
+
+# -- tangentswarm #335: a relay to a worker whose prompt is not empty ------------------------------
+
+def not_ready(note):
+    """True when a relay or an /exit failed only because the worker's prompt was not empty, or
+    its Claude shows a dialog (the AgentNotReady family; slots.clear_and_retry's stuck line)."""
+    from . import slots, stuck
+    s = str(note or '')
+    return stuck.not_ready(s) or slots.input_not_empty(s) or 'input box is not empty' in s
+
+
+def blocked(note):
+    """True when the note names a blocking screen (agents.AgentBlocked, the /exit menu, park's
+    busy check): no user is typing there, so the coordinator is told at once."""
+    from . import stuck
+    s = str(note or '')
+    return any(w in s for w in ('AgentBlocked', 'agent is on the ', stuck.EXIT_MENU, 'a blocking screen'))
+
+
+def pr_head(repo, n):
+    """The full head sha of PR repo#n through REST (one try), or None."""
+    from . import ghretry
+
+    def sh(argv):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=True).stdout
+    try:
+        _, head = ghretry.pr_head(sh, repo, int(n))
+    except Exception:
+        return None
+    return head if head and len(head) == 40 else None
+
+
+def tell_coordinator(repo, n, key, reason, head_fn=None, tell=None):
+    """(ok, note): one MethBot exception for PR repo#n (p6launch.tell_kept: kept on disk until
+    the POST goes through, once per repo, PR, head and key). ok is True once it is sent or kept
+    for the retry; False when no head sha could be read (the caller tries again)."""
+    from . import alerts
+    if alerts.owner_bot(repo) is None:  # no coordinator bot on this board: nothing to keep
+        return True, f"{repo or 'no repo'} has no board owner bot: nobody is told"
+    head = (head_fn or pr_head)(repo, n)
+    if not head:
+        return False, f"no head sha for {repo}#{n}: the coordinator is told on a later pass"
+    from . import p6launch
+    sent = p6launch.tell_kept({'repo': repo, 'pr': int(n), 'head': head, 'key': key, 'reason': reason}, tell=tell)
+    return True, ('MethBot was told' if p6launch._delivered(sent) else f"kept for MethBot ({sent})")
+
+
+def _spell(key, t, path=None, end=False):
+    """The not-ready spell of held wake key: start it at t if none runs, or end it (end=True).
+    Returns (since, told) of the spell, or (None, None)."""
+    def run(d):
+        rec = d.get(key)
+        if rec is None:
+            return None, None
+        if end:
+            rec.pop('not_ready_since', None)
+            rec.pop('not_ready_told', None)
+            return None, None
+        rec.setdefault('not_ready_since', t)
+        return rec['not_ready_since'], rec.get('not_ready_told')
+    return _pending_rw(path, run)
+
+
+def _mark_told(key, since, path=None):
+    def run(d):
+        rec = d.get(key)
+        if rec is not None and rec.get('not_ready_since') == since:
+            rec['not_ready_told'] = since
+    _pending_rw(path, run)
+
+
+def check_not_ready(key, rec, note, now=None, path=None, coord=None, out=print):
+    """A kept relay of held wake key failed again (note). A not-ready failure keeps or starts
+    the spell; any other failure ends it. The coordinator (MethBot) is told once per spell when
+    the spell lasts stuck.STUCK_AFTER s, or at once for a blocking screen. Returns the note
+    of the tell, or None when nobody was told."""
+    from . import stuck
+    t = time.time() if now is None else now
+    if not not_ready(note):
+        _spell(key, t, path, end=True)
+        return None
+    since, told = _spell(key, t, path)
+    if since is None or told == since:
+        return None
+    age = t - float(since)
+    if blocked(note):
+        why = 'its Claude shows a blocking screen'
+    elif age >= stuck.STUCK_AFTER:
+        why = f"its prompt was not empty for {int(age) // 60} minutes"
+    else:
+        return None
+    reason = (f"A Codex relay to the worker of {rec['repo']}#{rec['pr']} (branch {rec.get('branch') or '?'}) "
+              f"is not delivered: {why} ({str(note)[:300]}). The relay is kept and sent when its prompt is "
+              f"empty. Please look at the worker's pane.")
+    ok, said = (coord or tell_coordinator)(rec['repo'], rec['pr'], f"relay-not-ready@{int(float(since))}", reason)
+    if ok:
+        _mark_told(key, since, path)
+    _event('relay-not-ready', pr=int(rec['pr']), repo=rec['repo'], notes=[reason[:600], said[:200]])
+    out(f"held wake {key}: {why}: {said}")
+    return said
 
 
 def pending(path=None):
@@ -407,11 +523,14 @@ def ack(key, ids=(), path=None, only_if_empty=False):
     return _pending_rw(path, take)
 
 
-def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=None):
+def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=None, now=None,
+               coord=None):
     """Run the held wakes, oldest first (swarm-promoted, every RETRY_EVERY s). A wake that is
     still held ends the pass (no capacity). After a resume, the kept relays are sent. A wake
     whose card left In Progress again (intent 'park') with no relay kept is dropped, and so is
-    one with nothing parked and no live worker. Returns (done, left)."""
+    one with nothing parked and no live worker. tangentswarm #335: a relay that fails because
+    the worker's prompt is not empty is kept, and the coordinator is told once when that lasts
+    (check_not_ready; coord: its tell, for tests). Returns (done, left)."""
     from . import slots
     tell_fn = tell_fn or (lambda repo, n, branch, text: slots.tell_p6(repo, n, branch, text))
     done = []
@@ -437,8 +556,11 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
                 break
             sent.append(t['id'])
             ack(key, [t['id']], path)  # at once: a crash after this never sends it again
+        if sent:  # tangentswarm #335: a relay went in, so a not-ready spell ended
+            _spell(key, 0, path, end=True)
         if len(sent) < len(texts):
             out(f"held wake {key}: {len(sent)} of {len(texts)} relay(s) sent; the rest kept ({note})")
+            check_not_ready(key, rec, note, now=now, path=path, coord=coord, out=out)
             continue
         if not ack(key, sent, path):  # relays kept while this pass ran wait for the next pass
             out(f"held wake {key}: {len(sent)} relay(s) sent; newer ones kept for the next pass")
@@ -683,6 +805,14 @@ def _exit(ops, pane, pid, repo, pr, why, path, lock=None, keep=None, menu=False)
         return _exit_locked(ops, pane, pid, repo, pr, why, path, lock, menu)
 
 
+def exit_refused(note):
+    """tangentswarm #335: True when the /exit send was refused before it typed anything: the
+    prompt never became empty (AgentNotReady) or a blocking screen shows (AgentBlocked). A
+    SubmitError after /exit was typed is not a refusal: the process tells the outcome."""
+    s = str(note or '')
+    return 'never reached an empty prompt' in s or 'agent is on the ' in s
+
+
 def _send_exit(ops, pane, pid, menu):
     """Type /exit, or (menu) answer Claude's /exit menu with 'Exit and stop tasks'. The menu is
     read again right before each key (tangentswarm #366). Returns a note: '' when sent; a note
@@ -747,12 +877,17 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None, menu=False):
         if note.startswith('menu not answered'):  # no key was sent: Claude runs on as it was
             append('live', path=path, **_carry(rec, note=note))
             return False, f"{pane}: not parked: {note}"
+        # tangentswarm #335: the prompt was not empty (or a blocking screen), so /exit never went in
+        refused = not menu and exit_refused(note)
         end = ops.now() + EXIT_WAIT
         while ops.alive(pid) and ops.now() < end:
             ops.sleep(1)
         if ops.alive(pid):
             what = f"answered the /exit menu ({exitmenu.EXIT_OPTION})" if menu else 'sent /exit'
             append('live', path=path, **_carry(rec, note=f'{what} did not end it {note}'.strip()))
+            if refused:
+                return False, (f"{pane}: not parked: /exit was not sent: its prompt is not empty ({note}); "
+                               f"Claude pid {pid} still runs")
             return False, f"{pane}: {what}, but Claude pid {pid} still runs after {EXIT_WAIT:.0f}s {note}".rstrip()
         if ops.show(pane, '#{pane_dead}') == '1':
             ops.tmux('respawn-pane', '-t', pane, '-c', root, 'bash -l')  # no -k: nothing is killed
@@ -956,9 +1091,11 @@ def clear_typed_on(host, pane, line=None):
 
 # -- the spool op 'park' (swarm-webhook queues it; swarm-promoted runs it) --------------------
 
-def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent_path=None):
+def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent_path=None, tell=None):
     """{op: 'park', mode: 'park'|'wake', repo, pr, branch}: park the PR's Claude, or resume it.
-    A park waits for idle and stops when the intent turns to 'wake' (work came back)."""
+    A park waits for idle and stops when the intent turns to 'wake' (work came back).
+    tangentswarm #335: a park that fails because the prompt is not empty (or a blocking
+    screen) is logged and told to the coordinator (tell: tell_coordinator, for tests)."""
     from . import slots
     repo, n, branch = req.get('repo') or '', req.get('pr'), req.get('branch') or ''
     if req.get('mode') == 'wake':
@@ -989,6 +1126,12 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
         return 'work came back (wake)' if intent(repo, n, intent_path) == 'wake' else None
     ok, note = (park_fn or park)(c['pane'], repo=repo, pr=n, why=req.get('why') or 'its card left In Progress',
                                  wait=PARK_WAIT, keep=keep)
+    if not ok and (not_ready(note) or blocked(note)):  # tangentswarm #335: say so, once per head
+        reason = (f"The park of the worker of {repo}#{n} failed: {note}. Its Claude still runs in "
+                  f"{c['pane']}, and Codex relays to it wait until its prompt is empty. Please look at the pane.")
+        told, said = (tell or tell_coordinator)(repo, n, 'park-not-ready', reason)
+        _event('park-failed', pr=int(n), repo=repo or None, actor=c['pane'], notes=[reason[:600], said[:200]])
+        return {'ok': True, 'note': f"{note}; {said}", 'parked': False, 'told': told}
     return {'ok': True, 'note': note, 'parked': ok}
 
 

@@ -882,16 +882,29 @@ def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=N
     return with_pane[0], None
 
 
-def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None, clear=None):
+def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None, clear=None, keep=False):
     """(ok, note): send one line to the live Claude of Project 6 PR repo#n (tangentswarm #99).
     No rework slot. tangentswarm #219: a parked worker session on the PR's branch (parking) is
     resumed first, and waits for its empty prompt; a worker with no session is not started.
-    tell(pane, text): the send (tests); else swarm_parking's Host.tell (an empty prompt first)."""
+    tell(pane, text): the send (tests); else swarm_parking's Host.tell (an empty prompt first).
+    keep (the Codex relay, tangentswarm #335): a send that fails because the worker's prompt is
+    not empty is kept as a held wake (parking.hold_wake) and sent by parking.retry_held, and a
+    relay that is kept already is not sent or kept again (a duplicate Codex event)."""
     from . import parking as parked
     try:
         text = one_line(text)
     except ValueError as e:
         return False, f"refused: {e}"
+    if keep and branch and parked.is_kept(repo, n, text):
+        return True, f"{repo}#{n}: the same relay is kept already; it is sent when the worker's prompt is empty"
+    ok, note = _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, clear)
+    if not ok and keep and branch and parked.not_ready(note):
+        parked.hold_wake(repo, n, branch, text=text, why=note, not_ready=True)
+        return True, f"{note}; the relay is kept and sent when its prompt is empty (parking.retry_held)"
+    return ok, note
+
+
+def _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, clear):
     if branch:
         parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
     c, why = p6_worker(repo, branch, claudes, recover=True)
