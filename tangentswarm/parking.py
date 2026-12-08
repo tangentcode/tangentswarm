@@ -682,6 +682,11 @@ class Ops:
         from . import registry, tmux
         return registry.shell_problem(pane, cwd, tmux.run_checked)
 
+    def second_claude(self, cwd):
+        """Why no Claude may start in worktree cwd (one runs there already), or None."""
+        from . import workerprocs
+        return workerprocs.refuse_second_claude(cwd)
+
     def type_checked(self, pane, line):
         from . import registry, tmux
         registry.type_launch_line(pane, line, tmux.run_checked)
@@ -1180,6 +1185,14 @@ def p6_slot(rec, lock_wait=WAKE_LOCK_WAIT, cap_fn=None):
         yield ((cap_fn and cap_fn()) or p6cap.full()) if got else "another worker start holds the Project 6 cap lock"
 
 
+def pane_gone(ops, pane):
+    """True only when tmux lists its panes and pane is not one of them (tangentswarm #408: for
+    a gone pane id, display-message prints empty fields with exit 0, so shell_state failed
+    with "bad window_panes ''"). An empty or failed list is not proof: False."""
+    ids = (ops.tmux('list-panes', '-a', '-F', '#{pane_id}') or '').split()
+    return bool(ids) and pane not in ids
+
+
 def wake(pane, ops=None, sp=None, host=None, path=None, legacy=None, lock_wait=WAKE_LOCK_WAIT, admit_fn=None,
          cap_fn=None):
     """Resume the parked Claude of pane and wait for its empty prompt. (ok, note): ok is True
@@ -1221,19 +1234,32 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
         with p6_slot(rec, lock_wait, cap_fn) as held:  # tangentswarm #285: the Project 6 worker cap
             if held:
                 return False, f"{pane}: held: {held}; the session stays parked"
-            clear_typed(ops, pane, rec['session'])
-            why = host.shell_problem(pane, rec['cwd'])
-            if why:
-                return False, f"{pane}: not an idle shell in {rec['cwd']} ({why})"
+            at = pane
+            if pane_gone(ops, pane):
+                # tangentswarm #408: the parked pane is gone (tmux gave empty fields for it:
+                # "bad window_panes ''"), so no idle shell can take the resume line there.
+                # Fall back to a fresh shell window in the worktree, never a second Claude in it.
+                second = ops.second_claude(rec['cwd'])
+                if second:
+                    return False, f"{pane}: the pane is gone and {second}"
+                try:
+                    at, _ = sp.shell_for(host, window, rec['cwd'], None)
+                except sp.Refused as e:
+                    return False, f"{pane}: the pane is gone; no new shell window: {e}"
+            else:
+                clear_typed(ops, pane, rec['session'])
+                why = host.shell_problem(pane, rec['cwd'])
+                if why:
+                    return False, f"{pane}: not an idle shell in {rec['cwd']} ({why})"
             argv, unit = sp.scoped_command(window, resume=False)
-            host.type_line(pane, sp.launch_line(argv + ['--resume', rec['session']]))
-            ok, why = sp.wait_ready(host, pane, unit)
+            host.type_line(at, sp.launch_line(argv + ['--resume', rec['session']]))
+            ok, why = sp.wait_ready(host, at, unit)
             if not ok:
-                return False, f"{pane}: resume failed: {why}"
-        append('live', path=path, **_carry(rec, pane=pane, window=window, note='resumed'))
+                return False, f"{at}: resume failed: {why}"
+        append('live', path=path, **_carry(rec, pane=at, window=window, note='resumed'))
     _event('resume', pr=int(rec['pr']) if rec.get('pr', '').isdigit() else None, repo=rec.get('repo') or None,
            actor=window, notes=[f"session {rec['session']}"])
-    return True, f"{pane}: resumed session {rec['session']} in {window}"
+    return True, f"{pane}: resumed session {rec['session']} in {window}" + (f" (new pane {at})" if at != pane else '')
 
 
 def wake_if_parked(target, ops=None, wake_fn=None):
