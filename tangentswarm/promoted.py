@@ -835,7 +835,7 @@ class Promoter:
         reread = reread or (lambda: read_columns(self.g['gql']))
         gated = gate_times(self.log_text())
         moved, done = [], {}  # done: {n: the Staging card moved in this pass}
-        routes = {}  # tangentswarm #242: (repo, n, head) -> route, read once per pass
+        routes = {}  # tangentswarm #242: (repo, n, head) -> route, for the cols of this loop only
 
         def route(p):
             k = (p.get('repo') or REPO, p['number'], p.get('head'))
@@ -843,6 +843,7 @@ class Promoter:
                 routes[k] = boards.review_route(self.g['gql'], p, REPO)
             return routes[k]
         while True:
+            routes.clear()  # Codex on PR #300: a reread can change labels at the same head
             staging = [q for q in cols.get(board.STAGING, []) if q['number'] not in done]
             self.board = cols
             self.hr_count = len(cols.get(board.HUMAN_REVIEW, [])) + sum(

@@ -292,3 +292,24 @@ def test_no_code_outside_the_helper_reads_the_human_review_label():
         bad += [f'{rel}:{i}: {line.strip()}' for i, line in enumerate(text.splitlines(), 1) if READS.search(line)]
     assert bad == [], ('read the route through boards.review_route (or boards.card_route / '
                        'boards.issue_tagged), not the label itself (tangentswarm #242):\n' + '\n'.join(bad))
+
+
+def test_a_reread_in_the_fast_path_routes_from_the_new_labels(tmp_path, monkeypatch):
+    """Codex on PR #300 (class 1): #5 is tagged and conflicts with Human Review #1, so it waits;
+    #8 moves to Ready; the reread shows #1 gone and the label off #5 at the same head. #5 must
+    go to Ready, not to Human Review from a route kept from the first read."""
+    from tangentswarm import flow, promoted as P
+    from test_promoted import G, H5, H8, LOG8, detail
+    monkeypatch.setattr(flow, 'merge_commit', lambda s, a, b, m: f'{a}+{b}')
+    monkeypatch.setattr(P.Promoter, '_pair_clean', lambda self, a, b: not (a == H5 and b == 'c' * 40))
+    g = G(tmp_path, details={5: detail(5, H5), 8: detail(8, H8)})
+    g['OPT'] = {board.HUMAN_REVIEW: 'x', board.STAGING: 'y', board.READY: 'z'}
+    (tmp_path / 'hr.log').write_text(LOG8)
+    first = {board.HUMAN_REVIEW: [dict(number=1, head='c' * 40, item='I1')],
+             board.STAGING: [dict(number=5, head=H5, item='I5', labels=[HR]),
+                             dict(number=8, head=H8, item='I8', labels=[])]}
+    after = {board.HUMAN_REVIEW: [], board.READY: [dict(number=8, head=H8, item='I8', labels=[])],
+             board.STAGING: [dict(number=5, head=H5, item='I5', labels=[])]}
+    reads = iter([after, after, after])
+    assert P.Promoter(g=g).fast_path(first, reread=lambda: next(reads)) == [8, 5]
+    assert g.moves == [('I8', board.READY), ('I5', board.READY)]
