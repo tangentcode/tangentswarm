@@ -135,6 +135,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(flow, 'HELD', tmp_path / 'held.json')
     monkeypatch.setattr(flow, 'head_branch', lambda n: '')  # never a real gh pr view in a test
     monkeypatch.setattr(flow, 'PREMERGE_STATE', tmp_path / 'premerge.json')
+    from tangentswarm import movewhy  # tangentswarm #157: never the real move-reason store
+    monkeypatch.setattr(movewhy, 'PATH', tmp_path / 'move-why.json')
     labels_written = []  # tangentswarm #65: never a real minbot label write in a test
     monkeypatch.setattr(flow, 'label_write', lambda n, op, names, repo=flow.REPO: labels_written.append((n, op, list(names))))
     flow.LABELS_WRITTEN = labels_written

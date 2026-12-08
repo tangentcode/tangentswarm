@@ -27,10 +27,11 @@ HR, ST = board.OPTION[board.HUMAN_REVIEW], board.OPTION[board.STAGING]
 
 @pytest.fixture(autouse=True)
 def routed_to_hr(monkeypatch):
-    """Every Staging card here has the human-review label, and merges cleanly with each
-    Human Review PR (no git)."""
+    """Every Staging card here has the human-review label, merges cleanly with each Human
+    Review PR (no git), and GitHub says it merges cleanly with main (tangentswarm #157)."""
     monkeypatch.setattr(board, 'item_human_review', lambda item: True)
     monkeypatch.setattr(P.Promoter, '_pair_clean', lambda self, a, b: True)
+    monkeypatch.setattr(P.Promoter, 'merge_hold', lambda self, p: None)  # #157: GitHub says clean
 
 
 @pytest.fixture(autouse=True)

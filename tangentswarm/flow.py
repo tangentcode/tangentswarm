@@ -174,6 +174,24 @@ def premerge_update():
         save_premerge(recs)
 
 
+def resolved_off_branch(n, head, recs=None):
+    """tangentswarm #157 (platform #591): (preview branch, tip, [PR numbers ahead]) when the
+    pre-merged tip of PR n at `head` is its worker's resolution of a conflict with future
+    main (the record has a seed: its preview branch started as future main). That
+    resolution is on the preview branch only, never on the PR branch, so the PR head that
+    Michal merges still conflicts with the PRs ahead once they merge. Else None (no record,
+    another head, or a mechanical pre-merge: future main + the head, which needs nothing)."""
+    rec = (recs if recs is not None else load_premerge()).get(str(n)) or {}
+    if not (rec.get('seed') and rec.get('status') == 'ready' and rec.get('tip') and rec.get('head') == head):
+        return None
+    ahead = []
+    for tok in str(rec.get('base') or '').split()[1:]:  # "main #a@head #b@head ..."
+        k = tok.split('@', 1)[0].lstrip('#')
+        if k.isdigit() and int(k) != int(n) and int(k) not in ahead:
+            ahead.append(int(k))
+    return rec.get('vbranch') or '', rec['tip'], ahead
+
+
 def set_premerge(n, rec, only_if=None):
     """Put (or with rec None, drop) the record of PR n under the lock. only_if(old record)
     must be true for the change (a check against a newer writer)."""
@@ -1985,8 +2003,16 @@ class Flow:
             self.change(what)
             return
         board.move_card(self.g, p['item'], to, n=n)
-        self.g['log']('apply', n, head[:8], 'PASS', [])  # the gate pass the promote fast path reads
-        moves.log_move(n, 'Ready', name, head, note='pre-merged Ready PR: no gate re-run (#136); fill.landing (#144)')
+        off = resolved_off_branch(n, head)
+        if off:  # tangentswarm #157: the pass is for the preview tip, which the PR head lacks
+            vb, tip, ahead = off
+            after = ', '.join(f'#{k}' for k in ahead) or 'the PRs ahead'
+            self.note(f"#{n} needs main merge: its conflict with {after} is resolved on {vb} {tip[:8]} only, "
+                      f"not on the PR branch; no gate pass for {head[:8]}")
+            moves.log_move(n, 'Ready', name, head, note=f'pre-merged Ready PR: needs main merge ({vb} {tip[:8]}; #157)')
+        else:
+            self.g['log']('apply', n, head[:8], 'PASS', [])  # the gate pass the promote fast path reads
+            moves.log_move(n, 'Ready', name, head, note='pre-merged Ready PR: no gate re-run (#136); fill.landing (#144)')
         self.change(what)
         drop_pull(n)
 

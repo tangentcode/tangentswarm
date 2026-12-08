@@ -214,6 +214,7 @@ def test_the_step_moves_every_gated_staging_pr_on_by_its_label(monkeypatch, tmp_
     monkeypatch.setattr(promoted, 'say', said.append)
     monkeypatch.setattr(promoted.Promoter, 'queue', lambda self: [])
     monkeypatch.setattr(promoted.Promoter, 'hr_conflict', lambda self, p, hr: None)
+    monkeypatch.setattr(promoted.Promoter, 'merge_hold', lambda self, p: None)  # #157: GitHub says clean
     assert f.promote(f.columns()[1])
     assert f.did[0].startswith('would: Staging 3: moved on #2, #3 (left: #4 head 00000000 has no gate pass)')
     assert 'would move #2 Staging -> Human Review (gate pass at 00000000)' in said
