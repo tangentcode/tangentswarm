@@ -411,7 +411,7 @@ def test_the_default_incident_goes_to_project_6_once_per_key(monkeypatch):
 def test_the_watchdog_runs_the_check_at_startup_on_a_board_change_hourly_and_on_recheck(monkeypatch):
     from boardfake import gql
     runs = []
-    monkeypatch.setattr(sanity, 'gather', lambda g, snap, now, failed=None: runs.append(now) or [F1])
+    monkeypatch.setattr(sanity, 'gather', lambda g, snap, now, failed=None, **kw: runs.append(now) or [F1])
     monkeypatch.setattr(sanity, 'GRACE', 600)
     w = WD.Watchdog(g={'gql': gql([])}, panes=type('P', (), {'latest': {}})(), out=lambda line: None,
                     alert=lambda text, key, pr=None, st=None: True,
@@ -434,7 +434,7 @@ def test_the_watchdog_runs_the_check_at_startup_on_a_board_change_hourly_and_on_
 
 def test_a_dry_watchdog_never_writes_the_sanity_state(monkeypatch):
     from boardfake import gql
-    monkeypatch.setattr(sanity, 'gather', lambda g, snap, now, failed=None: [F1])
+    monkeypatch.setattr(sanity, 'gather', lambda g, snap, now, failed=None, **kw: [F1])
     w = WD.Watchdog(g={'gql': gql([])}, panes=type('P', (), {'latest': {}})(), out=lambda line: None, dry=True)
     w.sanity_tick({'prs': [], 'issues': []}, T0)
     assert not sanity.state_path().exists()
@@ -451,7 +451,7 @@ def test_a_failed_sanity_pass_is_tried_again_after_the_retry(monkeypatch):
     from boardfake import gql
     calls = []
 
-    def gather(g, snap, now, failed=None):
+    def gather(g, snap, now, failed=None, **kw):
         calls.append(now)
         if len(calls) == 1:
             raise RuntimeError('gh api graphql: rate limited')
@@ -594,3 +594,124 @@ def test_a_claude_on_a_vN_copy_is_the_live_worker_of_its_pr():
     assert rules(sanity.check(cards, [claude(1, '/h/ver/platform.b10', 'b10-v38', repo=TS)])) == \
         [('no-live-claude', 10)]  # another repo's folder of the same name
     assert sanity.check(cards, [], parked={('platform', 'b10')}) == []  # parked_branches gives the folder
+
+
+# -- Needs Input exits and the start hold (tangentswarm #286) ---------------------------------
+
+def test_a_pr_that_just_left_needs_input_is_no_live_claude_finding_keyed_by_repo():
+    """#286: platform #705 left Needs Input; its resume waits. tangentswarm #705 is not hidden."""
+    cards = [pr(705, board.IN_PROGRESS), pr(705, board.IN_PROGRESS, repo=TS, b=6, closes=None),
+             pr(706, board.IN_PROGRESS)]
+    found = sanity.check(cards, [], left_ni={(P, 705)})
+    assert sorted((f['repo'], f['n']) for f in found if f['rule'] == 'no-live-claude') == [(P, 706), (TS, 705)]
+
+
+def test_the_start_hold_holds_platform_prs_only():
+    """#286: the hold keeps platform Claudes from starting; Project 6 still runs, so its PRs are checked."""
+    cards = [pr(705, board.IN_PROGRESS), pr(9, board.IN_PROGRESS, repo=TS, b=6, closes=None)]
+    def nlc(found):
+        return sorted((f['repo'], f['n']) for f in found if f['rule'] == 'no-live-claude')
+    assert nlc(sanity.check(cards, [], held=True)) == [(TS, 9)]
+    assert nlc(sanity.check(cards, [])) == [(P, 705), (TS, 9)]
+
+
+def test_start_held_reads_the_hold_file_at_call_time(tmp_path, monkeypatch):
+    monkeypatch.delenv('SWARM_START_HOLD', raising=False)
+    assert not sanity.start_held()
+    hold = sanity.start_hold_path()
+    hold.parent.mkdir(parents=True)
+    hold.write_text('swarmbot hold\n')
+    assert sanity.start_held() and str(hold).startswith(os.environ['HOME'])
+    monkeypatch.setenv('SWARM_START_HOLD', str(tmp_path / 'other.hold'))
+    assert not sanity.start_held()
+
+
+def test_needs_input_seen_records_expires_and_a_dry_run_writes_nothing():
+    ni = [pr(705, board.NEEDS_INPUT), pr(705, board.NEEDS_INPUT, repo=TS, b=6, closes=None)]
+    assert sanity.needs_input_seen(ni, T0, record=False, grace=600) == {(P, 705), (TS, 705)}
+    assert not sanity.state_path().exists()                                  # a dry run writes nothing
+    assert sanity.needs_input_seen(ni[:1], T0, record=True, grace=600) == {(P, 705)}
+    moved = [pr(705, board.IN_PROGRESS)]
+    assert sanity.needs_input_seen(moved, T0 + 599, record=True, grace=600) == {(P, 705)}
+    assert sanity.needs_input_seen(moved, T0 + 600, record=True, grace=600) == set()
+    assert json.loads(sanity.state_path().read_text())['needs_input'] == {}
+
+
+def test_a_late_pass_never_moves_a_needs_input_time_back():
+    """Class 5: a pass that runs late (an older now) after a newer one keeps the newer time."""
+    ni = [pr(705, board.NEEDS_INPUT)]
+    sanity.needs_input_seen(ni, T0 + 500, record=True, grace=600)
+    sanity.needs_input_seen(ni, T0, record=True, grace=600)                  # late and repeated
+    assert json.loads(sanity.state_path().read_text())['needs_input'] == {f'{P}#705': T0 + 500}
+
+
+def test_the_report_and_the_needs_input_record_keep_each_other():
+    """Class 2: both write sanity.json under one lock; neither drops the other's key."""
+    s = Sink()
+    sanity.needs_input_seen([pr(705, board.NEEDS_INPUT)], T0, record=True)
+    s.run([F1], T0)
+    d = json.loads(sanity.state_path().read_text())
+    assert d['needs_input'] == {f'{P}#705': T0} and F1['key'] in d['open']
+    sanity.needs_input_seen([], T0 + 1, record=True)
+    assert F1['key'] in json.loads(sanity.state_path().read_text())['open']
+
+
+def ni_snap(col):
+    return {'prs': [node(705, col, draft=True, closes=[(43, ())])],
+            'issues': [node(43, board.ACTIVE, kind='Issue')], 'at': T0}
+
+
+def test_gather_gives_a_pr_that_left_needs_input_its_grace(monkeypatch):
+    """#286: seen in Needs Input, then In Progress with no Claude: no finding until NI_GRACE ends."""
+    from tangentswarm import slots
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    monkeypatch.setattr(sanity, 'NI_GRACE', 3600)
+    assert rules(sanity.gather({'gql': None}, ni_snap(board.NEEDS_INPUT), T0, claudes=[], units=[], parked=[],
+                               record=True)) == []
+    left = ni_snap(board.IN_PROGRESS)
+    assert rules(sanity.gather({'gql': None}, left, T0 + 3599, claudes=[], units=[], parked=[], record=True)) == []
+    assert rules(sanity.gather({'gql': None}, left, T0 + 3600, claudes=[], units=[], parked=[],
+                               record=True)) == [('no-live-claude', 705)]
+
+
+def test_a_dry_gather_does_not_record_needs_input(monkeypatch):
+    """A dry run (record False) writes nothing, so a later pass does not exempt the PR."""
+    from tangentswarm import slots
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    sanity.gather({'gql': None}, ni_snap(board.NEEDS_INPUT), T0, claudes=[], units=[], parked=[])
+    assert not sanity.state_path().exists()
+    assert rules(sanity.gather({'gql': None}, ni_snap(board.IN_PROGRESS), T0 + 60, claudes=[], units=[],
+                               parked=[])) == [('no-live-claude', 705)]
+
+
+def test_gather_skips_a_platform_pr_while_the_start_hold_is_on(monkeypatch):
+    from tangentswarm import slots
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    snap = ni_snap(board.IN_PROGRESS)
+    assert rules(sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[])) == [('no-live-claude', 705)]
+    hold = sanity.start_hold_path()
+    hold.parent.mkdir(parents=True, exist_ok=True)
+    hold.write_text('hold\n')
+    assert rules(sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[])) == []
+    hold.unlink()
+    assert rules(sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[])) == [('no-live-claude', 705)]
+
+
+def test_a_live_watchdog_records_needs_input_and_a_dry_one_does_not(monkeypatch):
+    from boardfake import gql
+    from tangentswarm import slots
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    monkeypatch.setattr(sanity, 'live_claudes', lambda: [])
+    from tangentswarm import parking, unitcheck
+    monkeypatch.setattr(parking, 'parked_branches', lambda slots_state=None: set())
+    monkeypatch.setattr(unitcheck, 'check', lambda: [])
+    kw = dict(g={'gql': gql([])}, panes=type('P', (), {'latest': {}})(), out=lambda line: None,
+              alert=lambda text, key, pr=None, st=None: True, incident=lambda key, title, what, **kw: 'https://x/1')
+    WD.Watchdog(dry=True, **kw).sanity_pass(ni_snap(board.NEEDS_INPUT), T0)
+    assert not sanity.state_path().exists()
+    WD.Watchdog(**kw).sanity_pass(ni_snap(board.NEEDS_INPUT), T0)
+    assert json.loads(sanity.state_path().read_text())['needs_input'] == {f'{P}#705': T0}

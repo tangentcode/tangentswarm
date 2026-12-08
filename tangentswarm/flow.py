@@ -32,13 +32,13 @@ One step, under the one global serial lock (a second caller exits 75 "busy"):
      Ready at its place in the pick order. Waiting reasons (CI running, screenshots or the
      PR body template still incomplete) keep the pull until PULL_TIMEOUT, then fail.
 
-Only the pulled PR is merged, deployed or gated. No -vN copies, no re-merge of the queue.
+Only the pulled PR is merged, deployed or gated. No extra preview copies, no re-merge of the queue.
 
     swarm-flow step [--dry-run]     one step; prints did/would lines and notes
     swarm-flow event NAME < JSON    run a step only for a Status change or a merge
     swarm-flow status               the columns, the Ready order and the running pull
     swarm-flow merge-work N SHA [--label B] [--dry-run]
-                                    merge one tip (such as a -vN) into work and push it, under
+                                    merge one tip (such as a preview tip) into work and push it, under
                                     the lock; refused unless the merge is clean (no conflict,
                                     no conflict marker). Use this, never a hand merge-tree.
 Exit 0 = step done, 75 = busy (another merge/gate step runs), 2 = error.
@@ -74,8 +74,8 @@ WORK = 'work'
 # ET: "we should just do the first ticket. In ready."): always one, not configurable.
 PREMERGE_AHEAD = 1
 # tangentswarm #146 (Michal 2026-11-18 2:16 PM ET): after every merge the top Ready PR is updated
-# onto the new main and its tests run again. The -vN tip gets these workflows (workflow_dispatch:
-# a -vN branch has no pull request, so no CI starts by itself). Empty: no tip tests.
+# onto the new main and its tests run again. The preview tip gets these workflows (workflow_dispatch:
+# a preview branch has no pull request, so no CI starts by itself). Empty: no tip tests.
 PREMERGE_TESTS = tuple(os.environ.get('SWARM_PREMERGE_TESTS', 'rs.yml mna.yml').split())
 PRE_MERGING, MERGE_READY = 'pre-merging', 'merge-ready'
 # A wait reason that is a job for the PR's worker, not a timeout (screenshots; status text in
@@ -138,6 +138,8 @@ def drop_pull(n):
 
 
 HELD = STATE.with_name('held.json')  # retired (tangentswarm #101): clear_held deletes it
+# tangentswarm #260: the start of tip_tests' reason while the tip tests run (a wait, not a failure)
+TIP_RUNNING = 'it is being updated onto main; its tests run on'
 PREMERGE_STATE = STATE.with_name('premerge.json')  # {PR: {head, base, vbranch, tip|seed, status, relayed}}
 
 
@@ -185,6 +187,77 @@ def set_premerge(n, rec, only_if=None):
         return True
 
 
+# tangentswarm #172 (Michal 2026-12-01 2:04-2:05 PM ET: "delete and reuse the branches ... we
+# don't need to keep old versions"): ONE preview branch per PR, <branch>-premerge. Each rebuild
+# force-pushes that same name (future main + the head, or future main for its worker). The
+# old <branch>-v1, -v2, ... names (one per rebuild, never deleted) are only read and deleted.
+PREVIEW_SUFFIX = '-premerge'
+PROTECTED_BRANCHES = frozenset({'main', 'work', 'deploy', 'pages-site', 'pr-screenshots', 'parked', 'swarm-shots'})
+PRUNED_STATE = STATE.with_name('preview-pruned.json')  # {PR: the preview branch kept at Human Review}
+
+
+def preview_branch(branch):
+    """The one pre-merge preview branch of PR branch `branch` (tangentswarm #172)."""
+    return f"{branch}{PREVIEW_SUFFIX}"
+
+
+def is_preview(branch, name):
+    """True when name is a preview branch of PR branch `branch`: <branch>-premerge, or an
+    old <branch>-vN of the per-rebuild naming (tangentswarm #65, before #172)."""
+    if not branch or not name or name in PROTECTED_BRANCHES:
+        return False
+    return name == preview_branch(branch) or re.fullmatch(re.escape(branch) + r'-v\d+', name) is not None
+
+
+def previews_to_delete(branch, names, keep=(), open_heads=()):
+    """The names to delete: the preview branches of `branch` among names, except the ones in
+    keep and every branch that heads an open PR (never deleted). Sorted."""
+    keep, heads = set(keep or ()), set(open_heads or ())
+    return sorted(b for b in set(names) if is_preview(branch, b) and b not in keep and b not in heads)
+
+
+def open_pr_heads(repo=REPO):
+    """The head branch names of every open PR of repo (gh api, paginated). Raises on an error:
+    a delete must never go on without this list."""
+    r = proc.sh('gh', 'api', '--paginate', f'repos/{repo}/pulls?state=open&per_page=100', '--jq', '.[].head.ref',
+                check=False, who='swarm-flow')
+    if r.returncode:
+        raise RuntimeError(f"open PR heads of {repo}: {(r.stderr or r.stdout or '').strip()[:160]}")
+    return set((r.stdout or '').split())
+
+
+def load_pruned():
+    try:
+        d = json.loads(PRUNED_STATE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_pruned(n, keep):
+    """Remember that PR n's other preview branches are deleted (keep: the one kept, or '');
+    keep None forgets PR n (merged or closed)."""
+    import threading
+    d = load_pruned()
+    if keep is None:
+        if str(n) not in d:
+            return
+        d.pop(str(n), None)
+    else:
+        d[str(n)] = keep
+    PRUNED_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PRUNED_STATE.with_name(f'{PRUNED_STATE.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    tmp.write_text(json.dumps(d, indent=1))
+    os.replace(tmp, PRUNED_STATE)
+
+
+def same_build(a, b):
+    """True when two pre-merge records are the same build: one preview name is reused for every
+    build (tangentswarm #172), so the name alone does not say a newer record was not written."""
+    a, b = a or {}, b or {}
+    return all(a.get(k) == b.get(k) for k in ('vbranch', 'head', 'base', 'seed'))
+
+
 FIX_STATE = STATE.with_name('fix-in-place.json')  # {PR: {head, kind, why, files, relayed, since}}
 
 
@@ -230,7 +303,8 @@ def fix_text(n, branch, kind, why):
             f"pre-merging; the fill waits for it. Fix it in place on {branch or 'your branch'}: ")
     if kind == 'tests':
         steps = ("git fetch origin; git merge origin/main (no rebase, no force-push); reproduce the failure "
-                 "(the -vN branch named above is future main + your head); fix the root cause; run the tests; ")
+                 f"({preview_branch(branch) if branch else 'your preview branch'} is future main + your head); "
+                 "fix the root cause; run the tests; ")
     else:
         steps = ("git fetch origin; git merge origin/main (no rebase, no force-push); resolve the conflicts; "
                  "run the tests; ")
@@ -311,6 +385,18 @@ def body_text(n, why):
     from .prbody import RULE
     return (f"Coordinator: #{n} waits for its PR body before it can move up: {'; '.join(why)[:300]}. "
             f"{RULE} {STATUS_RULE} Do not change code; push only the PR body edit (gh pr edit {n} --body-file ...).")
+
+
+def worker_job_list(n, why, status_job=None):
+    """[(kind, text)]: the worker jobs of PR n for the gate wait reasons why, one per kind,
+    in one relay (Flow.worker_jobs). Every WORKER_JOB_ROWS row has its job here, since such a
+    wait never times out (Codex on PR #235: the Staging place dropped the 7b body job and held
+    the only slot for ever). Flow.advance and the Staging place both use it. status_job: the
+    job text of a status hold (Flow.status_hold), whose reason starts with STATUS_ROW."""
+    shots = [w for w in why if w.startswith('7a')]
+    body = [w for w in why if w.startswith(BODY_ROW)]
+    return (([('shots', shots_text(n))] if shots else []) + ([('body', body_text(n, body))] if body else [])
+            + ([('status', status_job)] if status_job and any(w.startswith(STATUS_ROW) for w in why) else []))
 
 
 def body_blocked(d):
@@ -411,9 +497,11 @@ def ready_order(ready, conflicts=None, active=None):
 
 
 def vn_text(n, branch, rec, col=None):
-    """The relay for a pre-merge conflict (tangentswarm #65): resolve it on the speculative
-    -vN branch only; the PR's own branch stays as it is (clean against main). col: the card's
-    column; a Human Review or Staging PR is told where it is (tangentswarm #209)."""
+    """The relay for a pre-merge conflict (tangentswarm #65): resolve it on the PR's preview
+    branch only; the PR's own branch stays as it is (clean against main). tangentswarm #172:
+    the preview branch has one fixed name and each rebuild resets it, so the worker resets
+    a local copy to origin (git switch -C), never a new name. col: the card's column; a Human
+    Review or Staging PR is told where it is (tangentswarm #209)."""
     vn, files = rec['vbranch'], ', '.join(rec.get('files') or []) or 'files unknown'
     if rec.get('bad_tip'):
         return (f"Coordinator: #{n}: your {vn} tip {rec['bad_tip'][:8]} still has conflict markers (<<<<<<< or "
@@ -423,10 +511,12 @@ def vn_text(n, branch, rec, col=None):
     where = ('is next in Ready' if col in (None, board.READY) else
              f"is in {name} and must stay current with main to keep its place (the card does not move)")
     return (f"Coordinator: #{n} {where}, and its head {rec['head'][:8]} conflicts with future main "
-            f"(main + the PRs ahead of it: {rec.get('base')}) in {files}. Resolve it on the NEW "
-            f"speculative branch {vn} ONLY. Never merge main, work or staging into {branch}, and do not change {branch}. "
-            f"Steps: commit or stash nothing new on {branch}; git fetch origin; git switch -c {vn} origin/{vn} "
-            f"(it holds future main); git merge {rec['head']} (your head); resolve the conflicts; run the tests; "
+            f"(main + the PRs ahead of it: {rec.get('base')}) in {files}. Resolve it on its preview "
+            f"branch {vn} ONLY (one branch per PR; each rebuild resets it to the current future main). Never merge "
+            f"main, work or staging into {branch}, and do not change {branch}. "
+            f"Steps: commit or stash nothing new on {branch}; git fetch origin; git switch -C {vn} origin/{vn} "
+            f"(it holds future main now; drop any older local {vn}); git merge {rec['head']} (your head); "
+            "resolve the conflicts; run the tests; "
             f"git push origin {vn}; then git switch {branch}. No rebase, no force-push. Report the {vn} tip and "
             "the test counts.")
 
@@ -451,8 +541,13 @@ STUCK = 'STUCK_WORKER:'  # give_worker's note for a stuck worker (tangentswarm #
 
 
 def no_worker(said):
-    """True when give_worker failed because the PR has no worktree or window to resume."""
+    """True when give_worker failed because the PR has no worktree or window to resume. A
+    rate-limit error is never "no worker" (tangentswarm #259): the PR may exist, so no worker
+    start is queued for it."""
     s = said or ''
+    from . import gqlmeter
+    if gqlmeter.is_rate_limit(s) or 'RateLimited' in s:
+        return False
     return any(w in s for w in ('no surviving worktree', 'not in the registry', 'is gone'))
 
 
@@ -513,7 +608,7 @@ def merge_commit(scratch, a, b, msg, why=None):
 
 def marker_problem(scratch, base, tip):
     """Why tip must not reach work, or None: the diff base..tip adds a conflict marker (Codex
-    on PR #66: a worker can push a -vN with an unresolved merge; the same rule as
+    on PR #66: a worker can push a preview tip with an unresolved merge; the same rule as
     merge_problem_text)."""
     r = git(scratch, 'diff', base, tip, check=False)
     if r.returncode:
@@ -547,7 +642,7 @@ def merge_rows(run, base, top):
 def built_from_heads(run, tip, head, base_main, heads):
     """Codex on PR #68: True if the pre-merged tip is the merge of future main and the PR
     head (second parent: the head), and that future main is base_main plus one merge per
-    queued head, in queue order (second parent: that head, never a resolved -vN tip).
+    queued head, in queue order (second parent: that head, never a resolved preview tip).
     Then the head itself merged cleanly onto main + the queued heads."""
     r = run('rev-list', '--parents', '-n', '1', tip, check=False)
     row = (r.stdout or '').split() if r.returncode == 0 else []
@@ -601,8 +696,9 @@ class Flow:
         self.blocked = {}  # {n: why}: why Ready PR n cannot move up now (tangentswarm #146: the stall notice)
         self.stuck = set()  # PRs this Flow moved to In Progress for a stuck worker (tangentswarm #207)
         self._tested = {}  # {(n, tip): why or None}: the tip tests, once per pass
+        self.tip_wait = {}  # {n: (vn, tip)}: Ready PR n only waits for its tip tests to end (tangentswarm #260)
         self.smoke = None  # tangentswarm #209: the pre-staging smoke test (default prestaging.Smoke())
-        self.vn_cols = (board.READY,)  # the columns whose -vN conflict goes to the worker (vn_worker)
+        self.vn_cols = (board.READY,)  # the columns whose preview-branch conflict goes to the worker (vn_worker)
         from .conflictmap import ConflictMap
         self.cmap = ConflictMap()  # merge-tree answers per SHA pair
         self.g = g if g is not None else runpy.run_path(str(BIN / 'hr-gate'), run_name='swarm_flow')
@@ -680,11 +776,11 @@ class Flow:
         fill.plan says the board needs one (the Staging gap; limit: the Staging target,
         default STAGING_MIN).
         tangentswarm #65: only the NEXT Ready PR in the pick order is pulled, as its
-        pre-merged tip (premerge_one: <branch>-vN = future main + head); when it is not
+        pre-merged tip (premerge_one: <branch>-premerge = future main + head); when it is not
         merge-ready, nothing behind it is pulled. Not strict (swarm-flow step): a PR that
         does not merge onto main is fixed in place (tangentswarm #146: it stays in Ready).
         strict (the swarm-advance cascade): no such relay (main_check does it). It moves only
-        when its tests pass on its -vN tip (tip_tests)."""
+        when its tests pass on its preview tip (tip_tests)."""
         staging = cols.get(board.STAGING, [])
         st_t = STAGING_MIN if limit is None else limit
         if not fill.plan(cols, staging_target=st_t).pull:
@@ -716,7 +812,7 @@ class Flow:
                       "it is checked")
             return None
         # tangentswarm #65: strict order; the next PR must be pre-merged onto future main
-        # (Codex on PR #66: also for swarm-flow step, so a queue conflict gets its -vN worker)
+        # (Codex on PR #66: also for swarm-flow step, so a queue conflict gets its preview-branch worker)
         fm = self.future_main(scratch, cols)
         tip = self.premerge_one(p, scratch, fm)
         if not tip:
@@ -741,7 +837,7 @@ class Flow:
         """Merge tip into origin work and push it (a fast-forward; never with --dry-run).
         Returns (work commit, None), (work commit, 'already in work') or (None, why). The merge is refused unless it is clean
         (merge_problem_text): a conflict never reaches work. pre_merged: tip is a pre-merged
-        -vN, so work gets the tree of future main fm + the tip (work_commit; tangentswarm #65)."""
+        preview tip, so work gets the tree of future main fm + the tip (work_commit; tangentswarm #65)."""
         work = self.fetch_work(scratch)
         if pre_merged:
             tree = self.onto(scratch, (fm or (None, None, None))[1], tip, f"future main + #{n}")
@@ -796,8 +892,8 @@ class Flow:
         self.note(note)
 
     def start_pull(self, p, scratch, tip=None, pre_merged=False, fm=None):
-        """tip: the pre-merged -vN tip to merge into work (default: the head). fm: the future
-        main the tip goes onto (a kept -vN may be built on an older one; tangentswarm #69)."""
+        """tip: the pre-merged preview tip to merge into work (default: the head). fm: the future
+        main the tip goes onto (a kept preview tip may be built on an older one; tangentswarm #69)."""
         n, head = p['number'], p['head']
         tip = tip or head
         merged, why = self.merge_into_work(scratch, n, tip, p['branch'], pre_merged=pre_merged, fm=fm)
@@ -818,7 +914,7 @@ class Flow:
         """Staging stocking: pull Ready PRs, up to room, in ONE work push, so one staging
         redeploy covers all of them. tangentswarm #65 (Michal 2026-11-16 3:22 PM ET): strict
         order, no queue-jumping. The PRs go in the shared pick order; each one must be
-        merge-ready (premerge_one: pre-merged onto future main as a <branch>-vN tip) and
+        merge-ready (premerge_one: pre-merged onto future main as a <branch>-premerge tip) and
         merge cleanly with the batch so far. The first one that is not stops the batch:
         nothing behind it is pulled. work gets the tree of future main + the batch
         (work_commit). Returns the pulled PRs."""
@@ -860,7 +956,7 @@ class Flow:
                               "nothing behind it is pulled (the next pass pre-merges it onto them)")
                     break
                 t_target = merged
-            else:  # a kept -vN may be built on an older future main (tangentswarm #69)
+            else:  # a kept preview tip may be built on an older future main (tangentswarm #69)
                 t_target = self.onto(scratch, fm[1], t, f"batch: future main + #{n}")
                 if t_target is None:
                     self.note(f"#{n} is next in the pick order and its tip {t[:8]} does not merge cleanly onto "
@@ -895,7 +991,7 @@ class Flow:
     # -- pre-merge onto future main (tangentswarm #65, Michal 2026-11-16 3:22 and 3:24 PM ET) --
     def onto(self, scratch, base, tip, msg):
         """A commit with base and tip in it: tip when base is None or already in tip, else the
-        merge of tip into base (None if it is not clean). A kept -vN (tangentswarm #69) can be
+        merge of tip into base (None if it is not clean). A kept preview tip (tangentswarm #69) can be
         built on an older future main, so a pull never takes its tree as is."""
         if base is None or self.ancestor(scratch, base, tip):
             return tip
@@ -944,11 +1040,11 @@ class Flow:
         drops it from staging;
         tangentswarm #69: a pull keeps its place from the pull until its card is in Staging). key
         names main and the queued heads, so a pre-merge is redone only when future main
-        changes. A queued PR enters as its pre-merged tip (a resolved -vN) only while every
+        changes. A queued PR enters as its pre-merged tip (a resolved preview tip) only while every
         PR that tip was built on is still ahead of it in the queue or in main (queued_tip;
         Codex on PR #66: a tip built on a PR that was sent back carried that PR along).
         Else as its head; if the head does not merge, it is pre-merged again onto the queue
-        ahead of it (a new -vN; its worker resolves a real conflict)."""
+        ahead of it (a rebuild; its worker resolves a real conflict)."""
         scratch.ensure_main()
         main = self.sha_of(scratch, scratch.main)
         active = board.active_fast_track()
@@ -985,7 +1081,7 @@ class Flow:
                     nxt = nxt and self.onto(scratch, cur, nxt, f"future main: + #{q['number']}")
                 if nxt is None:
                     cur, why = None, (f"#{q['number']} does not merge onto main + the queue ahead of it; "
-                                      "it is pre-merged again (see its -vN)")
+                                      "it is pre-merged again (see its preview branch)")
                     break
                 cur = nxt
         self._fm[key] = (key, cur, why)
@@ -1016,11 +1112,11 @@ class Flow:
         return True
 
     def kept_tip(self, scratch, rec, key, base, head):
-        """tangentswarm #69: the merge-ready -vN tip of rec, kept on a changed future main
+        """tangentswarm #69: the merge-ready preview tip of rec, kept on a changed future main
         (key, base) when it still merges cleanly onto it: the same head, every PR it was built
         on still queued or in main, no conflict marker, and a clean merge with base. Else None.
         tangentswarm #146 (Michal 2026-11-18 2:16 PM ET): only while main itself is in the tip;
-        after a merge into main the PR is updated onto the new main (a new -vN, tested again),
+        after a merge into main the PR is updated onto the new main (a rebuild of its preview branch, tested again),
         unless the tip already holds exactly the new main (assumed)."""
         if not (rec and rec.get('status') == 'ready' and rec.get('head') == head and rec.get('tip')
                 and rec.get('vbranch') and base is not None):
@@ -1038,10 +1134,10 @@ class Flow:
         """tangentswarm #111 (Michal 2026-11-17 10:45 AM ET): the tip of rec when future main
         changed only in a way the tip already assumed: some PRs it was built on (the first
         ones in its base) merged into main as their heads, and the rest of the queue ahead of
-        it is the same. Then the tip needs no probe merge, no new -vN and no record write.
+        it is the same. Then the tip needs no probe merge, no rebuild and no record write.
         Only a mechanical pre-merge counts (no seed: the tip is future main + the head), and
         its future main must be main + one merge per queued head (built_from_heads), so the
-        new main holds exactly what the tip holds. Else None (kept_tip or a new -vN)."""
+        new main holds exactly what the tip holds. Else None (kept_tip or a rebuild)."""
         if not (rec and rec.get('status') == 'ready' and rec.get('head') == head and rec.get('tip')
                 and rec.get('vbranch') and not rec.get('seed') and isinstance(rec.get('base'), str)):
             return None
@@ -1068,6 +1164,7 @@ class Flow:
         void). Returns {PR: tip or None} for the pre-merged Ready PRs."""
         self._premerged = {}  # a new pass: each PR is looked at again
         self._tested = {}
+        self.prune_reviewed(cols, scratch)
         for c in (board.STAGING, board.HUMAN_REVIEW):
             for p in cols.get(c, []):
                 self.set_labels(p, MERGE_READY, drop=False)
@@ -1085,12 +1182,14 @@ class Flow:
         return {p['number']: self.premerge_one(p, scratch, fm) for p in top}
 
     def premerge_one(self, p, scratch, fm):
-        """The merge-ready tip of Ready PR p, or None. A new <branch>-vN = future main + the
-        PR head, made mechanically when it merges cleanly (label merge-ready). On a real
-        conflict, <branch>-vN = future main is pushed and the PR's worker resolves the
-        merge there (label pre-merging); its pushed tip that holds both makes it
-        merge-ready. Nothing is ever merged into the PR's own branch. A new head or a new
-        future main rebuilds it as the next -vN. Kept per PR in PREMERGE_STATE."""
+        """The merge-ready tip of Ready PR p, or None. Its preview branch <branch>-premerge =
+        future main + the PR head, made mechanically when it merges cleanly (label
+        merge-ready). On a real conflict, <branch>-premerge = future main is pushed and the
+        PR's worker resolves the merge there (label pre-merging); its pushed tip that holds
+        both makes it merge-ready. Nothing is ever merged into the PR's own branch. A new head
+        or a new future main rebuilds it on the SAME branch (a force push; tangentswarm #172:
+        no -v1..-vN copies), and an old -vN the record named is deleted. Kept per PR in
+        PREMERGE_STATE, which tracks the current tip."""
         n, head, branch = p['number'], p['head'], p.get('branch') or f'pr-{p["number"]}'
         key, base, why = fm
         if n in self._premerged:
@@ -1103,12 +1202,15 @@ class Flow:
         rec = recs.get(str(n))
         if (rec and rec.get('status') == 'ready' and rec.get('tip')
                 and not self.have(scratch, rec['tip'], branch=rec.get('vbranch'))):
-            rec = None  # its tip is gone (a deleted -vN): build the next -vN
+            rec = None  # its tip is gone (a deleted or reset preview branch): build it again
         if rec and rec.get('head') == head and rec.get('base') == key and rec.get('vbranch'):
             main = key.split()[0]
             if rec.get('status') == 'ready' and not marker_problem(scratch, main, rec['tip']):
                 self._premerged[n] = rec['tip']
                 return self.ready_label(p, rec['tip'])
+            taken = self.preview_taken(rec['vbranch']) if rec.get('status') != 'ready' else None
+            if taken:  # Codex on PR #173: its tip is another PR's work, not a resolve
+                return self.preview_refused(p, rec['vbranch'], taken)
             tip = self.fetch_branch(scratch, rec['vbranch'])
             bad = marker_problem(scratch, main, tip) if tip and tip != rec.get('seed') else None
             if bad:  # Codex on PR #66: an unresolved merge is never merge-ready
@@ -1135,11 +1237,10 @@ class Flow:
             self._premerged[n] = held
             return self.ready_label(p, held)
         kept = self.kept_tip(scratch, rec, key, base, head)
-        if kept:  # tangentswarm #69: no new -vN for a tip that still merges onto future main
+        if kept:  # tangentswarm #69: no rebuild for a tip that still merges onto future main
             if rec.get('checked') != key:
                 if not self.dry:
-                    set_premerge(n, dict(rec, checked=key),
-                                 only_if=lambda old: (old or {}).get('vbranch') == rec['vbranch'])
+                    set_premerge(n, dict(rec, checked=key), only_if=lambda old: same_build(old, rec))
                 self.change(f"#{n} keeps {rec['vbranch']} {kept[:8]}: it still merges cleanly onto future main ({key})")
             self._premerged[n] = kept
             return self.ready_label(p, kept)
@@ -1147,27 +1248,41 @@ class Flow:
             self.note(f"#{n}: not pre-merged: future main cannot be built ({why})")
             self._premerged[n] = None
             return None
-        vn = self.next_vn(scratch, branch, rec)
+        vn, old = preview_branch(branch), (rec or {}).get('vbranch')
+        taken = self.preview_taken(vn)
+        if taken:  # Codex on PR #173: never overwrite another PR's branch; no build, no relay
+            return self.preview_refused(p, vn, taken)
         merged = merge_commit(scratch, base, head, f"Pre-merge #{n} ({branch}) onto future main\n\n"
                                                    f"swarm-flow, future main {key}, head {head}.")
         if merged is not None:
             if not self.dry:
-                git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{merged}:refs/heads/{vn}')
+                self.push_preview(scratch, merged, vn)
                 set_premerge(n, dict(head=head, base=key, vbranch=vn, tip=merged, status='ready'))
             self.change(f"#{n} pre-merged onto future main ({key}): {vn} {merged[:8]}")
+            self.retire(scratch, n, branch, old, vn)
             self._premerged[n] = merged
             return self.ready_label(p, merged)
         files = conflict_files(scratch, base, head)
         rec = dict(head=head, base=key, vbranch=vn, seed=base, status='conflict', files=files, relayed='')
         if not self.dry:
-            git(scratch, 'push', '--quiet', self.g['origin_url'](), f'{base}:refs/heads/{vn}')
+            self.push_preview(scratch, base, vn)
             set_premerge(n, rec)
+        self.retire(scratch, n, branch, old, vn)
         self.set_labels(p, PRE_MERGING)
         self.blocked[n] = (f"it conflicts with the PRs ahead of it in {', '.join(files) or 'files unknown'}; "
                            f"its worker resolves it on {vn}")
         self.change(f"#{n} conflicts with future main ({key}) in {', '.join(files) or 'files unknown'}: "
                     f"{vn} holds future main for its worker")
         self.vn_worker(p, rec)
+        self._premerged[n] = None
+        return None
+
+    def preview_refused(self, p, vn, why):
+        """PR p is not pre-merged: its preview branch vn cannot be written or read (preview_taken).
+        It is not merge-ready and keeps its place; the next pass tries again."""
+        n = p['number']
+        self.note(f"#{n}: not pre-merged: {why}; {vn} is not touched")
+        self.blocked[n] = f"its preview branch {vn} cannot be used: {why}"
         self._premerged[n] = None
         return None
 
@@ -1182,9 +1297,9 @@ class Flow:
 
     def tip_tests(self, p, tip):
         """tangentswarm #146 (Michal 2026-11-18 2:16 PM ET): the top Ready PR is updated onto
-        the new main (its -vN tip) and its tests run again there. None when they passed (or
+        the new main (its preview tip) and its tests run again there. None when they passed (or
         PREMERGE_TESTS is empty), else why it cannot move up yet. The workflows start once per
-        tip (gh workflow run on its -vN); a pass reads the check runs on the tip until all are
+        tip (gh workflow run on its preview branch); a pass reads the check runs on the tip until all are
         green, and a green tip is kept in the record (no more reads). A failure is fixed in
         place (fix_in_place, kind tests): the card stays in Ready."""
         n = p['number']
@@ -1197,7 +1312,45 @@ class Flow:
         self._tested[(n, tip)] = why
         if why and n not in self.stuck:  # tangentswarm #207: it left Ready, it blocks nothing
             self.blocked[n] = why
+        if why and why.startswith(TIP_RUNNING) and n not in self.stuck:
+            self.tip_wait[n] = (rec.get('vbranch'), tip)
+        else:
+            self.tip_wait.pop(n, None)
         return why
+
+    def tip_ci_now(self, n):
+        """tangentswarm #260 (platform #813 and #736, 2026-12-07): the stall notice said "CI is
+        still running" from the reason read earlier in the pass, 8 s after the tip tests started.
+        Right before a notice, read the tip tests of Ready PR n again. None when n does not only
+        wait for its tip tests. Else dict(vn, tip, since, why): since is when the tests started
+        (None for a record from before #260), why is None when they pass now, else the fresh
+        reason (a CI_RUNNING text while a job still runs)."""
+        w = self.tip_wait.get(n)
+        if not w:
+            return None
+        vn, tip = w
+        rec = load_premerge().get(str(n)) or {}
+        if rec.get('tip') != tip:  # a newer pre-merge wrote the record: not this wait
+            return None
+        since = rec.get('dispatched_at') if rec.get('dispatched') == tip else None
+        if rec.get('tested') == tip:
+            return dict(vn=vn, tip=tip, since=since, why=None)
+        try:
+            why = self._tip_ci(tip)
+        except Exception as e:
+            why = f"its tests on {vn} cannot be read: {type(e).__name__}: {str(e)[:120]}"
+        return dict(vn=vn, tip=tip, since=since, why=why)
+
+    def _tip_ci(self, tip):
+        """The CI reason of the PREMERGE_TESTS runs on tip (None when all are green). It raises
+        when the runs cannot be read."""
+        from .advance import ci_problem
+        runs = self.g.get('tip_runs', tip_runs)(tip)
+        runs = [r for r in runs or () if r.get('name') in PREMERGE_TESTS]
+        missing = [wf for wf in PREMERGE_TESTS if wf not in {r.get('name') for r in runs}]
+        if missing:  # Codex on PR #147: every workflow must report, not a green subset
+            return f"CI is still running: {', '.join(missing)} not reported yet"
+        return ci_problem(runs)
 
     def _tip_tests(self, p, tip, rec):
         n, vn = p['number'], rec.get('vbranch')
@@ -1205,9 +1358,9 @@ class Flow:
             return None
         if not vn or rec.get('tip') != tip:
             if self.dry:  # a dry pre-merge writes no record
-                self.change(f"#{n} would run its tests ({', '.join(PREMERGE_TESTS)}) on its -vN {tip[:8]}")
-                return "it is being updated onto main; its tests would start on its -vN"
-            return f"its update onto main ({tip[:8]}) has no -vN record to test"
+                self.change(f"#{n} would run its tests ({', '.join(PREMERGE_TESTS)}) on its preview branch {tip[:8]}")
+                return "it is being updated onto main; its tests would start on its preview branch"
+            return f"its update onto main ({tip[:8]}) has no preview record to test"
         if rec.get('dispatched') != tip:
             if self.dry:
                 self.change(f"#{n} would run its tests ({', '.join(PREMERGE_TESTS)}) on {vn} {tip[:8]}")
@@ -1216,20 +1369,14 @@ class Flow:
             if errs:
                 self.note(f"#{n}: the tests on {vn} did not start: {'; '.join(errs)}; the next pass tries again")
                 return f"it is updated onto main ({vn}), but its tests did not start: {errs[0]}"
-            set_premerge(n, dict(rec, dispatched=tip), only_if=lambda old: (old or {}).get('tip') == tip)
+            set_premerge(n, dict(rec, dispatched=tip, dispatched_at=self.now()),
+                         only_if=lambda old: (old or {}).get('tip') == tip)
             self.change(f"#{n} tests started on {vn} {tip[:8]} ({', '.join(PREMERGE_TESTS)})")
-            return f"it is being updated onto main; its tests run on {vn}"
+            return f"{TIP_RUNNING} {vn}"
         try:
-            runs = self.g.get('tip_runs', tip_runs)(tip)
+            why = self._tip_ci(tip)
         except Exception as e:
             return f"its tests on {vn} cannot be read: {type(e).__name__}: {str(e)[:120]}"
-        from .advance import ci_problem
-        runs = [r for r in runs or () if r.get('name') in PREMERGE_TESTS]
-        missing = [wf for wf in PREMERGE_TESTS if wf not in {r.get('name') for r in runs}]
-        if missing:  # Codex on PR #147: every workflow must report, not a green subset
-            why = f"CI is still running: {', '.join(missing)} not reported yet"
-        else:
-            why = ci_problem(runs)
         if why is None:
             if not self.dry:
                 set_premerge(n, dict(rec, tested=tip), only_if=lambda old: (old or {}).get('tip') == tip)
@@ -1241,7 +1388,7 @@ class Flow:
             why = f"its tests fail after the update onto main ({vn}): {why[len('CI is not green: '):]}"
             self.fix_in_place(p, 'tests', why, token=tip)
             return why
-        return f"it is being updated onto main; its tests run on {vn} ({why})"
+        return f"{TIP_RUNNING} {vn} ({why})"
 
     def fixed_head(self, p):
         """tangentswarm #146: Ready PR p is fixed in place and has a new head. None when it may
@@ -1313,14 +1460,99 @@ class Flow:
         self.change(f"#{n} stays in Ready (pre-merging); its worker fixes it in place: {why[:200]} ({said})")
         return True
 
-    def next_vn(self, scratch, branch, rec=None):
-        """<branch>-v(N+1): N is the highest -vN on origin (or in the record)."""
-        r = git(scratch, 'ls-remote', '--heads', self.g['origin_url'](), f'refs/heads/{branch}-v*', check=False)
-        ns = [int(m.group(1)) for line in (r.stdout or '').splitlines()
-              for m in [re.search(re.escape(branch) + r'-v(\d+)$', line)] if m]
-        m = re.search(r'-v(\d+)$', (rec or {}).get('vbranch') or '')
-        ns += [int(m.group(1))] if m else []
-        return f"{branch}-v{max(ns, default=0) + 1}"
+    def preview_taken(self, name):
+        """Why swarm-flow must not write the preview branch name, or None (Codex on PR #173: the
+        fixed name can be the head of another open PR, and a force-push would replace that PR's
+        commits). A protected name, a name that heads an open PR, or an open PR list that cannot
+        be read (never write blind). The list is read fresh: a build is rare."""
+        if not name or name in PROTECTED_BRANCHES:
+            return f"{name or 'the preview name'} is a protected branch"
+        try:
+            heads = self.g.get('open_pr_heads', open_pr_heads)()
+        except Exception as e:
+            return f"the open PR heads cannot be read ({type(e).__name__}: {str(e)[:120]})"
+        if name in set(heads or ()):
+            return f"{name} heads an open PR"
+        return None
+
+    def push_preview(self, scratch, sha, name):
+        """Force-push sha to the PR's one preview branch (tangentswarm #172: delete and reuse;
+        each build starts from the current future main, so the old tip is not kept). Never onto
+        a name preview_taken refuses: that raises."""
+        why = self.preview_taken(name)
+        if why:
+            raise RuntimeError(f"refused to force-push {name}: {why}")
+        git(scratch, 'push', '--quiet', '--force', self.g['origin_url'](), f'+{sha}:refs/heads/{name}')
+
+    def retire(self, scratch, n, branch, old, vn):
+        """tangentswarm #172: a rebuild that moved PR n from an old -vN (the record's name) to
+        its fixed preview branch deletes that -vN."""
+        if old and old != vn and is_preview(branch, old):
+            self.delete_previews(scratch, n, branch, keep=[vn], names=[old])
+
+    def preview_names(self, scratch, branch):
+        """The preview branches of PR branch `branch` on origin (one git ls-remote), or None."""
+        r = git(scratch, 'ls-remote', '--heads', self.g['origin_url'](), f'refs/heads/{branch}-v*',
+                f'refs/heads/{preview_branch(branch)}', check=False)
+        if r.returncode:
+            return None
+        names = [line.split()[1][len('refs/heads/'):] for line in (r.stdout or '').splitlines()
+                 if len(line.split()) == 2 and line.split()[1].startswith('refs/heads/')]
+        return [b for b in names if is_preview(branch, b)]
+
+    def delete_previews(self, scratch, n, branch, keep=(), names=None):
+        """tangentswarm #172: delete PR n's preview branches on origin except keep (names: the
+        candidates; default: every one on origin). A branch that heads an open PR is never
+        deleted, and nothing is deleted when the open PR list cannot be read. Returns the
+        deleted names, or None when it failed (a note; the next pass tries again)."""
+        if names is None:
+            names = self.preview_names(scratch, branch)
+            if names is None:
+                self.note(f"#{n}: cannot list the preview branches of {branch}; none deleted")
+                return None
+        cand = previews_to_delete(branch, names, keep)
+        if not cand:
+            return []
+        if self.dry:
+            self.change(f"#{n} would delete preview branch(es) {', '.join(cand)}")
+            return cand
+        try:
+            heads = self.g.get('open_pr_heads', open_pr_heads)()
+        except Exception as e:
+            self.note(f"#{n}: preview branches not deleted: {type(e).__name__}: {str(e)[:160]}")
+            return None
+        kept = [b for b in cand if b in heads]
+        if kept:
+            self.note(f"#{n}: kept {', '.join(kept)}: it heads an open PR")
+        cand = previews_to_delete(branch, cand, keep, heads)
+        if not cand:
+            return []
+        r = git(scratch, 'push', '--quiet', self.g['origin_url'](), *[f':refs/heads/{b}' for b in cand],
+                check=False)
+        if r.returncode:
+            self.note(f"#{n}: preview branch delete failed: {(r.stderr or r.stdout or '').strip()[:160]}")
+            return None
+        self.change(f"#{n}: deleted preview branch(es) {', '.join(cand)}")
+        return cand
+
+    def prune_reviewed(self, cols, scratch):
+        """tangentswarm #172 (Michal 2026-12-01 2:05 PM ET: "once we finally pick a branch that's
+        gonna go into the human review, all of the others should be deleted"): for each Human
+        Review PR, delete every preview branch but the one its pre-merge record points at (the
+        tip that went into work; future main still reads it). Once per PR and kept branch."""
+        if 'origin_url' not in self.g:  # no remote to read (a test gate)
+            return
+        recs, done = load_premerge(), load_pruned()
+        for p in cols.get(board.HUMAN_REVIEW, []):
+            n, branch = p['number'], p.get('branch')
+            if not branch:
+                continue
+            keep = (recs.get(str(n)) or {}).get('vbranch') or ''
+            if done.get(str(n)) == keep:
+                continue
+            gone = self.delete_previews(scratch, n, branch, keep=[keep] if keep else [])
+            if gone is not None and not self.dry:
+                set_pruned(n, keep)
 
     def fetch_branch(self, scratch, name):
         """The tip of origin branch name, fetched into the scratch repo, or None."""
@@ -1362,8 +1594,8 @@ class Flow:
         p['own_labels'] = sorted(have)
 
     def vn_worker(self, p, rec):
-        """Send the PR's worker the -vN conflict relay, once per record (head, future main,
-        -vN). give_worker with priority: no rework-slot wait (slots.conflict_capacity is the
+        """Send the PR's worker the preview-branch conflict relay, once per build (the preview
+        branch, its seed = future main, and a bad tip; tangentswarm #172: the name is reused). give_worker with priority: no rework-slot wait (slots.conflict_capacity is the
         only limit); a PR with no worktree gets a worker start (start_worker). The card stays
         in Ready (label pre-merging): it keeps its place in the order. NEEDS_WORKER when no
         worker takes it; the next pass tries again."""
@@ -1371,12 +1603,13 @@ class Flow:
         if n in self.stuck:  # tangentswarm #207: moved to In Progress this pass; its relay is queued
             self.blocked.pop(n, None)
             return False
-        token = rec.get('vbranch') + (f"@{rec['bad_tip']}" if rec.get('bad_tip') else '')
+        token = (rec.get('vbranch') + f"#{str(rec.get('seed') or '')[:12]}"
+                 + (f"@{rec['bad_tip']}" if rec.get('bad_tip') else ''))
         if rec.get('relayed') == token:
             return True
-        # tangentswarm #151: -vN is for a Ready PR only. tangentswarm #209 (Michal, through MethBot
-        # on PR #229): pre-staging also gives it to Human Review and Staging PRs (vn_cols), so they
-        # stay current with main and keep their place
+        # tangentswarm #151: the preview branch is for a Ready PR only. tangentswarm #209 (Michal,
+        # through MethBot on PR #229): pre-staging also gives it to Human Review and Staging PRs
+        # (vn_cols), so they stay current with main and keep their place
         if p.get('col') and p['col'] not in self.vn_cols:
             self.note(f"#{n} is in {p['col']}, not Ready: no pre-merge relay for {rec['vbranch']}")
             return False
@@ -1408,15 +1641,15 @@ class Flow:
             self.note(f"NEEDS_WORKER #{n}: its pre-merge on {rec['vbranch']} conflicts; no worker took the relay "
                       f"({said}); the next pass tries again")
             return False
-        with premerge_update() as recs:  # only the record of this -vN (a newer one may exist)
-            if (recs.get(str(n)) or {}).get('vbranch') == rec['vbranch']:
+        with premerge_update() as recs:  # only the record of this build (a newer one may exist)
+            if same_build(recs.get(str(n)), rec):
                 recs[str(n)]['relayed'] = token
         rec['relayed'] = token
         self.change(f"#{n}: worker assigned to resolve {rec['vbranch']} ({said})")
         return True
 
     def merge_work(self, n, tip, label):
-        """swarm-flow merge-work: the one safe staging merge for a hand step (a -vN tip)."""
+        """swarm-flow merge-work: the one safe staging merge for a hand step (a preview tip)."""
         with self.g['ScratchRepo']() as scratch:
             scratch.ensure(tip)
             merged, why = self.merge_into_work(scratch, n, tip, label)
@@ -1470,8 +1703,7 @@ class Flow:
         body = [w for w in why if w.startswith(BODY_ROW)] if verdict == 'wait' else []
         # Michal 2026-11-15: screenshots are a job for a worker now, not a timeout. Every open
         # job goes in one relay (Codex on PR #133: the revive queue keeps one entry per PR).
-        jobs_now = (([('shots', shots_text(n))] if shots else []) + ([('body', body_text(n, body))] if body else [])
-                    + ([('status', status_job)] if held else []))
+        jobs_now = worker_job_list(n, why, status_job) if verdict == 'wait' else []
         if jobs_now:
             self.worker_jobs(n, d['head'], jobs_now, p)
         # Worker jobs (screenshots, status text) never time out: a fail would drop the pull, and
@@ -1901,7 +2133,13 @@ class Flow:
     # -- the step ---------------------------------------------------------------
     def step(self, promote=True):
         """One step. promote=False skips step 1: the swarm-promoted daemon moves gated
-        Staging PRs on itself (cheap check), so it only needs the pull and its advance."""
+        Staging PRs on itself (cheap check), so it only needs the pull and its advance.
+        With the Staging place on (tangentswarm #211) it does nothing: no pull, no hr-gate
+        --apply, no promote. Only the place moves a card into or out of Staging."""
+        from . import stagingplace
+        if stagingplace.enabled():
+            self.out('the Staging place runs (SWARM_STAGING_PLACE=1): no pull, no hr-gate --apply, no promote')
+            return 0
         prs, cols = self.columns()
         staging = cols.get(board.STAGING, [])
         if len(staging) > STAGING_MAX:
@@ -1938,7 +2176,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-flow', description=__doc__.split('\n', 1)[0])
     ap.add_argument('cmd', choices=['step', 'event', 'status', 'merge-work'])
     ap.add_argument('name', nargs='?', help='webhook event name (event); PR number (merge-work)')
-    ap.add_argument('tip', nargs='?', help='merge-work: the commit to merge into work (a -vN tip)')
+    ap.add_argument('tip', nargs='?', help='merge-work: the commit to merge into work (a preview tip)')
     ap.add_argument('--label', default='', help='merge-work: branch name for the message')
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args(argv)

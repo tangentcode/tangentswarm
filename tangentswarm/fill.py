@@ -21,7 +21,7 @@ Until tangentswarm #211 moves the Staging step before Ready on Project 4, the pu
 its floor and its pre-merge stay as they were (Michal's decision on PR #233, option A).
 Only the TOP Ready PR is looked at (Michal 2026-11-18 2:09 PM ET: "we should just do the first
 ticket. In ready."): it is the only one checked against main. After every merge into main it
-is updated onto the new main (its -vN) and its tests run again there; when it merges cleanly
+is updated onto the new main (its preview branch) and its tests run again there; when it merges cleanly
 and they pass, it moves up. tangentswarm #146: when it conflicts or its tests fail, it stays in
 Ready (label pre-merging) and its worker fixes it in place; it never goes to In Progress. The
 fill WAITS on it: it never skips ahead to the second Ready PR (top()). No PR further down
@@ -53,6 +53,9 @@ def plan(cols, flying=0, staging_target=None):
       pull     Ready PRs to pull now (the Staging gap less the pulls in flight)"""
     st_t = STAGING_TARGET if staging_target is None else staging_target
     hr, st, fly = _n(cols.get(board.HUMAN_REVIEW)), _n(cols.get(board.STAGING)), _n(flying)
+    from . import stagingplace
+    if stagingplace.enabled():  # tangentswarm #211: the Staging place moves cards; no pull, no promote
+        return Plan(hr, st, fly, 0, 0, 0)
     return Plan(hr, st, fly, st, 0, max(0, st_t - st - fly))
 
 

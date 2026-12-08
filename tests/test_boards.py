@@ -11,7 +11,7 @@ B6 = next(b for b in board.BOARDS if b.number == 6)
 
 def test_the_boards_come_from_config():
     assert board.DEFAULT.number == 4 and board.DEFAULT.repos == ('tangentcode/platform',) and board.DEFAULT.staging
-    assert B6.repos == (TS, 'tangentcode/methodology') and not B6.staging
+    assert B6.repos == (TS, 'tangentcode/methodology', 'tangentcode/minbot') and not B6.staging
     assert board.for_repo(TS) is B6 and board.for_repo('tangentcode/other') is None
     assert board.for_project(B6.id) is B6 and board.column({'optionId': B6.option[board.READY]}) == board.READY
     calls = []

@@ -19,9 +19,15 @@ class Fake:
     def __init__(self, status='RUNNING', summary='', messages=(), fail=None):
         self.calls, self.st, self.summary, self.messages, self.fail = [], status, summary, list(messages), fail
         self.fail_conversation = None
+        self.models_sent, self.known = [], ['grok-4.7', 'gpt-5', 'Claude-Sonnet-5']
+
+    def models(self):
+        self.calls.append(('models',))
+        return list(self.known)
 
     def launch(self, prompt, pr_url, model=None):
         self.calls.append(('launch', prompt, pr_url))
+        self.models_sent.append(model)
         return {'id': 'bc_1', 'status': 'CREATING', 'target': {'url': 'https://cursor.com/agents?id=bc_1'}}
 
     def status(self, agent):
@@ -213,7 +219,7 @@ def test_a_cloud_launch_skips_the_tcode_capacity_and_starts_a_cursor_agent(tmp_p
     from test_launcher import Run, gate
     from tangentswarm import brief
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n: None)
+    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     monkeypatch.setattr(slots, 'capacity', lambda **k: pytest.fail('a cloud launch needs no tcode capacity'))
     started = []
 
@@ -241,7 +247,8 @@ def test_start_launches_the_agent_on_the_pr_branch_and_records_it(tmp_path):
     brief.write_text('Task #412: x\n')
     slots.unstarted_add(601, branch='fix-it', cloud=True)
     c = Fake()
-    sh = lambda argv: 'ISSUE BODY' if argv[:3] == ['gh', 'issue', 'view'] else 'h' * 40
+    sh = lambda argv: ('ISSUE BODY' if argv[:3] == ['gh', 'issue', 'view'] else
+                       '["bug"]' if argv[:3] == ['gh', 'api', f'repos/{CW.REPO}/issues/412'] else 'h' * 40)
     note = CW.start(601, 'fix-it', 412, str(brief), client=c, sh=sh, now=5.0)
     _, prompt, pr_url = c.calls[0]
     assert pr_url == 'https://github.com/tangentcode/platform/pull/601'
@@ -257,6 +264,135 @@ def test_start_launches_the_agent_on_the_pr_branch_and_records_it(tmp_path):
     from tangentswarm import eventdb
     rows = eventdb.store().rows("event='worker-start'")
     assert [(r['pr'], r['repo'], r['action'], r['source']) for r in rows] == [(601, CW.REPO, 'cursor', 'cursor')]
+
+
+# -- the model label (tangentswarm #256) --------------------------------------------------
+
+def labels_sh(labels, log=None):
+    """A gh fake: the issue text, the issue's labels (read anew on each call) and a branch head."""
+    def sh(argv):
+        if log is not None:
+            log.append(argv)
+        if argv[:3] == ['gh', 'issue', 'view']:
+            return 'ISSUE BODY'
+        if argv[:3] == ['gh', 'api', f'repos/{CW.REPO}/issues/412']:
+            return json.dumps(labels() if callable(labels) else labels)
+        return 'h' * 40
+    return sh
+
+
+def test_a_model_label_picks_the_model_of_the_cloud_launch(tmp_path, monkeypatch):
+    monkeypatch.setattr(CW, 'MODEL', 'env-model')
+    slots.unstarted_add(601, branch='fix-it', cloud=True)
+    c = Fake()
+    log = []
+    note = CW.start(601, 'fix-it', 412, None, client=c, sh=labels_sh(['bug', 'Model:GROK-4.7'], log),
+                    ask=lambda b, q: pytest.fail('no question'))
+    # the API's spelling is sent; case is ignored, and the label beats SWARM_CURSOR_MODEL
+    assert c.models_sent == ['grok-4.7'] and note.startswith('cloud worker bc_1 started')
+    assert slots.load()['cursor']['601']['model'] == 'grok-4.7' and '601' not in slots.load()['unstarted']
+    # the labels are read on GitHub at the start, not taken from the launch
+    assert ['gh', 'api', f'repos/{CW.REPO}/issues/412', '--jq', '[.labels[].name]'] in log
+
+
+def test_no_model_label_uses_swarm_cursor_model_and_asks_cursor_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(CW, 'MODEL', 'env-model')
+    slots.unstarted_add(601, branch='fix-it', cloud=True)
+    c = Fake()
+    CW.start(601, 'fix-it', 412, None, client=c, sh=labels_sh(['bug', 'agent:claude']))
+    assert c.models_sent == ['env-model'] and ('models',) not in c.calls
+    assert slots.load()['cursor']['601']['model'] == 'env-model'
+    monkeypatch.setattr(CW, 'MODEL', None)  # no env either: Cursor's default, as before
+    slots.unstarted_add(602, branch='fix-2', cloud=True)
+    CW.start(602, 'fix-2', 412, None, client=c, sh=labels_sh([]))
+    assert c.models_sent[-1] is None and 'model' not in slots.load()['cursor']['602']
+
+
+@pytest.mark.parametrize('labels, said', [
+    (['model:grok-9'], 'model:grok-9 names a model that Cursor does not list'),
+    (['model:grok-4.7', 'model:gpt-5'], '2 model labels (model:gpt-5, model:grok-4.7)'),
+    (['model:'], 'a model: label with no model name'),
+])
+def test_an_unknown_model_goes_to_needs_input_and_launches_nothing(tmp_path, monkeypatch, labels, said):
+    monkeypatch.setattr(CW, 'MODEL', 'env-model')
+    slots.unstarted_add(601, branch='fix-it', cloud=True)
+    c = Fake()
+    asked = []
+    ask = lambda b, q: asked.append((b, q)) or f"#601 ... Moved the card to Needs Input and posted the question"
+    note = CW.start(601, 'fix-it', 412, None, client=c, sh=labels_sh(labels), ask=ask)
+    assert not [x for x in c.calls if x[0] == 'launch'] and c.models_sent == []  # not on any default
+    assert len(asked) == 1 and asked[0][0] == 'fix-it' and said in asked[0][1]
+    assert asked[0][1].rstrip().endswith('In Progress.') and '?' in asked[0][1]  # a plain question
+    if labels == ['model:grok-9']:
+        assert 'model:grok-4.7, model:gpt-5, model:Claude-Sonnet-5' in asked[0][1]  # what to pick from
+    st = slots.load()
+    assert '601' not in st['cursor'] and st['unstarted']['601']['model_question'] == asked[0][1]
+    assert 'not started' in note
+    from tangentswarm import eventdb
+    assert eventdb.store().rows("event='worker-start'") == []
+
+
+def test_a_retry_asks_once_then_launches_when_the_label_is_fixed(tmp_path):
+    slots.unstarted_add(601, branch='fix-it', cloud=True)
+    c = Fake()
+    labels = [['model:grok-9']]
+    asked = []
+    ask = lambda b, q: asked.append(q) or "#601 ... Moved the card to Needs Input"
+    sh = labels_sh(lambda: labels[0])
+    CW.start(601, 'fix-it', 412, None, client=c, sh=sh, ask=ask)
+    assert CW.start(601, 'fix-it', 412, None, client=c, sh=sh, ask=ask).endswith('The question is on the card already.')
+    assert len(asked) == 1  # a duplicate start retry does not ask again
+    labels[0] = ['model:grok-10']  # a new wrong name is a new question
+    CW.start(601, 'fix-it', 412, None, client=c, sh=sh, ask=ask)
+    assert len(asked) == 2 and 'model:grok-10' in asked[1]
+    labels[0] = ['model:gpt-5']  # Michal fixed the label: the next retry reads it and launches
+    note = CW.start(601, 'fix-it', 412, None, client=c, sh=sh, ask=ask)
+    assert note.startswith('cloud worker bc_1 started') and c.models_sent == ['gpt-5'] and len(asked) == 2
+    assert '601' not in slots.load()['unstarted']
+
+
+def test_a_failed_ask_is_not_recorded_and_is_asked_again(tmp_path):
+    slots.unstarted_add(601, branch='fix-it', cloud=True)
+    c = Fake()
+    answers = [None, '#601: the Claude asks a question, but the card is in Backlog: not moved',
+               '#601 ... Moved the card to Needs Input']
+    asked = []
+    ask = lambda b, q: asked.append(q) or answers[len(asked) - 1]
+    for _ in range(4):
+        CW.start(601, 'fix-it', 412, None, client=c, sh=labels_sh(['model:nope']), ask=ask)
+    # no PR card, then a card that did not move: neither is recorded, so it asks until it is on the card
+    assert len(asked) == 3 and not c.models_sent
+    assert slots.load()['unstarted']['601']['model_question'] == asked[-1]
+
+
+def test_a_failed_label_or_model_read_launches_nothing(tmp_path):
+    slots.unstarted_add(601, branch='fix-it', cloud=True)
+    c = Fake()
+    bad = lambda argv: ('ISSUE' if argv[:3] == ['gh', 'issue', 'view'] else
+                        'HTTP 502' if 'issues/412' in argv[2] else 'h' * 40)
+    with pytest.raises(RuntimeError, match='labels of issue #412 were not read'):
+        CW.start(601, 'fix-it', 412, None, client=c, sh=bad)
+
+    def no_list():
+        raise cursor_api.CursorError('GET /v0/models: HTTP 503')
+    c.models = no_list
+    with pytest.raises(cursor_api.CursorError):
+        CW.start(601, 'fix-it', 412, None, client=c, sh=labels_sh(['model:gpt-5']))
+    assert c.models_sent == [] and '601' in slots.load()['unstarted']  # the start retry tries again
+
+
+def test_the_client_reads_the_model_list():
+    seen = []
+
+    def opener(req, timeout):
+        seen.append(req)
+        return Resp(json.dumps({'models': ['gpt-5', 'grok-4.7', 7]}).encode())
+    c = cursor_api.Client(key='k' * 40, base='https://cursor.test', opener=opener)
+    assert c.models() == ['gpt-5', 'grok-4.7']
+    assert seen[0].full_url == 'https://cursor.test/v0/models' and seen[0].get_method() == 'GET'
+    c = cursor_api.Client(key='k' * 40, base='https://cursor.test', opener=lambda req, timeout: Resp(b'{}'))
+    with pytest.raises(cursor_api.CursorError, match='no model list'):
+        c.models()
 
 
 # -- relays -----------------------------------------------------------------------------
@@ -576,6 +712,16 @@ def test_a_failed_head_read_is_retried_not_handed_off():
     assert slots.load()['cursor']['601']['status'] == 'RUNNING'
     with pytest.raises(RuntimeError):
         CW.branch_head('fix-it', sh=lambda argv: '')
+
+
+def test_the_cloud_fallback_brief_names_the_stacked_base(tmp_path):
+    """Codex on PR #296 (tangentswarm #164): with no brief file, the cloud brief is built from the
+    unstarted record, which names the branch the PR builds on."""
+    slots.unstarted_add(601, branch='fix-it', cloud=True, on=[600, 'avo-parser'])
+    c = Fake()
+    CW.start(601, 'fix-it', 412, None, client=c, sh=labels_sh([]), now=5.0)
+    _, prompt, _ = c.calls[0]
+    assert 'cut from origin/avo-parser' in prompt and '(base avo-parser,' in prompt
 
 
 def test_a_failed_head_read_at_start_launches_no_agent(tmp_path):

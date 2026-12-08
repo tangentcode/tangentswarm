@@ -481,3 +481,125 @@ def test_a_done_report_forces_the_handoff_of_a_head_handed_off_before(monkeypatc
     monkeypatch.setattr(stophook, 'run', lambda wt, **k: seen.append(k) or '#12 handed off')
     assert R.Reporter(g={}, sh=lambda a: None).handoff(WT) == '#12 handed off'
     assert seen and seen[0]['force'] is True
+
+
+# -- tangentswarm #307: no /exit while Claude lists a background task ---------------------
+
+BAR = '─' * 60
+CLEAN = '\n'.join(['● Done. I ran a shell loop earlier; 2 shells are mentioned here.', BAR, '❯ ', BAR,
+                   '  ⏵⏵ auto mode on (shift+tab to cycle)'])
+SHELL = '\n'.join(['● Done.', BAR, '❯ ', BAR, '  ⏵⏵ auto mode on · 1 shell · ↓ to manage'])
+
+
+def test_the_footer_names_background_tasks_and_only_the_footer():
+    from tangentswarm.agents import background_tasks
+    assert background_tasks(CLEAN) == ''
+    assert background_tasks(SHELL) == '1 shell'
+    for foot, want in (('  2 shells · ↓ to manage', '2 shells'), ('  1 shell still running', '1 shell'),
+                       ('  ⏵⏵ bypass permissions on · 1 background task', '1 background task'),
+                       ('  1 monitor · ↓ to manage', '1 monitor'), ('  0 shells', '')):
+        assert background_tasks('\n'.join(['x', BAR, '❯ ', BAR, foot])) == want, foot
+
+
+class ExitHost:
+    """swarm_parking's Host for exit_idle and _park: pane %5 shows one screen per read."""
+
+    def __init__(self, screens):
+        self.screens, self.told, self.alive = list(screens), [], True
+
+    def agent(self, pane):
+        return 'claude', 4242
+
+    def screen(self, pane):
+        s = self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]
+        return s, True
+
+    def tell(self, pane, text):
+        self.told.append((pane, text))
+        self.alive = False
+
+    def pid_alive(self, pid):
+        return self.alive
+
+    def panes(self):
+        return [dict(pane='%5', window='mn-12-feat')]
+
+
+def exit_host(monkeypatch, screens):
+    host = ExitHost(screens)
+    monkeypatch.setattr(slots, 'parking', lambda: object())
+    monkeypatch.setattr(slots, 'make_host', lambda sp: host)
+    return host
+
+
+def clocked(f, wait=60):
+    t = [0.0]
+    f.reporter.clock = lambda: t[0]
+    f.reporter.sleep = lambda s: t.__setitem__(0, t[0] + s)
+    f.reporter.close_wait = wait
+
+
+def test_the_close_waits_for_background_tasks_then_sends_exit(monkeypatch, tmp_path):
+    f = Fake(monkeypatch, tmp_path, statuses=('idle',))
+    host = exit_host(monkeypatch, [SHELL, SHELL, CLEAN])
+    f.reporter._exit = lambda c, out: R.exit_idle(c, out, sleep=lambda s: None)
+    clocked(f)
+    res = f.run('needs-input', question='Which?')
+    assert host.told == [('%5', '/exit')]  # once, and only after the footer listed no task
+    assert host.screens == [CLEAN]
+    assert any('closed the Claude with /exit' in l for l in res['lines'])
+
+
+def test_the_close_never_sends_exit_while_a_task_stays_and_says_why(monkeypatch, tmp_path):
+    f = Fake(monkeypatch, tmp_path, statuses=('idle',))
+    host = exit_host(monkeypatch, [SHELL])
+    f.reporter._exit = lambda c, out: R.exit_idle(c, out, sleep=lambda s: None)
+    clocked(f, wait=10)
+    res = f.run('needs-input', question='Which?')
+    assert host.told == []
+    bug = [l for l in res['lines'] if 'WORKER BUG' in l]
+    assert bug and 'background tasks still listed (1 shell)' in bug[0] and '/exit was not sent' in bug[0]
+
+
+def test_the_strict_park_waits_for_background_tasks_too(monkeypatch, tmp_path):
+    import contextlib
+    host = ExitHost([SHELL, CLEAN])
+    parked = []
+
+    class SP:
+        class Refused(Exception):
+            pass
+        SESSION = 'agents'
+
+        @staticmethod
+        def flocked(name, timeout=0):
+            return contextlib.nullcontext(True)
+
+        @staticmethod
+        def park_one(h, p, log):
+            parked.append(p['pane'])
+    monkeypatch.setattr(slots, 'parking', lambda: SP)
+    monkeypatch.setattr(slots, 'make_host', lambda sp: host)
+    f = Fake(monkeypatch, tmp_path, statuses=('idle',))
+    f.reporter._park = slots._park
+    clocked(f)
+    res = f.run('done')
+    assert parked == ['%5'] and host.screens == [CLEAN]
+    assert any('closed the Claude with /exit' in l for l in res['lines'])
+    host.screens, parked[:] = [SHELL], []
+    assert 'background tasks still listed (1 shell)' in slots._park(dict(pane='%5'), print)
+    assert parked == []
+
+
+def test_every_brief_forbids_watchers_and_runtime_after_the_report():
+    from tangentswarm import gatechecks, launches, p6launch
+    rule = gatechecks.AFTER_REPORT_RULE
+    for want in ('Do NOT start background tasks or polling loops', 'Do NOT file tickets yourself',
+                 'report done and exit cleanly', 'nothing of yours may run after you report',
+                 'Any runtime after the report is forbidden'):
+        assert want in rule
+    assert rule in launcher.brief_text(7, 'Fix', 'issue-7-fix', 12)
+    assert rule in launcher.brief_text(7, 'Fix', 'issue-7-fix', 12, runner='cloud')
+    assert rule in p6launch.brief_text('tangentcode/tangentswarm', 7, 'Fix', 'b', 12, '/w')
+    assert rule in launches.brief_line('/b.md')
+    assert rule.isascii()

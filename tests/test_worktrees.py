@@ -459,3 +459,54 @@ def test_cli_matches(w, claude_bin, monkeypatch, capsys):
     assert cli.run_subcommand('remove-worktree', ['proj', 'main']) == 1
     assert 'plain checkout' in capsys.readouterr().err
     assert cli.run_subcommand('remove-worktree', ['proj', 'x/y']) == 0
+
+
+# -- tangentswarm #285: the Project 6 worker cap on start_agent --------------------------------
+
+def test_start_agent_in_a_project_6_repo_over_the_cap_is_refused(w, claude_bin):
+    from tangentswarm import p6cap
+
+    def at_cap():
+        return f"{p6cap.LIVE_TARGET} live Project 6 workers (cap {p6cap.LIVE_TARGET})"
+    sh('git', 'clone', '-q', w.origin, 'tangentswarm', cwd=w.top)
+    rec = Recorder()
+    with pytest.raises(WorktreeError, match='worker cap'):
+        worktrees.spawn_agent('claude', 'tangentswarm', 'feat', run=rec, refuse=lambda p: None, cap=at_cap)
+    assert rec.new_windows() == []
+    worktrees.spawn_agent('claude', 'tangentswarm', 'feat', run=rec, refuse=lambda p: None, cap=lambda: None)
+    assert len(rec.new_windows()) == 1
+
+
+def test_start_agent_in_another_repo_does_not_read_the_project_6_cap(w, claude_bin):
+    rec = Recorder()
+
+    def never():
+        raise AssertionError('the Project 6 cap was read')
+    worktrees.spawn_agent('claude', 'proj', 'feat', run=rec, refuse=lambda p: None, cap=never)
+    assert len(rec.new_windows()) == 1
+
+
+def test_start_agent_by_absolute_path_of_a_project_6_checkout_is_capped(w, claude_bin):
+    """Codex on PR #292: the cap classifies the resolved checkout, not the argument."""
+    from tangentswarm import p6cap
+    sh('git', 'clone', '-q', w.origin, 'methodology', cwd=w.top)
+    rec = Recorder()
+    with pytest.raises(WorktreeError, match='worker cap'):
+        worktrees.spawn_agent('claude', os.path.join(w.top, 'methodology'), 'feat', run=rec,
+                              refuse=lambda p: None, cap=lambda: f"cap {p6cap.LIVE_TARGET}")
+    assert rec.new_windows() == []
+
+
+def test_start_agent_holds_the_cap_lock_until_the_new_agent_shows(w, claude_bin, monkeypatch):
+    """Codex on PR #292: a second start must not get the lock before the first agent is visible."""
+    from tangentswarm import p6cap
+    sh('git', 'clone', '-q', w.origin, 'tangentswarm', cwd=w.top)
+    seen = []
+
+    def watch(pane, agent, wait=None):
+        with p6cap.slot(timeout=0) as got:  # another start tries the lock while this one watches
+            seen.append(got)
+        return {'state': 'ready', 'blocked': None}
+    monkeypatch.setattr(worktrees, '_watch_startup', watch)
+    worktrees.spawn_agent('claude', 'tangentswarm', 'feat', run=Recorder(), refuse=lambda p: None, cap=lambda: None)
+    assert seen == [False]

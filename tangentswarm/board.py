@@ -28,25 +28,104 @@ COLUMNS = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, AUTO_REVIEW, NE
 OPTION = {c: _config.get('project', 'options', c) for c in COLUMNS}
 
 
+DEFAULT_OWNER = 'tangentcode'  # the GitHub org that owns a board with no owner key
+FLOW_SWARM, FLOW_MANAGER = 'swarm', 'manager'  # tangentswarm #220: who runs a board's flow
+FLOWS = (FLOW_SWARM, FLOW_MANAGER)
+DEFAULT_CHECKS = "the repo's own checks (see its README); they must pass"
+
+
+def _per_repo(value, repos):
+    """A config value that is one string for every repo, or a table {repo: string}."""
+    if isinstance(value, dict):
+        return {str(k): str(v) for k, v in value.items() if v}
+    return {r: str(value) for r in repos} if value else {}
+
+
 class Board:
     """One project board the swarm runs (tangentswarm #45, Michal 2026-11-15 7:20 PM ET: the
     same flow on Project 4 with platform and on Project 6 with tangentswarm and
-    methodology). Its node ids and option ids are private config."""
+    methodology). Its node ids and option ids are private config.
 
-    def __init__(self, number, id, status_field, option, repos, staging):
+    tangentswarm #220: a new board needs only its [[boards]] entry. The keys besides the ids:
+      owner        the GitHub owner of the project (default tangentcode). A repo may be under
+                   another owner (tangentstorm/b4 on a tangentcode board): every project call
+                   uses the board's owner, never the repo's.
+      window_code  {repo: code} of the worker windows <code>-<PR>-<slug> (default: the repo name)
+      checks       the test command of the brief: one string, or {repo: string}
+      base         the base branch: one string, or {repo: string} (default main)
+      owner_bot    {name, url_file, key_file}: the bot woken for an exception, a worker's
+                   question and a card that enters Ready. Each file is read at call time.
+      flow         "swarm" (default: the swarm's MinBot pass, MERGE-READY merge, Backlog pull
+                   and launch) or "manager" (a manager bot merges from Ready and launches its
+                   own workers: no automatic merge, no pull, no no-live-claude incident).
+      hold_merge   tangentswarm #356: [repo, ...] whose PRs the swarm never merges (a done report
+                   or MERGE-READY is refused, and the owner bot gets the exception); Michal
+                   merges them by hand, and the merge event still runs the cleanup. true holds
+                   every repo of the board. Default: none."""
+
+    def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
+                 checks=None, base=None, owner_bot=None, flow=None, hold_merge=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
+        self.owner = str(owner or DEFAULT_OWNER)
+        self.window_code = _per_repo(window_code, self.repos)
+        self.checks = _per_repo(checks, self.repos)
+        self.base = _per_repo(base, self.repos)
+        self.owner_bot = dict(owner_bot) if isinstance(owner_bot, dict) and owner_bot.get('url_file') else None
+        self.flow = str(flow or FLOW_SWARM).strip().lower()
+        if self.flow not in FLOWS:
+            raise ValueError(f"board {number}: flow must be one of {', '.join(FLOWS)} (got {flow!r})")
+        if hold_merge is True:
+            self.hold_merge = frozenset(self.repos)
+        elif hold_merge in (None, False):
+            self.hold_merge = frozenset()
+        elif isinstance(hold_merge, (list, tuple)) and all(isinstance(r, str) for r in hold_merge):
+            self.hold_merge = frozenset(hold_merge)
+        else:  # a typo must not silently turn the hold off
+            raise ValueError(f"board {number}: hold_merge must be true or a list of repos (got {hold_merge!r})")
 
     def __repr__(self):
         return f"Board({self.number}, {', '.join(self.repos)})"
 
+    @property
+    def manager(self):
+        """True when a manager bot runs this board's flow (tangentswarm #220)."""
+        return self.flow == FLOW_MANAGER
 
-DEFAULT = Board(int(_config.get('project', 'number', default=4)), PROJECT_ID, STATUS_FIELD, OPTION,
-                _config.get('project', 'repos', default=['tangentcode/platform']),
-                _config.get('project', 'staging', default=True))
-BOARDS = [DEFAULT] + [Board(int(b['number']), b['id'], b['status_field'],
-                            {c: (b.get('options') or {}).get(c) for c in COLUMNS}, b.get('repos') or [],
-                            b.get('staging', False))
+    @property
+    def swarm_flow(self):
+        """True for a board without staging whose flow the swarm runs (Project 6 today): the
+        MERGE-READY merge (p6merge), the Backlog pull and the no-AI launch (p6launch)."""
+        return not self.staging and self.flow == FLOW_SWARM
+
+    def window_for(self, repo):
+        return self.window_code.get(repo) or repo.split('/')[-1]
+
+    def checks_for(self, repo):
+        return self.checks.get(repo) or DEFAULT_CHECKS
+
+    def base_for(self, repo):
+        return self.base.get(repo) or 'main'
+
+    def holds_merge(self, repo):
+        """True when the swarm must not merge repo's PRs (tangentswarm #356: Michal merges them)."""
+        return repo in self.hold_merge
+
+
+def _board(d, options, default_staging):
+    return Board(int(d['number']), d.get('id'), d.get('status_field'), options, d.get('repos') or [],
+                 d.get('staging', default_staging), owner=d.get('owner'), window_code=d.get('window_code'),
+                 checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
+                 hold_merge=d.get('hold_merge'))
+
+
+# Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.
+_P4 = dict(_config.get('project', default={}) or {})
+_P4.setdefault('number', 4)
+_P4.setdefault('repos', ['tangentcode/platform'])
+_P4.setdefault('window_code', 'mn')
+DEFAULT = _board(_P4, OPTION, True)
+BOARDS = [DEFAULT] + [_board(b, {c: (b.get('options') or {}).get(c) for c in COLUMNS}, False)
                       for b in _config.get('boards', default=[]) or []]
 REPOS = tuple(r for b in BOARDS for r in b.repos)
 BY_ID = {v: k for b in BOARDS for k, v in b.option.items() if v}  # option ids are unique per board
@@ -60,6 +139,91 @@ def for_repo(repo):
 def for_project(node_id):
     """The board with this project node id, or None."""
     return next((b for b in BOARDS if node_id and b.id == node_id), None)
+
+
+def by_number(number):
+    """The board with this project number, or None."""
+    return next((b for b in BOARDS if str(b.number) == str(number)), None)
+
+
+def owner_of(number):
+    """The GitHub owner of project number (its board's owner; DEFAULT_OWNER for a project the
+    swarm does not run, such as an incident board)."""
+    b = by_number(number)
+    return b.owner if b else DEFAULT_OWNER
+
+
+def flow_repos():
+    """The repos of the boards that run the swarm flow without staging (Board.swarm_flow),
+    read at call time (tests replace BOARDS)."""
+    return tuple(r for b in BOARDS if b.swarm_flow for r in b.repos)
+
+
+def is_flow_repo(repo):
+    b = for_repo(repo)
+    return bool(b and b.swarm_flow)
+
+
+def _name(repo):
+    return repo.split('/')[-1].lower()
+
+
+def same_name(repo, repos=None):
+    """The other configured repos with repo's name under another owner (one/shared and
+    two/shared): their worker trees ~/ver/shared.<slug> and plain clones would collide."""
+    repos = all_repos() if repos is None else repos
+    return tuple(r for r in repos if r != repo and _name(r) == _name(repo))
+
+
+def all_repos():
+    """Every board's repos, read at call time (tests replace BOARDS)."""
+    return tuple(dict.fromkeys(r for b in BOARDS for r in b.repos))
+
+
+def origin_repo(path):
+    """owner/name of the origin remote of the git tree at path, or None."""
+    import subprocess
+    try:
+        r = subprocess.run(['git', '-C', str(path), 'config', '--get', 'remote.origin.url'], capture_output=True,
+                           text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r'[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$', (r.stdout or '').strip())
+    return f"{m.group(1)}/{m.group(2)}" if r.returncode == 0 and m else None
+
+
+def worktree_repo(name, path=None, origin=None):
+    """The repo of a worker worktree named <repo name>.<slug> (tangentswarm #19, #220), on a
+    board that runs the swarm flow, or None. A manager board launches its own workers, so its
+    trees (such as hand-made ~/ver/implish.* trees) are never swarm worker trees.
+
+    Codex on PR #276: two configured repos may share a name under two owners. Then the name
+    alone says nothing: the tree's origin remote (origin(path), default origin_repo) decides,
+    and with no path or no matching origin the answer is None, never the first match."""
+    found = [r for r in flow_repos() if name.lower().startswith(_name(r) + '.') and len(name) > len(_name(r)) + 1]
+    if not found:
+        return None
+    if len(found) == 1 and not same_name(found[0]):
+        return found[0]
+    if path is None:
+        return None
+    o = (origin or origin_repo)(path)
+    return next((r for r in found if o and r.lower() == o.lower()), None)
+
+
+def window_code(repo):
+    """The window code of repo's worker windows, or None for a repo on no board. A repo with no
+    window_code key whose default code (its name) another configured repo also has gets
+    <owner>-<name> (Codex on PR #276: mergecleanup closes windows by code and PR number)."""
+    b = for_repo(repo)
+    if b is None:
+        return None
+    if repo in b.window_code:
+        return b.window_code[repo]
+    code = b.window_for(repo)
+    taken = {x.window_for(r) for x in BOARDS for r in x.repos if r != repo}
+    return f"{repo.split('/')[0]}-{code}" if code in taken else code
+
 
 # Timeline status-change events carry the column name as it was at the time.
 ALIASES = {STAGING: {'Approved', 'Staging'}}
@@ -315,6 +479,31 @@ def item_fast_track(item, active=None):
                 or is_active_fast_track(item.get('number'), nums, active))
 
 
+# tangentswarm #355 (Michal 2026-12-07, methodology #274): the cross-board order of the shared
+# worker slots. A free slot goes to (1) a ticket of the methodology board (Project 6), then
+# (2) a fast-track ticket of another board, then (3) a regular ticket of another board.
+# A methodology ticket is not fast-track by this rule: it is first because of its board.
+METHODOLOGY_BOARD = int(_config.get('methodology_board', default=6) or 6)
+
+
+def board_tier(item, active=None):
+    """The cross-board tier of item (tangentswarm #355): 0 for an item of the methodology board
+    (item['repo'] is one of its repos), 1 for a fast-track item of another board
+    (item_fast_track), 2 for every other item. An item with no known repo is not on the
+    methodology board."""
+    b = for_repo(item.get('repo')) if item.get('repo') else None
+    if b is not None and b.number == METHODOLOGY_BOARD:
+        return 0
+    return 1 if item_fast_track(item, active) else 2
+
+
+def cross_board_key(item, active=None):
+    """The pick order across boards (tangentswarm #355): board_tier first, then the shared
+    pick order (pick_key) inside each tier. On one board it is the same as pick_key, except
+    that it never moves a methodology item behind another one."""
+    return board_tier(item, active), pick_key(item, active)
+
+
 # tangentswarm #210 (Michal 2026-12-05 2:54, 3:02 and 3:18 PM ET): after Staging, finished
 # work is routed by this ONE label and nothing else. A PR with it (or with an issue it closes
 # that has it: "If the issue has the label and the PR does not, treat the PR as tagged") goes
@@ -343,6 +532,20 @@ def after_staging(item):
 
 class HumanApprovalOnly(RuntimeError):
     """A tool tried the Human Review -> Ready move, which only Michal makes (#210)."""
+
+
+def triage_hold(card, to, actor=None):
+    """tangentswarm #220 (Michal 2026-12-05 7:53 PM ET), on every board: a human-review ISSUE
+    stays in Triage until Michal himself moves it to Backlog. Why the move of card (a dict:
+    kind, col, labels) to column to by actor (a GitHub login, or None for the swarm) is
+    refused, or None. An untagged Triage issue is the board manager's to approve, and a
+    human-review PR waits in Human Review instead (#210)."""
+    from .webhook import MICHAL
+    if (card.get('kind') == 'issue' and card.get('col') == TRIAGE and to != TRIAGE
+            and item_human_review({'labels': card.get('labels') or ()}) and actor != MICHAL):
+        return (f"refused: #{card.get('number', '?')} is a {HUMAN_REVIEW_LABEL} issue in Triage: only Michal "
+                "moves it out of Triage (tangentswarm #220)")
+    return None
 
 
 def soonest_due(milestones):

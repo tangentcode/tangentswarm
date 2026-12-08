@@ -9,6 +9,18 @@ README.md describes the package. This file gives the rules for changes and revie
 - Tests use no network. Use the fakes in `tests/` (for example `boardfake.py`, `minbotfake.py`, `fake_shell.py`).
 - NEVER delete or weaken a test unless you are told to.
 
+## After you report
+
+- Do NOT start background tasks or polling loops (sleep loops, Monitor, watchers) to wait for a
+  Codex review or CI. The swarm tells you when one comes in, and it resumes you when you are parked.
+- Do NOT file tickets yourself while you wait.
+- When your work is done, report done and exit cleanly. The swarm parks you and resumes you when
+  there is something to act on.
+- Absolute rule (Michal, 2026-12-07): nothing of yours may run after you report done or file your
+  question. No background tasks, no polling loops, no watchers. Exit with zero background
+  processes. Any runtime after the report is forbidden. The close does not send /exit while
+  Claude lists a background task, and it reports that as a worker bug. (#307)
+
 ## Pre-ready self-check
 
 Most Codex rounds on tangentswarm PRs came from the same few classes of bug.
@@ -41,6 +53,19 @@ For each class above that your change touches, add at least one test that fails 
   is recorded, or use the same number in two repos and check they do not collide.
 
 Name the classes you checked and the tests you added in the PR body or the push summary.
+
+### Board-flow changes: the state matrix
+
+A change to a board-flow file (`fill.py`, `promoted.py`, `boardflow.py`, `stagingplace.py`,
+`prestaging.py`, `watchdog.py` or `readymerge.py` in `tangentswarm/`) needs a state-matrix
+test (#243). The matrix: each column empty, partly full and full; unlabeled and
+`human-review` PRs at the head of Ready; Project 4 and Project 6; each feature flag on and off.
+
+- Add one table-driven test row for each matrix cell that the change can reach, in a test
+  file whose name contains `matrix` (for example `tests/test_fill_matrix.py`).
+- In the PR body, list the cells that the tests cover in a `## State matrix` section.
+- The swarm does not merge a PR that changes a board-flow file when no
+  `tests/test_*matrix*.py` file changed (`tangentswarm/statematrix.py`).
 
 ## Review guidelines
 

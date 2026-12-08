@@ -17,7 +17,6 @@ KNOWN = {
     ('test_submit', 'test_swarm_tools', 'control'),
     ('test_scope', 'test_registry', 'fake_bins'),
     ('test_scope', 'test_registry', 'root'),
-    ('test_top_ready', 'test_premerge', 'world'),
 }
 
 

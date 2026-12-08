@@ -311,6 +311,11 @@ class FakeGitHub:
         m = re.search(r'repository\(owner:"([^"]+)",name:"([^"]+)"\)', q)
         repo = f'{m.group(1)}/{m.group(2)}' if m else (f"{v['owner']}/{v['name']}" if 'owner' in v else None)
         num = re.search(r'pullRequest\(number:(\d+)\)', q)
+        live = re.search(r's: issueOrPullRequest\(number:(\d+)\)', q)
+        if live:  # Executor.live_state (Codex on PR #173)
+            key = (repo, int(live.group(1)))
+            item = self.prs.get(key) or self.issues.get(key)
+            return {'repository': {'s': {'state': item['state']} if item else None}}
         if 'issueOrPullRequest' in q:
             return {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': self._card_nodes(repo, v['n'])}}}}
         if 'node(id:$id)' in q:

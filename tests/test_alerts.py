@@ -52,9 +52,9 @@ def test_methbot_needs_input_posts_the_question():
 
 def test_methbot_is_only_for_project_6_and_its_two_events():
     sent = []
-    assert 'not a Project 6 repo' in alerts.tell_methbot('done', 'tangentcode/platform', 1, head=HEAD,
+    assert 'has no board owner bot' in alerts.tell_methbot('done', 'tangentcode/platform', 1, head=HEAD,
                                                          post=sent.append)
-    assert 'not a Project 6 repo' in alerts.tell_methbot('needs-input', 'tangentcode/platform', 1, question='q?',
+    assert 'has no board owner bot' in alerts.tell_methbot('needs-input', 'tangentcode/platform', 1, question='q?',
                                                          post=sent.append)
     assert 'not a MethBot event' in alerts.tell_methbot('blocked', 'tangentcode/tangentswarm', 1, post=sent.append)
     assert 'full head sha' in alerts.tell_methbot('done', 'tangentcode/tangentswarm', 1, head='abc',
@@ -239,7 +239,7 @@ def test_methbot_exception_and_pull_post_the_reason_once_per_pr_head_and_key():
     assert [p['kind'] for p in sent] == ['exception'] * 3 + ['pull']
     assert 'full head sha' in alerts.tell_methbot('exception', repo, 90, head='abc', reason='x', post=sent.append)
     assert 'needs the reason' in alerts.tell_methbot('pull', repo, 90, head=HEAD, reason=' ', post=sent.append)
-    assert 'not a Project 6 repo' in alerts.tell_methbot('exception', 'tangentcode/platform', 1, head=HEAD,
+    assert 'has no board owner bot' in alerts.tell_methbot('exception', 'tangentcode/platform', 1, head=HEAD,
                                                          reason='x', post=sent.append)
     assert len(sent) == 4
 
