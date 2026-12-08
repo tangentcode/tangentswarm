@@ -593,10 +593,12 @@ def superseded_to_needs_input(g, n, item, col, head, base='main', dry=False, out
 THREAD_TEXT_MAX = 600  # chars of one Codex thread in the rework feedback (slots.FEEDBACK_MAX is 4000)
 
 
-def thread_rework_text(n, head, threads):
+def thread_rework_text(n, head, threads, repo=None):
     """tangentswarm #102: the feedback for an Auto Review PR held by open Codex threads on its
-    head: the finding text of each thread, then the root-cause rule."""
-    from .webhook import ROOT_CAUSE
+    head: the finding text of each thread, then the root-cause rule. repo (tangentswarm #408):
+    a Project 6 PR; its worker gets the Project 6 rule (it replies on and resolves its own
+    threads), and the gh command names the repo."""
+    from .webhook import ROOT_CAUSE, ROOT_CAUSE_P6
     parts = []
     for t in threads:
         first = ((t.get('comments') or {}).get('nodes') or [{}])[0]
@@ -604,7 +606,8 @@ def thread_rework_text(n, head, threads):
         parts.append(f"[{first.get('path') or 'PR'}] {body[:THREAD_TEXT_MAX]}")
     head_txt = (f"Coordinator: #{n} cannot leave Auto Review: {len(threads)} open Codex thread(s) on your head "
                 f"{head[:8]}. ")
-    tail = f" Read them with: gh pr view {n} --comments (and the review threads). {ROOT_CAUSE}"
+    tail = (f" Read them with: gh pr view {n}{f' -R {repo}' if repo else ''} --comments (and the review threads). "
+            f"{ROOT_CAUSE_P6 if repo else ROOT_CAUSE}")
     room = 3800 - len(head_txt) - len(tail)
     found = ' '.join(f"({i}) {x}" for i, x in enumerate(parts, 1))
     return head_txt + (found if len(found) <= room else found[:room - 3] + '...') + tail

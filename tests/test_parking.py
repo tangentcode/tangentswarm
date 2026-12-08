@@ -395,6 +395,91 @@ def test_a_failed_resume_keeps_the_parked_record(tmp_path):
     assert not ok and 'not an idle shell' in note and parking.find(pane='%55')
 
 
+class GoneOps(FakeOps):
+    """tangentswarm #408: tmux lists these panes; the parked pane %55 is not one of them.
+    second: what refuse_second_claude says for the worktree."""
+
+    def __init__(self, *a, panes='%1\n%2\n', second=None, **kw):
+        super().__init__(*a, **kw)
+        self.panes, self.second = panes, second
+
+    def tmux(self, *args):
+        if args[0] == 'list-panes':
+            self.calls.append(args)
+            return self.panes
+        return super().tmux(*args)
+
+    def second_claude(self, cwd):
+        return self.second
+
+
+class NewShellSP(FakeSP):
+    class Refused(Exception):
+        pass
+
+    def __init__(self, refuse=None, **kw):
+        super().__init__(**kw)
+        self.refuse, self.shells = refuse, []
+
+    def shell_for(self, host, window, wt, existing=None):
+        assert existing is None
+        if self.refuse:
+            raise self.Refused(self.refuse)
+        self.shells.append((window, wt))
+        return '%77', False
+
+
+def gone_ops(tmp_path, **kw):
+    wt = worktree(tmp_path)
+    park_row(wt)
+    ops = GoneOps(cwd=wt, **kw)
+    ops.gone = True
+    return ops, wt
+
+
+def test_wake_of_a_gone_pane_resumes_in_a_fresh_window(tmp_path):
+    """tangentswarm #408: the parked pane %526 was gone, tmux gave empty fields for it, and the
+    wake failed with "bad window_panes ''". Now a new shell window in the worktree gets the
+    claude --resume line, and the live record names the new pane."""
+    ops, wt = gone_ops(tmp_path)
+    sp = NewShellSP()
+    host = FakeHost(ops, problem="%55: bad window_panes '' for %55")
+    ok, note = parking.wake('%55', ops=ops, sp=sp, host=host)
+    assert ok and 'new pane %77' in note, note
+    assert sp.shells == [('swarm-73-fix-x', wt)]
+    assert host.typed == [('%77', 'XDG_RUNTIME_DIR=/run/user/1 systemd-run --user --slice=swarm-workers.slice '
+                                  f'--scope --unit=u1 -- claude --resume {SID}')]
+    assert parking.find(pane='%55') is None
+    assert parking.read_rows()[-1]['event'] == 'live' and parking.read_rows()[-1]['pane'] == '%77'
+    assert not any(c[0] == 'send-keys' and '%55' in c for c in ops.calls)  # nothing typed at the gone pane
+
+
+def test_wake_of_a_gone_pane_never_starts_a_second_claude_in_the_worktree(tmp_path):
+    ops, wt = gone_ops(tmp_path, second='another Claude is live in the worktree')
+    sp = NewShellSP()
+    host = FakeHost(ops)
+    ok, note = parking.wake('%55', ops=ops, sp=sp, host=host)
+    assert not ok and 'another Claude' in note and sp.shells == [] and host.typed == []
+    assert parking.find(pane='%55')  # still parked: a later wake can try again
+
+
+def test_wake_of_a_gone_pane_keeps_the_record_when_no_window_can_be_made(tmp_path):
+    ops, wt = gone_ops(tmp_path)
+    ok, note = parking.wake('%55', ops=ops, sp=NewShellSP(refuse='new shell not ready'), host=FakeHost(ops))
+    assert not ok and 'new shell not ready' in note and parking.find(pane='%55')
+
+
+def test_an_unreadable_pane_list_is_no_proof_the_pane_is_gone(tmp_path):
+    """tmux failed to list (empty output): the old check of the pane itself runs, no new window."""
+    ops, wt = gone_ops(tmp_path, panes='')
+    sp = NewShellSP()
+    ok, note = parking.wake('%55', ops=ops, sp=sp, host=FakeHost(ops, problem='not empty'))
+    assert not ok and 'not an idle shell' in note and sp.shells == []
+    ops, wt = gone_ops(tmp_path, panes='%55\n%2\n')  # the pane is listed: the same
+    ok, note = parking.wake('%55', ops=ops, sp=sp, host=FakeHost(ops, problem='not empty'))
+    assert not ok and 'not an idle shell' in note and sp.shells == []
+
+
 def test_wake_if_parked_before_tell_agent(tmp_path):
     ops, _ = parked_ops(tmp_path)
     woke = []

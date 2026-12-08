@@ -79,7 +79,8 @@ def minbot_repo(adv, n, repo, card=None):
     head = d.get('headRefOid') or ''
     why = gate_problem(d, card['head'], repo)
     if why:
-        _say(adv, f"{repo}#{n} stays in Auto Review: {why}")
+        if not back_to_rework(adv, n, repo, b, card, d):  # tangentswarm #408
+            _say(adv, f"{repo}#{n} stays in Auto Review: {why}")
         return False
     to = boards.review_route(adv.g['gql'], card)  # tangentswarm #210, #242: the label routes it
     if adv.dry:
@@ -94,6 +95,75 @@ def minbot_repo(adv, n, repo, card=None):
         from . import readywake  # tangentswarm #208: a backup of the webhook's wake (once per head)
         _say(adv, readywake.wake(b.number, repo, n, head))
     return True
+
+
+def conflict_text(repo, n, head, base='main'):
+    """tangentswarm #408: the feedback for a Project 6 PR that conflicts with its base. A
+    Project 6 worker rebases (its brief: never merge main into the branch)."""
+    return (f"Coordinator: {repo}#{n} cannot leave Auto Review: your head {head[:8]} conflicts with {base} "
+            f"(GitHub mergeable is CONFLICTING). Rebase on origin/{base} and resolve the conflicts "
+            f"(git fetch origin; git rebase origin/{base}). Do not merge {base} into the branch. Run the tests, "
+            "push with --force-with-lease, then follow your brief for the next review.")
+
+
+def rework_reason(n, repo, b, card, d):
+    """tangentswarm #408: (kind, why, text) when Auto Review PR repo#n must go back to rework,
+    else None. The same reasons as the platform's Advance.back_to_rework (tangentswarm #102,
+    #164): GitHub says it conflicts with its base, it is stacked on unmerged work, or an open,
+    not outdated Codex thread is on its head. Only for an open, ready PR whose head is still
+    the card's head and that has no open question for Michal (the question holds it instead)."""
+    from . import advance as A, stacked
+    head = card.get('head') or ''
+    if (d.get('state') or 'OPEN') != 'OPEN' or not head or d.get('headRefOid') != head \
+            or d.get('isDraft') or A.open_question(d):
+        return None
+    base = b.base_for(repo)
+    if d.get('mergeable') == 'CONFLICTING':
+        return 'conflict', f"conflicts with {base} (GitHub mergeable)", conflict_text(repo, n, head, base)
+    stack = stacked.problem(d, base=base)
+    if stack:
+        return 'stacked', stack, stacked.rework_text(repo, n, head, stack, base=base)
+    threads = A.head_threads(d)
+    if threads:
+        return ('codex', f"has {len(threads)} open Codex thread(s) on {head[:8]}",
+                A.thread_rework_text(n, head, threads, repo=repo))
+    return None
+
+
+def back_to_rework(adv, n, repo, b, card, d):
+    """tangentswarm #408 (the platform's #102 path, for a board without staging): an Auto
+    Review PR with a rework_reason goes back to its worker. The finding text goes to its
+    Claude (slots.tell_p6: a parked session is resumed first); when no Claude can take it
+    now, the relay is kept (parking.hold_wake) and parking.retry_held sends it later. Then
+    the card moves to In Progress, and board.move_card makes the PR a draft. The relay is sent
+    once per repo, PR, head and reason (a state key), and the key is set only after the relay
+    went in or was kept. Returns the note, or None when no reason holds."""
+    reason = rework_reason(n, repo, b, card, d)
+    if not reason:
+        return None
+    kind, why, text = reason
+    head = card['head']
+    if adv.dry:
+        _say(adv, f"would send {repo}#{n} back to rework ({why}): relay, Auto Review -> In Progress, draft")
+        return why
+    from . import parking, slots, tick
+    branch = d.get('headRefName') or card.get('branch') or ''
+    state = tick.State(tick.STATE_DIR / 'state.json')
+    key = f"p6-rework:{repo}#{n}@{head}:{kind}"
+    if not state.done(key):
+        ok, said = slots.tell_p6(repo, n, branch, text, keep=True)
+        if not ok and branch:
+            parking.hold_wake(repo, n, branch, text=slots.one_line(text), why=said)
+            ok, said = True, f"no Claude took it now ({said}); the relay is kept (parking.retry_held)"
+        if not ok:
+            _say(adv, f"{repo}#{n} {why}: the relay did not go in and cannot be kept ({said}); "
+                      "it stays in Auto Review")
+            return why
+        state.mark(key)
+        _say(adv, f"{repo}#{n} {why}: {said}")
+    board.move_card(adv.g, card['item'], board.IN_PROGRESS, n=n, b=b, repo=repo, frm=board.AUTO_REVIEW)
+    _say(adv, f"NEEDS_REWORK {repo}#{n} {why}: Auto Review -> In Progress, draft")
+    return why
 
 
 def board_pass(adv, b):
