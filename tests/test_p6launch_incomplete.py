@@ -175,7 +175,7 @@ def held_world(tmp_path, cols, labels=()):
     return w
 
 
-@pytest.mark.parametrize('col', ['Needs Input', 'Parked', 'Done', 'Canceled'])
+@pytest.mark.parametrize('col', ['Needs Input', 'Blocked', 'Done', 'Canceled'])
 def test_a_retry_of_a_pr_in_a_hold_column_makes_and_starts_nothing(tmp_path, col):
     from tangentswarm import sweep
     assert col in sweep.HOLD_COLS

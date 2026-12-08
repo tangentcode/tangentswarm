@@ -14,7 +14,7 @@ Of the usual 5 to 8 running Claudes:
                slot, then send the feedback as one line.
   (c) signal   START_CLAUDE while fewer than NEW_SLOTS new-work Claudes run and Backlog issues
                without a PR exist (up to NEW_SLOTS_SHORT while Ready is short). The picker
-               (backlog_issues) takes only the Backlog column, never Parked, Triage or the
+               (backlog_issues) takes only the Backlog column, never Blocked, Triage or the
                NEVER_START list (#377 is held). Order: launch_key, a pure sort (fast-track
                label, then the nearest milestone due date, then the lowest number).
                A slow-track issue waits in reserve until slow-track pickup is on, and then
@@ -276,7 +276,7 @@ def taken_issues(snap, prs=None):
 def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launching=None, slow=None):
     """The launch picker (Michal 2026-11-15 12:16 AM ET: START_CLAUDE named Parked #344 while
     Backlog held the approved issues). Open platform issues in the BACKLOG column (by option
-    id; so never Triage, Inbox, Discuss, Active or Parked) that no open PR closes, without the
+    id; so never Triage, Inbox, Discuss, Active or Blocked) that no open PR closes, without the
     label "parked" or "triage", not in NEVER_START, and not named by START_CLAUDE in the last
     LAUNCH_GRACE s (named: {number: time}; its Claude has no PR yet). Sorted by launch_key.
     A slow-track issue is left out unless slow-track pickup is on (slow, default

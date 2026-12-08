@@ -21,13 +21,29 @@ STATUS_FIELD = _config.get('project', 'status_field')
 INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE = 'Inbox', 'Triage', 'Discuss', 'Backlog', 'Active'
 IN_PROGRESS, AUTO_REVIEW, NEEDS_INPUT = 'In Progress', 'Auto Review', 'Needs Input'
 READY, STAGING, HUMAN_REVIEW = 'Ready', 'Pending', 'Human Review'  # STAGING keeps the internal key "Pending"
-DONE, CANCELED, PARKED = 'Done', 'Canceled', 'Parked'
+# tangentswarm #432 (Michal 2026-12-08 12:15 PM ET): the Parked column is now Blocked. It holds
+# a card that waits only on unlanded tickets (native blocked-by links and the `blocked` label).
+# The option id stays the same; OLD_NAMES maps the old name of a column to its key, in the
+# config and in a Status value whose option id is not known. Worker-session parking
+# (parking.py) is a different thing and keeps its name.
+DONE, CANCELED, BLOCKED = 'Done', 'Canceled', 'Blocked'
+OLD_NAMES = {'Parked': BLOCKED}
 
 COLUMNS = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, AUTO_REVIEW, NEEDS_INPUT, READY, STAGING,
-           HUMAN_REVIEW, DONE, CANCELED, PARKED)
+           HUMAN_REVIEW, DONE, CANCELED, BLOCKED)
 # tangentswarm #266: these columns hold draft pull requests only (workflow.md; sanity rule not-draft)
-DRAFT_COLS = (IN_PROGRESS, NEEDS_INPUT, PARKED)
-OPTION = {c: _config.get('project', 'options', c) for c in COLUMNS}
+DRAFT_COLS = (IN_PROGRESS, NEEDS_INPUT, BLOCKED)
+
+
+def _options(table):
+    """{column key: option id} of a config options table. A column still under its old name
+    there ("Parked" = ...) gives the id of its new key (tangentswarm #432)."""
+    table = table if isinstance(table, dict) else {}
+    old = {new: table.get(name) for name, new in OLD_NAMES.items()}
+    return {c: table.get(c) or old.get(c) for c in COLUMNS}
+
+
+OPTION = _options(_config.get('project', 'options'))
 
 
 DEFAULT_OWNER = 'tangentcode'  # the GitHub org that owns a board with no owner key
@@ -131,7 +147,7 @@ _P4.setdefault('number', 4)
 _P4.setdefault('repos', ['tangentcode/platform'])
 _P4.setdefault('window_code', 'mn')
 DEFAULT = _board(_P4, OPTION, True)
-BOARDS = [DEFAULT] + [_board(b, {c: (b.get('options') or {}).get(c) for c in COLUMNS}, False)
+BOARDS = [DEFAULT] + [_board(b, _options(b.get('options')), False)
                       for b in _config.get('boards', default=[]) or []]
 REPOS = tuple(r for b in BOARDS for r in b.repos)
 BY_ID = {v: k for b in BOARDS for k, v in b.option.items() if v}  # option ids are unique per board
@@ -232,13 +248,19 @@ def window_code(repo):
 
 
 # Timeline status-change events carry the column name as it was at the time.
-ALIASES = {STAGING: {'Approved', 'Staging'}}
+ALIASES = {STAGING: {'Approved', 'Staging'}, BLOCKED: set(OLD_NAMES)}
+
+
+def by_name(name):
+    """The column key of a Status name with no known option id: the name itself, or the new
+    key of an old name (tangentswarm #432: 'Parked' is BLOCKED)."""
+    return OLD_NAMES.get(name, name)
 
 
 def column(value):
     """Internal key for a Status field value {name, optionId}; the name only if the id is unknown."""
     value = value or {}
-    return BY_ID.get(value.get('optionId')) or value.get('name')
+    return BY_ID.get(value.get('optionId')) or by_name(value.get('name'))
 
 
 def event_names(*keys):
@@ -597,7 +619,7 @@ def item_column(g, item, sh=None, b=None):
     value = (d.get('node') or {}).get('fieldValueByName') or {}
     if b is not None and b is not DEFAULT:
         by_id = {v: k for k, v in b.option.items()}
-        return by_id.get(value.get('optionId')) or value.get('name')
+        return by_id.get(value.get('optionId')) or by_name(value.get('name'))
     return column(value)
 
 
@@ -619,7 +641,7 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
 
     tangentswarm #95: In Progress PRs are drafts. A move of PR n into In Progress also
     converts the PR to a draft (make_draft). tangentswarm #266: the same for Needs Input and
-    Parked (DRAFT_COLS): a worker's needs_input move left platform #759 ready in Needs Input.
+    Blocked (DRAFT_COLS): a worker's needs_input move left platform #759 ready in Needs Input.
     repo: the PR's repo (default: the board's only repo). kind: 'issue' for an issue card,
     which has no draft state.
 

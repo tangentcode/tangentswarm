@@ -1,19 +1,21 @@
 """swarm-colsweep: move cards that sit in a column they do not belong in (tangentswarm #265). No AI.
 
 Parking is no longer part of the flow, but issue cards still sat in Parked (platform #161,
-#163). Open issues sat in Done (platform #353), and a pull request sat in Discuss, an issue
+#163; the column is Blocked now, tangentswarm #432). Open issues sat in Done (platform #353), and a pull request sat in Discuss, an issue
 column (platform PR #704). This sweep reads every swarm board (board.BOARDS; never a board
 with flow = "manager": its manager bot runs its own flow, tangentswarm #220) and puts each
 such card in a valid column. The column groups are the ones of tangentswarm.sanity:
 
   issue columns   Inbox, Triage, Discuss, Backlog, Active
-  PR columns      In Progress, Auto Review, Ready, Staging, Human Review, Parked
-  both            Needs Input (tangentswarm.questioncard), Done, Canceled
+  PR columns      In Progress, Auto Review, Ready, Staging, Human Review
+  both            Needs Input (tangentswarm.questioncard), Done, Canceled, Blocked (an item
+                  with the `blocked` label; tangentswarm #432)
 
 The rules (target):
 
-  open-issue-parked    an open issue in Parked or Canceled -> Triage (it was put on hold:
-                       Michal decides again)
+  open-issue-parked    an open issue in Canceled, or in Blocked without the `blocked` label,
+                       -> Triage (it was put on hold: Michal decides again). An open issue
+                       in Blocked with the label waits there for its blockers (#432)
   open-issue-pr-col    an open issue in another PR column -> Active when an open PR closes
                        it, else Backlog
   open-issue-done      an open issue in Done: a PR merged into the repo's base branch closes it
@@ -56,11 +58,12 @@ from . import board
 
 ISSUE_COLS = (board.INBOX, board.TRIAGE, board.DISCUSS, board.BACKLOG, board.ACTIVE)
 PR_FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING, board.HUMAN_REVIEW)
-HOLD_ISSUE_COLS = (board.PARKED, board.CANCELED)  # an open issue here was put on hold: Triage
+HOLD_ISSUE_COLS = (board.BLOCKED, board.CANCELED)  # an open issue here was put on hold: Triage
+BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an open issue in Blocked with this label is held there
 PLATFORM = 'tangentcode/platform'
 
 _CONTENT = """content{__typename
-   ...on Issue{number state stateReason url repository{nameWithOwner}
+   ...on Issue{number state stateReason url repository{nameWithOwner} labels(first:20){nodes{name}}
     closedByPullRequestsReferences(first:50, includeClosedPrs:true){pageInfo{hasNextPage} nodes{number state
      merged baseRefName repository{nameWithOwner}}}}
    ...on PullRequest{number state merged isDraft baseRefName url repository{nameWithOwner}}}"""
@@ -74,6 +77,7 @@ def card_of(it, b):
     """The card dict of a project item node of board b, or None (no content, a draft item, or
     a repo the board does not run): {board, item, repo, n, kind, col, state, reason, merged,
     draft, base (a PR's base branch), main (the repo's base branch, board.base_for), url,
+    labels (an issue's label names),
     prs: [(number, state, merged, base)] (an issue's closing PRs in its repo), prs_partial
     (True when the closing PR list has more pages than were read)}."""
     c = (it or {}).get('content') or {}
@@ -89,7 +93,8 @@ def card_of(it, b):
                 kind='issue' if kind == 'Issue' else 'pr', col=board.column(it.get('fieldValueByName')),
                 state=c.get('state'), reason=c.get('stateReason'), merged=bool(c.get('merged')),
                 draft=bool(c.get('isDraft')), base=c.get('baseRefName'), main=b.base_for(repo),
-                url=c.get('url') or '', prs=prs, prs_partial=bool((refs.get('pageInfo') or {}).get('hasNextPage')))
+                url=c.get('url') or '', prs=prs,
+                labels={(l or {}).get('name') for l in (c.get('labels') or {}).get('nodes') or []}, prs_partial=bool((refs.get('pageInfo') or {}).get('hasNextPage')))
 
 
 def read_cards(gql, b):
@@ -135,6 +140,8 @@ def decide(c):
                 return None
             how = 'completed' if to == board.DONE else str(c['reason']).lower().replace('_', ' ')
             return 'closed-issue', 'move', to, f"issue #{n} is closed ({how}) but its card is in {col}"
+        if col == board.BLOCKED and BLOCKED_LABEL in (c.get('labels') or ()):
+            return None  # tangentswarm #432: it waits for its blockers; the unblock step moves it
         if col in HOLD_ISSUE_COLS:
             return 'open-issue-parked', 'move', board.TRIAGE, f"open issue #{n} sits in {col}"
         if col in PR_FLOW_COLS:

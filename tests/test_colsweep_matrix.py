@@ -10,7 +10,7 @@ from tangentswarm import board, colsweep
 from test_colsweep import B, TS, Fake, issue, pr
 
 (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IP, AR, NI, READY, STAGING, HR, DONE, CANCELED,
- PARKED) = board.COLUMNS
+ BLOCKED) = board.COLUMNS
 STAY = None
 CLOSE = 'close'
 SKIP = 'skip'
@@ -22,6 +22,7 @@ CARDS = {
     'issue open, PR merged into main': lambda col: issue(1, col, prs=[(2, 'MERGED')]),
     'issue open, PR merged into feature': lambda col: issue(1, col, prs=[(2, 'MERGED', 'feature')]),
     'issue open, PR list cut short': lambda col: issue(1, col, prs=[(2, 'CLOSED')], partial=True),
+    'issue open, blocked label': lambda col: _labeled(issue(1, col), 'blocked'),  # tangentswarm #432
     'issue closed completed': lambda col: issue(1, col, state='CLOSED', reason='COMPLETED'),
     'issue closed not planned': lambda col: issue(1, col, state='CLOSED', reason='NOT_PLANNED'),
     'pr draft': lambda col: pr(1, col, draft=True),
@@ -32,11 +33,16 @@ CARDS = {
 }
 
 
-def _row(issue_cols, pr_cols, needs_input, done, canceled, parked):
+def _labeled(node, *names):
+    node['content']['labels'] = {'nodes': [{'name': x} for x in names]}
+    return node
+
+
+def _row(issue_cols, pr_cols, needs_input, done, canceled, blocked):
     """{column: outcome} from the outcome in each column group."""
     out = {c: issue_cols for c in (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE)}
     out.update({c: pr_cols for c in (IP, AR, READY, STAGING, HR)})
-    out.update({NI: needs_input, DONE: done, CANCELED: canceled, PARKED: parked})
+    out.update({NI: needs_input, DONE: done, CANCELED: canceled, BLOCKED: blocked})
     return out
 
 
@@ -48,6 +54,7 @@ EXPECT = {
     'issue open, PR merged into main': _row(STAY, BACKLOG, STAY, CLOSE, TRIAGE, TRIAGE),
     'issue open, PR merged into feature': _row(STAY, BACKLOG, STAY, SKIP, TRIAGE, TRIAGE),
     'issue open, PR list cut short': _row(STAY, SKIP, STAY, SKIP, TRIAGE, TRIAGE),
+    'issue open, blocked label': _row(STAY, BACKLOG, STAY, BACKLOG, TRIAGE, STAY),  # #432: it waits in Blocked
     'issue closed completed': _row(DONE, DONE, STAY, STAY, DONE, DONE),
     'issue closed not planned': _row(CANCELED, CANCELED, STAY, STAY, STAY, CANCELED),
     'pr draft': _row(IP, STAY, STAY, STAY, STAY, STAY),
@@ -96,7 +103,7 @@ BM = board.Board(8, 'P8', 'SF', B.option, [TS], False, flow='manager')
 
 @pytest.mark.parametrize('b, want', [(B, TRIAGE), (B4, TRIAGE), (BM, None)], ids=['project 6', 'project 4', 'manager'])
 def test_the_board_axis(b, want, tmp_path):
-    f = Fake([issue(161, PARKED)], b=b)
+    f = Fake([issue(161, BLOCKED)], b=b)
     f.run(tmp=tmp_path / 'lock')
     assert _outcome(f) == want
 
@@ -104,8 +111,8 @@ def test_the_board_axis(b, want, tmp_path):
 # -- the changed-between-read-and-action axis ----------------------------------------------
 
 @pytest.mark.parametrize('node, change', [
-    (lambda: issue(161, PARKED), lambda fk: fk.set_col(f'I-{TS}-161', BACKLOG)),            # Michal moved it
-    (lambda: issue(161, PARKED), lambda fk: fk.nodes.pop(f'I-{TS}-161')),                   # off the board
+    (lambda: issue(161, BLOCKED), lambda fk: fk.set_col(f'I-{TS}-161', BACKLOG)),            # Michal moved it
+    (lambda: issue(161, BLOCKED), lambda fk: fk.nodes.pop(f'I-{TS}-161')),                   # off the board
     (lambda: issue(353, DONE, prs=[(4, 'MERGED')]),                                         # closed by someone
      lambda fk: fk.nodes[f'I-{TS}-353']['content'].update(state='CLOSED', stateReason='COMPLETED')),
     (lambda: pr(704, DISCUSS, draft=True),                                                  # marked ready

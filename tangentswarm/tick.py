@@ -808,7 +808,7 @@ class Tick:
         if codex_clean:
             return
         # Codex on PR #329: a rate-limited ask is retried only while the card is still in In
-        # Progress or Auto Review (a person's move to Needs Input, Parked or Done wins)
+        # Progress or Auto Review (a person's move to Needs Input, Blocked or Done wins)
         res = codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=self.dry, sleep=self.gh_sleep,
                               still=board.still_in(self.g, pr['item'], (board.IN_PROGRESS, board.AUTO_REVIEW)))
         if res['kind'] in ('skip', 'limit'):

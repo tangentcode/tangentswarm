@@ -225,7 +225,7 @@ def test_a_kept_relay_of_a_parked_card_or_closed_pr_is_dropped_not_sent(tmp_path
     park_row(worktree(tmp_path))
     for n in (73, 74):
         keep_relay('Codex: x', n=n)
-    gate = lambda repo, n: 'drop: the PR is open and its card is in Parked' if n == 73 else None  # noqa: E731
+    gate = lambda repo, n: 'drop: the PR is open and its card is in Blocked' if n == 73 else None  # noqa: E731
     woke, sent = [], []
     done, left = parking.retry_held(wake_fn=lambda p: woke.append(p) or (True, 'resumed'),
                                     tell_fn=lambda r, n, b, t: sent.append(n) or (True, 'sent'),
@@ -240,7 +240,7 @@ def test_a_kept_relay_waits_when_the_pr_cannot_be_read():
     assert done == [] and left == 1 and texts() == ['Codex: x']
 
 
-def test_a_card_moved_to_parked_between_two_passes_stops_the_relay():
+def test_a_card_moved_to_blocked_between_two_passes_stops_the_relay():
     """Interleaving: the card moves after the relay was kept; the next pass reads it again."""
     keep_relay('Codex: x')
     cols = {'col': 'In Progress'}
@@ -248,7 +248,7 @@ def test_a_card_moved_to_parked_between_two_passes_stops_the_relay():
                                            col_fn=lambda r, k: cols['col'])
     retry(not_ready_tell, now=1, coord=lambda *a: (True, 'told'))
     assert texts() == ['Codex: x']
-    cols['col'] = 'Parked'
+    cols['col'] = 'Blocked'
     done, left = parking.retry_held(wake_fn=lambda p: 1 / 0, tell_fn=lambda *a: 1 / 0, gate=gate, out=lambda s: None)
     assert done == [] and left == 0 and parking.pending() == {}
 
@@ -257,7 +257,7 @@ def test_pr_gate_reads_the_pr_state_and_the_card():
     from tangentswarm import board
     g = lambda state, col, **k: parking.pr_gate(TS, 73, state_fn=lambda r, n: state, col_fn=lambda r, n: col)  # noqa: E731
     assert g('OPEN', board.IN_PROGRESS) is None and g('OPEN', None) is None
-    for col in (board.DONE, board.CANCELED, board.PARKED):
+    for col in (board.DONE, board.CANCELED, board.BLOCKED):
         assert g('OPEN', col).startswith('drop:')
     assert g('MERGED', board.IN_PROGRESS).startswith('drop:') and g('CLOSED', None).startswith('drop:')
     assert g(None, None).startswith('wait:')

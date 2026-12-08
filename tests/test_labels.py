@@ -99,7 +99,7 @@ def test_assigned_means_a_card_in_active_or_later(col):
     assert ok and why == f"Project 4 card in {col}"   # by option id: the shown name may change
 
 
-@pytest.mark.parametrize('col', [board.INBOX, board.TRIAGE, board.BACKLOG, board.DONE, board.PARKED])
+@pytest.mark.parametrize('col', [board.INBOX, board.TRIAGE, board.BACKLOG, board.DONE, board.BLOCKED])
 def test_not_assigned_before_active_or_after_the_flow(col):
     assert not L.assigned_by_card(card(col))[0]
     assert L.assigned_by_card(card(board.ACTIVE, project=9)) == (False, 'no Project 4 card')
