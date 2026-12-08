@@ -1493,6 +1493,8 @@ class Executor:
             self.move(a.pr, item, board.CANCELED)
         if col in (board.HUMAN_REVIEW, board.STAGING) and self.board_ is board.DEFAULT:
             self.cascade(f"#{a.pr} closed in {col}")  # its slot is free: restock
+        elif self.waited_on(a.pr):  # tangentswarm #174 (Codex on PR #175): a held PR may go on now
+            self.cascade(f"#{a.pr} closed: an Auto Review PR waited on it")
         if not self.dry and self.platform() and a.args.get('branch'):
             try:  # tangentswarm #172: a closed PR keeps no preview branch and no pre-merge record
                 from . import flow
@@ -1504,6 +1506,20 @@ class Executor:
             from . import slots
             if self.platform():  # Codex on PR #47: launch records are platform PR numbers
                 slots.unstarted_done(a.pr)
+
+    def waited_on(self, n):
+        """True when the failed MinBot check of an Auto Review PR waits on PR n (it carries
+        n's commits, tangentswarm #174), so the close of n must wake the cascade's retry. The
+        failed-check store holds platform PRs only, so a PR of another repo with the same
+        number never matches (AGENTS.md class 4)."""
+        from . import advance
+        if not self.platform():
+            return False
+        try:
+            return any(int(n) in (rec.get('waits') or ()) for rec in advance.load_failed().values()
+                       if isinstance(rec, dict))
+        except (TypeError, ValueError):
+            return False
 
     def do_issue_closed(self, a):
         """tangentswarm #122 (Michal 2026-11-17 11:52 AM ET): a closed issue must not stay in

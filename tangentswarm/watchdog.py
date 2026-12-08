@@ -151,6 +151,8 @@ FIXES = [
     (r'human comment', 'answer the comment on #{n}, then hr-gate --apply {n}'),
     (r'draft', 'mark #{n} ready (gh pr ready {n})'),
     (r'stacked', 'merge the base of #{n} first, or move it onto main'),
+    (r'diff against its base is empty', 'answer the Needs Input question on #{n}: close it as superseded'),
+    (r'carries commits of open PR', 'land the PR that #{n} names first (tangentswarm #174)'),
     (r'conflict|merge', 'send #{n} a merge-main relay (swarm-advance --cascade does it)'),
     (r'serve|deploy|staging', 'redeploy staging so it serves the head of #{n}'),
     (r'screenshot|template|7a|7b', 'the worker of #{n} adds the screenshots or fills in the PR body template'),
