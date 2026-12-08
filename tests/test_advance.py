@@ -222,7 +222,9 @@ def test_minbot_pass_refuses_a_failed_gate_row(board_read):
 
 def test_minbot_pass_says_in_plain_words_that_skipped_linux_tests_are_not_a_pass(board_read):
     """tangentswarm #203 (platform #662, event 43078): only skipped Linux runs on the head.
-    The note names the skipped jobs and says that no real run happened, not "CI green"."""
+    The note names the skipped jobs and says that no real run happened, not "CI green".
+    tangentswarm #412 (platform #758): in Auto Review the Staging place runs the Linux tests,
+    so the PR waits for the place on its head; the note still says that no real run happened."""
     cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
@@ -230,10 +232,23 @@ def test_minbot_pass_says_in_plain_words_that_skipped_linux_tests_are_not_a_pass
     rows = [r if not r[0].startswith('5 ') else ('5 CI green (Linux)', False, why) for r in GOOD_ROWS]
     g = Gate(cols, details={7: codex_pr()}, rows=rows)
     out, calls = run(g)
-    assert calls == [] and g.moves == []
-    assert ('#7 5 Linux CI: Linux tests skipped, not a pass: Linux rs tests, Linux mna tests '
-            '(no real run on this head)') in out[0]
-    assert 'CI green' not in out[0]
+    assert calls == [] and g.moves == [] and waits()
+    assert out[0] == ('#7 5 Linux CI: Linux tests skipped, not a pass: Linux rs tests, Linux mna tests '
+                      '(no real run on this head); the Staging place runs them')
+    assert all('CI green' not in line for line in out)
+    assert out[-1] == f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Staging place"
+
+
+def test_skipped_linux_tests_still_fail_the_minbot_check_in_ready(monkeypatch, events):
+    """tangentswarm #412: a Ready PR has been through the Staging place, so skipped Linux runs
+    on its head are not a pass there (tangentswarm #203). The note says so in plain words."""
+    why = 'Linux GitHub Linux rs tests=skipped, Linux mna tests=skipped'
+    rows = [r if not r[0].startswith('5 ') else ('5 CI green (Linux)', False, why) for r in GOOD_ROWS]
+    cols = {board.READY: [dict(number=7, head=H, item='I7')]}
+    g, out, calls, queued = one(cols, {7: codex_pr()}, monkeypatch, rows=rows)
+    assert g.moves == [] and queued == [] and not waits()
+    assert ('no MinBot pass on aaaaaaaa: 5 Linux CI: Linux tests skipped, not a pass: '
+            'Linux rs tests, Linux mna tests (no real run on this head)') in out[-1]
 
 
 @pytest.mark.parametrize('why, want', [
@@ -701,12 +716,12 @@ def events(monkeypatch):
     return rows
 
 
-def one(cols, details, monkeypatch, dry=False):
+def one(cols, details, monkeypatch, dry=False, rows=None):
     monkeypatch.setattr('tangentswarm.promoted.read_columns', lambda gql, max_age=0: cols)
     queued = []
     monkeypatch.setattr(A, 'queue_cascade', lambda qdir=None: queued.append(1) or 'queued')
     out, calls = [], []
-    g = Gate(cols, details=details)
+    g = Gate(cols, details=details, rows=rows)
     g.mutations = []
     gql = g['gql']
     g['gql'] = lambda q, **v: g.mutations.append(v) if q.startswith('mutation') else gql(q, **v)

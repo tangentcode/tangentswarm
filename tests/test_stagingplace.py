@@ -283,7 +283,7 @@ def test_dry_run_moves_and_saves_nothing():
 # -- the MinBot pass and the Auto Review timer --------------------------------------------
 
 def test_a_minbot_pass_waits_in_auto_review_for_the_place(monkeypatch):
-    monkeypatch.setattr(A.Advance, 'full_check', lambda self, n: None)
+    monkeypatch.setattr(A.Advance, 'full_check', lambda self, n, place=False: None)
     from minbotfake import codex_read
     out = []
     adv = A.Advance(g={'move': lambda *a: out.append(('MOVE', a)), 'OPT': {c: c for c in board.COLUMNS}}, out=out.append, minbot=lambda *a: None)
