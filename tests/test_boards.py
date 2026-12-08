@@ -179,6 +179,8 @@ def gate_cols(monkeypatch, cols, det=None, runs='success'):
     from tangentswarm import advance as A
     adv = Adv(cols)
     monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
+    monkeypatch.setattr(boards, 'item_card', lambda gql, b, item: next(
+        ((c, p) for c, ps in adv.cols.items() for p in ps if p['item'] == item), (None, None)))
     monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: (det or {}).get(n) or dict(
         codex_pr('h' * 40, clean=True), isDraft=False, mergeable='MERGEABLE', body='', baseRefName='main'))
     monkeypatch.setattr(A, 'check_runs', lambda h, repo=None: [{'name': 't', 'status': 'completed',
@@ -249,6 +251,89 @@ def test_a_board_pass_retries_unknown_mergeability(monkeypatch):
     assert boardflow.board_pass(adv, B6) == [] and moved == [] and 'not confirmed' in adv.lines[-1]
     det.clear()
     assert boardflow.board_pass(adv, B6) == [47] and moved == [('I47', board.AUTO_REVIEW, board.READY)]
+
+
+# --- tangentswarm #332: one board read per board pass ------------------------------------
+
+def _node(n, col, labels=(), repo=TS, state='OPEN'):
+    return {'id': f'I{n}', 'fieldValueByName': {'optionId': B6.option[col]},
+            'content': {'__typename': 'PullRequest', 'number': n, 'state': state, 'isDraft': False,
+                        'headRefName': f'b{n}', 'headRefOid': 'h' * 40, 'mergeable': 'MERGEABLE',
+                        'repository': {'nameWithOwner': repo}, 'milestone': None,
+                        'labels': {'nodes': [{'name': x} for x in labels]},
+                        'closingIssuesReferences': {'nodes': []}}}
+
+
+class BoardGql:
+    """A fake GraphQL board of two pages. It counts full-board page reads and one-card reads.
+    later: {item id: node} that a one-card read returns instead (the card changed after the
+    board read)."""
+    def __init__(self, nodes, later=None):
+        self.nodes, self.later, self.pages, self.items = nodes, later or {}, 0, []
+
+    def __call__(self, q, **v):
+        if q == boards.ITEM_Q:
+            self.items.append(v['id'])
+            node = self.later.get(v['id'], next((x for x in self.nodes if x['id'] == v['id']), None))
+            return {'node': node}
+        assert q == boards.ITEMS_Q
+        self.pages += 1
+        half = len(self.nodes) // 2
+        first = v['c'] is None
+        page = self.nodes[:half] if first else self.nodes[half:]
+        return {'organization': {'projectV2': {'items': {
+            'nodes': page, 'pageInfo': {'hasNextPage': first, 'endCursor': 'p2' if first else None}}}}}
+
+
+def real_board(monkeypatch, gql):
+    """gate_cols with the real boards.open_prs and boards.item_card over gql."""
+    adv, moved = gate_cols(monkeypatch, {})
+    monkeypatch.setattr(boards, 'open_prs', REAL_OPEN_PRS)
+    monkeypatch.setattr(boards, 'item_card', REAL_ITEM_CARD)
+    adv.g = {'gql': gql}
+    return adv, moved
+
+
+REAL_OPEN_PRS, REAL_ITEM_CARD = boards.open_prs, boards.item_card
+
+
+def test_a_board_pass_reads_the_board_once(monkeypatch):
+    """gql.log 2026-12-07: each Auto Review PR's check read all ~6 pages of Project 6 again."""
+    nodes = [_node(n, board.AUTO_REVIEW) for n in (40, 41, 42, 43)] + [_node(9, board.READY)]
+    gql = BoardGql(nodes)
+    adv, moved = real_board(monkeypatch, gql)
+    assert boardflow.board_pass(adv, B6) == [40, 41, 42, 43]
+    assert gql.pages == 2  # one full read: its two pages, no more
+    assert gql.items == ['I40', 'I41', 'I42', 'I43']  # each move re-read only its own card
+    assert [m[0] for m in moved] == ['I40', 'I41', 'I42', 'I43']
+
+
+def test_the_event_check_still_finds_its_card_with_one_board_read(monkeypatch):
+    gql = BoardGql([_node(40, board.AUTO_REVIEW), _node(41, board.AUTO_REVIEW)])
+    adv, moved = real_board(monkeypatch, gql)
+    assert boardflow.minbot_repo(adv, 41, TS)
+    assert gql.pages == 2 and gql.items == [] and moved == [('I41', board.AUTO_REVIEW, board.READY)]
+
+
+def test_a_card_that_changed_after_the_board_read_is_checked_as_it_is_now(monkeypatch):
+    """Class 1: the board read is stale by the time a later PR's check runs. A card that left
+    Auto Review, closed or got the human-review label since then is acted on as it is now."""
+    nodes = [_node(n, board.AUTO_REVIEW) for n in (40, 41, 42, 43)]
+    later = {'I40': _node(40, board.HUMAN_REVIEW), 'I41': _node(41, board.AUTO_REVIEW, state='CLOSED'),
+             'I42': None, 'I43': _node(43, board.AUTO_REVIEW, labels=['human-review'])}
+    gql = BoardGql(nodes, later)
+    adv, moved = real_board(monkeypatch, gql)
+    assert boardflow.board_pass(adv, B6) == [43]
+    assert moved == [('I43', board.AUTO_REVIEW, board.HUMAN_REVIEW)]
+    assert sum('is not in Auto Review' in x for x in adv.lines) == 3 and gql.pages == 2
+
+
+def test_a_card_read_keeps_the_repo_apart_from_a_same_number_pr(monkeypatch):
+    """Class 4: the re-read card must be the same repo's PR, not a same-number PR elsewhere."""
+    gql = BoardGql([_node(40, board.AUTO_REVIEW), _node(41, board.AUTO_REVIEW)],
+                   {'I40': _node(40, board.AUTO_REVIEW, repo='tangentcode/methodology')})
+    adv, moved = real_board(monkeypatch, gql)
+    assert boardflow.board_pass(adv, B6) == [41] and [m[0] for m in moved] == ['I41']
 
 
 def test_every_gate_condition_keeps_the_pr_in_auto_review(monkeypatch):
