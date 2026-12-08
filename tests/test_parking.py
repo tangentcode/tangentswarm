@@ -966,3 +966,45 @@ def test_swarm_resume_idle_check_passes_after_a_park(tmp_path):
     for typed in (parking.resume_line(SID), 'rm -rf build'):  # the old unsent line, or any other text
         ops.buf = typed
         assert ops.idle_shell_problem('%55', wt) is not None
+
+
+# -- tangentswarm #373: the times are parsed before the sort ------------------------------------
+
+@pytest.mark.parametrize('order', ['file-order', 'reversed'])
+def test_a_newer_row_with_another_zone_wins_over_an_older_utc_row(tmp_path, order):
+    """#171 on 2026-12-07: the record mixes '... UTC', 'Z', '+00:00' and '-05:00' times. As text
+    the older +00:00 row of pane %476 sorted after the newer -05:00 row of pane %486, so
+    swarm-park --wake %486 said "no parked record". Each order of the rows in the file."""
+    wt = worktree(tmp_path)
+    old = dict(pane='%476', sid=SID, at='2026-12-07T23:00:00+00:00')
+    new = dict(pane='%486', sid=SID2, at='2026-12-07T19:30:00-05:00')  # 00:30 UTC on 12-08
+    for r in ([old, new] if order == 'file-order' else [new, old]):
+        park_row(wt, **r)
+    assert parking.find(pane='%486')['session'] == SID2
+    assert parking.find(pane='%476') is None
+    assert [r['pane'] for r in parking.active().values()] == ['%486']
+
+
+@pytest.mark.parametrize('a, b', [
+    ('2026-12-07 23:59:00 UTC', '2026-12-07T19:00:01-05:00'),
+    ('2026-12-07T23:59:00Z', '2026-12-08 00:00:01 UTC'),
+    ('2026-12-07T18:59:00-05:00', '2026-12-07T23:59:01Z'),
+    ('2026-12-07T23:00:00', '2026-12-07T23:00:01+00:00'),  # no zone: UTC
+])
+def test_at_key_orders_every_time_format_by_instant(a, b):
+    assert parking.at_key({'at': a}) < parking.at_key({'at': b})
+
+
+def test_at_key_puts_an_empty_or_unreadable_time_first():
+    assert parking.at_key({'at': ''}) == parking.at_key({'at': 'junk'}) == parking.at_key({}) == 0.0
+    assert parking.at_key({'at': '2026-12-07 01:00:00 UTC'}) > 0.0
+
+
+def test_find_of_pr_picks_the_newest_row_by_instant(tmp_path):
+    """find_of_pr's folder fallback takes the max of rows of two worktrees by parsed time."""
+    a = worktree(tmp_path, 'tangentswarm.fix-x')
+    b = str(tmp_path / 'ver2' / 'tangentswarm.fix-x')  # the same folder name in another root
+    park_row(a, pane='%1', branch='fix-x-v2', at='2026-12-07T23:00:00+00:00')
+    park_row(b, pane='%2', sid=SID2, branch='fix-x-v38', at='2026-12-07T19:30:00-05:00')
+    got = parking.find_of_pr(repo=TS, branch='fix-x')
+    assert got is not None and got['pane'] == '%2'

@@ -174,8 +174,10 @@ class Launcher:
         b = slug(title, n)
         if not self.git('ls-remote', 'origin', f'refs/heads/{b}', check=False).strip():
             return b
+        # tangentswarm #373: a failed read raises. As '' it picked <slug>-<N>, and draft_pr then
+        # opened a second PR next to the issue's own PR on <slug>.
         body = self.sh('gh', 'pr', 'list', '-R', REPO, '--head', b, '--state', 'open', '--json', 'body',
-                       '--jq', '.[0].body', check=False)
+                       '--jq', '.[0].body', check=True)
         return b if closes(body, n) else f"{b}-{n}"
 
     def builds_on(self, n):
@@ -212,10 +214,15 @@ class Launcher:
     def draft_pr(self, n, title, branch, on=None):
         """(PR number, note): the open PR of the branch, or a new draft PR with the template body.
         on = (PR, branch): the new PR targets that branch and its body says so (tangentswarm #164)."""
-        found = self.sh('gh', 'pr', 'list', '-R', REPO, '--head', branch, '--state', 'open',
-                        '--json', 'number', '--jq', '.[0].number', check=False)
-        if found.strip().isdigit():
-            return int(found), f"draft PR #{found.strip()} exists"
+        # tangentswarm #373: a failed check (a rate limit) is no answer, not "no PR". It raises,
+        # so the launch never runs `gh pr create` for a branch that may have a PR.
+        found = (self.sh('gh', 'pr', 'list', '-R', REPO, '--head', branch, '--state', 'open',
+                         '--json', 'number', '--jq', '.[0].number', check=True) or '').strip()
+        if found.isdigit():
+            return int(found), f"draft PR #{found} exists"
+        if found not in ('', 'null'):
+            raise RuntimeError(f"the open-PR check of {branch} gave {found[:200]!r}, not a PR number: "
+                               "the launch stops, so no second PR is opened")
         if self.dry:
             return 0, f"would open a draft PR: {title!r}, Fixes #{n}"
         body = prbody.template(n)
