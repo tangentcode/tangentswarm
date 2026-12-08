@@ -1,0 +1,22 @@
+# swarm-board-store-check: the daily check of the swarm's board store against GitHub
+# (tangentswarm #217, stage 2). It reads the GitHub board and writes only to the store and the
+# events DB. It never writes to GitHub. Exit 1 (a difference) is a result, not a failure.
+# Seed each board once first: swarm-board-store seed
+# Install: cp deploy/swarm-board-store-check.service deploy/swarm-board-store-check.timer ~/.config/systemd/user/
+#          && systemctl --user daemon-reload && systemctl --user enable --now swarm-board-store-check.timer
+#          (needs Michal's OK)
+[Unit]
+Description=swarm-board-store check: does the swarm's board store match GitHub? (tangentswarm #217)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+Environment=PATH=%h/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.boardstore check
+SuccessExitStatus=1
+Nice=10
+CPUWeight=10
+IOWeight=10
+MemoryMax=500M
+TimeoutStartSec=600

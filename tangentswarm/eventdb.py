@@ -218,9 +218,15 @@ class EventStore:
         with self._lock:
             return self._db.execute("SELECT count(*) FROM events").fetchone()[0]
 
-    def rows(self, where='1', args=()):
+    def max_id(self):
+        """The id of the newest row (0 for none). Ids only grow: the table is append-only."""
         with self._lock:
-            return [dict(r) for r in self._db.execute(f"SELECT * FROM events WHERE {where} ORDER BY id", args)]
+            return self._db.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]
+
+    def rows(self, where='1', args=(), limit=None):
+        lim = f" LIMIT {int(limit)}" if limit else ''
+        with self._lock:
+            return [dict(r) for r in self._db.execute(f"SELECT * FROM events WHERE {where} ORDER BY id{lim}", args)]
 
 
 WAKE_BACKOFF = 10          # board-sync FORWARD_BACKOFF: first retry delay, doubled each attempt
