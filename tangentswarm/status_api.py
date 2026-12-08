@@ -349,8 +349,10 @@ def swarm(b_number):
 
 
 def swarms():
-    return [{'board': b.number, 'repos': list(b.repos), 'staging': b.staging,
-             'path': f'/api/swarms/{b.number}'} for b in board.BOARDS]
+    """Every board the swarm runs, in config order, with the display name the page switcher
+    shows (tangentswarm #216)."""
+    return [{'board': b.number, 'name': b.name, 'owner': b.owner, 'repos': list(b.repos),
+             'staging': b.staging, 'flow': b.flow, 'path': f'/api/swarms/{b.number}'} for b in board.BOARDS]
 
 
 def places(b, cards, active=None):

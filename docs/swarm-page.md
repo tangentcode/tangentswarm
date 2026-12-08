@@ -41,8 +41,13 @@ npm test        # vitest: the client tests and the build test
 npm run build   # writes dist/swarm: index.html and hashed JS and CSS in assets/
 ```
 
-The page reads swarm-api (`tangentswarm/status_api.py`). It takes the board number from
-`GET /api/swarms`: the first board listed, or the board that `/?board=N` names. The adapters in
+The page reads swarm-api (`tangentswarm/status_api.py`). It takes the boards from
+`GET /api/swarms` (tangentswarm #216): the first board listed, or the boards that `/?board=N` or
+`/?board=4,6` names. Two or more boards show side by side, each with its own diagram, panels,
+client and VFS files (`swarm/board-N.gsd`, `swarm/panel-N.json`), so a board's data and actions
+stay on that board. A board the swarm does not run is named in the bar. When swarm-api lists
+two or more boards, a bar at the top shows them by name: click a name to show only that board,
+or tick its box to show it beside the others. The choice is in the URL. The adapters in
 `web/js/swarm/swarm-api.mts` turn the swarm-api envelopes into the snapshot that the board
 draws. A card id is `owner/repo#number`. The steps have no action buttons yet, because the
 page has no write route on swarm-api. When swarm-api does not answer, the page shows the

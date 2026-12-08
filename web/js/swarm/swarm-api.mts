@@ -22,7 +22,8 @@ export interface SwarmSource {
 type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 
 // The swarm-api response shapes (tangentswarm/status_api.py). Only the fields the page reads.
-export interface ApiSwarm {board: number, repos?: string[], staging?: boolean, path?: string}
+export interface ApiSwarm {board: number, name?: string, owner?: string, repos?: string[], staging?: boolean,
+  flow?: string, path?: string}
 export interface ApiCard {number: number, repo: string, kind?: string, title?: string, col?: string | null, url?: string}
 export interface ApiPlace {key: string, name: string, count?: number, cards?: ApiCard[]}
 export interface ApiTransition {name: string, from: string[], to: string, by?: string, rule?: string,

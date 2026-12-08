@@ -8,7 +8,19 @@
     html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; font-family:system-ui, sans-serif }
     body { display:flex; flex-direction:column }
     swarm-usage-strip { flex:none; max-height:40vh; overflow:auto }
-    gs-tool-app { display:block; position:relative; flex:1 1 auto; min-height:0 }
+    #boards-bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:4px 8px; font-size:13px;
+      background:#f4f4f4; border-bottom:1px solid #ccc }
+    #boards-bar[hidden] { display:none }
+    #boards-bar .sw { display:inline-flex; align-items:center; gap:3px }
+    #boards-bar button { font:inherit; padding:2px 8px; border:1px solid #888; border-radius:4px; background:#fff; cursor:pointer }
+    #boards-bar .on button { background:#1f5fa8; color:#fff; border-color:#174a83 }
+    #boards-bar .note { color:#a33 }
+    #boards { flex:1; display:flex; min-height:0 }
+    .board { flex:1 1 0; min-width:0; display:flex; flex-direction:column; border-left:1px solid #bbb }
+    .board:first-child { border-left:none }
+    .board-title { padding:2px 8px; font-size:13px; font-weight:600; background:#fafafa; border-bottom:1px solid #ddd }
+    .board-host { flex:1; position:relative; min-height:0 }
+    gs-tool-app { position:absolute; inset:0 }
   </style>
 </head>
 <body>
