@@ -1,5 +1,6 @@
 import './style.css';
 import './server-clock.ts';
+import './usage-strip.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -8,6 +9,7 @@ const LIMITS_REFRESH_MS = 60000; // the server caches limits for 60 s
 
 const app = document.querySelector('#app');
 app.innerHTML = `
+  <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
   <header>
     <div class="title-row">
       <h1>Swarm status</h1>
@@ -71,7 +73,10 @@ app.innerHTML = `
       <span id="limits-updated" class="muted small"></span>
     </div>
     <p id="limits-error" class="error" hidden></p>
-    <div id="limit-rows" class="limit-cards"><div class="muted pad">Loading…</div></div>
+    <details class="limits-all">
+      <summary class="muted small pad">All account details (or click a bar at the top)</summary>
+      <div id="limit-rows" class="limit-cards"><div class="muted pad">Loading…</div></div>
+    </details>
     <div id="waiting"></div>
   </aside>
   </div>
@@ -256,6 +261,7 @@ const limitRowsEl = document.querySelector('#limit-rows');
 const limitsUpdatedEl = document.querySelector('#limits-updated');
 const limitsErrorEl = document.querySelector('#limits-error');
 const waitingEl = document.querySelector('#waiting');
+const usageStripEl = document.querySelector('#usage-strip');
 
 const ET = 'America/New_York';
 
@@ -360,6 +366,7 @@ function showLimits(data) {
     return;
   }
   limitsErrorEl.hidden = true;
+  usageStripEl.update(data);
   renderLimits(data);
 }
 
