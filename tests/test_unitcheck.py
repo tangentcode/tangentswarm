@@ -257,3 +257,84 @@ def test_a_unit_finding_is_kept_while_the_units_are_not_read(tmp_path):
     assert f[0]['key'] in json.loads(path.read_text())['open']
     lines, _ = sanity.report([], 300, **kw)
     assert any(x.startswith('resolved') for x in lines)
+
+
+# -- tangentswarm #227: only the units tangentswarm owns can fail the check --------------------
+
+PARK = 'swarm-park-idle.service'
+
+
+def test_a_foreign_swarm_unit_outside_flow_live_only_warns(capsys, monkeypatch):
+    """The #227 incident: swarmbot's ~/bin backup parker matched swarm* by name only. It runs
+    outside any tangentswarm checkout, so it is not owned: a warning, never a failure."""
+    units = dict(GOOD)
+    units['swarm-foo.service'] = unit(state='static', active='inactive', wd=H, env='',
+                                      argv=f'{H}/bin/swarm-foo --idle')
+    res = run_check(units)
+    foo = res['swarm-foo.service']
+    assert foo['ok'] and not foo['owned'] and not foo['problems']
+    assert any("venv's installed tangentswarm loads" in w for w in foo['warnings'])
+    assert all(r['ok'] and r['owned'] for u, r in res.items() if u in GOOD)
+    assert sanity.unit_findings(list(res.values())) == []  # no incident either
+
+    monkeypatch.setattr(U, 'check', lambda live=None, units=None: list(res.values()))
+    assert U.main([]) == 0
+    out = capsys.readouterr().out
+    assert 'warn swarm-foo.service' in out and 'never fails' in out
+
+
+def test_an_owned_name_still_fails_outside_flow_live():
+    """A unit named in OWNED (here the repo's own swarm-park-idle) fails like before when it
+    does not run from flow-live, even with no checkout in its paths."""
+    units = {PARK: unit(state='static', active='inactive', wd=H, env='', argv=f'{H}/bin/swarm-park-idle')}
+    r = run_check(units)[PARK]
+    assert r['owned'] and not r['ok'] and r['problems'] and not r['warnings']
+
+
+def test_owned_covers_the_deploy_units_and_the_repo_units():
+    import glob
+    from tangentswarm import advance, deploy
+    assert {f'{u}.service' for u in deploy.UNITS} <= U.OWNED
+    assert f'{advance.RERUN_UNIT}.service' in U.OWNED
+    root = os.path.dirname(os.path.dirname(os.path.abspath(U.__file__)))
+    shipped = {os.path.basename(p) for p in glob.glob(os.path.join(root, 'deploy', 'swarm*.service'))}
+    assert shipped and shipped <= U.OWNED
+
+
+def test_a_unit_in_another_checkout_is_owned_by_its_paths():
+    """The #84 drift with an unknown name: its paths are in a tangentswarm checkout, so it fails."""
+    for props in (unit(wd=OLD, env='', argv=f'{H}/bin/x'),
+                  unit(wd=H, env=f'PYTHONPATH={OLD}', argv=f'{H}/bin/x'),
+                  unit(wd=H, env='', argv=f'{OLD}/bin/swarm-x')):
+        r = run_check({'swarm-new.service': props})['swarm-new.service']
+        assert r['owned'] and not r['ok'], r
+
+
+def test_the_marker_line_makes_a_unit_owned(tmp_path):
+    f = tmp_path / 'swarm-mark.service'
+    f.write_text('[Unit]\nDescription=x\n\n[Service]\nExecStart=/x\n')
+    props = unit(wd=H, env='', argv=f'{H}/bin/swarm-mark')
+    props['FragmentPath'] = str(f)
+    r = run_check({'swarm-mark.service': props})['swarm-mark.service']
+    assert not r['owned'] and r['ok']
+    drop = tmp_path / 'own.conf'
+    drop.write_text('[Unit]\nX-Tangentswarm = yes\n')
+    props['DropInPaths'] = f'{tmp_path}/missing.conf {drop}'
+    r = run_check({'swarm-mark.service': props})['swarm-mark.service']
+    assert r['owned'] and not r['ok']
+    props['DropInPaths'] = ''
+    f.write_text('[Unit]\nX-Tangentswarm=yes\n')
+    assert not run_check({'swarm-mark.service': props})['swarm-mark.service']['ok']
+
+
+def test_a_running_foreign_unit_with_a_process_in_a_checkout_is_owned(tmp_path):
+    props = unit(wd=H, env='', argv=f'{H}/bin/swarm-y', pid=55)
+    proc = fake_proc(tmp_path, 55, [f'{VENV}/python', '-m', 'tangentswarm.y'], OLD, {})
+    r = run_check({'swarm-y.service': props}, proc=proc)['swarm-y.service']
+    assert r['owned'] and not r['ok']
+
+
+def test_a_unit_named_on_the_command_line_is_checked_as_owned():
+    units = {'swarm-foo.service': unit(wd=H, env='', argv=f'{H}/bin/swarm-foo')}
+    res = U.check(run=Systemctl(units), live=LIVE, has=has, units=['swarm-foo.service'])
+    assert res[0]['owned'] and not res[0]['ok']

@@ -1626,6 +1626,14 @@ has no unit file of its own; it is found with `systemctl --user list-units` and 
 it runs. It exits 1 and names each bad unit; it exits 2 when it cannot read
 systemd.
 
+Only the units tangentswarm owns can fail it (tangentswarm #227). The `swarm*` glob also finds
+units of other tools: swarmbot's old `~/bin/swarm-park-idle` failed a deploy and its rollback.
+A unit is owned when its name is in `unitcheck.OWNED` (the deploy's UNITS, the units in
+`deploy/`, `swarm-mcp-http` and `swarm-cascade-after-ratelimit`), when its unit file or a
+drop-in has the line `X-Tangentswarm=yes`, or when its WorkingDirectory, PYTHONPATH or
+ExecStart (or its process) is in flow-live or another tangentswarm checkout. Any other unit
+gets a `warn` line and never fails. A unit named on the command line is checked as owned.
+
 ```sh
 swarm-unit-check                 # one line per unit; exit 1 if any unit fails
 swarm-unit-check --json          # the results as JSON
