@@ -867,10 +867,12 @@ def shell_for(host, window, wt, existing=None):
 
 def resume_main(argv=None, host=None, log=print):
     ap = argparse.ArgumentParser(prog='swarm-resume', description=
-        'Resume a parked (or surviving) platform worker with claude --continue in its own '
+        'Resume a parked (or surviving) worker of any board repo (platform, tangentswarm, '
+        'methodology, minbot, ...) with claude --continue in its own '
         'swarm-workers.slice scope, typed into the window\'s persistent bash shell in the '
         'agents tmux session (an idle shell is reused; a busy or wrong-directory one is refused).')
-    ap.add_argument('target', nargs='?', help='window name, PR number (324 or #324), or 311')
+    ap.add_argument('target', nargs='?', help='window name, PR number (324 or #324), <repo>#<N> or '
+                    '<owner>/<repo>#<N> (tangentswarm#173, methodology#12, minbot#7), branch slug, or 311')
     ap.add_argument('message_file', nargs='?', help='one-line message to submit once the prompt is ready')
     ap.add_argument('--list', action='store_true', help='print parked entries')
     ap.add_argument('--force', action='store_true', help='launch even with under 400 MB of headroom')
