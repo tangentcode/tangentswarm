@@ -13,7 +13,8 @@ each in its own process, outside swarm-workers.slice, and runs these steps:
      same repo, gets its branch from origin/<X's branch> and a draft PR that targets that
      branch, with "Builds on #X" and a compare link in its body (stacked.py). So the PR shows
      only its own commits and files.
-  3. the PR card on Project 6 in In Progress; the issue card Backlog -> Active
+  3. the PR card on Project 6 in In Progress; the issue card Backlog -> Active; Runner (tmux)
+     and Worker (agents:<window>) on both cards (runnerfield, tangentswarm #189)
   4. the brief file BRIEF_DIR/<code>-<PR>-<slug>.md
   5. the worktree ~/ver/<repo name>.<slug> (worktrees.ensure_worktree)
   6. the window <code>-<PR>-<slug> (the board's window_code: swarm for tangentswarm, meth for
@@ -29,6 +30,11 @@ An issue and the PR that fixes it are always in the same repo (tangentswarm #114
 link works only within one repo, so tangentswarm #107 stayed open in Active after its PR,
 methodology #111, merged). The launch is refused, and says why, when it is asked for a PR in
 another repo (pr_repo) or when an open PR of another repo already closes the issue.
+
+An issue with an open blocker (GitHub's native "Blocked by" relationship, blockers.py,
+tangentswarm #189) is not launched: run() reads its blockers again right before anything is
+made, raises blockers.Blocked, and drops a held record of it. The issue stays in Backlog,
+and the pull picks it once its blockers are closed.
 
 Each step is safe to run again: an existing branch, open PR, card, brief, worktree or window
 is reused. A window that already runs an agent, or a worktree with a live Claude, starts
@@ -57,7 +63,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import board, p6cap, stacked, workeragent
+from . import blockers, board, p6cap, runnerfield, stacked, workeragent
 
 # tangentswarm #220: the repos, window codes, checks and base branches come from each board's
 # [[boards]] entry in config.toml (board.Board). Any board that runs the swarm flow
@@ -505,20 +511,27 @@ class P6Launcher:
     def move(self, item, col, n, kind):
         board.move_card({}, item, col, lambda argv: self.sh(argv), n=n, b=self.board, repo=self.repo, kind=kind)
 
-    def cards(self, pr):
-        """The PR card on Project 6 in In Progress; the issue card Backlog -> Active."""
+    def cards(self, pr, branch=None):
+        """The PR card on Project 6 in In Progress; the issue card Backlog -> Active. Then
+        Runner (tmux) and Worker (the window) on both cards (tangentswarm #189)."""
         _, item, col = self.issue_item(pr)
         if not item:
             item, col = self.add_card(pr)
         if col != board.IN_PROGRESS:
             self.move(item, board.IN_PROGRESS, pr, 'pr')
         self.note(f"PR #{pr} card in In Progress")
+        items = {pr: item}
         _, item, col = self.issue_item(self.n)
         if item and col == board.BACKLOG:
             self.move(item, board.ACTIVE, self.n, 'issue')
             self.note(f"issue #{self.n} card Backlog -> Active")
         elif not item:
             self.note(f"issue #{self.n} has no Project {self.board.number} card")
+        if item:
+            items[self.n] = item
+        worker = runnerfield.tmux_worker(self.window(pr, branch)) if branch else None
+        self.note(runnerfield.set_for(self.gql, self.board.id, self.repo, list(items), runnerfield.TMUX,
+                                      worker, items=items))
 
     def add_card(self, pr):
         """(item id, column) of PR pr after it is added to the board. tangentswarm #315: GitHub's
@@ -617,6 +630,11 @@ class P6Launcher:
                     self.note(f"PR #{pr}: held mark taken off ({self.repo}#{self.n} is {state.lower()})")
                 return self.notes
             self.same_repo(node)
+            try:  # tangentswarm #189: a fresh read right before anything is made
+                blockers.check(self.repo, self.n)
+            except blockers.Blocked:
+                drop_held(self.repo, self.n)  # the pull picks it again once its blockers close
+                raise
             self.pick_agent(node)
             ok, why = (self._admit or admit)()
             if not ok:
@@ -690,7 +708,7 @@ class P6Launcher:
         pr = self.draft_pr(branch)
         self.agent_label(pr)
         self.fast_track(pr)
-        self.cards(pr)
+        self.cards(pr, branch)
         path = self.brief(pr, branch)
         wt = self.worktree(branch)
         self.note(f"worktree {wt}")
@@ -1089,6 +1107,9 @@ def execute(req, launcher=None, tell=None):
             kw['after'] = after  # kept with the launch when the worker cap holds it
         lz = (launcher or P6Launcher)(repo, n, title, **kw)
         notes = lz.run()
+    except blockers.Blocked as e:  # tangentswarm #189: it stays in Backlog; the pull picks it when unblocked
+        eventdb.log_event('p6-launch', source='p6launch', action='blocked', pr=n, repo=repo, notes=[str(e)])
+        return {'ok': True, 'issue': n, 'repo': repo, 'blocked': str(e)}
     except AtCap as e:  # tangentswarm #285: kept in the held queue; no MethBot exception
         eventdb.log_event('p6-launch', source='p6launch', action='held', pr=n, repo=repo, notes=[str(e)])
         return {'ok': True, 'issue': n, 'repo': repo, 'held': str(e)}

@@ -14,7 +14,8 @@ while nothing launched. Now the cascade launches the issues it names, through th
      where #X is an open PR of the repo, gets its branch from origin/<X's branch> and a
      draft PR that targets that branch, with "Builds on #X" and a compare link in its body
      (stacked.py), so the PR shows only its own commits and files
-  3. the issue's milestone is copied to the PR; the issue card moves Backlog -> Active
+  3. the issue's milestone is copied to the PR; the issue card moves Backlog -> Active;
+     Runner (tmux or cursor-cloud) and Worker on both cards (runnerfield, tangentswarm #189)
   4. the brief file (tangentswarm.brief) and its section in the PR body
   5. launches.launch: swarm-start-scoped (worktree, window <code>-<PR>-<branch>, the Stop
      hook, memory admission; a memory hold queues it for swarm-tick) and the brief line
@@ -27,6 +28,10 @@ The worker is Claude (swarm-start-scoped starts Claude only), or Cursor for a cl
 An issue whose agent:<name> label picks another agent is refused before anything is made
 (tangentswarm #231: the pilot of other agents runs on Project 6, see p6launch); the
 unstarted record names the agent.
+
+An issue with an open blocker (GitHub's native "Blocked by", blockers.py, tangentswarm #189)
+makes nothing: launch() reads its blockers right before the first step and raises
+blockers.Blocked; the issue stays in Backlog until its blockers close.
 
 Each step is idempotent, so a failed launch can run again. The issue counts as named
 (slots.mark_named) only once its draft PR exists; until then it is "launching" (the picker
@@ -300,6 +305,20 @@ class Launcher:
         boardcache.invalidate()
         return note
 
+    def runner_cards(self, n, pr, cloud=False, worker=None):
+        """tangentswarm #189: Runner (tmux or cursor-cloud) and Worker (the tmux window, or the
+        cloud agent's page) on the issue card and the PR card. Never raises: the fields only
+        show the swarm's record."""
+        from . import runnerfield
+        if self.dry:
+            return f"would set Runner and Worker on #{n} and PR #{pr}"
+        try:
+            pid = self.g['project_id']()
+        except Exception as e:
+            return f"runner fields: not set (no project id: {type(e).__name__}: {str(e)[:120]})"
+        return runnerfield.set_for(self.g['gql'], pid, REPO, (n, pr),
+                                   runnerfield.CLOUD if cloud else runnerfield.TMUX, worker)
+
     def brief(self, n, title, branch, pr, cloud=False, on=None):
         """The brief file of this launch, and its section in the PR body. tangentswarm #158
         (platform PR #601 got the brief of an older PR #601): a file that does not name this
@@ -344,7 +363,11 @@ class Launcher:
             if self.dry:
                 return f"would start a Cursor cloud agent on {branch}"
             from . import cursor_workers
-            return (self._cloud or cursor_workers.start)(pr, branch, issue, str(path) if path else None)
+            note = (self._cloud or cursor_workers.start)(pr, branch, issue, str(path) if path else None)
+            url = (cursor_workers.record(pr) or {}).get('url')
+            if url and issue is not None:  # tangentswarm #189: the agent's page in Worker
+                note = f"{note}; {self.runner_cards(issue, pr, cloud=True, worker=url)}"
+            return note
         if self.dry:
             return f"would start the worker: swarm-start-scoped {branch}, then send the brief line"
         from . import launches, slots
@@ -387,7 +410,9 @@ class Launcher:
         Deferred when there is no live capacity (then nothing is made, and the issue stays in
         Backlog, which is the queue: tangentswarm #40). cloud: the worker is a Cursor cloud
         agent (tangentswarm #188), which needs no tcode capacity."""
-        from . import slots
+        from . import blockers, slots
+        if not self.dry:  # tangentswarm #189: a fresh read right before anything is made
+            blockers.check(REPO, n)  # raises blockers.Blocked: nothing made, it stays in Backlog
         if not self.dry and not cloud:
             free, why = slots.capacity(mine=1)  # this launch's own spool request is counted
             if free <= 0:
@@ -423,6 +448,9 @@ class Launcher:
         branch) that the PR builds on (tangentswarm #164), for the brief."""
         from . import slots
         notes = [self.milestone(n, pr), self.fast_track(n, pr), self.board(n, pr)]
+        # tangentswarm #189: a local worker's window is known now (swarm-start-scoped names it
+        # <code>-<PR>-<branch>); a cloud agent's page is set when the agent starts (start)
+        notes.append(self.runner_cards(n, pr, cloud=cloud, worker=None if cloud else runnerfield_window(pr, branch)))
         path, note = self.brief(n, title, branch, pr, cloud=cloud, on=on)
         notes.append(note)
         if not self.dry:
@@ -491,6 +519,13 @@ class Launcher:
         return f"a Claude runs in the worktree ({pane}): brief line sent, no worker start"
 
 
+def runnerfield_window(pr, branch):
+    """The Worker text of a platform worker: swarm-start-scoped's window <code>-<PR>-<branch>
+    (/ in the branch becomes -) in the agents session."""
+    from . import runnerfield
+    return runnerfield.tmux_worker(f"{board.window_code(REPO) or 'mn'}-{int(pr)}-{branch.replace('/', '-')}")
+
+
 def execute_start(req):
     """The spool op 'start' (daemon side): {pr}: start the worker of an unstarted launch."""
     from . import slots
@@ -518,11 +553,17 @@ class Deferred(Exception):
 
 def execute(req):
     """The spool op 'launch' (daemon side): {issue, title, cloud}."""
-    from . import slots
+    from . import blockers, slots
     n, title = int(req['issue']), req.get('title') or f'Issue #{req["issue"]}'
     from . import eventdb
     try:
         steps = Launcher().launch(n, title, **({'cloud': True} if req.get('cloud') else {}))
+    except blockers.Blocked as e:  # tangentswarm #189: it launches once its blockers close
+        slots.launch_done(n)
+        eventdb.log_event('launch', source='launcher', action='blocked', pr=None, actor=title[:80], notes=[str(e)])
+        from .stophook import say
+        say(f"launch #{n}: {e}; it stays in Backlog")
+        return {'ok': True, 'issue': n, 'blocked': str(e)}
     except Deferred as e:
         slots.launch_done(n)  # the picker may name it again when capacity is free
         from .stophook import say

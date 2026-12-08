@@ -1457,10 +1457,31 @@ class Cascade(Advance):
         cap, why_none = slots.capacity()
         unstarted = st['unstarted']
         cap = self.retry_starts(unstarted, cap)  # launched PRs with no Claude first
-        n, target = slots.start_plan(len(k['new']) + len(unstarted) + len(flying), issues, ready, READY_TARGET)
+        busy = len(k['new']) + len(unstarted) + len(flying)
+        blocked, backlog = [], len(issues)
+        room = slots.start_plan(busy, issues, ready, READY_TARGET)[0]
+        from . import cursor_workers
+        local = min(room, max(cap, 0))  # the issues the tcode slots can take now
+        cloud_need = min(room - local, len(cursor_workers.cloud_picks(issues, st))) if room > local else 0
+        if local or cloud_need:  # nothing can be picked: no read (the "no capacity" line stays true)
+            # tangentswarm #189: an issue with an open blocker is not picked (cached reads, only
+            # when a slot is free); the launch reads its blockers again before it makes anything.
+            # Codex on PR #324: the scan stops once the picks are found: `local` unblocked issues
+            # for the tcode slots, then the cloud-eligible ones the cloud picks may take.
+            from . import blockers
+
+            def enough(kept):
+                return len(kept) >= local and \
+                    sum(1 for i in kept[local:] if cursor_workers.eligible(i)[0]) >= cloud_need
+            issues = blockers.unblocked(issues, lambda i: slots.REPO, out=blocked.append, enough=enough)
+            for line in blocked:
+                self.out(f"signal: {line}")
+            blocked = [x for x in blocked if ' skipped: ' in x]
+        n, target = slots.start_plan(busy, issues, ready, READY_TARGET)
         facts = (f"new={len(k['new'])}/{target} rework={len(k['rework'])}/{slots.REWORK_SLOTS} "
-                 f"ready={ready}/{READY_TARGET} backlog_without_pr={len(issues)} "
-                 f"claudes={live}/{slots.MAX_CLAUDES} launching={len(flying)} "
+                 f"ready={ready}/{READY_TARGET} backlog_without_pr={backlog} "
+                 + (f"blocked={len(blocked)} " if blocked else '')
+                 + f"claudes={live}/{slots.MAX_CLAUDES} launching={len(flying)} "
                  f"unstarted={len(unstarted)}")
         want, n = n, min(n, cap)
         # tangentswarm #188: a fast-track issue that gets no tcode slot starts as a Cursor
