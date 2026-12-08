@@ -66,6 +66,14 @@ kept in the held queue too, with its fail count (fails) and a wait (not_before, 
 INCOMPLETE_WAIT s). retry_held queues it again after the wait, when a slot is free, so the PR
 does not stay in In Progress with no worker. After INCOMPLETE_TRIES fails it is not kept: the
 idle sweep (sweep.py) finds the PR later, and the MethBot exception of each fail names it.
+
+A rate limit (tangentswarm #409): a GitHub rate limit at any step of run() (gqlmeter.RateLimited,
+or an error whose text is a rate-limit error) is not a fail. The launch is kept in the held
+queue with the reset time as its not_before (now + RATE_WAIT s when the reset is unknown), and
+its fail count does not grow. retry_held queues it again after the reset. A PR that this run
+opened gets the held-PR record (no label, no comment: GitHub is limited), so the sanity check
+and the unpark do not wake a session that was never started. The run again finds the open PR
+(open_pr, #373) and opens no second one.
 """
 import json
 import os
@@ -73,10 +81,11 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import blockers, board, p6cap, runnerfield, stacked, workeragent
+from . import blockers, board, gqlmeter, p6cap, runnerfield, stacked, workeragent
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
 INCOMPLETE_WAIT = int(os.environ.get('SWARM_P6_INCOMPLETE_WAIT', '600'))  # s before a fail is retried
+RATE_WAIT = int(os.environ.get('SWARM_P6_RATE_WAIT', '900'))  # s before a rate-limited launch, reset unknown
 
 # tangentswarm #220: the repos, window codes, checks and base branches come from each board's
 # [[boards]] entry in config.toml (board.Board). Any board that runs the swarm flow
@@ -98,6 +107,29 @@ class Deferred(Exception):
 
 class AtCap(Exception):
     """The worker cap is reached: nothing was made, and the launch is in the held queue."""
+
+
+class RateHeld(AtCap, RuntimeError):
+    """tangentswarm #409: a GitHub rate limit stopped the launch. It is in the held queue with
+    the reset time as its not_before; retry_held launches it again after the reset."""
+
+
+def rate_limited(e):
+    """True for gqlmeter.RateLimited or an error whose text is a GitHub rate-limit error. No
+    GitHub call (gqlmeter.limited may run `gh api rate_limit`)."""
+    return isinstance(e, gqlmeter.RateLimited) or gqlmeter.is_rate_limit(str(e))
+
+
+def rate_reset(e, now):
+    """The epoch time after which a launch stopped by rate limit e may run again."""
+    reset = getattr(e, 'reset', None)
+    if not reset and gqlmeter.TALLY.get('remaining') == 0:
+        reset = gqlmeter.TALLY.get('reset')
+    try:
+        reset = float(reset) if reset else None
+    except (TypeError, ValueError):
+        reset = None
+    return reset if reset and reset > now else now + RATE_WAIT
 
 
 class CrossRepo(RuntimeError):
@@ -281,6 +313,7 @@ class P6Launcher:
         self.fails = int(fails or 0)  # tangentswarm #372: earlier fails of this launch after its PR
         self.pr = None  # the issue's open PR, once known (existing_branch or draft_pr)
         self.made_pr = False  # draft_pr opened the PR in this run (no person had it yet)
+        self.made_branch = self.made_wt = None  # the branch and worktree of this run (#409: a rate hold)
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, **v):
@@ -639,36 +672,70 @@ class P6Launcher:
         if self.pr_repo != self.repo:  # no read needed: refused before anything is made
             raise CrossRepo(cross_repo_why(self.repo, self.n, self.pr_repo))
         with alerts.once_lock(f"p6launch:{self.repo}#{self.n}"):  # never two launches of one issue at once
-            node = self.node(self.n)
-            self.spec = node.get('body') or ''
-            self.pick = pick_fields(node)
-            state, _, _ = self.issue_item(self.n, node)
-            if state and state != 'OPEN':
-                self.note(f"{self.repo}#{self.n} is {state.lower()}: no launch")
-                drop_held(self.repo, self.n)  # a held launch of a closed issue never starts
-                for pr in unmark_issue(self.repo, self.n):  # #388: nor does its held PR
-                    self.note(f"PR #{pr}: held mark taken off ({self.repo}#{self.n} is {state.lower()})")
-                return self.notes
-            self.same_repo(node)
-            try:  # tangentswarm #189: a fresh read right before anything is made
-                blockers.check(self.repo, self.n)
-            except blockers.Blocked:
-                drop_held(self.repo, self.n)  # the pull picks it again once its blockers close
+            try:
+                self.launch()
+            except (AtCap, Deferred, blockers.Blocked):
                 raise
-            self.pick_agent(node)
-            ok, why = (self._admit or admit)()
-            if not ok:
-                raise Deferred(f"memory or CPU admission holds the start ({why}); "
-                               f"{self.repo}#{self.n} stays in Backlog")
-            # tangentswarm #285: the cap check and the start under one lock, so two launches
-            # (or a launch and a resume) cannot both see a free slot and both start
-            with (self._slot or p6cap.slot)() as got:
-                full = self.gate() if got else "another worker start holds the cap lock"
-                if full:
-                    self.held(full)
-                self.make(node)
-            drop_held(self.repo, self.n)  # it ran: an older held record of it must not start it again
+            except Exception as e:
+                if rate_limited(e):  # tangentswarm #409: kept, and run again after the reset
+                    self.rate_held(e)
+                raise
         return self.notes
+
+    def launch(self):
+        """The body of run(), under the issue's launch lock."""
+        node = self.node(self.n)
+        self.spec = node.get('body') or ''
+        self.pick = pick_fields(node)
+        state, _, _ = self.issue_item(self.n, node)
+        if state and state != 'OPEN':
+            self.note(f"{self.repo}#{self.n} is {state.lower()}: no launch")
+            drop_held(self.repo, self.n)  # a held launch of a closed issue never starts
+            for pr in unmark_issue(self.repo, self.n):  # #388: nor does its held PR
+                self.note(f"PR #{pr}: held mark taken off ({self.repo}#{self.n} is {state.lower()})")
+            return
+        self.same_repo(node)
+        try:  # tangentswarm #189: a fresh read right before anything is made
+            blockers.check(self.repo, self.n)
+        except blockers.Blocked:
+            drop_held(self.repo, self.n)  # the pull picks it again once its blockers close
+            raise
+        self.pick_agent(node)
+        ok, why = (self._admit or admit)()
+        if not ok:
+            raise Deferred(f"memory or CPU admission holds the start ({why}); "
+                           f"{self.repo}#{self.n} stays in Backlog")
+        # tangentswarm #285: the cap check and the start under one lock, so two launches
+        # (or a launch and a resume) cannot both see a free slot and both start
+        with (self._slot or p6cap.slot)() as got:
+            full = self.gate() if got else "another worker start holds the cap lock"
+            if full:
+                self.held(full)
+            self.make(node)
+        drop_held(self.repo, self.n)  # it ran: an older held record of it must not start it again
+
+    def rate_held(self, err):
+        """tangentswarm #409: a rate limit stopped the launch. Keep it in the held queue with the
+        reset time as its not_before (the fail count stays: a rate limit is not a fail), and mark
+        a PR this run opened as held, so no unpark wakes a session that does not exist. Raises
+        RateHeld."""
+        import time
+        now = time.time()
+        nb = rate_reset(err, now)
+        text = f"{type(err).__name__}: {str(err)[:160]}"
+        why = f"rate limited{f' after PR #{self.pr}' if self.pr else ''}: {text}"
+        (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
+                             if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
+                             at=self.held_at, pick=self.pick, fails=self.fails, not_before=nb)
+        if self.pr and self.made_pr:  # the PR has no session yet: sanity and unpark read this record
+            branch, wt = self.made_branch, self.made_wt
+            mark_held_pr(self.repo, self.pr, self.n, why, branch=branch,
+                         window=self.window(self.pr, branch) if branch else None,
+                         worktree=str(wt) if wt else None)
+        self.note(f"rate limited ({text}); {self.repo}#{self.n} is kept in the held queue and launched "
+                  f"again after {gqlmeter.when(nb)}")
+        raise RateHeld(f"a GitHub rate limit stopped the launch ({text}); {self.repo}#{self.n} is kept "
+                       f"and launched again after {gqlmeter.when(nb)}") from err
 
     def gate(self):
         """Why the worker must not start now, or None (tangentswarm #317): an injected cap only
@@ -755,11 +822,13 @@ class P6Launcher:
             return
         self.on = self.builds_on()
         self.branch(branch)
+        self.made_branch = branch
         try:
             # tangentswarm #372: the worktree before the draft PR. A worktree that cannot be
             # made then leaves no PR in In Progress with no worker: only the pushed branch,
             # which a run again reuses (owner: its tip is the start commit)
             wt = self.worktree(branch)
+            self.made_wt = wt
             self.note(f"worktree {wt}")
             pr = self.draft_pr(branch)
             if not self.made_pr and self.stop_if_held(pr, 'card move'):
@@ -783,7 +852,7 @@ class P6Launcher:
         except (AtCap, Deferred):
             raise
         except Exception as e:
-            if self.pr:
+            if self.pr and not rate_limited(e):  # #409: a rate limit is not a fail (run() keeps it)
                 self.incomplete(e)
             raise
 
