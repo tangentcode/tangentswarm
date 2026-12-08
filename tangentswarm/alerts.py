@@ -317,7 +317,12 @@ def project_add(url, sh, project=None):
     if not content or not pid:
         raise RuntimeError(f"no node id for {url} or project {project}")
     m = 'mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}'
-    sh(['gh', 'api', 'graphql', '-f', f'query={m}', '-f', f'p={pid}', '-f', f'c={content}'])
+    try:
+        sh(['gh', 'api', 'graphql', '-f', f'query={m}', '-f', f'p={pid}', '-f', f'c={content}'])
+    except Exception as e:  # tangentswarm #177: GitHub can refuse an add of an item it has: done
+        from . import harmless
+        if not harmless.is_(e, harmless.ALREADY_ON_BOARD):
+            raise
 
 
 def _incident(once, key, title, what, why, fix, prevent, st, sh, now):
