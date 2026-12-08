@@ -624,18 +624,21 @@ def resume_worker(n, text):
 def start_worker(n, branch, head, text):
     """(ok, note): tangentswarm #403 item 2: queue a normal worker start (swarm-start-scoped,
     by the cascade's start retry) with the merge-main relay as its brief. ok only when the
-    queued start carries this relay (slots.start_carries): a start queued with another
-    brief would leave the relay unsent (tangentswarm #153)."""
+    queued start carries this relay (slots.start_later, start_carries): a start queued with
+    another brief would leave the relay unsent (tangentswarm #153). ok is None while a spool
+    start of n is in flight (Codex on PR #415): its record is not replaced, the head is not
+    marked, no incident is opened, and the next Stop (its new Claude's) tries again."""
     from . import flow, slots
     if not branch:
         return False, 'the PR head branch is unknown, so no worker start can be queued'
+    if slots.start_in_flight(n):  # Codex on PR #415: it has its brief; it is not replaced
+        return None, (f"a worker start of #{n} runs now with its own brief; its Claude's Stop "
+                      "sends the relay")
     path = flow.RELAY_DIR / f"relay-{n}-merge-main.md"
     try:
         path.write_text(text + '\n')
         slots.one_conflict_relay(n, path)  # tangentswarm #151: never both conflict relays
         if not slots.start_later(n, branch, path):
-            return False, 'no worker start was recorded'
-        if not slots.start_carries(n, path):
             return False, 'a worker start of the PR is queued already with another brief'
     except Exception as e:
         return False, f"{type(e).__name__}: {str(e)[:160]}"
@@ -689,6 +692,8 @@ def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident
         if ok:
             state.mark(key)
             return True, f"no running worker took the merge-main relay ({why}): {note}"
+        if ok is None:  # Codex on PR #415: a worker start runs now: nothing marked, no incident
+            return False, f"no running worker took the merge-main relay ({why}): {note}; the next run tries again"
         tried.append(note)
     why = '; '.join(str(t) for t in tried)
     try:

@@ -214,3 +214,60 @@ def test_start_worker_needs_a_branch():
     real = REAL_START
     ok, note = real(795, '', HEAD, 'text')
     assert not ok and slots.load()['unstarted'] == {}
+
+
+# -- Codex on PR #415: a worker start in flight keeps its record ---------------------------------
+
+def start_flying(n=795):
+    """A spool start of n that waits now (the isolated spool of conftest)."""
+    from tangentswarm import spool
+    spool.SPOOL.mkdir(parents=True, exist_ok=True)
+    (spool.SPOOL / f'start-{n}.req.json').write_text(json.dumps({'op': 'start', 'pr': n}))
+
+
+def test_one_conflict_relay_keeps_the_record_of_a_start_in_flight(tmp_path):
+    """Interleaving: the start read its premerge brief; replacing its record would lose the relay."""
+    premerge = str(tmp_path / 'relay-795-premerge.md')
+    slots.unstarted_add(795, branch='feat', brief=premerge, setup='done', issue=None)
+    mm = tmp_path / 'relay-795-merge-main.md'
+    assert slots.one_conflict_relay(795, mm, in_flight=lambda: [{'op': 'start', 'pr': 795}]) == []
+    assert slots.load()['unstarted']['795']['brief'] == premerge
+    assert slots.one_conflict_relay(795, mm, in_flight=lambda: [{'op': 'start', 'pr': 7950}]) == [premerge]
+    assert '795' not in slots.load()['unstarted']
+
+
+def test_start_later_with_another_brief_queued_is_false_and_keeps_the_revive(tmp_path):
+    """Class 3 neighbor (Flow.to_worker, run_queued): a start that does not carry the relay is
+    no success, and the queued revive with the relay stays."""
+    slots.unstarted_add(795, branch='feat', brief='/b/launcher-brief.md', setup='done', issue=12)
+    slots.queue_revive(795, 'the relay', branch='feat', relay=str(tmp_path / 'relay-795-merge-main.md'))
+    assert not slots.start_later(795, 'feat', tmp_path / 'relay-795-merge-main.md')
+    assert '795' in slots.load()['queued'] and slots.load()['unstarted']['795']['brief'] == '/b/launcher-brief.md'
+
+
+def test_start_later_replaces_a_premerge_brief_only_while_no_start_flies(tmp_path):
+    premerge, mm = str(tmp_path / 'relay-795-premerge.md'), tmp_path / 'relay-795-merge-main.md'
+    slots.unstarted_add(795, branch='feat', brief=premerge, setup='done', issue=None)
+    start_flying()
+    assert not slots.start_later(795, 'feat', mm) and slots.load()['unstarted']['795']['brief'] == premerge
+    from tangentswarm import spool
+    (spool.SPOOL / 'start-795.req.json').unlink()
+    assert slots.start_later(795, 'feat', mm) and slots.load()['unstarted']['795']['brief'] == str(mm)
+    assert slots.start_later(795, 'feat', mm)  # the same brief: a duplicate call is fine
+
+
+def test_start_worker_waits_for_a_start_in_flight_and_changes_nothing(tmp_path):
+    premerge = str(tmp_path / 'relay-795-premerge.md')
+    slots.unstarted_add(795, branch='feat', brief=premerge, setup='done', issue=None)
+    start_flying()
+    ok, note = REAL_START(795, 'feat', HEAD, 'the relay text')
+    assert ok is None and 'runs now' in note
+    assert slots.load()['unstarted']['795']['brief'] == premerge
+
+
+def test_a_start_in_flight_marks_nothing_and_opens_no_incident():
+    """The hook does not mark the head or open an incident; the new Claude's Stop tries again."""
+    incidents = []
+    ok, what, state = relay(lambda n, t: False, start=lambda *a: (None, 'a worker start runs now'),
+                            incidents=incidents)
+    assert ok is False and state.marked == set() and incidents == [] and 'next run tries again' in what

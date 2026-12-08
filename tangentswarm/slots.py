@@ -1058,12 +1058,23 @@ def conflict_relay(relay):
     return None if not m else 'premerge' if m.group(1) == 'premerge' else 'main'
 
 
-def one_conflict_relay(n, relay, path=None):
+def start_in_flight(n, in_flight=None):
+    """True when a spool start of PR n waits or runs now: it may have read its unstarted
+    record (and its brief) already, and it drops that record when it ends (Codex on PR #415)."""
+    if in_flight is None:
+        from . import spool
+        in_flight = lambda: spool.in_flight(('start',))  # noqa: E731
+    return any(str(r.get('pr') or '') == str(int(str(n).lstrip('#'))) for r in in_flight())
+
+
+def one_conflict_relay(n, relay, path=None, in_flight=None):
     """tangentswarm #151 item 3 (platform #567): one relay per conflict. A PR's worker resolves
     a conflict either on its preview branch (premerge, a Ready PR) or by merging main into its branch (an In
     Progress PR), never both. When relay (the one being sent) is a conflict relay, a waiting
     relay of the other kind (an unstarted record's brief, a queued revive's relay) is dropped.
-    Returns the dropped relay paths."""
+    Codex on PR #415: an unstarted record whose spool start is in flight (in_flight, read
+    under the lock) is kept: that start has its brief, and a record put in its place would be
+    dropped when it ends, with the new relay unsent. Returns the dropped relay paths."""
     kind = conflict_relay(relay)
     if kind is None:
         return []
@@ -1071,6 +1082,8 @@ def one_conflict_relay(n, relay, path=None):
     with update(path) as st:  # saved only when a record went
         for table, k in (('unstarted', 'brief'), ('queued', 'relay')):
             rec = st[table].get(str(n))
+            if table == 'unstarted' and rec and start_in_flight(n, in_flight):
+                continue
             if rec and conflict_relay(rec.get(k)) not in (None, kind):
                 st[table].pop(str(n))
                 dropped.append(str(rec[k]))
@@ -1081,13 +1094,21 @@ def start_later(n, branch, brief, path=None):
     """Record a worker start for PR n with brief (a relay file) as its brief: the cascade's
     start retry starts it when capacity frees (tangentswarm #101). The relay goes with the
     start, so a queued revive of n is dropped. False, and nothing recorded, with no branch
-    (Codex on PR #109: the launcher cannot start a worker on an empty branch)."""
+    (Codex on PR #109: the launcher cannot start a worker on an empty branch).
+    Codex on PR #415: a start of n queued already counts only when it carries brief
+    (start_carries; a pre-merge brief is replaced while no spool start of n is in flight).
+    Else False, and the queued revive with its relay is kept, so the relay is not lost."""
     if not branch:
         return False
     n = int(str(n).lstrip('#'))
+    with update(path) as d:
+        added = str(n) not in d['unstarted']
+        if added:
+            d['unstarted'][str(n)] = dict(branch=branch, brief=str(brief), setup='done', issue=None,
+                                          at=time.time(), queued=0)
+    if not added and not start_carries(n, brief, path):
+        return False
     unqueue(n, path)
-    if str(n) not in load(path)['unstarted']:
-        unstarted_add(n, path=path, branch=branch, brief=str(brief), setup='done', issue=None)
     return True
 
 

@@ -1402,7 +1402,8 @@ class Flow:
             if slots.start_later(n, branch, relay_path):  # the start, not a revive, gives its Claude the relay
                 return True, f"waiting for a Claude: a worker start with the relay {relay_path.name} is queued ({said})"
             # Codex on PR #109: no branch, so no start can be recorded: keep the revive queued;
-            # run_queued tries the start again once the branch can be read
+            # run_queued tries the start again once the branch can be read. Codex on PR #415: so
+            # too when a start with another brief is queued (or in flight): the relay is kept
         slots.queue_revive(n, text, why=said, branch=branch, relay=str(relay_path))
         if rc == 3:
             return True, f"waiting for a Claude: the revive is queued ({said})"
