@@ -3,6 +3,8 @@ swarm-promoted's tick, not only after a merge. No network, no tmux: every call i
 import contextlib
 import threading
 
+import pytest
+
 from tangentswarm import board, p6cap, p6merge as M, promoted as P
 
 TS = 'tangentcode/tangentswarm'
@@ -239,3 +241,41 @@ def test_a_needs_input_exit_asks_for_a_pull(monkeypatch):
     monkeypatch.setattr(slots, 'make_host', lambda sp: Host(False))
     assert agent_report.exit_idle({'pane': '%1'}, print, wait=5) is None
     assert 'needs input' in M.pull_due_path().read_text()
+
+
+# -- tangentswarm #234: a launch deferred by admission starts on the next timed pass -----------
+
+def test_a_deferred_issue_starts_on_the_next_timed_pass_once_admission_clears(tmp_path):
+    """An admission hold raises Deferred, makes nothing and keeps no held record, so the issue
+    stays in Backlog. The next timed pass of swarm-promoted pulls it while the host still
+    holds (none queued), and queues it once memory and load admit a start again. Class 3:
+    the held pass records no launch, so the next pass can try again."""
+    from test_p6launch import World
+    from tangentswarm import launches, p6launch
+    w = World(tmp_path, admit=(False, 'load high'))
+    with pytest.raises(p6launch.Deferred, match='load high'):
+        w.launcher().run()
+    assert w.writes() == [] and w.starts == []  # nothing made: the issue stays in Backlog
+    assert (TS, 98) not in p6launch.in_flight()  # no held record: the pull may pick it again
+
+    worker = p6cap.WORKER_MB * p6cap.MB  # read the configured knobs, never hardcode them (#321)
+    held = {'current': None, 'avail': launches.AVAIL_MIN, 'load': [0.0], 'cpus': 1}  # no room
+    clear = dict(held, avail=launches.AVAIL_MIN + 2 * worker)  # room for a start
+    host = {'state': held}
+    launched = []
+
+    def launch(i):
+        launched.append(f"{i['repo']}#{i['number']}")
+        w._admit = (True, 'room') if host['state'] is clear else (False, 'load high')
+        w.launcher(n=int(i['number'])).run()
+
+    def run(why):
+        return M.pull_all(None, why=why, out=lambda line: None, boards=[B6], live=lambda: 0,
+                          host=lambda: host['state'], backlog=lambda: [{'repo': TS, 'number': 98}],
+                          launch=launch, lock_path=tmp_path / 'pull.lock')
+    p = P.Promoter(g={'gql': None})
+    p.p6_pull(now=1000, thread=False, live=lambda: 0, pull=run)
+    assert launched == [] and w.starts == []  # admission still holds: none queued
+    host['state'] = clear
+    p.p6_pull(now=1000 + M.PULL_EVERY, thread=False, live=lambda: 0, pull=run)
+    assert launched == [f'{TS}#98'] and len(w.starts) == 1  # the next timed pass started it
