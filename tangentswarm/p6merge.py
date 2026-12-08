@@ -262,6 +262,7 @@ class P6Merge:
         self._live, self._backlog = live, backlog
         self._launch, self._inflight = launch, inflight
         self._ask, self._park = ask, park  # codexrounds.ask and the park request (hold, tangentswarm #270)
+        self._card_now = None
         self.sleep, self.wt, self.st, self.now = sleep, wt, st, now
         self.notes = []
 
@@ -366,6 +367,8 @@ class P6Merge:
         return (f"gh pr merge ran, but GitHub does not show the PR merged at {self.head[:8]} (it is {state}; "
                 "a merge queue?): no cleanup yet; the next report of this head, or the merge event, finishes it")
 
+    HOLD_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW)  # the columns a done report holds from
+
     def hold(self, pr, why):
         """tangentswarm #270: a done report whose every reason is a wait (waits(): a draft, no
         Codex result on the head yet, required CI still running) is no exception. Before, every
@@ -375,14 +378,27 @@ class P6Merge:
         and the worker is parked (parking, tangentswarm #219: the session is recorded, /exit,
         the worktree stays). From there the normal flow runs: Codex clean -> the MinBot check ->
         Ready -> MethBot's merge; Codex findings -> back to In Progress, which wakes the parked
-        worker with them. Each step is reported; one that fails does not stop the rest."""
+        worker with them.
+
+        The park comes last, and only when every step before it worked (Codex on PR #272): a
+        card that a person moved out of In Progress or Auto Review (Needs Input, Parked,
+        Canceled, ...), a new head, a failed `gh pr ready` or a failed card move stops the hold
+        with no park and no exception (not_held), so the live worker can call handoff again.
+        The card is read fresh before the first step and again right before the move. Only the
+        Codex ask may fail and the hold go on: the ready_for_review event asks too, and
+        codexrounds retries an ask with no answer."""
         from . import eventdb
-        if pr.get('isDraft'):
+        b = board.for_repo(self.repo)
+        why_not = self.hold_blocker(b)
+        if why_not:
+            return self.not_held(why, why_not)
+        card = self._card_now
+        if card['draft']:
             try:
                 self.sh(['gh', 'pr', 'ready', str(self.n), '-R', self.repo])
                 self.note(f"{self.repo}#{self.n} marked ready")
             except Exception as e:
-                self.note(f"gh pr ready failed: {type(e).__name__}: {str(e)[:160]}")
+                return self.not_held(why, f"gh pr ready failed: {type(e).__name__}: {str(e)[:160]}")
         try:
             from . import advance, codexrounds
             full = advance.codex_details(self.gql, self.n, self.repo)  # a fresh read for the ask
@@ -391,25 +407,59 @@ class P6Merge:
                       else f"no Codex ask for {self.head[:8]}: {res.get('why')}")
         except Exception as e:
             self.note(f"Codex ask failed: {type(e).__name__}: {str(e)[:160]}")
-        try:
-            item = self.card(self.n)
-            if item:
-                b = board.for_repo(self.repo)
-                board.move_card({}, item, board.AUTO_REVIEW, self.sh, n=self.n, b=b, repo=self.repo)
-                self.note(f"PR #{self.n} card -> {board.AUTO_REVIEW}")
-            else:
-                self.note(f"PR #{self.n} has no card on its board")
-        except Exception as e:
-            self.note(f"card move failed: {type(e).__name__}: {str(e)[:160]}")
+        why_not = self.hold_blocker(b)  # read again right before the move
+        if why_not:
+            return self.not_held(why, why_not)
+        card = self._card_now
+        if card['col'] == board.IN_PROGRESS:
+            try:
+                board.move_card({}, card['item'], board.AUTO_REVIEW, self.sh, n=self.n, b=b, repo=self.repo,
+                                frm=board.IN_PROGRESS)
+                self.note(f"PR #{self.n} card {board.IN_PROGRESS} -> {board.AUTO_REVIEW}")
+            except Exception as e:
+                return self.not_held(why, f"card move failed: {type(e).__name__}: {str(e)[:160]}")
+        else:
+            self.note(f"PR #{self.n} card is already in {board.AUTO_REVIEW}")
         try:  # the card move parks it too (swarm-webhook 'park'); a second request finds it parked
             self.note((self._park or self.request_park)(pr))
         except Exception as e:
-            self.note(f"park request failed: {type(e).__name__}: {str(e)[:160]}")
+            self.note(f"park request failed: {type(e).__name__}: {str(e)[:160]}; the card move parks it")
         text = '; '.join(why)
         eventdb.log_event('p6-merge', source='p6merge', action='ready', pr=self.n, repo=self.repo,
                           notes=[text] + self.notes, detail={'head': self.head, 'trigger': self.trigger})
         return {'merged': False, 'ready': True, 'pr': self.n, 'repo': self.repo, 'head': self.head,
                 'notes': self.notes, 'why': f"it waits for review ({text}): " + '; '.join(self.notes)}
+
+    def hold_blocker(self, b):
+        """Why the hold must stop now, from a fresh read of the PR and its card (board.pr_card),
+        or None. Sets self._card_now."""
+        try:
+            card = board.pr_card(self.gql, self.repo, self.n, b)
+        except Exception as e:
+            return f"the PR and its card could not be read: {type(e).__name__}: {str(e)[:160]}"
+        self._card_now = card
+        if not card:
+            return 'the PR could not be read'
+        if card['state'] != 'OPEN':
+            return f"the PR is {(card['state'] or 'not open').lower()}"
+        if card['head'] != self.head:
+            return f"the PR head is {card['head'][:8] or 'unknown'} now, not {self.head[:8]}"
+        if not card['item']:
+            return 'the PR has no card on its board'
+        if card['col'] not in self.HOLD_COLS:
+            return f"its card is in {card['col']}, not {' or '.join(self.HOLD_COLS)}: left as it is"
+        return None
+
+    def not_held(self, why, stop):
+        """The hold stopped before the park: no exception, no park; the worker is told why and
+        may call handoff again."""
+        from . import eventdb
+        text = '; '.join(why)
+        eventdb.log_event('p6-merge', source='p6merge', action='not-held', pr=self.n, repo=self.repo,
+                          notes=[stop, text] + self.notes, detail={'head': self.head, 'trigger': self.trigger})
+        return {'merged': False, 'ready': False, 'pr': self.n, 'repo': self.repo, 'head': self.head,
+                'notes': self.notes, 'why': f"it waits for review ({text}), but the hold stopped: {stop}"
+                + ''.join(f"; {x}" for x in self.notes) + '; you are not parked: call handoff again when it is fixed'}
 
     def request_park(self, pr):
         """Queue the park of this PR's worker (the spool op 'park', as swarm-webhook does when a

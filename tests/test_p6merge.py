@@ -64,7 +64,21 @@ class World:
             {'repo': TS, 'number': 95}, {'repo': METH, 'number': 120}, {'repo': TS, 'number': 99}]
         self.card_reads = []  # (repo, n) of each card read
 
+    cols = None  # tangentswarm #270: the card column of each fresh PR card read (the last one repeats)
+    card_heads = None  # and the PR head of each one (default: the PR read's head)
+
     def gql(self, q, **v):
+        if q is board.PR_CARD_Q:
+            pr = self.prs[0]
+            cols = self.cols or [board.IN_PROGRESS]
+            col = cols.pop(0) if len(cols) > 1 else cols[0]
+            heads = self.card_heads or [pr.get('headRefOid')]
+            head = heads.pop(0) if len(heads) > 1 else heads[0]
+            return {'repository': {'pullRequest': {'state': pr.get('state'), 'isDraft': pr.get('isDraft'),
+                                                   'headRefOid': head, 'projectItems': {'nodes': [
+                {'id': 'OTHER', 'project': {'id': 'P4'}},
+                {'id': f"ITEM{v['n']}", 'project': {'id': B6.id},
+                 'fieldValueByName': {'name': col, 'optionId': B6.option.get(col)}}]}}}}
         if 'issueOrPullRequest' in q:
             self.card_reads.append((f"{v['owner']}/{v['name']}", v['n']))
             return {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': [
@@ -791,27 +805,81 @@ def test_a_draft_with_no_codex_result_is_made_ready_and_parked_with_no_exception
     assert [x['action'] for x in eventdb.store().rows("source='p6merge'")] == ['ready']
 
 
-def test_a_ready_pr_with_no_codex_result_is_not_readied_again():
+def test_a_ready_pr_in_auto_review_is_not_readied_or_moved_again():
     w = World([full(comments=[])])
+    w.cols = [board.AUTO_REVIEW]
     asked, parked, tools = hold_tools()
     r = w.run(**tools)
     assert r['ready'] is True and w.posts == [] and len(asked) == 1 and len(parked) == 1
-    assert not any(a[:3] == ['gh', 'pr', 'ready'] for a in w.gh)
+    assert not any(a[:3] in (['gh', 'pr', 'ready'], ['gh', 'project', 'item-edit']) for a in w.gh)
 
 
-def test_a_failed_step_of_the_hold_does_not_stop_the_others():
+def failing(w, cmd):
+    def sh(argv):
+        w.gh.append(argv)
+        if argv[:len(cmd)] == cmd:
+            raise RuntimeError('rate limit')
+        return ''
+    return sh
+
+
+def test_a_failed_ready_stops_the_hold_before_the_move_and_the_park():
+    """Codex on PR #272: a failed `gh pr ready` left a draft in Auto Review with its worker parked."""
+    w = World([full(draft=True, comments=[])])
+    asked, parked, tools = hold_tools()
+    w.sh = failing(w, ['gh', 'pr', 'ready'])
+    r = w.run(**tools)
+    assert r['ready'] is False and r['merged'] is False and 'gh pr ready failed' in r['why']
+    assert 'call handoff again' in r['why'] and w.posts == []
+    assert asked == [] and parked == [] and not any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)
+    assert [x['action'] for x in eventdb.store().rows("source='p6merge'")] == ['not-held']
+
+
+def test_a_failed_card_move_stops_the_hold_before_the_park():
+    w = World([full(draft=True, comments=[])])
+    asked, parked, tools = hold_tools()
+    w.sh = failing(w, ['gh', 'project', 'item-edit'])
+    r = w.run(**tools)
+    assert r['ready'] is False and 'card move failed' in r['why'] and parked == [] and w.posts == []
+
+
+def test_a_failed_codex_ask_does_not_stop_the_hold():
     w = World([full(draft=True, comments=[])])
     asked, parked, tools = hold_tools()
 
-    def boom(argv):
-        w.gh.append(argv)
-        if argv[:3] == ['gh', 'pr', 'ready']:
-            raise RuntimeError('rate limit')
-        return ''
-    w.sh = boom
+    def ask(*a, **k):
+        raise RuntimeError('rate limit')
+    r = w.run(**dict(tools, ask=ask))
+    assert r['ready'] is True and 'Codex ask failed' in r['why'] and len(parked) == 1
+
+
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.PARKED, board.CANCELED, board.READY])
+def test_a_card_a_person_moved_is_never_held(col):
+    """Codex on PR #272: the hold moved a card out of Needs Input, Parked or Canceled."""
+    w = World([full(draft=True, comments=[])])
+    w.cols = [col]
+    asked, parked, tools = hold_tools()
     r = w.run(**tools)
-    assert r['ready'] is True and w.posts == [] and 'gh pr ready failed' in r['why']
-    assert len(asked) == 1 and len(parked) == 1 and any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)
+    assert r['ready'] is False and f"its card is in {col}" in r['why'] and w.posts == []
+    assert w.gh == [] and asked == [] and parked == []
+
+
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.CANCELED])
+def test_a_card_moved_during_the_codex_ask_is_not_moved_or_parked(col):
+    w = World([full(draft=True, comments=[])])
+    w.cols = [board.IN_PROGRESS, col]  # the read before the move sees the person's move
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and f"its card is in {col}" in r['why'] and len(asked) == 1
+    assert parked == [] and not any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)
+
+
+def test_a_new_head_during_the_hold_stops_it():
+    w = World([full(draft=True, comments=[])])
+    w.card_heads = [HEAD, OLD]
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and f"head is {OLD[:8]} now" in r['why'] and parked == []
 
 
 @pytest.mark.parametrize('pr', [
