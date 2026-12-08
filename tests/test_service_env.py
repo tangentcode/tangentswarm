@@ -114,3 +114,17 @@ def test_the_deploy_test_run_starts_from_a_scrubbed_environment(tmp_path, monkey
     assert env['TANGENTSWARM_TEST_KNOBS'] == D.TEST_KNOBS  # #321: the run uses non-default knobs
     (add,) = [c for c in f.git('worktree') if c[1] == 'add' and c[-1] == NEW]
     assert env['PYTHONPATH'] == add[-2] and env['PATH'] == '/usr/bin:/bin'
+
+
+def test_the_slot_tests_pass_under_minimal_knobs():
+    """Codex on #338: a test that needs a minimum slot count or cap sets it. With
+    SWARM_NEW_SLOTS=1 the two-launch scenario expected two launches; the neighbors needed
+    NEW_SLOTS_SHORT >= 2 and MAX_CLAUDES > 5."""
+    knobs = ('SWARM_NEW_SLOTS=1,SWARM_NEW_SLOTS_SHORT=1,SWARM_REWORK_SLOTS=1,SWARM_CURSOR_MAX=1,'
+             'SWARM_READY_TARGET=1,SWARM_STAGING_FLOOR=1,SWARM_P6_LIVE_TARGET=3,SWARM_MAX_CLAUDES=4,'
+             'SWARM_CONFLICT_MAX_CLAUDES=2')
+    r = run_suite(knobs,
+                  'tests/test_advance.py::test_start_claude_also_when_ready_is_full',
+                  'tests/test_cursor_workers.py::test_the_cascade_starts_a_fast_track_issue_in_the_cloud_when_tcode_is_full',
+                  'tests/test_slots.py::test_claude_load_counts_live_claudes_and_spool_starts_only')
+    assert r.returncode == 0 and '3 passed' in r.stdout, r.stdout[-2000:] + r.stderr[-2000:]

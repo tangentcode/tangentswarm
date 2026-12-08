@@ -628,6 +628,7 @@ def test_start_claude_also_when_ready_is_full(monkeypatch, tmp_path):
     """(c) Not only when Ready is short: Ready is the buffer, new work never stops."""
     from tangentswarm import slots
     rt = A.READY_TARGET  # tangentswarm #321: one PR over the configured target
+    monkeypatch.setattr(slots, 'NEW_SLOTS', 3)  # Ready full: room for both issues, set here (Codex on #338)
     cols = {board.READY: [pr(n, board.READY) for n in range(10, 11 + rt)]}
     monkeypatch.setattr(A, 'FLOOR', 0)
     out, _ = cascade(monkeypatch, tmp_path, cols, CascadeGate(issues=[(50, board.BACKLOG), (51, board.BACKLOG)]))

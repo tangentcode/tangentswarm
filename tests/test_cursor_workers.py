@@ -164,6 +164,7 @@ def test_the_cascade_starts_a_fast_track_issue_in_the_cloud_when_tcode_is_full(m
     g = CascadeGate(issues=[(40, board.BACKLOG, {'labels': ['fast-track']}), (41, board.BACKLOG)])
     out = []
     monkeypatch.setattr(slots, 'live_claudes', lambda: slots.MAX_CLAUDES)  # tcode is full (#321: the configured cap)
+    monkeypatch.setattr(slots, 'NEW_SLOTS_SHORT', 4)  # #321: a free new-work slot, so the cap is what holds
     monkeypatch.setattr(CW, 'enabled', lambda: True)
     A.Cascade(g=g, dry_run=False, out=out.append).signal({})
     reqs = [json.loads(p.read_text()) for p in spool.SPOOL.glob('*.req.json')]

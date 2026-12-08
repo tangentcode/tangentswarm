@@ -480,6 +480,7 @@ def test_revive_holds_a_new_claude_at_the_global_cap_but_still_tells_a_running_o
 def test_claude_load_counts_live_claudes_and_spool_starts_only(monkeypatch):
     """tangentswarm #44: no reservations, no held list; the spool requests are live work."""
     from tangentswarm import spool
+    monkeypatch.setattr(slots, 'MAX_CLAUDES', 10)  # tangentswarm #321: room over a load of 5, set here
     monkeypatch.setattr(slots, 'live_claudes', lambda *a, **k: 3)
     slots.save({'launching': {'5': __import__('time').time()}, 'unstarted': {'601': {'branch': 'b'}}})
     assert slots.claude_load() == 3
