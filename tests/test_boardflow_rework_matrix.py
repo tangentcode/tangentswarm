@@ -209,7 +209,7 @@ def drop(w):
 
 # (cell, what happens while the relay waits for the worker): Codex on PR #423, class 1
 DURING_ROWS = [
-    ('michal moves the card to parked', to_col(board.PARKED)),
+    ('michal moves the card to blocked', to_col(board.BLOCKED)),  # #432/#437: Parked renamed to Blocked
     ('the worker moves the card to needs input', to_col(board.NEEDS_INPUT)),
     ('the card goes to ready by hand', to_col(RD)),
     ('the worker pushes a new head', push),
