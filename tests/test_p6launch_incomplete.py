@@ -151,3 +151,78 @@ def test_the_same_issue_number_in_two_repos_keeps_two_records():
     L.drop_held(TS, 98)
     assert set(L.held()) == {f'{METH}#98'}
 
+
+
+# -- Codex on PR #379: a hold set by a person stops the run again ----------------------------
+
+def held_world(tmp_path, cols, labels=()):
+    """An open PR #77 of the issue on its branch; the PR card's column at each read of it."""
+    from tangentswarm import board
+    w = World(tmp_path, remote={SLUG}, prs={SLUG: (77, 'Fixes #98')}, linked=[(77, SLUG, 'OPEN', TS)],
+              pr_col=board.IN_PROGRESS)
+    cols = list(cols)
+    gql = w.gql
+
+    def read(q, owner, name, n):
+        d = gql(q, owner, name, n)
+        if n == 77:
+            if cols:
+                w.pr_col = cols.pop(0)
+                d = gql(q, owner, name, n)
+            d['repository']['issueOrPullRequest']['labels'] = {'nodes': [{'name': x} for x in labels]}
+        return d
+    w.gql = read
+    return w
+
+
+@pytest.mark.parametrize('col', ['Needs Input', 'Parked', 'Done', 'Canceled'])
+def test_a_retry_of_a_pr_in_a_hold_column_makes_and_starts_nothing(tmp_path, col):
+    from tangentswarm import sweep
+    assert col in sweep.HOLD_COLS
+    L.hold(TS, 98, TITLE, fails=1, not_before=1.0, why='launch incomplete')
+    w = held_world(tmp_path, [col] * 10)
+    notes = w.launcher(fails=1).run()
+    assert w.worktrees == [] and w.moves() == [] and w.starts == [] and creates(w) == []
+    assert f'held on purpose (its card is in {col})' in notes[-1]
+    assert L.held() == {}  # not a fail: no retry of a held PR
+
+
+@pytest.mark.parametrize('label', ['blocked', 'Parked'])
+def test_a_retry_of_a_pr_with_a_hold_label_makes_and_starts_nothing(tmp_path, label):
+    w = held_world(tmp_path, [], labels=(label,))
+    notes = w.launcher(fails=1).run()
+    assert w.worktrees == [] and w.moves() == [] and w.starts == []
+    assert f'it has the label {label.lower()}' in notes[-1]
+
+
+def test_a_hold_set_during_the_steps_stops_the_card_move(tmp_path):
+    from tangentswarm import board
+    # read 1: before the worktree (In Progress); read 2: before the card move (Needs Input)
+    w = held_world(tmp_path, [board.IN_PROGRESS, board.NEEDS_INPUT])
+    notes = w.launcher().run()
+    assert w.worktrees == [('tangentswarm', SLUG)] and w.moves() == [] and w.starts == []
+    assert 'no card move' in notes[-1]
+
+
+def test_a_hold_set_after_the_card_move_stops_the_start(tmp_path):
+    from tangentswarm import board
+    # the reads of PR #77: before the worktree, before the card move, in cards(), before the start
+    w = held_world(tmp_path, [board.IN_PROGRESS, board.IN_PROGRESS, board.IN_PROGRESS, board.NEEDS_INPUT])
+    notes = w.launcher().run()
+    assert w.starts == [] and 'no start' in notes[-1]
+
+
+def test_a_pr_with_no_hold_is_launched_again(tmp_path):
+    w = held_world(tmp_path, [], labels=('bug',))
+    w.launcher(fails=1).run()
+    assert w.worktrees == [('tangentswarm', SLUG)] and len(w.starts) == 1
+
+
+def test_a_hold_on_purpose_takes_the_held_first_start_mark_off(tmp_path):
+    """tangentswarm #388 marks a PR whose first start the gate held. When a person then holds
+    the PR on purpose, no start waits any more: the mark and its label come off."""
+    L.mark_held_pr(TS, 77, 98, 'cap', branch=SLUG)
+    w = held_world(tmp_path, ['Needs Input'] * 10)
+    w.launcher(fails=1).run()
+    assert L.held(L.held_prs_file()) == {} and w.starts == []
+    assert ['gh', 'api', '-X', 'DELETE', f'repos/{TS}/issues/77/labels/{L.HELD_LABEL}'] in w.gh

@@ -88,7 +88,7 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
      nodes{number state headRefName repository{nameWithOwner}}}
     projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
-   ...on PullRequest{state projectItems(first:20){nodes{id project{id}
+   ...on PullRequest{state labels(first:30){nodes{name}} projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
 
 
@@ -280,6 +280,7 @@ class P6Launcher:
         self.made = None  # (PR, branch, worktree) once make() made them: a hold then marks the PR (#388)
         self.fails = int(fails or 0)  # tangentswarm #372: earlier fails of this launch after its PR
         self.pr = None  # the issue's open PR, once known (existing_branch or draft_pr)
+        self.made_pr = False  # draft_pr opened the PR in this run (no person had it yet)
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, **v):
@@ -501,6 +502,7 @@ class P6Launcher:
         if not m:
             raise RuntimeError(f"gh pr create gave no PR URL: {(url or '')[:200]}")
         self.pr = int(m.group(1))
+        self.made_pr = True
         self.note(f"opened draft PR #{self.pr}")
         return self.pr
 
@@ -719,9 +721,38 @@ class P6Launcher:
         except Exception as e:
             self.note(f"PR #{pr}: label {HELD_LABEL} not taken off ({type(e).__name__}: {str(e)[:160]})")
 
+    def on_hold(self, pr):
+        """Why PR pr is held on purpose, or None (Codex on PR #379): its card is in a hold column
+        or it has a hold label (sweep.HOLD_COLS, sweep.HOLD_LABELS: the idle sweep's own test).
+        Read now: a person may have set the hold after the launch was queued or kept."""
+        from .sweep import HOLD_COLS, HOLD_LABELS
+        node = self.node(pr)
+        _, _, col = self.issue_item(pr, node)
+        if col in HOLD_COLS:
+            return f"its card is in {col}"
+        labels = {(x.get('name') or '').lower() for x in ((node.get('labels') or {}).get('nodes') or [])}
+        hit = sorted(labels & HOLD_LABELS)
+        return f"it has the label {', '.join(hit)}" if hit else None
+
+    def stop_if_held(self, pr, step):
+        """True (and one note) when PR pr is held on purpose: the launch stops before step, and
+        it is not a fail (no held record, no retry). A held-first-start mark of the PR (#388:
+        "it waits for its start") comes off too: no start is waiting any more."""
+        why = self.on_hold(pr)
+        if why:
+            self.note(f"PR #{pr} is held on purpose ({why}): no {step}, no worker start")
+            self.unmark_held(pr)
+        return bool(why)
+
     def make(self, node):
         self.pr = None
+        self.made_pr = False
         branch = self.existing_branch(node) or self.pick_branch()
+        # Codex on PR #379: a run again of an open PR (a launch incomplete, a cap hold, the idle
+        # sweep) must not undo a hold that a person set meanwhile: check before each step that
+        # acts on the PR (the worktree, the card move, the start), with the hold read again
+        if self.pr and self.stop_if_held(self.pr, 'worktree'):
+            return
         self.on = self.builds_on()
         self.branch(branch)
         try:
@@ -731,6 +762,8 @@ class P6Launcher:
             wt = self.worktree(branch)
             self.note(f"worktree {wt}")
             pr = self.draft_pr(branch)
+            if not self.made_pr and self.stop_if_held(pr, 'card move'):
+                return
             self.agent_label(pr)
             self.fast_track(pr)
             self.cards(pr, branch)
@@ -743,6 +776,8 @@ class P6Launcher:
             why = self.gate()
             if why:
                 self.held(why)
+            if self.stop_if_held(pr, 'start'):
+                return
             self.start(pr, branch, wt, path)  # it returns only when a worker runs (started or there already)
             self.unmark_held(pr)
         except (AtCap, Deferred):
