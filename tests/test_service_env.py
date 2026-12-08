@@ -24,7 +24,9 @@ def test_the_model_is_pinned_and_no_swarm_setting_reaches_a_test():
     # tangentswarm #321: only the knobs of this run (TANGENTSWARM_TEST_KNOBS) get through
     assert CW.MODEL == (testknobs.ACTIVE.get('SWARM_CURSOR_MODEL') or None)
     assert not [k for k in os.environ if k.startswith('SWARM_') and k not in testknobs.ACTIVE and
-                k not in ('SWARM_DEPLOY_STATE', 'SWARM_FLOW_LIVE')]  # those two the fixture sets
+                k not in ('SWARM_DEPLOY_STATE', 'SWARM_FLOW_LIVE',  # the fixture sets these, all
+                          'SWARM_WEB_ROOT', 'SWARM_WEB_RESTART')]  # to tmp_path and 'off' (#401)
+    assert os.environ['SWARM_WEB_RESTART'] == 'off' and '/ver/swarm-status-page/' not in os.environ['SWARM_WEB_ROOT']
 
 
 # tangentswarm #321: where each knob of the guard run lands, and how it is read

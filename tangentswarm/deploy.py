@@ -27,6 +27,9 @@ The run, on the live checkout ($SWARM_FLOW_LIVE, default ~/ver/tangentswarm.flow
      the target fixes must not report rollback-failed).
   5. Every run is one JSON line in LOG: time, sha, previous sha, test result, unit-check
      result, result.
+  6. After a 'deployed' result, the web/ step (webdeploy, tangentswarm #401) builds and
+     publishes the swarm status page and restarts its server when the bundle changed. Its
+     outcome is the row's 'web' part; a web/ failure never rolls back the swarm deploy.
 
 Reports go to swarmbot (alerts.wake_swarmbot: deduped by key, one per sha). A sha that LOG
 already has a final result for is not deployed again by start(), so a failing merge is
@@ -157,7 +160,7 @@ class Deploy:
       report(why, key, pr) -> a note line"""
 
     def __init__(self, sha, pr=None, live=None, run=run_cmd, report=None, sleep=time.sleep, now=time.time,
-                 log=None, python=None, scratch=None):
+                 log=None, python=None, scratch=None, web=None):
         self.sha, self.pr = sha, pr
         self.live = live or live_path()
         self._run, self.sleep, self.now = run, sleep, now
@@ -167,6 +170,7 @@ class Deploy:
         self.scratch = Path(scratch) if scratch else state_dir() / 'deploy-test'
         self.notes = []
         self.check_failed = False  # the last restart() failed only at swarm-unit-check
+        self.web = web  # a webdeploy.WebDeploy, or None: no web/ step (the tests' default)
 
     def git(self, *args, timeout=300):
         return self._run(['git', '-C', self.live, *args], timeout=timeout)
@@ -299,6 +303,8 @@ class Deploy:
         if ok:
             row['result'] = 'deployed'
             row['detail'] = why
+            if self.web:
+                row['web'] = self.web.step(self, target)
             return
         self.rollback(row, target, prev, why)
 
@@ -333,6 +339,9 @@ def lock():
 def run(sha, pr=None, **kw):
     """One deploy under the deploy lock. Returns the log row."""
     with lock():
+        if 'web' not in kw:
+            from . import webdeploy
+            kw['web'] = webdeploy.from_env(state_dir())
         return Deploy(sha, pr, **kw).run()
 
 
@@ -400,8 +409,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cmd == 'log':
         for r in read_log()[-a.n:]:
+            web = r.get('web') or {}
+            web = f" web={web.get('result')}@{(web.get('served') or '-')[:8]}" if web else ''
             print(f"{r.get('at')} {(r.get('sha') or '')[:8]} tests={r.get('tests') or '-'} "
-                  f"unit_check={r.get('unit_check') or '-'} {r.get('result')}: {(r.get('detail') or '')[:160]}")
+                  f"unit_check={r.get('unit_check') or '-'}{web} {r.get('result')}: {(r.get('detail') or '')[:160]}")
         return 0
     if not a.sha:
         ap.error('--sha is needed')

@@ -215,6 +215,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(stagingdeploy, 'STARTED', staged, raising=False)
     monkeypatch.setenv('SWARM_DEPLOY_STATE', str(tmp_path / 'deploy-state'))
     monkeypatch.setenv('SWARM_FLOW_LIVE', str(tmp_path / 'no-flow-live'))
+    # tangentswarm #401: never the real nginx root or a real sudo systemctl restart in a test
+    monkeypatch.setenv('SWARM_WEB_ROOT', str(tmp_path / 'web-root' / 'dist-root'))
+    monkeypatch.setenv('SWARM_WEB_RESTART', 'off')
     monkeypatch.setattr(_wh, 'INBOX', tmp_path / 'webhook-inbox')
     monkeypatch.setattr(_wh, 'SEEN', tmp_path / 'webhook-seen.json')
     from tangentswarm import replayq  # tangentswarm #308: never the real pending-replay queue
