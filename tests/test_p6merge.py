@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tangentswarm import alerts, board, eventdb, p6merge as M, webhook as W
+from tangentswarm import alerts, board, eventdb, p6cap, p6merge as M, webhook as W
 
 HEAD = 'a' * 40
 OLD = 'b' * 40
@@ -48,7 +48,7 @@ class World:
     """The fakes of one run: GitHub (gql, gh), tmux, the worktree remover and MethBot."""
 
     def __init__(self, prs, windows=('@1\tswarm-90-done-automerge', '@2\tswarm-9-other', '@3\tswarm-900-x',
-                                     '@4\tmeth-90-doc'), remove=None, live=1, backlog=None, inflight=(),
+                                     '@4\tmeth-90-doc'), remove=None, live=None, backlog=None, inflight=(),
                  launch=None):
         self.prs = list(prs)  # one read each; the last one repeats
         self.gh, self.tmuxed, self.posts, self.wakes, self.slept, self.removed = [], [], [], [], [], []
@@ -56,7 +56,9 @@ class World:
         self.windows = windows
         self.merges_on_command = True
         self._remove = remove
-        self.live = live
+        # tangentswarm #321: the cap is config (SWARM_P6_LIVE_TARGET). By default three slots are
+        # free, one per backlog issue, whatever the cap is.
+        self.live = p6cap.LIVE_TARGET - 3 if live is None else live
         self.inflight, self.launched, self._launch = set(inflight), [], launch
         self.backlog = backlog if backlog is not None else [
             {'repo': TS, 'number': 95}, {'repo': METH, 'number': 120}, {'repo': TS, 'number': 99}]
@@ -357,16 +359,17 @@ def test_a_busy_worker_is_no_exception_and_is_retried_on_the_next_report():
 # -- the Project 6 Backlog pull ---------------------------------------------------------------
 
 def test_the_pull_takes_only_the_free_slots_in_order():
-    w = World([full()], live=2)
+    w = World([full()], live=p6cap.LIVE_TARGET - 2)  # two free slots, whatever the cap is (#321)
     w.run()
     assert w.launched == [f'{TS}#95', f'{METH}#120'] and w.posts == []
 
 
 def test_queued_launches_count_and_are_not_queued_twice():
-    w = World([full()], live=1, inflight={(TS, 95)})  # one live worker, #95 still in the spool
+    cap = p6cap.LIVE_TARGET  # tangentswarm #321: counts are in terms of the configured cap
+    w = World([full()], live=cap - 3, inflight={(TS, 95)})  # #95 still in the spool
     r = w.run()
-    assert w.launched == [f'{METH}#120', f'{TS}#99'] and w.posts == []  # 4 - 1 - 1 = 2 free, #95 skipped
-    w = World([full()], live=2, inflight={(TS, 95), (METH, 120)})
+    assert w.launched == [f'{METH}#120', f'{TS}#99'] and w.posts == []  # cap - (cap-3) - 1 = 2 free, #95 skipped
+    w = World([full()], live=cap - 2, inflight={(TS, 95), (METH, 120)})
     r = w.run(n=91)
     assert w.launched == [] and any('2 queued launches' in x and 'none pulled' in x for x in r['notes'])
 
@@ -383,7 +386,7 @@ def test_a_pick_that_cannot_be_queued_is_an_exception_and_the_rest_still_go():
 
 
 def test_no_free_slot_or_an_empty_backlog_posts_no_pull():
-    w = World([full()], live=4)
+    w = World([full()], live=p6cap.LIVE_TARGET)
     r = w.run()
     assert w.posts == [] and w.launched == [] and any('none pulled' in x for x in r['notes'])
     w = World([full()], backlog=[])

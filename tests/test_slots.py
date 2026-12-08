@@ -99,7 +99,9 @@ def test_a_named_issue_is_not_named_again_until_the_grace_ends(tmp_path):
     (0, 2, 7, (2, 3)),    # never more than the issues waiting
     (5, 19, 7, (0, 3)),
 ])
-def test_start_plan(new, issues, ready, want):
+def test_start_plan(new, issues, ready, want, monkeypatch):
+    monkeypatch.setattr(slots, 'NEW_SLOTS', 3)  # tangentswarm #321: the table is for 3 and 4 slots
+    monkeypatch.setattr(slots, 'NEW_SLOTS_SHORT', 4)
     assert slots.start_plan(new, [{}] * issues, ready, 6) == want
 
 

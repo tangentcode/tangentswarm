@@ -12,6 +12,8 @@ from test_advance import CascadeGate, pr
 from test_premerge import card, make, remote, run
 from test_webhook import Fake, codex_pr
 
+pytestmark = pytest.mark.usefixtures('staging_floor')  # tangentswarm #321: Staging target 2, conftest.py
+
 RD, ST, HR, IP = board.READY, board.STAGING, board.HUMAN_REVIEW, board.IN_PROGRESS
 GREEN = [{'name': 'rs.yml', 'status': 'completed', 'conclusion': 'success'}]
 RUNNING = [{'name': 'rs.yml', 'status': 'in_progress', 'conclusion': None}]

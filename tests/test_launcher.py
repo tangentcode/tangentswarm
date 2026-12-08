@@ -234,11 +234,11 @@ def test_the_cascade_retries_unstarted_prs_before_it_names_new_issues(monkeypatc
     from test_advance import CascadeGate
     slots.unstarted_add(537, branch='dictate-plain-text-field', brief='/b/537.txt', issue=503, now=1)
     slots.unstarted_add(538, branch='minavo-open-file', brief='/b/538.txt', issue=415, now=2)
-    monkeypatch.setattr(slots, 'live_claudes', lambda: 8)
+    monkeypatch.setattr(slots, 'live_claudes', lambda: slots.MAX_CLAUDES - 2)  # #321: 2 under the configured cap
     out = []
     A.Cascade(g=CascadeGate(issues=[(40, board.BACKLOG)]), out=out.append).signal({})
     reqs = sorted(json.loads(p.read_text())['pr'] for p in spool.SPOOL.glob('*.req.json'))
-    assert reqs == [537, 538]  # both fit under the cap of 10
+    assert reqs == [537, 538]  # both fit under the cap
     assert not any(l.startswith('START_CLAUDE') for l in out)  # no room left for new issues
     assert 'start: queued the worker start of #537 (dictate-plain-text-field): its worktree has no Claude' in out
 

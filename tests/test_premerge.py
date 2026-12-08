@@ -287,12 +287,15 @@ def test_a_dry_run_pushes_nothing_and_writes_no_label(world):
 
 # --- the hard limits: 9 live Claudes and MemAvailable -----------------------------
 
-def test_conflict_capacity_is_nine_claudes_and_1_5_gb():
-    assert slots.conflict_capacity(load=8, avail=2 * 1024 ** 3) == (True, '')
-    ok, why = slots.conflict_capacity(load=9, avail=8 * 1024 ** 3)
-    assert not ok and 'cap 9' in why
-    ok, why = slots.conflict_capacity(load=1, avail=1024 ** 3)
-    assert not ok and 'MemAvailable 1024 MB' in why
+def test_conflict_capacity_holds_at_the_claude_cap_and_the_memory_floor():
+    # tangentswarm #321: the cap (SWARM_CONFLICT_MAX_CLAUDES, 9) and the floor
+    # (SWARM_CONFLICT_AVAIL_MIN_GB, 1.5) are config: the test reads them
+    cap, floor, mb = slots.CONFLICT_MAX_CLAUDES, slots.CONFLICT_AVAIL_MIN, 1024 ** 2
+    assert slots.conflict_capacity(load=cap - 1, avail=floor) == (True, '')
+    ok, why = slots.conflict_capacity(load=cap, avail=floor * 4)
+    assert not ok and f'cap {cap}' in why
+    ok, why = slots.conflict_capacity(load=1, avail=floor - 512 * mb)
+    assert not ok and f'MemAvailable {(floor - 512 * mb) // mb} MB (needs {floor // mb} MB)' in why
     assert slots.mem_available(lambda: 'MemTotal: 10 kB\nMemAvailable:    2048 kB\n') == 2048 * 1024
 
 
@@ -334,10 +337,11 @@ def test_a_priority_revive_waits_for_no_rework_slot_but_holds_at_the_limit(tmp_p
     monkeypatch.setattr(slots, '_git', lambda wt, *a: 'b7')
     monkeypatch.setattr(slots, 'latest_session', lambda wt: 'S')
     path = tmp_path / 'slots.json'
+    busy = range(1, slots.REWORK_SLOTS + 1)  # tangentswarm #321: the configured rework slots
     with slots.update(path) as d:  # every rework slot is in use
-        for k in ('1', '2', '3'):
-            d['rework'][k] = dict(worktree=f'/w{k}')
-    claudes = [dict(cwd=f'/w{k}', pid=k) for k in (1, 2, 3)]
+        for k in busy:
+            d['rework'][str(k)] = dict(worktree=f'/w{k}')
+    claudes = [dict(cwd=f'/w{k}', pid=k) for k in busy]
     lines = []
     rc = slots._revive(7, 'fix it', out=lines.append, sp=SP(), host=object(), claudes=claudes, path=path,
                        refuse=lambda wt: None, priority=True, capacity=lambda: (False, '9 Claudes run (cap 9)'))
