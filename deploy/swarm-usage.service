@@ -1,0 +1,22 @@
+# swarm-usage: refresh the AI account usage cache for the swarm page (tangentswarm #232). Plain
+# scripts, no AI tokens. The cache is ~/.local/state/tangentswarm/usage.json; swarm-api serves it
+# as GET /api/usage. The run is debounced like POST /api/usage/refresh ($SWARM_USAGE_MIN_AGE_MIN,
+# default 3 minutes). It imports tangentswarm from flow-live, so swarm-unit-check passes it.
+# Install: cp deploy/swarm-usage.service deploy/swarm-usage.timer ~/.config/systemd/user/
+#          && systemctl --user daemon-reload && systemctl --user enable --now swarm-usage.timer
+#          (needs Michal's OK)
+[Unit]
+Description=swarm-usage: refresh the AI account usage cache (tangentswarm #232)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.usage
+Nice=10
+CPUWeight=10
+IOWeight=10
+MemoryMax=300M
+TimeoutStartSec=180

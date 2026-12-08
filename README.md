@@ -1656,6 +1656,21 @@ human action with 403, and `/api/whoami` shows `can_write: false`. The site unit
 [docs/swarm-api-site.md](docs/swarm-api-site.md) for the unit, the nginx block and the
 steps (tangentswarm #215).
 
+### swarm-usage: AI account usage (tangentswarm #232)
+
+`swarm-usage` (`tangentswarm/usage.py`, stdlib, no LLM) reads the usage of each AI account
+and writes the rows to `~/.local/state/tangentswarm/usage.json`. Each row is `{provider, plan,
+used, limit, unit, resets_at, fetched_at, source, error}`. The sources: Claude from the OAuth
+usage endpoint that Claude Code reads (token from `~/.claude/.credentials.json`), Codex from
+the ChatGPT usage endpoint that the Codex CLI reads (`~/.codex/auth.json`), Muse from `muse
+usage --json`. Gemini has no source and shows `error: "no source"`. The module docstring
+records each source. Credential files must be mode 0600, and no token is logged.
+
+A refresh is a no-op while the cache is younger than `$SWARM_USAGE_MIN_AGE_MIN` minutes
+(default 3). `deploy/swarm-usage.timer` runs one every 15 minutes. `GET /api/usage` serves
+the cache with `next_refresh_at`. `POST /api/usage/refresh` runs a debounced refresh: any
+signed-in identity may call it (also in read-only mode), from the same origin.
+
 ## swarm-webhook, the events DB and swarm-events
 
 `swarm-webhook` (`tangentswarm/webhook.py`) is the GitHub org webhook receiver. It runs the
