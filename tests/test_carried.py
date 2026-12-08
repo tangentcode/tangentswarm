@@ -176,7 +176,12 @@ def test_a_normal_pr_passes_minbot_check_with_other_open_prs():
 
 @pytest.fixture
 def world(monkeypatch):
-    """The board, the PR reads, the open PRs and every write, as fakes."""
+    return make_world(monkeypatch)
+
+
+def make_world(monkeypatch):
+    """The board, the PR reads, the open PRs and every write, as fakes (also for
+    test_carried_matrix: a plain function, since a fixture is never imported)."""
     w = {'cols': {}, 'details': {}, 'prs': [], 'moves': [], 'posts': [], 'evidence': [], 'out': [], 'queued': []}
 
     class G2(dict):
