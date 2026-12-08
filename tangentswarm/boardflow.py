@@ -119,7 +119,10 @@ def rework_reason(n, repo, b, card, d):
         return None
     base = b.base_for(repo)
     if d.get('mergeable') == 'CONFLICTING':
-        return 'conflict', f"conflicts with {base} (GitHub mergeable)", conflict_text(repo, n, head, base)
+        # Codex on PR #423: mergeable is against the PR's own base, which may be the branch of
+        # the PR it builds on (p6launch: a dependency base), not the board's base
+        own = d.get('baseRefName') or base
+        return 'conflict', f"conflicts with {own} (GitHub mergeable)", conflict_text(repo, n, head, own)
     stack = stacked.problem(d, base=base)
     if stack:
         return 'stacked', stack, stacked.rework_text(repo, n, head, stack, base=base)
@@ -161,6 +164,15 @@ def back_to_rework(adv, n, repo, b, card, d):
             return why
         state.mark(key)
         _say(adv, f"{repo}#{n} {why}: {said}")
+    # Codex on PR #423 (AGENTS.md class 1): the relay can wait for a parked session to resume.
+    # Read the card again: a card that left Auto Review (a person, the worker's needs_input) or
+    # a new head pushed meanwhile is not moved on the old read.
+    col, now = boards.item_card(adv.g['gql'], b, card['item'])
+    if now is None or col != board.AUTO_REVIEW or now.get('number') != n or now.get('repo') != repo \
+            or now.get('head') != head:
+        where = 'gone' if now is None else col if col != board.AUTO_REVIEW else f"head {(now.get('head') or '')[:8]}"
+        _say(adv, f"{repo}#{n} {why}: the card changed during the relay ({where}): not moved")
+        return why
     board.move_card(adv.g, card['item'], board.IN_PROGRESS, n=n, b=b, repo=repo, frm=board.AUTO_REVIEW)
     _say(adv, f"NEEDS_REWORK {repo}#{n} {why}: Auto Review -> In Progress, draft")
     return why

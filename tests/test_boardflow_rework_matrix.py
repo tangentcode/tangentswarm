@@ -49,7 +49,7 @@ class World:
         self.adv.g = {'gql': self.gql}
         self.reads = reads or {}
         self.take, self.move_fails = take, move_fails
-        self.relays, self.kept, self.moved = [], [], []
+        self.relays, self.kept, self.moved, self.during = [], [], [], None
         monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: self.reads.get((repo, n)) or det(n))
         monkeypatch.setattr(slots, 'tell_p6', self.tell)
         monkeypatch.setattr(parking, 'hold_wake', self.hold)
@@ -58,6 +58,8 @@ class World:
     def tell(self, repo, n, branch, text, keep=False):
         assert keep  # tangentswarm #335: a relay that meets a busy prompt is kept by tell_p6
         self.relays.append((repo, n, branch, text))
+        if self.during:
+            self.during(self)
         return (True, 'sent') if self.take else (False, 'no live Claude on the branch')
 
     def hold(self, repo, n, branch, text=None, why=''):
@@ -189,3 +191,47 @@ def test_the_project_6_texts_say_rebase_and_name_the_repo():
     t = A.thread_rework_text(40, H, [head_thread(commit=H)], repo=METH)
     assert f'gh pr view 40 -R {METH}' in t and 'follow your brief' in t
     assert 'gh pr view 40 --comments' in A.thread_rework_text(40, H, [head_thread(commit=H)])  # platform: unchanged
+
+
+def to_col(col):
+    def act(w):
+        w.gql.nodes[0]['fieldValueByName']['optionId'] = B6.option[col]
+    return act
+
+
+def push(w):
+    w.gql.nodes[0]['content']['headRefOid'] = 'g' * 40
+
+
+def drop(w):
+    w.gql.nodes.clear()
+
+
+# (cell, what happens while the relay waits for the worker): Codex on PR #423, class 1
+DURING_ROWS = [
+    ('michal moves the card to parked', to_col(board.PARKED)),
+    ('the worker moves the card to needs input', to_col(board.NEEDS_INPUT)),
+    ('the card goes to ready by hand', to_col(RD)),
+    ('the worker pushes a new head', push),
+    ('the card leaves the board', drop),
+]
+
+
+@pytest.mark.parametrize('cell,during', DURING_ROWS, ids=[r[0] for r in DURING_ROWS])
+def test_a_card_that_changed_during_the_relay_is_not_moved(monkeypatch, cell, during):
+    w = World(monkeypatch, [node(40, AR)], {(TS, 40): det(40, **CONFLICT)})
+    w.during = during
+    boardflow.board_pass(w.adv, B6)
+    assert len(w.relays) == 1 and w.moved == []
+    assert 'the card changed during the relay' in w.adv.lines[-1]
+    assert w.gql.items == ['I40', 'I40'] if w.gql.nodes else True  # read before the check and after the relay
+
+
+def test_a_conflict_with_a_dependency_base_names_that_base(monkeypatch):
+    """Codex on PR #423: a PR that targets the branch of the PR it builds on conflicts with that
+    branch; the feedback says rebase on it, never on main."""
+    w = World(monkeypatch, [node(40, AR)], {(TS, 40): det(40, baseRefName='dep-branch', **CONFLICT)})
+    boardflow.board_pass(w.adv, B6)
+    text = w.relays[0][3]
+    assert 'git rebase origin/dep-branch' in text and 'origin/main' not in text
+    assert 'conflicts with dep-branch' in w.adv.lines[-1]
