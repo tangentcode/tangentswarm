@@ -1581,6 +1581,36 @@ swarm-sweep             # dry run: what the sweep would start now
 swarm-sweep --apply     # start the workers now
 ```
 
+### swarm-colsweep: cards in a wrong column (tangentswarm #265)
+
+A scripted sweep (no LLM) of every swarm board (never a board with `flow = "manager"`). The
+watchdog runs it with its hourly sweep (`SWARM_SWEEP_EVERY`). It puts each card that sits in
+a column it does not belong in into a valid column:
+
+- An open issue in Parked or Canceled goes to Triage.
+- An open issue in another pull-request column goes to Active when an open PR closes it,
+  else to Backlog.
+- An open issue in Done is closed as completed when a PR merged into the repo's base
+  branch closes it. A PR merged only into another branch leaves it for a person. With no
+  merged PR it goes to Active or Backlog, as above.
+- A closed issue in Done stays. A closed issue in another column follows tangentswarm #122:
+  Done when completed, Canceled when not planned or a duplicate.
+- A pull request in an issue column goes to its PR column: a draft to In Progress, a ready PR
+  to Auto Review, a PR merged into the base branch to Done, a PR merged into another branch
+  to In Progress, a closed PR to Canceled.
+
+When an issue has more closing PRs than one read shows, a rule that needs them leaves the
+card alone.
+
+An issue with a launch in flight is left alone. Each card is read again just before the
+action, and the action runs only when the card has not changed. There is no state file: a
+failed action is tried again on the next pass.
+
+```sh
+swarm-colsweep           # dry run: what the sweep would move or close now
+swarm-colsweep --apply   # move the cards and close the issues now
+```
+
 ### swarm-unit-check: every swarm unit runs from flow-live (methodology #84)
 
 In methodology #84, two MCP units ran from `~/srv/swarm-tmux` while the other swarm units

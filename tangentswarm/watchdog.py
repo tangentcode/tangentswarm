@@ -15,7 +15,8 @@ CODEX_SILENT s, or got a usage-limit answer, is a Codex outage: ONE alert per ou
 An alert is alerts.alert(): a swarmbot wake and an events DB row, never a MethBot POST.
 Every SWEEP_EVERY s (item 6): issue cards with no PR in a PR column go to Backlog; a Done
 PR that is not merged into main leaves Done (open or merged elsewhere: In Progress; closed
-without a merge: Canceled). A merged PR is on main when its merge commit is on main, never
+without a merge: Canceled). The column sweep (tangentswarm.colsweep, #265) puts every board's
+cards that sit in a wrong column (an issue in Parked or Done, a PR in Discuss) in a valid one. A merged PR is on main when its merge commit is on main, never
 by its head: a squash merge leaves the head off main (tangentswarm #213).
 The sanity check (tangentswarm.sanity, #43) runs at startup, on a board change (a webhook
 projects_v2_item poke, or a changed Project 4 snapshot), once an hour as a backstop, and
@@ -255,7 +256,7 @@ def merge_on_main(commit, n, git=None):
 class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
                  wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=merge_on_main,
-                 sitting=None, autosit=None, runs=None):
+                 sitting=None, autosit=None, runs=None, colsweep=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -270,6 +271,7 @@ class Watchdog:
         self.sitting = sitting
         self.last_sitting = 0.0
         self.autosit = autosit
+        self.colsweep = colsweep  # tangentswarm #265: injectable for tests
         self.last_autosit = 0.0
         self.procs = {}
         self.stall_since = None
@@ -312,6 +314,7 @@ class Watchdog:
         if now - self.last_sweep >= SWEEP_EVERY:
             self.last_sweep = now
             self.step('sweep', self.sweep_pass, snap, now)
+            self.step('colsweep', self.colsweep_pass, now)
         if now - self.last_runs >= RUNS_EVERY:
             self.last_runs = now
             self.step('runs', self.runs_pass)
@@ -491,6 +494,14 @@ class Watchdog:
                        f"merge commit {(merge or '-')[:8]} is not on main")
                 out.append(self.sweep_move(pr['number'], item['id'], board.DONE, dest, f"a Done PR {why}"))
         return out
+
+    def colsweep_pass(self, now):
+        """tangentswarm #265: the cards of every board that sit in a column they do not
+        belong in go to a valid column (tangentswarm.colsweep)."""
+        if self.colsweep is not None:
+            return self.colsweep(now)
+        from . import colsweep
+        return [f"colsweep: {ln}" for ln in colsweep.run(self.g['gql'], apply=not self.dry, g=self.g)]
 
     def sweep_move(self, n, item, frm, to, why):
         if self.dry:
