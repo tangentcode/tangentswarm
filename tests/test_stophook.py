@@ -107,7 +107,7 @@ def test_a_card_outside_in_progress_and_auto_review_is_not_touched(wt):
     assert 'the card is in Ready: nothing to do' in line and calls == [] and g.moves == []
 
 
-@pytest.mark.parametrize('col', [board.DEFERRED, board.PARKED, board.DISCUSS, board.TRIAGE])
+@pytest.mark.parametrize('col', [board.DEFERRED, board.BLOCKED, board.DISCUSS, board.TRIAGE])
 def test_a_pushed_head_on_a_held_card_is_handled_with_no_handoff(wt, col):
     """tangentswarm #404: platform #458-#463 were in Deferred. The hook said "nothing to do",
     the handoff answered not done, and the pane watcher filed an incident for each one. A

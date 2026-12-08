@@ -28,7 +28,7 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
      swarm assigned to it, else the one its folder is named after, else the branch
      (tangentswarm #168). A worktree on another branch (a speculative -vN copy) is never
      handed off as the PR. Only a card in In Progress or Auto Review is handled. A card in a
-     hold column (board.HOLD_COLS: Deferred, Parked, Discuss, Needs Input, Triage) is held on
+     hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Needs Input, Triage) is held on
      purpose (tangentswarm #404): no handoff, and the outcome is 'held', so the pane watcher
      parks the worker and files no incident.
   4. Codex findings open AND Codex already reviewed this exact head: nothing (mn-workflow

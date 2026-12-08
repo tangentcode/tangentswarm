@@ -301,7 +301,7 @@ def test_a_card_moved_to_a_hold_column_after_the_board_read_gets_no_start(monkey
 @pytest.mark.parametrize('now, why', [
     (None, 'the PR is gone now'),
     (dict(state='MERGED', col=board.IN_PROGRESS, head='a' * 40), 'the PR is MERGED now'),
-    (dict(state='OPEN', col=board.PARKED, head='a' * 40), 'its card is in Parked now'),
+    (dict(state='OPEN', col=board.BLOCKED, head='a' * 40), 'its card is in Blocked now'),
     (dict(state='OPEN', col=board.IN_PROGRESS, head='b' * 40), 'its head is bbbbbbbb now'),
     (dict(state='OPEN', col=board.IN_PROGRESS, head='a' * 40), None),
 ])

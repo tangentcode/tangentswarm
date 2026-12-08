@@ -19,7 +19,7 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
   asking    a bug (a Claude never asks in its pane): routed as a needs-input report
             (agent_report: question on the ticket, card to Needs Input, /exit), and an
             incident ticket
-  idle      card in a hold column (board.HOLD_COLS: Deferred, Parked, Discuss, Triage;
+  idle      card in a hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Triage;
             tangentswarm #404) with a clean, pushed head: handled. The worker is parked
             (parking.park); no handoff and no incident
             card in Needs Input (dirty work is fine: --resume brings it back), or the work
@@ -539,7 +539,7 @@ class PaneWatch:
 
     def park_held(self, p, n, tag, where, detail):
         """tangentswarm #404: a worker idle with a clean, pushed head on a held card (Deferred,
-        Parked, Discuss, Triage: board.HOLD_COLS) is handled. It is parked (parking.park in its
+        Blocked, Discuss, Triage: board.HOLD_COLS) is handled. It is parked (parking.park in its
         own thread); no handoff runs and no incident is filed (platform #458-#463: methodology
         #295-#306). Nothing is recorded as done: while a park of the pane runs, the pass waits;
         a park that failed, or a Claude that runs idle there again, is parked on the next pass."""
