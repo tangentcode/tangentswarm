@@ -298,3 +298,13 @@ def test_execute_tells_the_coordinator_when_a_park_fails_on_a_full_prompt():
     out = parking.execute(req, find_worker=worker, tell=tell,
                           park_fn=lambda pane, **kw: (False, '%55: not parked: the screen changed while it settled'))
     assert out['parked'] is False and len(told) == 1                       # another reason: no tell
+
+
+def test_only_a_refused_exit_counts_as_not_sent():
+    """After the rebase on #366: a /exit that was never typed (prompt not empty, a blocking
+    screen) is a refusal. A submit error after /exit was typed, or a menu note, is not."""
+    assert parking.exit_refused('%55: never reached an empty prompt (the user may be typing); nothing sent')
+    assert parking.exit_refused('%55: agent is on the trust screen; nothing sent (press 1)')
+    assert not parking.exit_refused('could not confirm the submit: unconfirmed. Last lines on screen:')
+    assert not parking.exit_refused('(no confirming Enter: the menu is gone)')
+    assert not parking.exit_refused('')
