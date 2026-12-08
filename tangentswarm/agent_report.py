@@ -462,6 +462,7 @@ class Reporter:
                 return False
             if c.get('status') in (None, '', 'idle'):
                 c['pr'] = n
+                c.setdefault('window', rep['window'])
                 with (contextlib.nullcontext(True) if strict else self.resume_lock(rep['window'])) as got:
                     if not got:
                         why = 'not idle: a resume of this window is running'
@@ -562,9 +563,10 @@ def close_menu(c, screen, park_fn=None):
     return None if ok else note
 
 
-def exit_idle(c, out, wait=30.0, sleep=time.sleep):
+def exit_idle(c, out, wait=30.0, sleep=time.sleep, history=None):
     """/exit the Claude in pane c['pane'] when it is idle at an empty prompt, whatever its
-    worktree (needs-input may leave work uncommitted; claude --resume brings it back).
+    worktree (needs-input may leave work uncommitted; claude --resume brings it back). Its
+    last screen is saved first (parking.save_for, tangentswarm #367); no screen, no /exit.
     Returns None when it exited, else why not."""
     from . import slots
     sp = slots.parking()
@@ -583,6 +585,11 @@ def exit_idle(c, out, wait=30.0, sleep=time.sleep):
     bg = still_running(screen)
     if bg:
         return bg
+    from . import parking
+    saved, bad = parking.save_for(c, note='closed with /exit (exit_idle)', history=history)
+    if bad:
+        return bad
+    out(f"pane {c['pane']}: last screen saved in {saved}")
     try:
         host.tell(c['pane'], '/exit')
     except Exception as e:

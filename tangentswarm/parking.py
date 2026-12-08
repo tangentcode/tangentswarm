@@ -26,12 +26,21 @@ The record RECORD is ours (tab separated, append only, one row per event): at, e
 worktree tells its state: 'park' means parked. The first record (LEGACY, written by hand on
 2026-12-05 and by ~/bin/swarm-park-idle) is read too, as park rows.
 
+tangentswarm #367 (Michal 2026-12-07 6:19 PM ET): a worker Claude never sits idle for more
+than a few seconds. swarm-promoted runs the fast pass (fast_pass) every FAST_EVERY s: a worker
+Claude (in a worktree of a swarm repo) that is idle by every test of the backup, with a screen
+unchanged for FAST_IDLE s, is parked at once. Before the /exit, every park saves the whole pane
+with its colors (capture-pane -e -p -S -) in SCREENS, with a .meta record next to it (window,
+ticket, PR, session id, worktree, time), and the park row names that file. A park that cannot
+save the screen does not park.
+
 A parked session that can be resumed (its worktree and its transcript exist) counts as a
 live worker for the sanity check (parked_branches). It does not count toward the Claude cap:
 slots.live_claudes counts only running Claude processes.
 
     swarm-park PANE [--repo R --pr N] [--wait S]   park the Claude of one pane
     swarm-park --idle [--dry-run] [--min-idle MIN]  the backup pass (a 5-minute timer)
+    swarm-park --fast [--dry-run]                  the fast worker pass (swarm-promoted, every 5 s)
     swarm-park --wake PANE [TEXT ...]              resume a parked pane, then send TEXT
     swarm-park --list                              the parked worker sessions
 """
@@ -62,7 +71,17 @@ PENDING = Path(os.environ.get('SWARM_PARK_PENDING', str(STATE_DIR / 'park-pendin
 RETRY_EVERY = int(os.environ.get('SWARM_PARK_RETRY', '60'))     # s between two passes of the held wakes
 PENDING_TEXTS = 5                                               # relays kept per PR while its wake is held
 LOCKS = Path(os.environ.get('SWARM_PARK_LOCKS', str(STATE_DIR / 'park-locks')))  # one lock per pane
-FIELDS = ('at', 'event', 'session', 'pane', 'window', 'cwd', 'branch', 'repo', 'pr', 'note')
+# tangentswarm #367: the last screens, where the status page (#368) reads them
+SCREENS = Path(os.environ.get('SWARM_PARK_SCREENS', str(HOME / 'srv' / 'parked-screens')))
+FAST_STATE = Path(os.environ.get('SWARM_PARK_FAST_STATE', str(STATE_DIR / 'park-fast.json')))
+FAST_EVERY = float(os.environ.get('SWARM_PARK_FAST_EVERY', '5'))   # s between two fast passes
+FAST_IDLE = int(os.environ.get('SWARM_PARK_FAST_IDLE', '10'))      # s unchanged before the fast pass parks
+FAST_SETTLE = 3.0                                               # s the fast park checks the screen again
+FAST_SAMPLE = 2.0                                               # s of the fast pass's CPU sample
+FAST = os.environ.get('SWARM_PARK_FAST', '1') not in ('0', '', 'no', 'off')  # swarm-promoted runs fast_pass
+MIN_AGE = 60.0                                                  # s: a younger Claude is starting up
+# 'ticket' and 'screen' came last (tangentswarm #367): an older row has them empty
+FIELDS = ('at', 'event', 'session', 'pane', 'window', 'cwd', 'branch', 'repo', 'pr', 'note', 'ticket', 'screen')
 EVENTS = ('park', 'live', 'drop')
 SESSION = 'agents'
 SHELLS = ('bash', 'zsh', 'sh', 'dash', 'fish')
@@ -631,6 +650,22 @@ class Ops:
     def raw(self, pane):
         return self.tmux('capture-pane', '-p', '-e', '-t', pane)
 
+    def history(self, pane):
+        return capture_pane(pane)
+
+    def age(self, pid):
+        """s since pid started, or None when unreadable."""
+        try:
+            start = int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+            up = float(Path('/proc/uptime').read_text().split()[0])
+        except (OSError, ValueError, IndexError):
+            return None
+        return up - start / os.sysconf('SC_CLK_TCK')
+
+    def footer_tasks(self, raw):
+        """The background tasks Claude's footer lists ('1 shell', ...), or ''."""
+        return self.agents.background_tasks(self.agents.strip_ansi(raw))
+
     def blank(self, raw):
         return self.agents.claude_prompt_blank(self.agents.input_view(raw))
 
@@ -718,6 +753,9 @@ def busy(ops, pane, pid, raw=None, table=None):
     plain = ops.plain(raw)
     if 'esc to interrupt' in plain:
         return "busy: 'esc to interrupt' on screen"
+    bg = ops.footer_tasks(raw)  # tangentswarm #307/#367: in-process tasks have no child process
+    if bg:
+        return f"busy: background tasks still listed ({bg})"
     if not ops.blank(raw):
         return 'the input box is not empty (typed or pasted text, a menu or a dialog)'
     if ops.blocking(raw):
@@ -750,6 +788,115 @@ def _resume_lock(window):
         return sp.flocked(sp.resume_lock(window), blocking=False)
     except Exception:
         return contextlib.nullcontext(True)
+
+
+# -- the last screen (tangentswarm #367) ----------------------------------------------------------
+
+TICKET_RE = re.compile(r'\bissue #(\d+)')
+
+
+def ticket_of(window, briefs=None):
+    """The ticket (issue number) of a worker window, from the first line of its brief
+    (BRIEF_DIR/<window>.md: '# <repo> PR #<pr> / <repo> issue #<n>: ...'), or ''."""
+    if not window:
+        return ''
+    if briefs is None:
+        from . import brief
+        briefs = brief.BRIEF_DIR
+    try:
+        with open(Path(briefs) / f'{window}.md') as f:
+            first = f.readline()
+    except OSError:
+        return ''
+    m = TICKET_RE.search(first)
+    return m.group(1) if m else ''
+
+
+def _write_atomic(path, text):
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def _iso(at):
+    """'2026-12-07 23:20:27 UTC' -> '2026-12-07T23:20:27+00:00'."""
+    try:
+        return time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.strptime(at, '%Y-%m-%d %H:%M:%S UTC'))
+    except ValueError:
+        return at
+
+
+def save_screen(text, rec, at=None, root=None):
+    """Store the pane text (with its colors) of a Claude that is about to be parked as
+    <key>.ansi, and its record next to it as <key>.meta (key=value lines: window, pane,
+    worktree, session, parked, and ticket, pr, repo, branch, note, resume): the format the
+    status page reads (tangentswarm #368; it lists the .meta files, written last and
+    atomically). key: <window>-<YYYYmmdd-HHMMSS>. Returns the path
+    of the screen file. Raises ValueError when there is no text: a park must not go on
+    without its screen."""
+    if not (text or '').strip():
+        raise ValueError('the pane capture is empty')
+    root = Path(root or SCREENS)
+    root.mkdir(parents=True, exist_ok=True)
+    at = at or utc_now()
+    sid = rec.get('session') or ''
+    d = re.sub(r'[^0-9]', '', at)[:14]
+    key = re.sub(r'[^A-Za-z0-9_.-]', '_', f"{rec.get('window') or 'pane'}-{d[:8]}-{d[8:]}")[:180]
+    n, base = 1, key
+    while True:  # claim the name (exclusive create): never overwrite a screen, even in a race
+        screen = root / f'{key}.ansi'
+        try:
+            with open(screen, 'x') as f:
+                f.write(text)
+            break
+        except FileExistsError:
+            n += 1
+            key = f'{base}.{n}'
+    meta = [('window', rec.get('window')), ('pane', rec.get('pane')), ('worktree', rec.get('cwd')),
+            ('session', sid), ('parked', _iso(at)), ('ticket', rec.get('ticket')), ('pr', rec.get('pr')),
+            ('repo', rec.get('repo')), ('branch', rec.get('branch')), ('note', rec.get('note')),
+            ('resume', resume_line(sid) if sid else '')]
+    _write_atomic(root / f'{key}.meta', ''.join(f'{k}={_cell(v)}\n' for k, v in meta))
+    return str(screen)
+
+
+def read_meta(path):
+    """The key=value record of a saved screen (<key>.meta) as a dict."""
+    out = {}
+    for line in Path(path).read_text().splitlines():
+        k, sep, v = line.partition('=')
+        if sep:
+            out[k.strip()] = v.strip()
+    return out
+
+
+def capture_pane(pane):
+    """The whole pane with its colors: the scrollback and the screen (tangentswarm #367:
+    tmux capture-pane -e -p -S -). '' when tmux fails."""
+    r = subprocess.run(['tmux', 'capture-pane', '-e', '-p', '-S', '-', '-t', pane], capture_output=True,
+                       text=True, timeout=30)
+    return r.stdout if r.returncode == 0 else ''
+
+
+def save_for(c, note='', history=None):
+    """Save the last screen of the Claude c ({pane, session, cwd or worktree, window, branch,
+    pr}) before another close path sends it /exit (agent_report.exit_idle, slots._park:
+    tangentswarm #367, every closed worker keeps its screen). Returns (path, None) or (None, why)."""
+    cwd = c.get('cwd') or c.get('worktree') or ''
+    window = c.get('window') or ''
+    rec = dict(session=c.get('session') or '', pane=c.get('pane') or '', window=window, cwd=cwd,
+               branch=c.get('branch') or '', repo=c.get('repo') or _repo_of(cwd), pr=str(c.get('pr') or ''),
+               ticket=ticket_of(window), note=note)
+    return capture_for_park(history or capture_pane, rec['pane'], rec)
+
+
+def capture_for_park(history, pane, rec, at=None):
+    """history(pane) -> the pane text; save it for rec (save_screen). Returns (path, None), or
+    (None, why) when it could not be read or saved."""
+    try:
+        return save_screen(history(pane), rec, at=at), None
+    except Exception as e:
+        return None, f"the last screen was not saved ({type(e).__name__}: {str(e)[:120]})"
 
 
 # -- park ------------------------------------------------------------------------------------
@@ -901,13 +1048,19 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None, menu=False):
         root = sanity.worktree_root(cwd) or cwd
         repo_, branch = sanity.git_info(root) if root else (None, None)
         rec = dict(session=sid, pane=pane, window=window, cwd=root, branch=branch or '',
-                   repo=repo or _repo_of(root) or repo_ or '', pr=str(pr or ''), note=why)
+                   repo=repo or _repo_of(root) or repo_ or '', pr=str(pr or ''), note=why,
+                   ticket=ticket_of(window))
+        if menu:
+            rec['note'] = f"{why}; answered Claude's /exit menu ({exitmenu.EXIT_OPTION})".strip('; ')
+        at = utc_now()
+        # tangentswarm #367: the last screen first; no screen, no park (nothing is recorded)
+        rec['screen'], bad = capture_for_park(ops.history, pane, rec, at=at)
+        if bad:
+            return False, f"{pane}: not parked: {bad}"
         top = str(pid) == ops.show(pane, '#{pane_pid}')
         if top:  # the pane would close with Claude: keep it, a bash comes back below
             ops.tmux('set-option', '-p', '-t', pane, 'remain-on-exit', 'on')
-        if menu:
-            rec['note'] = f"{why}; answered Claude's /exit menu ({exitmenu.EXIT_OPTION})".strip('; ')
-        append('park', path=path, **rec)  # first: the resume needs it even if the /exit fails
+        append('park', path=path, at=at, **rec)  # first: the resume needs it even if the /exit fails
         note = _send_exit(ops, pane, pid, menu)
         if note.startswith('menu not answered'):  # no key was sent: Claude runs on as it was
             append('live', path=path, **_carry(rec, note=note))
@@ -934,7 +1087,7 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None, menu=False):
         if ops.show(pane, '#{pane_current_command}') in SHELLS:
             shown = show_hint(ops, pane, root, sid)
     _event('park', pr=int(pr) if str(pr).isdigit() else None, repo=repo or None, actor=window,
-           notes=[f"session {sid}; {rec['note']}".strip('; ')])
+           notes=[f"session {sid}; screen {rec['screen']}; {rec['note']}".strip('; ')])
     from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
     p6merge.request_pull(f"{window} parked")
     return True, (f"{pane} ({window}) parked: session {sid} recorded; "
@@ -1218,17 +1371,24 @@ def _tree_ticks(table, pid):
 
 
 def idle_pass(ops=None, dry=False, min_idle=MIN_IDLE, out=print, state_path=None, now=None, park_fn=None,
-              sample=SAMPLE, hz=None, excludes=None, alert=None):
+              sample=SAMPLE, hz=None, excludes=None, alert=None, workers_only=False, settle=None,
+              min_age=MIN_AGE, keep_out=None, park_why=None, menu_alerts=True):
     """The backup: park every Claude in the agents session that is idle by all of these: no
     child process other than MCP servers, CPU near zero (over a short sample, and since the
     last pass), the pane text unchanged for min_idle s, an empty input box, no dialog or
     spinner. A Claude on the /exit menu (tangentswarm #366) is parked once the menu stayed
     exitmenu.MENU_WAIT s and it runs only watchers; one on it for exitmenu.ALERT_AFTER s or
     more is told to the board owner (alert: stall.send's form), once per spell. Returns the
-    parked panes. One pass at a time (the state file's lock)."""
+    parked panes. One pass at a time (the state file's lock).
+
+    The pass also needs the Claude to have started min_age s ago or more. workers_only (the
+    fast pass, tangentswarm #367): only a Claude in a worker worktree of a swarm repo
+    (_repo_of). keep_out: where the 'keep' lines go (default out). settle: the park's settle.
+    menu_alerts: False skips the /exit-menu alert (the backup pass sends it)."""
     state_path = state_path or IDLE_STATE
     with _locked(state_path):
-        return _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, excludes, alert)
+        return _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, excludes, alert,
+                          workers_only, settle, min_age, keep_out, park_why, menu_alerts)
 
 
 def _menu_alert(ops, p, pid, since, why, now, alert):
@@ -1250,8 +1410,10 @@ def _menu_alert(ops, p, pid, since, why, now, alert):
     return bool(ok), note
 
 
-def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, excludes, alert):
+def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, excludes, alert,
+               workers_only=False, settle=None, min_age=MIN_AGE, keep_out=None, park_why=None, menu_alerts=True):
     ops = ops or Ops()
+    keep_out = out if keep_out is None else keep_out
     now = time.time() if now is None else now
     hz = hz or os.sysconf('SC_CLK_TCK')
     try:
@@ -1269,9 +1431,15 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
             continue
         pid = int(pid)
         cwd = ops.cwd_of(pid)
+        if workers_only and not _repo_of(cwd):
+            continue
         why = _never(p, cwd, table, pid, pats)
+        if not why and min_age:
+            age = ops.age(pid)
+            if age is None or age < min_age:  # starting up, or just resumed: its relay comes next
+                why = 'it started less than %ds ago' % min_age if age is not None else 'its age is unknown'
         if why:
-            out(f"keep {p['pane']} {p['window']}: {why}")
+            keep_out(f"keep {p['pane']} {p['window']}: {why}")
             continue
         cands.append((p, pid))
     before = {pid: _tree_ticks(table, pid) for _, pid in cands}
@@ -1306,7 +1474,7 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
                       f"{exitmenu.MENU_WAIT / 60:.0f})"
             menus.append((p, pid, since))
             if why:
-                out(f"keep {pane} {win}: {why}")
+                keep_out(f"keep {pane} {win}: {why}")
                 continue
             todo.append((pane, win))
             continue
@@ -1319,25 +1487,27 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
         if not why and now - since < min_idle:
             why = f"the pane changed {(now - since) / 60:.1f} min ago (needs {min_idle / 60:.0f})"
         if why:
-            out(f"keep {pane} {win}: {why}")
+            keep_out(f"keep {pane} {win}: {why}")
             continue
         todo.append((pane, win))
     _write_state(state_path, new_state)
     done, notes = [], {}
     menu_panes = {p['pane'] for p, _, _ in menus}
+    park_why = park_why or f'idle {min_idle // 60} min or more (backup pass)'
     for pane, win in todo:
         if dry:
             out(f"would park {pane} {win}")
             continue
-        why = ("on Claude's /exit menu with only watchers running (backup pass)" if pane in menu_panes
-               else f'idle {min_idle // 60} min or more (backup pass)')
-        ok, note = (park_fn or park)(pane, why=why, ops=ops)
+        why = ("on Claude's /exit menu with only watchers running" + (' (fast pass)' if workers_only else ' (backup pass)')
+               if pane in menu_panes else park_why)
+        kw = {} if settle is None else dict(settle=settle)
+        ok, note = (park_fn or park)(pane, why=why, ops=ops, **kw)
         out(note)
         notes[pane] = note
         if ok:
             done.append(pane)
     told = False
-    for p, pid, since in menus:
+    for p, pid, since in (menus if menu_alerts else []):
         pane = p['pane']
         if pane in done or new_state[pane].get('told') or now - since < exitmenu.ALERT_AFTER:
             continue
@@ -1364,13 +1534,25 @@ def _write_state(path, d):
     os.replace(tmp, path)
 
 
+def fast_pass(ops=None, dry=False, out=print, now=None, park_fn=None, sample=FAST_SAMPLE, hz=None,
+              excludes=None, verbose=False):
+    """tangentswarm #367: park every idle worker Claude within seconds. The tests of the backup
+    pass (idle_pass), for worker worktrees only, with a screen unchanged for FAST_IDLE s and a
+    short settle. Only parks are logged (verbose: the 'keep' lines too). Returns the parked
+    panes."""
+    return idle_pass(ops=ops, dry=dry, min_idle=FAST_IDLE, out=out, state_path=FAST_STATE, now=now,
+                     park_fn=park_fn, sample=sample, hz=hz, excludes=excludes, workers_only=True,
+                     settle=FAST_SETTLE, keep_out=out if verbose else (lambda line: None),
+                     park_why=f'idle {FAST_IDLE}s at its prompt (fast pass)', menu_alerts=False)
+
+
 # -- the CLI ---------------------------------------------------------------------------------
 
 def report(out=print, path=None, legacy=None):
     recs = sorted(active(path, legacy).values(), key=at_key)
     for r in recs:
         out('\t'.join([r['at'], r['pane'], r['window'], r['repo'] + ('#' + r['pr'] if r['pr'] else ''),
-                       r['cwd'], resume_line(r['session'])]))
+                       r['cwd'], resume_line(r['session']), r.get('screen') or '']))
     if not recs:
         out('(nothing parked)')
     return 0
@@ -1384,6 +1566,7 @@ def main(argv=None):
     ap.add_argument('--pr', default='')
     ap.add_argument('--wait', type=int, default=0, help='s to wait for the Claude to be idle')
     ap.add_argument('--idle', action='store_true', help='the backup pass: park every idle Claude')
+    ap.add_argument('--fast', action='store_true', help='the fast pass: park every idle worker Claude now')
     ap.add_argument('--min-idle', type=float, default=MIN_IDLE / 60, metavar='MIN')
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--wake', action='store_true', help='resume the parked Claude of PANE')
@@ -1393,6 +1576,9 @@ def main(argv=None):
         return report()
     if a.idle:
         idle_pass(dry=a.dry_run, min_idle=int(a.min_idle * 60))
+        return 0
+    if a.fast:
+        fast_pass(dry=a.dry_run, verbose=True)
         return 0
     if not a.pane:
         ap.print_usage()

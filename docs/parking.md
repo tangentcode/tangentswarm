@@ -4,6 +4,41 @@ This implements the methodology rule
 [Park a worker session](https://github.com/tangentcode/methodology/blob/main/workflow.md#park-a-worker-session).
 An idle Claude must not run. The code is `tangentswarm/parking.py`.
 
+## The rule: idle workers are shut down at once (tangentswarm #367)
+
+A worker Claude never sits idle for more than a few seconds (Michal, 2026-12-07). When it is
+idle at its prompt (it handed off, or it waits on Codex or a review), the swarm shuts it down
+at once and resumes it on demand: when Codex, a review or an answer has something for it.
+An idle session held about 300 MB on tcode.
+
+- swarm-promoted runs the fast pass (`parking.fast_pass`) every 5 s (`SWARM_PARK_FAST_EVERY`).
+  It looks only at Claudes in a worker worktree of a swarm repo (`~/ver/<repo>.<slug>`).
+- A worker at its prompt is parked when all of these are true: no child process other than MCP servers,
+  CPU near zero, no spinner ('esc to interrupt'), no background task in Claude's footer, an
+  empty input box, no dialog, it started 60 s ago or more, and its screen stayed the same for
+  10 s (`SWARM_PARK_FAST_IDLE`). Then the park checks the screen again for 3 s. So an idle
+  worker is parked about 15 to 25 s after its last output.
+- A worker that works (a spinner, a tool, a test, a background task) is never parked.
+- `SWARM_PARK_FAST=0` turns the fast pass off. `swarm-park --fast [--dry-run]` runs one pass.
+
+### The last screen
+
+Before the `/exit`, every close of a worker saves its whole pane with colors
+(`tmux capture-pane -e -p -S -`) in `~/srv/parked-screens/` (`SWARM_PARK_SCREENS`), where
+the status page reads it (#368): `<window>-<YYYYmmdd>-<HHMMSS>.ansi`, and `<same key>.meta`
+next to it, one `key=value` per line: `window`, `pane`, `worktree`, `session` (the Claude
+session id), `parked` (ISO time), `ticket`, `pr`, `repo`, `branch`, `note`, `resume`. The park row names the screen file (the `ticket` and `screen` columns). A close that
+cannot save the screen does not send `/exit`. This holds for the park step below, the
+needs-input close and the merge cleanup (`agent_report.exit_idle`), and the platform park
+(`slots._park`).
+
+### Claude's exit menu (#366)
+
+A Claude on Claude's 'Background work is running' menu is handled by the #366 rules below:
+it is parked (the menu answered 'Exit and stop tasks') only when it runs nothing but
+watchers, and its last screen is saved first, the same as for any park. The fast pass never
+sends the menu alert; the backup pass does.
+
 ## When a card leaves In Progress
 
 On a Project 6 board, swarm-webhook sees the `projects_v2_item` Status move and queues the
@@ -13,7 +48,7 @@ spool op `park`. The swarm-promoted daemon runs it outside swarm-workers.slice:
 2. It waits up to 10 minutes until the Claude is idle: no child process other than MCP
    servers, an empty input box, no dialog, and a screen that stays the same for 10 s.
 3. It writes the park row (session, pane, window, worktree, branch, repo, PR) first.
-4. It sends `/exit` with tell_agent. Nothing is killed. If Claude was the top process of the
+4. It saves the last screen (see above), then sends `/exit` with tell_agent. Nothing is killed. If Claude was the top process of the
    pane, the pane is kept with `remain-on-exit` and gets a bash again (`respawn-pane`, no `-k`).
 5. It types `claude --resume <session>` at the bash prompt without Enter.
 
@@ -36,11 +71,13 @@ launch), and waits for the empty prompt.
 ## The record
 
 `~/.local/state/swarm-flow/parked.tsv` (`SWARM_PARKED_RECORD`). Tab separated, append only,
-one row per event: `at event session pane window cwd branch repo pr note`. The event is
+one row per event: `at event session pane window cwd branch repo pr note ticket screen`
+(an older row has no `ticket` and `screen`). The event is
 `park`, `live` (Claude runs again) or `drop` (the Done cleanup removed the worktree). The last
 row of a worktree tells its state. The first record, `~/var/claude-parked.tsv`, is read too.
 
-    swarm-park --list                 the parked worker sessions
+    swarm-park --list                 the parked worker sessions (with the screen file)
+    swarm-park --fast [--dry-run]     one fast pass: park every idle worker now
     swarm-park PANE [--wait S]        park one pane by hand
     swarm-park --wake PANE [TEXT]     resume one pane, then send TEXT
 
@@ -68,7 +105,7 @@ repo for the branch, then the base of a -vN copy branch. It never asks a fixed r
 
 ## The backup pass
 
-`swarm-park --idle` parks each Claude in the agents session that is idle for 15 minutes or
+The fast pass is the main path for workers. `swarm-park --idle` parks each Claude in the agents session that is idle for 15 minutes or
 more (the same conditions as `~/bin/swarm-park-idle`, plus CPU near zero). The unit files are
 `deploy/swarm-park-idle.service` and `.timer`. Exclusions: `~/.config/swarm-park-idle/exclude`.
 
