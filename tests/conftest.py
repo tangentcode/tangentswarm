@@ -73,17 +73,6 @@ def codex_reads(monkeypatch):
 
 
 @pytest.fixture
-def staging_floor(monkeypatch):
-    """tangentswarm #321: the Staging target is config (SWARM_STAGING_FLOOR). The cascade
-    scenarios of test_advance, test_fill and test_top_ready are built for a target of 2, so those
-    modules set it with pytestmark = pytest.mark.usefixtures('staging_floor'), and never take the
-    host's value. A test that needs another target sets advance.FLOOR itself."""
-    from tangentswarm import advance
-    monkeypatch.setattr(advance, 'FLOOR', 2)
-    return 2
-
-
-@pytest.fixture
 def world(tmp_path):
     """The pre-merge scratch repo (premergeworld.make_world): (w, s, h, origin)."""
     from premergeworld import make_world
@@ -171,9 +160,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(advance, 'CASCADE_LOG', tmp_path / 'cascade.log')
     from tangentswarm import flow
     monkeypatch.setattr(flow, 'RELAY_DIR', tmp_path)
-    from tangentswarm import stagingplace  # tangentswarm #211: off unless a test turns it on
+    from tangentswarm import stagingplace  # tangentswarm #211: never the real place record
     monkeypatch.setattr(stagingplace, 'PATH', tmp_path / 'place.json')
-    monkeypatch.delenv('SWARM_STAGING_PLACE', raising=False)
     monkeypatch.setattr(flow, 'HELD', tmp_path / 'held.json')
     monkeypatch.setattr(flow, 'head_branch', lambda n: '')  # never a real gh pr view in a test
     monkeypatch.setattr(flow, 'PREMERGE_STATE', tmp_path / 'premerge.json')

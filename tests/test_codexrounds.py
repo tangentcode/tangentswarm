@@ -48,13 +48,13 @@ def test_the_webhook_handoff_logs_a_round_and_codex_results_are_logged():
     assert len(res) == 1 and res[0]['action'] == 'findings'
 
 
-def test_an_edit_of_a_staging_pr_reruns_hr_gate_at_once():
+def test_an_edit_of_a_staging_pr_runs_the_cascade_not_hr_gate():
     p = {'action': 'edited', 'repository': {'full_name': W.REPO}, 'sender': {'login': 'bob'},
          'pull_request': {'number': 7, 'draft': False, 'base': {'ref': 'main'}}}
     assert [a.kind for a in W.classify('pull_request', p)] == ['edited']
-    ex = Fake(col=board.STAGING)
+    ex = Fake(col=board.STAGING)  # tangentswarm #381: only the Staging place moves its PR out
     ex.run(W.Action('edited', 7, 'PR body edited'))
-    assert ex.queued == [['--apply', '7']] and ex.cascades == []
+    assert ex.queued == [] and ex.cascades == [1]
     ex = Fake(col=board.READY)
     ex.run(W.Action('edited', 7, 'PR body edited'))
     assert ex.queued == [] and ex.cascades == [1]

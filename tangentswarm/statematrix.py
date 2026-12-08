@@ -89,8 +89,8 @@ The matrix:
 - the PRs at the head of Ready: unlabeled, `human-review`, and mixed orders of the two;
 - the board: Project 4 (platform, with a staging site) and Project 6 (tangentswarm and
   methodology, with no staging);
-- each feature flag that the changed code reads (for example `SWARM_STAGING_PLACE`,
-  `SWARM_PROMOTE_PULL`, `SWARM_WATCH`): on and off.
+- each feature flag that the changed code reads (for example `SWARM_PRESTAGING`,
+  `SWARM_WATCH`): on and off.
 
 Rules:
 1. Find each cell that your change can reach. Add one table-driven test row for each

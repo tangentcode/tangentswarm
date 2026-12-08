@@ -127,14 +127,6 @@ def test_the_empty_template_is_still_a_brief_only_body():
     assert qc.brief_only(filled()) is False
 
 
-def test_the_fast_move_names_the_missing_heading():
-    class F:
-        g = {}
-    body = filled().replace('## After\n', '')
-    why = flow.Flow.evidence_problem(F(), {'body': body, 'files': {'nodes': [{'path': 'api/x.py'}]}})
-    assert why.startswith('7b: ') and "'## After'" in why
-
-
 def test_the_worker_brief_names_the_template_sections_and_drops_the_old_wording():
     text = launcher.brief_text(1, 't', 'b', 2)
     assert P.RULE in text

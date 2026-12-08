@@ -920,7 +920,7 @@ idle-dirty, asking, input, menu, exited). It then does the safe mechanical moves
   Deferred; an issue with no linked PR stays needs-launch. The live copy is `~/bin/active-gate`.
   A human installs a new version with `cp bin/active-gate ~/bin/active-gate` (or
   `ln -sf "$PWD/bin/active-gate" ~/bin/active-gate` from the live checkout).
-- One `swarm-flow step` runs (see below). Ready PRs are never gated by the tick.
+- Ready PRs are never gated by the tick. The Staging place (see below) moves the cards.
 
 Candidates in the priority milestone (`ptw 15`; override with
 `SWARM_PRIORITY_MILESTONES`) go first, then FIFO.
@@ -1106,96 +1106,77 @@ skips the Staging step: the MinBot pass routes the card from Auto Review by the 
 There is no automatic Ready -> Human Review move on any board.
 
 Every PR in Human Review must merge cleanly with every other one (tangentswarm #178, now
-for all of them). On Project 4 the fast path test-merges a labeled Staging PR with each
-Human Review head before the move; a conflict keeps it in Staging until that PR leaves.
+for all of them). On Project 4 the Staging place builds pre-staging from main, every Human
+Review and Ready head and the PR in the place; a conflict of that PR sends it to In Progress.
 
 A Ready -> In Progress move is the board owner bot sending the PR back. It comments first,
 then moves. swarm-webhook relays the comments since the head and before the move to the
 worker. A reject from Human Review relays only the comments before the move too.
 
-Until tangentswarm #211 puts the Staging step before Ready on Project 4, its pull from
-Ready, the Staging floor, the pre-merge of the top Ready PR and the `merge-ready` and
-`pre-merging` labels stay (Michal's decision on PR #233). A Ready PR that already passed
-Staging at its head is on staging and waits for its merge: the pull never takes it again
-(`fill.staged`). The live `~/bin/hr-gate` and `~/bin/pending-promote` are not in this repo
-and still have their own cap of two; the swarm no longer runs `pending-promote` for the
-promote step.
+A Ready PR that already passed Staging at its head is on staging and waits for its merge
+(`fill.staged`); a merge to main rechecks it against the new main. The live `~/bin/hr-gate`
+and `~/bin/pending-promote` are not in this repo; the swarm runs neither for a card move.
+
+### The Staging place: one PR at a time (tangentswarm #211, #381)
+
+The Staging place (`tangentswarm/stagingplace.py`) is the only Staging behavior. There is no
+flag (tangentswarm #381, Michal 2026-12-07: "I don't even want it to be a flag. I want this to
+be the behavior."). The old fill is gone: no pull from Ready into Staging, no
+`hr-gate --apply` of a pulled PR, no fast path from Staging to Human Review, no re-gate of a
+leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
+`SWARM_STAGING_FLOOR`, `--floor`).
+
+- A PR that passes its MinBot check in Auto Review stays there and waits for the place on
+  that head. It does not move to Ready.
+- When the Staging column is empty, `swarm-advance --cascade` takes the next waiting PR in
+  pick order. A PR without the `human-review` label enters only when no other unlabeled PR
+  is in Staging or Ready.
+- In Staging: the tests on the head, the pre-staging deploy, the served check and hr-gate's
+  rows. A pass moves the card by its label: Human Review or Ready. A new head goes back to
+  Auto Review; a red test or a conflict goes to In Progress.
+- `swarm-promoted` queues the cascade when main moves, and as a backstop while the place
+  holds a PR or a PR waits for it (every `SWARM_PLACE_EVERY` s).
+
+### swarm-flow: the just-in-time flow
 
 ### swarm-flow: the just-in-time flow
 
 `swarm-flow` enforces methodology#56. Columns are matched by option id
-(`tangentswarm.board`): Ready (finished, never merged, gated or checked), Staging (3 to 5
-fully prepared PRs) and Human Review (the `human-review` PRs on staging, no cap).
+(`tangentswarm.board`).
 
 ```sh
-swarm-flow step [--dry-run]   # one step under the serial lock (exit 75 = busy)
+swarm-flow step [--dry-run]   # says that the Staging place moves the cards; nothing else
 swarm-flow event NAME < JSON  # from the GitHub hook: steps only on a Status change or a merge
-swarm-flow status             # Human Review, Staging, Ready, and the running pull
+swarm-flow status             # Human Review, Staging, Ready
+swarm-flow merge-work N SHA   # merge one tip into work under the lock (clean merges only)
 ```
 
-One step:
+`swarm-flow step` does no pull, no `hr-gate --apply` and no promote (tangentswarm #381): the
+Staging place does that work, one PR at a time.
 
-1. **Promote.** Each gated Staging PR leaves by its label (the swarm-promoted fast path,
-   not `pending-promote`): Human Review or Ready.
-2. **Pull.** Staging is below its target (`SWARM_STAGING_TARGET`, default 2) and no pull
-   runs: take the NEXT Ready PR in the shared pick order (`board.pick_key`: fast-track by
-   the lowest number, then the soonest milestone due date, then the lowest number). If it
-   does not stack cleanly on main + Human Review + Staging (local merge-tree only),
-   nothing behind it is pulled (tangentswarm #65: no queue-jumping). A PR that does not
-   merge onto main is fixed in place (tangentswarm #146, below). Merge the head into
-   `work` as one merge commit and push it; the push redeploys staging.
-
-The cascade (`swarm-advance --cascade`) pre-merges the top Ready PR every pass
-(tangentswarm #65; tangentswarm #111 and #146: only the top one, always).
-The main check also looks only at the top Ready PR. The rest of Ready is never re-checked:
-a merge does not touch their labels, branches or columns. When a PR ahead of the top one
-merges into main as its head, the top one keeps its preview tip with no probe and no write
-(`Flow.assumed`). A PR ahead that is sent back, gets a new head, or leaves the queue makes
-it re-check. Each move out of Staging queues the cascade at once, and the cascade pulls the
-next Ready PR that is not on staging yet, in pick order, into Staging. Future main is main plus every queued PR (Human Review, then Staging,
-then pulls in flight). Each PR has ONE preview branch, `<branch>-premerge` (tangentswarm
-#172, Michal 2026-12-01 2:04-2:05 PM ET: "delete and reuse the branches"). Future main + the
-PR head is force-pushed to it. A clean one gets the label `merge-ready`. A real conflict
-gets `pre-merging`; the preview branch then holds future main, and the PR's worker resolves
-it on that branch only; nothing is ever merged into the PR's own branch. A new head or a new
-future main rebuilds the SAME branch from the current future main (no `-v1`..`-vN` copies;
-the old tip is not kept). `premerge.json` tracks its current tip. The pull takes the
-preview tips in strict order and stops at the first PR that is not merge-ready. Staging and
-Human Review PRs carry `merge-ready`; a merge to main removes both labels.
-
-Preview branch cleanup (tangentswarm #172): when a PR enters Human Review, every preview
-branch of it except the one its `premerge.json` record names is deleted (once per PR;
-`preview-pruned.json`). A merge or a close of the PR deletes its preview branches and its
-record. A rebuild that moves a PR from an old `<branch>-vN` to `<branch>-premerge` deletes
-that `-vN`. A branch that heads an open PR is never deleted. The old `-vN` branches left
-from before #172 are deleted once, by hand, after the deploy: `swarm-preview-cleanup`
-(a dry run with the counts) and then `swarm-preview-cleanup --apply`. It deletes every
-`-vN` of a merged or closed PR and every `-vN` of an open PR except the one its record
-names, and reports the counts.
-3. **Advance the pull.** Evaluate hr-gate on the pulled head. All pass: `hr-gate --apply`
-   puts it into Staging. CI running or screenshots missing: wait (90 minutes at most). A
-   real conflict at the final mergeability check (row 2: the head conflicts with
-   origin/main): fixed in place (tangentswarm #146). Anything else (a hard
-   failure, a timeout, a moved head) has no conflict: the pull ends and the card stays in
-   Ready at its place in the pick order (tangentswarm #83). Its worker gets the reason once
-   per head; a moved head gets no relay (the webhook moves it to Auto Review).
+Pre-staging (`tangentswarm/prestaging.py`, tangentswarm #209) still builds each PR's
+pre-merge on its ONE preview branch, `<branch>-premerge` (tangentswarm #172, Michal
+2026-12-01 2:04-2:05 PM ET: "delete and reuse the branches"). A real conflict leaves future
+main on that branch, and the PR's worker resolves it there only; nothing is ever merged
+into the PR's own branch. A merge or a close of the PR deletes its preview branches and its
+record. A branch that heads an open PR is never deleted. `swarm-preview-cleanup` (a dry run
+with the counts) and `swarm-preview-cleanup --apply` delete the old `-vN` branches.
 
 **One MinBot check (tangentswarm #154, Michal 2026-12-01).** `advance.minbot_check` is the
 one check of a PR at a head: the head is the one Codex reviewed, the PR is not a draft, no
 open question for Michal on the PR or its linked issue, no conflict with main, not stacked on
 unmerged work (tangentswarm #164, below), no open Codex thread on the head, Codex clean on the head, and every CI job on the head green. Three
 places run it: the MinBot step (`swarm-advance --minbot N`, for a card in Auto Review or in
-Ready), hr-gate condition 4 (`gatechecks.minbot_pass` on the current head), and the fast
-Ready -> Staging move. No "MinBot pass" comment is posted, and nothing waits on one. So a PR
-fixed in place in Ready passes condition 4 as soon as its facts hold, with no visit to Auto
-Review. In Auto Review a pass moves the card to Ready and resolves the addressed Codex
-threads; a conflict, a stacked PR or an open thread on the head sends it back to rework. In Ready a pass
+Ready) and hr-gate condition 4 (`gatechecks.minbot_pass` on the current head), which the
+Staging place runs. No "MinBot pass" comment is posted, and nothing waits on one. In Auto
+Review a pass leaves the card there, waiting for the Staging place on that head, and
+resolves the addressed Codex threads; a conflict, a stacked PR or an open thread on the head sends it back to rework. In Ready a pass
 only resolves the addressed threads and queues the cascade. Green CI on a Ready head queues
 the check. Every run writes one `minbot-check` event row.
 
 **Empty diff and shared commits (tangentswarm #174, Michal 2026-12-01).** `minbot_check`
 has two more plain facts, with no AI and no comment needed. So they run on every card move:
-the MinBot step, the Staging pull and its pre-merged shortcut (#136), and hr-gate condition 4.
+the MinBot step and hr-gate condition 4.
 
 - **Empty diff.** GitHub says the PR changes no file against its base (`changedFiles` is 0).
   The card goes to Needs Input, and the PR gets the question once per head: "This PR has no
@@ -1211,9 +1192,6 @@ the MinBot step, the Staging pull and its pre-merged shortcut (#136), and hr-gat
   Auto Review and Ready it is also a "MinBot check" comment, once per head. The failed-check
   record of a held Auto Review PR names the PRs it waits on, so the cascade retries it when
   one of them merges or closes (a close without a merge wakes the cascade for it).
-
-The fill skips a held Ready PR (an exception to "it never skips ahead" below): the PR it
-carries is often behind it in Ready and must be able to land first.
 
 **A PR built on unmerged work shows only its own changes (tangentswarm #164).** Platform
 PR #614 was built on the work branch but targeted main: GitHub showed 636 commits and 779
@@ -1236,34 +1214,12 @@ Two rules (`tangentswarm/stacked.py`):
   set its base to the branch it builds on. A PR with no start commit in its last 100 commits
   is not judged.
 
-**Only the top Ready PR (tangentswarm #146, Michal 2026-11-18 2:09-2:18 PM ET).** The fill
-looks only at the first Ready PR in the pick order (fast-track, milestone, lowest number).
-No PR further down Ready is checked against main, pre-merged or reworked until it reaches
-the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
+**Stall notices.** The notice channel is a JSON POST `{source, kind: "stall", pr, text, at}`
+to the URL in `~/.config/tangentswarm/stall-url` (`SWARM_STALL_URL_FILE`; optional bearer
+key in `stall-key`, `SWARM_STALL_KEY_FILE`). With no URL, swarmbot is woken instead.
+(tangentswarm #381: the old fill's "the top Ready PR blocks the flow into Staging" notice is
+gone with the fill.)
 
-- **Updated onto main after every merge.** A merge into main queues the cascade, and the
-  top PR's preview branch is rebuilt on the new main (a kept tip that does not hold the new
-  main is not kept). Its tests run again on the preview tip: the workflows in
-  `SWARM_PREMERGE_TESTS` (default `rs.yml mna.yml`; empty turns this off) start once per tip
-  with `gh workflow run --ref <branch>-premerge`, and each pass reads the check runs on the tip.
-  It moves up only when they are green. While they run, the PR carries `pre-merging`.
-- **Fixed in place, never In Progress.** If the top Ready PR conflicts with main (the main
-  check, the step pull, or the row-2 check at the move) or its tests fail on the preview tip, the
-  card stays in Ready with the label `pre-merging`, and its worker gets one fix relay per
-  head (or per failed tip): merge origin/main into the branch, fix, test, push. A worker
-  start is queued when it has no worktree. The fix-in-place record (`fix-in-place.json`
-  beside `pull.json`) keeps a new head in Ready (swarm-webhook does not move it to Auto
-  Review, and a Codex finding or red CI on it is relayed with no move). The new head must be
-  Codex clean before the fill goes on. When the tests pass on its new preview tip, the record is
-  dropped, the label becomes `merge-ready`, and the PR moves up.
-- **A stall notice at once.** When Staging is short of its target after a cascade pass, Ready
-  holds a PR that is not on staging yet, and no pull in flight fills the gap, the cascade
-  sends one plain-English notice that names the blocked PR and why ("#580 (the top Ready
-  PR) blocks it: it conflicts with main in web/x.ts"). Human Review's count is never a
-  stall (tangentswarm #210). It is a JSON POST `{source, kind: "stall", pr, text, at}`
-  to the URL in `~/.config/tangentswarm/stall-url` (`SWARM_STALL_URL_FILE`; optional bearer
-  key in `stall-key`, `SWARM_STALL_KEY_FILE`). With no URL, swarmbot is woken instead. It is
-  sent once per stall; a full Staging resets it.
 - **Checks that GitHub could not start** (tangentswarm #163). When the newest run of a
   workflow on a PR's head ended in `startup_failure`, no test ran: the cause is usually a
   broken workflow file, an Actions spending or minutes limit, or a GitHub outage, and a
@@ -1292,12 +1248,11 @@ Staging main recheck, or an Auto Review rework) always goes to In Progress. Its
 Claude gets the relay now, or the relay waits for a Claude: a queued revive (`queued` in
 slots.json) or, with no worktree, a worker start with the relay as its brief (`unstarted`).
 The cascade runs both in the shared pick order when a worker slot or memory frees. Nothing
-is held in Ready, so the PRs behind it are pulled as usual. swarm-tick and the sanity check
+is held in Ready. swarm-tick and the sanity check
 accept such an In Progress card with no live Claude. At start, swarm-promoted deletes the
 old `held.json`; the next passes find each conflict again.
 
-Only the pulled PR is merged, deployed or gated. swarm-tick runs one step per pass; the
-GitHub hook runs `swarm-flow event` on `projects_v2_item` and merge events.
+The GitHub hook runs `swarm-flow event` on `projects_v2_item` and merge events.
 
 ### The blocked label: a merge held on purpose (tangentswarm #245)
 
@@ -1318,8 +1273,7 @@ a line names the current blockers. The label description points readers to that 
 The board card shows the label, as it shows every label of the PR.
 
 - `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
-- The flow leaves a `blocked` PR out of its columns, as it does a parked one: no pull to
-  Staging and no `hr-gate --apply` from the cascade.
+- The flow leaves a `blocked` PR out of its columns, as it does a parked one.
 - When every blocker is closed or merged, the sweep posts one comment that the hold is
   lifted, takes the label off, and wakes the board's owner bot (or swarmbot) to final-check
   and merge. swarm-promoted runs the sweep at once after swarm-webhook sees a close or merge
@@ -1328,12 +1282,11 @@ The board card shows the label, as it shows every label of the PR.
 
 ### Fast-track (methodology#60)
 
-First keep the flow full (Staging 2, more Ready; fixed WIP targets, never pulled past;
+First keep the flow moving (the Staging place takes one PR at a time, tangentswarm #381;
 Human Review has no target since tangentswarm #210). Within that, a PR
 labeled `fast-track` or `high priority` (on the PR or on an issue it closes) jumps the
-queue at every step: pane order in swarm-tick, the Ready head, the
-FIRST Staging slot (it stacks on main + Human Review only; the Staging PRs behind it are
-re-stacked at their own promotion), and the next move out of Staging. The serial lock
+queue at every step: pane order in swarm-tick, the Ready head, and the next free Staging
+place (the place's pick order puts it first; it never stops a run that is going). The serial lock
 and every gate still apply. `tangentswarm.board.priority_rank()` is the rule; the live
 hr-gate's queue order uses the same one.
 
@@ -1384,24 +1337,21 @@ reserve, so the swarm does not spend tokens on it during the week. Both Backlog 
   `board.pick_key` does not read the label.
 - swarm-label-sync copies the label from the issue to its PR, like `fast-track`.
 
-### swarm-promoted: move gated Staging PRs on in seconds
+### swarm-promoted: the refill daemon
 
-A systemd user service with no LLM in the path. Every 30 seconds (or at once on
-`SIGUSR1`, for example from a webhook receiver after a merge) it reads the Status of
-every open PR from the board cache. When a Staging PR has a gate pass at its head, or an
-ungated head is due for its re-gate, it takes the serial lock (retrying every 5 seconds
-while busy) and:
+A systemd user service with no LLM in the path. It moves no card (tangentswarm #381: the
+Staging place does that). Every 30 seconds (or at once on `SIGUSR1`, for example from a
+webhook receiver after a merge) it reads the Status of every open PR from the board cache.
+When main moved or a gate request is queued, it takes the serial lock (retrying every 5
+seconds while busy) and:
 
-1. **Fast path (tangentswarm #116, #210):** if hr-gate passed the Staging PR at its current
-   head (an hr-gate PASS or PENDING line with no failure), it moves that card on by its
-   label (Human Review with `human-review`, else Ready, with no cap) and writes the hr-gate
-   PASS line. Nothing else is checked again: every
-   Human Review check ran before the PR entered Staging. After the move, one GraphQL read
-   confirms the head; a PR whose head moved, or that became a draft, goes back to Staging.
-   The main SHA, the deploy-lag check and the cascade check run after the move.
-2. **Slow path:** `hr-gate --apply N` for a leftover head with no gate pass (once per head,
-   then every `SWARM_PROMOTE_BACKSTOP` seconds).
-   `SWARM_PROMOTE_PULL=1` runs a full `swarm-flow step` instead (it also pulls).
+1. **Main moved:** rechecks "merges cleanly with main" for the Staging PR, the Ready PRs
+   already on staging and every Human Review PR (`tangentswarm.mainmerge`), then starts a
+   pre-staging run (tangentswarm #209).
+2. **Queued gate requests:** runs each command that a busy caller queued.
+
+It queues `swarm-advance --cascade` when main moves, and as a backstop while the Staging
+place holds a PR or a PR waits for it.
 
 Every second it also reads the new lines of the relay's GitHub event log
 (`~/relay/github-events.jsonl`, `tangentswarm/events.py`, tangentswarm #31). A submitted
@@ -1430,7 +1380,7 @@ cascade's served check wait only for that site. The other sites roll out in the
 background; their lag is named as "rolling out (not blocking)" and never holds a card.
 
 ```sh
-swarm-promoted --once --dry-run      # one check; print what it would move
+swarm-promoted --once --dry-run      # one check; print what it would do
 systemctl --user kill -s USR1 swarm-promoted   # wake it now
 ```
 

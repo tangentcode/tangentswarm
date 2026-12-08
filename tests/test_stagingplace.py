@@ -2,7 +2,7 @@
 import pytest
 
 from tangentswarm import advance as A
-from tangentswarm import autosit, board, fill, moves
+from tangentswarm import autosit, board, moves
 from tangentswarm import stagingplace as S
 
 H, H2, H3 = 'a' * 40, 'b' * 40, 'c' * 40
@@ -11,8 +11,8 @@ GREEN = [('1 not draft', True, 'ready'), ('2 mergeable onto main', True, 'clean'
 
 
 @pytest.fixture(autouse=True)
-def on(monkeypatch):
-    monkeypatch.setenv('SWARM_STAGING_PLACE', '1')
+def tests_set(monkeypatch):
+    """The place always runs (tangentswarm #381: no flag); these tests name two workflows."""
     monkeypatch.setattr(S, 'TESTS', ('rs.yml', 'mna.yml'))
 
 
@@ -155,15 +155,6 @@ def test_a_skipped_run_is_not_a_pass():
     assert S.tests_verdict(['rs.yml'], {'rs.yml': {'status': 'in_progress'}})[0] == 'wait'
     assert S.tests_verdict(['rs.yml'], {'rs.yml': ok()}) == ('green', None)
     assert S.tests_verdict([], {}) == ('green', None)
-
-
-def test_fill_stands_down_while_the_place_runs(monkeypatch):
-    cols = {board.HUMAN_REVIEW: [], board.STAGING: [1], board.READY: [2, 3]}
-    pl = fill.plan(cols, staging_target=2)
-    assert (pl.promote, pl.direct, pl.pull) == (0, 0, 0)
-    monkeypatch.delenv('SWARM_STAGING_PLACE')
-    pl = fill.plan(cols, staging_target=2)
-    assert pl.promote == 1 and pl.pull == 1
 
 
 # -- the driver ---------------------------------------------------------------------------
@@ -315,7 +306,7 @@ def test_the_auto_review_timer_tells_waiting_from_stuck():
     assert not autosit.waits_for_place(dict(p, repo='tangentcode/tangentswarm'))
 
 
-def test_the_cascade_runs_the_place_in_place_of_the_promote_and_the_fill(monkeypatch):
+def test_the_cascade_runs_the_place_and_no_promote_or_fill(monkeypatch):
     from tangentswarm import promoted, slots
     order = []
     monkeypatch.setattr(slots, 'run_queued', lambda out=print, prs=None, dry=False: order.append('queue'))
@@ -324,12 +315,12 @@ def test_the_cascade_runs_the_place_in_place_of_the_promote_and_the_fill(monkeyp
     c.clock = lambda: 0
     monkeypatch.setattr(promoted, 'read_columns', lambda gql, max_age=None: {})
     monkeypatch.setattr(A.Cascade, 'columns', lambda self: ({}, {}))
-    for name in ('promote', 'unblock', 'stall', 'auto_review', 'park', 'flush', 'signal'):
+    for name in ('copy_fast_track', 'auto_review', 'park', 'sweep', 'flush', 'signal'):
         monkeypatch.setattr(A.Cascade, name, lambda self, *a, _n=name: order.append(_n) or True)
-    monkeypatch.setattr(A.Cascade, 'fill', lambda self: order.append('fill') or {})
     monkeypatch.setattr(A.Cascade, 'place', lambda self: order.append('place') or {})
     assert c._run(0) == 0
-    assert order == ['place', 'auto_review', 'park', 'queue', 'flush', 'signal']
+    assert order == ['place', 'copy_fast_track', 'auto_review', 'park', 'queue', 'sweep', 'flush', 'signal']
+    assert not any(hasattr(A.Cascade, name) for name in ('promote', 'fill', 'unblock', 'stall', 'pull'))
 
 
 def test_a_card_with_no_branch_gets_its_branch_from_github():
@@ -493,9 +484,6 @@ def test_a_staging_deploy_queues_the_cascade_for_the_pr_in_the_place(monkeypatch
     sites['work'] = 'b' * 40
     assert p.deploy_due() == ('a staging .deploy-sha changed (work bbbbbbbb) with pulls in flight '
                               '(#5 in the Staging place)')
-    monkeypatch.delenv('SWARM_STAGING_PLACE')  # the place is off: its record is ignored
-    sites['work'] = 'c' * 40
-    assert p.deploy_due() is None and S.backstop() is None
 
 
 def test_the_served_check_gets_the_deploy_time():
@@ -531,9 +519,6 @@ def _edited(monkeypatch, col):
 def test_a_body_edit_in_staging_runs_the_place_not_hr_gate(monkeypatch):
     queued, cascades = _edited(monkeypatch, board.STAGING)
     assert queued == [] and cascades == ['PR body edited']
-    monkeypatch.delenv('SWARM_STAGING_PLACE')  # the place is off: the old re-gate, as before
-    queued, cascades = _edited(monkeypatch, board.STAGING)
-    assert queued and queued[0][1:] == ['--apply', '5'] and cascades == []
 
 
 def test_a_body_edit_in_another_column_still_queues_the_cascade(monkeypatch):
@@ -541,25 +526,14 @@ def test_a_body_edit_in_another_column_still_queues_the_cascade(monkeypatch):
     assert queued == [] and cascades == ['PR body edited']
 
 
-def test_the_flow_step_does_nothing_while_the_place_runs(monkeypatch):
-    """No pull, no hr-gate --apply on a pulled PR, no promote: Advance.pull, the daemon's
-    pull path and swarm-flow step all go through Flow.step."""
+def test_the_flow_step_does_nothing(monkeypatch):
+    """No pull, no hr-gate --apply on a pulled PR, no promote (tangentswarm #381: the old fill
+    is gone; swarm-flow step only says so)."""
     from tangentswarm import flow
     out = []
     f = flow.Flow(dry_run=False, out=out.append, g={})
     monkeypatch.setattr(flow.Flow, 'columns', lambda self: (_ for _ in ()).throw(AssertionError('read the board')))
     assert f.step() == 0 and 'no hr-gate --apply' in out[0]
-
-
-def test_the_daemon_re_gates_no_staging_pr_while_the_place_runs(monkeypatch):
-    from tangentswarm import promoted as P
-    p = P.Promoter(g={}, dry_run=False)
-    p.left = [(5, H, 'has no gate pass')]
-    ran = []
-    p.slow_path(run=lambda argv: ran.append(argv) or 0)
-    assert ran == [] and p.regate() == []
-    monkeypatch.delenv('SWARM_STAGING_PLACE')
-    assert p.regate() == [(5, H, 'has no gate pass')]
 
 
 def test_the_place_uses_the_one_label_rule_and_names_the_source_column():

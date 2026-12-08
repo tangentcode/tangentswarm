@@ -1,10 +1,7 @@
 """tangentswarm #157 (platform #591): a PR that conflicts with main never reaches Human Review.
 
-1. Flow.stage writes no gate pass for a PR head whose pre-merge was its worker's resolution
-   on the preview branch (the PR branch lacks it): "needs main merge".
-2. The promote fast path (head_check) holds such a head while a PR it was resolved against
-   is still on the board, and reads GitHub's mergeability once before each move:
-   CONFLICTING or DIRTY refuses, UNKNOWN waits and the next poll retries.
+(tangentswarm #381: Flow.stage and the promote fast path are gone with the old fill; the
+Staging place moves the cards. The rest stays:)
 3. A merge to main rechecks every Human Review PR too (main_pass); a conflicting one goes
    to In Progress with a merge-main relay.
 4. The reject relay of a move the swarm made itself carries the swarm's reason (movewhy).
@@ -13,7 +10,7 @@ import multiprocessing
 
 import pytest
 
-from tangentswarm import board, flow, mainmerge as M, movewhy, promoted as P
+from tangentswarm import board, mainmerge as M, movewhy, promoted as P
 from tangentswarm import webhook as W
 
 H5, H6, H7 = '5' * 40, '6' * 40, '7' * 40
@@ -23,49 +20,7 @@ LOG = ("2026-11-19T12:01:49-05:00\tapply\t#5\t55555555\tPASS\tfail=-\tcaller=x\n
        "2026-11-19T12:01:49-05:00\tapply\t#6\t66666666\tPASS\tfail=-\tcaller=x\n")
 
 
-def resolved(n=5, head=H5, ahead=(6,), seed='f' * 40):
-    """A pre-merge record: the worker resolved PR n's conflict with future main on its
-    preview branch (seed set), or a mechanical one (seed=None)."""
-    rec = dict(head=head, base=' '.join(['m' * 12] + [f'#{k}@{str(k) * 12}' for k in ahead]),
-               vbranch=f'b{n}-premerge', tip='c' * 40, status='ready')
-    if seed:
-        rec['seed'] = seed
-    flow.set_premerge(n, rec)
-    return rec
-
-
-# -- 1. Flow.stage ---------------------------------------------------------------------------
-
-def test_resolved_off_branch_names_the_prs_ahead_only_for_a_worker_resolution():
-    assert flow.resolved_off_branch(5, H5) is None  # no record
-    resolved(ahead=(6, 7))
-    assert flow.resolved_off_branch(5, H5) == ('b5-premerge', 'c' * 40, [6, 7])
-    assert flow.resolved_off_branch(5, H6) is None  # another head: the record is not for it
-    resolved(seed=None)
-    assert flow.resolved_off_branch(5, H5) is None  # mechanical: future main + the head
-
-
-class StageG(dict):
-    def __init__(self):
-        super().__init__()
-        self.moves, self.logs = [], []
-        self.update(move=lambda item, col: self.moves.append((item, col)), log=lambda *a: self.logs.append(a))
-
-
-@pytest.mark.parametrize('seed, passed', [('f' * 40, False), (None, True)])
-def test_stage_writes_no_gate_pass_for_a_resolution_the_pr_branch_lacks(seed, passed):
-    """platform #591: the pass was for the preview tip, but it was written for the PR head
-    4e36b680, and the fast path moved that head on. A mechanical pre-merge still passes."""
-    resolved(seed=seed)
-    g = StageG()
-    f = flow.Flow(dry_run=False, out=lambda line: None, g=g)
-    f.stage(dict(pr=5, head=H5), dict(number=5, item='I5'), served=True)
-    assert g.moves == [('I5', ST)]
-    assert (g.logs == [('apply', 5, '55555555', 'PASS', [])]) is passed
-    assert any('needs main merge' in x for x in f.notes) is not passed
-
-
-# -- 2. the fast path -------------------------------------------------------------------------
+# -- the daemon --------------------------------------------------------------------------------
 
 class G(dict):
     def __init__(self, tmp_path, merge=None):
@@ -91,70 +46,10 @@ class G(dict):
 @pytest.fixture(autouse=True)
 def to_human_review(monkeypatch):
     monkeypatch.setattr(board, 'item_human_review', lambda item: True)
-    monkeypatch.setattr(P.Promoter, '_pair_clean', lambda self, a, b: True)
 
 
 def cols(*extra):
     return {ST: [dict(number=5, head=H5, item='I5')], **dict(extra)}
-
-
-@pytest.mark.parametrize('m, s', [('CONFLICTING', 'DIRTY'), ('CONFLICTING', 'UNKNOWN'), ('MERGEABLE', 'DIRTY')])
-def test_a_gated_head_that_github_says_conflicts_is_not_moved(tmp_path, m, s):
-    """platform #591 timeline: gate pass at 12:01 (main was clean then); #567 merged at
-    12:16:22; the fast path ran at 12:16:27. The pass is older than main: the one read
-    before the move sees the conflict, and the card stays in Staging."""
-    g = G(tmp_path, merge={5: (m, s)})
-    p = P.Promoter(g=g)
-    assert p.fast_path(cols(), reread=lambda: cols()) == [] and g.moves == []
-    (n, h, why), = p.left
-    assert (n, h) == (5, H5) and why.startswith('conflicts with main')
-    assert p.waited.get((5, H5))  # BACKSTOP: the main recheck sends it to In Progress
-
-
-@pytest.mark.parametrize('bad', ['UNKNOWN', None, RuntimeError('502')])
-def test_unknown_mergeability_or_a_failed_read_waits_and_is_retried_soon(tmp_path, bad):
-    g = G(tmp_path, merge={5: bad if isinstance(bad, Exception) else (bad, 'UNKNOWN')})
-    p = P.Promoter(g=g)
-    assert p.fast_path(cols(), reread=lambda: cols()) == [] and g.moves == []
-    assert p.left[0][2].startswith(P.SOON)
-    assert (5, H5) not in p.waited and p.promotion_due(cols())  # the next poll tries again
-    assert p.regate() == []  # a wait is not a missing gate pass: no hr-gate re-run
-
-
-def test_a_clean_answer_on_the_next_poll_moves_it(tmp_path):
-    """Class 1 and 5: the state changes between two passes (UNKNOWN, then MERGEABLE)."""
-    merge = {5: ('UNKNOWN', 'UNKNOWN')}
-    g = G(tmp_path, merge=merge)
-    p = P.Promoter(g=g)
-    assert p.fast_path(cols(), reread=lambda: cols()) == []
-    merge[5] = ('MERGEABLE', 'CLEAN')
-    assert p.fast_path(cols(), reread=lambda: cols()) == [5] and g.moves == [('I5', HR)]
-
-
-def test_github_on_another_head_than_the_cache_waits(tmp_path):
-    g = G(tmp_path)
-    p = P.Promoter(g=g)
-    stale = {ST: [dict(number=6, head=H6, item='I6')]}
-    g['gql'] = lambda q, **v: {'repository': {'p6': dict(number=6, state='OPEN', headRefOid=H7,
-                                                         mergeable='MERGEABLE', mergeStateStatus='CLEAN')}}
-    assert p.fast_path(stale, reread=lambda: stale) == [] and g.moves == []
-    assert 'GitHub has head 77777777' in p.left[0][2]
-
-
-def test_a_head_that_lacks_its_resolution_waits_while_the_pr_ahead_is_open(tmp_path):
-    """Rule 1 in the fast path: a pass written by hr-gate (or an old pass) for a head whose
-    conflict was resolved only on its preview branch does not move it while #6, which it
-    conflicts with, is still on the board. It is not re-gated either."""
-    resolved(ahead=(6,))
-    g = G(tmp_path)
-    p = P.Promoter(g=g)
-    board_ = cols((HR, [dict(number=6, head=H6, item='I6')]))
-    assert p.fast_path(board_, reread=lambda: board_) == [] and g.moves == []
-    (n, h, why), = p.left
-    assert why.startswith('needs main merge') and '#6' in why and 'b5-premerge' in why
-    assert p.regate() == [] and g.reads == []  # no GitHub read for a held head
-    gone = cols()  # #6 left the board (merged or sent back): the usual checks decide
-    assert p.fast_path(gone, reread=lambda: gone) == [5]
 
 
 class Scratch:
