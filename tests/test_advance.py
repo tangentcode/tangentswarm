@@ -9,6 +9,7 @@ from tangentswarm import board, flow, promoted
 
 
 H = 'a' * 40
+REAL_CHECK_RUNS = A.check_runs  # conftest fakes it in every test; this is the real one (tangentswarm #257)
 
 
 @pytest.fixture(autouse=True)
@@ -1203,7 +1204,7 @@ def test_check_runs_reads_all_runs_and_tags_each_with_its_workflow_event(monkeyp
         out = checks if '/check-runs' in a[-1] else wruns
         return type('R', (), dict(returncode=0, stdout=json.dumps(out), stderr=''))()
     monkeypatch.setattr(A.proc, 'sh', sh)
-    runs = A.REAL_CHECK_RUNS(H, 'o/r')
+    runs = REAL_CHECK_RUNS(H, 'o/r')
     assert [c['event'] for c in runs] == ['pull_request', 'workflow_dispatch', None]
     assert 'filter=all' in calls[0][-1] and f'repos/o/r/commits/{H}/' in calls[0][-1]
     assert f'repos/o/r/actions/runs?head_sha={H}' in calls[1][-1]
@@ -1216,7 +1217,7 @@ def test_check_runs_raises_when_the_workflow_run_read_fails(monkeypatch):
         return type('R', (), dict(returncode=0 if ok else 1, stdout='[]' if ok else '', stderr='' if ok else 'HTTP 404: Not Found'))()
     monkeypatch.setattr(A.proc, 'sh', sh)
     with pytest.raises(RuntimeError, match='workflow runs of'):
-        A.REAL_CHECK_RUNS(H, 'o/r')
+        REAL_CHECK_RUNS(H, 'o/r')
 
 
 def test_a_queued_rerun_with_no_start_time_is_newer_than_an_older_finished_run():

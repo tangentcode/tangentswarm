@@ -179,13 +179,28 @@ def test_a_real_error_is_not_retried():
 def test_check_runs_reads_again_after_a_truncated_page(monkeypatch):
     monkeypatch.setattr(advance, 'check_runs', REAL_CHECK_RUNS)
     run = Replies((1, '', 'unexpected end of JSON input'),
-                  (0, '[{"check_runs": [{"name": "a", "status": "completed", "conclusion": "success"}]}]', ''))
+                  (0, '[{"check_runs": [{"name": "a", "status": "completed", "conclusion": "success"}]}]', ''),
+                  (0, '[{"workflow_runs": []}]', ''))  # tangentswarm #257: the event read
     real = proc.sh
     monkeypatch.setattr(proc, 'sh', lambda *a, **k: real(*a, **{**k, 'run': run}))
     monkeypatch.setattr(proc, 'READ_BACKOFF', (0,))
     assert advance.check_runs('abc12345', 'tangentcode/platform') == [
-        {'name': 'a', 'status': 'completed', 'conclusion': 'success'}]
-    assert run.calls == 2
+        {'name': 'a', 'status': 'completed', 'conclusion': 'success', 'event': None}]
+    assert run.calls == 3
+
+
+def test_check_runs_reads_the_workflow_runs_again_after_a_truncated_page(monkeypatch):
+    """tangentswarm #257: the second read (the workflow run events) retries the same way."""
+    monkeypatch.setattr(advance, 'check_runs', REAL_CHECK_RUNS)
+    run = Replies((0, '[{"check_runs": [{"name": "a", "status": "completed", "conclusion": "success",'
+                      ' "check_suite": {"id": 9}}]}]', ''),
+                  (1, '', 'unexpected end of JSON input'),
+                  (0, '[{"workflow_runs": [{"check_suite_id": 9, "event": "pull_request"}]}]', ''))
+    real = proc.sh
+    monkeypatch.setattr(proc, 'sh', lambda *a, **k: real(*a, **{**k, 'run': run}))
+    monkeypatch.setattr(proc, 'READ_BACKOFF', (0,))
+    assert [c['event'] for c in advance.check_runs('abc12345', 'tangentcode/platform')] == ['pull_request']
+    assert run.calls == 3
 
 
 def test_hookgate_gh_retries_a_timeout(monkeypatch):
