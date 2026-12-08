@@ -342,7 +342,7 @@ def hook_world(monkeypatch):
     def make(p, issues=()):
         w = World(p, issues)
         monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, *, n, b=None, repo=None, kind='pr',
-                            frm=None: w.move(item, col, n, kind))
+                            frm=None, **kw: w.move(item, col, n, kind))
         monkeypatch.setattr(board, 'make_draft', lambda n, repo, sh=None: w.drafts.append(n))
         monkeypatch.setattr(O, 'launched_issues', lambda st=None: {})
         return w
