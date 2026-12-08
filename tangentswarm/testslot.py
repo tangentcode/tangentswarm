@@ -201,33 +201,44 @@ def tagged(unit, proc=Path("/proc")):
 
 
 def kill_job(unit, use_scope, env=None, proc=Path("/proc"), run=subprocess.run, signal_fn=os.kill,
-             sleep=time.sleep, grace=2.0):
+             sleep=time.sleep, grace=2.0, rounds=20):
     """Kill every process of one job: stop its scope, then TERM and KILL each tagged process.
-    Returns the tagged pids that were signalled."""
+    The tagged processes are read again on each round, so a child that a TERM handler or a
+    supervisor starts during the shutdown is killed too (Codex on PR #417). Returns the tagged
+    pids that were signalled."""
     if use_scope:
         try:
             run(["systemctl", "--user", "stop", f"{unit}.scope"], env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             pass
-    pids = tagged(unit, proc)
-    for pid in pids:
-        try:
-            signal_fn(pid, signal.SIGTERM)
-        except OSError:
-            pass
-    left = pids
+    sent = set()
     waited = 0.0
-    while left and waited < grace:
+    while True:
+        pids = tagged(unit, proc)
+        if not pids or waited >= grace:
+            break
+        for pid in pids:
+            if pid not in sent:
+                sent.add(pid)
+                try:
+                    signal_fn(pid, signal.SIGTERM)
+                except OSError:
+                    pass
         sleep(0.1)
         waited += 0.1
-        left = [p for p in left if (proc / str(p)).exists()]
-    for pid in left:
-        try:
-            signal_fn(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    return pids
+    for _ in range(rounds):
+        pids = tagged(unit, proc)
+        if not pids:
+            break
+        for pid in pids:
+            sent.add(pid)
+            try:
+                signal_fn(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        sleep(0.05)
+    return sorted(sent)
 
 
 # -- leases -----------------------------------------------------------------------------------
@@ -255,12 +266,16 @@ def _read(path):
         return None
 
 
+def _write(path, lease):
+    """Write one lease file atomically; the caller holds leases.lock."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(lease))
+    os.replace(tmp, path)
+
+
 def write_lease(cache, lease):
-    path = lease_path(cache, lease["slot"])
     with leases_locked(cache):
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(lease))
-        os.replace(tmp, path)
+        _write(lease_path(cache, lease["slot"]), lease)
 
 
 def drop_lease(cache, slot, unit):
@@ -378,12 +393,14 @@ def sweep(now=None, cache=None, panes=None, held=held_slots, kill=kill_job, aliv
     """The watchdog check (#405): release each lease older than its max whose owner pane is
     gone, and remove each lease file whose slot no process holds. Returns (released, failed):
     the leases released, and the leases whose slot is still held after the kill (their file
-    stays, so the next pass tries again). dry: only the leases it would release."""
+    stays, so the next pass tries again). dry: only the leases it would release.
+    The leases are read and the jobs killed under leases.lock; the wait for the slot to go free
+    is outside it, because a live wrapper drops its lease (under that lock) before it unlocks
+    its slot (Codex on PR #417)."""
     now = time.time() if now is None else now
     cache = slot_dir() if cache is None else Path(cache)
     if not cache.is_dir():
         return [], []
-    released, failed = [], []
     with leases_locked(cache):
         rows = leases(cache, held(cache))  # read again under the lock, right before acting
         if panes is None and any(l["held"] for l in rows):
@@ -393,7 +410,8 @@ def sweep(now=None, cache=None, panes=None, held=held_slots, kill=kill_job, aliv
         for lease in rows:
             if not lease["held"]:
                 lease_path(cache, lease["slot"]).unlink(missing_ok=True)
-        for lease in stale(rows, now, panes, alive):
+        targets = stale(rows, now, panes, alive)
+        for lease in targets:
             kill(lease["unit"], bool(lease.get("scope")))
             pid = lease.get("pid")
             if pid and alive(pid) and wrapper(pid):
@@ -401,21 +419,33 @@ def sweep(now=None, cache=None, panes=None, held=held_slots, kill=kill_job, aliv
                     signal_fn(int(pid), signal.SIGTERM)
                 except OSError:
                     pass
-            waited = 0.0
-            while True:
-                still = lease["slot"] in held(cache)
-                if not still or waited >= settle:
-                    break
-                sleep(0.2)
-                waited += 0.2
-            if still:
-                failed.append(lease)
-                continue
-            path = lease_path(cache, lease["slot"])
-            d = _read(path)
-            if d is not None and d.get("unit") == lease["unit"]:
-                path.unlink()
-            released.append(lease)
+
+    def ours(lease):
+        """True while the slot is still held and its lease is still this one (a newer job that
+        took the slot after the release is not this lease)."""
+        if lease["slot"] not in held(cache):
+            return False
+        d = _read(lease_path(cache, lease["slot"]))
+        return d is None or d.get("unit") == lease["unit"]
+
+    released, failed = [], []
+    for lease in targets:
+        waited = 0.0
+        still = ours(lease)
+        while still and waited < settle:
+            sleep(0.2)
+            waited += 0.2
+            still = ours(lease)
+        if still:
+            failed.append(lease)
+            with leases_locked(cache):
+                path = lease_path(cache, lease["slot"])
+                if _read(path) is None:
+                    # the wrapper dropped it, but the slot is still held: keep it for the next pass
+                    _write(path, {k: v for k, v in lease.items() if k != "held"})
+            continue
+        drop_lease(cache, lease["slot"], lease["unit"])
+        released.append(lease)
     return released, failed
 
 

@@ -297,3 +297,120 @@ def test_bin_shim_runs_the_module():
     shim = Path(__file__).resolve().parent.parent / 'bin' / 'test-slot'
     assert os.access(shim, os.X_OK)
     assert '-m tangentswarm.testslot' in shim.read_text()
+
+
+TERM_SPAWNS = """
+import os, signal, subprocess, sys, time
+def on_term(*a):
+    p = subprocess.Popen(['sleep', '60'], start_new_session=True)
+    open(sys.argv[1], 'w').write(str(p.pid))
+    os._exit(0)
+signal.signal(signal.SIGTERM, on_term)
+open(sys.argv[2], 'w').write('up')
+time.sleep(60)
+"""
+
+
+def test_finished_command_kills_a_child_started_by_a_term_handler(fallback, tmp_path):
+    # Codex on PR #417: a TERM handler that starts a detached child during cleanup
+    pidfile, up, script = tmp_path / 'late.pid', tmp_path / 'up', tmp_path / 'term.py'
+    script.write_text(TERM_SPAWNS)
+    code = f"import subprocess, sys, time, pathlib\n" \
+           f"subprocess.Popen([sys.executable, {str(script)!r}, {str(pidfile)!r}, {str(up)!r}], start_new_session=True)\n" \
+           f"end = time.time() + 5\n" \
+           f"while not pathlib.Path({str(up)!r}).exists() and time.time() < end: time.sleep(0.02)\n"
+    assert testslot.main([sys.executable, '-c', code]) == 0
+    assert pidfile.exists(), 'the TERM handler did not run'
+    pid = int(pidfile.read_text())
+    try:
+        assert wait_dead(pid), f"child {pid} started during cleanup still runs"
+    finally:
+        if testslot.pid_alive(pid):
+            os.kill(pid, 9)
+
+
+def test_kill_job_rescans_for_processes_started_during_shutdown(tmp_path):
+    import shutil
+    proc = tmp_path / 'proc'
+
+    def spawn(pid):
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / 'environ').write_bytes(b'TEST_SLOT_LEASE=u1\0')
+
+    spawn(11)
+    sent = []
+
+    def signal_fn(pid, sig):
+        sent.append((pid, sig))
+        if pid == 11 and sig == testslot.signal.SIGTERM:
+            spawn(14)  # its TERM handler starts a new tagged child
+        shutil.rmtree(proc / str(pid), ignore_errors=True)
+
+    assert testslot.kill_job('u1', False, proc=proc, signal_fn=signal_fn, sleep=lambda s: None) == [11, 14]
+    assert (14, testslot.signal.SIGTERM) in sent
+
+
+def test_kill_job_kills_a_child_that_ignores_term(tmp_path):
+    proc = tmp_path / 'proc'
+    (proc / '11').mkdir(parents=True)
+    (proc / '11' / 'environ').write_bytes(b'TEST_SLOT_LEASE=u1\0')
+    sent = []
+
+    def signal_fn(pid, sig):
+        sent.append(sig)
+        if sig == testslot.signal.SIGKILL:
+            import shutil
+            shutil.rmtree(proc / str(pid))
+
+    testslot.kill_job('u1', False, proc=proc, signal_fn=signal_fn, sleep=lambda s: None, grace=0.3)
+    assert sent == [testslot.signal.SIGTERM, testslot.signal.SIGKILL]
+
+
+def test_sweep_lets_a_live_wrapper_drop_its_lease_and_unlock(tmp_path):
+    # Codex on PR #417: the wrapper drops its lease (under leases.lock) before it unlocks its slot
+    testslot.write_lease(tmp_path, lease())
+    held, threads = {0}, []
+
+    def wrapper_cleanup():
+        testslot.drop_lease(tmp_path, 0, 'u0')  # blocks while the sweep holds leases.lock
+        held.discard(0)
+
+    def kill(unit, scope):
+        t = threading.Thread(target=wrapper_cleanup)
+        t.start()
+        threads.append(t)
+
+    released, failed = testslot.sweep(T0, tmp_path, panes=set(), held=lambda c: set(held), kill=kill,
+                                      alive=lambda p: False, sleep=time.sleep, settle=3.0)
+    threads[0].join(5)
+    assert [l['unit'] for l in released] == ['u0'] and failed == []
+    assert not testslot.lease_path(tmp_path, 0).exists()
+
+
+def test_sweep_counts_a_slot_taken_by_the_next_job_as_released(tmp_path):
+    # the slot is held again, but by a newer lease: the old one is released, the new one stays
+    testslot.write_lease(tmp_path, lease())
+
+    def kill(unit, scope):
+        def next_job():
+            testslot.write_lease(tmp_path, lease(unit='next', age=0))
+        threading.Thread(target=next_job).start()
+
+    released, failed = testslot.sweep(T0, tmp_path, panes=set(), held=lambda c: {0}, kill=kill,
+                                      alive=lambda p: False, sleep=time.sleep, settle=3.0)
+    assert [l['unit'] for l in released] == ['u0'] and failed == []
+    assert json.loads(testslot.lease_path(tmp_path, 0).read_text())['unit'] == 'next'
+
+
+def test_failed_release_keeps_the_lease_for_the_next_pass(tmp_path):
+    # class 3: the wrapper dropped its lease, but a process still holds the slot
+    testslot.write_lease(tmp_path, lease())
+
+    def kill(unit, scope):
+        threading.Thread(target=lambda: testslot.drop_lease(tmp_path, 0, 'u0')).start()
+
+    released, failed = testslot.sweep(T0, tmp_path, panes=set(), held=lambda c: {0}, kill=kill,
+                                      alive=lambda p: False, sleep=time.sleep, settle=0.6)
+    assert released == [] and [l['unit'] for l in failed] == ['u0']
+    kept = json.loads(testslot.lease_path(tmp_path, 0).read_text())
+    assert kept['unit'] == 'u0' and 'held' not in kept
