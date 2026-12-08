@@ -175,3 +175,24 @@ def test_a_launch_rechecks_the_gate_under_the_lock(tmp_path, cap10, monkeypatch)
     monkeypatch.setattr(p6cap, 'host_state', lambda: TIGHT)
     with pytest.raises(L.AtCap, match='MemAvailable'):
         World(tmp_path).launcher().run()
+
+
+def test_the_gate_is_read_again_right_before_the_start(tmp_path, cap10, monkeypatch):
+    """Class 1 (Codex on PR #336): memory goes tight while the worktree is made. The start is
+    held and the launch stays in the held queue; a run again with room reuses the worktree and starts."""
+    state = [host()]
+    monkeypatch.setattr(p6cap, 'host_state', lambda: state[0])
+    w_ = World(tmp_path)
+    made = w_.worktree
+
+    def worktree(name, branch):
+        state[0] = TIGHT
+        return made(name, branch)
+    w_.worktree = worktree
+    with pytest.raises(L.AtCap, match='MemAvailable 1400 MB'):
+        w_.launcher().run()
+    assert w_.starts == [] and 'MemAvailable' in L.held()[f'{TS}#98']['why']
+    state[0] = host()
+    w_.worktree = made
+    w_.launcher().run()
+    assert len(w_.starts) == 1 and L.held() == {}

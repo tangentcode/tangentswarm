@@ -595,18 +595,21 @@ class P6Launcher:
             # tangentswarm #285: the cap check and the start under one lock, so two launches
             # (or a launch and a resume) cannot both see a free slot and both start
             with (self._slot or p6cap.slot)() as got:
-                # tangentswarm #317: an injected cap only adds a hold; the gate (cap, memory, load)
-                # always runs, so no caller (the force launcher too) bypasses it
-                full = ((self._cap and self._cap()) or p6cap.full()) if got \
-                    else "another worker start holds the cap lock"
+                full = self.gate() if got else "another worker start holds the cap lock"
                 if full:
                     self.held(full)
                 self.make(node)
             drop_held(self.repo, self.n)  # it ran: an older held record of it must not start it again
         return self.notes
 
+    def gate(self):
+        """Why the worker must not start now, or None (tangentswarm #317): an injected cap only
+        adds a hold; the gate (cap, memory, load: p6cap.full) always runs, so no caller (the force
+        launcher too) bypasses it. Call it under the cap lock."""
+        return (self._cap and self._cap()) or p6cap.full()
+
     def held(self, why):
-        """Keep this launch in the held queue and raise AtCap: nothing is made."""
+        """Keep this launch in the held queue and raise AtCap: no worker is started."""
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
                              at=self.held_at, pick=self.pick)
@@ -624,6 +627,13 @@ class P6Launcher:
         path = self.brief(pr, branch)
         wt = self.worktree(branch)
         self.note(f"worktree {wt}")
+        # Codex on PR #336: the steps above take seconds (git, GitHub, cards, the worktree), and
+        # memory or load can go tight meanwhile. Read the gate again right before the start. A
+        # hold keeps the launch in the held queue; its run again reuses the branch, PR and
+        # worktree made here and goes on to the start.
+        why = self.gate()
+        if why:
+            self.held(why)
         self.start(pr, branch, wt, path)
 
 
