@@ -105,12 +105,14 @@ def _git(cwd, *args):
 
 def unpushed(cwd):
     """tangentswarm #406: None when the git worktree at cwd is clean (no change, no untracked
-    file) and its HEAD is on its upstream (or origin/<branch>), else why not. Local refs only:
+    file, whatever the git config says) and its HEAD is on its upstream (or origin/<branch>), else why not. Local refs only:
     no network. Read right before each menu key (parking.menu_problem)."""
     rc, _ = _git(cwd, 'rev-parse', '--show-toplevel')
     if rc:
         return f"{cwd} is not a git worktree"
-    rc, out = _git(cwd, 'status', '--porcelain')
+    # Codex on PR #421: the flags are explicit, so no git config (status.showUntrackedFiles=no,
+    # submodule.<name>.ignore, diff.ignoreSubmodules) can hide unfinished work from this check
+    rc, out = _git(cwd, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
     if rc:
         return "git status failed in its worktree"
     if out:

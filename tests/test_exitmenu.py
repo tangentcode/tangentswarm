@@ -481,3 +481,18 @@ def test_the_backup_answers_a_menu_over_real_work_when_the_work_is_pushed(tmp_pa
     menu_pass(ops, now + exitmenu.MENU_WAIT + 1, sent, park_fn)
     done, out = menu_pass(ops, now + exitmenu.MENU_WAIT + 2, sent, park_fn)
     assert done == [] and parked == [] and any('uncommitted' in l for l in out)
+
+
+@pytest.mark.parametrize('config', [('status.showUntrackedFiles', 'no'), ('diff.ignoreSubmodules', 'all')])
+def test_no_git_config_hides_unfinished_work_from_the_clean_check(tmp_path, config):
+    """Codex on PR #421: git config must not change what counts as clean. Neighbors: an untracked
+    file hidden by status.showUntrackedFiles=no, and a changed file under a config that ignores
+    submodules (the flags are explicit for both)."""
+    wt = pushed(tmp_path)
+    git(wt, 'config', *config)
+    assert exitmenu.unpushed(str(wt)) is None
+    (wt / 'in-progress.py').write_text('z = 1\n')
+    assert 'uncommitted' in exitmenu.unpushed(str(wt))
+    ops = MenuOps(cwd=str(wt), procs=dict(WORK))
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert not ok and 'uncommitted' in note and ops.keys == []
