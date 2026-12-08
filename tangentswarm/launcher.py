@@ -255,8 +255,13 @@ class Launcher:
         return f"{', '.join(names)} put on PR #{pr}"
 
     def set_status(self, item, col):
-        self.sh('gh', 'project', 'item-edit', '--id', item, '--project-id', self.g['project_id'](),
-                '--field-id', self.g['STATUS_FIELD'], '--single-select-option-id', board.OPTION[col])
+        """tangentswarm #299: a rate-limited move is tried again (cardmove.retry), like every
+        board.move_card."""
+        from . import cardmove
+        cardmove.retry(lambda: self.sh('gh', 'project', 'item-edit', '--id', item, '--project-id', self.g['project_id'](),
+                                       '--field-id', self.g['STATUS_FIELD'], '--single-select-option-id',
+                                       board.OPTION[col]),
+                       cardmove.DAEMON_WAIT, board.MOVE_SLEEP[0])
 
     def board(self, n, pr):
         """The PR card on Project 4 in In Progress; the issue card Backlog -> Active."""
