@@ -322,7 +322,8 @@ def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_q
     owner_of = owner_of or owner
     now = now or clock
     out = []
-    quiet_hold = repo in sanity.HOLD_REPOS and (sanity.start_held() if held is None else held)
+    def quiet_hold():  # read right before each escalation (Codex on PR #425): the hold can change mid-pass
+        return repo in sanity.HOLD_REPOS and (sanity.start_held() if held is None else held)
     with _route_state(path or route_path()) as box:
         t = now()
         first = box['data'] is None
@@ -357,7 +358,7 @@ def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_q
                 if not e.get('woken'):
                     out += _wake(st, e, repo, n, cards[n], read, post, owner_of, t)
                 elif t - e['woken'] >= escalate_after():
-                    if quiet_hold and not e.get('owner'):
+                    if not e.get('owner') and quiet_hold():
                         continue  # tangentswarm #410: the start hold is on and no owner bot runs
                     out += _escalate(st, e, repo, n, read, escalate or alerts.alert, owner_of, t)
             except Exception as ex:  # one card never stops the rest; it is tried again next pass

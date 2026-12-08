@@ -425,3 +425,17 @@ def test_a_reset_of_the_stint_clock_does_not_wake_the_owner_again(w):  # class 5
         w.run({7: ''}, held=False)
         _reset_clock()
     assert len(w.posts) == 1
+
+
+def test_a_hold_set_during_the_pass_stops_the_next_escalation(w):  # class 1, Codex on PR #425
+    w.bots = {}
+    w.run({})
+    w.ask(7)
+    w.ask(8)
+    w.run({7: '', 8: ''})
+    w.t += NI.ESCALATE_AFTER
+    read = lambda n: (_hold_on() if n == 7 and w.alerts == [] else None) or w.q.get((P, n))  # noqa: E731
+    NI.route(alerts.state(), {7: '', 8: ''}, P, read, post=w.post,
+             escalate=lambda text, key, pr=None, st=None: w.alerts.append((text, key)),
+             now=lambda: w.t, owner_of=lambda r: None)
+    assert [k for _, k in w.alerts] == [f"needs-input-escalate:{P}#7:{w.q[(P, 7)]['id']}"]  # 8 waits for the hold
