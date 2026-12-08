@@ -445,7 +445,11 @@ def main(argv=None):
     ap.add_argument('--send-back', metavar='WHY', help='send the PR back to In Progress with this reason')
     ap.add_argument('--dry', action='store_true')
     a = ap.parse_args(argv)
-    res = run(a.repo, a.pr, head=a.head, send_back=a.send_back, dry=a.dry)
+    try:
+        res = run(a.repo, a.pr, head=a.head, send_back=a.send_back, dry=a.dry)
+    finally:  # Codex on PR #416: the Project 6 cleanup's swarmbot wake POSTs in a daemon thread
+        from . import webhook
+        webhook.drain_posts()
     for line in res['notes']:
         print(line)
     print(f"{res['state']}: {res['why'] or res['repo'] + '#' + str(res['pr'])}")

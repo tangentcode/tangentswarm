@@ -545,3 +545,58 @@ def test_no_swarm_code_posts_done_or_ready_to_methbot():
         text = f.read_text()
         assert not re.search(r"tell_(methbot|owner_bot)\)?\(\s*'done'", text), f
     assert 'ready-notify' not in pathlib.Path(readywake.__file__).read_text().split('"""', 2)[2]
+
+
+@pytest.mark.parametrize('args', [['--ready-sweep', '6'], ['--ready-sweep', '6', '--dry-run']])
+def test_swarm_advance_waits_for_its_wake_posts_before_it_exits(monkeypatch, args):
+    """Codex on PR #416: the judgment wake POSTs in a daemon thread; the process must not exit
+    (and so kill it) before the POST and its retries end."""
+    from tangentswarm import advance, webhook
+    order = []
+    monkeypatch.setattr(readysweep, 'run', lambda n, **k: order.append('sweep') or [])
+    monkeypatch.setattr(webhook, 'drain_posts', lambda timeout=300.0: order.append(('drain', timeout)) or 0)
+    assert advance.main(args) == 0
+    assert order == ['sweep', ('drain', advance.POST_DRAIN)]
+
+
+def test_swarm_advance_drains_its_posts_when_the_sweep_fails_too(monkeypatch):
+    from tangentswarm import advance, webhook
+    drained = []
+
+    def boom(n, **k):
+        raise RuntimeError('read failed')
+    monkeypatch.setattr(readysweep, 'run', boom)
+    monkeypatch.setattr(webhook, 'drain_posts', lambda timeout=300.0: drained.append(timeout) or 0)
+    assert advance.main(['--ready-sweep', '6']) == 2
+    assert drained == [advance.POST_DRAIN]
+
+
+def test_a_real_background_post_is_waited_for(monkeypatch):
+    """The real drain: a slow POST thread of the run ends before main returns."""
+    import threading
+    import time as _t
+    from tangentswarm import advance, webhook
+    done = []
+
+    def slow():
+        _t.sleep(0.2)
+        done.append(1)
+
+    def sweep(n, **k):
+        t = threading.Thread(target=slow, daemon=True)
+        with webhook._posts_lock:
+            webhook._posts.append(t)
+        t.start()
+        return []
+    monkeypatch.setattr(readysweep, 'run', sweep)
+    assert advance.main(['--ready-sweep', '6']) == 0 and done == [1]
+
+
+def test_swarm_ready_merge_waits_for_its_wake_posts_too(monkeypatch):
+    """The neighbor short-lived tool this PR touches: its Project 6 cleanup can wake swarmbot."""
+    from tangentswarm import webhook
+    order = []
+    monkeypatch.setattr(R, 'run', lambda *a, **k: order.append('run') or
+                        {'state': 'refused', 'why': 'x', 'repo': PTW, 'pr': 7, 'notes': []})
+    monkeypatch.setattr(webhook, 'drain_posts', lambda timeout=300.0: order.append('drain') or 0)
+    assert R.main([PTW, '7']) == 1 and order == ['run', 'drain']

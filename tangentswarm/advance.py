@@ -1572,6 +1572,22 @@ def _say(line):
 
 
 def main(argv=None):
+    """swarm-advance. Codex on PR #416: this is a short-lived process, and a swarmbot wake
+    (webhook.wake_exception: the Ready sweep's judgment, or any other wake of a step) POSTs in a
+    daemon thread that dies with it. So every run waits for its POSTs before it exits."""
+    try:
+        return _main(argv)
+    finally:
+        from . import webhook
+        left = webhook.drain_posts(POST_DRAIN)
+        if left:
+            print(f"swarm-advance: {left} wake POST(s) still running at exit", file=sys.stderr)
+
+
+POST_DRAIN = 300.0  # s main waits for its background wake POSTs (webhook.drain_posts' default)
+
+
+def _main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-advance', description=__doc__.split('\n', 1)[0])
     ap.add_argument('--dry-run', action='store_true', help='print what it would do; change nothing')
     ap.add_argument('--cascade', action='store_true',
