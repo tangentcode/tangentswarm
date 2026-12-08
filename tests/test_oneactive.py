@@ -491,7 +491,9 @@ def test_the_issue_is_read_again_before_its_active_move(change):
         return out
     w.sh = sh
     v = w.fixer().check(789)
-    assert v['kind'] == 'retarget' and 'Fixes #900' in w.pr['body']
+    # Codex on PR #422: the link this pass added is taken out again (it was left in before)
+    assert v['kind'] == 'retarget' and w.pr['body'] == 'Fixes #765' and v['incomplete']
+    assert any(c[:3] == ['gh', 'pr', 'edit'] and 'Fixes #900' in c[-1] for c in w.calls)
     assert w.moves == [] and w.comments() == []
     assert any('not moved to Active' in d for d in v['did'])
 
@@ -824,3 +826,116 @@ def test_a_number_after_another_repos_name_is_not_this_repos_issue():
     assert O.title_refs('Fix #12 (platform #782, #783)', ts) == [12]
     assert O.title_refs('Fix the flow (platform #782)', REPO) == [782]
     assert O.named_refs('Refs tangentswarm #12', REPO) == []
+
+
+# -- Codex on PR #422 ---------------------------------------------------------------------------
+
+def _fail_moves_once(w):
+    real = w.move
+
+    def move(*a):
+        if not move.failed:
+            move.failed = True
+            raise RuntimeError('board write failed')
+        real(*a)
+    move.failed = False
+    w.move = move
+
+
+@pytest.mark.parametrize('case', ['reopen', 'file', 'refs-no-card'])
+def test_a_failed_move_after_a_reopen_or_an_add_is_finished_next_pass(filed, case):
+    """Class 3: the reopen or the board add worked, the move to Active failed. The issue is open
+    with its card in Done or with no Status; the next pass moves it, it does not skip it."""
+    if case == 'reopen':
+        i = iss(765, col=board.DONE, state='CLOSED')  # one node: the PR's link shows the reopen
+        p, issues = pr(n=789, closes=[i]), [i]
+    elif case == 'file':
+        p, issues = tpr('Show the queue age', n=782), ()
+    else:
+        p, issues = tpr(n=835, body='Refs #761'), [iss(761, col=None)]
+    w = World407(p, issues, filed)
+    _fail_moves_once(w)
+    with pytest.raises(RuntimeError):
+        w.fixer().check(p['number'])
+    assert w.comments() == []
+    v = w.fixer().check(p['number'])
+    assert v['kind'] == 'fixes' and not v['incomplete'], v
+    k = v['new']
+    assert w.moves == [(k, board.ACTIVE, 'issue')] and len(w.comments()) == 1
+    assert len([c for c in w.calls if c[:3] == ['gh', 'issue', 'reopen']]) <= 1 and len(w.created()) <= 1
+    assert w.fixer().check(p['number'])['kind'] == 'ok'
+
+
+@pytest.mark.parametrize('col', [board.DONE, board.CANCELED, 'no-status'])
+def test_an_open_closing_issue_stranded_in_done_canceled_or_no_status_moves_to_active(col):
+    i = iss(765, col=None if col == 'no-status' else col)
+    if col == 'no-status':
+        i['projectItems'] = {'nodes': [{'id': 'ITEM765', 'project': {'id': B.id}, 'fieldValueByName': None}]}
+    v = judge(pr(closes=[i]), {(REPO, 765): i})
+    assert v['kind'] == 'fixes' and v['new'] == 765 and v['item'] == 'ITEM765'
+
+
+def test_an_issue_taken_meanwhile_loses_the_link_and_the_next_pass_is_not_ok(filed):
+    """Class 1: #743 is free at the verdict and in Active; another PR closes it by the time of
+    the move. The link this pass added is taken out, so the next pass does not see a PR that
+    owns an issue another PR closes."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743)], filed)
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == 3:  # after the pre-link check, before the move
+            taken(w.issues[743], 801)
+    w.on_read = on_read
+    v = w.fixer().check(783)
+    assert v['incomplete'] and w.pr['body'] == 'Refs #743' and w.comments() == []
+    w.on_read = None
+    assert w.fixer().check(783)['kind'] != 'ok'
+
+
+@pytest.mark.parametrize('kind', ['fixes', 'reopen'])
+def test_an_issue_taken_before_the_link_gets_no_link_at_all(filed, kind):
+    """Class 1: the ownership check runs on a fresh read before the body edit."""
+    i = iss(743, col=board.BACKLOG) if kind == 'fixes' else iss(743, col=board.DONE, state='CLOSED')
+    w = World407(tpr(n=783, body='Refs #743'), [i], filed)
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == 2:  # the read in claim, before the link
+            taken(w.issues[743], 801)
+    w.on_read = on_read
+    v = w.fixer().check(783)
+    assert v['kind'] == kind and v['incomplete']
+    assert not any(c[:3] == ['gh', 'pr', 'edit'] for c in w.calls) and w.moves == []
+
+
+def test_a_filed_issue_that_cannot_reach_active_is_unlinked_and_relinked_next_pass(filed):
+    w = World407(tpr('Show the queue age', n=782), (), filed, no_card_on_add=True)
+    v = w.fixer().check(782)
+    assert v['incomplete'] and 'Closes #950' not in w.pr['body']
+    w.no_card_on_add = False
+    w.fixer().check(782)
+    assert 'Closes #950' in w.pr['body'] and len(w.created()) == 1
+
+
+def held(n, col=board.TRIAGE):
+    return iss(n, col=col, labels=['human-review'])
+
+
+@pytest.mark.parametrize('where', ['refs', 'title'])
+def test_a_triage_held_refs_or_title_issue_goes_to_needs_input_not_a_filed_issue(where):
+    """A human-review issue in Triage waits for Michal (tangentswarm #220): no second issue is filed."""
+    p = tpr('Some work', body='Refs #743') if where == 'refs' else tpr('Some work (#743)')
+    v = judge(p, {(REPO, 743): held(743)})
+    assert v['kind'] == 'needs_input' and 'refused' in v['why'] and '#743' in v['why']
+
+
+def test_a_work2_refs_issue_goes_to_needs_input_not_a_filed_issue():
+    v = judge(tpr('Some work', body='Refs #743'), {(REPO, 743): iss(743, col=board.BACKLOG, labels=['work2'])})
+    assert v['kind'] == 'needs_input' and 'work2' in v['why']
+
+
+def test_a_triage_held_refs_issue_gives_way_to_a_free_one():
+    v = judge(tpr(body='Refs #743, #744'), {(REPO, 743): held(743), (REPO, 744): iss(744, col=board.BACKLOG)})
+    assert v['kind'] == 'fixes' and v['new'] == 744
