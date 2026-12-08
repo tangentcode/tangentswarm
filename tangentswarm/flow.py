@@ -725,9 +725,12 @@ class Flow:
         from . import tick
         prs = tick.board_prs_open({'gql': self.g['gql'], 'PARKED': self.g.get('PARKED', set())},
                                   stale_ok=self.stale_ok)
+        from . import blocked
         cols = {}
         for n, p in prs.items():
-            if p['state'] == 'OPEN' and not p['parked']:
+            # tangentswarm #245: a blocked PR is held like a parked one: no pull, no hr-gate run
+            own = p.get('own_labels') if p.get('own_labels') is not None else p.get('labels')
+            if p['state'] == 'OPEN' and not p['parked'] and not blocked.is_blocked(own):
                 cols.setdefault(p['col'], []).append(p)
         return prs, cols
 

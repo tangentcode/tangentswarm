@@ -58,6 +58,7 @@ swarm-agents = "tangentswarm.workeragent:main"
 swarm-methlab = "tangentswarm.methlab:main"
 swarm-merge-cleanup = "tangentswarm.mergecleanup:main"
 swarm-ready-merge = "tangentswarm.readymerge:main"
+swarm-blocked = "tangentswarm.blocked:main"
 swarm-page = "tangentswarm.swarm_page:main"
 swarm-park = "tangentswarm.parking:main"
 

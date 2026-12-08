@@ -122,7 +122,8 @@ HANDLED = ('ping', 'projects_v2_item', 'issue_comment', 'pull_request_review', '
 def log_only(event):
     return event in LOG_ONLY or event not in HANDLED
 OUR_MARKS = ('<!-- swarm-needs-input -->', '### MinBot', 'MinBot pass', 'MinBot check',
-             '<!-- swarm-brief', 'Coordinator: #', '<!-- swarm-codex-carry')
+             '<!-- swarm-brief', 'Coordinator: #', '<!-- swarm-codex-carry', '<!-- swarm-blocked-label -->',
+             '<!-- swarm-blocked-lifted -->')
 
 # First-line markers of a worker's status comment (tangentswarm #76; local_step.py reads the same words).
 WORKER_STATUS = ('MERGE-READY', 'NEEDS-INPUT', 'BLOCKED', 'STEP-DONE')
@@ -291,10 +292,19 @@ def classify(event, p, poke=True):
         sanity.poke()  # a board change: the watchdog runs the sanity check (tangentswarm #43)
     acts = _classify(event, p)
     repo = ((p.get('repository') or {}).get('full_name') or '')
+    if poke and closes_item(event, p) and board.for_repo(repo) is not None:
+        from . import blocked
+        blocked.poke()  # tangentswarm #245: it may be a blocker: swarm-promoted sweeps the holds at once
     if repo:
         for a in acts:
             a.args.setdefault('repo', repo)
     return acts
+
+
+def closes_item(event, p):
+    """True for the close or merge of an issue or PR: it may be the blocker of a `blocked`
+    item (tangentswarm #245)."""
+    return event in ('pull_request', 'issues') and p.get('action') == 'closed'
 
 
 def _classify(event, p):
