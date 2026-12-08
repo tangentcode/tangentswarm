@@ -1196,8 +1196,8 @@ class Executor:
         worker cannot fix it, and its question sent #759 to Needs Input. (A newer run of the
         same check that passed already wins in advance.counted_runs.) So each cancelled workflow
         run is rerun once per attempt (rerun_once), and the card stays where it is: the rerun's
-        own completed event decides. A card in Done, Canceled or Parked gets no rerun."""
-        if col in (board.DONE, board.CANCELED, board.PARKED):
+        own completed event decides. A card in Done, Canceled or Blocked gets no rerun."""
+        if col in (board.DONE, board.CANCELED, board.BLOCKED):
             return self.note(f"#{n}: a cancelled run on {head[:8]}; the card is in {col}: no rerun")
         names = ', '.join(f'"{c.get("name")}"' for c in cancelled)
         by_run = {}

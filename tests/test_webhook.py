@@ -450,7 +450,7 @@ def test_a_rerun_attempt_that_is_cancelled_again_is_rerun_until_the_cap(monkeypa
     assert len(seven.reruns) == 1
 
 
-@pytest.mark.parametrize('col', [board.DONE, board.CANCELED, board.PARKED])
+@pytest.mark.parametrize('col', [board.DONE, board.CANCELED, board.BLOCKED])
 def test_a_cancelled_run_on_a_stopped_card_is_not_rerun(monkeypatch, col):
     from tangentswarm import advance
     monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
