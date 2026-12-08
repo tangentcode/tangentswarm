@@ -255,7 +255,9 @@ def test_a_unit_finding_is_kept_while_the_units_are_not_read(tmp_path):
     assert not any(x.startswith('resolved') for x in lines) and due == 200 + sanity.RETRY
     assert 'units not read; its findings are kept and the check runs again' in lines
     assert f[0]['key'] in json.loads(path.read_text())['open']
-    lines, _ = sanity.report([], 300, **kw)
+    lines, _ = sanity.report([], 300, **kw)  # tangentswarm #399: a filed finding is kept as gone first
+    assert any(x.startswith('gone') for x in lines) and not any(x.startswith('resolved') for x in lines)
+    lines, _ = sanity.report([], 300 + sanity.FORGET, **kw)
     assert any(x.startswith('resolved') for x in lines)
 
 

@@ -56,7 +56,9 @@ pass that lists all its new findings (#82: one report per run, not one per findi
 alerts.incident: methodology, Project 6, at most INCIDENTS_PER_HOUR an hour; a capped or
 failed ticket is tried again on the next pass, with the same key so that it reuses an issue it
 already opened, and after a GitHub rate limit not before the reset, tangentswarm #333). A finding is told and filed once only. A
-finding that goes away is forgotten; if it comes back later, it is new again.
+finding that goes away is forgotten; if it comes back later, it is new again. A told or filed
+finding is kept SANITY_FORGET s after it goes away (tangentswarm #399): a short board read can
+drop it for one pass, and when it comes back it is not reported again.
 
     swarm-sanity            dry run: print every finding and what --apply would do now
     swarm-sanity --apply    file the incident ticket and tell swarmbot
@@ -80,6 +82,10 @@ GRACE = int(os.environ.get('SANITY_GRACE', '600'))
 NI_GRACE = int(os.environ.get('SANITY_NI_GRACE', '3600'))
 EVERY = int(os.environ.get('SANITY_EVERY', '3600'))
 RETRY = int(os.environ.get('SANITY_RETRY', '600'))
+# tangentswarm #399: a told or filed finding that goes away is kept this long. A short or
+# failed board read can drop every finding for one pass; when they come back, they are the
+# same findings, not new ones (methodology #286 and #288).
+FORGET = int(os.environ.get('SANITY_FORGET', '21600'))
 WORK2 = 'work2'
 
 ISSUE_COLS = (board.INBOX, board.DISCUSS, board.TRIAGE, board.BACKLOG, board.ACTIVE)
@@ -544,14 +550,24 @@ def where(b):
     return f"project {b}" if isinstance(b, int) else str(b)
 
 
-def report(findings, now, apply=False, alert=None, incident=None, path=None, grace=None, unread=()):
+def _reported(r):
+    """A finding record that was told, filed, or tried as a ticket (tangentswarm #399)."""
+    return bool(r.get('told') or r.get('filed') or r.get('ikey'))
+
+
+def report(findings, now, apply=False, alert=None, incident=None, path=None, grace=None, unread=(),
+           forget=None):
     """Act on the findings of one pass. Returns (lines, next_due): next_due is when a pass
     must run again (a finding inside its grace, or a capped ticket), else None. A dry run
     (apply False) reads the state and never writes it, wakes no one and files nothing.
     unread: boards this pass could not read; their kept findings stay as they are (not
-    resolved), and the pass runs again after RETRY."""
+    resolved), and the pass runs again after RETRY.
+    forget: how long a told or filed finding that went away is kept (default FORGET,
+    tangentswarm #399). If it comes back in that time, it keeps its record (first seen, told,
+    filed) and is not reported again. A finding that was not reported yet is dropped at once."""
     from . import alerts
     grace = GRACE if grace is None else grace
+    forget = FORGET if forget is None else forget
     path = path or state_path()
     alert = alert or (lambda text, key, pr=None: alerts.alert(text, key=key, pr=pr))
     incident = incident or alerts.incident
@@ -561,11 +577,26 @@ def report(findings, now, apply=False, alert=None, incident=None, path=None, gra
         now_keys = {f['key'] for f in findings}
         kept = {k: r for k, r in seen.items() if k not in now_keys and r.get('board') in unread}
         for k in sorted(set(seen) - now_keys - set(kept)):
-            lines.append(f"resolved: {seen[k].get('text', k)}")
+            r = seen[k]
+            gone = float(r.get('gone', now))
+            if _reported(r) and now - gone < forget:  # tangentswarm #399: maybe a short read
+                kept[k] = dict(r, gone=gone)
+                if 'gone' not in r:
+                    lines.append(f"gone (kept {forget} s in case it comes back): {r.get('text', k)}")
+            else:
+                lines.append(f"resolved: {r.get('text', k)}")
         for b in sorted(unread, key=str):
             due.append(now + RETRY)
             lines.append(f"{where(b)} not read; its findings are kept and the check runs again")
-        recs = {f['key']: dict(seen.get(f['key']) or {'first': now, 'told': False, 'filed': None}, text=f['text'],
+        def held(k):
+            """The stored record of a finding seen now, without its gone mark; None (a new
+            finding) when it was gone FORGET s or more (Codex on PR #400: a pass that did not
+            run while it was gone, such as a stopped watchdog, must not keep it alive)."""
+            r = seen.get(k)
+            if r is None or ('gone' in r and now - float(r['gone']) >= forget):
+                return None
+            return {x: v for x, v in r.items() if x != 'gone'}
+        recs = {f['key']: dict(held(f['key']) or {'first': now, 'told': False, 'filed': None}, text=f['text'],
                                board=f.get('board'))
                 for f in findings}
         ready = []
