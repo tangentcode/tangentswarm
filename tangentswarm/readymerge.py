@@ -294,6 +294,9 @@ class ReadyMerge:
             return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
         if self.dry:
             return self.result('dry', f"would merge {self.repo}#{self.n} at {staged_at[:8]} to {self.base()}")
+        why = self.recheck_passed(staged_at)  # Codex on PR #448: a fresh read right before the resolve
+        if why:
+            return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
         self.resolve_passed()
         try:
             self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge', '--match-head-commit', staged_at])
@@ -395,6 +398,32 @@ class ReadyMerge:
         if threads:
             return f"{len(threads)} unresolved review thread(s)"
         return self.ci_problem(pr)
+
+    def recheck_passed(self, staged_at):
+        """Codex on PR #448: the CI reads after plain_problem take time, and Codex can post a
+        findings receipt on the same head meanwhile. So when there are outdated threads to
+        resolve, read the PR again right before the resolve and run the thread rule again on
+        that read. Why it may not go on, or None (then self.passed is from the new read)."""
+        from . import p6merge
+        if not self.passed[0]:
+            return None  # nothing to resolve: the merge does not depend on a receipt
+        pr = self.read()
+        head = pr.get('headRefOid') or ''
+        if pr.get('state') != 'OPEN' or head != staged_at:
+            self.passed = ([], None, '')
+            return (f"the PR changed before the outdated Codex threads were resolved "
+                    f"({(pr.get('state') or '?').lower()} at {head[:8] or '?'})")
+        if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
+            self.passed = ([], None, '')
+            return 'more than 100 review threads: they cannot all be read'
+        threads = p6merge.unresolved_threads(pr)
+        ids, rec = passed_outdated(pr, head)
+        self.passed = ([t for t in threads if t in ids], rec, head)
+        left = [t for t in threads if t not in ids]
+        if left:
+            self.passed = ([], None, '')
+            return f"{len(left)} unresolved review thread(s) (read again right before the resolve)"
+        return None
 
     def resolve_passed(self):
         """tangentswarm #445: resolve each outdated Codex thread that the head's passing receipt

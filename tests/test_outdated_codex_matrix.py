@@ -212,3 +212,58 @@ def test_the_plain_read_asks_for_the_codex_comments_and_reviews():
     w.gql = lambda q, **v: seen.append(q) or gql(q, **v)
     w.m(7).run()
     assert 'comments(last:60){nodes{author{login} body url' in seen[0] and 'reviews(last:30)' in seen[0]
+
+
+def test_a_findings_receipt_during_the_project_4_ci_read_stops_the_resolve_and_the_merge():
+    """Codex on PR #448 (class 1): Codex posts a findings receipt on the same head while the
+    Linux runs are read. The PR is read again right before the resolve; nothing is resolved
+    and nothing merges."""
+    from test_readysweep_matrix import GREEN
+    R.note_staged(PTW, 7, S, board.READY)
+    w = GWorld([opr(threads=[thread('T1')], comments=[receipt(CLEAN)])])
+    m = w.m(7)
+
+    def runs(h, repo, wfs):
+        w.prs[7]['comments']['nodes'].append(receipt(FINDINGS, n=2))
+        return GREEN
+    m._runs = runs
+    res = m.run()
+    assert res['state'] == 'refused' and 'unresolved review thread' in res['why']
+    assert w.muts == [] and w.merges() == []
+
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+@pytest.mark.parametrize('change, why', [
+    (lambda p: p['comments']['nodes'].append(receipt(FINDINGS, n=2)), 'unresolved review thread'),
+    (lambda p: p['reviewThreads']['nodes'].append(thread('T9', outdated=False)), 'unresolved review thread'),
+    (lambda p: p['reviewThreads']['nodes'][0].update(isOutdated=False), 'unresolved review thread'),
+    (lambda p: p.update(headRefOid=NEW), 'the PR changed'),
+    (lambda p: p.update(state='CLOSED'), 'the PR changed'),
+    (lambda p: p['reviewThreads'].update(pageInfo={'hasPreviousPage': True}), 'more than 100 review threads'),
+])
+def test_a_change_after_the_first_read_stops_the_resolve_and_the_merge(repo, change, why):
+    """Class 1 neighbors: each change between the check and the resolve, on both boards."""
+    R.note_staged(repo, 7, S, board.READY)
+    w = GWorld([opr(repo=repo, threads=[thread('T1')], comments=[receipt(CLEAN)])], repo=repo)
+    gql, seen = w.gql, []
+
+    def g(q, **v):
+        if not q.startswith('mutation'):
+            seen.append(q)
+            if len(seen) == 2:  # the read right before the resolve
+                change(w.prs[7])
+        return gql(q, **v)
+    w.gql = g
+    res = w.m(7).run()
+    assert res['state'] == 'refused' and why in res['why'] and w.muts == [] and w.merges() == []
+
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+def test_no_outdated_thread_to_resolve_needs_no_second_read(repo):
+    R.note_staged(repo, 7, S, board.READY)
+    plain = GWorld([opr(repo=repo)], repo=repo)
+    assert plain.m(7).run()['state'] == 'merged'
+    R.note_staged(repo, 7, S, board.READY)
+    w = GWorld([opr(repo=repo, threads=[thread('T1')], comments=[receipt(CLEAN)])], repo=repo)
+    assert w.m(7).run()['state'] == 'merged'
+    assert len(w.reads) == len(plain.reads) + 1  # the one read again right before the resolve
