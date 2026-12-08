@@ -306,19 +306,23 @@ def _route_state(path):
 
 
 def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_quiet=True, owner_of=None,
-          path=None, elsewhere=None):
+          path=None, elsewhere=None, held=None):
     """One pass over repo's Needs Input cards ({n: title}). read(n): read_question for card n.
     post(payload, bot): the owner bot POST (False when it failed). escalate(text, key=, pr=,
     st=): the alert for Michal (alerts.alert). st: the watcher state (once-keys). The whole
     pass holds the routing state lock. Returns the lines to log.
     elsewhere: the numbers the snapshot shows in another column (tangentswarm #362). When it is
     given, only those have left; a card absent from both (a cache gap) keeps its entry, and
-    is dropped after GONE_KEEP absent. None: every absent card has left."""
-    from . import alerts
+    is dropped after GONE_KEEP absent. None: every absent card has left.
+    held: the platform start hold is on (default: read the hold file). While it is on, a card
+    of a held repo with no owner bot is not escalated (tangentswarm #410): no bot runs, so the
+    page is noise. It is escalated after the hold is lifted."""
+    from . import alerts, sanity
     post = post or alerts.bot_post
     owner_of = owner_of or owner
     now = now or clock
     out = []
+    quiet_hold = repo in sanity.HOLD_REPOS and (sanity.start_held() if held is None else held)
     with _route_state(path or route_path()) as box:
         t = now()
         first = box['data'] is None
@@ -353,6 +357,8 @@ def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_q
                 if not e.get('woken'):
                     out += _wake(st, e, repo, n, cards[n], read, post, owner_of, t)
                 elif t - e['woken'] >= escalate_after():
+                    if quiet_hold and not e.get('owner'):
+                        continue  # tangentswarm #410: the start hold is on and no owner bot runs
                     out += _escalate(st, e, repo, n, read, escalate or alerts.alert, owner_of, t)
             except Exception as ex:  # one card never stops the rest; it is tried again next pass
                 out.append(f"{k}: needs-input routing failed: {type(ex).__name__}: {str(ex)[:160]}")
@@ -369,20 +375,25 @@ def _url(repo, n):
 
 def _wake(st, e, repo, n, title, read, post, owner_of, t):
     from . import alerts
-    q = read(n)
+    q = raw = read(n)
     if q and ((q['at'] and q['at'] < e['since'] - OLD_QUESTION) or _qid(q) == e.get('prev_qid')):
         q = None  # the question of an earlier Needs Input stint (Codex on PR #345): wait for the new one
     if q is None and t - e['since'] < TEXT_WAIT:
         return []  # the card moves before the question is posted: wait for it
     bot = owner_of(repo)
-    qid = _qid(q) if q else f"since-{int(e['since'])}"
+    # tangentswarm #410: the once-keys are the card plus the newest question id, never the
+    # stint clock: a reset of the clock (a new entry, and the same question now looks like an
+    # older stint's) must not wake or page again for that question
+    qid = _qid(raw) if raw else 'no-question'
     if bot is None:
         e.update(woken=e['since'], qid=qid, owner=None)
         return [f"{repo}#{n} is in Needs Input: {repo} has no owner bot; Michal gets it after "
                 f"{escalate_after() // 60} min"]
     once = f"needs-input-owner:{repo}#{n}:{qid}"
+    sent = False
     with alerts.once_lock(once):
         if not alerts.done_now(st, once):
+            sent = True
             payload = {'source': 'swarm', 'kind': 'needs-input', 'priority': 'high', 'repo': repo, 'number': int(n),
                        'type': 'issue' if q and q.get('kind') == 'Issue' else 'pr', 'title': title,
                        'url': _url(repo, n), 'issues': (q or {}).get('issues') or [],
@@ -397,6 +408,8 @@ def _wake(st, e, repo, n, title, read, post, owner_of, t):
             st.mark(once)
             alerts.record('needs-input-owner', f"{repo}#{n} woke {bot['name']}", pr=n, key=once, now=t, repo=repo)
     e.update(woken=t, qid=qid, owner=bot['name'])
+    if not sent:
+        return [f"{repo}#{n} is in Needs Input: {bot['name']} was woken for this question before"]
     return [f"woke {bot['name']} with priority: {repo}#{n} is in Needs Input"
             + ('' if q else ' (no question comment found)')]
 
