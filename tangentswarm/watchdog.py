@@ -336,8 +336,11 @@ class Watchdog:
                  if boardcache.col(it) == board.NEEDS_INPUT}
         if self.dry:
             return []
-        return [f"woke swarmbot: #{n} is new in Needs Input"
-                for n in needsinput.new_cards(self.st, cards, self.alert, titles=cards)]
+        out = [f"woke swarmbot: #{n} is new in Needs Input"
+               for n in needsinput.new_cards(self.st, cards, self.alert, titles=cards)]
+        # tangentswarm #187: the owner bot gets the question with priority; Michal after 15 min
+        read = lambda n: needsinput.read_question(self.g['gql'], boardcache.REPO, n)  # noqa: E731
+        return out + needsinput.route(self.st, cards, boardcache.REPO, read, escalate=self.alert)
 
     def promote_pass(self, snap, now):
         from . import boardcache

@@ -51,6 +51,15 @@ auto_review_hours = 4
 reset = "Fri 23:00 America/New_York"
 window_hours = 24
 
+[needs_input]
+# tangentswarm #187: a card that enters Needs Input wakes its repo's owner bot with priority,
+# with the PR, its issues and the full question. The owner map is per repo; a repo with no
+# entry uses its board's owner_bot. With no answer after escalate_after seconds, swarmbot
+# gets one alert for Michal. The files are read at call time; the key is never printed.
+escalate_after = 900
+# [needs_input.owners]
+# "tangentcode/platform" = { name = "MinBot", url_file = "~/.config/tangentswarm/minbot-wake-url", key_file = "~/.config/tangentswarm/minbot-wake-key" }
+
 [[boards]]
 # More boards that run the same flow (tangentswarm #45). No staging site: the Staging step
 # is skipped, and the MinBot pass sends a human-review PR to Human Review and any other PR
