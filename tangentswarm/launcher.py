@@ -268,10 +268,22 @@ class Launcher:
         """The PR card on Project 4 in In Progress; the issue card Backlog -> Active."""
         if self.dry:
             return f"would put PR #{pr} in In Progress and move issue #{n} Backlog -> Active"
-        item = json.loads(self.sh('gh', 'project', 'item-add', str(board.DEFAULT.number), '--owner', board.DEFAULT.owner, '--url',
-                                  f'https://github.com/{REPO}/pull/{pr}', '--format', 'json'))['id']
+        from . import boardcache, harmless
+        try:
+            item = json.loads(self.sh('gh', 'project', 'item-add', str(board.DEFAULT.number), '--owner', board.DEFAULT.owner,
+                                      '--url', f'https://github.com/{REPO}/pull/{pr}', '--format', 'json'))['id']
+        except Exception as e:
+            # tangentswarm #315: "Content already exists in this project" means the webhook added
+            # the card first. That is success: the existing item is read and the launch goes on.
+            if not harmless.is_(e, harmless.ALREADY_ON_BOARD):
+                raise
+            snap = boardcache.snapshot(self.g['gql'], max_age=0)
+            found = [it for it, c in boardcache.open_prs(snap) if c['number'] == pr]
+            if not found:
+                raise RuntimeError(f"PR #{pr}: {harmless.ALREADY_ON_BOARD}, but no item of Project "
+                                   f"{board.DEFAULT.number} was found") from e
+            item = found[0]['id']
         self.set_status(item, board.IN_PROGRESS)
-        from . import boardcache
         snap = boardcache.snapshot(self.g['gql'], max_age=0)
         issue = [it for it, c in boardcache.open_issues(snap) if c['number'] == n]
         note = f"PR #{pr} in In Progress"
