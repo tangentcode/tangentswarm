@@ -1281,6 +1281,7 @@ class Executor:
         n = self.pr_of(a.args['node'])
         if not n:
             return self.note('reject: not a PR')
+        self.note_sendback(n, 'reject', a)
         self.draft(n)
         # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
         cs = self.comments_since_head(n, before=a.args.get('at'))
@@ -1296,6 +1297,18 @@ class Executor:
         if not ok:
             return self.wake(n, f"#{n} rejected; no worker could take it ({note})", key=f'reject:{n}')
         self.note(f"#{n}: Michal's rejection relayed ({note})")
+
+    def note_sendback(self, n, kind, a):
+        """tangentswarm #275: one 'sendback' event row for a PR the card move sent back to In
+        Progress (kind 'reject': from Human Review; 'sendback': from Ready). The card has moved
+        already, so board.move_card writes no row for it; swarm-agents report counts this row as
+        rework. Keyed by repo and PR. A duplicate delivery writes a second row: the report counts
+        a PR as reworked once, so it does no harm. An issue card and a dry run write nothing."""
+        if getattr(self, 'node_kind', None) != 'PullRequest' or self.dry:
+            return
+        from .workeragent import SENDBACK
+        eventdb.log_event(SENDBACK, source='webhook', action=kind, pr=n, repo=self.repo,
+                          detail={'at': a.args.get('at'), 'board': self.board_.number})
 
     def swarm_reason(self, n):
         """tangentswarm #157 (platform #591): the reason the swarm recorded (movewhy) when it
@@ -1316,6 +1329,7 @@ class Executor:
         n = self.pr_of(a.args['node'])
         if not n:
             return self.note('sendback: not a PR')
+        self.note_sendback(n, 'sendback', a)
         cs = [c for c in self.comments_since_head(n, before=a.args.get('at'), anyone=True)
               if not comment_relayed(self.repo, c)]
         if not cs:

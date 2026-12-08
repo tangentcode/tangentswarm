@@ -279,3 +279,40 @@ def test_log_start_writes_one_row():
     W.log_start(7, TS, 'muse', 'p6launch', now=T0)
     rows = eventdb.store().rows(f"event='{W.START}'")
     assert [(r['pr'], r['repo'], r['action'], r['source']) for r in rows] == [(7, TS, 'muse', 'p6launch')]
+
+
+# -- tangentswarm #275: a send-back from Human Review or Ready counts as rework -------------------
+
+
+def sendback(store, n, kind, at, repo=TS, error=None):
+    store.add_event('webhook', W.SENDBACK, action=kind, pr=n, repo=repo, detail={'at': iso(at)}, error=error, now=at)
+
+
+@pytest.mark.parametrize('kind', ['reject', 'sendback'])  # Human Review -> In Progress; Ready -> In Progress
+def test_a_send_back_row_counts_the_pr_as_reworked_once(kind):
+    s = eventdb.store()
+    W.log_start(7, TS, 'claude', 'p6launch', now=T0)
+    move(s, 7, board.AUTO_REVIEW, T0 + 10)
+    sendback(s, 7, kind, T0 + 20)
+    sendback(s, 7, kind, T0 + 20)  # a duplicate webhook delivery: still one reworked PR
+    W.log_start(8, TS, 'claude', 'p6launch', now=T0)  # no send-back: not reworked
+    move(s, 8, board.AUTO_REVIEW, T0 + 10)
+    lines = W.report([(TS, pr(7)), (TS, pr(8))], W.event_rows(s))
+    assert [(x['agent'], x['started'], x['reworked']) for x in lines] == [('claude', 2, 1)]
+
+
+def test_a_send_back_with_no_auto_review_move_row_still_counts():
+    """The card reached Human Review or Ready without a move_card row (a hand move): the send-back
+    alone shows the rework."""
+    s = eventdb.store()
+    W.log_start(7, TS, 'claude', 'p6launch', now=T0)
+    sendback(s, 7, 'reject', T0 + 20)
+    assert W.pr_stats(pr(7), TS, W.event_rows(s))['reworked'] is True
+
+
+def test_a_send_back_of_another_repo_is_not_this_prs():
+    s = eventdb.store()
+    W.log_start(7, TS, 'claude', 'p6launch', now=T0)
+    sendback(s, 7, 'reject', T0 + 20, repo='tangentcode/methodology')  # methodology #7
+    sendback(s, 7, 'sendback', T0 + 20, repo=None)  # no repo: platform's, not tangentswarm #7
+    assert W.pr_stats(pr(7), TS, W.event_rows(s))['reworked'] is False

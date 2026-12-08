@@ -141,6 +141,7 @@ def scoped_argv(agent, window, unique):
 # ---------------------------------------------------------------------------
 # swarm-agents report
 
+SENDBACK = 'sendback'  # tangentswarm #275: webhook do_reject/do_sendback saw a PR sent back to In Progress
 START = 'worker-start'  # one row each time a launcher sees the worker agent run in its pane
 
 
@@ -194,6 +195,9 @@ def pr_stats(pr, repo, rows):
     start = first['received']
     auto_after = [t for t in auto if t >= start]
     reworked = any(r.get('action') == board.IN_PROGRESS and r['received'] > auto[0] for r in moves) if auto else False
+    # tangentswarm #275: a send-back from Human Review or Ready (webhook do_reject, do_sendback)
+    # writes no move row: the card had moved already. Its own row counts as rework.
+    reworked = reworked or any(r.get('event') == SENDBACK and not r.get('error') for r in mine)
     return dict(agent=first.get('action') or 'unknown', merged=bool(pr.get('mergedAt')),
                 abandoned=pr.get('state') == 'CLOSED' and not pr.get('mergedAt'), reworked=reworked,
                 needs_input=sum(1 for r in moves if r.get('action') == board.NEEDS_INPUT),
@@ -249,7 +253,8 @@ def fetch_prs(repos, days, now=None, run=subprocess.run):
 def event_rows(store=None):
     from . import eventdb
     from .codexrounds import RESULT, ROUND
-    return (store or eventdb.store()).rows("stage='event' AND event IN ('move', ?, ?, ?)", (ROUND, RESULT, START))
+    return (store or eventdb.store()).rows("stage='event' AND event IN ('move', ?, ?, ?, ?)",
+                                           (ROUND, RESULT, START, SENDBACK))
 
 
 COLUMNS = (('agent', 'agent'), ('started', 'started'), ('merged', 'merged'),
