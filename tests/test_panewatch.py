@@ -440,7 +440,7 @@ class Multi:
         def incident(key, title, what, **kw):
             self.incidents.append((key, title, what, kw.get('fix')))
             got = self.results.pop(0) if self.results else f'https://github.com/o/r/issues/{len(self.incidents)}'
-            if isinstance(got, Exception):
+            if isinstance(got, BaseException):
                 raise got
             return got
         self.w = PW.PaneWatch(
@@ -560,3 +560,66 @@ def test_a_tried_incident_whose_findings_another_watcher_filed_is_dropped(worker
     assert len(m.incidents) == 1
     with PW.queue_locked() as d:
         assert d.get('tried') is None and d['queued'] == []
+
+
+class Crash(BaseException):
+    """The watcher process stops (a kill, a restart) in the middle of a call."""
+
+
+def test_a_watcher_that_stops_during_the_filing_retries_the_same_batch_and_key(worker):
+    """Codex on PR #344: the batch and its incident key are saved before the filing. A watcher
+    stopped after the issue was opened retries the same batch with the same key, so
+    alerts.incident reuses the issue, and no finding of the batch is lost."""
+    m = Multi(worker, ids=('%1',))
+    m.run(0)
+    m.w.finding('old', 'an older finding', 'w', now=0)  # queued by an earlier pass
+    m.results = [Crash()]
+    with pytest.raises(Crash):
+        m.run(60)
+    key, _, what, _ = m.incidents[0]
+    assert 'build%1' in what and 'an older finding' in what
+    m2 = Multi(worker, ids=('%1', '%2'))  # the restarted watcher; a new pane finding meanwhile
+    m2.run(120)
+    m2.run(180)
+    assert m2.incidents[0][0] == key and m2.incidents[0][2] == what  # the same key: the issue is reused
+    assert 'build%2' in m2.incidents[1][2] and 'build%1' not in m2.incidents[1][2]
+
+
+def test_a_finding_is_on_disk_before_the_action_is_marked(worker, monkeypatch):
+    """Codex on PR #344: the action's own key is marked, so it never runs again. A finding
+    kept only in memory was lost when the watcher stopped before the end of the pass."""
+    m = Multi(worker, ids=('%1',))
+    real = m.w.mark
+
+    def mark(key):
+        if key.startswith('watch-diagnose:'):
+            raise Crash()
+        real(key)
+    m.w.mark = mark
+    m.run(0)
+    with pytest.raises(Crash):
+        m.run(60)
+    assert m.incidents == []
+    with PW.queue_locked() as d:
+        assert [f['title'] for f in d['queued']] == ['menu in mn-1-feat']
+    m2 = Multi(worker, ids=())
+    m2.run(120)
+    assert len(m2.incidents) == 1 and 'build%1' in m2.incidents[0][2]
+
+
+def test_every_finding_of_an_incident_fits_in_its_body_and_the_rest_wait(worker):
+    """Codex on PR #344: a body cut at its limit dropped findings that were still marked filed.
+    An incident takes at most INCIDENT_MAX_FINDINGS, each with its key in the body."""
+    m = Multi(worker, ids=())
+    n = PW.INCIDENT_MAX_FINDINGS * 2 + 5
+    for i in range(n):
+        m.w.finding(f'k{i}', f'menu in w{i}', 'x' * 3200, fix='woke swarmbot', now=i)
+    for t in (0, 60, 120, 180):
+        m.run(t)
+    assert len(m.incidents) == 3
+    keys = []
+    for _, _, what, _ in m.incidents:
+        assert len(what) <= PW.INCIDENT_BODY_MAX
+        keys += [k for k in (f'k{i}' for i in range(n)) if f'Finding key `{k}`.' in what]
+    assert sorted(keys) == sorted(f'k{i}' for i in range(n))
+    assert all(m.w.filed(f'k{i}') for i in range(n))
