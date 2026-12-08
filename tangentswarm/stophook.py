@@ -509,7 +509,8 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
         return say(f"#{n} head {head[:7]} pushed, but its worker reported needs-input or blocked and the "
                    "report is not handled yet: no handoff", out)
     if col in board.HOLD_COLS:  # tangentswarm #404: held on purpose: handled, not a missed handoff
-        mark_seen(key)
+        # Codex on PR #418: not marked seen: a hold ends, and a later Stop at this head with the
+        # card back in In Progress must run the handoff
         outcome['state'] = 'held'
         return say(f"#{n} head {head[:7]} pushed; the card is in {col} (held): no handoff; "
                    "the worker is parked", out)

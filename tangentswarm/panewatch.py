@@ -515,8 +515,9 @@ class PaneWatch:
             res = {'done': False, 'why': 'still running'}
         log = str(res.get('log') or res.get('why') or 'nothing was due')[:300]
         if res.get('state') == 'held':  # tangentswarm #404: the card went to a hold column: handled
+            # Codex on PR #418: no handoff happened, so the key is not marked: when the card comes
+            # back to In Progress at the same head, the handoff runs then
             self.tries.pop(key, None)
-            self.mark(key)
             parked = self.park_held(p, n, tag, where, 'card held')
             return f"{tag}{where}: finished; the handoff found the card held ({log})" + \
                 ('; parking the worker' if parked else '')

@@ -120,6 +120,19 @@ def test_a_pushed_head_on_a_held_card_is_handled_with_no_handoff(wt, col):
     assert outcome == {'state': 'held'} and calls == [] and g.moves == []
 
 
+def test_a_held_head_is_handed_off_when_its_card_is_back_in_in_progress(wt):
+    """Codex on PR #418: a held head was marked seen, so a later Stop at the same head with the
+    card back in In Progress did nothing."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    line, calls = handoff(wt, G(head, col=board.DEFERRED))
+    assert '(held): no handoff' in line and calls == []
+    from tangentswarm import boardcache
+    boardcache.PATH.unlink(missing_ok=True)  # the card moved: the next board read sees In Progress
+    g = G(head)
+    line, calls = handoff(wt, g)
+    assert calls[0] == ['gh', 'pr', 'ready', '7', '-R', stophook.REPO] and g.moves == [('ITEM7', 'Auto Review')]
+
+
 def test_a_cloud_worker_on_a_held_card_is_handled(monkeypatch):
     monkeypatch.setattr(stophook, 'find_pr', lambda g, branch: (7, 'ITEM7', board.DEFERRED, None))
     from tangentswarm import agent_report

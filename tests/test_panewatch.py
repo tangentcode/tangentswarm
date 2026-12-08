@@ -193,11 +193,25 @@ def test_a_card_held_between_the_read_and_the_handoff_is_parked_not_an_incident(
     r.results = {1: {'done': True, 'state': 'held', 'log': '#7 the card is in Deferred (held): no handoff'}}
     r.run(0)
     out = r.run(60)
+    r.prs = {'feat': dict(AR, col=board.DEFERRED, draft=True)}  # the next board read shows the hold
     r.run(120)
     r.w.file_findings(180)
-    assert r.handoffs == [worker['top']] and len(r.parks) == 1
+    # one handoff; then the pane (still an idle Claude in this fake) is parked, never filed
+    assert r.handoffs == [worker['top']] and r.parks and all(p[0] == '%1' for p in r.parks)
     assert 'the handoff found the card held' in out[0] and 'parking the worker' in out[0]
     assert r.incidents == [] and r.wakes == []
+
+
+def test_a_held_handoff_runs_again_when_the_card_is_back_in_in_progress_at_the_same_head(worker):
+    """Codex on PR #418: the held answer marked the handoff of the head done, so the card back
+    in In Progress at the same head never got its handoff."""
+    r = Rig(worker, (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS, draft=True))
+    r.results = {1: {'done': True, 'state': 'held', 'log': '#7 the card is in Deferred (held): no handoff'}}
+    r.run(0)
+    r.run(60)
+    r.w.jobs.clear()  # the park ended; the card is back in In Progress at the same head
+    out = r.run(120)
+    assert r.handoffs == [worker['top'], worker['top']] and 'ran the handoff' in out[0]
 
 
 def test_the_missed_handoff_carries_the_workers_transcript(worker):
