@@ -309,17 +309,14 @@ import realtmux  # noqa: E402
 
 
 def pytest_configure(config):
+    """Kill the private tmux servers that an earlier, killed pytest left behind. This runs
+    before pytest makes its basetemp, which deletes a --basetemp dir and old pytest-N dirs."""
     realtmux.install()
+    realtmux.reap_orphans()
 
 
 def pytest_unconfigure(config):
     realtmux.kill_all()
-
-
-@pytest.fixture(scope='session', autouse=True)
-def _reap_orphan_tmux_servers(tmp_path_factory):
-    """Kill the private tmux servers that an earlier, killed pytest left behind."""
-    realtmux.reap_orphans(realtmux.pytest_root(tmp_path_factory.getbasetemp()))
 
 
 @pytest.fixture
