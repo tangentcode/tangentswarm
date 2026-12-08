@@ -283,7 +283,7 @@ class P6Launcher:
         self.made_pr = False  # draft_pr opened the PR in this run (no person had it yet)
 
     # -- tools ------------------------------------------------------------------------------
-    def gql(self, q, **v):
+    def gql(self, q, /, **v):
         if self._gql is None:
             from .advance import hr_gate
             self._gql = hr_gate()['gql']

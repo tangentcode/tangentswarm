@@ -307,7 +307,7 @@ class FakeGitHub:
         return [{'id': c['id'], 'project': {'id': b.id},
                  'fieldValueByName': {'name': c['col'], 'optionId': b.option.get(c['col'])}}]
 
-    def gql(self, q, **v):
+    def gql(self, q, /, **v):
         self.calls.append(('gql', ' '.join(q.split())[:120], v))
         m = re.search(r'repository\(owner:"([^"]+)",name:"([^"]+)"\)', q)
         repo = f'{m.group(1)}/{m.group(2)}' if m else (f"{v['owner']}/{v['name']}" if 'owner' in v else None)

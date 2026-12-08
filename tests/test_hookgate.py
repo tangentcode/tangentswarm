@@ -142,3 +142,20 @@ def test_ready_pr_is_skipped_unless_it_is_being_pulled(monkeypatch):
     assert 'Ready' in stop(A, 1000, b)
     monkeypatch.setattr(hg, 'pulled', lambda: 5)
     assert hg.check(A, now=1001, fetch=b) == 5
+
+
+def test_gql_takes_a_variable_named_q(monkeypatch):
+    """The blocked sweep passes the search string as the GraphQL variable $q; before, that clashed
+    with gql's own first parameter ("gql() got multiple values for argument 'q'") every sweep."""
+    seen = []
+    monkeypatch.setattr(hg, 'gh', lambda *a, **k: seen.append(a) or '{"data": {"search": {"nodes": []}}}')
+    from tangentswarm import blocked
+    assert hg.gql(blocked.SEARCH_Q, q='is:open label:blocked') == {'search': {'nodes': []}}
+    assert ['-F', 'q=is:open label:blocked'] == list(seen[0][-2:])
+
+
+def test_the_blocked_sweep_runs_with_the_real_hookgate_gql(monkeypatch):
+    from tangentswarm import blocked
+    monkeypatch.setattr(hg, 'gh', lambda *a, **k: '{"data": {"search": {"nodes": []}}}')
+    assert blocked.sweep(gql=hg.gql, sh=lambda *a, **k: '', repos=['tangentcode/tangentswarm'],
+                         wake=lambda *a, **k: None) == []
