@@ -1335,7 +1335,9 @@ class Cascade(Advance):
 
     def place(self):
         """tangentswarm #211: one pass of the Staging place (stagingplace.Place) in place of the
-        promote and the fill. A failure here never stops the cascade."""
+        promote and the fill. A failure here never stops the cascade, but a rate limit or a busy
+        lock does (tangentswarm #443): run_locked keeps the rerun flag and queues the rerun (after
+        the reset), so the promote attempt is not dropped as "skipped"."""
         from . import stagingplace
         from .promoted import read_columns
         self.out("place: reading the board")
@@ -1343,6 +1345,9 @@ class Cascade(Advance):
         try:
             stagingplace.Place(self.g, self.f, dry_run=self.dry, out=self.out).run(cols, board.active_fast_track())
         except Exception as e:
+            if isinstance(e, gatelock.Busy) or rate_limited(e):
+                self.out(f"place: stopped: {type(e).__name__}: {str(e)[:200]}; the cascade runs again")
+                raise
             self.out(f"place: skipped: {type(e).__name__}: {str(e)[:200]}")
         return cols
 
@@ -1465,8 +1470,13 @@ def run_locked(body, flag=None, lock=None, out=print, if_flagged=False, max_pass
                     except BaseException as e:  # timeout, SIGTERM, error: keep the rerun; the with releases the lock
                         flag_rerun(flag, by='kept after ' + type(e).__name__)
                         if rate_limited(e):  # no busy retry: one rerun after the reset
-                            out(f"stopped: GraphQL rate limit; it resets at {gqlmeter.when(getattr(e, 'reset', None))}; "
-                                f"lock released, rerun flag kept; {schedule(e.reset)}")
+                            reset = getattr(e, 'reset', None)
+                            # tangentswarm #443: also queued for after the reset, so a drained
+                            # cascade is not retried by the drain's short backoff, and a rerun
+                            # that systemd-run could not schedule is not lost
+                            out(f"stopped: GraphQL rate limit; it resets at {gqlmeter.when(reset)}; "
+                                f"lock released, rerun flag kept; {schedule(reset)}; "
+                                f"{requeue_after(['--cascade', '--if-flagged'], reset)}")
                             return EXIT_RATELIMIT
                         out(f"stopped: {type(e).__name__}: {str(e)[:200]}; lock released, rerun flag kept")
                         if isinstance(e, CascadeTimeout):

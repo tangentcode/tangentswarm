@@ -27,6 +27,11 @@ Contract (hr-gate and pending-promote implement the same one inline):
                leaves it in the queue until then, and its age counts from then
                (tangentswarm #411: a rate-limited `swarm-advance --minbot` queues itself
                again for after the reset).
+               tangentswarm #443: a drained run that ends EXIT_BUSY (75, EX_TEMPFAIL: the
+               lock was busy or a GitHub rate limit hit) or that fails to run (a timeout, an
+               OSError) is not dropped. The drain queues it again with backoff
+               (RETRY_BASE s, doubled each try, at most RETRY_MAX s), up to RETRY_TRIES
+               tries. A run that queued itself again keeps its own request.
 
   waiting      to wait for the lock, use swarm-lock --wait SECONDS (flock). Never a
                `until ! pgrep -f pending-promote` loop: -f matches the loop's own command
@@ -46,6 +51,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -56,6 +62,9 @@ QUEUE_DIR = Path(os.environ.get('SWARM_GATE_QUEUE', str(Path.home() / '.cache' /
 QUEUE_TOOLS = ('hr-gate', 'pending-promote', 'swarm-advance')
 QUEUE_MAX_AGE = int(os.environ.get('SWARM_GATE_QUEUE_MAX_AGE', '1800'))
 HELD_ENV = 'SWARM_SERIAL_HELD'
+RETRY_BASE = int(os.environ.get('SWARM_GATE_RETRY_BASE', '30'))  # s before the first retry (#443)
+RETRY_MAX = int(os.environ.get('SWARM_GATE_RETRY_MAX', '900'))  # s: the longest backoff
+RETRY_TRIES = int(os.environ.get('SWARM_GATE_RETRY_TRIES', '8'))  # retries before the drain gives up
 OLD_HELD_ENV = 'HR_GATE_LOCK_HELD'
 
 
@@ -155,22 +164,33 @@ def queue_key(argv):
     return hashlib.sha1('\0'.join(argv).encode()).hexdigest()[:16]
 
 
-def enqueue(argv, by='', qdir=None, now=None, after=None):
+def enqueue(argv, by='', qdir=None, now=None, after=None, tries=0):
     """Queue argv to run under the lock. One file per distinct argv; returns its path.
-    after: run it no earlier than this epoch time (None: at the next drain). A request for
-    the same argv that is already queued is kept as it is."""
+    after: run it no earlier than this epoch time (None: at the next drain). tries: how many
+    times the drain already ran it and queued it again (#443). A request for the same argv
+    that is already queued is kept as it is."""
     qdir = qdir or QUEUE_DIR
     if os.path.basename(argv[0]) not in QUEUE_TOOLS:
         raise ValueError(f"only {', '.join(QUEUE_TOOLS)} may be queued, not {argv[0]}")
     qdir.mkdir(parents=True, exist_ok=True)
     path = qdir / f"{queue_key(argv)}.json"
     if not path.exists():
-        tmp = path.with_suffix('.tmp')
         req = dict(argv=list(argv), at=time.time() if now is None else now, by=by)
         if after is not None:
             req['after'] = float(after)
-        tmp.write_text(json.dumps(req))
-        os.replace(tmp, path)
+        if tries:
+            req['tries'] = int(tries)
+        # one temp file per writer, and a no-clobber publication (Codex on PR #444): link()
+        # fails when the request exists, so a request queued by another caller between our
+        # look and our publication is kept, never overwritten
+        tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(req))
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
     return path
 
 
@@ -198,11 +218,14 @@ def queued(qdir=None, now=None):
     return sorted(out, key=lambda pr: pr[1].get('at', 0))
 
 
-def drain(run, say, qdir=None, now=None, max_age=None):
+def drain(run, say, qdir=None, now=None, max_age=None, clock=None):
     """Run every queued request that is due (the caller holds the lock). The file is removed
     before the run, so a request queued again during the run waits for the next drain.
     Returns [(argv, rc)]. A request older than max_age, or not for QUEUE_TOOLS, is dropped.
-    A request with a not-before time stays queued until then; its age counts from then."""
+    A request with a not-before time stays queued until then; its age counts from then.
+    clock: the time after a run (default: time.time, or now when now is given); a retry's
+    backoff counts from the end of the failed run (Codex on PR #444)."""
+    clock = clock or (time.time if now is None else (lambda: now))
     now = time.time() if now is None else now
     max_age = QUEUE_MAX_AGE if max_age is None else max_age
     done = []
@@ -219,10 +242,40 @@ def drain(run, say, qdir=None, now=None, max_age=None):
         if age > max_age:
             say(f"queue: dropped {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'})")
             continue
-        rc = run(argv)
+        try:
+            rc = run(argv)
+        except (subprocess.TimeoutExpired, OSError) as e:  # #443: a failed run is not a drop
+            rc = None
+            say(f"queue: {' '.join(argv)} did not finish: {type(e).__name__}: {str(e)[:160]}")
         say(f"queue: ran {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'}): rc={rc}")
+        if rc is None or rc == EXIT_BUSY:
+            say('queue: ' + requeue(argv, req, max(now, clock()), qdir))
         done.append((argv, rc))
     return done
+
+
+def backoff(tries):
+    """Seconds to wait before retry number tries (1, 2, ...): RETRY_BASE, doubled each try,
+    at most RETRY_MAX."""
+    return min(RETRY_MAX, RETRY_BASE * 2 ** max(0, tries - 1))
+
+
+def requeue(argv, req, now, qdir=None):
+    """tangentswarm #443: queue a drained request again after a tempfail (the lock was busy, a
+    rate limit hit, the run failed), with backoff, instead of dropping it. A run that queued
+    itself again (#411: due after the rate-limit reset) keeps its own request. Returns a note."""
+    tries = int(req.get('tries') or 0) + 1
+    if tries > RETRY_TRIES:
+        return f"gave up on {' '.join(argv)} after {RETRY_TRIES} retries"
+    path = (qdir or QUEUE_DIR) / f"{queue_key(argv)}.json"
+    if path.exists():
+        return f"{' '.join(argv)} queued itself again"
+    after = now + backoff(tries)
+    try:
+        enqueue(argv, by=req.get('by') or '', qdir=qdir, now=req.get('at', now), after=after, tries=tries)
+    except (OSError, ValueError) as e:
+        return f"{' '.join(argv)} NOT queued again ({e})"
+    return f"{' '.join(argv)} queued again (retry {tries} of {RETRY_TRIES}, in {int(after - now)}s)"
 
 
 def run_held(argv, timeout=1800):
