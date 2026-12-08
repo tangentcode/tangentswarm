@@ -467,7 +467,7 @@ def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident
     except Exception as e:
         res = f"failed: {type(e).__name__}: {str(e)[:160]}"
     res = str(res)
-    if res == 'capped' or res.startswith('failed'):  # no ticket: the next run tries again
+    if res == 'capped' or res.startswith(('failed', 'limited')):  # no ticket: the next run tries again
         return False, f"the merge-main relay failed ({why}) and no incident was opened ({res}); the next run tries again"
     state.mark(key)  # the incident is the escalation ('dup': it is open already): no new ticket per retry
     return True, f"the merge-main relay failed ({why}): opened an incident ({res})"
