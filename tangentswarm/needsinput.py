@@ -7,6 +7,10 @@ The question itself goes through agent_report (tangentswarm #53): report_status 
 worker tool needs_input posts it on the ticket, moves the card and closes the Claude, and a
 pane that asks is routed there by the pane watcher.
 """
+import contextlib
+import fcntl
+import json
+import os
 import time
 
 REPO = 'tangentcode/platform'
@@ -45,12 +49,11 @@ def new_cards(st, numbers, ping, titles=None, first_run_quiet=True, now=time.tim
 # swarm did not post) and the card is still in Needs Input, swarmbot gets one alert for
 # Michal. The once-keys are marked only after the POST or alert went through.
 
-ROUTE_KEY = 'needs_input_route'
 ESCALATE_AFTER = 15 * 60  # s; config: [needs_input] escalate_after
 TEXT_WAIT = 120           # s to wait for the question comment after the card is seen
 OLD_QUESTION = 15 * 60    # s: a question this much older than the card's entry is an older stint's
 
-_C = '{nodes{author{login} body createdAt}}'
+_C = '{nodes{id author{login} body createdAt}}'
 QUESTION_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){'
               'issueOrPullRequest(number:$n){__typename ... on PullRequest{title comments(last:40)' + _C
               + ' closingIssuesReferences(first:5){nodes{number comments(last:40)' + _C + '}}}'
@@ -108,41 +111,93 @@ def read_question(gql, repo, n):
     answered = any((c.get('createdAt') or '') > at and not ours(c.get('body')) and not worker_status(c.get('body'))
                    for c in cs)
     text = (q.get('body') or '').replace(QUESTION_MARK, '').strip()
-    return {'at': _epoch(at), 'text': text, 'issues': [i.get('number') for i in issues if i.get('number')],
+    return {'id': q.get('id') or '', 'at': _epoch(at), 'text': text, 'issues': [i.get('number') for i in issues if i.get('number')],
             'answered': answered, 'kind': node.get('__typename') or ''}
 
 
-def route(st, cards, repo, read, post=None, escalate=None, now=time.time, first_run_quiet=True, owner_of=None):
+clock = time.time  # tests replace this
+GONE_KEEP = 7 * 24 * 3600  # s a card that left Needs Input keeps its last question id
+
+
+def route_path():
+    """The routing state file, beside the watcher state (read at call time: tests move STATE)."""
+    from pathlib import Path
+    from . import alerts
+    return Path(alerts.STATE).parent / 'needs-input-route.json'
+
+
+@contextlib.contextmanager
+def _route_state(path):
+    """The routing state {repo#n: entry}, read and written under one lock (Codex on PR #345:
+    two watchers must agree on each card's entry; the shared watch.json keeps only the
+    once-keys of the last writer's copy). Written atomically on the way out."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                d = json.loads(path.read_text())
+            except (OSError, ValueError):
+                d = None
+            box = {'data': d}
+            try:
+                yield box
+            finally:
+                if box['data'] is not None:
+                    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+                    tmp.write_text(json.dumps(box['data'], indent=1, sort_keys=True))
+                    os.replace(tmp, path)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_quiet=True, owner_of=None,
+          path=None):
     """One pass over repo's Needs Input cards ({n: title}). read(n): read_question for card n.
     post(payload, bot): the owner bot POST (False when it failed). escalate(text, key=, pr=,
-    st=): the alert for Michal (alerts.alert). Returns the lines to log."""
+    st=): the alert for Michal (alerts.alert). st: the watcher state (once-keys). The whole
+    pass holds the routing state lock. Returns the lines to log."""
     from . import alerts
     post = post or alerts.bot_post
     owner_of = owner_of or owner
-    t = now()
-    first = ROUTE_KEY not in st.data
-    now_in = {f"{repo}#{n}" for n in cards}
-    # a card that left Needs Input is dropped: it starts again if it comes back
-    track = {k: v for k, v in (st.data.get(ROUTE_KEY) or {}).items() if k in now_in or not k.startswith(repo + '#')}
-    for n in cards:
-        track.setdefault(f"{repo}#{n}", {'since': t, 'quiet': bool(first and first_run_quiet)})
-    st.data[ROUTE_KEY] = track
-    st.save()
+    now = now or clock
     out = []
-    for n in sorted(cards):
-        k = f"{repo}#{n}"
-        e = track[k]
-        if e.get('quiet') or e.get('escalated'):
-            continue
-        try:
-            if not e.get('woken'):
-                out += _wake(st, e, repo, n, cards[n], read, post, owner_of, t)
-            elif t - e['woken'] >= escalate_after():
-                out += _escalate(st, e, repo, n, read, escalate or alerts.alert, owner_of, t)
-        except Exception as ex:  # one card never stops the rest; it is tried again next pass
-            out.append(f"{k}: needs-input routing failed: {type(ex).__name__}: {str(ex)[:160]}")
-        st.save()
+    with _route_state(path or route_path()) as box:
+        t = now()
+        first = box['data'] is None
+        track = box['data'] = dict(box['data'] or {})
+        now_in = {f"{repo}#{n}" for n in cards}
+        for k, e in list(track.items()):
+            if not k.startswith(repo + '#'):
+                continue
+            if k not in now_in and not e.get('gone'):
+                # it left Needs Input: keep only its last question, so a quick return waits for a new one
+                track[k] = {'gone': t, 'last_qid': e.get('qid') or e.get('prev_qid')}
+            elif e.get('gone') and k not in now_in and t - e['gone'] > GONE_KEEP:
+                del track[k]
+        for n in cards:
+            k = f"{repo}#{n}"
+            e = track.get(k)
+            if e is None or e.get('gone'):
+                track[k] = {'since': t, 'quiet': bool(first and first_run_quiet),
+                            'prev_qid': (e or {}).get('last_qid')}
+        for n in sorted(cards):
+            k = f"{repo}#{n}"
+            e = track[k]
+            if e.get('quiet') or e.get('escalated'):
+                continue
+            try:
+                if not e.get('woken'):
+                    out += _wake(st, e, repo, n, cards[n], read, post, owner_of, t)
+                elif t - e['woken'] >= escalate_after():
+                    out += _escalate(st, e, repo, n, read, escalate or alerts.alert, owner_of, t)
+            except Exception as ex:  # one card never stops the rest; it is tried again next pass
+                out.append(f"{k}: needs-input routing failed: {type(ex).__name__}: {str(ex)[:160]}")
     return out
+
+
+def _qid(q):
+    return str(q.get('id') or int(q['at']))
 
 
 def _url(repo, n):
@@ -152,12 +207,12 @@ def _url(repo, n):
 def _wake(st, e, repo, n, title, read, post, owner_of, t):
     from . import alerts
     q = read(n)
-    if q and q['at'] and q['at'] < e['since'] - OLD_QUESTION:
-        q = None  # the question of an earlier Needs Input stint
+    if q and ((q['at'] and q['at'] < e['since'] - OLD_QUESTION) or _qid(q) == e.get('prev_qid')):
+        q = None  # the question of an earlier Needs Input stint (Codex on PR #345): wait for the new one
     if q is None and t - e['since'] < TEXT_WAIT:
         return []  # the card moves before the question is posted: wait for it
     bot = owner_of(repo)
-    qid = f"{int(q['at'])}" if q else f"since-{int(e['since'])}"
+    qid = _qid(q) if q else f"since-{int(e['since'])}"
     if bot is None:
         e.update(woken=e['since'], qid=qid, owner=None)
         return [f"{repo}#{n} is in Needs Input: {repo} has no owner bot; Michal gets it after "

@@ -22,7 +22,7 @@ class World:
         self.bots = {P: BOT}
 
     def ask(self, n, text='Blue or red?', ago=5, repo=P, answered=False):
-        self.q[(repo, n)] = {'at': self.t - ago, 'text': text, 'issues': [40], 'answered': answered, 'kind': 'PullRequest'}
+        self.q[(repo, n)] = {'id': f'C{len(self.q)}-{text}', 'at': self.t - ago, 'text': text, 'issues': [40], 'answered': answered, 'kind': 'PullRequest'}
 
     def post(self, payload, bot):
         self.posts.append((payload, bot['name']))
@@ -69,6 +69,61 @@ def test_two_watchers_with_their_own_state_copy_wake_once(w):  # class 2: the on
     w.run({7: ''}, st=a)
     w.run({7: ''}, st=b)
     assert len(w.posts) == 1
+
+
+def test_two_watchers_that_first_see_the_card_a_second_apart_wake_once(w):  # class 2, Codex on PR #345
+    a, b = alerts.state(), alerts.state()
+    w.run({}, st=a)
+    w.run({7: ''}, st=a)                         # the daemon sees it at 1000
+    w.t += 1
+    w.run({7: ''}, st=b)                         # swarm-watch --once at 1001, with its own state copy
+    w.t += NI.TEXT_WAIT                          # no question comment: both fall back
+    w.run({7: ''}, st=a)
+    w.run({7: ''}, st=b)
+    assert len(w.posts) == 1
+
+
+def test_the_routing_state_is_read_and_written_under_one_lock(w, monkeypatch):  # class 2
+    import threading
+    w.run({})
+    w.ask(7)
+    inside, release, order = threading.Event(), threading.Event(), []
+
+    def slow_post(payload, bot):
+        order.append('a-post')
+        inside.set()
+        release.wait(5)
+        return True
+    other = threading.Thread(target=lambda: NI.route(alerts.state(), {7: ''}, P, lambda n: w.q.get((P, n)),
+                                                     post=slow_post, escalate=w.alert, now=lambda: w.t,
+                                                     owner_of=lambda r: BOT))
+    other.start()
+    assert inside.wait(5)
+    second = threading.Thread(target=lambda: order.append('b-done') or w.run({7: ''}))
+    second.start()
+    second.join(0.3)
+    assert second.is_alive()                     # b waits for a's pass to end
+    release.set()
+    other.join(5)
+    second.join(5)
+    assert w.posts == []                         # b found a's wake: no second POST
+
+
+def test_a_quick_return_waits_for_the_new_question_not_the_old_one(w):  # class 5, Codex on PR #345
+    w.run({})
+    w.ask(7, 'first?')
+    w.run({7: ''})
+    w.run({})                                    # answered: the card left
+    w.t += 20
+    w.run({7: ''})                               # back 20 s later; 'first?' is still the newest comment
+    assert [p[0]['question'] for p in w.posts] == ['first?']
+    w.t += 10
+    w.ask(7, 'second?')
+    w.run({7: ''})
+    assert [p[0]['question'] for p in w.posts] == ['first?', 'second?']
+    w.t += NI.ESCALATE_AFTER
+    w.run({7: ''})
+    assert 'second?' in w.alerts[0][0]
 
 
 def test_a_failed_post_is_not_recorded_and_is_tried_again(w):  # class 3
@@ -158,7 +213,8 @@ def test_the_same_number_in_two_repos_does_not_collide(w):  # class 4
     w.run({7: ''}, repo=OTHER, st=st)
     assert sorted(name for _, name in w.posts) == ['MinBot', 'OtherBot']
     w.run({}, st=st)                             # the platform card leaves; the other one stays tracked
-    assert f'{OTHER}#7' in st.data[NI.ROUTE_KEY] and f'{P}#7' not in st.data[NI.ROUTE_KEY]
+    track = __import__('json').loads(NI.route_path().read_text())
+    assert track[f'{OTHER}#7'].get('woken') and track[f'{P}#7'].get('gone')
 
 
 def test_a_repo_with_no_owner_bot_escalates_to_michal_after_15_minutes(w):
@@ -207,6 +263,16 @@ def test_read_question_finds_the_newest_question_and_an_answer_after_it():
     pr['comments']['nodes'] = [_c('no question here', '2026-12-02T00:00:00Z')]
     pr['closingIssuesReferences']['nodes'] = []
     assert NI.read_question(gql, P, 7) is None
+
+
+def test_a_card_gone_for_a_week_is_forgotten(w):
+    w.run({})
+    w.ask(7)
+    w.run({7: ''})
+    w.run({})
+    w.t += NI.GONE_KEEP + 1
+    w.run({})
+    assert f'{P}#7' not in __import__('json').loads(NI.route_path().read_text())
 
 
 def test_the_watchdog_pass_routes_the_platform_cards(monkeypatch):
