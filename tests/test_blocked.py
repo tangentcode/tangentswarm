@@ -704,3 +704,71 @@ def test_a_failed_move_after_the_lift_is_kept_and_the_next_sweep_moves_it(monkey
     B.sweep(gql=h.gql, sh=h.sh, repos=[TS])
     assert m.calls == [(TS, 431, 'issue', board.BACKLOG, board.PARKED)]
     assert not list(B.wake_dir().glob('*.json'))
+
+
+# -- Codex on PR #436: the native blockers are part of the hold at every lift step ----------------
+
+def _delete_fails_once(h):
+    real, left = h.sh, [1]
+
+    def sh(argv):
+        if argv[3:4] == ['DELETE'] and left[0]:
+            left[0] -= 1
+            h.calls.append(argv)
+            raise RuntimeError('502')
+        return real(argv)
+    return sh
+
+
+# finding 1: a retry whose lift comment is already posted still rechecks the native blockers
+def test_a_native_blocker_added_on_a_retry_after_the_lift_comment_holds_it():
+    h = Hub().add(TS, 203, state='MERGED').add(TS, 9).add(PTW, 748, labels=['blocked'], comments=[held()])
+    w = Waker()
+    assert B.check(PTW, 748, gql=h.gql, sh=_delete_fails_once(h), wake=w)['state'] == 'error'
+    assert sum(B.LIFT_MARK in b for b in h.bodies(PTW, 748)) == 1
+    h.before[(TS, 203)] = lambda: h.block((PTW, 748), (TS, 9))  # while the comment blocker is read
+    r = B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=w)
+    assert r['state'] == 'held' and h.items[(PTW, 748)]['labels'] == ['blocked'] and w.calls == []
+
+
+# neighbor: a native blocker added just after the label removal puts the label back
+def test_a_native_blocker_added_right_after_the_removal_puts_the_label_back():
+    h = Hub().add(TS, 203, state='CLOSED').add(TS, 9).add(TS, 431, kind='Issue', labels=['blocked'])
+    h.block((TS, 431), (TS, 203))
+    real = h.sh
+
+    def sh(argv):
+        out = real(argv)
+        if argv[3:4] == ['DELETE']:
+            h.block((TS, 431), (TS, 9))
+        return out
+    w = Waker()
+    r = B.check(TS, 431, gql=h.gql, sh=sh, wake=w)
+    assert r['state'] == 'held' and h.items[(TS, 431)]['labels'] == ['blocked'] and w.calls == []
+    assert not list(B.wake_dir().glob('*.json'))
+
+
+# finding 2: a native-only hold posts its lift comment once, however many retries
+@pytest.mark.parametrize('fails', [1, 3])
+def test_a_native_only_lift_comment_is_posted_once_across_retries(fails):
+    h = Hub().add(TS, 203, state='CLOSED').add(TS, 431, kind='Issue', labels=['blocked'])
+    h.block((TS, 431), (TS, 203))
+    w = Waker()
+    for _ in range(fails):
+        assert B.check(TS, 431, gql=h.gql, sh=_delete_fails_once(h), wake=w)['state'] == 'error'
+    assert B.check(TS, 431, gql=h.gql, sh=h.sh, wake=w)['state'] == 'lifted'
+    assert sum(B.LIFT_MARK in b for b in h.bodies(TS, 431)) == 1 and len(w.calls) == 1
+
+
+# neighbor: a later native-only hold by another blocker gets its own lift comment and wake
+def test_a_later_native_hold_by_another_blocker_gets_its_own_lift():
+    h = Hub().add(TS, 203, state='CLOSED').add(TS, 9).add(TS, 431, kind='Issue', labels=['blocked'])
+    h.block((TS, 431), (TS, 203))
+    w = Waker()
+    assert B.check(TS, 431, gql=h.gql, sh=h.sh, wake=w)['state'] == 'lifted'
+    h.block((TS, 431), (TS, 9))
+    h.items[(TS, 431)]['labels'].append('blocked')
+    assert B.check(TS, 431, gql=h.gql, sh=h.sh, wake=w)['state'] == 'held'
+    h.items[(TS, 9)]['state'] = 'CLOSED'
+    assert B.check(TS, 431, gql=h.gql, sh=h.sh, wake=w)['state'] == 'lifted'
+    assert sum(B.LIFT_MARK in b for b in h.bodies(TS, 431)) == 2 and len({c[3] for c in w.calls}) == 2

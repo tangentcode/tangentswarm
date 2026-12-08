@@ -109,7 +109,7 @@ def hold_body(blockers, reason):
 
 def lift_body(blockers, states):
     said = ', '.join(f"{ref(b)} is {states[b].lower()}" for b in blockers)
-    return (f"{LIFT_MARK}\nHold lifted: {said}. The `{LABEL}` label is removed, and the card goes back into "
+    return (f"{LIFT_MARK}{_tag_mark(_tag(blockers))}\nHold lifted: {said}. The `{LABEL}` label is removed, and the card goes back into "
             "the normal flow: an issue in Parked goes to Backlog and an issue in Backlog stays there for the "
             "pull; a PR in Parked goes to In Progress; a PR in a merge column gets the board owner bot's "
             "final check and merge.")
@@ -289,19 +289,23 @@ def _check(repo, n, gql, sh, wake, dry):
     changed = f"{what}: the hold changed during the check; the next pass checks it again"
     # Codex on PR #302: a person or bot may post a new hold (an open blocker) while the blockers
     # are read. Each step below reads the item again and goes on only for the same hold.
+    # tangentswarm #431 (Codex on PR #436): the hold is the comment blockers and the native
+    # blockers. Each step checks both on a fresh read: a native blocker added at any time
+    # before the label removal holds it, also on a retry whose lift comment is already posted.
+    def stale(now):
+        return _current(now) != (hold_id, said) or _native_open(sh, repo, n, now)
+
+    tag = _tag(blockers)
     now = read_item(gql, repo, n)
-    if _current(now) != (hold_id, said):
+    if stale(now):
         return _res('held', changed)
-    if not hold_state(_comments(now))[2]:
-        # tangentswarm #431: a native blocker added during the check holds it (a fresh read)
-        if _native_open(sh, repo, n, now):
-            return _res('held', changed)
+    if not _lifted(now, at, tag):
         sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/comments', '-f',
             f'body={lift_body(blockers, states)}'])
         now = read_item(gql, repo, n)
-        if _current(now) != (hold_id, said):
+        if stale(now):
             return _res('held', changed)
-    key = f"blocked-lift:{repo}#{int(n)}:{_tag(blockers)}:{hold_id}"
+    key = f"blocked-lift:{repo}#{int(n)}:{tag}:{hold_id}"
     # Codex on PR #302: the wake is kept on disk before the label goes, so a failure after the
     # removal cannot lose it (the label-free item is not found by the next search)
     keep_wake(repo, int(n), blockers, item.get('headRefOid'), key)
@@ -313,7 +317,7 @@ def _check(repo, n, gql, sh, wake, dry):
                 return _res('error', f"{what}: the label removal failed ({type(e).__name__}: {str(e)[:120]}); "
                                      "the next pass tries again")
     now = read_item(gql, repo, n)
-    if _current(now) != (hold_id, said):  # a new hold came in just before the removal: put it back
+    if stale(now):  # a new hold came in just before the removal: put it back
         drop_wake(key)
         if not is_blocked(_names(now)):
             sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/labels', '-f', f'labels[]={LABEL}'])
@@ -323,6 +327,19 @@ def _check(repo, n, gql, sh, wake, dry):
     note = send_wake(key, wake, gql)
     _log('lift', repo, n, [f"{', '.join(ref(b) for b in blockers)} closed", note])
     return _res('lifted', f"{what}: hold lifted ({', '.join(ref(b) for b in blockers)} closed); {note}")
+
+
+def _tag_mark(tag):
+    return f"<!-- swarm-blocked-lift-tag:{tag} -->"
+
+
+def _lifted(item, at, tag):
+    """True when the lift comment of this hold is already posted. A hold with a comment: a
+    lift comment after it (hold_state). A native-only hold (no hold comment): a lift comment
+    marked with the tag of the same blocker set (Codex on PR #436: else each retry posts one)."""
+    if at is not None:
+        return hold_state(_comments(item))[2]
+    return any(_tag_mark(tag) in (c.get('body') or '') for c in _comments(item))
 
 
 def _hold_id(at):
