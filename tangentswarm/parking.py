@@ -666,7 +666,10 @@ def _exit(ops, pane, pid, repo, pr, why, path, lock=None, keep=None, menu=False)
 
 def _send_exit(ops, pane, pid, menu):
     """Type /exit, or (menu) answer Claude's /exit menu with 'Exit and stop tasks'. The menu is
-    read again right before the key (tangentswarm #366). Returns a note ('' when sent)."""
+    read again right before each key (tangentswarm #366). Returns a note: '' when sent; a note
+    that starts with 'menu not answered' only when no key was sent. Once a key was sent, the
+    caller judges the outcome by the Claude process alone (Codex on PR #393: the digit may
+    already have ended Claude, or the menu may close while Claude shuts down)."""
     if not menu:
         try:
             ops.tell(pane, '/exit')
@@ -680,8 +683,8 @@ def _send_exit(ops, pane, pid, menu):
         ops.sleep(1)
         if ops.alive(pid):
             key, why = _menu_key(ops, pane, pid, only='Enter')
-            if why:  # Codex on PR #393: real work may have started since the digit
-                return f"menu not answered: {why}"
+            if why:  # Codex on PR #393: no Enter now, but the digit was sent: judge by the process
+                return f"(no confirming Enter: {why})"
     return ''
 
 

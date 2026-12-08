@@ -11,6 +11,8 @@ three options of Claude Code's menu), with the escapes and layout of the other C
 No network, no real tmux."""
 from pathlib import Path
 
+import pytest
+
 from tangentswarm import agent_report as R
 from tangentswarm import agents, agents_view, exitmenu, livestate, parking, sanity, slots
 from tangentswarm import tmux_status as ts
@@ -187,9 +189,45 @@ def test_real_work_started_after_the_digit_stops_the_confirming_enter(tmp_path):
     after the screen and the process table are read again."""
     ops = CursorOps(cwd=worktree(tmp_path), work_after_digit=True)
     ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
-    assert not ok and 'menu not answered' in note and 'python' in note
+    assert not ok and 'no confirming Enter' in note and 'python' in note and 'still runs' in note
     assert ops.keys == ['1'] and not ops.gone               # no Enter: the test keeps running
     assert [r['event'] for r in parking.read_rows()] == ['park', 'live'] and parking.active() == {}
+
+
+class ShutdownOps(MenuOps):
+    """The digit picks the exit option: the menu closes at once, and Claude ends a few checks
+    later (gone_after: how many alive() reads still see it)."""
+
+    def __init__(self, gone_after, **kw):
+        super().__init__(screen=ON_STAY, **kw)
+        self.gone_after, self.closing = gone_after, False
+
+    def tmux(self, *args):
+        if args[0] == 'send-keys' and not self.gone and args[3:] == ('1',):
+            self.keys.append('1')
+            self.screen, self.closing = '', True            # the menu is gone; Claude shuts down
+            return ''
+        return super().tmux(*args)
+
+    def alive(self, pid):
+        if self.closing and not self.gone:
+            self.gone_after -= 1
+            self.gone = self.gone_after < 0
+        return not self.gone
+
+
+@pytest.mark.parametrize('gone_after', [0, 1, 3])
+def test_a_digit_that_ends_claude_is_judged_by_the_process_not_the_menu(tmp_path, gone_after):
+    """Codex on PR #393 (class 3): after the digit, the menu can be gone before Claude ends
+    (gone_after 1, 3) or Claude can end before the next read (0). No Enter follows, and the
+    park stands once Claude ended: the session stays findable for swarm-resume."""
+    wt = worktree(tmp_path)
+    ops = ShutdownOps(gone_after, cwd=wt)
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert ok, note
+    assert ops.keys == ['1']
+    assert [r['event'] for r in parking.read_rows()] == ['park'] and parking.find(pane='%55')['session'] == SID
+    assert ops.ran == [parking.hint_command(SID)]
 
 
 def test_park_never_answers_the_menu_over_real_work(tmp_path):
