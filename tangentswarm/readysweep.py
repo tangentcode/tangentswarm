@@ -290,46 +290,58 @@ class Backfill:
         return self.results
 
     def one(self, p):
-        """(outcome, why) for one Ready card p with no staged record. The card and the PR are
-        read again right before each step; a card that left Ready or a head that moved is left
-        alone. A record is written only after the check that backs it, and a move is logged
-        only after it went through."""
+        """(outcome, why) for one Ready card p with no staged record. The card is read again
+        after the staging-branch check (a GitHub call) and right before the record or the move
+        (Codex on PR #440): the column, the head and the review route all come from that read,
+        so a push or a new `human-review` label during the check is never recorded. A card that
+        left Ready, a head that moved or a record written meanwhile is left alone. A record is
+        written only after the check that backs it, and a move is logged only after it went
+        through."""
         from . import boards, readymerge
         repo, n = p['repo'], int(p['number'])
-        col, c = self.card(p)
-        if col != board.READY or not c:
-            return 'skipped', f"it is in {col or 'no column'} now, not in Ready"
-        head = c.get('head') or ''
-        if head != p.get('head') or len(head) != 40:
-            return 'skipped', f"its head moved since the board read ({(p.get('head') or '?')[:8]} -> {head[:8]})"
-        if readymerge.staged(repo, n):
-            return 'skipped', 'it has a staged record now'
+        why = self.changed(p, *self.card(p))
+        if why:
+            return 'skipped', why
+        head = p['head']
         inside = self.staged_in(repo, head)
         if inside is None:
             return 'skipped', f"cannot tell if {head[:8]} is in the staging branch: the next run tries again"
+        col, c = self.card(p)  # the fresh read the action uses
+        why = self.changed(p, col, c)
+        if why:
+            return 'skipped', why + ' (after the staging-branch check)'
         route = boards.review_route(self.gql, c, repo)  # reads the PR again when the card is cut
         if inside:
-            if self.dry:
-                return 'dry', f"would record {head[:8]} as staged (route {route})"
             if route == board.READY or readymerge.approved_head(repo, n) == head:
+                if self.dry:
+                    return 'dry', f"would record {head[:8]} as staged (route {route})"
                 readymerge.note_staged(repo, n, head, route)
                 return 'staged', f"{head[:8]} is in the staging branch: the sweep can merge it"
+            if self.dry:
+                return 'dry', f"would move it to Human Review: Michal did not approve {head[:8]}"
             # a human-review PR needs Michal's own move from Human Review to Ready at this head
-            col, c = self.card(p)
-            if col != board.READY or (c or {}).get('head') != head:
-                return 'skipped', 'it left Ready or its head moved before the move'
             self.move(c, board.HUMAN_REVIEW)
             readymerge.note_staged(repo, n, head, board.HUMAN_REVIEW)
             return 'to-human-review', (f"{head[:8]} is in the staging branch, but Michal did not approve it at "
-                                    "that head: it goes to Human Review for his move to Ready")
+                                       "that head: it goes to Human Review for his move to Ready")
         if self.dry:
             return 'dry', f"would move it to Auto Review: {head[:8]} is not in the staging branch"
-        col, c = self.card(p)
-        if col != board.READY or (c or {}).get('head') != head:
-            return 'skipped', 'it left Ready or its head moved before the move'
         self.move(c, board.AUTO_REVIEW)
         return 'sent-back', (f"{head[:8]} is not in the staging branch: it goes back to Auto Review; the "
                              "MinBot pass queues it for the Staging place (one PR at a time)")
+
+    @staticmethod
+    def changed(p, col, c):
+        """Why the fresh read (col, c) of card p no longer matches the board read, or None."""
+        from . import readymerge
+        if col != board.READY or not c:
+            return f"it is in {col or 'no column'} now, not in Ready"
+        head = c.get('head') or ''
+        if head != p.get('head') or len(head) != 40:
+            return f"its head moved since the board read ({(p.get('head') or '?')[:8]} -> {head[:8]})"
+        if readymerge.staged(p['repo'], int(p['number'])):
+            return 'it has a staged record now'
+        return None
 
 
 def backfill(board_number, **kw):

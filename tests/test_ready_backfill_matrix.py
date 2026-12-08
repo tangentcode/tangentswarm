@@ -31,7 +31,7 @@ class Fake:
                                                                item=f"I{c['number']}")
                       for c in cards}
         self.work, self.unknown, self.fail_move = set(work), set(unknown), fail_move
-        self.moves, self.reads, self.on_read = [], [], None
+        self.moves, self.reads, self.on_read, self.on_compare = [], [], None, None
 
     def ready(self):
         return [dict(c) for c in self.cards.values() if c['col'] == board.READY]
@@ -44,6 +44,9 @@ class Fake:
         return c['col'], dict(c)
 
     def staged_in(self, repo, head):
+        if self.on_compare:
+            self.on_compare(self.cards[(repo, next(n for r, n in self.cards if r == repo and
+                                                  self.cards[(r, n)]['head'] == head))])
         if head in self.unknown:
             return None
         return head in self.work
@@ -161,6 +164,46 @@ def test_a_staged_record_written_after_the_board_read_is_left_alone():
     with um.patch.object(R, 'staged', staged):
         res, _ = f.run()
     assert outcomes(res) == [(7, 'skipped')] and R.staged(PTW, 7)['at'] == 1.0
+
+
+# Codex on PR #440: the state can change during the staging-branch check (a GitHub call).
+# Every action (the record, the Human Review move, the Auto Review move) uses a card read
+# after it. One row per change and per action it could hit.
+DURING_COMPARE = [
+    # (id, card, in work, change of the card during the compare, outcome, staged route, column after)
+    ('push-before-record', card(7, H1), True, dict(head=H2), 'skipped', None, board.READY),
+    ('push-before-hr-move', card(7, H1, hr=True), True, dict(head=H2), 'skipped', None, board.READY),
+    ('push-before-ar-move', card(7, H1), False, dict(head=H2), 'skipped', None, board.READY),
+    ('label-added-before-record', card(7, H1), True, dict(labels=[board.HUMAN_REVIEW_LABEL]),
+     'to-human-review', board.HUMAN_REVIEW, board.HUMAN_REVIEW),
+    ('label-removed-before-hr-move', card(7, H1, hr=True), True, dict(labels=[]), 'staged', board.READY,
+     board.READY),
+    ('left-ready-before-record', card(7, H1), True, dict(col=board.IN_PROGRESS), 'skipped', None,
+     board.IN_PROGRESS),
+    ('left-ready-before-ar-move', card(7, H1), False, dict(col=board.IN_PROGRESS), 'skipped', None,
+     board.IN_PROGRESS),
+]
+
+
+@pytest.mark.parametrize('cid, c, inside, change, outcome, route, after', DURING_COMPARE,
+                         ids=[r[0] for r in DURING_COMPARE])
+def test_a_change_during_the_staging_check_is_seen_before_the_action(cid, c, inside, change, outcome, route,
+                                                                      after):
+    f = Fake([c], work=[H1] if inside else [])
+    f.on_compare = lambda card_: card_.update(change)
+    res, _ = f.run()
+    assert outcomes(res) == [(7, outcome)], res
+    assert R.staged(PTW, 7).get('to') == route
+    if route:
+        assert R.staged_head(PTW, 7) == H1
+    assert f.cards[(PTW, 7)]['col'] == after
+
+
+def test_a_staged_record_written_during_the_staging_check_is_left_alone():
+    f = Fake([card(7, H1)], work=[H1])
+    f.on_compare = lambda card_: R.note_staged(PTW, 7, H1, board.READY, now=1.0)
+    res, _ = f.run()
+    assert outcomes(res) == [(7, 'skipped')] and R.staged(PTW, 7)['at'] == 1.0 and f.moves == []
 
 
 # -- class 3: the outcome, not the attempt ----------------------------------------------------
