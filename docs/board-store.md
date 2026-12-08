@@ -64,7 +64,8 @@ swarm-board-store status                 # the last check of each board
 board (closed ones too) and is the start state; after it, only events change the store. The
 seed writes a field only when the store holds it with a stamp older than the start of the
 read, so a change that another `update` or `check` folded while the read ran is kept. A card
-that GitHub does not have at all becomes a tombstone. The check never copies GitHub's places
+that GitHub does not have at all becomes a tombstone, unless an event put it on the board at
+or after the start of the read (an event that makes a card stamps when it joined the board). The check never copies GitHub's places
 into the store: a difference stays until someone reseeds, so the record of each check is honest.
 
 A card that changed within `SKEW` seconds (default 10, `$SWARM_BOARD_STORE_SKEW`) of the

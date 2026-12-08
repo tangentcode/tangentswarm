@@ -208,8 +208,10 @@ def _older(mine, t0):
     return mine is None or mine < t0
 
 
-def _ensure(db, item, bnum, ev, content=None, kind=None):
-    """The card row of item; a new card has no place yet. It adopts the kept content state."""
+def _ensure(db, item, bnum, ev, content=None, kind=None, at=None):
+    """The card row of item; a new card has no place yet. It adopts the kept content state.
+    Codex on PR #349: a card made by an event stamped at is on the board from at (gone_at),
+    so a seed whose read started before at does not take it off the board."""
     r = db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()
     if r:
         if (content and content != r['content']) or (kind and kind != r['kind']):
@@ -218,8 +220,8 @@ def _ensure(db, item, bnum, ev, content=None, kind=None):
             _adopt(db, item)
             r = db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()
         return dict(r), False
-    db.execute('INSERT INTO cards(item, board, content, kind, event) VALUES(?, ?, ?, ?, ?)',
-               (item, bnum, content, kind, ev))
+    db.execute('INSERT INTO cards(item, board, content, kind, event, gone, gone_at) VALUES(?, ?, ?, ?, ?, 0, ?)',
+               (item, bnum, content, kind, ev, at))
     _adopt(db, item)
     return dict(db.execute('SELECT * FROM cards WHERE item=?', (item,)).fetchone()), True
 
@@ -272,11 +274,13 @@ def _fold_item(db, row, by_id):
         return False  # reordered: no place changes
     # Codex on PR #349: a removal of a card the store does not have yet is kept as a tombstone
     # (gone, with its stamp), so an older create or edit delivered later cannot bring it back.
-    card, _ = _ensure(db, item, b.number, row['id'], content, kind)
+    card, _ = _ensure(db, item, b.number, row['id'], content, kind, at)
     if action in ('deleted', 'archived'):
         return _set(db, card, 'gone', 1, at)
-    if action == 'restored':
-        return _set(db, card, 'gone', 0, at)
+    if action in ('created', 'converted', 'restored'):  # on the board from at (an older removal stays)
+        _set(db, card, 'gone', 0, at)
+        if action == 'restored':
+            return True
     if action != 'edited':
         return True
     ch = (p.get('changes') or {}).get('field_value') or {}
@@ -331,7 +335,7 @@ def _fold_swarm_move(db, row, numbers=()):
     if card is None:
         if bnum not in numbers:
             return False
-        card, _ = _ensure(db, item, bnum, row['id'])
+        card, _ = _ensure(db, item, bnum, row['id'], at=row['received'])
     if bnum and bnum != card['board']:
         return False
     card = dict(card)

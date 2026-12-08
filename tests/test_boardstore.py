@@ -403,3 +403,37 @@ def test_an_hr_gate_move_of_an_unknown_card_is_left_to_its_webhook(ev, st):
     ev.add_event('hr-gate', 'move', action=board.DONE, detail={'item': 'X', 'col': board.DONE}, now=T)
     boardstore.update(st, ev)
     assert st.card('X') is None
+
+
+def test_cards_made_while_the_seed_read_runs_stay_on_the_board(ev, tmp_path):
+    """Codex on PR #349: another updater folds new cards during the seed read. The read does
+    not have them, but they came after its start: they are not tombstoned. Neighbors: a card
+    made by a created event, by a Status edit alone, and by a board.move_card row. A card the
+    store had before the read and GitHub does not have is still tombstoned."""
+    path = str(tmp_path / 'store.sqlite')
+    a, b = boardstore.Store(path), boardstore.Store(path)
+    item(ev, 'BEFORE', 'edited', T - 100, to=board.READY)
+    boardstore.update(a, ev)
+    read = gh_board(board4(('I1', board.BACKLOG, 1)))
+
+    def gql(q, c=None):
+        item(ev, 'NEW1', 'created', T + 5)
+        item(ev, 'NEW1', 'edited', T + 6, to=board.READY)
+        item(ev, 'NEW2', 'edited', T + 7, to=board.TRIAGE)
+        ev.add_event('board', 'move', action=board.ACTIVE, detail={'item': 'NEW3', 'col': board.ACTIVE, 'board': 4},
+                     now=T + 8)
+        boardstore.update(b, ev)
+        return read(q, c)
+    boardstore.seed(a, ev, gql, B4, now=lambda: T)
+    for i, place in (('NEW1', board.READY), ('NEW2', board.TRIAGE), ('NEW3', board.ACTIVE)):
+        c = a.card(i)
+        assert (c['gone'], c['place']) == (0, place), i
+    assert a.card('BEFORE')['gone'] == 1
+    assert boardstore.update(a, ev) == 0
+
+
+def test_a_create_older_than_a_removal_does_not_bring_the_card_back(ev, st):
+    item(ev, 'I1', 'deleted', T + 20)
+    item(ev, 'I1', 'created', T + 5)
+    boardstore.update(st, ev)
+    assert st.card('I1')['gone'] == 1
