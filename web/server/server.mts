@@ -49,6 +49,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { createPushHub } from './ws.mts';
+import { boardKey, createBoardStore } from './board-store.mts';
 import { loadConfig, PYTHON } from './config.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
@@ -721,31 +722,29 @@ const BOARD_Q = `query($org:String!,$n:Int!,$c:String){
     ...on PullRequest{number title url state isDraft repository{nameWithOwner} labels(first:10){nodes{name}}}
     ...on DraftIssue{title}}}}}}}`;
 
-// Keyed by owner/number: two owners can both have a project 6 (Codex P2 on PR #387).
-const boardKey = (owner, number) => `${String(owner || '').toLowerCase()}/${number}`;
-const boardCache = new Map();    // owner/number -> {at, board, error}
-const boardInflight = new Map(); // owner/number -> Promise
 let gqlPausedUntil = 0;
 const getBoardList = makeCache(BOARDS_SCRIPT, 60000);
+// One entry per owner/number (board-store.mts): two owners can both have a project 6.
+const boards = createBoardStore({
+  fetchBoard: (b) => fetchBoard(b),
+  ttlMs: BOARDS_TTL_MS,
+  save: saveBoardsCache,
+  log: (m) => console.error(m),
+});
+const boardCache = boards.cache;
+const boardEntry = boards.entry;
 
 (function loadBoardsCache() {
   try {
-    const d = JSON.parse(fs.readFileSync(BOARDS_CACHE, 'utf8'));
-    for (const b of d.boards || []) {
-      const owner = b && (b.owner || (b.board && b.board.owner));
-      if (b && Number.isInteger(b.number) && b.board && owner) boardCache.set(boardKey(owner, b.number), { at: b.at, board: b.board, error: '' });
-    }
+    boards.load(JSON.parse(fs.readFileSync(BOARDS_CACHE, 'utf8')));
   } catch { /* no cache yet */ }
 }());
 
-function saveBoardsCache() {
-  const boards = [...boardCache.entries()]
-    .filter(([, v]) => v.board)
-    .map(([, v]) => ({ number: v.board.number, owner: v.board.owner, at: v.at, board: v.board }));
+function saveBoardsCache(list) {
   try {
     fs.mkdirSync(path.dirname(BOARDS_CACHE), { recursive: true });
     const tmp = `${BOARDS_CACHE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ boards }));
+    fs.writeFileSync(tmp, JSON.stringify({ boards: list }));
     fs.renameSync(tmp, BOARDS_CACHE);   // atomic: a reader sees the old or the new file
   } catch (e) {
     console.error(`boards cache write: ${e.message}`);
@@ -829,25 +828,6 @@ async function fetchBoard(b) {
   }
   console.log(`board ${b.number}: ${cards.length} items, GraphQL cost ${cost}`);
   return { number: b.number, owner: b.owner, repos: b.repos, title, url, options, cards, cost };
-}
-
-function boardEntry(b) {
-  const key = boardKey(b.owner, b.number);
-  const hit = boardCache.get(key);
-  const fresh = hit && hit.board && Date.now() - hit.at < BOARDS_TTL_MS;
-  if (!fresh && !boardInflight.has(key)) {
-    const pr = fetchBoard(b)
-      .then((board) => { boardCache.set(key, { at: Date.now(), board, error: '' }); saveBoardsCache(); })
-      .catch((e) => {
-        const old = boardCache.get(key) || {};
-        boardCache.set(key, { ...old, error: e.message });
-        console.error(`board ${key}: ${e.message}`);
-      })
-      .finally(() => boardInflight.delete(key));
-    boardInflight.set(key, pr);
-  }
-  // first read ever: wait for it; afterwards serve the cache and refresh in the background
-  return hit && hit.board ? Promise.resolve() : boardInflight.get(key) || Promise.resolve();
 }
 
 let p4Memo = null;   // {mtimeMs, size, value}: the snapshot is parsed again only when it changes
