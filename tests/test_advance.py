@@ -8,6 +8,8 @@ from pathlib import Path
 from tangentswarm import advance as A
 from tangentswarm import board, flow, promoted
 
+pytestmark = pytest.mark.usefixtures('staging_floor')  # tangentswarm #321: Staging target 2, conftest.py
+
 H = 'a' * 40
 
 
@@ -426,11 +428,15 @@ def test_staging_empty_and_nothing_clean_pulls_nothing(monkeypatch, tmp_path):
 
 
 def test_staging_at_the_floor_pulls_nothing(monkeypatch, tmp_path):
+    from tangentswarm import slots
+    rt = A.READY_TARGET  # tangentswarm #321: Ready exactly at the configured target
     cols = {board.STAGING: [pr(n, board.STAGING) for n in range(1, A.FLOOR + 1)],
-            board.READY: [pr(n, board.READY) for n in range(10, 16)]}
+            board.READY: [pr(n, board.READY) for n in range(10, 10 + rt)]}
     out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate())
     assert pulled == [] and out == [f'fill: Staging {A.FLOOR}, target {A.FLOOR}: no pull needed',
-                                    'signal: no Backlog issue without a PR (new=0/3 rework=0/3 ready=6/6 backlog_without_pr=0 claudes=0/10 launching=0 unstarted=0): no START_CLAUDE']
+                                    f'signal: no Backlog issue without a PR (new=0/{slots.NEW_SLOTS} '
+                                    f'rework=0/{slots.REWORK_SLOTS} ready={rt}/{rt} backlog_without_pr=0 '
+                                    f'claudes=0/{slots.MAX_CLAUDES} launching=0 unstarted=0): no START_CLAUDE']
 
 
 @pytest.mark.parametrize('staging, want', [(0, [10, 11]), (1, [10]), (2, [])])
@@ -653,25 +659,35 @@ def test_a_fix_record_of_a_pr_that_left_ready_is_dropped(monkeypatch, tmp_path):
 
 
 def test_empty_ready_stops_the_fill_and_starts_coders_on_active_issues(monkeypatch, tmp_path):
+    from tangentswarm import slots
+    # tangentswarm #321: Ready is short, so NEW_SLOTS_SHORT Claudes start; one issue more waits
+    k = min(slots.NEW_SLOTS_SHORT, slots.MAX_CLAUDES)
+    issues = list(range(40, 40 + slots.NEW_SLOTS_SHORT + 1))
     cols = {board.STAGING: [pr(1, board.STAGING)], board.HUMAN_REVIEW: []}
-    g = CascadeGate(issues=[(n, board.BACKLOG) for n in (40, 41, 42, 43, 44)])
+    g = CascadeGate(issues=[(n, board.BACKLOG) for n in issues])
     out, pulled = cascade(monkeypatch, tmp_path, cols, g)
+    picked = issues[:k]
     assert pulled == [] and out == ['fill: Staging 1, Ready 0: Ready is empty',
                                     'STALLED: Human Review 0, Staging 1, Ready empty: new work must reach Ready',
-                                    'START_CLAUDE n=4 issues=#40,#41,#42,#43 new=0/4 rework=0/3 ready=0/6 '
-                                    'backlog_without_pr=5 claudes=0/10 launching=0 unstarted=0 keys=#40=(ft:no,due:none,n:40);'
-                                    '#41=(ft:no,due:none,n:41);#42=(ft:no,due:none,n:42);#43=(ft:no,due:none,n:43)',
-                                    'launch: would queue #40 (issue 40)', 'launch: would queue #41 (issue 41)',
-                                    'launch: would queue #42 (issue 42)', 'launch: would queue #43 (issue 43)']
+                                    f"START_CLAUDE n={k} issues={','.join(f'#{n}' for n in picked)} "
+                                    f"new=0/{slots.NEW_SLOTS_SHORT} rework=0/{slots.REWORK_SLOTS} "
+                                    f"ready=0/{A.READY_TARGET} backlog_without_pr={len(issues)} "
+                                    f"claudes=0/{slots.MAX_CLAUDES} launching=0 unstarted=0 keys="
+                                    + ';'.join(f'#{n}=(ft:no,due:none,n:{n})' for n in picked),
+                                    *[f'launch: would queue #{n} (issue {n})' for n in picked]]
 
 
 def test_start_claude_also_when_ready_is_full(monkeypatch, tmp_path):
     """(c) Not only when Ready is short: Ready is the buffer, new work never stops."""
-    cols = {board.READY: [pr(n, board.READY) for n in range(10, 17)]}
+    from tangentswarm import slots
+    rt = A.READY_TARGET  # tangentswarm #321: one PR over the configured target
+    monkeypatch.setattr(slots, 'NEW_SLOTS', 3)  # Ready full: room for both issues, set here (Codex on #338)
+    cols = {board.READY: [pr(n, board.READY) for n in range(10, 11 + rt)]}
     monkeypatch.setattr(A, 'FLOOR', 0)
     out, _ = cascade(monkeypatch, tmp_path, cols, CascadeGate(issues=[(50, board.BACKLOG), (51, board.BACKLOG)]))
-    assert out[-3] == ('START_CLAUDE n=2 issues=#50,#51 new=0/3 rework=0/3 ready=7/6 backlog_without_pr=2 '
-                       'claudes=0/10 launching=0 unstarted=0 keys=#50=(ft:no,due:none,n:50);#51=(ft:no,due:none,n:51)')
+    assert out[-3] == (f'START_CLAUDE n=2 issues=#50,#51 new=0/{slots.NEW_SLOTS} rework=0/{slots.REWORK_SLOTS} '
+                       f'ready={rt + 1}/{rt} backlog_without_pr=2 claudes=0/{slots.MAX_CLAUDES} launching=0 '
+                       'unstarted=0 keys=#50=(ft:no,due:none,n:50);#51=(ft:no,due:none,n:51)')
     assert out[-2:] == ['launch: would queue #50 (issue 50)', 'launch: would queue #51 (issue 51)']
 
 
@@ -868,10 +884,15 @@ def lag_pass(monkeypatch, tmp_path, age, logs='ptw=/log/ptw-deploy.log'):
     return out
 
 
+def mmss(s):
+    """The age text of the lag lines, for a configured REDEPLOY_LATE (#321)."""
+    return f"{s // 60}m{s % 60:02d}s"
+
+
 def test_a_lagging_pull_gets_one_check_and_no_warning_before_ten_minutes(monkeypatch, tmp_path):
     out = lag_pass(monkeypatch, tmp_path, A.REDEPLOY_LATE - 1)
-    assert out[0] == ('waiting: #480 5f6e09a4 not served yet by ptw.example (oooooooo); pulled 9m59s ago; '
-                      'no wait: a .deploy-sha change queues the next cascade')
+    assert out[0] == (f'waiting: #480 5f6e09a4 not served yet by ptw.example (oooooooo); pulled '
+                      f'{mmss(A.REDEPLOY_LATE - 1)} ago; no wait: a .deploy-sha change queues the next cascade')
 
 
 def test_a_ptw_lag_over_ten_minutes_warns_and_names_the_deploy_log(monkeypatch, tmp_path):
@@ -879,7 +900,7 @@ def test_a_ptw_lag_over_ten_minutes_warns_and_names_the_deploy_log(monkeypatch, 
     10 min, and point at the ptw deploy log (its path comes from the wrapper's environment)."""
     out = lag_pass(monkeypatch, tmp_path, A.REDEPLOY_LATE + 60)
     assert out[0] == ('REDEPLOY_LATE: #480 5f6e09a4 (work wwwwwwww) is not served by ptw.example (oooooooo) '
-                      '11m00s after the work merge; see /log/ptw-deploy.log')
+                      f'{mmss(A.REDEPLOY_LATE + 60)} after the work merge; see /log/ptw-deploy.log')
     assert lag_pass(monkeypatch, tmp_path, A.REDEPLOY_LATE + 60, logs='')[0].endswith('after the work merge')
 
 
@@ -982,7 +1003,9 @@ def test_a_live_signal_queues_the_launches_and_respects_the_claude_cap(monkeypat
     g = CascadeGate(issues=[(n, board.BACKLOG) for n in (40, 41, 42, 43)])
     out = []
     c = A.Cascade(g=g, dry_run=False, out=out.append)
-    monkeypatch.setattr(slots, 'live_claudes', lambda: 8)  # 2 under the cap of 10
+    cap = slots.MAX_CLAUDES  # tangentswarm #321: counts are in terms of the configured cap
+    monkeypatch.setattr(slots, 'NEW_SLOTS_SHORT', 4)  # Ready is short: 4 new-work slots, set here
+    monkeypatch.setattr(slots, 'live_claudes', lambda: cap - 2)  # 2 under the cap
     c.signal({})
     reqs = sorted(json.loads(p.read_text())['issue'] for p in spool.SPOOL.glob('*.req.json'))
     assert reqs == [40, 41]
@@ -991,7 +1014,7 @@ def test_a_live_signal_queues_the_launches_and_respects_the_claude_cap(monkeypat
     out.clear()
     c.signal({})  # the 2 launch requests in the spool are 2 Claudes about to start
     assert not any(l.startswith('START_CLAUDE') for l in out) and 'launching=2' in out[-1], out
-    monkeypatch.setattr(slots, 'live_claudes', lambda: 6)
+    monkeypatch.setattr(slots, 'live_claudes', lambda: cap - 4)
     out.clear()
     c.signal({})  # room again: the picker skips the issues being launched
     assert any(l.startswith('START_CLAUDE n=2 issues=#42,#43') for l in out), out
@@ -1004,10 +1027,10 @@ def test_a_live_signal_queues_the_launches_and_respects_the_claude_cap(monkeypat
     c.signal({})  # the worker memory holds starts: no launch, read live
     assert any('no capacity: worker memory holds starts' in l for l in out), out
     monkeypatch.setattr(slots, 'worker_memory', lambda: None)
-    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)
+    monkeypatch.setattr(slots, 'live_claudes', lambda: cap)
     out.clear()
     c.signal({})
-    assert any('no capacity: 10 Claudes run or start (cap 10)' in l for l in out), out
+    assert any(f'no capacity: {cap} Claudes run or start (cap {cap})' in l for l in out), out
 
 
 def test_no_minbot_pass_while_the_pr_has_an_open_question_for_michal():

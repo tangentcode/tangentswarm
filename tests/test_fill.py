@@ -7,7 +7,7 @@ from tangentswarm import board, fill, flow, promoted as P, webhook as W
 from test_advance import CascadeGate, cascade, pr
 from test_refill import TEMPLATE_BODY, G, Scratch, make, pull, ready_card
 
-pytestmark = pytest.mark.usefixtures('codex_reads')  # tangentswarm #154: conftest.py
+pytestmark = pytest.mark.usefixtures('codex_reads', 'staging_floor')  # tangentswarm #154, #321: conftest.py
 
 HR, ST, RD, IP = board.HUMAN_REVIEW, board.STAGING, board.READY, board.IN_PROGRESS
 
@@ -83,7 +83,8 @@ def test_an_empty_human_review_queues_nothing_by_itself():
     p.g, p.last_hr, p.cascade_at, p.last_main = {}, 1, 0.0, None
     assert not P.needs_promotion(cols(0, 0))
     assert p.cascade_due(cols(0, 2, 0), False, now=10 ** 6) is None
-    assert p.cascade_due(cols(0, 0, 1), False, now=10 ** 6) == 'Staging 0/2 and Ready has a PR to pull'
+    assert p.cascade_due(cols(0, 0, 1), False, now=10 ** 6) == \
+        f'Staging 0/{fill.STAGING_TARGET} and Ready has a PR to pull'  # #321: the configured target
     p.cascade_at = 10 ** 6
     assert p.cascade_due(cols(0, 0, 1), False, now=10 ** 6 + 1) is None  # not again before CASCADE_EMPTY_HR
     p.last_main = 'm'

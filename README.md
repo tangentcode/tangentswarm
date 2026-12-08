@@ -261,6 +261,30 @@ Working on feature X
 - PyYAML, `mcp` (>=2.3), PyJWT, uvicorn (installed by pip)
 - For the optional `[cloud]` extra, Playwright (plus `playwright install chromium`) and websockets
 
+## Tests
+
+Run the suite with `~/.venvs/swarm-tmux/bin/python -m pytest`. Tests use no network: they use the
+fakes in `tests/`.
+
+**No test may hardcode a configuration value** (Michal, 2026-12-07, tangentswarm #321). The
+Project 6 worker cap, the Claude caps, the memory floors, the slot counts, the Staging target and
+the timeouts are config (`SWARM_*` settings, read at import). A test reads the configured value
+(for example `p6cap.LIVE_TARGET - 2` for "two free slots"), or sets it with
+`monkeypatch.setattr(...)` and asserts on what it set. A config change on the host must never
+break an unrelated test.
+
+`tests/conftest.py` drops every `SWARM_*` and `TANGENTSWARM_*` setting of the caller before any
+import (#360). `TANGENTSWARM_TEST_KNOBS` sets chosen knobs to other values for one run:
+
+```bash
+TANGENTSWARM_TEST_KNOBS='SWARM_P6_LIVE_TARGET=10,SWARM_MAX_CLAUDES=13' ~/.venvs/swarm-tmux/bin/python -m pytest
+```
+
+The deploy's test run (`tangentswarm.deploy`) always sets `TANGENTSWARM_TEST_KNOBS` to
+`deploy.TEST_KNOBS`: values that are neither the defaults nor the live ones
+(`SWARM_DEPLOY_TEST_KNOBS` overrides the list). A local run keeps the defaults, so both sides
+run, and a test that assumes a default fails at review time, not at the next deploy.
+
 ## Package layout
 
 ```

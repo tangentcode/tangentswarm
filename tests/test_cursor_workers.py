@@ -133,7 +133,8 @@ def issue(n, labels=(), ft=False):
     return dict(number=n, title=f'issue {n}', labels=list(labels), ft=ft)
 
 
-def test_only_fast_track_issues_without_a_local_label_go_to_the_cloud():
+def test_only_fast_track_issues_without_a_local_label_go_to_the_cloud(monkeypatch):
+    monkeypatch.setattr(CW, 'MAX_AGENTS', 2)  # tangentswarm #321: room for both picks, set here
     st = slots.load()
     picks = CW.cloud_picks([issue(1), issue(2, ['fast-track']), issue(3, ['fast-track', 'needs-staging']),
                             issue(4, ft=True), issue(5, ['fast-track', 'PTW-video'])], st, ok=True, flying=[])
@@ -163,13 +164,14 @@ def test_the_cascade_starts_a_fast_track_issue_in_the_cloud_when_tcode_is_full(m
     from tangentswarm import advance as A
     g = CascadeGate(issues=[(40, board.BACKLOG, {'labels': ['fast-track']}), (41, board.BACKLOG)])
     out = []
-    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)  # tcode is full
+    monkeypatch.setattr(slots, 'live_claudes', lambda: slots.MAX_CLAUDES)  # tcode is full (#321: the configured cap)
+    monkeypatch.setattr(slots, 'NEW_SLOTS_SHORT', 4)  # #321: a free new-work slot, so the cap is what holds
     monkeypatch.setattr(CW, 'enabled', lambda: True)
     A.Cascade(g=g, dry_run=False, out=out.append).signal({})
     reqs = [json.loads(p.read_text()) for p in spool.SPOOL.glob('*.req.json')]
     assert [(r['op'], r['issue'], r.get('cloud')) for r in reqs] == [('launch', 40, True)]
     assert any(l.startswith('START_CURSOR n=1 issues=#40') for l in out), out
-    assert slots.claude_load() == 10  # a cloud launch is not a Claude on tcode
+    assert slots.claude_load() == slots.MAX_CLAUDES  # a cloud launch is not a Claude on tcode
     out.clear()
     A.Cascade(g=g, dry_run=False, out=out.append).signal({})  # its launch is in flight: not twice
     assert len(list(spool.SPOOL.glob('*.req.json'))) == 1
@@ -184,7 +186,7 @@ def test_the_cloud_pick_looks_past_issues_that_need_a_local_worker(monkeypatch):
     g = CascadeGate(issues=local + [(50, board.BACKLOG, {'labels': ['fast-track']}),
                                     (51, board.BACKLOG, {'labels': ['fast-track']})])
     out = []
-    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)
+    monkeypatch.setattr(slots, 'live_claudes', lambda: slots.MAX_CLAUDES)  # tcode is full
     monkeypatch.setattr(slots, 'start_plan', lambda *a: (1, 4))  # one free new-work slot
     monkeypatch.setattr(CW, 'enabled', lambda: True)
     A.Cascade(g=g, dry_run=False, out=out.append).signal({})
@@ -197,10 +199,11 @@ def test_without_a_key_a_full_tcode_still_holds_the_launch(monkeypatch):
     from tangentswarm import advance as A
     g = CascadeGate(issues=[(40, board.BACKLOG, {'labels': ['fast-track']})])
     out = []
-    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)
+    cap = slots.MAX_CLAUDES  # tangentswarm #321: the configured cap
+    monkeypatch.setattr(slots, 'live_claudes', lambda: cap)
     A.Cascade(g=g, dry_run=False, out=out.append).signal({})
     assert not list(spool.SPOOL.glob('*.req.json'))
-    assert any('no capacity: 10 Claudes run or start' in l for l in out), out
+    assert any(f'no capacity: {cap} Claudes run or start' in l for l in out), out
 
 
 def test_a_cloud_start_retry_needs_no_tcode_capacity():
@@ -243,7 +246,10 @@ def test_a_cloud_launch_skips_the_tcode_capacity_and_starts_a_cursor_agent(tmp_p
     assert 'NEEDS-INPUT' in text and 'report_status' not in text and 'test-slot' not in text
 
 
-def test_start_launches_the_agent_on_the_pr_branch_and_records_it(tmp_path):
+def test_start_launches_the_agent_on_the_pr_branch_and_records_it(tmp_path, monkeypatch):
+    # tangentswarm #321: no SWARM_CURSOR_MODEL here (the conftest pin of #360 is gone); the model
+    # label tests below set CW.MODEL themselves
+    monkeypatch.setattr(CW, 'MODEL', None)
     brief = tmp_path / 'b.txt'
     brief.write_text('Task #412: x\n')
     slots.unstarted_add(601, branch='fix-it', cloud=True)
