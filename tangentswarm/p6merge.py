@@ -384,7 +384,9 @@ class P6Merge:
         card that a person moved out of In Progress or Auto Review (Needs Input, Parked,
         Canceled, ...), a new head, a failed `gh pr ready` or a failed card move stops the hold
         with no park and no exception (not_held), so the live worker can call handoff again.
-        The card is read fresh before the first step and again right before the move. Only the
+        The card is read fresh before the first step and again right before the move; the merge
+        blockers are read again right before the move and right before the park request, and
+        Codex findings or red CI that came meanwhile stop it too. Only the
         Codex ask may fail and the hold go on: the ready_for_review event asks too, and
         codexrounds retries an ask with no answer."""
         from . import eventdb
@@ -407,7 +409,7 @@ class P6Merge:
                       else f"no Codex ask for {self.head[:8]}: {res.get('why')}")
         except Exception as e:
             self.note(f"Codex ask failed: {type(e).__name__}: {str(e)[:160]}")
-        why_not = self.hold_blocker(b)  # read again right before the move
+        why_not = self.hold_blocker(b, review=True)  # read again right before the move
         if why_not:
             return self.not_held(why, why_not)
         card = self._card_now
@@ -420,6 +422,9 @@ class P6Merge:
                 return self.not_held(why, f"card move failed: {type(e).__name__}: {str(e)[:160]}")
         else:
             self.note(f"PR #{self.n} card is already in {board.AUTO_REVIEW}")
+        why_not = self.review_blocker()  # and right before the park request
+        if why_not:
+            return self.not_held(why, why_not + ' (the card was moved; a move back to In Progress wakes you)')
         try:  # the card move parks it too (swarm-webhook 'park'); a second request finds it parked
             self.note((self._park or self.request_park)(pr))
         except Exception as e:
@@ -430,9 +435,19 @@ class P6Merge:
         return {'merged': False, 'ready': True, 'pr': self.n, 'repo': self.repo, 'head': self.head,
                 'notes': self.notes, 'why': f"it waits for review ({text}): " + '; '.join(self.notes)}
 
-    def hold_blocker(self, b):
+    def review_blocker(self):
+        """Why the hold must stop now, from a fresh read of the merge blockers (verify(): the
+        same read and UNKNOWN retries as the run), or None. Codex on PR #272: Codex findings or
+        red CI that came while the hold ran are not a wait, so the worker must not be parked."""
+        pr, why = self.verify()
+        if why and not only_waits(pr, self.head, why):
+            return 'it no longer only waits for review: ' + '; '.join(why)
+        return None
+
+    def hold_blocker(self, b, review=False):
         """Why the hold must stop now, from a fresh read of the PR and its card (board.pr_card),
-        or None. Sets self._card_now."""
+        and with review also of its merge blockers (review_blocker), or None. Sets
+        self._card_now."""
         try:
             card = board.pr_card(self.gql, self.repo, self.n, b)
         except Exception as e:
@@ -448,7 +463,7 @@ class P6Merge:
             return 'the PR has no card on its board'
         if card['col'] not in self.HOLD_COLS:
             return f"its card is in {card['col']}, not {' or '.join(self.HOLD_COLS)}: left as it is"
-        return None
+        return self.review_blocker() if review else None
 
     def not_held(self, why, stop):
         """The hold stopped before the park: no exception, no park; the worker is told why and

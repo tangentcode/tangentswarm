@@ -913,3 +913,36 @@ def test_the_park_request_is_the_spool_op_park(monkeypatch):
     assert 'queued the park' in note and parking.intent(TS, 90) == 'park'
     assert sent == [('park', dict(mode='park', repo=TS, pr=90, branch='p6-x',
                                   why='its done report waits for review (tangentswarm #270)'))]
+
+
+# Codex on PR #272 (9382e758): a review result that comes while the hold runs is read again
+
+WAIT = full(draft=True, comments=[])
+
+
+@pytest.mark.parametrize('late', [
+    full(comments=[summary(anyf=True, unres=True)]),           # Codex findings came during the ask
+    full(comments=[], checks=[check(conclusion='FAILURE')]),  # red CI came during the ask
+])
+def test_findings_that_come_during_the_codex_ask_stop_the_move_and_the_park(late):
+    w = World([WAIT, late])  # the run's read, then the ask's read and every later read
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and 'no longer only waits' in r['why'] and len(asked) == 1
+    assert parked == [] and w.posts == [] and not any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)
+
+
+def test_findings_that_come_after_the_move_stop_the_park():
+    late = full(comments=[summary(anyf=True, unres=True)])
+    w = World([WAIT, WAIT, WAIT, late])  # run, ask, before the move: waits; before the park: findings
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and 'no longer only waits' in r['why'] and parked == [] and w.posts == []
+    assert any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)  # moved; a move back wakes the worker
+
+
+def test_a_review_that_still_only_waits_keeps_the_hold():
+    w = World([WAIT, full(comments=[summary(status='running', anyf=None, unres=None)])])  # Codex now runs
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is True and len(parked) == 1 and w.posts == []
