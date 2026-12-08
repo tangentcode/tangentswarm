@@ -92,9 +92,16 @@ def test_a_refile_into_another_repo_goes_to_needs_input():
     assert v['kind'] == 'needs_input' and 'tangentcode/tangentswarm#247' in v['why']
 
 
-def test_a_closed_issue_with_no_refile_goes_to_needs_input():
-    v = judge(pr(closes=[iss(765, state='CLOSED')]))
-    assert v['kind'] == 'needs_input' and 'no refiled issue' in v['why']
+def test_a_closed_issue_with_no_refile_is_reopened():
+    """tangentswarm #407 changed this rule: platform #789 closes #765, closed by hand while the
+    PR was open. It was Needs Input (#264); now #765 is reopened and goes to Active."""
+    v = judge(pr(n=789, closes=[iss(765, col=board.DONE, state='CLOSED')]))
+    assert v['kind'] == 'reopen' and v['new'] == 765 and not v['link']
+
+
+def test_a_closed_duplicate_with_no_refile_still_goes_to_needs_input():
+    v = judge(pr(closes=[iss(765, state='CLOSED', reason='DUPLICATE')]))
+    assert v['kind'] == 'needs_input' and 'no refiled issue' in v['why'] and 'duplicate' in v['why']
 
 
 @pytest.mark.parametrize('new', [None, iss(900, state='CLOSED'), iss(900, col=None), iss(900, labels=['work2']),
@@ -153,12 +160,16 @@ class World:
 
     def __init__(self, p, issues=(), fail_move=False):
         self.pr, self.issues, self.fail_move = p, {i['number']: i for i in issues}, fail_move
-        self.calls, self.moves, self.drafts = [], [], []
+        self.calls, self.moves, self.drafts, self.prs = [], [], [], set()
 
     def gql(self, q, **v):
         if q is O.PR_Q:
             return {'repository': {'pullRequest': self.pr}}
-        return {'repository': {'issue': self.issues.get(v['n'])}}
+        assert q is O.ISSUE_Q
+        if v['n'] in self.prs:  # a Refs line or a title may name a pull request
+            return {'repository': {'issueOrPullRequest': {'__typename': 'PullRequest'}}}
+        got = self.issues.get(v['n'])
+        return {'repository': {'issueOrPullRequest': dict(got, __typename='Issue') if got else None}}
 
     def sh(self, argv):
         self.calls.append(argv)
@@ -480,6 +491,509 @@ def test_the_issue_is_read_again_before_its_active_move(change):
         return out
     w.sh = sh
     v = w.fixer().check(789)
-    assert v['kind'] == 'retarget' and 'Fixes #900' in w.pr['body']
+    # Codex on PR #422: the link this pass added is taken out again (it was left in before)
+    assert v['kind'] == 'retarget' and w.pr['body'] == 'Fixes #765' and v['incomplete']
+    assert any(c[:3] == ['gh', 'pr', 'edit'] and 'Fixes #900' in c[-1] for c in w.calls)
     assert w.moves == [] and w.comments() == []
     assert any('not moved to Active' in d for d in v['did'])
+
+
+# -- tangentswarm #407: derive the issue, reopen a closed one, file one -------------------------
+
+def tpr(title='', **kw):
+    p = pr(**kw)
+    p['title'] = title
+    return p
+
+
+def taken(issue, *prs, repo=REPO):
+    issue['closedByPullRequestsReferences'] = {'nodes': [{'number': n, 'repository': {'nameWithOwner': repo}}
+                                                         for n in prs]}
+    return issue
+
+
+@pytest.mark.parametrize('text,want', [
+    ('Refs #693, #743', [693, 743]),
+    ('Work.\n\nRefs #608', [608]),
+    ('Ref: tangentcode/platform#12 and #13', [12, 13]),
+    ('See also https://github.com/tangentcode/platform/issues/9.', [9]),
+    ('Part of #5 & #6', [5, 6]),
+    ('Refs tangentcode/tangentswarm#4', []),          # class 4: another repo's #4 is not ours
+    ('Fixed it in 3 steps. #2 was hard.', []),         # a bare #N is not a Refs line
+])
+def test_named_refs_reads_the_refs_lines_of_this_repo(text, want):
+    assert O.named_refs(text, REPO) == want
+
+
+def test_refs_takes_the_first_open_issue_no_other_pr_closes():
+    """platform #783: "Refs #693, #743". #693 has its own PR; #743 waits in Backlog."""
+    issues = {(REPO, 693): taken(iss(693), 700), (REPO, 743): iss(743, col=board.BACKLOG)}
+    v = judge(tpr(n=783, body='Refs #693, #743'), issues)
+    assert v['kind'] == 'fixes' and v['new'] == 743 and v['line'] == 'Closes #743'
+
+
+def test_refs_to_a_closed_issue_reopens_it():
+    """platform #835: "Refs #608", and #608 is closed."""
+    v = judge(tpr(n=835, body='Refs #608'), {(REPO, 608): iss(608, col=board.DONE, state='CLOSED')})
+    assert v['kind'] == 'reopen' and v['new'] == 608 and v['link']
+
+
+def test_an_open_refs_issue_wins_over_a_closed_one_named_first():
+    issues = {(REPO, 608): iss(608, state='CLOSED'), (REPO, 609): iss(609, col=board.TRIAGE)}
+    v = judge(tpr(body='Refs #608, #609'), issues)
+    assert v['kind'] == 'fixes' and v['new'] == 609
+
+
+def test_the_title_names_the_issue():
+    v = judge(tpr('Fix the board sweep (#760)'), {(REPO, 760): iss(760, col=board.BACKLOG)})
+    assert v['kind'] == 'fixes' and v['new'] == 760 and v['line'] == 'Closes #760'
+
+
+def test_a_refs_issue_with_no_card_is_taken_and_added_later():
+    v = judge(tpr(body='Refs #761'), {(REPO, 761): iss(761, col=None)})
+    assert v['kind'] == 'fixes' and v['new'] == 761 and v['item'] is None
+
+
+def test_no_name_at_all_files_an_issue():
+    """platform #782: no closing link, no Refs line, no number in the title or branch."""
+    v = judge(tpr('Show the queue age on the card', n=782))
+    assert v['kind'] == 'file'
+
+
+def test_a_refs_issue_that_was_not_found_or_is_in_another_repo_files_an_issue():
+    assert judge(tpr('Some work', body='Refs #999'))['kind'] == 'file'
+    assert judge(tpr('Some work', body='Refs tangentcode/tangentswarm#5'))['kind'] == 'file'
+
+
+def test_a_closed_launch_record_issue_is_reopened_before_a_refs_issue():
+    issues = {(REPO, 264): iss(264, col=board.DONE, state='CLOSED'), (REPO, 743): iss(743, col=board.BACKLOG)}
+    v = judge(tpr(body='Refs #743'), issues, launched=264)
+    assert v['kind'] == 'reopen' and v['new'] == 264 and v['link']
+
+
+def test_an_unusable_launch_record_issue_goes_to_needs_input_not_to_a_refs_issue():
+    issues = {(REPO, 264): iss(264, col=board.IN_PROGRESS), (REPO, 743): iss(743, col=board.BACKLOG)}
+    v = judge(tpr('Some work', body='Refs #743'), issues, launched=264)
+    assert v['kind'] == 'needs_input' and 'launch record' in v['why']
+
+
+def test_a_branch_issue_not_in_active_gives_way_to_a_refs_issue():
+    issues = {(REPO, 12): iss(12, col=board.BACKLOG), (REPO, 743): iss(743, col=board.BACKLOG)}
+    v = judge(tpr(body='Refs #743', branch='upgrade-python-12'), issues)
+    assert v['kind'] == 'fixes' and v['new'] == 743
+
+
+def test_a_branch_issue_not_in_active_and_nothing_else_goes_to_needs_input_not_a_filed_issue():
+    v = judge(tpr('Upgrade python', branch='upgrade-python-12'), {(REPO, 12): iss(12, col=board.BACKLOG)})
+    assert v['kind'] == 'needs_input'
+
+
+def test_a_closed_issue_another_open_pr_closes_is_not_reopened():
+    old = taken(iss(765, state='CLOSED'), 790)
+    v = judge(pr(n=789, closes=[old]), {(REPO, 765): old})
+    assert v['kind'] == 'needs_input' and '#790' in v['why']
+
+
+def test_of_two_closed_issues_the_branch_named_one_is_reopened():
+    v = judge(pr(closes=[iss(700, state='CLOSED'), iss(765, state='CLOSED')], branch='fix-765'))
+    assert v['kind'] == 'reopen' and v['new'] == 765
+    v = judge(pr(closes=[iss(765, state='CLOSED'), iss(700, state='CLOSED')]))
+    assert v['new'] == 700
+
+
+class World407(World):
+    """World with issue reopen, issue create and board add. on_read(n) runs before each issue read."""
+
+    def __init__(self, p, issues=(), filed=None, fail_edit=0, no_card_on_add=False):
+        super().__init__(p, issues)
+        self.filed, self.fail_edit, self.no_card_on_add = filed, fail_edit, no_card_on_add
+        self.added, self.on_read = [], None
+
+    def gql(self, q, **v):
+        if q is not O.PR_Q and self.on_read:
+            self.on_read(v['n'])
+        if q is O.PR_Q:  # a read is a snapshot: later edits do not show in it
+            import copy
+            return {'repository': {'pullRequest': copy.deepcopy(self.pr)}}
+        return super().gql(q, **v)
+
+    def sh(self, argv):
+        if argv[:3] == ['gh', 'pr', 'edit'] and self.fail_edit:
+            self.fail_edit -= 1
+            raise RuntimeError('edit failed')
+        if argv[:3] == ['gh', 'issue', 'reopen']:
+            self.calls.append(argv)
+            self.issues[int(argv[3])].update(state='OPEN', stateReason='REOPENED')
+            return ''
+        if argv[:3] == ['gh', 'issue', 'create']:
+            k = 950 + len(self.created())
+            self.calls.append(argv)
+            self.issues[k] = iss(k, col=None)
+            return f"https://github.com/{REPO}/issues/{k}\n"
+        out = super().sh(argv)
+        if argv[:3] == ['gh', 'pr', 'edit']:  # GitHub links the issues the new body closes
+            import re
+            ks = {int(k) for k in re.findall(r'(?im)^\s*(?:fixes|closes)\s+#(\d+)', self.pr['body'])}
+            self.pr['closingIssuesReferences']['nodes'] = [self.issues[k] for k in sorted(ks) if k in self.issues]
+        return out
+
+    def add(self, k):
+        self.added.append(k)
+        if not self.no_card_on_add:
+            self.issues[k]['projectItems'] = {'nodes': [{'id': f'ITEM{k}', 'project': {'id': B.id},
+                                                         'fieldValueByName': None}]}
+
+    def created(self):
+        return [c for c in self.calls if c[:3] == ['gh', 'issue', 'create']]
+
+    def fixer(self, dry=False):
+        return O.Fixer({'gql': self.gql}, self.sh, dry=dry, move=self.move, make_draft=self.drafts.append,
+                       add=self.add, filed=self.filed)
+
+
+@pytest.fixture
+def filed(tmp_path):
+    return tmp_path / 'filed.json'
+
+
+def test_the_fixer_reopens_a_closed_issue_and_moves_it_to_active(filed):
+    """platform #789: Fixes #765, closed by hand; its card went to Done."""
+    w = World407(pr(n=789, closes=[iss(765, col=board.DONE, state='CLOSED')], body='Fixes #765'),
+                 [iss(765, col=board.DONE, state='CLOSED')], filed)
+    v = w.fixer().check(789)
+    assert v['kind'] == 'reopen' and not v['incomplete']
+    assert ['gh', 'issue', 'reopen', '765', '-R', REPO] in w.calls
+    assert w.moves == [(765, board.ACTIVE, 'issue')] and w.pr['body'] == 'Fixes #765'
+    (c,) = w.comments()
+    assert '<!-- swarm-one-active reopen 765 -->' in c[c.index('--body') + 1]
+
+
+def test_the_fixer_links_reopens_and_adds_a_refs_issue_with_no_card(filed):
+    """platform #835: "Refs #608", closed, and its card is gone."""
+    w = World407(tpr(n=835, body='Refs #608'), [iss(608, col=None, state='CLOSED')], filed)
+    v = w.fixer().check(835)
+    assert v['kind'] == 'reopen' and 'Closes #608' in w.pr['body']
+    assert w.added == [608] and w.moves == [(608, board.ACTIVE, 'issue')] and len(w.comments()) == 1
+
+
+def test_the_fixer_links_a_refs_issue(filed):
+    """platform #783: Refs #693, #743; #693 has its own PR."""
+    w = World407(tpr(n=783, body='Refs #693, #743'), [taken(iss(693), 700), iss(743, col=board.BACKLOG)], filed)
+    w.fixer().check(783)
+    assert w.pr['body'].endswith('Closes #743\n') and w.moves == [(743, board.ACTIVE, 'issue')]
+
+
+def test_the_fixer_files_an_issue_links_it_and_moves_it_to_active(filed):
+    """platform #782: no closing link and no name: an issue is filed from the title."""
+    w = World407(tpr('Show the queue age on the card', n=782), (), filed)
+    v = w.fixer().check(782)
+    assert v['kind'] == 'file' and v['new'] == 950 and not v['incomplete']
+    (c,) = w.created()
+    assert c[c.index('--title') + 1] == 'Show the queue age on the card'
+    assert 'Closes #950' in w.pr['body'] and w.added == [950] and w.moves == [(950, board.ACTIVE, 'issue')]
+    assert O.filed_issue(REPO, 782, filed) == 950 and len(w.comments()) == 1
+    assert w.fixer().check(782)['kind'] == 'ok'   # the next pass finds one Active issue
+
+
+def test_a_failed_edit_after_filing_files_no_second_issue(filed):
+    """Class 3: the edit fails after the issue exists. No comment is posted, the next pass
+    tries again and reuses the issue it filed."""
+    w = World407(tpr('Show the queue age', n=782), (), filed, fail_edit=1)
+    with pytest.raises(RuntimeError):
+        w.fixer().check(782)
+    assert w.comments() == [] and O.filed_issue(REPO, 782, filed) == 950
+    v = w.fixer().check(782)
+    assert v['kind'] == 'file' and v['new'] == 950 and len(w.created()) == 1
+    assert 'Closes #950' in w.pr['body'] and len(w.comments()) == 1
+
+
+def test_an_add_that_shows_no_card_yet_records_nothing_and_the_handoff_waits(filed):
+    """Class 3: the new issue shows no card yet: no comment, 'incomplete', the next pass retries."""
+    w = World407(tpr('Show the queue age', n=782), (), filed, no_card_on_add=True)
+    v = w.fixer().check(782)
+    assert v['incomplete'] and w.comments() == [] and w.moves == []
+    w.no_card_on_add = False
+    v = w.fixer().check(782)
+    assert not v['incomplete'] and len(w.created()) == 1 and w.moves == [(950, board.ACTIVE, 'issue')]
+
+
+def test_the_filed_record_is_keyed_by_repo(filed):
+    """Class 4: PR #782 of platform and PR #782 of tangentswarm are not the same PR."""
+    O.record_filed(REPO, 782, 950, filed)
+    O.record_filed('tangentcode/tangentswarm', 782, 12, filed)
+    assert O.filed_issue(REPO, 782, filed) == 950
+    assert O.filed_issue('tangentcode/tangentswarm', 782, filed) == 12
+    assert O.filed_issue('tangentcode/other', 782, filed) is None
+
+
+def test_two_writers_of_the_filed_record_both_keep_their_entry(filed):
+    """Class 2: a locked read-modify-write: no writer drops the other's entry."""
+    ts = [threading.Thread(target=O.record_filed, args=(REPO, n, 900 + n, filed)) for n in range(20)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(5)
+    assert all(O.filed_issue(REPO, n, filed) == 900 + n for n in range(20))
+
+
+def test_an_issue_another_pr_took_meanwhile_is_not_moved(filed):
+    """Class 1: #743 is free at the verdict; another PR closes it by the time of the move."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == 2:  # the read right before the move
+            taken(w.issues[743], 801)
+    w.on_read = on_read
+    v = w.fixer().check(783)
+    assert v['incomplete'] and w.moves == [] and w.comments() == []
+
+
+def test_an_issue_reopened_meanwhile_is_not_reopened_again(filed):
+    """Class 1 and 5: someone reopened #765 after the verdict: no second reopen, it moves."""
+    w = World407(pr(n=789, closes=[iss(765, col=board.DONE, state='CLOSED')]),
+                 [iss(765, col=board.DONE, state='CLOSED')], filed)
+
+    def on_read(n):
+        if len([c for c in w.calls]) == 0 and w.issues[765]['state'] == 'CLOSED' and on_read.seen:
+            w.issues[765]['state'] = 'OPEN'
+        on_read.seen = True
+    on_read.seen = False
+    w.on_read = on_read
+    v = w.fixer().check(789)
+    assert not any(c[:3] == ['gh', 'issue', 'reopen'] for c in w.calls)
+    assert w.moves == [(765, board.ACTIVE, 'issue')] and not v['incomplete']
+
+
+def test_the_dry_run_files_and_reopens_nothing(filed):
+    for p, issues in ((tpr('Some work', n=782), ()),
+                      (pr(n=789, closes=[iss(765, col=board.DONE, state='CLOSED')]),
+                       [iss(765, col=board.DONE, state='CLOSED')])):
+        w = World407(p, issues, filed)
+        v = w.fixer(dry=True).check(p['number'])
+        assert w.calls == [] and w.moves == [] and w.added == [] and any('would' in d for d in v['did'])
+
+
+def test_a_handoff_whose_fix_did_not_finish_does_not_reach_auto_review(hook_world, monkeypatch):
+    """tangentswarm #407: the Refs issue was taken by another PR during the fix: no Active issue
+    yet, so the PR does not move to Auto Review."""
+    w = hook_world(tpr(body='Refs #743', draft=False), [iss(743, col=board.BACKLOG)])
+    reads = []
+    real = w.gql
+
+    def gql(q, **v):
+        if q is not O.PR_Q:
+            reads.append(v['n'])
+            if len(reads) == 2:
+                taken(w.issues[743], 801)
+        return real(q, **v)
+    w.gql = gql
+    ex = Hook(w)
+    monkeypatch.setattr(ex, 'ask_codex', lambda *a, **k: None)
+    ex.run(W.Action('handoff', 815, 'ready for review', {'head': 'a' * 40}))
+    assert w.moves == []
+    assert any('not moved to Auto Review' in d and 'did not finish' in d for d in ex.done)
+
+
+def test_a_handoff_with_a_refs_issue_links_it_and_goes_to_auto_review(hook_world, monkeypatch):
+    w = hook_world(tpr(body='Refs #743', draft=False), [iss(743, col=board.BACKLOG)])
+    ex = Hook(w)
+    monkeypatch.setattr(ex, 'ask_codex', lambda *a, **k: None)
+    ex.run(W.Action('handoff', 815, 'ready for review', {'head': 'a' * 40}))
+    assert w.moves == [(743, board.ACTIVE, 'issue'), (815, board.AUTO_REVIEW, 'pr')]
+    assert 'Closes #743' in w.pr['body']
+
+
+def test_an_open_closing_issue_with_no_card_is_added_not_sent_to_needs_input():
+    """tangentswarm #407: it was Needs Input; now the issue goes on the board, in Active."""
+    v = judge(pr(closes=[iss(950, col=None)]), {(REPO, 950): iss(950, col=None)})
+    assert v['kind'] == 'fixes' and v['new'] == 950 and v['item'] is None
+    v = judge(pr(closes=[iss(950, col=None)]), {(REPO, 950): taken(iss(950, col=None), 801)})
+    assert v['kind'] == 'needs_input' and '#801' in v['why']
+
+
+def test_a_refs_line_or_title_that_names_a_pull_request_is_not_an_issue(filed):
+    """"Refs #700" where #700 is a pull request: read as no issue, so an issue is filed."""
+    w = World407(tpr('Follow-up to #700', n=782, body='Refs #700'), (), filed)
+    w.prs.add(700)
+    assert O.read_issue(w.gql, REPO, 700) is None
+    v = w.fixer().check(782)
+    assert v['kind'] == 'file' and v['new'] == 950
+
+
+def test_a_number_after_another_repos_name_is_not_this_repos_issue():
+    """Class 4: the title of tangentswarm #422 says "(platform #782, #783)": #782 is platform's."""
+    ts = 'tangentcode/tangentswarm'
+    assert O.title_refs('Fix the flow (platform #782, #783 and #835)', ts) == []
+    assert O.title_refs('Fix #12 (platform #782, #783)', ts) == [12]
+    assert O.title_refs('Fix the flow (platform #782)', REPO) == [782]
+    assert O.named_refs('Refs tangentswarm #12', REPO) == []
+
+
+# -- Codex on PR #422 ---------------------------------------------------------------------------
+
+def _fail_moves_once(w):
+    real = w.move
+
+    def move(*a):
+        if not move.failed:
+            move.failed = True
+            raise RuntimeError('board write failed')
+        real(*a)
+    move.failed = False
+    w.move = move
+
+
+@pytest.mark.parametrize('case', ['reopen', 'file', 'refs-no-card'])
+def test_a_failed_move_after_a_reopen_or_an_add_is_finished_next_pass(filed, case):
+    """Class 3: the reopen or the board add worked, the move to Active failed. The issue is open
+    with its card in Done or with no Status; the next pass moves it, it does not skip it."""
+    if case == 'reopen':
+        i = iss(765, col=board.DONE, state='CLOSED')  # one node: the PR's link shows the reopen
+        p, issues = pr(n=789, closes=[i]), [i]
+    elif case == 'file':
+        p, issues = tpr('Show the queue age', n=782), ()
+    else:
+        p, issues = tpr(n=835, body='Refs #761'), [iss(761, col=None)]
+    w = World407(p, issues, filed)
+    _fail_moves_once(w)
+    with pytest.raises(RuntimeError):
+        w.fixer().check(p['number'])
+    assert w.comments() == []
+    v = w.fixer().check(p['number'])
+    assert v['kind'] == 'fixes' and not v['incomplete'], v
+    k = v['new']
+    assert w.moves == [(k, board.ACTIVE, 'issue')] and len(w.comments()) == 1
+    assert len([c for c in w.calls if c[:3] == ['gh', 'issue', 'reopen']]) <= 1 and len(w.created()) <= 1
+    assert w.fixer().check(p['number'])['kind'] == 'ok'
+
+
+@pytest.mark.parametrize('col', [board.DONE, board.CANCELED, 'no-status'])
+def test_an_open_closing_issue_stranded_in_done_canceled_or_no_status_moves_to_active(col):
+    i = iss(765, col=None if col == 'no-status' else col)
+    if col == 'no-status':
+        i['projectItems'] = {'nodes': [{'id': 'ITEM765', 'project': {'id': B.id}, 'fieldValueByName': None}]}
+    v = judge(pr(closes=[i]), {(REPO, 765): i})
+    assert v['kind'] == 'fixes' and v['new'] == 765 and v['item'] == 'ITEM765'
+
+
+def test_an_issue_taken_meanwhile_loses_the_link_and_the_next_pass_is_not_ok(filed):
+    """Class 1: #743 is free at the verdict and in Active; another PR closes it by the time of
+    the move. The link this pass added is taken out, so the next pass does not see a PR that
+    owns an issue another PR closes."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743)], filed)
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == 3:  # after the pre-link check, before the move
+            taken(w.issues[743], 801)
+    w.on_read = on_read
+    v = w.fixer().check(783)
+    assert v['incomplete'] and w.pr['body'] == 'Refs #743' and w.comments() == []
+    w.on_read = None
+    assert w.fixer().check(783)['kind'] != 'ok'
+
+
+@pytest.mark.parametrize('kind', ['fixes', 'reopen'])
+def test_an_issue_taken_before_the_link_gets_no_link_at_all(filed, kind):
+    """Class 1: the ownership check runs on a fresh read before the body edit."""
+    i = iss(743, col=board.BACKLOG) if kind == 'fixes' else iss(743, col=board.DONE, state='CLOSED')
+    w = World407(tpr(n=783, body='Refs #743'), [i], filed)
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == 2:  # the read in claim, before the link
+            taken(w.issues[743], 801)
+    w.on_read = on_read
+    v = w.fixer().check(783)
+    assert v['kind'] == kind and v['incomplete']
+    assert not any(c[:3] == ['gh', 'pr', 'edit'] for c in w.calls) and w.moves == []
+
+
+def test_a_filed_issue_that_cannot_reach_active_is_unlinked_and_relinked_next_pass(filed):
+    w = World407(tpr('Show the queue age', n=782), (), filed, no_card_on_add=True)
+    v = w.fixer().check(782)
+    assert v['incomplete'] and 'Closes #950' not in w.pr['body']
+    w.no_card_on_add = False
+    w.fixer().check(782)
+    assert 'Closes #950' in w.pr['body'] and len(w.created()) == 1
+
+
+def held(n, col=board.TRIAGE):
+    return iss(n, col=col, labels=['human-review'])
+
+
+@pytest.mark.parametrize('where', ['refs', 'title'])
+def test_a_triage_held_refs_or_title_issue_goes_to_needs_input_not_a_filed_issue(where):
+    """A human-review issue in Triage waits for Michal (tangentswarm #220): no second issue is filed."""
+    p = tpr('Some work', body='Refs #743') if where == 'refs' else tpr('Some work (#743)')
+    v = judge(p, {(REPO, 743): held(743)})
+    assert v['kind'] == 'needs_input' and 'refused' in v['why'] and '#743' in v['why']
+
+
+def test_a_work2_refs_issue_goes_to_needs_input_not_a_filed_issue():
+    v = judge(tpr('Some work', body='Refs #743'), {(REPO, 743): iss(743, col=board.BACKLOG, labels=['work2'])})
+    assert v['kind'] == 'needs_input' and 'work2' in v['why']
+
+
+def test_a_triage_held_refs_issue_gives_way_to_a_free_one():
+    v = judge(tpr(body='Refs #743, #744'), {(REPO, 743): held(743), (REPO, 744): iss(744, col=board.BACKLOG)})
+    assert v['kind'] == 'fixes' and v['new'] == 744
+
+
+def _taken_on_read(w, at, then=None):
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == at:
+            taken(w.issues[n], 801)
+            if then:
+                then()
+    w.on_read = on_read
+
+
+def test_a_rollback_keeps_a_body_edit_made_after_the_link(filed):
+    """Codex on PR #422: someone edits the body after the link; the issue is taken before the
+    move. The rollback takes out only the added line; the other edit stays."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    _taken_on_read(w, 3, then=lambda: w.pr.update(body=w.pr['body'] + '\nA note Michal added.\n'))
+    v = w.fixer().check(783)
+    assert v['incomplete'] and w.moves == [] and w.comments() == []
+    assert 'Closes #743' not in w.pr['body'] and 'A note Michal added.' in w.pr['body']
+    assert w.pr['body'].startswith('Refs #743')
+
+
+def test_the_link_keeps_a_body_edit_made_after_the_check_read_the_pr(filed):
+    """Neighbor: the body changed between the check's PR read and the link edit. The link
+    starts from the body read now, so the edit stays."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == 2:  # the ownership read in claim, after the check read the PR
+            w.pr['body'] = 'Refs #743\n\nA note Michal added.'
+    w.on_read = on_read
+    w.fixer().check(783)
+    assert w.pr['body'] == 'Refs #743\n\nA note Michal added.\n\nCloses #743\n'
+    assert w.moves == [(743, board.ACTIVE, 'issue')]
+
+
+def test_a_rollback_writes_nothing_when_the_line_is_gone_already(filed):
+    """Neighbor: someone took the added line out already: no second body write."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    _taken_on_read(w, 3, then=lambda: w.pr.update(body='Refs #743, reworded'))
+    v = w.fixer().check(783)
+    edits = [c for c in w.calls if c[:3] == ['gh', 'pr', 'edit']]
+    assert v['incomplete'] and len(edits) == 1 and w.pr['body'] == 'Refs #743, reworded'
+
+
+def test_a_rollback_in_the_middle_of_the_body_keeps_both_sides(filed):
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    _taken_on_read(w, 3, then=lambda: w.pr.update(body=w.pr['body'] + 'Tail line.\n'))
+    w.fixer().check(783)
+    assert w.pr['body'] == 'Refs #743\nTail line.\n'

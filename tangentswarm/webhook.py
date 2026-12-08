@@ -1359,8 +1359,11 @@ class Executor:
             return self.note(f"#{a.pr}: a push to a draft PR in In Progress: left to the Stop hook")
         if col == board.IN_PROGRESS:  # tangentswarm #264: exactly one Active issue before Auto Review
             v = self.one_active(a.pr)
-            if v and (v['kind'] == 'error' or v['kind'] in ('two', 'needs_input') and not v.get('done_before')):
-                return self.note(f"#{a.pr}: not moved to Auto Review: {v['why']}")
+            if v and (v['kind'] == 'error' or v.get('incomplete')
+                      or v['kind'] in ('two', 'needs_input') and not v.get('done_before')):
+                # tangentswarm #407: a fix that did not finish (no Active issue yet) waits too
+                return self.note(f"#{a.pr}: not moved to Auto Review: {v['why']}"
+                                 + (' (the fix did not finish; the next pass tries again)' if v.get('incomplete') else ''))
         if full.get('isDraft') and not self.dry:
             ghretry.mark_ready(self._sh, self.repo, a.pr, sleep=self.gh_sleep,
                               still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)))
