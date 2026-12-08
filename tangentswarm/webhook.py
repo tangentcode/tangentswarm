@@ -916,7 +916,7 @@ class Executor:
         status, detail = advance.codex_decision(full)  # exact head, like the MinBot pass
         if status in ('findings', 'clean') and not self.dry:
             from . import codexrounds
-            codexrounds.result(a.pr, full.get('headRefOid'), status, detail)
+            codexrounds.result(a.pr, full.get('headRefOid'), status, detail, repo=self.repo)
         if status == 'findings':
             text = (f"Coordinator: #{a.pr}: Codex found issues on your head {full['headRefOid'][:8]} ({detail}). "
                     f"Read them with: gh pr view {a.pr} --comments (and the review threads). {self.root_cause()}")

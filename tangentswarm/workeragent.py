@@ -186,8 +186,11 @@ def pr_stats(pr, repo, rows):
         return None
     rounds = [r for r in mine if r.get('event') == ROUND]
     heads = {json.loads(r.get('body') or '{}').get('head'): i + 1 for i, r in enumerate(rounds)}
-    # codexrounds.result rows have no repo: they belong to this PR when their head is one of its rounds
+    # A result row names its repo (tangentswarm #273); an older row with no repo belongs to this PR
+    # when its head is one of its rounds. codexrounds.result logs a round for a head that Codex
+    # reviewed with no round row (a worker's own "@codex review"), so that head is in heads too.
     clean = [heads[d.get('head')] for r in rows if r.get('event') == RESULT and r.get('pr') == pr['number']
+             and r.get('repo') in (None, repo)
              for d in [json.loads(r.get('body') or '{}')] if d.get('status') == 'clean' and d.get('head') in heads]
     moves = [r for r in mine if r.get('event') == 'move' and not r.get('error')]
     auto = [r['received'] for r in moves if r.get('action') == board.AUTO_REVIEW]

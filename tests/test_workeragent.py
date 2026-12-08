@@ -158,9 +158,9 @@ def test_the_report_per_agent():
     # #1 Claude: 2 rounds, the second passes; Auto Review 2 h after its worker start; merged
     W.log_start(1, TS, 'claude', 'p6launch', now=T0)
     codexrounds.log_round(1, 'a1', 'w', store=s, now=T0 + h, repo=TS)
-    codexrounds.result(1, 'a1', 'findings', store=s, now=T0 + h)
+    codexrounds.result(1, 'a1', 'findings', store=s, now=T0 + h, repo=TS)
     codexrounds.log_round(1, 'a2', 'w', store=s, now=T0 + 2 * h, repo=TS)
-    codexrounds.result(1, 'a2', 'clean', store=s, now=T0 + 2 * h)
+    codexrounds.result(1, 'a2', 'clean', store=s, now=T0 + 2 * h, repo=TS)
     move(s, 1, board.IN_PROGRESS, T0)
     move(s, 1, board.AUTO_REVIEW, T0 + 2 * h)
     # #2 Muse: the draft waits 3 h on a memory hold, its worker starts at T0+3h; one Needs Input,
@@ -174,7 +174,7 @@ def test_the_report_per_agent():
     move(s, 2, board.IN_PROGRESS, T0 + 10 * h)
     move(s, 2, board.AUTO_REVIEW, T0 + 11 * h, error='boom')  # a failed move does not count
     codexrounds.log_round(2, 'b1', 'w', store=s, now=T0 + 6 * h, repo=TS)
-    codexrounds.result(2, 'b1', 'clean', store=s, now=T0 + 6 * h)
+    codexrounds.result(2, 'b1', 'clean', store=s, now=T0 + 6 * h, repo=TS)
     # #3: labelled agent:gemini, but its start row says Muse ran it (the row decides); closed
     # unmerged (abandoned); in Auto Review only before its start: time unknown
     W.log_start(3, TS, 'muse', 'p6launch', now=T0 + 2 * h)
@@ -184,7 +184,7 @@ def test_the_report_per_agent():
     move(s, 6, board.AUTO_REVIEW, T0 + h)
     # platform #2 (Claude): its rows must not count for tangentswarm #2
     codexrounds.log_round(2, 'p1', 'w', store=s, now=T0, repo=PLAT)
-    codexrounds.result(2, 'p1', 'clean', store=s, now=T0)
+    codexrounds.result(2, 'p1', 'clean', store=s, now=T0, repo=PLAT)
     move(s, 2, board.NEEDS_INPUT, T0 + h, b=board.DEFAULT, repo=None)  # an old platform row: no repo
     move(s, 1, board.NEEDS_INPUT, T0 + h, repo=None)  # an old Project 6 row: no repo, two repos, not counted
     move(s, 1, board.NEEDS_INPUT, T0 + h, repo='tangentcode/methodology')  # methodology #1
