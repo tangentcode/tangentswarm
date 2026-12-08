@@ -7,6 +7,7 @@ from tangentswarm import board, brief, slots, sweep
 PLAT = 'tangentcode/platform'
 TS = 'tangentcode/tangentswarm'
 NOW = 1_800_000_000.0
+REAL_ROOM = sweep.p6_room  # the autouse fixture below replaces it
 H = 3600
 
 
@@ -19,6 +20,12 @@ def card(n=835, repo=PLAT, col=board.IN_PROGRESS, draft=True, age=30 * H, quiet=
 
 def no(c):
     return False
+
+
+@pytest.fixture(autouse=True)
+def no_live_room(monkeypatch):
+    """No test reads the live worker count: a test that needs the free slots gives room."""
+    monkeypatch.setattr(sweep, 'p6_room', lambda: pytest.fail('the free slots were read from the host'))
 
 
 def picks(cards, live=(), parked=no, waiting=no):
@@ -242,15 +249,16 @@ def test_read_cards_keeps_open_prs_of_the_board_repos():
 
 def test_run_sweeps_every_board_once_per_interval_and_saves_its_state(monkeypatch):
     log, g = [], Gql()
-    kw = dict(live=set(), parked=no, waiting=no, starter=starter(log), out=lambda l: None)
+    kw = dict(live=set(), parked=no, waiting=no, starter=starter(log), out=lambda l: None, room=lambda: 1)
     read = sweep.read_cards  # with no hold label and no review, both cards are idle drafts
     monkeypatch.setattr(sweep, 'read_cards', lambda gql, b: [dict(c, labels=set(), reviews=0) for c in read(gql, b)])
-    assert sweep.run(g, now=NOW, **kw) == [f'{PLAT}#1', f'{TS}#5']
+    # tangentswarm #372: the methodology board's pick first
+    assert sweep.run(g, now=NOW, **kw) == [f'{TS}#5', f'{PLAT}#1']
     assert sweep.run(g, now=NOW + 60, **kw) is None  # not due yet
     assert sweep.run(g, now=NOW + sweep.EVERY, **kw) == []  # due, but acted on within the idle time
     d = sweep.load()
     assert set(d['prs']) == {f'{PLAT}#1', f'{TS}#5'} and d['at'] == NOW + sweep.EVERY
-    assert log == [(1, 'draft'), (5, 'draft')]
+    assert log == [(5, 'draft'), (1, 'draft')]
 
 
 def test_a_board_that_fails_is_skipped_and_gone_prs_are_forgotten():
@@ -524,3 +532,74 @@ def test_advance_card_moves_to_auto_review_and_asks_codex_for_the_head(monkeypat
     assert seen == [('move', TS, 5, 'I5', board.AUTO_REVIEW)]
     sweep.ask_review(c)
     assert seen[1:] == [('ask', TS, 5, 'a' * 40, board.AUTO_REVIEW)]
+
+
+# -- tangentswarm #372: the pick order and every free slot ---------------------------------------
+
+def test_picks_start_methodology_then_fast_track_then_the_rest(monkeypatch):
+    monkeypatch.setattr(sweep, 'MAX_STARTS', 10)
+    cards = [card(10), card(30, labels=('fast-track',)), card(20, issues=((7, 'x'),)),
+             card(40, repo=TS)]
+    cards[2]['issue_labels'] = {'fast-track'}  # fast-track by the issue it closes
+    log = []
+    got = sweep.act(sweep.pick(cards, set(), no, no, NOW), {'prs': {}}, NOW, out=lambda l: None,
+                    starter=starter(log), room=lambda: 1)
+    assert got == [f'{TS}#40', f'{PLAT}#20', f'{PLAT}#30', f'{PLAT}#10']
+
+
+def test_project_6_picks_fill_every_free_slot_and_no_more(monkeypatch):
+    monkeypatch.setattr(sweep, 'MAX_STARTS', 1)  # the platform limit does not hold Project 6 starts
+    reads, out, log = [], [], []
+
+    def room():
+        reads.append(1)
+        return 3
+    p = sweep.pick([card(n, repo=TS) for n in range(1, 6)], set(), no, no, NOW)
+    got = sweep.act(p, {'prs': {}}, NOW, out=out.append, starter=starter(log), room=room)
+    assert got == [f'{TS}#{n}' for n in (1, 2, 3)] and reads == [1]  # the free slots are read once
+    assert len([l for l in out if 'waits: no free Project 6 worker slot' in l]) == 2
+
+
+def test_no_free_slot_starts_no_project_6_pick_but_a_platform_pick_still_starts(monkeypatch):
+    monkeypatch.setattr(sweep, 'MAX_STARTS', 1)
+    d, log = {'prs': {}}, []
+    p = sweep.pick([card(1, repo=TS), card(2)], set(), no, no, NOW)
+    assert sweep.act(p, d, NOW, out=lambda l: None, starter=starter(log), room=lambda: 0) == [f'{PLAT}#2']
+    assert f'{TS}#1' not in d['prs']  # not tried: the next sweep tries it, with no try counted
+
+
+def test_a_failed_start_uses_no_slot(monkeypatch):
+    log = []
+
+    def go(c, rule, why):
+        if c['n'] == 1:
+            return False, 'spool full'
+        return starter(log)(c, rule, why)
+    p = sweep.pick([card(n, repo=TS) for n in (1, 2)], set(), no, no, NOW)
+    assert sweep.act(p, {'prs': {}}, NOW, out=lambda l: None, starter=go, room=lambda: 1) == [f'{TS}#2']
+
+
+def test_the_free_slots_fail_closed(monkeypatch):
+    from tangentswarm import p6cap, p6launch
+
+    def boom(**kw):
+        raise OSError('no tmux')
+    monkeypatch.setattr(p6cap, 'headroom', boom)
+    assert REAL_ROOM(queued=0) == 0
+    monkeypatch.setattr(p6cap, 'headroom', lambda live=None, queued=0: (5 - queued, ''))
+    monkeypatch.setattr(p6launch, 'spooled', lambda: {(TS, 1), (TS, 2)})
+    assert REAL_ROOM() == 3  # the queued launches use slots too
+
+
+def test_read_cards_keeps_the_labels_of_the_issues_a_pr_closes():
+    class G(Gql):
+        def __call__(self, q, org, n, c):
+            d = super().__call__(q, org, n, c)
+            for it in d['organization']['projectV2']['items']['nodes']:
+                for i in it['content']['closingIssuesReferences']['nodes']:
+                    other = i['repository']['nameWithOwner'] == 'x/y'  # not closed by a PR of that repo
+                    i['labels'] = {'nodes': [{'name': 'urgent' if other else 'Fast-Track'}]}
+            return d
+    c = sweep.read_cards(G(), board.BOARDS[0])[0]
+    assert c['repo'] == PLAT and c['issue_labels'] == {'fast-track'}
+    assert sweep.order_key((c, 'draft', ''))[0][0] == 1  # the fast-track tier of another board

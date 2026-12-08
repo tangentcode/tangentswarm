@@ -201,15 +201,29 @@ def test_a_queued_wake_of_a_held_pr_says_the_held_launch_starts_it(tmp_path):
 
 def failed_retry(tmp_path):
     """The held launch was queued again (retry_held took it off the held queue), then its
-    start failed: no worker runs, and no retry is left."""
+    start failed: no worker runs, and no retry is left. tangentswarm #372: a failed start
+    after the PR is kept for a retry until INCOMPLETE_TRIES fails, so this is the last one."""
     w = held_run(tmp_path)
     w.tight = False
     L.drop_held(TS, 98)  # what retry_held does when it queues the launch
     w._running = lambda pane: None
     with pytest.raises(RuntimeError, match='no claude runs'):
-        w.launcher(cap=lambda: None).run()
+        w.launcher(cap=lambda: None, fails=L.INCOMPLETE_TRIES - 1).run()
     assert L.held() == {} and L.held_pr(TS, 108, flying=set()) is None
     return w
+
+
+def test_a_failed_retry_with_tries_left_keeps_the_mark_counting(tmp_path):
+    """tangentswarm #372: the failed start is kept in the held queue (a launch incomplete),
+    so a retry waits and the mark still holds."""
+    w = held_run(tmp_path)
+    w.tight = False
+    L.drop_held(TS, 98)
+    w._running = lambda pane: None
+    with pytest.raises(RuntimeError, match='no claude runs'):
+        w.launcher(cap=lambda: None).run()
+    assert L.held()[f'{TS}#98']['fails'] == 1
+    assert L.held_pr(TS, 108) is not None and L.held_prs() == {(TS, 108)}
 
 
 def test_a_mark_with_no_retry_left_holds_nothing(tmp_path):
