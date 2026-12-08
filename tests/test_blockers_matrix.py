@@ -11,6 +11,18 @@ from tangentswarm import blockers, board, p6merge, slots, spool
 PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
 
 
+@pytest.fixture(autouse=True)
+def caps(monkeypatch):
+    """Codex on PR #324 (AGENTS.md, #321): no row may assume a configured default. The caps
+    are set here, and each Project 4 row names its FREE Claude slots relative to the cap set."""
+    from tangentswarm import cursor_workers
+    monkeypatch.setattr(slots, 'MAX_CLAUDES', 10)
+    monkeypatch.setattr(slots, 'NEW_SLOTS', 3)
+    monkeypatch.setattr(slots, 'NEW_SLOTS_SHORT', 4)
+    monkeypatch.setattr(cursor_workers, 'MAX_AGENTS', 2)
+    return {'claudes': 10, 'new_short': 4}
+
+
 def open_issue(n, repo):
     return {'number': n, 'state': 'open', 'repository_url': f'https://api.github.com/repos/{repo}'}
 
@@ -54,25 +66,26 @@ def test_project_6_pull_matrix(monkeypatch, tmp_path, backlog, blocked, free, fl
         assert 'blocked' in res['note']
 
 
-# (backlog, blocked issues, live Claudes, flag, expected START_CLAUDE picks)
+# (backlog, blocked issues, free Claude slots under the cap, flag, expected START_CLAUDE picks)
 P4_MATRIX = [
-    ((), (), 8, '1', []),                         # Backlog empty
-    ((40, 41, 42), (), 8, '1', [40, 41]),         # partly full: 2 slots under the cap
-    ((40, 41, 42), (40,), 8, '1', [41, 42]),      # the blocked one is passed over
-    ((40, 41, 42), (40, 41, 42), 8, '1', []),     # every issue blocked
-    ((40, 41, 42, 43, 44, 45), (41,), 8, '1', [40, 42]),  # full Backlog
-    ((40, 41, 42), (40,), 8, '0', [40, 41]),      # flag off: no hold
+    ((), (), 2, '1', []),                         # Backlog empty
+    ((40, 41, 42), (), 2, '1', [40, 41]),         # partly full: 2 slots under the cap
+    ((40, 41, 42), (40,), 2, '1', [41, 42]),      # the blocked one is passed over
+    ((40, 41, 42), (40, 41, 42), 2, '1', []),     # every issue blocked
+    ((40, 41, 42, 43, 44, 45), (41,), 2, '1', [40, 42]),  # full Backlog
+    ((40, 41, 42), (40,), 2, '0', [40, 41]),      # flag off: no hold
 ]
 
 
-@pytest.mark.parametrize('backlog,blocked,live,flag,want', P4_MATRIX)
-def test_project_4_signal_matrix(monkeypatch, backlog, blocked, live, flag, want):
+@pytest.mark.parametrize('backlog,blocked,free,flag,want', P4_MATRIX)
+def test_project_4_signal_matrix(monkeypatch, caps, backlog, blocked, free, flag, want):
     from tangentswarm import advance as A
     from test_advance import CascadeGate
     monkeypatch.setenv('SWARM_BLOCKED_BY', flag)
     gh = fake_gh(set(blocked), PTW)
     monkeypatch.setattr(blockers, '_gh', gh)
-    monkeypatch.setattr(slots, 'live_claudes', lambda: live)
+    assert free < caps['new_short']  # the Claude cap, not the new-work target, limits the picks
+    monkeypatch.setattr(slots, 'live_claudes', lambda: caps['claudes'] - free)
     out = []
     A.Cascade(g=CascadeGate(issues=[(n, board.BACKLOG) for n in backlog]), dry_run=False, out=out.append).signal({})
     reqs = sorted(json.loads(p.read_text())['issue'] for p in spool.SPOOL.glob('*.req.json'))
@@ -133,7 +146,7 @@ def test_project_4_cloud_lookahead_reads_up_to_the_first_cloud_eligible_issue(mo
     monkeypatch.setattr(blockers, '_gh', gh)
     local = [(40 + i, board.BACKLOG, {'labels': ['fast-track', 'needs-tcode']}) for i in range(2)]
     ft = [(n, board.BACKLOG, {'labels': ['fast-track']}) for n in (50, 51, 52, 53)]
-    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)  # tcode is full
+    monkeypatch.setattr(slots, 'live_claudes', lambda: slots.MAX_CLAUDES)  # tcode is full
     monkeypatch.setattr(slots, 'start_plan', lambda *a: (1, 4))  # one free new-work slot
     monkeypatch.setattr(CW, 'enabled', lambda: True)
     A.Cascade(g=CascadeGate(issues=local + ft), dry_run=False, out=lambda l: None).signal({})
