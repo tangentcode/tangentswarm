@@ -23,6 +23,8 @@ Tools:
   needs_input      a question only Michal can answer (tangentswarm #40): it goes on the
                    ticket, the card moves to Needs Input, and this Claude is closed with
                    /exit; it is resumed with his answer. Never ask Michal in the pane.
+                   Text with no question in it (a status report or a handoff note) is
+                   refused and the board's owner bot gets an exception (tangentswarm #442).
 
 Project 6 worktrees (tangentswarm #19): a worker in ~/ver/tangentswarm.<slug> or
 ~/ver/methodology.<slug> works on a tangentcode/tangentswarm or tangentcode/methodology PR
@@ -152,8 +154,9 @@ def p6_done(wt, repo, sh=None, merge=None):
 
 def p6_needs_input(wt, repo, pr, question, sh=None, tell=None):
     """needs_input in a Project 6 worktree: the PR must be the worktree's own open PR; then
-    MethBot is woken with the question (tangentswarm #19)."""
-    from . import alerts, stophook
+    MethBot is woken with the question (tangentswarm #19). Text with no question in it is
+    refused, and MethBot gets an exception for it instead (tangentswarm #442)."""
+    from . import alerts, questioncard, stophook
     question = (question or '').strip()
     if not question:
         return {'posted': False, 'why': 'needs_input needs the question'}
@@ -163,6 +166,11 @@ def p6_needs_input(wt, repo, pr, question, sh=None, tell=None):
         return {'posted': False, 'why': f"no open {repo} PR has this branch or this worktree ({Path(wt).name})"}
     if int(pr) != found[0]:
         return {'posted': False, 'why': f"#{pr} is not your PR; yours is {repo}#{found[0]}"}
+    if questioncard.asks_nothing(question):
+        sent = (tell or alerts.tell_owner_bot)(
+            'exception', repo, found[0], head=found[1], key=f"no-question:{hash_of(question)}",
+            reason=f"the worker called needs_input with no question (refused; nothing parked): {question}")
+        return no_question(sent is True or sent == 'already sent')
     sent = (tell or alerts.tell_owner_bot)('needs-input', repo, found[0], question=question)
     if sent is True or sent == 'already sent':
         return {'posted': True, 'pr': found[0], 'repo': repo,
@@ -267,7 +275,7 @@ def do_needs_input(wt, pr, question, accept=None, window_of=None, g=None, ask_an
     for the PR, the spool refused it), the question is posted directly and the card still
     moves to Needs Input (agent_report.ask_anyway); every failure is reported once to
     swarmbot. A failed ask never leaves the card where it was."""
-    from . import agent_report, stophook
+    from . import agent_report, questioncard, stophook
     repo = project6_repo(wt)
     if repo:
         return p6_needs_input(wt, repo, pr, question)
@@ -283,6 +291,11 @@ def do_needs_input(wt, pr, question, accept=None, window_of=None, g=None, ask_an
     n, item, _, _, issues = found
     if int(pr) != n:
         return {'posted': False, 'why': f"#{pr} is not your PR; yours is #{n}"}
+    if questioncard.asks_nothing(question):  # tangentswarm #442: never a silent park in Needs Input
+        sent = (owner or agent_report.owner_alert)(
+            f"#{n} needs_input from {Path(wt).name} asks no question (refused; the card was not moved): "
+            f"{' '.join(question.split())[:600]}", f"no-question:{REPO}#{n}:{hash_of(question)}", n)
+        return no_question(sent)
     try:
         window = (window_of or (lambda n: agent_report.Reporter().resolve(n)[0]))(n)
         out = (accept or agent_report.accept)('needs-input', n, window, question=question, agent='needs_input tool')
@@ -298,6 +311,15 @@ def do_needs_input(wt, pr, question, accept=None, window_of=None, g=None, ask_an
                 'this question was asked before and Michal has answered it (the card left Needs Input): '
                 'read the answer on the PR or the issue and go on' if ok is None else
                 'the question could not be posted; swarmbot has it; end your turn')
+
+
+def no_question(told):
+    """The needs_input answer for text with no question in it (tangentswarm #442): refused,
+    nothing posted, the card not moved; the worker reports done with handoff instead."""
+    from . import questioncard
+    return {'posted': False, 'ok': False, 'error': questioncard.NO_QUESTION,
+            'owner_told': bool(told),
+            'next': 'call handoff when your work is done, or call needs_input again with a real question'}
 
 
 def hash_of(text):
@@ -354,8 +376,8 @@ async def needs_input(pr: int, question: str) -> dict:
     question goes on your PR and its issue, the card moves to Needs Input and Michal is
     pinged. Write it so it stands on its own: what the PR is for, the choice in plain
     English, the options with what each one changes, and your pick. Never only "see the
-    issue". Then end
-    your turn: the server closes this session with /exit (the window stays) and resumes it
+    issue". Never a status report or a handoff note with no question: that is refused (use
+    handoff when your work is done). Then end your turn: the server closes this session with /exit (the window stays) and resumes it
     with his answer. On a problem: {'ok': false, 'error': '...'}."""
     return await anyio.to_thread.run_sync(lambda: via_daemon('needs_input', pr=int(pr), question=question))
 

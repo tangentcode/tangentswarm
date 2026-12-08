@@ -231,3 +231,41 @@ def test_request_review_is_not_retried_after_the_card_moved(wt, monkeypatch):  #
         W.do_request_review(wt, sh=sh, sleep=lambda s: col.__setitem__(0, board.NEEDS_INPUT))
     assert posted.count(ghretry.comment_argv(W.REPO, 7, '@codex review')) == 1
     assert not tick.State(tick.STATE_DIR / 'state.json').done(CR.once_key(7, head))
+
+
+STATUS = 'Merged main as 12bc8fb6, staged it onto work as 348b0f19. 114 tests pass.'
+
+
+def test_a_platform_needs_input_with_no_question_is_refused_and_swarmbot_told(wt, monkeypatch):  # noqa: F811
+    """tangentswarm #442 (platform #811): a status report sent through needs_input is refused:
+    no report, no post, no card move, and swarmbot gets it once per PR and text."""
+    monkeypatch.setitem(W._G, 'g', G(run(wt, 'rev-parse', 'HEAD')))
+    told = []
+    owner = lambda text, key, pr=None: told.append((text, key, pr)) or len(told) == 1
+    refuse = lambda *a, **k: pytest.fail('no report, post or card move for text with no question')
+    for _ in range(2):  # a duplicate call refuses again and never parks
+        r = W.do_needs_input(wt, 7, STATUS, accept=refuse, window_of=lambda n: 'w', ask_anyway=refuse, owner=owner)
+        assert r['posted'] is False and r['ok'] is False and 'asks nothing' in r['error'] and 'handoff' in r['next']
+    assert told[0][1] == told[1][1] and told[0][1].startswith(f'no-question:{W.REPO}#7:') and told[0][2] == 7
+    assert '348b0f19' in told[0][0]
+    asked = []
+    W.do_needs_input(wt, 7, 'Port 80 or 8080?', accept=lambda *a, **k: asked.append(k) or {'ok': True},
+                     window_of=lambda n: 'w', owner=owner)
+    assert len(asked) == 1 and len(told) == 2  # a real question still goes through
+
+
+def test_a_project6_needs_input_with_no_question_is_an_exception_not_a_park(p6, monkeypatch):
+    """tangentswarm #442 (#819): a handoff note through needs_input goes to MethBot as an
+    exception for the PR's head, never as a needs-input."""
+    head = run(p6, 'rev-parse', 'HEAD')
+    monkeypatch.setattr(W, 'p6_pr', lambda repo, branch, sh=None: (71, head))
+    sent = []
+    tell = lambda kind, repo, pr, **k: sent.append(dict(k, kind=kind, repo=repo, pr=pr)) or True
+    r = W.p6_needs_input(p6, 'tangentcode/tangentswarm', 71, 'Done. Handed off; Codex is clean.', tell=tell)
+    assert r['posted'] is False and 'asks nothing' in r['error'] and r['owner_told'] is True
+    assert [s['kind'] for s in sent] == ['exception'] and sent[0]['head'] == head and sent[0]['pr'] == 71
+    assert sent[0]['key'].startswith('no-question:') and 'Handed off' in sent[0]['reason']
+    W.p6_needs_input(p6, 'tangentcode/tangentswarm', 71, 'Which flag?', tell=tell)
+    assert [s['kind'] for s in sent] == ['exception', 'needs-input']
+    wrong = W.p6_needs_input(p6, 'tangentcode/tangentswarm', 70, 'Done.', tell=tell)
+    assert 'not your PR' in wrong['why'] and len(sent) == 2  # the PR check still comes first

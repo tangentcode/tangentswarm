@@ -101,3 +101,20 @@ def test_info_reads_the_pr_and_never_raises():
     def down(q, **v):
         raise RuntimeError('502')
     assert qc.info({'gql': down}, 589, 'o/r') == {} and qc.info({}, 589, 'o/r') == {}
+
+
+@pytest.mark.parametrize('q, nothing', [
+    # tangentswarm #442: platform #811's status report and #819's handoff note ask nothing
+    ('Merged main as 12bc8fb6, staged it onto work as 348b0f19. 114 tests pass.', True),
+    ('Done. Handed off at abc1234; Codex is clean and CI passed.', True),
+    ('MERGE-READY 0123456789abcdef0123456789abcdef01234567', True),
+    ('', False), ('Which port, 80 or 8080?', False), (Q, False),
+    ('Port 80 or 8080. I pick 8080. Please confirm.', False),
+    ('The spec names two ports. I need your decision: 80 or 8080. I pick 8080.', False),
+    ('Should we keep the old badge colors. I pick new.', False),
+    ('Two ways: options: (a) keep it, (b) drop it. I pick (b).', False),
+    ('Let me know if the new colors are fine.', False),
+    ('Old colors change nothing; new colors match the doc. I recommend new.', False),
+])
+def test_text_with_no_question_asks_nothing(q, nothing):
+    assert qc.asks_nothing(q) is nothing
