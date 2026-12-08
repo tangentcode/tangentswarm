@@ -20,6 +20,11 @@ reports a PR that does not (flow-pr-active-count). This module fixes it:
                "Fixes #N" line is added and that issue's card moves to Active.
   zero, else   the PR goes to Needs Input (a draft) with one comment that says why.
 
+An issue is never taken when the Triage hold refuses its move (board.triage_hold, tangentswarm
+#220: a human-review issue in Triage waits for Michal); the PR goes to Needs Input. The issue
+is read again right before its move to Active; when it closed or moved meanwhile, it is not
+moved and no comment is posted, so the next pass judges the PR again.
+
 Left alone (another rule's job): a PR whose open issue sits in Inbox, Triage, Discuss or
 Backlog (active-gate --promote-missing moves it to Active), and a PR whose issues all carry
 the work2 label. A PR in Needs Input, Staging or Human Review gets the comment only: it is
@@ -213,6 +218,11 @@ def _usable(issue, b, n):
         return dict(why=f'has no card on Project {b.number}')
     if col not in ISSUE_COLS + OWNER_COLS:
         return dict(why=f'is in {col}, not an issue column')
+    # Codex on PR #306: a human-review issue in Triage waits for Michal (tangentswarm #220)
+    held = col != board.ACTIVE and board.triage_hold(
+        dict(kind='issue', col=col, labels=sorted(_labels(issue)), number=n), board.ACTIVE)
+    if held:
+        return dict(why=held)
     return dict(item=item, col=col)
 
 
@@ -319,28 +329,37 @@ class Fixer:
 
     def do_retarget(self, n, pr, v):
         old = ', '.join(f'#{i}' for i in v['old'])
-        self.add_fixes(n, pr, v, f"Fixes #{v['new']} (refiled from {old})")
+        if not self.add_fixes(n, pr, v, f"Fixes #{v['new']} (refiled from {old})"):
+            return
         self.comment(n, pr, v, f"Retargeted: {v['why']}. Added \"Fixes #{v['new']}\" to the body and moved "
                                f"#{v['new']} to Active (tangentswarm #264).")
 
     def do_fixes(self, n, pr, v):
-        self.add_fixes(n, pr, v, f"Fixes #{v['new']}")
+        if not self.add_fixes(n, pr, v, f"Fixes #{v['new']}"):
+            return
         self.comment(n, pr, v, f"This PR closed no issue; {v['why'].split('; ', 1)[-1]}. Added \"Fixes "
                                f"#{v['new']}\" to the body and moved #{v['new']} to Active (tangentswarm #264).")
 
     def add_fixes(self, n, pr, v, line):
         """Append the Fixes line to the body read just now, then move the issue's card to Active.
-        A failed edit raises before the move: the next pass tries again."""
+        A failed edit raises before the move: the next pass tries again. Returns True when the
+        issue is in Active at the end; False leaves no comment, so the next pass judges again."""
         body = pr.get('body') or ''
         if self.dry:
             v['did'].append(self.say(f"{n}: would add \"{line}\" and move #{v['new']} {v['col']} -> Active"))
-            return
+            return True
         if not re.search(rf'(?im)^\s*(?:fixes|closes|resolves)\s+#{v["new"]}\b', body):
             self.sh(['gh', 'pr', 'edit', str(n), '-R', self.repo, '--body', body.rstrip() + f"\n\n{line}\n"])
             v['did'].append(self.say(f"{n}: added \"{line}\""))
-        if v['col'] != board.ACTIVE:
-            self._move(v['item'], board.ACTIVE, v['new'], 'issue')
-            v['did'].append(self.say(f"{v['new']}: {v['col']} -> Active (the issue of #{n})"))
+        # Codex on PR #306: the issue may have closed or moved while the edit ran: read it again
+        got = _usable(read_issue(self.g['gql'], self.repo, v['new']), self.b, v['new'])
+        if not got.get('item'):
+            v['did'].append(self.say(f"{v['new']}: not moved to Active: it {got['why']} now"))
+            return False
+        if got['col'] != board.ACTIVE:
+            self._move(got['item'], board.ACTIVE, v['new'], 'issue')
+            v['did'].append(self.say(f"{v['new']}: {got['col']} -> Active (the issue of #{n})"))
+        return True
 
 
 # -- the board pass -------------------------------------------------------------------------------

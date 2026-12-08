@@ -439,3 +439,47 @@ def _load_gate(tmp_path, monkeypatch):
     g.fetch_issue = lambda n: g.issues[n]
     g.move = lambda item, status: g.moves.append((item, status))
     return g
+
+
+# -- Codex on PR #306: the Triage hold, and the issue read again before its move ---------------
+
+def test_a_human_review_issue_in_triage_is_never_taken():
+    """tangentswarm #220: only Michal moves a human-review issue out of Triage."""
+    old = iss(765, state='CLOSED', events=[dup_of(900)])
+    held = iss(900, col=board.TRIAGE, labels=['human-review'])
+    v = judge(pr(closes=[old]), {(REPO, 900): held})
+    assert v['kind'] == 'needs_input' and 'only Michal' in v['why']
+    v = judge(pr(), {(REPO, 900): held}, launched=900)
+    assert v['kind'] == 'needs_input' and 'only Michal' in v['why']
+
+
+def test_a_human_review_issue_out_of_triage_can_be_taken():
+    old = iss(765, state='CLOSED', events=[dup_of(900)])
+    v = judge(pr(closes=[old]), {(REPO, 900): iss(900, col=board.BACKLOG, labels=['human-review'])})
+    assert v['kind'] == 'retarget'
+
+
+@pytest.mark.parametrize('change', ['closed', 'triage-hold', 'pr-column'])
+def test_the_issue_is_read_again_before_its_active_move(change):
+    """Class 1: the refile target changes while the body edit runs: no move, no comment, so the
+    next pass judges the PR again."""
+    old = iss(765, state='CLOSED', events=[dup_of(900)])
+    w = World(pr(n=789, closes=[old], body='Fixes #765'), [iss(900, col=board.BACKLOG)])
+    real_sh = w.sh
+
+    def sh(argv):
+        out = real_sh(argv)
+        if argv[:3] == ['gh', 'pr', 'edit']:
+            new = w.issues[900]
+            if change == 'closed':
+                new['state'] = 'CLOSED'
+            else:
+                col = board.TRIAGE if change == 'triage-hold' else board.IN_PROGRESS
+                new['labels'] = {'nodes': [{'name': 'human-review'}]}
+                new['projectItems']['nodes'][0]['fieldValueByName'] = {'name': col}
+        return out
+    w.sh = sh
+    v = w.fixer().check(789)
+    assert v['kind'] == 'retarget' and 'Fixes #900' in w.pr['body']
+    assert w.moves == [] and w.comments() == []
+    assert any('not moved to Active' in d for d in v['did'])
