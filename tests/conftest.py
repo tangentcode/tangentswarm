@@ -301,3 +301,36 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(prestaging, 'KICKED', kicked, raising=False)
     monkeypatch.setattr(gatelock, 'LOCK', tmp_path / 'swarm-serial.lock')  # never the live gate lock
     yield tmp_path
+
+
+# tangentswarm #365: a real-tmux test runs its own tmux server, which is not a child of pytest.
+# It must never outlive the run: see tests/realtmux.py for the three guards.
+import realtmux  # noqa: E402
+
+
+def pytest_configure(config):
+    realtmux.install()
+
+
+def pytest_unconfigure(config):
+    realtmux.kill_all()
+
+
+@pytest.fixture(scope='session', autouse=True)
+def _reap_orphan_tmux_servers(tmp_path_factory):
+    """Kill the private tmux servers that an earlier, killed pytest left behind."""
+    realtmux.reap_orphans(realtmux.pytest_root(tmp_path_factory.getbasetemp()))
+
+
+@pytest.fixture
+def tmux_server(tmp_path, monkeypatch):
+    """A private tmux server for a real-tmux test (TMUX_TMPDIR=tmp_path, TMUX unset), killed at
+    teardown, pass or fail. Yields its socket path. Bare 'tmux' calls in the test reach it."""
+    import shutil
+    if not shutil.which('tmux'):
+        pytest.skip('tmux not installed')
+    monkeypatch.setenv('TMUX_TMPDIR', str(tmp_path))      # own socket dir, so a private server
+    monkeypatch.delenv('TMUX', raising=False)              # never the server we may run inside
+    sock = realtmux.register(tmp_path)
+    yield sock
+    realtmux.kill(sock)

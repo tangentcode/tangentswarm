@@ -1,6 +1,5 @@
 """tmux_action: named tmux commands on an agent's own pane or window."""
 import os
-import shutil
 import subprocess
 
 import anyio
@@ -114,11 +113,7 @@ def test_tool_reports_errors(monkeypatch):
 # against a real, private tmux server
 
 @pytest.fixture
-def private_tmux(tmp_path, monkeypatch):
-    if not shutil.which('tmux'):
-        pytest.skip('tmux not installed')
-    monkeypatch.setenv('TMUX_TMPDIR', str(tmp_path))      # own socket dir, so a private server
-    monkeypatch.delenv('TMUX', raising=False)              # never the server we may run inside
+def private_tmux(tmux_server, monkeypatch):
     env = {**os.environ}
 
     def t(*args):
@@ -130,8 +125,7 @@ def private_tmux(tmp_path, monkeypatch):
     monkeypatch.setattr(agents, 'pane_agent',
                         lambda target: {'pane_id': t('display', '-p', '-t', target, '#{pane_id}'),
                                         'agent': 'claude'})
-    yield t
-    subprocess.run(['tmux', 'kill-server'], env=env, capture_output=True)
+    return t                                               # tmux_server kills it (#365)
 
 
 def test_against_real_tmux(private_tmux):

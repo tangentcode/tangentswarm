@@ -189,9 +189,7 @@ exec "$@"
 '''
 
 
-def test_tell_agent_still_detects_claude_in_a_scoped_pane(fake_bins, root, tmp_path, monkeypatch):  # noqa: F811
-    if not shutil.which('tmux'):
-        pytest.skip('tmux not installed')
+def test_tell_agent_still_detects_claude_in_a_scoped_pane(tmux_server, fake_bins, root, tmp_path, monkeypatch):  # noqa: F811
     claude = Path(fake_bins['claude'])
     claude.write_text('#!/bin/sh\nwhile :; do sleep 1; done\n')
     sbin = tmp_path / 'sbin'
@@ -200,34 +198,27 @@ def test_tell_agent_still_detects_claude_in_a_scoped_pane(fake_bins, root, tmp_p
     (sbin / 'systemd-run').chmod(0o755)
     monkeypatch.setenv('PATH', f"{sbin}:{os.environ['PATH']}")
     monkeypatch.setenv('SCOPE_LOG', str(tmp_path / 'scope.log'))
-    monkeypatch.setenv('TMUX_TMPDIR', str(tmp_path))
-    monkeypatch.delenv('TMUX', raising=False)
-    try:
-        out = registry.launch_agent('claude', 'proj', session='scoped')
-        target = f"scoped:{out['window_name']}"
-        for _ in range(50):
-            info = agents.pane_agent(target)
-            if info['agent']:
-                break
-            subprocess.run(['sleep', '0.1'])
-        assert info['agent'] == 'claude'
-        log = (tmp_path / 'scope.log').read_text().splitlines()
-        assert log[0] == f'XDG_RUNTIME_DIR=/run/user/{os.getuid()}'
-        assert log[1:5] == ['--user', '--slice=swarm-workers.slice', '--scope', '--expand-environment=no']
-        assert log[5].startswith('--unit=swarm-claude-proj-')
-        assert log[6:] == ['--', '/usr/bin/env', '--', 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=0', str(claude)]
-        # the window is the bash shell the agent was typed into; it is still there
-        assert subprocess.run(['tmux', 'display-message', '-p', '-t', target, '#{pane_current_path}'],
-                              capture_output=True, text=True).stdout.strip() == str((root / 'proj').resolve())
-    finally:
-        subprocess.run(['tmux', 'kill-server'], capture_output=True)
+    out = registry.launch_agent('claude', 'proj', session='scoped')
+    target = f"scoped:{out['window_name']}"
+    for _ in range(50):
+        info = agents.pane_agent(target)
+        if info['agent']:
+            break
+        subprocess.run(['sleep', '0.1'])
+    assert info['agent'] == 'claude'
+    log = (tmp_path / 'scope.log').read_text().splitlines()
+    assert log[0] == f'XDG_RUNTIME_DIR=/run/user/{os.getuid()}'
+    assert log[1:5] == ['--user', '--slice=swarm-workers.slice', '--scope', '--expand-environment=no']
+    assert log[5].startswith('--unit=swarm-claude-proj-')
+    assert log[6:] == ['--', '/usr/bin/env', '--', 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=0', str(claude)]
+    # the window is the bash shell the agent was typed into; it is still there
+    assert subprocess.run(['tmux', 'display-message', '-p', '-t', target, '#{pane_current_path}'],
+                          capture_output=True, text=True).stdout.strip() == str((root / 'proj').resolve())
 
 
-def test_real_bash_pending_input_or_a_moved_shell_is_refused_not_run(fake_bins, root, tmp_path, monkeypatch):  # noqa: F811
+def test_real_bash_pending_input_or_a_moved_shell_is_refused_not_run(tmux_server, fake_bins, root, tmp_path, monkeypatch):  # noqa: F811
     """P1 and P2 against real tmux and bash: an unsent command ending in '#' is never run, a
     shell that left the worktree is refused, and neither retry opens a second window."""
-    if not shutil.which('tmux'):
-        pytest.skip('tmux not installed')
     claude = Path(fake_bins['claude'])
     claude.write_text('#!/bin/sh\nexit 0\n')                 # exits at once: the shell comes back
     sbin = tmp_path / 'sbin'
@@ -236,8 +227,6 @@ def test_real_bash_pending_input_or_a_moved_shell_is_refused_not_run(fake_bins, 
     (sbin / 'systemd-run').chmod(0o755)
     monkeypatch.setenv('PATH', f"{sbin}:{os.environ['PATH']}")
     monkeypatch.setenv('SCOPE_LOG', str(tmp_path / 'scope.log'))
-    monkeypatch.setenv('TMUX_TMPDIR', str(tmp_path))
-    monkeypatch.delenv('TMUX', raising=False)
     proof = tmp_path / 'pwned'
 
     def windows():
@@ -250,34 +239,31 @@ def test_real_bash_pending_input_or_a_moved_shell_is_refused_not_run(fake_bins, 
                 return
             subprocess.run(['sleep', '0.1'])
         raise AssertionError(registry.shell_problem(target, str((root / 'proj').resolve()), tmux.run_checked))
-    try:
-        out = registry.launch_agent('claude', 'proj', session='scoped')
-        target = out['pane']['pane_id']
-        wait_idle(target)                                       # the agent exited; bash is back
-        tmux.send_keys_literal(target, f'touch {proof} #', enter=False)
-        subprocess.run(['sleep', '0.5'])
-        with pytest.raises(registry.AgentError, match='not positively empty'):
-            registry.launch_agent('claude', 'proj', session='scoped')
-        subprocess.run(['sleep', '0.5'])
-        assert not proof.exists() and windows() == ['claude-proj']
-        subprocess.run(['tmux', 'send-keys', '-t', target, 'C-u'], check=True)
-        tmux.send_keys_literal(target, 'cd /')
-        subprocess.run(['sleep', '0.5'])
-        with pytest.raises(registry.AgentError, match='shell is in /'):
-            registry.launch_agent('claude', 'proj', session='scoped')
-        tmux.send_keys_literal(target, f'cd {root / "proj"}')
-        wait_idle(target)
-        out2 = registry.launch_agent('claude', 'proj', session='scoped')
-        assert out2['shell_reused'] is True and out2['pane']['pane_id'] == target
-        assert windows() == ['claude-proj'] and not proof.exists()
-    finally:
-        subprocess.run(['tmux', 'kill-server'], capture_output=True)
+    out = registry.launch_agent('claude', 'proj', session='scoped')
+    target = out['pane']['pane_id']
+    wait_idle(target)                                       # the agent exited; bash is back
+    tmux.send_keys_literal(target, f'touch {proof} #', enter=False)
+    subprocess.run(['sleep', '0.5'])
+    with pytest.raises(registry.AgentError, match='not positively empty'):
+        registry.launch_agent('claude', 'proj', session='scoped')
+    subprocess.run(['sleep', '0.5'])
+    assert not proof.exists() and windows() == ['claude-proj']
+    subprocess.run(['tmux', 'send-keys', '-t', target, 'C-u'], check=True)
+    tmux.send_keys_literal(target, 'cd /')
+    subprocess.run(['sleep', '0.5'])
+    with pytest.raises(registry.AgentError, match='shell is in /'):
+        registry.launch_agent('claude', 'proj', session='scoped')
+    tmux.send_keys_literal(target, f'cd {root / "proj"}')
+    wait_idle(target)
+    out2 = registry.launch_agent('claude', 'proj', session='scoped')
+    assert out2['shell_reused'] is True and out2['pane']['pane_id'] == target
+    assert windows() == ['claude-proj'] and not proof.exists()
 
 
 @pytest.mark.parametrize('ps1, columns', [('p' * 150, 152),
                                           ('\u754c' * 39 + 'x/' + '\u76ee\u5f55' * 5, 102),   # wide chars
                                           ('\u754c' * 39 + 'x' + '\u76ee\u5f55' * 5, 101)])   # one at the edge
-def test_real_bash_with_a_wrapping_prompt_and_a_full_history(fake_bins, root, tmp_path, monkeypatch,  # noqa: F811
+def test_real_bash_with_a_wrapping_prompt_and_a_full_history(tmux_server, fake_bins, root, tmp_path, monkeypatch,  # noqa: F811
                                                              ps1, columns):
     """Codex P2 x3 against real tmux and bash: a login prompt wider than the pane (also one of
     wide characters) is an empty prompt, and a full history (old rows discarded) does not
@@ -297,58 +283,46 @@ def test_real_bash_with_a_wrapping_prompt_and_a_full_history(fake_bins, root, tm
     monkeypatch.setenv('HOME', str(home))
     monkeypatch.setenv('PATH', f"{sbin}:{os.environ['PATH']}")
     monkeypatch.setenv('SCOPE_LOG', str(tmp_path / 'scope.log'))
-    monkeypatch.setenv('TMUX_TMPDIR', str(tmp_path))
-    monkeypatch.delenv('TMUX', raising=False)
     cwd = str((root / 'proj').resolve())
-    try:
-        subprocess.run(['tmux', '-u', '-f', '/dev/null', 'new-session', '-d', '-s', 'scoped', '-n', 'other',
-                        '-x', '80', '-y', '10', 'sleep 300'], check=True)
-        subprocess.run(['tmux', 'set-option', '-g', 'history-limit', '5'], check=True)
-        out = registry.launch_agent('claude', 'proj', session='scoped')
-        target = out['pane']['pane_id']
-        hist = subprocess.run(['tmux', 'display-message', '-p', '-t', target, '#{history_limit}'],
-                              capture_output=True, text=True).stdout.strip()
-        assert hist == '5'
-        prompt = registry.known_prompts(target, tmux.run_checked)[0]
-        assert prompt == ps1 + '$ ' and registry._columns(prompt) == columns   # no readline pad
-        for _ in range(100):                                    # the agent ran and exited
-            if (tmp_path / 'scope.log').exists() and registry.shell_problem(target, cwd, tmux.run_checked) is None:
-                break
-            subprocess.run(['sleep', '0.1'])
-        assert registry.shell_problem(target, cwd, tmux.run_checked) is None
-        out2 = registry.launch_agent('claude', 'proj', session='scoped')
-        assert out2['shell_reused'] is True and out2['pane']['pane_id'] == target
-    finally:
-        subprocess.run(['tmux', 'kill-server'], capture_output=True)
+    subprocess.run(['tmux', '-u', '-f', '/dev/null', 'new-session', '-d', '-s', 'scoped', '-n', 'other',
+                    '-x', '80', '-y', '10', 'sleep 300'], check=True)
+    subprocess.run(['tmux', 'set-option', '-g', 'history-limit', '5'], check=True)
+    out = registry.launch_agent('claude', 'proj', session='scoped')
+    target = out['pane']['pane_id']
+    hist = subprocess.run(['tmux', 'display-message', '-p', '-t', target, '#{history_limit}'],
+                          capture_output=True, text=True).stdout.strip()
+    assert hist == '5'
+    prompt = registry.known_prompts(target, tmux.run_checked)[0]
+    assert prompt == ps1 + '$ ' and registry._columns(prompt) == columns   # no readline pad
+    for _ in range(100):                                    # the agent ran and exited
+        if (tmp_path / 'scope.log').exists() and registry.shell_problem(target, cwd, tmux.run_checked) is None:
+            break
+        subprocess.run(['sleep', '0.1'])
+    assert registry.shell_problem(target, cwd, tmux.run_checked) is None
+    out2 = registry.launch_agent('claude', 'proj', session='scoped')
+    assert out2['shell_reused'] is True and out2['pane']['pane_id'] == target
 
 
-def test_legacy_pane_respawn_reruns_its_exact_argv_scoped(tmp_path, monkeypatch):
-    if not shutil.which('tmux'):
-        pytest.skip('tmux not installed')
+def test_legacy_pane_respawn_reruns_its_exact_argv_scoped(tmux_server, tmp_path, monkeypatch):
     sbin = tmp_path / 'sbin'
     sbin.mkdir()
     (sbin / 'systemd-run').write_text(FAKE_SYSTEMD_RUN)
     (sbin / 'systemd-run').chmod(0o755)
     monkeypatch.setenv('PATH', f"{sbin}:{os.environ['PATH']}")
-    monkeypatch.setenv('TMUX_TMPDIR', str(tmp_path))
-    monkeypatch.delenv('TMUX', raising=False)
     legacy = ['/bin/sh', '-c', 'echo "a b" $HOME "$1" ${HOME}; exec sleep 300', 'arg0', "it's", 'x  y',
               '~/z', '', '#', 'a;b', '%y', '$', 'a\\b', '\\$1', '\\$HOME', 'tab\there', 'q"r', 'é']
     single = 'sleep 300; echo "q $HOME" \\ $1'
     raw = ['tmux', '-f', '/dev/null']
-    try:
-        subprocess.run([*raw, 'new-session', '-d', '-s', 'old', '-n', 'multi', '--', *legacy], check=True)
-        subprocess.run([*raw, 'new-window', '-d', '-t', 'old:', '-n', 'single', single], check=True)
-        for window, expected in (('multi', legacy), ('single', [single])):
-            log = tmp_path / f'{window}.log'
-            tmux.run_checked(['tmux', 'respawn-pane', '-k', '-e', f'SCOPE_LOG={log}', '-t', f'old:{window}'])
-            for _ in range(50):
-                if log.exists() and log.read_text().endswith('\n'):
-                    break
-                subprocess.run(['sleep', '0.1'])
-            lines = log.read_text().split('\n')[:-1]
-            assert lines[5].startswith(f'--unit=swarm-old-{window}-')
-            got = lines[7:]
-            assert got == (expected if len(expected) > 1 else ['/bin/sh', '-c', expected[0]])
-    finally:
-        subprocess.run(['tmux', 'kill-server'], capture_output=True)
+    subprocess.run([*raw, 'new-session', '-d', '-s', 'old', '-n', 'multi', '--', *legacy], check=True)
+    subprocess.run([*raw, 'new-window', '-d', '-t', 'old:', '-n', 'single', single], check=True)
+    for window, expected in (('multi', legacy), ('single', [single])):
+        log = tmp_path / f'{window}.log'
+        tmux.run_checked(['tmux', 'respawn-pane', '-k', '-e', f'SCOPE_LOG={log}', '-t', f'old:{window}'])
+        for _ in range(50):
+            if log.exists() and log.read_text().endswith('\n'):
+                break
+            subprocess.run(['sleep', '0.1'])
+        lines = log.read_text().split('\n')[:-1]
+        assert lines[5].startswith(f'--unit=swarm-old-{window}-')
+        got = lines[7:]
+        assert got == (expected if len(expected) > 1 else ['/bin/sh', '-c', expected[0]])

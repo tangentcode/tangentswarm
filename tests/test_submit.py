@@ -5,7 +5,6 @@ It is started through a symlink named 'claude', so tell_agent's agent guard, the
 capture-pane -e and send-keys, and the ghost-text masking are all exercised.
 """
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -101,13 +100,10 @@ def test_long_literal_text_goes_in_pieces(monkeypatch):
 # against a real, private tmux server
 
 @pytest.fixture
-def fake_claude(tmp_path, monkeypatch):
+def fake_claude(tmp_path, tmux_server):
     """Start fixtures/fake_tui.py as 'claude' in a private tmux server. Returns
-    start(*args) -> (pane_id, events), where events() reads the TUI's event log."""
-    if not shutil.which('tmux'):
-        pytest.skip('tmux not installed')
-    monkeypatch.setenv('TMUX_TMPDIR', str(tmp_path))      # own socket dir, so a private server
-    monkeypatch.delenv('TMUX', raising=False)              # never the server we may run inside
+    start(*args) -> (pane_id, events), where events() reads the TUI's event log. The
+    tmux_server fixture kills the server, pass or fail (tangentswarm #365)."""
     claude = tmp_path / 'claude'
     claude.symlink_to(os.path.realpath(sys.executable))     # comm is 'claude', a registered agent
     env = {**os.environ}
@@ -126,8 +122,7 @@ def fake_claude(tmp_path, monkeypatch):
             assert time.monotonic() < deadline, tmux.capture_pane(pane)
             time.sleep(0.05)
         return pane, lambda: log.read_text().splitlines()
-    yield start
-    subprocess.run(['tmux', 'kill-server'], env=env, capture_output=True)
+    return start
 
 
 def fast_backoff(monkeypatch):
