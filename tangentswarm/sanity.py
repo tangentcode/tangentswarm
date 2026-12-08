@@ -671,6 +671,9 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     hold_issues = {(boardcache.REPO, n) for n in watchdog.launching_issues(st, now)}
     # an In Progress PR that waits for a Claude (unstarted, or a queued revive: tangentswarm #101)
     hold_prs = {(boardcache.REPO, n) for n in slots.waiting(st=st)}
+    # tangentswarm #388: a Project 6 PR whose first start the worker gate held waits for its start
+    from . import p6launch
+    hold_prs |= p6launch.held_prs()
     if units is None:
         from . import unitcheck
         try:

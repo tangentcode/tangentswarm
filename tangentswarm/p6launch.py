@@ -42,6 +42,15 @@ lock (p6cap.slot), held across the check and the start, it counts the live Proje
 workers. At the cap (p6cap.LIVE_TARGET), nothing is made: the launch is kept in the held
 queue (hold, AtCap), and swarm-promoted queues it again when a slot is free (retry_held).
 A held launch counts as in flight, so the pull does not pick its issue again.
+
+A held first start (tangentswarm #388): the gate is read again right before the start, after
+the branch, the draft PR, the cards and the worktree are made. When it holds there, the PR is
+In Progress with no worker. So the launch marks the PR as held: a local record (held_pr,
+p6launch-held-prs.json, keyed by repo and PR) with the reason, the p6launch-held label on the
+PR, and one PR comment that says why. The sanity check (no-live-claude) and the unpark (a
+wake of the PR's parked session) read the record: the PR waits for its start, it is not lost,
+and there is no session to wake. The run again (retry_held) starts in the same worktree with
+the same PR, then takes the mark off.
 """
 import json
 import re
@@ -249,6 +258,7 @@ class P6Launcher:
         self._cap, self._slot, self._hold = cap, slot, hold  # tangentswarm #285: the worker cap
         self.pick = None  # the issue's pick fields (pick_fields), read at launch: its place in the held queue
         self.on = None  # (PR, branch) the issue builds on (tangentswarm #164), read at launch
+        self.made = None  # (PR, branch, worktree) once make() made them: a hold then marks the PR (#388)
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, **v):
@@ -603,6 +613,8 @@ class P6Launcher:
             if state and state != 'OPEN':
                 self.note(f"{self.repo}#{self.n} is {state.lower()}: no launch")
                 drop_held(self.repo, self.n)  # a held launch of a closed issue never starts
+                for pr in unmark_issue(self.repo, self.n):  # #388: nor does its held PR
+                    self.note(f"PR #{pr}: held mark taken off ({self.repo}#{self.n} is {state.lower()})")
                 return self.notes
             self.same_repo(node)
             self.pick_agent(node)
@@ -631,8 +643,45 @@ class P6Launcher:
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
                              at=self.held_at, pick=self.pick)
+        self.mark_held(why)
         raise AtCap(f"the worker cap holds the start ({why}); {self.repo}#{self.n} is queued and "
                     "starts when a slot is free")
+
+    def mark_held(self, why):
+        """tangentswarm #388: the PR made before a hold is In Progress with no worker. Record it
+        as held (the record first: sanity and unpark read it), then put the label and one
+        comment on the PR. A failed label or comment is a note: the hold still goes on. A hold
+        before make() in a run again only updates the reason of a PR held before."""
+        if not self.made:
+            reheld(self.repo, self.n, why)
+            return
+        pr, branch, wt = self.made
+        new = mark_held_pr(self.repo, pr, self.n, why, branch=branch, window=self.window(pr, branch),
+                           worktree=str(wt))
+        if not new:
+            return self.note(f"PR #{pr}: held again ({why})")
+        try:
+            self.sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{pr}/labels', '-f', f'labels[]={HELD_LABEL}'])
+            self.note(f"label {HELD_LABEL} on PR #{pr}")
+        except Exception as e:
+            self.note(f"PR #{pr}: label {HELD_LABEL} not set ({type(e).__name__}: {str(e)[:160]})")
+        try:
+            self.sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{pr}/comments', '-f',
+                     f'body={held_comment(self.repo, self.n, why, self.window(pr, branch), wt)}'])
+            self.note(f"PR #{pr}: held comment posted")
+        except Exception as e:
+            self.note(f"PR #{pr}: held comment not posted ({type(e).__name__}: {str(e)[:160]})")
+
+    def unmark_held(self, pr):
+        """The worker runs: take the held mark off PR pr (#388). The record goes first, then
+        the label; a failed label removal is a note (the worker runs, sanity sees it live)."""
+        if not unmark_held_pr(self.repo, pr):
+            return
+        try:
+            self.sh(['gh', 'api', '-X', 'DELETE', f'repos/{self.repo}/issues/{pr}/labels/{HELD_LABEL}'])
+            self.note(f"label {HELD_LABEL} taken off PR #{pr}")
+        except Exception as e:
+            self.note(f"PR #{pr}: label {HELD_LABEL} not taken off ({type(e).__name__}: {str(e)[:160]})")
 
     def make(self, node):
         branch = self.existing_branch(node) or self.pick_branch()
@@ -645,6 +694,7 @@ class P6Launcher:
         path = self.brief(pr, branch)
         wt = self.worktree(branch)
         self.note(f"worktree {wt}")
+        self.made = (pr, branch, wt)
         # Codex on PR #336: the steps above take seconds (git, GitHub, cards, the worktree), and
         # memory or load can go tight meanwhile. Read the gate again right before the start. A
         # hold keeps the launch in the held queue; its run again reuses the branch, PR and
@@ -652,7 +702,8 @@ class P6Launcher:
         why = self.gate()
         if why:
             self.held(why)
-        self.start(pr, branch, wt, path)
+        self.start(pr, branch, wt, path)  # it returns only when a worker runs (started or there already)
+        self.unmark_held(pr)
 
 
 def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None):
@@ -812,6 +863,83 @@ def drop_held(repo, n, path=None):
     """Take the held record of repo#n off the queue (its launch ran)."""
     if _held_key(repo, n) in held(path):
         _held_rw(path, lambda d: d.pop(_held_key(repo, n), None))
+
+
+# -- held PRs: a hold after the draft PR was made (tangentswarm #388) ---------------------------
+
+HELD_LABEL = 'p6launch-held'
+
+
+def held_prs_file():
+    from . import alerts
+    return Path(alerts.STATE).parent / 'p6launch-held-prs.json'  # read at call time: tests move STATE
+
+
+def held_comment(repo, n, why, window, wt):
+    return (f"Held first start: p6launch made this PR, its card and the worktree `{wt}`, then the "
+            f"worker gate held the start ({why}). No worker runs yet. {repo}#{n} is in the held "
+            f"queue; when a slot is free it starts in the window `{window}` in the same worktree, "
+            f"with this PR. The `{HELD_LABEL}` label comes off then.")
+
+
+def mark_held_pr(repo, pr, issue, why, branch=None, window=None, worktree=None, path=None, now=None):
+    """Record PR repo#pr as held (its launch made it, then the gate held the start). Keeps
+    the first time (at) and updates the reason. Returns True when the PR was not marked before."""
+    import time
+    now = time.time() if now is None else now
+
+    def add(d):
+        k = _held_key(repo, pr)
+        old = d.get(k) or {}
+        d[k] = dict(repo=repo, pr=int(pr), issue=int(issue), why=str(why)[:200], at=old.get('at') or now,
+                    branch=branch or old.get('branch'), window=window or old.get('window'),
+                    worktree=worktree or old.get('worktree'))
+        return not old
+    return _held_rw(path or held_prs_file(), add)
+
+
+def reheld(repo, issue, why, path=None):
+    """A run again that the gate held before make(): update the reason of the issue's held PRs."""
+    path = path or held_prs_file()
+    if not any(r.get('repo') == repo and int(r.get('issue') or 0) == int(issue) for r in held(path).values()):
+        return
+
+    def upd(d):
+        for r in d.values():
+            if r.get('repo') == repo and int(r.get('issue') or 0) == int(issue):
+                r['why'] = str(why)[:200]
+    _held_rw(path, upd)
+
+
+def unmark_held_pr(repo, pr, path=None):
+    """Take the held mark off repo#pr. Returns True when it was there."""
+    path = path or held_prs_file()
+    if _held_key(repo, pr) not in held(path):
+        return False
+    return _held_rw(path, lambda d: d.pop(_held_key(repo, pr), None)) is not None
+
+
+def unmark_issue(repo, issue, path=None):
+    """Take the held mark off every PR of repo#issue (the issue closed). Returns the PR numbers."""
+    path = path or held_prs_file()
+
+    def drop(d):
+        ks = [k for k, r in d.items() if r.get('repo') == repo and int(r.get('issue') or 0) == int(issue)]
+        return [int(d.pop(k).get('pr') or 0) for k in ks]
+    if not any(r.get('repo') == repo and int(r.get('issue') or 0) == int(issue) for r in held(path).values()):
+        return []
+    return _held_rw(path, drop)
+
+
+def held_pr(repo, pr, path=None):
+    """The held record of PR repo#pr, or None: a PR whose first start is held waits for its
+    worker (sanity, unpark)."""
+    return held(path or held_prs_file()).get(_held_key(repo, pr))
+
+
+def held_prs(path=None):
+    """{(repo, pr)} of the held PRs."""
+    return {(r['repo'], int(r['pr'])) for r in held(path or held_prs_file()).values() if r.get('repo') and r.get('pr')}
 
 
 def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None, host=None):

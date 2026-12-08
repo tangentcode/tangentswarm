@@ -887,6 +887,11 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
                 pass
         rec = find_of_pr(repo=repo, branch=branch, path=path)  # #168: a -vN copy too
         if not rec:
+            from . import p6launch
+            h = p6launch.held_pr(repo, n) if repo and str(n or '').isdigit() else None
+            if h:  # tangentswarm #388: a held first start has no session; the held launch starts it
+                return {'ok': True, 'note': f"{repo}#{n}: no session to wake: its first start is held "
+                                            f"({h.get('why')}); the held launch starts it"}
             return {'ok': True, 'note': f"{repo}#{n}: nothing parked on branch {branch}"}
         ok, note = (wake_fn or wake)(rec['pane'])
         if not ok and is_held(note):  # Codex on PR #262: kept, and retried when capacity frees
