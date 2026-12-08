@@ -185,7 +185,8 @@ def test_check_runs_reads_again_after_a_truncated_page(monkeypatch):
     monkeypatch.setattr(proc, 'sh', lambda *a, **k: real(*a, **{**k, 'run': run}))
     monkeypatch.setattr(proc, 'READ_BACKOFF', (0,))
     assert advance.check_runs('abc12345', 'tangentcode/platform') == [
-        {'name': 'a', 'status': 'completed', 'conclusion': 'success', 'event': None}]
+        {'name': 'a', 'status': 'completed', 'conclusion': 'success', 'event': None,
+         'run_id': None, 'run_attempt': None}]  # tangentswarm #429: the workflow run, none here
     assert run.calls == 3
 
 

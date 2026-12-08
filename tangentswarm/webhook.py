@@ -24,7 +24,9 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            one deduped log line and swarmbot is not woken
   ci       a completed check suite on the PR head: red -> relay to the worker, card In
            Progress (only with a worker); green -> minbot (Auto Review, or Ready: a fix in
-           place, tangentswarm #154) or cascade (Staging)
+           place, tangentswarm #154) or cascade (Staging); red only from cancelled runs ->
+           rerun each cancelled workflow run once per attempt, no relay, the card stays
+           (tangentswarm #429)
   tip_ci   a completed run on a <branch>-vN pre-merge tip (no PR): the PR whose pre-merge
            record or pull has it gets a cascade (tangentswarm #149)
   handoff  a new head on a non-draft PR in In Progress or past it (or ready_for_review): mark
@@ -123,6 +125,8 @@ CODEX = 'chatgpt-codex-connector'
 WAKE_EVERY = 60          # s between two wakes
 WAKE_DEDUPE = 1800       # s: the same exception key wakes once
 WAKE_PENDING_MAX = 50    # exceptions kept for the next wake
+CI_RERUN_MAX = int(os.environ.get('SWARM_CI_RERUN_MAX', '3'))  # tangentswarm #429: a cancelled run's last rerun attempt
+CI_RERUN_KEEP = 7 * 86400  # s a rerun key is kept
 TOOL_RETRY = int(os.environ.get('SWARM_WEBHOOK_TOOL_RETRY', '120'))         # s before the replay
 TOOL_WAKE_AFTER = int(os.environ.get('SWARM_WEBHOOK_TOOL_WAKE_AFTER', '3'))  # tooling errors per wake
 TOOL_WINDOW = int(os.environ.get('SWARM_WEBHOOK_TOOL_WINDOW', '3600'))       # s they are counted in
@@ -1160,10 +1164,14 @@ class Executor:
             return self.note(f"#{a.pr}: CI on an older head: skip")
         if a.args.get('conclusion') == 'startup_failure' and self.ci_startup(a.pr, a.args['sha']):
             return None
-        problem = advance.ci_problem((self.check_runs or advance.check_runs)(a.args['sha'], self.repo))
+        runs = (self.check_runs or advance.check_runs)(a.args['sha'], self.repo)
+        problem = advance.ci_problem(runs)
         if problem and problem.startswith('CI is still running'):
             return self.note(f"#{a.pr}: {problem}")
         item, col = self.card(a.pr)
+        cancelled = advance.cancelled_only(runs) if problem else []
+        if cancelled:  # tangentswarm #429: never a "fix CI" brief, a card move or Needs Input
+            return self.rerun_cancelled(a.pr, a.args['sha'], cancelled, col)
         if problem and a.args.get('conclusion') == 'success':
             # tangentswarm #258 (platform #759): a success event after a "CI is not green" block
             # re-queues the MinBot check (it reads the runs again and blocks or passes). It never
@@ -1181,6 +1189,80 @@ class Executor:
         if col == board.STAGING:
             return self.cascade(f'CI green on Staging #{a.pr}')
         self.note(f"#{a.pr}: CI green; the card is in {col}: nothing to do")
+
+    def rerun_cancelled(self, n, head, cancelled, col):
+        """tangentswarm #429 (platform #759): the only red runs on the head were cancelled. A
+        cancelled run is no reason for a "fix CI" brief, an In Progress move or Needs Input: a
+        worker cannot fix it, and its question sent #759 to Needs Input. (A newer run of the
+        same check that passed already wins in advance.counted_runs.) So each cancelled workflow
+        run is rerun once per attempt (rerun_once), and the card stays where it is: the rerun's
+        own completed event decides. A card in Done, Canceled or Blocked gets no rerun."""
+        if col in (board.DONE, board.CANCELED, board.BLOCKED):
+            return self.note(f"#{n}: a cancelled run on {head[:8]}; the card is in {col}: no rerun")
+        names = ', '.join(f'"{c.get("name")}"' for c in cancelled)
+        by_run = {}
+        for c in cancelled:
+            if c.get('run_id'):
+                by_run.setdefault(c['run_id'], c)
+        for rid in by_run:
+            self.rerun_once(n, head, rid)
+        lost = [f'"{c.get("name")}"' for c in cancelled if not c.get('run_id')]
+        if lost:
+            self.note(f"#{n}: cancelled {', '.join(lost)} on {head[:8]} is not from a workflow run: no rerun")
+        self.note(f"#{n}: only cancelled runs ({names}) on {head[:8]}: no relay, the card stays in {col or 'no column'}")
+
+    def rerun_once(self, n, head, rid, now=time.time):
+        """Rerun the cancelled workflow run rid of PR n at head once (tangentswarm #429). The run
+        is read again just before the rerun (AGENTS.md class 1): a run that is on another head,
+        is not completed or is no longer cancelled (a rerun started) is left alone. So are a run
+        whose check no longer counts it (a newer run of the check started or passed, or a real
+        failure came: advance.cancelled_only on a fresh read) and a PR whose head moved. A run whose
+        attempt is CI_RERUN_MAX or more is not rerun again. The key is the repo, the run id and
+        the attempt, claimed under the SEEN lock before the POST, so a duplicate delivery (the
+        check_suite and the workflow_run event of one cancel) reruns once; a failed POST releases
+        the claim and raises, so a replay tries again (class 3)."""
+        if self.dry:
+            return self.note(f"#{n}: would rerun the cancelled run {rid} on {head[:8]}")
+        w = json.loads(self._sh(['gh', 'api', f'repos/{self.repo}/actions/runs/{rid}']) or '{}')
+        if w.get('head_sha') != head or w.get('status') != 'completed' or w.get('conclusion') != 'cancelled':
+            return self.note(f"#{n}: run {rid} is {w.get('status')}/{w.get('conclusion')} on "
+                             f"{(w.get('head_sha') or '-')[:8]} now: no rerun")
+        # Codex on PR #430: a newer run of the same check (started or passed since the check read)
+        # does not change this run, but counted_runs then reads the newer one; a new PR head
+        # makes this head moot. Read both again: only a run that still counts as cancelled on
+        # the PR's current head is rerun.
+        from . import advance
+        now_head = (self.pr_full(n) or {}).get('headRefOid')
+        if now_head != head:
+            return self.note(f"#{n}: the head moved to {(now_head or '-')[:8]}: run {rid} on {head[:8]} not rerun")
+        fresh = advance.cancelled_only((self.check_runs or advance.check_runs)(head, self.repo))
+        if not any(c.get('run_id') == rid for c in fresh):
+            return self.note(f"#{n}: run {rid} no longer counts as a cancelled run on {head[:8]} "
+                             "(a newer run of its check, or a real failure): no rerun")
+        attempt = int(w.get('run_attempt') or 1)
+        if attempt >= CI_RERUN_MAX:
+            return self.note(f"#{n}: run {rid} was cancelled on attempt {attempt}: not rerun again "
+                             f"(SWARM_CI_RERUN_MAX={CI_RERUN_MAX})")
+        key = f"{self.repo}:cirerun:{rid}@{attempt}"
+        t = now()
+        with _lock:
+            st = _seen()
+            sent = st.setdefault('cirerun', {})
+            for k in [k for k, v in sent.items() if t - float(v) >= CI_RERUN_KEEP]:
+                del sent[k]
+            if key in sent:
+                return self.note(f"#{n}: the cancelled run {rid} (attempt {attempt}) was rerun already")
+            sent[key] = t
+            _save_seen(st)
+        try:
+            self._sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/actions/runs/{rid}/rerun'])
+        except BaseException:
+            with _lock:
+                st = _seen()
+                if (st.get('cirerun') or {}).pop(key, None) is not None:
+                    _save_seen(st)
+            raise
+        self.note(f"#{n}: reran the cancelled run {rid} (attempt {attempt}) on {head[:8]}")
 
     def ci_startup(self, n, head):
         """tangentswarm #163, #165: a run on the head ended in startup_failure, so no test ran

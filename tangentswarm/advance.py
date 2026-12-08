@@ -236,7 +236,8 @@ def check_runs(head, repo=None):
     the minbot App quota through the gh shim). tangentswarm #257: all runs, not filter=latest,
     and each run carries the event of its workflow run (pull_request, workflow_dispatch, ...;
     None for a check that is not from a workflow run we can see), so ci_problem can pick the
-    run that counts for each check. tangentswarm #205: a timeout or a truncated --paginate
+    run that counts for each check. tangentswarm #429: each also carries run_id and
+    run_attempt of that workflow run (None when there is none), so a cancelled run can be rerun. tangentswarm #205: a timeout or a truncated --paginate
     reply is read again with a backoff, and stays a RuntimeError (never a red CI)."""
     repo = repo or REPO
     pages = proc.read_json('gh', 'api', '--paginate', '--slurp',
@@ -246,10 +247,12 @@ def check_runs(head, repo=None):
     pages = proc.read_json('gh', 'api', '--paginate', '--slurp',
                            f'repos/{repo}/actions/runs?head_sha={head}&per_page=100',
                            who='swarm-advance', what=f"workflow runs of {head[:8]}")
-    events = {x.get('check_suite_id'): x.get('event') for page in pages or []
-              for x in page.get('workflow_runs', []) if x.get('check_suite_id')}
+    wruns = {x.get('check_suite_id'): x for page in pages or []
+             for x in page.get('workflow_runs', []) if x.get('check_suite_id')}
     for c in runs:
-        c['event'] = events.get((c.get('check_suite') or {}).get('id'))
+        w = wruns.get((c.get('check_suite') or {}).get('id')) or {}
+        # tangentswarm #429: the workflow run of the check, so a cancelled one can be rerun
+        c['event'], c['run_id'], c['run_attempt'] = w.get('event'), w.get('id'), w.get('run_attempt')
     return runs
 
 
@@ -288,6 +291,18 @@ def counted_runs(runs):
         # newest first; on a tie the earlier list place wins (the API lists newest first)
         out.append(max(cs, key=lambda x: (_newest(x[1]), -x[0])))
     return [c for _, c in sorted(out, key=lambda x: x[0])]
+
+
+def cancelled_only(runs):
+    """tangentswarm #429 (platform #759): the counted runs (counted_runs) that were cancelled,
+    when a cancelled run is the only reason CI on the head is not green; else []. A cancelled run
+    is never a CI failure that a worker or Michal must fix: the webhook reruns it. When a counted
+    run failed, timed out or similar, the result is [] and the usual "fix CI" path decides."""
+    runs = counted_runs(runs)
+    bad = [c for c in runs if c.get('status') == 'completed' and c.get('conclusion') in CI_BAD]
+    if bad and all(c.get('conclusion') == 'cancelled' for c in bad):
+        return bad
+    return []
 
 
 def ci_problem(runs):
