@@ -54,7 +54,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, fill, gatelock, gqlmeter, proc
+from . import board, fill, gatelock, gqlmeter, harmless, proc
 
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
@@ -366,7 +366,8 @@ def drop_premerge_labels(n, repo=REPO):
     errs = []
     for name in (MERGE_READY, PRE_MERGING):
         err = label_write(n, 'remove', [name], repo=repo)
-        if err and 'not found' not in err.lower() and '404' not in err:
+        if err and 'not found' not in err.lower() and '404' not in err \
+                and not harmless.reason(err, ['label', 'remove']):
             errs.append(f"{name}: {err}")
     return errs
 RELAY_DIR = Path(os.environ.get('SWARM_RELAY_DIR', '/tmp'))  # relay-<N>-<kind>.md for swarm-resume
@@ -1589,6 +1590,8 @@ class Flow:
                 self.change(f"#{n} would {op} label {', '.join(names)}")
                 continue
             err = label_write(n, op, names)
+            if err and op == 'remove' and harmless.reason(err, ['label', 'remove']):
+                err = None  # tangentswarm #177 (#206): the label is gone already: done
             if err:
                 self.note(f"#{n}: label {op} {', '.join(names)} failed: {err}")
                 continue

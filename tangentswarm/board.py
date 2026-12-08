@@ -622,6 +622,13 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
             still = still_in(g, item, (*expect, col)) if expect else None
             ghretry.retry(lambda: _move(g, item, col, sh, b), sleep, still=still)
     except Exception as e:  # Codex on PR #33: the row says what happened, not what was tried
+        from . import harmless
+        if harmless.is_(e, harmless.CARD_ARCHIVED):  # tangentswarm #177 (#184): nothing to move
+            eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
+                              decisions=[f'skipped: {harmless.CARD_ARCHIVED}'],
+                              detail={'item': item, 'col': col, 'board': (b or DEFAULT).number},
+                              repo=row_repo)
+            raise harmless.Skip(harmless.CARD_ARCHIVED, str(e)) from e
         eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
                           detail={'item': item, 'col': col, 'board': (b or DEFAULT).number},
                           error=f'{type(e).__name__}: {str(e)[:300]}', repo=row_repo)

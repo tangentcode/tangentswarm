@@ -666,13 +666,21 @@ class Executor:
 
     def move(self, n, item, col, repo=None, retry=False, expect=None):
         """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
-        each ghretry.BACKOFF delay, while the card is still in expect (or col)."""
+        each ghretry.BACKOFF delay, while the card is still in expect (or col).
+        tangentswarm #177 (#184): an archived card is not moved: a note, no error, no wake, and
+        the action goes on. Returns False then, else True."""
+        from . import harmless
         name = f"#{n}" if not repo or repo == self.repo else f"{repo}#{n}"
         if self.dry:
             return self.note(f"would move {name} to {col}")
-        board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
-                        sleep=self.gh_sleep if retry else None, expect=expect)
+        try:
+            board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
+                            sleep=self.gh_sleep if retry else None, expect=expect)
+        except harmless.Skip as e:
+            self.note(f"{name} not moved to {col}: skipped ({e.reason})")
+            return False
         self.note(f"{name} -> {col}")
+        return True
 
     def draft(self, n):
         """tangentswarm #95: Michal moved the card into In Progress (reject, answer); In
@@ -836,8 +844,11 @@ class Executor:
             return self.note(f"skip: {a.why}")
         if self.limited is not None:  # tangentswarm #308: after a limit the rest waits, in order
             return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit)")
+        from . import harmless
         try:
             fn(a)
+        except harmless.Skip as e:  # tangentswarm #177: a harmless GitHub reply: no error, no wake
+            return self.note(f"{a.kind} #{a.pr}: skipped ({e.reason})")
         except Exception as e:  # one action failing never stops the rest
             from . import gqlmeter
             if gqlmeter.limited(e):  # tangentswarm #308: held and run again after the reset, no wake
@@ -1487,10 +1498,11 @@ class Executor:
         # Codex on PR #26: a reopened PR left its card in Canceled, where nothing works on it
         if self.dry:
             return self.note(f"would put #{a.pr} on Project {self.board_.number} in {col}")
-        # tangentswarm #220: the board's owner, also for a repo of another owner (tangentstorm/b4)
-        item = item or json.loads(self._sh(['gh', 'project', 'item-add', str(self.board_.number), '--owner',
-                                            self.board_.owner, '--url', url,
-                                            '--format', 'json']))['id']
+        if not item:
+            item, cur = self.add_card(a.pr, url)
+            # tangentswarm #177: a bot put it on the board already, with a Status
+            if cur and not (a.args.get('reopened') and cur in (board.CANCELED, board.DONE)):
+                return self.note(f"#{a.pr} already has a card in {cur}")
         self.move(a.pr, item, col)
         if a.args.get('what') == 'pr':
             from .promoted import BIN
@@ -1498,6 +1510,25 @@ class Executor:
                 self._sh([str(BIN / 'swarm-label-sync'), str(a.pr), '--repo', self.repo, '--apply'])
             except Exception as e:
                 self.note(f"label sync: {str(e)[:120]}")
+
+    def add_card(self, n, url):
+        """(item id, column) of n after it is added to the board. tangentswarm #177: GitHub's
+        "Content already exists in this project" means a bot added it already (MethBot by hand,
+        a race of two events): the existing item is read and the card logic goes on. No error
+        and no wake. The column is None for an item with no Status."""
+        from . import harmless
+        try:  # tangentswarm #220: the board's owner, also for a repo of another owner (tangentstorm/b4)
+            return json.loads(self._sh(['gh', 'project', 'item-add', str(self.board_.number), '--owner',
+                                        self.board_.owner, '--url', url, '--format', 'json']))['id'], None
+        except Exception as e:
+            if not harmless.is_(e, harmless.ALREADY_ON_BOARD):
+                raise
+        item, cur = self.card_direct(n)
+        if not item:  # it is on the board but its item is not found: a real error
+            raise RuntimeError(f"#{n}: {harmless.ALREADY_ON_BOARD}, but no item of Project "
+                               f"{self.board_.number} was found")
+        self.note(f"#{n}: {harmless.ALREADY_ON_BOARD} (item {item}, {cur or 'no Status'})")
+        return item, cur
 
     def do_edited(self, a):
         """An edit of a Staging PR's body or screenshots: hr-gate --apply again at once (#40
