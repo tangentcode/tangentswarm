@@ -123,10 +123,21 @@ def _github_repo(url):
 
 
 def pr_branch(host, gh_repo, n):
-    """The head branch of PR n in gh_repo, or None."""
-    r = host.run('gh', 'pr', 'view', str(n), '--repo', gh_repo,
-                 '--json', 'headRefName', '-q', '.headRefName', check=False)
-    return (r.stdout.strip() or None) if r.returncode == 0 else None
+    """The head branch of PR n in gh_repo, or None when GitHub says it has no such PR.
+
+    tangentswarm #453 (platform #789): this read `gh pr view` (GraphQL) and gave None for any
+    error. While GraphQL was rate-limited, every repo gave None, and a needs_input report was
+    refused "no worktree ... has the head branch". It now reads REST with the rate-limit
+    backoff (ghretry.pr_branch, as #259 did for Host.pr_branch). A rate limit that holds
+    raises RateLimited, and any other error is raised: neither is "no PR"."""
+    from . import ghretry
+
+    def sh(argv):
+        r = host.run(*argv, check=False)
+        if r.returncode:
+            raise RuntimeError((r.stderr or r.stdout or f'rc={r.returncode}').strip())
+        return r.stdout
+    return ghretry.pr_branch(sh, gh_repo, n, sleep=getattr(host, 'sleep', None) or ghretry.time.sleep)
 
 
 def pr_for_branch(host, gh_repo, branch):

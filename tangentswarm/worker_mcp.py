@@ -297,8 +297,11 @@ def do_needs_input(wt, pr, question, accept=None, window_of=None, g=None, ask_an
             f"{' '.join(question.split())[:600]}", f"no-question:{REPO}#{n}:{hash_of(question)}", n)
         return no_question(sent)
     try:
-        window = (window_of or (lambda n: agent_report.Reporter().resolve(n)[0]))(n)
-        out = (accept or agent_report.accept)('needs-input', n, window, question=question, agent='needs_input tool')
+        # tangentswarm #453: the worker's own worktree goes with the lookup and the report, so a
+        # PR with no registry row (or a GitHub read that failed) still finds its window
+        window = (window_of or (lambda n: agent_report.Reporter().resolve(n, str(wt))[0]))(n)
+        out = (accept or agent_report.accept)('needs-input', n, window, question=question, agent='needs_input tool',
+                                              worktree=str(wt))
     except agent_report.ReportError as e:  # the question itself was refused: the worker fixes it
         return {'posted': False, 'ok': False, 'error': str(e)}
     except Exception as e:

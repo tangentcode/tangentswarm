@@ -125,14 +125,11 @@ class Refused(Exception):
 
 
 class ParkingHost:
-    def __init__(self, wts, branch='feat'):
-        self.wts, self.branch = wts, branch
+    def __init__(self, branch='feat'):
+        self.branch = branch
 
     def pr_branch(self, pr):
         return self.branch
-
-    def worktrees(self):
-        return self.wts
 
     def panes(self):
         return []
@@ -141,8 +138,8 @@ class ParkingHost:
 class Parking:
     Refused = Refused
 
-    def resolve(self, host, key):
-        raise Refused(f"PR #{key}: no surviving worktree has branch {host.branch}")
+    def resolve(self, host, key):  # resume_resolve's refusal text since #251
+        raise Refused(f"#{key}: not in the registry and no worktree under /h/ver has the head branch of PR #{key}")
 
     def pick_live_window(self, panes, **kw):
         return None
@@ -151,11 +148,11 @@ class Parking:
         return f"mn-{pr}-{branch}"
 
 
-def test_slots_resolve_finds_the_worktree_by_its_folder_when_it_is_on_a_copy():
-    host = ParkingHost({'feat-v38': '/h/ver/platform.feat', 'other': '/h/ver/platform.other'})
-    assert slots.resolve(Parking(), host, 643) == ('mn-643-feat', '/h/ver/platform.feat', 'feat', None)
-    with pytest.raises(Refused):  # no folder platform.feat: still refused
-        slots.resolve(Parking(), ParkingHost({'feat-v38': '/h/ver/platform.zzz'}), 643)
+def test_slots_resolve_finds_the_worktree_by_its_folder_when_it_is_on_a_copy(wt):
+    on_copy(wt)  # the folder platform.feat is on the copy feat-v38, not on the PR branch feat
+    assert slots.resolve(Parking(), ParkingHost(), 643) == ('mn-643-feat', str(wt), 'feat', None)
+    with pytest.raises(Refused, match='no folder'):  # no folder platform.zzz: still refused
+        slots.resolve(Parking(), ParkingHost('zzz'), 643)
 
 
 # -- Fix 2: a failed ask still moves the card -----------------------------------------------------
@@ -193,8 +190,10 @@ def test_ask_anyway_moves_the_card_posts_and_reports_once(wt, monkeypatch):
     assert ok and moves == [('ITEM7', board.NEEDS_INPUT)]
     assert [c[1] for c in calls if c[2] == 'comment'] == ['issue', 'pr']
     assert any('posted the question on issue #3' in l for l in lines)
-    assert len(owned) == 2  # the failed PR comment, and the report path that failed
-    assert 'Posted on issue #3 instead' in owned[0][1] and 'the report path failed (no window)' in owned[1][1]
+    # tangentswarm #453: the failed PR comment is reported; the report path that failed is not
+    # (the question is posted and the card is in Needs Input), it is logged
+    assert len(owned) == 1 and 'Posted on issue #3 instead' in owned[0][1]
+    assert any('the fast idle pass parks it' in l for l in lines)
 
 
 def test_a_failed_move_is_retried_when_the_question_is_already_posted(wt, monkeypatch):

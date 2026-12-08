@@ -63,12 +63,15 @@ class FakeHost:
     def __init__(self, top, wts, prs=None, panes=(), extra=None):
         self.top, self.wts, self.prs, self._panes = top, wts, prs or {}, list(panes)
         self.extra = extra or {}
-        self.gh = []
+        self.gh, self.limited, self.sleeps = [], False, []
         for repo in wts:
             (top / repo / '.git').mkdir(parents=True, exist_ok=True)
 
     def panes(self):
         return list(self._panes)
+
+    def sleep(self, s):
+        self.sleeps.append(s)
 
     def git(self, path, *args):
         name = str(path).rsplit('/', 1)[-1]
@@ -83,14 +86,24 @@ class FakeHost:
     def run(self, *argv, check=False):
         assert argv[0] == 'gh'
         self.gh.append(argv)
-        repo = argv[argv.index('--repo') + 1]
-        if argv[1:3] == ('pr', 'view'):
-            b = self.prs.get((repo, argv[3]))
-            return done(b + '\n') if b else done(rc=1)
+        repo = gh_repo(argv)
+        if argv[1] == 'api':  # tangentswarm #453: the PR branch is read through REST
+            n = argv[2].rsplit('/', 1)[1]
+            if self.limited:
+                return subprocess.CompletedProcess([], 1, '', 'GraphQL: API rate limit exceeded')
+            b = self.prs.get((repo, n))
+            return done(b + '\n') if b else subprocess.CompletedProcess([], 1, '', 'gh: Not Found (HTTP 404)')
         branch = argv[argv.index('--head') + 1]
         rows = [{'number': int(n), 'state': 'OPEN'} for (r, n), b in self.prs.items()
                 if r == repo and b == branch]
         return done(__import__('json').dumps(rows))
+
+
+def gh_repo(argv):
+    """owner/repo of a gh call: --repo X, or the repos/X/pulls/N path of `gh api`."""
+    if argv[1] == 'api':
+        return '/'.join(argv[2].split('/')[1:3])
+    return argv[argv.index('--repo') + 1]
 
 
 def pane(window, path):
@@ -108,7 +121,7 @@ def test_tangentswarm_worker_found_by_branch_slug_not_platform_guess(tmp_path):
     assert wt == str(tmp_path / 'tangentswarm.treat-michal-s-comment')
     assert (window, branch, row) == ('swarm-192-treat-michal-s-comment', 'treat-michal-s-comment', None)
     # The PR number for the window name came from the worktree's own repo, not platform.
-    assert all(a[a.index('--repo') + 1] == 'tangentcode/tangentswarm' for a in host.gh)
+    assert all(gh_repo(a) == 'tangentcode/tangentswarm' for a in host.gh)
 
 
 def test_tangentswarm_worker_found_by_window_name(tmp_path):
@@ -261,7 +274,7 @@ def test_owner_in_a_qualified_pr_key_must_match_the_origin(tmp_path):
     sp = make_sp(tmp_path)
     with pytest.raises(Refused, match=rr.NOT_FOUND):
         rr.resolve(host, 'another-owner/tangentswarm#192', sp)
-    assert not any('another-owner' in ' '.join(a) or a[a.index('--repo') + 1] != 'tangentcode/tangentswarm'
+    assert not any('another-owner' in ' '.join(a) or gh_repo(a) != 'tangentcode/tangentswarm'
                    for a in host.gh)
     assert rr.resolve(host, 'TangentCode/tangentswarm#192', sp)[1] == str(tmp_path / 'tangentswarm.fix')
 

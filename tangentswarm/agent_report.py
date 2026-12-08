@@ -159,10 +159,14 @@ def pending_input(pr, within=PENDING_TTL, now=None, path=None):
 
 # -- the HTTP side -------------------------------------------------------------------------
 
-def accept(state, pr, window, message=None, question=None, agent=None, principal=None, submit=None):
-    """Check, log and queue one report. Returns the answer for the agent."""
+def accept(state, pr, window, message=None, question=None, agent=None, principal=None, submit=None, worktree=None):
+    """Check, log and queue one report. Returns the answer for the agent. worktree (tangentswarm
+    #453): the reporting worker's own worktree, when the caller knows it (the needs_input
+    tool). The daemon finds the window by it when the registry and GitHub do not give one."""
     rep = check(state, pr, window, message, question)
     detail = dict(rep, agent=agent, principal=principal)
+    if worktree:
+        detail['worktree'] = str(worktree)
     text = rep['question'] if rep['state'] == 'needs-input' else rep['message']
     row = log(rep['state'], rep['pr'], rep['window'], [text] if text else [], detail=detail)
     if rep['state'] == 'working':
@@ -218,13 +222,14 @@ class Reporter:
         from . import tick
         return tick.sh(argv, check=True)
 
-    def resolve(self, pr):
-        """(window, worktree, branch) the swarm gives PR pr."""
+    def resolve(self, pr, wt=None):
+        """(window, worktree, branch) the swarm gives PR pr. wt (tangentswarm #453): the
+        worktree the report came from; slots.resolve uses it when the registry and GitHub fail."""
         if self._resolve:
-            return self._resolve(pr)
+            return self._resolve(pr, wt) if wt else self._resolve(pr)
         from . import slots
         sp = slots.parking()
-        window, wt, branch, _ = slots.resolve(sp, slots.make_host(sp), pr)  # tangentswarm #168
+        window, wt, branch, _ = slots.resolve(sp, slots.make_host(sp), pr, wt=wt)  # tangentswarm #168
         return window, str(wt), branch
 
     def claude(self, wt):
@@ -258,7 +263,7 @@ class Reporter:
     def identify(self, rep):
         """(worktree, branch); raises ReportError when the window is not the PR's window."""
         try:
-            window, wt, branch = self.resolve(rep['pr'])
+            window, wt, branch = self.resolve(rep['pr'], rep.get('worktree'))
         except Exception as e:
             raise ReportError(f"#{rep['pr']}: no swarm window or worktree: {str(e)[:200]}") from None
         if window != rep['window']:
@@ -516,11 +521,18 @@ def ask_anyway(g, wt, n, issues, item, question, why, reporter=None):
     rep = {'pr': n, 'state': 'needs-input'}
     ok = r.post(rep, wt, branch, item, issues, 'question', question, stophook.QUESTION_MARK)
     key = f"q:{branch}:{hashlib.sha1(question.encode()).hexdigest()[:12]}"
-    r.tell_owner(n, key + ':report', f"#{n} needs_input: the report path failed ({str(why)[:300]}); "
-                                     + ('the question was posted and the card is in Needs Input; ' if ok else
-                                        'the question was answered before and the card has left Needs Input; '
-                                        if ok is None else 'the question could NOT be posted; ')
-                                     + 'the worker was not closed. The question: ' + question)
+    if ok is False:
+        r.tell_owner(n, key + ':report', f"#{n} needs_input: the report path failed ({str(why)[:300]}); "
+                                         'the question could NOT be posted; the worker was not closed. '
+                                         'The question: ' + question)
+        return ok, r.lines
+    # tangentswarm #453: the question is on the ticket and the card is in Needs Input (or it was
+    # answered before). That is no exception for swarmbot: the fast idle pass (parking.fast_pass,
+    # #367) parks the worker that was not closed once it is idle, and records its session. The
+    # failed lookup is logged with what was tried.
+    r.say(f"#{n}: the report did not close the worker; the fast idle pass parks it once it is idle")
+    log('needs-input report path failed', n, Path(str(wt)).name, r.lines, error=str(why)[:300],
+        detail={'tried': str(why)[:1000], 'posted': ok})
     return ok, r.lines
 
 
@@ -608,7 +620,7 @@ def exit_idle(c, out, wait=30.0, sleep=time.sleep, history=None):
 
 def execute(req, reporter=None):
     """The spool op 'report' (daemon side). Returns {ok, lines} or {ok: False, error}."""
-    rep = {k: req.get(k) for k in ('state', 'pr', 'window', 'message', 'question')}
+    rep = {k: req.get(k) for k in ('state', 'pr', 'window', 'message', 'question', 'worktree')}
     r = reporter or Reporter()
     try:
         lines = r.run(rep)
