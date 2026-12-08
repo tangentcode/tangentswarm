@@ -571,11 +571,28 @@ ITEM_COL_Q = ('query($id:ID!){node(id:$id){...on ProjectV2Item{fieldValueByName(
               '{...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}')
 
 
-def item_column(g, item):
+def item_column(g, item, sh=None, b=None):
     """The column of card item, read from the item itself (not the board cache). A
-    rate-limit error is raised."""
-    d = g['gql'](ITEM_COL_Q, id=item)
-    return column(((d or {}).get('node') or {}).get('fieldValueByName'))
+    rate-limit error is raised. With hr-gate's gql (g['gql']) for Project 4 or no board;
+    else `gh api graphql` through sh (tangentswarm #299: a Project 6 move has g = {}). The
+    column key for a known option id, else the option name."""
+    if g.get('gql') and (b is None or b is DEFAULT):
+        d = g['gql'](ITEM_COL_Q, id=item) or {}
+    else:
+        argv = ['gh', 'api', 'graphql', '-f', f'query={ITEM_COL_Q}', '-f', f'id={item}']
+        if sh:
+            out = _sh_checked(sh, argv)
+        else:
+            from . import tick
+            out = tick.sh(argv, check=True)
+        out = getattr(out, 'stdout', out)
+        d = json.loads(out or '{}')
+        d = d.get('data', d)
+    value = (d.get('node') or {}).get('fieldValueByName') or {}
+    if b is not None and b is not DEFAULT:
+        by_id = {v: k for k, v in b.option.items()}
+        return by_id.get(value.get('optionId')) or value.get('name')
+    return column(value)
 
 
 def still_in(g, item, cols):
@@ -604,11 +621,17 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
 
     tangentswarm #284: sleep (the handoff's movers give it) tries a rate-limited move again
     after each ghretry.BACKOFF delay; a move is the same move when it is tried again. The
-    event row is written once, with the final outcome. sleep None: one try. expect (Codex
+    event row is written once, with the final outcome. sleep None: see #299 below. expect (Codex
     on PR #329): the columns the card may be in for the move to still be wanted; before each
     retry the item is read again, and a card that left them (a person or another handler
-    moved it during the backoff) is not moved: ghretry.Stale."""
-    from . import eventdb
+    moved it during the backoff) is not moved: ghretry.Stale.
+
+    tangentswarm #299: with no sleep, the move goes through cardmove.retry: a rate-limit error
+    is tried again after a short wait (cardmove.DAEMON_WAIT, MOVE_SLEEP); other errors are
+    raised at once. Before that retry the card's column is read again (item_column): a card
+    already in col is not moved again, and a card that left frm (or the column read after the
+    first limit) is not moved (cardmove.Changed, a ghretry.Stale; Codex on PR #301)."""
+    from . import cardmove, eventdb
     if col == READY and frm == HUMAN_REVIEW:
         raise HumanApprovalOnly(f"refused: a tool may not move #{n} Human Review -> Ready "
                                 "(only Michal's own move approves it, tangentswarm #210)")
@@ -617,7 +640,9 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     row_repo = repo or _only_repo(b)
     try:
         if sleep is None:
-            _move(g, item, col, sh, b)
+            cardmove.retry(lambda: _move(g, item, col, sh, b), cardmove.DAEMON_WAIT, MOVE_SLEEP[0],
+                           read=lambda: item_column(g, item, sh, b), target=col,
+                           start=cardmove.UNSET if frm is None else frm)
         else:
             from . import ghretry
             still = still_in(g, item, (*expect, col)) if expect else None
@@ -700,12 +725,26 @@ def _draft(n, repo, sh=None):
     return True
 
 
+MOVE_SLEEP = [time.sleep]  # cardmove.retry's sleep for board moves; tests put a fake here
+
+
+def _sh_checked(sh, argv):
+    """sh(argv), raising on a result with a non-zero returncode: a failed move (a rate limit
+    too) must never be logged as done (tangentswarm #299)."""
+    r = sh(argv)
+    rc = getattr(r, 'returncode', 0)
+    if isinstance(rc, int) and rc:
+        raise RuntimeError(f"{' '.join(str(a) for a in argv[:3])}...: rc={rc}: "
+                           f"{(getattr(r, 'stderr', '') or getattr(r, 'stdout', '') or '').strip()[:300]}")
+    return r
+
+
 def _move(g, item, col, sh=None, b=None):
     if b is not None and b is not DEFAULT:
         argv = ['gh', 'project', 'item-edit', '--id', item, '--project-id', b.id,
                 '--field-id', b.status_field, '--single-select-option-id', b.option[col]]
         if sh:
-            sh(argv)
+            _sh_checked(sh, argv)
         else:
             from . import tick
             tick.sh(argv, check=True)
@@ -719,7 +758,7 @@ def _move(g, item, col, sh=None, b=None):
     argv = ['gh', 'project', 'item-edit', '--id', item, '--project-id', g['project_id'](),
             '--field-id', g['STATUS_FIELD'], '--single-select-option-id', OPTION[col]]
     if sh:
-        sh(argv)
+        _sh_checked(sh, argv)
     else:
         from . import tick
         tick.sh(argv, check=True)

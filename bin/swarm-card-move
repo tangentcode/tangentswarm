@@ -1,0 +1,10 @@
+#!/bin/sh
+# swarm-card-move: move a board card with minbot and try a GitHub rate limit again with a
+# backoff (30 s, doubling, capped at 240 s, up to 15 min; tangentswarm.cardmove, #299).
+#   swarm-card-move <owner/repo> <number> <Status> [--project N] [--max-wait SECONDS]
+# Exit 0 moved, 1 failed (not a rate limit), 2 still rate-limited. Each try goes to
+# ~/.local/state/swarm-flow/card-move.log. Runs this checkout's tangentswarm with the Python
+# in $TANGENTSWARM_PYTHON (default: python3). The MethBot merge hook calls it from flow-live:
+#   ~/ver/tangentswarm.flow-live/bin/swarm-card-move tangentcode/tangentswarm 299 Done
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here/..${PYTHONPATH:+:$PYTHONPATH}" exec "${TANGENTSWARM_PYTHON:-python3}" -m tangentswarm.cardmove "$@"

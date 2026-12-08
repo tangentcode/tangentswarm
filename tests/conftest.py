@@ -89,6 +89,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(cursor_api, 'urlopen', no_cursor)
     from tangentswarm import board
     monkeypatch.setattr(board, 'FT_STATE', tmp_path / 'swarm-fasttrack.json')
+    move_slept = []  # tangentswarm #299: a rate-limited board move waits on this fake, never for real
+    monkeypatch.setattr(board, 'MOVE_SLEEP', [move_slept.append])
+    monkeypatch.setattr(board, 'MOVE_SLEPT', move_slept, raising=False)
     import subprocess
     from tangentswarm import readywake  # tangentswarm #208: never a real Ready wake in a test
     (tmp_path / 'ready-notify').write_text('')
