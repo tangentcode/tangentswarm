@@ -826,6 +826,37 @@ def live_pane(host, window):
     return None
 
 
+def _in_tree(path, top):
+    """True when path is the worktree top or a folder inside it (never a sibling copy such as
+    platform.x-v2 of platform.x)."""
+    if not path or not top:
+        return False
+    path, top = os.path.realpath(path), os.path.realpath(top)
+    return path == top or path.startswith(top.rstrip('/') + '/')
+
+
+def worktree_window(host, wt, want):
+    """The agents window to start the worker of worktree wt in (tangentswarm #404): one
+    worktree has one window. When a window of the agents session already has its pane in wt,
+    that window is used, never a second one: want itself when it is there, else a window
+    named <code>-<PR>- as want is, else the first one by window_sort_key (a <code>-<PR>-<branch>
+    name before an unprefixed one, so the swarm's watchers find it). With no window in wt (or
+    no agents session yet), want. platform #458-#463: a start with no PR number named a second
+    window by the bare branch slug while mn-<PR>-<slug> still ran in the same worktree."""
+    try:
+        panes = host.panes()
+    except Refused:
+        return want  # no agents session: new_shell makes it
+    names = {p['window'] for p in panes
+             if p['session'] == SESSION and not p.get('dead') and _in_tree(p.get('path'), wt)}
+    if not names or want in names:
+        return want
+    parsed = parse_window_name(want)
+    pre = f"{parsed[0]}-{parsed[1]}-" if parsed else None
+    same = sorted(n for n in names if pre and n.startswith(pre))
+    return (same or sorted(names, key=lambda n: (parse_window_name(n) is None, window_sort_key(n))))[0]
+
+
 def idle_shell_problem(host, p, wt):
     """None if pane dict p is an idle bash shell at an empty prompt in wt, else why not."""
     if p.get('dead'):

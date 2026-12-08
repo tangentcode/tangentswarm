@@ -67,9 +67,20 @@ def test_a_live_parked_or_coming_worker_is_never_touched():
     assert picks([c], waiting=lambda x: True) == []
 
 
-@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.BLOCKED, board.DONE, board.CANCELED])
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.BLOCKED, board.DONE, board.CANCELED,
+                                 board.DEFERRED, board.DISCUSS, board.TRIAGE])
 def test_a_hold_column_is_never_touched(col):
+    """tangentswarm #404: platform #458-#463 were idle drafts in Deferred, and the sweep started
+    a worker for each one. Deferred, Discuss and Triage hold a card the same as Blocked."""
     assert picks([card(1, col=col)]) == []
+    assert picks([card(2, col=col, draft=False)]) == []
+
+
+def test_the_deferred_column_name_from_the_board_read_is_held():
+    """Deferred has no option id in the config (#82): board.column gives its name, and the
+    sweep holds it."""
+    col = board.column({'name': 'Deferred', 'optionId': 'not-in-the-config'})
+    assert col == board.DEFERRED and picks([card(1, col=col)]) == []
 
 
 @pytest.mark.parametrize('label', ['blocked', 'parked'])
@@ -218,12 +229,23 @@ def item(n, repo=PLAT, col=board.IN_PROGRESS, draft=True, b=4, state='OPEN', typ
 
 
 class Gql:
-    """Two pages of board 4, one of board 6."""
+    """Two pages of board 4, one of board 6. A PR_CARD_Q read (the sweep's read right before a
+    start, tangentswarm #404) answers the PR open at head a*40 with its card in cols[(repo, n)]
+    (default In Progress)."""
 
-    def __init__(self, fail=()):
-        self.calls, self.fail = [], set(fail)
+    def __init__(self, fail=(), cols=None):
+        self.calls, self.fail, self.cols, self.card_reads = [], set(fail), dict(cols or {}), []
 
-    def __call__(self, q, org, n, c):
+    def __call__(self, q, org=None, n=None, c=None, owner=None, name=None):
+        if q == board.PR_CARD_Q:
+            repo = f'{owner}/{name}'
+            self.card_reads.append((repo, n))
+            b = board.for_repo(repo)
+            col = self.cols.get((repo, n), board.IN_PROGRESS)
+            opt = b.option.get(col)
+            return {'repository': {'pullRequest': {'state': 'OPEN', 'isDraft': True, 'headRefOid': 'a' * 40,
+                    'projectItems': {'nodes': [{'id': f'I{n}', 'project': {'id': b.id},
+                                                'fieldValueByName': {'name': col, 'optionId': opt}}]}}}}
         self.calls.append((n, c))
         if n in self.fail:
             raise RuntimeError('rate limited')
@@ -259,6 +281,38 @@ def test_run_sweeps_every_board_once_per_interval_and_saves_its_state(monkeypatc
     d = sweep.load()
     assert set(d['prs']) == {f'{PLAT}#1', f'{TS}#5'} and d['at'] == NOW + sweep.EVERY
     assert log == [(5, 'draft'), (1, 'draft')]
+
+
+def test_a_card_moved_to_a_hold_column_after_the_board_read_gets_no_start(monkeypatch):
+    """tangentswarm #404 (class 1): the card went to Deferred between the board read and the
+    start. The read right before the start sees it: no start, and no try is counted."""
+    log, out, g = [], [], Gql(cols={(PLAT, 1): board.DEFERRED})
+    read = sweep.read_cards
+    monkeypatch.setattr(sweep, 'read_cards', lambda gql, b: [dict(c, labels=set(), reviews=0) for c in read(gql, b)])
+    started = sweep.run(g, now=NOW, live=set(), parked=no, waiting=no, starter=starter(log), out=out.append,
+                        room=lambda: 1)
+    assert started == [f'{TS}#5'] and log == [(5, 'draft')]
+    assert (PLAT, 1) in g.card_reads and (TS, 5) in g.card_reads
+    assert any(f'{PLAT}#1 (draft) changed since the board read: its card is in Deferred now: no start' in l
+               for l in out)
+    assert f'{PLAT}#1' not in sweep.load()['prs']  # no try counted: a later sweep sees it fresh
+
+
+@pytest.mark.parametrize('now, why', [
+    (None, 'the PR is gone now'),
+    (dict(state='MERGED', col=board.IN_PROGRESS, head='a' * 40), 'the PR is MERGED now'),
+    (dict(state='OPEN', col=board.PARKED, head='a' * 40), 'its card is in Parked now'),
+    (dict(state='OPEN', col=board.IN_PROGRESS, head='b' * 40), 'its head is bbbbbbbb now'),
+    (dict(state='OPEN', col=board.IN_PROGRESS, head='a' * 40), None),
+])
+def test_held_now_reads_the_pr_and_card_again(now, why):
+    assert sweep.held_now(card(1), lambda c: now) == why
+
+
+def test_held_now_holds_when_the_read_fails():
+    def boom(c):
+        raise RuntimeError('HTTP 502')
+    assert 'the read before the start failed: RuntimeError: HTTP 502' in sweep.held_now(card(1), boom)
 
 
 def test_a_board_that_fails_is_skipped_and_gone_prs_are_forgotten():

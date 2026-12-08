@@ -27,7 +27,10 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
   3. The open PR of the worktree, from the board snapshot (column by option id): the PR the
      swarm assigned to it, else the one its folder is named after, else the branch
      (tangentswarm #168). A worktree on another branch (a speculative -vN copy) is never
-     handed off as the PR. Only a card in In Progress or Auto Review is handled.
+     handed off as the PR. Only a card in In Progress or Auto Review is handled. A card in a
+     hold column (board.HOLD_COLS: Deferred, Parked, Discuss, Needs Input, Triage) is held on
+     purpose (tangentswarm #404): no handoff, and the outcome is 'held', so the pane watcher
+     parks the worker and files no incident.
   4. Codex findings open AND Codex already reviewed this exact head: nothing (mn-workflow
      relays them). Findings from an older head, with a new push Codex has not reviewed: the
      handoff goes on, so Codex reviews the fix (MethBot 2026-11-15: #518, #524, #525 sat
@@ -429,7 +432,7 @@ def run(cwd, g=None, dry=False, out=None, sh=None, sleep=time.sleep, merges=merg
     the once-per-head key and the open Codex findings on the head do not stop it: the PR is
     marked ready, the card goes to Auto Review and Codex is asked again. outcome: a dict that
     gets 'state': 'handed' (ready, Auto Review, Codex asked or clean) or 'question' (the
-    transcript asks; Needs Input)."""
+    transcript asks; Needs Input) or 'held' (the card is in a hold column, tangentswarm #404)."""
     from . import slots, tick, workerprocs
     sh = sh or (lambda argv: tick.sh(argv, check=True))
     procs = procs or workerprocs.leftovers
@@ -505,6 +508,11 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
     if agent_report.pending_input(n):  # tangentswarm #53: the report goes first; not marked seen
         return say(f"#{n} head {head[:7]} pushed, but its worker reported needs-input or blocked and the "
                    "report is not handled yet: no handoff", out)
+    if col in board.HOLD_COLS:  # tangentswarm #404: held on purpose: handled, not a missed handoff
+        mark_seen(key)
+        outcome['state'] = 'held'
+        return say(f"#{n} head {head[:7]} pushed; the card is in {col} (held): no handoff; "
+                   "the worker is parked", out)
     if col not in (board.IN_PROGRESS, board.AUTO_REVIEW):
         mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed; the card is in {col}: nothing to do", out)
@@ -543,6 +551,9 @@ def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_
     n, item, col, _ = found
     if agent_report.pending_input(n):
         return say(f"#{n}: the cloud worker finished, but a needs-input report is not handled yet: no handoff", out)
+    if col in board.HOLD_COLS:  # tangentswarm #404: held on purpose: handled
+        outcome['state'] = 'held'
+        return say(f"#{n}: the cloud worker finished; the card is in {col} (held): no handoff", out)
     if col not in (board.IN_PROGRESS, board.AUTO_REVIEW):
         return say(f"#{n}: the cloud worker finished; the card is in {col}: nothing to do", out)
     from . import ghretry

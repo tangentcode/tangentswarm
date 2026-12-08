@@ -220,8 +220,28 @@ def tell_brief(pane, path):
     tell_agent(pane, brief_line(path))
 
 
-def launch(branch, window=None, pr=None, brief=None, start=start_scoped, send=send_brief):
-    """Start a worker. Returns (what, detail): what is 'launched', 'held' or 'refused'."""
+def start_window(branch, pr, host=None):
+    """The window to start PR pr's worker in (tangentswarm #404): the window that already has
+    its pane in the worktree of branch (swarm_parking.worktree_window), else
+    <code>-<PR>-<branch>. platform #458-#463: with no window given, swarm-start-scoped named the
+    window by the bare branch slug when its own PR lookup failed, and made a second window in a
+    worktree whose mn-<PR>- window still existed. When the panes cannot be read, the
+    <code>-<PR>-<branch> name: swarm-start-scoped then reuses that window or refuses."""
+    from . import board, swarm_parking as sp
+    wt = worktree_of(branch)
+    want = f"{board.window_code('tangentcode/platform') or 'mn'}-{int(pr)}-{sp.branch_slug(branch)}"
+    try:
+        return sp.worktree_window(host or sp.Host(), wt, want)
+    except Exception:
+        return want
+
+
+def launch(branch, window=None, pr=None, brief=None, start=start_scoped, send=send_brief, window_of=start_window):
+    """Start a worker. Returns (what, detail): what is 'launched', 'held' or 'refused'. With pr
+    and no window, the window is window_of(branch, pr) (tangentswarm #404: the worktree's own
+    window, never a second one)."""
+    if window is None and pr:
+        window = window_of(branch, pr)
     rc, out = start(branch, window)
     if rc == HELD and out.get('held'):
         return 'held', out  # no list: the caller keeps the PR's unstarted record

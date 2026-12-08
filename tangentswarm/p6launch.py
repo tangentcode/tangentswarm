@@ -217,10 +217,13 @@ def start_claude(window, wt, brief_path, agent='claude'):
     """Start the worker in window (swarm-start-scoped's way, for any repo): an idle bash shell
     in wt, the agent typed into it in its own scope in swarm-workers.slice (fresh, no
     --continue), then the brief line once its prompt is ready. Returns {window, pane, unit}
-    and maybe brief_error; raises when nothing could start."""
+    and maybe brief_error; raises when nothing could start. tangentswarm #404: a window that
+    already has its pane in wt is used in place of window (sp.worktree_window): one worktree
+    never gets a second window."""
     import uuid
     from . import launches, swarm_parking as sp, workeragent
     host = sp.Host()
+    window = sp.worktree_window(host, wt, window)
     with sp.flocked(sp.resume_lock(window), blocking=False) as got:
         if not got:
             raise RuntimeError(f"another start of {window} is running")
@@ -643,6 +646,7 @@ class P6Launcher:
         if why:
             return self.note(f"no start: {why}")
         out = (self._start or start_claude)(window, wt, path, agent=self.agent)
+        window = out.get('window') or window  # tangentswarm #404: the worktree's own window
         if out.get('already'):
             return self.note(f"{window} already runs {out['already']} in {out.get('pane')}: no start")
         ran = (self._running or running_agent)(out.get('pane'))

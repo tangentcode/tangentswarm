@@ -44,6 +44,12 @@ def _options(table):
 
 
 OPTION = _options(_config.get('project', 'options'))
+# tangentswarm #404: a PR card in one of these columns is held on purpose. No worker is started
+# for it (the idle sweep), and a worker that stops there with a clean, pushed head is handled:
+# it is parked, with no handoff and no incident (the Stop hook, the pane watcher). Deferred
+# (#82) is a Project 4 column with no option id in the config: board.column() gives its name.
+DEFERRED = 'Deferred'
+HOLD_COLS = (DEFERRED, BLOCKED, DISCUSS, NEEDS_INPUT, TRIAGE)
 
 
 DEFAULT_OWNER = 'tangentcode'  # the GitHub org that owns a board with no owner key

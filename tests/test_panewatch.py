@@ -71,6 +71,16 @@ def test_decide(worker):
     assert PW.decide(pane(worker, 'idle', window='meth-26-auto-coordinator-1'), pr) == []  # never a coordinator
 
 
+@pytest.mark.parametrize('col', [board.DEFERRED, board.BLOCKED, board.DISCUSS, board.TRIAGE])
+def test_decide_parks_a_finished_worker_on_a_held_card(worker, col):
+    """tangentswarm #404: a draft in Deferred went to the handoff, which had nothing to do,
+    and then to an incident. A clean, pushed head on a held card is handled: park it."""
+    held = dict(number=7, col=col, draft=True, head='h' * 40)
+    assert PW.decide(pane(worker, 'idle'), held) == [('park', f'card in {col} (held)')]
+    assert PW.decide(pane(dict(worker, dirty=True), 'idle'), held) == [('nudge', 'uncommitted changes')]
+    assert PW.decide(pane(dict(worker, head='x' * 40), 'idle'), held)[0][0] == 'nudge'  # not the PR head
+
+
 def sync(fn):
     """A spawn that runs the handoff at once (the thread is tested on its own)."""
     box = {}
@@ -88,6 +98,7 @@ class Rig:
         self.worker, self.screens = worker, screens
         self.transcripts = []
         self.calls, self.told, self.handoffs, self.routes, self.wakes, self.incidents = [], [], [], [], [], []
+        self.parks = []
         self.results = {}
         self.st = alerts.state()
 
@@ -105,7 +116,8 @@ class Rig:
             route=lambda *a: self.routes.append(a) or 'routed',
             wake=lambda why, key, pr=None, detail=None: self.wakes.append((why, detail)),
             incident=lambda key, title, what, **kw: self.incidents.append((key, title, what, kw.get('fix'))),
-            st=self.st, shell_root=lambda pid: shell_root, spawn=sync)
+            st=self.st, shell_root=lambda pid: shell_root, spawn=sync,
+            park=lambda pane, n, why: self.parks.append((pane, n, why)) or (True, f'{pane}: parked'))
         self.prs = {'feat': pr} if pr else {}
 
     def run(self, now):
@@ -145,6 +157,47 @@ def test_a_missed_stop_hook_handoff_runs_once_with_an_incident(worker):
     r.run(120)
     assert r.handoffs == [worker['top']]
     assert len(r.incidents) == 1 and 'Stop hook missed' in r.incidents[0][1]
+
+
+def test_a_finished_worker_on_a_deferred_card_is_parked_once_with_no_handoff_or_incident(worker):
+    """tangentswarm #404: platform #458-#463 (methodology #295-#306)."""
+    r = Rig(worker, (IDLE, True), pr=dict(AR, col=board.DEFERRED, draft=True))
+    r.run(0)
+    out = r.run(60)
+    assert r.parks == [('%1', 7, '#7: card in Deferred (held): a clean, pushed head on a held card')]
+    assert 'handled, parking the worker' in out[0]
+    r.w.file_findings(120)
+    assert r.handoffs == [] and r.incidents == [] and r.wakes == [] and r.told == []
+
+
+def test_a_park_that_failed_is_tried_again_and_a_running_one_is_waited_for(worker):
+    """Class 3: nothing is recorded as done before the park worked."""
+    r = Rig(worker, (IDLE, True), pr=dict(AR, col=board.BLOCKED, draft=True))
+    answers = [(False, '%1: not parked: the screen changed while it settled'), (True, '%1: parked')]
+    r.w.park = lambda pane, n, why: r.parks.append(pane) or answers.pop(0)
+    r.run(0)
+    r.run(60)
+    out = r.run(120)
+    assert r.parks == ['%1', '%1'] and 'the last park did not park it (%1: not parked' in out[0]
+    boxes = []
+    r.w.spawn = lambda fn: boxes.append(fn) or {}  # a park that is still running
+    r.w.jobs.clear()
+    r.run(180)
+    assert r.run(240) == [] and len(boxes) == 1 and r.incidents == []
+
+
+def test_a_card_held_between_the_read_and_the_handoff_is_parked_not_an_incident(worker):
+    """tangentswarm #404 (class 1): the card was In Progress at the board read and went to
+    Deferred before the handoff ran. The handoff answers 'held': park, no incident."""
+    r = Rig(worker, (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS, draft=True))
+    r.results = {1: {'done': True, 'state': 'held', 'log': '#7 the card is in Deferred (held): no handoff'}}
+    r.run(0)
+    out = r.run(60)
+    r.run(120)
+    r.w.file_findings(180)
+    assert r.handoffs == [worker['top']] and len(r.parks) == 1
+    assert 'the handoff found the card held' in out[0] and 'parking the worker' in out[0]
+    assert r.incidents == [] and r.wakes == []
 
 
 def test_the_missed_handoff_carries_the_workers_transcript(worker):
