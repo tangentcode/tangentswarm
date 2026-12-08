@@ -551,7 +551,8 @@ def test_a_live_fix_keeps_the_card_in_ready_and_relays_once_per_head(monkeypatch
 
 def test_a_fix_with_no_worker_starts_one_and_the_card_stays_in_ready(monkeypatch, tmp_path):
     from tangentswarm import flow as F, slots
-    monkeypatch.setattr(F.Flow, 'start_worker', lambda self, p, path, why: f"no worker ({why}); queued a worker start")
+    monkeypatch.setattr(F.Flow, 'start_worker', lambda self, p, path, why: slots.start_later(p['number'], 'b481', path)
+                        and f"no worker ({why}); queued a worker start with the relay {path.name}")
     c, cols, out, moved, revived = fix_case(monkeypatch, tmp_path, rc=1)
     assert moved == [] and F.fixing(481) and F.load_fixes()['481']['relayed'] == f'{481:040d}'
     assert slots.load()['queued'] == {} and len(revived) == 1
@@ -565,6 +566,58 @@ def test_a_fix_no_worker_takes_is_tried_again_next_pass(monkeypatch, tmp_path):
     assert any('NEEDS_WORKER #481' in l for l in out)
     c.main_check(cols)
     assert len(revived) == 2
+
+
+def start_queued_with(monkeypatch, brief, in_flight):
+    """tangentswarm #153: a worker start of #481 is already queued with brief; in_flight: a spool
+    start of it runs now. The real Flow.start_worker answers "its worker start is already queued"."""
+    from tangentswarm import slots, spool
+    monkeypatch.setattr(slots, 'conflict_capacity', lambda *a, **k: (True, ''))
+    monkeypatch.setattr(spool, 'in_flight', lambda ops=('launch', 'start'), spool=None:
+                        [{'op': 'start', 'pr': 481}] if in_flight else [])
+    assert slots.start_later(481, 'b481', brief)
+
+
+def test_a_start_queued_with_the_premerge_brief_does_not_carry_the_fix(monkeypatch, tmp_path):
+    """tangentswarm #153 (platform #567, 2026-11-18): the resume was refused and the answer was
+    "its worker start is already queued", but that start carried the pre-merge relay, not the
+    fix. The fix was counted as relayed and the fill waited 14 hours. Now it stays unrelayed
+    (NEEDS_WORKER), and the next pass, with a Claude that takes it, relays it."""
+    from tangentswarm import flow as F, slots
+    premerge = tmp_path / 'relay-481-premerge.md'
+    start_queued_with(monkeypatch, premerge, in_flight=True)
+    c, cols, out, moved, _ = fix_case(monkeypatch, tmp_path, rc=1)
+    rc, revived = {'v': 1}, []
+    monkeypatch.setattr(slots, 'revive', lambda n, msg, out=print, **k: revived.append(n)
+                        or (rc['v'] and out('#481 has no surviving worktree')) or rc['v'])
+    assert 'relayed' not in F.load_fixes()['481']
+    assert any('NEEDS_WORKER #481' in l and 'already queued with another brief' in l for l in out)
+    assert slots.load()['unstarted']['481']['brief'] == str(premerge)  # a running start is not changed
+    rc['v'] = 0  # the started Claude runs now: the next pass gives it the fix
+    c.main_check(cols)
+    assert revived == [481] and F.load_fixes()['481']['relayed'] == f'{481:040d}'
+
+
+def test_a_waiting_start_with_the_premerge_brief_takes_the_fix_brief(monkeypatch, tmp_path):
+    """tangentswarm #153 item 2: the head conflicts with main, so only the fix goes out. A start
+    that waits (no spool start runs) with the pre-merge relay gets the fix relay as its brief,
+    and only then the fix counts as relayed."""
+    from tangentswarm import flow as F, slots
+    start_queued_with(monkeypatch, tmp_path / 'relay-481-premerge.md', in_flight=False)
+    fix_case(monkeypatch, tmp_path, rc=1)
+    assert slots.load()['unstarted']['481']['brief'] == str(tmp_path / 'relay-481-fix.md')
+    assert F.load_fixes()['481']['relayed'] == f'{481:040d}'
+
+
+def test_a_start_queued_with_its_launch_brief_is_not_counted_as_the_fix(monkeypatch, tmp_path):
+    """tangentswarm #153: a start queued with any brief that is not the fix relay (here the
+    launcher brief) keeps that brief, and the fix is not counted as relayed."""
+    from tangentswarm import flow as F, slots
+    brief = tmp_path / '481.txt'
+    start_queued_with(monkeypatch, brief, in_flight=False)
+    c, cols, out, moved, revived = fix_case(monkeypatch, tmp_path, rc=1)
+    assert slots.load()['unstarted']['481']['brief'] == str(brief)
+    assert 'relayed' not in F.load_fixes()['481'] and any('NEEDS_WORKER #481' in l for l in out)
 
 
 def test_a_new_head_of_a_fix_waits_for_codex_then_moves_on(monkeypatch, tmp_path):
