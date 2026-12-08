@@ -19,7 +19,10 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
   asking    a bug (a Claude never asks in its pane): routed as a needs-input report
             (agent_report: question on the ticket, card to Needs Input, /exit), and an
             incident ticket
-  idle      card in Needs Input (dirty work is fine: --resume brings it back), or the work
+  idle      card in a hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Triage;
+            tangentswarm #404) with a clean, pushed head: handled. The worker is parked
+            (parking.park); no handoff and no incident
+            card in Needs Input (dirty work is fine: --resume brings it back), or the work
             is handed off (card past In Progress, PR closed, no PR): /exit, the window and
             its shell stay
             card In Progress or draft with a clean, pushed head: the Stop hook missed it,
@@ -157,6 +160,10 @@ def decide(p, pr):
         return [('exit', 'no open PR for this branch')]
     if wt.get('scaffold'):
         return []  # a new worker before its brief: the cascade's start retry sends it
+    if pr.get('col') in board.HOLD_COLS:  # tangentswarm #404: held on purpose: handled, no handoff
+        if wt.get('head') != pr.get('head'):
+            return [('nudge', f"local HEAD {(wt.get('head') or '?')[:8]} that is not the PR head")]
+        return [('park', f"card in {pr.get('col')} (held)")]
     if pr.get('col') == board.IN_PROGRESS or pr.get('draft'):
         if wt.get('head') != pr.get('head'):
             return [('nudge', f"local HEAD {(wt.get('head') or '?')[:8]} that is not the PR head")]
@@ -237,7 +244,7 @@ class PaneWatch:
 
     def __init__(self, dry=False, sh=_sh, panes=None, cap=None, facts=worktree, is_claude=None, tell=None,
                  handoff=None, route=None, reported=None, wake=None, incident=None, st=None, shell_root=root_is_shell,
-                 report=None, transcript=None, spawn=None):
+                 report=None, transcript=None, spawn=None, park=None):
         from . import alerts
         self.dry, self.sh = dry, sh
         self.panes_fn = panes or (lambda: list_panes(self.sh))
@@ -246,6 +253,7 @@ class PaneWatch:
         self.is_claude = is_claude or self._is_claude
         self.tell = tell or self._tell
         self.handoff = handoff or self._handoff
+        self.park = park or self._park
         self.transcript = transcript or transcript_of
         self.tries = {}  # once-key -> the time of the first try of a handoff that did not finish
         self.jobs = {}  # once-key -> the box of a handoff running in its own thread ({'res': ...} when done)
@@ -462,6 +470,8 @@ class PaneWatch:
             return f"{tag}{where}: asked in the pane (a bug): {note}"
         if action == 'handoff':
             return self.run_handoff(p, n, tag, where, detail, now)
+        if action == 'park':
+            return self.park_held(p, n, tag, where, detail)
         if action == 'nudge':
             key = f"watch-nudge:{p['id']}:{p['wt'].get('head')}:{detail}"
             told = f"watch-stuck:{p['id']}:{p['wt'].get('head')}:{detail}"
@@ -504,6 +514,13 @@ class PaneWatch:
         else:
             res = {'done': False, 'why': 'still running'}
         log = str(res.get('log') or res.get('why') or 'nothing was due')[:300]
+        if res.get('state') == 'held':  # tangentswarm #404: the card went to a hold column: handled
+            # Codex on PR #418: no handoff happened, so the key is not marked: when the card comes
+            # back to In Progress at the same head, the handoff runs then
+            self.tries.pop(key, None)
+            parked = self.park_held(p, n, tag, where, 'card held')
+            return f"{tag}{where}: finished; the handoff found the card held ({log})" + \
+                ('; parking the worker' if parked else '')
         if res.get('done'):
             self.tries.pop(key, None)
             self.finding(f"missed-handoff:{n}@{head[:12]}", f"#{n}: the Stop hook missed a finished worker",
@@ -519,6 +536,34 @@ class PaneWatch:
         self.tries.pop(key, None)
         self.mark(key)  # Codex on PR #129: only after the escalation went through
         return f"{tag}{where}: the handoff did not finish in {HANDOFF_WAIT // 60} min ({log}): woke swarmbot"
+
+    def park_held(self, p, n, tag, where, detail):
+        """tangentswarm #404: a worker idle with a clean, pushed head on a held card (Deferred,
+        Blocked, Discuss, Triage: board.HOLD_COLS) is handled. It is parked (parking.park in its
+        own thread); no handoff runs and no incident is filed (platform #458-#463: methodology
+        #295-#306). Nothing is recorded as done: while a park of the pane runs, the pass waits;
+        a park that failed, or a Claude that runs idle there again, is parked on the next pass."""
+        key = f"watch-park:{p['id']}"
+        box = self.jobs.get(key)
+        if box is not None and 'res' not in box:
+            return None  # the park still runs
+        res = (self.jobs.pop(key, None) or {}).get('res')
+        again = f"; the last park did not park it ({res.get('note') or res.get('why')})" \
+            if res and not res.get('ok') else ''
+        pane, why = p['id'], f"#{n}: {detail}: a clean, pushed head on a held card"
+
+        def go():
+            ok, note = self.park(pane, n, why)
+            return {'ok': ok, 'note': note}
+        self.jobs[key] = self.spawn(go)
+        return f"{tag}{where}: idle ({detail}): handled, parking the worker{again}"
+
+    @staticmethod
+    def _park(pane, n, why):
+        """Park the Claude of pane (parking.park: the session is recorded, then /exit; the
+        window and its shell stay). Returns (ok, note)."""
+        from . import parking, stophook
+        return parking.park(pane, repo=stophook.REPO, pr=n or '', why=why)
 
     def stuck(self, p, n, where, what, tried):
         """A worker the watcher cannot hand off: once to the board's bot (swarmbot, for the

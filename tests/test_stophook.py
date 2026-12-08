@@ -15,7 +15,7 @@ def run(cwd, *a):
 
 
 def pr_node(n, branch, col, draft=True):
-    return {'id': f'ITEM{n}', 'fieldValueByName': {'name': col, 'optionId': board.OPTION[col]},
+    return {'id': f'ITEM{n}', 'fieldValueByName': {'name': col, 'optionId': board.OPTION.get(col)},
             'content': {'__typename': 'PullRequest', 'number': n, 'state': 'OPEN', 'isDraft': draft,
                         'headRefName': branch, 'repository': {'nameWithOwner': stophook.REPO}}}
 
@@ -105,6 +105,42 @@ def test_a_card_outside_in_progress_and_auto_review_is_not_touched(wt):
     g = G(head, col=board.READY, draft=False)
     line, calls = handoff(wt, g)
     assert 'the card is in Ready: nothing to do' in line and calls == [] and g.moves == []
+
+
+@pytest.mark.parametrize('col', [board.DEFERRED, board.BLOCKED, board.DISCUSS, board.TRIAGE])
+def test_a_pushed_head_on_a_held_card_is_handled_with_no_handoff(wt, col):
+    """tangentswarm #404: platform #458-#463 were in Deferred. The hook said "nothing to do",
+    the handoff answered not done, and the pane watcher filed an incident for each one. A
+    held card is handled: outcome 'held', nothing moved, marked ready or posted."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls, outcome = G(head, col=col), [], {}
+    line = stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None,
+                        force=True, outcome=outcome)
+    assert f'the card is in {col} (held): no handoff' in line
+    assert outcome == {'state': 'held'} and calls == [] and g.moves == []
+
+
+def test_a_held_head_is_handed_off_when_its_card_is_back_in_in_progress(wt):
+    """Codex on PR #418: a held head was marked seen, so a later Stop at the same head with the
+    card back in In Progress did nothing."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    line, calls = handoff(wt, G(head, col=board.DEFERRED))
+    assert '(held): no handoff' in line and calls == []
+    from tangentswarm import boardcache
+    boardcache.PATH.unlink(missing_ok=True)  # the card moved: the next board read sees In Progress
+    g = G(head)
+    line, calls = handoff(wt, g)
+    assert calls[0] == ['gh', 'pr', 'ready', '7', '-R', stophook.REPO] and g.moves == [('ITEM7', 'Auto Review')]
+
+
+def test_a_cloud_worker_on_a_held_card_is_handled(monkeypatch):
+    monkeypatch.setattr(stophook, 'find_pr', lambda g, branch: (7, 'ITEM7', board.DEFERRED, None))
+    from tangentswarm import agent_report
+    monkeypatch.setattr(agent_report, 'pending_input', lambda n: False)
+    outcome, calls = {}, []
+    line = stophook.hand_off_remote('feat', g={'fetch': lambda *a, **k: pytest.fail('no PR read')},
+                                    sh=calls.append, outcome=outcome)
+    assert 'the card is in Deferred (held): no handoff' in line and outcome == {'state': 'held'} and calls == []
 
 
 def test_a_real_merge_check_against_origin_main(wt):

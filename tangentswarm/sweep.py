@@ -15,8 +15,9 @@ and for each one only when ALL of these are true:
   - no worker is on its way (a platform unstarted record, queued revive or cloud worker,
     slots.waiting; a queued or running Project 6 launch, p6launch.in_flight)
   - nothing happened on the PR for IDLE_HOURS (its updatedAt)
-  - the card is not in Needs Input, Blocked, Done or Canceled, and has no blocked or
-    parked label (an intentional hold, tangentswarm #245)
+  - the card is not in a hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Needs
+    Input, Triage; tangentswarm #404), Done or Canceled, and has no blocked or parked label
+    (an intentional hold, tangentswarm #245)
 
 Each pick gets a worker with a sweep brief (BRIEF_DIR/sweep-<repo name>-<PR>.md): finish
 the work, or pre-check and mark the PR ready if the work is already done. The worker start
@@ -61,7 +62,7 @@ IDLE_HOURS = float(os.environ.get('SWARM_SWEEP_IDLE_HOURS', '2'))
 EVERY = int(os.environ.get('SWARM_SWEEP_EVERY', '1800'))  # s between sweeps
 MAX_STARTS = int(os.environ.get('SWARM_SWEEP_MAX_STARTS', '2'))  # platform worker starts per sweep
 MAX_TRIES = int(os.environ.get('SWARM_SWEEP_MAX_TRIES', '3'))  # starts per PR head
-HOLD_COLS = (board.NEEDS_INPUT, board.BLOCKED, board.DONE, board.CANCELED)
+HOLD_COLS = board.HOLD_COLS + (board.DONE, board.CANCELED)  # tangentswarm #404: Deferred, Discuss, Triage too
 HOLD_LABELS = {'blocked', 'parked'}
 PLATFORM = 'tangentcode/platform'
 
@@ -299,12 +300,31 @@ def due(d, now, every=None):
     return now - float(d.get('at') or 0) >= every
 
 
-def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None):
+def held_now(c, fresh):
+    """tangentswarm #404 (class 1): why pick c must not start now, from a fresh read of its PR
+    and card (fresh(c): board.pr_card's dict), or None. A card moved to a hold column, a PR
+    that closed or got a new head since the board read: no start. A failed read: no start
+    (the next sweep tries again)."""
+    try:
+        now = fresh(c)
+    except Exception as e:
+        return f"the read before the start failed: {type(e).__name__}: {str(e)[:160]}"
+    if not now or now.get('state') != 'OPEN':
+        return f"the PR is {(now or {}).get('state') or 'gone'} now"
+    if now.get('col') in HOLD_COLS:
+        return f"its card is in {now['col']} now"
+    if now.get('head') and now['head'] != c['head']:
+        return f"its head is {now['head'][:8]} now"
+    return None
+
+
+def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None, fresh=None):
     """Start a worker for each pick that is due (once per head; again after idle s, up to
     MAX_TRIES), in the pick order (order_key). A platform pick starts at most MAX_STARTS per
     sweep; a Project 6 pick starts while room() (the free worker slots, read once when the
     first one is due; default p6_room) is not used up. Changes d['prs'] (the caller saves it).
-    Returns the started keys."""
+    fresh(c): a fresh read of the PR and its card right before the start (held_now); a pick
+    that is held now is skipped and no try is counted. Returns the started keys."""
     idle = IDLE_HOURS * 3600 if idle is None else idle
     started = []
     used = {'platform': 0, 'p6': 0}
@@ -339,6 +359,10 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None)
             out(f"sweep: would start a worker for {key} ({rule}): {why}")
             started.append(key)
             used[kind] += 1
+            continue
+        held = held_now(c, fresh) if fresh else None
+        if held:
+            out(f"sweep: {key} ({rule}) changed since the board read: {held}: no start")
             continue
         try:
             ok, note = (starter or (lambda c, rule, why: start(c, write_brief(c, rule, why))))(c, rule, why)
@@ -515,10 +539,11 @@ def prune(d, cards, read_repos):
 
 
 def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None, waiting=None,
-        starter=None, force=False, fix=None, room=None):
+        starter=None, force=False, fix=None, room=None, fresh=None):
     """One sweep of every board (at most once every EVERY s unless force). Returns the started
     keys, or None when it was not due. A board whose read fails is skipped with one line.
-    fix: keyword arguments of fix_ready (the tests' fakes)."""
+    fix: keyword arguments of fix_ready (the tests' fakes). fresh: act's read right before a
+    start (default: board.pr_card on the card's board)."""
     now = time.time() if now is None else now
     d = load()
     if not force and not due(d, now):
@@ -535,7 +560,10 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
     fix_ready(cards, gql, dry=dry, out=out, asks=d.setdefault('asks', {}), **(fix or {}))
     picks = pick(cards, live_set() if live is None else live, parked or parked_test(),
                  waiting or waiting_test(), now) if cards else []
-    started = act(picks, d, now, dry=dry, out=out, starter=starter, room=room)
+    if fresh is None:
+        def fresh(c):
+            return board.pr_card(gql, c['repo'], c['n'], next((b for b in board.BOARDS if b.number == c['board']), None))
+    started = act(picks, d, now, dry=dry, out=out, starter=starter, room=room, fresh=fresh)
     if not dry:
         prune(d, cards, read_repos)
         d['at'] = now
