@@ -9,6 +9,7 @@ from tangentswarm import board, flow, promoted
 
 
 H = 'a' * 40
+REAL_CHECK_RUNS = A.check_runs  # conftest fakes it in every test; this is the real one (tangentswarm #257)
 
 
 @pytest.fixture(autouse=True)
@@ -1129,3 +1130,103 @@ def test_a_codex_summary_edited_in_place_makes_the_cascade_retry(ar7):
     assert A.minbot_state(codex_pr(reviews=[review])) != \
         A.minbot_state(codex_pr(reviews=[dict(review, comments={'totalCount': 2})]))
 
+
+
+# tangentswarm #257: the CI verdict reads only the latest pull_request run of each check, and
+# never a cancelled or workflow_dispatch run while another run of the check is left.
+
+def _run(name, conclusion, event, started, rid, status='completed'):
+    return dict(name=name, status=status, conclusion=conclusion, event=event, started_at=started, id=rid)
+
+
+def test_platform_759_a_cancelled_dispatch_run_does_not_block_green_pull_request_runs():
+    """Platform PR #759, head 4dd00284, Dec 7 12:06 PM ET: a manual workflow_dispatch "Linux
+    mna tests" run was cancelled before any step ran; the pull_request runs passed."""
+    runs = [_run('Linux mna tests', 'success', 'pull_request', '2026-12-07T16:54:30Z', 146811210123),
+            _run('Linux rs tests', 'success', 'pull_request', '2026-12-07T17:18:11Z', 146811207374),
+            _run('Linux mna tests', 'cancelled', 'workflow_dispatch', '2026-12-07T16:56:00Z', 146808809902),
+            _run('Linux rs tests', 'success', 'workflow_dispatch', '2026-12-07T16:46:55Z', 146808789184)]
+    assert A.ci_problem(runs) is None
+
+
+def test_a_workflow_dispatch_run_never_counts():
+    runs = [_run('t', 'success', 'pull_request', '2026-12-07T10:00:00Z', 1),
+            _run('t', 'failure', 'workflow_dispatch', '2026-12-07T11:00:00Z', 2)]
+    assert A.ci_problem(runs) is None
+    running = [_run('t', 'success', 'pull_request', '2026-12-07T10:00:00Z', 1),
+               _run('t', None, 'workflow_dispatch', '2026-12-07T11:00:00Z', 2, status='in_progress')]
+    assert A.ci_problem(running) is None
+    # a check that has only dispatch runs is not read at all
+    assert A.ci_problem([_run('d', 'failure', 'workflow_dispatch', '2026-12-07T11:00:00Z', 3)]) is None
+
+
+def test_only_the_latest_pull_request_run_of_a_check_counts():
+    old_bad = [_run('t', 'failure', 'pull_request', '2026-12-07T10:00:00Z', 1),
+               _run('t', 'success', 'pull_request', '2026-12-07T11:00:00Z', 2)]
+    assert A.ci_problem(old_bad) is None
+    assert A.ci_problem(list(reversed(old_bad))) is None  # list order does not matter
+    new_bad = [_run('t', 'success', 'pull_request', '2026-12-07T10:00:00Z', 1),
+               _run('t', 'failure', 'pull_request', '2026-12-07T11:00:00Z', 2)]
+    assert A.ci_problem(new_bad) == 'CI is not green: "t" failure on this head'
+    rerun = [_run('t', 'success', 'pull_request', '2026-12-07T10:00:00Z', 1),
+             _run('t', None, 'pull_request', '2026-12-07T11:00:00Z', 2, status='in_progress')]
+    assert A.ci_problem(rerun) == 'CI is still running: "t"'
+    # a pull_request run wins over a newer run of another event (push, or no event)
+    other = [_run('t', 'success', 'pull_request', '2026-12-07T10:00:00Z', 1),
+             _run('t', 'failure', 'push', '2026-12-07T11:00:00Z', 2),
+             _run('t', 'failure', None, '2026-12-07T12:00:00Z', 3)]
+    assert A.ci_problem(other) is None
+
+
+def test_a_cancelled_run_is_ignored_while_the_check_has_another_run():
+    runs = [_run('t', 'success', 'pull_request', '2026-12-07T10:00:00Z', 1),
+            _run('t', 'cancelled', 'pull_request', '2026-12-07T11:00:00Z', 2)]
+    assert A.ci_problem(runs) is None
+    failed = [_run('t', 'failure', 'pull_request', '2026-12-07T10:00:00Z', 1),
+              _run('t', 'cancelled', 'pull_request', '2026-12-07T11:00:00Z', 2)]
+    assert A.ci_problem(failed) == 'CI is not green: "t" failure on this head'
+    # every run of the check was cancelled: still not green (no CI is not green CI)
+    only = [_run('t', 'cancelled', 'pull_request', '2026-12-07T10:00:00Z', 1)]
+    assert A.ci_problem(only) == 'CI is not green: "t" cancelled on this head'
+
+
+def test_check_runs_reads_all_runs_and_tags_each_with_its_workflow_event(monkeypatch):
+    calls = []
+    checks = [{'check_runs': [
+        {'id': 3, 'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'success', 'check_suite': {'id': 30}},
+        {'id': 2, 'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'cancelled', 'check_suite': {'id': 20}},
+        {'id': 1, 'name': 'other app', 'status': 'completed', 'conclusion': 'success', 'check_suite': {'id': 10}}]}]
+    wruns = [{'workflow_runs': [{'check_suite_id': 30, 'event': 'pull_request'},
+                                {'check_suite_id': 20, 'event': 'workflow_dispatch'}]}]
+
+    def sh(*a, **k):
+        calls.append(a)
+        out = checks if '/check-runs' in a[-1] else wruns
+        return type('R', (), dict(returncode=0, stdout=json.dumps(out), stderr=''))()
+    monkeypatch.setattr(A.proc, 'sh', sh)
+    runs = REAL_CHECK_RUNS(H, 'o/r')
+    assert [c['event'] for c in runs] == ['pull_request', 'workflow_dispatch', None]
+    assert 'filter=all' in calls[0][-1] and f'repos/o/r/commits/{H}/' in calls[0][-1]
+    assert f'repos/o/r/actions/runs?head_sha={H}' in calls[1][-1]
+    assert A.ci_problem(runs) is None
+
+
+def test_check_runs_raises_when_the_workflow_run_read_fails(monkeypatch):
+    def sh(*a, **k):
+        ok = '/check-runs' in a[-1]
+        return type('R', (), dict(returncode=0 if ok else 1, stdout='[]' if ok else '', stderr='' if ok else 'HTTP 404: Not Found'))()
+    monkeypatch.setattr(A.proc, 'sh', sh)
+    with pytest.raises(RuntimeError, match='workflow runs of'):
+        REAL_CHECK_RUNS(H, 'o/r')
+
+
+def test_a_queued_rerun_with_no_start_time_is_newer_than_an_older_finished_run():
+    """Codex on PR #288: a rerun that is still queued has started_at None. It must not lose
+    to an older finished run of the same check: CI is still running, not green."""
+    runs = [_run('t', 'success', 'pull_request', '2026-12-07T10:00:00Z', 1),
+            _run('t', None, 'pull_request', None, 2, status='queued')]
+    assert A.ci_problem(runs) == 'CI is still running: "t"'
+    assert A.ci_problem(list(reversed(runs))) == 'CI is still running: "t"'
+    failed = [_run('t', 'failure', 'pull_request', '2026-12-07T10:00:00Z', 1),
+              _run('t', None, 'pull_request', None, 2, status='queued')]
+    assert A.ci_problem(failed) == 'CI is still running: "t"'
