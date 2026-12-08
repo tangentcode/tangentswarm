@@ -931,15 +931,28 @@ def unmark_issue(repo, issue, path=None):
     return _held_rw(path, drop)
 
 
-def held_pr(repo, pr, path=None):
-    """The held record of PR repo#pr, or None: a PR whose first start is held waits for its
-    worker (sanity, unpark)."""
-    return held(path or held_prs_file()).get(_held_key(repo, pr))
+def held_pr(repo, pr, path=None, flying=None):
+    """The held record of PR repo#pr while its launch still waits to run again, or None: a PR
+    whose first start is held waits for its worker (sanity, unpark). Codex on PR #398: the
+    mark alone does not say a retry is pending. A run again that failed after retry_held took
+    it off the held queue (no worker after the start, a deferred admission, a failed step)
+    leaves the mark with no retry. So a mark counts only while its issue is in the held queue
+    or in the spool (in_flight); else sanity flags the PR and the unpark wakes it as before.
+    flying: the in-flight {(repo, issue)} (tests; None reads it now)."""
+    rec = held(path or held_prs_file()).get(_held_key(repo, pr))
+    if not rec:
+        return None
+    flying = in_flight() if flying is None else flying
+    return rec if (rec.get('repo'), int(rec.get('issue') or 0)) in flying else None
 
 
-def held_prs(path=None):
-    """{(repo, pr)} of the held PRs."""
-    return {(r['repo'], int(r['pr'])) for r in held(path or held_prs_file()).values() if r.get('repo') and r.get('pr')}
+def held_prs(path=None, flying=None):
+    """{(repo, pr)} of the held PRs whose launch still waits to run again (held_pr)."""
+    recs = [r for r in held(path or held_prs_file()).values() if r.get('repo') and r.get('pr')]
+    if not recs:
+        return set()
+    flying = in_flight() if flying is None else flying
+    return {(r['repo'], int(r['pr'])) for r in recs if (r['repo'], int(r.get('issue') or 0)) in flying}
 
 
 def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None, host=None):

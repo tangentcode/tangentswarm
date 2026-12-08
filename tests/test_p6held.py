@@ -10,7 +10,7 @@ import pytest
 from tangentswarm import board, p6cap, p6launch as L, parking, sanity
 from tangentswarm import webhook as W
 
-from test_p6launch import METH, SLUG, TS, World
+from test_p6launch import METH, SLUG, TITLE as TITLE_, TS, World
 from test_parking import Ex, P6B
 from test_sanity import T0, node, rules
 
@@ -46,6 +46,12 @@ class Late(World):
 
     def api(self, method, tail):
         return [a for a in self.gh if a[:4] == ['gh', 'api', '-X', method] and a[4].endswith(tail)]
+
+
+def mark(repo, pr, issue, why=WHY):
+    """A held first start: the launch is in the held queue and its PR is marked."""
+    L.hold(repo, issue, 'a title', why=why)
+    L.mark_held_pr(repo, pr, issue, why)
 
 
 def held_run(tmp_path, **kw):
@@ -131,7 +137,7 @@ def test_a_closed_issue_takes_the_mark_off(tmp_path):
 
 def test_the_same_pr_number_in_two_repos_does_not_collide(tmp_path):
     """Class 4: the record is keyed by repo."""
-    L.mark_held_pr(METH, 108, 5, 'load')
+    mark(METH, 108, 5, 'load')
     held_run(tmp_path)
     assert L.held_prs() == {(TS, 108), (METH, 108)}
     L.unmark_held_pr(TS, 108)
@@ -145,7 +151,7 @@ def test_two_writers_at_once_lose_no_mark():
         t.start()
     for t in ts:
         t.join()
-    assert L.held_prs() == {(TS, n) for n in range(1, 21)}
+    assert set(L.held(L.held_prs_file())) == {f'{TS}#{n}' for n in range(1, 21)}
 
 
 # -- gap 3: sanity reads the mark --------------------------------------------------------------
@@ -160,21 +166,21 @@ def test_sanity_files_no_no_live_claude_for_a_held_pr(monkeypatch):
     found = sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[])
     assert sorted(rules(found)) == [('no-live-claude', 79), ('no-live-claude', 80)]
     repo = found[0]['repo']
-    L.mark_held_pr(repo, 79, 43, WHY)
-    L.mark_held_pr(METH if repo != METH else TS, 80, 44, WHY)  # class 4: another repo's #80 holds nothing
+    mark(repo, 79, 43, WHY)
+    mark(METH if repo != METH else TS, 80, 44, WHY)  # class 4: another repo's #80 holds nothing
     assert rules(sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[])) == [('no-live-claude', 80)]
 
 
 # -- gap 2: the unpark reads the mark ------------------------------------------------------------
 
 def test_an_unpark_of_a_held_pr_queues_no_wake():
-    L.mark_held_pr(TS, 73, 98, WHY)
+    mark(TS, 73, 98, WHY)
     ex = Ex()
     ex.run(W.Action('unpark', 0, args=dict(node='PR_n', board=P6B.number)))
     assert ex.errors == [] and ex.queued == []
     assert any('first start is held' in x for x in ex.done)
     assert parking.intent(TS, 73) == 'wake'  # a waiting park still stops
-    L.mark_held_pr(METH, 74, 98, WHY)  # class 4: methodology #74 does not hold tangentswarm #74
+    mark(METH, 74, 98, WHY)  # class 4: methodology #74 does not hold tangentswarm #74
     L.unmark_held_pr(TS, 73)
     ex.run(W.Action('unpark', 0, args=dict(node='PR_n', board=P6B.number)))
     assert ex.queued and ex.queued[-1]['mode'] == 'wake'
@@ -182,10 +188,67 @@ def test_an_unpark_of_a_held_pr_queues_no_wake():
 
 def test_a_queued_wake_of_a_held_pr_says_the_held_launch_starts_it(tmp_path):
     """Class 5: a wake queued before the hold was marked runs late; it says why nothing runs."""
-    L.mark_held_pr(TS, 73, 98, WHY)
+    mark(TS, 73, 98, WHY)
     out = parking.execute(dict(op='park', mode='wake', repo=TS, pr=73, branch='fix-x'),
                           find_worker=lambda r, b: (None, 'none'), wake_fn=lambda p: 1 / 0)
     assert out['ok'] and 'first start is held' in out['note']
     out = parking.execute(dict(op='park', mode='wake', repo=METH, pr=73, branch='fix-x'),
                           find_worker=lambda r, b: (None, 'none'), wake_fn=lambda p: 1 / 0)
     assert out['ok'] and 'nothing parked' in out['note']
+
+
+# -- Codex on PR #398: a mark counts only while its launch still waits to run again --------------
+
+def failed_retry(tmp_path):
+    """The held launch was queued again (retry_held took it off the held queue), then its
+    start failed: no worker runs, and no retry is left."""
+    w = held_run(tmp_path)
+    w.tight = False
+    L.drop_held(TS, 98)  # what retry_held does when it queues the launch
+    w._running = lambda pane: None
+    with pytest.raises(RuntimeError, match='no claude runs'):
+        w.launcher(cap=lambda: None).run()
+    assert L.held() == {} and L.held_pr(TS, 108, flying=set()) is None
+    return w
+
+
+def test_a_mark_with_no_retry_left_holds_nothing(tmp_path):
+    failed_retry(tmp_path)
+    assert L.held(L.held_prs_file())  # the mark is still there ...
+    assert L.held_prs() == set() and L.held_pr(TS, 108) is None  # ... but it says no retry waits
+
+
+def test_a_mark_whose_launch_is_in_the_spool_still_holds(tmp_path):
+    """The window between retry_held and the run: the request in the spool is the retry."""
+    held_run(tmp_path)
+    L.drop_held(TS, 98)
+    assert L.held_pr(TS, 108, flying={(TS, 98)}) is not None
+    assert L.held_prs(flying={(TS, 98)}) == {(TS, 108)}
+    assert L.held_prs(flying={(METH, 98)}) == set()  # class 4: methodology #98 is another launch
+    L.queue(TS, 98, TITLE_)  # the real spool read
+    assert L.held_prs() == {(TS, 108)}
+
+
+def test_a_deferred_retry_leaves_no_retry_and_holds_nothing(tmp_path):
+    """Neighbor case: the run again is deferred by admission (Deferred keeps no held record)."""
+    w = held_run(tmp_path)
+    L.drop_held(TS, 98)
+    w._admit = (False, 'MemAvailable low')
+    with pytest.raises(L.Deferred):
+        w.launcher(cap=lambda: None).run()
+    assert L.held_prs() == set()
+
+
+def test_after_a_failed_retry_sanity_flags_the_pr_and_the_unpark_queues_a_wake(tmp_path, monkeypatch):
+    failed_retry(tmp_path)
+    from tangentswarm import slots
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    snap = {'prs': [node(108, board.IN_PROGRESS, draft=True, closes=[(98, ())])],
+            'issues': [node(98, board.ACTIVE, kind='Issue')], 'at': T0}
+    found = sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[])
+    assert rules(found) == [('no-live-claude', 108)]
+    L.mark_held_pr(TS, 73, 98, WHY)  # a mark with no retry: the unpark still queues its wake
+    ex = Ex()
+    ex.run(W.Action('unpark', 0, args=dict(node='PR_n', board=P6B.number)))
+    assert ex.queued and ex.queued[-1]['mode'] == 'wake'
