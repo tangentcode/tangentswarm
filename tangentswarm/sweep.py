@@ -26,8 +26,15 @@ goes through the paths the swarm already has, so the capacity and memory limits 
 
 A pick is acted on once per head. When the same head is still idle and workerless
 IDLE_HOURS later, it is tried again, up to MAX_TRIES times; then one GAVE_UP line names it,
-so a person looks. At most MAX_STARTS starts per sweep. The sweep runs from the cascade
-(Cascade.sweep), at most once every EVERY seconds.
+so a person looks. The sweep runs from the cascade (Cascade.sweep), at most once every EVERY
+seconds.
+
+The pick order and the number of starts (tangentswarm #372): the picks start in the swarm's
+cross-board order (board.cross_board_key: the methodology board first, then fast-track, then
+the rest; fast-track by a label on the PR or on an issue it closes). A Project 6 pick starts
+while the worker cap has a free slot (p6cap.headroom: the cap minus the live workers and the
+queued launches, and what the memory and the load admit), so the sweep fills every free slot.
+A platform pick starts at most MAX_STARTS per sweep (the cascade's start retry starts it).
 
 Before the picks, the sweep fixes each ready (not draft) PR in In Progress, Needs Input or
 Parked (board.DRAFT_COLS; tangentswarm #266, the sanity rule not-draft). It reads the PR and
@@ -52,7 +59,7 @@ from . import board
 
 IDLE_HOURS = float(os.environ.get('SWARM_SWEEP_IDLE_HOURS', '2'))
 EVERY = int(os.environ.get('SWARM_SWEEP_EVERY', '1800'))  # s between sweeps
-MAX_STARTS = int(os.environ.get('SWARM_SWEEP_MAX_STARTS', '2'))  # worker starts per sweep
+MAX_STARTS = int(os.environ.get('SWARM_SWEEP_MAX_STARTS', '2'))  # platform worker starts per sweep
 MAX_TRIES = int(os.environ.get('SWARM_SWEEP_MAX_TRIES', '3'))  # starts per PR head
 HOLD_COLS = (board.NEEDS_INPUT, board.PARKED, board.DONE, board.CANCELED)
 HOLD_LABELS = {'blocked', 'parked'}
@@ -63,7 +70,7 @@ ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){proj
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   content{__typename ...on PullRequest{number state isDraft createdAt updatedAt headRefName headRefOid
    mergeable url repository{nameWithOwner} labels(first:15){nodes{name}} reviews(first:1){totalCount}
-   closingIssuesReferences(first:5){nodes{number title repository{nameWithOwner}}}}}}}}}}"""
+   closingIssuesReferences(first:5){nodes{number title repository{nameWithOwner} labels(first:15){nodes{name}}}}}}}}}}}"""
 
 
 def state_path():
@@ -99,7 +106,8 @@ def _ts(s):
 
 def read_cards(gql, b, org=None):
     """The open PR cards of board b's repos: [{board, repo, n, col, draft, branch, head, url,
-    created, updated, reviews, mergeable, labels, issues: [(number, title)]}]."""
+    created, updated, reviews, mergeable, labels, issues: [(number, title)], issue_labels}].
+    issue_labels: the labels of the issues it closes (a fast-track label there counts)."""
     out, cursor = [], None
     while True:
         items = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)['organization']['projectV2']['items']  # #220
@@ -108,8 +116,10 @@ def read_cards(gql, b, org=None):
             repo = (c.get('repository') or {}).get('nameWithOwner')
             if c.get('__typename') != 'PullRequest' or c.get('state') != 'OPEN' or repo not in b.repos:
                 continue
-            issues = [(i['number'], i.get('title') or '') for i in (c.get('closingIssuesReferences') or {})
-                      .get('nodes') or [] if (i.get('repository') or {}).get('nameWithOwner') == repo]
+            closing = [i for i in (c.get('closingIssuesReferences') or {}).get('nodes') or []
+                       if (i.get('repository') or {}).get('nameWithOwner') == repo]
+            issues = [(i['number'], i.get('title') or '') for i in closing]
+            issue_labels = {l['name'].lower() for i in closing for l in (i.get('labels') or {}).get('nodes') or []}
             out.append(dict(board=b.number, repo=repo, n=c['number'], col=board.column(it.get('fieldValueByName')),
                             draft=bool(c.get('isDraft')), branch=c.get('headRefName'), head=c.get('headRefOid') or '',
                             url=c.get('url') or f"https://github.com/{repo}/pull/{c['number']}",
@@ -117,7 +127,7 @@ def read_cards(gql, b, org=None):
                             reviews=int((c.get('reviews') or {}).get('totalCount') or 0),
                             mergeable=c.get('mergeable'),
                             labels={l['name'].lower() for l in (c.get('labels') or {}).get('nodes') or []},
-                            issues=issues))
+                            issues=issues, issue_labels=issue_labels))
         if not items['pageInfo']['hasNextPage']:
             return out
         cursor = items['pageInfo']['endCursor']
@@ -157,6 +167,27 @@ def pick(cards, live, parked, waiting, now, idle=None):
         elif c['col'] == board.IN_PROGRESS:
             out.append((c, 'in-progress', f"In Progress with no live or parked worker, idle {h} h{conflict}"))
     return out
+
+
+def order_key(pk):
+    """The start order of a pick (card, rule, why) (tangentswarm #372): board.cross_board_key,
+    so the methodology board first, then a fast-track PR (a label on it or on an issue it
+    closes), then the rest."""
+    c = pk[0]
+    labels = set(c.get('labels') or ()) | set(c.get('issue_labels') or ())
+    item = dict(number=int(c['n']), repo=c['repo'], labels=sorted(labels), ft=board.is_fast_track(labels))
+    return board.cross_board_key(item, None), c['repo'], int(c['n'])
+
+
+def p6_room(live=None, queued=None):
+    """The free Project 6 worker slots now (p6cap.headroom, with the p6launch requests in the
+    spool counted). Fails closed: 0 when it cannot be read."""
+    from . import p6cap, p6launch
+    try:
+        q = len(p6launch.spooled()) if queued is None else queued
+        return p6cap.headroom(live=live, queued=q)[0]
+    except Exception:
+        return 0
 
 
 def original_brief(c):
@@ -268,12 +299,24 @@ def due(d, now, every=None):
     return now - float(d.get('at') or 0) >= every
 
 
-def act(picks, d, now, dry=False, out=print, idle=None, starter=None):
+def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None):
     """Start a worker for each pick that is due (once per head; again after idle s, up to
-    MAX_TRIES). Changes d['prs'] (the caller saves it). Returns the started keys."""
+    MAX_TRIES), in the pick order (order_key). A platform pick starts at most MAX_STARTS per
+    sweep; a Project 6 pick starts while room() (the free worker slots, read once when the
+    first one is due; default p6_room) is not used up. Changes d['prs'] (the caller saves it).
+    Returns the started keys."""
     idle = IDLE_HOURS * 3600 if idle is None else idle
     started = []
-    for c, rule, why in picks:
+    used = {'platform': 0, 'p6': 0}
+    free = {}
+
+    def budget(kind):
+        if kind == 'platform':
+            return MAX_STARTS, f"{MAX_STARTS} platform starts this sweep"
+        if 'p6' not in free:
+            free['p6'] = (room or p6_room)()
+        return free['p6'], f"no free Project 6 worker slot ({free['p6']} free at this sweep)"
+    for c, rule, why in sorted(picks, key=order_key):
         key = f"{c['repo']}#{c['n']}"
         rec = d['prs'].get(key) or {}
         if rec.get('head') != c['head']:
@@ -287,12 +330,15 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None):
                 rec['told'] = True
                 d['prs'][key] = rec
             continue
-        if len(started) >= MAX_STARTS:
-            out(f"sweep: {key} ({rule}) waits: {MAX_STARTS} starts this sweep")
+        kind = 'platform' if c['repo'] == PLATFORM else 'p6'
+        cap, what = budget(kind)
+        if used[kind] >= cap:
+            out(f"sweep: {key} ({rule}) waits: {what}")
             continue
         if dry:
             out(f"sweep: would start a worker for {key} ({rule}): {why}")
             started.append(key)
+            used[kind] += 1
             continue
         try:
             ok, note = (starter or (lambda c, rule, why: start(c, write_brief(c, rule, why))))(c, rule, why)
@@ -302,6 +348,7 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None):
         d['prs'][key] = rec
         if ok:
             started.append(key)
+            used[kind] += 1
             out(f"sweep: START {key} ({rule}): {why}; {note}")
         else:
             out(f"sweep: NEEDS_WORKER {key} ({rule}): {why}; not started: {note}")
@@ -468,7 +515,7 @@ def prune(d, cards, read_repos):
 
 
 def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None, waiting=None,
-        starter=None, force=False, fix=None):
+        starter=None, force=False, fix=None, room=None):
     """One sweep of every board (at most once every EVERY s unless force). Returns the started
     keys, or None when it was not due. A board whose read fails is skipped with one line.
     fix: keyword arguments of fix_ready (the tests' fakes)."""
@@ -488,7 +535,7 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
     fix_ready(cards, gql, dry=dry, out=out, asks=d.setdefault('asks', {}), **(fix or {}))
     picks = pick(cards, live_set() if live is None else live, parked or parked_test(),
                  waiting or waiting_test(), now) if cards else []
-    started = act(picks, d, now, dry=dry, out=out, starter=starter)
+    started = act(picks, d, now, dry=dry, out=out, starter=starter, room=room)
     if not dry:
         prune(d, cards, read_repos)
         d['at'] = now

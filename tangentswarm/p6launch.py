@@ -8,7 +8,10 @@ each in its own process, outside swarm-workers.slice, and runs these steps:
 
   1. branch <slug> (launcher.slug of the title; <slug>-<N> when another PR has that name)
      from origin/<base> (the board's base, default main), with one empty "Start work on <repo name> #N" commit, pushed
-  2. a draft PR (base <base>, body "Fixes #N")
+  2. the worktree ~/ver/<repo name>.<slug> (worktrees.ensure_worktree), then a draft PR
+     (base <base>, body "Fixes #N"). tangentswarm #372: the worktree comes first, so a
+     worktree that cannot be made (a dirty clone that the sync refuses) leaves no empty draft
+     PR in In Progress: the issue stays in Backlog, and a pull launches it again.
      tangentswarm #164: an issue body with a line "Builds on #X", where #X is an open PR of the
      same repo, gets its branch from origin/<X's branch> and a draft PR that targets that
      branch, with "Builds on #X" and a compare link in its body (stacked.py). So the PR shows
@@ -16,8 +19,7 @@ each in its own process, outside swarm-workers.slice, and runs these steps:
   3. the PR card on Project 6 in In Progress; the issue card Backlog -> Active; Runner (tmux)
      and Worker (agents:<window>) on both cards (runnerfield, tangentswarm #189)
   4. the brief file BRIEF_DIR/<code>-<PR>-<slug>.md
-  5. the worktree ~/ver/<repo name>.<slug> (worktrees.ensure_worktree)
-  6. the window <code>-<PR>-<slug> (the board's window_code: swarm for tangentswarm, meth for
+  5. the window <code>-<PR>-<slug> (the board's window_code: swarm for tangentswarm, meth for
      methodology) in the agents session: a bash shell in the worktree, then the worker agent in its own scope in
      swarm-workers.slice, then the brief line when its prompt is ready
 
@@ -50,20 +52,31 @@ queue (hold, AtCap), and swarm-promoted queues it again when a slot is free (ret
 A held launch counts as in flight, so the pull does not pick its issue again.
 
 A held first start (tangentswarm #388): the gate is read again right before the start, after
-the branch, the draft PR, the cards and the worktree are made. When it holds there, the PR is
+the branch, the worktree, the draft PR and the cards are made. When it holds there, the PR is
 In Progress with no worker. So the launch marks the PR as held: a local record (held_pr,
 p6launch-held-prs.json, keyed by repo and PR) with the reason, the p6launch-held label on the
 PR, and one PR comment that says why. The sanity check (no-live-claude) and the unpark (a
 wake of the PR's parked session) read the record: the PR waits for its start, it is not lost,
 and there is no session to wake. The run again (retry_held) starts in the same worktree with
 the same PR, then takes the mark off.
+
+A launch incomplete (tangentswarm #372): when a step fails after the issue has its open PR
+(the worktree on a run again, the labels, the cards, the brief or the start), the launch is
+kept in the held queue too, with its fail count (fails) and a wait (not_before, now +
+INCOMPLETE_WAIT s). retry_held queues it again after the wait, when a slot is free, so the PR
+does not stay in In Progress with no worker. After INCOMPLETE_TRIES fails it is not kept: the
+idle sweep (sweep.py) finds the PR later, and the MethBot exception of each fail names it.
 """
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
 from . import blockers, board, p6cap, runnerfield, stacked, workeragent
+
+INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
+INCOMPLETE_WAIT = int(os.environ.get('SWARM_P6_INCOMPLETE_WAIT', '600'))  # s before a fail is retried
 
 # tangentswarm #220: the repos, window codes, checks and base branches come from each board's
 # [[boards]] entry in config.toml (board.Board). Any board that runs the swarm flow
@@ -235,7 +248,7 @@ class P6Launcher:
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
                  check_agent=None, running=None, brief=None, after=None, cap=None, slot=None, held_at=None,
-                 hold=None):
+                 hold=None, fails=0):
         if not board.is_flow_repo(repo):
             raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
         twins = board.same_name(repo)
@@ -265,6 +278,8 @@ class P6Launcher:
         self.pick = None  # the issue's pick fields (pick_fields), read at launch: its place in the held queue
         self.on = None  # (PR, branch) the issue builds on (tangentswarm #164), read at launch
         self.made = None  # (PR, branch, worktree) once make() made them: a hold then marks the PR (#388)
+        self.fails = int(fails or 0)  # tangentswarm #372: earlier fails of this launch after its PR
+        self.pr = None  # the issue's open PR, once known (existing_branch or draft_pr)
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, **v):
@@ -426,6 +441,7 @@ class P6Launcher:
         o = self.owner(branch) if branch else 'other'
         if o == 'ours':
             self.note(f"{self.repo}#{self.n} already has open PR #{pr} on {branch}")
+            self.pr = int(pr)
             return branch
         if o == 'conflict':
             raise self.conflict(branch)
@@ -474,6 +490,7 @@ class P6Launcher:
             if not self.closes(body):  # never another issue's PR, even if the branch changed hands
                 raise RuntimeError(f"the open PR #{pr} of {branch} does not close {self.repo}#{self.n}")
             self.note(f"draft PR #{pr} exists")
+            self.pr = int(pr)
             return pr
         body = f'Fixes #{self.n}\n\nWorker agent: {self.agent}'
         if self.on:
@@ -483,8 +500,9 @@ class P6Launcher:
         m = re.search(r'/pull/(\d+)', url or '')
         if not m:
             raise RuntimeError(f"gh pr create gave no PR URL: {(url or '')[:200]}")
-        self.note(f"opened draft PR #{m.group(1)}")
-        return int(m.group(1))
+        self.pr = int(m.group(1))
+        self.note(f"opened draft PR #{self.pr}")
+        return self.pr
 
     def agent_label(self, pr):
         """Copy the issue's agent label to the PR (REST: `gh pr edit` fails on the Projects
@@ -660,7 +678,7 @@ class P6Launcher:
         """Keep this launch in the held queue and raise AtCap: no worker is started."""
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
-                             at=self.held_at, pick=self.pick)
+                             at=self.held_at, pick=self.pick, fails=self.fails)
         self.mark_held(why)
         raise AtCap(f"the worker cap holds the start ({why}); {self.repo}#{self.n} is queued and "
                     "starts when a slot is free")
@@ -702,29 +720,58 @@ class P6Launcher:
             self.note(f"PR #{pr}: label {HELD_LABEL} not taken off ({type(e).__name__}: {str(e)[:160]})")
 
     def make(self, node):
+        self.pr = None
         branch = self.existing_branch(node) or self.pick_branch()
         self.on = self.builds_on()
         self.branch(branch)
-        pr = self.draft_pr(branch)
-        self.agent_label(pr)
-        self.fast_track(pr)
-        self.cards(pr, branch)
-        path = self.brief(pr, branch)
-        wt = self.worktree(branch)
-        self.note(f"worktree {wt}")
-        self.made = (pr, branch, wt)
-        # Codex on PR #336: the steps above take seconds (git, GitHub, cards, the worktree), and
-        # memory or load can go tight meanwhile. Read the gate again right before the start. A
-        # hold keeps the launch in the held queue; its run again reuses the branch, PR and
-        # worktree made here and goes on to the start.
-        why = self.gate()
-        if why:
-            self.held(why)
-        self.start(pr, branch, wt, path)  # it returns only when a worker runs (started or there already)
-        self.unmark_held(pr)
+        try:
+            # tangentswarm #372: the worktree before the draft PR. A worktree that cannot be
+            # made then leaves no PR in In Progress with no worker: only the pushed branch,
+            # which a run again reuses (owner: its tip is the start commit)
+            wt = self.worktree(branch)
+            self.note(f"worktree {wt}")
+            pr = self.draft_pr(branch)
+            self.agent_label(pr)
+            self.fast_track(pr)
+            self.cards(pr, branch)
+            path = self.brief(pr, branch)
+            self.made = (pr, branch, wt)
+            # Codex on PR #336: the steps above take seconds (git, GitHub, cards, the worktree), and
+            # memory or load can go tight meanwhile. Read the gate again right before the start. A
+            # hold keeps the launch in the held queue; its run again reuses the branch, PR and
+            # worktree made here and goes on to the start.
+            why = self.gate()
+            if why:
+                self.held(why)
+            self.start(pr, branch, wt, path)  # it returns only when a worker runs (started or there already)
+            self.unmark_held(pr)
+        except (AtCap, Deferred):
+            raise
+        except Exception as e:
+            if self.pr:
+                self.incomplete(e)
+            raise
+
+    def incomplete(self, err):
+        """tangentswarm #372: a step failed after the issue has its open PR (self.pr). Keep the
+        launch in the held queue with its fail count and a wait, so retry_held launches it again
+        and the PR does not stay in In Progress with no worker. After INCOMPLETE_TRIES fails it
+        is not kept: the idle sweep finds the PR later."""
+        fails = self.fails + 1
+        text = f"{type(err).__name__}: {str(err)[:160]}"
+        if fails >= INCOMPLETE_TRIES:
+            return self.note(f"launch incomplete: PR #{self.pr} has no worker after {fails} fails ({text}); "
+                             "not kept again: the idle sweep picks the PR up")
+        import time
+        (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
+                             if self.pr_repo != self.repo else None, brief=self.brief_file,
+                             why=f"launch incomplete: PR #{self.pr}: {text}", at=self.held_at, pick=self.pick,
+                             fails=fails, not_before=time.time() + INCOMPLETE_WAIT)
+        return self.note(f"launch incomplete: PR #{self.pr} has no worker ({text}); kept in the held queue, "
+                         f"fail {fails} of {INCOMPLETE_TRIES}: it is launched again after {INCOMPLETE_WAIT} s")
 
 
-def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None):
+def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None, fails=0):
     """Queue one launch for the swarm-promoted daemon (spool op 'p6launch'). after: the
     {repo, pr, head} of the merge whose pull asked for it. pr_repo: the repo the PR is asked
     for (default: the issue's; another one is refused). brief: the brief file the worker
@@ -736,6 +783,8 @@ def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, hel
         extra['brief'] = str(brief)
     if held_at:
         extra['held_at'] = held_at
+    if fails:
+        extra['fails'] = int(fails)  # tangentswarm #372: the fails of a launch incomplete
     res = (submit or spool.submit)('p6launch', str(Path.home()), repo=repo, issue=int(n), title=title or '',
                                    after=after or {}, **extra)
     return res.get('queued')
@@ -852,10 +901,13 @@ def read_pick(recs, gql=None):
     return out
 
 
-def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None, pick=None):
+def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None, pick=None,
+         fails=0, not_before=None):
     """Keep one launch that the worker cap held. A launch held again keeps its first place
     (at). Idempotent: one record per repo and issue. pick: the issue's pick fields
-    (pick_fields), read at this launch; a launch held again keeps the newest ones."""
+    (pick_fields), read at this launch; a launch held again keeps the newest ones.
+    fails, not_before: a launch incomplete (tangentswarm #372): its fail count, and the time
+    before which retry_held does not queue it again."""
     import time
     now = time.time() if now is None else now
 
@@ -868,6 +920,11 @@ def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, 
             rec['pr_repo'] = pr_repo or old.get('pr_repo')
         if brief or old.get('brief'):
             rec['brief'] = str(brief or old.get('brief'))
+        f = max(int(fails or 0), int(old.get('fails') or 0))
+        if f:
+            rec['fails'] = f
+        if not_before:
+            rec['not_before'] = float(not_before)
         for x in PICK_FIELDS:
             if pick and x in pick:
                 rec[x] = pick[x]
@@ -973,7 +1030,7 @@ def held_prs(path=None, flying=None):
     return {(r['repo'], int(r['pr'])) for r in recs if (r['repo'], int(r.get('issue') or 0)) in flying}
 
 
-def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None, host=None):
+def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None, host=None, now=None):
     """Queue the held launches again, in the pick order (held_order: board.cross_board_key, the hold
     time only as the tiebreak; tangentswarm #311), while the worker cap has a free slot
     (swarm-promoted, every p6cap retry). free = p6cap.headroom (tangentswarm #317): the cap
@@ -984,13 +1041,17 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
     that fails falls back to the fields kept at hold time. None: the kept fields only. A record leaves the queue only after its spool request is
     written, or when its launch ran (drop_held); one whose launch is in the spool is kept
     and skipped. The launch checks the cap
-    again under the lock, so a slot taken meanwhile holds it again. Returns (queued, left)."""
+    again under the lock, so a slot taken meanwhile holds it again. A launch incomplete waits until
+    its not_before (tangentswarm #372). Returns (queued, left)."""
+    import time
+    now = time.time() if now is None else now
     picks = {}
     if fresh is not None:
         try:
             first = held(path)
             spool0 = (flying or spooled)()
-            waiting = [(k, r) for k, r in first.items() if (r.get('repo'), int(r.get('issue') or 0)) not in spool0]
+            waiting = [(k, r) for k, r in first.items() if (r.get('repo'), int(r.get('issue') or 0)) not in spool0
+                       and float(r.get('not_before') or 0) <= now]
             if len(waiting) > 1 and p6cap.headroom(live=live, queued=len(spool0), host=host)[0] > 0:
                 picks = fresh(waiting) or {}
         except Exception as e:  # the kept fields still give the pick order
@@ -1011,11 +1072,14 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
                 # kept, never dropped here (Codex on PR #292): the request in the spool may be
                 # the one that was just held and is ending; its record must outlive it
                 continue
+            if float(rec.get('not_before') or 0) > now:
+                continue  # a launch incomplete waits for its retry time (tangentswarm #372)
             if free <= 0:
                 break
             try:
                 queue(rec['repo'], rec['issue'], rec.get('title') or '', after=rec.get('after'), submit=submit,
-                      pr_repo=rec.get('pr_repo'), brief=rec.get('brief'), held_at=rec.get('at'))
+                      pr_repo=rec.get('pr_repo'), brief=rec.get('brief'), held_at=rec.get('at'),
+                      fails=rec.get('fails'))
             except Exception as e:  # kept: the next pass tries again
                 out(f"held launch {k}: not queued ({type(e).__name__}: {str(e)[:160]}); kept")
                 continue
@@ -1103,6 +1167,8 @@ def execute(req, launcher=None, tell=None):
             kw['brief'] = req['brief']
         if req.get('held_at'):
             kw['held_at'] = req['held_at']
+        if req.get('fails'):
+            kw['fails'] = int(req['fails'])
         if after:
             kw['after'] = after  # kept with the launch when the worker cap holds it
         lz = (launcher or P6Launcher)(repo, n, title, **kw)
