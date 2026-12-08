@@ -1,0 +1,6 @@
+#!/bin/sh
+# swarm-park-slice: tangentswarm.swarm_parking park_main, the swarm-workers.slice memory parker
+# (tangentswarm #214: it was ~/bin/swarm-park; the swarm-park console script is tangentswarm.parking).
+# Runs this checkout's tangentswarm with the Python in $TANGENTSWARM_PYTHON (default: python3).
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here/..${PYTHONPATH:+:$PYTHONPATH}" exec "${TANGENTSWARM_PYTHON:-python3}" -m tangentswarm.swarm_parking park "$@"

@@ -51,6 +51,21 @@ row of a worktree tells its state. The first record, `~/var/claude-parked.tsv`, 
   session is still `no-live-claude`.
 - `SWARM_MAX_CLAUDES` counts only running Claude processes, so a parked session costs nothing.
 
+## The slice memory parker
+
+`tangentswarm/swarm_parking.py` (until #214 the untracked `~/bin/swarm_parking.py`) holds the
+tmux, /exit and launch mechanics that `slots`, `parking`, `launches` and `p6launch` use, and
+the memory parker of swarm-workers.slice:
+
+    bin/swarm-park-slice --if-pressure [--need MB]   park longest-idle workers until there is room
+    bin/swarm-park-slice WINDOW [--dry-run]          park one window
+    bin/swarm-resume TARGET [MESSAGE_FILE]           resume a worker (window, PR, repo#N, slug)
+    bin/swarm-resume --list                          the rows of ~/var/swarm-parked.tsv
+
+A parked row records the PR from the worktree: the PR in the window name code-PR-branch (when
+the code is the worktree's repo code or a legacy product prefix), else gh in the worktree's own
+repo for the branch, then the base of a -vN copy branch. It never asks a fixed repo.
+
 ## The backup pass
 
 `swarm-park --idle` parks each Claude in the agents session that is idle for 15 minutes or

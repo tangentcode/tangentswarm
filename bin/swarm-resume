@@ -1,0 +1,5 @@
+#!/bin/sh
+# swarm-resume: tangentswarm.swarm_parking resume_main (tangentswarm #214; it lived in ~/bin until then).
+# Runs this checkout's tangentswarm with the Python in $TANGENTSWARM_PYTHON (default: python3).
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here/..${PYTHONPATH:+:$PYTHONPATH}" exec "${TANGENTSWARM_PYTHON:-python3}" -m tangentswarm.swarm_parking resume "$@"

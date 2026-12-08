@@ -204,8 +204,7 @@ def brief_line(path):
 
 def send_brief(pane, unit, path):
     """Wait for the new Claude's empty prompt in its scope, then send one line that points to the brief."""
-    sys.path.insert(0, str(BIN))
-    import swarm_parking as sp
+    from . import swarm_parking as sp
     host = sp.Host()
     ok, why = sp.wait_ready(host, pane, unit)
     if not ok:
