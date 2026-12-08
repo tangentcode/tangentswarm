@@ -37,7 +37,8 @@ A PR that fails any check stays in Ready. The reason is recorded: one events DB 
 ('ready-sweep'), and one one-line card note (a PR comment "Ready check: ...") once per PR,
 head and reason. A reason that needs judgment (not only a wait: a wait is CI still running,
 GitHub's UNKNOWN, Michal's approval, a `blocked` hold) also goes to the board owner bot as one
-exception (alerts.tell_owner_bot, once per PR, head and reason). The bot gets no 'ready' or
+exception (alerts.tell_owner_bot, once per PR, head and reason). A board with no owner bot
+(Project 4), or a bot POST that fails, sends it to swarmbot (webhook.wake_exception) instead. The bot gets no 'ready' or
 'done' event any more.
 """
 import hashlib
@@ -70,8 +71,9 @@ class Sweep:
     """One sweep of board b's Ready column. Every side effect goes through gql, sh, merge,
     tell or note, so tests use fakes."""
 
-    def __init__(self, b, gql=None, sh=None, merge=None, tell=None, ready=None, dry=False, out=print, st=None):
-        self.b, self._gql, self._sh = b, gql, sh
+    def __init__(self, b, gql=None, sh=None, merge=None, tell=None, ready=None, dry=False, out=print, st=None,
+                 fallback=None):
+        self.b, self._gql, self._sh, self._fallback = b, gql, sh, fallback
         self._merge, self._tell, self._ready = merge, tell, ready
         self.dry, self.out, self.st = dry, out, st
         self.results = []
@@ -153,14 +155,37 @@ class Sweep:
             self.out(f"ready sweep: {repo}#{n}: card note not posted: {type(e).__name__}: {str(e)[:120]}")
         if res.get('wait'):
             return
+        reason = f"{repo}#{n} stays in Ready at {head[:8]}: the plain Ready merge needs a judgment: {why}"
         try:
-            sent = (self._tell or alerts.tell_owner_bot)(
-                'exception', repo, n, head=head, key=f"ready-{_hash(why)}",
-                reason=f"{repo}#{n} stays in Ready at {head[:8]}: the plain Ready merge needs a judgment: {why}")
-            if sent is not True and sent != 'already sent' and 'no board owner bot' not in str(sent):
-                self.out(f"ready sweep: {repo}#{n}: exception not sent: {sent}")
+            sent = (self._tell or alerts.tell_owner_bot)('exception', repo, n, head=head, key=f"ready-{_hash(why)}",
+                                                         reason=reason)
         except Exception as e:
-            self.out(f"ready sweep: {repo}#{n}: exception not sent: {type(e).__name__}: {str(e)[:120]}")
+            sent = f"{type(e).__name__}: {str(e)[:120]}"
+        if sent is True or sent == 'already sent':
+            return
+        # Codex on PR #416: Project 4 has no owner bot (and a bot POST can fail): the judgment
+        # goes to swarmbot through the exception wake, once per PR, head and reason
+        self.escalate(repo, n, head, why, reason, sent)
+
+    def escalate(self, repo, n, head, why, reason, sent):
+        """The swarmbot exception wake (webhook.wake_exception, which dedupes and keeps it) of
+        a judgment no owner bot took. Marked only after the wake returned. Never raises."""
+        from . import alerts
+        once = f"ready-judgment:{repo}#{n}@{head}:{_hash(why)}"
+        try:
+            st = self.st or alerts.state()
+            with alerts.once_lock(once):
+                if alerts.done_now(st, once):
+                    return
+                if self._fallback:
+                    self._fallback(n, reason, once)
+                else:
+                    from . import webhook
+                    webhook.wake_exception(n, reason, key=once, source='swarm-ready-sweep')
+                st.mark(once)
+            self.out(f"ready sweep: {repo}#{n}: judgment sent to swarmbot (owner bot: {sent})")
+        except Exception as e:
+            self.out(f"ready sweep: {repo}#{n}: judgment not sent: {type(e).__name__}: {str(e)[:120]}")
 
 
 def run(board_number, **kw):

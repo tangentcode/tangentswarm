@@ -1301,7 +1301,9 @@ are true on one fresh read:
    Review needs Michal's own move to Ready at that head.
 2. GitHub says MERGEABLE against main.
 3. CI passed on the head. Project 4: real Linux `rs.yml` and `mna.yml` runs concluded
-   success (`SWARM_STAGING_TESTS`); a skipped or cancelled run is no pass. Project 6: every
+   success (`SWARM_STAGING_TESTS`); a skipped or cancelled run is no pass. A workflow whose
+   path filters skip every changed file does not apply, as in the Staging place. An
+   applicable workflow with no run on the head is started once per head. Project 6: every
    required check passed; a path-filtered workflow that made no check is not applicable.
 4. No unresolved review thread.
 5. The PR closes at least one issue.
@@ -1314,7 +1316,8 @@ moves the PR and issue cards to Done and cleans up the worker window and worktre
 A PR that fails a check stays in Ready. The sweep writes one events DB row and one
 `Ready check: ...` PR comment per PR, head and reason. A reason that needs judgment (not CI
 still running, GitHub's UNKNOWN, Michal's approval or a `blocked` hold) also goes to the
-board's owner bot as one exception. The swarm sends no `ready` or `done` event to MethBot.
+board's owner bot as one exception; with no owner bot (Project 4), or a failed POST, it goes
+to swarmbot through the exception wake. The swarm sends no `ready` or `done` event to MethBot.
 
 ### Fast-track (methodology#60)
 

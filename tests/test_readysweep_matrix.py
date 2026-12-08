@@ -49,8 +49,9 @@ def pr(n=7, head=S, repo=PTW, mergeable='MERGEABLE', closes=True, threads=(), la
 class World:
     """GitHub, the board and the shell for one repo: PR reads by number, merges recorded."""
 
-    def __init__(self, prs, repo=PTW, runs=None, cols=None, fail=()):
+    def __init__(self, prs, repo=PTW, runs=None, cols=None, fail=(), docs=None):
         self.prs = {p['number']: p for p in prs}
+        self.docs, self.started = docs or {}, []  # {workflow: parsed YAML}; the workflow starts
         self.repo, self.runs, self.fail = repo, runs if runs is not None else GREEN, fail
         self.calls, self.reads, self.ex = [], [], Ex(cols or {})
 
@@ -74,7 +75,8 @@ class World:
     def m(self, n, **kw):
         m = R.ReadyMerge(self.repo, n, gql=self.gql, sh=self.sh, ex=self.ex, sleep=lambda s: None, plain=True,
                          runs=lambda h, repo, wfs: self.runs, p6cleanup=lambda *a, **k: {'notes': ['p6 cleanup']},
-                         **kw)
+                         doc=lambda repo, w, head: self.docs.get(w),
+                         dispatch=lambda ref, wfs, repo: self.started.append((repo, ref, tuple(wfs))) or [], **kw)
         return m
 
     def merge(self, p):
@@ -94,10 +96,11 @@ class World:
         return [c for c in self.calls if c[:3] == ['gh', 'pr', 'comment']]
 
 
-def sweep(w, b=None, told=None):
+def sweep(w, b=None, told=None, tell=None, woke=None):
     told = [] if told is None else told
     s = readysweep.Sweep(b or board.for_repo(w.repo), sh=w.sh, merge=w.merge, ready=w.ready, out=lambda x: None,
-                         tell=lambda kind, repo, n, **k: told.append((kind, repo, n, k)) or True)
+                         tell=tell or (lambda kind, repo, n, **k: told.append((kind, repo, n, k)) or True),
+                         fallback=lambda n, why, key: (woke if woke is not None else []).append((n, why, key)))
     return s.run(), told
 
 
@@ -149,6 +152,68 @@ def test_project_4_needs_real_passed_linux_runs_on_the_head(runs, why, wait):
     m = w.m(7)
     res = m.run()
     assert res['state'] == 'refused' and why in res['why'] and w.merges() == [] and m.wait is wait
+
+
+def only(path):
+    """A workflow YAML whose pull_request trigger runs only for files under path."""
+    return {'on': {'pull_request': {'paths': [path + '/**']}}}
+
+
+def test_project_4_a_workflow_that_the_path_filters_skip_is_not_needed():
+    """Codex on PR #416: the Staging place never starts a workflow whose path filters skip
+    every changed file, so the Ready merge must not wait for its run."""
+    R.note_staged(PTW, 7, S, board.READY)
+    skipped, kept = stagingplace.TESTS[0], stagingplace.TESTS[1:]
+    p = dict(pr(), files={'totalCount': 1, 'nodes': [{'path': 'docs/a.md'}]})
+    w = World([p], runs=[r for r in GREEN if r['name'] != skipped], docs={skipped: only('src')})
+    assert w.m(7).run()['state'] == 'merged' and w.started == []
+    # every workflow skipped: nothing to wait for
+    w = World([dict(p)], runs=[], docs={x: only('src') for x in stagingplace.TESTS})
+    assert w.m(7).run()['state'] == 'merged'
+    # a workflow that applies is still needed
+    w = World([dict(p)], runs=[r for r in GREEN if r['name'] != skipped], docs={x: only('docs') for x in kept})
+    res = w.m(7).run()
+    assert res['state'] == 'refused' and f"{skipped} has no run" in res['why']
+
+
+def test_a_cut_file_list_needs_every_workflow():
+    R.note_staged(PTW, 7, S, board.READY)
+    p = dict(pr(), files={'totalCount': 500, 'nodes': [{'path': 'docs/a.md'}]})
+    w = World([p], runs=GREEN[1:], docs={x: only('src') for x in stagingplace.TESTS})
+    assert w.m(7).run()['state'] == 'refused'
+
+
+def test_an_applicable_workflow_with_no_run_is_started_once_per_head():
+    """Codex on PR #416: no other part starts it, so the PR would wait in Ready forever."""
+    R.note_staged(PTW, 7, S, board.READY)
+    missing = stagingplace.TESTS[-1]
+    w = World([pr()], runs=[r for r in GREEN if r['name'] != missing])
+    m = w.m(7)
+    assert m.run()['state'] == 'refused' and m.wait
+    assert w.started == [(PTW, 'b7', (missing,))]
+    w.m(7).run()
+    assert len(w.started) == 1  # once per head
+    w.prs[7] = pr(head=NEW, checks=required(head=NEW))
+    R.note_staged(PTW, 7, NEW, board.READY)
+    w.m(7).run()
+    assert len(w.started) == 2  # a new head starts it again
+
+
+def test_a_failed_start_is_not_marked_and_is_tried_again():
+    R.note_staged(PTW, 7, S, board.READY)
+    w = World([pr()], runs=[])
+    m = w.m(7)
+    m._dispatch = lambda ref, wfs, repo: ['HTTP 500']
+    m.run()
+    w.m(7).run()
+    assert [x[2] for x in w.started] == [(x,) for x in stagingplace.TESTS]
+
+
+def test_a_forks_branch_is_never_started():
+    R.note_staged(PTW, 7, S, board.READY)
+    w = World([pr(headRepository={'nameWithOwner': 'someone/platform'})], runs=[])
+    w.m(7).run()
+    assert w.started == []
 
 
 def test_project_4_reads_the_linux_runs_of_the_exact_head():
@@ -258,8 +323,46 @@ def test_a_failed_pr_stays_with_one_card_note_and_a_judgment_goes_to_the_owner_b
 def test_a_wait_gets_a_card_note_but_no_owner_bot_exception():
     R.note_staged(PTW, 7, S, board.READY)
     w = World([pr()], runs=[dict(r, status='queued', conclusion=None) for r in GREEN])
-    res, told = sweep(w)
-    assert res[0]['state'] == 'refused' and len(w.notes()) == 1 and told == []
+    woke = []
+    res, told = sweep(w, woke=woke)
+    assert res[0]['state'] == 'refused' and len(w.notes()) == 1 and told == [] and woke == []
+
+
+@pytest.mark.parametrize('answer', ['tangentcode/platform has no board owner bot: no bot is woken',
+                                    'the POST to MethBot failed'])
+def test_a_judgment_no_owner_bot_took_goes_to_swarmbot_once(answer):
+    """Codex on PR #416: Project 4 has no owner bot, so the judgment went nowhere. Now it goes
+    to swarmbot (and so does one whose bot POST failed), once per PR, head and reason."""
+    R.note_staged(PTW, 7, S, board.READY)
+    w = World([pr(threads=('T1',))])
+    woke = []
+    sweep(w, tell=lambda *a, **k: answer, woke=woke)
+    sweep(w, tell=lambda *a, **k: answer, woke=woke)
+    assert len(woke) == 1 and woke[0][0] == 7 and 'unresolved review thread' in woke[0][1]
+    assert woke[0][2].startswith(f'ready-judgment:{PTW}#7@{S}')
+
+
+def test_a_judgment_the_owner_bot_took_wakes_no_swarmbot():
+    R.note_staged(TS, 7, S, board.READY)
+    w = World([pr(repo=TS, closes=False)], repo=TS)
+    woke = []
+    sweep(w, woke=woke)
+    assert woke == []
+
+
+def test_a_failed_swarmbot_wake_is_not_marked_and_the_next_sweep_sends_it():
+    R.note_staged(PTW, 7, S, board.READY)
+    w = World([pr(closes=False)])
+    tries = []
+
+    def wake(n, why, key):
+        tries.append(key)
+        if len(tries) == 1:
+            raise OSError('down')
+    for _ in range(3):
+        readysweep.Sweep(board.DEFAULT, sh=w.sh, merge=w.merge, ready=w.ready, out=lambda x: None,
+                         tell=lambda *a, **k: 'no board owner bot', fallback=wake).run()
+    assert len(tries) == 2
 
 
 def test_a_new_head_gets_a_new_note():

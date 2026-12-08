@@ -35,8 +35,11 @@ merges each Ready PR with this class and no AI (plain=True). Then a head that ch
 the Staging step is no send-back: the PR stays in Ready with the reason. Step 5 also needs, on
 the same read: the closing link (the PR closes at least one issue), no unresolved review
 thread, and CI passed on the head (plain_problem). CI on a board with staging (Project 4): a
-real run of each Linux test workflow (stagingplace.TESTS, rs.yml and mna.yml) concluded
-success on the head; a skipped or cancelled run is no pass. CI on a board without staging
+real run of each Linux test workflow (stagingplace.TESTS, rs.yml and mna.yml) that applies
+concluded success on the head; a skipped or cancelled run is no pass. A workflow whose
+pull_request path filters skip every changed file does not apply (stagingplace.applies, as
+the Staging place decides it). An applicable workflow with no run on the head is started once
+per head (dispatch). CI on a board without staging
 (Project 6): every required check on the head passed (p6merge.ci_problem); a workflow whose
 path filters exclude every changed file makes no check on the head, so it is not applicable.
 
@@ -160,11 +163,12 @@ class ReadyMerge:
     the executor (webhook.Executor: card reads, moves and the worker relay), so tests use fakes."""
 
     def __init__(self, repo, n, head=None, send_back=None, gql=None, sh=None, ex=None, p6cleanup=None,
-                 sleep=time.sleep, dry=False, plain=False, runs=None):
+                 sleep=time.sleep, dry=False, plain=False, runs=None, doc=None, dispatch=None):
         self.repo, self.n, self.head, self.why_back = repo, int(n), head or None, send_back
         self._gql, self._sh, self._ex, self._p6cleanup = gql, sh, ex, p6cleanup
         self.sleep, self.dry = sleep, dry
         self.plain, self._runs = plain, runs  # tangentswarm #414: the swarm's own sweep, no AI
+        self._doc, self._dispatch = doc, dispatch  # the workflow YAML read and the workflow start
         self.wait = False  # a refusal that only waits (CI running, Michal's approval, a hold): no judgment needed
         self.gone = False  # the card left Ready or the PR is not open: nothing to record
         self.notes = []
@@ -296,6 +300,46 @@ class ReadyMerge:
             return f"it conflicts with {self.base()} (mergeable CONFLICTING)"
         return f"GitHub does not confirm that it merges cleanly (mergeable {pr.get('mergeable')})"
 
+    def applying(self, pr, head):
+        """The Linux test workflows (stagingplace.TESTS) that apply to this PR: those whose
+        pull_request path filters do not skip every changed file (stagingplace.applies, the
+        same rule the Staging place uses; Codex on PR #416: a skipped workflow is never
+        started, so it must not be waited for). A file list that is cut, or none, applies all."""
+        from . import stagingplace
+        files = pr.get('files') or {}
+        paths = [f.get('path') or '' for f in files.get('nodes') or []]
+        if not paths or (files.get('totalCount') or 0) > len(paths):
+            return list(stagingplace.TESTS)
+        doc = self._doc or stagingplace.workflow_doc
+        return [w for w in stagingplace.TESTS if stagingplace.applies(doc(self.repo, w, head), paths)]
+
+    def dispatch(self, pr, head, workflows):
+        """Start each applicable Linux workflow that has no run on the head, once per repo,
+        PR, head and workflow (Codex on PR #416: nothing else starts it, so the PR would wait
+        in Ready forever). The run goes on the head branch (a branch of this repo only); a run on a
+        newer tip is read for that tip, never for this head. Marked only after the start went
+        through. Never raises."""
+        from . import alerts, flow
+        branch = pr.get('headRefName') or ''
+        if self.dry or not branch or (pr.get('headRepository') or {}).get('nameWithOwner') != self.repo:
+            return
+        st = alerts.state()
+        for w in workflows:
+            once = f"ready-dispatch:{self.repo}#{self.n}@{head}:{w}"
+            try:
+                with alerts.once_lock(once):
+                    if alerts.done_now(st, once):
+                        continue
+                    errs = (self._dispatch or (lambda ref, wfs, repo: flow.dispatch_tests(ref, wfs, repo=repo)))(
+                        branch, [w], self.repo)
+                    if errs:
+                        self.note(f"{w} not started on {head[:8]}: {'; '.join(errs)[:160]}")
+                        continue
+                    st.mark(once)
+                    self.note(f"started {w} on {branch} at {head[:8]}: it had no run on the head")
+            except Exception as e:
+                self.note(f"{w} not started on {head[:8]}: {type(e).__name__}: {str(e)[:120]}")
+
     def plain_problem(self, pr):
         """tangentswarm #414: the checks the plain sweep adds, on the same read, or None: the
         closing link, no unresolved review thread, and CI passed on the head (ci_problem)."""
@@ -324,18 +368,21 @@ class ReadyMerge:
             return why
         from . import flow, stagingplace
         try:
+            want = self.applying(pr, head)
             runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs)))(
-                head, self.repo, stagingplace.TESTS)
+                head, self.repo, want) if want else []
         except Exception as e:
             self.wait = True
             return f"the Linux test runs of {head[:8]} could not be read: {type(e).__name__}: {str(e)[:120]}"
         by = {r.get('name'): r for r in runs or []}
-        missing = [w for w in stagingplace.TESTS if w not in by]
-        running = [w for w in stagingplace.TESTS if w in by and by[w].get('status') != 'completed']
-        bad = [f"{w}={by[w].get('conclusion')}" for w in stagingplace.TESTS
+        missing = [w for w in want if w not in by]
+        running = [w for w in want if w in by and by[w].get('status') != 'completed']
+        bad = [f"{w}={by[w].get('conclusion')}" for w in want
                if w in by and by[w].get('status') == 'completed' and by[w].get('conclusion') not in LINUX_OK]
         if bad:
             return f"Linux tests did not pass on {head[:8]}: {', '.join(bad)} (a skipped or cancelled run is no pass)"
+        if missing:
+            self.dispatch(pr, head, missing)
         if missing or running:
             self.wait = True
             return (f"Linux tests on {head[:8]} have not passed yet: "
