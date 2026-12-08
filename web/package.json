@@ -1,0 +1,20 @@
+{
+  "name": "tangentswarm-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "build:root": "vite build --base / --outDir dist-root --emptyOutDir",
+    "build:server": "esbuild server/server.mts --bundle --platform=node --format=esm --target=node20 --packages=external --outfile=dist-server/server.mjs",
+    "start": "node dist-server/server.mjs",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "esbuild": "^0.21.5",
+    "typescript": "^5.9.2",
+    "vite": "5.4.21"
+  },
+  "description": "web/: the swarm status page (read-only Node API with WebSocket push, plain JS + Vite client)."
+}

@@ -1,0 +1,44 @@
+// Settings of the web/ server, read once at start from the tangentswarm config ([web] table)
+// through dump_config.py (see webconfig.py). Environment variables win, so a second copy can
+// run on another port for a test:
+//   SWARM_WEB_PYTHON   the python that has tangentswarm's dependencies (default: python3)
+//   STATUS_HOST, STATUS_PORT, STATUS_PARKED_DIR, STATUS_BOARDS_CACHE, SWARM_BOARD_SNAPSHOT
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server');  // also when bundled
+
+export const PYTHON = process.env.SWARM_WEB_PYTHON || process.env.STATUS_PYTHON || 'python3';
+
+export interface WebConfig {
+  host: string;
+  port: number;
+  parkedDir: string;
+  claudeProjects: string;
+  boardSnapshot: string;
+  boardsCache: string;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spawnSync = spawnSync): WebConfig {
+  const r = run(PYTHON, [path.join(HERE, 'dump_config.py')], {
+    encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'], env: { ...env },
+  });
+  let cfg: Record<string, any>;
+  try {
+    cfg = JSON.parse(String(r.stdout || ''));
+  } catch {
+    throw new Error(`dump_config.py failed (exit ${r.status}): ${String(r.stderr || '').slice(-500)}`);
+  }
+  if (!cfg.ok) throw new Error(`web config: ${cfg.error}`);
+  const port = Number(env.STATUS_PORT || cfg.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`bad port: ${env.STATUS_PORT || cfg.port}`);
+  return {
+    host: env.STATUS_HOST || cfg.host,
+    port,
+    parkedDir: env.STATUS_PARKED_DIR || cfg.parked_dir || '',
+    claudeProjects: cfg.claude_projects,
+    boardSnapshot: env.SWARM_BOARD_SNAPSHOT || cfg.board_snapshot,
+    boardsCache: env.STATUS_BOARDS_CACHE || cfg.boards_cache,
+  };
+}

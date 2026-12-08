@@ -1,0 +1,120 @@
+# web/
+
+Web pages of the swarm. Today web/ holds the swarm status page. Michal wants web/ to grow beyond it.
+`web/js/` holds the modules of the Petri-net swarm page, which the root `vite.config.mjs`
+builds. That page is separate and is not described here.
+
+Stack: TypeScript and Vite, with no framework. Where the UI needs a component, it is a plain
+web component (`customElements`), for example `src/server-clock.ts`. The Node server is TypeScript too.
+esbuild bundles it to `dist-server/server.mjs`, because Node 20 does not run `.mts` files.
+
+## Status page
+
+The status page shows the swarm's tmux windows, parked workers, account limits and the
+project boards. It is read-only: it never sends keys, moves cards or writes to GitHub.
+
+- `server/server.mts` is the Node 20 API. It listens on `127.0.0.1:8781` and serves only
+  `GET`/`HEAD` under `/status/api/`:
+  - `windows`, `limits`, `uptime`, `health`
+  - `pane?id=%NNN`
+  - `parked-screen?key=...`
+  - `transcript?...`
+  - `boards[?board=N|all]`
+- `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
+  when it changed:
+  - windows
+  - limits
+  - uptime
+  - the open pane's screen
+  - the boards, only while the Boards view is open
+  
+  If the socket drops, the page falls back to polling the HTTP endpoints and reconnects with
+  a growing delay. The protocol is described at the top of `server/ws.mts`.
+- `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
+  arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
+- `src/` is the page (`main.ts`, `server-clock.ts`, `style.css`). It fetches
+  `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
+
+### Config
+
+The settings are in the `[web]` table of the tangentswarm config
+(`~/.config/tangentswarm/config.toml` or `$TANGENTSWARM_CONFIG`). `tangentswarm/config.example.toml`
+lists every key: the parked-screen directory, the account-limit commands and so on.
+Each key is optional. Paths that the package already owns come from the package:
+
+- the board snapshot: `boardcache.PATH`
+- the GraphQL log: `gqlmeter.LOG`
+- the tmux session: `tmux_status.SESSION`
+
+These environment variables override the config. They are useful to run a test copy:
+
+| Variable | Use |
+| --- | --- |
+| `SWARM_WEB_PYTHON` | the python that has tangentswarm's dependencies (default `python3`) |
+| `STATUS_PORT`, `STATUS_HOST` | the address to listen on (default `127.0.0.1:8781`) |
+| `STATUS_PARKED_DIR`, `STATUS_BOARDS_CACHE` | the parked screens and the boards cache file |
+| `TANGENTSWARM_SRC` | the tangentswarm checkout for the Python readers |
+
+### Build
+
+```sh
+cd web
+npm ci
+npm run build        # dist/       base /status/
+npm run build:root   # dist-root/  base /  (what nginx serves at the site root)
+npm run build:server # dist-server/server.mjs  (the Node server, bundled by esbuild)
+npm run typecheck    # tsc, strict, on the new typed modules
+```
+
+After each build, the build sets directories to 755 and files to 644 whatever the umask is,
+because nginx (www-data) reads the output.
+
+### Run
+
+```sh
+cd web
+npm run build:server
+SWARM_WEB_PYTHON=~/.venvs/swarm-tmux/bin/python npm start    # node dist-server/server.mjs
+```
+
+A systemd unit for the server:
+
+```ini
+[Service]
+WorkingDirectory=/path/to/tangentswarm/web
+Environment=SWARM_WEB_PYTHON=/path/to/venv/bin/python
+ExecStart=/usr/bin/env node dist-server/server.mjs
+Restart=on-failure
+NoNewPrivileges=yes
+```
+
+A change to `server/*.mts` takes effect only after `npm run build:server` and a restart
+(`systemctl restart <unit>`).
+A change to `src/` only needs a build.
+
+### nginx
+
+nginx proxies `/status/api/` to the server with no rewrite, because the server handles the
+`/status` prefix itself. The WebSocket also needs the upgrade headers. A location that sets
+any `proxy_set_header` does not inherit the server-level ones:
+
+```nginx
+location ^~ /status/api/ {
+    proxy_pass http://127.0.0.1:8781;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $connection_upgrade;   # map $http_upgrade $connection_upgrade
+    proxy_read_timeout 1h;
+}
+```
+
+The server pings each socket every 25 s, so an idle socket stays well inside the read timeout.
+The server accepts a WebSocket only when its `Origin` host is the same as its `Host`, so nginx
+must pass `Host`.
+
+### Tests
+
+`npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
+`web/server/ws.test.mts` and `web/src/server-clock.test.mts`. `pytest tests/test_web_config.py` tests the `[web]` config reader.

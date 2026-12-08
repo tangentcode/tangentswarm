@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Read-only JSON snapshot of the swarm tmux windows, for the /status/ page.
+
+It uses the same reader as `swarm-tmux-status` (tangentswarm.tmux_status.read_windows,
+tangentswarm #49): tmux list-panes and capture-pane -p, /proc, the Claude session records
+in the Claude session records and the worktrees' git files. It never sends keys and makes no
+GitHub calls.
+
+One extra fixed read-only tmux call adds the last-activity time of each window:
+    tmux list-panes -s -t <session> -F '#{window_index}<TAB>#{window_activity}'
+
+Output: one JSON object on stdout.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
+from tangentswarm import livestate, tmux_status  # noqa: E402
+
+SESSION_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
+PARKED_DIR = os.environ.get('STATUS_PARKED_DIR') or webconfig.path('parked_dir') or ''
+PARKED_KEY_RE = re.compile(r'^[A-Za-z0-9_.-]{1,200}$')
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+PARKED_MAX = 500
+CLAUDE_CLASSES = ('working', 'idle')
+
+
+def window_activity(session):
+    """{window_index: unix seconds of the window's last activity} (fixed tmux read)."""
+    try:
+        r = subprocess.run(
+            ['tmux', 'list-panes', '-s', '-t', session, '-F', '#{window_index}\t#{window_activity}'],
+            capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for line in (r.stdout or '').splitlines():
+        idx, _, act = line.partition('\t')
+        if idx.isdigit() and act.strip().isdigit():
+            out[int(idx)] = int(act)
+    return out
+
+
+def claude_records(windows):
+    """{window index: Claude session record} for the windows whose pane tree has a Claude."""
+    try:
+        table = livestate.procs()
+        sess = livestate.sessions()
+    except Exception:
+        return {}
+    out = {}
+    for w in windows:
+        try:
+            c = next((p for p in livestate.tree(table, w.pid) if livestate.is_claude(table[p])), None)
+        except Exception:
+            c = None
+        if c and c in sess:
+            out[w.index] = sess[c]
+    return out
+
+
+def parked_sessions():
+    """The parked (shut-down) workers: one row per <key>.meta in PARKED_DIR (read-only)."""
+    if not PARKED_DIR:
+        return []
+    try:
+        names = sorted(n for n in os.listdir(PARKED_DIR) if n.endswith('.meta'))
+    except OSError:
+        return []
+    rows = []
+    for n in names[-PARKED_MAX:]:
+        key = n[:-len('.meta')]
+        if not PARKED_KEY_RE.match(key):
+            continue
+        meta = {}
+        try:
+            with open(os.path.join(PARKED_DIR, n), encoding='utf-8', errors='replace') as f:
+                for line in f.read(8192).splitlines():
+                    k, sep, v = line.partition('=')
+                    if sep:
+                        meta[k.strip()] = v.strip()
+        except OSError:
+            continue
+        worktree = meta.get('worktree', '')
+        try:
+            repo, branch = livestate.git_of(worktree) if worktree else (None, None)
+        except Exception:
+            repo, branch = None, None
+        session = meta.get('session', '')
+        parked_at = None
+        try:
+            from datetime import datetime
+            parked_at = int(datetime.fromisoformat(meta.get('parked', '')).timestamp())
+        except ValueError:
+            pass
+        rows.append({
+            'key': key,
+            'name': meta.get('window', ''),
+            'pane': meta.get('pane', ''),
+            'worktree': worktree,
+            'session': session if UUID_RE.match(session) else '',
+            'parked': meta.get('parked', ''),
+            'parked_at': parked_at,
+            'repo': repo or '',
+            'branch': branch or '',
+            'has_screen': os.path.isfile(os.path.join(PARKED_DIR, key + '.ansi')),
+        })
+    rows.sort(key=lambda r: (r['parked_at'] or 0, r['key']), reverse=True)
+    return rows
+
+
+def ms_to_s(v):
+    try:
+        return int(float(v) / 1000)
+    except (TypeError, ValueError):
+        return None
+
+
+def snapshot(session):
+    now = time.time()
+    windows = tmux_status.read_windows(session)
+    activity = window_activity(session)
+    records = claude_records(windows)
+    rows = []
+    for w in sorted(windows, key=lambda w: w.index):
+        branch = w.branch
+        if not branch and w.path:
+            try:
+                branch = tmux_status.git_of(w.path)[1]
+            except Exception:
+                branch = ''
+        rec = records.get(w.index) or {}
+        try:
+            repo = livestate.git_of(w.path)[0] if w.path else None
+        except Exception:
+            repo = None
+        rows.append({
+            'index': w.index,
+            'name': w.name,
+            'ticket': w.ticket,
+            'state': w.cls,                      # working | idle | shell | program
+            'command': w.command,
+            'branch': branch or '',
+            'worktree': w.path or '',
+            'last_activity': w.activity or '',  # last transcript/output line, from the tool
+            'last_activity_at': activity.get(w.index),   # tmux window_activity (unix s)
+            'claude_status': rec.get('status') or '',    # busy | idle | waiting (Claude's own record)
+            'claude_status_at': ms_to_s(rec.get('statusUpdatedAt')),
+            'waiting_for': rec.get('waitingFor') or '',
+            'idle_s': w.idle_s,
+            'pr': w.pr,
+            'draft': bool(w.draft),
+            'card': w.card or '',
+            'panes': w.panes,
+            'pane': w.pane or '',                # tmux pane id (%NNN) the row reports on
+            'repo': repo or '',                  # origin owner/name of the worktree
+        })
+    counts = {c: sum(1 for r in rows if r['state'] == c) for c in tmux_status.CLASSES}
+    return {
+        'ok': True,
+        'generated_at': int(now),
+        'session': session,
+        'source': 'tangentswarm.tmux_status.read_windows (swarm-tmux-status)',
+        'counts': counts,
+        'claude_windows': sum(counts.get(c, 0) for c in CLAUDE_CLASSES),
+        'windows': rows,
+        'parked': parked_sessions(),
+    }
+
+
+def main():
+    session = os.environ.get('SWARM_TMUX_SESSION', tmux_status.SESSION)
+    if not SESSION_RE.match(session):
+        print(json.dumps({'ok': False, 'error': 'bad SWARM_TMUX_SESSION'}))
+        return 2
+    try:
+        data = snapshot(session)
+    except Exception as e:  # e.g. tmux.TmuxError: no such session
+        print(json.dumps({'ok': False, 'error': f'{type(e).__name__}: {e}', 'session': session}))
+        return 1
+    json.dump(data, sys.stdout)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

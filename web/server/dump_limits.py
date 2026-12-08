@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Read-only JSON snapshot of AI-account and GitHub token limits, for the swarm status page.
+
+Every source below is a fixed read. No request input reaches this script (the Node server
+runs it with no arguments), and nothing here writes, sends keys, or makes a model call.
+
+Sources:
+  Claude Code (swarm Claudes)  GET https://api.anthropic.com/api/oauth/usage, the endpoint
+                               behind Claude Code's own /usage screen. Uses the OAuth access
+                               token from the Claude credentials file ([web] claude_credentials; read, never printed,
+                               never refreshed). Not a model call.
+  Gemini (agy)                 `agy usage` (Antigravity CLI account quota; no model call).
+  GitHub gh login              `gh api rate_limit` with the gh login of this user (costs no quota).
+  GitHub minbot app            `sudo -n -u <minbot_user> <minbot> api rate_limit` (read-only passthrough,
+                               costs no quota). The status service runs with NoNewPrivileges,
+                               so sudo is refused there; then the last GraphQL reading in the
+                               swarm gql.log for the minbot reset bucket is shown, marked stale.
+  Codex CLI                    `codex login status`.
+  Anthropic API key (Talk)     existence/readability of the key file only; the key is never read.
+  slow-track queue             tangentswarm.slowtrack (config + state file) and the local board
+                               snapshot cache (tangentswarm.boardcache.PATH). No GitHub call.
+
+Output: one JSON object on stdout. Times are epoch seconds (UTC); the page shows ET.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
+from tangentswarm import boardcache, gqlmeter  # noqa: E402
+
+# Commands and files, from the [web] table of the tangentswarm config (webconfig.py).
+# A command without a path is looked up on PATH. An unset optional source is shown as
+# "not configured" on the page.
+GH = webconfig.get("gh", "gh")
+SUDO = webconfig.get("sudo", "sudo")
+MINBOT = webconfig.get("minbot")                  # the minbot CLI; optional
+MINBOT_USER = webconfig.get("minbot_user")        # the user that may run it; optional
+AGY = webconfig.get("agy", "agy")
+CODEX = webconfig.get("codex", "codex")
+CLAUDE_CREDS = webconfig.path("claude_credentials", "~/.claude/.credentials.json")
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+TALK_KEY = webconfig.path("talk_key")             # Anthropic API key file; optional
+GH_LABEL = webconfig.get("gh_label", "gh login")
+MINBOT_LABEL = webconfig.get("minbot_label", "minbot app")
+GQL_LOG = str(gqlmeter.LOG)
+BOARD_SNAPSHOT = str(boardcache.PATH)
+
+
+def iso_epoch(s):
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        e = d.timestamp()
+        return e if e > 86400 * 365 else None  # 1970-01-01 = "no reset" from agy
+    except ValueError:
+        return None
+
+
+def run(cmd, timeout=20):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 124, "", str(e)
+
+
+def window(label, remaining=None, limit=None, unit="", reset=None, blocked=None, note=None):
+    w = {"label": label, "remaining": remaining, "limit": limit, "unit": unit, "reset_at": reset}
+    if blocked is None and remaining is not None:
+        blocked = remaining <= 0
+    w["blocked"] = blocked
+    if note:
+        w["note"] = note
+    return w
+
+
+def account(name, api, source, status="ok", windows=None, reason=None):
+    a = {"name": name, "api": api, "source": source, "status": status, "windows": windows or []}
+    if reason:
+        a["reason"] = reason
+    flags = [w.get("blocked") for w in a["windows"] if w.get("blocked") is not None]
+    a["blocked"] = any(flags) if flags else None
+    return a
+
+
+# ---------------------------------------------------------------- Claude Code
+def claude():
+    name, api = "Claude Code (swarm Claudes)", "Anthropic subscription (Claude Code OAuth)"
+    src = "GET api.anthropic.com/api/oauth/usage (Claude Code /usage; no model call)"
+    try:
+        with open(CLAUDE_CREDS) as f:
+            oauth = json.load(f).get("claudeAiOauth") or {}
+    except (OSError, ValueError) as e:
+        return account(name, api, src, "unknown", reason="cannot read Claude credentials file: %s" % e.__class__.__name__)
+    tok = oauth.get("accessToken")
+    if not tok:
+        return account(name, api, src, "unknown", reason="no Claude OAuth login in the Claude credentials file")
+    tier = oauth.get("rateLimitTier")
+    if tier:
+        api += ", tier %s" % tier
+    exp = oauth.get("expiresAt")
+    if isinstance(exp, (int, float)) and exp / 1000 < time.time():
+        return account(name, api, src, "unknown", reason="Claude OAuth access token expired (not refreshed by this page)")
+    req = urllib.request.Request(CLAUDE_USAGE_URL, headers={
+        "Authorization": "Bearer " + tok,
+        "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": "claude-code/2.1.337",
+        "Content-Type": "application/json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            body = json.load(r)
+    except urllib.error.HTTPError as e:
+        return account(name, api, src, "unknown", reason="usage endpoint returned HTTP %d" % e.code)
+    except Exception as e:  # network, JSON
+        return account(name, api, src, "unknown", reason="usage endpoint failed: %s" % e.__class__.__name__)
+    ws = []
+    for key, label in (("five_hour", "5-hour session"), ("seven_day", "weekly (all models)")):
+        b = body.get(key)
+        if isinstance(b, dict) and b.get("utilization") is not None:
+            used = float(b["utilization"])
+            ws.append(window(label, round(100 - used, 1), 100, "%", iso_epoch(b.get("resets_at")),
+                             blocked=bool(b.get("locked_reason")) or used >= 100))
+        else:
+            ws.append(window(label, None, None, "%", None, blocked=None, note="no active window reported"))
+    for l in body.get("limits") or []:
+        if l.get("kind") == "weekly_scoped" and l.get("is_active"):
+            model = ((l.get("scope") or {}).get("model") or {}).get("display_name") or "model"
+            used = float(l.get("percent") or 0)
+            ws.append(window("weekly (%s)" % model, round(100 - used, 1), 100, "%", iso_epoch(l.get("resets_at")),
+                             blocked=used >= 100))
+    return account(name, api, src, "ok", ws)
+
+
+# ---------------------------------------------------------------- Gemini (agy)
+AGY_RE = re.compile(r"^(.+?)\t(.+?)\t(\d+(?:\.\d+)?)%\t(\S+)\s*$")
+
+
+def gemini():
+    name, api, src = "Gemini (Antigravity CLI, agy)", "Google AI subscription via agy", "`agy usage` (no model call)"
+    code, out, err = run([AGY, "usage"], timeout=30)
+    ws = []
+    for line in out.splitlines():
+        m = AGY_RE.match(line)
+        if not m:
+            continue
+        group, kind, pct, reset = m.groups()
+        ws.append(window("%s: %s" % (group, kind.replace(" Limit Remaining", "").lower()),
+                         float(pct), 100, "%", iso_epoch(reset)))
+    if not ws:
+        return account(name, api, src, "unknown", reason="agy usage gave no quota lines (exit %d)" % code)
+    return account(name, api, src, "ok", ws)
+
+
+# ---------------------------------------------------------------- GitHub
+def gh_windows(data):
+    res = data.get("resources") or {}
+    ws = []
+    for key, label in (("core", "REST core"), ("graphql", "GraphQL")):
+        r = res.get(key)
+        if isinstance(r, dict):
+            ws.append(window(label, r.get("remaining"), r.get("limit"), "calls", r.get("reset")))
+    return ws
+
+
+def github_user():
+    name, api, src = "GitHub: %s" % GH_LABEL, "GitHub REST / GraphQL quota", "`gh api rate_limit` (free)"
+    code, out, err = run([GH, "api", "rate_limit"], timeout=20)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return account(name, api, src, "unknown", reason="gh api rate_limit failed (exit %d)" % code)
+    return account(name, api, src, "ok", gh_windows(data))
+
+
+def gql_log_buckets(max_bytes=3_000_000):
+    """{resetAt iso: (last line time iso, last remaining)} from the tail of the swarm gql.log."""
+    try:
+        size = os.path.getsize(GQL_LOG)
+        with open(GQL_LOG, "rb") as f:
+            f.seek(max(0, size - max_bytes))
+            text = f.read().decode("utf-8", "replace")
+    except OSError:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        p = line.split("\t")
+        if len(p) < 6 or not p[4].isdigit():
+            continue
+        out[p[5]] = (p[0], int(p[4]))
+    return out
+
+
+def github_minbot(user_acct):
+    name, api = "GitHub: %s" % MINBOT_LABEL, "GitHub REST / GraphQL quota (app installation)"
+    if not (MINBOT and MINBOT_USER):
+        return account(name, api, "[web] minbot, minbot_user", "unknown", reason="not configured")
+    src = "`sudo -n -u <minbot_user> <minbot> api rate_limit` (free)"
+    code, out, err = run([SUDO, "-n", "-u", MINBOT_USER, MINBOT, "api", "rate_limit"], timeout=20)
+    try:
+        return account(name, api, src, "ok", gh_windows(json.loads(out)))
+    except ValueError:
+        pass
+    why = "sudo refused" if ("no new privileges" in err or "password" in err) else "exit %d" % code
+    buckets = gql_log_buckets()
+    user_resets = set()
+    for w in user_acct.get("windows") or []:
+        if w["label"] == "GraphQL" and w.get("reset_at"):
+            user_resets.add(datetime.fromtimestamp(w["reset_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    now = time.time()
+    cands = []
+    for reset_iso, (at_iso, rem) in buckets.items():
+        r = iso_epoch(reset_iso)
+        if r is None or r <= now or reset_iso in user_resets:
+            continue
+        cands.append((iso_epoch(at_iso) or 0, r, rem))
+    if cands:
+        at, r, rem = max(cands)
+        w = window("GraphQL (last logged)", rem, None, "calls", r, note="points left, from swarm gql.log; limit and REST not logged")
+        a = account(name, api, "swarm gql.log (last GraphQL reading in the reset bucket that is not the gh login's)",
+                    "stale", [w], reason="live read unavailable to this service (%s: NoNewPrivileges blocks sudo)" % why)
+        a["as_of"] = at
+        return a
+    return account(name, api, src, "unknown",
+                   reason="live read unavailable to this service (%s) and no minbot reading in gql.log" % why)
+
+
+# ---------------------------------------------------------------- Codex, API keys
+def codex():
+    name, api, src = "Codex CLI (local)", "OpenAI ChatGPT login", "`codex login status`"
+    code, out, err = run([CODEX, "login", "status"], timeout=20)
+    text = (out + err).strip()
+    if re.search(r"not logged in", text, re.I):
+        return account(name, api, src, "unknown", reason="Codex CLI is not logged in on this host; no local quota source")
+    return account(name, api, src, "unknown", reason="Codex CLI has no local quota readout")
+
+
+def anthropic_api_key():
+    name, api, src = "Anthropic API key (Talk)", "Anthropic API (pay-as-you-go key)", "key file presence only"
+    if not TALK_KEY:
+        return account(name, api, "[web] talk_key", "unknown", reason="not configured")
+    if not os.path.exists(TALK_KEY):
+        return account(name, api, src, "unknown", reason="key file not found")
+    if not os.access(TALK_KEY, os.R_OK):
+        return account(name, api, src, "unknown",
+                       reason="key file is not readable by the user of this service; "
+                              "Anthropic usage reports also need an admin key")
+    return account(name, api, src, "unknown", reason="no free usage/limit endpoint for a regular Anthropic API key")
+
+
+# ---------------------------------------------------------------- slow-track queue
+SLOW_RE = re.compile(r"^\s*slow[- _]?track\s*$", re.I)
+
+
+def slow_track():
+    q = {"label": "slow-track", "items": []}
+    try:
+        from tangentswarm import slowtrack
+        on, why = slowtrack.status()
+        nxt = slowtrack.next_reset()
+        reset_text, hours = slowtrack.settings()
+        q.update({
+            "pickup_on": bool(on),
+            "pickup_why": why,
+            "reset_rule": reset_text,
+            "window_hours": hours,
+            "reset_at": nxt.timestamp(),
+            "window_opens_at": nxt.timestamp() - hours * 3600,
+        })
+    except Exception as e:
+        q["error"] = "slowtrack unavailable: %s" % e.__class__.__name__
+    try:
+        with open(BOARD_SNAPSHOT) as f:
+            snap = json.load(f)
+        q["snapshot_at"] = snap.get("at")
+        total = len(snap.get("issues") or []) + len(snap.get("prs") or [])
+        if total < 10:  # the real board has 100+ items; a tiny snapshot is a reset/test fixture, not the board
+            q["snapshot_error"] = "board snapshot has only %d items (looks reset); slow-track list unknown" % total
+            q["count"] = None
+            return q
+        for kind in ("issues", "prs"):
+            for x in snap.get(kind) or []:
+                c = x.get("content") or {}
+                names = [l.get("name") for l in ((c.get("labels") or {}).get("nodes") or [])]
+                if c.get("state") == "OPEN" and any(SLOW_RE.match(str(n or "")) for n in names):
+                    q["items"].append({
+                        "kind": kind[:-1],
+                        "repo": (c.get("repository") or {}).get("nameWithOwner"),
+                        "number": c.get("number"),
+                        "title": c.get("title"),
+                        "column": (x.get("fieldValueByName") or {}).get("name"),
+                    })
+    except (OSError, ValueError) as e:
+        q["snapshot_error"] = "board snapshot unreadable: %s" % e.__class__.__name__
+    q["count"] = len(q["items"])
+    return q
+
+
+def main():
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_claude = ex.submit(claude)
+        f_gemini = ex.submit(gemini)
+        f_codex = ex.submit(codex)
+        g = github_user()
+        m = github_minbot(g)
+        accts = [f_claude.result(), f_gemini.result(), g, m, f_codex.result(), anthropic_api_key()]
+    print(json.dumps({
+        "ok": True,
+        "generated_at": time.time(),
+        "accounts": accts,
+        "waiting": [slow_track()],
+    }))
+
+
+if __name__ == "__main__":
+    main()
