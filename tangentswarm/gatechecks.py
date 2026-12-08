@@ -508,7 +508,8 @@ HUMAN = 'tangentstorm'
 def later_requests(pr):
     """Condition 8 (as hr-gate evaluate): [(kind, time)] of each tangentstorm comment, review
     with a body, review comment or review-thread comment newer than the head's commit date,
-    except "@codex review" and a MinBot pass. [] when none, or when the read has no commit
+    except "@codex review", a MinBot pass and a Ready sweep note (readysweep.is_note,
+    tangentswarm #441). [] when none, or when the read has no commit
     date (then hr-gate's own row decides). tangentswarm #136 (Codex on PR #138): Ready does
     not prove it, so the fast Ready -> Staging move checks it from the fresh PR read."""
     from datetime import datetime
@@ -523,8 +524,9 @@ def later_requests(pr):
         return ((node or {}).get('author') or {}).get('login') == HUMAN
 
     def codex_only(body):
+        from .readysweep import is_note  # tangentswarm #441: the Ready sweep's own note
         b = (body or '').strip()
-        return b.lower() == '@codex review' or b.startswith('### MinBot pass on ')
+        return b.lower() == '@codex review' or b.startswith('### MinBot pass on ') or is_note(b)
     commits = (pr.get('commits') or {}).get('nodes') or []
     head = ts(((commits[-1] if commits else {}).get('commit') or {}).get('committedDate') or '')
     if head is None:
@@ -549,3 +551,21 @@ def later_requests(pr):
         for rc in (t.get('comments') or {}).get('nodes') or []:
             check('review comment', rc)
     return sorted(out, key=lambda x: x[1], reverse=True)
+
+
+ROW8 = '8 '
+
+
+def row8(rows, pr):
+    """hr-gate's rows with row 8 corrected (tangentswarm #441). The live hr-gate counts every
+    tangentstorm comment after the head, so a Ready sweep note posted as tangentstorm (before
+    the sweep posted as minbot) failed row 8 as if Michal asked for a change (platform #733).
+    A failed row 8 passes when later_requests, which skips the swarm's own notes, finds no
+    request on the same PR read. A read with no head commit date, or a real request, keeps
+    hr-gate's row. A row that passes is never changed."""
+    out = []
+    for name, ok, why in rows:
+        if name.startswith(ROW8) and not ok and later_requests(pr) == []:
+            ok, why = True, f"no later {HUMAN} request after the head (swarm notes skipped; hr-gate: {why})"
+        out.append((name, ok, why))
+    return out

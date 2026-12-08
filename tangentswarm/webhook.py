@@ -305,8 +305,9 @@ SENDBACK_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
 
 def ours(body):
     """A comment the swarm itself posted (as tangentstorm through gh): never relayed back."""
+    from .readysweep import is_note  # tangentswarm #441: the Ready sweep's card note
     b = body or ''
-    return b.strip().lower() == '@codex review' or any(m in b for m in OUR_MARKS)
+    return b.strip().lower() == '@codex review' or any(m in b for m in OUR_MARKS) or is_note(b)
 
 
 def worker_status(body):

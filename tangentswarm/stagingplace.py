@@ -47,7 +47,7 @@ import re
 import time
 from pathlib import Path
 
-from . import board, boards, proc
+from . import board, boards, gatechecks, proc
 
 LABEL = board.HUMAN_REVIEW_LABEL
 TESTS = tuple(os.environ.get('SWARM_STAGING_TESTS', 'rs.yml mna.yml').split())
@@ -583,6 +583,7 @@ class Place:
             return board.AUTO_REVIEW
         with self.g['ScratchRepo']() as scratch:
             rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](refresh=True), scratch=scratch)
+        rows = gatechecks.row8(rows, full)  # tangentswarm #441: a swarm note is no request
         verdict, why = gate_verdict(rows)
         held, status_job = self.f.status_hold(n, full, head) if verdict != 'fail' else (None, None)
         if held:  # tangentswarm #130 (Codex on PR #235): a body that says where the PR stands holds
