@@ -43,8 +43,9 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
      the card moves to Needs Input, the question goes on the issue, and nothing else runs
      (platform #541, 2026-11-15). It is never marked ready.
   6. Codex already clean on the head: `swarm-advance --minbot N` (the MinBot check: CI
-     green, mergeable, not a draft; a pass moves the card to Ready; a busy lock queues it
-     for swarm-promoted). Else post "@codex review" once per head through
+     green, mergeable, not a draft; on the platform board a pass keeps the card in Auto
+     Review, where it waits for its Staging turn; on a board without staging it moves the
+     card to Ready or Human Review; a busy lock queues it for swarm-promoted). Else post "@codex review" once per head through
      codexrounds.ask(), the one guarded poster (tangentswarm #63).
 Each run writes one line to LOG, for example:
   #514 head 7f3a1c2 pushed. Marked the pull request ready, posted "@codex review", and moved

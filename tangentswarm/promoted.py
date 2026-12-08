@@ -787,7 +787,7 @@ class Promoter:
             self.queue_cascade(why)
         if main_moved:
             say(f"main is at {main[:8]} (was {(self.last_main or 'unknown')[:8]}): Staging merge recheck")
-        return main, main_moved, gatelock.queued()
+        return main, main_moved, gatelock.queued(now=time.time())  # tangentswarm #411: due only
 
     def once(self, retry=False):
         """One check. Returns 'idle', 'busy' or 'promoted'. A retry after busy goes straight
@@ -795,7 +795,7 @@ class Promoter:
         Staging place moves the cards (tangentswarm #211, #381): this daemon only queues the
         cascade, drains queued gate requests and rechecks against a new main."""
         main = main_moved = None
-        waiting = gatelock.queued()
+        waiting = gatelock.queued(now=time.time())
         if not retry:
             cols = read_columns(self.g['gql'])  # tangentswarm #116: the event-fed cache
             main, main_moved, waiting = self.side_work(cols)

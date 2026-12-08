@@ -80,7 +80,7 @@ def test_the_daemon_moves_no_card(monkeypatch, tmp_path, moves, auto, staging, r
                            for p in cols[ST] + cols[RD]))
     monkeypatch.setattr(P, 'read_columns', lambda gql, **k: cols)
     monkeypatch.setattr(P.gatelock, 'gate_lock', lambda name: _Lock())
-    monkeypatch.setattr(P.gatelock, 'queued', lambda: [])
+    monkeypatch.setattr(P.gatelock, 'queued', lambda **k: [])
     p = P.Promoter(g={'gql': None, 'LOG': str(log), 'move': lambda item, col: moves.append((item, col))})
     rechecked = []
     monkeypatch.setattr(p, 'side_work', lambda c: ('m' * 40, True, []))  # main moved: the lock is taken
