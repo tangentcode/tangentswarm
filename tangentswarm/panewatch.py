@@ -30,7 +30,13 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             case goes once to swarmbot (the board's bot) with an incident ticket
   dialog    press Enter (trust the worktree)
   menu, frozen   swarmbot diagnoses (a wake with the capture), and an incident ticket
+
+Incident tickets (tangentswarm #180): the findings of one pass go into ONE combined incident
+at the end of the pass (file_findings). A finding that was filed is never filed again; a
+failed incident keeps its findings and is tried again after INCIDENT_RETRY.
 """
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -53,6 +59,8 @@ PANE_FMT = '\t'.join(['#{pane_id}', '#{window_index}', '#{window_name}', '#{pane
 TRUST_RE = re.compile(r'Do you trust the files in this folder|trust this folder', re.I)
 HANDOFF_WAIT = int(os.environ.get('SWARM_HANDOFF_WAIT', '900'))  # s a missed handoff is retried before swarmbot gets it
 REPORT_QUIET = int(os.environ.get('SWARM_REPORT_QUIET', '600'))  # s an agent's own report holds the watcher off
+INCIDENT_RETRY = int(os.environ.get('SWARM_PANE_INCIDENT_RETRY', '300'))  # s before a failed combined incident is tried again
+INCIDENT_BODY_MAX = 60000  # GitHub takes at most 65536 characters in an issue body
 NUDGE = ("Coordinator: #{n}: you stopped with {bits} in your worktree. Commit and push your work. "
          "If you need a decision from Michal, call the needs_input tool of the tangentswarm MCP server "
          "instead of asking here.")
@@ -249,6 +257,7 @@ class PaneWatch:
         self.shell_root = shell_root
         self.report = REPORT if report is None else report
         self.latest = {}  # pane id -> the latest capture (reportable at any moment)
+        self.found = []  # the incident findings of this pass (tangentswarm #180: one incident per pass)
 
     # the default effects
     @staticmethod
@@ -317,7 +326,75 @@ class PaneWatch:
                     done.append(line)
         self.latest = seen
         self.save_report(now)
+        if not self.dry:
+            try:
+                line = self.file_findings(now)
+            except Exception as e:  # the pass and its report stand; the queue is tried again next pass
+                line = f"pane watcher incident failed: {type(e).__name__}: {str(e)[:200]}"
+            if line:
+                done.append(line)
         return done
+
+    # -- incidents: one combined ticket per pass, each finding once (tangentswarm #180) -------
+
+    def finding(self, key, title, what, fix=None):
+        """Keep one incident finding of this pass. file_findings files every finding of the
+        pass as one incident at its end; a finding filed before is never filed again."""
+        self.found.append({'key': key, 'title': title, 'what': what, 'fix': fix})
+
+    def filed(self, key):
+        """True when the finding key is in an incident that was filed (persisted; the state
+        file is read again, as another watcher process may have filed it)."""
+        from . import alerts
+        return alerts.done_now(self.st, 'watch-incident:' + key)
+
+    def file_findings(self, now):
+        """File the new findings of this pass, and any queued from passes before, as ONE
+        incident (tangentswarm #180: methodology #148-#152 were five incidents of one pass).
+        A finding is recorded as filed only after its incident was filed; a failed incident
+        keeps its findings and its incident key, so the next try reuses the issue it may have
+        opened (tangentswarm #333), and new findings wait for the try after it. The queue
+        read, the filing and the write run under one lock. Returns a line on a failure, else
+        None."""
+        found, self.found = self.found, []
+        with queue_locked() as d:
+            queued, tried = d['queued'], d.get('tried')
+            have = {f['key'] for f in queued} | {f['key'] for f in (tried or {}).get('findings', [])}
+            for f in found:
+                if f['key'] not in have and not self.filed(f['key']):
+                    queued.append(dict(f, at=now))
+                    have.add(f['key'])
+            if tried:
+                if now < tried.get('next', 0):
+                    save_queue(d)
+                    return None
+                batch, ikey = [f for f in tried['findings'] if not self.filed(f['key'])], tried['ikey']
+                if not batch:  # another watcher process filed them all meanwhile
+                    d['tried'] = None
+                    save_queue(d)
+                    return None
+            else:
+                batch = [f for f in queued if not self.filed(f['key'])]  # another process filed the rest
+                queued[:] = []
+                if not batch:
+                    save_queue(d)
+                    return None
+                ikey = 'panewatch:' + hashlib.sha1('|'.join(f"{f['key']}@{f['at']}" for f in batch)
+                                                   .encode()).hexdigest()[:16]
+            title, what, fix = combined(batch)
+            try:
+                got = self.incident(ikey, title, what, fix=fix)
+            except Exception as e:
+                got = f"failed: {type(e).__name__}: {str(e)[:160]}"
+            if got == 'dup' or str(got).startswith('http'):
+                for f in batch:
+                    self.st.mark('watch-incident:' + f['key'])
+                d['tried'] = None
+                save_queue(d)
+                return None
+            d['tried'] = {'ikey': ikey, 'findings': batch, 'next': now + INCIDENT_RETRY}
+            save_queue(d)
+        return f"pane watcher incident not filed ({got}); retry: {len(batch)} finding(s)"
 
     def seen(self, key):
         """True when the action of key already succeeded (persisted)."""
@@ -368,7 +445,7 @@ class PaneWatch:
                 return None
             note = self.route(n, detail, p['window'])
             self.mark(key)
-            self.incident(f"ask:{n}:{screen_hash(detail)}", f"#{n}: a worker asked in its pane",
+            self.finding(f"ask:{n}:{screen_hash(detail)}", f"#{n}: a worker asked in its pane",
                           f"The worker Claude of #{n} ({where}) asked in its pane instead of calling needs_input: "
                           f"{detail[:600]}", fix=f"The pane watcher routed it: {note}")
             return f"{tag}{where}: asked in the pane (a bug): {note}"
@@ -419,7 +496,7 @@ class PaneWatch:
         if res.get('done'):
             self.tries.pop(key, None)
             self.mark(key)
-            self.incident(f"missed-handoff:{n}@{head[:12]}", f"#{n}: the Stop hook missed a finished worker",
+            self.finding(f"missed-handoff:{n}@{head[:12]}", f"#{n}: the Stop hook missed a finished worker",
                           f"The worker of #{n} ({where}) was idle with a clean, pushed head {head[:8]} and the card "
                           f"still {detail}.", fix=f"The pane watcher ran the handoff itself: {log}")
             return f"{tag}{where}: finished but {detail}: ran the handoff (the Stop hook missed it): {log}"
@@ -438,9 +515,9 @@ class PaneWatch:
         key = f"stuck:{n}:{p['id']}:{(p['wt'] or {}).get('head')}"
         why = f"#{n or '?'} ({where}): {what}"
         self.wake(why, key, pr=n, detail={'pane': p['id'], 'window': p['window'], 'path': p.get('path')})
-        self.incident(key, f"#{n or '?'}: a stopped worker the pane watcher could not hand off",
-                      f"{why}.", fix=f"{tried[0].upper() + tried[1:]}; swarmbot was woken to diagnose and fix it "
-                      "(tokens spent on the fix).")
+        self.finding(key, f"#{n or '?'}: a stopped worker the pane watcher could not hand off",
+                     f"{why}.", fix=f"{tried[0].upper() + tried[1:]}; swarmbot was woken to diagnose and fix it "
+                     "(tokens spent on the fix).")
 
     def exit(self, p, tag, where, why):
         if not self.shell_root(p.get('pane_pid')):
@@ -460,7 +537,7 @@ class PaneWatch:
         self.wake(why, key, pr=n, detail={'pane': p['id'], 'window': p['window'], 'path': p.get('path'),
                                           'capture': capture_tail})
         self.mark('watch-diagnose:' + key)
-        self.incident(key, f"{kind} in {p['window']}", f"{why}.\n\nPane capture:\n```\n{capture_tail[-3000:]}\n```")
+        self.finding(key, f"{kind} in {p['window']}", f"{why}.\n\nPane capture:\n```\n{capture_tail[-3000:]}\n```")
         return f"{why}: woke swarmbot to diagnose"
 
     @staticmethod
@@ -480,6 +557,56 @@ class PaneWatch:
             os.replace(tmp, self.report)
         except OSError:
             pass
+
+
+def queue_path():
+    from . import alerts
+    return Path(alerts.STATE).with_name('panewatch-incidents.json')  # read at call time: tests move STATE
+
+
+@contextlib.contextmanager
+def queue_locked():
+    """The pane watcher's incident queue, read under its lock and held until the block ends:
+    {queued: [finding], tried: {ikey, findings, next} or None}."""
+    path = queue_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                d = json.loads(path.read_text())
+            except (OSError, ValueError):
+                d = {}
+            if not isinstance(d, dict):
+                d = {}
+            d['queued'] = list(d.get('queued') or [])
+            d['path'] = str(path)
+            yield d
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def save_queue(d):
+    """Write the queue atomically. Call it inside queue_locked."""
+    path = Path(d['path'])
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}')
+    tmp.write_text(json.dumps({k: v for k, v in d.items() if k != 'path'}, indent=1, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def combined(fs):
+    """(title, what, fix) of the one incident for the findings fs. One finding keeps its own
+    title and text; several are listed in one body, each with what the watcher did."""
+    if len(fs) == 1:
+        return fs[0]['title'], fs[0]['what'], fs[0].get('fix')
+    each = max(500, INCIDENT_BODY_MAX // len(fs) - 200)
+    rows = '\n\n'.join(f"### {i}. {f['title']}\n{f['what'][:each]}\n\n"
+                        f"What the pane watcher did: {f.get('fix') or 'Pending.'}\n\nFinding key `{f['key']}`."
+                        for i, f in enumerate(fs, 1))
+    what = (f"The pane watcher (tangentswarm #40) found {len(fs)} new finding(s) in one pass "
+            f"(tangentswarm #180: one combined incident per pass):\n\n{rows}")
+    title = f"pane watcher: {len(fs)} findings: {fs[0]['title']} (+{len(fs) - 1} more)"[:120]
+    return title, what[:INCIDENT_BODY_MAX], 'Each finding above says what the pane watcher did.'
 
 
 def read_report(path=None):
