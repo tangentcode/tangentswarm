@@ -1794,8 +1794,8 @@ and writes the rows to `~/.local/state/tangentswarm/usage.json`. Each row is `{p
 used, limit, unit, resets_at, fetched_at, source, error}`. The sources: Claude from the OAuth
 usage endpoint that Claude Code reads (token from `~/.claude/.credentials.json`), Codex from
 the ChatGPT usage endpoint that the Codex CLI reads (`~/.codex/auth.json`), Muse from `muse
-usage --json`. Gemini has no source and shows `error: "no source"`. The module docstring
-records each source. Credential files must be mode 0600, and no token is logged.
+usage --json`, and Gemini from `agy usage --json` (the Antigravity CLI's account quota command,
+"Gemini Models" group; tangentswarm #377). The module docstring records each source. Credential files must be mode 0600, and no token is logged.
 
 A refresh is a no-op while the cache is younger than `$SWARM_USAGE_MIN_AGE_MIN` minutes
 (default 3). `deploy/swarm-usage.timer` runs one every 15 minutes. `GET /api/usage` serves
