@@ -122,7 +122,35 @@ describe('<usage-strip>', () => {
     expect(el.querySelector('.udetail')).toBeNull()
     el.querySelector('button.ubar[data-i="2"]').click()
     expect(el.querySelector('.udetail').textContent).toContain('server_sent_no_usage')
-    el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}))
+    el.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))
+    expect(el.querySelector('.udetail')).toBeNull()
+    el.remove()
+  })
+
+  it('keeps the focus on the bar across a click, a live update and Escape (Codex on #438)', () => {
+    const el = document.createElement('usage-strip') as any
+    document.body.append(el)
+    el.update(answer(100, 70))
+    const focused = () => (document.activeElement as HTMLElement | null)?.dataset?.name
+    el.querySelector('button.ubar[data-i="1"]').focus()
+    el.querySelector('button.ubar[data-i="1"]').click()             // open: the buttons are new
+    expect(el.openAccount).toBe('GitHub: gh login')
+    expect(focused()).toBe('GitHub: gh login')
+    el.update(answer(200, 50))                                       // a live push redraws
+    expect(focused()).toBe('GitHub: gh login')
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}))
+    expect(el.querySelector('.udetail')).toBeNull()
+    expect(focused()).toBe('GitHub: gh login')
+    el.remove()
+  })
+
+  it('closes the detail on Escape when the focus is elsewhere on the page', () => {
+    const el = document.createElement('usage-strip') as any
+    document.body.append(el)
+    el.update(answer(100, 70))
+    el.querySelector('button.ubar[data-i="0"]').click()
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}))
     expect(el.querySelector('.udetail')).toBeNull()
     el.remove()
   })

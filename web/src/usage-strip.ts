@@ -4,7 +4,7 @@
 // GitHub has two lines in one bar (REST core and GraphQL), the smaller one in front.
 // An account with no number is an empty outline marked "unknown".
 // A click on a bar opens its detail (plan, windows, reset times, source) under the strip;
-// a second click, or Escape, closes it.
+// a second click, or Escape anywhere on the page, closes it.
 import { barOf, type Bar, type LimitAccount } from './usage-bars.ts';
 
 export interface LimitsAnswer {
@@ -29,11 +29,11 @@ function width(p: number): string {
   return `${(Math.round(p * 10) / 10).toFixed(1)}%`;
 }
 
-export function barHtml(b: Bar, i: number, open: boolean): string {
+export function barHtml(b: Bar, i: number, open: boolean, name = ''): string {
   const fills = b.lines.map((l) => `<span class="ufill u-${esc(l.shade)}" style="width:${width(l.pct)}"></span>`).join('');
   const tip = b.unknown ? `${b.label}: unknown` : `${b.label}: ${b.lines.map((l) => `${l.label} ${l.used}% used`).join(', ')}`;
   const cls = ['ubar', b.unknown ? 'unknown' : '', b.blocked ? 'blocked' : '', open ? 'open' : ''].filter(Boolean).join(' ');
-  return `<button type="button" class="${cls}" data-i="${i}" title="${esc(tip)}" aria-expanded="${open}">`
+  return `<button type="button" class="${cls}" data-i="${i}" data-name="${esc(name)}" title="${esc(tip)}" aria-expanded="${open}">`
     + `<span class="ulabel">${esc(b.label)}</span><span class="utrack">${fills}</span>`
     + `<span class="upct">${esc(b.text)}</span></button>`;
 }
@@ -59,13 +59,13 @@ export class UsageStrip extends HTMLElement {
 
   connectedCallback(): void {
     this.addEventListener('click', this.onClick);
-    this.addEventListener('keydown', this.onKey);
+    document.addEventListener('keydown', this.onKey);
     if (!this.innerHTML) this.innerHTML = '<div class="ubars"><span class="muted small">limits loading…</span></div>';
   }
 
   disconnectedCallback(): void {
     this.removeEventListener('click', this.onClick);
-    this.removeEventListener('keydown', this.onKey);
+    document.removeEventListener('keydown', this.onKey);
   }
 
   // Keep the newest answer only: an HTTP answer can arrive after a newer push.
@@ -84,11 +84,20 @@ export class UsageStrip extends HTMLElement {
     return this.openName;
   }
 
+  // A redraw replaces the buttons, so the focused bar is found again by its account name and
+  // gets the focus back (a click, a key, Escape and a live update all redraw).
   draw(): void {
-    const bars = this.accounts.map((a, i) => barHtml(barOf(a), i, a.name === this.openName)).join('');
+    const had = this.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
+    const focusName = had && had.dataset.name !== undefined ? had.dataset.name : null;
+    const bars = this.accounts.map((a, i) => barHtml(barOf(a), i, a.name === this.openName, a.name)).join('');
     const open = this.accounts.find((a) => a.name === this.openName);
     if (!open) this.openName = null;
     this.innerHTML = `<div class="ubars">${bars}</div>${open ? `<div class="udetail">${detailHtml(open)}</div>` : ''}`;
+    if (focusName !== null) {
+      const i = this.accounts.findIndex((a) => a.name === focusName);
+      const b = i >= 0 ? (this.querySelector(`button.ubar[data-i="${i}"]`) as HTMLElement | null) : null;
+      if (b) b.focus();
+    }
   }
 
   private onClick = (e: Event): void => {
