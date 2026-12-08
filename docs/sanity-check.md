@@ -99,6 +99,12 @@ Add a rule to `sanity.check`, its row here, and a test.
    `~/.local/state/swarm-flow/sanity.json` is keyed per finding (rule, board, and item).
    A later pass reports only the findings that are new. When a finding goes away, it is
    removed. If it comes back later, it is new again and is reported again.
+5. A finding that was already told or filed is not removed at once when it goes away
+   (tangentswarm #399). A short or failed board read can drop every finding for one pass.
+   The record stays `SANITY_FORGET` seconds (default 21600, 6 h), marked `gone`. If the
+   finding comes back in that time, it keeps its first-seen time and its ticket, and it is
+   not reported again. After that time it is removed ("resolved"). A finding that was not
+   reported yet (still in its grace) is removed at once, as before.
 
 If the read of a board fails (a GitHub limit), the other checks still run. The stored
 findings of that board stay as they are (they are not resolved and filed again), and the

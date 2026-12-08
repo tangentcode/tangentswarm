@@ -371,14 +371,120 @@ def test_a_capped_ticket_is_tried_again_and_a_dup_counts_as_filed():
 
 
 def test_a_finding_that_comes_back_is_a_new_incident():
+    """A finding that is gone longer than FORGET (tangentswarm #399) is resolved; if it comes
+    back after that, it is new again."""
     s = Sink()
     s.run([F1], T0)
     s.run([F1], T0 + 600)
     s.run([], T0 + 700)
-    s.run([F1], T0 + 5000)
-    s.run([F1], T0 + 5600)
+    lines, _ = s.run([], T0 + 700 + sanity.FORGET)
+    assert lines == [f"resolved: {F1['text']}"]
+    back = T0 + 700 + sanity.FORGET + 100
+    s.run([F1], back)
+    s.run([F1], back + 600)
     assert len(s.incidents) == 2 and len(s.alerts) == 2
     assert s.incidents[0][0] != s.incidents[1][0]  # a new key: alerts.incident does not drop it as a dup
+
+
+def test_a_short_read_does_not_file_the_same_findings_again(monkeypatch):
+    """tangentswarm #399 (methodology #286 and #288): one pass sees none of the filed findings
+    (a short board read), the next pass sees them all again. They keep their first-seen time
+    and their ticket, and no second incident is filed."""
+    monkeypatch.setattr(sanity, 'FORGET', 10 * (sanity.RETRY + 1200))  # longer than every gap here
+    s = Sink()
+    s.run([F1, F2], T0)
+    s.run([F1, F2], T0 + 600)
+    assert len(s.incidents) == 1 and len(s.alerts) == 1
+    lines, _ = s.run([], T0 + 1000)  # the short read
+    assert not any(x.startswith('resolved') for x in lines) and len(lines) == 2
+    assert all(x.startswith(f'gone (kept {sanity.FORGET} s') for x in lines)
+    lines, _ = s.run([], T0 + 1030)  # still gone: said once only
+    assert lines == []
+    for t in (T0 + 1060, T0 + 1060 + 600, T0 + 1060 + 1200):
+        s.run([F1, F2], t)
+    assert len(s.incidents) == 1 and len(s.alerts) == 1
+    st = json.loads(sanity.state_path().read_text())['open']
+    for f in (F1, F2):
+        assert st[f['key']]['first'] == T0 and st[f['key']]['filed'].endswith('/issues/1')
+        assert 'gone' not in st[f['key']]  # it is back
+
+
+def test_two_watchdogs_across_a_restart_file_one_incident(monkeypatch):
+    """tangentswarm #399: the check the issue asks for. A watchdog files the findings, its
+    last pass sees none of them, it stops; a new watchdog (a restart or a deploy) sees the
+    same findings again. One incident in all."""
+    from boardfake import gql
+    found = [[F1, F2]]
+    monkeypatch.setattr(sanity, 'gather', lambda g, snap, now, failed=None, **kw: found[0])
+    monkeypatch.setattr(sanity, 'GRACE', 600)
+    monkeypatch.setattr(sanity, 'FORGET', 3600)
+    filed = []
+
+    def watchdog():
+        return WD.Watchdog(g={'gql': gql([])}, panes=type('P', (), {'latest': {}})(), out=lambda line: None,
+                           alert=lambda text, key, pr=None, st=None: True,
+                           incident=lambda key, title, what, **kw: filed.append(key) or f'https://x/{len(filed)}')
+    snap = {'prs': [], 'issues': []}
+    w = watchdog()
+    w.sanity_pass(snap, T0, 'startup')
+    w.sanity_pass(snap, T0 + 600, 'recheck')
+    found[0] = []
+    w.sanity_pass(snap, T0 + 700, 'board change')
+    found[0] = [F1, F2]
+    w = watchdog()  # the restart
+    for t in (T0 + 760, T0 + 760 + 600, T0 + 760 + 1200):
+        w.sanity_pass(snap, t, 'run')
+    assert len(filed) == 1
+
+
+def test_a_gone_finding_is_resolved_after_forget(monkeypatch):
+    """tangentswarm #399: the keep time is SANITY_FORGET (read from the knob, not a fixed number)."""
+    monkeypatch.setattr(sanity, 'FORGET', 1234)
+    s = Sink()
+    s.run([F1], T0)
+    s.run([F1], T0 + 600)
+    assert s.run([], T0 + 700)[0] == [f"gone (kept 1234 s in case it comes back): {F1['text']}"]
+    assert s.run([], T0 + 700 + 1233)[0] == []
+    assert s.run([], T0 + 700 + 1234)[0] == [f"resolved: {F1['text']}"]
+    assert json.loads(sanity.state_path().read_text())['open'] == {}
+
+
+def test_a_gone_finding_keeps_its_gone_time_on_a_late_pass(monkeypatch):
+    """tangentswarm #399, out of order: a pass with an older time than the stored gone time (two
+    processes) keeps the record and does not move its gone time."""
+    monkeypatch.setattr(sanity, 'FORGET', 10 * (sanity.RETRY + 1200))  # longer than every gap here
+    s = Sink()
+    s.run([F1], T0)
+    s.run([F1], T0 + 600)
+    s.run([], T0 + 900)
+    s.run([], T0 + 800)
+    st = json.loads(sanity.state_path().read_text())['open']
+    assert st[F1['key']]['gone'] == T0 + 900
+    s.run([F1], T0 + 950)
+    assert len(s.incidents) == 1
+
+
+def test_a_gone_ticket_retry_keeps_its_key(monkeypatch):
+    """tangentswarm #399 with #333: a ticket that was tried and not filed keeps its key while its
+    finding is gone, so the retry still reuses the issue it may have opened."""
+    monkeypatch.setattr(sanity, 'FORGET', 10 * (sanity.RETRY + 1200))  # longer than every gap here
+    s = Sink(results=['capped'])
+    s.run([F1], T0)
+    s.run([F1], T0 + 600)
+    s.run([], T0 + 700)
+    s.run([F1], T0 + 800 + sanity.RETRY)
+    assert len(s.incidents) == 2 and s.incidents[0][0] == s.incidents[1][0]
+    assert len(s.alerts) == 1
+
+
+def test_a_gone_finding_is_not_written_in_a_dry_run(monkeypatch):
+    monkeypatch.setattr(sanity, 'FORGET', 10 * (sanity.RETRY + 1200))  # longer than every gap here
+    s = Sink()
+    s.run([F1], T0)
+    s.run([F1], T0 + 600)
+    before = sanity.state_path().read_text()
+    lines, _ = s.run([], T0 + 700, apply=False)
+    assert lines[0].startswith('gone') and sanity.state_path().read_text() == before
 
 
 def test_a_dry_run_says_what_it_would_do_and_writes_nothing():
@@ -523,7 +629,9 @@ def test_a_failed_board_read_still_runs_the_other_checks_and_keeps_its_findings(
     assert not any(x.startswith('resolved') for x in lines) and due == T0 + 700 + sanity.RETRY
     s.run([F1, F6], T0 + 1300)  # the read works again: the same finding, not a new incident
     assert len(s.incidents) == 1 and len(s.alerts) == 1
-    s.run([F1], T0 + 1400)
+    s.run([F1], T0 + 1400)  # tangentswarm #399: F6 was filed, so it is kept as gone for FORGET s
+    assert json.loads(sanity.state_path().read_text())['open'][F6['key']]['gone'] == T0 + 1400
+    s.run([F1], T0 + 1400 + sanity.FORGET)
     assert F6['key'] not in json.loads(sanity.state_path().read_text())['open']
 
 
