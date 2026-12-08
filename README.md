@@ -309,6 +309,7 @@ tangentswarm/
   rule_deps.py     `uses:` closure of prompt guides (scialect rule-deps)
   swarm_state.py   swarm-status deltas         (scialect swarm.mts)
   methlab.py       Meth Lab: fake GitHub, delivery replay, live sandbox guard
+  testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
 
@@ -1448,6 +1449,26 @@ board, a Codex outage (one alert per outage) and Staging PRs that do not move on
 worker worktrees and wakes swarmbot with the process and the pane capture. Every hour it
 sweeps issue cards with no PR back to Backlog and moves Done PRs whose head is not on main
 out of Done. Each failure opens an incident ticket on Project 6 (methodology #81).
+
+### test-slot: the test and browser slot (tangentswarm #405)
+
+Workers run targeted tests and every headless, browser or screenshot command through
+`test-slot COMMAND ...` (`bin/test-slot`, `tangentswarm.testslot`; it lived only in
+`~/bin/test-slot` until #405). A human installs it from the live checkout with
+`ln -sf "$PWD/bin/test-slot" ~/bin/test-slot`. `TEST_SLOTS` (default 1) jobs run at a time,
+each in its own systemd scope with a memory cap (`TEST_SLOT_MEMMAX`, default 2G).
+
+- When the command exits, the whole job is killed: `systemctl --user stop` of its scope, then
+  every process with its `TEST_SLOT_LEASE` tag in the environment (this catches dev servers
+  that daemonized). Then the slot is released.
+- A lease has a hard max runtime, `TEST_SLOT_MAX_SECONDS` (default 1800). At the max the job is
+  killed, the slot is released, and test-slot tells the worker on stderr and exits 124.
+- Each lease is recorded in `~/.cache/test-slot/slot-N.lease` (pid, scope, tmux pane, start,
+  max). Once a minute the watchdog releases a lease that is past its max and whose owner pane
+  is gone, wakes swarmbot and files one incident. A lease file whose slot no process holds is
+  removed. When tmux cannot be read, no lease with a pane is released.
+- The sanity rule `test-slot` reports a lease held past its max, or held by a job whose owner
+  pane is gone.
 
 Agents report their own state with `report_status` (below); the pane capture is the
 fallback, and a PR whose agent reported in the last 10 minutes is left to that report.

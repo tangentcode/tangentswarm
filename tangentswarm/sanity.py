@@ -39,6 +39,9 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
                          idle, and nothing reaches it
   unit-source            a swarm user unit (or its process) that does not import tangentswarm
                          from flow-live (methodology #84; tangentswarm.unitcheck)
+  test-slot              a test-slot lease held longer than its max (TEST_SLOT_MAX_SECONDS), or
+                         held by a job whose owner tmux pane is gone (tangentswarm #405;
+                         tangentswarm.testslot.findings)
 
 Deferred (#82) is a valid column on Project 4: a holding column for tickets from older
 workflow versions. A card in Deferred is never a finding. A PR in Deferred still counts as
@@ -126,9 +129,12 @@ RULES = {
                  "its /exit menu 'Background work is running'.",
     'unit-source': 'Every swarm service imports tangentswarm from the flow-live checkout '
                    '(methodology #84; swarm-unit-check).',
+    'test-slot': 'A test-slot job ends when its command ends, and no lease outlives its max or its '
+                 'worker (tangentswarm #405).',
 }
 UNITS = 'units'  # the failed/unread key of the unit read (the boards use their project number)
 MENUS = 'exit-menu'  # the failed/unread key of the tmux read of the /exit menus (#366)
+SLOTS = 'test-slot'  # the failed/unread key of the test-slot lease read (#405)
 
 
 def finding(rule, text, repo=None, n=None, scope=None, board_no=None):
@@ -348,6 +354,15 @@ def menu_findings(menus):
                            m.get('repo') or None, scope=f"{m['pane']}:{m['window']}:{m.get('cwd') or ''}",
                            board_no=MENUS))
     return out
+
+
+def slot_findings(rows, now):
+    """test-slot findings (tangentswarm #405) from testslot.findings rows: one per lease."""
+    from . import testslot
+    return [finding('test-slot', f"{testslot.describe(lease, now)}: {' '.join(why)}; the watchdog releases "
+                                 "it when it is past its max and its owner pane is gone",
+                    scope=f"slot-{lease['slot']}:{lease.get('unit')}", board_no=SLOTS)
+            for lease, why in rows or ()]
 
 
 def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False):
@@ -707,14 +722,17 @@ def unit_findings(results):
             for r in results if not r['ok']]
 
 
-def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False, menus=None):
+def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False, menus=None,
+           testslots=None):
     """Every card (Project 4 from the snapshot, the other boards read now), the live Claudes,
     and the holds; then the findings. A board whose read fails is skipped, and its number and
     error go in failed ({board: error}), so the other checks still run (Codex on PR #79).
     units: unitcheck.check results; None reads them now (a failed read goes in failed[UNITS]).
     record: save the PRs seen in Needs Input now (#286); False in a dry run.
     menus: exitmenu.on_menu_panes rows (#366); None reads tmux now (a failed read goes in
-    failed[MENUS])."""
+    failed[MENUS]).
+    testslots: testslot.findings rows (#405); None reads the leases now (a failed read, or a
+    failed tmux read of their owner panes, goes in failed[SLOTS])."""
     from . import boardcache, slots, watchdog
     cards = cards_from_snap(snap)
     for b in board.BOARDS[1:]:
@@ -764,7 +782,16 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
                 raise
             failed[MENUS] = f"{type(e).__name__}: {str(e)[:200]}"
             menus = []
-    return found + unit_findings(units) + menu_findings(menus)
+    if testslots is None:  # tangentswarm #405: a lease past its max, or of a gone worker
+        from . import testslot
+        try:
+            testslots = testslot.findings(now)
+        except Exception as e:
+            if failed is None:
+                raise
+            failed[SLOTS] = f"{type(e).__name__}: {str(e)[:200]}"
+            testslots = []
+    return found + unit_findings(units) + menu_findings(menus) + slot_findings(testslots, now)
 
 
 def main(argv=None):
