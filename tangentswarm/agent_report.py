@@ -85,6 +85,8 @@ def check(state, pr, window, message=None, question=None):
         raise ReportError('needs-input needs the question: pass question="..."')
     if s == 'needs-input' and questioncard.pointer_only(question or message):
         raise ReportError(f'the question only points elsewhere: {questioncard.HOW}')
+    if s == 'needs-input' and questioncard.asks_nothing(question or message):  # tangentswarm #442
+        raise ReportError(questioncard.NO_QUESTION)
     if s == 'blocked' and not message:
         raise ReportError('blocked needs the reason: pass message="..."')
     return dict(state=s, pr=n, window=w, message=message, question=question or (message if s == 'needs-input' else ''))

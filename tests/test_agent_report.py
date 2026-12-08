@@ -603,3 +603,13 @@ def test_every_brief_forbids_watchers_and_runtime_after_the_report():
     assert rule in p6launch.brief_text('tangentcode/tangentswarm', 7, 'Fix', 'b', 12, '/w')
     assert rule in launches.brief_line('/b.md')
     assert rule.isascii()
+
+
+def test_a_report_with_no_question_is_refused():
+    """tangentswarm #442: a status report or a handoff note sent as needs-input never parks a PR."""
+    for kw in ({'question': 'Merged main as 12bc8fb6, staged it onto work as 348b0f19. 114 tests pass.'},
+               {'message': 'Done. Handed off; Codex is clean.'}):
+        with pytest.raises(R.ReportError, match='asks nothing'):
+            R.check('needs-input', 12, 'w', **kw)
+    R.check('working', 12, 'w', message='114 tests pass')  # a status report is fine as a status
+    assert R.check('needs-input', 12, 'w', question='Port 80 or 8080. I pick 8080. Please confirm.')['pr'] == 12

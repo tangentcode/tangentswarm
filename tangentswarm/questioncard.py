@@ -13,6 +13,9 @@ questions on it ... it should not be a needs input without a lot of clarificatio
   summarize()     a PR body that is only "Fixes #N" and the swarm brief gets a short plain
                   summary at the top.
   pointer_only()  a question that only says "see the issue" (refused by agent_report.check).
+  asks_nothing()  a status report or handoff note with no question in it (tangentswarm #442:
+                  refused by agent_report.check and the needs_input tool; the owner bot gets
+                  an exception instead of a silent park in Needs Input).
 """
 import re
 
@@ -28,6 +31,28 @@ SENTENCE_RE = re.compile(r'(?<=[.!?;:])\s+')
 CLOSES_RE = re.compile(r'(?im)^\s*(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s+(?:[\w.-]+/[\w.-]+)?#\d+\s*\.?\s*$')
 HOW = ('Ask a question that stands on its own: what this PR is for, the choice in plain English, '
        'the options with what each one changes, and your pick. Never only "see the issue".')
+
+
+# The words of a question that has no "?": an ask in the imperative, a named decision, or the
+# worker's pick between options (HOW: "the options ... and your pick").
+ASK_RE = re.compile(
+    r"\b(?:should\s+(?:i|we|it|this)|which\s+(?:one|option|way|of)|whether|do\s+you\s+want|would\s+you|"
+    r"(?:can|could|may)\s+(?:i|we|you)|please\s+(?:decide|confirm|choose|pick|approve|advise|tell\s+me|answer)|"
+    r"let\s+me\s+know|(?:need|needs|want|waiting\s+(?:for|on))\s+(?:a\s+|your\s+|michal.s\s+)?"
+    r"(?:decision|answer|choice|approval|go-ahead|ok)|your\s+call|(?:decide|choose)\s+(?:between|which|whether)|"
+    r"options?\s*(?:\(?[a-c1-3]\)|:)|i\s+(?:pick|recommend|prefer|suggest|lean)|my\s+(?:pick|choice|recommendation))",
+    re.I)
+NO_QUESTION = ('needs_input is for a question only Michal can answer, and this text asks nothing (it reads '
+               'as a status report or a handoff note). When your work is done, report it with handoff '
+               '(done) instead. When you do need a decision, ask it: the choice, the options and your pick.')
+
+
+def asks_nothing(q):
+    """True when q is text with no question in it: no "?" and no ask words (ASK_RE), such as
+    "Merged main as 12bc8fb6, staged it onto work as 348b0f19; 114 tests pass." (platform
+    #811, tangentswarm #442). Empty text is not this case (it has its own refusal)."""
+    text = ' '.join((q or '').split())
+    return bool(text) and '?' not in text and not ASK_RE.search(text)
 
 
 def pointer_only(q):
