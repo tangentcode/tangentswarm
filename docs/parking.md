@@ -71,3 +71,24 @@ repo for the branch, then the base of a -vN copy branch. It never asks a fixed r
 `swarm-park --idle` parks each Claude in the agents session that is idle for 15 minutes or
 more (the same conditions as `~/bin/swarm-park-idle`, plus CPU near zero). The unit files are
 `deploy/swarm-park-idle.service` and `.timer`. Exclusions: `~/.config/swarm-park-idle/exclude`.
+
+## Claude's /exit menu (tangentswarm #366)
+
+A worker that gets /exit while it holds a background task stops on Claude's menu
+"Background work is running" (1. Exit and stop tasks, 2. Move to background and exit,
+3. Stay). Nothing reaches it there, so the swarm handles it (`tangentswarm/exitmenu.py`):
+
+- `swarm-tmux-status` and the Agents screen show such a Claude as BLOCKED, not idle. The
+  sanity check reports it as `exit-menu`.
+- The park step (`swarm-park`, the board-event park and the close after a report) answers
+  the menu with "Exit and stop tasks" only when every process that the Claude still runs
+  (MCP servers left out) is a watcher: a shell, `sleep`, `gh`, `timeout`, `tail` and the
+  like (`exitmenu.WATCHERS`). It reads the menu and the processes again right before the
+  key. It records the session first, the same as a park, so `swarm-resume` brings the
+  worker back when work comes. A test, a build or a server is real work: then the menu is
+  not answered.
+- The backup pass answers a menu that stayed `SWARM_EXIT_MENU_WAIT` seconds (default 120).
+  When a Claude is on the menu for `SWARM_EXIT_MENU_ALERT` seconds or more (default 300)
+  and the pass did not close it, the board owner gets one alert for that spell through the
+  stall channel (`stall.send`, kind `exit-menu`). A failed alert is tried again on the next
+  pass.

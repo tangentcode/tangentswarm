@@ -3,12 +3,15 @@ Read from tmux, /proc and the Claude session files; never from reservations or h
 
 One row per pane of the agents tmux session:
 
-  window  claude pid  state (active / idle / no claude)  screen age  tests and other processes
+  window  claude pid  state (active / blocked / idle / no claude)  screen age  tests and other processes
   memory and CPU of the pane's process tree  branch  PR and card
 
 - A Claude is running when a 'claude' process is in the pane's process tree (/proc).
 - Active or idle: the Claude session status (busy / idle), and the 1-minute pane capture
   (#40): a pane whose screen changed in the last CAPTURE_EVERY s is active.
+- Blocked: the last capture shows the Claude on a screen that needs attention, such as its
+  /exit menu 'Background work is running' (tangentswarm #366; agents.blocking_screen). Such
+  a Claude is never shown as idle.
 - CPU is the share of one CPU between two samples (a PaneWatch keeps the last sample).
 - The PR and card come from the board snapshot file (boardcache.PATH); it is never fetched here.
 
@@ -178,7 +181,7 @@ class PaneWatch:
 
     def __init__(self, every=CAPTURE_EVERY, capture=capture):
         self.every, self.capture = every, capture
-        self.screens = {}  # pane: {hash, changed, captured}
+        self.screens = {}  # pane: {hash, changed, captured, blocked}
         self.ticks, self.at = {}, None
 
     def screen(self, pane, now):
@@ -194,7 +197,12 @@ class PaneWatch:
                     if h != s['hash']:
                         s['hash'], s['changed'] = h, now
                     s['captured'] = now
+                s['blocked'] = blocked_kind(text)
         return None if s is None or s['changed'] is None else now - s['changed']
+
+    def blocked(self, pane):
+        """The kind of blocking screen of the pane's last capture ('exit_menu', ...), or None."""
+        return (self.screens.get(pane) or {}).get('blocked')
 
     def cpu(self, table, now):
         """{pid: percent of one CPU} since the last call, or None (unknown, never 0%) on the
@@ -210,11 +218,21 @@ class PaneWatch:
 
 # -- the rows -----------------------------------------------------------------------------------
 
-def state_of(claude, sess, screen_age, every=CAPTURE_EVERY):
-    """'active', 'idle' or 'no claude': not idle in its session record, or its screen changed
-    in the last capture interval."""
+def blocked_kind(text):
+    """The kind of blocking screen a Claude shows in text ('exit_menu', 'login', ...), or None."""
+    from . import agents
+    b = agents.blocking_screen(text or '', 'claude')
+    return b['kind'] if b else None
+
+
+def state_of(claude, sess, screen_age, every=CAPTURE_EVERY, blocked=None):
+    """'active', 'blocked', 'idle' or 'no claude': blocked when its screen is a blocking
+    screen (tangentswarm #366: the /exit menu is not idle); active when it is not idle in its
+    session record, or its screen changed in the last capture interval."""
     if claude is None:
         return 'no claude'
+    if blocked:
+        return 'blocked'
     if (sess or {}).get('status') not in (None, '', 'idle'):  # busy, or running a shell command
         return 'active'
     if screen_age is not None and screen_age <= every * 1.5:
@@ -222,10 +240,11 @@ def state_of(claude, sess, screen_age, every=CAPTURE_EVERY):
     return 'idle'
 
 
-def agent_rows(panes, table, sess, cards, cpu=None, screen=None, now=None, branch=None, repo=None):
-    """[row] for each pane: {pane, index, window, cwd, branch, claude, status, state, idle_s,
+def agent_rows(panes, table, sess, cards, cpu=None, screen=None, now=None, branch=None, repo=None, blocked=None):
+    """[row] for each pane: {pane, index, window, cwd, branch, claude, status, state, blocked, idle_s,
     screen_s, tests, other, mem, cpu, pr, card}. tests and other: [(pid, command)]. cpu is
-    None (unknown) when cpu is None: no earlier sample."""
+    None (unknown) when cpu is None: no earlier sample. blocked(pane): the kind of blocking
+    screen of its last capture, or None."""
     now = time.time() if now is None else now
     branch, repo = branch or branch_of, repo or repo_of
     rows = []
@@ -235,6 +254,7 @@ def agent_rows(panes, table, sess, cards, cpu=None, screen=None, now=None, branc
         claude = next((pid for pid in pids if work[pid] == 'claude'), None)
         s = sess.get(claude) if claude else None
         age = screen(p['pane'], now) if screen else None
+        screen_kind = blocked(p['pane']) if blocked and claude else None
         idle_s = None
         if s and s.get('status') == 'idle' and s.get('statusUpdatedAt'):
             idle_s = max(0, int(now - float(s['statusUpdatedAt']) / 1000))
@@ -244,7 +264,7 @@ def agent_rows(panes, table, sess, cards, cpu=None, screen=None, now=None, branc
         rows.append(dict(
             pane=p['pane'], index=p['index'], window=p['window'], cwd=cwd, branch=br, claude=claude,
             status=(s or {}).get('status') or ('' if claude is None else '?'),
-            state=state_of(claude, s, age), idle_s=idle_s, screen_s=None if age is None else int(age),
+            state=state_of(claude, s, age, blocked=screen_kind), blocked=screen_kind, idle_s=idle_s, screen_s=None if age is None else int(age),
             tests=[(pid, table[pid]['cmd'][:120]) for pid in pids if work[pid] == 'test'],
             other=[(pid, table[pid]['cmd'][:120]) for pid in pids if work[pid] == 'other'],
             mem=sum(table[pid]['rss'] for pid in pids), cpu=None if cpu is None else round(sum(cpu.get(pid, 0.0) for pid in pids), 1),
@@ -296,7 +316,8 @@ def collect(watch=None, now=None, panes=None, table=None, sess=None, cards=None,
     h = host() if hst is None else hst
     free, why = capacity(h)
     rows = agent_rows(tmux_panes() if panes is None else panes, table, sessions() if sess is None else sess,
-                      board_cards() if cards is None else cards, cpu, watch.screen if watch else None, now)
+                      board_cards() if cards is None else cards, cpu, watch.screen if watch else None, now,
+                      blocked=watch.blocked if watch else None)
     return dict(at=now, host=h, capacity=dict(free=free, why=why), agents=rows)
 
 

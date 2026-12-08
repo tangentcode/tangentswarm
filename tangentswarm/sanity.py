@@ -33,6 +33,9 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
                          (not when an issue rule above already reports its issue card)
   duplicate-claudes      two or more live Claudes in one git worktree
+  exit-menu              a Claude in the agents tmux session that sits on its /exit menu
+                         'Background work is running' (tangentswarm #366): it is blocked, not
+                         idle, and nothing reaches it
   unit-source            a swarm user unit (or its process) that does not import tangentswarm
                          from flow-live (methodology #84; tangentswarm.unitcheck)
 
@@ -110,10 +113,13 @@ RULES = {
     'active-pr-count': 'An Active issue has exactly one open linked pull request in a flow column.',
     'flow-pr-active-count': 'A pull request in a flow column belongs to exactly one Active issue.',
     'duplicate-claudes': 'One Claude per worktree.',
+    'exit-menu': 'Nothing of a worker runs after its report (tangentswarm #307), so no Claude stays on '
+                 "its /exit menu 'Background work is running'.",
     'unit-source': 'Every swarm service imports tangentswarm from the flow-live checkout '
                    '(methodology #84; swarm-unit-check).',
 }
 UNITS = 'units'  # the failed/unread key of the unit read (the boards use their project number)
+MENUS = 'exit-menu'  # the failed/unread key of the tmux read of the /exit menus (#366)
 
 
 def finding(rule, text, repo=None, n=None, scope=None, board_no=None):
@@ -320,6 +326,20 @@ def needs_input_seen(cards, now, record=False, path=None, grace=None):
 
 
 # -- the rules --------------------------------------------------------------------------------
+
+def menu_findings(menus):
+    """exit-menu findings (tangentswarm #366) from exitmenu.on_menu_panes rows."""
+    out = []
+    for m in menus or ():
+        where = ' '.join(x for x in (m.get('repo') or '', m.get('branch') or m.get('cwd') or '') if x)
+        out.append(finding('exit-menu', f"the Claude in tmux pane {m['pane']} (window {m['window']}"
+                                        f"{', ' + where if where else ''}) sits on its /exit menu "
+                                        "'Background work is running': it is blocked, not idle; the park "
+                                        "step answers it when only watchers run, else answer it by hand",
+                           m.get('repo') or None, scope=f"{m['pane']}:{m['window']}:{m.get('cwd') or ''}",
+                           board_no=MENUS))
+    return out
+
 
 def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False):
     """[finding] for the cards and the live Claudes. hold_issues: {(repo, n)} of issues with
@@ -651,12 +671,14 @@ def unit_findings(results):
             for r in results if not r['ok']]
 
 
-def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False):
+def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False, menus=None):
     """Every card (Project 4 from the snapshot, the other boards read now), the live Claudes,
     and the holds; then the findings. A board whose read fails is skipped, and its number and
     error go in failed ({board: error}), so the other checks still run (Codex on PR #79).
     units: unitcheck.check results; None reads them now (a failed read goes in failed[UNITS]).
-    record: save the PRs seen in Needs Input now (#286); False in a dry run."""
+    record: save the PRs seen in Needs Input now (#286); False in a dry run.
+    menus: exitmenu.on_menu_panes rows (#366); None reads tmux now (a failed read goes in
+    failed[MENUS])."""
     from . import boardcache, slots, watchdog
     cards = cards_from_snap(snap)
     for b in board.BOARDS[1:]:
@@ -694,7 +716,16 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     left_ni = needs_input_seen(cards, now, record=record)
     found = check(cards, live_claudes() + parked_claudes() if claudes is None else claudes, hold_issues, hold_prs,
                   parked, left_ni, start_held())
-    return found + unit_findings(units)
+    if menus is None:  # tangentswarm #366: a Claude on its /exit menu is blocked, not idle
+        from . import exitmenu
+        try:
+            menus = exitmenu.on_menu_panes()
+        except Exception as e:
+            if failed is None:
+                raise
+            failed[MENUS] = f"{type(e).__name__}: {str(e)[:200]}"
+            menus = []
+    return found + unit_findings(units) + menu_findings(menus)
 
 
 def main(argv=None):
