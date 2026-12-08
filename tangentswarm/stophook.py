@@ -32,9 +32,11 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
      relays them). Findings from an older head, with a new push Codex has not reviewed: the
      handoff goes on, so Codex reviews the fix (MethBot 2026-11-15: #518, #524, #525 sat
      61-75 min as idle drafts). A head that does not merge cleanly onto origin/main: not
-     marked ready; the hook itself sends the worker a merge-main relay, once per head, and
-     opens an incident when no worker takes it (tangentswarm #148: swarm-tick, which used
-     to send that relay, is gone).
+     marked ready; the hook itself sends the worker a merge-main relay, once per head
+     (tangentswarm #148: swarm-tick, which used to send that relay, is gone). When no
+     worker takes it (tangentswarm #403): a worker launched seconds ago gets it once more
+     after a short wait (registry lag); else a parked Claude is resumed with it; else a
+     worker start is queued with it as the brief. Only when all fail is an incident opened.
   4b. A dev server or other background process still runs in the worktree: no handoff; the
      worker is asked to stop it (workerprocs), and its next Stop runs the handoff.
   5. Mark the PR ready (if it is a draft); move the card In Progress -> Auto Review.
@@ -566,13 +568,98 @@ def merge_main_text(n, branch, head):
             f"{branch}. Then report done again; the handoff runs on the new head.")
 
 
-def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident=None):
+LAG_WINDOW = 120  # s (tangentswarm #403): a worker launched this recently may not be in the registry yet
+LAG_WAIT = 20     # s: the wait before the one retry of the relay to such a worker
+
+
+def _try_tell(tell, n, text):
+    """(sent, why not) of one relay attempt."""
+    try:
+        return bool(tell(n, text)), 'no running worker took it'
+    except Exception as e:
+        return False, f"{type(e).__name__}: {str(e)[:160]}"
+
+
+def recent_launch(n, branch, now=None, claudes=None, in_flight=None, unstarted=None):
+    """tangentswarm #403 (platform #786): why the worker of PR n counts as launched less than
+    LAG_WINDOW s ago, or None. Such a worker may not be in the registry yet, so a relay
+    refused for it is registry lag, not a PR with no worker. Signs: a start or launch of n in
+    the spool now, an unstarted record of n made in the window, or a live Claude in the
+    worktree of the PR's branch that started in the window."""
+    from . import slots, spool
+    now = time.time() if now is None else now
+    n = int(n)
+    reqs = (in_flight or (lambda: spool.in_flight(('start', 'launch'))))()
+    if any(str(r.get('pr') or '') == str(n) for r in reqs):
+        return f"a worker start of #{n} runs now"
+    rec = (slots.load()['unstarted'] if unstarted is None else unstarted).get(str(n)) or {}
+    if rec.get('at') and now - float(rec['at']) < LAG_WINDOW:
+        return f"a worker of #{n} was launched {int(now - float(rec['at']))} s ago"
+    if branch:
+        for c in (slots.running() if claudes is None else claudes):
+            mine = c.get('branch') == branch or folder_slug(c.get('cwd')) == branch_slug(branch)
+            started = float(c.get('started') or 0)
+            if mine and started and now - started < LAG_WINDOW:
+                return f"a Claude started {int(now - started)} s ago in {c.get('cwd')}"
+    return None
+
+
+def resume_worker(n, text):
+    """(ok, note): tangentswarm #403 item 1: resume PR n's parked Claude (claude --resume
+    SESSION) with text as its first message (slots.revive). A revive held for a rework slot
+    is queued, and the cascade runs it when a slot frees: the relay waits for that Claude."""
+    from . import slots
+    lines = []
+    try:
+        rc = slots.revive(n, text, out=lines.append, queue=True)
+    except Exception as e:
+        return False, f"{type(e).__name__}: {str(e)[:160]}"
+    said = lines[-1] if lines else f'rc={rc}'
+    if rc == 0:
+        return True, f"resumed its worker with the relay ({said})"
+    if rc == 3:
+        return True, f"its worker resumes with the relay when a rework slot frees ({said})"
+    return False, said
+
+
+def start_worker(n, branch, head, text):
+    """(ok, note): tangentswarm #403 item 2: queue a normal worker start (swarm-start-scoped,
+    by the cascade's start retry) with the merge-main relay as its brief. ok only when the
+    queued start carries this relay (slots.start_later, start_carries): a start queued with
+    another brief would leave the relay unsent (tangentswarm #153). ok is None while a spool
+    start of n is in flight (Codex on PR #415): its record is not replaced, the head is not
+    marked, no incident is opened, and the next Stop (its new Claude's) tries again."""
+    from . import flow, slots
+    if not branch:
+        return False, 'the PR head branch is unknown, so no worker start can be queued'
+    if slots.start_in_flight(n):  # Codex on PR #415: it has its brief; it is not replaced
+        return None, (f"a worker start of #{n} runs now with its own brief; its Claude's Stop "
+                      "sends the relay")
+    path = flow.RELAY_DIR / f"relay-{n}-merge-main.md"
+    try:
+        path.write_text(text + '\n')
+        slots.one_conflict_relay(n, path)  # tangentswarm #151: never both conflict relays
+        if not slots.start_later(n, branch, path):
+            return False, 'a worker start of the PR is queued already with another brief'
+    except Exception as e:
+        return False, f"{type(e).__name__}: {str(e)[:160]}"
+    return True, f"queued a worker start with the relay {path.name} as its brief ({head[:8]})"
+
+
+def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident=None, sleep=time.sleep,
+                     resume=None, start=None, lag=None):
     """tangentswarm #148: a handoff refused for a main conflict sends the worker the
-    merge-main relay itself (swarm-tick, which used to, is gone). Once per head. When no
-    worker takes the relay (tell returns False or raises), an incident is opened, so the PR
-    never sits idle with no one told. Returns (done, a short phrase for the log line). done
-    is False when neither the relay nor the incident went through (a failed or capped
-    incident; Codex on PR #255): nothing is marked, so the next run tries again."""
+    merge-main relay itself (swarm-tick, which used to, is gone). Once per head.
+    tangentswarm #403: when no worker takes the relay (tell returns False or raises):
+      3. the worker was launched less than LAG_WINDOW s ago (recent_launch: the registry
+         lags): wait LAG_WAIT s and send the relay once more;
+      1. else, or when that fails too: resume the PR's parked Claude with the relay
+         (resume_worker);
+      2. else: queue a normal worker start with the relay as its brief (start_worker).
+    Only when all fail is an incident opened, so the PR never sits idle with no one told.
+    Returns (done, a short phrase for the log line). done is False when neither the relay
+    nor the incident went through (a failed or capped incident; Codex on PR #255): nothing
+    is marked, so the next run tries again."""
     from . import tick
     if dry:
         return True, 'would send the worker a merge-main relay'
@@ -581,18 +668,41 @@ def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident
     if state.done(key):
         return True, 'the worker already has a merge-main relay for this head'
     tell = tell or tell_worker
-    try:
-        sent, why = bool(tell(n, merge_main_text(n, branch, head))), 'no running worker took it'
-    except Exception as e:
-        sent, why = False, f"{type(e).__name__}: {str(e)[:160]}"
+    text = merge_main_text(n, branch, head)
+    sent, why = _try_tell(tell, n, text)
     if sent:
         state.mark(key)
         return True, 'sent the worker a merge-main relay'
+    tried = [why]
+    try:
+        launched = (lag or recent_launch)(n, branch)
+    except Exception as e:
+        launched, _ = None, tried.append(f"the launch check failed: {type(e).__name__}: {str(e)[:120]}")
+    if launched:
+        sleep(LAG_WAIT)
+        sent, again = _try_tell(tell, n, text)
+        if sent:
+            state.mark(key)
+            return True, f"sent the worker a merge-main relay after {LAG_WAIT} s ({launched}; the registry lagged)"
+        tried.append(f"after {LAG_WAIT} s ({launched}): {again}")
+    for step in (lambda: (resume or resume_worker)(n, text), lambda: (start or start_worker)(n, branch, head, text)):
+        try:
+            ok, note = step()
+        except Exception as e:
+            ok, note = False, f"{type(e).__name__}: {str(e)[:160]}"
+        if ok:
+            state.mark(key)
+            return True, f"no running worker took the merge-main relay ({why}): {note}"
+        if ok is None:  # Codex on PR #415: a worker start runs now: nothing marked, no incident
+            return False, f"no running worker took the merge-main relay ({why}): {note}; the next run tries again"
+        tried.append(note)
+    why = '; '.join(str(t) for t in tried)
     try:
         res = (incident or open_incident)(
             key, f"#{n}: no worker took the merge-main relay",
             f"The handoff of #{n} ({branch} {head[:8]}) was refused: the head does not merge cleanly onto "
-            f"origin/main. The Stop hook tried to send its worker a merge-main relay, but {why}.",
+            f"origin/main. The Stop hook tried to send its worker a merge-main relay, to resume its parked "
+            f"session with it and to queue a worker start with it, but each failed: {why}.",
             fix='Pending: give the worker of the PR a merge-main relay by hand, or start a worker.')
     except Exception as e:
         res = f"failed: {type(e).__name__}: {str(e)[:160]}"
@@ -618,7 +728,8 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
         return say(f"#{n} head {head[:7]} pushed; Codex findings are open on this head ({detail}): "
                    "left to mn-workflow", out)
     if not merges():
-        ok, what = relay_merge_main(n, branch or key.rsplit('@', 1)[0], head, tell=tell, dry=dry, incident=incident)
+        ok, what = relay_merge_main(n, branch or key.rsplit('@', 1)[0], head, tell=tell, dry=dry, incident=incident,
+                                    sleep=sleep)
         if ok:  # Codex on PR #255: an unsent relay with no incident stays open to the next Stop
             mark_seen(key)
         return say(f"#{n} head {head[:7]} pushed, but it does not merge cleanly onto origin/main: "
