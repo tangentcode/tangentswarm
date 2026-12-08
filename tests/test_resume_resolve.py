@@ -11,9 +11,9 @@ import pytest
 
 from tangentswarm import resume_resolve as rr
 
-CODES = {'platform': 'mn', 'tangentswarm': 'swarm', 'methodology': 'meth'}
+CODES = {'platform': 'mn', 'tangentswarm': 'swarm', 'methodology': 'meth', 'minbot': 'mb'}
 ORIGINS = {'platform': 'tangentcode/platform', 'tangentswarm': 'tangentcode/tangentswarm',
-           'methodology': 'tangentcode/methodology'}
+           'methodology': 'tangentcode/methodology', 'minbot': 'tangentcode/minbot'}
 NAME_RE = re.compile(r'^([a-z][a-z0-9]*)-(\d+)-(.+)$')
 
 
@@ -138,6 +138,25 @@ def test_missing_worker_is_refused_without_a_platform_path(tmp_path):
     assert 'platform.' not in str(e.value)
     with pytest.raises(Refused, match=rr.NOT_FOUND):
         rr.resolve(host, '999', make_sp(tmp_path))
+
+
+# --- tangentswarm #364: every board repo, not only platform ---
+
+def test_methodology_and_minbot_workers_resume_by_repo_key(tmp_path):
+    # The same PR number in four repos: each <repo>#<N> key finds its own repo's worktree,
+    # and the bare number is refused, never guessed.
+    wts = {'platform': [('p', 'p')], 'tangentswarm': [('t', 't')],
+           'methodology': [('meth-fix', 'meth-fix')], 'minbot': [('mb-fix', 'mb-fix')]}
+    prs = {('tangentcode/platform', '12'): 'p', ('tangentcode/tangentswarm', '12'): 't',
+           ('tangentcode/methodology', '12'): 'meth-fix', ('tangentcode/minbot', '12'): 'mb-fix'}
+    host, sp = FakeHost(tmp_path, wts, prs=prs), make_sp(tmp_path)
+    assert rr.resolve(host, 'methodology#12', sp)[:3] == (
+        'meth-12-meth-fix', str(tmp_path / 'methodology.meth-fix'), 'meth-fix')
+    assert rr.resolve(host, 'minbot#12', sp)[:3] == ('mb-12-mb-fix', str(tmp_path / 'minbot.mb-fix'), 'mb-fix')
+    assert rr.resolve(host, 'tangentcode/minbot#12', sp)[1] == str(tmp_path / 'minbot.mb-fix')
+    with pytest.raises(Refused) as e:
+        rr.resolve(host, '12', sp)
+    assert rr.NOT_FOUND not in str(e.value)
 
 
 # --- class 4: PR numbers and slugs are not unique across repos ---

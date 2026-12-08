@@ -1370,15 +1370,148 @@ def main(argv=None):
     return report()
 
 
+# -- tangentswarm #364: swarm-revive for every board repo ------------------------------------
+
+def revive_target(arg, repos=None):
+    """(repo, n) of a swarm-revive target. '480' or '#480' is a platform PR (REPO). '<repo>#<N>'
+    or '<owner>/<repo>#<N>' names a board repo (board.all_repos): methodology#12, minbot#7.
+    Raises ValueError for any other text, a repo that is on no board, or a name that two
+    board repos share under two owners (then the owner must be given)."""
+    from .resume_resolve import split_repo_key
+    want, num = split_repo_key(str(arg or '').strip().lstrip('#'))
+    if not num:
+        raise ValueError(f"{arg}: give a PR number, <repo>#<N> or <owner>/<repo>#<N>")
+    if want is None:
+        return REPO, int(num)
+    repos = board.all_repos() if repos is None else tuple(repos)
+    if '/' in want:
+        hits = [r for r in repos if r.lower() == want.lower()]
+    else:
+        hits = [r for r in repos if board._name(r) == want.lower()]
+    if not hits:
+        raise ValueError(f"{arg}: {want} is not a board repo ({', '.join(repos)})")
+    if len(hits) > 1:
+        raise ValueError(f"{arg}: {want} names more than one board repo ({', '.join(hits)}); "
+                         "give <owner>/<repo>#<N>")
+    return hits[0], int(num)
+
+
+def gh_pr_branch(repo, n):
+    """The head branch of PR repo#n through REST (ghretry: a rate limit is never "no PR")."""
+    from . import ghretry
+
+    def sh(argv):
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            raise RuntimeError((r.stderr or r.stdout or f'rc={r.returncode}').strip())
+        return r.stdout
+    return ghretry.pr_branch(sh, repo, n)
+
+
+def closed_record(repo, n, branch, path=None):
+    """The slots.json parked record of Project 6 PR repo#n, or None. agent_report.close records
+    a worker it closes after its report there (keyed by the bare number), not in the parking
+    log, so tell_p6 did not find it (tangentswarm #364). Platform #n has the same key: only a
+    record whose worktree is a worktree of repo, on the PR's branch or in the folder named
+    after it (tangentswarm #168: a -vN copy), counts."""
+    from .stophook import branch_slug
+    rec = load(path)['parked'].get(str(n))
+    if not rec or not rec.get('session') or not rec.get('pane'):
+        return None
+    wt = rec.get('worktree') or ''
+    if project6_repo(wt) != repo:
+        return None
+    folder = Path(wt).name.split('.', 1)[1] if '.' in Path(wt).name else ''
+    if rec.get('branch') != branch and folder != branch_slug(branch):
+        return None
+    return rec
+
+
+def revive_p6(repo, n, text, dry=False, out=print, path=None, branch_of=None, claudes=None, tell=None,
+              wake=None, find_parked=None):
+    """swarm-revive for Project 6 PR repo#n (tangentswarm #364): send one line to its live
+    Claude, or resume its parked session first (tell_p6: no rework slot; the Project 6 worker
+    cap holds a resume). A worker that agent_report closed after its report is only in
+    slots.json: that record goes into the parking log first, so the wake finds it.
+    0 sent (or held and kept for the resume), 1 refused or failed."""
+    from . import parking as parked
+    where = f"{repo}#{n}"
+    try:
+        text = one_line(text)
+    except ValueError as e:
+        out(f"refused: {e}")
+        return 1
+    try:
+        branch = (branch_of or gh_pr_branch)(repo, n)
+    except Exception as e:
+        out(f"refused: {where}: its head branch was not read ({type(e).__name__}: {str(e)[:160]})")
+        return 1
+    if not branch:
+        out(f"refused: {where}: GitHub has no such PR")
+        return 1
+    find = find_parked or parked.find_of_pr
+    c, why = p6_worker(repo, branch, claudes, recover=True)
+    rec = None if c else find(repo=repo, branch=branch)
+    closed = None if (c or rec) else closed_record(repo, n, branch, path)
+    if dry:
+        if c:
+            out(f"would send the feedback to the live Claude of {where} in {c['pane']}")
+        elif rec or closed:
+            r = rec or dict(closed, cwd=closed.get('worktree'))
+            out(f"would resume the parked session {r.get('session')} of {where} in {r.get('pane')} "
+                f"({r.get('cwd')}) and send the feedback")
+        else:
+            out(f"refused: {where}: {why}, and it has no parked session")
+            return 1
+        return 0
+    send = lambda: tell_p6(repo, n, branch, text, claudes=claudes, tell=tell, wake=wake,  # noqa: E731
+                           find_parked=find_parked)
+    if not closed:
+        ok, note = send()
+    else:
+        # Under the pane lock (re-entrant: tell_p6 takes it too), and read again: a Claude
+        # that came back, or a park row written meanwhile, wins over the old slots.json record.
+        with parked.hold(closed['pane']) as got:
+            if not got:
+                out(f"refused: {where}: {closed['pane']}: a park or a wake held the pane: not sent")
+                return 1
+            c, _ = p6_worker(repo, branch, claudes, recover=True)
+            closed = None if (c or find(repo=repo, branch=branch)) else closed_record(repo, n, branch, path)
+            if closed:
+                parked.append('park', session=closed['session'], pane=closed['pane'],
+                              window=closed.get('window') or '', cwd=closed['worktree'],
+                              branch=closed.get('branch') or branch, repo=repo, pr=str(n),
+                              note='closed after its report (slots.json); swarm-revive')
+            ok, note = send()
+            if ok and closed:
+                with update(path) as st:  # the parking log has it now; only the record that was read goes
+                    if st['parked'].get(str(n)) == closed:
+                        st['parked'].pop(str(n), None)
+    out(note if ok else f"refused: {where}: {note}")
+    return 0 if ok else 1
+
+
 def revive_main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-revive', description=
-        "Resume a PR's parked Claude (claude --resume SESSION) in a rework slot and send it feedback.")
-    ap.add_argument('pr', help='PR number (480 or #480)')
+        "Resume a PR's parked Claude (claude --resume SESSION) and send it feedback. A platform PR "
+        "takes a rework slot; a Project 6 PR (<repo>#<N>) is resumed under the Project 6 worker cap.")
+    ap.add_argument('pr', help='platform PR number (480 or #480), or <repo>#<N> or <owner>/<repo>#<N> '
+                               'for any board repo (tangentswarm#173, methodology#12, minbot#7)')
     ap.add_argument('feedback', nargs='+', help="the feedback text; '-' reads it from stdin")
     ap.add_argument('--dry-run', action='store_true', help='check and print the launch line; change nothing')
     a = ap.parse_args(argv)
+    try:
+        repo, n = revive_target(a.pr)
+    except ValueError as e:
+        print(f"refused: {e}")
+        return 1
     text = sys.stdin.read() if a.feedback == ['-'] else ' '.join(a.feedback)
-    return revive(a.pr, text, dry=a.dry_run, queue=True)  # tangentswarm #102: exit 3 = held and queued
+    if repo != REPO:
+        if not board.is_flow_repo(repo):
+            print(f"refused: {repo} is not on a board that runs the swarm flow; swarm-revive has no worker there")
+            return 1
+        return revive_p6(repo, n, text, dry=a.dry_run)
+    return revive(n, text, dry=a.dry_run, queue=True)  # tangentswarm #102: exit 3 = held and queued
 
 
 if __name__ == '__main__':

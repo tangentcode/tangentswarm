@@ -719,3 +719,167 @@ def test_the_host_reads_the_pr_branch_through_rest_and_a_rate_limit_is_not_no_pr
         h.pr_branch('759')
     h = slots.rest_pr_branch(H(RuntimeError('gh: Not Found (HTTP 404)')), sleep=slept.append)
     assert h.pr_branch('759') is None
+
+
+# -- tangentswarm #364: swarm-revive for every board repo ------------------------------------
+
+def test_revive_target_reads_a_platform_number_or_any_board_repo():
+    assert slots.revive_target('480') == slots.revive_target('#480') == (slots.REPO, 480)
+    repos = board.all_repos()
+    for repo in repos:
+        name = repo.split('/')[-1]
+        assert slots.revive_target(f'{name}#12', repos) == (repo, 12)
+        assert slots.revive_target(f'{repo.upper()}#12', repos) == (repo, 12)
+    for bad in ('nope#3', 'abc', '', 'a/b/c#3'):
+        with pytest.raises(ValueError):
+            slots.revive_target(bad, repos)
+    shared = ('one/shared', 'two/shared')  # class 4: a bare name two owners share is refused
+    with pytest.raises(ValueError, match='more than one board repo'):
+        slots.revive_target('shared#3', shared)
+    assert slots.revive_target('two/shared#3', shared) == ('two/shared', 3)
+
+
+def test_revive_main_sends_a_board_repo_pr_to_revive_p6(monkeypatch):
+    calls = []
+    monkeypatch.setattr(slots, 'revive', lambda n, text, **kw: calls.append(('platform', n, text)) or 0)
+    monkeypatch.setattr(slots, 'revive_p6', lambda repo, n, text, **kw: calls.append((repo, n, text)) or 0)
+    flow = board.flow_repos()
+    assert flow, 'the test needs a board that runs the swarm flow'
+    assert slots.revive_main(['173', 'fix', 'it']) == 0
+    for repo in flow:
+        assert slots.revive_main([f"{repo.split('/')[-1]}#173", 'fix']) == 0
+    assert calls == [('platform', 173, 'fix it')] + [(repo, 173, 'fix') for repo in flow]
+    assert slots.revive_main(['nope#1', 'x']) == 1 and len(calls) == 1 + len(flow)
+
+
+@pytest.fixture
+def p6(tmp_path, monkeypatch):
+    """A Project 6 worktree layout: WORKTREE_PARENT, the live Claudes running() sees, and the
+    sends. Each repo of board.flow_repos is a Project 6 repo."""
+    ver = tmp_path / 'ver'
+    monkeypatch.setattr(slots, 'WORKTREE_PARENT', ver)
+    live, told = [], []
+    monkeypatch.setattr(slots, 'running', lambda *a, **k: list(live))
+    return types_ns(ver=ver, live=live, told=told, tell=lambda pane, text: told.append((pane, text)))
+
+
+def types_ns(**kw):
+    import types
+    return types.SimpleNamespace(**kw)
+
+
+def closed_rec(wt, n=173, branch='fix', pane='%524', session='1d6c3a21'):
+    """The slots.json record agent_report.close writes for a worker it closed after its report."""
+    rec = dict(session=session, pane=pane, worktree=str(wt), branch=branch, head='h1',
+               window=f'swarm-{n}-{branch}', parked_at='2026-12-07 18:00 ET', reason='done')
+    slots.save({'parked': {str(n): rec}, 'rework': {}})
+    return rec
+
+
+def test_revive_p6_sends_to_the_live_claude_of_each_flow_repo(p6):
+    for repo in board.flow_repos():
+        p6.live[:] = [dict(cwd=str(p6.ver / f"{repo.split('/')[-1]}.fix"), branch='fix', pane='%7')]
+        out = []
+        rc = slots.revive_p6(repo, 12, 'fix\nthe P1', out=out.append, branch_of=lambda r, n: 'fix', tell=p6.tell)
+        assert rc == 0 and f'{repo}#12' in out[-1]
+    assert p6.told == [('%7', 'fix the P1')] * len(board.flow_repos())
+
+
+def test_revive_p6_resumes_a_worker_closed_after_its_report(p6):
+    """The #364 case: agent_report.close kept the session only in slots.json, so the relay
+    found no live Claude and no parked session. revive_p6 wakes it and sends the line."""
+    from tangentswarm import parking
+    repo = 'tangentcode/tangentswarm'
+    wt = p6.ver / 'tangentswarm.fix'
+    rec = closed_rec(wt)
+    woke = []
+
+    def wake(pane):
+        row = parking.find_of_pr(repo=repo, branch='fix')
+        assert row and (row['session'], row['pane'], row['cwd'], row['pr']) == ('1d6c3a21', '%524', str(wt), '173')
+        woke.append(pane)
+        p6.live.append(dict(cwd=str(wt), branch='fix', pane=pane))
+        return True, f'{pane}: resumed session 1d6c3a21'
+    out = []
+    rc = slots.revive_p6(repo, 173, 'Codex P1', out=out.append, branch_of=lambda r, n: 'fix', tell=p6.tell, wake=wake)
+    assert rc == 0 and woke == ['%524'] and p6.told == [('%524', 'Codex P1')]
+    assert '173' not in slots.load()['parked']  # the parking log has it now
+    assert rec  # the record that was read is the one that went
+
+
+def test_revive_p6_keeps_the_closed_record_when_the_wake_fails(p6):
+    """Class 3: a failed resume records no success and keeps what the next try needs."""
+    repo = 'tangentcode/methodology'
+    rec = closed_rec(p6.ver / 'methodology.fix', n=12)
+    out = []
+    rc = slots.revive_p6(repo, 12, 'x', out=out.append, branch_of=lambda r, n: 'fix', tell=p6.tell,
+                         wake=lambda pane: (False, f'{pane}: resume failed: no prompt'))
+    assert rc == 1 and out[-1].startswith(f'refused: {repo}#12') and p6.told == []
+    assert slots.load()['parked']['12'] == rec
+
+
+def test_revive_p6_never_takes_another_repos_record_with_the_same_number(p6):
+    """Class 4: slots.json keys a closed worker by the bare number. Platform #173, or a
+    tangentswarm worker on another branch, is not tangentswarm#173's worker."""
+    from tangentswarm import parking
+    for wt, branch in ((p6.ver / 'platform.fix', 'fix'), (p6.ver / 'methodology.fix', 'fix'),
+                       (p6.ver / 'tangentswarm.other', 'other')):
+        rec = closed_rec(wt, branch=branch)
+        out = []
+        rc = slots.revive_p6('tangentcode/tangentswarm', 173, 'x', out=out.append, branch_of=lambda r, n: 'fix',
+                             tell=p6.tell, wake=lambda pane: pytest.fail('woke another repo'))
+        assert rc == 1 and 'no live Claude' in out[-1]
+        assert slots.load()['parked']['173'] == rec and not parking.RECORD.exists()
+
+
+def test_revive_p6_a_claude_back_before_the_lock_wins_over_the_old_record(p6, monkeypatch):
+    """Class 1: the worker came back between the first read and the pane lock. No park row is
+    written for a running Claude, and the line goes to it."""
+    from tangentswarm import parking
+    wt = p6.ver / 'tangentswarm.fix'
+    closed_rec(wt)
+    calls = []
+
+    def running(*a, **k):
+        calls.append(1)
+        return [] if len(calls) == 1 else [dict(cwd=str(wt), branch='fix', pane='%524')]
+    monkeypatch.setattr(slots, 'running', running)
+    rc = slots.revive_p6('tangentcode/tangentswarm', 173, 'x', out=lambda s: None, branch_of=lambda r, n: 'fix',
+                         tell=p6.tell, wake=lambda pane: pytest.fail('woke a running Claude'))
+    assert rc == 0 and p6.told == [('%524', 'x')]
+    assert not parking.RECORD.exists() and '173' in slots.load()['parked']
+
+
+def test_revive_p6_twice_resumes_once(p6):
+    """Class 5: a duplicate revive finds the Claude the first one resumed."""
+    wt = p6.ver / 'tangentswarm.fix'
+    closed_rec(wt)
+    woke = []
+
+    def wake(pane):
+        woke.append(pane)
+        p6.live.append(dict(cwd=str(wt), branch='fix', pane=pane))
+        return True, 'resumed'
+    for _ in range(2):
+        assert slots.revive_p6('tangentcode/tangentswarm', 173, 'x', out=lambda s: None,
+                               branch_of=lambda r, n: 'fix', tell=p6.tell, wake=wake) == 0
+    assert woke == ['%524'] and p6.told == [('%524', 'x')] * 2
+
+
+def test_revive_p6_dry_run_changes_nothing_and_bad_input_is_refused(p6):
+    from tangentswarm import parking
+    rec = closed_rec(p6.ver / 'minbot.fix', n=7)
+    out = []
+    kw = dict(out=out.append, tell=p6.tell, wake=lambda pane: pytest.fail('woke on a dry run'))
+    assert slots.revive_p6('tangentcode/minbot', 7, 'x', dry=True, branch_of=lambda r, n: 'fix', **kw) == 0
+    assert 'would resume the parked session 1d6c3a21' in out[-1]
+    assert slots.load()['parked']['7'] == rec and not parking.RECORD.exists() and p6.told == []
+    assert slots.revive_p6('tangentcode/minbot', 7, 'x', branch_of=lambda r, n: None, **kw) == 1
+    assert out[-1] == 'refused: tangentcode/minbot#7: GitHub has no such PR'
+
+    def boom(r, n):
+        raise RuntimeError('API rate limit exceeded')
+    assert slots.revive_p6('tangentcode/minbot', 7, 'x', branch_of=boom, **kw) == 1
+    assert 'head branch was not read' in out[-1]
+    assert slots.revive_p6('tangentcode/minbot', 7, '  ', branch_of=lambda r, n: 'fix', **kw) == 1
+    assert slots.load()['parked']['7'] == rec and p6.told == []
