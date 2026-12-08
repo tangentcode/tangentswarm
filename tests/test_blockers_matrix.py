@@ -95,3 +95,77 @@ def test_project_4_signal_reads_nothing_when_no_slot_is_free(monkeypatch):
         slots.unstarted_add(700 + n, branch=f'b{n}', brief='', issue=900 + n, now=1)
     A.Cascade(g=CascadeGate(issues=[(40, board.BACKLOG)]), dry_run=True, out=lambda l: None).signal({})
     assert gh.calls == []
+
+
+# -- Codex on PR #324: the Project 4 scan is bounded by the picks, never the whole Backlog --------
+
+def test_project_4_reads_no_further_than_the_free_slots(monkeypatch):
+    """One tcode slot and a Backlog of six: one read, one pick (before the fix: six reads)."""
+    from tangentswarm import advance as A
+    from test_advance import CascadeGate
+    gh = fake_gh(set(), PTW)
+    monkeypatch.setattr(blockers, '_gh', gh)
+    monkeypatch.setattr(slots, 'live_claudes', lambda: slots.MAX_CLAUDES - 1)
+    A.Cascade(g=CascadeGate(issues=[(n, board.BACKLOG) for n in range(40, 46)]), dry_run=False,
+              out=lambda l: None).signal({})
+    assert len(gh.calls) == 1
+    assert sorted(json.loads(p.read_text())['issue'] for p in spool.SPOOL.glob('*.req.json')) == [40]
+
+
+def test_project_4_reads_past_a_blocked_one_only_as_far_as_needed(monkeypatch):
+    from tangentswarm import advance as A
+    from test_advance import CascadeGate
+    gh = fake_gh({40}, PTW)
+    monkeypatch.setattr(blockers, '_gh', gh)
+    monkeypatch.setattr(slots, 'live_claudes', lambda: slots.MAX_CLAUDES - 1)
+    A.Cascade(g=CascadeGate(issues=[(n, board.BACKLOG) for n in range(40, 46)]), dry_run=False,
+              out=lambda l: None).signal({})
+    assert len(gh.calls) == 2
+    assert sorted(json.loads(p.read_text())['issue'] for p in spool.SPOOL.glob('*.req.json')) == [41]
+
+
+def test_project_4_cloud_lookahead_reads_up_to_the_first_cloud_eligible_issue(monkeypatch):
+    """tcode is full and one cloud slot is free: the scan passes local-only issues and stops at
+    the first unblocked cloud-eligible one."""
+    from tangentswarm import advance as A, cursor_workers as CW
+    from test_advance import CascadeGate
+    gh = fake_gh({50}, PTW)
+    monkeypatch.setattr(blockers, '_gh', gh)
+    local = [(40 + i, board.BACKLOG, {'labels': ['fast-track', 'needs-tcode']}) for i in range(2)]
+    ft = [(n, board.BACKLOG, {'labels': ['fast-track']}) for n in (50, 51, 52, 53)]
+    monkeypatch.setattr(slots, 'live_claudes', lambda: 10)  # tcode is full
+    monkeypatch.setattr(slots, 'start_plan', lambda *a: (1, 4))  # one free new-work slot
+    monkeypatch.setattr(CW, 'enabled', lambda: True)
+    A.Cascade(g=CascadeGate(issues=local + ft), dry_run=False, out=lambda l: None).signal({})
+    reqs = [json.loads(p.read_text()) for p in spool.SPOOL.glob('*.req.json')]
+    assert [(r['issue'], r.get('cloud')) for r in reqs] == [(51, True)]
+    assert len(gh.calls) == 4  # #40, #41, #50 (blocked), #51; never #52 or #53
+
+
+def test_project_4_with_no_capacity_reads_nothing_and_says_so(monkeypatch):
+    from tangentswarm import advance as A
+    from test_advance import CascadeGate
+    gh = fake_gh(set(), PTW)
+    monkeypatch.setattr(blockers, '_gh', gh)
+    monkeypatch.setattr(slots, 'live_claudes', lambda: slots.MAX_CLAUDES)  # the Claude cap is used
+    out = []
+    A.Cascade(g=CascadeGate(issues=[(40, board.BACKLOG)]), dry_run=False, out=out.append).signal({})
+    assert gh.calls == [] and any('no capacity' in l for l in out), out
+
+
+def test_a_rate_limit_stops_the_scan(monkeypatch, tmp_path):
+    """Neighbor case: each later read would wait out the backoff and fail too."""
+    from tangentswarm import gqlmeter
+    calls = []
+
+    def gh(argv):
+        calls.append(argv)
+        raise gqlmeter.RateLimited('API rate limit exceeded')
+    monkeypatch.setattr(blockers, 'BACKOFF', ())
+    monkeypatch.setattr(blockers, '_gh', gh)
+    out = []
+    got = blockers.unblocked([{'number': n} for n in (1, 2, 3)], lambda i: TS, path=tmp_path / 'bb.json',
+                             out=out.append)
+    assert got == [] and len(calls) == 1 and '3 issue(s) wait for the next pass' in out[0]
+    with pytest.raises(blockers.Blocked, match='could not be read'):  # the launch holds, never crashes
+        blockers.check(TS, 1, path=tmp_path / 'bb.json')

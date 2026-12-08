@@ -36,6 +36,7 @@ import re
 import time
 from pathlib import Path
 
+BACKOFF = None  # s between tries on a rate limit; None: ghretry.BACKOFF (tests set ())
 TTL = int(os.environ.get('SWARM_BLOCKED_BY_TTL', '600'))  # s a cached read is used by the pickers
 
 
@@ -106,7 +107,8 @@ def fetch(repo, n, sh=None):
     sh = sh or _gh
     try:
         out = ghretry.retry(lambda: sh(['gh', 'api', '--paginate', '--slurp',
-                                        f'repos/{repo}/issues/{int(n)}/dependencies/blocked_by']))
+                                        f'repos/{repo}/issues/{int(n)}/dependencies/blocked_by']),
+                            backoff=ghretry.BACKOFF if BACKOFF is None else BACKOFF)
     except Exception as e:
         if ghretry.not_found(e):
             return []
@@ -139,11 +141,15 @@ def open_blockers(repo, n, sh=None, max_age=TTL, path=None, now=None):
 
 
 def why_blocked(repo, n, sh=None, max_age=TTL, path=None, now=None):
-    """'' when repo#n may launch; else why not (its open blockers, or a failed read)."""
+    """'' when repo#n may launch; else why not (its open blockers, or a failed read).
+    Raises gqlmeter.RateLimited: the quota is out, so no other read can succeed now."""
     if not enabled():
         return ''
+    from . import gqlmeter
     try:
         got = open_blockers(repo, n, sh=sh, max_age=max_age, path=path, now=now)
+    except gqlmeter.RateLimited:
+        raise
     except Exception as e:
         return f"its blockers could not be read ({type(e).__name__}: {str(e)[:120]})"
     return f"blocked by {', '.join(got)} (still open)" if got else ''
@@ -151,20 +157,33 @@ def why_blocked(repo, n, sh=None, max_age=TTL, path=None, now=None):
 
 def check(repo, n, sh=None, path=None):
     """The launch-time check: a fresh read. Raises Blocked when repo#n may not launch."""
-    why = why_blocked(repo, n, sh=sh, max_age=0, path=path)
+    from . import gqlmeter
+    try:
+        why = why_blocked(repo, n, sh=sh, max_age=0, path=path)
+    except gqlmeter.RateLimited as e:
+        why = f"its blockers could not be read ({str(e)[:120]})"
     if why:
         raise Blocked(f"{key(repo, n)} is {why}" if why.startswith('blocked') else f"{key(repo, n)}: {why}")
 
 
-def unblocked(issues, repo_of, limit=None, sh=None, path=None, now=None, out=None):
-    """The issues (in order) that are not blocked, read through the cache; at most limit of
-    them (None: all), and no read past the last one needed. repo_of(issue) -> 'owner/repo'.
-    out(line): one line per issue left out."""
+def unblocked(issues, repo_of, limit=None, sh=None, path=None, now=None, out=None, enough=None):
+    """The issues (in order) that are not blocked, read through the cache, with no read past
+    the last one needed: the scan stops at limit issues kept, or when enough(kept) is true
+    (Codex on PR #324: the scan is bounded by the picks, never the whole Backlog). A rate
+    limit stops the scan: the rest wait for the next pass (each read would wait out the
+    backoff and fail too). repo_of(issue) -> 'owner/repo'. out(line): one line per issue left
+    out."""
+    from . import gqlmeter
     keep = []
-    for i in issues:
-        if limit is not None and len(keep) >= limit:
+    for k, i in enumerate(issues):
+        if (limit is not None and len(keep) >= limit) or (enough is not None and enough(keep)):
             break
-        why = why_blocked(repo_of(i), i['number'], sh=sh, path=path, now=now)
+        try:
+            why = why_blocked(repo_of(i), i['number'], sh=sh, path=path, now=now)
+        except gqlmeter.RateLimited as e:
+            if out:
+                out(f"pick: blockers not read ({str(e)[:120]}): {len(issues) - k} issue(s) wait for the next pass")
+            break
         if why:
             if out:
                 out(f"pick: {key(repo_of(i), i['number'])} skipped: {why}")
