@@ -1648,6 +1648,42 @@ Where it runs:
   The host script (`~/bin/swarm-flow-live-deploy`) is host config outside this repo,
   so this line is added there by hand.
 
+### The web/ step of the deploy: the swarm status page (tangentswarm #401)
+
+After `tangentswarm.deploy` moved flow-live to a new main (result `deployed`) and that main
+has `web/package.json`, `tangentswarm.webdeploy` publishes the status page. It is plain
+git, npm and systemctl: no GitHub Actions and no model calls.
+
+1. A build worktree (`$SWARM_WEB_BUILD`, default `<deploy state>/web-build`) goes to the
+   target. `npm ci` runs only when `web/package-lock.json` changed or `node_modules` is
+   missing. Then `npm run build:root` and `npm run build:server` run, with `VITE_WEB_SHA`
+   set to the target sha. A main whose web/ tree is the one that is served builds nothing.
+2. `web/dist-root` is copied to a new release dir in `$SWARM_WEB_RELEASES` (default
+   `web-releases` next to the root), with `version.json` (sha, web tree, time) and
+   `<meta name="swarm-web-sha">` in `index.html`. Then the nginx root `$SWARM_WEB_ROOT`
+   (default `~/ver/swarm-status-page/dist-root`) becomes a symlink to it: a new symlink
+   is renamed over the old one. The release before it stays for a rollback by hand
+   (`$SWARM_WEB_KEEP` releases in all, default 3). On the first run a root that is a real
+   directory is moved to `pre-deploy-<time>` in the release dir.
+3. `web/dist-server/server.mjs` is copied into flow-live's `web/dist-server/`. The status
+   server is restarted (`$SWARM_WEB_RESTART`, default `sudo -n systemctl restart
+   swarm-status-page`) only when that bundle differs from the one the last good restart
+   loaded. A failed restart is tried again on the next deploy, with no new build.
+4. A failed build keeps the previous build served. It is reported once per web tree, and a
+   failed restart once per bundle, through the deploy's report to swarmbot.
+5. The served web sha is in the deploy log (`web` in the row; `swarm-deploy log` prints
+   `web=<result>@<sha>`), in `<deploy state>/web.json` and at `/version.json` on the site.
+
+`SWARM_WEB_ROOT=off` turns the step off; `SWARM_WEB_RESTART=off` never restarts. A web/
+failure never rolls back the swarm deploy, and no web/ step runs when the swarm deploy did
+not deploy.
+
+Host setup (CornerBot owns root and systemd): the restart needs a sudoers rule for exactly
+`systemctl restart swarm-status-page` for the deploy user, or a user unit and a
+`SWARM_WEB_RESTART` that restarts it. For the cut-over, the unit runs
+`node ~/ver/tangentswarm.flow-live/web/dist-server/server.mjs` with
+`TANGENTSWARM_SRC=~/ver/tangentswarm.flow-live`, so its Python readers are the live code.
+
 ### swarm-card-move: a card move that waits out a rate limit
 
 Every swarm card move goes through `tangentswarm.cardmove.retry` (tangentswarm #299):
