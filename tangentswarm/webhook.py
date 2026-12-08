@@ -73,11 +73,20 @@ the reset the worker runs them again oldest first, each from its first action th
 run. A deploy is never started for a sha the live checkout already has.
 `swarm-webhook replay --pending [--dry]` runs (or lists) the queue now.
 
+A tooling error (tangentswarm #205: platform #736, a 120 s hr-gate timeout while tcode
+thrashed; platform #713, a truncated `gh api --paginate` reply): a timeout or a truncated
+GitHub reply says nothing about the PR, so it is never a CI failure and wakes no one at once.
+The reads try again with a backoff (proc.read_json). If the action still fails, it is held in
+the same pending-replay queue for TOOL_RETRY s. Only after TOOL_WAKE_AFTER tooling errors on
+one action of one repo and PR within TOOL_WINDOW s is swarmbot woken, once, with all of them
+in one report. A run of that action that succeeds clears the count.
+
 A push to a non-draft PR whose card is in In Progress is a handoff (tangentswarm #84): the
 card goes to Auto Review and "@codex review" is posted for that head. A push to a draft PR
 is left to the Stop hook: a worker often pushes a draft and goes on working.
 """
 import argparse
+from datetime import datetime
 import hashlib
 import hmac
 import json
@@ -108,6 +117,9 @@ CODEX = 'chatgpt-codex-connector'
 WAKE_EVERY = 60          # s between two wakes
 WAKE_DEDUPE = 1800       # s: the same exception key wakes once
 WAKE_PENDING_MAX = 50    # exceptions kept for the next wake
+TOOL_RETRY = int(os.environ.get('SWARM_WEBHOOK_TOOL_RETRY', '120'))         # s before the replay
+TOOL_WAKE_AFTER = int(os.environ.get('SWARM_WEBHOOK_TOOL_WAKE_AFTER', '3'))  # tooling errors per wake
+TOOL_WINDOW = int(os.environ.get('SWARM_WEBHOOK_TOOL_WINDOW', '3600'))       # s they are counted in
 MAX_BODY = 2 * 1024 * 1024
 PROTECTED_BRANCHES = {'main', 'work', 'deploy', 'pages-site', 'pr-screenshots', 'parked', 'swarm-shots'}
 # Logged in the event DB only: one row each, no action, never queued (Michal 1:55 PM ET).
@@ -876,10 +888,11 @@ class Executor:
         if fn is None:
             return self.note(f"skip: {a.why}")
         if self.limited is not None:  # tangentswarm #308: after a limit the rest waits, in order
-            return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit)")
-        from . import harmless
+            return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit or tooling error)")
+        from . import harmless, proc
         try:
             fn(a)
+            self.tooling_ok(a)
         except harmless.Skip as e:  # tangentswarm #177: a harmless GitHub reply: no error, no wake
             return self.note(f"{a.kind} #{a.pr}: skipped ({e.reason})")
         except Exception as e:  # one action failing never stops the rest
@@ -888,12 +901,62 @@ class Executor:
                 self.limited = getattr(e, 'reset', None) or 0
                 return self.note(f"{a.kind} #{a.pr}: GitHub rate limit, held for replay after "
                                  f"{gqlmeter.when(self.limited)}: {str(e)[:160]}")
+            if proc.transient(e):  # tangentswarm #205: a timeout or truncated reply is no CI failure
+                return self.tooling(a, e)
             self.errors.append(f"{a.kind} #{a.pr}: {type(e).__name__}: {str(e)[:300]}")
             try:
                 self.wake(a.pr, f"{a.kind} on #{a.pr} failed: {type(e).__name__}: {str(e)[:200]}",
                           key=f'fail:{a.kind}:{a.pr}')
             except Exception as e2:  # the wake itself must never drop the delivery
                 self.errors.append(f"wake failed: {type(e2).__name__}: {str(e2)[:200]}")
+
+    def _tool_key(self, a):
+        return f"{self.repo}:{a.kind}:{a.pr}"
+
+    def tooling_ok(self, a):
+        """The action ran: its tooling errors no longer count toward a wake."""
+        if self.dry:
+            return
+        key = self._tool_key(a)
+        with _lock:
+            st = _seen()
+            if (st.get('tooling') or {}).pop(key, None) is not None:
+                _save_seen(st)
+
+    def tooling(self, a, e, now=time.time):
+        """tangentswarm #205: action a failed on a timeout or a truncated GitHub reply. Counted
+        per repo, action kind and PR under the SEEN lock. Below TOOL_WAKE_AFTER in TOOL_WINDOW s:
+        held for replay after TOOL_RETRY s, no wake and no error. At TOOL_WAKE_AFTER: one wake
+        with every error in one report, the count starts again and the delivery is not held."""
+        msg = f"{type(e).__name__}: {str(e)[:160]}"
+        if self.dry:
+            return self.note(f"{a.kind} #{a.pr}: tooling error, not a CI failure: would hold it for replay: {msg}")
+        key, t = self._tool_key(a), now()
+        with _lock:
+            st = _seen()
+            led = st.setdefault('tooling', {})
+            for k in list(led):
+                led[k] = [f for f in led[k] if t - float(f.get('at') or 0) < TOOL_WINDOW]
+                if not led[k]:
+                    del led[k]
+            fails = led.setdefault(key, [])
+            fails.append(dict(at=t, err=msg))
+            give_up = len(fails) >= TOOL_WAKE_AFTER
+            if give_up:
+                del led[key]
+            _save_seen(st)
+        if not give_up:
+            self.limited = t + TOOL_RETRY
+            return self.note(f"{a.kind} #{a.pr}: tooling error {len(fails)} of {TOOL_WAKE_AFTER}, not a CI "
+                             f"failure: held for replay in {TOOL_RETRY}s: {msg}")
+        report = '; '.join(f"{_et(f['at'])} {f['err']}" for f in fails)
+        why = (f"{a.kind} on #{a.pr}: {len(fails)} tooling errors in {TOOL_WINDOW // 60} min (timeouts or "
+               f"truncated GitHub replies, not a CI failure): {report}")
+        self.errors.append(why[:300])
+        try:
+            self.wake(a.pr, why, key=f'tooling:{a.kind}:{a.pr}')
+        except Exception as e2:  # the wake itself must never drop the delivery
+            self.errors.append(f"wake failed: {type(e2).__name__}: {str(e2)[:200]}")
 
     def do_skip(self, a):
         self.note(f"skip: {a.why}")
@@ -1824,6 +1887,15 @@ class _SeenLock:
 _lock = _SeenLock()
 
 
+def _et(t):
+    """Epoch s as a time of day in ET, for a report."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.fromtimestamp(t, ZoneInfo('America/New_York')).strftime('%H:%M:%S ET')
+    except Exception:
+        return datetime.fromtimestamp(t).strftime('%H:%M:%S')
+
+
 def _seen():
     try:
         return json.loads(SEEN.read_text())
@@ -1988,9 +2060,9 @@ def held_behind(event, payload, delivery, received):
         replayq.hold(event, delivery, payload, received, 0, None, 'behind a held delivery')
     pr = next((a.pr for a in acts if a.pr), None)
     log(delivery=delivery, event=event, action=payload.get('action'), pr=pr, held=0,
-        decision='held for replay behind an earlier delivery (GitHub rate limit)')
+        decision='held for replay behind an earlier delivery (GitHub rate limit or tooling error)')
     _add('handled', delivery, event, payload, decisions=[a.kind for a in acts],
-         notes=['held for replay behind an earlier delivery (GitHub rate limit)'], pr=pr)
+         notes=['held for replay behind an earlier delivery (GitHub rate limit or tooling error)'], pr=pr)
     return True
 
 

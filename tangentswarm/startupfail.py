@@ -23,11 +23,10 @@ def head_runs(head, repo):
     """Every workflow run on commit head of repo (REST, all pages: Codex on PR #295, a
     workflow's newest run can be past the first 100). Raises RuntimeError when the read fails."""
     from . import proc
-    r = proc.sh('gh', 'api', '--paginate', '--slurp', f'repos/{repo}/actions/runs?head_sha={head}&per_page=100',
-                check=False, who='swarm-startupfail')
-    if r.returncode:
-        raise RuntimeError(f"workflow runs of {head[:8]}: {(r.stderr or r.stdout).strip()[:160]}")
-    return [w for page in json.loads(r.stdout or '[]') for w in page.get('workflow_runs') or []]
+    pages = proc.read_json('gh', 'api', '--paginate', '--slurp',  # tangentswarm #205: retried
+                           f'repos/{repo}/actions/runs?head_sha={head}&per_page=100',
+                           who='swarm-startupfail', what=f"workflow runs of {head[:8]}")
+    return [w for page in pages or [] for w in page.get('workflow_runs') or []]
 
 
 def _workflow(w):

@@ -239,13 +239,12 @@ CI_BAD = ('failure', 'cancelled', 'timed_out', 'action_required', 'startup_failu
 
 def check_runs(head, repo=None):
     """[{name, status, conclusion}] of the latest check runs on the exact head (REST, the
-    minbot App quota through the gh shim)."""
-    r = proc.sh('gh', 'api', '--paginate', '--slurp',
-                f'repos/{repo or REPO}/commits/{head}/check-runs?per_page=100&filter=latest',
-                check=False, who='swarm-advance')
-    if r.returncode:
-        raise RuntimeError(f"check runs of {head[:8]}: {(r.stderr or r.stdout).strip()[:160]}")
-    return [c for page in json.loads(r.stdout or '[]') for c in page.get('check_runs', [])]
+    minbot App quota through the gh shim). tangentswarm #205: a timeout or a truncated
+    --paginate reply is read again with a backoff, and stays a RuntimeError (never a red CI)."""
+    pages = proc.read_json('gh', 'api', '--paginate', '--slurp',
+                           f'repos/{repo or REPO}/commits/{head}/check-runs?per_page=100&filter=latest',
+                           who='swarm-advance', what=f"check runs of {head[:8]}")
+    return [c for page in pages or [] for c in page.get('check_runs', [])]
 
 
 def ci_problem(runs):
@@ -1620,7 +1619,8 @@ def hr_gate():
     """The live hr-gate namespace (its GraphQL, fetch, served_all, contains helpers)."""
     import runpy
     from .promoted import BIN
-    return runpy.run_path(str(BIN / 'hr-gate'), run_name='swarm_advance')
+    # tangentswarm #205: hr-gate's own sh() kills and reaps the whole group on a timeout
+    return proc.harden(runpy.run_path(str(BIN / 'hr-gate'), run_name='swarm_advance'))
 
 
 def priority_host(n, gql=None):

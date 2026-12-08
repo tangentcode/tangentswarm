@@ -77,8 +77,21 @@ def locked_json(path):
 # ---------------------------------------------------------------------------
 # board snapshot (GraphQL only)
 
-def gh(*args, input=None, timeout=120):
-    r = subprocess.run(['gh', *args], capture_output=True, text=True, input=input, timeout=timeout)
+def gh(*args, input=None, timeout=120, sleep=time.sleep):
+    """A gh read (GraphQL query, rate_limit). tangentswarm #205: a timeout kills and reaps the
+    whole process group, and is tried again after each proc.READ_BACKOFF delay."""
+    from . import proc
+    waits = list(proc.READ_BACKOFF)
+    while True:
+        try:
+            r = proc.run_group(['gh', *args], capture_output=True, text=True, input=input, timeout=timeout)
+            break
+        except subprocess.TimeoutExpired:
+            if not waits:
+                raise
+            print(f"swarm-hookgate: gh {' '.join(args[:2])} timed out after {timeout}s; trying again in "
+                  f"{waits[0]}s", file=sys.stderr, flush=True)
+            sleep(waits.pop(0))
     if r.returncode:
         raise RuntimeError(f"gh {' '.join(args[:2])}...: {(r.stderr or r.stdout).strip()[:200]}")
     return r.stdout
@@ -176,7 +189,8 @@ def wait_for_quota(reserve=RESERVE, max_wait=MAX_WAIT, rate=rate_core, sleep=tim
 
 def ci_last_check(sha):
     """hr-gate's REST check: 0 if every check on this head finished, 1 if any still runs."""
-    g = runpy.run_path(str(BIN / 'hr-gate'), run_name='ci_last_check')
+    from . import proc
+    g = proc.harden(runpy.run_path(str(BIN / 'hr-gate'), run_name='ci_last_check'))  # tangentswarm #205
     return g['ci_last_check'](sha)
 
 
