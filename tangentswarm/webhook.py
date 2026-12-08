@@ -115,6 +115,8 @@ LOG_ONLY = ('push', 'commit_comment', 'discussion', 'discussion_comment', 'pull_
             'pull_request_review_comment')
 # The event types classify() has rules for (a skip is a rule). Any other type is log-only too:
 # a 2xx answer and one row, never an error (Michal 1:58 PM ET).
+RUN_FIELDS = ('id', 'name', 'path', 'workflow_id', 'head_branch', 'head_sha', 'status', 'conclusion',
+              'created_at', 'html_url')  # tangentswarm #322: the run fields the shared run check reads
 HANDLED = ('ping', 'projects_v2_item', 'issue_comment', 'pull_request_review', 'check_suite', 'workflow_run',
            'pull_request', 'issues', 'check_run', 'status', 'workflow_job', 'create', 'delete')
 
@@ -386,6 +388,13 @@ def _classify(event, p):
                                         f"{(o.get('head_sha') or '')[:8]}",
                            dict(branch=o.get('head_branch'), base=vn.group(1), sha=o.get('head_sha'),
                                 conclusion=o.get('conclusion')))]
+        if (event == 'workflow_run' and action == 'completed' and not prs and o.get('id')
+                and board.is_flow_repo(repo)):
+            # tangentswarm #322: a run with no PR on a swarm-flow repo (a deploy on main, a
+            # schedule) goes through the shared run check: alerted once, resolved by a success
+            return [Action('run_alert', 0, f"workflow_run {o.get('conclusion')} on {o.get('head_branch')} "
+                                           f"{(o.get('head_sha') or '')[:8]} (run {o.get('id')})",
+                           dict(run={k: o.get(k) for k in RUN_FIELDS}))]
         if action != 'completed' or not prs:
             return [Action('skip', why=f'{event} {action} (no open PR, or not completed)')]
         return [Action('ci', n, f"{event} {o.get('conclusion')} on {(o.get('head_sha') or '')[:8]}",
@@ -589,6 +598,7 @@ class Executor:
         self.merge_cleanup = merge_cleanup
         self.check_runs = check_runs  # the CI read of a head (the Meth Lab fake, tangentswarm #115)
         self.workflow_runs = None  # the workflow-run read of a head (tangentswarm #163); None: startupfail.head_runs
+        self.run_check = None  # the shared run check (tangentswarm #322); None: runalerts.check
         self.p6merge = p6merge
         self.deploy_start = deploy_start
         self.sh = sh
@@ -1009,6 +1019,17 @@ class Executor:
                     st = _seen()
                     if (st.get('cifix') or {}).pop(key, None) is not None:
                         _save_seen(st)
+
+    def do_run_alert(self, a):
+        """tangentswarm #322: one completed run with no PR on a swarm-flow repo. A failure is
+        alerted once (a duplicate or late delivery is not alerted again); a success resolves
+        the earlier failures of its workflow on its branch."""
+        from . import runalerts
+        run = a.args.get('run') or {}
+        if self.dry:
+            return self.note(f"run {run.get('id')} {run.get('conclusion')}: would run the shared run check")
+        res = (self.run_check or runalerts.check)(self.repo, runs=[run], read_live_too=False)
+        self.note('run check: ' + runalerts.summary(self.repo, res))
 
     def do_tip_ci(self, a):
         """tangentswarm #149: a run on a <branch>-vN pre-merge tip has no open PR, so it was
