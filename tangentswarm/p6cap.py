@@ -14,7 +14,13 @@ Now every start of a Project 6 worker checks the cap here, under one lock:
     `swarm -c start-agent`) in a Project 6 repo. Over the cap it is refused: it has no issue
     to queue, so the caller asks again later (or files the issue in Backlog).
 
-LIVE_TARGET (SWARM_P6_LIVE_TARGET, default 4) is the number of live Project 6 workers: the
+The rule (Michal, 2026-12-07, tangentswarm #317): a FIXED cap of LIVE_TARGET (10) live
+Project 6 workers, with the memory and the load of this host as the dynamic gate. With
+headroom, up to 10 workers run in parallel; when memory or load is tight, fewer start. The
+cap is never removed: no launch path has a bypass. headroom() is the one gate: every start
+(full(), the Backlog pull, the held-queue drain) reads it.
+
+LIVE_TARGET (SWARM_P6_LIVE_TARGET, default 10) is the number of live Project 6 workers: the
 Project 6 worktrees with a live Claude (or node) in a tmux pane (live_workers).
 
 The lock (slot) is held across the check and the start, so two launches or resumes that run
@@ -26,7 +32,21 @@ import os
 import time
 from pathlib import Path
 
-LIVE_TARGET = int(os.environ.get('SWARM_P6_LIVE_TARGET', '4'))
+LIVE_TARGET = int(os.environ.get('SWARM_P6_LIVE_TARGET', '10'))  # the fixed cap (#317)
+MB = 1024 ** 2
+# The memory one more worker needs: a worker Claude (node) with the git, pytest and build
+# processes it runs uses about 1 to 1.5 GB at its peak on tcode. Each start must find this much
+# over the floors below, so a batch of starts cannot push the host into swap. (#317)
+WORKER_MB = int(os.environ.get('SWARM_P6_WORKER_MB', '1500'))
+# The 1-minute load per core that holds starts: the same 1.5 per core as the 5-minute rule of
+# swarm-start-scoped (launches.LOAD_PER_CPU). Over it, the workers' test runs and builds wait
+# for a CPU, and a new worker makes every worker slower. The 1-minute value sees a burst of
+# starts before the 5-minute value does. (#317)
+LOAD_PER_CPU = float(os.environ.get('SWARM_P6_LOAD_PER_CPU', '1.5'))
+# The load one start adds: a new worker keeps about one core busy while it starts (node, the
+# worktree checkout, its first test run). With 4 cores and load 2.0, (6.0 - 2.0) / 1.0 = 4
+# starts are admitted now. (#317)
+LOAD_PER_START = float(os.environ.get('SWARM_P6_LOAD_PER_START', '1.0'))
 SLOT_WAIT = 600  # s a launch waits for another start to end before it is held
 
 
@@ -88,13 +108,79 @@ def live_workers(panes=None, root=None, exclude=()):
     return len(seen)
 
 
-def full(live=None):
-    """Why one more Project 6 worker must not start now, or None. Call it under slot(), right
-    before the start. live: the live worker count function (tests)."""
+def host_state():
+    """The host state the gate reads, live: launches.memory() ({current, high, max} of the
+    worker slice, host MemAvailable as avail, the load averages and the CPU count). When the
+    slice cannot be read, only the host MemAvailable (slots.mem_available) and the load: the
+    slice part of the gate is then skipped, the host part still holds."""
+    from . import launches, slots
+    try:
+        return launches.memory()
+    except Exception:
+        return dict(current=None, high=None, max=None, avail=slots.mem_available(),
+                    load=list(os.getloadavg()), cpus=os.cpu_count() or 1)
+
+
+def host_room(h):
+    """(starts, why): how many worker starts the memory and the load of host state h admit now,
+    and why none when 0. Memory: the host MemAvailable over launches.AVAIL_MIN and the worker
+    slice headroom over launches.FLOOR, WORKER_MB for each start (launches.admits must also
+    pass). Load: the 1-minute load under LOAD_PER_CPU per core, LOAD_PER_START for each start."""
+    from . import launches
+    avail = h.get('avail')
+    if avail is None:
+        return 0, "cannot read MemAvailable"
+    worker = WORKER_MB * MB
+    n_mem = max(0, (avail - launches.AVAIL_MIN) // worker)
+    if n_mem <= 0:
+        return 0, (f"MemAvailable {avail // MB} MB (needs {(launches.AVAIL_MIN + worker) // MB} MB: "
+                   f"{launches.AVAIL_MIN // MB} MB floor + {WORKER_MB} MB for a worker)")
+    if h.get('current') is not None:
+        room = launches.headroom(h)
+        if room is not None:
+            n_slice = max(0, (room - launches.FLOOR) // worker)
+            if n_slice <= 0:
+                return 0, (f"{launches.SLICE} headroom {room // MB} MB (needs "
+                           f"{(launches.FLOOR + worker) // MB} MB: {launches.FLOOR // MB} MB floor "
+                           f"+ {WORKER_MB} MB for a worker)")
+            n_mem = min(n_mem, n_slice)
+        if not launches.admits(h):  # the swarm-start-scoped rule (its 5-minute load) also holds
+            return 0, f"worker memory or 5-minute load holds starts ({launches.describe(h)}, load {h.get('load')})"
+    cpus = h.get('cpus') or 1
+    load = h.get('load') or [0.0]
+    top = LOAD_PER_CPU * cpus
+    n_load = int((top - load[0]) // LOAD_PER_START) if load[0] < top else 0
+    if n_load <= 0:
+        return 0, f"load {load[0]:.1f} on {cpus} cores (holds at {top:.1f})"
+    return int(min(n_mem, n_load)), ''
+
+
+def headroom(live=None, queued=0, host=None):
+    """(starts, why): how many Project 6 workers may start now (tangentswarm #317, the one gate):
+    the minimum of LIVE_TARGET - live workers - queued launches, and what the memory and the
+    load of this host admit (host_room). why says, in plain words, what holds a start when
+    starts is 0. live: the live worker count function; host: the host state function (tests).
+    It fails closed: a count or a host state that cannot be read admits no start."""
     try:
         n = (live or live_workers)()
     except Exception as e:  # fail closed: a count that cannot be read never lets a start through
-        return f"cannot count the live Project 6 workers ({type(e).__name__}: {str(e)[:120]})"
-    if n >= LIVE_TARGET:
-        return f"{n} live Project 6 workers (cap {LIVE_TARGET})"
-    return None
+        return 0, f"cannot count the live Project 6 workers ({type(e).__name__}: {str(e)[:120]})"
+    free = LIVE_TARGET - n - queued
+    if free <= 0:
+        return 0, (f"{n} live Project 6 workers" + (f" and {queued} queued launches" if queued else "")
+                   + f" (cap {LIVE_TARGET})")
+    try:
+        room, why = host_room((host or host_state)())
+    except Exception as e:
+        return 0, f"cannot read the host memory and load ({type(e).__name__}: {str(e)[:120]})"
+    if room <= 0:
+        return 0, why
+    return min(free, room), ''
+
+
+def full(live=None, host=None):
+    """Why one more Project 6 worker must not start now, or None: the cap or the memory and
+    load gate (headroom). Call it under slot(), right before the start. live, host: the live
+    worker count and host state functions (tests)."""
+    n, why = headroom(live=live, host=host)
+    return why if n <= 0 else None

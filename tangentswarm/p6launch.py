@@ -595,7 +595,10 @@ class P6Launcher:
             # tangentswarm #285: the cap check and the start under one lock, so two launches
             # (or a launch and a resume) cannot both see a free slot and both start
             with (self._slot or p6cap.slot)() as got:
-                full = (self._cap or p6cap.full)() if got else "another worker start holds the cap lock"
+                # tangentswarm #317: an injected cap only adds a hold; the gate (cap, memory, load)
+                # always runs, so no caller (the force launcher too) bypasses it
+                full = ((self._cap and self._cap()) or p6cap.full()) if got \
+                    else "another worker start holds the cap lock"
                 if full:
                     self.held(full)
                 self.make(node)
@@ -783,11 +786,13 @@ def drop_held(repo, n, path=None):
         _held_rw(path, lambda d: d.pop(_held_key(repo, n), None))
 
 
-def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None):
+def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None, host=None):
     """Queue the held launches again, in the pick order (held_order: board.cross_board_key, the hold
     time only as the tiebreak; tangentswarm #311), while the worker cap has a free slot
-    (swarm-promoted, every p6cap retry). free = LIVE_TARGET - live workers - p6launch
-    requests in the spool. fresh: read_pick, or another reader of the issues' pick fields; it
+    (swarm-promoted, every p6cap retry). free = p6cap.headroom (tangentswarm #317): the cap
+    minus live workers minus p6launch requests in the spool, and no more than the memory and the
+    load admit; the reason is logged when the gate holds them. host: the host state function
+    (tests). fresh: read_pick, or another reader of the issues' pick fields; it
     runs outside the lock, only when a slot is free and two or more launches wait, and a read
     that fails falls back to the fields kept at hold time. None: the kept fields only. A record leaves the queue only after its spool request is
     written, or when its launch ran (drop_held); one whose launch is in the spool is kept
@@ -799,7 +804,7 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
             first = held(path)
             spool0 = (flying or spooled)()
             waiting = [(k, r) for k, r in first.items() if (r.get('repo'), int(r.get('issue') or 0)) not in spool0]
-            if len(waiting) > 1 and p6cap.LIVE_TARGET - (live or p6cap.live_workers)() - len(spool0) > 0:
+            if len(waiting) > 1 and p6cap.headroom(live=live, queued=len(spool0), host=host)[0] > 0:
                 picks = fresh(waiting) or {}
         except Exception as e:  # the kept fields still give the pick order
             out(f"held launches: cannot read the issues' labels ({type(e).__name__}: {str(e)[:160]}); "
@@ -809,13 +814,10 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
     def run(d):
         if not d:
             return []
-        try:
-            n = (live or p6cap.live_workers)()
-        except Exception as e:
-            out(f"held launches: cannot count the live workers ({type(e).__name__}: {e}); none queued")
-            return []
         spool_now = (flying or spooled)()
-        free = p6cap.LIVE_TARGET - n - len(spool_now)
+        free, why = p6cap.headroom(live=live, queued=len(spool_now), host=host)
+        if free <= 0 and any((r.get('repo'), int(r.get('issue') or 0)) not in spool_now for r in d.values()):
+            out(f"held launches: none queued: {why}")
         done = []
         for k, rec in held_order(d.items(), picks):
             if (rec.get('repo'), int(rec.get('issue') or 0)) in spool_now:

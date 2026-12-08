@@ -588,9 +588,10 @@ def finishing():
 
 
 def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lock_wait=PULL_LOCK_WAIT,
-                 lock_path=None):
-    """The Project 6 Backlog pull of board b: free = LIVE_TARGET - live workers - launches
-    still queued or held (p6launch.in_flight); the next free Backlog issues in pick order (not
+                 lock_path=None, host=None):
+    """The Project 6 Backlog pull of board b: free = p6cap.headroom (tangentswarm #317): LIVE_TARGET
+    - live workers - launches still queued or held (p6launch.in_flight), and no more than the
+    memory and the load of the host admit (host: the host state function, tests); the next free Backlog issues in pick order (not
     one already queued) are each queued as one Project 6 launch (tangentswarm #98). The daemon
     runs each launch in its own process, so this does not wait for a Claude to start.
 
@@ -614,23 +615,22 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         def free_now():
             n = live()
             q = inflight()
-            return n, q, p6cap.LIVE_TARGET - n - len(q)
+            free, why = p6cap.headroom(live=lambda: n, queued=len(q), host=host)
+            return n, q, free, why
         try:
-            n, queued, free = free_now()
+            n, queued, free, why = free_now()
         except Exception as e:  # fail closed: no count, no launch
             res['note'] = f"Backlog pull: cannot count the live workers ({type(e).__name__}: {str(e)[:120]}): none pulled"
             return res
         if free <= 0:
-            res.update(ran=True, note=f"Backlog pull: {n} live Project 6 workers and {len(queued)} queued launches "
-                                      f"(target {p6cap.LIVE_TARGET}): none pulled")
+            res.update(ran=True, note=f"Backlog pull: {why}: none pulled")
             return res
         issues = (backlog or (lambda: backlog_issues(gql, b)))()
-        n, queued, free = free_now()  # again: the Backlog read can take seconds
+        n, queued, free, why = free_now()  # again: the Backlog read can take seconds
         picks = [i for i in issues if (i['repo'], int(i['number'])) not in queued][:max(free, 0)]
         res['ran'] = True
         if free <= 0:
-            res['note'] = (f"Backlog pull: {n} live Project 6 workers and {len(queued)} queued launches "
-                           f"(target {p6cap.LIVE_TARGET}): none pulled")
+            res['note'] = f"Backlog pull: {why}: none pulled"
             return res
         if not picks:
             res['note'] = f"Backlog pull: {n} live workers, no Project 6 Backlog issue to start"

@@ -1406,8 +1406,22 @@ main checkout at `~/ver/<repo name>` for the launch, and the long-running servic
 config only at start.
 
 The worker cap (tangentswarm #285, `tangentswarm.p6cap`) holds on every start of a Project 6
-worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 4) is its one source. Under
-one lock, held across the check and the start:
+worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 10) is its one source.
+
+The rule (tangentswarm #317, Michal 2026-12-07): the cap is fixed at 10, and the memory and the
+load of the host are the dynamic gate. With headroom, up to 10 workers run in parallel. When
+memory or load is tight, fewer start. The cap is never removed. `p6cap.headroom()` is the one
+gate: the minimum of (cap - live workers - queued launches) and what the host admits:
+
+- memory: host MemAvailable over 1.5 GB, and the `swarm-workers.slice` headroom over 700 MB
+  (the `launches.admits` floors), with `SWARM_P6_WORKER_MB` (default 1500) for each start.
+- load: the 1-minute load under `SWARM_P6_LOAD_PER_CPU` (default 1.5) per core, with
+  `SWARM_P6_LOAD_PER_START` (default 1.0) for each start.
+
+A held start logs the reason in plain words, for example `MemAvailable 1400 MB (needs 3036 MB:
+1536 MB floor + 1500 MB for a worker)` or `load 6.1 on 4 cores (holds at 6.0)`. An injected cap
+(the force launcher's `cap=lambda: None`) can only add a hold; it never bypasses the gate.
+Under one lock, held across the check and the start:
 
 - a launch (`P6Launcher.run`: the pull, the idle sweep, `swarm-p6-launch` and any spool
   `p6launch` request) at the cap makes nothing. It goes to the held queue

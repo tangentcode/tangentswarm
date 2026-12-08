@@ -215,6 +215,9 @@ def isolated_state(tmp_path, monkeypatch):
     # tangentswarm #285: the worker cap never reads the real tmux panes; a test sets its own count
     from tangentswarm import p6cap
     monkeypatch.setattr(p6cap, 'live_workers', lambda **kw: 0)
+    # tangentswarm #317: the gate never reads the real host memory or load; ample by default
+    monkeypatch.setattr(p6cap, 'host_state', lambda: dict(current=None, high=None, max=None,
+                                                          avail=64 * 1024 ** 3, load=[0.0, 0.0, 0.0], cpus=8))
     # tangentswarm #209: pre-staging is off, its state is scratch, and never a real systemd-run
     from tangentswarm import prestaging
     monkeypatch.delenv('SWARM_PRESTAGING', raising=False)
