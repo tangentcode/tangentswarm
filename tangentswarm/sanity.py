@@ -11,7 +11,8 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   no-status              an open card with an empty Status
   unknown-column         a column that workflow.md does not name (one finding per column)
   pr-in-issue-column     an open PR in Inbox, Discuss, Triage, Backlog or Active
-  issue-in-pr-column     an open issue in a PR column (In Progress .. Parked, Done, Canceled),
+  issue-in-pr-column     an open issue in a PR column (In Progress .. Blocked, Done, Canceled;
+                         an issue with the `blocked` label may wait in Blocked: #432),
                          except Needs Input
   issue-in-needs-input   an open issue in Needs Input (#82: with no PR it goes in Triage or
                          Discuss; with a PR, the PR goes in Needs Input and the issue in Active)
@@ -19,7 +20,7 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
                          PR closes (#82: an issue moves to Active as soon as its PR is made)
   open-pr-in-done        an open PR in Done (Done holds merged PRs)
   open-pr-in-canceled    an open PR in Canceled (Canceled holds closed PRs)
-  not-draft              a ready PR in In Progress, Needs Input or Parked (draft PRs only)
+  not-draft              a ready PR in In Progress, Needs Input or Blocked (draft PRs only)
   draft                  a draft PR in Auto Review, Ready, Staging or Human Review
   no-live-claude         an In Progress PR with no live Claude in a worktree on its branch
                          (not one that waits for a Claude: unstarted or a queued revive, #101;
@@ -91,9 +92,10 @@ WORK2 = 'work2'
 ISSUE_COLS = (board.INBOX, board.DISCUSS, board.TRIAGE, board.BACKLOG, board.ACTIVE)
 FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT, board.READY, board.STAGING,
              board.HUMAN_REVIEW)
-PR_COLS = FLOW_COLS + (board.DONE, board.CANCELED, board.PARKED)
+PR_COLS = FLOW_COLS + (board.DONE, board.CANCELED, board.BLOCKED)
 DRAFT_COLS = board.DRAFT_COLS
 READY_COLS = (board.AUTO_REVIEW, board.READY, board.STAGING, board.HUMAN_REVIEW)
+BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an issue with it may wait in Blocked
 DEFERRED = 'Deferred'  # #82: a valid holding column of Project 4 (no option id in the config)
 
 
@@ -105,14 +107,15 @@ RULES = {
     'no-status': 'Each card must have a Status. Never leave the Status empty.',
     'unknown-column': 'The board columns are the ones in the Board columns table of workflow.md.',
     'pr-in-issue-column': 'Issues go in Inbox, Discuss, Triage, Backlog and Active; pull requests go in the '
-                          'columns from In Progress to Parked.',
-    'issue-in-pr-column': 'An issue never goes in a pull-request column. An open issue never goes in Done.',
+                          'columns from In Progress to Blocked.',
+    'issue-in-pr-column': 'An issue never goes in a pull-request column. An open issue never goes in Done. '
+                          'An issue with the blocked label may wait in Blocked.',
     'issue-in-needs-input': 'An issue in Needs Input with no PR goes in Triage (a simple question) or Discuss. '
                             'When the issue has a PR, the PR goes in Needs Input and the issue in Active.',
     'issue-not-active': 'An issue moves to Active as soon as its PR is made.',
     'open-pr-in-done': 'Done holds pull requests that are merged to main.',
     'open-pr-in-canceled': 'Canceled holds closed pull requests that will not merge.',
-    'not-draft': 'In Progress, Needs Input and Parked hold draft pull requests.',
+    'not-draft': 'In Progress, Needs Input and Blocked hold draft pull requests.',
     'draft': 'Auto Review holds pull requests that are marked ready; a draft does not go past In Progress.',
     'no-live-claude': 'In Progress holds draft pull requests that a worker works on now.',
     'active-work2': 'Active holds only issues without the work2 label.',
@@ -374,6 +377,8 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), he
         if c['kind'] == 'issue':
             if col == board.NEEDS_INPUT:
                 continue  # issue-in-needs-input, in _active_rules (it needs the PRs)
+            if col == board.BLOCKED and BLOCKED_LABEL in (c.get('labels') or ()):
+                continue  # tangentswarm #432: it waits in Blocked for its blockers
             if col not in ISSUE_COLS:
                 add('issue-in-pr-column', f"is an open issue in {col}")
             continue

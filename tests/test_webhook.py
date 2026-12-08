@@ -403,7 +403,7 @@ def test_a_push_to_a_draft_in_in_progress_is_left_to_the_stop_hook():
     assert ex.calls == [] and 'left to the Stop hook' in ex.done[0]
 
 
-@pytest.mark.parametrize('col', [None, board.NEEDS_INPUT, board.DONE, board.CANCELED, board.PARKED])
+@pytest.mark.parametrize('col', [None, board.NEEDS_INPUT, board.DONE, board.CANCELED, board.BLOCKED])
 def test_a_push_with_no_card_or_in_a_held_column_is_not_moved(col):
     ex = Fake(col=col, full=dict(codex_pr(), isDraft=False))
     ex.run(W.Action('handoff', 7, args={'push': True}))
@@ -1232,7 +1232,7 @@ def test_a_closed_issue_in_triage_or_discuss_goes_to_done_or_canceled(col, reaso
     assert calls[0][calls[0].index('--id') + 1] == 'IT1' and calls[0][-1] == b.option[to]
 
 
-@pytest.mark.parametrize('col', [board.BACKLOG, board.DONE, board.CANCELED, board.PARKED])
+@pytest.mark.parametrize('col', [board.BACKLOG, board.DONE, board.CANCELED, board.BLOCKED])
 def test_a_closed_issue_in_another_column_is_left_alone(col, monkeypatch):
     ex, calls = closed_ex(col, p6(), monkeypatch)
     for a in W.classify('issues', issue_closed()):
@@ -1444,7 +1444,7 @@ def test_needs_input_to_active_to_in_progress_revives_exactly_once():
 
 
 @pytest.mark.parametrize('to, kind', [(board.ACTIVE, 'answered'), (board.IN_PROGRESS, 'answered'),
-                                      (board.BACKLOG, 'answered'), (board.PARKED, 'draft')])  # #266: Parked holds drafts
+                                      (board.BACKLOG, 'answered'), (board.BLOCKED, 'draft')])  # #266: Parked holds drafts
 def test_only_a_move_out_of_needs_input_into_a_working_column_is_an_answer(to, kind):
     assert [a.kind for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, to))] == [kind]
 
@@ -1704,7 +1704,7 @@ def test_needs_input_to_backlog_twice_resumes_the_worker_once():
 def test_needs_input_to_backlog_leaves_a_card_that_moved_on_since():
     """Class 1: the column is read again from the item before the move, not from the board
     cache (which still says Backlog); his next move wins (Codex on PR #375)."""
-    ex = _backlog_fake(live=board.PARKED)
+    ex = _backlog_fake(live=board.BLOCKED)
     for a in _backlog_answers():
         ex.run(a)
     assert len(ex.relays) == 1
@@ -1982,10 +1982,10 @@ def test_a_comment_answer_does_not_undo_a_newer_move_the_cache_has_not_seen():
     real = ex.give
 
     def give(n, text):
-        ex.col = board.PARKED  # the item itself moved on while the worker got the answer
+        ex.col = board.BLOCKED  # the item itself moved on while the worker got the answer
         return real(n, text)
     ex.give = give
     ex.run(_michal_says())
     assert len(ex.relays) == 1 and ex.errors == []
     assert not any(c[-1] == board.OPTION[board.IN_PROGRESS] for c in ex.calls)
-    assert any(f'is in {board.PARKED} now, not {board.NEEDS_INPUT}: not moved' in d for d in ex.done)
+    assert any(f'is in {board.BLOCKED} now, not {board.NEEDS_INPUT}: not moved' in d for d in ex.done)

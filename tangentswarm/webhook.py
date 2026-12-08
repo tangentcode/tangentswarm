@@ -64,7 +64,7 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            unit (tangentswarm.deploy, #113: tests, restart, unit check, rollback)
   card     a new PR or issue: Project 4 card with the right Status. A new platform PR is then
            checked for exactly one Active issue (tangentswarm #264, tangentswarm.oneactive)
-  draft    a PR card moved into In Progress, Needs Input or Parked by anyone (tangentswarm #266):
+  draft    a PR card moved into In Progress, Needs Input or Blocked by anyone (tangentswarm #266):
            the PR becomes a draft, after a fresh read shows it ready and still in that column
   wake     an exception (EXCEPTIONS): one deduped, rate-limited POST to swarmbot's wake URL
 
@@ -551,7 +551,7 @@ def tip_pr(branch, base, sha, premerge, pulls):
 
 def project_move(p):
     """projects_v2_item: the Status moves (_with_park), and tangentswarm #266: a PR card that
-    comes into In Progress, Needs Input or Parked (board.DRAFT_COLS) by anyone's move becomes a
+    comes into In Progress, Needs Input or Blocked (board.DRAFT_COLS) by anyone's move becomes a
     draft ('draft'). A reject or an answer drafts the PR itself, so it gets no second draft."""
     acts = _with_park(p)
     d = _draft_action(p)
@@ -656,6 +656,8 @@ def _card_move(p, b, frm, to, node, wake, moved_at):
         # tangentswarm #203 (platform #657, Michal 2026-12-04 3:34 PM ET: "It should be unblocked
         # now", card to Backlog): also an answer. A PR's worker is resumed and its card goes to
         # In Progress; an issue with no PR stays in Backlog for the fill (do_answered).
+        # tangentswarm #432: not on a card that waits on unlanded tickets: that is a hold, and
+        # the card goes to Blocked (Executor.hold_blocked).
         return [Action('answered', 0, f'Michal answered the question (card to {to})',
                        dict(node=node, board=b.number, backlog=True))]
     # tangentswarm #144: a card that leaves Human Review, Staging or Ready (or reaches one of
@@ -685,6 +687,14 @@ CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
   ...on Issue{projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
+
+
+# tangentswarm #432: the hold read of a Needs Input -> Backlog move (Executor.blocked_why)
+BLOCKED_LABEL = 'blocked'
+BLOCKED_HOLD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  issueOrPullRequest(number:$n){...on Issue{labels(first:50){nodes{name}}}
+  ...on PullRequest{labels(first:50){nodes{name}}
+    closingIssuesReferences(first:10){nodes{number repository{nameWithOwner} labels(first:50){nodes{name}}}}}}}}"""
 
 
 ANSWERS_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n)'
@@ -819,7 +829,7 @@ class Executor:
             self.note(f"#{n}: the draft conversion failed (see the event log)")
 
     def do_draft(self, a):
-        """tangentswarm #266: a PR card came into In Progress, Needs Input or Parked by a move
+        """tangentswarm #266: a PR card came into In Progress, Needs Input or Blocked by a move
         that did not go through board.move_card (a hand move, another bot, a worker's gh call).
         Read the PR and its card again first: a late or repeated event (the card moved on, or
         the PR is a draft already, or closed) changes nothing."""
@@ -931,7 +941,7 @@ class Executor:
     def back_to_work(self, n, text, why, passed_rule=False):
         """Relay, then In Progress, only when a worker has it (never demote into a column with
         no worker); else wake swarmbot. A merged or closed PR, or a card in Done, Canceled or
-        Parked, is left alone (Codex on PR #26: a late Codex or CI delivery restarted done work).
+        Blocked, is left alone (Codex on PR #26: a late Codex or CI delivery restarted done work).
         passed_rule: add CODEX_PASSED when Codex has passed the head (tangentswarm #179).
         tangentswarm #146: a Ready PR fixed in place (flow.fixing) gets the relay and stays in Ready.
         tangentswarm #99: Codex findings on a Project 6 PR with no live worker never wake
@@ -940,7 +950,7 @@ class Executor:
         details = advance.codex_details(self.g['gql'], n, self.repo)
         state = (details.get('state') or 'OPEN')
         item, col = self.card(n)
-        if state != 'OPEN' or col in (board.DONE, board.CANCELED, board.PARKED):
+        if state != 'OPEN' or col in (board.DONE, board.CANCELED, board.BLOCKED):
             return self.note(f"#{n}: {why}, but the PR is {state.lower()} and its card is in {col}: no rework")
         if passed_rule:
             text += self.codex_passed(n, details)
@@ -1120,7 +1130,7 @@ class Executor:
     def ask_codex(self, n, head, full, retry_only=False, col=None, item=None):
         """ "@codex review" for head through the one guarded poster (tangentswarm #63): every
         ask and retry is logged with its head; a skip is a note. A card in Done, Canceled,
-        Parked or Needs Input gets no ask (Codex on PR #92: a late Codex error reply on
+        Blocked or Needs Input gets no ask (Codex on PR #92: a late Codex error reply on
         stopped work); ask() itself skips a PR that is not open. A head with the same patch
         as a Codex-clean head gets no ask: the clean result carries forward (tangentswarm #162),
         and the MinBot check and a cascade are queued, the same as for a Codex clean result.
@@ -1129,7 +1139,7 @@ class Executor:
         from . import codexrounds
         if col is None:
             item, col = self.card(n)
-        if col in (board.DONE, board.CANCELED, board.PARKED, board.NEEDS_INPUT):
+        if col in (board.DONE, board.CANCELED, board.BLOCKED, board.NEEDS_INPUT):
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: the card is in {col}")
         res = codexrounds.ask(n, head, 'swarm-webhook', full, repo=self.repo, sh=self._sh, dry=self.dry,
                                 retry_only=retry_only, sleep=self.gh_sleep,
@@ -1255,7 +1265,7 @@ class Executor:
         item, col = self.card(a.pr)
         if col is None and a.args.get('push'):
             return self.note(f"#{a.pr}: a push with no card: not moved")
-        if col in (board.NEEDS_INPUT, board.DONE, board.CANCELED, board.PARKED):
+        if col in (board.NEEDS_INPUT, board.DONE, board.CANCELED, board.BLOCKED):
             return self.note(f"#{a.pr}: card in {col}: not moved")
         full = ghretry.retry(lambda: self.pr_full(a.pr), self.gh_sleep)
         head = full.get('headRefOid')
@@ -1524,6 +1534,11 @@ class Executor:
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])
         backlog = bool(a.args.get('backlog'))
+        if backlog and n:
+            # tangentswarm #432: a card that waits only on unlanded tickets is held, not answered
+            why = self.blocked_why(n)
+            if why:
+                return self.hold_blocked(n, why)
         if backlog and (not n or getattr(self, 'node_kind', None) == 'Issue'):
             # tangentswarm #203: an issue card is queued work; the fill launches it from Backlog
             return self.note(f"Needs Input -> Backlog on issue {'#' + str(n) if n else a.args['node']}: "
@@ -1548,6 +1563,57 @@ class Executor:
         self.note(f"#{n}: Michal's answer relayed ({note})")
         if backlog:
             self.backlog_to_work(n)
+
+    open_blockers = None  # tangentswarm #432: blockers.open_blockers(repo, n, max_age=0); tests set a fake
+
+    def blocked_why(self, n):
+        """tangentswarm #432 (Michal 2026-12-08 12:02 PM ET): why item n of the action's repo
+        waits only on unlanded tickets, else ''. It does when it, or an issue its PR closes,
+        has the `blocked` label or an open native blocker (blockers.py). Every read is fresh:
+        the hold is decided right before the action. A failed read raises, so the action
+        fails: nothing is relayed and nothing is moved, and a replay decides again."""
+        from . import blockers
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](BLOCKED_HOLD_Q, owner=owner, name=name, n=n)
+        node = ((d or {}).get('repository') or {}).get('issueOrPullRequest') or {}
+        items = [(self.repo, n, node)] + [
+            ((i.get('repository') or {}).get('nameWithOwner') or self.repo, i.get('number'), i)
+            for i in (node.get('closingIssuesReferences') or {}).get('nodes') or [] if i.get('number')]
+        for repo, x, it in items:
+            if BLOCKED_LABEL in {(l or {}).get('name') for l in (it.get('labels') or {}).get('nodes') or []}:
+                return f"{repo}#{x} has the `{BLOCKED_LABEL}` label"
+        if not blockers.enabled():
+            return ''
+        read = self.open_blockers or (lambda repo, x: blockers.open_blockers(repo, x, max_age=0))
+        for repo, x, _ in items:
+            got = read(repo, x)
+            if got:
+                return f"{repo}#{x} is blocked by {', '.join(got)} (still open)"
+        return ''
+
+    def hold_blocked(self, n, why):
+        """tangentswarm #432: Michal moved card n from Needs Input to Backlog, but it waits only
+        on unlanded tickets, so the move is a hold, not an answer. Nothing is relayed: the
+        worker is not resumed (a Project 6 worker session is parked), the item gets the
+        `blocked` label, and the card goes to Blocked. The unblock step (#431) takes it back
+        to the flow when its last blocker lands. The column is read again from the item first,
+        before any step (Codex on PR #437: a late delivery must not park a worker that his newer
+        move to In Progress resumed): a card that left Backlog since is left alone."""
+        self.note(f"{self.repo}#{n}: Needs Input -> Backlog is a hold, not an answer: {why}")
+        item, col = self.card_direct(n)
+        if not item or col != board.BACKLOG:
+            return self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.BACKLOG}: not moved, "
+                             "nothing parked")
+        if self.board_ is not board.DEFAULT and getattr(self, 'node_kind', None) == 'PullRequest':
+            self.queue_park(n, 'park', f"its card waits in {board.BLOCKED} for its blockers")
+        if not self.board_.option.get(board.BLOCKED):
+            return self.note(f"{self.repo}#{n}: board {self.board_.number} has no {board.BLOCKED} column: "
+                             f"the card stays in {board.BACKLOG}")
+        if self.dry:
+            self.note(f"would add the {BLOCKED_LABEL} label to {self.repo}#{n}")
+        else:
+            self._sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{n}/labels', '-f', f'labels[]={BLOCKED_LABEL}'])
+        self.move(n, item, board.BLOCKED)
 
     def backlog_to_work(self, n):
         """tangentswarm #203: the worker of PR n has Michal's answer (his Needs Input -> Backlog

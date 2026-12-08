@@ -26,7 +26,7 @@ staging = true
 "Human Review" = "opt-human-review"
 "Done" = "opt-done"
 "Canceled" = "opt-canceled"
-"Parked" = "opt-parked"
+"Blocked" = "opt-parked"           # was "Parked" (tangentswarm #432): the same option id; the old key still works
 
 [staging]
 # The staging sites that must serve a PR's head (key = host).
@@ -107,7 +107,7 @@ hold_merge = ["tangentcode/minbot"]
 "Human Review" = "opt6-human-review"
 "Done" = "opt6-done"
 "Canceled" = "opt6-canceled"
-"Parked" = "opt6-parked"
+"Blocked" = "opt6-parked"
 
 # [methlab]
 # The Meth Lab live sandbox (tangentswarm #115, docs/meth-lab.md): a separate Free GitHub

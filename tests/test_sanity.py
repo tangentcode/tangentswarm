@@ -37,7 +37,7 @@ def test_a_clean_board_has_no_findings():
              issue(2, board.ACTIVE), pr(11, board.HUMAN_REVIEW, closes=[(2, ())]),
              issue(3, board.BACKLOG), issue(4, board.TRIAGE), issue(5, board.INBOX, labels=['work2']),
              pr(12, board.READY, closes=[(5, ['work2'])]),  # a work2 PR: no Active card
-             pr(13, board.PARKED, closes=[(3, ())])]
+             pr(13, board.BLOCKED, closes=[(3, ())])]
     assert sanity.check(cards, [claude(1, '/w/platform.b10', 'b10')]) == []
 
 
@@ -45,7 +45,7 @@ def test_each_column_rule_has_its_finding():
     cards = [pr(1, None), issue(2, None),
              pr(3, board.BACKLOG), issue(4, board.READY), issue(5, board.DONE),
              pr(6, board.DONE), pr(7, board.CANCELED),
-             pr(8, board.NEEDS_INPUT, draft=False), pr(9, board.PARKED, draft=False),
+             pr(8, board.NEEDS_INPUT, draft=False), pr(9, board.BLOCKED, draft=False),
              pr(10, board.AUTO_REVIEW, draft=True), pr(11, board.STAGING, draft=True)]
     got = [r for r in rules(sanity.check(cards, [])) if r[0] != 'flow-pr-active-count']
     assert got == [('draft', 10), ('draft', 11), ('issue-in-pr-column', 4), ('issue-in-pr-column', 5),
@@ -94,7 +94,7 @@ def test_an_issue_in_needs_input_goes_to_triage_or_discuss_or_its_pr_goes_there(
     got = sanity.check(cards, [])
     assert rules(got) == [('issue-in-needs-input', 2)]  # the PR finding is not sent twice
     assert 'its PR (#20) goes in Needs Input and the issue in Active' in got[0]['text']
-    cards = [issue(3, board.NEEDS_INPUT), pr(30, board.PARKED, closes=[(3, ())])]
+    cards = [issue(3, board.NEEDS_INPUT), pr(30, board.BLOCKED, closes=[(3, ())])]
     assert 'its PR (#30)' in sanity.check(cards, [])[0]['text']
 
 
@@ -105,7 +105,7 @@ def test_an_issue_moves_to_active_as_soon_as_its_pr_is_made():
         got = sanity.check(cards, [claude(1, '/w/x', 'b10')])
         assert rules(got) == [('issue-not-active', 1)], col  # one finding, not a second one on the PR
         assert f'is in {col} but has an open PR (#10); it goes in Active' in got[0]['text']
-    assert sanity.check([issue(1, board.BACKLOG), pr(10, board.PARKED, closes=[(1, ())])], []) == []
+    assert sanity.check([issue(1, board.BACKLOG), pr(10, board.BLOCKED, closes=[(1, ())])], []) == []
     assert sanity.check([issue(1, board.INBOX, labels=['work2']),
                          pr(10, board.READY, closes=[(1, ['work2'])])], []) == []
 
@@ -142,7 +142,7 @@ def test_active_holds_open_issues_with_exactly_one_flow_pr_and_no_work2():
     cards = [issue(1, board.ACTIVE),                                     # no PR
              issue(2, board.ACTIVE), pr(20, board.READY, closes=[(2, ())]), pr(21, board.STAGING, closes=[(2, ())]),
              issue(3, board.ACTIVE, labels=['work2']), pr(30, board.READY, closes=[(3, ['work2'])]),
-             issue(4, board.ACTIVE), pr(40, board.PARKED, closes=[(4, ())])]   # Parked is not a flow column
+             issue(4, board.ACTIVE), pr(40, board.BLOCKED, closes=[(4, ())])]   # Parked is not a flow column
     got = rules(sanity.check(cards, []))
     assert got == [('active-pr-count', 1), ('active-pr-count', 2), ('active-pr-count', 4), ('active-work2', 3)]
     assert rules(sanity.check(cards[:1], [], hold_issues={(P, 1)})) == []  # launch in flight
@@ -665,7 +665,7 @@ def test_a_failed_board_read_still_runs_the_other_checks_and_keeps_its_findings(
     def broken(gql_, b):
         raise RuntimeError('gh api graphql: rate limited')
     monkeypatch.setattr(sanity, 'cards_from_board', broken)
-    snap = boardcache.snapshot(gql([node(8, board.PARKED, draft=False, closes=[(1, ())])]), max_age=0)
+    snap = boardcache.snapshot(gql([node(8, board.BLOCKED, draft=False, closes=[(1, ())])]), max_age=0)
     failed = {}
     found = sanity.gather({'gql': None}, snap, T0 + 700, claudes=[], failed=failed, units=[])
     assert [f['key'] for f in found] == [F1['key']] and 'rate limited' in failed[6]

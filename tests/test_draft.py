@@ -36,7 +36,7 @@ def test_a_pr_move_into_needs_input_or_parked_makes_it_a_draft():
     """tangentswarm #266: platform #759 was moved into Needs Input and stayed ready for review."""
     calls = []
     board.move_card(_gate(), 'I7', board.NEEDS_INPUT, calls.append, n=7)
-    board.move_card({}, 'I8', board.PARKED, calls.append, n=8, b=B2, repo='o/a')
+    board.move_card({}, 'I8', board.BLOCKED, calls.append, n=8, b=B2, repo='o/a')
     assert board.DRAFTED == [(7, PLATFORM), (8, 'o/a')]
 
 
@@ -234,7 +234,7 @@ def _run(ex, payload):
 
 
 @pytest.mark.parametrize('frm, to', [(board.IN_PROGRESS, board.NEEDS_INPUT), (board.AUTO_REVIEW, board.IN_PROGRESS),
-                                     (board.HUMAN_REVIEW, board.PARKED)])
+                                     (board.HUMAN_REVIEW, board.BLOCKED)])
 def test_a_move_into_a_draft_column_by_anyone_makes_the_pr_a_draft(frm, to):
     """platform #759 went into Needs Input by a worker's move and stayed ready."""
     ex = _draft_ex(col=to)

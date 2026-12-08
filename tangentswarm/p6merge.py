@@ -381,7 +381,7 @@ class P6Merge:
         worker with them.
 
         The park comes last, and only when every step before it worked (Codex on PR #272): a
-        card that a person moved out of In Progress or Auto Review (Needs Input, Parked,
+        card that a person moved out of In Progress or Auto Review (Needs Input, Blocked,
         Canceled, ...), a new head, a failed `gh pr ready` or a failed card move stops the hold
         with no park and no exception (not_held), so the live worker can call handoff again.
         The card is read fresh before the first step and again right before the move; the merge

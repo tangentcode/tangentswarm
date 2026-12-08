@@ -328,6 +328,17 @@ def empty_diff(d):
     return d.get('changedFiles') == 0
 
 
+# tangentswarm #432: platform #819, #823, #825, #828, #833 and #834 held only their empty
+# "Start #N" commit. They were never built, so they are not superseded.
+UNBUILT_WHY = 'its only commit is the empty Start commit: it was never built, not superseded'
+
+
+def start_only(d):
+    """True when PR d's only own commit is the launcher's empty Start commit (stacked.own_commits
+    is 1: the head is the Start commit). A read with no commits is not start-only."""
+    return stacked.own_commits(d) == 1
+
+
 def open_pr_commits(repo=None, gql=None):
     """[{number, head, base, changed, total, commits}] of ALL the open PRs of repo (one
     GraphQL read per 100 PRs). commits: the set of the last 100 commit ids of the PR, the
@@ -464,7 +475,9 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
                 workflow runs, default startupfail.head_runs)
     tangentswarm #174 adds two facts, with no AI and no comment:
       empty     the diff against the base is not empty (else: Needs Input, close as
-                superseded? superseded_to_needs_input)
+                superseded? superseded_to_needs_input). tangentswarm #432: an empty PR whose
+                only commit is the Start commit fails with kind 'unbuilt' instead: it was
+                never built, so no superseded question
       carries   it carries no commit of another open PR that is not on main yet (carried);
                 the reason names that PR, which has to land first
     prs: open_pr_commits(), or a function that returns it (default: one read of the repo's
@@ -474,6 +487,8 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
     if not head or now != head:
         return 'head', f"head moved to {now[:8] or '-'}, not {(head or '-')[:8]}"
     if empty_diff(d):
+        if start_only(d):  # tangentswarm #432: never asked "superseded?"
+            return 'unbuilt', f"{UNBUILT_WHY} at {head[:8]}"
         return 'empty', f"{EMPTY_WHY} at {head[:8]}"
     if d.get('isDraft'):
         return 'draft', 'draft'

@@ -67,7 +67,7 @@ def test_a_live_parked_or_coming_worker_is_never_touched():
     assert picks([c], waiting=lambda x: True) == []
 
 
-@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.PARKED, board.DONE, board.CANCELED])
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.BLOCKED, board.DONE, board.CANCELED])
 def test_a_hold_column_is_never_touched(col):
     assert picks([card(1, col=col)]) == []
 
@@ -359,7 +359,7 @@ def test_a_ready_pr_in_in_progress_whose_head_codex_saw_becomes_a_draft_and_gets
     assert picks([c], live={('platform', c['branch'])}) == []  # a live worker keeps it
 
 
-@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.PARKED])
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.BLOCKED])
 def test_a_ready_pr_in_needs_input_or_parked_becomes_a_draft_and_is_never_advanced(col):
     """platform #759 sat ready in Needs Input. A question is open: never Auto Review, no worker."""
     c = card(759, col=col, draft=False)
@@ -486,7 +486,7 @@ def test_a_pending_ask_is_dropped_when_the_card_or_head_moved_on():
         assert asks == {} and f.asked == []
 
 
-@pytest.mark.parametrize('change', [dict(col=board.PARKED), dict(col=board.NEEDS_INPUT), dict(draft=True),
+@pytest.mark.parametrize('change', [dict(col=board.BLOCKED), dict(col=board.NEEDS_INPUT), dict(draft=True),
                                     dict(head='b' * 40), dict(state='CLOSED')])
 def test_a_pending_ask_reads_the_card_again_and_is_dropped_when_it_changed_after_the_board_read(change):
     """Codex on PR #310 (P2): the board read says Auto Review, but the card went to Parked or

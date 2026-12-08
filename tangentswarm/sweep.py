@@ -15,7 +15,7 @@ and for each one only when ALL of these are true:
   - no worker is on its way (a platform unstarted record, queued revive or cloud worker,
     slots.waiting; a queued or running Project 6 launch, p6launch.in_flight)
   - nothing happened on the PR for IDLE_HOURS (its updatedAt)
-  - the card is not in Needs Input, Parked, Done or Canceled, and has no blocked or
+  - the card is not in Needs Input, Blocked, Done or Canceled, and has no blocked or
     parked label (an intentional hold, tangentswarm #245)
 
 Each pick gets a worker with a sweep brief (BRIEF_DIR/sweep-<repo name>-<PR>.md): finish
@@ -37,13 +37,13 @@ queued launches, and what the memory and the load admit), so the sweep fills eve
 A platform pick starts at most MAX_STARTS per sweep (the cascade's start retry starts it).
 
 Before the picks, the sweep fixes each ready (not draft) PR in In Progress, Needs Input or
-Parked (board.DRAFT_COLS; tangentswarm #266, the sanity rule not-draft). It reads the PR and
+Blocked (board.DRAFT_COLS; tangentswarm #266, the sanity rule not-draft). It reads the PR and
 its card again first and skips the PR when either changed. Then:
   advance  In Progress, and no Codex result names the head: the worker marked a new head
            ready, so the work is done. The card goes to Auto Review, and "@codex review" is
            asked for the head (the same as a push to a ready PR in In Progress, #84).
   draft    every other one (a head that Codex has seen came back, a question in Needs Input,
-           a Parked PR): the PR becomes a draft. An In Progress draft with no worker is then
+           a Blocked PR): the PR becomes a draft. An In Progress draft with no worker is then
            picked as usual and gets one.
 
 State: <alerts state dir>/sweep.json {'at': last sweep, 'prs': {'repo#n': {head, at, tries}},
@@ -61,7 +61,7 @@ IDLE_HOURS = float(os.environ.get('SWARM_SWEEP_IDLE_HOURS', '2'))
 EVERY = int(os.environ.get('SWARM_SWEEP_EVERY', '1800'))  # s between sweeps
 MAX_STARTS = int(os.environ.get('SWARM_SWEEP_MAX_STARTS', '2'))  # platform worker starts per sweep
 MAX_TRIES = int(os.environ.get('SWARM_SWEEP_MAX_TRIES', '3'))  # starts per PR head
-HOLD_COLS = (board.NEEDS_INPUT, board.PARKED, board.DONE, board.CANCELED)
+HOLD_COLS = (board.NEEDS_INPUT, board.BLOCKED, board.DONE, board.CANCELED)
 HOLD_LABELS = {'blocked', 'parked'}
 PLATFORM = 'tangentcode/platform'
 
@@ -429,7 +429,7 @@ def fix_ready(cards, gql, dry=False, out=print, reread=None, reviewed=None, draf
 
     def retry_ask(c, key):
         """A pending ask (Codex on PR #310): read the card and the PR again first. The board
-        read can be stale: the card may have gone to Parked or Needs Input, or the PR may be a
+        read can be stale: the card may have gone to Blocked or Needs Input, or the PR may be a
         draft now or have a new head. A failed read keeps the ask pending."""
         if c['col'] != board.AUTO_REVIEW or c['draft'] or asks[key] != c['head']:
             asks.pop(key, None)  # the card or the head moved on: the old ask is not needed

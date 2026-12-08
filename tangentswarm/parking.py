@@ -460,7 +460,7 @@ def tell_coordinator(repo, n, key, reason, head_fn=None, tell=None):
 def pr_gate(repo, n, state_fn=None, col_fn=None):
     """Codex on PR #392: why a kept relay or wake of PR repo#n must not go in now, or None.
     The guard of webhook.Executor.back_to_work, read again just before the wake and the send
-    (AGENTS.md class 1): a merged or closed PR, or a card in Done, Canceled or Parked, is
+    (AGENTS.md class 1): a merged or closed PR, or a card in Done, Canceled or Blocked, is
     dropped ('drop: ...'); a read that fails keeps it for the next pass ('wait: ...')."""
     from . import board
     try:
@@ -475,7 +475,7 @@ def pr_gate(repo, n, state_fn=None, col_fn=None):
         return f"wait: the PR or its card could not be read ({type(e).__name__}: {str(e)[:120]})"
     if not state:
         return "wait: the PR state could not be read"
-    if state != 'OPEN' or col in (board.DONE, board.CANCELED, board.PARKED):
+    if state != 'OPEN' or col in (board.DONE, board.CANCELED, board.BLOCKED):
         return f"drop: the PR is {state.lower()} and its card is in {col}"
     return None
 
@@ -576,7 +576,7 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
     the worker's prompt is not empty is kept, and the coordinator is told once when that lasts
     (check_not_ready; coord: its tell, for tests). Codex on PR #392: before the wake and the
     send, the PR and its card are read again (pr_gate; gate: for tests): a merged or closed PR
-    or a card in Done, Canceled or Parked drops the record. Returns (done, left)."""
+    or a card in Done, Canceled or Blocked drops the record. Returns (done, left)."""
     from . import slots
     tell_fn = tell_fn or (lambda repo, n, branch, text: slots.tell_p6(repo, n, branch, text))
     done = []

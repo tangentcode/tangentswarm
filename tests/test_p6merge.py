@@ -853,7 +853,7 @@ def test_a_failed_codex_ask_does_not_stop_the_hold():
     assert r['ready'] is True and 'Codex ask failed' in r['why'] and len(parked) == 1
 
 
-@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.PARKED, board.CANCELED, board.READY])
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.BLOCKED, board.CANCELED, board.READY])
 def test_a_card_a_person_moved_is_never_held(col):
     """Codex on PR #272: the hold moved a card out of Needs Input, Parked or Canceled."""
     w = World([full(draft=True, comments=[])])

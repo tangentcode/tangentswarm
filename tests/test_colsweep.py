@@ -75,9 +75,9 @@ def lock(tmp_path):
 
 def test_an_open_issue_in_parked_goes_to_triage_and_a_later_sweep_leaves_it(lock):
     """platform #161 and #163: issue cards still sat in Parked."""
-    f = Fake([issue(161, board.PARKED), issue(163, board.PARKED)])
+    f = Fake([issue(161, board.BLOCKED), issue(163, board.BLOCKED)])
     f.run(tmp=lock)
-    assert f.moves == [(TS, 161, board.PARKED, board.TRIAGE), (TS, 163, board.PARKED, board.TRIAGE)]
+    assert f.moves == [(TS, 161, board.BLOCKED, board.TRIAGE), (TS, 163, board.BLOCKED, board.TRIAGE)]
     assert len(f.records) == 2
     f.moves.clear()
     assert f.run(tmp=lock) == ['every card is in a valid column'] and f.moves == []
@@ -133,7 +133,7 @@ def test_a_closed_issue_in_done_is_fine(lock):
     assert f.run(tmp=lock) == ['every card is in a valid column'] and f.moves == []
 
 
-@pytest.mark.parametrize('col', [board.TRIAGE, board.DISCUSS, board.BACKLOG, board.PARKED, board.IN_PROGRESS])
+@pytest.mark.parametrize('col', [board.TRIAGE, board.DISCUSS, board.BACKLOG, board.BLOCKED, board.IN_PROGRESS])
 def test_a_closed_issue_elsewhere_follows_122(col, lock):
     """tangentswarm #122: Done when completed, Canceled when not planned or a duplicate."""
     f = Fake([issue(1, col, state='CLOSED', reason='COMPLETED'),
@@ -170,7 +170,7 @@ def test_valid_cards_are_left_alone(lock):
     f = Fake([issue(1, board.TRIAGE), issue(2, board.ACTIVE, prs=[(3, 'OPEN')]), issue(4, board.NEEDS_INPUT),
               issue(8, None), pr(3, board.IN_PROGRESS, draft=True), pr(5, board.NEEDS_INPUT), pr(6, board.DONE,
                                                                                                 state='MERGED'),
-              pr(7, board.PARKED, draft=True)])
+              pr(7, board.BLOCKED, draft=True)])
     assert f.run(tmp=lock) == ['every card is in a valid column'] and f.moves == []
 
 
@@ -178,7 +178,7 @@ def test_valid_cards_are_left_alone(lock):
 
 def test_a_card_moved_between_the_read_and_the_move_is_skipped(lock):
     """Class 1: Michal moves the card after the board read; the sweep must not undo his move."""
-    f = Fake([issue(161, board.PARKED)])
+    f = Fake([issue(161, board.BLOCKED)])
     f.before_reread = lambda fk: fk.set_col(f'I-{TS}-161', board.BACKLOG)
     lines = f.run(tmp=lock)
     assert f.moves == [] and f.records == [] and 'changed since the read' in lines[0]
@@ -194,14 +194,14 @@ def test_an_issue_closed_between_the_read_and_the_close_is_not_closed_twice(lock
 
 def test_a_failed_move_records_nothing_and_the_next_pass_tries_again(lock):
     """Class 3: the outcome, not the attempt."""
-    f = Fake([issue(161, board.PARKED)])
+    f = Fake([issue(161, board.BLOCKED)])
 
     def boom(c, to, b):
         raise RuntimeError('gh failed')
     lines = f.run(tmp=lock, move=boom)
     assert f.records == [] and 'failed' in lines[0]
     f.run(tmp=lock)
-    assert f.moves == [(TS, 161, board.PARKED, board.TRIAGE)] and len(f.records) == 1
+    assert f.moves == [(TS, 161, board.BLOCKED, board.TRIAGE)] and len(f.records) == 1
 
 
 def test_a_failed_close_records_nothing(lock):
@@ -215,10 +215,10 @@ def test_a_failed_close_records_nothing(lock):
 
 def test_the_same_number_in_two_repos_does_not_collide(lock):
     """Class 4: tangentswarm #5 is an open issue in Parked; methodology #5 is a valid PR."""
-    f = Fake([issue(5, board.PARKED, repo=TS), pr(5, board.IN_PROGRESS, draft=True, repo=METH),
+    f = Fake([issue(5, board.BLOCKED, repo=TS), pr(5, board.IN_PROGRESS, draft=True, repo=METH),
               issue(9, board.DONE, prs=[(5, 'MERGED')], repo=METH)])
     lines = f.run(tmp=lock)
-    assert f.moves == [(TS, 5, board.PARKED, board.TRIAGE)] and f.closed == [(METH, 9)]
+    assert f.moves == [(TS, 5, board.BLOCKED, board.TRIAGE)] and f.closed == [(METH, 9)]
     assert any(ln.startswith(f'moved {TS}#5 ') for ln in lines)
 
 
@@ -234,14 +234,14 @@ def test_a_pr_of_another_repo_does_not_count_as_the_issues_pr(lock):
 
 def test_two_passes_at_the_same_time_act_once(lock):
     """Class 2 and 5: the watchdog thread and swarm-colsweep --apply run together."""
-    f = Fake([issue(353, board.DONE, prs=[(400, 'MERGED')]), issue(161, board.PARKED)])
+    f = Fake([issue(353, board.DONE, prs=[(400, 'MERGED')]), issue(161, board.BLOCKED)])
     gate = threading.Barrier(2)
     ts = [threading.Thread(target=lambda: (gate.wait(), f.run(tmp=lock))) for _ in range(2)]
     for t in ts:
         t.start()
     for t in ts:
         t.join()
-    assert f.closed == [(TS, 353)] and f.moves == [(TS, 161, board.PARKED, board.TRIAGE)]
+    assert f.closed == [(TS, 353)] and f.moves == [(TS, 161, board.BLOCKED, board.TRIAGE)]
 
 
 # -- holds and limits ------------------------------------------------------------------------
@@ -262,16 +262,16 @@ def test_a_board_with_no_target_column_leaves_the_card(lock):
 
 def test_a_manager_board_is_not_swept(lock):
     b = board.Board(8, 'P8', 'SF', B.option, [TS], False, flow='manager')
-    f = Fake([issue(161, board.PARKED)], b=b)
+    f = Fake([issue(161, board.BLOCKED)], b=b)
     f.run(tmp=lock)
     assert f.moves == [] and f.reads == 0
 
 
 def test_a_dry_run_moves_nothing(lock):
-    f = Fake([issue(161, board.PARKED), issue(353, board.DONE, prs=[(400, 'MERGED')])])
+    f = Fake([issue(161, board.BLOCKED), issue(353, board.DONE, prs=[(400, 'MERGED')])])
     lines = f.run(apply=False, tmp=lock)
     assert f.moves == [] and f.closed == [] and f.records == []
-    assert lines[0].startswith(f'would move {TS}#161 Parked -> Triage')
+    assert lines[0].startswith(f'would move {TS}#161 Blocked -> Triage')
     assert lines[1].startswith(f'would close {TS}#353')
 
 
@@ -292,9 +292,9 @@ def test_the_default_close_closes_as_completed_in_the_cards_repo():
 def test_the_default_move_names_the_board_repo_and_kind(monkeypatch):
     calls = []
     monkeypatch.setattr(board, 'move_card', lambda g, item, col, sh=None, **kw: calls.append((item, col, kw)))
-    colsweep.default_move({'gql': None})({'item': 'X', 'n': 5, 'repo': TS, 'kind': 'issue', 'col': board.PARKED},
+    colsweep.default_move({'gql': None})({'item': 'X', 'n': 5, 'repo': TS, 'kind': 'issue', 'col': board.BLOCKED},
                                          board.TRIAGE, B)
-    assert calls == [('X', board.TRIAGE, dict(n=5, b=B, repo=TS, kind='issue', frm=board.PARKED))]
+    assert calls == [('X', board.TRIAGE, dict(n=5, b=B, repo=TS, kind='issue', frm=board.BLOCKED))]
 
 
 def test_the_watchdog_runs_the_column_sweep_with_the_sweep():
@@ -349,6 +349,6 @@ def test_a_cut_short_list_with_a_merged_pr_into_main_still_closes(lock):
 
 
 def test_a_cut_short_list_does_not_hold_an_issue_in_parked(lock):
-    f = Fake([issue(5, board.PARKED, partial=True)])
+    f = Fake([issue(5, board.BLOCKED, partial=True)])
     f.run(tmp=lock)
-    assert f.moves == [(TS, 5, board.PARKED, board.TRIAGE)]
+    assert f.moves == [(TS, 5, board.BLOCKED, board.TRIAGE)]

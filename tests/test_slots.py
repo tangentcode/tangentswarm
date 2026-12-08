@@ -69,7 +69,7 @@ def test_the_picker_takes_only_backlog_issues():
         (350, board.BACKLOG),                                  # parked by the handoff list
         (420, board.BACKLOG, {'labels': ['parked']}),
         (421, board.BACKLOG, {'labels': ['Triage']}),
-        (430, board.TRIAGE), (431, board.PARKED), (432, board.INBOX), (433, board.DISCUSS),
+        (430, board.TRIAGE), (431, board.BLOCKED), (432, board.INBOX), (433, board.DISCUSS),
         (434, board.BACKLOG),                                  # an open PR closes it
         (435, board.BACKLOG, {'repo': 'tangentcode/other'}), (436, board.BACKLOG, {'state': 'CLOSED'}),
         (507, board.BACKLOG, {'labels': ['fast-track']})]),
