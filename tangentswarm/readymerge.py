@@ -30,6 +30,19 @@ The merge, on a fresh read, in this order:
      (mergecleanup: the worker's window closes and its worktree is retired). For a Project 6
      repo this tool also runs that cleanup itself (p6merge, once per PR and head).
 
+The plain sweep (tangentswarm #414, swarm-advance --ready-sweep, readysweep): the swarm itself
+merges each Ready PR with this class and no AI (plain=True). Then a head that changed after
+the Staging step is no send-back: the PR stays in Ready with the reason. Step 5 also needs, on
+the same read: the closing link (the PR closes at least one issue), no unresolved review
+thread, and CI passed on the head (plain_problem). CI on a board with staging (Project 4): a
+real run of each Linux test workflow (stagingplace.TESTS, rs.yml and mna.yml) that applies
+concluded success on the head; a skipped or cancelled run is no pass. A workflow whose
+pull_request path filters skip every changed file does not apply (stagingplace.applies, as
+the Staging place decides it). An applicable workflow with no run on the head is started once
+per head (dispatch). CI on a board without staging
+(Project 6): every required check on the head passed (p6merge.ci_problem); a workflow whose
+path filters exclude every changed file makes no check on the head, so it is not applicable.
+
 The send-back (and step 3): one PR comment with the reason, then the card to In Progress (a
 draft). swarm-webhook's sendback action relays that comment to the worker.
 
@@ -53,6 +66,15 @@ MERGEABLE_WAIT = 3.0
 
 FIELDS = ("number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable "
           "labels(first:50){nodes{name}} " + statematrix.FILES_FIELD)
+# tangentswarm #414: the plain sweep reads the closing links, the review threads and the
+# required checks of the head too (the same shapes p6merge reads)
+PLAIN_FIELDS = FIELDS + """ closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
+ reviewThreads(last:100){pageInfo{hasPreviousPage}
+  nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid}}}}}
+ commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
+  ...on CheckRun{name status conclusion isRequired(pullRequestNumber:%d)}
+  ...on StatusContext{context state isRequired(pullRequestNumber:%d)}}}}}}}"""
+LINUX_OK = ('success',)  # tangentswarm #414: a skipped or cancelled Linux run does not count
 
 
 # -- the records: the staged head and Michal's approval ------------------------------------
@@ -141,10 +163,14 @@ class ReadyMerge:
     the executor (webhook.Executor: card reads, moves and the worker relay), so tests use fakes."""
 
     def __init__(self, repo, n, head=None, send_back=None, gql=None, sh=None, ex=None, p6cleanup=None,
-                 sleep=time.sleep, dry=False):
+                 sleep=time.sleep, dry=False, plain=False, runs=None, doc=None, dispatch=None):
         self.repo, self.n, self.head, self.why_back = repo, int(n), head or None, send_back
         self._gql, self._sh, self._ex, self._p6cleanup = gql, sh, ex, p6cleanup
         self.sleep, self.dry = sleep, dry
+        self.plain, self._runs = plain, runs  # tangentswarm #414: the swarm's own sweep, no AI
+        self._doc, self._dispatch = doc, dispatch  # the workflow YAML read and the workflow start
+        self.wait = False  # a refusal that only waits (CI running, Michal's approval, a hold): no judgment needed
+        self.gone = False  # the card left Ready or the PR is not open: nothing to record
         self.notes = []
 
     # -- tools ------------------------------------------------------------------------------
@@ -184,7 +210,8 @@ class ReadyMerge:
 
     def read(self):
         owner, name = self.repo.split('/')
-        d = self.gql(f'query{{repository(owner:"{owner}",name:"{name}"){{p: pullRequest(number:{self.n}){{{FIELDS}}}}}}}')
+        fields = PLAIN_FIELDS % (self.n, self.n) if self.plain else FIELDS
+        d = self.gql(f'query{{repository(owner:"{owner}",name:"{name}"){{p: pullRequest(number:{self.n}){{{fields}}}}}}}')
         return ((d or {}).get('repository') or {}).get('p') or {}
 
     # -- the steps --------------------------------------------------------------------------
@@ -194,14 +221,17 @@ class ReadyMerge:
             return self.result('refused', f"{self.repo} is not on a swarm board")
         item, col = self.ex.card_direct(self.n)
         if col != board.READY:
+            self.wait = self.gone = True  # it left Ready: nothing to judge here
             return self.result('refused', f"{self.repo}#{self.n} is in {col or 'no column'}, not in Ready: no change")
         pr = self.read()
         if pr.get('state') != 'OPEN':
+            self.wait = self.gone = True
             return self.result('refused', f"{self.repo}#{self.n} is {(pr.get('state') or 'not readable').lower()}: no change")
         now = pr.get('headRefOid') or ''
         if self.why_back:
             return self.send_back(item, self.why_back)
         if self.b.holds_merge(self.repo):  # tangentswarm #356: Michal merges this repo by hand
+            self.wait = True
             return self.result('refused', f"{self.repo} has hold_merge: no tool merges its PRs; Michal merges "
                                           f"#{self.n} by hand: it stays in Ready")
         rec = staged(self.repo, self.n)
@@ -211,11 +241,15 @@ class ReadyMerge:
                                           "it stays in Ready")
         if now != staged_at or (self.head and self.head != staged_at):
             seen = self.head if self.head and self.head != staged_at else now
+            if self.plain:  # tangentswarm #414: the reviewed head is not the head: it stays in Ready
+                return self.result('refused', f"{self.repo}#{self.n} head {seen[:8]} is not the reviewed head "
+                                              f"{staged_at[:8]} (the MinBot pass or Staging receipt): it stays in Ready")
             return self.send_back(item, f"the head changed after the Staging step (staged {staged_at[:8]}, "
                                         f"now {seen[:8]}): it goes back to In Progress, not to {self.base()}")
         # Rule 2: the route the swarm took decides it, not a second label read (the two reads
         # could disagree, Codex on PR #236). A PR sent to Human Review needs Michal's own move.
         if rec.get('to') != board.READY and approved_head(self.repo, self.n) != staged_at:
+            self.wait = True  # Michal's own move approves it
             return self.result('refused', f"{self.repo}#{self.n} went to Human Review after staging, and Michal did "
                                           f"not move it to Ready at {staged_at[:8]}: it stays in Ready")
         why = self.merge_problem(pr)
@@ -240,7 +274,9 @@ class ReadyMerge:
         (tangentswarm #243, #245)."""
         from . import blocked
         for i in range(MERGEABLE_TRIES):
+            self.wait = False
             if blocked.is_blocked(x.get('name') for x in (pr.get('labels') or {}).get('nodes') or []):
+                self.wait = True  # a bot holds it on purpose; the hold's lift wakes it
                 return (f"it has the {blocked.LABEL} label (a bot holds the merge; see its "
                         "\"Blocked by:\" comment)")  # tangentswarm #245, on each fresh read
             why = statematrix.pr_problem(pr, self.repo)
@@ -250,13 +286,108 @@ class ReadyMerge:
                 return 'it is a draft'
             if pr.get('baseRefName') != self.base():
                 return f"it targets {pr.get('baseRefName')}, not {self.base()}"
+            why = self.plain_problem(pr) if self.plain else None
+            if why:
+                return why
             if pr.get('mergeable') == 'MERGEABLE':
                 return None
             if pr.get('mergeable') != 'UNKNOWN' or i + 1 == MERGEABLE_TRIES:
                 break
             self.sleep(MERGEABLE_WAIT)
             pr = self.read()
+        self.wait = pr.get('mergeable') == 'UNKNOWN'  # GitHub still computes it: the next pass reads again
+        if pr.get('mergeable') == 'CONFLICTING':
+            return f"it conflicts with {self.base()} (mergeable CONFLICTING)"
         return f"GitHub does not confirm that it merges cleanly (mergeable {pr.get('mergeable')})"
+
+    def applying(self, pr, head):
+        """The Linux test workflows (stagingplace.TESTS) that apply to this PR: those whose
+        pull_request path filters do not skip every changed file (stagingplace.applies, the
+        same rule the Staging place uses; Codex on PR #416: a skipped workflow is never
+        started, so it must not be waited for). A file list that is cut, or none, applies all."""
+        from . import stagingplace
+        files = pr.get('files') or {}
+        paths = [f.get('path') or '' for f in files.get('nodes') or []]
+        if not paths or (files.get('totalCount') or 0) > len(paths):
+            return list(stagingplace.TESTS)
+        doc = self._doc or stagingplace.workflow_doc
+        return [w for w in stagingplace.TESTS if stagingplace.applies(doc(self.repo, w, head), paths)]
+
+    def dispatch(self, pr, head, workflows):
+        """Start each applicable Linux workflow that has no run on the head, once per repo,
+        PR, head and workflow (Codex on PR #416: nothing else starts it, so the PR would wait
+        in Ready forever). The run goes on the head branch (a branch of this repo only); a run on a
+        newer tip is read for that tip, never for this head. Marked only after the start went
+        through. Never raises."""
+        from . import alerts, flow
+        branch = pr.get('headRefName') or ''
+        if self.dry or not branch or (pr.get('headRepository') or {}).get('nameWithOwner') != self.repo:
+            return
+        st = alerts.state()
+        for w in workflows:
+            once = f"ready-dispatch:{self.repo}#{self.n}@{head}:{w}"
+            try:
+                with alerts.once_lock(once):
+                    if alerts.done_now(st, once):
+                        continue
+                    errs = (self._dispatch or (lambda ref, wfs, repo: flow.dispatch_tests(ref, wfs, repo=repo)))(
+                        branch, [w], self.repo)
+                    if errs:
+                        self.note(f"{w} not started on {head[:8]}: {'; '.join(errs)[:160]}")
+                        continue
+                    st.mark(once)
+                    self.note(f"started {w} on {branch} at {head[:8]}: it had no run on the head")
+            except Exception as e:
+                self.note(f"{w} not started on {head[:8]}: {type(e).__name__}: {str(e)[:120]}")
+
+    def plain_problem(self, pr):
+        """tangentswarm #414: the checks the plain sweep adds, on the same read, or None: the
+        closing link, no unresolved review thread, and CI passed on the head (ci_problem)."""
+        from . import p6merge
+        closes = [i for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or [] if i]
+        if not closes:
+            return 'the PR body lists no issue that it closes (no closing link)'
+        if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
+            return 'more than 100 review threads: they cannot all be read'
+        threads = p6merge.unresolved_threads(pr)
+        if threads:
+            return f"{len(threads)} unresolved review thread(s)"
+        return self.ci_problem(pr)
+
+    def ci_problem(self, pr):
+        """Why CI on the head is not passed, or None. A board with staging (Project 4): a real
+        run of each Linux test workflow (stagingplace.TESTS) concluded success on the head. A
+        board without staging (Project 6): every required check on the head passed
+        (p6merge.ci_problem; a path-filtered workflow that did not run is not applicable).
+        Sets self.wait when CI only still runs."""
+        from . import p6merge
+        head = pr.get('headRefOid') or ''
+        if not self.b.staging:
+            why = p6merge.ci_problem(pr, head)
+            self.wait = bool(why) and why.startswith('required CI is still running')
+            return why
+        from . import flow, stagingplace
+        try:
+            want = self.applying(pr, head)
+            runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs)))(
+                head, self.repo, want) if want else []
+        except Exception as e:
+            self.wait = True
+            return f"the Linux test runs of {head[:8]} could not be read: {type(e).__name__}: {str(e)[:120]}"
+        by = {r.get('name'): r for r in runs or []}
+        missing = [w for w in want if w not in by]
+        running = [w for w in want if w in by and by[w].get('status') != 'completed']
+        bad = [f"{w}={by[w].get('conclusion')}" for w in want
+               if w in by and by[w].get('status') == 'completed' and by[w].get('conclusion') not in LINUX_OK]
+        if bad:
+            return f"Linux tests did not pass on {head[:8]}: {', '.join(bad)} (a skipped or cancelled run is no pass)"
+        if missing:
+            self.dispatch(pr, head, missing)
+        if missing or running:
+            self.wait = True
+            return (f"Linux tests on {head[:8]} have not passed yet: "
+                    + ', '.join([f"{w} has no run" for w in missing] + [f"{w} still runs" for w in running]))
+        return None
 
     def confirm_merged(self, head):
         state = '?'
@@ -314,7 +445,11 @@ def main(argv=None):
     ap.add_argument('--send-back', metavar='WHY', help='send the PR back to In Progress with this reason')
     ap.add_argument('--dry', action='store_true')
     a = ap.parse_args(argv)
-    res = run(a.repo, a.pr, head=a.head, send_back=a.send_back, dry=a.dry)
+    try:
+        res = run(a.repo, a.pr, head=a.head, send_back=a.send_back, dry=a.dry)
+    finally:  # Codex on PR #416: the Project 6 cleanup's swarmbot wake POSTs in a daemon thread
+        from . import webhook
+        webhook.drain_posts()
     for line in res['notes']:
         print(line)
     print(f"{res['state']}: {res['why'] or res['repo'] + '#' + str(res['pr'])}")

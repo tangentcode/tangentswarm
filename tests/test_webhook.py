@@ -1320,7 +1320,7 @@ def test_michals_hand_move_from_human_review_to_ready_wakes_the_owner_bot(repo):
     ex = ready_fake(repo=repo)
     W.handle('projects_v2_item', ready_move(board.HUMAN_REVIEW, board.READY, b), ex=ex)
     assert readywake.CALLS == [[str(b.number), repo, '541', 'c' * 40]] and ex.errors == []
-    assert any(d.startswith(f'Ready wake for {repo}#541 at cccccccc: status=200') for d in ex.done)
+    assert any(d == f'Ready merge of board {b.number} queued for {repo}#541 at cccccccc' for d in ex.done)
 
 
 def test_a_swarm_move_to_ready_wakes_the_owner_bot_too():
@@ -1352,7 +1352,7 @@ def test_the_dry_run_ready_wake_calls_nothing():
     ex = ready_fake()
     ex.dry = True
     ex.run(W.Action('ready', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
-    assert readywake.CALLS == [] and ex.done[-1].startswith('would wake the board')
+    assert readywake.CALLS == [] and ex.done[-1].startswith('would queue the plain Ready merge of board')
 
 
 @pytest.mark.parametrize('repo', (W.REPO,) + P6)

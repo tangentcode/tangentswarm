@@ -117,13 +117,10 @@ def isolated_state(tmp_path, monkeypatch):
     move_slept = []  # tangentswarm #299: a rate-limited board move waits on this fake, never for real
     monkeypatch.setattr(board, 'MOVE_SLEEP', [move_slept.append])
     monkeypatch.setattr(board, 'MOVE_SLEPT', move_slept, raising=False)
-    import subprocess
-    from tangentswarm import readywake  # tangentswarm #208: never a real Ready wake in a test
-    (tmp_path / 'ready-notify').write_text('')
-    monkeypatch.setenv('READY_NOTIFY', str(tmp_path / 'ready-notify'))
+    from tangentswarm import readywake  # tangentswarm #208, #414: never a real Ready sweep queued in a test
     ready_calls = []
-    monkeypatch.setattr(readywake, 'run', lambda argv: ready_calls.append(argv[1:]) or
-                        subprocess.CompletedProcess(argv, 0, 'status=200', ''))
+    monkeypatch.setattr(readywake, 'REAL_QUEUE', readywake.queue, raising=False)
+    monkeypatch.setattr(readywake, 'queue', lambda n, repo, pr, head: ready_calls.append([str(n), repo, str(pr), head]))
     monkeypatch.setattr(readywake, 'CALLS', ready_calls, raising=False)
     drafted = []  # tangentswarm #95: never a real gh pr ready --undo in a test
     monkeypatch.setattr(board, 'REAL_MAKE_DRAFT', board.make_draft, raising=False)
@@ -273,6 +270,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(gatelock, 'QUEUE_DIR', tmp_path / 'gate-queue')
     from tangentswarm import promoted as _promoted
     monkeypatch.setattr(_promoted, 'BOARD_EVERY', float('inf'))  # no periodic board pass in a test
+    from tangentswarm import readysweep as _readysweep
+    monkeypatch.setattr(_readysweep, 'SWEEP_EVERY', float('inf'))  # no periodic Ready sweep in a test (#414)
     from tangentswarm import slots, launches as _launches
     monkeypatch.setattr(_launches, 'OLD_HELD', tmp_path / 'swarm-held.json')  # never the real retired list
     monkeypatch.setattr(_launches, 'pr_of_branch', lambda branch: None)  # no real gh in a test
