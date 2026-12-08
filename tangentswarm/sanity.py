@@ -588,8 +588,16 @@ def report(findings, now, apply=False, alert=None, incident=None, path=None, gra
         for b in sorted(unread, key=str):
             due.append(now + RETRY)
             lines.append(f"{where(b)} not read; its findings are kept and the check runs again")
-        recs = {f['key']: dict({k: v for k, v in (seen.get(f['key']) or {'first': now, 'told': False, 'filed': None})
-                                .items() if k != 'gone'}, text=f['text'], board=f.get('board'))
+        def held(k):
+            """The stored record of a finding seen now, without its gone mark; None (a new
+            finding) when it was gone FORGET s or more (Codex on PR #400: a pass that did not
+            run while it was gone, such as a stopped watchdog, must not keep it alive)."""
+            r = seen.get(k)
+            if r is None or ('gone' in r and now - float(r['gone']) >= forget):
+                return None
+            return {x: v for x, v in r.items() if x != 'gone'}
+        recs = {f['key']: dict(held(f['key']) or {'first': now, 'told': False, 'filed': None}, text=f['text'],
+                               board=f.get('board'))
                 for f in findings}
         ready = []
         for f in findings:

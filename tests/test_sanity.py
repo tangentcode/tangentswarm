@@ -449,6 +449,51 @@ def test_a_gone_finding_is_resolved_after_forget(monkeypatch):
     assert json.loads(sanity.state_path().read_text())['open'] == {}
 
 
+def test_a_finding_that_returns_after_forget_with_no_pass_between_is_new(monkeypatch):
+    """Codex on PR #400: the gone record expires even when no pass ran while it was gone (a
+    watchdog stopped overnight). The finding comes back new: a new first-seen time, its grace,
+    and a new incident and alert."""
+    monkeypatch.setattr(sanity, 'FORGET', 100)
+    s = Sink()
+    s.run([F1], T0)
+    s.run([F1], T0 + 600)
+    s.run([], T0 + 620)
+    back = T0 + 620 + 100
+    lines, _ = s.run([F1], back)
+    assert any(x.startswith('pending') for x in lines)
+    assert json.loads(sanity.state_path().read_text())['open'][F1['key']]['first'] == back
+    s.run([F1], back + 600)
+    assert len(s.incidents) == 2 and len(s.alerts) == 2
+
+
+def test_a_finding_that_returns_just_before_forget_keeps_its_record(monkeypatch):
+    """The other side of the deadline: back at FORGET - 1 s, the same finding, nothing new."""
+    monkeypatch.setattr(sanity, 'FORGET', 100)
+    s = Sink()
+    s.run([F1], T0)
+    s.run([F1], T0 + 600)
+    s.run([], T0 + 620)
+    s.run([F1], T0 + 620 + 99)
+    s.run([F1], T0 + 620 + 99 + 600)
+    assert len(s.incidents) == 1 and len(s.alerts) == 1
+    assert json.loads(sanity.state_path().read_text())['open'][F1['key']]['first'] == T0
+
+
+def test_a_gone_finding_kept_by_an_unread_board_still_expires_on_return(monkeypatch):
+    """Codex on PR #400, neighbor: an unread board keeps a gone record as it is, past FORGET.
+    When the finding returns after FORGET, it is new all the same."""
+    monkeypatch.setattr(sanity, 'FORGET', 100)
+    s = Sink()
+    s.run([F1], T0)
+    s.run([F1], T0 + 600)
+    s.run([], T0 + 620)
+    sanity.report([], T0 + 800, apply=True, alert=s.alert, incident=s.incident, grace=600, unread={4})
+    assert 'gone' in json.loads(sanity.state_path().read_text())['open'][F1['key']]
+    s.run([F1], T0 + 900)
+    s.run([F1], T0 + 1500)
+    assert len(s.incidents) == 2 and len(s.alerts) == 2
+
+
 def test_a_gone_finding_keeps_its_gone_time_on_a_late_pass(monkeypatch):
     """tangentswarm #399, out of order: a pass with an older time than the stored gone time (two
     processes) keeps the record and does not move its gone time."""
