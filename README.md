@@ -1624,7 +1624,10 @@ Every swarm card move goes through `tangentswarm.cardmove.retry` (tangentswarm #
 `board.move_card` (p6merge, the hooks, the sweeps, the webhook, swarm-api) and the
 Project 4 launcher. A GitHub rate-limit error (primary, secondary or abuse limit, from a
 user token or an App installation) is tried again after 30 s, then 60, 120 and 240 s (the
-cap). Any other error fails at once. A daemon waits at most `SWARM_CARD_MOVE_DAEMON_WAIT`
+cap). Any other error fails at once. Before each retry the card's column is read again:
+a card already in the target is not moved again, and a card that left its start column
+during the wait (a hand move) is not moved back (exit 3 in the CLI). If the start column
+cannot be read after the first limit, there is no retry. A daemon waits at most `SWARM_CARD_MOVE_DAEMON_WAIT`
 seconds (default 30); the webhook then holds the delivery and runs it again after the reset.
 
 `bin/swarm-card-move` moves one card with `minbot --apply project status` and waits up to
@@ -1634,7 +1637,7 @@ seconds (default 30); the webhook then holds the delivery and runs it again afte
 ~/ver/tangentswarm.flow-live/bin/swarm-card-move tangentcode/tangentswarm 299 Done [--project 6]
 ```
 
-Exit 0: moved. Exit 1: not a rate limit; the raw error is printed. Exit 2: still
+Exit 0: moved (or in that column already). Exit 1: not a rate limit; the raw error is printed. Exit 2: still
 rate-limited; the raw error, the account that hit the limit and the reset time (when the
 error names them) are printed. Each try is one line in
 `~/.local/state/swarm-flow/card-move.log` (`SWARM_CARD_MOVE_LOG`). It replaces the

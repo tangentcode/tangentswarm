@@ -621,7 +621,7 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
 
     tangentswarm #284: sleep (the handoff's movers give it) tries a rate-limited move again
     after each ghretry.BACKOFF delay; a move is the same move when it is tried again. The
-    event row is written once, with the final outcome. sleep None: one try. expect (Codex
+    event row is written once, with the final outcome. sleep None: see #299 below. expect (Codex
     on PR #329): the columns the card may be in for the move to still be wanted; before each
     retry the item is read again, and a card that left them (a person or another handler
     moved it during the backoff) is not moved: ghretry.Stale.
