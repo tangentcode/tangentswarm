@@ -115,7 +115,7 @@ LOG_ONLY = ('push', 'commit_comment', 'discussion', 'discussion_comment', 'pull_
             'pull_request_review_comment')
 # The event types classify() has rules for (a skip is a rule). Any other type is log-only too:
 # a 2xx answer and one row, never an error (Michal 1:58 PM ET).
-RUN_FIELDS = ('id', 'name', 'path', 'workflow_id', 'head_branch', 'head_sha', 'status', 'conclusion',
+RUN_FIELDS = ('id', 'run_attempt', 'name', 'path', 'workflow_id', 'head_branch', 'head_sha', 'status', 'conclusion',
               'created_at', 'html_url')  # tangentswarm #322: the run fields the shared run check reads
 HANDLED = ('ping', 'projects_v2_item', 'issue_comment', 'pull_request_review', 'check_suite', 'workflow_run',
            'pull_request', 'issues', 'check_run', 'status', 'workflow_job', 'create', 'delete')

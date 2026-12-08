@@ -62,7 +62,21 @@ def ok_key(repo, w):
 
 
 def _order(w):
-    return (w.get('created_at') or '', int(w.get('id') or 0))
+    """The order of one run attempt: (created_at, run id, run_attempt). A re-run keeps the
+    run id and created_at, so its higher attempt is what makes it later (Codex on PR #339)."""
+    return [w.get('created_at') or '', int(w.get('id') or 0), int(w.get('run_attempt') or 1)]
+
+
+def _as_order(v):
+    """A stored order: a list, or a bare created_at string of an older record."""
+    if isinstance(v, (list, tuple)) and v:
+        return [str(v[0] or ''), int(v[1] or 0) if len(v) > 1 else 0, int(v[2] or 0) if len(v) > 2 else 0]
+    return [str(v or ''), 0, 0]
+
+
+def _later(a, b):
+    """True when stored order a is after order b."""
+    return _as_order(a) > _as_order(b)
 
 
 def failed(w):
@@ -124,12 +138,14 @@ def locked(path=None):
 # -- the pure part ------------------------------------------------------------------------------
 
 def newest_ok(repo, runs, data):
-    """{ok_key: created_at of the newest success}: the record's, raised by the successes in runs."""
-    ok = dict(data.get('ok') or {})
+    """{ok_key: the order (_order) of the newest successful attempt}: the record's, raised by
+    the successes in runs. A successful re-run of a failed run counts (same id, higher attempt)."""
+    ok = {k: _as_order(v) for k, v in (data.get('ok') or {}).items()}
     for w in runs:
-        if w.get('conclusion') == 'success' and w.get('created_at'):
+        if w.get('conclusion') == 'success' and w.get('id'):
             k = ok_key(repo, w)
-            ok[k] = max(ok.get(k) or '', w['created_at'])
+            if k not in ok or _later(_order(w), ok[k]):
+                ok[k] = _order(w)
     return ok
 
 
@@ -148,7 +164,7 @@ def triage(repo, runs, data, live=None):
         if k in keys:  # the same run twice in one read
             continue
         keys.add(k)
-        later_ok = (ok.get(ok_key(repo, w)) or '') > (w.get('created_at') or '')
+        later_ok = ok_key(repo, w) in ok and _later(ok[ok_key(repo, w)], _order(w))
         if k in seen:
             if later_ok and not seen[k].get('resolved_at'):
                 resolved.append(w)
@@ -164,7 +180,7 @@ def triage(repo, runs, data, live=None):
 
 def entry(w, gone=False):
     return {'workflow': wf_key(w), 'name': w.get('name') or wf_path(w), 'branch': w.get('head_branch') or '',
-            'created_at': w.get('created_at') or '', 'conclusion': w.get('conclusion'),
+            'created_at': w.get('created_at') or '', 'order': _order(w), 'conclusion': w.get('conclusion'),
             'url': w.get('html_url') or '', 'gone': bool(gone)}
 
 
@@ -176,7 +192,8 @@ def resolve_record(repo, data, ok, t):
     for k, e in (data.get('runs') or {}).items():
         if not k.startswith(prefix) or e.get('resolved_at'):
             continue
-        if (ok.get(f"{repo}|{e.get('workflow')}|{e.get('branch') or ''}") or '') > (e.get('created_at') or ''):
+        newest = ok.get(f"{repo}|{e.get('workflow')}|{e.get('branch') or ''}")
+        if newest is not None and _later(newest, e.get('order') or e.get('created_at')):
             e['resolved_at'] = t
             done.append(k)
     return done
@@ -228,9 +245,10 @@ def _gh(path, sh=None, paginate=False):
 
 def read_runs(repo, sh=None):
     """The newest 100 completed runs of repo (REST, one page: older runs were judged on
-    earlier passes). Raises RuntimeError on a failed read."""
+    earlier passes), without the runs of a PR: the CI handler relays those to the PR's
+    worker (Codex on PR #339). Raises RuntimeError on a failed read."""
     return [w for page in _gh(f'repos/{repo}/actions/runs?status=completed&per_page=100', sh)
-            for w in (page or {}).get('workflow_runs') or []]
+            for w in (page or {}).get('workflow_runs') or [] if not w.get('pull_requests')]
 
 
 def read_live(repo, sh=None):

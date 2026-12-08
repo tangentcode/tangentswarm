@@ -231,3 +231,47 @@ def test_the_sweep_checks_each_flow_repo_and_one_failure_never_stops_the_others(
     monkeypatch.setattr(RA, 'check', check)
     lines = RA.sweep(repos=['a/broken', REPO])
     assert seen == ['a/broken', REPO] and 'read failed' in lines[0] and 'no failed run to alert' in lines[1]
+
+
+# -- Codex on PR #339 -----------------------------------------------------------------------------
+
+def test_the_sweep_read_leaves_out_the_runs_of_a_pr():
+    """A PR's CI failure stays with the ci handler (the worker relay), not the run alert."""
+    pr_run = dict(run(1, branch='feature'), pull_requests=[{'number': 5}])
+    page = {'workflow_runs': [pr_run, dict(run(2), pull_requests=[])]}
+    assert [w['id'] for w in RA.read_runs(REPO, sh=lambda p: page)] == [2]
+    sent, send = sender()
+    res = RA.check(REPO, sh=lambda p: page if 'runs' in p else {'workflows': []} if 'workflows?' in p
+                   else [{'path': DEPLOY}], send=send)
+    assert [w['id'] for w in res['new']] == [2] and 'runs/1' not in sent[0][0]
+
+
+def test_a_successful_rerun_resolves_the_alerted_failure():
+    """A re-run keeps the run id and created_at; its higher run_attempt makes it later."""
+    sent, send = sender()
+    RA.check(REPO, runs=[dict(run(1), run_attempt=1)], live=LIVE, send=send)
+    RA.check(REPO, runs=[dict(run(1, 'success'), run_attempt=2)], live=LIVE, send=send)
+    assert RA.open_failures(REPO) == [] and len(sent) == 1
+
+
+def test_a_late_failed_attempt_after_a_successful_rerun_is_not_alerted():
+    """Class 5: the attempt-1 failure event comes after the attempt-2 success of the same run."""
+    sent, send = sender()
+    RA.check(REPO, runs=[dict(run(1, 'success'), run_attempt=2)], live=LIVE, send=send)
+    res = RA.check(REPO, runs=[dict(run(1), run_attempt=1)], live=LIVE, send=send)
+    assert res['new'] == [] and sent == []
+
+
+def test_a_success_in_the_same_second_as_a_later_failure_does_not_resolve_it():
+    """The run id breaks a created_at tie: an older run's success never hides a newer failure."""
+    sent, send = sender()
+    res = RA.check(REPO, runs=[run(1, 'success'), run(2)], live=LIVE, send=send)
+    assert [w['id'] for w in res['new']] == [2]
+
+
+def test_an_older_record_with_bare_success_times_still_works():
+    RA.save({'runs': {}, 'ok': {f'{REPO}|7|main': '2026-12-07T17:00:00Z'}})
+    sent, send = sender()
+    assert RA.check(REPO, runs=[run(1, at='2026-12-07T16:00:00Z')], live=LIVE, send=send)['new'] == []
+    assert [w['id'] for w in RA.check(REPO, runs=[run(2, at='2026-12-07T18:00:00Z')], live=LIVE,
+                                      send=send)['new']] == [2]
