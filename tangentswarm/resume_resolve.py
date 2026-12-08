@@ -1,9 +1,8 @@
 """Find the window, worktree and branch that swarm-resume gives a key (tangentswarm #251).
 
-~/bin/swarm_parking.py keeps a thin shim:
+tangentswarm.swarm_parking (until #214 the untracked ~/bin/swarm_parking.py) keeps a thin shim:
 
     def resolve(host, key):
-        from tangentswarm import resume_resolve
         return resume_resolve.resolve(host, key, sys.modules[__name__])
 
 The key is a window name, a PR number, `<repo>#<N>` (or `owner/repo#N`), a branch slug or

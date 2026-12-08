@@ -467,12 +467,10 @@ def start_plan(new_running, issues, ready, ready_target):
 # -- (a) park the Claude of a PR in Ready ------------------------------------------------
 
 def parking():
-    """The live ~/bin/swarm_parking module: tmux, /exit and launch mechanics, with its own
-    checks (idle Claude at an empty prompt, clean and pushed worktree, no test slot)."""
-    from .promoted import BIN
-    if str(BIN) not in sys.path:
-        sys.path.insert(0, str(BIN))
-    import swarm_parking
+    """tangentswarm.swarm_parking: tmux, /exit and launch mechanics, with its own checks (idle
+    Claude at an empty prompt, clean and pushed worktree, no test slot). It was the untracked
+    ~/bin/swarm_parking.py until tangentswarm #214."""
+    from . import swarm_parking
     return swarm_parking
 
 
@@ -496,7 +494,7 @@ def _tmux_modules(src=None):
     return [importlib.import_module(f'{TMUX_PKG}.{m}') for m in ('agents', 'registry', 'tmux')]
 
 
-PLATFORM_REPO = 'tangentcode/platform'  # the repo of swarm_parking's Host.pr_branch
+PLATFORM_REPO = 'tangentcode/platform'  # the repo rest_pr_branch reads (platform workers only)
 
 
 def make_host(sp):

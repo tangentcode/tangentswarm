@@ -158,11 +158,8 @@ def start_claude(window, wt, brief_path, agent='claude'):
     in wt, the agent typed into it in its own scope in swarm-workers.slice (fresh, no
     --continue), then the brief line once its prompt is ready. Returns {window, pane, unit}
     and maybe brief_error; raises when nothing could start."""
-    import sys
     import uuid
-    from . import launches, workeragent
-    sys.path.insert(0, str(launches.BIN))
-    import swarm_parking as sp
+    from . import launches, swarm_parking as sp, workeragent
     host = sp.Host()
     with sp.flocked(sp.resume_lock(window), blocking=False) as got:
         if not got:
