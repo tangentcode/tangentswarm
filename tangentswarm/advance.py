@@ -1065,6 +1065,9 @@ class Cascade(Advance):
             files = [] if clean else self.f.files(scratch, main, p['head'])
         self.f.cmap.save()
         if clean:
+            if not self.dry and flow.clear_main_conflict(n, p['head']):  # tangentswarm #153: the conflict is gone
+                self.out(f"main check: #{n} head {p['head'][:8]} merges with origin/main now: no conflict with "
+                         "main is on record")
             return cols
         self.out(f"NEEDS_FIX #{n} {' '.join(files) or '(files unknown)'}")
         self.f.fix_in_place(p, 'conflict', f"it conflicts with main in {', '.join(files) or 'files unknown'}", files)

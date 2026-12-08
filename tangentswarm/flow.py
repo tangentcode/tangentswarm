@@ -258,7 +258,10 @@ def same_build(a, b):
     return all(a.get(k) == b.get(k) for k in ('vbranch', 'head', 'base', 'seed'))
 
 
-FIX_STATE = STATE.with_name('fix-in-place.json')  # {PR: {head, kind, why, files, relayed, since}}
+FIX_STATE = STATE.with_name('fix-in-place.json')  # {PR: {head, kind, why, files, relayed, relayed_at, conflict_head, since}}
+# tangentswarm #153 item 3: a fix relay with no Claude in the worktree this long after it went
+# out is sent again (platform #567 waited 14 hours on a relay its worker never got)
+FIX_RELAY_AGAIN = int(os.environ.get('SWARM_FIX_RELAY_AGAIN', '1800'))
 
 
 def load_fixes():
@@ -290,6 +293,19 @@ def drop_fix(n):
     if str(n) in load_fixes():
         with fix_update() as recs:
             recs.pop(str(n), None)
+
+
+def clear_main_conflict(n, head):
+    """tangentswarm #153: head of Ready PR n merges cleanly onto main now. The fix-in-place
+    record keeps its other fields (a later push still stays in Ready), but its conflict_head
+    (the head that conflicts with main) goes, under the lock and only when it names that head,
+    so it does not hold back the pre-merge relay (Flow.vn_worker). True when it went."""
+    with fix_update() as recs:
+        r = recs.get(str(n))
+        if r and r.get('conflict_head') == head:
+            r.pop('conflict_head')
+            return True
+    return False
 
 
 def fixing(n):
@@ -815,6 +831,8 @@ class Flow:
             self.note(f"#{n} (the top Ready PR) is fixed in place (pre-merging): the fill waits; nothing behind "
                       "it is checked")
             return None
+        if not strict and not self.dry and clear_main_conflict(n, p['head']):
+            self.note(f"#{n}: head {p['head'][:8]} merges with main now: no conflict with main is on record")
         # tangentswarm #65: strict order; the next PR must be pre-merged onto future main
         # (Codex on PR #66: also for swarm-flow step, so a queue conflict gets its preview-branch worker)
         fm = self.future_main(scratch, cols)
@@ -1441,7 +1459,9 @@ class Flow:
         with fix_update() as recs:
             r = recs.setdefault(str(n), dict(since=self.now()))
             r.update(head=head, kind=kind, why=why[:300], files=list(files))
-        if rec.get('relayed') == token:
+            if kind == 'conflict':  # tangentswarm #153 item 2: no pre-merge relay for this head
+                r['conflict_head'] = head
+        if rec.get('relayed') == token and not self.relay_again(p, rec):
             return True
         text = fix_text(n, p.get('branch') or '', kind, why)
         relay_path = RELAY_DIR / f"relay-{n}-fix.md"
@@ -1453,15 +1473,39 @@ class Flow:
         if rc != 0 and said.startswith(STUCK):
             self.stuck_worker(p, text, relay_path, said)
             return False
+        got = rc == 0
         if rc != 0 and no_worker(said):
             said = self.start_worker(p, relay_path, said)
-        if rc != 0 and 'worker start' not in said:  # a queued start gives the new Claude the relay
+            # tangentswarm #153 (platform #567): a queued start counts only when its brief is this
+            # fix relay; a start queued with the pre-merge relay left the fix unsent for 14 hours
+            from . import slots
+            got = slots.start_carries(n, relay_path)
+            if not got and 'already queued' in said:
+                said += f" with another brief, not {relay_path.name}"
+        if not got:
             self.note(f"NEEDS_WORKER #{n}: {why[:160]}; no worker took the fix ({said}); the next pass tries again")
             return False
         with fix_update() as recs:
             if str(n) in recs:
-                recs[str(n)]['relayed'] = token
+                recs[str(n)].update(relayed=token, relayed_at=self.now())
         self.change(f"#{n} stays in Ready (pre-merging); its worker fixes it in place: {why[:200]} ({said})")
+        return True
+
+    def relay_again(self, p, rec):
+        """tangentswarm #153 item 3: True when the fix relay of rec (the fix-in-place record of
+        Ready PR p) must go out again: it went out FIX_RELAY_AGAIN s ago or more, no queued revive
+        or worker start of p waits (slots.waiting), and no Claude runs in its worktree. The fill
+        waits on p, so a relay its worker never got must not hold it for good."""
+        from . import launches, slots
+        n = p['number']
+        age = self.now() - float(rec.get('relayed_at') or rec.get('since') or 0)
+        if age < FIX_RELAY_AGAIN or n in slots.waiting():
+            return False
+        branch = pr_branch(p)
+        if not branch or (self.g.get('claude_live') or launches.claude_live)(branch):
+            return False
+        self.note(f"#{n}: its fix relay went out {int(age) // 60} min ago and no Claude runs in its worktree: "
+                  "it is sent again")
         return True
 
     def preview_taken(self, name):
@@ -1613,6 +1657,13 @@ class Flow:
                  + (f"@{rec['bad_tip']}" if rec.get('bad_tip') else ''))
         if rec.get('relayed') == token:
             return True
+        fx = load_fixes().get(str(n)) or {}
+        if p.get('head') and fx.get('conflict_head') == p.get('head'):
+            # tangentswarm #153 item 2: its head conflicts with main and is fixed in place; a
+            # pre-merge relay is pointless until the head merges with main (only the fix goes out)
+            self.note(f"#{n}: its head {str(p.get('head'))[:8]} is fixed in place for a conflict with main: no "
+                      f"pre-merge relay for {rec['vbranch']}")
+            return False
         # tangentswarm #151: the preview branch is for a Ready PR only. tangentswarm #209 (Michal,
         # through MethBot on PR #229): pre-staging also gives it to Human Review and Staging PRs
         # (vn_cols), so they stay current with main and keep their place
