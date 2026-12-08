@@ -383,6 +383,35 @@ def test_a_run_that_changed_since_the_check_read_is_not_rerun(monkeypatch):
         assert ex.reruns == [] and ex.relays == [] and moves(ex) == [] and 'no rerun' in ex.done[0]
 
 
+@pytest.mark.parametrize('later', [
+    [dict(CANCELLED[0], id=5, run_id=4799, status='in_progress', conclusion=None)],  # a newer run started
+    [dict(CANCELLED[0], id=5, run_id=4799, conclusion='success')],                   # a newer run passed
+    [dict(CANCELLED[1], id=6, conclusion='failure')],                                # a real failure came
+])
+def test_a_run_whose_check_no_longer_counts_it_is_not_rerun(monkeypatch, later):
+    """Codex on PR #430 (class 1): between the first check read and the rerun a newer run of
+    the check started or passed, or another check failed. The old run is still cancelled, but
+    counted_runs no longer reads it, so it is not rerun."""
+    from tangentswarm import advance
+    reads = iter([CANCELLED, CANCELLED + later])
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: next(reads))
+    ex = rerun_fake()
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert ex.reruns == [] and ex.relays == [] and moves(ex) == [] and 'no longer counts' in ex.done[0]
+
+
+def test_a_cancelled_run_is_not_rerun_when_the_pr_head_moved(monkeypatch):
+    """Class 1: a push after the check read makes the old head's run moot."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
+    ex = rerun_fake()
+    real = ex.pr_full
+    heads = iter([C40, 'd' * 40])
+    ex.pr_full = lambda n: dict(real(n), headRefOid=next(heads))
+    ex.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
+    assert ex.reruns == [] and ex.relays == [] and 'head moved' in ex.done[0]
+
+
 def test_a_failed_rerun_is_not_recorded_so_the_next_event_tries_again(monkeypatch):
     """Class 3: the rerun POST fails, so no rerun is recorded and the replay reruns it."""
     from tangentswarm import advance

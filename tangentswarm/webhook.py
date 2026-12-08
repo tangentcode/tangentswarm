@@ -1214,7 +1214,9 @@ class Executor:
     def rerun_once(self, n, head, rid, now=time.time):
         """Rerun the cancelled workflow run rid of PR n at head once (tangentswarm #429). The run
         is read again just before the rerun (AGENTS.md class 1): a run that is on another head,
-        is not completed or is no longer cancelled (a rerun started) is left alone. A run whose
+        is not completed or is no longer cancelled (a rerun started) is left alone. So are a run
+        whose check no longer counts it (a newer run of the check started or passed, or a real
+        failure came: advance.cancelled_only on a fresh read) and a PR whose head moved. A run whose
         attempt is CI_RERUN_MAX or more is not rerun again. The key is the repo, the run id and
         the attempt, claimed under the SEEN lock before the POST, so a duplicate delivery (the
         check_suite and the workflow_run event of one cancel) reruns once; a failed POST releases
@@ -1225,6 +1227,18 @@ class Executor:
         if w.get('head_sha') != head or w.get('status') != 'completed' or w.get('conclusion') != 'cancelled':
             return self.note(f"#{n}: run {rid} is {w.get('status')}/{w.get('conclusion')} on "
                              f"{(w.get('head_sha') or '-')[:8]} now: no rerun")
+        # Codex on PR #430: a newer run of the same check (started or passed since the check read)
+        # does not change this run, but counted_runs then reads the newer one; a new PR head
+        # makes this head moot. Read both again: only a run that still counts as cancelled on
+        # the PR's current head is rerun.
+        from . import advance
+        now_head = (self.pr_full(n) or {}).get('headRefOid')
+        if now_head != head:
+            return self.note(f"#{n}: the head moved to {(now_head or '-')[:8]}: run {rid} on {head[:8]} not rerun")
+        fresh = advance.cancelled_only((self.check_runs or advance.check_runs)(head, self.repo))
+        if not any(c.get('run_id') == rid for c in fresh):
+            return self.note(f"#{n}: run {rid} no longer counts as a cancelled run on {head[:8]} "
+                             "(a newer run of its check, or a real failure): no rerun")
         attempt = int(w.get('run_attempt') or 1)
         if attempt >= CI_RERUN_MAX:
             return self.note(f"#{n}: run {rid} was cancelled on attempt {attempt}: not rerun again "
