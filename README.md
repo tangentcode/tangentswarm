@@ -1576,6 +1576,15 @@ it ready. Platform starts go through the cascade's start retry; Project 6 starts
 `p6launch`. A PR is tried once per head, again after 2 idle hours, and at most 3 times; then
 one `GAVE_UP` line names it. At most 2 starts per sweep.
 
+Before it picks, the sweep fixes each PR that is ready for review (not a draft) in In
+Progress, Needs Input or Parked (tangentswarm #266, the sanity rule `not-draft`). It reads the
+PR and its card again first, and leaves a PR alone when either changed. A ready PR in In
+Progress whose head no Codex result names is done work: the card goes to Auto Review and
+Codex is asked for the head. Every other one becomes a draft. A draft in In Progress with no
+worker is then picked as above. A move into one of these columns makes the PR a draft too:
+`board.move_card` for the swarm's own moves, and the webhook `draft` action for a move by
+anyone else.
+
 ```sh
 swarm-sweep             # dry run: what the sweep would start now
 swarm-sweep --apply     # start the workers now

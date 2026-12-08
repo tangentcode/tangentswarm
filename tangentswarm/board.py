@@ -25,6 +25,8 @@ DONE, CANCELED, PARKED = 'Done', 'Canceled', 'Parked'
 
 COLUMNS = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, AUTO_REVIEW, NEEDS_INPUT, READY, STAGING,
            HUMAN_REVIEW, DONE, CANCELED, PARKED)
+# tangentswarm #266: these columns hold draft pull requests only (workflow.md; sanity rule not-draft)
+DRAFT_COLS = (IN_PROGRESS, NEEDS_INPUT, PARKED)
 OPTION = {c: _config.get('project', 'options', c) for c in COLUMNS}
 
 
@@ -612,8 +614,10 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     only one hr-gate knows).
 
     tangentswarm #95: In Progress PRs are drafts. A move of PR n into In Progress also
-    converts the PR to a draft (make_draft). repo: the PR's repo (default: the board's
-    only repo). kind: 'issue' for an issue card, which has no draft state.
+    converts the PR to a draft (make_draft). tangentswarm #266: the same for Needs Input and
+    Parked (DRAFT_COLS): a worker's needs_input move left platform #759 ready in Needs Input.
+    repo: the PR's repo (default: the board's only repo). kind: 'issue' for an issue card,
+    which has no draft state.
 
     tangentswarm #210: frm is the column the card leaves. Every tool move into Ready names
     it, and Human Review -> Ready is refused (HumanApprovalOnly): that move is Michal's
@@ -662,8 +666,32 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     eventdb.log_event('move', source='board', action=col, pr=n, actor=eventdb.SOURCE or None,
                       detail={'item': item, 'col': col, 'board': (b or DEFAULT).number},
                       repo=row_repo)  # tangentswarm #32
-    if col == IN_PROGRESS and n is not None and kind == 'pr':
+    if col in DRAFT_COLS and n is not None and kind == 'pr':
         make_draft(n, repo or _only_repo(b), sh)
+
+
+PR_CARD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  pullRequest(number:$n){state isDraft headRefOid projectItems(first:20){nodes{id project{id}
+    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}"""
+
+
+def pr_card(gql, repo, n, b=None):
+    """tangentswarm #266: a fresh read of PR n of repo, right before a draft or a move:
+    {state, draft, head, item, col} with the card on board b (default: the repo's board), or
+    None when the PR is not found. It reads the PR's own projectItems, never the cache."""
+    b = b or for_repo(repo) or DEFAULT
+    owner, name = repo.split('/')
+    d = gql(PR_CARD_Q, owner=owner, name=name, n=int(n))
+    pr = ((d or {}).get('repository') or {}).get('pullRequest')
+    if not pr:
+        return None
+    item, col = None, None
+    for it in (pr.get('projectItems') or {}).get('nodes') or []:
+        if ((it.get('project') or {}).get('id')) == b.id:
+            item, col = it['id'], column(it.get('fieldValueByName'))
+            break
+    return dict(state=pr.get('state'), draft=bool(pr.get('isDraft')), head=pr.get('headRefOid') or '',
+                item=item, col=col)
 
 
 def _only_repo(b):

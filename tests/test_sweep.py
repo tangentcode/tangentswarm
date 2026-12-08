@@ -283,3 +283,244 @@ def test_a_capped_head_gets_no_start_after_its_board_is_read_again(monkeypatch):
     sweep.run(Gql(fail={6}), now=NOW, **kw)
     sweep.run(Gql(), now=NOW + sweep.EVERY, **kw)
     assert log == [(1, 'draft')]  # platform #1 starts; tangentswarm #5 stays capped
+
+
+# -- tangentswarm #266: a ready PR in In Progress, Needs Input or Parked -------------------------
+
+class Fixer:
+    """The fakes of fix_ready: the fresh read, the Codex read, the draft and the advance."""
+
+    def __init__(self, reviewed=(), now=None, draft_ok=True):
+        self.reviewed, self.now, self.draft_ok = set(reviewed), now or {}, draft_ok
+        self.drafted, self.advanced, self.reads, self.asked = [], [], [], []
+        self.ask_ok = True
+
+    def reread(self, c):
+        self.reads.append((c['repo'], c['n']))
+        base = dict(state='OPEN', draft=c['draft'], head=c['head'], item=f"I{c['n']}", col=c['col'])
+        return dict(base, **self.now.get((c['repo'], c['n']), {}))
+
+    def kw(self):
+        return dict(reread=self.reread, reviewed=lambda c: (c['repo'], c['n']) in self.reviewed,
+                    draft=lambda c: self.drafted.append((c['repo'], c['n'])) or self.draft_ok,
+                    advancer=lambda c, item: self.advanced.append((c['repo'], c['n'], item)) or ['moved'],
+                    asker=self.ask)
+
+    def ask(self, c):
+        self.asked.append((c['repo'], c['n'], c['head']))
+        if not self.ask_ok:
+            raise RuntimeError('HTTP 502')
+        return ['asked']
+
+
+def fix(cards, f, dry=False, asks=None):
+    out = []
+    done = sweep.fix_ready(cards, None, dry=dry, out=out.append, asks=asks, **f.kw())
+    return done, out
+
+
+def sanity_not_draft(cards):
+    """The sanity check's not-draft findings for the sweep's cards (a later sanity pass)."""
+    from tangentswarm import sanity
+    sc = [dict(board=c['board'], kind='pr', repo=c['repo'], n=c['n'], col=c['col'], draft=c['draft'],
+               branch=c['branch'], labels=c['labels'], closes=[]) for c in cards]
+    return [x['key'] for x in sanity.check(sc, [], parked=None) if x['rule'] == 'not-draft']
+
+
+def test_a_ready_pr_in_in_progress_with_a_new_head_is_advanced_to_auto_review():
+    """The worker marked a head ready that Codex has not seen: the work is done (#84)."""
+    c = card(737, draft=False)
+    f = Fixer()
+    assert sanity_not_draft([c]) == [f'not-draft:{PLAT}#737']
+    done, out = fix([c], f)
+    assert done == [(f'{PLAT}#737', 'advance')] and f.advanced == [(PLAT, 737, 'I737')] and f.drafted == []
+    assert c['col'] == board.AUTO_REVIEW and 'ADVANCE' in out[0]
+    assert sanity_not_draft([c]) == []  # a later sweep does not report it
+    assert picks([c]) == []             # and it gets no worker
+
+
+def test_a_ready_pr_in_in_progress_whose_head_codex_saw_becomes_a_draft_and_gets_a_worker():
+    """A head that was reviewed came back (a reject or findings): it needs work."""
+    c = card(767, draft=False, reviews=2)
+    f = Fixer(reviewed={(PLAT, 767)})
+    done, out = fix([c], f)
+    assert done == [(f'{PLAT}#767', 'draft')] and f.drafted == [(PLAT, 767)] and f.advanced == []
+    assert c['draft'] and c['col'] == board.IN_PROGRESS and 'DRAFT' in out[0]
+    assert sanity_not_draft([c]) == []
+    assert picks([c]) == [(767, 'in-progress')]  # no live worker: the sweep starts one
+    assert picks([c], live={('platform', c['branch'])}) == []  # a live worker keeps it
+
+
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.PARKED])
+def test_a_ready_pr_in_needs_input_or_parked_becomes_a_draft_and_is_never_advanced(col):
+    """platform #759 sat ready in Needs Input. A question is open: never Auto Review, no worker."""
+    c = card(759, col=col, draft=False)
+    f = Fixer()  # Codex has not seen the head, but the card is not in In Progress
+    done, _ = fix([c], f)
+    assert done == [(f'{PLAT}#759', 'draft')] and f.advanced == [] and c['col'] == col
+    assert sanity_not_draft([c]) == [] and picks([c]) == []
+
+
+def test_drafts_and_other_columns_are_not_touched():
+    cards = [card(1), card(2, col=board.AUTO_REVIEW, draft=False), card(3, col=board.NEEDS_INPUT)]
+    f = Fixer()
+    assert fix(cards, f) == ([], []) and f.reads == []
+
+
+@pytest.mark.parametrize('change', [dict(draft=True), dict(col=board.AUTO_REVIEW), dict(head='b' * 40),
+                                    dict(state='CLOSED')])
+def test_a_card_or_pr_that_changed_since_the_board_read_is_left_alone(change):
+    """Class 1: the worker handed off (Auto Review), drafted, pushed or closed it after the read."""
+    c = card(816, draft=False)
+    f = Fixer(now={(PLAT, 816): change})
+    done, out = fix([c], f)
+    assert done == [] and f.drafted == [] and f.advanced == [] and 'changed since the board read' in out[0]
+    assert not c['draft'] and c['col'] == board.IN_PROGRESS
+
+
+def test_a_failed_draft_records_nothing_and_the_next_sweep_tries_again():
+    """Class 3: the outcome, not the attempt."""
+    c = card(788, col=board.NEEDS_INPUT, draft=False)
+    f = Fixer(draft_ok=False)
+    done, out = fix([c], f)
+    assert done == [] and not c['draft'] and 'tried again next sweep' in out[0]
+    assert sanity_not_draft([c]) == [f'not-draft:{PLAT}#788']
+    f.draft_ok = True
+    assert fix([c], f)[0] == [(f'{PLAT}#788', 'draft')] and f.drafted == [(PLAT, 788)] * 2
+
+
+def test_a_failed_advance_leaves_the_card_and_is_told():
+    c = card(818, draft=False)
+    f = Fixer()
+    kw = dict(f.kw(), advancer=lambda c, item: (_ for _ in ()).throw(RuntimeError('gh down')))
+    out = []
+    assert sweep.fix_ready([c], None, out=out.append, **kw) == []
+    assert c['col'] == board.IN_PROGRESS and 'fix failed: RuntimeError: gh down' in out[0]
+
+
+def test_the_same_number_in_two_repos_is_fixed_per_repo():
+    """Class 4: platform #254 and tangentswarm #254 are two PRs."""
+    a, b = card(254, draft=False), card(254, repo=TS, draft=False)
+    f = Fixer(reviewed={(TS, 254)})
+    done, _ = fix([a, b], f)
+    assert done == [(f'{PLAT}#254', 'advance'), (f'{TS}#254', 'draft')]
+    assert f.advanced == [(PLAT, 254, 'I254')] and f.drafted == [(TS, 254)]
+
+
+def test_a_dry_run_changes_nothing():
+    cards = [card(1, draft=False), card(2, col=board.NEEDS_INPUT, draft=False)]
+    f = Fixer()
+    done, out = fix(cards, f, dry=True)
+    assert done == [] and f.drafted == f.advanced == [] and not cards[0]['draft'] and not cards[1]['draft']
+    assert 'would move' in out[0] and 'would convert' in out[1]
+
+
+def test_run_fixes_before_it_picks(monkeypatch):
+    """The sweep: the ready In Progress PR whose head was reviewed becomes a draft and gets a worker."""
+    log, f = [], Fixer(reviewed={(PLAT, 1)})
+    read = sweep.read_cards
+    monkeypatch.setattr(sweep, 'read_cards', lambda gql, b: [dict(c, labels=set(), draft=False) for c in read(gql, b)
+                                                             if c['n'] == 1])
+    assert sweep.run(Gql(), now=NOW, live=set(), parked=no, waiting=no, starter=starter(log),
+                     out=lambda l: None, fix=f.kw()) == [f'{PLAT}#1']
+    assert f.drafted == [(PLAT, 1)] and log == [(1, 'in-progress')]
+
+
+def test_a_failed_codex_ask_after_the_move_keeps_auto_review_and_is_asked_again_next_sweep():
+    """Codex on PR #310: the move worked and the ask failed. The card is in Auto Review: it
+    gets no worker, and the next sweep asks again while it is still there at that head."""
+    c = card(795, draft=False)
+    f, asks = Fixer(), {}
+    f.ask_ok = False
+    done, out = fix([c], f, asks=asks)
+    assert done == [(f'{PLAT}#795', 'advance')] and c['col'] == board.AUTO_REVIEW
+    assert asks == {f'{PLAT}#795': c['head']} and 'tried again next sweep' in out[-1]
+    assert picks([c]) == []  # no worker for a PR that went to review
+    f.ask_ok = True
+    later = card(795, col=board.AUTO_REVIEW, draft=False)  # the next sweep's board read
+    done, out = fix([later], f, asks=asks)
+    assert done == [] and asks == {} and 'ASK' in out[0] and f.asked == [(PLAT, 795, 'a' * 40)] * 2
+    assert f.advanced == [(PLAT, 795, 'I795')]  # moved once
+
+
+def test_a_mover_that_raises_after_the_move_happened_still_counts_as_moved():
+    """Same class: the error came after the card moved on GitHub. The fresh read decides."""
+    c = card(657, draft=False)
+    f = Fixer()
+    reads = iter([dict(state='OPEN', draft=False, head=c['head'], item='I657', col=board.IN_PROGRESS),
+                  dict(state='OPEN', draft=False, head=c['head'], item='I657', col=board.AUTO_REVIEW)])
+
+    def boom(c, item):
+        raise RuntimeError('cache patch failed')
+    out = []
+    done = sweep.fix_ready([c], None, out=out.append, **dict(f.kw(), reread=lambda c: next(reads), advancer=boom))
+    assert done == [(f'{PLAT}#657', 'advance')] and c['col'] == board.AUTO_REVIEW and picks([c]) == []
+    assert f.asked == [(PLAT, 657, 'a' * 40)] and 'the card is in Auto Review' in out[0]
+
+
+def test_a_draft_step_that_fails_after_gh_converted_the_pr_counts_as_a_draft():
+    """Same class: gh made it a draft, then the label removal failed (make_draft returns False)."""
+    c = card(786, col=board.NEEDS_INPUT, draft=False)
+    f = Fixer(draft_ok=False)
+    reads = iter([dict(state='OPEN', draft=False, head=c['head'], item='I786', col=board.NEEDS_INPUT),
+                  dict(state='OPEN', draft=True, head=c['head'], item='I786', col=board.NEEDS_INPUT)])
+    out = []
+    done = sweep.fix_ready([c], None, out=out.append, **dict(f.kw(), reread=lambda c: next(reads)))
+    assert done == [(f'{PLAT}#786', 'draft')] and c['draft'] and 'label removal' in out[0]
+    assert sanity_not_draft([c]) == []
+
+
+def test_a_pending_ask_is_dropped_when_the_card_or_head_moved_on():
+    for later in (card(795, col=board.IN_PROGRESS, draft=True), card(795, col=board.AUTO_REVIEW, draft=False,
+                                                                       head='b' * 40)):
+        f, asks = Fixer(), {f'{PLAT}#795': 'a' * 40}
+        fix([later], f, asks=asks)
+        assert asks == {} and f.asked == []
+
+
+@pytest.mark.parametrize('change', [dict(col=board.PARKED), dict(col=board.NEEDS_INPUT), dict(draft=True),
+                                    dict(head='b' * 40), dict(state='CLOSED')])
+def test_a_pending_ask_reads_the_card_again_and_is_dropped_when_it_changed_after_the_board_read(change):
+    """Codex on PR #310 (P2): the board read says Auto Review, but the card went to Parked or
+    Needs Input, or the PR became a draft, got a new head or closed after that read: no ask."""
+    later = card(795, col=board.AUTO_REVIEW, draft=False)
+    f, asks = Fixer(now={(PLAT, 795): change}), {f'{PLAT}#795': 'a' * 40}
+    done, out = fix([later], f, asks=asks)
+    assert f.reads == [(PLAT, 795)] and f.asked == [] and asks == {} and 'no Codex ask' in out[0]
+
+
+def test_a_pending_ask_stays_pending_when_the_read_before_it_fails():
+    later = card(795, col=board.AUTO_REVIEW, draft=False)
+    f, asks = Fixer(), {f'{PLAT}#795': 'a' * 40}
+    out = []
+
+    def boom(c):
+        raise RuntimeError('HTTP 502')
+    sweep.fix_ready([later], None, out=out.append, asks=asks, **dict(f.kw(), reread=boom))
+    assert f.asked == [] and asks == {f'{PLAT}#795': 'a' * 40} and 'tried again next sweep' in out[0]
+
+
+def test_run_keeps_a_failed_ask_in_the_sweep_state(monkeypatch):
+    f = Fixer()
+    f.ask_ok = False
+    read = sweep.read_cards
+    monkeypatch.setattr(sweep, 'read_cards', lambda gql, b: [dict(c, labels=set(), draft=False) for c in read(gql, b)
+                                                             if c['n'] == 1])
+    started = sweep.run(Gql(), now=NOW, live=set(), parked=no, waiting=no,
+                        starter=lambda *a: pytest.fail('the PR went to review'), out=lambda l: None, fix=f.kw())
+    assert started == [] and sweep.load()['asks'] == {f'{PLAT}#1': 'a' * 40}
+
+
+def test_advance_card_moves_to_auto_review_and_asks_codex_for_the_head(monkeypatch):
+    from tangentswarm import webhook as W
+    seen = []
+    monkeypatch.setattr(W.Executor, 'move', lambda self, n, item, col, repo=None:
+                        seen.append(('move', self.repo, n, item, col)) or self.note(f"#{n} -> {col}"))
+    monkeypatch.setattr(W.Executor, 'pr_full', lambda self, n: {'headRefOid': 'a' * 40})
+    monkeypatch.setattr(W.Executor, 'ask_codex', lambda self, n, head, full, col=None:
+                        seen.append(('ask', self.repo, n, head, col)))
+    c = card(5, repo=TS, draft=False)
+    assert sweep.advance_card(c, 'I5') == ['#5 -> Auto Review']
+    assert seen == [('move', TS, 5, 'I5', board.AUTO_REVIEW)]
+    sweep.ask_review(c)
+    assert seen[1:] == [('ask', TS, 5, 'a' * 40, board.AUTO_REVIEW)]

@@ -61,6 +61,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            unit (tangentswarm.deploy, #113: tests, restart, unit check, rollback)
   card     a new PR or issue: Project 4 card with the right Status. A new platform PR is then
            checked for exactly one Active issue (tangentswarm #264, tangentswarm.oneactive)
+  draft    a PR card moved into In Progress, Needs Input or Parked by anyone (tangentswarm #266):
+           the PR becomes a draft, after a fresh read shows it ready and still in that column
   wake     an exception (EXCEPTIONS): one deduped, rate-limited POST to swarmbot's wake URL
 
 `swarm-webhook replay --pr N [--pr M ...] [--dry]` runs the same handlers on a PR from its
@@ -494,6 +496,33 @@ def tip_pr(branch, base, sha, premerge, pulls):
 
 
 def project_move(p):
+    """projects_v2_item: the Status moves (_with_park), and tangentswarm #266: a PR card that
+    comes into In Progress, Needs Input or Parked (board.DRAFT_COLS) by anyone's move becomes a
+    draft ('draft'). A reject or an answer drafts the PR itself, so it gets no second draft."""
+    acts = _with_park(p)
+    d = _draft_action(p)
+    if d is None or any(a.kind in ('reject', 'answered') for a in acts):
+        return acts
+    return [a for a in acts if a.kind != 'skip'] + [d]
+
+
+def _draft_action(p):
+    """The 'draft' Action of a Status move into a DRAFT_COLS column, or None."""
+    item = p.get('projects_v2_item') or {}
+    ch = ((p.get('changes') or {}).get('field_value') or {})
+    b = board.for_project(item.get('project_node_id'))
+    if p.get('action') != 'edited' or not ch or b is None or \
+            (ch.get('field_node_id') and ch.get('field_node_id') != b.status_field):
+        return None
+    frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
+    to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
+    node = item.get('content_node_id')
+    if frm == to or not node or to not in board.DRAFT_COLS:
+        return None
+    return Action('draft', 0, f"card moved {frm} -> {to}: {to} holds drafts", dict(node=node, board=b.number, to=to))
+
+
+def _with_park(p):
     """projects_v2_item: the Status moves. tangentswarm #219 (methodology workflow.md, "Park a
     worker session"): on a Project 6 board, a card that leaves In Progress parks its worker
     session ('park'), whoever moved it, and a card that goes back to In Progress resumes it
@@ -728,6 +757,23 @@ class Executor:
             self.note(f"#{n} is a draft")
         else:
             self.note(f"#{n}: the draft conversion failed (see the event log)")
+
+    def do_draft(self, a):
+        """tangentswarm #266: a PR card came into In Progress, Needs Input or Parked by a move
+        that did not go through board.move_card (a hand move, another bot, a worker's gh call).
+        Read the PR and its card again first: a late or repeated event (the card moved on, or
+        the PR is a draft already, or closed) changes nothing."""
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'PullRequest':
+            return self.note('draft: not a PR of this board')
+        now = board.pr_card(self.g['gql'], self.repo, n, self.board_)
+        if not now or now['state'] != 'OPEN':
+            return self.note(f"{self.repo}#{n}: not open: no draft")
+        if now['draft']:
+            return self.note(f"{self.repo}#{n}: a draft already")
+        if now['col'] not in board.DRAFT_COLS:
+            return self.note(f"{self.repo}#{n}: the card is in {now['col']} now: no draft")
+        self.draft(n)
 
     def minbot(self, n):
         from . import gatelock

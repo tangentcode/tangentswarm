@@ -300,7 +300,7 @@ def test_the_owner_bot_sending_a_ready_pr_back_relays_its_comments_before_the_mo
     """tangentswarm #210 item 5: Ready -> In Progress is the board owner bot sending the PR
     back. It comments first, then moves; the comments since the head and before the move go
     to the worker, from any author but Codex and the swarm itself."""
-    assert [a.kind for a in W.classify('projects_v2_item', bot_move(RD, IP))] == ['cascade', 'sendback']
+    assert [a.kind for a in W.classify('projects_v2_item', bot_move(RD, IP))] == ['cascade', 'sendback', 'draft']
     ex = Ex(col=IP)
     ex.said = [{'author': {'login': 'tangentcode-minbot'}, 'body': 'The button is gone on staging.'}]
     W.handle('projects_v2_item', bot_move(RD, IP), ex=ex)
@@ -332,7 +332,8 @@ def test_any_other_move_out_of_human_review_wakes_swarm_promoted(to):
     ex = Ex()
     W.handle('projects_v2_item', michal_move(HR, to), ex=ex)
     # tangentswarm #176: a move into Needs Input also starts a new question, after the refill
-    assert ex.order == ['signal', 'cascade'] + (['pr_of'] if to == board.NEEDS_INPUT else [])
+    # tangentswarm #266: and the PR becomes a draft (a second pr_of: the 'draft' action)
+    assert ex.order == ['signal', 'cascade'] + (['pr_of', 'pr_of'] if to == board.NEEDS_INPUT else [])
 
 
 def test_a_move_that_frees_no_human_review_slot_sends_no_signal():

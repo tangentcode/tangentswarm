@@ -423,7 +423,7 @@ def test_a_project_6_card_that_leaves_in_progress_parks_its_worker_whoever_moved
 
 def test_a_project_6_card_back_in_in_progress_resumes_first_and_other_moves_do_not_park():
     acts = W.classify('projects_v2_item', p6_move(board.AUTO_REVIEW, board.IN_PROGRESS), poke=False)
-    assert [a.kind for a in acts] == ['unpark']
+    assert [a.kind for a in acts] == ['unpark', 'draft']  # tangentswarm #266: In Progress holds drafts
     acts = W.classify('projects_v2_item', p6_move(board.NEEDS_INPUT, board.IN_PROGRESS, W.MICHAL), poke=False)
     assert [a.kind for a in acts] == ['unpark', 'answered']                # resume, then the relay
     acts = W.classify('projects_v2_item', p6_move(board.AUTO_REVIEW, board.READY), poke=False)
