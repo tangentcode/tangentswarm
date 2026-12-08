@@ -948,13 +948,15 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
 def menu_problem(ops, pane, pid, raw=None, table=None):
     """tangentswarm #366: why the /exit menu of pane must not be answered now, or None: the
     screen is not the menu any more, the menu has no 'Exit and stop tasks' line, or Claude
-    still runs work that is not a watcher (exitmenu.problem)."""
+    still runs work that is not a watcher while its worktree is dirty or not pushed
+    (exitmenu.problem; tangentswarm #406)."""
     raw = ops.raw(pane) if raw is None else raw
     if not exitmenu.on_menu(ops.plain(raw)):
         return "it left Claude's /exit menu"
     if not exitmenu.keys(ops.plain(raw)):
         return f"no '{exitmenu.EXIT_OPTION}' line on Claude's /exit menu"
-    why = exitmenu.problem(ops.procs() if table is None else table, pid)
+    table = ops.procs() if table is None else table
+    why = exitmenu.problem(table, pid, cwd=ops.cwd_of(pid) if exitmenu.work(table, pid) else None)
     return f"on Claude's /exit menu: {why}" if why else None
 
 
@@ -1050,8 +1052,10 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None, menu=False):
         rec = dict(session=sid, pane=pane, window=window, cwd=root, branch=branch or '',
                    repo=repo or _repo_of(root) or repo_ or '', pr=str(pr or ''), note=why,
                    ticket=ticket_of(window))
-        if menu:
-            rec['note'] = f"{why}; answered Claude's /exit menu ({exitmenu.EXIT_OPTION})".strip('; ')
+        if menu:  # tangentswarm #406: the note (and the park event) names what the answer stops
+            stopped = ', '.join(exitmenu.background(ops.procs(), pid))[:160] or 'nothing'
+            rec['note'] = (f"{why}; answered Claude's /exit menu ({exitmenu.EXIT_OPTION}); "
+                           f"stopped: {stopped}").strip('; ')
         at = utc_now()
         # tangentswarm #367: the last screen first; no screen, no park (nothing is recorded)
         rec['screen'], bad = capture_for_park(ops.history, pane, rec, at=at)
@@ -1377,7 +1381,7 @@ def idle_pass(ops=None, dry=False, min_idle=MIN_IDLE, out=print, state_path=None
     child process other than MCP servers, CPU near zero (over a short sample, and since the
     last pass), the pane text unchanged for min_idle s, an empty input box, no dialog or
     spinner. A Claude on the /exit menu (tangentswarm #366) is parked once the menu stayed
-    exitmenu.MENU_WAIT s and it runs only watchers; one on it for exitmenu.ALERT_AFTER s or
+    exitmenu.MENU_WAIT s and it runs only watchers or its worktree is clean and pushed; one on it for exitmenu.ALERT_AFTER s or
     more is told to the board owner (alert: stall.send's form), once per spell. Returns the
     parked panes. One pass at a time (the state file's lock).
 
@@ -1498,7 +1502,8 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
         if dry:
             out(f"would park {pane} {win}")
             continue
-        why = ("on Claude's /exit menu with only watchers running" + (' (fast pass)' if workers_only else ' (backup pass)')
+        why = ("on Claude's /exit menu with only watchers running or its work committed and pushed"
+               + (' (fast pass)' if workers_only else ' (backup pass)')
                if pane in menu_panes else park_why)
         kw = {} if settle is None else dict(settle=settle)
         ok, note = (park_fn or park)(pane, why=why, ops=ops, **kw)

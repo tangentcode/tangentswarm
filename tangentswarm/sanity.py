@@ -341,7 +341,8 @@ def menu_findings(menus):
         out.append(finding('exit-menu', f"the Claude in tmux pane {m['pane']} (window {m['window']}"
                                         f"{', ' + where if where else ''}) sits on its /exit menu "
                                         "'Background work is running': it is blocked, not idle; the park "
-                                        "step answers it when only watchers run, else answer it by hand",
+                                        "step answers it when only watchers run or the worktree is clean and "
+                                        "pushed, else answer it by hand",
                            m.get('repo') or None, scope=f"{m['pane']}:{m['window']}:{m.get('cwd') or ''}",
                            board_no=MENUS))
     return out

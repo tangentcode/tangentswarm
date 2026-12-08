@@ -16,17 +16,21 @@ The rules:
   1. The menu is a blocked screen, not an idle one: tmux_status and livestate show it as
      'blocked', and the sanity check reports it (rule exit-menu).
   2. The park step answers it (parking.park, so the close step, the board-event park and the
-     backup pass all do): it picks 'Exit and stop tasks' only when every process that Claude
+     backup pass all do): it picks 'Exit and stop tasks' when every process that Claude
      still runs (MCP servers left out) is a watcher (WATCHERS: shells, sleep, gh, ...), the
      waits #307 forbids. The park records the session first, so swarm-resume (parking.wake)
      can bring it back. Any other process (a test, a build, a server) is real work: the menu
-     is not answered.
+     is answered only when the worktree is clean and its HEAD is pushed (unpushed() is None;
+     tangentswarm #406: a test run still queued for the test slot after the handoff). Then
+     the work is committed and nothing is lost; the park note names what was stopped. A dirty
+     or unpushed worktree needs a person.
   3. The backup pass (swarm-park --idle, a 5-minute timer) answers a menu that stayed for
      MENU_WAIT s, and tells the board owner once per spell when a pane stays on it for
      ALERT_AFTER s or more (stall.send, the "tell me right away" channel).
 """
 import os
 import re
+import subprocess
 
 MENU_WAIT = int(os.environ.get('SWARM_EXIT_MENU_WAIT', '120'))      # s on the menu before the backup answers it
 ALERT_AFTER = int(os.environ.get('SWARM_EXIT_MENU_ALERT', '300'))   # s on the menu before the owner alert
@@ -71,14 +75,57 @@ def background(table, pid):
     return sorted({(table[c].get('comm') or '?') for c in other})
 
 
-def problem(table, pid):
-    """None when Claude pid runs only watchers (or nothing) besides its MCP servers, else why
-    the menu must not be answered."""
+def work(table, pid):
+    """The command names of what Claude pid still runs that are not watchers (sorted, unique)."""
+    return [n for n in background(table, pid) if n not in WATCHERS]
+
+
+def problem(table, pid, cwd=None):
+    """None when the menu may be answered, else why not. It may be answered when Claude pid runs
+    only watchers (or nothing) besides its MCP servers, or (cwd given; tangentswarm #406) when
+    the worktree at cwd is clean and its HEAD is pushed: then the work is committed, and the
+    rest (a queued test run, say) is not needed."""
     if pid not in table:
         return f"Claude pid {pid} is not in the process table"
-    work = [n for n in background(table, pid) if n not in WATCHERS]
-    if work:
-        return f"Claude still runs work that is not a watcher ({', '.join(work)[:80]})"
+    w = work(table, pid)
+    if not w:
+        return None
+    why = f"Claude still runs work that is not a watcher ({', '.join(w)[:80]})"
+    held = unpushed(cwd) if cwd else 'its worktree is unknown'
+    return f"{why}, and {held}" if held else None
+
+
+def _git(cwd, *args):
+    try:
+        r = subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, f"{type(e).__name__}"
+    return r.returncode, r.stdout.strip()
+
+
+def unpushed(cwd):
+    """tangentswarm #406: None when the git worktree at cwd is clean (no change, no untracked
+    file) and its HEAD is on its upstream (or origin/<branch>), else why not. Local refs only:
+    no network. Read right before each menu key (parking.menu_problem)."""
+    rc, _ = _git(cwd, 'rev-parse', '--show-toplevel')
+    if rc:
+        return f"{cwd} is not a git worktree"
+    rc, out = _git(cwd, 'status', '--porcelain')
+    if rc:
+        return "git status failed in its worktree"
+    if out:
+        return f"its worktree has uncommitted changes ({len(out.splitlines())} paths)"
+    rc, branch = _git(cwd, 'symbolic-ref', '-q', '--short', 'HEAD')
+    if rc or not branch:
+        return "its worktree is not on a branch"
+    rc, up = _git(cwd, 'rev-parse', '--verify', '-q', '@{upstream}')
+    if rc or not up:
+        rc, up = _git(cwd, 'rev-parse', '--verify', '-q', f'refs/remotes/origin/{branch}')
+    if rc or not up:
+        return f"its branch {branch} was never pushed"
+    rc, _ = _git(cwd, 'merge-base', '--is-ancestor', 'HEAD', up)
+    if rc:
+        return f"its branch {branch} has commits that are not pushed"
     return None
 
 
@@ -86,7 +133,7 @@ def alert_text(pane, window, where, minutes, why):
     return (f"A worker Claude sits on Claude's /exit menu 'Background work is running' in tmux pane {pane} "
             f"(window {window}{', ' + where if where else ''}) for {minutes} minutes. "
             f"The swarm did not answer the menu: {why}. "
-            f"Answer it by hand: '1. Exit and stop tasks' stops its background work; the swarm then resumes "
+            f"Commit and push the work, or answer it by hand: '1. Exit and stop tasks' stops its background work; the swarm then resumes "
             f"the worker when work comes back (swarm-resume).")
 
 

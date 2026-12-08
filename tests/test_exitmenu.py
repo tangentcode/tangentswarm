@@ -353,3 +353,131 @@ def test_a_menu_left_before_the_alert_is_not_told(tmp_path):
     ops.raw = lambda pane: next(reads, PROMPT)
     menu_pass(ops, now + exitmenu.ALERT_AFTER, sent)
     assert sent == []
+
+
+# -- tangentswarm #406: a non-watcher left over after a finished handoff ---------------------------------
+# Panes %405 and %438 sat for 7 hours on the menu over a test run queued for the test slot. When the
+# worktree is clean and its HEAD is pushed, the work is committed: the park answers the menu, stops
+# that run and names it in the note. A dirty or unpushed worktree still needs a person.
+
+GIT = ('git', '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'init.defaultBranch=main',
+       '-c', 'commit.gpgsign=false')
+
+
+def git(cwd, *args):
+    import subprocess
+    return subprocess.run([*GIT, '-C', str(cwd), *args], check=True, capture_output=True, text=True).stdout
+
+
+def pushed(tmp_path, name='tangentswarm.fix-x'):
+    """A worker worktree (tests/test_parking.worktree) that is a git clone on branch fix-x, all pushed
+    to a local bare origin (no network)."""
+    wt = Path(worktree(tmp_path, name=name))
+    origin = tmp_path / f'{name}.origin.git'
+    git(tmp_path, 'init', '-q', '--bare', str(origin))
+    git(wt, 'init', '-q')
+    git(wt, 'checkout', '-q', '-b', 'fix-x')
+    (wt / 'a.py').write_text('x = 1\n')
+    git(wt, 'add', 'a.py')
+    git(wt, 'commit', '-q', '-m', 'work')
+    git(wt, 'remote', 'add', 'origin', str(origin))
+    git(wt, 'push', '-q', '-u', 'origin', 'fix-x')
+    return wt
+
+
+def test_unpushed_is_none_only_for_a_clean_and_pushed_worktree(tmp_path):
+    wt = pushed(tmp_path)
+    assert exitmenu.unpushed(str(wt)) is None
+    (wt / 'a.py').write_text('x = 2\n')
+    assert 'uncommitted' in exitmenu.unpushed(str(wt))
+    git(wt, 'checkout', '-q', '--', 'a.py')
+    (wt / 'new.txt').write_text('n\n')                       # an untracked file is not committed work
+    assert 'uncommitted' in exitmenu.unpushed(str(wt))
+    git(wt, 'add', 'new.txt')
+    git(wt, 'commit', '-q', '-m', 'more')
+    assert 'not pushed' in exitmenu.unpushed(str(wt))
+    git(wt, 'push', '-q')
+    assert exitmenu.unpushed(str(wt)) is None
+    git(wt, 'checkout', '-q', '-b', 'local-only')
+    assert 'never pushed' in exitmenu.unpushed(str(wt))
+    git(wt, 'checkout', '-q', '--detach')
+    assert 'not on a branch' in exitmenu.unpushed(str(wt))
+    plain = tmp_path / 'plain'
+    plain.mkdir()
+    assert 'not a git worktree' in exitmenu.unpushed(str(plain))
+
+
+def test_unpushed_uses_origin_branch_when_no_upstream_is_set(tmp_path):
+    wt = pushed(tmp_path)
+    git(wt, 'branch', '-q', '--unset-upstream')
+    assert exitmenu.unpushed(str(wt)) is None
+
+
+def test_problem_lets_real_work_go_only_with_a_clean_pushed_worktree(tmp_path):
+    wt = pushed(tmp_path)
+    assert exitmenu.problem(WORK, 4100, cwd=str(wt)) is None
+    assert 'its worktree is unknown' in exitmenu.problem(WORK, 4100)
+    (wt / 'a.py').write_text('x = 3\n')
+    why = exitmenu.problem(WORK, 4100, cwd=str(wt))
+    assert 'python' in why and 'uncommitted' in why
+    assert exitmenu.problem({}, 4100, cwd=str(wt))           # gone: never answered blind
+
+
+def test_park_answers_the_menu_over_a_queued_test_run_when_the_work_is_pushed(tmp_path):
+    wt = pushed(tmp_path)
+    ops = MenuOps(cwd=str(wt), procs=dict(WORK))
+    ok, note = parking.park('%55', repo='tangentcode/tangentswarm', pr=305, why='the close', ops=ops, settle=1,
+                            lock=open_lock)
+    assert ok, note
+    assert ops.keys == ['Enter'] and ops.told == []
+    rec = parking.find(pane='%55')
+    assert rec['session'] == SID and 'Exit and stop tasks' in rec['note']
+    assert 'stopped: ' in rec['note'] and 'python' in rec['note'].split('stopped: ')[1]   # logged
+
+
+@pytest.mark.parametrize('spoil', ['dirty', 'unpushed'])
+def test_park_leaves_the_menu_to_a_person_when_the_work_is_not_pushed(tmp_path, spoil):
+    """Class 3: no answer, no park row, when the work is not safe on the remote."""
+    wt = pushed(tmp_path)
+    (wt / 'a.py').write_text('x = 4\n')
+    if spoil == 'unpushed':
+        git(wt, 'commit', '-q', '-am', 'local')
+    ops = MenuOps(cwd=str(wt), procs=dict(WORK))
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert not ok and 'python' in note and ('uncommitted' in note or 'not pushed' in note)
+    assert ops.keys == [] and parking.read_rows() == []
+
+
+def test_a_change_made_right_before_the_key_stops_the_answer(tmp_path):
+    """Class 1: the worktree is read again right before the menu key. Here the worker writes a
+    file after the park checks passed (while the last screen is saved)."""
+    wt = pushed(tmp_path)
+    ops = MenuOps(cwd=str(wt), procs=dict(WORK))
+    history = ops.history
+
+    def spoil(pane):
+        (wt / 'late.py').write_text('y = 1\n')
+        return history(pane)
+    ops.history = spoil
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert not ok and 'menu not answered' in note and 'uncommitted' in note
+    assert ops.keys == [] and not ops.gone and parking.active() == {}
+
+
+def test_the_backup_answers_a_menu_over_real_work_when_the_work_is_pushed(tmp_path):
+    now = 1_800_000_000
+    wt = pushed(tmp_path)
+    ops = IdleOps([('agents', 'swarm-305-fix', '%55', now)], cwd=str(wt), screen=MENU, procs=dict(WORK))
+    parked, sent = [], Sent()
+
+    def park_fn(pane, **kw):
+        parked.append(pane)
+        return True, f'{pane} parked'
+    menu_pass(ops, now, sent, park_fn)
+    done, _ = menu_pass(ops, now + exitmenu.MENU_WAIT, sent, park_fn)
+    assert done == ['%55'] and sent == []
+    (wt / 'a.py').write_text('x = 5\n')                     # dirty: kept, and the owner is told later
+    parked.clear()
+    menu_pass(ops, now + exitmenu.MENU_WAIT + 1, sent, park_fn)
+    done, out = menu_pass(ops, now + exitmenu.MENU_WAIT + 2, sent, park_fn)
+    assert done == [] and parked == [] and any('uncommitted' in l for l in out)

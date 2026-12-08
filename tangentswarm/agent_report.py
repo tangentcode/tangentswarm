@@ -552,7 +552,7 @@ def not_closed(n, why):
 def close_menu(c, screen, park_fn=None):
     """tangentswarm #366: a Claude that sits on its /exit menu ('Background work is running') is
     closed by the park step (parking.park): it answers 'Exit and stop tasks' only when the
-    Claude runs nothing but watchers, and records the session for swarm-resume. Returns False
+    Claude runs nothing but watchers, or its worktree is clean and pushed (#406), and records the session for swarm-resume. Returns False
     when screen is not the menu, None when it was closed, else why not."""
     from . import exitmenu
     if not exitmenu.on_menu(screen):
