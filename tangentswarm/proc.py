@@ -11,16 +11,146 @@ path goes through sh():
   - on a non-zero exit with check: RuntimeError with the start of stderr.
 
 commit_tree() is the merge-check commit (git commit-tree) with the same timeout.
+
+tangentswarm #205 (platform #736, Dec 4 2026): subprocess.run's timeout kills only the
+child it started. A `gh api --paginate` child that hit the 120 s limit while tcode thrashed
+(load about 117) was still running 11 minutes later. Now:
+
+  run_group  a drop-in for subprocess.run. The child starts in its own session and process
+             group. On a timeout (or any error while it waits) the whole group gets SIGKILL
+             and the child is reaped, then TimeoutExpired is raised as before. sh() uses it.
+  harden     put run_group under the name subprocess.run inside a namespace loaded with
+             runpy (the live ~/bin/hr-gate), so its own sh() kills and reaps the group too.
+  transient  True for a tooling error that is not an answer: a timeout, or a truncated
+             `gh api --paginate` reply ("unexpected end of JSON input", bad JSON).
+  read_json  a read-only gh call that returns parsed JSON; a transient error is tried again
+             after each READ_BACKOFF delay. Only reads are retried: a write can have happened.
 """
+import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import time
+import types
 
 SH_TIMEOUT = int(os.environ.get('HR_GATE_SH_TIMEOUT', '120'))
 TIMED_OUT = 124
+REAP_TIMEOUT = 5          # s to wait for the pipes to close after the group is killed
+READ_BACKOFF = (5, 20)    # s between the tries of a read after a transient error
+TRANSIENT_RE = re.compile(r'timed out after \d+s|unexpected end of JSON input', re.I)
 
 
-def sh(*a, check=True, timeout=None, env=None, who='hr-gate', run=subprocess.run):
+def kill_group(p):
+    """SIGKILL the process group of p (p started a new session, so its pgid is its pid)."""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            p.kill()
+        except ProcessLookupError:
+            pass
+
+
+def _reap(p):
+    """Collect the output of a killed child and wait for it, so it is no zombie. A grandchild
+    that left the group can keep a pipe open: then the pipes are closed and only p is waited."""
+    try:
+        return p.communicate(timeout=REAP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        for f in (p.stdin, p.stdout, p.stderr):
+            if f:
+                try:
+                    f.close()
+                except OSError:
+                    pass
+        p.wait()
+        return None, None
+
+
+def run_group(args, *, input=None, timeout=None, check=False, capture_output=False, **kw):
+    """subprocess.run, but the child gets its own process group, and on a timeout the whole
+    group is killed and the child is reaped before TimeoutExpired is raised."""
+    if input is not None:
+        kw['stdin'] = subprocess.PIPE
+    if capture_output:
+        kw['stdout'] = kw['stderr'] = subprocess.PIPE
+    kw.pop('start_new_session', None)
+    p = subprocess.Popen(args, start_new_session=True, **kw)
+    try:
+        out, err = p.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(p)
+        out, err = _reap(p)
+        raise subprocess.TimeoutExpired(p.args, timeout, output=out, stderr=err) from None
+    except BaseException:
+        kill_group(p)
+        _reap(p)
+        raise
+    finally:
+        if p.returncode is None:
+            p.wait()
+    if check and p.returncode:
+        raise subprocess.CalledProcessError(p.returncode, p.args, out, err)
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
+class _Subprocess(types.ModuleType):
+    """The subprocess module with run = run_group."""
+    run = staticmethod(run_group)
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+
+SUBPROCESS = _Subprocess('subprocess')
+
+
+def harden(g):
+    """g: a namespace from runpy.run_path (the live hr-gate). Its functions look up
+    subprocess.run at call time in their own globals; point that name at run_group.
+    Returns g."""
+    fn = g.get('sh')
+    for ns in {id(d): d for d in (g, getattr(fn, '__globals__', None)) if isinstance(d, dict)}.values():
+        if ns.get('subprocess') is subprocess:
+            ns['subprocess'] = SUBPROCESS
+    return g
+
+
+def transient(e):
+    """True for a tooling error that says nothing about the PR: a timeout or a truncated reply."""
+    if isinstance(e, (subprocess.TimeoutExpired, json.JSONDecodeError)):
+        return True
+    if isinstance(e, BaseException) and isinstance(e.__cause__, (subprocess.TimeoutExpired, json.JSONDecodeError)):
+        return True
+    return bool(TRANSIENT_RE.search(str(e) or ''))
+
+
+def read_json(*a, who='hr-gate', timeout=None, sleep=None, backoff=None, run=None, what=None):
+    """Parsed JSON from a read-only call (gh api ...). A timeout or a truncated reply is tried
+    again after each backoff delay; the last one is raised. Any other failure is a
+    RuntimeError at once."""
+    waits = list(READ_BACKOFF if backoff is None else backoff)
+    sleep = sleep or time.sleep
+    what = what or ' '.join(a[:4])
+    while True:
+        r = sh(*a, check=False, timeout=timeout, who=who, **({'run': run} if run else {}))
+        try:
+            if r.returncode:
+                raise RuntimeError(f"{what}: {(r.stderr or r.stdout or '').strip()[:160]}")
+            try:
+                return json.loads(r.stdout or 'null')
+            except json.JSONDecodeError as e:
+                raise RuntimeError(f"{what}: unexpected end of JSON input ({e})") from e
+        except RuntimeError as e:
+            if not (transient(e) or r.returncode == TIMED_OUT) or not waits:
+                raise
+            print(f"{who}: {e}; trying again in {waits[0]}s", file=sys.stderr, flush=True)
+            sleep(waits.pop(0))
+
+
+def sh(*a, check=True, timeout=None, env=None, who='hr-gate', run=run_group):
     t = timeout or SH_TIMEOUT
     try:
         r = run(a, capture_output=True, text=True, timeout=t, env=env)
@@ -52,7 +182,7 @@ def commit_env(name='hr-gate'):
     return env
 
 
-def commit_tree(gitdir, tree, *parents, msg='hr-gate tmp', timeout=None, run=subprocess.run):
+def commit_tree(gitdir, tree, *parents, msg='hr-gate tmp', timeout=None, run=run_group):
     """git commit-tree in a bare repo; the new commit SHA. RuntimeError on a failure or timeout."""
     args = ['git', '--git-dir', gitdir, 'commit-tree', tree]
     for p in parents:

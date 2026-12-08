@@ -346,8 +346,8 @@ def gate_reasons(rows):
 # shell, state and log
 
 def sh(argv, check=False, timeout=300):
-    r = subprocess.run([str(a) for a in argv], capture_output=True, text=True, timeout=timeout)
-    from . import eventdb
+    from . import eventdb, proc  # tangentswarm #205: a timeout kills and reaps the whole group
+    r = proc.run_group([str(a) for a in argv], capture_output=True, text=True, timeout=timeout)
     eventdb.log_command(argv, r.returncode, '', r.stderr or r.stdout)  # tangentswarm #32: minbot calls, gh writes
     if check and r.returncode:
         raise RuntimeError(f"{' '.join(str(a) for a in argv[:3])}...: {(r.stderr or r.stdout).strip()[:200]}")
