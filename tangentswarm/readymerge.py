@@ -33,8 +33,8 @@ The merge, on a fresh read, in this order:
 The send-back (and step 3): one PR comment with the reason, then the card to In Progress (a
 draft). swarm-webhook's sendback action relays that comment to the worker.
 
-Every swarm move out of Staging calls note_staged: the promoted fast path and hr-gate
---apply on Project 4; on a board without a staging site (Project 6), the MinBot pass that
+Every swarm move out of Staging calls note_staged: the Staging place's pass on Project 4
+(stagingplace.Place.leave, tangentswarm #381; the old promoted fast path is gone); on a board without a staging site (Project 6), the MinBot pass that
 routes the card is that step.
 """
 import argparse

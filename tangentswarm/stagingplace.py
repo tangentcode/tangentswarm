@@ -371,9 +371,16 @@ class Place:
         self.d['current'] = {'pr': n, 'head': p['head'], 'step': 'tests', 'started': int(self.now())}
 
     def leave(self, p, to, note):
-        """The PR leaves the place for to (Human Review, Ready or Auto Review)."""
+        """The PR leaves the place for to (Human Review, Ready or Auto Review). A pass (Human
+        Review or Ready) records the staged head and its route for swarm-ready-merge
+        (readymerge.note_staged, tangentswarm #212; Codex on PR #389: the removed fast path
+        wrote it, and with no record the owner bot's merge refuses "has no staged head"). It is
+        written only after the move went through: a failed move raises first."""
         self._move(p, to, 'Staging', note)
         self.d['current'] = None
+        if to in (board.READY, board.HUMAN_REVIEW) and not self.dry:
+            from . import readymerge
+            readymerge.note_staged(self.repo, p['number'], p.get('head') or '', to)
         if to == board.READY and not self.dry:
             from . import readywake  # tangentswarm #208: the board owner bot reviews and merges
             self.out(readywake.wake(board.DEFAULT.number, self.repo, p['number'], p['head']))

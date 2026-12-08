@@ -146,3 +146,65 @@ def test_a_body_edit_runs_the_cascade_never_hr_gate(monkeypatch, col, env):
     monkeypatch.setattr(ex, 'cascade', lambda why: cascades.append(why))
     ex.do_edited(W.Action('edited', 5, 'PR body edited'))
     assert queued == [] and cascades == ['PR body edited']
+
+
+# -- the staged-head receipt (Codex on PR #389) ------------------------------------------------
+# swarm-ready-merge merges only a PR whose staged head the swarm recorded when the card left
+# Staging (readymerge.note_staged). The removed fast path wrote it; now the place must, on a
+# pass only, after the move went through, keyed by repo.
+
+# (the PR's label, how it leaves Staging, the receipt route or None)
+RECEIPT_MATRIX = [
+    (None, 'pass', board.READY),
+    ('human-review', 'pass', board.HUMAN_REVIEW),
+    (None, 'head moved', None),
+    ('human-review', 'head moved', None),
+    (None, 'red tests', None),
+    ('human-review', 'red tests', None),
+    (None, 'dry run', None),
+    ('human-review', 'dry run', None),
+    (None, 'move fails', None),
+    ('human-review', 'move fails', None),
+]
+
+
+@pytest.mark.parametrize('label,outcome,route', RECEIPT_MATRIX)
+def test_the_place_records_the_staged_head_only_after_a_pass(label, outcome, route):
+    from tangentswarm import readymerge
+    from test_stagingplace import F, G, H, H2, card as pcard, ok
+    p = pcard(5, labels=[label] if label else [])
+    runs = {H: {'rs.yml': ok(), 'mna.yml': ok('failure' if outcome == 'red tests' else 'success')}}
+    g, f, out = G(runs=runs), F(), []
+    g.setdefault('place_prestage', f.prestage)
+    if outcome == 'move fails':
+        def boom(item, col):
+            raise RuntimeError('GitHub said no')
+        g['move'] = boom
+    stagingplace.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'tests', 'started': 1}})
+    if outcome == 'head moved':
+        p = dict(p, head=H2)
+    pl = stagingplace.Place(g, f, dry_run=outcome == 'dry run', out=out.append, now=lambda: 2000)
+    if outcome == 'move fails':
+        with pytest.raises(RuntimeError):
+            pl.run({ST: [p]})
+    else:
+        pl.run({ST: [p]})
+    rec = readymerge.staged(pl.repo, 5)
+    if route is None:
+        assert rec == {}
+    else:
+        assert (rec.get('head'), rec.get('to')) == (H, route)
+        assert readymerge.staged_head(pl.repo, 5) == H
+
+
+def test_the_receipt_is_keyed_by_repo():
+    """Class 4: the same PR number in another repo has no receipt."""
+    from tangentswarm import readymerge
+    from test_stagingplace import F, G, H, card as pcard, ok
+    g, f, out = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}), F(), []
+    g.setdefault('place_prestage', f.prestage)
+    stagingplace.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'tests', 'started': 1}})
+    pl = stagingplace.Place(g, f, out=out.append, now=lambda: 2000)
+    pl.run({ST: [pcard(5)]})
+    assert readymerge.staged_head(pl.repo, 5) == H
+    assert readymerge.staged_head('tangentcode/tangentswarm', 5) is None
