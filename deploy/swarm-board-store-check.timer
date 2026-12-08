@@ -1,0 +1,11 @@
+# Once a day: the board store check (tangentswarm #217). See swarm-board-store-check.service.
+[Unit]
+Description=Daily: check the swarm's board store against GitHub
+
+[Timer]
+OnCalendar=*-*-* 06:30:00 America/New_York
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

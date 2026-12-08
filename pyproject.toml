@@ -65,6 +65,7 @@ swarm-blocked = "tangentswarm.blocked:main"
 swarm-page = "tangentswarm.swarm_page:main"
 swarm-park = "tangentswarm.parking:main"
 swarm-card-move = "tangentswarm.cardmove:main"
+swarm-board-store = "tangentswarm.boardstore:main"
 
 [tool.setuptools]
 packages = ["tangentswarm", "tangentswarm.cloud", "tangentswarm.queue"]
