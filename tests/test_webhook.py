@@ -1662,6 +1662,15 @@ def test_an_issue_card_or_a_dry_run_writes_no_sendback_row(name):
 
 
 # tangentswarm #203 (platform #657): Michal's Needs Input -> Backlog move is an answer too
+def _backlog_fake(live=board.BACKLOG, worker=True):
+    """The board cache says Backlog; card_direct (the item itself) says live."""
+    ex = _answer_fake(col=board.BACKLOG, worker=worker)
+    ex.live = live
+    ex.direct = []
+    ex.card_direct = lambda n, repo=None: ex.direct.append(n) or ('ITEM', ex.live)
+    return ex
+
+
 def _backlog_answers():
     acts = W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.BACKLOG))
     assert [(a.kind, a.args.get('backlog')) for a in acts] == [('answered', True)]
@@ -1669,10 +1678,10 @@ def _backlog_answers():
 
 
 def test_needs_input_to_backlog_resumes_the_pr_worker_and_moves_the_card_to_in_progress():
-    ex = _answer_fake(col=board.BACKLOG)
+    ex = _backlog_fake()
     for a in _backlog_answers():
         ex.run(a)
-    assert ex.errors == [] and ex.wakes == []
+    assert ex.errors == [] and ex.wakes == [] and ex.direct == [541]
     (n, text), = ex.relays
     assert n == 541 and 'Michal answered' in text
     assert set(board.DRAFTED) == {(541, W.REPO)}
@@ -1680,15 +1689,21 @@ def test_needs_input_to_backlog_resumes_the_pr_worker_and_moves_the_card_to_in_p
 
 
 def test_needs_input_to_backlog_twice_resumes_the_worker_once():
-    ex = _answer_fake(col=board.BACKLOG)
-    for a in _backlog_answers() + _backlog_answers():  # a redelivery of the same move
+    ex = _backlog_fake()
+    acts = _backlog_answers()
+    for a in acts:
+        ex.run(a)
+    ex.live = board.IN_PROGRESS  # the first delivery moved it
+    for a in _backlog_answers():  # a redelivery of the same move
         ex.run(a)
     assert len(ex.relays) == 1 and any('relayed already' in d for d in ex.done)
+    assert [c[-1] for c in ex.calls].count(board.OPTION[board.IN_PROGRESS]) == 1
 
 
 def test_needs_input_to_backlog_leaves_a_card_that_moved_on_since():
-    """Class 1: the column is read again before the move; his next move wins."""
-    ex = _answer_fake(col=board.ACTIVE)
+    """Class 1: the column is read again from the item before the move, not from the board
+    cache (which still says Backlog); his next move wins (Codex on PR #375)."""
+    ex = _backlog_fake(live=board.PARKED)
     for a in _backlog_answers():
         ex.run(a)
     assert len(ex.relays) == 1
@@ -1698,7 +1713,7 @@ def test_needs_input_to_backlog_leaves_a_card_that_moved_on_since():
 
 def test_needs_input_to_backlog_with_no_worker_wakes_swarmbot_and_keeps_the_card():
     """Class 3: a relay that fails records nothing and moves nothing; a replay revives."""
-    ex = _answer_fake(col=board.BACKLOG, worker=False)
+    ex = _backlog_fake(worker=False)
     for a in _backlog_answers():
         ex.run(a)
     assert len(ex.wakes) == 1 and not any(c[-1] == board.OPTION[board.IN_PROGRESS] for c in ex.calls)
@@ -1706,6 +1721,21 @@ def test_needs_input_to_backlog_with_no_worker_wakes_swarmbot_and_keeps_the_card
     for a in _backlog_answers():
         ex.run(a)
     assert len(ex.relays) == 2 and ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_a_backlog_move_that_failed_after_the_relay_is_retried_by_the_replay():
+    """Class 3 (Codex on PR #375): the worker took the answer, then the card read failed. The
+    replay sends no second answer but moves the card."""
+    ex = _backlog_fake()
+    ex.card_direct = _boom
+    for a in _backlog_answers():
+        ex.run(a)
+    assert len(ex.relays) == 1 and len(ex.errors) == 1 and 'transient' in ex.errors[0]
+    assert not any(c[-1] == board.OPTION[board.IN_PROGRESS] for c in ex.calls)
+    ex.card_direct = lambda n, repo=None: ('ITEM', board.BACKLOG)
+    for a in _backlog_answers():  # the replay of the same delivery
+        ex.run(a)
+    assert len(ex.relays) == 1 and ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
 
 
 def test_needs_input_to_backlog_on_an_issue_with_no_pr_waits_for_the_fill():

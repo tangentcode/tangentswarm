@@ -1449,7 +1449,10 @@ class Executor:
             return f"Coordinator: #{n}: Michal answered: {said} Build it, then push."
         ok, note = self.deliver_answer(n, text)
         if ok is None:  # tangentswarm #176: his comment (or a first move) revived it already
-            return self.note(f"#{n}: the answer was relayed already: no second revive")
+            self.note(f"#{n}: the answer was relayed already: no second revive")
+            if backlog:  # Codex on PR #375: a move that failed after the relay is tried again
+                self.backlog_to_work(n)
+            return
         if not ok:
             return self.wake(n, f"#{n} answered; no worker could take it ({note})", key=f'answered:{n}')
         self.note(f"#{n}: Michal's answer relayed ({note})")
@@ -1459,8 +1462,10 @@ class Executor:
     def backlog_to_work(self, n):
         """tangentswarm #203: the worker of PR n has Michal's answer (his Needs Input -> Backlog
         move), so the card goes to In Progress, where a working PR belongs. The column is read
-        again first: a card that left Backlog since (his next move, a replay) stays put."""
-        item, col = self.card(n)
+        again from the item itself first, never from the board cache (Codex on PR #375: the
+        cache can lag a newer move): a card that left Backlog since (his next move, a replay)
+        stays put. A replay of the answer runs this again, so a move that failed is retried."""
+        item, col = self.card_direct(n)
         if not item or col != board.BACKLOG:
             return self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.BACKLOG}: not moved")
         self.move(n, item, board.IN_PROGRESS)
