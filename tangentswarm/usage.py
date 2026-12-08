@@ -24,7 +24,15 @@ Sources (checked on tcode, 2026-12-08). No reader ever scrapes a browser session
           It prints {"allowance": SubscriptionUsage or null, "reason", "hint"}. The shape of
           SubscriptionUsage comes from `muse schema generate-json-schema --experimental`:
           {tier, observedAtMs, window: {usedPercent, resetsAtMs, windowDurationMins},
-          weekly: {usedPercent, resetsAtMs}}.
+          weekly: {usedPercent, resetsAtMs}}. usedPercent may pass 100 (over quota); it is kept.
+          This is the only source: `muse usage` is the CLI form of the MSP method usage/refresh
+          (`muse serve`), and usage/read gives only what a live session saw. Checked on tcode
+          2026-12-08 (#378): usage/refresh says subscriptionActive true (tier "Muse Code Power
+          Usage") but the server sends no usage object, so the CLI prints reason
+          "server_sent_no_usage". That happens with Muse use inside the current weekly window
+          too, and no session log under ~/.local/share/muse ever held a usage event. So the row
+          keeps the honest error "no usage data (server_sent_no_usage)" until the server sends
+          numbers; the reader then fills used, limit and resets_at with no change.
   Gemini  no source: the Gemini CLI has no account usage command (its /stats counts one
           session only), and tcode has no Gemini CLI login (~/.gemini holds no credentials).
   Grok, Cursor: no row. `grok usage` prints the tokens of one session, not the account, and the
@@ -225,9 +233,11 @@ def read_muse(host):
         d = json.loads(out)
     except ValueError:
         raise UsageError('muse usage --json did not print JSON') from None
-    a = d.get('allowance') if isinstance(d, dict) else None
+    d = d if isinstance(d, dict) else {}
+    a = d.get('allowance')
     if not isinstance(a, dict):
-        raise UsageError(f"no usage data ({(d or {}).get('reason') or 'no allowance'})")
+        reason = d.get('reason') if isinstance(d.get('reason'), str) else None
+        raise UsageError(f"no usage data ({reason or 'no allowance'})")
     wins = []
     for k in ('window', 'weekly'):
         w = a.get(k)

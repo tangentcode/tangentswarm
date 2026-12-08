@@ -172,6 +172,42 @@ def test_muse_with_no_allowance_says_why(tmp_path):
     assert r['error'] == 'no usage data (server_sent_no_usage)' and r['used'] is None
 
 
+def muse_answer(window_pct, weekly_pct):
+    a = json.loads(json.dumps(MUSE_ANSWER))
+    a['allowance']['window']['usedPercent'] = window_pct
+    a['allowance']['weekly']['usedPercent'] = weekly_pct
+    return a
+
+
+def test_muse_near_limit_shows_the_window_nearest_its_limit(tmp_path):
+    f = Fake(tmp_path, muse=(0, json.dumps(muse_answer(97, 40))))
+    r = U.read_one('Muse', U.read_muse, f.host)
+    assert r['error'] is None
+    assert (r['used'], r['limit'], r['unit'], r['window']) == (97, 100, '%', '5-hour')
+    assert r['resets_at'] == U.iso(NOW + 7200)
+
+
+def test_muse_over_quota_percent_is_kept_verbatim(tmp_path):
+    # The Muse schema says usedPercent may pass 100; the row must not clip it.
+    r = U.read_one('Muse', U.read_muse, Fake(tmp_path, muse=(0, json.dumps(muse_answer(20, 104)))).host)
+    assert (r['used'], r['window'], r['error']) == (104, '7-day', None)
+
+
+@pytest.mark.parametrize('out, error', [
+    ({'allowance': None, 'schemaVersion': 1}, 'no usage data (no allowance)'),
+    ({'allowance': None, 'reason': {'x': 1}}, 'no usage data (no allowance)'),
+    ([1, 2], 'no usage data (no allowance)'),
+    ('text', 'no usage data (no allowance)'),
+    (None, 'no usage data (no allowance)'),
+    ({'allowance': {'tier': 'muse-pro', 'observedAtMs': 1}}, 'the answer has no usage window'),
+    ({'allowance': {'tier': 'muse-pro', 'window': {'usedPercent': 'x'}}}, 'the answer has no usage window'),
+])
+def test_muse_odd_answers_are_honest_errors(tmp_path, out, error):
+    r = U.read_one('Muse', U.read_muse, Fake(tmp_path, muse=(0, json.dumps(out))).host)
+    assert r['error'] == error
+    assert (r['used'], r['limit'], r['resets_at']) == (None, None, None)
+
+
 def test_muse_failure_and_bad_output_are_errors(tmp_path):
     assert U.read_one('Muse', U.read_muse, Fake(tmp_path, muse=(3, '')).host)['error'] == \
         'muse usage --json exited 3'
