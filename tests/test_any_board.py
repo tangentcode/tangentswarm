@@ -290,7 +290,7 @@ def test_a_card_entering_ready_wakes_the_boards_owner_bot_once_per_head(tmp_path
     url.write_text('https://implish.example/ready')
     b = manager_board(owner_bot={'name': 'ImplishBot', 'url_file': str(url), 'key_file': str(tmp_path / 'k')})
     monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, B6, b])
-    monkeypatch.setattr(readywake, 'run', lambda argv: pytest.fail('the helper is not used for this board'))
+    monkeypatch.setattr(readywake, 'queue', lambda *a: pytest.fail('a manager board is not swept: its bot merges'))
     posts = []
     monkeypatch.setattr(alerts, 'bot_post', lambda payload, bot: posts.append((payload, bot['name'])) or True)
     assert readywake.wake(5, IMPLISH, 22, HEAD) == f"Ready wake for {IMPLISH}#22 at cccccccc: sent to ImplishBot"
@@ -309,15 +309,11 @@ def test_a_failed_ready_post_is_tried_again(tmp_path, monkeypatch):
     assert 'sent to ImplishBot' in readywake.wake(5, IMPLISH, 22, HEAD)
 
 
-def test_a_board_without_its_own_owner_bot_keeps_the_helper(tmp_path, monkeypatch, b8):
-    helper = tmp_path / 'ready-notify'
-    helper.write_text('#!/bin/sh\n')
-    monkeypatch.setenv('READY_NOTIFY', str(helper))
-    ran = []
-    monkeypatch.setattr(readywake, 'run', lambda argv: ran.append(argv) or type('R', (), {
-        'returncode': 0, 'stdout': 'ok', 'stderr': ''})())
-    assert readywake.wake(6, 'tangentcode/tangentswarm', 3, HEAD).endswith(': ok')
-    assert ran == [[str(helper), '6', 'tangentcode/tangentswarm', '3', HEAD]]
+def test_a_board_without_its_own_owner_bot_queues_the_plain_ready_merge(b8):
+    """tangentswarm #414: no helper and no POST to MethBot: the board's plain Ready sweep is queued."""
+    assert readywake.wake(6, 'tangentcode/tangentswarm', 3, HEAD) == \
+        f"Ready merge of board 6 queued for tangentcode/tangentswarm#3 at {HEAD[:8]}"
+    assert readywake.CALLS == [['6', 'tangentcode/tangentswarm', '3', HEAD]]
 
 
 # -- merge cleanup and window names ---------------------------------------------------------------

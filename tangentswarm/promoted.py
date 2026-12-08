@@ -743,6 +743,21 @@ class Promoter:
                 out.append(b.number)
         return out
 
+    def ready_sweeps(self, now=None, enqueue=None):
+        """tangentswarm #414: every readysweep.SWEEP_EVERY s, queue the plain Ready merge of
+        each swept board (the fallback of the Ready event). Returns the boards queued. Never
+        raises."""
+        from . import readysweep
+        now = time.time() if now is None else now
+        try:
+            out = readysweep.periodic(now=now, last=getattr(self, 'ready_sweep_at', None), enqueue=enqueue)
+        except Exception as e:
+            say(f"ready sweep queue: {type(e).__name__}: {str(e)[:160]}")
+            return []
+        if out:
+            self.ready_sweep_at = now
+        return out
+
     def deploy_pass(self, now=None, check=None):
         """tangentswarm #113: every deploy.PASS_EVERY s, start the deploy of tangentswarm main
         when the live checkout lacks it and no deploy of it was tried (a merge event lost
@@ -780,6 +795,7 @@ class Promoter:
         main_moved = main is not None and main != self.last_main
         if not self.dry:
             self.board_passes()
+            self.ready_sweeps()
             self.deploy_lag()
             self.deploy_pass()
         why = self.cascade_due(cols, main_moved) or self.deploy_due()

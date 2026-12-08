@@ -1280,6 +1280,42 @@ The board card shows the label, as it shows every label of the PR.
   in a swarm repo, and every 5 minutes. A failed step leaves the hold, and the next sweep
   finishes it without a second comment.
 
+### The plain Ready merge: no AI (tangentswarm #414)
+
+The swarm merges the Ready column of Project 4 and Project 6 with a plain script. No bot
+reviews it and no AI tokens are spent. A board with its own `owner_bot` key (a manager
+board) keeps its bot's Ready wake.
+
+```sh
+swarm-advance --ready-sweep N             # one sweep of board N's Ready column, under the gate lock
+swarm-advance --ready-sweep N --dry-run   # say what it would do; change nothing
+```
+
+A card's move to Ready (the webhook, the Staging place, the MinBot pass) queues one sweep of
+its board in the gate queue. swarm-promoted also queues one for each board every
+`SWARM_READY_SWEEP_EVERY` seconds (default 300). The sweep takes the Ready PRs one at a
+time, top first, and reads each card and PR again. It merges a PR only when all of these
+are true on one fresh read:
+
+1. The head is the reviewed head (the MinBot pass or Staging record). A PR routed to Human
+   Review needs Michal's own move to Ready at that head.
+2. GitHub says MERGEABLE against main.
+3. CI passed on the head. Project 4: real Linux `rs.yml` and `mna.yml` runs concluded
+   success (`SWARM_STAGING_TESTS`); a skipped or cancelled run is no pass. Project 6: every
+   required check passed; a path-filtered workflow that made no check is not applicable.
+4. No unresolved review thread.
+5. The PR closes at least one issue.
+6. No `blocked` label, and no `hold_merge` on the repo.
+
+The merge is `gh pr merge --merge --match-head-commit <head>`. After it the column is read
+again, so each PR left is checked against the new main. On Project 6 the p6merge cleanup
+moves the PR and issue cards to Done and cleans up the worker window and worktree.
+
+A PR that fails a check stays in Ready. The sweep writes one events DB row and one
+`Ready check: ...` PR comment per PR, head and reason. A reason that needs judgment (not CI
+still running, GitHub's UNKNOWN, Michal's approval or a `blocked` hold) also goes to the
+board's owner bot as one exception. The swarm sends no `ready` or `done` event to MethBot.
+
 ### Fast-track (methodology#60)
 
 First keep the flow moving (the Staging place takes one PR at a time, tangentswarm #381;

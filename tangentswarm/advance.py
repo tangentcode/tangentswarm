@@ -1533,7 +1533,8 @@ def self_args(a):
     rerun flag). Codex on PR #47: keep --repo and --board-pass."""
     return (['--minbot', str(a.minbot)] + (['--repo', a.repo] if a.repo else []) if a.minbot else []) + \
         (['--promote-board', str(a.promote_board)] if a.promote_board else []) + \
-        (['--board-pass'] if a.board_pass else [])
+        (['--board-pass'] if a.board_pass else []) + \
+        (['--ready-sweep', str(a.ready_sweep)] if a.ready_sweep else [])
 
 
 def requeue_after(args, reset, qdir=None, now=time.time):
@@ -1583,10 +1584,20 @@ def main(argv=None):
                     help='a board without staging (Project 6, #45): Ready -> Human Review in pick order')
     ap.add_argument('--board-pass', action='store_true',
                     help='--promote-board: first the MinBot check of every Auto Review PR (the periodic pass)')
+    ap.add_argument('--ready-sweep', type=int, metavar='N',
+                    help='the plain Ready merge of board N under the lock (tangentswarm #414, no AI)')
     a = ap.parse_args(argv)
     from . import eventdb
     eventdb.set_source('cascade')
     try:
+        if a.ready_sweep:
+            from . import readysweep
+            if a.dry_run:
+                readysweep.run(a.ready_sweep, dry=True, out=_say)
+                return 0
+            with gatelock.gate_lock(f'swarm-advance --ready-sweep {a.ready_sweep}'):
+                readysweep.run(a.ready_sweep, out=_say)
+            return 0
         if (a.minbot and a.repo and a.repo != REPO) or a.promote_board:
             from . import boardflow
             lock = f"swarm-advance {'--minbot ' + str(a.minbot) + ' --repo ' + a.repo if a.minbot else '--promote-board ' + str(a.promote_board)}"

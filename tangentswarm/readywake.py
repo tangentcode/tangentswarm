@@ -1,68 +1,52 @@
-"""The Ready wake (tangentswarm #208, the staging-first flow of methodology PR #205).
+"""The Ready wake (tangentswarm #208; the plain Ready merge, tangentswarm #414).
 
-When a card enters Ready, for any reason, the swarm wakes the board's owner bot with one plain
-HTTP call (no AI step): `ready-notify <board> <repo> <pr> <head>`. The helper reads the
-bot's URL and key at call time, never prints the key, logs each call to
-~/.local/state/swarm-flow/ready-notify.log, and sends once per (board, repo, PR, head), so a
-second call for the same head (the webhook and the cascade backup) is a logged skip.
+When a card enters Ready, for any reason, the swarm queues the plain Ready merge of its board
+(readysweep: `swarm-advance --ready-sweep <board>` in the gate queue). No AI step, no POST to
+an owner bot: tangentswarm #414 replaced the 'ready' POST to minbot (Project 4) and MethBot
+(Project 6) that started an AI merge pass. The queue keeps one request per board, so a second
+call for the same board (the webhook and the cascade backup) is the same request.
 
-Two callers:
-  - webhook.project_move: a projects_v2_item Status change to Ready, by Michal's hand
+Three callers:
+  - webhook.do_ready: a projects_v2_item Status change to Ready, by Michal's hand
     (Human Review -> Ready) or by the swarm. This is the main trigger.
-  - boardflow.minbot_repo and Advance.apply_pass: the swarm's own move to Ready (a backup).
-
-The 30-minute re-wake of a card that stays in Ready is the helper's sweep
-(`ready-notify --sweep`, from cron), not this module. A move into Human Review wakes nobody.
+  - boardflow.minbot_repo and stagingplace.Place.leave: the swarm's own move to Ready (a backup).
+swarm-promoted also queues a sweep of each board every readysweep.SWEEP_EVERY s (the fallback).
+A move into Human Review wakes nobody.
 
 tangentswarm #220: a board with its own owner_bot key in config.toml (ImplishBot, tangentbot)
-is woken here with the same plain HTTP call, as the helper knows only its own boards: one
-POST of {"event": "ready", "repo", "pr", "head"} to the bot's URL file, with the key file as
-a bearer key. Both files are read at call time and the key is never printed. It is sent once
-per (board, repo, PR, head), as the helper does.
+merges its own PRs, so it is still woken with one plain HTTP call: one POST of
+{"event": "ready", "repo", "pr", "head"} to the bot's URL file, with the key file as a bearer
+key. Both files are read at call time and the key is never printed. It is sent once per
+(board, repo, PR, head).
 """
-import os
-import subprocess
 from pathlib import Path
 
-TIMEOUT = 30
-
-
-def helper():
-    """The helper's path, read at call time (READY_NOTIFY overrides ~/bin/ready-notify)."""
-    return Path(os.environ.get('READY_NOTIFY') or Path.home() / 'bin' / 'ready-notify')
-
-
-def _run(argv):
-    return subprocess.run(argv, capture_output=True, text=True, timeout=TIMEOUT)
-
-
-run = _run  # tests replace this: never a real helper call in a test
+def queue(board_number, repo, pr, head):
+    """Queue the board's plain Ready sweep (readysweep.queue). Tests replace this."""
+    from . import readysweep
+    readysweep.queue(board_number)
 
 
 def wake(board_number, repo, pr, head, dry=False):
-    """Call the helper for PR pr of repo at head on board board_number. Returns a short note.
-    It never raises: a failed wake must never stop a move or a webhook delivery."""
+    """PR pr of repo at head entered Ready on board board_number: queue the board's plain
+    Ready sweep, or wake the board's own owner bot. Returns a short note. It never raises: a
+    failed wake must never stop a move or a webhook delivery."""
     what = f"{repo}#{pr} at {(head or '')[:8]}"
     if not head:
         return f"no Ready wake for {what}: no head"
-    from . import alerts, board
+    from . import alerts, board, readysweep
     b = board.by_number(board_number)
     if b is not None and b.owner_bot and repo in b.repos:
         return post_bot(alerts.owner_bot(repo), board_number, repo, pr, head, dry=dry)
-    path = helper()
-    argv = [str(path), str(board_number), repo, str(pr), head]
+    if not readysweep.sweeps(b):
+        return f"no Ready wake for {what}: board {board_number} has no Ready merge"
     if dry:
-        return f"would wake the board {board_number} owner bot for {what}"
-    if not path.exists():
-        return f"no Ready wake for {what}: {path} is missing"
+        return f"would queue the plain Ready merge of board {board_number} for {what}"
     try:
-        r = run(argv)
+        queue(board_number, repo, pr, head)
     except Exception as e:
-        return f"Ready wake for {what} failed: {type(e).__name__}"
-    out = ' '.join(((r.stdout or '') + ' ' + (r.stderr or '')).split())[:200]
-    if r.returncode != 0:
-        return f"Ready wake for {what} failed: exit {r.returncode} {out}".rstrip()
-    return f"Ready wake for {what}: {out or 'sent'}"
+        return f"Ready merge for {what} not queued: {type(e).__name__}: {str(e)[:120]}"
+    return f"Ready merge of board {board_number} queued for {what}"
 
 
 PENDING_MAX_AGE = 24 * 3600  # s a kept Ready wake is tried again before it is dropped and logged

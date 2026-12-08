@@ -1,36 +1,27 @@
 """tangentswarm #208: a card that enters Ready wakes its board's owner bot (readywake)."""
-import subprocess
-
 from tangentswarm import readywake
 
 H = 'd' * 40
 
 
-def test_the_wake_calls_the_helper_with_board_repo_pr_and_head():
+def test_the_wake_queues_the_plain_ready_merge_with_board_repo_pr_and_head():
+    """tangentswarm #414: no helper and no POST to the board owner bot."""
     note = readywake.wake(6, 'tangentcode/tangentswarm', 230, H)
     assert readywake.CALLS == [['6', 'tangentcode/tangentswarm', '230', H]]
-    assert note == 'Ready wake for tangentcode/tangentswarm#230 at dddddddd: status=200'
+    assert note == 'Ready merge of board 6 queued for tangentcode/tangentswarm#230 at dddddddd'
 
 
-def test_the_helper_path_is_read_at_call_time(monkeypatch, tmp_path):
-    monkeypatch.delenv('READY_NOTIFY')
-    monkeypatch.setenv('HOME', str(tmp_path / 'h'))
-    assert readywake.helper() == tmp_path / 'h' / 'bin' / 'ready-notify'
-
-
-def test_a_missing_helper_no_head_or_a_dry_run_calls_nothing(monkeypatch, tmp_path):
+def test_no_head_a_dry_run_or_an_unknown_board_queues_nothing():
     assert 'no head' in readywake.wake(6, 'o/r', 1, '')
-    assert readywake.wake(6, 'o/r', 1, H, dry=True).startswith('would wake the board 6 owner bot')
-    monkeypatch.setenv('READY_NOTIFY', str(tmp_path / 'none'))
-    assert readywake.wake(6, 'o/r', 1, H).endswith('none is missing')
+    assert readywake.wake(6, 'o/r', 1, H, dry=True).startswith('would queue the plain Ready merge of board 6')
+    assert 'has no Ready merge' in readywake.wake(99, 'o/r', 1, H)
     assert readywake.CALLS == []
 
 
-def test_a_failed_helper_never_raises(monkeypatch):
-    monkeypatch.setattr(readywake, 'run', lambda argv: subprocess.CompletedProcess(argv, 2, '', 'bad board'))
-    assert readywake.wake(6, 'o/r', 1, H) == 'Ready wake for o/r#1 at dddddddd failed: exit 2 bad board'
+def test_a_failed_queue_never_raises(monkeypatch):
+    def boom(*a):
+        raise OSError('disk full')
+    monkeypatch.setattr(readywake, 'queue', boom)
+    assert readywake.wake(6, 'o/r', 1, H) == 'Ready merge for o/r#1 at dddddddd not queued: OSError: disk full'
 
-    def boom(argv):
-        raise subprocess.TimeoutExpired(argv, 30)
-    monkeypatch.setattr(readywake, 'run', boom)
-    assert readywake.wake(6, 'o/r', 1, H) == 'Ready wake for o/r#1 at dddddddd failed: TimeoutExpired'
+
