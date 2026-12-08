@@ -290,10 +290,11 @@ class Backfill:
         return self.results
 
     def one(self, p):
-        """(outcome, why) for one Ready card p with no staged record. The card is read again
-        after the staging-branch check (a GitHub call) and right before the record or the move
-        (Codex on PR #440): the column, the head and the review route all come from that read,
-        so a push or a new `human-review` label during the check is never recorded. A card that
+        """(outcome, why) for one Ready card p with no staged record. Every GitHub read comes
+        first (the staging-branch check, then the review route, which reads the PR again for a
+        cut card); then the card is read one last time, and the record or the move follows with
+        no GitHub call between (Codex on PR #440). The column, the head and the labels must match
+        that last read, so a push, a move or a new `human-review` label meanwhile is never acted on. A card that
         left Ready, a head that moved or a record written meanwhile is left alone. A record is
         written only after the check that backs it, and a move is logged only after it went
         through."""
@@ -306,11 +307,20 @@ class Backfill:
         inside = self.staged_in(repo, head)
         if inside is None:
             return 'skipped', f"cannot tell if {head[:8]} is in the staging branch: the next run tries again"
-        col, c = self.card(p)  # the fresh read the action uses
+        col, c = self.card(p)
         why = self.changed(p, col, c)
         if why:
             return 'skipped', why + ' (after the staging-branch check)'
-        route = boards.review_route(self.gql, c, repo)  # reads the PR again when the card is cut
+        route = boards.review_route(self.gql, c, repo)  # a cut card reads the PR again (GitHub calls)
+        # Codex on PR #440: the last read, after every GitHub call; the action uses it and makes
+        # no GitHub call before the record or the move
+        col, last = self.card(p)
+        why = self.changed(p, col, last)
+        if why:
+            return 'skipped', why + ' (after the route read)'
+        if _route_view(last) != _route_view(c):
+            return 'skipped', 'its labels changed during the route read: the next run reads them again'
+        c = last
         if inside:
             if route == board.READY or readymerge.approved_head(repo, n) == head:
                 if self.dry:
@@ -342,6 +352,11 @@ class Backfill:
         if readymerge.staged(p['repo'], int(p['number'])):
             return 'it has a staged record now'
         return None
+
+
+def _route_view(c):
+    """What the review route of card c is read from (boards.route_fields and the card labels)."""
+    return (sorted(c.get('labels') or []), sorted(c.get('review_labels') or []), c.get('route_complete', True))
 
 
 def backfill(board_number, **kw):

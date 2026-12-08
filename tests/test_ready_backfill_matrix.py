@@ -57,10 +57,10 @@ class Fake:
         self.cards[(p['repo'], p['number'])]['col'] = to
         self.moves.append((p['repo'], p['number'], to))
 
-    def run(self, b=None, dry=False):
+    def run(self, b=None, dry=False, gql=None):
         out = []
         res = readysweep.Backfill(b or board.DEFAULT, ready=self.ready, card=self.card, staged_in=self.staged_in,
-                                  move=self.move, gql=lambda *a, **k: pytest.fail('no GraphQL read'),
+                                  move=self.move, gql=gql or (lambda *a, **k: pytest.fail('no GraphQL read')),
                                   dry=dry, out=out.append).run()
         return res, out
 
@@ -204,6 +204,43 @@ def test_a_staged_record_written_during_the_staging_check_is_left_alone():
     f.on_compare = lambda card_: R.note_staged(PTW, 7, H1, board.READY, now=1.0)
     res, _ = f.run()
     assert outcomes(res) == [(7, 'skipped')] and R.staged(PTW, 7)['at'] == 1.0 and f.moves == []
+
+
+# Codex on PR #440 (2nd round): a cut card (route_complete False) reads its route from GitHub.
+# The last card read comes after that read too, and the action makes no GitHub call after it.
+DURING_ROUTE = [
+    # (id, remote human-review label, in work, change of the card during the route read, outcome,
+    #  staged route, column after)
+    ('cut-plain-in-work', False, True, {}, 'staged', board.READY, board.READY),
+    ('cut-hr-in-work', True, True, {}, 'to-human-review', board.HUMAN_REVIEW, board.HUMAN_REVIEW),
+    ('cut-not-in-work', False, False, {}, 'sent-back', None, board.AUTO_REVIEW),
+    ('left-ready-before-ar-move', False, False, dict(col=board.IN_PROGRESS), 'skipped', None, board.IN_PROGRESS),
+    ('left-ready-before-hr-move', True, True, dict(col=board.IN_PROGRESS), 'skipped', None, board.IN_PROGRESS),
+    ('left-ready-before-record', False, True, dict(col=board.IN_PROGRESS), 'skipped', None, board.IN_PROGRESS),
+    ('push-before-record', False, True, dict(head=H2), 'skipped', None, board.READY),
+    ('push-before-ar-move', False, False, dict(head=H2), 'skipped', None, board.READY),
+    ('labels-changed-before-record', False, True, dict(review_labels=[board.HUMAN_REVIEW_LABEL]), 'skipped',
+     None, board.READY),
+]
+
+
+@pytest.mark.parametrize('cid, hr, inside, change, outcome, route, after', DURING_ROUTE,
+                         ids=[r[0] for r in DURING_ROUTE])
+def test_a_change_during_the_route_read_is_seen_before_the_action(cid, hr, inside, change, outcome, route, after):
+    f = Fake([dict(card(7, H1), review_labels=[], route_complete=False)], work=[H1] if inside else [])
+    reads = []
+
+    def gql(q, **v):
+        reads.append(v)
+        f.cards[(PTW, 7)].update(change)
+        return {'repository': {'pullRequest': {
+            'labels': {'pageInfo': {}, 'nodes': [{'name': board.HUMAN_REVIEW_LABEL}] if hr else []},
+            'closingIssuesReferences': {'pageInfo': {}, 'nodes': []}}}}
+    res, _ = f.run(gql=gql)
+    assert reads, 'the cut card reads its route from GitHub'
+    assert outcomes(res) == [(7, outcome)], res
+    assert R.staged(PTW, 7).get('to') == route
+    assert f.cards[(PTW, 7)]['col'] == after
 
 
 # -- class 3: the outcome, not the attempt ----------------------------------------------------
