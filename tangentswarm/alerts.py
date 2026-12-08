@@ -119,6 +119,22 @@ def owner_bot(repo):
     return None
 
 
+def exception_bot(repo):
+    """tangentswarm #439: the bot that gets the plain Ready sweep's judgment exceptions for
+    repo's board, or None (owner_bot's shape). A board's exception_bot key wins (minbot on
+    Project 4: it is told, and the script still merges, because owner_bot turns the sweep
+    off); else the board's owner bot (owner_bot)."""
+    from . import board
+    b = board.for_repo(repo) if repo else None
+    if b is not None and b.exception_bot:
+        bot = b.exception_bot
+        return {'name': bot.get('name') or f"the board {b.number} exception bot", 'board': b.number,
+                'url_file': Path(os.path.expanduser(str(bot['url_file']))),
+                'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
+                'default': False}
+    return owner_bot(repo)
+
+
 def bot_post(payload, bot):
     """The POST to bot's URL with its bearer key (owner_bot). MethBot's goes through
     methbot_post. True on a 2xx; False with no URL or after the last failed try."""
@@ -139,7 +155,7 @@ def methbot_post(payload):
 
 
 def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, now=time.time, reason=None,
-                 key=''):
+                 key='', bot=None):
     """Wake the owner bot of repo's board (owner_bot: MethBot on Project 6) for one of its
     events (tangentswarm #19, #89, #220), only for a repo whose board has one.
     kind 'done' needs the full head sha and is sent once per repo, PR and head; kind
@@ -148,10 +164,12 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
     repo, PR, head and key (key '' for the merge exception and the pull). Returns
     True when MethBot took it, else the reason it was not sent. The once-key is marked only
     after a delivered POST, so a report repeated after a failed POST tries again (Codex on
-    PR #71). post answers False for a failed POST (anything else is delivered)."""
+    PR #71). post answers False for a failed POST (anything else is delivered). bot: the bot
+    to wake (owner_bot's shape; tangentswarm #439: readysweep passes exception_bot(repo));
+    default the board's owner bot."""
     if kind not in METHBOT_KINDS:
         return f"not a MethBot event: {kind!r}"
-    bot = owner_bot(repo)
+    bot = bot or owner_bot(repo)
     if bot is None:
         return f"{repo or 'no repo'} has no board owner bot: no bot is woken"
     pr = int(pr)

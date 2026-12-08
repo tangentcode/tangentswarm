@@ -79,6 +79,10 @@ class Board:
       base         the base branch: one string, or {repo: string} (default main)
       owner_bot    {name, url_file, key_file}: the bot woken for an exception, a worker's
                    question and a card that enters Ready. Each file is read at call time.
+      exception_bot {name, url_file, key_file}: tangentswarm #439: the bot that gets only the
+                   judgment exceptions of the plain Ready sweep (readysweep), so the swarm
+                   still merges the board by script (owner_bot turns the sweep off). Default:
+                   the owner bot (alerts.exception_bot).
       flow         "swarm" (default: the swarm's MinBot pass, MERGE-READY merge, Backlog pull
                    and launch) or "manager" (a manager bot merges from Ready and launches its
                    own workers: no automatic merge, no pull, no no-live-claude incident).
@@ -90,7 +94,8 @@ class Board:
                    default: its repo names, for example "tangentswarm + methodology")."""
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
-                 checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None):
+                 checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None,
+                 exception_bot=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
         self.owner = str(owner or DEFAULT_OWNER)
@@ -98,6 +103,8 @@ class Board:
         self.checks = _per_repo(checks, self.repos)
         self.base = _per_repo(base, self.repos)
         self.owner_bot = dict(owner_bot) if isinstance(owner_bot, dict) and owner_bot.get('url_file') else None
+        self.exception_bot = (dict(exception_bot) if isinstance(exception_bot, dict) and exception_bot.get('url_file')
+                              else None)
         self.flow = str(flow or FLOW_SWARM).strip().lower()
         self.name = str(name or '').strip() or (' + '.join(r.split('/')[-1] for r in self.repos)
                                                  or f'Project {number}')
@@ -144,7 +151,7 @@ def _board(d, options, default_staging):
     return Board(int(d['number']), d.get('id'), d.get('status_field'), options, d.get('repos') or [],
                  d.get('staging', default_staging), owner=d.get('owner'), window_code=d.get('window_code'),
                  checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
-                 hold_merge=d.get('hold_merge'), name=d.get('name'))
+                 hold_merge=d.get('hold_merge'), name=d.get('name'), exception_bot=d.get('exception_bot'))
 
 
 # Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.

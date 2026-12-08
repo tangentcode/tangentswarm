@@ -1336,8 +1336,34 @@ gate's row 8 ("no later human request") and the relays skip it, and also skip a 
 Staging place corrects a row 8 that the live hr-gate failed only on such notes
 (`gatechecks.row8`). A reason that needs judgment (not CI
 still running, GitHub's UNKNOWN, Michal's approval or a `blocked` hold) also goes to the
-board's owner bot as one exception; with no owner bot (Project 4), or a failed POST, it goes
-to swarmbot through the exception wake. The swarm sends no `ready` or `done` event to MethBot.
+board's exception bot as one exception, once per PR, head and reason (tangentswarm #439).
+The exception bot is the board's `exception_bot` key (minbot on Project 4), else its owner
+bot. An `exception_bot` key does not turn the sweep off (an `owner_bot` key does), so the
+script still merges. With no bot, or a failed POST, the exception goes to swarmbot through
+the exception wake. The swarm sends no `ready` or `done` event to MethBot.
+
+To wire minbot on Project 4, add this to `[project]` in config.toml, with the URL of
+minbot's wake hook in the URL file:
+
+```toml
+exception_bot = { name = "minbot", url_file = "~/.config/minbot/exception-wake.url", key_file = "~/.config/minbot/final-review-webhook.secret" }
+```
+
+**The backfill of legacy Ready PRs (tangentswarm #439).** A PR that reached Ready under the
+old flow has no staged head, so the sweep never merges it. One command fixes the column:
+
+```sh
+swarm-advance --ready-backfill N --dry-run   # say what it would do; change nothing
+swarm-advance --ready-backfill N             # once, under the gate lock; then it queues a sweep
+```
+
+It reads each Ready PR of board N that has no staged record, and it reads the card and the
+PR again right before each step. A head that is already in the staging branch (`work` is at
+the head or ahead of it, by GitHub's compare) gets its staged record, so the next sweep can
+merge it. A `human-review` PR that Michal did not approve at that head goes to Human Review
+for his move to Ready. Any other PR goes back to Auto Review: the MinBot pass queues it for
+the Staging place, which takes one PR at a time. A compare that fails changes nothing, and
+the next run tries again. A board without staging (Project 6) has nothing to backfill.
 
 ### Fast-track (methodology#60)
 

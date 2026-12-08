@@ -38,9 +38,23 @@ A PR that fails any check stays in Ready. The reason is recorded: one events DB 
 the NOTE_MARK marker: tangentswarm #441) once per PR,
 head and reason. A reason that needs judgment (not only a wait: a wait is CI still running,
 GitHub's UNKNOWN, Michal's approval, a `blocked` hold) also goes to the board owner bot as one
-exception (alerts.tell_owner_bot, once per PR, head and reason). A board with no owner bot
-(Project 4), or a bot POST that fails, sends it to swarmbot (webhook.wake_exception) instead. The bot gets no 'ready' or
-'done' event any more.
+exception (alerts.tell_owner_bot, once per PR, head and reason). tangentswarm #439: the bot is
+the board's exception_bot (minbot on Project 4), else its owner bot (alerts.exception_bot).
+An exception_bot does not turn the sweep off: only owner_bot does. A board with neither, or a
+bot POST that fails, sends it to swarmbot (webhook.wake_exception) instead. The bot gets no
+'ready' or 'done' event any more.
+
+The backfill (tangentswarm #439): PRs that reached Ready under the old flow have no staged
+head, so the sweep never merges them. One command fixes them, under the gate lock:
+
+    swarm-advance --ready-backfill N [--dry-run]
+
+For each Ready PR of board N (a board with staging) with no staged record, on a fresh read
+of the card and the PR: a head that is already in the staging branch (work) gets its staged
+record (readymerge.note_staged, with its review route), so the next sweep can merge it. A
+human-review PR that Michal did not approve at that head goes to Human Review for his move.
+Any other PR goes back to Auto Review: the MinBot pass queues it for the Staging place, which
+takes one PR at a time.
 """
 import hashlib
 import os
@@ -181,8 +195,11 @@ class Sweep:
             return
         reason = f"{repo}#{n} stays in Ready at {head[:8]}: the plain Ready merge needs a judgment: {why}"
         try:
-            sent = (self._tell or alerts.tell_owner_bot)('exception', repo, n, head=head, key=f"ready-{_hash(why)}",
-                                                         reason=reason)
+            if self._tell:
+                sent = self._tell('exception', repo, n, head=head, key=f"ready-{_hash(why)}", reason=reason)
+            else:  # tangentswarm #439: the board's exception bot (minbot on Project 4), else its owner bot
+                sent = alerts.tell_owner_bot('exception', repo, n, head=head, key=f"ready-{_hash(why)}",
+                                             reason=reason, bot=alerts.exception_bot(repo))
         except Exception as e:
             sent = f"{type(e).__name__}: {str(e)[:120]}"
         if sent is True or sent == 'already sent':
@@ -210,6 +227,167 @@ class Sweep:
             self.out(f"ready sweep: {repo}#{n}: judgment sent to swarmbot (owner bot: {sent})")
         except Exception as e:
             self.out(f"ready sweep: {repo}#{n}: judgment not sent: {type(e).__name__}: {str(e)[:120]}")
+
+
+# -- the backfill of legacy Ready PRs (tangentswarm #439) -----------------------------------
+
+class Backfill:
+    """One backfill pass of board b's Ready column (see the module doc). Every side effect goes
+    through gql, sh, move or the readymerge records, so tests use fakes. ready: the Ready
+    cards; card: a fresh read of one card, (column, card dict); staged_in: True when the head
+    is in the staging branch, False when it is not, None when it cannot be told."""
+
+    def __init__(self, b, gql=None, sh=None, move=None, ready=None, card=None, staged_in=None, dry=False,
+                 out=print):
+        self.b, self._gql, self._sh, self._move = b, gql, sh, move
+        self._ready, self._card, self._staged_in = ready, card, staged_in
+        self.dry, self.out = dry, out
+        self.results = []
+
+    def gql(self, q, **v):
+        if self._gql is None:
+            from .advance import hr_gate
+            self._gql = hr_gate()['gql']
+        return self._gql(q, **v)
+
+    def ready(self):
+        if self._ready:
+            return self._ready()
+        from . import boards
+        return [p for p in boards.open_prs(self.gql, self.b).get(board.READY, []) if p.get('repo') in self.b.repos]
+
+    def card(self, p):
+        """(column, card) of card p, read now from its own item (never the board read)."""
+        if self._card:
+            return self._card(p)
+        from . import boards
+        return boards.item_card(self.gql, self.b, p['item'])
+
+    def staged_in(self, repo, head):
+        """True when head is in the staging branch (work) of repo: work is at head or ahead of
+        it. False when GitHub says it is not. None when it cannot be told (an error)."""
+        if self._staged_in:
+            return self._staged_in(repo, head)
+        from .flow import WORK
+        try:
+            out = self.sh(['gh', 'api', f'repos/{repo}/compare/{head}...{WORK}', '--jq', '.status'])
+        except Exception:
+            return None
+        status = (out or '').strip()
+        if status in ('ahead', 'identical'):
+            return True
+        if status in ('behind', 'diverged'):
+            return False
+        return None
+
+    def sh(self, argv):
+        if self._sh:
+            return self._sh(argv)
+        from . import tick
+        return tick.sh(argv, check=True).stdout
+
+    def move(self, p, to):
+        """The card from Ready to column to. Raises when the move failed."""
+        if self._move:
+            return self._move(p, to)
+        from . import moves
+        from .advance import hr_gate
+        board.move_card(hr_gate(), p['item'], to, n=p['number'], b=self.b, repo=p['repo'], frm=board.READY)
+        moves.log_move(p['number'], board.READY, to, p.get('head') or '', note='Ready backfill (tangentswarm #439)')
+
+    def run(self):
+        """Each Ready PR with no staged record, one at a time. Returns [(repo, n, outcome, why)]."""
+        from . import readymerge
+        if not self.b.staging:
+            self.out(f"board {self.b.number}: no staging branch: nothing to backfill")
+            return []
+        for p in self.ready():
+            repo, n = p['repo'], int(p['number'])
+            if readymerge.staged(repo, n):
+                continue  # the sweep judges it (a head moved since is its refusal, not ours)
+            try:
+                res = self.one(p)
+            except Exception as e:  # one PR's failure never stops the pass
+                res = ('error', f"{type(e).__name__}: {str(e)[:200]}")
+            self.results.append((repo, n) + res)
+            self.out(f"ready backfill: {repo}#{n}: {res[0]}: {res[1]}")
+        return self.results
+
+    def one(self, p):
+        """(outcome, why) for one Ready card p with no staged record. Every GitHub read comes
+        first (the staging-branch check, then the review route, which reads the PR again for a
+        cut card); then the card is read one last time, and the record or the move follows with
+        no GitHub call between (Codex on PR #440). The column, the head and the labels must match
+        that last read, so a push, a move or a new `human-review` label meanwhile is never acted on. A card that
+        left Ready, a head that moved or a record written meanwhile is left alone. A record is
+        written only after the check that backs it, and a move is logged only after it went
+        through."""
+        from . import boards, readymerge
+        repo, n = p['repo'], int(p['number'])
+        why = self.changed(p, *self.card(p))
+        if why:
+            return 'skipped', why
+        head = p['head']
+        inside = self.staged_in(repo, head)
+        if inside is None:
+            return 'skipped', f"cannot tell if {head[:8]} is in the staging branch: the next run tries again"
+        col, c = self.card(p)
+        why = self.changed(p, col, c)
+        if why:
+            return 'skipped', why + ' (after the staging-branch check)'
+        route = boards.review_route(self.gql, c, repo)  # a cut card reads the PR again (GitHub calls)
+        # Codex on PR #440: the last read, after every GitHub call; the action uses it and makes
+        # no GitHub call before the record or the move
+        col, last = self.card(p)
+        why = self.changed(p, col, last)
+        if why:
+            return 'skipped', why + ' (after the route read)'
+        if _route_view(last) != _route_view(c):
+            return 'skipped', 'its labels changed during the route read: the next run reads them again'
+        c = last
+        if inside:
+            if route == board.READY or readymerge.approved_head(repo, n) == head:
+                if self.dry:
+                    return 'dry', f"would record {head[:8]} as staged (route {route})"
+                readymerge.note_staged(repo, n, head, route)
+                return 'staged', f"{head[:8]} is in the staging branch: the sweep can merge it"
+            if self.dry:
+                return 'dry', f"would move it to Human Review: Michal did not approve {head[:8]}"
+            # a human-review PR needs Michal's own move from Human Review to Ready at this head
+            self.move(c, board.HUMAN_REVIEW)
+            readymerge.note_staged(repo, n, head, board.HUMAN_REVIEW)
+            return 'to-human-review', (f"{head[:8]} is in the staging branch, but Michal did not approve it at "
+                                       "that head: it goes to Human Review for his move to Ready")
+        if self.dry:
+            return 'dry', f"would move it to Auto Review: {head[:8]} is not in the staging branch"
+        self.move(c, board.AUTO_REVIEW)
+        return 'sent-back', (f"{head[:8]} is not in the staging branch: it goes back to Auto Review; the "
+                             "MinBot pass queues it for the Staging place (one PR at a time)")
+
+    @staticmethod
+    def changed(p, col, c):
+        """Why the fresh read (col, c) of card p no longer matches the board read, or None."""
+        from . import readymerge
+        if col != board.READY or not c:
+            return f"it is in {col or 'no column'} now, not in Ready"
+        head = c.get('head') or ''
+        if head != p.get('head') or len(head) != 40:
+            return f"its head moved since the board read ({(p.get('head') or '?')[:8]} -> {head[:8]})"
+        if readymerge.staged(p['repo'], int(p['number'])):
+            return 'it has a staged record now'
+        return None
+
+
+def _route_view(c):
+    """What the review route of card c is read from (boards.route_fields and the card labels)."""
+    return (sorted(c.get('labels') or []), sorted(c.get('review_labels') or []), c.get('route_complete', True))
+
+
+def backfill(board_number, **kw):
+    b = board.by_number(board_number)
+    if b is None:
+        raise ValueError(f"no board {board_number}")
+    return Backfill(b, **kw).run()
 
 
 def run(board_number, **kw):
