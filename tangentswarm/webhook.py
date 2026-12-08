@@ -371,7 +371,9 @@ def classify(event, p, poke=True):
     repo = ((p.get('repository') or {}).get('full_name') or '')
     if poke and closes_item(event, p) and board.for_repo(repo) is not None:
         from . import blocked
-        blocked.poke()  # tangentswarm #245: it may be a blocker: swarm-promoted sweeps the holds at once
+        # tangentswarm #245/#431: it may be a blocker: swarm-promoted rechecks what it blocks at once
+        n = (p.get('pull_request') or p.get('issue') or {}).get('number')
+        blocked.poke(f"{repo}#{int(n)}" if n is not None else None)
     if repo:
         for a in acts:
             a.args.setdefault('repo', repo)

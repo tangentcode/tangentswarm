@@ -101,13 +101,14 @@ def _gh(argv):
     return (tick.sh(argv, check=True).stdout or '').strip()
 
 
-def fetch(repo, n, sh=None):
-    """The open blockers of repo#n, read now. A 404 is no blocker; other errors raise."""
+def _deps(repo, n, rel, sh=None):
+    """The items of repo#n's native relationship rel ('blocked_by' or 'blocking'), read now:
+    the REST issue dicts of every page. A 404 is an empty list; other errors raise."""
     from . import ghretry
     sh = sh or _gh
     try:
         out = ghretry.retry(lambda: sh(['gh', 'api', '--paginate', '--slurp',
-                                        f'repos/{repo}/issues/{int(n)}/dependencies/blocked_by']),
+                                        f'repos/{repo}/issues/{int(n)}/dependencies/{rel}']),
                             backoff=ghretry.BACKOFF if BACKOFF is None else BACKOFF)
     except Exception as e:
         if ghretry.not_found(e):
@@ -116,7 +117,47 @@ def fetch(repo, n, sh=None):
     data = json.loads(out) if (out or '').strip() else []
     if data and all(isinstance(x, list) for x in data):  # --slurp: one list per page
         data = [i for page in data for i in page]
-    return parse(data, repo)
+    return [i for i in data if isinstance(i, dict) and i.get('number') is not None]
+
+
+def _ref_of(i, repo):
+    m = _REPO_RE.search(i.get('repository_url') or '')
+    return (m.group(1) if m else repo, int(i['number']))
+
+
+def fetch(repo, n, sh=None):
+    """The open blockers of repo#n, read now. A 404 is no blocker; other errors raise."""
+    return parse(_deps(repo, n, 'blocked_by', sh), repo)
+
+
+def fetch_states(repo, n, sh=None):
+    """tangentswarm #431: {(owner/repo, N): 'OPEN' | 'CLOSED'} of every native blocker of
+    repo#n, open or closed, read now. A 404 is {}; other errors raise."""
+    return {_ref_of(i, repo): (i.get('state') or '').upper() or None for i in _deps(repo, n, 'blocked_by', sh)}
+
+
+def fetch_blocking(repo, n, sh=None):
+    """tangentswarm #431: [(owner/repo, N)] of the OPEN items that repo#n blocks (the reverse
+    relationship), read now, without repeats. A 404 is []; other errors raise."""
+    out = []
+    for i in _deps(repo, n, 'blocking', sh):
+        r = _ref_of(i, repo)
+        if (i.get('state') or '').lower() == 'open' and r not in out:
+            out.append(r)
+    return out
+
+
+def forget(repo, n, path=None):
+    """Drop the cached read of repo#n (under the lock), so the next pick reads it again: its
+    blocker just closed (tangentswarm #431). Never raises."""
+    path = Path(path) if path else cache_path()
+    try:
+        with _locked(path):
+            d = _read(path)
+            if d.pop(key(repo, n), None) is not None:
+                _write(path, d)
+    except OSError:
+        pass
 
 
 def open_blockers(repo, n, sh=None, max_age=TTL, path=None, now=None):
