@@ -7,9 +7,16 @@ import pytest
 from minbotfake import CODEX_BOT
 
 from tangentswarm import advance as A
-from tangentswarm import board, flow, gatechecks as G, proc
+from tangentswarm import board, gatechecks as G, proc
 
 H = 'a' * 40
+
+
+def waits(n, head):
+    """tangentswarm #211, #381: a MinBot pass leaves the card in Auto Review, waiting for the
+    Staging place on that head."""
+    from tangentswarm import stagingplace
+    return stagingplace.waiting_on(n, head) is not None
 
 
 def receipt(head):
@@ -269,12 +276,12 @@ def test_a_ready_pr_that_carries_another_open_pr_stays_held_in_ready(world):
     assert world['out'] == [f'#613 in Ready: no MinBot pass on {C1[:8]}: ' + A.carried_why([611])]
 
 
-def test_a_normal_auto_review_pr_still_reaches_ready(world):
+def test_a_normal_auto_review_pr_still_waits_for_the_staging_place(world):
     world['cols'] = {board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     world['details'] = {7: codex_pr()}
     world['prs'] = [opr(611, S2, S1), opr(613, C1, S1, S2), opr(7, H)]
     world['adv']().minbot_one(7)
-    assert world['moves'] == [('I7', board.READY)] and world['posts'] == [] and world['evidence'] == []
+    assert world['moves'] == [] and waits(7, H) and world['posts'] == [] and world['evidence'] == []
 
 
 # --- hr-gate condition 4 (the Staging and Human Review gate) ------------------------------
@@ -295,38 +302,6 @@ def test_condition_4_fails_an_empty_pr_and_a_pr_that_carries_another(monkeypatch
 
 
 # --- the Staging pull (Ready -> Staging, also the pre-merged shortcut of #136) -------------
-
-def test_the_pull_skips_held_ready_prs_and_moves_an_empty_one_to_needs_input(world):
-    world['prs'] = [opr(611, S2, S1), opr(613, C1, S1, S2), opr(612, S3, changed=0), opr(7, H)]
-    f = flow.Flow(dry_run=False, out=lambda line: None, g=world['g'])
-    ready = [dict(number=n, head=h, item=f'I{n}', draft=False) for n, h in ((613, C1), (612, S3), (611, S2), (7, H))]
-    keep = f.held_back(ready)
-    assert [p['number'] for p in keep] == [611, 7]
-    assert world['moves'] == [('I612', board.NEEDS_INPUT)] and len(world['posts']) == 1
-    assert any('#613 is held in Ready' in n and '#611 has to land first' in n for n in f.notes)
-
-
-def test_the_pull_holds_nothing_when_the_open_pr_read_fails(world, monkeypatch):
-    def boom(repo=None, gql=None):
-        raise RuntimeError('rate limit')
-    monkeypatch.setattr(A, 'open_pr_commits', boom)
-    f = flow.Flow(dry_run=False, out=lambda line: None, g=world['g'])
-    ready = [dict(number=7, head=H, item='I7', draft=False)]
-    assert f.held_back(ready) == ready and 'hr-gate condition 4 runs them' in f.notes[-1]
-
-
-def test_a_pulled_pr_whose_gate_says_empty_goes_to_needs_input(world, monkeypatch):
-    """The full gate path of a pull (and the #136 shortcut that falls back to it)."""
-    monkeypatch.setattr(flow, 'drop_pull', lambda n: world.setdefault('dropped', []).append(n))
-    f = flow.Flow(dry_run=False, out=lambda line: None, g=world['g'])
-    world['g']['fetch'] = lambda n, refresh=False: {'number': n, 'headRefOid': S2, 'baseRefName': 'main'}
-    world['g']['evaluate'] = lambda pr, hr_peers=None, scratch=None: (
-        [('4 MinBot pass on head', False, f'MinBot check on head {S2[:8]}: {A.EMPTY_WHY} at {S2[:8]}')], {})
-    prs = {611: dict(number=611, head=S2, item='I611', col=board.READY, state='OPEN', draft=False)}
-    f.advance(dict(pr=611, head=S2, started=f.now()), prs, Scratch())
-    assert world['dropped'] == [611] and world['moves'] == [('I611', board.NEEDS_INPUT)]
-    assert len(world['posts']) == 1
-
 
 # --- the retry of a held Auto Review PR (Codex on PR #175) ----------------------------------
 
@@ -354,7 +329,7 @@ def test_a_held_auto_review_pr_is_retried_when_the_pr_it_waits_on_lands(world):
     assert world['moves'] == [] and not any('retry' in line for line in world['out'])
     world['prs'] = [opr(613, C1)]  # #611 merged; its commits are on main now
     cascade(world).auto_review(world['cols'])
-    assert world['moves'] == [('I613', board.READY)]
+    assert world['moves'] == [] and waits(613, C1)
     assert '613' not in A.load_failed()
 
 
@@ -362,7 +337,7 @@ def test_a_held_pr_is_retried_when_the_pr_it_waits_on_closes_without_a_merge(wor
     held_613(world)
     world['prs'] = [opr(613, C1, S1, S2)]  # #611 closed; #613 owns the work now
     cascade(world).auto_review(world['cols'])
-    assert world['moves'] == [('I613', board.READY)]
+    assert world['moves'] == [] and waits(613, C1)
 
 
 def test_the_retry_reads_the_open_prs_once_and_only_for_a_pr_that_waits(world, monkeypatch):
@@ -386,7 +361,7 @@ def test_a_failed_open_pr_read_in_the_retry_tries_again_later(world, monkeypatch
     assert world['moves'] == []
     monkeypatch.setattr(A, 'open_pr_commits', lambda repo=None, gql=None: [opr(613, C1)])
     cascade(world).auto_review(world['cols'])
-    assert world['moves'] == [('I613', board.READY)]
+    assert world['moves'] == [] and waits(613, C1)
 
 
 def test_a_record_without_waits_compares_as_before(world):
@@ -433,7 +408,7 @@ def test_the_record_names_the_prs_from_the_read_that_failed_the_check(world, mon
     assert world['moves'] == [] and calls == [1]
     assert A.load_failed()['613']['waits'] == [611]
     cascade(world).auto_review(world['cols'])  # the next read has no #611: retry, pass
-    assert world['moves'] == [('I613', board.READY)] and calls == [1, 1]
+    assert world['moves'] == [] and waits(613, C1) and calls == [1, 1]
 
 
 def test_one_minbot_pass_reads_the_open_prs_once_for_all_its_prs(world, monkeypatch):

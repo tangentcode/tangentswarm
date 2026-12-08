@@ -1783,23 +1783,12 @@ class Executor:
         return item, cur
 
     def do_edited(self, a):
-        """An edit of a Staging PR's body or screenshots: hr-gate --apply again at once (#40
-        item 5), queued under the serial lock. Any other column: a cascade, as before. With the
-        Staging place on (tangentswarm #211): always the cascade, which runs the place: hr-gate
-        --apply would move the PR out of Staging by its own route."""
-        from . import gatelock
-        from .promoted import BIN
-        from . import stagingplace
+        """An edit of a PR's body or screenshots: a cascade. For a PR in Staging the cascade runs
+        the Staging place (tangentswarm #211, #381): only the place moves its PR out of Staging."""
         _, col = self.card(a.pr)
-        if col != board.STAGING:
-            return self.cascade(a.why)
-        if stagingplace.enabled():  # tangentswarm #211: the place alone moves its PR out of Staging
+        if col == board.STAGING:
             self.note(f"#{a.pr} in the Staging place was edited: the cascade runs the place")
-            return self.cascade(a.why)
-        if self.dry:
-            return self.note(f"would queue hr-gate --apply {a.pr} (Staging PR edited)")
-        (self.enqueue or gatelock.enqueue)([str(BIN / 'hr-gate'), '--apply', str(a.pr)], by='swarm-webhook')
-        self.note(f"queued hr-gate --apply {a.pr}: the Staging PR was edited")
+        return self.cascade(a.why)
 
     def do_p6merge(self, a):
         """tangentswarm #89: verify, merge and clean up a Project 6 PR at the MERGE-READY sha."""

@@ -38,8 +38,8 @@ waits in the lock):
 A new head in Staging sends the card back to Auto Review (Codex and the MinBot check must see
 the new head). When the PR leaves, the next waiting PR starts in the same pass.
 
-The place runs only with SWARM_STAGING_PLACE=1 (read at call time). Then the old fill (Ready
--> Staging pulls, Staging -> Human Review promotes) stands down: fill.plan returns no moves.
+The place is the only Staging behavior (tangentswarm #381, Michal 2026-12-07: "I don't even
+want it to be a flag. I want this to be the behavior."). There is no switch and no old fill.
 """
 import json
 import os
@@ -59,12 +59,6 @@ OK = ('success',)
 HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
 # the daemon's backstop: a cascade at least this often while the place holds or a PR waits
 EVERY = int(os.environ.get('SWARM_PLACE_EVERY', '300'))
-
-
-def enabled(env=None):
-    """True when the Staging place runs (SWARM_STAGING_PLACE=1)."""
-    return (env if env is not None else os.environ).get('SWARM_STAGING_PLACE', '').strip().lower() in (
-        '1', 'on', 'true', 'yes')
 
 
 # -- labels and admission (pure) ----------------------------------------------------------
@@ -205,16 +199,14 @@ def note_waiting(n, head, now=None):
 
 
 def occupant():
-    """The record of the PR in the place ({pr, head, step, ...}), or None (the place is off or
-    empty). swarm-promoted watches staging deploys for it, as for a pull in flight."""
-    return load()['current'] if enabled() else None
+    """The record of the PR in the place ({pr, head, step, ...}), or None (the place is
+    empty). swarm-promoted watches staging deploys for it."""
+    return load()['current']
 
 
 def backstop():
     """Why the daemon must run the cascade again soon, or None (Codex on PR #235: the cascade
     never waits, so a test run, a redeploy or a Ready PR that leaves needs a later pass)."""
-    if not enabled():
-        return None
     d = load()
     cur = d['current']
     if cur:
@@ -597,7 +589,7 @@ class Place:
             return to
         if verdict == 'fail':
             return 'fail', 'the gate failed: ' + '; '.join(why)[:300]
-        jobs_now = worker_job_list(n, why, status_job)  # the same jobs as Flow.advance (Codex on PR #235)
+        jobs_now = worker_job_list(n, why, status_job)  # every worker job row (Codex on PR #235)
         if jobs_now:  # every open job in one relay (Flow.worker_jobs)
             self.f.worker_jobs(n, head, jobs_now, p)
         jobs = [w for w in why if w.startswith(WORKER_JOB_ROWS)]

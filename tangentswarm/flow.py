@@ -6,37 +6,22 @@ Columns (matched by option id, see tangentswarm.board):
                 order (board.pick_key, tangentswarm #65): fast-track by the lowest number,
                 then the soonest milestone due date, then the lowest number. A Ready PR that
                 already went through Staging at its head waits there for the owner bot's
-                merge (tangentswarm #210); no pull takes it again (fill.staged).
-  Staging       3 to 5 fully prepared PRs (internal key "Pending"): merged into work,
-                served on staging, CI green, body complete, every gate condition passes.
+                merge (tangentswarm #210); a main move rechecks it (fill.staged).
+  Staging       zero or one PR (internal key "Pending"): the one in the Staging place
+                (tangentswarm #211): tests, pre-staging, served check and gate on its head.
   Human Review  the human-review PRs that are on staging (tangentswarm #210: no cap).
                 A gated Staging PR leaves by its label (board.after_staging): human-review
                 to Human Review, else Ready. Only Michal moves Human Review -> Ready.
 
-One step, under the one global serial lock (a second caller exits 75 "busy"):
-  tangentswarm #144: every count and target below comes from the one fill routine
-  (tangentswarm.fill): top down, Human Review first, then Staging, then Ready.
-  1. Promote: if fill.plan says a Staging PR may leave, run the in-repo fast path
-     (promoted.Promoter.fast_path): each gated Staging PR goes to Human Review or Ready by
-     its label. Not pending-promote: it still fills Human Review to two (tangentswarm #210).
-  2. Pull: if fill.plan says the board needs a pull and no pull is running, take the top
-     Ready PR (only the top: if it does not merge onto main it goes back to In Progress
-     with a merge-main relay and the fill waits). Then merge its pre-merged tip into work
-     (pushed as a fast-forward; the push redeploys staging). It lands in Staging
-     (fill.landing).
-  3. Advance a running pull: evaluate hr-gate on the pulled head. All conditions pass:
-     `hr-gate --apply N` puts it into Staging. tangentswarm #83 (Michal 2026-11-10): only
-     a real conflict at the final mergeability check (row 2: the head conflicts with
-     origin/main) sends it to In Progress, with a merge-main relay. Any other way out of
-     the pull (a hard failure, a timeout, a new head) drops the pull and the card stays in
-     Ready at its place in the pick order. Waiting reasons (CI running, screenshots or the
-     PR body template still incomplete) keep the pull until PULL_TIMEOUT, then fail.
+tangentswarm #381 (Michal 2026-12-07: "I don't even want it to be a flag. I want this to be
+the behavior."): the Staging place (tangentswarm.stagingplace) is the only Staging behavior.
+`swarm-flow step` does no pull, no hr-gate --apply and no promote. This module keeps the
+helpers that the place, pre-staging and the webhook use: the work merge and push, the
+pre-merge of one PR onto its preview branch (premerge_one), the worker relays and jobs.
 
-Only the pulled PR is merged, deployed or gated. No extra preview copies, no re-merge of the queue.
-
-    swarm-flow step [--dry-run]     one step; prints did/would lines and notes
+    swarm-flow step [--dry-run]     says that the Staging place moves the cards; nothing else
     swarm-flow event NAME < JSON    run a step only for a Status change or a merge
-    swarm-flow status               the columns, the Ready order and the running pull
+    swarm-flow status               the columns
     swarm-flow merge-work N SHA [--label B] [--dry-run]
                                     merge one tip (such as a preview tip) into work and push it, under
                                     the lock; refused unless the merge is clean (no conflict,
@@ -54,25 +39,15 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, fill, gatelock, gqlmeter, harmless, proc
+from . import board, gatelock, gqlmeter, harmless, proc
 
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
 STATE = Path(os.environ.get('SWARM_FLOW_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'pull.json')))
 LOG = STATE.with_name('flow.log')
 REPO = 'tangentcode/platform'
-# tangentswarm #65: fixed WIP targets (configurable; the number is not settled). Never past them.
-# tangentswarm #144: the targets and the fill rules are in tangentswarm.fill (one copy).
-STAGING_TARGET = int(os.environ.get('SWARM_STAGING_TARGET', '2'))
-STAGING_MIN = int(os.environ.get('SWARM_STAGING_MIN', str(STAGING_TARGET)))
-STAGING_MAX = int(os.environ.get('SWARM_STAGING_MAX', '5'))
 PULL_TIMEOUT = int(os.environ.get('SWARM_PULL_TIMEOUT', str(90 * 60)))
 WORK = 'work'
-# tangentswarm #65 (Michal 2026-11-16 3:22 PM ET): pre-merge the top Ready PRs onto future main.
-# tangentswarm #111 (Michal 2026-11-17 10:45 AM ET): only the top one. Nothing else in Ready is
-# checked; a PR is pre-merged when it becomes the top. tangentswarm #146 (Michal 2026-11-18 2:09 PM
-# ET: "we should just do the first ticket. In ready."): always one, not configurable.
-PREMERGE_AHEAD = 1
 # tangentswarm #146 (Michal 2026-11-18 2:16 PM ET): after every merge the top Ready PR is updated
 # onto the new main and its tests run again. The preview tip gets these workflows (workflow_dispatch:
 # a preview branch has no pull request, so no CI starts by itself). Empty: no tip tests.
@@ -172,24 +147,6 @@ def premerge_update():
         recs = load_premerge()
         yield recs
         save_premerge(recs)
-
-
-def resolved_off_branch(n, head, recs=None):
-    """tangentswarm #157 (platform #591): (preview branch, tip, [PR numbers ahead]) when the
-    pre-merged tip of PR n at `head` is its worker's resolution of a conflict with future
-    main (the record has a seed: its preview branch started as future main). That
-    resolution is on the preview branch only, never on the PR branch, so the PR head that
-    Michal merges still conflicts with the PRs ahead once they merge. Else None (no record,
-    another head, or a mechanical pre-merge: future main + the head, which needs nothing)."""
-    rec = (recs if recs is not None else load_premerge()).get(str(n)) or {}
-    if not (rec.get('seed') and rec.get('status') == 'ready' and rec.get('tip') and rec.get('head') == head):
-        return None
-    ahead = []
-    for tok in str(rec.get('base') or '').split()[1:]:  # "main #a@head #b@head ..."
-        k = tok.split('@', 1)[0].lstrip('#')
-        if k.isdigit() and int(k) != int(n) and int(k) not in ahead:
-            ahead.append(int(k))
-    return rec.get('vbranch') or '', rec['tip'], ahead
 
 
 def set_premerge(n, rec, only_if=None):
@@ -313,19 +270,6 @@ def drop_fix(n):
             recs.pop(str(n), None)
 
 
-def clear_main_conflict(n, head):
-    """tangentswarm #153: head of Ready PR n merges cleanly onto main now. The fix-in-place
-    record keeps its other fields (a later push still stays in Ready), but its conflict_head
-    (the head that conflicts with main) goes, under the lock and only when it names that head,
-    so it does not hold back the pre-merge relay (Flow.vn_worker). True when it went."""
-    with fix_update() as recs:
-        r = recs.get(str(n))
-        if r and r.get('conflict_head') == head:
-            r.pop('conflict_head')
-            return True
-    return False
-
-
 def fixing(n):
     """True while Ready PR n is fixed in place (a new head keeps the card in Ready)."""
     return str(n) in load_fixes()
@@ -426,7 +370,7 @@ def worker_job_list(n, why, status_job=None):
     """[(kind, text)]: the worker jobs of PR n for the gate wait reasons why, one per kind,
     in one relay (Flow.worker_jobs). Every WORKER_JOB_ROWS row has its job here, since such a
     wait never times out (Codex on PR #235: the Staging place dropped the 7b body job and held
-    the only slot for ever). Flow.advance and the Staging place both use it. status_job: the
+    the only slot for ever). The Staging place uses it. status_job: the
     job text of a status hold (Flow.status_hold), whose reason starts with STATUS_ROW."""
     shots = [w for w in why if w.startswith('7a')]
     body = [w for w in why if w.startswith(BODY_ROW)]
@@ -467,13 +411,6 @@ def pulled_pr():
 PICK_FIELDS = ('ft', 'rank', 'labels', 'closes', 'due', 'milestone')
 
 
-def pull_record(p, **kw):
-    """The pull-in-flight record of Ready PR p. It keeps p's pick fields (board.pick_key), so
-    future main sorts the pull with Staging in its own place (tangentswarm #69)."""
-    pick = {k: p[k] for k in PICK_FIELDS if p.get(k) is not None}
-    return dict(pr=p['number'], head=p['head'], branch=p.get('branch'), item=p.get('item'), pick=pick, **kw)
-
-
 def pulled_prs():
     """The PR numbers of every pull in flight (read by the hook gate)."""
     return {d['pr'] for d in load_pulls()}
@@ -505,30 +442,11 @@ def gate_verdict(rows):
     return ('fail', hard) if hard else ('wait', wait)
 
 
-def gate_conflicts(rows):
-    """tangentswarm #83: the failed hr-gate rows that are a real conflict at the final
-    mergeability check: row 2 says the head conflicts with origin/main (a local merge-tree
-    conflict, or GitHub CONFLICTING). "cannot check merge" is not a conflict."""
-    return [f"{n.strip()}: {why}" for n, ok, why in rows
-            if not ok and n.startswith('2 ') and 'CONFLICT' in (why or '').upper()]
-
-
 def merge_main_text(n, reason):
     """The relay for a pulled PR that conflicts with origin/main."""
     return (f"Coordinator: #{n} left the Staging pull: {reason}. Merge origin/main into your branch "
             "(git fetch origin; git merge origin/main). Do not rebase and do not force-push. Resolve "
             "the conflicts, run the tests, push, and report the new head and the test counts.")
-
-
-def ready_order(ready, conflicts=None, active=None):
-    """Ready PRs in pull order: the shared pick order (board.pick_key: fast-track, the soonest
-    milestone due date, the lowest number; tangentswarm #35, Michal 2026-11-15 6:09 PM ET: MVP
-    PRs due Dec 1 went ahead of ptw 15 PRs due Nov 15). The pull still takes the first one in
-    this order that merges cleanly; conflicts no longer reorder them. active: the active
-    fast-track ticket (default: board.active_fast_track(); tangentswarm #65)."""
-    if active is None:
-        active = board.active_fast_track()
-    return sorted(ready, key=lambda p: board.pick_key(p, active))
 
 
 def vn_text(n, branch, rec, col=None):
@@ -724,18 +642,13 @@ class Flow:
         self.dry, self.out, self.now = dry_run, out, now
         self.did, self.notes = [], []
         self._fm, self._premerged = {}, {}  # one future main and one pre-merge per PR per pass
-        self.dry_pulls = []  # a dry run's pulls: not saved, but in future main like a real pull
-        self.tool_timeout = 1800  # one hr-gate / pending-promote run; the cascade sets less
         self.stale_ok = False  # the cascade moves cards from a cache that is only stale (tangentswarm #136)
-        self.landed = {}  # {n: column} of the pulled PRs this Flow moved (tangentswarm #144: landing)
         self.blocked = {}  # {n: why}: why Ready PR n cannot move up now (tangentswarm #146: the stall notice)
         self.stuck = set()  # PRs this Flow moved to In Progress for a stuck worker (tangentswarm #207)
         self._tested = {}  # {(n, tip): why or None}: the tip tests, once per pass
         self.tip_wait = {}  # {n: (vn, tip)}: Ready PR n only waits for its tip tests to end (tangentswarm #260)
         self.smoke = None  # tangentswarm #209: the pre-staging smoke test (default prestaging.Smoke())
         self.vn_cols = (board.READY,)  # the columns whose preview-branch conflict goes to the worker (vn_worker)
-        from .conflictmap import ConflictMap
-        self.cmap = ConflictMap()  # merge-tree answers per SHA pair
         self.g = g if g is not None else runpy.run_path(str(BIN / 'hr-gate'), run_name='swarm_flow')
 
     def change(self, text):
@@ -745,15 +658,6 @@ class Flow:
 
     def note(self, text):
         self.notes.append(text)
-
-    def tool(self, argv):
-        env = dict(os.environ, **{gatelock.HELD_ENV: '1', gatelock.OLD_HELD_ENV: '1'})
-        r = subprocess.run([str(a) for a in argv], capture_output=True, text=True, timeout=self.tool_timeout, env=env)
-        out = (r.stdout or '') + (r.stderr or '')
-        log(f"tool\t{' '.join(str(a) for a in argv)}\trc={r.returncode}\n{out.rstrip()}")
-        if r.returncode and gqlmeter.is_rate_limit(out):  # not a gate verdict: stop, do not fail the PR
-            raise gqlmeter.RateLimited(f"{Path(str(argv[0])).name}: GitHub rate limit", gqlmeter.reset_time())
-        return r.returncode, out
 
     # -- board ----------------------------------------------------------------
     def columns(self):
@@ -770,141 +674,12 @@ class Flow:
         return prs, cols
 
     # -- 1. promote -----------------------------------------------------------
-    def promote(self, cols):
-        """Move every gated Staging PR on, by its label (tangentswarm #210). The fast path is
-        the in-repo one (promoted.Promoter.fast_path), not ~/bin/pending-promote, which still
-        fills Human Review to two."""
-        staging = cols.get(board.STAGING, [])
-        if not fill.plan(cols).promote:  # tangentswarm #144: the one fill routine
-            return False
-        from . import promoted
-        p = promoted.Promoter(g=self.g, dry_run=self.dry)
-        moved = p.fast_path(cols, reread=lambda: self.columns()[1])
-        left = '; '.join(f"#{n} {why}" for n, _, why in p.left)
-        if not moved:
-            self.note(f"Staging {len(staging)}: no Staging PR may leave now" + (f" ({left})" if left else ''))
-            return False
-        self.change(f"Staging {len(staging)}: moved on " + ', '.join(f'#{n}' for n in moved)
-                    + (f" (left: {left})" if left else ''))
-        return True
-
     # -- 2. pull --------------------------------------------------------------
-    def clean(self, scratch, a, b):
-        """git merge-tree a b is clean? Kept per SHA pair in the conflict map."""
-        return self.cmap.clean(a, b, lambda: self.g['merge_tree_clean'](scratch.dir, a, b))
-
-    def files(self, scratch, a, b):
-        """The conflicting paths of a and b. Kept per SHA pair in the conflict map."""
-        return self.cmap.files(a, b, lambda: conflict_files(scratch, a, b))
-
     @staticmethod
     def sha_of(scratch, ref):
         r = git(scratch, 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}', check=False)
         sha = (r.stdout or '').strip()
         return sha if r.returncode == 0 and len(sha) == 40 else ref
-
-    def pull(self, prs, cols, scratch, limit=None, strict=False):
-        try:
-            return self._pull(prs, cols, scratch, limit, strict)
-        finally:
-            self.cmap.save()
-
-    def _pull(self, prs, cols, scratch, limit=None, strict=False):
-        """Start one pull. Returns the pulled PR, or None. tangentswarm #144: pull only while
-        fill.plan says the board needs one (the Staging gap; limit: the Staging target,
-        default STAGING_MIN).
-        tangentswarm #65: only the NEXT Ready PR in the pick order is pulled, as its
-        pre-merged tip (premerge_one: <branch>-premerge = future main + head); when it is not
-        merge-ready, nothing behind it is pulled. Not strict (swarm-flow step): a PR that
-        does not merge onto main is fixed in place (tangentswarm #146: it stays in Ready).
-        strict (the swarm-advance cascade): no such relay (main_check does it). It moves only
-        when its tests pass on its preview tip (tip_tests)."""
-        staging = cols.get(board.STAGING, [])
-        st_t = STAGING_MIN if limit is None else limit
-        if not fill.plan(cols, staging_target=st_t).pull:
-            return None
-        staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging, waiting for its merge
-        ready = [p for p in cols.get(board.READY, []) if not p['draft'] and p['number'] not in staged]
-        if not ready:
-            self.note(f"Staging {len(staging)}/{st_t} and Ready is empty: refill needed")
-            return
-        ready = self.held_back(ready)
-        if not ready:
-            self.note(f"Staging {len(staging)}/{st_t}: every Ready PR is held (tangentswarm #174)")
-            return None
-        scratch.ensure_main()
-        main = self.sha_of(scratch, scratch.main)  # a SHA, so the conflict map can key on it
-        # tangentswarm #146 (Michal 2026-11-18 2:09 PM ET): only the top Ready PR is looked at;
-        # no other Ready PR is checked against main or the queue
-        p = ready_order(ready, None, board.active_fast_track())[0]
-        n = p['number']
-        held = self.fixed_head(p)
-        if held:  # tangentswarm #146: a fix head moves on only when Codex is clean on it
-            self.note(f"#{n} (the top Ready PR) {held}: the fill waits")
-            return None
-        scratch.ensure(p['head'])
-        if not strict and not self.clean(scratch, main, p['head']):
-            files = self.files(scratch, main, p['head'])
-            self.fix_in_place(p, 'conflict', f"it conflicts with main in {', '.join(files) or 'files unknown'}", files)
-            if n in self.stuck:  # tangentswarm #207: the card went to In Progress; the next pass goes on
-                self.note(f"#{n} (the top Ready PR) conflicts with main and its worker is stuck: the card went to "
-                          "In Progress; the next pass looks at the next Ready PR")
-                return None
-            self.note(f"#{n} (the top Ready PR) is fixed in place (pre-merging): the fill waits; nothing behind "
-                      "it is checked")
-            return None
-        if not strict and not self.dry and clear_main_conflict(n, p['head']):
-            self.note(f"#{n}: head {p['head'][:8]} merges with main now: no conflict with main is on record")
-        # tangentswarm #65: strict order; the next PR must be pre-merged onto future main
-        # (Codex on PR #66: also for swarm-flow step, so a queue conflict gets its preview-branch worker)
-        fm = self.future_main(scratch, cols)
-        tip = self.premerge_one(p, scratch, fm)
-        if not tip:
-            self.note(f"#{n} is next in the pick order and is not merge-ready: nothing behind it is pulled")
-            return None
-        why = self.tip_tests(p, tip)
-        if why:  # tangentswarm #146: it moves up only when its tests pass on the update onto main
-            self.note(f"#{n} is next in the pick order: {why}: nothing behind it is pulled")
-            return None
-        return p if self.start_pull(p, scratch, tip, pre_merged=True, fm=fm) else None
-
-    def held_back(self, ready):
-        """tangentswarm #174: the Ready PRs the pull may take. One read of the open PRs:
-        a PR with an empty diff against its base goes to Needs Input with the close-as-
-        superseded question; a PR that carries another open PR's commits (not on main yet)
-        is held in Ready, and the note names the PR that has to land first. Held PRs are
-        skipped, so the PR behind one can still be pulled (else the PR it carries, behind
-        it in Ready, could never land). A failed read holds nothing: hr-gate condition 4
-        runs the same checks."""
-        from . import advance
-        try:
-            prs = advance.open_pr_commits(REPO, gql=self.g.get('gql'))
-        except Exception as e:
-            self.note(f"the open PR read for the empty-diff and shared-commit checks failed: "
-                      f"{type(e).__name__}: {str(e)[:120]}; hr-gate condition 4 runs them")
-            return ready
-        by = {o['number']: o for o in prs}
-        keep = []
-        for p in ready:
-            n, o = p['number'], by.get(p['number'])
-            if o and o['changed'] == 0 and o['head'] == p['head']:
-                try:
-                    advance.superseded_to_needs_input(self.g, n, p['item'], board.READY, p['head'], base=o['base'],
-                                                      dry=self.dry, out=self.change)
-                except Exception as e:
-                    self.note(f"#{n} is held in Ready ({advance.EMPTY_WHY}); not moved to Needs Input: "
-                              f"{type(e).__name__}: {str(e)[:120]}")
-                continue
-            others = advance.carried(n, prs)
-            if others:
-                self.note(f"#{n} is held in Ready: {advance.carried_why(others)}")
-                continue
-            keep.append(p)
-        return keep
-
-    def staging_order(self, staging):
-        """Staging in the shared pick order (board.pick_key; tangentswarm #35)."""
-        return sorted(staging, key=lambda p: board.pick_key(p, board.active_fast_track()))
 
     def fetch_work(self, scratch):
         """Fetch origin work into the scratch repo; return its commit."""
@@ -969,106 +744,6 @@ class Flow:
         log('deploy\t' + note)
         self.note(note)
 
-    def start_pull(self, p, scratch, tip=None, pre_merged=False, fm=None):
-        """tip: the pre-merged preview tip to merge into work (default: the head). fm: the future
-        main the tip goes onto (a kept preview tip may be built on an older one; tangentswarm #69)."""
-        n, head = p['number'], p['head']
-        tip = tip or head
-        merged, why = self.merge_into_work(scratch, n, tip, p['branch'], pre_merged=pre_merged, fm=fm)
-        if merged is None:
-            self.note(f"#{n} refused, work NOT pushed: {why}")
-            return False
-        self.last_work = merged  # the work commit (also for a dry run, where it is not pushed)
-        rec = pull_record(p, tip=tip, work=merged, started=self.now(), **({'pre_merged': True} if pre_merged else {}))
-        if self.dry:
-            self.dry_pulls.append(rec)
-        else:
-            save_pull(rec)
-        what = f"head {head[:8]}" if tip == head else f"pre-merged tip {tip[:8]} (head {head[:8]})"
-        self.change(f"#{n} pulled: merged {what} into {WORK} ({merged[:8]}); staging redeploys")
-        return True
-
-    def pull_batch(self, prs, cols, scratch, room):
-        """Staging stocking: pull Ready PRs, up to room, in ONE work push, so one staging
-        redeploy covers all of them. tangentswarm #65 (Michal 2026-11-16 3:22 PM ET): strict
-        order, no queue-jumping. The PRs go in the shared pick order; each one must be
-        merge-ready (premerge_one: pre-merged onto future main as a <branch>-premerge tip) and
-        merge cleanly with the batch so far. The first one that is not stops the batch:
-        nothing behind it is pulled. work gets the tree of future main + the batch
-        (work_commit). Returns the pulled PRs."""
-        try:
-            return self._pull_batch(prs, cols, scratch, room)
-        finally:
-            self.cmap.save()
-
-    def _pull_batch(self, prs, cols, scratch, room):
-        staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging, waiting for its merge
-        ready = [p for p in cols.get(board.READY, []) if not p['draft'] and p['number'] not in staged]
-        if not ready or room < 1:
-            return []
-        ready = self.held_back(ready)  # tangentswarm #174
-        if not ready:
-            return []
-        fm = self.future_main(scratch, cols)
-        work = self.fetch_work(scratch)
-        target, batch, tips = None, [], {}  # target: future main + the batch so far
-        for p in ready_order(ready, None, board.active_fast_track()):
-            if len(batch) >= room:
-                break
-            n = p['number']
-            held = self.fixed_head(p)
-            if held:  # tangentswarm #146: a fix head moves on only when Codex is clean on it
-                self.note(f"#{n} is next in the pick order: {held}: nothing behind it is pulled")
-                break
-            t = self.premerge_one(p, scratch, fm)
-            if not t:
-                self.note(f"#{n} is next in the pick order and is not merge-ready: nothing behind it is pulled")
-                break
-            why = self.tip_tests(p, t)
-            if why:  # tangentswarm #146: it moves up only when its tests pass on the update onto main
-                self.note(f"#{n} is next in the pick order: {why}: nothing behind it is pulled")
-                break
-            if target is not None:  # each tip is future main + one PR: they must merge with each other
-                why = []
-                merged = merge_commit(scratch, target, t, f"batch: + #{n}", why=why)
-                if merged is None:
-                    self.note(f"#{n} is next in the pick order and its tip {t[:8]} does not merge cleanly with "
-                              f"{', '.join('#' + str(q['number']) for q in batch)} in this batch: {why[0]}; "
-                              "nothing behind it is pulled (the next pass pre-merges it onto them)")
-                    break
-                t_target = merged
-            else:  # a kept preview tip may be built on an older future main (tangentswarm #69)
-                t_target = self.onto(scratch, fm[1], t, f"batch: future main + #{n}")
-                if t_target is None:
-                    self.note(f"#{n} is next in the pick order and its tip {t[:8]} does not merge cleanly onto "
-                              "future main: nothing behind it is pulled")
-                    break
-            target = t_target
-            batch.append(p)
-            tips[n] = t
-        if not batch:
-            return []
-        # Codex on PR #66: work gets the tree of future main + the batch, never a merge with
-        # work's old content (a PR sent back must not stay in it, or stay recorded as merged)
-        tip = self.work_commit(scratch, work, target, [tips[p['number']] for p in batch],
-                               f"Staging: {WORK} = future main + {', '.join('#' + str(p['number']) for p in batch)}"
-                               f"\n\nswarm-flow batch, future main {fm[0]}.")
-        if tip is None:
-            return []
-        if not self.dry and not self.push_work(scratch, tip, ', '.join(f"#{p['number']}" for p in batch)):
-            self.note(f"{', '.join('#' + str(p['number']) for p in batch)} NOT pulled: {self.push_refused}")
-            return []
-        self.last_work = tip
-        recs = [pull_record(p, tip=tips[p['number']], work=tip, started=self.now(), pre_merged=True) for p in batch]
-        if self.dry:
-            self.dry_pulls += recs
-        else:
-            save_pulls(load_pulls() + recs)
-        names = ', '.join(f"#{p['number']} {tips[p['number']][:8]}" for p in batch)
-        self.change(f"{names} pulled: {len(batch)} pre-merged tip(s) in {WORK} ({tip[:8]} = future main + the batch) "
-                    "in one push; staging redeploys once")
-        return batch
-
     # -- pre-merge onto future main (tangentswarm #65, Michal 2026-11-16 3:22 and 3:24 PM ET) --
     def onto(self, scratch, base, tip, msg):
         """A commit with base and tip in it: tip when base is None or already in tip, else the
@@ -1077,12 +752,6 @@ class Flow:
         if base is None or self.ancestor(scratch, base, tip):
             return tip
         return merge_commit(scratch, base, tip, msg)
-
-    def pulls_in_flight(self):
-        """The pulls in flight: the saved ones, then the ones of this dry run."""
-        pulls = load_pulls()
-        have = {d['pr'] for d in pulls}
-        return pulls + [d for d in self.dry_pulls if d['pr'] not in have]
 
     def work_commit(self, scratch, work, tree_of, tips, msg):
         """The new work commit for a pull of pre-merged tips (tangentswarm #65; Codex on PR
@@ -1111,75 +780,6 @@ class Flow:
         if missing() and branch:
             self.fetch_branch(scratch, branch)
         return not missing()
-
-    def future_main(self, scratch, cols):
-        """(key, commit or None, why): main plus every queued PR merged in, in queue order
-        (Human Review, then the staged Ready PRs, then Staging and the pulls in flight
-        together, each in the pick order. tangentswarm #210, Codex on PR #233: an unlabeled PR
-        leaves Staging for Ready and stays on staging until it merges or is sent back, so it
-        stays in future main; else the next work push, which is future main + the pull,
-        drops it from staging;
-        tangentswarm #69: a pull keeps its place from the pull until its card is in Staging). key
-        names main and the queued heads, so a pre-merge is redone only when future main
-        changes. A queued PR enters as its pre-merged tip (a resolved preview tip) only while every
-        PR that tip was built on is still ahead of it in the queue or in main (queued_tip;
-        Codex on PR #66: a tip built on a PR that was sent back carried that PR along).
-        Else as its head; if the head does not merge, it is pre-merged again onto the queue
-        ahead of it (a rebuild; its worker resolves a real conflict)."""
-        scratch.ensure_main()
-        main = self.sha_of(scratch, scratch.main)
-        active = board.active_fast_track()
-        hr = cols.get(board.HUMAN_REVIEW, [])
-        staged = fill.staged_by_log(cols, self.g)
-        ready = [q for q in cols.get(board.READY, []) if q['number'] in staged]
-        staging = list(cols.get(board.STAGING, []))
-        seen = {q['number'] for q in hr + ready + staging}
-        cards = {q['number']: q for c in cols.values() for q in c}  # a pull's card (in Ready): its pick fields
-        for d in self.pulls_in_flight():  # in work, on their way to Staging
-            if d['pr'] in seen:
-                continue
-            seen.add(d['pr'])
-            pick = dict(d.get('pick') or {}, **{k: v for k, v in (cards.get(d['pr']) or {}).items()
-                                                 if k in PICK_FIELDS})
-            staging.append(dict(pick, number=d['pr'], head=d['head'], branch=d.get('branch'), item=d.get('item'),
-                                col='pull'))
-        queue = [q for c in (hr, ready, staging) for q in sorted(c, key=lambda q: board.pick_key(q, active))]
-        toks = [f"#{q['number']}@{q['head'][:12]}" for q in queue]
-        key = ' '.join([main[:12]] + toks)
-        if key in self._fm:
-            return self._fm[key]
-        lost = [q for q in queue if not self.have(scratch, q['head'])]
-        if lost:  # never cached: the next pass fetches again
-            return key, None, f"#{lost[0]['number']} head {lost[0]['head'][:8]} is not in the scratch repo"
-        recs = load_premerge()
-        cur, why = main, None
-        for i, q in enumerate(queue):
-            use = self.queued_tip(scratch, q, recs.get(str(q['number'])), toks[:i], main) or q['head']
-            if not self.ancestor(scratch, use, cur):
-                nxt = merge_commit(scratch, cur, use, f"future main: + #{q['number']}")
-                if nxt is None and q.get('branch'):  # pre-merge it again onto the queue ahead of it
-                    nxt = self.premerge_one(q, scratch, (' '.join([main[:12]] + toks[:i]), cur, None))
-                    nxt = nxt and self.onto(scratch, cur, nxt, f"future main: + #{q['number']}")
-                if nxt is None:
-                    cur, why = None, (f"#{q['number']} does not merge onto main + the queue ahead of it; "
-                                      "it is pre-merged again (see its preview branch)")
-                    break
-                cur = nxt
-        self._fm[key] = (key, cur, why)
-        return self._fm[key]
-
-    def queued_tip(self, scratch, q, rec, ahead, main):
-        """The pre-merged tip of queued PR q if it is still valid: the same head, and every
-        PR in the future main it was built on (its record's base) is still in `ahead` (the
-        queue tokens before q) or merged into main. Else None."""
-        rec = rec or {}
-        if not (rec.get('status') == 'ready' and rec.get('head') == q['head'] and rec.get('tip')):
-            return None
-        if not self.deps_kept(scratch, rec, ahead, main):
-            return None
-        if not self.have(scratch, rec['tip'], branch=rec.get('vbranch')):
-            return None
-        return None if marker_problem(scratch, main, rec['tip']) else rec['tip']
 
     def deps_kept(self, scratch, rec, ahead, main):
         """True when every PR in the future main that rec's tip was built on (its base) is
@@ -1237,30 +837,6 @@ class Flow:
         except RuntimeError:
             return None
         return rec['tip']
-
-    def premerge(self, cols, scratch):
-        """Every cascade pass: keep the top PREMERGE_AHEAD Ready PRs pre-merged onto future
-        main (premerge_one); every Staging and Human Review PR carries merge-ready; a PR sent
-        back (In Progress, Auto Review, Needs Input) loses both labels (its pre-merge is
-        void). Returns {PR: tip or None} for the pre-merged Ready PRs."""
-        self._premerged = {}  # a new pass: each PR is looked at again
-        self._tested = {}
-        self.prune_reviewed(cols, scratch)
-        for c in (board.STAGING, board.HUMAN_REVIEW):
-            for p in cols.get(c, []):
-                self.set_labels(p, MERGE_READY, drop=False)
-        for c in (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT):
-            for p in cols.get(c, []):
-                self.set_labels(p, None)
-        flying = {d['pr'] for d in self.pulls_in_flight()} | fill.staged_by_log(cols, self.g)  # #210
-        ready = [p for p in cols.get(board.READY, []) if not p.get('draft') and p['number'] not in flying]
-        top = ready_order(ready, None, board.active_fast_track())[:PREMERGE_AHEAD]
-        if not top:
-            return {}
-        fm = self.future_main(scratch, cols)
-        if fm[1] is None:
-            self.note(f"pre-merge: future main cannot be built ({fm[2]}); no Ready PR is pre-merged")
-        return {p['number']: self.premerge_one(p, scratch, fm) for p in top}
 
     def premerge_one(self, p, scratch, fm):
         """The merge-ready tip of Ready PR p, or None. Its preview branch <branch>-premerge =
@@ -1399,29 +975,6 @@ class Flow:
             self.tip_wait.pop(n, None)
         return why
 
-    def tip_ci_now(self, n):
-        """tangentswarm #260 (platform #813 and #736, 2026-12-07): the stall notice said "CI is
-        still running" from the reason read earlier in the pass, 8 s after the tip tests started.
-        Right before a notice, read the tip tests of Ready PR n again. None when n does not only
-        wait for its tip tests. Else dict(vn, tip, since, why): since is when the tests started
-        (None for a record from before #260), why is None when they pass now, else the fresh
-        reason (a CI_RUNNING text while a job still runs)."""
-        w = self.tip_wait.get(n)
-        if not w:
-            return None
-        vn, tip = w
-        rec = load_premerge().get(str(n)) or {}
-        if rec.get('tip') != tip:  # a newer pre-merge wrote the record: not this wait
-            return None
-        since = rec.get('dispatched_at') if rec.get('dispatched') == tip else None
-        if rec.get('tested') == tip:
-            return dict(vn=vn, tip=tip, since=since, why=None)
-        try:
-            why = self._tip_ci(tip)
-        except Exception as e:
-            why = f"its tests on {vn} cannot be read: {type(e).__name__}: {str(e)[:120]}"
-        return dict(vn=vn, tip=tip, since=since, why=why)
-
     def _tip_ci(self, tip):
         """The CI reason of the PREMERGE_TESTS runs on tip (None when all are green). It raises
         when the runs cannot be read."""
@@ -1470,31 +1023,6 @@ class Flow:
             self.fix_in_place(p, 'tests', why, token=tip)
             return why
         return f"{TIP_RUNNING} {vn} ({why})"
-
-    def fixed_head(self, p):
-        """tangentswarm #146: Ready PR p is fixed in place and has a new head. None when it may
-        move on (no fix record, the record's head, or Codex clean on the new head: the record
-        takes it), else why it waits. Every pull path asks it (Codex on PR #147: swarm-flow
-        step pulled an unreviewed fix head)."""
-        n, head = p['number'], p.get('head') or ''
-        fx = load_fixes().get(str(n))
-        if not fx or fx.get('head') == head:
-            return None
-        from .advance import codex_decision
-        try:
-            decision, detail = codex_decision(self.g['fetch'](n, refresh=True))
-        except Exception as e:
-            why = f"its fixed head {head[:8]} cannot be read: {type(e).__name__}: {str(e)[:120]}"
-        else:
-            why = None if decision == 'clean' else f"its fixed head {head[:8]} waits for Codex ({detail})"
-        if why:
-            self.blocked[n] = why
-            return why
-        if not self.dry:
-            with fix_update() as recs:
-                if str(n) in recs:
-                    recs[str(n)]['head'] = head
-        return None
 
     def fix_in_place(self, p, kind, why, files=(), token=None):
         """tangentswarm #146 (Michal 2026-11-18 2:18 PM ET: "it shouldn't be fixed in by moving it
@@ -1642,25 +1170,6 @@ class Flow:
         self.change(f"#{n}: deleted preview branch(es) {', '.join(cand)}")
         return cand
 
-    def prune_reviewed(self, cols, scratch):
-        """tangentswarm #172 (Michal 2026-12-01 2:05 PM ET: "once we finally pick a branch that's
-        gonna go into the human review, all of the others should be deleted"): for each Human
-        Review PR, delete every preview branch but the one its pre-merge record points at (the
-        tip that went into work; future main still reads it). Once per PR and kept branch."""
-        if 'origin_url' not in self.g:  # no remote to read (a test gate)
-            return
-        recs, done = load_premerge(), load_pruned()
-        for p in cols.get(board.HUMAN_REVIEW, []):
-            n, branch = p['number'], p.get('branch')
-            if not branch:
-                continue
-            keep = (recs.get(str(n)) or {}).get('vbranch') or ''
-            if done.get(str(n)) == keep:
-                continue
-            gone = self.delete_previews(scratch, n, branch, keep=[keep] if keep else [])
-            if gone is not None and not self.dry:
-                set_pruned(n, keep)
-
     def fetch_branch(self, scratch, name):
         """The tip of origin branch name, fetched into the scratch repo, or None."""
         ref = f'refs/swarm-premerge/{name}'  # its own namespace: never a local branch
@@ -1779,195 +1288,6 @@ class Flow:
         return 0
 
     # -- 3. advance -----------------------------------------------------------
-    def advance(self, d, prs, scratch, served=False):
-        """served: the caller already confirmed the priority staging site serves the pull
-        (Cascade.gate_pulls), so a pre-merged Ready PR moves at once (stage)."""
-        n = d['pr']
-        p = prs.get(n)
-        if p is None or p['state'] != 'OPEN':
-            self.change(f"#{n} pull dropped: the PR is no longer open on the board")
-            if not self.dry:
-                drop_pull(n)
-            return
-        if p['col'] in (board.STAGING, board.HUMAN_REVIEW):
-            self.change(f"#{n} pull finished: the card is in {p['col']}")
-            if not self.dry:
-                drop_pull(n)
-            return
-        if p['head'] != d['head']:  # tangentswarm #83: not a conflict; the new head goes to Auto Review
-            self.leave(p, f"head moved during the pull ({d['head'][:8]} -> {p['head'][:8]}): needs Codex and "
-                          "MinBot again", tell=False)
-            return
-        full = self.g['fetch'](n, refresh=True)
-        if d.get('pre_merged') and p['col'] == board.READY and not p.get('draft'):
-            why = (self.identity_problem(d, full) or self.minbot_problem(full) or self.evidence_problem(full)
-                   or self.work_health(full) or self.main_problem(scratch, d))
-            if not why:
-                if self.no_slot(d, prs):
-                    return
-                return self.stage(d, p, served, full, prs)  # tangentswarm #136: no gate re-run for a Ready PR
-            # Codex on PR #138: Ready does not prove 7a/7b (a UI PR may reach Ready while its
-            # screenshot job runs): the full gate path below waits for it, as before.
-            self.note(f"#{n}: {why}: the full gate runs")
-        rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](refresh=True), scratch=scratch)
-        verdict, why = gate_verdict(rows)
-        held, status_job = self.status_hold(n, full, d['head']) if verdict != 'fail' else (None, None)
-        if held:  # tangentswarm #130: a body that says where the PR stands waits for its worker
-            verdict, why = 'wait', why + [held]
-        age = int(self.now() - d['started'])
-        shots = [w for w in why if w.startswith('7a')] if verdict == 'wait' else []
-        body = [w for w in why if w.startswith(BODY_ROW)] if verdict == 'wait' else []
-        # Michal 2026-11-15: screenshots are a job for a worker now, not a timeout. Every open
-        # job goes in one relay (Codex on PR #133: the revive queue keeps one entry per PR).
-        jobs_now = worker_job_list(n, why, status_job) if verdict == 'wait' else []
-        if jobs_now:
-            self.worker_jobs(n, d['head'], jobs_now, p)
-        # Worker jobs (screenshots, status text) never time out: a fail would drop the pull, and
-        # the next pass would pull and push it to work again (Codex on PR #133).
-        jobs = [w for w in why if w.startswith(WORKER_JOB_ROWS)] if verdict == 'wait' else []
-        if verdict == 'wait' and age > PULL_TIMEOUT and len(jobs) < len(why):
-            verdict, why = 'fail', [f"still waiting after {age // 60} min: " + '; '.join(why)]
-        elif verdict == 'wait' and age > PULL_TIMEOUT:
-            if shots:
-                self.note(f"SCREENSHOTS_NEEDED #{n}: still no screenshots after {age // 60} min; the pull stays "
-                          "open (never demoted into a column with no worker)")
-            if held:
-                self.note(f"STATUS_TEXT #{n}: the body still states where the PR stands after {age // 60} min; "
-                          "the pull stays open")
-        if body and age >= BODY_ALERT_AFTER:
-            self.body_alert(n, d['head'], age, body)
-        if verdict == 'wait':  # a pass keeps the flag for no_slot; a fail ends the pull
-            self.mark_body_blocked(d, len(jobs) == len(why))
-            self.note(f"#{n} pull waiting ({age // 60} min): " + '; '.join(w[:120] for w in why))
-            return
-        from . import advance
-        if verdict == 'fail' and any(advance.EMPTY_WHY in w for w in why):  # tangentswarm #174
-            if not self.dry:
-                drop_pull(n)
-            advance.superseded_to_needs_input(self.g, n, p['item'], p['col'], d['head'],
-                                              base=full.get('baseRefName') or 'main', dry=self.dry, out=self.change)
-            return
-        if verdict == 'fail':
-            self.mark_body_blocked(d, False)  # a pull that stays (a fix in place) holds its slot again
-            bad = gate_conflicts(rows)
-            if bad and p['col'] == board.READY:  # tangentswarm #146: fixed in place, never In Progress
-                self.fix_in_place(p, 'conflict', f"it conflicts with main ({'; '.join(bad)[:200]})")
-            elif bad:  # tangentswarm #83: only a real conflict goes to In Progress
-                reason = '; '.join(bad)
-                self.fail(p, reason, relay='merge-main', text=merge_main_text(n, reason))
-            else:
-                self.leave(p, '; '.join(why))
-            return
-        if self.no_slot(d, prs):
-            return
-        if self.dry:
-            self.change(f"#{n} hr-gate --apply {n} (every condition passes)")
-            return
-        rc, out = self.tool([BIN / 'hr-gate', '--apply', str(n)])
-        msg = [l.strip() for l in out.splitlines() if l.strip().startswith(('moved', 'refused', 'stayed', 'stays'))]
-        self.change(f"#{n} hr-gate --apply: " + (msg[-1] if msg else f'rc={rc}'))
-        moved = [m for m in msg if m.startswith('moved')]
-        if moved:
-            from . import moves
-            to = 'Human Review' if 'Human Review' in moved[-1] else 'Staging'
-            moves.log_move(n, p['col'] if p['col'] != board.STAGING else 'Staging', to, d['head'], note='hr-gate --apply')
-            if to == 'Human Review':  # tangentswarm #212: the head that was on staging
-                from . import readymerge
-                readymerge.note_staged(REPO, n, d['head'], board.HUMAN_REVIEW)
-        if rc == 0 or moved:
-            drop_pull(n)
-
-    @staticmethod
-    def identity_problem(d, full):
-        """Codex on PR #138: the cache may lag a push or a draft conversion, so the fast move
-        needs the FRESH PR to be open, not a draft, and at the pulled head. Why not, or None."""
-        if (full.get('state') or 'OPEN') != 'OPEN':
-            return f"the PR is {full.get('state')}"
-        if full.get('isDraft'):
-            return 'the PR is a draft'
-        if full.get('headRefOid') != d['head']:
-            return f"the head is {(full.get('headRefOid') or '-')[:8]}, not the pulled {d['head'][:8]}"
-        return None
-
-    def minbot_problem(self, full):
-        """tangentswarm #154: Ready does not prove the MinBot facts of a head fixed in place
-        in Ready (tangentswarm #146: the card stays in Ready while Codex and CI run on the new
-        head). So the fast move runs the MinBot check (advance.minbot_check, the same check as
-        the MinBot step and hr-gate condition 4) on the head. Why it fails, or None. A fail
-        takes the full gate path, whose condition 4 runs the same check."""
-        from . import gatechecks
-        head = full.get('headRefOid') or ''
-        ok, why = gatechecks.head_check(full, head, gql=self.g.get('gql'))
-        return None if ok else f"4: {why}"
-
-    def evidence_problem(self, full):
-        """Codex on PR #138: the Human Review conditions that Ready does NOT prove (the MinBot
-        pass checks rows 1, 2, 3 and 5 only): 7a screenshots (every image an absolute https URL
-        that renders, when the PR needs them), 7b the PR body template, and 8 no later human
-        request; and the tangentswarm #130 hold (a body that states where the PR stands). Why
-        one fails, or None. The other rows: 1 is identity_problem; 2 and 9 the
-        pre-merge onto future main, and 2 again against the current main (main_problem);
-        3, 4 and 5 minbot_problem (the MinBot check on this head); 6 the
-        work health (work_health) and the served check in stage(). No hr-gate run; hr-gate's
-        own 7a check when it is loaded."""
-        from . import gatechecks
-        from .brief import strip_brief
-        body = strip_brief(full.get('body') or '')
-        paths = [f.get('path') or '' for f in (full.get('files') or {}).get('nodes') or []]
-        if gatechecks.needs_screenshots(paths, body):
-            if not gatechecks.image_urls(body):
-                return '7a: no image in body'
-            if 'shots_exists' in self.g:
-                ok, why = gatechecks.check_images(body, REPO, self.g['shots_exists'])
-                if not ok:
-                    return f'7a: {why}'
-        why = gatechecks.template_problem(body)
-        if why:
-            return f'7b: {why}'
-        if gatechecks.status_lines(full.get('body') or ''):  # the full path opens the incident and gives the job
-            return 'the body states where the PR stands (tangentswarm #130)'
-        later = gatechecks.later_requests(full)
-        if later is None:
-            return '8: no head commit date in the PR read'
-        if later:
-            return f"8: {len(later)} later {gatechecks.HUMAN} {later[0][0]}(s) after the head"
-        return None
-
-    def main_problem(self, scratch, d):
-        """Codex on PR #138: row 2 again at the move. Main can move while the pull waits for its
-        deploy, and the pre-merge was built on the main of the pull time. A local merge-tree of
-        the head onto CURRENT origin/main (hr-gate row 2; the conflict map keeps the answer per
-        SHA pair). Why it fails or cannot be checked, or None. A conflict takes the full gate
-        path, which sends the PR to rework with a merge-main relay (gate_conflicts)."""
-        if scratch is None:
-            return '2: no scratch repo for the merge check'
-        try:
-            scratch.ensure_main()
-            main = self.sha_of(scratch, scratch.main)
-            scratch.ensure(d['head'])
-            clean = self.clean(scratch, main, d['head'])
-            self.cmap.save()
-        except Exception as e:
-            return f"2: merge check failed: {type(e).__name__}: {str(e)[:120]}"
-        return None if clean else f"2: head {d['head'][:8]} conflicts with origin/main {str(main)[:8]}"
-
-    def work_health(self, full):
-        """Codex on PR #138: condition 6's entry safeguard (gatechecks.work_problem: conflict
-        markers in origin/work, or a failed latest work Redeploy run). A served .deploy-sha can
-        contain the head while work is broken. Checked for a PR with served files only, as
-        hr-gate does, with hr-gate's own work_broken (one answer per process). Why, or None."""
-        from . import gatechecks
-        paths = [f.get('path') or '' for f in (full.get('files') or {}).get('nodes') or []]
-        if not any(gatechecks.SERVED_RE.search(p) for p in paths):
-            return None
-        if 'work_broken' not in self.g:
-            return '6: no work health check loaded'
-        try:
-            bad = self.g['work_broken'](gatechecks)
-        except Exception as e:
-            return f"6: work health check failed: {type(e).__name__}: {str(e)[:120]}"
-        return f"6: {bad}" if bad else None
-
     def unserved(self, d, full=None):
         """'' when the priority staging site serves pull d (or the PR changes no served file),
         else the sites that lag. File reads and one cached PR read (the changed paths)."""
@@ -1977,44 +1297,6 @@ class Flow:
             return ''
         lag = advance.lagging(self.g, d, now=self.now)
         return '; '.join(f"{h} ({(x or '-')[:8]})" for _, h, x, _ in lag)
-
-    def stage(self, d, p, served=False, full=None, prs=None):
-        """tangentswarm #136 (Michal, #116: "This is what ready means"): a Ready PR passed every
-        Human Review check before it entered Ready, so Ready -> Staging is only the pre-merged
-        tip in work (the pull pushed it) and the card move. No hr-gate run, no board read, no
-        GitHub check beyond one PR read. advance() confirmed the card is in Ready at the pulled
-        head and that its body has the evidence Ready does not prove (evidence_problem: 7a,
-        7b; Codex on PR #138); the only check left is that the priority staging site serves it
-        (served: the caller, such as
-        Cascade.gate_pulls, already did; else unserved() does it here). The gate pass
-        line for the head is written here, so the promote fast path can move it on.
-        tangentswarm #144, #210: the card goes where fill.landing says: always Staging. It
-        leaves Staging by its label (promoted.Promoter.fast_path). prs is kept for callers."""
-        from . import moves
-        n, head = d['pr'], d['head']
-        lag = '' if served else self.unserved(d, full)
-        if lag:
-            self.note(f"#{n} pull waiting: {head[:8]} is not served yet by {lag}")
-            return
-        to, name = fill.landing(), 'Staging'
-        what = f"#{n} Ready -> {name} (pre-merged tip in {WORK}; no gate re-run)"
-        self.landed[n] = to
-        if self.dry:
-            self.change(what)
-            return
-        board.move_card(self.g, p['item'], to, n=n)
-        off = resolved_off_branch(n, head)
-        if off:  # tangentswarm #157: the pass is for the preview tip, which the PR head lacks
-            vb, tip, ahead = off
-            after = ', '.join(f'#{k}' for k in ahead) or 'the PRs ahead'
-            self.note(f"#{n} needs main merge: its conflict with {after} is resolved on {vb} {tip[:8]} only, "
-                      f"not on the PR branch; no gate pass for {head[:8]}")
-            moves.log_move(n, 'Ready', name, head, note=f'pre-merged Ready PR: needs main merge ({vb} {tip[:8]}; #157)')
-        else:
-            self.g['log']('apply', n, head[:8], 'PASS', [])  # the gate pass the promote fast path reads
-            moves.log_move(n, 'Ready', name, head, note='pre-merged Ready PR: no gate re-run (#136); fill.landing (#144)')
-        self.change(what)
-        drop_pull(n)
 
     def status_hold(self, n, full, head):
         """tangentswarm #130 (option A, Michal via MethBot on PR #133): a body that says where
@@ -2041,39 +1323,6 @@ class Flow:
             alerts.alert(text, f"body-blocked:{n}@{head}", pr=n)
         except Exception as e:  # an alert never stops the pass
             self.note(f"#{n}: body alert failed: {type(e).__name__}: {str(e)[:120]}")
-
-    def no_slot(self, d, prs):
-        """tangentswarm #149 (Codex on PR #254): a body_blocked pull gave up its slot, and the
-        fill may have filled it. When its body is fixed it lands only if Staging has room
-        (fill.plan, with the other pulls that hold a slot; a pull always lands in Staging,
-        tangentswarm #210); else it holds the next free slot again (body_blocked False) and
-        waits. True when it must wait."""
-        if not body_blocked(d):
-            return False
-        n = d['pr']
-        cols = fill.columns_of({k: q for k, q in (prs or {}).items() if k != n}, self.landed)
-        up = {q['number'] for c in (board.STAGING, board.HUMAN_REVIEW) for q in cols.get(c, [])}
-        others = [x for x in self.pulls_in_flight() if x['pr'] != n and not body_blocked(x) and x['pr'] not in up]
-        if fill.plan(cols, others, staging_target=STAGING_TARGET).pull:
-            return False
-        self.mark_body_blocked(d, False)
-        self.note(f"#{n}: its PR body is fixed, but Staging is full: it holds the next free "
-                  "slot and waits")
-        return True
-
-    def mark_body_blocked(self, d, blocked):
-        """tangentswarm #149: keep the pull record's body_blocked flag (body_blocked()) in
-        step with this pass: True while the pull waits only on worker jobs in the body."""
-        if bool(d.get('body_blocked')) == bool(blocked):
-            return
-        d['body_blocked'] = bool(blocked)
-        if not self.dry and any(x['pr'] == d['pr'] for x in load_pulls()):
-            save_pull(d)
-
-    def screenshot_job(self, n, head, full=None, p=None):
-        """A UI PR without screenshots: give its worker the screenshot job now, once per
-        head (wake its running Claude, or resume its parked one in a rework slot)."""
-        self.worker_jobs(n, head, [('shots', shots_text(n))], p)
 
     def worker_jobs(self, n, head, jobs, p=None):
         """Give PR n's worker its open jobs [(kind, text)] while its pull waits. Each kind is
@@ -2199,37 +1448,6 @@ class Flow:
         self.change(f"#{n} -> In Progress, STUCK_WORKER: its worker cannot take the relay; the relay "
                     f"waits for a Claude and the fill goes on to the next Ready PR ({said[:200]})")
 
-    def leave(self, p, reason, tell=True):
-        """tangentswarm #83 (Michal 2026-11-10): a pulled PR leaves the Staging pull with no
-        conflict. The pull is dropped and the card stays in Ready, at its place in the pick
-        order; it never goes to In Progress. A card that is not in Ready any more (a new head
-        moved it to Auto Review) is not moved. tell: give its worker the reason, once per head
-        (a timeout reason holds its age, so the key is the head only), so a body or CI fix gets
-        done; the card does not wait for it."""
-        n, head, col = p['number'], p.get('head') or '', p.get('col')
-        where = 'stays in Ready' if col == board.READY else f"is in {col or '?'}: not moved"
-        if self.dry:
-            self.change(f"#{n} would leave the Staging pull, no conflict; the card {where}: {reason[:200]}")
-            return
-        drop_pull(n)
-        self.change(f"#{n} left the Staging pull, no conflict; the card {where}: {reason[:200]}")
-        if not tell or col != board.READY:
-            return
-        from . import tick
-        state = tick.State(tick.STATE_DIR / 'state.json')
-        key = f"left-pull:{n}@{head}"
-        if state.done(key):
-            return
-        text = (f"Coordinator: #{n} left the Staging pull: {reason}. There is no conflict, so the card stays "
-                "in Ready at its place in the queue. If this needs a change in the PR (body, screenshots, CI), "
-                "fix the root cause and push. If not, do nothing.")
-        rc, said = self.give_worker(n, text)
-        if rc == 0:
-            state.mark(key)
-            self.change(f"#{n} its worker has the reason ({said})")
-        else:
-            self.note(f"#{n} left the Staging pull; no worker took the reason ({said}); the card stays in Ready")
-
     def fail(self, p, reason, relay=None, text=None):
         """Send a pulled PR back to its worker. tangentswarm #83: only for a real conflict
         (a PR that does not merge onto main); any other way out of the pull is leave().
@@ -2262,30 +1480,11 @@ class Flow:
         return True
 
     # -- the step ---------------------------------------------------------------
-    def step(self, promote=True):
-        """One step. promote=False skips step 1: the swarm-promoted daemon moves gated
-        Staging PRs on itself (cheap check), so it only needs the pull and its advance.
-        With the Staging place on (tangentswarm #211) it does nothing: no pull, no hr-gate
-        --apply, no promote. Only the place moves a card into or out of Staging."""
-        from . import stagingplace
-        if stagingplace.enabled():
-            self.out('the Staging place runs (SWARM_STAGING_PLACE=1): no pull, no hr-gate --apply, no promote')
-            return 0
-        prs, cols = self.columns()
-        staging = cols.get(board.STAGING, [])
-        if len(staging) > STAGING_MAX:
-            self.note(f"Staging holds {len(staging)} PRs (more than {STAGING_MAX})")
-        if promote and self.promote(cols):
-            prs, cols = self.columns() if not self.dry else (prs, cols)
-        with self.g['ScratchRepo']() as scratch:
-            d = load_pull()
-            if d:
-                self.advance(d, prs, scratch)
-            running = d if self.dry else load_pull()
-            if not running:
-                self.pull(prs, cols, scratch)
-        for line in self.did + self.notes:
-            self.out(line)
+    def step(self):
+        """swarm-flow step: the Staging place (tangentswarm #211, #381) is the only Staging
+        behavior, and the cascade runs it. There is no pull, no hr-gate --apply and no
+        promote here any more."""
+        self.out('the Staging place moves the cards (swarm-advance --cascade): no pull, no hr-gate --apply, no promote')
         return 0
 
     def status(self):

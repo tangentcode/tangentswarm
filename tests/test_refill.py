@@ -6,7 +6,7 @@ no re-checks of a Ready PR.
 2. An event that touches only what the movers do not read makes the board cache stale, not
    dirty: the movers use it at once; the other readers read the board as before. Issue and PR
    labels and milestones are followed from the event.
-3. Ready -> Staging of a pre-merged Ready PR is the card move only: no hr-gate run.
+3. (gone with the old fill, tangentswarm #381: the Staging place moves the cards.)
 4. A push to work starts the ptw staging deploy at once; a deploy end queues the cascade at
    once and starts the deploy again when work moved past what it built.
 """
@@ -14,7 +14,6 @@ import subprocess
 
 import boardfake
 import pytest
-from minbotfake import CODEX_BOT, codex_read
 
 from tangentswarm import board, boardcache as B, flow, prbody, promoted as P, stagingdeploy, webhook as W
 
@@ -214,13 +213,15 @@ def test_the_resync_runs_after_the_refill_drain_and_outside_the_lock(monkeypatch
     monkeypatch.setattr(P.gatelock, 'gate_lock', lambda name: Lock(order))
     monkeypatch.setattr(P.gatelock, 'queued', lambda: [])
     p = P.Promoter(g={'gql': None})
-    monkeypatch.setattr(p, 'fill', lambda c: order.append('move') or (c, [5], 2))
-    monkeypatch.setattr(p, 'queue_cascade', lambda why, now=None: order.append('queue'))
-    monkeypatch.setattr(p, 'side_work', lambda c: order.append('side') or (None, False, []))
+    p.last_main = 'o' * 40
+    monkeypatch.setattr(p, 'clock_line', lambda: order.append('clock'))
+    monkeypatch.setattr(p, 'side_work', lambda c: order.append('side') or ('m' * 40, True, []))
     monkeypatch.setattr(p, 'drain', lambda: order.append('drain') or [])
+    monkeypatch.setattr(p, 'main_pass', lambda c, moved, main: order.append('main'))
+    monkeypatch.setattr(p, 'prestaging_kick', lambda main: order.append('kick'))
     monkeypatch.setattr(p, 'resync', lambda: order.append('resync'))
-    assert p.once() == 'promoted'
-    assert order == ['lock', 'move', 'queue', 'side', 'drain', 'unlock', 'resync']
+    assert p.once() == 'promoted'  # tangentswarm #381: no card move here; main moved is the reason
+    assert order == ['side', 'lock', 'clock', 'drain', 'main', 'kick', 'unlock', 'resync']
 
 
 def test_an_idle_check_resyncs_and_a_dry_run_never_does(monkeypatch):
@@ -400,18 +401,6 @@ class Scratch:
         self.ensured += shas
 
 
-def ready_card(n=7):
-    return dict(number=n, state='OPEN', draft=False, branch=f'b{n}', head=f'{n:040d}', title='t', col=RD,
-                item=f'I{n}', rank=1, parked=False, body='')
-
-
-def full_hr(card):
-    """The board with card in Ready and a full Human Review (#1, #2): a pulled PR lands in
-    Staging (tangentswarm #144: fill.landing)."""
-    hr = {n: dict(ready_card(n), col=HR) for n in (1, 2)}
-    return {**hr, card['number']: card}
-
-
 def pull(n=7, **kw):
     d = dict(pr=n, head=f'{n:040d}', branch=f'b{n}', item=f'I{n}', tip='v' * 40, work='w' * 40, started=10_000,
              pre_merged=True)
@@ -425,280 +414,6 @@ def make(g, dry=False):
     f.sha_of = lambda scratch, ref: ref
     f.tool = lambda argv: pytest.fail(f'no tool run: {argv}')
     return f
-
-
-def test_a_pre_merged_ready_pr_moves_to_staging_with_no_gate_run(monkeypatch):
-    """platform #547 on 2026-11-17: 72 s of hr-gate --apply before Ready -> Staging. Now: the
-    card move, the gate pass line for its head (the promote fast path reads it) and the move
-    log. Nothing else."""
-    d = pull()
-    g = G()
-    f = make(g)
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert g.moves == [('I7', ST)] and flow.load_pulls() == []
-    assert g.logged == [('apply', 7, d['head'][:8], 'PASS', [])]
-    assert any('Ready -> Staging' in x and 'no gate re-run' in x for x in f.did)
-    line = f"t\tapply\t#7\t{d['head'][:8]}\tPASS\tfail=-"
-    assert P.gate_times(line.replace('t\t', '2026-11-17T12:38:41-05:00\t', 1))  # the format the fast path reads
-
-
-def test_a_pre_merged_pull_waits_until_its_priority_site_serves_it():
-    d = pull()
-    g = G(served='o' * 40)
-    f = make(g)
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert g.moves == [] and flow.load_pull()['pr'] == 7
-    assert any('not served yet' in n for n in f.notes)
-    f.advance(d, full_hr(ready_card()), scratch=Scratch(), served=True)  # the cascade checked it already
-    assert g.moves == [('I7', ST)]
-
-
-def test_a_pre_merged_pull_with_no_served_file_moves_at_once():
-    d = pull()
-    g = G(files=('docs/x.md',), served='o' * 40, body=TEMPLATE_BODY)
-    make(g).advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert g.moves == [('I7', ST)]
-
-
-def test_a_dry_run_says_what_it_would_move():
-    d = pull()
-    g = G()
-    f = make(g, dry=True)
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert g.moves == [] and g.logged == [] and f.did == ['would: #7 Ready -> Staging (pre-merged tip in work; no gate re-run)']
-
-
-def test_a_draft_or_an_older_pull_record_still_takes_the_gate():
-    """Only a pre-merged pull of a Ready, non-draft card skips the gate; anything else keeps the
-    old path (a record from before #136 has no pre_merged)."""
-    for d, card in ((pull(pre_merged=False), ready_card()), (pull(), dict(ready_card(), draft=True))):
-        g = G()
-        ran = []
-        g['evaluate'] = lambda pr, **k: ran.append(1) or ([('1 not draft', False, 'draft')], None)
-        g['list_hr_prs'] = lambda refresh=False: []
-        f = make(g)
-        f.leave = lambda p, why, tell=True: None
-        f.advance(d, {7: card}, scratch=Scratch())
-        assert ran == [1] and g.moves == []
-
-
-@pytest.mark.parametrize('files,body,why', [
-    (('web/a.ts',), TEMPLATE_BODY, '7a: no image in body'),                       # UI, no screenshot
-    (('web/a.ts',), f'![x](shot.png)\n{TEMPLATE_BODY}', '7a:'),                     # a relative name
-    (('api/x.py',), 'Fixes #1, no template', "7b: the PR body is missing the template headings '## Before'"),
-    (('api/x.py',), TEMPLATE_BODY.replace('## After\n', ''), "heading '## After'"),  # tangentswarm #167
-    (('api/x.py',), prbody.template(1), "'## Steps to reproduce' has no step"),
-])
-def test_ready_does_not_prove_the_body_evidence_so_a_gap_takes_the_full_gate(files, body, why):
-    """Codex on PR #138: the MinBot pass (Ready) checks rows 1, 2, 3 and 5 only, so a UI PR may
-    reach Ready while its screenshot job runs. The fast move checks 7a and 7b from ONE fresh PR
-    read; a gap sends the pull down the old gate path (wait, screenshot job, timeout)."""
-    d = pull()
-    g = G(files=files, body=body)
-    g['shots_exists'] = lambda path: True  # hr-gate's swarm-shots check (the live namespace has it)
-    ran = []
-    g['evaluate'] = lambda pr, **k: ran.append(1) or ([('7a screenshots current', False, 'no image in body')], None)
-    g['list_hr_prs'] = lambda refresh=False: []
-    f = make(g)
-    f.screenshot_job = lambda n, head, full=None: None
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert ran == [1] and g.moves == [] and g.logged == [] and flow.load_pull()['pr'] == 7
-    assert any(why in n and 'the full gate runs' in n for n in f.notes)
-
-
-@pytest.mark.parametrize('change,why', [
-    ({'comments': {'nodes': []}}, '4: MinBot check on head 00000000: not Codex-clean on 00000000'),
-    ({'reviewThreads': {'nodes': [{'isResolved': False, 'isOutdated': False, 'comments': {'nodes': [
-        {'author': CODEX_BOT, 'originalCommit': {'oid': f'{7:040d}'}}]}}]}},
-     '4: MinBot check on head 00000000: has 1 open Codex thread(s)'),
-    ('red', '4: MinBot check on head 00000000: CI is not green: "Linux mna tests" failure'),
-    ('read fails', '4: MinBot check on head 00000000 could not run: RuntimeError'),
-])
-def test_a_ready_head_fixed_in_place_needs_the_minbot_check_before_the_fast_move(monkeypatch, codex_reads,
-                                                                                    change, why):
-    """tangentswarm #154: Ready does not prove the MinBot facts of a head fixed in place in
-    Ready (#146: Codex and CI run on the new head while the card stays). The fast move runs
-    the same MinBot check as hr-gate condition 4; a fail takes the full gate path."""
-    from tangentswarm import advance
-    if change == 'red':
-        monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: [
-            {'name': 'Linux mna tests', 'status': 'completed', 'conclusion': 'failure'}])
-    elif change == 'read fails':
-        def boom(gql, n, repo=None):
-            raise RuntimeError('HTTP 502')
-        monkeypatch.setattr(advance, 'codex_details', boom)
-    else:
-        codex_reads[7] = codex_read(7, **change)
-    d = pull()
-    g = G()
-    ran = []
-    g['evaluate'] = lambda pr, **k: ran.append(1) or ([('4 MinBot pass on head', False, why)], None)
-    g['list_hr_prs'] = lambda refresh=False: []
-    f = make(g)
-    f.leave = lambda p, why, tell=True: None
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert ran == [1] and g.moves == [] and g.logged == []
-    assert any(why in n and 'the full gate runs' in n for n in f.notes), f.notes
-
-
-@pytest.mark.parametrize('fresh,why', [
-    ({'headRefOid': 'f' * 40}, 'the head is ffffffff, not the pulled'),  # a push the cache has not seen
-    ({'isDraft': True}, 'the PR is a draft'),                            # a draft conversion not seen yet
-    ({'state': 'CLOSED'}, 'the PR is CLOSED'),
-])
-def test_the_fast_move_needs_the_fresh_pr_at_the_pulled_head(fresh, why):
-    """Codex on PR #138: the cache may lag GitHub. The fresh read must agree with the pull, or
-    the old gate path runs on what GitHub says (no PASS for the old head, no move)."""
-    d = pull()
-    g = G()
-    g.fresh = fresh
-    ran = []
-    g['evaluate'] = lambda pr, **k: ran.append(1) or ([('1 not draft', False, 'x')], None)
-    g['list_hr_prs'] = lambda refresh=False: []
-    f = make(g)
-    f.leave = lambda p, why, tell=True: None
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert ran == [1] and g.moves == [] and g.logged == []
-    assert any(why in n and 'the full gate runs' in n for n in f.notes)
-
-
-def storm(when, body='please rename it'):
-    return {'author': {'login': 'tangentstorm'}, 'createdAt': when, 'body': body}
-
-
-@pytest.mark.parametrize('fresh,blocks', [
-    ({'comments': {'nodes': [storm('2026-11-17T17:05:00Z')]}}, True),               # a later comment
-    ({'reviews': {'nodes': [dict(storm(None), submittedAt='2026-11-17T17:05:00Z', comments={'nodes': []})]}}, True),
-    ({'reviews': {'nodes': [{'author': {'login': 'tangentstorm'}, 'submittedAt': '2026-11-17T17:05:00Z',
-                             'body': '', 'comments': {'nodes': [storm('2026-11-17T17:06:00Z')]}}]}}, True),
-    ({'reviewThreads': {'nodes': [{'comments': {'nodes': [storm('2026-11-17T17:05:00Z')]}}]}}, True),
-    ({'comments': {'nodes': [storm('2026-11-17T16:55:00Z')]}}, False),              # before the head
-    ({'comments': {'nodes': [storm('2026-11-17T17:05:00Z', '@codex review')]}}, False),
-    ({'comments': {'nodes': [storm('2026-11-17T17:05:00Z', '### MinBot pass on abc')]}}, False),
-    ({'comments': {'nodes': [dict(storm('2026-11-17T17:05:00Z'), author={'login': 'someone'})]}}, False),
-    ({'reviews': {'nodes': [{'author': {'login': 'tangentstorm'}, 'submittedAt': '2026-11-17T17:05:00Z',
-                             'body': '', 'comments': {'nodes': []}}]}}, False),  # an empty review body
-    ({'commits': {'nodes': []}}, True),                                              # no date: the full gate decides
-])
-def test_a_later_human_request_takes_the_full_gate(fresh, blocks):
-    """Codex on PR #138: row 8 (no later human request) is not proved by Ready either. The same
-    rule as hr-gate: tangentstorm comments, reviews with a body, review comments and thread
-    comments after the head commit, except "@codex review" and a MinBot pass."""
-    d = pull()
-    g = G()
-    g.fresh = fresh
-    ran = []
-    g['evaluate'] = lambda pr, **k: ran.append(1) or ([('8 no later human request', False, '1 later')], None)
-    g['list_hr_prs'] = lambda refresh=False: []
-    f = make(g)
-    f.leave = lambda p, why, tell=True: None
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    if blocks:
-        assert ran == [1] and g.moves == [] and any('8: ' in n and 'the full gate runs' in n for n in f.notes)
-    else:
-        assert ran == [] and g.moves == [('I7', ST)]
-
-
-@pytest.mark.parametrize('broken,why', [
-    (lambda gc: 'origin/work has conflict markers in web/a.ts', '6: origin/work has conflict markers'),
-    (lambda gc: 'the latest work Redeploy run failed (work abcdef12)', '6: the latest work Redeploy run failed'),
-    (None, '6: no work health check loaded'),                           # never a pass without it
-    (lambda gc: (_ for _ in ()).throw(RuntimeError('no git')), '6: work health check failed'),
-])
-def test_a_broken_work_branch_takes_the_full_gate(broken, why):
-    """Codex on PR #138: condition 6's entry safeguard (gatechecks.work_problem). The served
-    .deploy-sha can hold the head while work is broken; then no PASS line, no move."""
-    d = pull()
-    g = G()
-    if broken is None:
-        del g['work_broken']
-    else:
-        g['work_broken'] = broken
-    ran = []
-    g['evaluate'] = lambda pr, **k: ran.append(1) or ([('6 deployed + served', False, 'work broken')], None)
-    g['list_hr_prs'] = lambda refresh=False: []
-    f = make(g)
-    f.leave = lambda p, why, tell=True: None
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert ran == [1] and g.moves == [] and g.logged == []
-    assert any(why in n and 'the full gate runs' in n for n in f.notes)
-
-
-def test_the_work_health_uses_hr_gates_gatechecks_and_skips_a_pr_with_no_served_file():
-    from tangentswarm import gatechecks
-    seen = []
-    g = G(files=('docs/x.md',), body=TEMPLATE_BODY)
-    g['work_broken'] = lambda gc: seen.append(gc) or 'broken'
-    make(g).advance(pull(), full_hr(ready_card()), scratch=Scratch())
-    assert seen == [] and g.moves == [('I7', ST)]
-    g = G()
-    g['work_broken'] = lambda gc: seen.append(gc) or None
-    make(g).advance(pull(), full_hr(ready_card()), scratch=Scratch())
-    assert seen == [gatechecks] and g.moves == [('I7', ST)]
-
-
-def test_a_body_that_states_where_the_pr_stands_takes_the_full_gate():
-    """tangentswarm #130 (merged on main while this PR was open): a body that says where the PR
-    stands holds hr-gate --apply. The fast move must not skip that hold: the full path opens the
-    incident and gives the worker the job."""
-    d = pull()
-    g = G(body=GOOD_BODY + '\n\nMerged into work.')
-    ran = []
-    g['evaluate'] = lambda pr, **k: ran.append(1) or ([('1 not draft', True, 'ok')], None)
-    g['list_hr_prs'] = lambda refresh=False: []
-    f = make(g)
-    f.worker_jobs = lambda *a, **k: None
-    f.advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert ran == [1] and g.moves == [] and g.logged == []
-    assert any('tangentswarm #130' in n and 'the full gate runs' in n for n in f.notes)
-
-
-@pytest.mark.parametrize('scratch,clean,why', [
-    (Scratch(), False, '2: head 00000000 conflicts with origin/main aaaaaaaa'),  # main moved during the pull
-    (None, True, '2: no scratch repo for the merge check'),
-    (Scratch(fail=RuntimeError('fetch failed')), True, '2: merge check failed: RuntimeError'),
-])
-def test_row_2_is_checked_again_against_the_current_main(scratch, clean, why):
-    """Codex on PR #138: main can move while the pull waits for its deploy. The fast move checks
-    the head onto CURRENT origin/main (local merge-tree, hr-gate row 2). A conflict, or no way
-    to check, takes the full gate path: a row-2 conflict there is fixed in place (tangentswarm
-    #146: the card stays in Ready, label pre-merging; never In Progress)."""
-    d = pull()
-    g = G()
-    g['merge_tree_clean'] = lambda dir_, a, b: clean
-    ran = []
-    g['evaluate'] = lambda pr, **k: ran.append(1) or ([('2 mergeable onto main', False, 'CONFLICTS with origin/main')], None)
-    g['list_hr_prs'] = lambda refresh=False: []
-    f = make(g)
-    failed, fixed = [], []
-    f.fail = lambda p, reason, relay=None, text=None: failed.append((p['number'], relay))
-    f.fix_in_place = lambda p, kind, why, files=(), token=None: fixed.append((p['number'], kind))
-    f.advance(d, full_hr(ready_card()), scratch=scratch)
-    assert ran == [1] and g.moves == [] and g.logged == [] and failed == [] and fixed == [(7, 'conflict')]
-    assert any(why in n and 'the full gate runs' in n for n in f.notes)
-
-
-def test_the_row_2_check_merges_the_pulled_head_onto_the_current_main():
-    seen = []
-    g = G()
-    g['merge_tree_clean'] = lambda dir_, a, b: seen.append((a, b)) or True
-    sc = Scratch()
-    make(g).advance(pull(), full_hr(ready_card()), scratch=sc)
-    assert seen == [('a' * 40, f'{7:040d}')] and f'{7:040d}' in sc.ensured and g.moves == [('I7', ST)]
-
-
-def test_the_fast_move_reads_the_pr_fresh_and_uses_hr_gates_image_check():
-    d = pull()
-    g = G()
-    seen = []
-    g['shots_exists'] = lambda path: seen.append(path) or True
-    make(g).advance(d, full_hr(ready_card()), scratch=Scratch())
-    assert g.fetched[0] is True and g.moves == [('I7', ST)]
-
-
-def test_the_pull_record_says_it_is_pre_merged():
-    p = ready_card()
-    assert flow.pull_record(p, tip='v', pre_merged=True)['pre_merged'] is True
 
 
 # -- 4. the staging deploy starts at once ------------------------------------------------------

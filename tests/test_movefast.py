@@ -192,53 +192,6 @@ class G(dict):
         return [x[1:] for x in self.order if x != 'gql']
 
 
-def staging(*prs, labels=('human-review',)):
-    """Human Review #1 and these Staging PRs (human-review by default: they go to Human
-    Review, tangentswarm #210)."""
-    return {HR: [dict(number=1, head='a', item='I1')],
-            ST: [dict(number=n, head=h, item=f'I{n}', labels=list(labels)) for n, h in prs]}
-
-
-@pytest.fixture(autouse=True)
-def hr_merges_clean(monkeypatch, request):
-    """tangentswarm #210: the Human Review merge check, with no git: every pair is clean.
-    tangentswarm #157: GitHub says each Staging PR merges cleanly with main (merge_hold),
-    unless the test is marked real_merge_read."""
-    monkeypatch.setattr(P.Promoter, '_pair_clean', lambda self, a, b: True)
-    if not request.node.get_closest_marker('real_merge_read'):
-        monkeypatch.setattr(P.Promoter, 'merge_hold', lambda self, p: None)
-
-
-def test_an_unlabeled_staging_pr_goes_to_ready_and_wakes_the_owner_bot(tmp_path):
-    """tangentswarm #210: no human-review label: Staging -> Ready, with the Ready wake; a
-    labeled one in the same pass goes to Human Review. Neither waits for a slot."""
-    from tangentswarm import readywake
-    g = G(tmp_path, after={5: H5, 8: H8})
-    g['OPT'] = {HR: 'x', ST: 'y', RD: 'z'}
-    cols = staging((5, H5), labels=())
-    cols[ST].append(dict(number=8, head=H8, item='I8', labels=[], closes=[dict(number=80, labels=['human-review'])]))
-    cols[HR] += [dict(number=n, head=f'{n:040d}', item=f'I{n}') for n in (2, 3, 4)]
-    assert sorted(P.Promoter(g=g).fast_path(cols, reread=lambda: cols)) == [5, 8]
-    assert sorted(g.moves) == [('I5', RD), ('I8', HR)]
-    assert readywake.CALLS == [[str(board.DEFAULT.number), 'tangentcode/platform', '5', H5]]
-
-
-def test_a_conflict_with_a_human_review_pr_keeps_a_labeled_pr_in_staging(tmp_path, monkeypatch):
-    """tangentswarm #210 (#178 for every PR): a PR enters Human Review only when it merges
-    cleanly with each Human Review PR. An unlabeled PR is not held by Human Review."""
-    g = G(tmp_path, after={5: H5, 8: H8})
-    g['OPT'] = {HR: 'x', ST: 'y', RD: 'z'}
-    cols = staging((5, H5))
-    cols[ST].append(dict(number=8, head=H8, item='I8', labels=[]))
-    p = P.Promoter(g=g)
-    p.pair_clean = lambda a, b: not (a == H5 and b == 'a')
-    assert p.fast_path(cols, reread=lambda: cols) == [8]
-    assert p.left == [(5, H5, 'conflicts with Human Review #1')] and g.moves == [('I8', RD)]
-    p.pair_clean = lambda a, b: (_ for _ in ()).throw(RuntimeError('fetch failed'))
-    assert p.hr_conflict(cols[ST][0], cols[HR]).startswith('the merge check with Human Review failed')
-    assert p.hr_conflict(cols[ST][0], []) is None
-
-
 def test_a_tool_never_moves_human_review_to_ready():
     """tangentswarm #210: Human Review -> Ready is Michal's approval; board.move_card refuses it."""
     g = {'move': lambda i, c: pytest.fail('moved'), 'OPT': {RD: 'z'}}
@@ -246,84 +199,10 @@ def test_a_tool_never_moves_human_review_to_ready():
         board.move_card(g, 'I5', RD, n=5, frm=HR)
 
 
-@pytest.mark.real_merge_read
-def test_a_move_reads_only_the_merge_state_before_it_and_confirms_after(tmp_path):
-    """tangentswarm #157 (platform #591): one read of the PR's mergeability before the move
-    (merge_hold); everything else is confirmed after the move."""
-    g = G(tmp_path, after={5: H5})
-    cols = staging((5, H5))
-    assert P.Promoter(g=g).fast_path(cols, reread=lambda: cols) == [5]
-    assert g.order == ['gql', ('move', 'I5', HR), 'gql']  # the merge read; the move; the one confirm read
-
-
-def test_the_move_only_confirms_the_gated_head(tmp_path):
-    """No draft, stacked, comment, served or merge check: those ran before Staging. A head
-    with no gate pass stays."""
-    g = G(tmp_path, after={8: H8})
-    cols = staging((5, '9' * 40), (8, H8))  # #5 has a new, ungated head
-    p = P.Promoter(g=g)
-    assert p.fast_path(cols, reread=lambda: cols) == [8]
-    assert p.left == [(5, '9' * 40, 'head 99999999 has no gate pass')]
-    assert not hasattr(p, 'cheap_check') and not hasattr(P, 'merge_problem')
-
-
-def test_confirm_sends_back_a_pr_whose_head_moved_or_that_became_a_draft(tmp_path):
-    g = G(tmp_path, after={5: '9' * 40})
-    cols = staging((5, H5))
-    assert P.Promoter(g=g).fast_path(cols, reread=lambda: cols) == [5]
-    assert g.moves == [('I5', HR), ('I5', ST)]
-    assert 'confirm: head is 99999999, not 55555555' in moves.LOG.read_text()
-    g = G(tmp_path, after={5: H5})
-    g['gql'] = lambda q, **v: {'repository': {'p5': dict(number=5, state='OPEN', isDraft=True, headRefOid=H5)}}
-    P.Promoter(g=g).fast_path(cols, reread=lambda: cols)
-    assert g.moves == [('I5', HR), ('I5', ST)]
-
-
-def test_confirm_leaves_a_merged_pr_and_survives_a_failed_read(tmp_path):
-    g = G(tmp_path)
-    g['gql'] = lambda q, **v: {'repository': {'p5': dict(number=5, state='MERGED', headRefOid='x')}}
-    cols = staging((5, H5))
-    assert P.Promoter(g=g).fast_path(cols, reread=lambda: cols) == [5] and g.moves == [('I5', HR)]
-
-    def boom(q, **v):
-        raise RuntimeError('502')
-    g = G(tmp_path)
-    g['gql'] = boom
-    assert P.Promoter(g=g).fast_path(cols, reread=lambda: cols) == [5] and g.moves == [('I5', HR)]
-
-
-def test_a_merge_event_to_the_move_is_logged_end_to_end(tmp_path, monkeypatch):
-    """The webhook patches the cache and starts the merge clock; the daemon's next check moves
-    from the cache (one board read in all: the first one) and logs event -> move."""
-    from tangentswarm import webhook as W
-    gql_nodes = [node(1, HR, 'a' * 40), node(5, ST, H5)]
-    reads = []
-    g = G(tmp_path, after={5: H5})
-    confirm = g['gql']
-    g['gql'] = lambda q, **v: (reads.append(q) or boardfake.answer(gql_nodes)) if 'projectV2' in q else confirm(q, **v)
-    B.snapshot(g['gql'])
-    ex = W.Executor(g={'gql': lambda q, **v: {}}, dry=True)  # never the real hr-gate
-    W.handle('pull_request', pr_event('closed', 1, merged=True, base={'ref': 'main'}, head={'sha': 'a' * 40},
-                                      merged_at='2026-11-17T15:26:08Z'), 'd1', ex, received=100.0)
-    assert moves._pending(moves.MERGES)['1']['received'] == 100.0
-    p = P.Promoter(g=g, dry_run=False)
-    monkeypatch.setattr(p, 'side_work', lambda cols: (None, False, []))
-    monkeypatch.setattr(p, 'drain', lambda: [])
-    monkeypatch.setattr(P.gatelock, 'gate_lock', lambda name: P._null())
-    monkeypatch.setattr(P.time, 'time', lambda: 101.5)
-    monkeypatch.setattr(moves.time, 'time', lambda: 101.5)
-    assert p.once() == 'promoted'
-    assert g.moves == [('I5', HR)] and len(reads) == 1
-    line = moves.CLOCK_LOG.read_text().strip().split('\t')
-    assert line[2:5] == ['merge #1', f'moved #5 Staging -> {HR}', 'event->move 1.5s']
-    assert line[5].startswith('merge->move ')
-    assert moves._pending(moves.MERGES) == {}
-
-
 def test_a_merge_that_frees_no_move_still_gets_its_clock_line(tmp_path):
     moves.note_merge(1, received=10.0)
     p = P.Promoter(g=G(tmp_path))
-    p.fill({HR: [], ST: []})
+    p.clock_line()  # tangentswarm #381: the place moves the cards; the daemon still logs the merge
     assert '\tmerge #1\tno move\t' in moves.CLOCK_LOG.read_text()
 
 
@@ -396,43 +275,6 @@ def test_the_priority_site_of_a_pull_comes_from_its_milestone_in_the_cache(monke
 
 
 # -- Codex on PR #117 ------------------------------------------------------------------------------
-
-@pytest.mark.parametrize('found', [dict(headRefOid='9' * 40, isDraft=False), dict(headRefOid=H5, isDraft=True)])
-def test_a_pr_that_confirm_sends_back_is_not_picked_again_and_the_next_one_moves(tmp_path, monkeypatch, found):
-    """Codex on PR #117 (P2): confirm() writes what GitHub said into the cache. The next pass
-    refuses #5 (a new head has no gate pass; a draft is refused) and moves #8 instead. Covers
-    a moved head and a same-head draft."""
-    nodes = [node(1, HR, 'a' * 40), node(5, ST, H5), node(8, ST, H8)]
-    g = G(tmp_path)
-    reads = []
-
-    def gql(q, **v):
-        if 'projectV2' in q:
-            reads.append(q)
-            return boardfake.answer(nodes)
-        g.order.append('gql')
-        return {'repository': {'p5': dict(number=5, state='OPEN', **found),
-                               'p8': dict(number=8, state='OPEN', isDraft=False, headRefOid=H8)}}
-    g['gql'] = gql
-    g['OPT'] = {HR: 'x', ST: 'y'}
-    p = P.Promoter(g=g)
-    one = lambda: {k: v[:1] if k == ST else v for k, v in P.read_columns(gql).items()}  # noqa: E731
-    assert p.fast_path(one(), reread=lambda: dict(one(), **{ST: []})) == [5]  # no cap: stop the pass by hand
-    assert g.moves == [('I5', HR), ('I5', ST)]
-    assert p.fast_path(P.read_columns(gql), reread=lambda: P.read_columns(gql)) == [8]
-    assert g.moves[2:] == [('I8', HR)]
-    assert p.left and p.left[0][0] == 5 and len(reads) == 1  # no board read: the cache
-    if found['isDraft']:  # ready again: the event clears it and #5 may move
-        B.apply_event('pull_request', pr_event('ready_for_review', 5))
-        assert [q['number'] for q in P.read_columns(gql)[ST] if not q['draft']] == [5]
-
-
-def test_a_draft_in_the_cache_is_never_moved(tmp_path):
-    g = G(tmp_path)
-    cols = {HR: [], ST: [dict(number=5, head=H5, item='I5', draft=True)]}
-    p = P.Promoter(g=g)
-    assert p.fast_path(cols, reread=lambda: cols) == [] and p.left == [(5, H5, 'is a draft')]
-
 
 @pytest.mark.parametrize('changes,reads', [
     ({'body': {'from': 'old'}}, 2),           # "Fixes #N" may have changed: read the board

@@ -42,16 +42,6 @@ def test_the_map_keeps_the_newest_entries_only(tmp_path):
                                                                   'p:' + ':'.join(sorted(('3' * 40, A)))]
 
 
-def test_flow_uses_the_map_for_its_merge_tree_checks(monkeypatch):
-    seen = []
-    f = flow.Flow(dry_run=True, out=lambda line: None,
-                  g={'merge_tree_clean': lambda d, a, b: seen.append((a, b)) or True})
-
-    class S:
-        dir = '/x'
-    assert f.clean(S, A, B) and f.clean(S, B, A) and seen == [(A, B)]
-
-
 def test_conflict_files_lists_the_paths_and_the_map_keeps_them(tmp_path):
     import subprocess
     from types import SimpleNamespace

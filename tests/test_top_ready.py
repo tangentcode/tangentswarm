@@ -2,7 +2,6 @@
 PR, updates it onto main after every merge and runs its tests again, fixes it in place (never
 In Progress), and tells Michal at once when the flow stalls. No network: GitHub, the workflow
 runs, the workers and the webhooks are fakes; the git repos are local."""
-import subprocess
 
 import pytest
 
@@ -10,10 +9,9 @@ from tangentswarm import ghretry
 from tangentswarm import advance as A, board, flow, stall, webhook as W
 
 from test_advance import CascadeGate, pr
-from test_premerge import card, make, remote, run
+from test_premerge import card, run
 from test_webhook import Fake, codex_pr
 
-pytestmark = pytest.mark.usefixtures('staging_floor')  # tangentswarm #321: Staging target 2, conftest.py
 
 RD, ST, HR, IP = board.READY, board.STAGING, board.HUMAN_REVIEW, board.IN_PROGRESS
 GREEN = [{'name': 'rs.yml', 'status': 'completed', 'conclusion': 'success'}]
@@ -35,97 +33,6 @@ def ci(monkeypatch):
         return f
     state['install'] = install
     return state
-
-
-def test_the_top_pr_moves_up_only_when_its_tests_pass_on_its_update_onto_main(world, ci):
-    w, s, h, origin = world
-    f, sent = make(world)
-    ci['install'](f)
-    p9 = card(9, RD, h['z'])
-    cols = {HR: [card(1, HR, h['hr1'])], RD: [p9]}
-    tip = f.premerge(cols, s)[9]
-    assert ci['dispatched'] == ['b9-premerge'] and tip == remote(s, origin, 'b9-premerge')
-    assert p9['own_labels'] == ['pre-merging']  # something is happening to it (Michal 2:18 PM ET)
-    assert 'its tests run on b9-premerge' in f.blocked[9]
-    # the next pass: the tests still run; no second dispatch, no pull
-    f2, _ = make(world)
-    ci['install'](f2)
-    assert f2.pull_batch({}, cols, s, room=2) == []
-    assert ci['dispatched'] == ['b9-premerge']
-    assert any(n.startswith('#9 is next in the pick order: it is being updated onto main') for n in f2.notes)
-    # green: merge-ready, and it moves up
-    ci['runs'][tip] = GREEN
-    f3, _ = make(world)
-    ci['install'](f3)
-    assert [p['number'] for p in f3.pull_batch({}, cols, s, room=2)] == [9]
-    assert flow.load_premerge()['9']['tested'] == tip and (9, 'add', ['merge-ready']) in flow.LABELS_WRITTEN
-    # a green tip is never read again
-    f4, _ = make(world)
-    f4.g['tip_runs'] = lambda t: pytest.fail('a tested tip is not read again')
-    assert f4.tip_tests(p9, tip) is None
-
-
-def test_a_merge_into_main_updates_the_top_pr_onto_the_new_main_and_tests_it_again(world, ci):
-    """Michal 2026-11-18 2:16 PM ET: "rebased onto main ... preemptively as we merge things".
-    The #547 branch was two days old and never tested with #543: after a merge, the kept tip
-    is not enough; the top PR's preview branch is rebuilt on the new main and its tests run again."""
-    w, s, h, origin = world
-    f, _ = make(world)
-    ci['install'](f)
-    ci['default'] = GREEN
-    p9 = card(9, RD, h['z'])
-    v1 = f.premerge({RD: [p9]}, s)[9]
-    f.premerge({RD: [p9]}, s)  # read green
-    assert flow.load_premerge()['9']['tested'] == v1
-    # #543 merges into main
-    run(w, 'checkout', '-q', 'main')
-    (w / 'm.txt').write_text('543\n')
-    run(w, 'add', '.')
-    run(w, 'commit', '-qm', 'merge #543')
-    s.main = run(w, 'rev-parse', 'HEAD')
-    ci['default'] = RUNNING
-    f2, _ = make(world)
-    ci['install'](f2)
-    v2 = f2.premerge({RD: [p9]}, s)[9]
-    assert v2 != v1 and remote(s, origin, 'b9-premerge') == v2  # tangentswarm #172: the same branch
-    assert subprocess.run(['git', '--git-dir', s.dir, 'merge-base', '--is-ancestor', s.main, v2]).returncode == 0
-    assert ci['dispatched'] == ['b9-premerge', 'b9-premerge'] and p9['own_labels'] == ['pre-merging']
-
-
-def test_failing_tests_after_the_update_are_fixed_in_place(world, ci):
-    w, s, h, origin = world
-    f, sent = make(world)
-    ci['install'](f)
-    ci['default'] = RED
-    p9 = card(9, RD, h['z'])
-    f.premerge({RD: [p9]}, s)
-    f2, sent2 = make(world)
-    ci['install'](f2)
-    f2.premerge({RD: [p9]}, s)
-    assert flow.fixing(9) and flow.load_fixes()['9']['kind'] == 'tests'
-    assert len(sent2) == 1 and sent2[0][2] is True and 'stays in Ready' in sent2[0][1]
-    assert '"rs.yml" failure' in sent2[0][1] and p9['own_labels'] == ['pre-merging']
-    f2.premerge({RD: [p9]}, s)
-    assert len(sent2) == 1  # once per failed tip
-
-
-def test_a_green_subset_of_the_workflows_is_not_a_pass(world, ci, monkeypatch):
-    """Codex on PR #147: rs.yml green while mna.yml has not reported yet is not tested."""
-    monkeypatch.setattr(flow, 'PREMERGE_TESTS', ('rs.yml', 'mna.yml'))
-    w, s, h, origin = world
-    f, _ = make(world)
-    ci['install'](f)
-    ci['default'] = GREEN + [{'name': 'other.yml', 'status': 'completed', 'conclusion': 'success'}]
-    p9 = card(9, RD, h['z'])
-    tip = f.premerge({RD: [p9]}, s)[9]
-    f2, _ = make(world)
-    ci['install'](f2)
-    assert 'mna.yml not reported yet' in f2.tip_tests(p9, tip)
-    assert 'tested' not in flow.load_premerge()['9']
-    ci['default'] = GREEN + [{'name': 'mna.yml', 'status': 'completed', 'conclusion': 'success'}]
-    f3, _ = make(world)
-    ci['install'](f3)
-    assert f3.tip_tests(p9, tip) is None and flow.load_premerge()['9']['tested'] == tip
 
 
 def _fake_runs(monkeypatch, pages):
@@ -218,28 +125,6 @@ def test_tip_runs_reads_the_premerge_workflows_by_default(monkeypatch):
     assert seen == [_wf('rs.yml'), _wf('mna.yml'), _sha(tip)]
 
 
-def test_tests_that_do_not_start_are_tried_again_and_block_the_pull(world, ci):
-    w, s, h, origin = world
-    f, _ = make(world)
-    f.g['dispatch_tests'] = lambda ref: ['rs.yml: HTTP 403']
-    p9 = card(9, RD, h['z'])
-    assert f.pull_batch({}, {RD: [p9]}, s, room=1) == []
-    assert 'its tests did not start: rs.yml: HTTP 403' in f.blocked[9]
-    assert 'dispatched' not in flow.load_premerge()['9']
-
-
-def test_no_tip_tests_when_none_are_set(world):
-    w, s, h, origin = world
-    f, _ = make(world)
-    f.g['dispatch_tests'] = lambda ref: pytest.fail('no tests are set')
-    p9 = card(9, RD, h['z'])
-    assert [p['number'] for p in f.pull_batch({}, {RD: [p9]}, s, room=1)] == [9]
-
-
-def test_only_the_top_ready_pr_is_pre_merged_whatever_the_env_says():
-    assert flow.PREMERGE_AHEAD == 1
-
-
 # -- 3. fixed in place: a new head keeps the card in Ready -------------------------------------------
 
 def test_a_push_to_a_ready_pr_fixed_in_place_stays_in_ready_and_asks_codex():
@@ -277,42 +162,6 @@ def stalled(monkeypatch, cols, blocked=None, dry=False):
     c = A.Cascade(g=CascadeGate(), dry_run=dry, out=out.append, sleep=lambda s: None)
     c.f.blocked.update(blocked or {})
     return c, out
-
-
-def test_a_blocked_top_pr_sends_one_plain_english_notice_naming_it(monkeypatch, tmp_path):
-    posts = []
-    stall.STALL_URL_FILE.write_text('https://example.invalid/stall\n')
-    monkeypatch.setattr(W, 'post_wake', lambda payload, **k: posts.append((payload, k)) or True)
-    cols = {HR: [pr(1, HR)], RD: [pr(580, RD), pr(581, RD)]}
-    c, out = stalled(monkeypatch, cols, {580: 'it conflicts with main in web/x.ts'})
-    text = c.stall(cols)
-    assert text == ("The flow into Staging is stalled: Staging has 0 of 2. #580 (the top Ready PR) "
-                    "blocks it: it conflicts with main in web/x.ts.")
-    assert posts[0][0]['kind'] == 'stall' and posts[0][0]['pr'] == 580 and posts[0][0]['text'] == text
-    assert posts[0][1]['url_file'] == stall.STALL_URL_FILE and posts[0][1]['background'] is False
-    assert out[-1].startswith('STALL_NOTICE: ') and out[-1].endswith('(sent to the stall webhook)')
-    c.stall(cols)  # the same stall: no second notice
-    assert len(posts) == 1 and out[-1].endswith('(notice already sent)')
-    c.stall({ST: [pr(2, ST), pr(3, ST)], RD: []})  # Staging full again
-    c.stall(cols)  # a new stall: told again
-    assert len(posts) == 2
-
-
-def test_an_empty_ready_is_no_stall(monkeypatch):
-    """tangentswarm #210: with nothing in Ready to pull, an empty Staging or Human Review is
-    no stall of the flow (the work is elsewhere: In Progress, Auto Review, or done)."""
-    monkeypatch.setattr(stall, 'notify', lambda *a, **k: pytest.fail('no stall'))
-    c, out = stalled(monkeypatch, {HR: [], RD: []})
-    assert c.stall({HR: [], RD: []}) is None
-
-
-def test_no_notice_while_staging_is_full_or_a_pull_fills_it(monkeypatch):
-    monkeypatch.setattr(stall, 'notify', lambda *a, **k: pytest.fail('no stall'))
-    c, out = stalled(monkeypatch, {})
-    assert c.stall({ST: [pr(1, ST), pr(2, ST)], RD: [pr(3, RD)]}) is None
-    flow.save_pulls([dict(pr=3, head='3' * 40, branch='b3', item='I3', work='w' * 40, started=0),
-                     dict(pr=4, head='4' * 40, branch='b4', item='I4', work='w' * 40, started=0)])
-    assert c.stall({HR: [pr(1, HR)], RD: [pr(3, RD), pr(5, RD)]}) is None
 
 
 def test_with_no_stall_webhook_swarmbot_is_woken_never_only_a_log_line(monkeypatch):
@@ -355,162 +204,6 @@ def test_the_stall_key_ignores_changing_details():
     assert stall.key(9, 'a' * 40, 'it conflicts with main in x') != stall.key(9, 'b' * 40, 'it conflicts with main in x')
 
 
-def test_the_cascade_names_the_blocked_top_pr_in_its_stall_notice(monkeypatch, tmp_path):
-    """The whole pass: #580 conflicts with main, so the fill waits and the notice names it."""
-    from test_advance import cascade
-    sent = []
-    monkeypatch.setattr(stall, 'notify', lambda text, k, pr=None: sent.append(text) or 'ok')
-    c = {HR: [pr(1, HR)], RD: [pr(580, RD), pr(581, RD)]}
-    out, pulled = cascade(monkeypatch, tmp_path, c, CascadeGate(), main_dirty={580})  # sets up the fakes
-    assert pulled == []
-    out = []
-    cas = A.Cascade(g=CascadeGate(), dry_run=True, out=out.append, sleep=lambda s: None)
-    cas.pulled = []
-    cas.stall(cas.fill())
-    assert any(l == ('STALL_NOTICE (would send): The flow into Staging is stalled: Staging has 0 of 2. '
-                     '#580 (the top Ready PR) blocks it: it conflicts with main in f580.ts.') for l in out)
-
-
 # -- Codex on PR #147: every pull path waits for Codex on a fix head ---------------------------------
 
-def fix_record(n, head):
-    with flow.fix_update() as recs:
-        recs[str(n)] = dict(head=head, kind='conflict', relayed=head)
-
-
-def clean_review(head):
-    return {'nodes': [{'author': {'login': A.CODEX}, 'commit': {'oid': head}, 'comments': {'totalCount': 0}}]}
-
-
-def test_the_step_pull_waits_for_codex_on_a_fix_head(monkeypatch):
-    from test_flow import card as fcard, make_flow, premerged
-    prs = {1: fcard(1, HR), 7: fcard(7, RD, rank=0), 9: fcard(9, RD)}
-    fix_record(7, 'old' * 13 + 'o')
-    f, g = make_flow(prs)
-    reviews = {'nodes': []}
-    g['fetch'] = lambda n, refresh=False: {'number': n, 'headRefOid': prs[7]['head'], 'reviews': reviews}
-    premerged(monkeypatch, f, {7: 'v7', 9: 'v9'})
-    started = []
-    monkeypatch.setattr(f, 'start_pull', lambda p, s, tip=None, pre_merged=False, fm=None: started.append(p['number']))
-    f.step()
-    assert started == [] and any('#7 (the top Ready PR) its fixed head' in n and 'waits for Codex' in n for n in f.notes)
-    reviews.update(clean_review(prs[7]['head']))
-    f.step()
-    assert started == [7]
-
-
-def test_the_batch_pull_waits_for_codex_on_a_fix_head(world, monkeypatch):
-    w, s, h, origin = world
-    fix_record(9, 'old')
-    f, _ = make(world)
-    reviews = {'nodes': []}
-    f.g['fetch'] = lambda n, refresh=False: {'number': n, 'headRefOid': h['z'], 'reviews': reviews}
-    p9 = card(9, RD, h['z'])
-    assert f.pull_batch({}, {RD: [p9]}, s, room=1) == []
-    assert 'waits for Codex' in f.blocked[9] and remote(s, origin, 'b9-premerge') is None  # not even pre-merged
-    reviews.update(clean_review(h['z']))
-    f2, _ = make(world)
-    f2.g['fetch'] = f.g['fetch']
-    assert [p['number'] for p in f2.pull_batch({}, {RD: [p9]}, s, room=1)] == [9]
-    assert flow.load_fixes()['9']['head'] == h['z']
-
-
-def test_green_tests_on_an_unreviewed_head_keep_the_fix_record(world, ci):
-    """Neighbor case: the tests pass on the -vN of a new head that Codex has not passed yet:
-    the fix record (and so the Codex gate) stays."""
-    w, s, h, origin = world
-    fix_record(9, 'old')
-    f, _ = make(world)
-    ci['install'](f)
-    ci['default'] = GREEN
-    p9 = card(9, RD, h['z'])
-    tip = f.premerge({RD: [p9]}, s)[9]
-    f2, _ = make(world)
-    ci['install'](f2)
-    assert f2.tip_tests(p9, tip) is None and flow.fixing(9)
-
-
 # -- tangentswarm #260: the stall notice reads the tip tests again right before it is sent ----------
-
-TIP = 't' * 40
-
-
-def tip_waiting(monkeypatch, runs, since, now=10_000):
-    """Top Ready PR 580 waits for its tests on b580-v1 (the reason tip_tests gave earlier in
-    the pass); the tip runs are now `runs`, and the tests started at `since`."""
-    monkeypatch.setattr(flow, 'PREMERGE_TESTS', ('rs.yml',))
-    posts = []
-    stall.STALL_URL_FILE.write_text('https://example.invalid/stall\n')
-    monkeypatch.setattr(W, 'post_wake', lambda payload, **k: posts.append(payload) or True)
-    rec = dict(head='5' * 40, vbranch='b580-v1', tip=TIP, dispatched=TIP)
-    if since is not None:
-        rec['dispatched_at'] = since
-    flow.set_premerge(580, rec)
-    cols = {HR: [pr(1, HR)], RD: [pr(580, RD), pr(581, RD)]}
-    c, out = stalled(monkeypatch, cols, {580: f'{flow.TIP_RUNNING} b580-v1 (CI is still running: "rs.yml")'})
-    c.f.tip_wait[580] = ('b580-v1', TIP)
-    c.f.g['tip_runs'] = lambda tip: runs if tip == TIP else pytest.fail(f'read of {tip}')
-    c.f.now = lambda: now
-    return c, cols, posts, out
-
-
-def test_tests_that_pass_by_the_time_of_the_notice_are_no_stall(monkeypatch):
-    """Class 1 (recheck right before the action): the pass read the tip tests as running; they
-    are green when the notice would go out. The fresh read wins: no notice."""
-    c, cols, posts, out = tip_waiting(monkeypatch, GREEN, since=9_000)
-    assert c.stall(cols) is None and posts == []
-    assert out[-1] == 'STALL_CHECK: #580: its tests on b580-v1 tttttttt pass now: no stall; the next pass moves it up'
-
-
-def test_tests_that_just_started_are_a_wait_not_a_stall(monkeypatch):
-    """Platform #813, 2026-12-07 12:33 PM ET: the tests on the -vN tip started 8 s before the
-    notice. Tests that run for less than TIP_CI_GRACE are a wait: no notice."""
-    c, cols, posts, out = tip_waiting(monkeypatch, RUNNING, since=10_000 - 8)
-    assert c.stall(cols) is None and posts == []
-    assert out[-1].startswith('STALL_CHECK: #580: its tests on b580-v1 tttttttt started 0 min ago and still run')
-
-
-def test_tests_that_run_past_the_grace_are_a_stall_that_names_the_tip(monkeypatch):
-    c, cols, posts, out = tip_waiting(monkeypatch, RUNNING, since=10_000 - A.TIP_CI_GRACE - 60)
-    text = c.stall(cols)
-    mins = (A.TIP_CI_GRACE + 60) // 60
-    assert text.endswith(f'#580 (the top Ready PR) blocks it: it is being updated onto main; its tests on '
-                         f'b580-v1 tttttttt (its update onto main, not the PR head) still run for {mins} min '
-                         '(CI is still running: "rs.yml").')
-    assert [p['text'] for p in posts] == [text]
-
-
-def test_a_record_with_no_start_time_is_told_from_the_fresh_read(monkeypatch):
-    """A record from before #260 has no dispatched_at: the notice goes out, from the fresh read."""
-    c, cols, posts, out = tip_waiting(monkeypatch, RUNNING, since=None)
-    assert 'not the PR head) still run (CI is still running: "rs.yml")' in c.stall(cols) and len(posts) == 1
-
-
-def test_tests_that_failed_by_the_time_of_the_notice_say_so(monkeypatch):
-    c, cols, posts, out = tip_waiting(monkeypatch, RED, since=9_000)
-    assert c.stall(cols).endswith('blocks it: its tests fail after the update onto main (b580-v1 tttttttt): '
-                                  '"rs.yml" failure on this head.')
-
-
-def test_a_newer_pre_merge_is_not_this_wait(monkeypatch):
-    """Class 1: another writer gave the PR a new tip after the pass read it: the fresh read of
-    the old tip does not decide; the reason of the pass stands."""
-    c, cols, posts, out = tip_waiting(monkeypatch, GREEN, since=9_000)
-    flow.set_premerge(580, dict(head='5' * 40, vbranch='b580-v2', tip='u' * 40))
-    assert 'its tests run on b580-v1' in c.stall(cols) and len(posts) == 1
-
-
-def test_the_tip_test_start_is_recorded_and_the_wait_is_known(world, ci):
-    """tip_tests records when the tests start (dispatched_at) and marks the PR as waiting for
-    them (tip_wait); a green tip ends the wait."""
-    w, s, h, origin = world
-    f, _ = make(world)
-    ci['install'](f)
-    p9 = card(9, RD, h['z'])
-    tip = f.premerge({HR: [card(1, HR, h['hr1'])], RD: [p9]}, s)[9]
-    assert flow.load_premerge()['9']['dispatched_at'] == 10_000 and f.tip_wait[9] == ('b9-premerge', tip)
-    assert f.tip_ci_now(9) == dict(vn='b9-premerge', tip=tip, since=10_000, why='CI is still running: "rs.yml"')
-    ci['runs'][tip] = GREEN
-    assert f.tip_ci_now(9)['why'] is None
-    f._tested = {}
-    assert f.tip_tests(p9, tip) is None and 9 not in f.tip_wait

@@ -4,7 +4,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tangentswarm import board, flow, slots, slowtrack
+from tangentswarm import board, slots, slowtrack
 from tangentswarm import labels as L
 from tangentswarm import p6merge as M
 
@@ -149,7 +149,7 @@ def test_a_slow_track_pr_in_flight_keeps_its_place():
     slow = dict(number=12, labels=['slow-track'], closes=[{'number': 5, 'labels': ['slow-track']}])
     other = dict(number=20)
     assert board.pick_key(slow) == board.pick_key(dict(number=12))
-    assert [p['number'] for p in flow.ready_order([other, slow], None, None)] == [12, 20]
+    assert [p['number'] for p in sorted([other, slow], key=board.pick_key)] == [12, 20]
 
 
 def test_the_label_is_copied_from_the_issue_to_its_pr():

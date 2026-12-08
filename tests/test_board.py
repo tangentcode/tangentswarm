@@ -112,10 +112,9 @@ def test_one_pick_key_for_every_picker():
              dict(number=530, milestone='someday'), dict(number=520), dict(number=560, labels=['fast-track']),
              dict(number=550, closes=[488])]
     assert [i['number'] for i in sorted(items, key=lambda i: board.pick_key(i, active=488))] == [550, 560, 543, 540, 530, 520]
-    from tangentswarm import advance, flow, promoted, slots
+    from tangentswarm import advance, promoted, slots
     assert slots.launch_key(items[0]) == board.pick_key(items[0])
     assert [p['number'] for p in advance.minbot_order(items, 488)] == [550, 560, 543, 540, 530, 520]
-    assert [p['number'] for p in flow.ready_order(items, {}, 488)] == [550, 560, 543, 540, 530, 520]
     assert [p['number'] for p in promoted.staging_order(items, {}, [], 488)] == [550, 560, 543, 540, 530, 520]
 
 

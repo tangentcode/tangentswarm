@@ -184,7 +184,7 @@ def waits_for_place(p):
     waits in Auto Review for the Staging place (it is not stuck), else None."""
     from . import stagingplace
     from .advance import REPO
-    if not stagingplace.enabled() or p['repo'] != REPO:
+    if p['repo'] != REPO:
         return None
     return stagingplace.waiting_on(p['number'], p['head'])
 

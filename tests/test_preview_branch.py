@@ -9,7 +9,7 @@ import subprocess
 
 from tangentswarm import board, flow, previewcleanup as PC, webhook as W
 
-from test_premerge import card, make, remote, resolve_on, run
+from test_premerge import make, remote, run
 from test_webhook import REPO, Fake, pr
 
 RD, ST, HR, IP = board.READY, board.STAGING, board.HUMAN_REVIEW, board.IN_PROGRESS
@@ -30,123 +30,7 @@ def ancestor(s, a, b):
 
 # --- one fixed name, rebuilt in place --------------------------------------------
 
-def test_two_rebuilds_reuse_the_same_preview_branch(world):
-    """A rebuild (#1 leaves Human Review, so future main changes) force-pushes the SAME
-    b9-premerge from the current future main: no -v1, -v2, and the record tracks the new tip."""
-    w, s, h, origin = world
-    f, _ = make(world)
-    v1 = f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(9, RD, h['z'])]}, s)[9]
-    assert heads(s, origin, 'b9') == ['b9-premerge'] and remote(s, origin, 'b9-premerge') == v1
-    f2, _ = make(world)
-    v2 = f2.premerge({ST: [card(2, ST, h['st2'])], RD: [card(9, RD, h['z'])]}, s)[9]
-    assert v2 != v1 and heads(s, origin, 'b9') == ['b9-premerge'] and remote(s, origin, 'b9-premerge') == v2
-    assert not ancestor(s, v1, v2) and ancestor(s, h['st2'], v2)  # the current state, not the old tip
-    rec = flow.load_premerge()['9']
-    assert rec['vbranch'] == 'b9-premerge' and rec['tip'] == v2
-
-
-def test_a_rebuild_resets_a_worker_resolved_preview_branch(world):
-    """#7's worker resolved the conflict on b7-premerge. #1 then leaves the queue, so #7 is
-    rebuilt cleanly on main: the push is forced over the resolved tip, still one branch."""
-    w, s, h, origin = world
-    f, sent = make(world)
-    cols = {HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}
-    f.premerge(cols, s)
-    assert 'git switch -C b7-premerge origin/b7-premerge' in sent[0][1]
-    resolved = resolve_on(w, origin, 'b7-premerge', h['c'])
-    f.premerge(cols, s)
-    assert flow.load_premerge()['7']['tip'] == resolved
-    f2, _ = make(world)
-    tip = f2.premerge({RD: [card(7, RD, h['c'])]}, s)[7]
-    assert tip and tip != resolved and remote(s, origin, 'b7-premerge') == tip
-    assert heads(s, origin, 'b7-') == ['b7-premerge']
-
-
-def test_a_rebuild_relays_again_on_the_same_branch_name(world):
-    """The relay token names the build (its seed), not only the branch: a new conflict build
-    on the reused name reaches the worker again, the same build does not."""
-    w, s, h, origin = world
-    run(w, 'checkout', '-q', '-b', 'c2', h['main'])
-    (w / 'b.txt').write_text('C2\n')
-    run(w, 'add', '.')
-    run(w, 'commit', '-qm', 'c2')
-    c2 = run(w, 'rev-parse', 'HEAD')
-    f, sent = make(world)
-    f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}, s)
-    f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}, s)
-    assert len(sent) == 1
-    f2, sent2 = make(world)
-    f2.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, c2)]}, s)  # a new head: a new build
-    assert len(sent2) == 1 and 'b7-premerge' in sent2[0][1] and heads(s, origin, 'b7-') == ['b7-premerge']
-
-
-def test_a_rebuild_deletes_the_old_vn_its_record_named(world):
-    """A record from before #172 names b9-v3, built on #5, which left the queue. The rebuild moves #9 to b9-premerge and deletes
-    b9-v3. Other -vN are left for Human Review, the merge or the one-time cleanup."""
-    w, s, h, origin = world
-    push(w, origin, h['z'], 'b9-v3')
-    push(w, origin, h['z'], 'b9-v1')
-    flow.save_premerge({'9': dict(head=h['z'], base='old #5@5555', vbranch='b9-v3', tip=h['z'], status='ready')})
-    f, _ = make(world)
-    tip = f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(9, RD, h['z'])]}, s)[9]
-    assert heads(s, origin, 'b9-') == ['b9-premerge', 'b9-v1'] and remote(s, origin, 'b9-premerge') == tip
-    assert any('#9: deleted preview branch(es) b9-v3' in d for d in f.did)
-
-
 # --- never overwrite a branch that heads another open PR (Codex on PR #173) ------------
-
-def test_a_clean_build_never_overwrites_a_preview_name_that_heads_an_open_pr(world):
-    """b9-premerge is the head of another open PR. #9's clean build refuses: the branch keeps
-    its commit, no record is written, and #9 is not merge-ready."""
-    w, s, h, origin = world
-    push(w, origin, h['st2'], 'b9-premerge')
-    f, sent = make(world)
-    f.g['open_pr_heads'] = lambda: {'b9-premerge'}
-    got = f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(9, RD, h['z'])]}, s)
-    assert got[9] is None and remote(s, origin, 'b9-premerge') == h['st2']
-    assert '9' not in flow.load_premerge() and not sent
-    assert any('#9: not pre-merged: b9-premerge heads an open PR' in n for n in f.notes)
-    assert 'b9-premerge' in f.blocked[9]
-
-
-def test_a_conflict_build_never_overwrites_a_preview_name_that_heads_an_open_pr(world):
-    """#7 conflicts, so its build would reset b7-premerge to future main alone. The name
-    heads an open PR: nothing is pushed, no record, no relay to the worker."""
-    w, s, h, origin = world
-    push(w, origin, h['z'], 'b7-premerge')
-    f, sent = make(world)
-    f.g['open_pr_heads'] = lambda: {'b7-premerge'}
-    f.premerge({HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}, s)
-    assert remote(s, origin, 'b7-premerge') == h['z'] and '7' not in flow.load_premerge() and not sent
-
-
-def test_no_build_when_the_open_pr_list_cannot_be_read(world):
-    """No write blind: when the open PR heads cannot be read, the build is refused."""
-    w, s, h, origin = world
-    f, _ = make(world)
-
-    def boom():
-        raise RuntimeError('gh down')
-    f.g['open_pr_heads'] = boom
-    assert f.premerge({RD: [card(9, RD, h['z'])]}, s)[9] is None
-    assert remote(s, origin, 'b9-premerge') is None and '9' not in flow.load_premerge()
-    assert any('open PR heads cannot be read' in n for n in f.notes)
-
-
-def test_a_resolve_is_not_read_from_a_preview_name_that_now_heads_an_open_pr(world):
-    """#7's worker got b7-premerge; later that name heads another open PR. Its tip is that
-    PR's work, not a resolve: #7 is not merge-ready, and its worker is not told again."""
-    w, s, h, origin = world
-    f, sent = make(world)
-    cols = {HR: [card(1, HR, h['hr1'])], RD: [card(7, RD, h['c'])]}
-    f.premerge(cols, s)
-    resolve_on(w, origin, 'b7-premerge', h['c'])
-    f2, sent2 = make(world)
-    f2.g['open_pr_heads'] = lambda: {'b7-premerge'}
-    assert f2.premerge(cols, s)[7] is None and not sent2
-    assert flow.load_premerge()['7']['status'] == 'conflict'
-    assert any('b7-premerge heads an open PR' in n for n in f2.notes)
-
 
 def test_push_preview_raises_on_a_taken_or_protected_name(world):
     """The last guard: push_preview itself refuses an open PR head and a protected name."""
@@ -164,43 +48,6 @@ def test_push_preview_raises_on_a_taken_or_protected_name(world):
 
 
 # --- Human Review keeps one preview, deletes the others ---------------------------
-
-def test_a_pr_moving_into_human_review_deletes_its_other_preview_branches(world):
-    """#1 enters Human Review; its record names b1-v2 (the tip that went into work). Every
-    other preview branch of b1 is deleted, except one that heads an open PR. Once per PR."""
-    w, s, h, origin = world
-    for b in ('b1-v1', 'b1-v2', 'b1-v5', 'b1-premerge', 'b1-v2-old', 'b1'):
-        push(w, origin, h['hr1'], b)
-    flow.save_premerge({'1': dict(head=h['hr1'], base='k', vbranch='b1-v2', tip=h['hr1'], status='ready')})
-    f, _ = make(world)
-    f.g['open_pr_heads'] = lambda: {'b1', 'b1-v5'}
-    f.premerge({HR: [card(1, HR, h['hr1'])]}, s)
-    assert heads(s, origin, 'b1') == ['b1', 'b1-v2', 'b1-v2-old', 'b1-v5']
-    assert any('#1: deleted preview branch(es) b1-premerge, b1-v1' in d for d in f.did)
-    assert any('kept b1-v5: it heads an open PR' in n for n in f.notes)
-    assert flow.load_pruned() == {'1': 'b1-v2'}
-    push(w, origin, h['hr1'], 'b1-v9')  # not looked at again: one prune per PR
-    f2, _ = make(world)
-    f2.premerge({HR: [card(1, HR, h['hr1'])]}, s)
-    assert 'b1-v9' in heads(s, origin, 'b1') and not any('deleted' in d for d in f2.did)
-
-
-def test_human_review_prune_is_a_no_op_in_a_dry_run_and_when_the_pr_list_fails(world):
-    w, s, h, origin = world
-    push(w, origin, h['hr1'], 'b1-v1')
-    f, _ = make(world, dry=True)
-    f.premerge({HR: [card(1, HR, h['hr1'])]}, s)
-    assert heads(s, origin, 'b1-') == ['b1-v1'] and any('would delete preview branch(es) b1-v1' in d for d in f.did)
-    assert flow.load_pruned() == {}
-    f2, _ = make(world)
-
-    def boom():
-        raise RuntimeError('gh down')
-    f2.g['open_pr_heads'] = boom
-    f2.premerge({HR: [card(1, HR, h['hr1'])]}, s)
-    assert heads(s, origin, 'b1-') == ['b1-v1'] and flow.load_pruned() == {}  # the next pass tries again
-    assert any('preview branches not deleted: RuntimeError: gh down' in n for n in f2.notes)
-
 
 def test_preview_names_and_the_delete_filter():
     assert flow.preview_branch('ptw-quiz') == 'ptw-quiz-premerge'

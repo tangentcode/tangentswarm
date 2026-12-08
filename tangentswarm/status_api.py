@@ -378,7 +378,6 @@ def transitions(b):
     Review) by the human-review label only: the label to Human Review (no cap), else Ready.
     Only a human moves Human Review -> Ready (the approval); the owner bot merges from Ready
     or sends the PR back. Human Review has no limit."""
-    from . import flow
     work = (board.AUTO_REVIEW, board.READY) + ((board.STAGING,) if b.staging else ())
     label = f"the PR or an issue it closes has the {board.HUMAN_REVIEW_LABEL} label"
     ts = [
@@ -412,9 +411,7 @@ def transitions(b):
            'Codex findings on the head, red CI, a merge conflict or a human comment: relayed to the worker'),
     ]
     gate = 'not a draft, mergeable, Codex clean on the exact head, CI green, no open question'
-    from . import stagingplace
-    place = b.staging and stagingplace.enabled()  # read per call, as the daemons do (#211, #334)
-    if place:
+    if b.staging:  # the Staging place: one PR at a time (tangentswarm #211, #381)
         by = 'swarm-advance (Staging place)'
         ts += [
             _t('MinBot pass', [board.AUTO_REVIEW], board.AUTO_REVIEW, 'swarm-advance --minbot',
@@ -430,17 +427,6 @@ def transitions(b):
             _t('to Ready', [board.STAGING], board.READY, by,
                f'the PR passed tests, deploy, served and gate on its head: no {board.HUMAN_REVIEW_LABEL} '
                'label; the board owner bot is woken'),
-        ]
-    elif b.staging:
-        ts += [
-            _t('MinBot pass', [board.AUTO_REVIEW], board.READY, 'swarm-advance --minbot', gate),
-            _t('pull', [board.READY], board.STAGING, 'swarm-flow',
-               f'Staging holds fewer than {flow.STAGING_MIN}: the top Ready PR that is not on staging yet and '
-               f'stacks cleanly is merged into work and gated (never more than {flow.STAGING_MAX})'),
-            _t('to Human Review', [board.STAGING], board.HUMAN_REVIEW, 'swarm-promoted',
-               f'a gated Staging PR: {label} (no cap)'),
-            _t('to Ready', [board.STAGING], board.READY, 'swarm-promoted',
-               f'a gated Staging PR: no {board.HUMAN_REVIEW_LABEL} label; the board owner bot is woken'),
         ]
     else:  # no staging site: the Staging step is skipped
         ts += [
@@ -462,10 +448,8 @@ def transitions(b):
         _t('closed', ['(any)'], board.CANCELED, 'swarm-webhook', 'the PR is closed without a merge'),
     ]
     limits = {}
-    if place:  # one PR at a time, no floor (tangentswarm #211)
+    if b.staging:  # one PR at a time, no floor (tangentswarm #211)
         limits[board.STAGING] = {'target': 1, 'min': 0, 'max': 1}
-    elif b.staging:
-        limits[board.STAGING] = {'target': flow.STAGING_TARGET, 'min': flow.STAGING_MIN, 'max': flow.STAGING_MAX}
     return {'board': b.number, 'transitions': ts, 'limits': limits}
 
 

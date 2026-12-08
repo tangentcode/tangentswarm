@@ -264,8 +264,8 @@ def test_ready_label_adds_no_pre_merge_label_after_a_stuck_test_fix(monkeypatch,
 
 def test_no_premerge_relay_while_the_head_conflicts_with_main(monkeypatch):
     """tangentswarm #153 item 2 (platform #567, #643): the head itself conflicts with main, so
-    only the fix in place goes out. The pre-merge relay waits until the head merges with main
-    (clear_main_conflict), then it is sent."""
+    only the fix in place goes out. (tangentswarm #381: the main check that cleared the record,
+    clear_main_conflict, is gone with the old fill.)"""
     sent = []
     monkeypatch.setattr(slots, 'revive', lambda n, text, out=print, **k: sent.append(text) or out('ok') or 0)
     f = flow.Flow(out=lambda line: None, g={}, now=lambda: 1000)
@@ -275,10 +275,7 @@ def test_no_premerge_relay_while_the_head_conflicts_with_main(monkeypatch):
     rec = dict(head=p['head'], vbranch='b567-premerge', seed='s' * 40, files=['a.ts'], relayed='')
     assert f.vn_worker(p, rec) is False and len(sent) == 1
     assert any('no pre-merge relay' in n for n in f.notes)
-    assert flow.clear_main_conflict(567, 'other') is False  # another head: the record stays
-    assert flow.clear_main_conflict(567, p['head']) is True
-    assert flow.fixing(567)  # the record stays: a later push still stays in Ready
-    assert f.vn_worker(p, rec) is True and len(sent) == 2
+    assert flow.fixing(567)  # a later push still stays in Ready
 
 
 def test_a_fix_relay_with_no_claude_after_thirty_minutes_is_sent_again(monkeypatch):

@@ -3,12 +3,10 @@ import json
 import os
 
 import pytest
-from pathlib import Path
 
 from tangentswarm import advance as A
 from tangentswarm import board, flow, promoted
 
-pytestmark = pytest.mark.usefixtures('staging_floor')  # tangentswarm #321: Staging target 2, conftest.py
 
 H = 'a' * 40
 
@@ -168,45 +166,37 @@ def run(g, dry=False):
     return out, calls
 
 
-def test_promote_goes_first_and_ends_the_step(board_read, monkeypatch):
-    cols = {board.HUMAN_REVIEW: [], board.STAGING: [dict(number=5, head=H, item='I5')],
-            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
-    board_read(cols)
-
-    def fast(self, c):
-        promoted.say('moved #5 Staging -> Human Review (cheap check passed at aaaaaaaa)')
-        return [5]
-    monkeypatch.setattr(promoted.Promoter, 'fast_path', fast)
-    out, calls = run(Gate(cols))
-    assert out == ['moved #5 Staging -> Human Review (cheap check passed at aaaaaaaa)'] and calls == []
+def waits(n=7, head=H):
+    """tangentswarm #211, #381: a MinBot pass leaves the card in Auto Review, waiting for the
+    Staging place on that head."""
+    from tangentswarm import stagingplace
+    return stagingplace.waiting_on(n, head) is not None
 
 
-def test_pull_runs_when_no_promote_and_staging_is_short(board_read, monkeypatch):
-    cols = {board.HUMAN_REVIEW: [1, 2], board.READY: [dict(number=6, head=H, item='I6', draft=False)]}
-    board_read(cols)
-    seen = []
-
-    def step(self, promote=True):
-        seen.append(promote)
-        self.did.append('did: #6 pulled')
-        return 0
-    monkeypatch.setattr(flow.Flow, 'step', step)
-    out, _ = run(Gate(cols))
-    assert seen == [False] and out == ['pull: did: #6 pulled']
-
-
-def test_minbot_pass_moves_to_ready_with_no_comment(board_read):
-    """tangentswarm #154: hr-gate condition 4 runs minbot_check itself; no pass comment."""
+def test_minbot_pass_waits_for_the_staging_place_with_no_comment(board_read):
+    """tangentswarm #154: hr-gate condition 4 runs minbot_check itself; no pass comment.
+    tangentswarm #381: the pass moves no card; the PR waits in Auto Review for the place."""
     cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
     board_read(cols)
     g = Gate(cols, details={7: codex_pr()})
     out, calls = run(g)
-    assert calls == [] and g.moves == [('I7', board.READY)]
-    assert out == [f"MinBot-pass #7 at {H[:8]}: Auto Review -> Ready",
-                   f"Ready wake for tangentcode/platform#7 at {H[:8]}: status=200"]  # tangentswarm #208
+    assert calls == [] and g.moves == [] and waits()
+    assert out == [f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Staging place"]
     from tangentswarm import readywake
-    assert readywake.CALLS == [[str(board.DEFAULT.number), 'tangentcode/platform', '7', H]]
+    assert readywake.CALLS == []  # no Ready move, so no Ready wake
+
+
+def test_a_pr_that_waits_for_the_place_is_not_checked_again(board_read):
+    """tangentswarm #211: a PR that passed on its head waits; the next step does not check it."""
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
+            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
+    board_read(cols)
+    g = Gate(cols, details={7: codex_pr()})
+    run(g)
+    out, calls = run(g)
+    assert g.moves == [] and calls == []
+    assert out == ['nothing to do: Auto Review: #7 waits for the Staging place']
 
 
 def test_minbot_pass_dry_run_moves_nothing(board_read):
@@ -226,7 +216,7 @@ def test_minbot_pass_refuses_a_failed_gate_row(board_read):
     g = Gate(cols, details={7: codex_pr()}, rows=rows)
     out, calls = run(g)
     assert calls == [] and g.moves == []
-    assert out[0].startswith('nothing to do: Human Review 2 (no cap), Staging empty') and '#7 5 CI green (Linux): FAILURE' in out[0]
+    assert out[0].startswith('nothing to do: Auto Review: #7 5 CI green (Linux): FAILURE') and not waits()
 
 
 def test_a_failed_job_on_the_head_blocks_the_minbot_pass_and_says_why(board_read, monkeypatch):
@@ -267,8 +257,7 @@ def test_nothing_to_do_is_one_line(board_read):
     g['fetch'] = lambda n, refresh=False: pytest.fail('a skipped PR must not get the full read')
     out, calls = run(g)
     assert len(out) == 1 and calls == []
-    assert out[0] == (f"nothing to do: Human Review 2 (no cap), Staging empty; Staging 0/{flow.STAGING_MIN}, Ready 0; "
-                      f"Auto Review: #7 not Codex-clean on {H[:8]}, #8 draft, "
+    assert out[0] == (f"nothing to do: Auto Review: #7 not Codex-clean on {H[:8]}, #8 draft, "
                       "#9 the PR body has an open question for Michal")
 
 
@@ -365,311 +354,31 @@ def merge_fakes(monkeypatch, dirty=(), main_dirty=()):
     monkeypatch.setattr(F.Flow, 'sha_of', staticmethod(lambda scratch, ref: ref))
     monkeypatch.setattr(F.Flow, 'fetch_work', lambda self, scratch: 'W' * 40)
 
-    def clean(self, scratch, a, b):
-        n = int(b)
-        return n not in main_dirty if a == Scratch.main else n not in dirty
-    monkeypatch.setattr(F.Flow, 'clean', clean)
-    monkeypatch.setattr(F.Flow, 'files', lambda self, scratch, a, b: [f'f{int(b)}.ts'])
 
 
-def cascade(monkeypatch, tmp_path, cols, g, dry=True, **kw):
-    """kw dirty: Ready PRs that Flow.pull strict skips (they do not merge cleanly); main_dirty:
-    Ready PRs that conflict with origin/main (the main check sends them to rework).
-    tangentswarm #144: a test that names no Human Review gets a full one (#901, #902), so it
-    tests the Staging target; an empty Human Review pulls for it too (fill.plan)."""
+def cascade(monkeypatch, tmp_path, cols, g, dry=True):
+    """The signal step of a cascade on cols (tangentswarm #381: there is no fill any more).
+    A test that names no Human Review gets a full one (#901, #902)."""
     from tangentswarm import flow as F
     if board.HUMAN_REVIEW not in cols:
         cols = dict(cols, **{board.HUMAN_REVIEW: [pr(n, board.HUMAN_REVIEW) for n in (901, 902)]})
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    merge_fakes(monkeypatch, kw.get('dirty', ()), kw.get('main_dirty', ()))
-    pulled = []
-
-    def pull_batch(self, prs, c, scratch, room):  # strict order (#65): the first dirty PR stops it
-        fits = []
-        for q in c.get(board.READY, []):
-            if q['number'] in kw.get('dirty', ()) or len(fits) >= room:
-                break
-            fits.append(q)
-        pulled.extend(q['number'] for q in fits)
-        if fits:
-            self.change(f"{', '.join('#' + str(q['number']) for q in fits)} pulled")
-        return fits
-    monkeypatch.setattr(F.Flow, 'pull_batch', pull_batch)
-    monkeypatch.setattr(F.Flow, 'premerge', lambda self, cols, scratch: {})  # tested in test_flow
     monkeypatch.setattr(F.Flow, 'columns', lambda self: ({}, {k: list(v) for k, v in cols.items()}))
     out = []
     c = A.Cascade(g=g, dry_run=dry, out=out.append, sleep=lambda s: None)
-    c.pulled = []
-    cols_after = c.fill()
-    c.unblock(cols_after, c.pulled)
-    c.signal(cols_after)
-    return out, pulled
+    c.signal(cols)
+    return out
 
 
-def test_strict_order_a_pr_that_is_not_merge_ready_stops_the_pull(monkeypatch, tmp_path):
-    """tangentswarm #65 (Michal 2026-11-16 3:22 PM ET): no queue-jumping. #5 is not merge-ready,
-    so #6 behind it is not pulled even though it merges cleanly."""
-    cols = {board.READY: [pr(n, board.READY) for n in (4, 5, 6, 7)],
-            board.IN_PROGRESS: [pr(8, board.IN_PROGRESS)]}
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(), dirty={5, 7})
-    assert pulled == [4]
-    assert 'fill: #4 pulled in one work merge: Staging 0 + 1, target 2' in out
-    assert out.count('would run hr-gate --apply 4 (Ready -> Staging when it passes)') == 1
-    assert not any('hr-gate --apply 6' in l for l in out)
-
-
-def test_staging_empty_and_nothing_clean_pulls_nothing(monkeypatch, tmp_path):
-    cols = {board.READY: [pr(n, board.READY) for n in range(6, 12)], board.HUMAN_REVIEW: []}
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(), dirty=set(range(6, 12)))
-    assert pulled == [] and out[:2] == [
-        'fill: Staging 0: the next Ready PR is not merge-ready; nothing is pulled past it (strict order)',
-        'STALLED: Human Review 0, Staging 0, no Ready PR was pulled; next in order #6: not pre-merged yet']
-    assert not any('NEEDS_REWORK' in l or 'In Progress' in l for l in out)  # never a rework on its own branch
-
-
-def test_staging_at_the_floor_pulls_nothing(monkeypatch, tmp_path):
-    from tangentswarm import slots
-    rt = A.READY_TARGET  # tangentswarm #321: Ready exactly at the configured target
-    cols = {board.STAGING: [pr(n, board.STAGING) for n in range(1, A.FLOOR + 1)],
-            board.READY: [pr(n, board.READY) for n in range(10, 10 + rt)]}
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate())
-    assert pulled == [] and out == [f'fill: Staging {A.FLOOR}, target {A.FLOOR}: no pull needed',
-                                    f'signal: no Backlog issue without a PR (new=0/{slots.NEW_SLOTS} '
-                                    f'rework=0/{slots.REWORK_SLOTS} ready={rt}/{rt} backlog_without_pr=0 '
-                                    f'claudes=0/{slots.MAX_CLAUDES} launching=0 unstarted=0): no START_CLAUDE']
-
-
-@pytest.mark.parametrize('staging, want', [(0, [10, 11]), (1, [10]), (2, [])])
-def test_the_staging_wip_target_caps_the_batch(monkeypatch, tmp_path, staging, want):
-    """tangentswarm #65: fixed WIP. One work merge for the batch, never past the target."""
-    cols = {board.STAGING: [pr(n, board.STAGING) for n in range(1, staging + 1)],
-            board.READY: [pr(n, board.READY) for n in range(10, 17)]}
-    _, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
-    assert A.FLOOR == 2 and pulled == want
-
-
-def test_pulls_in_flight_count_toward_the_target(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    cols = {board.STAGING: [pr(1, board.STAGING)], board.READY: [pr(3, board.READY), pr(9, board.READY)]}
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    F.save_pull(dict(pr=3, head='3' * 40, branch='b', item='I', work='w' * 40, started=0))
-    monkeypatch.setattr(F.Flow, 'advance', lambda self, d, prs, s, served=False: self.note(f"#{d['pr']} pull waiting (1 min): CI"))
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
-    assert pulled == [] and 'fill: Staging 1 + 1 in flight (#3), target 2: no pull needed' in out
-
-
-def test_a_fast_track_pr_is_never_pulled_past_the_target(monkeypatch, tmp_path):
-    """tangentswarm #65 (Michal 2026-11-16 3:22 PM ET): never pull past the target; a fast-track
-    PR only goes first in the order."""
-    cols = {board.STAGING: [pr(n, board.STAGING) for n in range(1, A.FLOOR + 1)],
-            board.READY: [pr(10, board.READY), pr(12, board.READY, rank=board.FAST_TRACK), pr(13, board.READY)]}
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
-    assert pulled == [] and f'fill: Staging {A.FLOOR}, target {A.FLOOR}: no pull needed' in out
-
-
-def test_fill_runs_the_pre_merge_every_pass_also_at_the_target(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    seen = []
-    cols = {board.STAGING: [pr(n, board.STAGING) for n in range(1, A.FLOOR + 1)], board.READY: [pr(10, board.READY)]}
-    cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
-    monkeypatch.setattr(F.Flow, 'premerge', lambda self, c, scratch: seen.append(sorted(c)) or {})
-    c = A.Cascade(g=CascadeGate(served_files=False), dry_run=True, out=lambda l: None, sleep=lambda s: None)
-    c.pulled = []
-    c.fill()
-    assert seen and board.READY in seen[0]
-
-
-def test_the_pull_order_puts_the_fast_track_pr_first():
-    ready = [pr(5, board.READY, rank=board.NORMAL), pr(9, board.READY, rank=board.FAST_TRACK),
-             dict(pr(7, board.READY, rank=board.MILESTONE), due='2026-11-15', milestone='ptw 15')]
-    assert [p['number'] for p in flow.ready_order(ready, {9: 3})] == [9, 7, 5]
-
-
-def test_a_ready_pr_that_conflicts_with_main_is_fixed_in_place_and_the_fill_waits(monkeypatch, tmp_path):
-    """(1) Michal 9:10 PM ET: #481 and #484 conflicted with origin/main and the cascade ended
-    quietly. tangentswarm #144 (Michal 2026-11-18 2:09 PM ET): only the TOP Ready PR is checked.
-    tangentswarm #146 (2:18 PM ET): it stays in Ready (pre-merging), its worker fixes it in
-    place, and the fill waits: #484 and #486 are not checked, moved or pulled."""
-    cols = {board.READY: [pr(481, board.READY), pr(484, board.READY), pr(486, board.READY)]}
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False), main_dirty={481, 484})
-    assert pulled == []
-    assert 'NEEDS_FIX #481 f481.ts' in out and not any('#484' in l or '#486' in l for l in out)
-    assert not any('In Progress' in l for l in out)
-    assert any(l.startswith('pull: would: #481 stays in Ready (pre-merging) and its worker would fix it in place: '
-                            'it conflicts with main in f481.ts') for l in out)
-    assert any(l.startswith('main check: #481 conflicts with origin/main: it stays in Ready (pre-merging)') for l in out)
-    assert any(l.startswith('fill: #481 (the top Ready PR) is fixed in place (pre-merging): the fill waits')
-               for l in out)
-
-
-def fix_case(monkeypatch, tmp_path, rc):
-    from tangentswarm import flow as F, slots
-    monkeypatch.setattr(F, 'log', lambda line: None)
-    merge_fakes(monkeypatch, main_dirty={481})
-    moved, revived = [], []
-    g = CascadeGate()
-    g['move'] = lambda item, col: moved.append((item, col))
-    monkeypatch.setattr(slots, 'revive', lambda n, msg, out=print, **k: revived.append((n, msg, k))
-                        or (rc and out('#481 has no surviving worktree')) or rc)
-    out = []
-    c = A.Cascade(g=g, dry_run=False, out=out.append, sleep=lambda s: None)
-    cols = {board.READY: [pr(481, board.READY)]}
-    assert [p['number'] for p in c.main_check(cols)[board.READY]] == [481] and c.waiting == 481
-    return c, cols, out, moved, revived
-
-
-def test_a_stuck_top_ready_worker_goes_to_in_progress_and_the_fill_does_not_wait(monkeypatch, tmp_path):
-    """tangentswarm #207 (platform #733, 2026-12-05): the top Ready PR conflicts with main and its
-    worker sits on Claude's /exit 'Background work is running' menu. The fill used to wait on
-    it forever. Now the card goes to In Progress, the relay waits for a Claude, Michal gets
-    one alert, and #484 is the top Ready PR."""
-    from tangentswarm import flow as F, slots, stall
-    monkeypatch.setattr(F, 'log', lambda line: None)
-    merge_fakes(monkeypatch, main_dirty={481})
-    alerts, moved = [], []
-    monkeypatch.setattr(stall, 'send', lambda text, k, **kw: alerts.append(text) or (True, 'ok'))
-    g = CascadeGate()
-    g['move'] = lambda item, col: moved.append((item, col))
-    monkeypatch.setattr(slots, 'revive', lambda n, msg, out=print, **k: out(
-        "not ready: %376: agent is on the exit_menu screen; nothing sent") or 1)
-    out = []
-    c = A.Cascade(g=g, dry_run=False, out=out.append, sleep=lambda s: None)
-    cols = c.main_check({board.READY: [pr(481, board.READY), pr(484, board.READY)]})
-    assert c.waiting is None and [p['number'] for p in cols[board.READY]] == [484]
-    assert [p['number'] for p in cols[board.IN_PROGRESS]] == [481] and len(moved) == 1
-    assert '481' not in F.load_fixes() and '481' in slots.load()['queued'] and len(alerts) == 1
-    assert any('its worker is stuck' in l and 'does not wait' in l for l in out)
-
-
-def test_a_live_fix_keeps_the_card_in_ready_and_relays_once_per_head(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    c, cols, out, moved, revived = fix_case(monkeypatch, tmp_path, rc=0)
-    assert moved == []  # never In Progress (tangentswarm #146)
-    assert (481, 'add', [F.PRE_MERGING]) in F.LABELS_WRITTEN
-    n, text, kw = revived[0]
-    assert n == 481 and 'conflicts with main in f481.ts' in text and 'stays in Ready' in text
-    assert kw.get('priority') and 'no rebase' in text.lower() and '\n' not in text
-    assert (tmp_path / 'relay-481-fix.md').read_text() == text + '\n'
-    assert F.load_fixes()['481']['relayed'] == f'{481:040d}'
-    c.main_check(cols)  # same head: no second relay, no move
-    assert len(revived) == 1 and moved == [] and c.waiting == 481
-
-
-def test_a_fix_with_no_worker_starts_one_and_the_card_stays_in_ready(monkeypatch, tmp_path):
-    from tangentswarm import flow as F, slots
-    monkeypatch.setattr(F.Flow, 'start_worker', lambda self, p, path, why: slots.start_later(p['number'], 'b481', path)
-                        and f"no worker ({why}); queued a worker start with the relay {path.name}")
-    c, cols, out, moved, revived = fix_case(monkeypatch, tmp_path, rc=1)
-    assert moved == [] and F.fixing(481) and F.load_fixes()['481']['relayed'] == f'{481:040d}'
-    assert slots.load()['queued'] == {} and len(revived) == 1
-
-
-def test_a_fix_no_worker_takes_is_tried_again_next_pass(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    monkeypatch.setattr(F.Flow, 'start_worker', lambda self, p, path, why: 'no start: memory')
-    c, cols, out, moved, revived = fix_case(monkeypatch, tmp_path, rc=1)
-    assert moved == [] and 'relayed' not in F.load_fixes()['481']
-    assert any('NEEDS_WORKER #481' in l for l in out)
-    c.main_check(cols)
-    assert len(revived) == 2
-
-
-def start_queued_with(monkeypatch, brief, in_flight):
-    """tangentswarm #153: a worker start of #481 is already queued with brief; in_flight: a spool
-    start of it runs now. The real Flow.start_worker answers "its worker start is already queued"."""
-    from tangentswarm import slots, spool
-    monkeypatch.setattr(slots, 'conflict_capacity', lambda *a, **k: (True, ''))
-    monkeypatch.setattr(spool, 'in_flight', lambda ops=('launch', 'start'), spool=None:
-                        [{'op': 'start', 'pr': 481}] if in_flight else [])
-    assert slots.start_later(481, 'b481', brief)
-
-
-def test_a_start_queued_with_the_premerge_brief_does_not_carry_the_fix(monkeypatch, tmp_path):
-    """tangentswarm #153 (platform #567, 2026-11-18): the resume was refused and the answer was
-    "its worker start is already queued", but that start carried the pre-merge relay, not the
-    fix. The fix was counted as relayed and the fill waited 14 hours. Now it stays unrelayed
-    (NEEDS_WORKER), and the next pass, with a Claude that takes it, relays it."""
-    from tangentswarm import flow as F, slots
-    premerge = tmp_path / 'relay-481-premerge.md'
-    start_queued_with(monkeypatch, premerge, in_flight=True)
-    c, cols, out, moved, _ = fix_case(monkeypatch, tmp_path, rc=1)
-    rc, revived = {'v': 1}, []
-    monkeypatch.setattr(slots, 'revive', lambda n, msg, out=print, **k: revived.append(n)
-                        or (rc['v'] and out('#481 has no surviving worktree')) or rc['v'])
-    assert 'relayed' not in F.load_fixes()['481']
-    assert any('NEEDS_WORKER #481' in l and 'already queued with another brief' in l for l in out)
-    assert slots.load()['unstarted']['481']['brief'] == str(premerge)  # a running start is not changed
-    rc['v'] = 0  # the started Claude runs now: the next pass gives it the fix
-    c.main_check(cols)
-    assert revived == [481] and F.load_fixes()['481']['relayed'] == f'{481:040d}'
-
-
-def test_a_waiting_start_with_the_premerge_brief_takes_the_fix_brief(monkeypatch, tmp_path):
-    """tangentswarm #153 item 2: the head conflicts with main, so only the fix goes out. A start
-    that waits (no spool start runs) with the pre-merge relay gets the fix relay as its brief,
-    and only then the fix counts as relayed."""
-    from tangentswarm import flow as F, slots
-    start_queued_with(monkeypatch, tmp_path / 'relay-481-premerge.md', in_flight=False)
-    fix_case(monkeypatch, tmp_path, rc=1)
-    assert slots.load()['unstarted']['481']['brief'] == str(tmp_path / 'relay-481-fix.md')
-    assert F.load_fixes()['481']['relayed'] == f'{481:040d}'
-
-
-def test_a_start_queued_with_its_launch_brief_is_not_counted_as_the_fix(monkeypatch, tmp_path):
-    """tangentswarm #153: a start queued with any brief that is not the fix relay (here the
-    launcher brief) keeps that brief, and the fix is not counted as relayed."""
-    from tangentswarm import flow as F, slots
-    brief = tmp_path / '481.txt'
-    start_queued_with(monkeypatch, brief, in_flight=False)
-    c, cols, out, moved, revived = fix_case(monkeypatch, tmp_path, rc=1)
-    assert slots.load()['unstarted']['481']['brief'] == str(brief)
-    assert 'relayed' not in F.load_fixes()['481'] and any('NEEDS_WORKER #481' in l for l in out)
-
-
-def test_a_new_head_of_a_fix_waits_for_codex_then_moves_on(monkeypatch, tmp_path):
-    """tangentswarm #146: the worker pushed the fix (a new head, still in Ready). It waits for
-    Codex on that head; once Codex is clean the record takes the head and the main check runs."""
-    from tangentswarm import flow as F
-    merge_fakes(monkeypatch)
-    with F.fix_update() as recs:
-        recs['481'] = dict(head='0' * 40, kind='conflict', relayed='0' * 40)
-    g = CascadeGate()
-    reviews = {'nodes': []}
-    g['fetch'] = lambda n, refresh=False: {'number': n, 'headRefOid': f'{n:040d}', 'reviews': reviews}
-    out = []
-    c = A.Cascade(g=g, dry_run=False, out=out.append, sleep=lambda s: None)
-    cols = {board.READY: [pr(481, board.READY), pr(482, board.READY)]}
-    c.main_check(cols)
-    assert c.waiting == 481 and any('its fixed head 00000000 waits for Codex' in l for l in out)
-    assert 'waits for Codex' in c.f.blocked[481]
-    reviews['nodes'] = [{'author': {'login': A.CODEX}, 'commit': {'oid': f'{481:040d}'},
-                         'comments': {'totalCount': 0}}]
-    c.main_check(cols)
-    assert c.waiting is None and F.load_fixes()['481']['head'] == f'{481:040d}'
-
-
-def test_a_fix_record_of_a_pr_that_left_ready_is_dropped(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    merge_fakes(monkeypatch)
-    with F.fix_update() as recs:
-        recs['481'] = dict(head='x', kind='conflict')
-    c = A.Cascade(g=CascadeGate(), dry_run=False, out=lambda l: None, sleep=lambda s: None)
-    c.main_check({board.IN_PROGRESS: [pr(481, board.IN_PROGRESS)], board.READY: []})
-    assert not F.fixing(481)
-
-
-def test_empty_ready_stops_the_fill_and_starts_coders_on_active_issues(monkeypatch, tmp_path):
+def test_empty_ready_starts_coders_on_active_issues(monkeypatch, tmp_path):
     from tangentswarm import slots
     # tangentswarm #321: Ready is short, so NEW_SLOTS_SHORT Claudes start; one issue more waits
     k = min(slots.NEW_SLOTS_SHORT, slots.MAX_CLAUDES)
     issues = list(range(40, 40 + slots.NEW_SLOTS_SHORT + 1))
     cols = {board.STAGING: [pr(1, board.STAGING)], board.HUMAN_REVIEW: []}
     g = CascadeGate(issues=[(n, board.BACKLOG) for n in issues])
-    out, pulled = cascade(monkeypatch, tmp_path, cols, g)
+    out = cascade(monkeypatch, tmp_path, cols, g)
     picked = issues[:k]
-    assert pulled == [] and out == ['fill: Staging 1, Ready 0: Ready is empty',
-                                    'STALLED: Human Review 0, Staging 1, Ready empty: new work must reach Ready',
-                                    f"START_CLAUDE n={k} issues={','.join(f'#{n}' for n in picked)} "
+    assert out == [f"START_CLAUDE n={k} issues={','.join(f'#{n}' for n in picked)} "
                                     f"new=0/{slots.NEW_SLOTS_SHORT} rework=0/{slots.REWORK_SLOTS} "
                                     f"ready=0/{A.READY_TARGET} backlog_without_pr={len(issues)} "
                                     f"claudes=0/{slots.MAX_CLAUDES} launching=0 unstarted=0 keys="
@@ -683,23 +392,11 @@ def test_start_claude_also_when_ready_is_full(monkeypatch, tmp_path):
     rt = A.READY_TARGET  # tangentswarm #321: one PR over the configured target
     monkeypatch.setattr(slots, 'NEW_SLOTS', 3)  # Ready full: room for both issues, set here (Codex on #338)
     cols = {board.READY: [pr(n, board.READY) for n in range(10, 11 + rt)]}
-    monkeypatch.setattr(A, 'FLOOR', 0)
-    out, _ = cascade(monkeypatch, tmp_path, cols, CascadeGate(issues=[(50, board.BACKLOG), (51, board.BACKLOG)]))
+    out = cascade(monkeypatch, tmp_path, cols, CascadeGate(issues=[(50, board.BACKLOG), (51, board.BACKLOG)]))
     assert out[-3] == (f'START_CLAUDE n=2 issues=#50,#51 new=0/{slots.NEW_SLOTS} rework=0/{slots.REWORK_SLOTS} '
                        f'ready={rt + 1}/{rt} backlog_without_pr=2 claudes=0/{slots.MAX_CLAUDES} launching=0 '
                        'unstarted=0 keys=#50=(ft:no,due:none,n:50);#51=(ft:no,due:none,n:51)')
     assert out[-2:] == ['launch: would queue #50 (issue 50)', 'launch: would queue #51 (issue 51)']
-
-
-def test_a_dry_run_shows_the_gate_after_every_site_serves_and_no_cornerbot_request(monkeypatch, tmp_path):
-    cols = {board.STAGING: [pr(1, board.STAGING)], board.READY: [pr(9, board.READY)]}
-    g = CascadeGate(served={'work': 'h' * 40, 'minavo': 'h' * 40, 'ptw': 'o' * 40}, has={'h' * 40})
-    out, pulled = cascade(monkeypatch, tmp_path, cols, g)
-    assert pulled == [9]
-    assert not any('CORNERBOT' in l for l in out)  # ptw redeploys the work tip by itself (Michal 2026-11-15)
-    assert ('would gate each one when its priority staging site serves the batch (no wait; the daemon queues a cascade '
-            'on a .deploy-sha change) (now lagging: ptw.example)') in out
-    assert 'would run hr-gate --apply 9 (Ready -> Staging when it passes)' in out
 
 
 def live(monkeypatch, tmp_path, g, advance=None, ready=(9,), staging=(1,), hr=(901, 902)):
@@ -734,92 +431,6 @@ def live(monkeypatch, tmp_path, g, advance=None, ready=(9,), staging=(1,), hr=(9
 
 
 W, O = 'w' * 40, 'o' * 40
-PTW_LAGS = {'work': W, 'minavo': W, 'ptw': O}
-ALL_SERVE = {'work': W, 'minavo': W, 'ptw': W}
-
-
-def test_a_batch_waits_on_no_redeploy(monkeypatch, tmp_path):
-    """Michal 2026-11-15: Human Review sat empty about 15 min twice while single pulls of #495 and
-    #514 each waited about 10 min on a PTW redeploy, holding the serial lock."""
-    from tangentswarm import flow as F
-    monkeypatch.setattr(A.time, 'time', lambda: 60)  # pulled 1 min ago: a normal redeploy, no warning
-    out, gated, slept, _ = live(monkeypatch, tmp_path, CascadeGate(served=PTW_LAGS), ready=(9, 10), staging=())
-    assert slept == 0 and gated == []  # no sleep, no gate: the lock is free for a promote at once
-    assert 'fill: #9, #10 pulled in one work merge: Staging 0 + 2, target 2' in out
-    assert [d['pr'] for d in F.load_pulls()] == [9, 10]
-    assert any(l.startswith('waiting: #10 00000000 not served yet by ptw.example (oooooooo); pulled ') for l in out)
-    assert not any(l.startswith(('CORNERBOT', 'REDEPLOY_LATE')) for l in out)
-
-
-def test_the_next_cascade_gates_the_whole_batch_once_ptw_serves_it(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    F.save_pulls([dict(pr=n, head=f'{n}' * 40, branch='b', item='I', work=W, started=0) for n in (9, 10)])
-    g = CascadeGate(served=ALL_SERVE, has={W})
-    out, gated, slept, c = live(monkeypatch, tmp_path, g, ready=(9, 10), staging=())
-    assert gated == [9, 10] and slept == 0 and F.load_pulls() == []
-    assert 'served: the priority staging site serves #9 99999999 (the others roll out in the background)' in out
-    assert 'fill: Staging 2, target 2: no pull needed' in out
-
-
-def test_a_promote_starts_the_next_pull_while_a_batch_still_waits(monkeypatch, tmp_path):
-    """(2) A promote frees a Staging slot: the next Ready pull starts in the same pass, and the
-    waiting batch gets one check."""
-    from tangentswarm import flow as F
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    F.save_pull(dict(pr=9, head='9' * 40, branch='b', item='I', work=W, started=0))
-    out, gated, slept, _ = live(monkeypatch, tmp_path, CascadeGate(served=PTW_LAGS), ready=(9, 11), staging=())
-    assert slept == 0 and gated == []
-    assert 'fill: #11 pulled in one work merge: Staging 0 + 1 in flight (#9) + 1, target 2' in out
-    assert [d['pr'] for d in F.load_pulls()] == [9, 11]
-
-
-def test_a_pull_without_served_files_is_gated_at_once(monkeypatch, tmp_path):
-    out, gated, _, _ = live(monkeypatch, tmp_path, CascadeGate(served_files=False, served=PTW_LAGS), ready=(9,),
-                            staging=())
-    assert gated == [9] and not any(l.startswith(('REDEPLOY_LATE', 'waiting')) for l in out)
-
-
-def test_a_web_site_that_never_serves_never_holds_the_lock(monkeypatch, tmp_path):
-    g = CascadeGate(served={'work': O, 'minavo': W, 'ptw': W})
-    out, gated, slept, _ = live(monkeypatch, tmp_path, g, advance=lambda *a: pytest.fail('no gate'))
-    assert gated == [] and slept == 0
-
-
-def test_a_dry_run_goes_on_after_a_running_pull_would_end(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    cols = {board.READY: [pr(9, board.READY)]}
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    F.save_pull(dict(pr=3, head='3' * 40, branch='b', item='I', work='w' * 40, started=0))
-    monkeypatch.setattr(F.Flow, 'advance', lambda self, d, prs, s, served=False: self.change(f"#{d['pr']} pull finished"))
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
-    assert pulled == [9] and 'pull: would: #3 pull finished' in out
-    assert F.load_pull()['pr'] == 3  # a dry run changes nothing
-
-
-def test_a_dry_run_stops_at_a_waiting_pull(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    cols = {board.READY: [pr(9, board.READY)]}
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    F.save_pull(dict(pr=3, head='3' * 40, branch='b', item='I', work='w' * 40, started=0))
-    monkeypatch.setattr(F.Flow, 'advance', lambda self, d, prs, s, served=False: self.note(f"#{d['pr']} pull waiting (1 min): CI"))
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
-    # a waiting pull no longer blocks the fill: Staging 0 + 1 in flight is below the target
-    assert pulled == [9] and 'note: #3 pull waiting (1 min): CI' in out
-
-
-def test_a_dry_run_counts_a_gated_running_pull_in_staging(monkeypatch, tmp_path):
-    """Live dry run 2026-11-15: #476 (the running pull) would pass hr-gate --apply, and the
-    fill then pulled #476 again because it was still in the Ready list."""
-    from tangentswarm import flow as F
-    cols = {board.READY: [pr(3, board.READY), pr(9, board.READY)]}
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    F.save_pull(dict(pr=3, head='3' * 40, branch='b', item='I', work='w' * 40, started=0))
-    monkeypatch.setattr(F.Flow, 'advance', lambda self, d, prs, s, served=False: self.change(f"#{d['pr']} hr-gate --apply {d['pr']}"))
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
-    assert pulled == [9] and 'fill: #9 pulled in one work merge: Staging 1 + 1, target 2' in out
-
-
 # --- --cascade: run budget, timeouts, clean stop (7:02 PM ET tick ran past 600 s, no output) ---
 
 def test_a_timeout_keeps_the_rerun_flag_and_releases_the_lock(tmp_path):
@@ -868,47 +479,6 @@ def test_progress_lines_carry_a_time_and_go_to_the_log(monkeypatch, tmp_path, ca
     assert (tmp_path / 'cascade.log').read_text().endswith(printed)
 
 
-def lag_pass(monkeypatch, tmp_path, age, logs='ptw=/log/ptw-deploy.log'):
-    """One pass over pull #480 (pulled `age` s ago) while ptw serves an older work commit."""
-    from tangentswarm import flow as F
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    monkeypatch.setenv('SWARM_DEPLOY_LOGS', logs)
-    F.save_pull(dict(pr=480, head='5f6e09a4' + '0' * 32, branch='b', item='I', work='w' * 40, started=1000))
-    monkeypatch.setattr(A.time, 'time', lambda: 1000 + age)
-    monkeypatch.setattr(F.Flow, 'advance', lambda *a, **k: pytest.fail('not served: no gate'))
-    monkeypatch.setattr(F.Flow, 'columns', lambda self: ({}, {}))
-    out, slept = [], []
-    g = CascadeGate(served={'work': 'w' * 40, 'minavo': 'w' * 40, 'ptw': 'o' * 40})
-    A.Cascade(g=g, out=out.append, sleep=slept.append).fill()
-    assert slept == []  # 7:32 PM ET: pass after pass waited 430 s for one ptw redeploy, holding the lock
-    return out
-
-
-def mmss(s):
-    """The age text of the lag lines, for a configured REDEPLOY_LATE (#321)."""
-    return f"{s // 60}m{s % 60:02d}s"
-
-
-def test_a_lagging_pull_gets_one_check_and_no_warning_before_ten_minutes(monkeypatch, tmp_path):
-    out = lag_pass(monkeypatch, tmp_path, A.REDEPLOY_LATE - 1)
-    assert out[0] == (f'waiting: #480 5f6e09a4 not served yet by ptw.example (oooooooo); pulled '
-                      f'{mmss(A.REDEPLOY_LATE - 1)} ago; no wait: a .deploy-sha change queues the next cascade')
-
-
-def test_a_ptw_lag_over_ten_minutes_warns_and_names_the_deploy_log(monkeypatch, tmp_path):
-    """Michal 2026-11-15: warn only when the ptw .deploy-sha lags the work merge by more than
-    10 min, and point at the ptw deploy log (its path comes from the wrapper's environment)."""
-    out = lag_pass(monkeypatch, tmp_path, A.REDEPLOY_LATE + 60)
-    assert out[0] == ('REDEPLOY_LATE: #480 5f6e09a4 (work wwwwwwww) is not served by ptw.example (oooooooo) '
-                      f'{mmss(A.REDEPLOY_LATE + 60)} after the work merge; see /log/ptw-deploy.log')
-    assert lag_pass(monkeypatch, tmp_path, A.REDEPLOY_LATE + 60, logs='')[0].endswith('after the work merge')
-
-
-def test_deploy_logs_reads_site_equals_path_pairs():
-    assert A.deploy_logs({'SWARM_DEPLOY_LOGS': 'ptw=/a.log, work=/b.log,bad'}) == {'ptw': '/a.log', 'work': '/b.log'}
-    assert A.deploy_logs({}) == {}
-
-
 def test_the_deadline_is_per_process_not_per_pass(monkeypatch):
     import signal
     import time
@@ -923,40 +493,6 @@ def test_the_deadline_is_per_process_not_per_pass(monkeypatch):
         signal.signal(signal.SIGALRM, old[0])
         signal.signal(signal.SIGTERM, old[1])
         monkeypatch.setattr(A, 'DEADLINE', None)
-
-
-def test_a_ui_pr_that_reaches_ready_without_screenshots_gets_the_job_at_once(board_read, monkeypatch):
-    """Michal 2026-11-15 2:23 AM ET: #519 was demoted 90 min after it reached Ready with no
-    image, while no Claude was on it."""
-    from tangentswarm import slots
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
-            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
-    board_read(cols)
-    sent = []
-    monkeypatch.setattr(slots, 'revive', lambda n, text, out=print, **k: sent.append((n, text)) or out('sent') or 0)
-    g = Gate(cols, details={7: codex_pr()})
-    g['fetch'] = lambda n, refresh=False: {'number': n, 'body': 'where to see it: staging',
-                                           'files': {'nodes': [{'path': 'web/src/badge.tsx'}]}}
-    out, calls = run(g)
-    assert g.moves == [('I7', board.READY)] and sent and sent[0][0] == 7
-    assert 'needs screenshots before Human Review' in sent[0][1] and '\n' not in sent[0][1]
-    assert any('#7 screenshot job sent to its worker' in l for l in out)
-    run(g)
-    assert len(sent) == 1  # once per head
-
-
-@pytest.mark.parametrize('paths', [['api/routes/a.py', 'api/x.ts'], ['docs/flow.md', 'README.md']])
-def test_api_only_and_docs_only_prs_get_no_screenshot_job(board_read, monkeypatch, paths):
-    from tangentswarm import slots
-    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
-            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
-    board_read(cols)
-    sent = []
-    monkeypatch.setattr(slots, 'revive', lambda n, text, out=print, **k: sent.append(n) or 0)
-    g = Gate(cols, details={7: codex_pr()})
-    g['fetch'] = lambda n, refresh=False: {'number': n, 'body': '', 'files': {'nodes': [{'path': p} for p in paths]}}
-    run(g)
-    assert g.moves == [('I7', board.READY)] and sent == []
 
 
 def test_codex_clean_on_the_head_outweighs_an_open_thread_from_an_older_head():
@@ -1092,7 +628,7 @@ def test_a_minbot_pass_from_green_ci_queues_a_cascade(board_read, monkeypatch):
     out, calls = [], []
     adv = A.Advance(g=Gate(cols, details={7: codex_pr()}), out=out.append, minbot=lambda *a: calls.append(a))
     adv.minbot_one(7)
-    assert queued == [1] and A.RERUN.exists() and 'reached Ready: cascade queued' in out[-1]
+    assert queued == [1] and A.RERUN.exists() and 'waits for the Staging place: cascade queued' in out[-1]
 
 
 # --- tangentswarm #154: one MinBot check for the MinBot step and hr-gate condition 4 ---
@@ -1306,7 +842,9 @@ def test_an_outdated_or_older_head_thread_is_no_rework(ar7, revives):
     for t in (head_thread(outdated=True), head_thread(commit='b' * 40)):
         g = Gate(ar7, details={7: codex_pr(threads=[t])})
         out, _ = run(g)
-        assert revives == [] and g.moves == [('I7', board.READY)], out
+        assert revives == [] and g.moves == [] and waits(), out
+        from tangentswarm import stagingplace
+        stagingplace.save({'current': None, 'waiting': {}})  # the next case checks again
 
 
 def test_a_draft_or_an_open_question_is_no_rework(ar7, revives):
@@ -1346,12 +884,12 @@ def test_the_cascade_runs_the_revive_queue_after_park(monkeypatch):
     c.out, c.dry, c.prs, c.why, c.g = (lambda line: None), False, {7: {'state': 'OPEN'}}, [], {'gql': None}
     c.clock = lambda: 0
     monkeypatch.setattr(promoted, 'read_columns', lambda gql, max_age=None: {})
-    for name in ('promote', 'unblock', 'auto_review', 'park', 'sweep', 'flush', 'signal'):
+    for name in ('place', 'copy_fast_track', 'auto_review', 'park', 'sweep', 'flush', 'signal'):
         monkeypatch.setattr(A.Cascade, name, lambda self, *a, _n=name: order.append(_n) or True)
-    monkeypatch.setattr(A.Cascade, 'fill', lambda self: order.append('fill') or {})
+    monkeypatch.setattr(A.Cascade, 'columns', lambda self: order.append('columns') or ({}, {}))
     assert c._run(0) == 0
-    assert order == ['promote', 'fill', 'unblock', 'auto_review', 'park', ('queue', {7: {'state': 'OPEN'}}),
-                     'sweep', 'flush', 'signal']
+    assert order == ['place', 'columns', 'copy_fast_track', 'auto_review', 'park',
+                     ('queue', {7: {'state': 'OPEN'}}), 'sweep', 'flush', 'signal']
 
 
 def test_the_thread_feedback_fits_one_revive_line():
@@ -1387,73 +925,6 @@ def test_an_auto_review_pr_with_no_branch_anywhere_keeps_its_feedback_queued(ar7
 
 # -- tangentswarm #111: a merge checks only the top Ready PR ----------------------------------
 
-def test_the_main_check_looks_only_at_the_top_ready_pr(monkeypatch, tmp_path):
-    """tangentswarm #111 (Michal 2026-11-17 10:45 AM ET): #484 behind the top conflicts with
-    main, but it is not the top, so it is not checked and stays in Ready."""
-    from tangentswarm import flow as F
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    merge_fakes(monkeypatch, main_dirty={484})
-    seen = []
-    clean = F.Flow.clean
-    monkeypatch.setattr(F.Flow, 'clean', lambda self, s, a, b: seen.append(int(b)) or clean(self, s, a, b))
-    out = []
-    c = A.Cascade(g=CascadeGate(served_files=False), dry_run=True, out=out.append, sleep=lambda s: None)
-    cols = {board.READY: [pr(484, board.READY), pr(481, board.READY), pr(490, board.READY, draft=True)]}
-    assert [p['number'] for p in c.main_check(cols)[board.READY]] == [484, 481, 490]
-    assert seen == [481] and not any('NEEDS_FIX' in l for l in out)
-
-
-def test_a_pr_in_a_pull_is_not_the_top_for_the_main_check(monkeypatch, tmp_path):
-    from tangentswarm import flow as F
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    F.save_pulls([dict(pr=3, head='3' * 40, branch='b3', item='I3', work='w' * 40, started=0)])
-    merge_fakes(monkeypatch, main_dirty={3, 9})
-    out = []
-    c = A.Cascade(g=CascadeGate(served_files=False), dry_run=True, out=out.append, sleep=lambda s: None)
-    left = c.main_check({board.READY: [pr(3, board.READY), pr(9, board.READY), pr(10, board.READY)]})
-    assert [p['number'] for p in left[board.READY]] == [3, 9, 10]  # tangentswarm #146: #9 stays in Ready
-    assert 'NEEDS_FIX #9 f9.ts' in out and 'NEEDS_FIX #3 f3.ts' not in out
-
-
-def test_a_human_review_merge_moves_the_next_pr_up_and_checks_no_other_ready_pr(monkeypatch, tmp_path):
-    """tangentswarm #111 done-when: #544 in Human Review merged. The promote moves the
-    pre-merged #447 (human-review label, tangentswarm #210) Staging -> Human Review, and the
-    same pass pulls the next Ready PR (#528)
-    into Staging. Only #528 is checked against main, only the new top (#539) is pre-merged,
-    and #541 and #546 (both conflict with the new main) keep their labels and column."""
-    from tangentswarm import flow as F
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    merge_fakes(monkeypatch, main_dirty={541, 546})
-    checked, premerged, labelled = [], [], []
-    clean = F.Flow.clean
-    monkeypatch.setattr(F.Flow, 'clean', lambda self, s, a, b: checked.append(int(b)) or clean(self, s, a, b))
-    monkeypatch.setattr(F.Flow, 'future_main', lambda self, s, cols: ('M F', 'F' * 40, None))
-    monkeypatch.setattr(F.Flow, 'premerge_one', lambda self, p, s, fm: premerged.append(p['number']) or 'T' * 40)
-    monkeypatch.setattr(F.Flow, 'set_labels', lambda self, p, want, drop=True: labelled.append(p['number']))
-    pulled = []
-
-    def pull_batch(self, prs, c, scratch, room):
-        fits = F.ready_order(c.get(board.READY, []))[:room]
-        pulled.extend(q['number'] for q in fits)
-        return fits
-    monkeypatch.setattr(F.Flow, 'pull_batch', pull_batch)
-    ready = [pr(n, board.READY, own_labels=['merge-ready']) for n in (546, 541, 539, 528)]
-    cols = {board.HUMAN_REVIEW: [pr(600, board.HUMAN_REVIEW)],
-            board.STAGING: [pr(447, board.STAGING, labels=['human-review']), pr(518, board.STAGING)],
-            board.READY: ready}
-    monkeypatch.setattr(F.Flow, 'columns', lambda self: ({}, {k: list(v) for k, v in cols.items()}))
-    out = []
-    c = A.Cascade(g=CascadeGate(served_files=False), dry_run=True, out=out.append, sleep=lambda s: None)
-    c.moved, c.pulled = [447], []  # the promote step moved #447 up (dry run)
-    after = c.fill()
-    assert [p['number'] for p in after[board.HUMAN_REVIEW]] == [600, 447]
-    assert pulled == [528] and [p['number'] for p in after[board.STAGING]] == [518, 528]
-    assert checked == [528] and premerged == [539]
-    assert 541 not in labelled and 546 not in labelled
-    assert [p['number'] for p in after[board.READY]] == [546, 541, 539]
-    assert not any('NEEDS_REWORK' in l or 'would move' in l for l in out)
-
-
 # --- tangentswarm #185: resolve fixed Codex threads first; the cascade retries a failed check ---
 
 def row3_counts_open_threads(g, d):
@@ -1488,10 +959,9 @@ def test_old_head_threads_and_a_clean_newer_head_receipt_pass_minbot(board_read)
     g = Gate(cols, details={7: d})
     row3_counts_open_threads(g, d)
     out, calls = run(g)
-    assert g.mutations == ['T1', 'T2'] and g.moves == [('I7', board.READY)]
+    assert g.mutations == ['T1', 'T2'] and g.moves == [] and waits()
     assert out == ['#7 resolved 2 addressed Codex thread(s) from an older head',
-                   f"MinBot-pass #7 at {H[:8]}: Auto Review -> Ready",
-                   f"Ready wake for tangentcode/platform#7 at {H[:8]}: status=200"]
+                   f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Staging place"]
     assert A.load_failed() == {}
 
 
@@ -1543,7 +1013,7 @@ def test_a_failed_minbot_check_is_retried_by_the_next_cascade_when_the_pr_change
     later = dict(receipt(H), createdAt='2026-12-02T12:00:00Z')  # a new Codex receipt
     d['comments']['nodes'].append(later)
     c.auto_review(ar7)
-    assert g.moves == [('I7', board.READY)] and A.RERUN.exists()
+    assert g.moves == [] and waits() and A.RERUN.exists()
     assert out[0] == '#7 changed since its failed MinBot check: retry'
     assert A.load_failed() == {} and revives == []
 
@@ -1570,7 +1040,7 @@ def test_checks_that_did_not_start_block_the_minbot_pass_tell_michal_once_and_re
     assert g.moves == [] and len(sent) == 1
     runs['now'] = stuck + [dict(stuck[0], id=102, conclusion='success', created_at='2026-11-29T13:00:00Z')]
     c.auto_review(ar7)
-    assert g.moves == [('I7', board.READY)] and A.load_failed() == {}
+    assert g.moves == [] and waits() and A.load_failed() == {}
 
 
 def test_a_resolved_thread_or_a_new_head_makes_the_cascade_retry(ar7):
@@ -1584,7 +1054,7 @@ def test_a_resolved_thread_or_a_new_head_makes_the_cascade_retry(ar7):
     assert A.minbot_state(d, resolved=['T1']) == A.minbot_state(resolved)  # this run's resolves count
     assert A.minbot_state(codex_pr(head='c' * 40)) != A.minbot_state(codex_pr())
     assert c.retry_minbot(ar7[board.AUTO_REVIEW][0], resolved, A.load_failed()['7'])
-    assert g.moves == [('I7', board.READY)]
+    assert g.moves == [] and waits()
 
 
 def test_a_pr_with_no_failed_check_is_not_retried_and_a_dry_run_records_nothing(ar7):
@@ -1612,40 +1082,8 @@ def test_a_codex_summary_edited_in_place_makes_the_cascade_retry(ar7):
     g = Gate(ar7, details={7: done})
     c, out = cascade_ar(ar7, g)
     c.auto_review(ar7)
-    assert g.moves == [('I7', board.READY)]
+    assert g.moves == [] and waits()
     review = {'author': CODEX, 'commit': {'oid': H}, 'comments': {'totalCount': 0}}
     assert A.minbot_state(codex_pr(reviews=[review])) != \
         A.minbot_state(codex_pr(reviews=[dict(review, comments={'totalCount': 2})]))
 
-
-def test_a_dry_promote_counts_an_unlabeled_staging_pr_in_ready(monkeypatch, tmp_path):
-    """tangentswarm #210: the dry cascade puts a moved Staging PR where its label says: no
-    human-review label, Ready (not Human Review)."""
-    from tangentswarm import flow as F
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    merge_fakes(monkeypatch)
-    monkeypatch.setattr(F.Flow, 'future_main', lambda self, s, cols: ('M F', 'F' * 40, None))
-    monkeypatch.setattr(F.Flow, 'premerge_one', lambda self, p, s, fm: 'T' * 40)
-    monkeypatch.setattr(F.Flow, 'set_labels', lambda self, p, want, drop=True: None)
-    monkeypatch.setattr(F.Flow, 'pull_batch', lambda self, prs, c, scratch, room: [])
-    cols = {board.HUMAN_REVIEW: [], board.STAGING: [pr(447, board.STAGING)], board.READY: []}
-    monkeypatch.setattr(F.Flow, 'columns', lambda self: ({}, {k: list(v) for k, v in cols.items()}))
-    c = A.Cascade(g=CascadeGate(served_files=False), dry_run=True, out=[].append, sleep=lambda s: None)
-    c.moved, c.pulled = [447], []
-    after = c.fill()
-    assert [p['number'] for p in after.get(board.READY, [])] == [447]
-    assert not after.get(board.HUMAN_REVIEW)
-
-
-def test_a_body_blocked_pull_is_not_counted_in_flight(monkeypatch, tmp_path):
-    """tangentswarm #149: platform #695 held a Staging slot "in flight" for 8 h while it waited
-    on its PR body. A pull that waits only on its worker's body job holds no slot: the next
-    Ready PR is pulled, and the held PR is never pulled again."""
-    from tangentswarm import flow as F
-    cols = {board.STAGING: [pr(1, board.STAGING)], board.READY: [pr(3, board.READY), pr(9, board.READY)]}
-    monkeypatch.setattr(F, 'STATE', tmp_path / 'pull.json')
-    F.save_pull(dict(pr=3, head='3' * 40, branch='b', item='I', work='w' * 40, started=0, body_blocked=True))
-    monkeypatch.setattr(F.Flow, 'advance', lambda self, d, prs, s, served=False: self.note(f"#{d['pr']} pull waiting"))
-    out, pulled = cascade(monkeypatch, tmp_path, cols, CascadeGate(served_files=False))
-    assert pulled == [9]
-    assert any('(#3 waits on its PR body: not counted)' in line for line in out)

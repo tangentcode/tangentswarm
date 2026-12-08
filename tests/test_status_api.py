@@ -254,14 +254,12 @@ def test_swarms_and_places_nest_cards_with_counts(tmp_path):
 
 
 def test_transitions_name_rules_limits_and_human_actions(tmp_path, monkeypatch):
-    from tangentswarm import flow
-    monkeypatch.delenv('SWARM_STAGING_PLACE', raising=False)  # the old route; #334 tests the place
     e = Env(tmp_path)
     st, obj = e.get('/api/swarms/4/transitions')
     assert st == 200 and board.HUMAN_REVIEW not in obj['limits']  # tangentswarm #210: no cap
-    assert obj['limits'][board.STAGING]['max'] == flow.STAGING_MAX
+    assert obj['limits'][board.STAGING]['max'] == 1  # the Staging place (tangentswarm #211, #381)
     names = {t['name']: t for t in obj['transitions']}
-    assert names['pull']['to'] == board.STAGING and 'promote' not in names
+    assert 'pull' not in names and 'promote' not in names
     assert (names['to Human Review']['from'], names['to Ready']['from']) == ([board.STAGING], [board.STAGING])
     assert 'human-review' in names['to Human Review']['rule'] and 'no cap' in names['to Human Review']['rule']
     assert names['merged']['from'] == [board.READY] and names['send back']['from'] == [board.READY]
@@ -279,10 +277,9 @@ def test_transitions_name_rules_limits_and_human_actions(tmp_path, monkeypatch):
     assert obj['limits'] == {}
 
 
-def test_transitions_staging_place_on_shows_one_at_a_time_route(tmp_path, monkeypatch):
-    """tangentswarm #334: with SWARM_STAGING_PLACE=1 board 4 shows the #211 route: Auto Review ->
-    Staging (one PR), Staging -> Human Review or Ready; no Ready -> Staging pull, Staging limit 1."""
-    monkeypatch.setenv('SWARM_STAGING_PLACE', '1')
+def test_transitions_show_the_one_at_a_time_staging_route(tmp_path, monkeypatch):
+    """tangentswarm #334, #381: board 4 shows the #211 route: Auto Review -> Staging (one PR),
+    Staging -> Human Review or Ready; no Ready -> Staging pull, Staging limit 1. No flag."""
     e = Env(tmp_path)
     st, obj = e.get('/api/swarms/4/transitions')
     assert st == 200 and obj['limits'] == {board.STAGING: {'target': 1, 'min': 0, 'max': 1}}
@@ -294,15 +291,6 @@ def test_transitions_staging_place_on_shows_one_at_a_time_route(tmp_path, monkey
     assert (names['to Human Review']['from'], names['to Ready']['from']) == ([board.STAGING], [board.STAGING])
     assert 'human-review' in names['to Human Review']['rule'] and 'no cap' in names['to Human Review']['rule']
     assert (names['new head']['from'], names['new head']['to']) == ([board.STAGING], board.AUTO_REVIEW)
-    # Project 6 (no staging site) is unchanged by the flag
-    monkeypatch.delenv('SWARM_STAGING_PLACE')
-    off = e.get('/api/swarms/6/transitions')[1]
-    monkeypatch.setenv('SWARM_STAGING_PLACE', '1')
-    assert e.get('/api/swarms/6/transitions')[1] == off
-    # the flag is read per request: off again, the old pull comes back
-    monkeypatch.setenv('SWARM_STAGING_PLACE', '0')
-    names = {t['name']: t for t in e.get('/api/swarms/4/transitions')[1]['transitions']}
-    assert names['pull']['from'] == [board.READY] and 'to Staging' not in names
 
 
 def test_events_audit_marks_handled_unhandled_dropped_and_errors(tmp_path):
