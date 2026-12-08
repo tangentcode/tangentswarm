@@ -197,3 +197,27 @@ def test_handoff_from_a_methodology_worktree_passes_through_via_daemon(wt, monke
     assert r['repo'] == 'tangentcode/methodology' and r['pr'] == 96 and r['head'] == head
     assert ran == [('tangentcode/methodology', 96, head, 'done')]  # tangentswarm #89: the server merge
     assert posts == []
+
+
+def test_request_review_is_not_retried_after_the_card_moved(wt, monkeypatch):  # noqa: F811
+    """Codex on PR #329: the worker's ask is rate-limited and the card moves to Needs Input
+    during the backoff: no second post, nothing recorded."""
+    from tangentswarm import codexrounds as CR, tick
+    head = run(wt, 'rev-parse', 'HEAD')
+    g = G(head)
+    gql, col = g['gql'], [board.IN_PROGRESS]
+    g['gql'] = lambda q, **v: ({'node': {'fieldValueByName': {'name': col[0], 'optionId': board.OPTION[col[0]]}}}
+                               if q == board.ITEM_COL_Q else gql(q, **v))
+    monkeypatch.setitem(W._G, 'g', g)
+    left, posted = [1], []
+
+    def sh(argv):
+        posted.append(argv)
+        if argv[:4] == ['gh', 'api', '-X', 'POST'] and left[0]:
+            left[0] -= 1
+            raise RuntimeError('gh: API rate limit already exceeded for user ID 2150613. (HTTP 403)')
+        return f'open {head}' if argv[-1] == '.state + " " + .head.sha' else ''
+    with pytest.raises(ghretry.Stale):
+        W.do_request_review(wt, sh=sh, sleep=lambda s: col.__setitem__(0, board.NEEDS_INPUT))
+    assert posted.count(ghretry.comment_argv(W.REPO, 7, '@codex review')) == 1
+    assert not tick.State(tick.STATE_DIR / 'state.json').done(CR.once_key(7, head))

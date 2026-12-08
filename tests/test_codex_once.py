@@ -366,3 +366,38 @@ def test_an_ask_is_not_retried_after_the_card_moved_to_needs_input():
     ex.sh = limited_sh(ex.calls, {POST: 1})
     ex.run(W.Action('handoff', 7, args={'push': True}))
     assert ex.calls.count(ASK) == 1 and ex.errors and 'Stale' in ex.errors[0] and rows(CR.ROUND) == []
+
+
+def tick_for(col, item='ITEM'):
+    """A Tick with no hr-gate load: fake g with the card's live column in col[0]."""
+    t = tick.Tick.__new__(tick.Tick)
+    t.dry, t.did, t.notes, t.state = False, [], [], tick.State(tick.STATE_DIR / 'state.json')
+    t.g = {'fetch': lambda n, refresh=False: dict(codex_pr(), isDraft=False, state='OPEN'),
+           'card': lambda live: (item, col[0]), 'project_id': lambda: 'P', 'STATUS_FIELD': 'F',
+           'gql': lambda q, **v: {'node': {'fieldValueByName': {'name': col[0], 'optionId': board.OPTION[col[0]]}}}}
+    return t
+
+
+def test_a_tick_ask_is_not_retried_after_the_card_moved_to_needs_input(monkeypatch):
+    """Codex on PR #329: the tick handoff's ask is rate-limited; during the backoff a person
+    moves the card to Needs Input. The retry reads the card again and posts nothing."""
+    col, calls = [board.IN_PROGRESS], []
+    fake = limited_sh(calls, {POST: 1})
+    monkeypatch.setattr(tick, 'sh', lambda argv, check=False, timeout=300: fake(argv))
+    t = tick_for(col)
+    t.gh_sleep = lambda s: col.__setitem__(0, board.NEEDS_INPUT)
+    pr = {'head': H, 'draft': False, 'item': 'ITEM', 'number': 7}
+    with pytest.raises(ghretry.Stale):
+        t.ready_for_review(7, pr, codex_pr())
+    assert calls.count(ASK) == 1 and rows(CR.ROUND) == []
+    assert not tick.State(tick.STATE_DIR / 'state.json').done(CR.once_key(7, H))
+
+
+def test_a_tick_ask_rides_out_a_rate_limit_while_the_card_stays(monkeypatch):
+    col, calls, slept = [board.IN_PROGRESS], [], []
+    fake = limited_sh(calls, {POST: 1})
+    monkeypatch.setattr(tick, 'sh', lambda argv, check=False, timeout=300: fake(argv))
+    t = tick_for(col)
+    t.gh_sleep = slept.append
+    t.ready_for_review(7, {'head': H, 'draft': False, 'item': 'ITEM', 'number': 7}, codex_pr())
+    assert calls.count(ASK) == 2 and len(rows(CR.ROUND)) == 1 and slept == [ghretry.BACKOFF[0]]
