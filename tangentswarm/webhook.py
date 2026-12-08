@@ -32,7 +32,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            Ready PR fixed in place (tangentswarm #146) keeps the card in Ready
   relay    a human comment on a PR in work: relay it to the worker, card In Progress
   reject / answered   Michal's card moves (Human Review -> In Progress, Needs Input -> In
-           Progress): relay his comments since the head to the worker. Any move out of
+           Progress, Active or Backlog): relay his comments since the head to the worker. A
+           PR's card he moved to Backlog then goes to In Progress (tangentswarm #203). Any move out of
            Human Review first wakes swarm-promoted and queues the cascade (tangentswarm #136).
            A reject relays only the comments posted before the move (tangentswarm #210)
   park / unpark   a Project 6 card that leaves In Progress (any mover) parks its worker
@@ -598,6 +599,12 @@ def _card_move(p, b, frm, to, node, wake, moved_at):
     if frm == board.NEEDS_INPUT and to in ANSWER_COLS:
         # tangentswarm #176: also Needs Input -> Active (then -> In Progress): one revive, here
         return [Action('answered', 0, f'Michal answered the question (card to {to})', dict(node=node, board=b.number))]
+    if frm == board.NEEDS_INPUT and to == board.BACKLOG:
+        # tangentswarm #203 (platform #657, Michal 2026-12-04 3:34 PM ET: "It should be unblocked
+        # now", card to Backlog): also an answer. A PR's worker is resumed and its card goes to
+        # In Progress; an issue with no PR stays in Backlog for the fill (do_answered).
+        return [Action('answered', 0, f'Michal answered the question (card to {to})',
+                       dict(node=node, board=b.number, backlog=True))]
     # tangentswarm #144: a card that leaves Human Review, Staging or Ready (or reaches one of
     # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
     fill_cols = (board.HUMAN_REVIEW, board.STAGING, board.READY)
@@ -1426,6 +1433,11 @@ class Executor:
 
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])
+        backlog = bool(a.args.get('backlog'))
+        if backlog and (not n or getattr(self, 'node_kind', None) == 'Issue'):
+            # tangentswarm #203: an issue card is queued work; the fill launches it from Backlog
+            return self.note(f"Needs Input -> Backlog on issue {'#' + str(n) if n else a.args['node']}: "
+                             "it waits in Backlog for the fill")
         if not n:
             return self.wake(0, 'Needs Input answered on an issue with no PR: TRIAGE handoff', key=f"answered:{a.args['node']}")
         def text():
@@ -1437,10 +1449,26 @@ class Executor:
             return f"Coordinator: #{n}: Michal answered: {said} Build it, then push."
         ok, note = self.deliver_answer(n, text)
         if ok is None:  # tangentswarm #176: his comment (or a first move) revived it already
-            return self.note(f"#{n}: the answer was relayed already: no second revive")
+            self.note(f"#{n}: the answer was relayed already: no second revive")
+            if backlog:  # Codex on PR #375: a move that failed after the relay is tried again
+                self.backlog_to_work(n)
+            return
         if not ok:
             return self.wake(n, f"#{n} answered; no worker could take it ({note})", key=f'answered:{n}')
         self.note(f"#{n}: Michal's answer relayed ({note})")
+        if backlog:
+            self.backlog_to_work(n)
+
+    def backlog_to_work(self, n):
+        """tangentswarm #203: the worker of PR n has Michal's answer (his Needs Input -> Backlog
+        move), so the card goes to In Progress, where a working PR belongs. The column is read
+        again from the item itself first, never from the board cache (Codex on PR #375: the
+        cache can lag a newer move): a card that left Backlog since (his next move, a replay)
+        stays put. A replay of the answer runs this again, so a move that failed is retried."""
+        item, col = self.card_direct(n)
+        if not item or col != board.BACKLOG:
+            return self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.BACKLOG}: not moved")
+        self.move(n, item, board.IN_PROGRESS)
 
     def answer_by_comment(self, a, item):
         """tangentswarm #176 (Michal 2026-12-01 2:36 PM ET): his comment on a PR whose card is in
