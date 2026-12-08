@@ -185,14 +185,83 @@ def test_tell_coordinator_sends_one_methbot_exception_with_the_head():
     assert not list(p6launch.pending_dir().glob('*.json'))
 
 
-def test_tell_coordinator_keeps_a_failed_post_and_needs_a_head():
-    ok, note = parking.tell_coordinator(TS, 73, 'k', 'why', head_fn=lambda r, n: None, tell=lambda *a, **k: 1 / 0)
-    assert not ok and 'no head sha' in note
+def test_tell_coordinator_keeps_a_failed_post():
     ok, note = parking.tell_coordinator(TS, 73, 'k', 'why', head_fn=lambda r, n: HEAD,
                                         tell=lambda *a, **k: 'the POST failed')
     assert ok and 'kept' in note
     kept = [json.loads(p.read_text()) for p in p6launch.pending_dir().glob('*.json')]
     assert [(x['repo'], x['pr'], x['key']) for x in kept] == [(TS, 73, 'k')]
+
+
+def test_a_tell_whose_head_cannot_be_read_is_kept_and_sent_later():
+    """Codex on PR #392 (P2): a failed head read lost the park alert. Now it is kept on disk,
+    and p6launch.retry_pending reads the head again and sends it."""
+    sent = []
+    tell = lambda *a, **k: sent.append((a, k)) or True  # noqa: E731
+    ok, note = parking.tell_coordinator(TS, 73, 'park-not-ready', 'why', head_fn=lambda r, n: None, tell=tell)
+    assert ok and 'could not be read' in note and sent == []
+    assert len(list(p6launch.pending_dir().glob('*.json'))) == 1
+    assert p6launch.retry_pending(tell=tell, head_fn=lambda r, n: None) == (0, 1)    # still no head: kept
+    assert p6launch.retry_pending(tell=tell, head_fn=lambda r, n: HEAD) == (1, 0)
+    (kind, repo, pr), kw = sent[0]
+    assert (kind, repo, pr, kw['head'], kw['key']) == ('exception', TS, 73, HEAD, 'park-not-ready')
+    assert not list(p6launch.pending_dir().glob('*.json'))
+
+
+def test_a_park_alert_with_no_head_yet_is_kept_by_execute(monkeypatch):
+    monkeypatch.setattr(parking, 'pr_head', lambda repo, n: None)
+    req = dict(op='park', mode='park', repo=TS, pr=73, branch='fix-x')
+    out = parking.execute(req, find_worker=lambda r, b: ({'pane': '%55'}, None),
+                          park_fn=lambda pane, **kw: (False, '%55: not parked: the input box is not empty'))
+    assert out['parked'] is False and out['told'] is True
+    kept = [json.loads(p.read_text()) for p in p6launch.pending_dir().glob('*.json')]
+    assert [(x['repo'], x['pr'], x['key'], x['resolve_head']) for x in kept] == [(TS, 73, 'park-not-ready', True)]
+
+
+# -- Codex on PR #392 (P1): the PR and its card are read again before a kept relay goes in ------
+
+def test_a_kept_relay_of_a_parked_card_or_closed_pr_is_dropped_not_sent(tmp_path):
+    from test_parking import park_row, worktree
+    park_row(worktree(tmp_path))
+    for n in (73, 74):
+        keep_relay('Codex: x', n=n)
+    gate = lambda repo, n: 'drop: the PR is open and its card is in Parked' if n == 73 else None  # noqa: E731
+    woke, sent = [], []
+    done, left = parking.retry_held(wake_fn=lambda p: woke.append(p) or (True, 'resumed'),
+                                    tell_fn=lambda r, n, b, t: sent.append(n) or (True, 'sent'),
+                                    gate=gate, out=lambda s: None)
+    assert woke == ['%55'] and sent == [74] and done == [f'{TS}#74'] and left == 0   # one wake: #74's; #73 none
+
+
+def test_a_kept_relay_waits_when_the_pr_cannot_be_read():
+    keep_relay('Codex: x')
+    done, left = parking.retry_held(wake_fn=lambda p: 1 / 0, tell_fn=lambda *a: 1 / 0,
+                                    gate=lambda repo, n: 'wait: the PR state could not be read', out=lambda s: None)
+    assert done == [] and left == 1 and texts() == ['Codex: x']
+
+
+def test_a_card_moved_to_parked_between_two_passes_stops_the_relay():
+    """Interleaving: the card moves after the relay was kept; the next pass reads it again."""
+    keep_relay('Codex: x')
+    cols = {'col': 'In Progress'}
+    gate = lambda repo, n: parking.pr_gate(repo, n, state_fn=lambda r, k: 'OPEN',  # noqa: E731
+                                           col_fn=lambda r, k: cols['col'])
+    retry(not_ready_tell, now=1, coord=lambda *a: (True, 'told'))
+    assert texts() == ['Codex: x']
+    cols['col'] = 'Parked'
+    done, left = parking.retry_held(wake_fn=lambda p: 1 / 0, tell_fn=lambda *a: 1 / 0, gate=gate, out=lambda s: None)
+    assert done == [] and left == 0 and parking.pending() == {}
+
+
+def test_pr_gate_reads_the_pr_state_and_the_card():
+    from tangentswarm import board
+    g = lambda state, col, **k: parking.pr_gate(TS, 73, state_fn=lambda r, n: state, col_fn=lambda r, n: col)  # noqa: E731
+    assert g('OPEN', board.IN_PROGRESS) is None and g('OPEN', None) is None
+    for col in (board.DONE, board.CANCELED, board.PARKED):
+        assert g('OPEN', col).startswith('drop:')
+    assert g('MERGED', board.IN_PROGRESS).startswith('drop:') and g('CLOSED', None).startswith('drop:')
+    assert g(None, None).startswith('wait:')
+    assert parking.pr_gate(TS, 73, state_fn=lambda r, n: 1 / 0, col_fn=lambda r, n: None).startswith('wait:')
 
 
 # -- the webhook relay keeps; the park says so --------------------------------------------------

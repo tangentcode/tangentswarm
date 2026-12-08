@@ -426,17 +426,42 @@ def pr_head(repo, n):
 
 def tell_coordinator(repo, n, key, reason, head_fn=None, tell=None):
     """(ok, note): one MethBot exception for PR repo#n (p6launch.tell_kept: kept on disk until
-    the POST goes through, once per repo, PR, head and key). ok is True once it is sent or kept
-    for the retry; False when no head sha could be read (the caller tries again)."""
+    the POST goes through, once per repo, PR, head and key). Codex on PR #392: a head sha that
+    cannot be read now is read again by p6launch.retry_pending (resolve_head), so the tell is
+    kept, not lost. ok is True once it is sent or kept on disk."""
     from . import alerts
     if alerts.owner_bot(repo) is None:  # no coordinator bot on this board: nothing to keep
         return True, f"{repo or 'no repo'} has no board owner bot: nobody is told"
-    head = (head_fn or pr_head)(repo, n)
-    if not head:
-        return False, f"no head sha for {repo}#{n}: the coordinator is told on a later pass"
     from . import p6launch
-    sent = p6launch.tell_kept({'repo': repo, 'pr': int(n), 'head': head, 'key': key, 'reason': reason}, tell=tell)
+    x = {'repo': repo, 'pr': int(n), 'head': '', 'key': key, 'reason': reason, 'resolve_head': True}
+    sent = p6launch.tell_kept(x, tell=tell, head_fn=head_fn)
     return True, ('MethBot was told' if p6launch._delivered(sent) else f"kept for MethBot ({sent})")
+
+
+def pr_gate(repo, n, state_fn=None, col_fn=None):
+    """Codex on PR #392: why a kept relay or wake of PR repo#n must not go in now, or None.
+    The guard of webhook.Executor.back_to_work, read again just before the wake and the send
+    (AGENTS.md class 1): a merged or closed PR, or a card in Done, Canceled or Parked, is
+    dropped ('drop: ...'); a read that fails keeps it for the next pass ('wait: ...')."""
+    from . import board
+    try:
+        if state_fn is None or col_fn is None:
+            from . import advance, webhook
+            ex = webhook.Executor(dry=False)
+            ex.repo = repo
+            ex.board_ = board.for_repo(repo) or ex.board_
+        state = (state_fn or (lambda r, k: advance.codex_details(ex.g['gql'], k, r).get('state')))(repo, int(n))
+        col = (col_fn or (lambda r, k: ex.card_direct(k, r)[1]))(repo, int(n))
+    except Exception as e:
+        return f"wait: the PR or its card could not be read ({type(e).__name__}: {str(e)[:120]})"
+    if not state:
+        return "wait: the PR state could not be read"
+    if state != 'OPEN' or col in (board.DONE, board.CANCELED, board.PARKED):
+        return f"drop: the PR is {state.lower()} and its card is in {col}"
+    return None
+
+
+still_wanted = pr_gate  # what retry_held calls (looked up at call time; tests replace it)
 
 
 def _spell(key, t, path=None, end=False):
@@ -524,13 +549,15 @@ def ack(key, ids=(), path=None, only_if_empty=False):
 
 
 def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=None, now=None,
-               coord=None):
+               coord=None, gate=None):
     """Run the held wakes, oldest first (swarm-promoted, every RETRY_EVERY s). A wake that is
     still held ends the pass (no capacity). After a resume, the kept relays are sent. A wake
     whose card left In Progress again (intent 'park') with no relay kept is dropped, and so is
     one with nothing parked and no live worker. tangentswarm #335: a relay that fails because
     the worker's prompt is not empty is kept, and the coordinator is told once when that lasts
-    (check_not_ready; coord: its tell, for tests). Returns (done, left)."""
+    (check_not_ready; coord: its tell, for tests). Codex on PR #392: before the wake and the
+    send, the PR and its card are read again (pr_gate; gate: for tests): a merged or closed PR
+    or a card in Done, Canceled or Parked drops the record. Returns (done, left)."""
     from . import slots
     tell_fn = tell_fn or (lambda repo, n, branch, text: slots.tell_p6(repo, n, branch, text))
     done = []
@@ -539,6 +566,14 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
         if not texts and intent(repo, n, intent_path) == 'park':
             if ack(key, path=path, only_if_empty=True):
                 out(f"held wake {key}: its card left In Progress again: dropped")
+            continue
+        stop = (gate or still_wanted)(repo, n)  # Codex on PR #392: read again just before the wake
+        if stop and stop.startswith('drop:'):
+            _pending_rw(path, lambda d: d.pop(key, None))
+            out(f"held wake {key}: {stop[6:]}: dropped with {len(texts)} relay(s)")
+            continue
+        if stop:
+            out(f"held wake {key}: {stop[6:]}; kept")
             continue
         parked = find_of_pr(repo=repo, branch=branch)  # #168: a -vN copy too
         if parked:
