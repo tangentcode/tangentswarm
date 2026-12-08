@@ -1534,7 +1534,8 @@ def self_args(a):
     return (['--minbot', str(a.minbot)] + (['--repo', a.repo] if a.repo else []) if a.minbot else []) + \
         (['--promote-board', str(a.promote_board)] if a.promote_board else []) + \
         (['--board-pass'] if a.board_pass else []) + \
-        (['--ready-sweep', str(a.ready_sweep)] if a.ready_sweep else [])
+        (['--ready-sweep', str(a.ready_sweep)] if a.ready_sweep else []) + \
+        (['--ready-backfill', str(a.ready_backfill)] if getattr(a, 'ready_backfill', None) else [])
 
 
 def requeue_after(args, reset, qdir=None, now=time.time):
@@ -1602,10 +1603,25 @@ def _main(argv=None):
                     help='--promote-board: first the MinBot check of every Auto Review PR (the periodic pass)')
     ap.add_argument('--ready-sweep', type=int, metavar='N',
                     help='the plain Ready merge of board N under the lock (tangentswarm #414, no AI)')
+    ap.add_argument('--ready-backfill', type=int, metavar='N',
+                    help='once: record the staged head of each legacy Ready PR of board N that is already '
+                         'in the staging branch; send the rest back through Staging (tangentswarm #439)')
     a = ap.parse_args(argv)
     from . import eventdb
     eventdb.set_source('cascade')
     try:
+        if a.ready_backfill:
+            from . import readysweep
+            if a.dry_run:
+                readysweep.backfill(a.ready_backfill, dry=True, out=_say)
+                return 0
+            with gatelock.gate_lock(f'swarm-advance --ready-backfill {a.ready_backfill}'):
+                readysweep.backfill(a.ready_backfill, out=_say)
+            try:  # the next sweep merges what got a record; the periodic sweep is the backup
+                readysweep.queue(a.ready_backfill, by='ready-backfill')
+            except (OSError, ValueError) as e:
+                _say(f"ready backfill: sweep not queued ({e}); the periodic sweep runs it")
+            return 0
         if a.ready_sweep:
             from . import readysweep
             if a.dry_run:
