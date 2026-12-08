@@ -1277,13 +1277,13 @@ The board card shows the label, as it shows every label of the PR.
 
 - `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
 - The flow leaves a `blocked` PR out of its columns, as it does a parked one.
-- A card that waits only on unlanded tickets goes to Parked, with native blocked-by links and
+- A card that waits only on unlanded tickets goes to Blocked, with native blocked-by links and
   the `blocked` label. The sanity check and swarm-colsweep leave an open `blocked` issue in
-  Parked.
+  Blocked (tangentswarm #432).
 - When every blocker (native and named) is closed or merged, the check posts one comment
   that the hold is lifted and takes the label off. Then, from a fresh read of the card: an
-  issue in Parked goes to Backlog, and an issue in Backlog stays there, so the pull picks it
-  like any other unblocked Backlog card; a PR in Parked goes to In Progress; a PR in In
+  issue in Blocked goes to Backlog, and an issue in Backlog stays there, so the pull picks it
+  like any other unblocked Backlog card; a PR in Blocked goes to In Progress; a PR in In
   Progress or Needs Input stays with its worker; a PR in a merge column (or with no card)
   wakes the board's owner bot (or swarmbot) to final-check and merge.
 - swarm-webhook queues each close or merge in a swarm repo. swarm-promoted then reads at

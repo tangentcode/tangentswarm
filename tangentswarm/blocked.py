@@ -21,9 +21,9 @@ This module is plain code, no AI step:
 
 The lift, when every blocker (native and named) is closed or merged: one comment that the
 hold is lifted, then the label comes off, then the next step (next_step, a fresh card read):
-  - an issue in Parked goes to Backlog; an issue in Backlog stays there, and the pull picks it
+  - an issue in Blocked goes to Backlog; an issue in Backlog stays there, and the pull picks it
     like any other unblocked Backlog card;
-  - a PR in Parked goes to In Progress; a PR in In Progress or Needs Input stays with its worker;
+  - a PR in Blocked goes to In Progress; a PR in In Progress or Needs Input stays with its worker;
   - a PR in a merge column gets the final-check wake (the owner bot of the item's board, else
     swarmbot/minbot through the exception wake).
 swarm-webhook pokes swarm-promoted with each close or merge in a swarm repo; it reads at once
@@ -110,8 +110,8 @@ def hold_body(blockers, reason):
 def lift_body(blockers, states):
     said = ', '.join(f"{ref(b)} is {states[b].lower()}" for b in blockers)
     return (f"{LIFT_MARK}{_tag_mark(_tag(blockers))}\nHold lifted: {said}. The `{LABEL}` label is removed, and the card goes back into "
-            "the normal flow: an issue in Parked goes to Backlog and an issue in Backlog stays there for the "
-            "pull; a PR in Parked goes to In Progress; a PR in a merge column gets the board owner bot's "
+            "the normal flow: an issue in Blocked goes to Backlog and an issue in Backlog stays there for the "
+            "pull; a PR in Blocked goes to In Progress; a PR in a merge column gets the board owner bot's "
             "final check and merge.")
 
 
@@ -457,10 +457,10 @@ NO_WAKE_COLS = ('In Progress', 'Needs Input')  # a PR here is still a worker's: 
 
 def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None):
     """tangentswarm #431: what follows a lift, from a fresh read of the card (the label is off).
-      - an issue in Parked goes to Backlog; an issue in Backlog (or any other column) stays, and
+      - an issue in Blocked goes to Backlog; an issue in Backlog (or any other column) stays, and
         the pull picks it like any other unblocked Backlog card (its cached blocker read is
         dropped, so the next pick reads it again);
-      - a PR in Parked goes to In Progress, the normal flow; a PR in In Progress or Needs Input
+      - a PR in Blocked goes to In Progress, the normal flow; a PR in In Progress or Needs Input
         is left to its worker;
       - a PR in a merge column (or with no card) gets the final-check wake (wake_owner).
     A failed move raises: the kept wake stays on disk and the next sweep tries again.
@@ -474,13 +474,13 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None):
     card, col = card_of(item, repo)
     if kind == 'issue':
         N.forget(repo, n)
-        if col == board.PARKED:
+        if col == board.BLOCKED:
             (move or _move)(repo, n, kind, card, board.BACKLOG, col)
-            return f"moved {repo}#{n} Parked -> Backlog for the pull"
+            return f"moved {repo}#{n} Blocked -> Backlog for the pull"
         return f"{repo}#{n} stays in {col or 'no column'}; the pull may pick it"
-    if col == board.PARKED:
+    if col == board.BLOCKED:
         (move or _move)(repo, n, kind, card, board.IN_PROGRESS, col)
-        return f"moved {repo}#{n} Parked -> In Progress"
+        return f"moved {repo}#{n} Blocked -> In Progress"
     if col in NO_WAKE_COLS:
         return f"{repo}#{n} stays in {col} with its worker"
     return (owner or wake_owner)(repo, n, blockers, head or item.get('headRefOid'), key)

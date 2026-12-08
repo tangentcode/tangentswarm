@@ -569,7 +569,7 @@ def test_a_native_blocker_in_another_repo_is_not_the_same_number_here():
 
 def test_recheck_checks_only_what_the_closed_item_blocks():
     h = (Hub().add(TS, 203, state='MERGED').add(TS, 9)
-         .add(TS, 431, kind='Issue', labels=['blocked'], col=board.PARKED)
+         .add(TS, 431, kind='Issue', labels=['blocked'], col=board.BLOCKED)
          .add(TS, 432, kind='Issue', labels=['blocked'])
          .add(TS, 500, kind='Issue', labels=['blocked']).add(TS, 501, state='CLOSED'))
     h.block((TS, 431), (TS, 203)).block((TS, 432), (TS, 203), (TS, 9)).block((TS, 500), (TS, 501))
@@ -680,7 +680,7 @@ def _step(h, repo, n, mover, owner):
 
 # class 1: the column is read right before the move
 def test_the_next_step_reads_the_column_fresh():
-    h = Hub().add(TS, 431, kind='Issue', col=board.PARKED)
+    h = Hub().add(TS, 431, kind='Issue', col=board.BLOCKED)
     h.before[(TS, 431)] = lambda: h.items[(TS, 431)].update(col=board.BACKLOG)  # a person moved it
     m, o = Mover(), Waker()
     note = _step(h, TS, 431, m, o)
@@ -689,7 +689,7 @@ def test_the_next_step_reads_the_column_fresh():
 
 # class 3: a failed move keeps the wake, and the next sweep moves the card once
 def test_a_failed_move_after_the_lift_is_kept_and_the_next_sweep_moves_it(monkeypatch):
-    h = Hub().add(TS, 203, state='CLOSED').add(TS, 431, kind='Issue', labels=['blocked'], col=board.PARKED)
+    h = Hub().add(TS, 203, state='CLOSED').add(TS, 431, kind='Issue', labels=['blocked'], col=board.BLOCKED)
     h.block((TS, 431), (TS, 203))
     m = Mover(fail=1)
 
@@ -702,7 +702,7 @@ def test_a_failed_move_after_the_lift_is_kept_and_the_next_sweep_moves_it(monkey
     assert h.items[(TS, 431)]['labels'] == [] and list(B.wake_dir().glob('*.json'))
     B.sweep(gql=h.gql, sh=h.sh, repos=[TS])
     B.sweep(gql=h.gql, sh=h.sh, repos=[TS])
-    assert m.calls == [(TS, 431, 'issue', board.BACKLOG, board.PARKED)]
+    assert m.calls == [(TS, 431, 'issue', board.BACKLOG, board.BLOCKED)]
     assert not list(B.wake_dir().glob('*.json'))
 
 

@@ -108,11 +108,13 @@ def test_a_column_of_only_blocked_prs_is_empty_to_the_flow(monkeypatch, col):
 # tangentswarm #431: the next step after a lift, by kind and column, on Project 4 and Project 6.
 # (kind, column of the card (None: no card), expected: a move target, 'wake' or 'stay')
 NEXT_STEP_MATRIX = [
-    ('Issue', board.PARKED, board.BACKLOG),
+    ('Issue', board.BLOCKED, board.BACKLOG),
+    ('Issue', 'Parked', board.BACKLOG),  # tangentswarm #432: the old name of Blocked
     ('Issue', board.BACKLOG, 'stay'),
     ('Issue', board.TRIAGE, 'stay'),
     ('Issue', None, 'stay'),
-    ('PullRequest', board.PARKED, board.IN_PROGRESS),
+    ('PullRequest', board.BLOCKED, board.IN_PROGRESS),
+    ('PullRequest', 'Parked', board.IN_PROGRESS),
     ('PullRequest', board.IN_PROGRESS, 'stay'),
     ('PullRequest', board.NEEDS_INPUT, 'stay'),
     ('PullRequest', board.AUTO_REVIEW, 'wake'),
@@ -139,7 +141,7 @@ def test_next_step_matrix(repo, kind, col, want):
     elif want == 'wake':
         assert moves == [] and len(wakes) == 1 and wakes[0][3] == S
     else:
-        assert moves == [(repo, 7, 'issue' if kind == 'Issue' else 'pr', 'I1', want, col)] and wakes == []
+        assert moves == [(repo, 7, 'issue' if kind == 'Issue' else 'pr', 'I1', want, board.BLOCKED)] and wakes == []
 
 
 @pytest.mark.parametrize('state', ['CLOSED', 'MERGED'])
