@@ -8,6 +8,7 @@ import urllib.request
 
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import board, webhook as W
 
 REPO = {'full_name': 'tangentcode/platform'}
@@ -165,7 +166,9 @@ class Fake(W.Executor):
         self.calls, self.queued, self.cascades, self.relays, self.wakes = [], [], [], [], []
         self.col, self.full = col, full or {}
         self._g['fetch'] = lambda n, refresh=False: self.full
-        self._g['gql'] = lambda q, **v: {'repository': {'p': self.full, 'pullRequest': self.full}}
+        self._g['gql'] = lambda q, **v: (
+            {'node': {'fieldValueByName': {'name': self.col, 'optionId': board.OPTION.get(self.col)}}}
+            if q == board.ITEM_COL_Q else {'repository': {'p': self.full, 'pullRequest': self.full}})
 
     def card(self, n):
         return ('ITEM', self.col)
@@ -357,7 +360,7 @@ def test_an_undelivered_startup_notice_is_sent_on_the_next_event(monkeypatch):
     assert len(sent) == 1 and len(sent2) == 1
 
 
-CODEX_REVIEW = ['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review']
+CODEX_REVIEW = ghretry.comment_argv(W.REPO, 7, '@codex review')
 
 
 def test_a_push_to_a_non_draft_pr_in_in_progress_goes_to_auto_review_with_codex_for_the_head():
@@ -415,7 +418,7 @@ def test_a_new_head_past_in_progress_returns_to_auto_review():
     ex = Fake(col=board.HUMAN_REVIEW, full=dict(codex_pr(), isDraft=False))
     ex.run(W.Action('handoff', 7, args={'push': True}))
     assert ex.calls[0][-1] == board.OPTION[board.AUTO_REVIEW]
-    assert ['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review'] in ex.calls and ex.cascades == [1]
+    assert ghretry.comment_argv(W.REPO, 7, '@codex review') in ex.calls and ex.cascades == [1]
 
 
 def test_a_human_comment_in_human_review_waits_for_michals_move():

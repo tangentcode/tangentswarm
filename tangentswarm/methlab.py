@@ -367,6 +367,11 @@ class FakeGitHub:
             p = self.pr(int(argv[3]), argv[argv.index('-R') + 1])
             self._comment(p, argv[argv.index('--body') + 1], SWARM_USER)
             return ''
+        if argv[:4] == ['gh', 'api', '-X', 'POST'] and re.fullmatch(r'repos/[^/]+/[^/]+/issues/\d+/comments', argv[4]):
+            repo, n = argv[4].split('/issues/')[0][len('repos/'):], int(argv[4].split('/')[4])
+            body = next(a for a in argv if a.startswith('body='))[len('body='):]
+            self._comment(self.pr(n, repo), body, SWARM_USER)  # tangentswarm #284: the REST comment
+            return ''
         if argv[:3] == ['gh', 'issue', 'close']:
             i = self.issues.get((argv[argv.index('-R') + 1], int(argv[3])))
             if i is None:

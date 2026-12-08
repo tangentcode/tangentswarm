@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import board, cursor_api, cursor_workers as CW, launcher as L, slots, spool, stophook
 
 
@@ -742,7 +743,7 @@ def test_the_remote_handoff_marks_ready_asks_codex_and_moves_the_card():
     calls = []
     line = stophook.hand_off_remote('fix-it', g=g, sh=calls.append)
     assert calls == [['gh', 'pr', 'ready', '7', '-R', stophook.REPO],
-                     ['gh', 'pr', 'comment', '7', '-R', stophook.REPO, '--body', '@codex review']]
+                     ghretry.comment_argv(stophook.REPO, 7, '@codex review')]
     assert g.moves == [('ITEM7', 'Auto Review')] and 'Marked the pull request ready' in line
 
 

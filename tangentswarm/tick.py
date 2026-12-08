@@ -605,6 +605,8 @@ def attach_prs(panes, prs):
 # the pass
 
 class Tick:
+    gh_sleep = staticmethod(time.sleep)  # ghretry's backoff (tangentswarm #284); tests set a fake
+
     def __init__(self, dry_run=False, verbose=False, out=print):
         self.dry = dry_run
         self.verbose = verbose
@@ -792,15 +794,21 @@ class Tick:
             self.change(f"#{n} not marked ready and no \"@codex review\" for head {head[:8]}: {res['why']}")
             return  # tangentswarm #183: at the round limit the PR goes to Needs Input
         if pr['draft']:
-            if not self.dry:
-                sh(['gh', 'pr', 'ready', str(n), '-R', REPO], check=True)
+            if not self.dry:  # tangentswarm #284: a rate limit is tried again after a backoff
+                from . import ghretry
+                ghretry.mark_ready(lambda argv: sh(argv, check=True), REPO, n, sleep=self.gh_sleep,
+                                   still=board.still_in(self.g, pr['item'], (board.IN_PROGRESS, board.AUTO_REVIEW)))
             self.change(f"#{n} marked ready (Claude finished, head {head[:8]} pushed)")
         if not self.dry:
-            board.move_card(self.g, pr['item'], board.AUTO_REVIEW, n=pr.get('number'))
+            board.move_card(self.g, pr['item'], board.AUTO_REVIEW, n=pr.get('number'), sleep=self.gh_sleep,
+                            expect=(board.IN_PROGRESS,))
         self.change(f"#{n} card In Progress -> Auto Review")
         if codex_clean:
             return
-        res = codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=self.dry)
+        # Codex on PR #329: a rate-limited ask is retried only while the card is still in In
+        # Progress or Auto Review (a person's move to Needs Input, Parked or Done wins)
+        res = codexrounds.ask(n, head, 'swarm-tick', full, state=self.state, dry=self.dry, sleep=self.gh_sleep,
+                              still=board.still_in(self.g, pr['item'], (board.IN_PROGRESS, board.AUTO_REVIEW)))
         if res['kind'] in ('skip', 'limit'):
             return
         if res['kind'] == 'carry':  # tangentswarm #162: the hr-gate step takes the clean head
