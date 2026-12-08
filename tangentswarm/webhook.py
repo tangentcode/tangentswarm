@@ -135,6 +135,14 @@ ROOT_CAUSE = ("ROOT-CAUSE RULE: fix the root cause, list the neighbor cases, add
 ROOT_CAUSE_P6 = ("ROOT-CAUSE RULE: fix the root cause, list the neighbor cases, add tests, and say which "
                  "ones they cover. Fix and push, then follow your brief for the Codex threads and the next review. "
                  "If a finding is already fixed and you change nothing, still report done (the handoff tool).")
+# tangentswarm #179 (methodology #145, Michal 2026-11-30 11:22 AM ET): once Codex has passed
+# a PR, a later feature request goes into a new PR, not the passed one. The coordinator files
+# the issue; fixes for review findings still go on the same PR. Added to each relay of a
+# human or bot comment (comment, reject, send-back) when Codex is clean on the head.
+CODEX_PASSED = ("CODEX-PASSED RULE: Codex has passed this PR on {head}. If this asks for a NEW feature, do not "
+                "add it to this PR and do not push for it: ask the coordinator through needs_input to file a new "
+                "issue for the feature, which then gets its own PR, and leave this PR unchanged. Fixes for review "
+                "findings and bugs in this PR's own change still go on this PR.")
 P6_NO_WAKE = ('Codex findings',)  # tangentswarm #99: on Project 6, no live worker is logged only
 
 
@@ -755,18 +763,33 @@ class Executor:
     def root_cause(self):
         return ROOT_CAUSE if self.platform() else ROOT_CAUSE_P6
 
-    def back_to_work(self, n, text, why):
+    def codex_passed(self, n, details=None):
+        """tangentswarm #179: ' ' + CODEX_PASSED when Codex is clean on PR n's head (a carry
+        of the same patch counts), else ''. Read just before the relay (AGENTS.md class 1): a
+        verdict from an older head never counts. details: a CODEX_FIELDS read made now."""
+        from . import advance
+        if details is None:
+            details = advance.codex_details(self.g['gql'], n, self.repo)
+        if advance.codex_decision(details)[0] != 'clean':
+            return ''
+        return ' ' + CODEX_PASSED.format(head=(details.get('headRefOid') or '')[:8])
+
+    def back_to_work(self, n, text, why, passed_rule=False):
         """Relay, then In Progress, only when a worker has it (never demote into a column with
         no worker); else wake swarmbot. A merged or closed PR, or a card in Done, Canceled or
         Parked, is left alone (Codex on PR #26: a late Codex or CI delivery restarted done work).
+        passed_rule: add CODEX_PASSED when Codex has passed the head (tangentswarm #179).
         tangentswarm #146: a Ready PR fixed in place (flow.fixing) gets the relay and stays in Ready.
         tangentswarm #99: Codex findings on a Project 6 PR with no live worker never wake
         swarmbot; they are one deduped log line (the worker polls its own review)."""
         from . import advance
-        state = (advance.codex_details(self.g['gql'], n, self.repo).get('state') or 'OPEN')
+        details = advance.codex_details(self.g['gql'], n, self.repo)
+        state = (details.get('state') or 'OPEN')
         item, col = self.card(n)
         if state != 'OPEN' or col in (board.DONE, board.CANCELED, board.PARKED):
             return self.note(f"#{n}: {why}, but the PR is {state.lower()} and its card is in {col}: no rework")
+        if passed_rule:
+            text += self.codex_passed(n, details)
         ok, said = self.to_worker(n, text)
         if not ok:
             if not self.platform() and why in P6_NO_WAKE:
@@ -1024,7 +1047,7 @@ class Executor:
             return self.note(f"#{a.pr}: comment while in {col}: no relay")
         text = (f"Coordinator: #{a.pr}: {a.args.get('author')} commented ({a.args.get('url')}): "
                 f"{' '.join((a.args.get('body') or '').split())[:600]} {self.root_cause()}")
-        self.back_to_work(a.pr, text, f"comment by {a.args.get('author')}")
+        self.back_to_work(a.pr, text, f"comment by {a.args.get('author')}", passed_rule=True)
 
     def do_issue_comment(self, a):
         item, col = self.card(a.pr)
@@ -1127,7 +1150,7 @@ class Executor:
         cs = self.comments_since_head(n, before=a.args.get('at'))
         said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs) or '(no comment: see the PR)'
         ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal sent it back from Human Review: {said} "
-                                     f"{self.root_cause()}")
+                                     f"{self.root_cause()}{self.codex_passed(n)}")
         if not ok:
             return self.wake(n, f"#{n} rejected; no worker could take it ({note})", key=f'reject:{n}')
         self.note(f"#{n}: Michal's rejection relayed ({note})")
@@ -1148,7 +1171,7 @@ class Executor:
         self.draft(n)
         said = ' | '.join(f"{login(c.get('author'))}: " + ' '.join((c.get('body') or '').split())[:400] for c in cs)
         ok, note = self.to_worker(n, f"Coordinator: #{n}: the board owner bot sent it back from Ready: {said} "
-                                     f"{self.root_cause()}")
+                                     f"{self.root_cause()}{self.codex_passed(n)}")
         if not ok:
             return self.wake(n, f"#{n} sent back from Ready; no worker could take it ({note})", key=f'sendback:{n}')
         self.note(f"#{n}: the owner bot's send-back relayed ({note})")
