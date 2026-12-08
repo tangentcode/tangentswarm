@@ -243,7 +243,9 @@ def ci_problem(runs):
     """tangentswarm #30: why CI on the head is not green, or None. A failed, cancelled or
     timed-out job is never green (platform #516: "Linux mna tests" failed at 10:17 PM ET and
     a MinBot pass at 10:20 PM ET still said "CI green (5 checks)"); a job still running is
-    not green yet. Skipped and neutral jobs are fine."""
+    not green yet. Skipped and neutral jobs are fine here: the MinBot check does not start
+    the tests (with SWARM_STAGING_PLACE=1 the Staging place does, tangentswarm #211). hr-gate
+    row 5 needs real Linux mna and rs runs, and a skipped one fails it (row_text, #203)."""
     bad = [f'"{c.get("name")}" {c.get("conclusion")}' for c in runs
            if c.get('status') == 'completed' and c.get('conclusion') in CI_BAD]
     if bad:
@@ -331,6 +333,42 @@ def carried_why(others):
     nums = ', '.join(f'#{m}' for m in others)
     return (f"it carries commits of open PR {nums} that are not on main yet: {nums} has to land first "
             "(tangentswarm #174)")
+
+
+LINUX_ROW = '5 '
+NO_LINUX = 'no Linux GitHub checks'
+
+
+def plain_linux_why(why):
+    """tangentswarm #203: hr-gate row 5 ("5 CI green (Linux)") in plain words. A skipped
+    Linux mna or rs run is not a pass (platform #662: the Auto Review note said "5 CI green
+    (Linux): Linux GitHub Linux rs tests=skipped", and the card sat for two days). The text
+    names the skipped jobs and says that nothing ran on the head. Any other text is kept."""
+    why = why or ''
+    if why.startswith(NO_LINUX):
+        return 'Linux tests did not run: no Linux mna or rs run on this exact head'
+    m = re.match(r'Linux GitHub (.*?)(; other GitHub failures: .*)?$', why)
+    if not m:
+        return why
+    jobs = [j.rsplit('=', 1) for j in m.group(1).split(', ')]
+    if not all(len(j) == 2 for j in jobs):
+        return why
+    skipped = [n for n, state in jobs if state.lower() == 'skipped']
+    if not skipped:
+        return why
+    rest = [f"{n}={state}" for n, state in jobs if state.lower() != 'skipped']
+    text = 'Linux tests skipped, not a pass: ' + ', '.join(skipped) + ' (no real run on this head)'
+    if rest:
+        text = 'Linux tests not green: ' + ', '.join(rest) + '; ' + text
+    return text + (m.group(2) or '')
+
+
+def row_text(name, why):
+    """One failed hr-gate row for the Auto Review note: 'name: why'. Row 5 is in plain words
+    (plain_linux_why) and named "5 Linux CI", since "CI green" on a failed row reads as a pass."""
+    if name.startswith(LINUX_ROW):
+        return f"5 Linux CI: {plain_linux_why(why)[:160]}"
+    return f"{name.strip()}: {(why or '')[:80]}"
 
 
 def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None):
@@ -789,7 +827,7 @@ class Advance:
         full = self.g['fetch'](n, refresh=True)
         with self.g['ScratchRepo']() as scratch:
             rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](), scratch=scratch)
-        bad = [f"{name.strip()}: {why[:80]}" for name, ok, why in rows if name.startswith(MINBOT_ROWS) and not ok]
+        bad = [row_text(name, why) for name, ok, why in rows if name.startswith(MINBOT_ROWS) and not ok]
         return '; '.join(bad) if bad else None
 
     def resolve_addressed(self, n, d):

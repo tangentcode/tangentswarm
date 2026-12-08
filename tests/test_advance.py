@@ -216,7 +216,49 @@ def test_minbot_pass_refuses_a_failed_gate_row(board_read):
     g = Gate(cols, details={7: codex_pr()}, rows=rows)
     out, calls = run(g)
     assert calls == [] and g.moves == []
-    assert out[0].startswith('nothing to do: Auto Review: #7 5 CI green (Linux): FAILURE') and not waits()
+    assert out[0].startswith('nothing to do: Auto Review: #7 5 Linux CI: FAILURE') and not waits()
+
+
+def test_minbot_pass_says_in_plain_words_that_skipped_linux_tests_are_not_a_pass(board_read):
+    """tangentswarm #203 (platform #662, event 43078): only skipped Linux runs on the head.
+    The note names the skipped jobs and says that no real run happened, not "CI green"."""
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
+            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
+    board_read(cols)
+    why = 'Linux GitHub Linux rs tests=skipped, Linux mna tests=skipped'
+    rows = [r if not r[0].startswith('5 ') else ('5 CI green (Linux)', False, why) for r in GOOD_ROWS]
+    g = Gate(cols, details={7: codex_pr()}, rows=rows)
+    out, calls = run(g)
+    assert calls == [] and g.moves == []
+    assert ('#7 5 Linux CI: Linux tests skipped, not a pass: Linux rs tests, Linux mna tests '
+            '(no real run on this head)') in out[0]
+    assert 'CI green' not in out[0]
+
+
+@pytest.mark.parametrize('why, want', [
+    ('Linux GitHub Linux rs tests=skipped, Linux mna tests=skipped',
+     'Linux tests skipped, not a pass: Linux rs tests, Linux mna tests (no real run on this head)'),
+    ('Linux GitHub Linux rs tests=failure, Linux mna tests=SKIPPED',
+     'Linux tests not green: Linux rs tests=failure; Linux tests skipped, not a pass: Linux mna tests '
+     '(no real run on this head)'),
+    ('Linux GitHub Linux mna tests=skipped; other GitHub failures: [x]',
+     'Linux tests skipped, not a pass: Linux mna tests (no real run on this head); other GitHub failures: [x]'),
+    ('no Linux GitHub checks on this exact head',
+     'Linux tests did not run: no Linux mna or rs run on this exact head'),
+    ('Linux GitHub Linux rs tests=failure', 'Linux GitHub Linux rs tests=failure'),
+    ('Linux GitHub Linux rs tests=in_progress', 'Linux GitHub Linux rs tests=in_progress'),
+    ('CI PR merged: missing Linux rs checks on this exact head', 'CI PR merged: missing Linux rs checks on this exact head'),
+    ('', ''), (None, ''),
+])
+def test_plain_linux_why(why, want):
+    assert A.plain_linux_why(why) == want
+
+
+def test_row_text_names_row_5_without_green_and_keeps_other_rows():
+    assert A.row_text('5 CI green (Linux)', 'Linux GitHub Linux rs tests=skipped').startswith(
+        '5 Linux CI: Linux tests skipped, not a pass: Linux rs tests')
+    assert A.row_text('2 mergeable onto main ', 'x' * 200) == '2 mergeable onto main: ' + 'x' * 80
+    assert A.row_text('3 Codex clean on head', None) == '3 Codex clean on head: '
 
 
 def test_a_failed_job_on_the_head_blocks_the_minbot_pass_and_says_why(board_read, monkeypatch):
