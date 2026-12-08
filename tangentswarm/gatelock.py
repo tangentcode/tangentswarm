@@ -23,6 +23,10 @@ Contract (hr-gate and pending-promote implement the same one inline):
                EXIT_BUSY with "queued". The swarm-promoted daemon owns the queue and runs
                each request under the lock, oldest first (drain). Only QUEUE_TOOLS may be
                queued; a request older than QUEUE_MAX_AGE is dropped.
+               A request may carry a not-before time ("after", epoch seconds): the drain
+               leaves it in the queue until then, and its age counts from then
+               (tangentswarm #411: a rate-limited `swarm-advance --minbot` queues itself
+               again for after the reset).
 
   waiting      to wait for the lock, use swarm-lock --wait SECONDS (flock). Never a
                `until ! pgrep -f pending-promote` loop: -f matches the loop's own command
@@ -151,8 +155,10 @@ def queue_key(argv):
     return hashlib.sha1('\0'.join(argv).encode()).hexdigest()[:16]
 
 
-def enqueue(argv, by='', qdir=None, now=None):
-    """Queue argv to run under the lock. One file per distinct argv; returns its path."""
+def enqueue(argv, by='', qdir=None, now=None, after=None):
+    """Queue argv to run under the lock. One file per distinct argv; returns its path.
+    after: run it no earlier than this epoch time (None: at the next drain). A request for
+    the same argv that is already queued is kept as it is."""
     qdir = qdir or QUEUE_DIR
     if os.path.basename(argv[0]) not in QUEUE_TOOLS:
         raise ValueError(f"only {', '.join(QUEUE_TOOLS)} may be queued, not {argv[0]}")
@@ -160,32 +166,47 @@ def enqueue(argv, by='', qdir=None, now=None):
     path = qdir / f"{queue_key(argv)}.json"
     if not path.exists():
         tmp = path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(dict(argv=list(argv), at=time.time() if now is None else now, by=by)))
+        req = dict(argv=list(argv), at=time.time() if now is None else now, by=by)
+        if after is not None:
+            req['after'] = float(after)
+        tmp.write_text(json.dumps(req))
         os.replace(tmp, path)
     return path
 
 
-def queued(qdir=None):
-    """[(path, request)] oldest first. Unreadable files are skipped."""
+def not_before(req):
+    """The epoch time before which request req must not run (0: none)."""
+    try:
+        return float(req.get('after') or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def queued(qdir=None, now=None):
+    """[(path, request)] oldest first. Unreadable files are skipped. With now: only the
+    requests that are due (no not-before time after now)."""
     qdir = qdir or QUEUE_DIR
     out = []
     for path in qdir.glob('*.json') if qdir.exists() else []:
         try:
             req = json.loads(path.read_text())
-            out.append((path, req))
         except (OSError, ValueError):
             continue
+        if not isinstance(req, dict) or (now is not None and not_before(req) > now):
+            continue
+        out.append((path, req))
     return sorted(out, key=lambda pr: pr[1].get('at', 0))
 
 
 def drain(run, say, qdir=None, now=None, max_age=None):
-    """Run every queued request (the caller holds the lock). The file is removed before the
-    run, so a request queued again during the run waits for the next drain. Returns
-    [(argv, rc)]. A request older than max_age, or not for QUEUE_TOOLS, is dropped."""
+    """Run every queued request that is due (the caller holds the lock). The file is removed
+    before the run, so a request queued again during the run waits for the next drain.
+    Returns [(argv, rc)]. A request older than max_age, or not for QUEUE_TOOLS, is dropped.
+    A request with a not-before time stays queued until then; its age counts from then."""
     now = time.time() if now is None else now
     max_age = QUEUE_MAX_AGE if max_age is None else max_age
     done = []
-    for path, req in queued(qdir):
+    for path, req in queued(qdir, now=now):
         argv = req.get('argv') or []
         try:
             path.unlink()
@@ -194,7 +215,7 @@ def drain(run, say, qdir=None, now=None, max_age=None):
         if not argv or os.path.basename(argv[0]) not in QUEUE_TOOLS:
             say(f"queue: dropped a request that is not for {', '.join(QUEUE_TOOLS)}: {argv[:1]}")
             continue
-        age = now - req.get('at', now)
+        age = now - max(req.get('at', now), not_before(req) or req.get('at', now))
         if age > max_age:
             say(f"queue: dropped {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'})")
             continue

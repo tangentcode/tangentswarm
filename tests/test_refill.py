@@ -211,7 +211,7 @@ def test_the_resync_runs_after_the_refill_drain_and_outside_the_lock(monkeypatch
     cols = {HR: [{'number': 1}], ST: [{'number': 5}]}
     monkeypatch.setattr(P, 'read_columns', lambda gql, **k: cols)
     monkeypatch.setattr(P.gatelock, 'gate_lock', lambda name: Lock(order))
-    monkeypatch.setattr(P.gatelock, 'queued', lambda: [])
+    monkeypatch.setattr(P.gatelock, 'queued', lambda **k: [])
     p = P.Promoter(g={'gql': None})
     p.last_main = 'o' * 40
     monkeypatch.setattr(p, 'clock_line', lambda: order.append('clock'))
@@ -227,7 +227,7 @@ def test_the_resync_runs_after_the_refill_drain_and_outside_the_lock(monkeypatch
 def test_an_idle_check_resyncs_and_a_dry_run_never_does(monkeypatch):
     order = []
     monkeypatch.setattr(P, 'read_columns', lambda gql, **k: {HR: [{'number': 1}, {'number': 2}]})
-    monkeypatch.setattr(P.gatelock, 'queued', lambda: [])
+    monkeypatch.setattr(P.gatelock, 'queued', lambda **k: [])
     for dry, want in ((False, ['side', 'resync']), (True, ['side'])):
         order.clear()
         p = P.Promoter(g={'gql': None}, dry_run=dry)

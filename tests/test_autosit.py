@@ -196,8 +196,11 @@ def test_the_reason_is_the_minbot_check_now_and_what_the_re_check_does():
     green = lambda h, repo: [{'name': 'Linux', 'status': 'completed', 'conclusion': 'success'}]
     running = lambda h, repo: [{'name': 'Linux', 'status': 'in_progress', 'conclusion': None}]
     # platform #646 and #662: a clean Codex review and green CI, yet nothing moved them
-    assert autosit.reason(Gql({}, details={646: details()}), pr(), runs=green) == (
-        'MinBot check now: it passes; the re-check moves it to Ready unless an hr-gate row (1, 2, 3 or 5) fails')
+    # tangentswarm #411: under the Staging place a pass waits in Auto Review; it never says Ready
+    why = autosit.reason(Gql({}, details={646: details()}), pr(), runs=green)
+    assert why == ('MinBot check now: it passes; the PR stays in Auto Review and waits for its Staging turn, '
+                   'unless an hr-gate row (1, 2, 3 or 5) fails')
+    assert 'Ready' not in why
     thread = {'isResolved': False, 'isOutdated': False,
               'comments': {'nodes': [{'author': {'login': 'chatgpt-codex-connector[bot]'}, 'originalCommit': {'oid': HEAD}}]}}
     why = autosit.reason(Gql({}, details={646: details(reviewThreads={'nodes': [thread]})}), pr(), runs=green)
@@ -214,7 +217,8 @@ def test_the_reason_is_the_minbot_check_now_and_what_the_re_check_does():
 def test_the_reason_on_a_board_without_staging_is_its_gate(monkeypatch):
     monkeypatch.setattr(A, 'check_runs', lambda h, repo=None: [])
     assert autosit.reason(Gql({}, details={646: details()}), pr(SWARM)) == (
-        'MinBot check now: it passes; the re-check moves it to Ready')
+        'MinBot check now: it passes; the re-check moves it to Ready '
+        '(to Human Review when it has the human-review label)')
     why = autosit.reason(Gql({}, details={646: details(mergeable='UNKNOWN')}), pr(SWARM))
     assert why == 'MinBot check now: GitHub has not confirmed it merges cleanly yet (mergeable UNKNOWN)'
 
@@ -224,7 +228,8 @@ def test_the_default_reason_reads_the_pr_and_goes_in_the_report(monkeypatch):
     r = Rig()
     autosit.run(Gql({4: [node(646, T0)]}, details={646: details()}), T0 + 5 * H, apply=True,
                 send=r.send, queue=r.queue, hours=4)
-    assert 'MinBot check now: it passes; the re-check moves it to Ready' in r.bodies[0]
+    assert 'MinBot check now: it passes; the PR stays in Auto Review and waits for its Staging turn' in r.bodies[0]
+    assert 'moves it to Ready' not in r.bodies[0]  # tangentswarm #411: a platform pass waits for the place
 
 
 # -- delivery and the watchdog ----------------------------------------------------------

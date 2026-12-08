@@ -14,7 +14,8 @@ the first useful step, nearest Human Review first:
   3. minbot    an Auto Review PR passes minbot_check (tangentswarm #154: the head Codex
                reviewed, not a draft, no open question for Michal, no conflict with main,
                no open Codex thread on the head, Codex clean on it, every CI job green)
-               and hr-gate rows 1, 2, 3 and 5: move the card to Ready. hr-gate condition 4
+               and hr-gate rows 1, 2, 3 and 5: the card stays in Auto Review and waits for
+               its Staging turn (the Staging place, tangentswarm #211, #381). hr-gate condition 4
                runs the same minbot_check on the head itself, so no pass comment is posted
                and nothing waits on one. An Auto Review PR that stays only because of an
                open Codex thread on its head or a conflict with main goes back to rework
@@ -25,7 +26,8 @@ Nothing to do: exit 0 with one summary line.
 
     swarm-advance [--dry-run]
 Exit 0 = a step ran or nothing to do, 75 = busy (queued: the swarm-promoted daemon runs it
-under the lock), 2 = error.
+under the lock) or a GraphQL rate limit (queued again, due after the reset: tangentswarm
+#411), 2 = error.
 
     swarm-advance --cascade [--dry-run]
 The merge or reject event runs this: the whole just-in-time cascade (see Cascade) in one
@@ -643,7 +645,8 @@ class Advance:
         """The MinBot step on Auto Review: minbot_check (the same check as hr-gate condition
         4), then hr-gate rows 1, 2, 3 and 5. The addressed Codex threads (older heads, Codex
         clean on the head) are resolved before the hr-gate rows run (tangentswarm #185). A
-        pass moves the card to Ready; no comment is needed (tangentswarm #154). A conflict or
+        pass keeps the card in Auto Review, where it waits for the Staging place (apply_pass,
+        tangentswarm #211, #381); no comment is needed (tangentswarm #154). A conflict or
         an open Codex thread on the head sends the PR back to rework; a red job gets the
         "MinBot check" comment once per head. A failed check is recorded (note_failed), so
         the cascade retries it when the PR changes. `details` is a codex_details read of the
@@ -713,8 +716,8 @@ class Advance:
 
     def minbot_one(self, n):
         """swarm-advance --minbot N (the Stop hook, tangentswarm #28; the webhook on a clean
-        Codex result or green CI): the MinBot check of one PR. In Auto Review a pass moves the
-        card to Ready. In Ready (a fix in place, tangentswarm #154) the card stays; a pass
+        Codex result or green CI): the MinBot check of one PR. In Auto Review a pass keeps the
+        card there: it waits for its Staging turn (tangentswarm #211, #381). In Ready (a fix in place, tangentswarm #154) the card stays; a pass
         resolves the addressed Codex threads and wakes the cascade, since hr-gate condition 4
         now runs the same check. Every run writes one minbot-check event row."""
         from .promoted import read_columns
@@ -810,7 +813,8 @@ class Advance:
         MinBot check): retry the MinBot check of an Auto Review PR whose last check failed,
         once its state changed since (minbot_state: a new head, a new Codex result, a resolved
         or new thread). A PR with no failed check, or with nothing new, is left alone. A pass
-        moves the card to Ready and flags one more cascade pass, so the fill can pull it."""
+        keeps the card in Auto Review, where it waits for the Staging place, and flags one more
+        cascade pass, so the place can take it."""
         n = p['number']
         if was is None:
             return False
@@ -1478,6 +1482,29 @@ def queue_self(args=(), qdir=None):
         return f'NOT queued ({e})'
 
 
+def self_args(a):
+    """The swarm-advance arguments that run the same request again (--cascade has its own
+    rerun flag). Codex on PR #47: keep --repo and --board-pass."""
+    return (['--minbot', str(a.minbot)] + (['--repo', a.repo] if a.repo else []) if a.minbot else []) + \
+        (['--promote-board', str(a.promote_board)] if a.promote_board else []) + \
+        (['--board-pass'] if a.board_pass else [])
+
+
+def requeue_after(args, reset, qdir=None, now=time.time):
+    """tangentswarm #411: queue `swarm-advance ARGS` again, due RERUN_SLACK s after the
+    GraphQL reset (in an hour when the reset is not known), the same wait as the cascade's
+    rerun. The drain removes a request before it runs it, so without this a rate-limited
+    --minbot check is lost. Returns a note."""
+    from .promoted import BIN
+    after = (reset or now() + 3600) + RERUN_SLACK
+    try:
+        gatelock.enqueue([str(BIN / 'swarm-advance'), *args], by=f"pid {os.getpid()} after a rate limit",
+                         qdir=qdir, after=after)
+    except (OSError, ValueError) as e:
+        return f"NOT queued again ({e})"
+    return f"queued again for swarm-promoted, due at {gqlmeter.when(after)}"
+
+
 def _say(line):
     """A progress line: ET time stamp, printed at once, and kept in CASCADE_LOG (a caller that
     pipes us through tail sees nothing until we exit)."""
@@ -1537,17 +1564,20 @@ def main(argv=None):
             return Advance().step()
     except gatelock.Busy as e:
         # No "busy, give up": the swarm-promoted daemon owns the queue and runs it under the lock.
-        args = (['--minbot', str(a.minbot)] + (['--repo', a.repo] if a.repo else []) if a.minbot else []) + \
-            (['--promote-board', str(a.promote_board)] if a.promote_board else []) + \
-            (['--board-pass'] if a.board_pass else [])  # Codex on PR #47: keep them
-        print(f"busy: {e}; " + queue_self(args))
+        print(f"busy: {e}; " + queue_self(self_args(a)))
         return gatelock.EXIT_BUSY
     except CascadeTimeout as e:  # a dry run (no lock, no flag)
         _say(f"stopped: {e}")
         return EXIT_TIMEOUT
     except (RuntimeError, subprocess.TimeoutExpired, OSError, ValueError) as e:
-        if rate_limited(e):  # a dry run or a plain step: no lock to keep, no rerun to schedule
-            print(f"swarm-advance: GraphQL rate limit; it resets at {gqlmeter.when(getattr(e, 'reset', None))}; no retry",
+        if rate_limited(e):
+            reset = getattr(e, 'reset', None)
+            # tangentswarm #411: the gate queue removed our request before this run, so a run
+            # that holds the lock (--minbot, --promote-board, a plain step) queues itself again
+            # for after the reset. A dry run changes nothing.
+            note = ('no retry (dry run)' if a.dry_run else 'the rerun flag stays' if a.cascade
+                    else requeue_after(self_args(a), reset))
+            print(f"swarm-advance: GraphQL rate limit; it resets at {gqlmeter.when(reset)}; {note}",
                   file=sys.stderr)
             return EXIT_RATELIMIT
         print(f"swarm-advance error: {e}", file=sys.stderr)

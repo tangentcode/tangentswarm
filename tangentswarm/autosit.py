@@ -13,9 +13,12 @@ default 4) has stalled. For each stalled PR the run does three things:
 
   1. Re-check: it queues `swarm-advance --minbot N` (with `--repo R` off the platform repo)
      for the swarm-promoted daemon, which runs it under the serial lock. That is the MinBot
-     step: a pass moves the card to Ready; on the platform board an open Codex thread on the
-     head or a conflict with main sends the PR back to rework (tangentswarm #102). It is
-     queued on every run while the PR still sits there.
+     step. On the platform board a pass does not move the card: it stays in Auto Review and
+     waits for its Staging turn (the Staging place, tangentswarm #211, #381); an open Codex
+     thread on the head or a conflict with main sends the PR back to rework (tangentswarm
+     #102). On a board without staging a pass moves the card to Ready, or to Human Review
+     when it has the human-review label (tangentswarm #210). It is queued on every run while
+     the PR still sits there.
   2. Reason: it reads the PR and runs the same MinBot check (advance.minbot_check; on a board
      without staging boardflow.gate_problem), so the report says why the PR is still there.
   3. Report: one combined report per run of the new stalls goes to Michal right away, through
@@ -114,6 +117,14 @@ NEXT = {
 }
 
 
+# tangentswarm #411: what a pass of the re-check does. Under the Staging place (#211, #381) a
+# platform pass does not move the card to Ready: it waits in Auto Review for its Staging turn.
+PASS_PLATFORM = ("MinBot check now: it passes; the PR stays in Auto Review and waits for its Staging "
+                 "turn, unless an hr-gate row (1, 2, 3 or 5) fails")
+PASS_NO_STAGING = ("MinBot check now: it passes; the re-check moves it to Ready "
+                   "(to Human Review when it has the human-review label)")
+
+
 def reason(gql, p, runs=None):
     """Why PR p is still in Auto Review, in one plain sentence: the MinBot check now. runs:
     the check-run reader (advance.check_runs; tests pass a fake)."""
@@ -123,14 +134,12 @@ def reason(gql, p, runs=None):
         if p['repo'] != A.REPO:
             from .boardflow import gate_problem
             why = gate_problem(d, p['head'], p['repo'])
-            return (f"MinBot check now: {why}" if why else
-                    "MinBot check now: it passes; the re-check moves it to Ready")
+            return (f"MinBot check now: {why}" if why else PASS_NO_STAGING)
         fail = A.minbot_check(d, p['head'], p['repo'], runs=runs)
     except Exception as e:
         return f"MinBot check not read ({type(e).__name__}: {str(e)[:120]})"
     if fail is None:
-        return ("MinBot check now: it passes; the re-check moves it to Ready "
-                "unless an hr-gate row (1, 2, 3 or 5) fails")
+        return PASS_PLATFORM
     kind, why = fail
     nxt = NEXT.get(kind)
     return f"MinBot check now: {why}" + (f"; {nxt}" if nxt else '')
