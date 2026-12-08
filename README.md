@@ -1255,17 +1255,19 @@ old `held.json`; the next passes find each conflict again.
 
 The GitHub hook runs `swarm-flow event` on `projects_v2_item` and merge events.
 
-### The blocked label: a merge held on purpose (tangentswarm #245)
+### The blocked label: a hold on purpose (tangentswarm #245, #431)
 
 A bot that holds the merge of a PR (or an issue) until another item lands puts the `blocked`
-label on it, together with a comment that names the blocker and the reason. `swarm-blocked`
-does both, comment first:
+label on it. The blockers are GitHub's native "Blocked by" relationships (the source of truth
+since 2026-12-07) of the item and, for a PR, of each issue it closes. A comment that names the
+blocker and the reason is the fallback. `swarm-blocked hold` posts the comment, then the label:
 
 ```sh
 swarm-blocked hold tangentcode/platform 748 --by tangentcode/tangentswarm#203 \
     --reason "Merging first leaves PRs with manual-dispatch CI only."
 swarm-blocked check OWNER/REPO N             # lift one hold if its blockers closed
 swarm-blocked sweep [--blocker OWNER/REPO#N] # the same for every open blocked item
+swarm-blocked recheck OWNER/REPO#N           # check only what that item blocks (native)
 swarm-blocked labels                         # create or update the label on every swarm repo
 ```
 
@@ -1275,11 +1277,23 @@ The board card shows the label, as it shows every label of the PR.
 
 - `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
 - The flow leaves a `blocked` PR out of its columns, as it does a parked one.
-- When every blocker is closed or merged, the sweep posts one comment that the hold is
-  lifted, takes the label off, and wakes the board's owner bot (or swarmbot) to final-check
-  and merge. swarm-promoted runs the sweep at once after swarm-webhook sees a close or merge
-  in a swarm repo, and every 5 minutes. A failed step leaves the hold, and the next sweep
-  finishes it without a second comment.
+- A card that waits only on unlanded tickets goes to Parked, with native blocked-by links and
+  the `blocked` label. The sanity check and swarm-colsweep leave an open `blocked` issue in
+  Parked.
+- When every blocker (native and named) is closed or merged, the check posts one comment
+  that the hold is lifted and takes the label off. Then, from a fresh read of the card: an
+  issue in Parked goes to Backlog, and an issue in Backlog stays there, so the pull picks it
+  like any other unblocked Backlog card; a PR in Parked goes to In Progress; a PR in In
+  Progress or Needs Input stays with its worker; a PR in a merge column (or with no card)
+  wakes the board's owner bot (or swarmbot) to final-check and merge.
+- swarm-webhook queues each close or merge in a swarm repo. swarm-promoted then reads at
+  once what the closed item blocks (the reverse relationship
+  `issues/N/dependencies/blocking`, also for the issues a merged PR closes) and checks only
+  those. The full sweep of every `blocked` item runs every 5 minutes as the backstop. A failed
+  step leaves the hold or keeps the next step on disk, and the next pass finishes it without
+  a second comment.
+- The pickers (Project 4 signal, Project 6 pull) and the launchers skip an issue with an open
+  native blocker, with or without the label (tangentswarm #189, above).
 
 ### The plain Ready merge: no AI (tangentswarm #414)
 

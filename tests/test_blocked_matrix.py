@@ -103,3 +103,49 @@ def test_a_column_of_only_blocked_prs_is_empty_to_the_flow(monkeypatch, col):
     f = flow.Flow.__new__(flow.Flow)
     f.g, f.stale_ok = {'gql': None}, False
     assert f.columns()[1].get(col, []) == []
+
+
+# tangentswarm #431: the next step after a lift, by kind and column, on Project 4 and Project 6.
+# (kind, column of the card (None: no card), expected: a move target, 'wake' or 'stay')
+NEXT_STEP_MATRIX = [
+    ('Issue', board.PARKED, board.BACKLOG),
+    ('Issue', board.BACKLOG, 'stay'),
+    ('Issue', board.TRIAGE, 'stay'),
+    ('Issue', None, 'stay'),
+    ('PullRequest', board.PARKED, board.IN_PROGRESS),
+    ('PullRequest', board.IN_PROGRESS, 'stay'),
+    ('PullRequest', board.NEEDS_INPUT, 'stay'),
+    ('PullRequest', board.AUTO_REVIEW, 'wake'),
+    ('PullRequest', board.READY, 'wake'),
+    ('PullRequest', board.STAGING, 'wake'),
+    ('PullRequest', board.HUMAN_REVIEW, 'wake'),
+    ('PullRequest', None, 'wake'),
+]
+
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+@pytest.mark.parametrize('kind,col,want', NEXT_STEP_MATRIX)
+def test_next_step_matrix(repo, kind, col, want):
+    from tangentswarm import blocked as B
+    b = board.for_repo(repo)
+    cards = [{'id': 'I1', 'project': {'id': b.id}, 'fieldValueByName': {'name': col}}] if col else []
+    node = {'__typename': kind, 'state': 'OPEN', 'headRefOid': S, 'labels': _labels(),
+            'comments': {'nodes': []}, 'projectItems': {'nodes': cards}}
+    moves, wakes = [], []
+    note = B.next_step(repo, 7, [(TS, 203)], None, 'k', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
+                       move=lambda *a: moves.append(a), owner=lambda *a: wakes.append(a) or 'woke')
+    if want == 'stay':
+        assert moves == [] and wakes == [], note
+    elif want == 'wake':
+        assert moves == [] and len(wakes) == 1 and wakes[0][3] == S
+    else:
+        assert moves == [(repo, 7, 'issue' if kind == 'Issue' else 'pr', 'I1', want, col)] and wakes == []
+
+
+@pytest.mark.parametrize('state', ['CLOSED', 'MERGED'])
+def test_next_step_of_a_closed_item_does_nothing(state):
+    from tangentswarm import blocked as B
+    node = {'__typename': 'PullRequest', 'state': state}
+    note = B.next_step(TS, 7, [], None, 'k', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
+                       move=lambda *a: pytest.fail('moved'), owner=lambda *a: pytest.fail('woke'))
+    assert 'no next step' in note

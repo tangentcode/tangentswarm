@@ -468,22 +468,36 @@ class Promoter:
                 say(f"ready wake: {sent} kept wake(s) sent, {left} still kept")
         except Exception as e:
             say(f"ready wake retry: {type(e).__name__}: {e}")
-    def retry_blocked(self, now=None, sweep=None):
-        """tangentswarm #245: lift the `blocked` holds whose blockers closed. At once after the
-        webhook's poke (a close or merge in a swarm repo), and every blocked.SWEEP_EVERY s (a
-        missed event, or a blocker outside the swarm repos). Never raises."""
+    def retry_blocked(self, now=None, sweep=None, recheck=None):
+        """tangentswarm #245: lift the `blocked` holds whose blockers closed. tangentswarm #431:
+        after the webhook's poke (a close or merge in a swarm repo) it rechecks at once only the
+        items that the closed item blocks (blocked.recheck, the reverse native relationship);
+        every blocked.SWEEP_EVERY s, or after a poke with no item, the full sweep is the
+        backstop (a missed event, or a blocker outside the swarm repos). Never raises."""
         from . import blocked
         now = time.time() if now is None else now
         last = getattr(self, 'blocked_at', 0.0)
-        if now - last < blocked.SWEEP_EVERY and blocked.poked_at() <= last:
-            return
-        self.blocked_at = now
         try:
-            for r in (sweep or blocked.sweep)():
+            items = blocked.take_pokes()
+        except Exception as e:
+            say(f"blocked pokes: {type(e).__name__}: {e}")
+            items = [blocked.ALL]
+        full = now - last >= blocked.SWEEP_EVERY or blocked.ALL in items
+        if not full and not items:
+            return
+        try:
+            if full:
+                self.blocked_at = now
+                rs = (sweep or blocked.sweep)()
+            else:
+                rs = (recheck or blocked.recheck)(items, out=lambda line: say(f"blocked: {line}"))
+            for r in rs:
                 if r['state'] in ('lifted', 'error'):
                     say(f"blocked: {r['state']}: {r['why']}")
         except Exception as e:
             say(f"blocked sweep: {type(e).__name__}: {e}")
+            if not full:
+                blocked.poke()  # the next pass sweeps every held item: no poke is lost
 
     def retry_p6held(self, now=None, retry=None, every=60):
         """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker

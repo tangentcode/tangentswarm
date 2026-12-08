@@ -1,5 +1,6 @@
 """tangentswarm #245: the `blocked` label holds a merge until the named blocker closes.
 Every GitHub call is a fake: no network."""
+import json
 import time
 
 import pytest
@@ -15,13 +16,35 @@ class Hub:
 
     def __init__(self):
         self.items, self.calls, self.fail, self.before = {}, [], set(), {}
-        self.cid = 0
+        self.cid, self.deps, self.reads, self.dep_fail = 0, {}, [], set()
 
-    def add(self, repo, n, state='OPEN', labels=(), comments=()):
-        self.items[(repo, n)] = {'state': state, 'labels': list(labels), 'comments': []}
+    def add(self, repo, n, state='OPEN', labels=(), comments=(), kind='PullRequest', col=None, closes=()):
+        self.items[(repo, n)] = {'state': state, 'labels': list(labels), 'comments': [], 'kind': kind,
+                                 'col': col, 'closes': list(closes)}
         for body in comments:
             self.comment(repo, n, body)
         return self
+
+    def block(self, item, *by):
+        """Native "Blocked by" relationships (tangentswarm #431): item is blocked by each of by."""
+        self.deps.setdefault(item, []).extend(by)
+        return self
+
+    def _dep_items(self, refs):
+        return [{'number': n, 'state': 'open' if self.items.get((r, n), {}).get('state', 'OPEN') == 'OPEN'
+                 else 'closed', 'repository_url': f'https://api.github.com/repos/{r}'} for r, n in refs]
+
+    def deps_read(self, argv):
+        self.reads.append(argv[-1])
+        parts = argv[-1].split('/')
+        repo, n, rel = f"{parts[1]}/{parts[2]}", int(parts[4]), parts[6]
+        if (repo, n) in self.dep_fail:
+            raise RuntimeError('deps boom')
+        if rel == 'blocked_by':
+            refs = self.deps.get((repo, n), [])
+        else:
+            refs = [i for i, by in self.deps.items() if (repo, n) in by]
+        return json.dumps([self._dep_items(refs)])
 
     def comment(self, repo, n, body):
         self.cid += 1
@@ -31,9 +54,15 @@ class Hub:
         it = self.items.get((repo, n))
         if it is None:
             return None
-        return {'__typename': 'PullRequest', 'state': it['state'], 'headRefOid': 'h' * 40,
+        b = board.for_repo(repo)
+        cards = [{'id': f'I{n}', 'project': {'id': b.id}, 'fieldValueByName': {'name': it['col']}}] \
+            if it['col'] and b else []
+        return {'__typename': it['kind'], 'state': it['state'], 'headRefOid': 'h' * 40,
                 'labels': {'nodes': [{'name': x} for x in it['labels']]},
-                'comments': {'nodes': list(it['comments'])}}
+                'comments': {'nodes': list(it['comments'])},
+                'closingIssuesReferences': {'nodes': [{'number': cn, 'repository': {'nameWithOwner': cr}}
+                                                      for cr, cn in it['closes']]},
+                'projectItems': {'nodes': cards}}
 
     def gql(self, query, **v):
         q = query
@@ -50,6 +79,8 @@ class Hub:
         return {'repository': {'issueOrPullRequest': self.node(repo, v['n'])}}
 
     def sh(self, argv):
+        if argv[2] == '--paginate' and '/dependencies/' in argv[-1]:
+            return self.deps_read(argv)  # a read: not a side effect
         self.calls.append(argv)
         key = tuple(argv[:4])
         if key in self.fail:
@@ -472,3 +503,204 @@ def test_a_kept_wake_waits_for_the_items_lock(monkeypatch):
     w = Waker()
     B.retry_wakes(gql=h.gql, wake=w)
     assert keys[0] == f'blocked-check:{PTW}#748' and len(w.calls) == 1  # same hold, no label: sent
+
+
+# -- tangentswarm #431: native "Blocked by" relationships, the targeted recheck, the next step ----
+
+def test_a_native_blocker_holds_a_labeled_item_with_no_hold_comment():
+    h = Hub().add(TS, 203).add(TS, 431, kind='Issue', labels=['blocked'], col=board.BACKLOG).block((TS, 431), (TS, 203))
+    w = Waker()
+    r = B.check(TS, 431, gql=h.gql, sh=h.sh, wake=w)
+    assert r['state'] == 'held' and f'{TS}#203' in r['why'] and h.calls == [] and w.calls == []
+    assert f'repos/{TS}/issues/431/dependencies/blocked_by' in h.reads
+
+
+def test_a_closed_native_blocker_lifts_the_hold_with_one_comment():
+    h = Hub().add(TS, 203, state='CLOSED').add(TS, 431, kind='Issue', labels=['blocked'], col=board.BACKLOG)
+    h.block((TS, 431), (TS, 203))
+    w = Waker()
+    r = B.check(TS, 431, gql=h.gql, sh=h.sh, wake=w)
+    assert r['state'] == 'lifted' and h.items[(TS, 431)]['labels'] == []
+    assert sum(B.LIFT_MARK in b for b in h.bodies(TS, 431)) == 1 and len(w.calls) == 1
+    B.check(TS, 431, gql=h.gql, sh=h.sh, wake=w)  # a duplicate event: nothing more
+    assert sum(B.LIFT_MARK in b for b in h.bodies(TS, 431)) == 1 and len(w.calls) == 1
+
+
+def test_a_native_blocker_of_the_issue_a_pr_closes_holds_the_pr():
+    h = Hub().add(TS, 203).add(TS, 431, kind='Issue').add(TS, 436, labels=['blocked'], closes=[(TS, 431)])
+    h.block((TS, 431), (TS, 203))
+    r = B.check(TS, 436, gql=h.gql, sh=h.sh, wake=Waker())
+    assert r['state'] == 'held' and f'{TS}#203' in r['why'] and h.calls == []
+    h.items[(TS, 203)]['state'] = 'CLOSED'
+    assert B.check(TS, 436, gql=h.gql, sh=h.sh, wake=Waker())['state'] == 'lifted'
+
+
+def test_an_open_native_blocker_holds_even_when_the_comment_blocker_merged():
+    h = Hub().add(TS, 203, state='MERGED').add(TS, 9).add(PTW, 748, labels=['blocked'], comments=[held()])
+    h.block((PTW, 748), (TS, 9))
+    r = B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=Waker())
+    assert r['state'] == 'held' and f'{TS}#9' in r['why'] and h.calls == []
+
+
+def test_an_unreadable_native_relationship_is_an_error_and_no_lift():
+    h = Hub().add(TS, 203, state='MERGED').add(PTW, 748, labels=['blocked'], comments=[held()])
+    h.dep_fail.add((PTW, 748))
+    w = Waker()
+    r = B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=w)
+    assert r['state'] == 'error' and h.calls == [] and w.calls == [] and h.items[(PTW, 748)]['labels'] == ['blocked']
+
+
+# class 1: a native blocker added between the first read and the lift
+def test_a_native_blocker_added_during_the_check_holds_it():
+    h = Hub().add(TS, 203, state='MERGED').add(TS, 9).add(PTW, 748, labels=['blocked'], comments=[held()])
+    h.before[(TS, 203)] = lambda: h.block((PTW, 748), (TS, 9))  # after the first native read
+    w = Waker()
+    r = B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=w)
+    assert r['state'] == 'held' and h.calls == [] and w.calls == []
+
+
+# class 4: the same number in two repos
+def test_a_native_blocker_in_another_repo_is_not_the_same_number_here():
+    h = Hub().add(TS, 203, state='CLOSED').add(PTW, 203).add(TS, 431, kind='Issue', labels=['blocked'])
+    h.block((TS, 431), (PTW, 203))
+    r = B.check(TS, 431, gql=h.gql, sh=h.sh, wake=Waker())
+    assert r['state'] == 'held' and f'{PTW}#203' in r['why']
+
+
+def test_recheck_checks_only_what_the_closed_item_blocks():
+    h = (Hub().add(TS, 203, state='MERGED').add(TS, 9)
+         .add(TS, 431, kind='Issue', labels=['blocked'], col=board.PARKED)
+         .add(TS, 432, kind='Issue', labels=['blocked'])
+         .add(TS, 500, kind='Issue', labels=['blocked']).add(TS, 501, state='CLOSED'))
+    h.block((TS, 431), (TS, 203)).block((TS, 432), (TS, 203), (TS, 9)).block((TS, 500), (TS, 501))
+    rs = B.recheck([f'{TS}#203'], gql=h.gql, sh=h.sh, wake=Waker())
+    assert [(r['n'], r['state']) for r in rs] == [(431, 'lifted'), (432, 'held')]
+    assert h.items[(TS, 500)]['labels'] == ['blocked']  # not blocked by #203: left to the sweep
+
+
+def test_recheck_of_a_merged_pr_follows_the_issues_it_closes():
+    h = (Hub().add(TS, 436, state='MERGED', closes=[(TS, 431)]).add(TS, 431, kind='Issue', state='CLOSED')
+         .add(TS, 440, kind='Issue', labels=['blocked'], col=board.BACKLOG))
+    h.block((TS, 440), (TS, 431))
+    rs = B.recheck([f'{TS}#436'], gql=h.gql, sh=h.sh, wake=Waker())
+    assert [(r['n'], r['state']) for r in rs] == [(440, 'lifted')]
+
+
+def test_recheck_drops_the_cached_blocker_read_of_an_unlabeled_target(tmp_path, monkeypatch):
+    from tangentswarm import blockers
+    monkeypatch.setenv('SWARM_BLOCKED_BY_CACHE', str(tmp_path / 'bb.json'))
+    h = Hub().add(TS, 203, state='CLOSED').add(TS, 440, kind='Issue').block((TS, 440), (TS, 203))
+    blockers.open_blockers(TS, 440, sh=lambda a: '[]', max_age=0)
+    blockers.open_blockers(PTW, 440, sh=lambda a: '[]', max_age=0)
+    rs = B.recheck([f'{TS}#203'], gql=h.gql, sh=h.sh, wake=Waker())
+    assert [(r['n'], r['state']) for r in rs] == [(440, 'no-hold')]
+    cached = json.loads((tmp_path / 'bb.json').read_text())
+    assert f'{TS}#440' not in cached and f'{PTW}#440' in cached  # class 4: only that repo's entry
+
+
+# class 3: a failed reverse read records no success and queues a full sweep
+def test_a_failed_reverse_read_queues_a_full_sweep():
+    h = Hub().add(TS, 203, state='CLOSED')
+    h.dep_fail.add((TS, 203))
+    out = []
+    assert B.recheck([f'{TS}#203'], gql=h.gql, sh=h.sh, wake=Waker(), out=out.append) == []
+    assert B.take_pokes() == [B.ALL] and 'full sweep' in out[0]
+
+
+# classes 4 and 5: the webhook queues the closed item by repo, once
+def test_the_webhook_queues_the_closed_item_by_repo_and_once():
+    pr = {'action': 'closed', 'pull_request': {'number': 203, 'merged': True, 'base': {'ref': 'main'},
+                                               'head': {'sha': 'a' * 40, 'ref': 'b'}}}
+    W.classify('pull_request', dict(pr, repository={'full_name': TS}))
+    W.classify('pull_request', dict(pr, repository={'full_name': TS}))  # a duplicate delivery
+    W.classify('issues', {'action': 'closed', 'issue': {'number': 203}, 'repository': {'full_name': PTW}})
+    assert B.take_pokes() == [f'{TS}#203', f'{PTW}#203']
+    assert B.take_pokes() == []
+
+
+# class 2: two writers of the poke queue keep every item
+def test_two_pokers_keep_both_items():
+    import threading
+    ts = [threading.Thread(target=B.poke, args=(f'{TS}#{n}',)) for n in range(20)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert sorted(B.take_pokes()) == sorted(f'{TS}#{n}' for n in range(20))
+
+
+def test_the_daemon_rechecks_a_poked_item_and_sweeps_only_on_time_or_a_bare_poke():
+    from tangentswarm import promoted
+    pm = promoted.Promoter.__new__(promoted.Promoter)
+    swept, rechecked = [], []
+    sweep = lambda: swept.append(1) or []  # noqa: E731
+    recheck = lambda items, out=None: rechecked.append(list(items)) or []  # noqa: E731
+    now = time.time()
+    pm.retry_blocked(now=now, sweep=sweep, recheck=recheck)  # the first pass: the full sweep
+    B.poke(f'{TS}#203')
+    pm.retry_blocked(now=now + 1, sweep=sweep, recheck=recheck)
+    assert swept == [1] and rechecked == [[f'{TS}#203']]
+    pm.retry_blocked(now=now + 2, sweep=sweep, recheck=recheck)
+    assert swept == [1] and rechecked == [[f'{TS}#203']]  # one poke, one recheck
+    B.poke()
+    pm.retry_blocked(now=now + 3, sweep=sweep, recheck=recheck)
+    assert swept == [1, 1]
+
+
+def test_a_recheck_that_crashes_queues_a_full_sweep_for_the_next_pass():
+    from tangentswarm import promoted
+    pm = promoted.Promoter.__new__(promoted.Promoter)
+    swept = []
+    now = time.time()
+    pm.retry_blocked(now=now, sweep=lambda: swept.append(1) or [])
+    B.poke(f'{TS}#203')
+
+    def boom(items, out=None):
+        raise RuntimeError('boom')
+    pm.retry_blocked(now=now + 1, sweep=lambda: swept.append(1) or [], recheck=boom)
+    pm.retry_blocked(now=now + 2, sweep=lambda: swept.append(1) or [], recheck=boom)
+    assert swept == [1, 1]
+
+
+# the next step after a lift
+class Mover:
+    def __init__(self, fail=0):
+        self.calls, self.fail = [], fail
+
+    def __call__(self, repo, n, kind, card, to, frm):
+        if self.fail:
+            self.fail -= 1
+            raise RuntimeError('move boom')
+        self.calls.append((repo, n, kind, to, frm))
+
+
+def _step(h, repo, n, mover, owner):
+    return B.next_step(repo, n, [(TS, 203)], None, f'k:{repo}#{n}', gql=h.gql, move=mover, owner=owner)
+
+
+# class 1: the column is read right before the move
+def test_the_next_step_reads_the_column_fresh():
+    h = Hub().add(TS, 431, kind='Issue', col=board.PARKED)
+    h.before[(TS, 431)] = lambda: h.items[(TS, 431)].update(col=board.BACKLOG)  # a person moved it
+    m, o = Mover(), Waker()
+    note = _step(h, TS, 431, m, o)
+    assert m.calls == [] and o.calls == [] and 'stays in Backlog' in note
+
+
+# class 3: a failed move keeps the wake, and the next sweep moves the card once
+def test_a_failed_move_after_the_lift_is_kept_and_the_next_sweep_moves_it(monkeypatch):
+    h = Hub().add(TS, 203, state='CLOSED').add(TS, 431, kind='Issue', labels=['blocked'], col=board.PARKED)
+    h.block((TS, 431), (TS, 203))
+    m = Mover(fail=1)
+
+    def move(*a):
+        m(*a)
+        h.items[(TS, 431)]['col'] = board.BACKLOG
+    monkeypatch.setattr(B, '_move', move)
+    with pytest.raises(RuntimeError):
+        B.check(TS, 431, gql=h.gql, sh=h.sh)
+    assert h.items[(TS, 431)]['labels'] == [] and list(B.wake_dir().glob('*.json'))
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS])
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS])
+    assert m.calls == [(TS, 431, 'issue', board.BACKLOG, board.PARKED)]
+    assert not list(B.wake_dir().glob('*.json'))
