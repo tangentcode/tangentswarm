@@ -7,10 +7,12 @@ failing. There is no feature flag: the sweep is the only Ready merge of a swept 
 """
 import pytest
 
-from tangentswarm import alerts, board, gatelock, readymerge as R, readysweep, readywake, stagingplace
+from tangentswarm import advance, alerts, board, gatechecks, gatelock, readymerge as R, readysweep, readywake, stagingplace
+from tangentswarm import webhook
 
 PTW, TS, METH = 'tangentcode/platform', 'tangentcode/tangentswarm', 'tangentcode/methodology'
 S, NEW = 's' * 40, 'n' * 40
+NOTE = (advance.MINBOT, '--apply', 'comment')  # the card note goes out as minbot (tangentswarm #441)
 GREEN = [{'name': w, 'status': 'completed', 'conclusion': 'success'} for w in stagingplace.TESTS]
 
 
@@ -93,7 +95,7 @@ class World:
         return [c for c in self.calls if c[:3] == ['gh', 'pr', 'merge']]
 
     def notes(self):
-        return [c for c in self.calls if c[:3] == ['gh', 'pr', 'comment']]
+        return [c for c in self.calls if tuple(c[:3]) == NOTE]
 
 
 def sweep(w, b=None, told=None, tell=None, woke=None):
@@ -378,7 +380,7 @@ def test_a_new_head_gets_a_new_note():
 def test_a_failed_card_note_is_not_marked_and_the_next_sweep_posts_it():
     """Class 3: the once-key is marked only after the comment went through."""
     R.note_staged(PTW, 7, S, board.READY)
-    w = World([pr(closes=False)], fail={('gh', 'pr', 'comment')})
+    w = World([pr(closes=False)], fail={NOTE})
     sweep(w)
     w.fail = ()
     sweep(w)
@@ -600,3 +602,46 @@ def test_swarm_ready_merge_waits_for_its_wake_posts_too(monkeypatch):
                         {'state': 'refused', 'why': 'x', 'repo': PTW, 'pr': 7, 'notes': []})
     monkeypatch.setattr(webhook, 'drain_posts', lambda timeout=300.0: order.append('drain') or 0)
     assert R.main([PTW, '7']) == 1 and order == ['run', 'drain']
+
+
+# -- tangentswarm #441: the card note is a machine note, never Michal's request ----------
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+def test_the_card_note_goes_out_as_minbot_with_the_marker(repo):
+    """The note is posted with the minbot App (tangentcode-minbot[bot]), never with gh as
+    tangentstorm, and it carries the marker that the gate and the relays skip."""
+    R.note_staged(repo, 7, S, board.READY)
+    w = World([pr(repo=repo, threads=('T1',))], repo=repo)
+    sweep(w)
+    assert [c for c in w.calls if c[:1] == ['gh'] and 'comment' in c] == []
+    (argv,) = w.notes()
+    assert argv[:4] == [advance.MINBOT, '--apply', 'comment', '7'] and argv[4:6] == ['--repo', repo]
+    body = argv[-1]
+    assert readysweep.NOTE_MARK in body and readysweep.is_note(body) and '\n' not in body
+
+
+@pytest.mark.parametrize('body, note', [
+    (readysweep.note_body('the PR has no staged head'), True),
+    ('Ready check: tangentcode/platform#733 has no staged head', True),  # a note from before the marker
+    ('Ready check: done.\n\nPlease also rename the button.', False),     # Michal's words, more than one line
+    ('Please rename the button.', False),
+    ('', False),
+])
+def test_is_note_matches_the_marker_or_a_one_line_legacy_note(body, note):
+    assert readysweep.is_note(body) is note
+    assert webhook.ours(body) is note  # the relays never pass a note on as Michal's words
+
+
+def _later_pr(body, login='tangentstorm'):
+    return {'commits': {'nodes': [{'commit': {'committedDate': '2026-12-08T10:00:00Z'}}]},
+            'comments': {'nodes': [{'author': {'login': login}, 'body': body,
+                                    'createdAt': '2026-12-08T11:00:00Z'}]}}
+
+
+@pytest.mark.parametrize('body, login', [
+    ('Ready check: tangentcode/platform#733 has no staged head', 'tangentstorm'),  # platform #733
+    (readysweep.note_body('has no staged head'), 'tangentstorm'),
+    (readysweep.note_body('has no staged head'), 'tangentcode-minbot'),
+])
+def test_a_sweep_note_never_counts_as_a_human_request(body, login):
+    assert gatechecks.later_requests(_later_pr(body, login)) == []

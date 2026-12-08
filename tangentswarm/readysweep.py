@@ -34,7 +34,8 @@ the worker window and worktree). After a merge the column is read again, and eac
 checked against the new main before the next merge.
 
 A PR that fails any check stays in Ready. The reason is recorded: one events DB row
-('ready-sweep'), and one one-line card note (a PR comment "Ready check: ...") once per PR,
+('ready-sweep'), and one one-line card note (a PR comment "Ready check: ...", posted as minbot with
+the NOTE_MARK marker: tangentswarm #441) once per PR,
 head and reason. A reason that needs judgment (not only a wait: a wait is CI still running,
 GitHub's UNKNOWN, Michal's approval, a `blocked` hold) also goes to the board owner bot as one
 exception (alerts.tell_owner_bot, once per PR, head and reason). A board with no owner bot
@@ -49,6 +50,30 @@ from . import board
 
 SWEEP_EVERY = int(os.environ.get('SWARM_READY_SWEEP_EVERY', '300'))  # s between periodic sweeps
 NOTE_PREFIX = 'Ready check: '
+# tangentswarm #441: the note's machine marker. The Staging gate's row 8 ("no later human
+# request") and the relays skip a comment with it (is_note). The note is one line, so the
+# marker ends that line; GitHub does not show an HTML comment.
+NOTE_MARK = '<!-- swarm-ready-check -->'
+
+
+def note_body(why):
+    """The one-line card note of reason why, with the machine marker."""
+    return f"{NOTE_PREFIX}{' '.join((why or '').split())[:600]} {NOTE_MARK}"
+
+
+def note_argv(repo, n, body):
+    """The note goes out as minbot (tangentcode-minbot[bot], the swarm's GitHub App), never
+    as tangentstorm: a tangentstorm comment after the head reads as Michal's request in the
+    live hr-gate row 8 (tangentswarm #441)."""
+    from .advance import MINBOT
+    return [MINBOT, '--apply', 'comment', str(n), '--repo', repo, '--body', body]
+
+
+def is_note(body):
+    """True when body is a Ready sweep note: it has the marker, or it is a note from before
+    the marker (one line that starts with NOTE_PREFIX, posted as tangentstorm, platform #733)."""
+    b = (body or '').strip()
+    return NOTE_MARK in b or (b.startswith(NOTE_PREFIX) and '\n' not in b)
 
 
 def sweeps(b):
@@ -148,8 +173,7 @@ class Sweep:
             st = self.st or alerts.state()
             with alerts.once_lock(once):
                 if not alerts.done_now(st, once):
-                    self.sh(['gh', 'pr', 'comment', str(n), '-R', repo, '--body',
-                             NOTE_PREFIX + ' '.join(why.split())[:600]])
+                    self.sh(note_argv(repo, n, note_body(why)))
                     st.mark(once)  # only after the comment went through
         except Exception as e:
             self.out(f"ready sweep: {repo}#{n}: card note not posted: {type(e).__name__}: {str(e)[:120]}")

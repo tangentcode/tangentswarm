@@ -460,3 +460,44 @@ def test_a_failing_job_or_open_thread_still_fails_the_pull(live, change):
     rows = [(ROW4, ok, why), (ROW5, False, 'Linux GitHub rs=IN_PROGRESS')]
     assert not ok and flow.gate_verdict(rows)[0] == 'fail'
     assert [r[:39] for r in tick.gate_reasons(rows)] == ['the MinBot check fails on this head (ta']
+
+
+# -- tangentswarm #441: row 8 skips the Ready sweep's own note ----------------------------
+
+def _pr8(*comments, date='2026-12-08T10:00:00Z'):
+    return {'commits': {'nodes': [{'commit': {'committedDate': date}}] if date else []},
+            'comments': {'nodes': [{'author': {'login': who}, 'body': body, 'createdAt': at}
+                                   for who, body, at in comments]}}
+
+
+LEGACY_NOTE = 'Ready check: tangentcode/platform#733 has no staged head'
+ROW8_FAIL = ('8 no later human request', False, '1 later tangentstorm comment, newest 11:00 AM ET')
+
+
+def test_later_requests_skips_sweep_notes_but_keeps_michal():
+    from tangentswarm import readysweep
+    note = ('tangentstorm', LEGACY_NOTE, '2026-12-08T11:00:00Z')
+    marked = ('tangentstorm', 'x ' + readysweep.NOTE_MARK, '2026-12-08T11:05:00Z')
+    asks = ('tangentstorm', 'Please rename the button.', '2026-12-08T12:00:00Z')
+    assert G.later_requests(_pr8(note, marked)) == []
+    assert [k for k, _ in G.later_requests(_pr8(note, asks, marked))] == ['comment']
+
+
+@pytest.mark.parametrize('comments, date, ok', [
+    ([('tangentstorm', LEGACY_NOTE, '2026-12-08T11:00:00Z')], '2026-12-08T10:00:00Z', True),
+    ([('tangentstorm', 'Please rename it.', '2026-12-08T11:00:00Z')], '2026-12-08T10:00:00Z', False),
+    ([('tangentstorm', LEGACY_NOTE, '2026-12-08T11:00:00Z'),
+      ('tangentstorm', 'Please rename it.', '2026-12-08T12:00:00Z')], '2026-12-08T10:00:00Z', False),
+    ([('tangentstorm', LEGACY_NOTE, '2026-12-08T11:00:00Z')], None, False),  # no commit date: hr-gate decides
+])
+def test_row8_passes_a_failed_row_8_only_when_no_real_request_is_left(comments, date, ok):
+    rows = [('1 not draft', True, 'ready'), ROW8_FAIL]
+    out = G.row8(rows, _pr8(*comments, date=date))
+    assert out[0] == rows[0] and out[1][1] is ok
+    assert out[1] == ROW8_FAIL or 'swarm notes skipped' in out[1][2]
+
+
+def test_row8_never_changes_a_passing_row():
+    rows = [('8 no later human request', True, 'no later tangentstorm request')]
+    pr = _pr8(('tangentstorm', 'Please rename it.', '2026-12-08T11:00:00Z'))
+    assert G.row8(rows, pr) == rows

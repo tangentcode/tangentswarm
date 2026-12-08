@@ -1315,7 +1315,12 @@ again, so each PR left is checked against the new main. On Project 6 the p6merge
 moves the PR and issue cards to Done and cleans up the worker window and worktree.
 
 A PR that fails a check stays in Ready. The sweep writes one events DB row and one
-`Ready check: ...` PR comment per PR, head and reason. A reason that needs judgment (not CI
+`Ready check: ...` PR comment per PR, head and reason. The comment goes out as minbot
+(tangentcode-minbot[bot]) and ends with the `<!-- swarm-ready-check -->` marker. The Staging
+gate's row 8 ("no later human request") and the relays skip it, and also skip a one-line
+`Ready check: ` note that tangentstorm posted before the marker (tangentswarm #441). The
+Staging place corrects a row 8 that the live hr-gate failed only on such notes
+(`gatechecks.row8`). A reason that needs judgment (not CI
 still running, GitHub's UNKNOWN, Michal's approval or a `blocked` hold) also goes to the
 board's owner bot as one exception; with no owner bot (Project 4), or a failed POST, it goes
 to swarmbot through the exception wake. The swarm sends no `ready` or `done` event to MethBot.
