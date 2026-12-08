@@ -9,9 +9,9 @@ from . import board
 ITEM_FIELDS = """id
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   content{__typename ...on PullRequest{number state isDraft headRefName headRefOid mergeable
-   repository{nameWithOwner} milestone{title dueOn} labels(first:15){nodes{name}}
-   closingIssuesReferences(first:5){nodes{number repository{nameWithOwner} milestone{title dueOn}
-    labels(first:10){nodes{name}}}}}}"""
+   repository{nameWithOwner} milestone{title dueOn} labels(first:15){pageInfo{hasNextPage} nodes{name}}
+   closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number repository{nameWithOwner} milestone{title dueOn}
+    labels(first:10){pageInfo{hasNextPage} nodes{name}}}}}}"""
 ITEMS_Q = ("""query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{""" + ITEM_FIELDS + "}}}}}")
 # tangentswarm #332: one card, read again right before its move (about 1 point, not a board read)
@@ -31,7 +31,8 @@ def _card(it, b):
     return board.column(it.get('fieldValueByName')), dict(
         number=c['number'], repo=repo, head=c['headRefOid'], branch=c.get('headRefName'), item=it['id'], draft=c['isDraft'],
         mergeable=c.get('mergeable'), closes=[i['number'] for i in cl], due=due, milestone=ms,
-        labels=names, ft=board.is_fast_track(names))  # this repo's own labels (Codex on PR #47)
+        labels=names, ft=board.is_fast_track(names),  # this repo's own labels (Codex on PR #47)
+        **route_fields(c))  # tangentswarm #242: the route sees every closing issue, in any repo
 
 
 def item_card(gql, b, item):
@@ -56,3 +57,109 @@ def open_prs(gql, b, org=None):
         if not items['pageInfo']['hasNextPage']:
             return cols
         cursor = items['pageInfo']['endCursor']
+
+
+# -- the review route (tangentswarm #242) ----------------------------------------------------
+#
+# The ONE place that decides "is this PR human-review?" from GitHub data. The rule itself is
+# board.after_staging (tangentswarm #210: the label on the PR or on an issue it closes). This
+# part makes sure the rule sees ALL of that data: the PR's labels and the labels of EVERY issue
+# it closes, in any repo (not only the PR's own repo), with no page cap. A card builder folds
+# what its read saw (route_fields); when a connection of that read was cut (more closing issues
+# or labels than one page) or cannot be trusted, review_route reads the PR again, every page.
+# Every fill, promotion, merge-route and Final Review path calls review_route or card_route;
+# tests/test_review_route_matrix.py fails when other code reads the label itself.
+
+ROUTE_PAGE = 50
+ROUTE_Q = """query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){
+ labels(first:100){pageInfo{hasNextPage endCursor} nodes{name}}
+ closingIssuesReferences(first:%d, after:$c){pageInfo{hasNextPage endCursor} nodes{number repository{nameWithOwner}
+  labels(first:100){pageInfo{hasNextPage endCursor} nodes{name}}}}}}}""" % ROUTE_PAGE
+LABELS_Q = """query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){issueOrPullRequest(number:$n){
+ ...on Issue{labels(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{name}}}
+ ...on PullRequest{labels(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{name}}}}}}"""
+
+
+def _cut(conn):
+    """True when a GraphQL connection has more pages than this read holds."""
+    return bool(((conn or {}).get('pageInfo') or {}).get('hasNextPage'))
+
+
+def _label_names(node):
+    return [l.get('name') for l in ((node or {}).get('labels') or {}).get('nodes') or [] if l and l.get('name')]
+
+
+def route_fields(c, trust_cross_repo=True):
+    """{review_labels, route_complete} of a PR node c (GraphQL: labels, closingIssuesReferences
+    with each issue's labels). review_labels: the PR's labels plus the labels of every issue it
+    closes, in ANY repo. route_complete: False when one of those connections was cut (a next
+    page), so review_route must read the PR again. trust_cross_repo=False (a cache that events
+    keep current only for its own repo's issues) also marks a PR with a closing issue in another
+    repo as not complete."""
+    refs = c.get('closingIssuesReferences') or {}
+    nodes = [i for i in refs.get('nodes') or [] if i]
+    repo = (c.get('repository') or {}).get('nameWithOwner')
+    names = _label_names(c) + [l for i in nodes for l in _label_names(i)]
+    complete = not (_cut(c.get('labels')) or _cut(refs) or any(_cut(i.get('labels')) for i in nodes))
+    if not trust_cross_repo and repo:
+        complete = complete and all((i.get('repository') or {}).get('nameWithOwner', repo) == repo for i in nodes)
+    return {'review_labels': names, 'route_complete': complete}
+
+
+def _all_labels(gql, repo, n, conn):
+    """Every label name of issue or PR n in repo: conn (the first page, already read), then
+    the next pages."""
+    names = _label_names({'labels': conn})
+    owner, name = repo.split('/', 1)
+    while _cut(conn):
+        got = (gql(LABELS_Q, o=owner, r=name, n=int(n), c=conn['pageInfo'].get('endCursor')) or {})
+        conn = ((got.get('repository') or {}).get('issueOrPullRequest') or {}).get('labels') or {}
+        names += _label_names({'labels': conn})
+    return names
+
+
+def read_review_labels(gql, repo, n):
+    """Every label that routes PR n of repo, read now: the PR's own labels and the labels of
+    every issue it closes, in any repo, every page of each. Raises when a read fails, so the
+    caller leaves the card where it is and the next pass tries again."""
+    owner, name = repo.split('/', 1)
+    names, cursor, first = [], None, True
+    while True:
+        pr = ((gql(ROUTE_Q, o=owner, r=name, n=int(n), c=cursor) or {}).get('repository') or {}).get('pullRequest')
+        if pr is None:
+            raise LookupError(f"{repo}#{n}: no pull request to read its review route")
+        if first:
+            names += _all_labels(gql, repo, n, pr.get('labels'))
+            first = False
+        refs = pr.get('closingIssuesReferences') or {}
+        for i in refs.get('nodes') or []:
+            if i:
+                irepo = (i.get('repository') or {}).get('nameWithOwner') or repo
+                names += _all_labels(gql, irepo, i['number'], i.get('labels'))
+        if not _cut(refs):
+            return names
+        cursor = refs['pageInfo'].get('endCursor')
+
+
+def issue_tagged(node):
+    """True when issue node (GraphQL: labels{nodes{name}}) has the human-review label: the
+    Triage hold of tangentswarm #220 (board.triage_hold)."""
+    return board.item_human_review({'labels': _label_names(node)})
+
+
+def card_route(card):
+    """The route (board.HUMAN_REVIEW or board.READY) of a card from what it already holds. Use
+    review_route when a GraphQL client is at hand: it reads again when the card is not complete."""
+    return board.after_staging(card)
+
+
+def review_route(gql, card, repo=None):
+    """tangentswarm #242: the route of PR card (board.HUMAN_REVIEW or board.READY): the
+    human-review rule of board.after_staging over the PR's labels and the labels of EVERY issue
+    it closes, in any repo, with no page cap. A card whose builder saw every page
+    (route_complete) is routed from what it holds; else the PR is read again now. A card with
+    no route_complete key (a hand-made card) is taken as complete."""
+    if gql is None or card.get('route_complete', True):
+        return card_route(card)
+    repo = card.get('repo') or repo
+    return board.after_staging({'labels': read_review_labels(gql, repo, card['number'])})

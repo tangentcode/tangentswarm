@@ -514,11 +514,12 @@ HUMAN_REVIEW_LABEL = 'human-review'
 
 
 def item_human_review(item):
-    """True when the item (a card dict: labels, closes as {number, labels} dicts or numbers)
-    or an issue it closes has the human-review label. Card builders that fold the closing
-    issues' labels into item['labels'] (boards.open_prs) are covered by the same test."""
+    """True when the item (a card dict: labels, review_labels, closes as {number, labels} dicts
+    or numbers) or an issue it closes has the human-review label. Card builders fold the labels
+    of every closing issue, in any repo, into item['review_labels'] (boards.route_fields).
+    Callers outside this module and boards.py use boards.review_route (tangentswarm #242)."""
     closes = item.get('closes') or ()
-    names = list(item.get('labels') or ())
+    names = list(item.get('labels') or ()) + list(item.get('review_labels') or ())
     names += [l for c in closes if isinstance(c, dict) for l in c.get('labels') or ()]
     names = [(l.get('name') if isinstance(l, dict) else l) or '' for l in names]
     return any(str(l).strip().lower() == HUMAN_REVIEW_LABEL for l in names)

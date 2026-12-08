@@ -47,7 +47,7 @@ import re
 import time
 from pathlib import Path
 
-from . import board, proc
+from . import board, boards, proc
 
 LABEL = board.HUMAN_REVIEW_LABEL
 TESTS = tuple(os.environ.get('SWARM_STAGING_TESTS', 'rs.yml mna.yml').split())
@@ -69,25 +69,25 @@ def enabled(env=None):
 
 # -- labels and admission (pure) ----------------------------------------------------------
 
-def tagged(p):
-    """True if card p or an issue it closes has the human-review label (the one rule of
-    tangentswarm #210: board.item_human_review)."""
-    return board.item_human_review(p)
+def tagged(p, gql=None):
+    """True if card p or an issue it closes, in any repo, has the human-review label (the one
+    rule of tangentswarm #210, read through boards.review_route, #242)."""
+    return destination(p, gql) == board.HUMAN_REVIEW
 
 
-def destination(p):
-    """The column a PR goes to when it passes the place (board.after_staging, #210)."""
-    return board.after_staging(p)
+def destination(p, gql=None):
+    """The column a PR goes to when it passes the place (boards.review_route: #210, #242)."""
+    return boards.review_route(gql, p)
 
 
-def admit(cols, waiting, active=None):
+def admit(cols, waiting, active=None, gql=None):
     """(card, why) of the next PR to take into the Staging place, or (None, why not).
     cols: {column: [cards]}. waiting: {str(n): {head}} of the Auto Review PRs that passed the
     MinBot check on that head. active: the active fast-track ticket (board.pick_key)."""
     st = cols.get(board.STAGING) or []
     if st:
         return None, 'the Staging place holds ' + ', '.join(f"#{_n(p)}" for p in st)
-    ai = [p for p in (cols.get(board.READY) or []) if isinstance(p, dict) and not tagged(p)]
+    ai = [p for p in (cols.get(board.READY) or []) if isinstance(p, dict) and not tagged(p, gql)]
     cands = [p for p in cols.get(board.AUTO_REVIEW) or []
              if isinstance(p, dict) and not p.get('draft')
              and (waiting.get(str(p['number'])) or {}).get('head') == p.get('head')]
@@ -95,7 +95,7 @@ def admit(cols, waiting, active=None):
         return None, 'no Auto Review PR waits for the place'
     held = []
     for p in sorted(cands, key=lambda q: board.pick_key(q, active)):
-        if tagged(p):
+        if tagged(p, gql):
             return p, f"#{p['number']} has the {LABEL} label and the place is empty"
         if not ai:
             return p, f"#{p['number']} takes the AI path: no other PR without the label is in Staging or Ready"
@@ -349,7 +349,7 @@ class Place:
                 cols.setdefault(to, []).append(p)
                 continue
             self.d['current'] = None  # the place is empty
-            p, why = admit(cols, self.d['waiting'], active)
+            p, why = admit(cols, self.d['waiting'], active, self.g.get('gql'))
             self.out(f"place: {why}")
             if p is None:
                 break
@@ -589,7 +589,7 @@ class Place:
         if held:  # tangentswarm #130 (Codex on PR #235): a body that says where the PR stands holds
             verdict, why = 'wait', why + [held]
         if verdict == 'pass':
-            to = destination(p)
+            to = destination(p, self.g.get('gql'))
             if not self.dry:
                 self.g['log']('apply', n, head[:8], 'PASS', [])
             self.leave(p, to, f"tests, staging and the gate pass on {head[:8]}"

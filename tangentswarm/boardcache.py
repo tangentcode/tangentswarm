@@ -57,8 +57,9 @@ REPO = 'tangentcode/platform'
 
 STATUS = '{...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
 PR_FIELDS = """number state title isDraft headRefName headRefOid updatedAt body repository{nameWithOwner}
- milestone{title dueOn} labels(first:15){nodes{name}}
- closingIssuesReferences(first:5){nodes{number updatedAt repository{nameWithOwner} milestone{title dueOn} labels(first:10){nodes{name}}}}
+ milestone{title dueOn} labels(first:15){pageInfo{hasNextPage} nodes{name}}
+ closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number updatedAt repository{nameWithOwner} milestone{title dueOn}
+  labels(first:10){pageInfo{hasNextPage} nodes{name}}}}
  timelineItems(last:30,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{__typename
    ...on ProjectV2ItemStatusChangedEvent{createdAt status}}}"""
 ISSUE_FIELDS = 'number title state updatedAt repository{nameWithOwner} milestone{title dueOn} labels(first:10){nodes{name}}'
