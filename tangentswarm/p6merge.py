@@ -367,7 +367,9 @@ class P6Merge:
                         'notes': self.notes, 'undelivered': left,
                         'why': f"{self.repo}#{self.n} at {self.head[:8]} was already merged by the swarm"}
             pr, why = self.verify()
-            if why and self.trigger in RESOLVE_TRIGGERS and self.resolve_addressed(pr):
+            # Codex on PR #459: also when every check passes (an outdated thread the worker
+            # replied in does not block the merge, but it must not stay open)
+            if self.trigger in RESOLVE_TRIGGERS and self.resolve_addressed(pr):
                 pr, why = self.verify()  # the resolves changed the threads: read it all again
             # merged at this head into main (Codex on PR #90: a merge into another base is not done)
             elsewhere = pr.get('state') == 'MERGED' and pr.get('headRefOid') == self.head \

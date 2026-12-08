@@ -1058,3 +1058,28 @@ def test_two_repos_with_the_same_thread_numbers_resolve_by_their_own_read():
     m = World([on_branch(full(threads=[addressed(tid='METH-THREAD')]))])
     m.run(repo=METH)
     assert w.resolves == ['TS-THREAD'] and m.resolves == ['METH-THREAD']
+
+
+def outdated(t):
+    return dict(t, isOutdated=True)
+
+
+@pytest.mark.parametrize('trigger', ['done', 'comment'])
+def test_an_outdated_addressed_thread_is_resolved_when_every_check_already_passes(trigger):
+    """Codex on PR #459: an outdated thread with a worker reply does not block the merge, so
+    the resolve must run when the checks pass too, not only when one fails."""
+    pr = on_branch(full(threads=[outdated(addressed())]))
+    assert M.problems(pr, HEAD) == []  # nothing blocks the merge before the resolve
+    w = World([pr])
+    r = w.run(trigger=trigger)
+    assert w.resolves == ['TA'] and r['merged'] is True
+
+
+def test_an_outdated_thread_with_no_named_fix_still_merges_and_stays_open():
+    w = World([on_branch(full(threads=[outdated(addressed(reply='done, thanks'))]))])
+    assert w.run()['merged'] is True and w.resolves == []
+
+
+def test_an_outdated_addressed_thread_is_not_resolved_when_codex_is_not_clean():
+    w = World([on_branch(full(threads=[outdated(addressed())], comments=[]))])
+    assert w.run()['merged'] is False and w.resolves == []
