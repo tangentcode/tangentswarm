@@ -380,13 +380,31 @@ def fix_ready(cards, gql, dry=False, out=print, reread=None, reviewed=None, draf
             out(f"sweep: ASK {key}: the Codex ask for head {c['head'][:8]} ran again ({'; '.join(notes or [])})")
         return notes
 
+    def retry_ask(c, key):
+        """A pending ask (Codex on PR #310): read the card and the PR again first. The board
+        read can be stale: the card may have gone to Parked or Needs Input, or the PR may be a
+        draft now or have a new head. A failed read keeps the ask pending."""
+        if c['col'] != board.AUTO_REVIEW or c['draft'] or asks[key] != c['head']:
+            asks.pop(key, None)  # the card or the head moved on: the old ask is not needed
+            return
+        try:
+            now = reread(c)
+        except Exception as e:
+            out(f"sweep: {key}: the read before the Codex ask failed: {type(e).__name__}: {str(e)[:200]}: "
+                "tried again next sweep")
+            return
+        if not now or now['state'] != 'OPEN' or now['draft'] or now['col'] != board.AUTO_REVIEW \
+                or now['head'] != asks[key]:
+            asks.pop(key, None)
+            out(f"sweep: {key}: no Codex ask: the card or PR changed since the move (now {now and now['col']}, "
+                f"draft={now and now['draft']})")
+            return
+        ask(c, key, again=True)
+
     for c in cards:
         key = f"{c['repo']}#{c['n']}"
         if key in asks and not dry:
-            if c['col'] == board.AUTO_REVIEW and asks[key] == c['head'] and not c['draft']:
-                ask(c, key, again=True)
-            else:  # the card or the head moved on: the old ask is not needed
-                asks.pop(key, None)
+            retry_ask(c, key)
             continue
         if c['draft'] or c['col'] not in board.DRAFT_COLS:
             continue

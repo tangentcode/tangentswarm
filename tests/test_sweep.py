@@ -478,6 +478,28 @@ def test_a_pending_ask_is_dropped_when_the_card_or_head_moved_on():
         assert asks == {} and f.asked == []
 
 
+@pytest.mark.parametrize('change', [dict(col=board.PARKED), dict(col=board.NEEDS_INPUT), dict(draft=True),
+                                    dict(head='b' * 40), dict(state='CLOSED')])
+def test_a_pending_ask_reads_the_card_again_and_is_dropped_when_it_changed_after_the_board_read(change):
+    """Codex on PR #310 (P2): the board read says Auto Review, but the card went to Parked or
+    Needs Input, or the PR became a draft, got a new head or closed after that read: no ask."""
+    later = card(795, col=board.AUTO_REVIEW, draft=False)
+    f, asks = Fixer(now={(PLAT, 795): change}), {f'{PLAT}#795': 'a' * 40}
+    done, out = fix([later], f, asks=asks)
+    assert f.reads == [(PLAT, 795)] and f.asked == [] and asks == {} and 'no Codex ask' in out[0]
+
+
+def test_a_pending_ask_stays_pending_when_the_read_before_it_fails():
+    later = card(795, col=board.AUTO_REVIEW, draft=False)
+    f, asks = Fixer(), {f'{PLAT}#795': 'a' * 40}
+    out = []
+
+    def boom(c):
+        raise RuntimeError('HTTP 502')
+    sweep.fix_ready([later], None, out=out.append, asks=asks, **dict(f.kw(), reread=boom))
+    assert f.asked == [] and asks == {f'{PLAT}#795': 'a' * 40} and 'tried again next sweep' in out[0]
+
+
 def test_run_keeps_a_failed_ask_in_the_sweep_state(monkeypatch):
     f = Fixer()
     f.ask_ok = False
