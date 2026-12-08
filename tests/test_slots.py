@@ -883,3 +883,31 @@ def test_revive_p6_dry_run_changes_nothing_and_bad_input_is_refused(p6):
     assert 'head branch was not read' in out[-1]
     assert slots.revive_p6('tangentcode/minbot', 7, '  ', branch_of=lambda r, n: 'fix', **kw) == 1
     assert slots.load()['parked']['7'] == rec and p6.told == []
+
+
+def test_folder_slug_covers_every_board_repo():
+    """Codex on #385: the folder prefixes named only platform, tangentswarm and methodology."""
+    from tangentswarm import stophook
+    for repo in board.all_repos():
+        assert stophook.folder_slug(f"/h/ver/{repo.split('/')[-1]}.fix") == 'fix'
+    assert stophook.folder_slug('/h/ver/notaboardrepo.fix') is None
+
+
+def test_revive_p6_finds_a_closed_worker_on_a_vn_copy_in_every_flow_repo(p6):
+    """Codex on #385: a closed minbot worker recorded on fix-v38 in minbot.fix was copied into
+    the parking log, then not found by tell_p6 (find_of_pr), so nothing was sent. Neighbors
+    through the same folder_slug: p6_worker (the live Claude after the wake) and find_of_pr."""
+    for i, repo in enumerate(board.flow_repos()):
+        wt = p6.ver / f"{repo.split('/')[-1]}.fix"
+        p6.live.clear()
+        closed_rec(wt, n=7 + i, branch='fix-v38', pane=f'%{i}')
+        woke = []
+
+        def wake(pane, wt=wt):
+            woke.append(pane)
+            p6.live.append(dict(cwd=str(wt), branch='fix-v38', pane=pane))  # p6_worker: by folder
+            return True, 'resumed'
+        out = []
+        rc = slots.revive_p6(repo, 7 + i, 'x', out=out.append, branch_of=lambda r, n: 'fix', tell=p6.tell, wake=wake)
+        assert rc == 0 and woke == [f'%{i}'], (repo, out)
+    assert p6.told == [(f'%{i}', 'x') for i in range(len(board.flow_repos()))]

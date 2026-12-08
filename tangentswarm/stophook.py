@@ -178,13 +178,21 @@ def branch_slug(branch):
     return (branch or '').replace('/', '-')
 
 
+def worktree_prefixes():
+    """'<repo name>.' of every repo whose workers have ~/ver/<repo name>.<slug> trees: the
+    fixed ones and every board repo, read at call time (tangentswarm #364, Codex on #385: a
+    minbot worker on a -vN copy was not found by its folder)."""
+    return tuple(dict.fromkeys(WORKTREE_PREFIXES + tuple(f"{board._name(r)}." for r in board.all_repos())))
+
+
 def folder_slug(cwd):
-    """The branch slug in a worker worktree's folder name: ~/ver/platform.<slug> (or
-    tangentswarm.<slug>, methodology.<slug>), else None. The swarm names the folder after the
-    PR's branch when it makes the worktree, and the folder never changes, also when the
-    worker checks out a speculative copy such as <slug>-v38 (tangentswarm #168)."""
+    """The branch slug in a worker worktree's folder name: ~/ver/<repo name>.<slug> for
+    platform, tangentswarm, methodology or any other board repo (worktree_prefixes), else None.
+    The swarm names the folder after the PR's branch when it makes the worktree, and the folder
+    never changes, also when the worker checks out a speculative copy such as <slug>-v38
+    (tangentswarm #168)."""
     name = Path(str(cwd or '')).name
-    return next((name[len(p):] for p in WORKTREE_PREFIXES if name.startswith(p) and len(name) > len(p)), None)
+    return next((name[len(p):] for p in worktree_prefixes() if name.lower().startswith(p) and len(name) > len(p)), None)
 
 
 def read_registry():

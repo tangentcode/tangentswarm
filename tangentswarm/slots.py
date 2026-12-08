@@ -1414,15 +1414,14 @@ def closed_record(repo, n, branch, path=None):
     log, so tell_p6 did not find it (tangentswarm #364). Platform #n has the same key: only a
     record whose worktree is a worktree of repo, on the PR's branch or in the folder named
     after it (tangentswarm #168: a -vN copy), counts."""
-    from .stophook import branch_slug
+    from .stophook import branch_slug, folder_slug
     rec = load(path)['parked'].get(str(n))
     if not rec or not rec.get('session') or not rec.get('pane'):
         return None
     wt = rec.get('worktree') or ''
     if project6_repo(wt) != repo:
         return None
-    folder = Path(wt).name.split('.', 1)[1] if '.' in Path(wt).name else ''
-    if rec.get('branch') != branch and folder != branch_slug(branch):
+    if rec.get('branch') != branch and folder_slug(wt) != branch_slug(branch):
         return None
     return rec
 
