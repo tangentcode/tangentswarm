@@ -481,9 +481,27 @@ def apply_event(event, payload, path=None, now=time.time):
         ops = ops_for(event, payload)
         for op in ops:
             patch(op, path, now)
+            if op.get('op') == 'gone' and op.get('number'):
+                _closed(op['number'], payload)
         return ops
     except Exception:
         return []
+
+
+def _closed(n, payload):
+    """tangentswarm #362 (Codex on PR #363): the cache drops a closed card, so the Needs Input
+    passes never see it closed. Tell them here, with the close time, so a reopen into Needs
+    Input is a new entry and a late close event is ignored."""
+    from . import needsinput
+    node = payload.get('pull_request') or payload.get('issue') or {}
+    at = None
+    if node.get('closed_at'):
+        from datetime import datetime
+        try:
+            at = datetime.fromisoformat(str(node['closed_at']).replace('Z', '+00:00')).timestamp()
+        except ValueError:
+            at = None
+    needsinput.closed(REPO, n, at=at)
 
 
 # -- the sync: what the cache missed ---------------------------------------------------------

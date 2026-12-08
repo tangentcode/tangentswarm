@@ -279,10 +279,55 @@ def test_the_watchdog_pass_routes_the_platform_cards(monkeypatch):
     from tangentswarm import boardcache, watchdog
     seen = []
     monkeypatch.setattr(NI, 'new_cards', lambda *a, **k: [])
-    monkeypatch.setattr(NI, 'route', lambda st, cards, repo, read, escalate=None: seen.append((cards, repo)) or ['x'])
+    monkeypatch.setattr(NI, 'route', lambda st, cards, repo, read, escalate=None, elsewhere=None: seen.append((cards, repo)) or ['x'])
     monkeypatch.setattr(boardcache, 'open_prs', lambda snap: [({'col': 'Needs Input'}, {'number': 7, 'title': 'T'})])
     monkeypatch.setattr(boardcache, 'open_issues', lambda snap: [])
     monkeypatch.setattr(boardcache, 'col', lambda it: it['col'])
     wd = watchdog.Watchdog.__new__(watchdog.Watchdog)
     wd.dry, wd.st, wd.alert, wd._g = False, alerts.state(), lambda *a, **k: True, {'gql': None}
     assert wd.needs_input_pass({}) == ['x'] and seen == [({7: 'T'}, boardcache.REPO)]
+
+
+def test_a_cache_gap_does_not_wake_the_owner_again(w):  # tangentswarm #362, class 5
+    w.run({}, elsewhere=[])
+    w.ask(7)
+    w.run({7: ''}, elsewhere=[])
+    w.t += 60
+    w.run({}, elsewhere=[])                      # the cache dropped the card
+    w.t += 600
+    w.run({7: ''}, elsewhere=[])                 # and added it back: the same entry
+    w.t += 600
+    w.run({7: ''}, elsewhere=[])
+    assert len(w.posts) == 1
+
+
+def test_a_card_seen_elsewhere_has_left_and_its_return_waits_for_a_new_question(w):
+    w.run({}, elsewhere=[])
+    w.ask(7, 'First?')
+    w.run({7: ''}, elsewhere=[])
+    w.run({}, elsewhere=[7])                     # the snapshot shows it in another column
+    w.t += 30
+    w.ask(7, 'Second?')
+    w.run({7: ''}, elsewhere=[])
+    assert [p['question'] for p, _ in w.posts] == ['First?', 'Second?']
+
+
+def test_a_close_event_marks_the_routing_entry_gone(w):  # Codex on PR #363
+    w.run({}, elsewhere=[])
+    w.ask(7, 'First?')
+    w.run({7: ''}, elsewhere=[])
+    assert NI.closed(P, 7, at=w.t + 1, now=lambda: w.t + 1)
+    w.t += 30
+    w.ask(7, 'Second?')
+    w.run({7: ''}, elsewhere=[])
+    assert [p['question'] for p, _ in w.posts] == ['First?', 'Second?']
+
+
+def test_a_card_absent_past_gone_keep_is_dropped(w):
+    w.run({}, elsewhere=[])
+    w.ask(7)
+    w.run({7: ''}, elsewhere=[])
+    w.t += NI.GONE_KEEP + 1
+    w.run({}, elsewhere=[])
+    import json
+    assert f'{P}#7' not in json.loads(NI.route_path().read_text())
