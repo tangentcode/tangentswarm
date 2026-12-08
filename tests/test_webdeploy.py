@@ -229,16 +229,86 @@ def test_a_failed_restart_is_reported_once_and_tried_again_without_a_build(tmp_p
     assert w.read_state()['restarted'] == w.read_state()['server']
 
 
-def test_a_bundle_changed_on_disk_before_the_restart_is_not_restarted_as_published(tmp_path):
-    f = Web(tmp_path, restart_rc=1)
+def test_a_bundle_changed_on_disk_before_the_restart_is_not_restarted_as_published(tmp_path, monkeypatch):
+    f = Web(tmp_path)
+    f.tree(NEW, 'tree1')
+    w, d = web(tmp_path), FakeDeploy(f)
+    real = WD.copy_atomic
+
+    def copy_then_hand_edit(src, dst):  # someone writes the bundle between the install and the restart
+        real(src, dst)
+        Path(dst).write_text('changed by hand')
+    monkeypatch.setattr(WD, 'copy_atomic', copy_then_hand_edit)
+    out = w.step(d, NEW)
+    assert out['restart'] == 'failed' and f.restarts() == [] and 'not the published bundle' in out['detail']
+    assert w.read_state().get('restarted') is None
+
+
+def test_a_bundle_changed_by_hand_is_installed_again_from_the_build(tmp_path):
+    f = Web(tmp_path)
     f.tree(NEW, 'tree1')
     w, d = web(tmp_path), FakeDeploy(f)
     w.step(d, NEW)
-    (f.live / 'web' / 'dist-server' / 'server.mjs').write_text('changed by hand')
-    f.restart_rc = 0
+    live = f.live / 'web' / 'dist-server' / 'server.mjs'
+    live.write_text('changed by hand')
     f.calls.clear()
     out = w.step(d, NEW)
-    assert out['restart'] == 'failed' and f.restarts() == [] and 'not the published bundle' in out['detail']
+    assert out['result'] == 'unchanged' and live.read_text() == 'server v1' and f.npm() == []
+
+
+def test_a_failed_server_install_is_tried_again_with_the_same_web_tree(tmp_path, monkeypatch):
+    # Codex on PR #402: the page of v2 was published, the copy of server v2 failed once
+    f = Web(tmp_path)
+    f.tree(OLD, 'tree1')
+    f.tree(NEW, 'tree2')
+    f.tree(MERGED, 'tree2')
+    w, d = web(tmp_path), FakeDeploy(f)
+    w.step(d, OLD)
+    f.server = 'server v2'
+    real = WD.copy_atomic
+    monkeypatch.setattr(WD, 'copy_atomic', lambda src, dst: (_ for _ in ()).throw(OSError('disk full')))
+    out = w.step(d, NEW)
+    assert out['result'] == 'error' and len(d.reports) == 1 and len(f.restarts()) == 1
+    live = f.live / 'web' / 'dist-server' / 'server.mjs'
+    assert live.read_text() == 'server v1' and w.read_state()['tree'] == 'tree2'
+    monkeypatch.setattr(WD, 'copy_atomic', real)
+    f.calls.clear()
+    out = w.step(d, MERGED)  # the same web tree: no build, but the install and the restart
+    assert out['result'] == 'unchanged' and out['restart'] == 'done' and f.npm() == []
+    assert live.read_text() == 'server v2' and len(f.restarts()) == 1
+    st = w.read_state()
+    assert st['server'] == st['restarted'] == st['want_server'] == WD.file_hash(live)
+
+
+def test_a_lost_build_of_an_uninstalled_bundle_builds_the_tree_again(tmp_path, monkeypatch):
+    f = Web(tmp_path)
+    f.tree(NEW, 'tree1')
+    f.tree(MERGED, 'tree1')
+    w, d = web(tmp_path), FakeDeploy(f)
+    monkeypatch.setattr(WD, 'copy_atomic', lambda src, dst: (_ for _ in ()).throw(OSError('disk full')))
+    w.step(d, NEW)
+    monkeypatch.undo()
+    import shutil
+    shutil.rmtree(w.build / 'web' / 'dist-server')  # the build tree lost the bundle
+    f.calls.clear()
+    out = w.step(d, MERGED)
+    assert out['result'] == 'published' and 'build:server' in f.npm() and out['restart'] == 'done'
+
+
+def test_the_release_dirs_are_traversable_by_nginx_under_umask_077(tmp_path):
+    f = Web(tmp_path)
+    f.tree(NEW, 'tree1')
+    w, d = web(tmp_path, root=tmp_path / 'site' / 'new' / 'dist-root',
+               releases=tmp_path / 'site' / 'new' / 'rel' / 'web-releases'), FakeDeploy(f)
+    old = os.umask(0o077)
+    try:
+        out = w.step(d, NEW)
+    finally:
+        os.umask(old)
+    assert out['result'] == 'published'
+    for p in (w.releases, w.releases.parent, w.root.parent, Path(out['release']), Path(out['release']) / 'assets'):
+        assert p.stat().st_mode & 0o005 == 0o005, p
+    assert (w.root / 'index.html').stat().st_mode & 0o004
 
 
 def test_the_first_run_moves_the_old_real_root_aside_and_links_the_release(tmp_path):

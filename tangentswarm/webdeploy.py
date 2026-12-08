@@ -17,8 +17,8 @@ model calls: plain git, npm and systemctl.
   3. Server: web/dist-server/server.mjs is copied (atomically) into the live checkout's
      web/dist-server/server.mjs. The status server unit runs that file. The unit is restarted
      (RESTART, default `sudo -n systemctl restart swarm-status-page`) only when the bundle
-     differs from the one the last good restart loaded. A failed restart is tried again on the
-     next deploy, with no new build.
+     differs from the one the last good restart loaded. A failed copy or restart is tried again
+     on the next deploy, with no new build while the build tree still holds the bundle.
   4. A failed build or publish keeps the previous build served. It is reported once per web
      tree (and a failed restart once per bundle), through the deploy's report.
   5. The served web sha is in the deploy log row ('web'), in STATE and at /version.json.
@@ -86,6 +86,19 @@ def write_json(path, data):
     os.replace(tmp, path)
 
 
+def public_dirs(path):
+    """mkdir -p path with every directory it creates 0755 whatever the umask, so nginx
+    (www-data) can pass through it (Codex on PR #402). Existing parents are not changed."""
+    path = Path(path)
+    missing = []
+    while not path.exists():
+        missing.append(path)
+        path = path.parent
+    for p in reversed(missing):
+        p.mkdir(exist_ok=True)
+        os.chmod(p, 0o755)
+
+
 def copy_atomic(src, dst):
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -147,12 +160,23 @@ class WebDeploy:
         out['tree'] = tree
         st = self.read_state()
         served = self.served()
-        if st.get('tree') == tree and served is not None and served.is_dir() and served == Path(st.get('release', '')):
+        if (st.get('tree') == tree and served is not None and served.is_dir()
+                and served == Path(st.get('release', '')) and self.bundle_at_hand(d, st)):
             out['result'] = 'unchanged'
         else:
             if not self.build_and_publish(d, target, tree, lock, st, out):
                 return
         self.server(d, st, out)
+
+    def paths(self, d):
+        return self.build / 'web' / 'dist-server' / 'server.mjs', Path(d.live) / 'web' / 'dist-server' / 'server.mjs'
+
+    def bundle_at_hand(self, d, st):
+        """True when the served tree's server bundle (want_server) is installed, or the build
+        still holds it to install. Else the tree is built again (Codex on PR #402)."""
+        want = st.get('want_server')
+        built, live = self.paths(d)
+        return not want or want in (file_hash(live), file_hash(built))
 
     def blob(self, d, spec):
         rc, text = d.git('rev-parse', '--verify', '--quiet', spec)
@@ -170,8 +194,10 @@ class WebDeploy:
         web = self.build / 'web'
         release = self.publish(web / 'dist-root', target, tree)
         prev = self.swap(release)
+        # want_server: the bundle that goes with this page; it is installed in server(), and
+        # a failed install is tried again on the next deploy, even with the same tree
         self.save(st, sha=target, tree=tree, release=str(release), published_at=self.stamp(),
-                  failed_tree=None)
+                  failed_tree=None, want_server=file_hash(self.build / 'web' / 'dist-server' / 'server.mjs'))
         out['result'] = 'published'
         out['release'] = str(release)
         out['prev_release'] = str(prev) if prev else None
@@ -221,7 +247,8 @@ class WebDeploy:
 
     def publish(self, dist, target, tree):
         """A new release dir with the static build, its version.json and the sha meta tag."""
-        self.releases.mkdir(parents=True, exist_ok=True)
+        public_dirs(self.releases)
+        os.chmod(self.releases, 0o755)  # the deploy's own dir: nginx must pass through it
         name = f"{target[:12]}-{int(self.now() * 1000)}"
         release = self.releases / name
         tmp = self.releases / f".{name}.tmp"
@@ -250,7 +277,7 @@ class WebDeploy:
             prev = old
         else:
             prev = self.served()
-        self.root.parent.mkdir(parents=True, exist_ok=True)
+        public_dirs(self.root.parent)
         link = self.root.with_name(f".{self.root.name}.{os.getpid()}.swap")
         if link.is_symlink() or link.exists():
             link.unlink()
@@ -271,14 +298,14 @@ class WebDeploy:
     def server(self, d, st, out):
         """Put the built server bundle in the live checkout; restart the unit when the bundle
         differs from the one the last good restart loaded."""
-        built = self.build / 'web' / 'dist-server' / 'server.mjs'
-        live = Path(d.live) / 'web' / 'dist-server' / 'server.mjs'
-        if out['result'] == 'published':
-            new = file_hash(built)
-            if new and new != file_hash(live):
-                copy_atomic(built, live)
-            if new:
-                self.save(st, server=new)
+        built, live = self.paths(d)
+        want = st.get('want_server')
+        if want and file_hash(live) != want:
+            if file_hash(built) != want:
+                raise RuntimeError(f"the build has no server bundle {want[:12]} to install")
+            copy_atomic(built, live)
+        if want and st.get('server') != want:
+            self.save(st, server=want)  # recorded after the copy succeeded
         if not st.get('server') or st.get('server') == st.get('restarted'):
             out['restart'] = 'not-needed'
             return

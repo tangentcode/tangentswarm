@@ -1664,11 +1664,13 @@ git, npm and systemctl: no GitHub Actions and no model calls.
    (default `~/ver/swarm-status-page/dist-root`) becomes a symlink to it: a new symlink
    is renamed over the old one. The release before it stays for a rollback by hand
    (`$SWARM_WEB_KEEP` releases in all, default 3). On the first run a root that is a real
-   directory is moved to `pre-deploy-<time>` in the release dir.
+   directory is moved to `pre-deploy-<time>` in the release dir. Directories the deploy creates are
+   0755 whatever the umask, so nginx can pass through them.
 3. `web/dist-server/server.mjs` is copied into flow-live's `web/dist-server/`. The status
    server is restarted (`$SWARM_WEB_RESTART`, default `sudo -n systemctl restart
    swarm-status-page`) only when that bundle differs from the one the last good restart
-   loaded. A failed restart is tried again on the next deploy, with no new build.
+   loaded. A failed copy or restart is tried again on the next deploy, with no new build
+   while the build still holds that bundle.
 4. A failed build keeps the previous build served. It is reported once per web tree, and a
    failed restart once per bundle, through the deploy's report to swarmbot.
 5. The served web sha is in the deploy log (`web` in the row; `swarm-deploy log` prints
