@@ -280,7 +280,7 @@ class P6Launcher:
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
                  check_agent=None, running=None, brief=None, after=None, cap=None, slot=None, held_at=None,
-                 hold=None, fails=0):
+                 hold=None, fails=0, by=None):
         if not board.is_flow_repo(repo):
             raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
         twins = board.same_name(repo)
@@ -305,6 +305,7 @@ class P6Launcher:
         self.notes = []
         self.brief_file = Path(brief) if brief else None  # tangentswarm #250: the sweep's brief
         self.after = after or {}  # the merge whose pull asked for this launch (kept when it is held)
+        self.by = by  # 'pull': the Backlog pull asked for it (tangentswarm #420; kept when it is held)
         self.held_at = held_at    # when the launch was first held (its place in the held queue)
         self._cap, self._slot, self._hold = cap, slot, hold  # tangentswarm #285: the worker cap
         self.pick = None  # the issue's pick fields (pick_fields), read at launch: its place in the held queue
@@ -724,9 +725,7 @@ class P6Launcher:
         nb = rate_reset(err, now)
         text = f"{type(err).__name__}: {str(err)[:160]}"
         why = f"rate limited{f' after PR #{self.pr}' if self.pr else ''}: {text}"
-        (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
-                             if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
-                             at=self.held_at, pick=self.pick, fails=self.fails, not_before=nb)
+        self.keep(why, not_before=nb)
         if self.pr and self.made_pr:  # the PR has no session yet: sanity and unpark read this record
             branch, wt = self.made_branch, self.made_wt
             mark_held_pr(self.repo, self.pr, self.n, why, branch=branch,
@@ -743,11 +742,21 @@ class P6Launcher:
         launcher too) bypasses it. Call it under the cap lock."""
         return (self._cap and self._cap()) or p6cap.full()
 
-    def held(self, why):
-        """Keep this launch in the held queue and raise AtCap: no worker is started."""
+    def keep(self, why, **kw):
+        """Write this launch's held record: the one place that does it (the cap hold, the rate
+        hold, the launch incomplete), so every field of the launch is kept the same way. by is
+        kept too (tangentswarm #420, Codex on PR #433): a held pull launch that fails later must
+        still tell MethBot. kw: fails, not_before."""
+        kw.setdefault('fails', self.fails)
+        if self.by:
+            kw['by'] = self.by
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
-                             at=self.held_at, pick=self.pick, fails=self.fails)
+                             at=self.held_at, pick=self.pick, **kw)
+
+    def held(self, why):
+        """Keep this launch in the held queue and raise AtCap: no worker is started."""
+        self.keep(why)
         self.mark_held(why)
         raise AtCap(f"the worker cap holds the start ({why}); {self.repo}#{self.n} is queued and "
                     "starts when a slot is free")
@@ -867,20 +876,19 @@ class P6Launcher:
             return self.note(f"launch incomplete: PR #{self.pr} has no worker after {fails} fails ({text}); "
                              "not kept again: the idle sweep picks the PR up")
         import time
-        (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
-                             if self.pr_repo != self.repo else None, brief=self.brief_file,
-                             why=f"launch incomplete: PR #{self.pr}: {text}", at=self.held_at, pick=self.pick,
-                             fails=fails, not_before=time.time() + INCOMPLETE_WAIT)
+        self.keep(f"launch incomplete: PR #{self.pr}: {text}", fails=fails,
+                  not_before=time.time() + INCOMPLETE_WAIT)
         return self.note(f"launch incomplete: PR #{self.pr} has no worker ({text}); kept in the held queue, "
                          f"fail {fails} of {INCOMPLETE_TRIES}: it is launched again after {INCOMPLETE_WAIT} s")
 
 
-def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None, fails=0):
+def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None, fails=0, by=None):
     """Queue one launch for the swarm-promoted daemon (spool op 'p6launch'). after: the
     {repo, pr, head} of the merge whose pull asked for it. pr_repo: the repo the PR is asked
     for (default: the issue's; another one is refused). brief: the brief file the worker
-    starts with, in place of the launch brief (the idle sweep, tangentswarm #250). Returns
-    the request id."""
+    starts with, in place of the launch brief (the idle sweep, tangentswarm #250). by: 'pull'
+    when the Backlog pull asked for it (tangentswarm #420: a failed one then tells MethBot even
+    with no merge). Returns the request id."""
     from . import spool
     extra = {'pr_repo': pr_repo} if pr_repo else {}
     if brief:
@@ -889,6 +897,8 @@ def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, hel
         extra['held_at'] = held_at
     if fails:
         extra['fails'] = int(fails)  # tangentswarm #372: the fails of a launch incomplete
+    if by:
+        extra['by'] = by
     res = (submit or spool.submit)('p6launch', str(Path.home()), repo=repo, issue=int(n), title=title or '',
                                    after=after or {}, **extra)
     return res.get('queued')
@@ -917,8 +927,10 @@ def _held_key(repo, n):
     return f"{repo}#{int(n)}"  # qualified by repo: issue numbers repeat across the Project 6 repos
 
 
-def _held_rw(path, fn):
-    """Run fn on the held queue under its lock, then write it atomically. Returns fn's answer."""
+def _held_rw(path, fn, read=None):
+    """Run fn on the held queue under its lock, then write it atomically. Returns fn's answer.
+    read: a strict reader of the file (failed_records): it raises on a broken file, and then
+    nothing is written over it."""
     import fcntl
     import os
     path = Path(path or held_file())
@@ -926,10 +938,13 @@ def _held_rw(path, fn):
     with open(path.with_name(path.name + '.lock'), 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         try:
-            try:
-                d = json.loads(path.read_text())
-            except (OSError, ValueError):
-                d = {}
+            if read:
+                d = read(path)
+            else:
+                try:
+                    d = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    d = {}
             out = fn(d)
             tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
             tmp.write_text(json.dumps(d, sort_keys=True))
@@ -1006,7 +1021,7 @@ def read_pick(recs, gql=None):
 
 
 def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None, pick=None,
-         fails=0, not_before=None):
+         fails=0, not_before=None, by=None):
     """Keep one launch that the worker cap held. A launch held again keeps its first place
     (at). Idempotent: one record per repo and issue. pick: the issue's pick fields
     (pick_fields), read at this launch; a launch held again keeps the newest ones.
@@ -1024,6 +1039,8 @@ def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, 
             rec['pr_repo'] = pr_repo or old.get('pr_repo')
         if brief or old.get('brief'):
             rec['brief'] = str(brief or old.get('brief'))
+        if by or old.get('by'):
+            rec['by'] = by or old.get('by')
         f = max(int(fails or 0), int(old.get('fails') or 0))
         if f:
             rec['fails'] = f
@@ -1042,6 +1059,97 @@ def drop_held(repo, n, path=None):
     """Take the held record of repo#n off the queue (its launch ran)."""
     if _held_key(repo, n) in held(path):
         _held_rw(path, lambda d: d.pop(_held_key(repo, n), None))
+
+
+# -- failed launches: a backoff for the pull, and one MethBot exception (tangentswarm #420) -----
+#
+# A failed launch was silent when no merge asked for it (the timed pull), and the next pull
+# picked the same issue again: a retry every PULL_EVERY s with no alert. Now each failed launch
+# leaves a record (p6launch-failed.json, keyed by repo and issue) with a fingerprint of its
+# error. The pull skips the issue until the backoff passes (it doubles while the same error
+# comes back, up to FAIL_BACKOFF_MAX); a launch that runs takes the record off.
+
+FAIL_BACKOFF = int(os.environ.get('SWARM_P6_FAIL_BACKOFF', '1800'))  # s the pull skips an issue after a failed launch
+FAIL_BACKOFF_MAX = int(os.environ.get('SWARM_P6_FAIL_BACKOFF_MAX', '21600'))  # s, the longest backoff
+FAIL_WINDOW = int(os.environ.get('SWARM_P6_FAIL_WINDOW', '900'))  # s of failed launches the pull note counts
+
+
+def failed_file():
+    from . import alerts
+    return Path(alerts.STATE).parent / 'p6launch-failed.json'  # read at call time: tests move STATE
+
+
+def fingerprint(text):
+    """A 40-hex id of an error text, the same for the same error: numbers and shas in it (a
+    count of commits, a pid, a head) are left out, so a repeat of one cause has one id."""
+    import hashlib
+    import re
+    norm = re.sub(r'\b[0-9a-f]{7,40}\b', '<sha>', str(text))
+    norm = re.sub(r'\d+', '#', norm)
+    return hashlib.sha1(norm.encode()).hexdigest()
+
+
+def backoff_for(count):
+    """The backoff after count failed launches in a row with the same error."""
+    return min(FAIL_BACKOFF * 2 ** max(int(count) - 1, 0), max(FAIL_BACKOFF_MAX, FAIL_BACKOFF))
+
+
+def note_failed(repo, n, text, path=None, now=None):
+    """Record one failed launch of repo#n (under the lock). The same error again doubles the
+    backoff; another error starts it again. Returns the record."""
+    import time
+    now = time.time() if now is None else now
+    fp = fingerprint(text)
+
+    def add(d):
+        k = _held_key(repo, n)
+        old = d.get(k) or {}
+        count = int(old.get('count') or 0) + 1 if old.get('fp') == fp else 1
+        rec = dict(repo=repo, issue=int(n), error=str(text)[:400], fp=fp, count=count, at=now,
+                   first_at=old.get('first_at') if old.get('fp') == fp else now,
+                   until=now + backoff_for(count))
+        d[k] = rec
+        return dict(rec)
+    return _held_rw(path or failed_file(), add, read=failed_records)
+
+
+def clear_failed(repo, n, path=None):
+    """Take the failed record of repo#n off (its launch ran). Returns True when it was there."""
+    path = path or failed_file()
+    if _held_key(repo, n) not in failed_records(path):
+        return False
+    return _held_rw(path, lambda d: d.pop(_held_key(repo, n), None) is not None, read=failed_records)
+
+
+def failed_records(path=None):
+    """{key: record} of the failed launches. Strict (Codex on PR #433): a missing file is no
+    record, but a file that cannot be read or is not a JSON object raises, so the pull fails
+    closed and does not take a broken file for "no backoff"."""
+    path = Path(path or failed_file())
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return {}
+    d = json.loads(text)  # ValueError on a malformed file
+    if not isinstance(d, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return d
+
+
+def backing_off(path=None, now=None):
+    """{(repo, issue)} of the failed launches whose backoff has not passed: the pull skips them."""
+    import time
+    now = time.time() if now is None else now
+    return {(r.get('repo'), int(r.get('issue') or 0)) for r in failed_records(path).values()
+            if float(r.get('until') or 0) > now}
+
+
+def failed_since(window=None, path=None, now=None):
+    """The number of issues whose launch failed in the last window s (default FAIL_WINDOW)."""
+    import time
+    now = time.time() if now is None else now
+    window = FAIL_WINDOW if window is None else window
+    return sum(1 for r in failed_records(path).values() if float(r.get('at') or 0) >= now - window)
 
 
 # -- held PRs: a hold after the draft PR was made (tangentswarm #388) ---------------------------
@@ -1183,7 +1291,7 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
             try:
                 queue(rec['repo'], rec['issue'], rec.get('title') or '', after=rec.get('after'), submit=submit,
                       pr_repo=rec.get('pr_repo'), brief=rec.get('brief'), held_at=rec.get('at'),
-                      fails=rec.get('fails'))
+                      fails=rec.get('fails'), by=rec.get('by'))
             except Exception as e:  # kept: the next pass tries again
                 out(f"held launch {k}: not queued ({type(e).__name__}: {str(e)[:160]}); kept")
                 continue
@@ -1258,13 +1366,20 @@ def retry_pending(tell=None, head_fn=None):
 RETRY_EVERY = 300  # s between retries of the kept MethBot exceptions
 
 
-def execute(req, launcher=None, tell=None):
-    """The spool op 'p6launch' (daemon side): {repo, issue, title, after, pr_repo?, brief?}. A failed,
-    refused (CrossRepo) or deferred launch asked for by a pull is one MethBot exception on the
-    merged PR and head (key launch:<repo>#<issue>)."""
+def execute(req, launcher=None, tell=None, alert=None):
+    """The spool op 'p6launch' (daemon side): {repo, issue, title, after, by?, pr_repo?, brief?}. A
+    failed, refused (CrossRepo) or deferred launch asked for by a pull is one MethBot exception on
+    the merged PR and head (key launch:<repo>#<issue>).
+
+    tangentswarm #420: a failed launch (not a deferred one) also leaves a failed record, so the
+    pull does not pick the issue again until its backoff passes. One that the timed pull asked
+    for (by 'pull', no merge) is one MethBot exception on the issue, once per error
+    (fingerprint: the same error again is not sent again). A plain checkout off its default
+    branch is one alert (alert, default alerts.alert) per checkout and place."""
     from . import eventdb
     repo, n, title = req.get('repo'), int(req['issue']), req.get('title') or ''
     after = req.get('after') or {}
+    by = req.get('by')
     try:
         kw = {'pr_repo': req['pr_repo']} if req.get('pr_repo') else {}
         if req.get('brief'):
@@ -1275,6 +1390,8 @@ def execute(req, launcher=None, tell=None):
             kw['fails'] = int(req['fails'])
         if after:
             kw['after'] = after  # kept with the launch when the worker cap holds it
+        if by:
+            kw['by'] = by  # kept with the launch when the worker cap holds it
         lz = (launcher or P6Launcher)(repo, n, title, **kw)
         notes = lz.run()
     except blockers.Blocked as e:  # tangentswarm #189: it stays in Backlog; the pull picks it when unblocked
@@ -1288,17 +1405,52 @@ def execute(req, launcher=None, tell=None):
         text = str(e) if deferred else f"{type(e).__name__}: {str(e)[:300]}"
         eventdb.log_event('p6-launch', source='p6launch', action='deferred' if deferred else 'failed', pr=n,
                           repo=repo, error=None if deferred else text, notes=[text] if deferred else ())
+        rec = None
+        if not deferred:
+            try:  # the record first: the next pull reads it
+                rec = note_failed(repo, n, text)
+            except Exception as e2:
+                eventdb.log_event('p6-launch', source='p6launch', action='failed', pr=n, repo=repo,
+                                  notes=[f"failed record not written: {type(e2).__name__}: {str(e2)[:160]}"])
+            off_main(e, alert)
         sent = None
         if after.get('repo') and after.get('pr') and after.get('head'):
             sent = tell_kept({'repo': after['repo'], 'pr': int(after['pr']), 'head': after['head'],
                               'key': f"launch:{repo}#{n}",
                               'reason': f"Backlog pull after {after['repo']}#{after['pr']} merged: {repo}#{n} "
                                         f"was not started: {text}"}, tell=tell)
+        elif by == 'pull' and not deferred:
+            wait = f"; the pull skips it for {int(backoff_for(rec['count']) // 60)} min" if rec else ''
+            sent = tell_kept({'repo': repo, 'pr': n, 'head': fingerprint(text), 'key': f"launch:{repo}#{n}",
+                              'reason': f"Backlog pull: launch of issue {repo}#{n} failed{wait}: {text} "
+                                        f"(#{n} is the issue, and the head is the id of this error, not a commit)"},
+                             tell=tell)
         return {'ok': deferred, 'issue': n, 'repo': repo, 'error' if not deferred else 'deferred': text,
                 'methbot': str(sent)}
     eventdb.log_event('p6-launch', source='p6launch', action='launched', pr=n, repo=repo, notes=notes,
                       detail={'agent': getattr(lz, 'agent', None), 'issue': n})
+    try:
+        clear_failed(repo, n)  # it ran: the pull may pick it again (only after the outcome)
+    except Exception:
+        pass
     return {'ok': True, 'issue': n, 'repo': repo, 'notes': notes}
+
+
+def off_main(err, alert=None):
+    """tangentswarm #420: one alert (once per plain checkout and place) when a launch failed
+    because the plain checkout is off its default branch and could not be put back by itself.
+    Never raises. Returns True when it alerted now."""
+    from . import worktrees
+    if not isinstance(err, worktrees.PlainOffMain):
+        return False
+    try:
+        from . import alerts
+        return bool((alert or alerts.alert)(
+            f"The plain checkout {err.path} is off its default branch ({err.where}). Every Project 6 "
+            f"launch in it fails until it is back on main: {str(err)[:300]}",
+            key=f"plain-off-main:{err.path}:{err.where}"))
+    except Exception:
+        return False
 
 
 def main(argv=None):

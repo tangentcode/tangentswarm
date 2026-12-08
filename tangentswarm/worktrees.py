@@ -58,6 +58,15 @@ class WorktreeError(registry.AgentError):
     """A worktree request that is refused, with a message meant for a person."""
 
 
+class PlainOffMain(WorktreeError):
+    """tangentswarm #420: the plain checkout is not on its default branch, and it cannot be put
+    back by itself. path: the plain checkout; where: its branch, or 'detached@<sha>'."""
+
+    def __init__(self, text, path='', where=''):
+        super().__init__(text)
+        self.path, self.where = path, where
+
+
 # ---------------------------------------------------------------------------
 # git
 
@@ -180,17 +189,44 @@ def _dirty_lines(path):
                path).stdout.splitlines()
 
 
+def switch_back(repo_path, default):
+    """tangentswarm #420: put a plain checkout on a detached HEAD back on its default branch,
+    only when nothing can be lost: the tree is clean, HEAD is an ancestor of origin/<default>
+    (every commit of it is on the default branch), and the local <default> is an ancestor of
+    origin/<default> too (the fast-forward after the switch is clean). Call it under
+    repo_lock. Returns True when it switched. A checkout on another branch is left alone: a
+    person may work on it."""
+    if _out(['branch', '--show-current'], repo_path):  # read again: only a detached HEAD
+        return False
+    if _dirty_lines(repo_path):
+        return False
+    remote = f'refs/remotes/origin/{default}'
+    local = f'refs/heads/{default}'
+    if not (_ok(['rev-parse', '--verify', '--quiet', remote], repo_path)
+            and _ok(['rev-parse', '--verify', '--quiet', local], repo_path)):
+        return False
+    if not (_ok(['merge-base', '--is-ancestor', 'HEAD', remote], repo_path)
+            and _ok(['merge-base', '--is-ancestor', local, remote], repo_path)):
+        return False
+    git(['switch', '-q', default], repo_path)
+    return True
+
+
 def sync_default(repo_path):
     """Fetch origin and fast-forward the plain checkout to origin/<default>.
     Returns (default branch, commit sha). Refuses if it cannot fast-forward cleanly."""
     git(['fetch', '--prune', 'origin'], repo_path)
     default = default_branch(repo_path)
     current = _out(['branch', '--show-current'], repo_path)
+    if current != default and not current and switch_back(repo_path, default):
+        current = _out(['branch', '--show-current'], repo_path)  # read again after the switch
     if current != default:
-        raise WorktreeError(
+        where = current or f"detached@{_out(['rev-parse', 'HEAD'], repo_path)[:12]}"
+        raise PlainOffMain(
             f"REFUSING: {repo_path} is on {current or 'a detached HEAD'}, but the plain "
             f"checkout must stay on {default}. Move that work into a worktree "
-            f"({os.path.basename(repo_path)}.<branch>) and `git switch {default}` there.")
+            f"({os.path.basename(repo_path)}.<branch>) and `git switch {default}` there.",
+            path=repo_path, where=where)
     dirty = _dirty_lines(repo_path)
     if dirty:
         shown = '\n  '.join(dirty[:10]) + ('\n  ...' if len(dirty) > 10 else '')

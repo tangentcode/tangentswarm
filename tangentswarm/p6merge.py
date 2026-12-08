@@ -666,7 +666,8 @@ class P6Merge:
 
 def p6launch_queue(i, after=None):
     from . import p6launch
-    return p6launch.queue(i['repo'], i['number'], i.get('title') or '', after=after or {})
+    # tangentswarm #420: by 'pull', so a failed launch with no merge still tells MethBot
+    return p6launch.queue(i['repo'], i['number'], i.get('title') or '', after=after or {}, by='pull')
 
 
 # -- the Backlog pull: after a merge, after a park or worker exit, and on the daemon tick
@@ -743,7 +744,7 @@ def finishing():
 
 
 def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lock_wait=PULL_LOCK_WAIT,
-                 lock_path=None, host=None):
+                 lock_path=None, host=None, backoff=None, failed=None):
     """The Project 6 Backlog pull of board b: free = p6cap.headroom (tangentswarm #317): LIVE_TARGET
     - live workers - launches still queued or held (p6launch.in_flight), and no more than the
     memory and the load of the host admit (host: the host state function, tests); the next free Backlog issues in pick order (not
@@ -755,12 +756,27 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
     and the queued launches are read again after the Backlog read, right before the picks.
     The launch itself checks the cap again (p6cap), so a slot taken meanwhile holds it.
 
+    tangentswarm #420: an issue whose launch failed is not picked until its backoff passes
+    (backoff: {(repo, n)}, default p6launch.backing_off, read right before the picks), and
+    the note says how many launches failed in the last p6launch.FAIL_WINDOW s (failed: the
+    count function, default p6launch.failed_since). Before, a launch that failed each time
+    was queued again every pull, and the note said only "queued launches".
+
     Returns {pulled: [repo#n], failed: [str], note: str, ran: bool}; ran is False when the
     lock was busy (another pull runs) or the live count could not be read."""
     from . import p6launch
     live = live or (lambda: live_workers(exclude=finishing()))
     inflight = inflight or p6launch.in_flight
     launch = launch or p6launch_queue
+    backoff = backoff or p6launch.backing_off
+    failed = failed or p6launch.failed_since
+
+    def fails_note():
+        try:
+            k = int(failed())
+        except Exception as e:  # the note only: the pull goes on
+            return f" (failed launches not counted: {type(e).__name__})"
+        return f" ({k} failed in the last {p6launch.FAIL_WINDOW // 60} min)" if k else ''
     res = {'pulled': [], 'failed': [], 'note': '', 'ran': False}
     with p6cap.slot(timeout=lock_wait, path=lock_path or pull_lock_path()) as got:
         if not got:
@@ -786,16 +802,27 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         # read past the last pick); the launch reads its blockers again before it makes anything
         from . import blockers
         skipped = []
-        picks = blockers.unblocked([i for i in issues if (i['repo'], int(i['number'])) not in queued],
+        try:
+            waiting = backoff()
+        except Exception as e:  # fail closed: a backoff that cannot be read pulls nothing
+            res['note'] = f"Backlog pull: cannot read the failed launches ({type(e).__name__}: {str(e)[:120]}): none pulled"
+            return res
+        backed = [i for i in issues if (i['repo'], int(i['number'])) in waiting
+                  and (i['repo'], int(i['number'])) not in queued]
+        picks = blockers.unblocked([i for i in issues if (i['repo'], int(i['number'])) not in queued
+                                    and (i['repo'], int(i['number'])) not in waiting],
                                    lambda i: i['repo'], limit=max(free, 0), out=skipped.append)
         res['ran'] = True
         res['blocked'] = skipped
+        res['backoff'] = [f"{i['repo']}#{i['number']}" for i in backed]
+        held_back = (f" ({len(backed)} in launch backoff: {', '.join(res['backoff'])[:200]})" if backed else '')
         if free <= 0:
             res['note'] = f"Backlog pull: {why}: none pulled"
             return res
         if not picks:
             res['note'] = f"Backlog pull: {n} live workers, no Project 6 Backlog issue to start" + (
-                f" ({len(skipped)} blocked: {'; '.join(x.split(': ', 1)[-1] for x in skipped)[:300]})" if skipped else '')
+                f" ({len(skipped)} blocked: {'; '.join(x.split(': ', 1)[-1] for x in skipped)[:300]})" if skipped else ''
+            ) + held_back + fails_note()
             return res
         for i in picks:
             name = f"{i['repo']}#{i['number']}"
@@ -806,9 +833,9 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
                 res['failed'].append(f"{name} ({type(e).__name__}: {str(e)[:120]})")
         if res['pulled']:
             res['note'] = (f"Backlog pull: queued launches of {', '.join(res['pulled'])} "
-                           f"({n} live workers, target {p6cap.LIVE_TARGET})")
+                           f"({n} live workers, target {p6cap.LIVE_TARGET})" + held_back + fails_note())
         else:
-            res['note'] = 'Backlog pull: none queued'
+            res['note'] = 'Backlog pull: none queued' + held_back + fails_note()
         return res
 
 
