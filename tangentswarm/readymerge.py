@@ -34,7 +34,10 @@ The plain sweep (tangentswarm #414, swarm-advance --ready-sweep, readysweep): th
 merges each Ready PR with this class and no AI (plain=True). Then a head that changed after
 the Staging step is no send-back: the PR stays in Ready with the reason. Step 5 also needs, on
 the same read: the closing link (the PR closes at least one issue), no unresolved review
-thread, and CI passed on the head (plain_problem). CI on a board with staging (Project 4): a
+thread, and CI passed on the head (plain_problem). An outdated Codex thread does not block when
+Codex's latest receipt on the head reports no major issues and Codex has no finding on the head
+(tangentswarm #445, passed_outdated); right before the merge the sweep resolves such a thread
+and replies with a note that points to the receipt. A thread that is not outdated still blocks. CI on a board with staging (Project 4): a
 real run of each Linux test workflow (stagingplace.TESTS, rs.yml and mna.yml) that applies
 concluded success on the head; a skipped or cancelled run is no pass. A workflow whose
 pull_request path filters skip every changed file does not apply (stagingplace.applies, as
@@ -71,10 +74,43 @@ FIELDS = ("number state isDraft baseRefName headRefOid headRefName headRepositor
 PLAIN_FIELDS = FIELDS + """ closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
  reviewThreads(last:100){pageInfo{hasPreviousPage}
   nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid}}}}}
+ comments(last:60){nodes{author{login} body url createdAt}}
+ reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
  commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
   ...on CheckRun{name status conclusion isRequired(pullRequestNumber:%d)}
   ...on StatusContext{context state isRequired(pullRequestNumber:%d)}}}}}}}"""
 LINUX_OK = ('success',)  # tangentswarm #414: a skipped or cancelled Linux run does not count
+RESOLVE_Q = 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}'
+REPLY_Q = ('mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply('
+           'input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}')
+
+
+def latest_receipt(pr, head):
+    """tangentswarm #445: Codex's latest receipt comment on head (a Codex PR comment that names
+    "Reviewed commit" and head[:8]), or None."""
+    from . import advance
+    if not head:
+        return None
+    got = [c for c in (pr.get('comments') or {}).get('nodes') or []
+           if advance._codex(c) and 'Reviewed commit' in (c.get('body') or '') and head[:8] in (c.get('body') or '')]
+    return got[-1] if got else None
+
+
+def passed_outdated(pr, head):
+    """tangentswarm #445: (thread ids, receipt) of the unresolved, outdated Codex threads that
+    do not block the Ready check, because Codex's latest receipt on head reports no major issues
+    and Codex has no finding on head (advance.codex_decision with no carry). Else ([], None).
+    A thread that is not outdated, or not Codex's, still blocks."""
+    from . import advance
+    rec = latest_receipt(pr, head)
+    if not rec or not advance._receipt(rec.get('body') or '', head):
+        return [], None
+    if advance.codex_decision(pr, carry=False)[0] != 'clean':
+        return [], None
+    ids = [t.get('id') for t in (pr.get('reviewThreads') or {}).get('nodes') or []
+           if t.get('id') and not t.get('isResolved') and t.get('isOutdated')
+           and advance._codex(((t.get('comments') or {}).get('nodes') or [{}])[0])]
+    return ids, rec
 
 
 # -- the records: the staged head and Michal's approval ------------------------------------
@@ -170,6 +206,7 @@ class ReadyMerge:
         self.plain, self._runs = plain, runs  # tangentswarm #414: the swarm's own sweep, no AI
         self._doc, self._dispatch = doc, dispatch  # the workflow YAML read and the workflow start
         self.wait = False  # a refusal that only waits (CI running, Michal's approval, a hold): no judgment needed
+        self.passed = ([], None, '')  # tangentswarm #445: outdated Codex threads the head's receipt passed
         self.gone = False  # the card left Ready or the PR is not open: nothing to record
         self.notes = []
 
@@ -257,6 +294,10 @@ class ReadyMerge:
             return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
         if self.dry:
             return self.result('dry', f"would merge {self.repo}#{self.n} at {staged_at[:8]} to {self.base()}")
+        why = self.recheck_passed(staged_at)  # Codex on PR #448: a fresh read right before the resolve
+        if why:
+            return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
+        self.resolve_passed()
         try:
             self.sh(['gh', 'pr', 'merge', str(self.n), '-R', self.repo, '--merge', '--match-head-commit', staged_at])
         except Exception as e:
@@ -350,9 +391,60 @@ class ReadyMerge:
         if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
             return 'more than 100 review threads: they cannot all be read'
         threads = p6merge.unresolved_threads(pr)
+        head = pr.get('headRefOid') or ''
+        ids, rec = passed_outdated(pr, head)
+        self.passed = ([t for t in threads if t in ids], rec, head)
+        threads = [t for t in threads if t not in ids]
         if threads:
             return f"{len(threads)} unresolved review thread(s)"
         return self.ci_problem(pr)
+
+    def recheck_passed(self, staged_at):
+        """Codex on PR #448: the CI reads after plain_problem take time, and Codex can post a
+        findings receipt on the same head meanwhile. So when there are outdated threads to
+        resolve, read the PR again right before the resolve and run the thread rule again on
+        that read. Why it may not go on, or None (then self.passed is from the new read)."""
+        from . import p6merge
+        if not self.passed[0]:
+            return None  # nothing to resolve: the merge does not depend on a receipt
+        pr = self.read()
+        head = pr.get('headRefOid') or ''
+        if pr.get('state') != 'OPEN' or head != staged_at:
+            self.passed = ([], None, '')
+            return (f"the PR changed before the outdated Codex threads were resolved "
+                    f"({(pr.get('state') or '?').lower()} at {head[:8] or '?'})")
+        if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
+            self.passed = ([], None, '')
+            return 'more than 100 review threads: they cannot all be read'
+        threads = p6merge.unresolved_threads(pr)
+        ids, rec = passed_outdated(pr, head)
+        self.passed = ([t for t in threads if t in ids], rec, head)
+        left = [t for t in threads if t not in ids]
+        if left:
+            self.passed = ([], None, '')
+            return f"{len(left)} unresolved review thread(s) (read again right before the resolve)"
+        return None
+
+    def resolve_passed(self):
+        """tangentswarm #445: resolve each outdated Codex thread that the head's passing receipt
+        let through (plain_problem, on the last read), then reply with a short note that points
+        to the receipt. The reply goes only after the resolve went through, so a failed resolve
+        is tried again on the next pass and a thread gets one note. Each step on its own: a
+        failure is a note and never stops the merge (the thread does not block it)."""
+        ids, rec, head = self.passed
+        url = (rec or {}).get('url') or 'its receipt comment'
+        for tid in ids:
+            try:
+                self.gql(RESOLVE_Q, id=tid)
+            except Exception as e:
+                self.note(f"outdated Codex thread {tid} not resolved: {type(e).__name__}: {str(e)[:120]}")
+                continue
+            try:
+                self.gql(REPLY_Q, id=tid, body=(f"Outdated. Codex passed the head {head[:8]} with no major "
+                                                f"issues ({url}). The Ready sweep resolved this thread."))
+            except Exception as e:
+                self.note(f"outdated Codex thread {tid} resolved, but the note failed: {type(e).__name__}")
+            self.note(f"resolved the outdated Codex thread {tid}: Codex passed {head[:8]}")
 
     def ci_problem(self, pr):
         """Why CI on the head is not passed, or None. A board with staging (Project 4): a real
