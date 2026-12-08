@@ -612,6 +612,9 @@ class World407(World):
     def gql(self, q, **v):
         if q is not O.PR_Q and self.on_read:
             self.on_read(v['n'])
+        if q is O.PR_Q:  # a read is a snapshot: later edits do not show in it
+            import copy
+            return {'repository': {'pullRequest': copy.deepcopy(self.pr)}}
         return super().gql(q, **v)
 
     def sh(self, argv):
@@ -939,3 +942,58 @@ def test_a_work2_refs_issue_goes_to_needs_input_not_a_filed_issue():
 def test_a_triage_held_refs_issue_gives_way_to_a_free_one():
     v = judge(tpr(body='Refs #743, #744'), {(REPO, 743): held(743), (REPO, 744): iss(744, col=board.BACKLOG)})
     assert v['kind'] == 'fixes' and v['new'] == 744
+
+
+def _taken_on_read(w, at, then=None):
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == at:
+            taken(w.issues[n], 801)
+            if then:
+                then()
+    w.on_read = on_read
+
+
+def test_a_rollback_keeps_a_body_edit_made_after_the_link(filed):
+    """Codex on PR #422: someone edits the body after the link; the issue is taken before the
+    move. The rollback takes out only the added line; the other edit stays."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    _taken_on_read(w, 3, then=lambda: w.pr.update(body=w.pr['body'] + '\nA note Michal added.\n'))
+    v = w.fixer().check(783)
+    assert v['incomplete'] and w.moves == [] and w.comments() == []
+    assert 'Closes #743' not in w.pr['body'] and 'A note Michal added.' in w.pr['body']
+    assert w.pr['body'].startswith('Refs #743')
+
+
+def test_the_link_keeps_a_body_edit_made_after_the_check_read_the_pr(filed):
+    """Neighbor: the body changed between the check's PR read and the link edit. The link
+    starts from the body read now, so the edit stays."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == 2:  # the ownership read in claim, after the check read the PR
+            w.pr['body'] = 'Refs #743\n\nA note Michal added.'
+    w.on_read = on_read
+    w.fixer().check(783)
+    assert w.pr['body'] == 'Refs #743\n\nA note Michal added.\n\nCloses #743\n'
+    assert w.moves == [(743, board.ACTIVE, 'issue')]
+
+
+def test_a_rollback_writes_nothing_when_the_line_is_gone_already(filed):
+    """Neighbor: someone took the added line out already: no second body write."""
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    _taken_on_read(w, 3, then=lambda: w.pr.update(body='Refs #743, reworded'))
+    v = w.fixer().check(783)
+    edits = [c for c in w.calls if c[:3] == ['gh', 'pr', 'edit']]
+    assert v['incomplete'] and len(edits) == 1 and w.pr['body'] == 'Refs #743, reworded'
+
+
+def test_a_rollback_in_the_middle_of_the_body_keeps_both_sides(filed):
+    w = World407(tpr(n=783, body='Refs #743'), [iss(743, col=board.BACKLOG)], filed)
+    _taken_on_read(w, 3, then=lambda: w.pr.update(body=w.pr['body'] + 'Tail line.\n'))
+    w.fixer().check(783)
+    assert w.pr['body'] == 'Refs #743\nTail line.\n'

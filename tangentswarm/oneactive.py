@@ -561,19 +561,23 @@ class Fixer:
         other = taken_by(read_issue(self.g['gql'], self.repo, k), self.repo, n)
         if other:
             return self._not_moved(v, k, f"is closed by another open PR ({', '.join(f'#{o}' for o in other)})")
-        before = pr.get('body') or ''
         added = bool(line) and self.link(n, pr, k, line, v)
         if self.to_active(n, v, k, reopen=reopen):
             return True
         if added:
-            self.sh(['gh', 'pr', 'edit', str(n), '-R', self.repo, '--body', before])
-            v['did'].append(self.say(f"{n}: took \"{line}\" out again (#{k} did not reach Active)"))
+            self.unlink(n, k, line, v)
         return False
 
+    def body_now(self, n, pr):
+        """The PR body read now (Codex on PR #422: a person or another handler may have edited it
+        since the check read the PR; a body edit is a whole-body write, so it starts from this)."""
+        got = read_pr(self.g['gql'], self.repo, n)
+        return ((got or pr).get('body') or '')
+
     def link(self, n, pr, k, line, v):
-        """Append line (a closing link to #k) to the PR body read just now, unless it has one.
+        """Append line (a closing link to #k) to the PR body read now, unless it has one.
         True when the body was edited."""
-        body = pr.get('body') or ''
+        body = self.body_now(n, pr) if not self.dry else (pr.get('body') or '')
         if re.search(rf'(?im)^\s*(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s*:?\s+#{k}\b', body):
             return False
         if self.dry:
@@ -582,6 +586,19 @@ class Fixer:
         self.sh(['gh', 'pr', 'edit', str(n), '-R', self.repo, '--body', body.rstrip() + f"\n\n{line}\n"])
         v['did'].append(self.say(f"{n}: added \"{line}\""))
         return True
+
+    def unlink(self, n, k, line, v):
+        """Take out only the line this pass added, from the body read now: every other edit made
+        since stays (Codex on PR #422). Nothing is written when the line is gone already."""
+        body = self.body_now(n, {})
+        hits = list(re.finditer(rf'(?m)\n*^{re.escape(line)}[ \t]*$\n?', body))
+        if not hits:
+            v['did'].append(self.say(f"{n}: \"{line}\" is gone already"))
+            return
+        m = hits[-1]
+        rest = body[:m.start()] + ('\n' if m.start() and m.end() < len(body) else '') + body[m.end():]
+        self.sh(['gh', 'pr', 'edit', str(n), '-R', self.repo, '--body', rest])
+        v['did'].append(self.say(f"{n}: took \"{line}\" out again (#{k} did not reach Active)"))
 
     def to_active(self, n, v, k, reopen=False):
         """Move issue k of PR n to Active, on a read made now (Codex on PR #306: it may have closed
