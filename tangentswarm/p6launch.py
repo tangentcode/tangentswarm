@@ -725,9 +725,7 @@ class P6Launcher:
         nb = rate_reset(err, now)
         text = f"{type(err).__name__}: {str(err)[:160]}"
         why = f"rate limited{f' after PR #{self.pr}' if self.pr else ''}: {text}"
-        (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
-                             if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
-                             at=self.held_at, pick=self.pick, fails=self.fails, not_before=nb)
+        self.keep(why, not_before=nb)
         if self.pr and self.made_pr:  # the PR has no session yet: sanity and unpark read this record
             branch, wt = self.made_branch, self.made_wt
             mark_held_pr(self.repo, self.pr, self.n, why, branch=branch,
@@ -744,11 +742,21 @@ class P6Launcher:
         launcher too) bypasses it. Call it under the cap lock."""
         return (self._cap and self._cap()) or p6cap.full()
 
-    def held(self, why):
-        """Keep this launch in the held queue and raise AtCap: no worker is started."""
+    def keep(self, why, **kw):
+        """Write this launch's held record: the one place that does it (the cap hold, the rate
+        hold, the launch incomplete), so every field of the launch is kept the same way. by is
+        kept too (tangentswarm #420, Codex on PR #433): a held pull launch that fails later must
+        still tell MethBot. kw: fails, not_before."""
+        kw.setdefault('fails', self.fails)
+        if self.by:
+            kw['by'] = self.by
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
-                             at=self.held_at, pick=self.pick, fails=self.fails, **({'by': self.by} if self.by else {}))
+                             at=self.held_at, pick=self.pick, **kw)
+
+    def held(self, why):
+        """Keep this launch in the held queue and raise AtCap: no worker is started."""
+        self.keep(why)
         self.mark_held(why)
         raise AtCap(f"the worker cap holds the start ({why}); {self.repo}#{self.n} is queued and "
                     "starts when a slot is free")
@@ -868,10 +876,8 @@ class P6Launcher:
             return self.note(f"launch incomplete: PR #{self.pr} has no worker after {fails} fails ({text}); "
                              "not kept again: the idle sweep picks the PR up")
         import time
-        (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
-                             if self.pr_repo != self.repo else None, brief=self.brief_file,
-                             why=f"launch incomplete: PR #{self.pr}: {text}", at=self.held_at, pick=self.pick,
-                             fails=fails, not_before=time.time() + INCOMPLETE_WAIT)
+        self.keep(f"launch incomplete: PR #{self.pr}: {text}", fails=fails,
+                  not_before=time.time() + INCOMPLETE_WAIT)
         return self.note(f"launch incomplete: PR #{self.pr} has no worker ({text}); kept in the held queue, "
                          f"fail {fails} of {INCOMPLETE_TRIES}: it is launched again after {INCOMPLETE_WAIT} s")
 
@@ -921,8 +927,10 @@ def _held_key(repo, n):
     return f"{repo}#{int(n)}"  # qualified by repo: issue numbers repeat across the Project 6 repos
 
 
-def _held_rw(path, fn):
-    """Run fn on the held queue under its lock, then write it atomically. Returns fn's answer."""
+def _held_rw(path, fn, read=None):
+    """Run fn on the held queue under its lock, then write it atomically. Returns fn's answer.
+    read: a strict reader of the file (failed_records): it raises on a broken file, and then
+    nothing is written over it."""
     import fcntl
     import os
     path = Path(path or held_file())
@@ -930,10 +938,13 @@ def _held_rw(path, fn):
     with open(path.with_name(path.name + '.lock'), 'a') as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         try:
-            try:
-                d = json.loads(path.read_text())
-            except (OSError, ValueError):
-                d = {}
+            if read:
+                d = read(path)
+            else:
+                try:
+                    d = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    d = {}
             out = fn(d)
             tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
             tmp.write_text(json.dumps(d, sort_keys=True))
@@ -1099,22 +1110,37 @@ def note_failed(repo, n, text, path=None, now=None):
                    until=now + backoff_for(count))
         d[k] = rec
         return dict(rec)
-    return _held_rw(path or failed_file(), add)
+    return _held_rw(path or failed_file(), add, read=failed_records)
 
 
 def clear_failed(repo, n, path=None):
     """Take the failed record of repo#n off (its launch ran). Returns True when it was there."""
     path = path or failed_file()
-    if _held_key(repo, n) not in held(path):
+    if _held_key(repo, n) not in failed_records(path):
         return False
-    return _held_rw(path, lambda d: d.pop(_held_key(repo, n), None) is not None)
+    return _held_rw(path, lambda d: d.pop(_held_key(repo, n), None) is not None, read=failed_records)
+
+
+def failed_records(path=None):
+    """{key: record} of the failed launches. Strict (Codex on PR #433): a missing file is no
+    record, but a file that cannot be read or is not a JSON object raises, so the pull fails
+    closed and does not take a broken file for "no backoff"."""
+    path = Path(path or failed_file())
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return {}
+    d = json.loads(text)  # ValueError on a malformed file
+    if not isinstance(d, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return d
 
 
 def backing_off(path=None, now=None):
     """{(repo, issue)} of the failed launches whose backoff has not passed: the pull skips them."""
     import time
     now = time.time() if now is None else now
-    return {(r.get('repo'), int(r.get('issue') or 0)) for r in held(path or failed_file()).values()
+    return {(r.get('repo'), int(r.get('issue') or 0)) for r in failed_records(path).values()
             if float(r.get('until') or 0) > now}
 
 
@@ -1123,7 +1149,7 @@ def failed_since(window=None, path=None, now=None):
     import time
     now = time.time() if now is None else now
     window = FAIL_WINDOW if window is None else window
-    return sum(1 for r in held(path or failed_file()).values() if float(r.get('at') or 0) >= now - window)
+    return sum(1 for r in failed_records(path).values() if float(r.get('at') or 0) >= now - window)
 
 
 # -- held PRs: a hold after the draft PR was made (tangentswarm #388) ---------------------------

@@ -4,6 +4,7 @@ No network: every launcher, MethBot POST and alert is a fake; git runs on throwa
 import os
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -321,3 +322,100 @@ def test_a_local_main_that_diverged_is_not_switched_to(w):
     with pytest.raises(PlainOffMain):
         worktrees.ensure_worktree('proj', 'feat')
     assert sh('git', 'branch', '--show-current', cwd=repo) == ''
+
+
+# -- Codex on PR #433: every hold path keeps by 'pull' -----------------------------------------
+
+def _hold_paths():
+    from tangentswarm import gqlmeter
+
+    def cap(lz):
+        with pytest.raises(L.AtCap):
+            lz.held('at the cap')
+
+    def rate(lz):
+        with pytest.raises(L.RateHeld):
+            lz.rate_held(gqlmeter.RateLimited('GraphQL rate limit', time.time() + 600))
+
+    def incomplete(lz):
+        lz.pr = 7
+        lz.incomplete(RuntimeError('no worker after the start'))
+    return {'cap': cap, 'rate': rate, 'incomplete': incomplete}
+
+
+@pytest.mark.parametrize('kind', ['cap', 'rate', 'incomplete'])
+def test_every_hold_path_keeps_by_pull_for_the_retry(kind):
+    """Root cause: the held record was written in three places, and only the cap hold kept by.
+    Now all three go through P6Launcher.keep; the retry then queues the launch with by 'pull'."""
+    lz = L.P6Launcher(TS, 414, 't', by='pull')
+    _hold_paths()[kind](lz)
+    assert L.held()[f'{TS}#414'].get('by') == 'pull'
+    seen = []
+    L.retry_held(live=lambda: 0, flying=set, out=lambda s: None, now=time.time() + 3600,
+                 submit=lambda op, cwd, **kw: seen.append(kw) or {'queued': 'r'})
+    assert seen and seen[0]['by'] == 'pull'
+
+
+@pytest.mark.parametrize('kind', ['cap', 'rate', 'incomplete'])
+def test_a_hold_with_no_pull_writes_no_by(kind):
+    lz = L.P6Launcher(TS, 414, 't')
+    _hold_paths()[kind](lz)
+    assert 'by' not in L.held()[f'{TS}#414']
+
+
+def test_a_held_pull_launch_that_fails_on_its_retry_tells_methbot():
+    """The case Codex named: a timed pull launch is held, queued again by retry_held, then fails
+    with no merge. The request carries by 'pull', so MethBot gets the exception."""
+    from tangentswarm import gqlmeter
+    lz = L.P6Launcher(TS, 414, 't', by='pull')
+    with pytest.raises(L.RateHeld):
+        lz.rate_held(gqlmeter.RateLimited('GraphQL rate limit', time.time() + 600))
+    reqs = []
+    L.retry_held(live=lambda: 0, flying=set, out=lambda s: None, now=time.time() + 3600,
+                 submit=lambda op, cwd, **kw: reqs.append(kw) or {'queued': 'r'})
+    posts, tell = methbot()
+    L.execute(reqs[0], launcher=Fake(WorktreeError(DETACHED)), tell=tell, alert=lambda text, key: True)
+    assert len(posts) == 1 and posts[0]['pr'] == 414 and posts[0]['kind'] == 'exception'
+
+
+# -- Codex on PR #433: a broken failed-state file fails closed ----------------------------------
+
+@pytest.mark.parametrize('text', ['{not json', '[1, 2]'])
+def test_a_broken_failed_file_stops_the_pull(text):
+    L.failed_file().parent.mkdir(parents=True, exist_ok=True)
+    L.failed_file().write_text(text)
+    with pytest.raises(ValueError):
+        L.backing_off()
+    queued = []
+    res = M.backlog_pull(B6, gql=None, live=lambda: 0, inflight=set, backlog=lambda: [{'repo': TS, 'number': 1}],
+                         launch=lambda i: queued.append(i))
+    assert queued == [] and 'cannot read the failed launches' in res['note'] and not res['ran']
+
+
+def test_an_unreadable_failed_file_stops_the_pull(monkeypatch):
+    real = L.Path.read_text
+
+    def read_text(self, *a, **k):
+        if self.name == L.failed_file().name:
+            raise PermissionError('denied')
+        return real(self, *a, **k)
+    monkeypatch.setattr(L.Path, 'read_text', read_text)
+    queued = []
+    res = M.backlog_pull(B6, gql=None, live=lambda: 0, inflight=set, backlog=lambda: [{'repo': TS, 'number': 1}],
+                         launch=lambda i: queued.append(i))
+    assert queued == [] and 'cannot read the failed launches' in res['note']
+
+
+def test_a_missing_failed_file_is_no_backoff():
+    assert not L.failed_file().exists() and L.backing_off() == set() and L.failed_since() == 0
+
+
+@pytest.mark.parametrize('write', ['note', 'clear'])
+def test_a_writer_never_writes_over_a_broken_failed_file(write):
+    """Neighbor: note_failed and clear_failed read strictly too, so a broken file is not
+    replaced by one record (which would drop every other backoff and hide the break)."""
+    L.failed_file().parent.mkdir(parents=True, exist_ok=True)
+    L.failed_file().write_text('{not json')
+    with pytest.raises(ValueError):
+        L.note_failed(TS, 1, 'boom') if write == 'note' else L.clear_failed(TS, 1)
+    assert L.failed_file().read_text() == '{not json'
