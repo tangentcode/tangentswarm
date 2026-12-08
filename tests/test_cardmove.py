@@ -342,3 +342,10 @@ def test_launcher_set_status_does_not_undo_a_hand_move():
     with pytest.raises(C.Changed):
         lau.set_status('I1', board.IN_PROGRESS)
     assert len(calls) == 1
+
+
+def test_changed_is_a_stale_and_never_a_rate_limit():
+    """Rebase on #284: Changed is a ghretry.Stale; the webhook never holds it for a replay."""
+    from tangentswarm import ghretry
+    e = C.Changed(board.NEEDS_INPUT, board.READY, board.DONE)
+    assert isinstance(e, ghretry.Stale) and not C.is_limit(e) and not gqlmeter.limited(e)

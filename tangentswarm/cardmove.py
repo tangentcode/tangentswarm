@@ -30,7 +30,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import ghretry
+from . import ghretry, gqlmeter
 
 FIRST = 30       # s before the first retry
 CAP = 240        # s, the longest wait between tries
@@ -48,13 +48,14 @@ ACCOUNT_RE = re.compile(r'rate limit: (\S+) hit|for ((?:user|installation) ID \d
 RESET_RE = re.compile(r'(?:it )?resets at ([^;\n]+)', re.I)
 
 
-class Limited(RuntimeError):
-    """Still rate-limited when the wait budget ran out. raw: the last raw error."""
+class Limited(gqlmeter.RateLimited):
+    """Still rate-limited when the wait budget ran out. raw: the last raw error. A
+    gqlmeter.RateLimited, so the webhook holds the delivery and replays it (#308)."""
 
     def __init__(self, raw, waited, tries, reset=None, why=None):
-        self.raw, self.waited, self.tries, self.reset, self.why = raw, waited, tries, reset, why
+        self.raw, self.waited, self.tries, self.why = raw, waited, tries, why
         super().__init__(f"still rate-limited after {waited}s and {tries} tries"
-                         + (f" ({why})" if why else '') + f": {raw}")
+                         + (f" ({why})" if why else '') + f": {raw}", reset)
 
 
 class Changed(ghretry.Stale):
@@ -82,7 +83,6 @@ def is_limit(e):
         return False
     if isinstance(e, MoveFailed) and e.rc == EX_TEMPFAIL:
         return True
-    from . import gqlmeter
     if isinstance(e, gqlmeter.RateLimited):
         return True
     return bool(LIMIT_RE.search(str(e) if isinstance(e, BaseException) else (e or '')))
@@ -104,7 +104,6 @@ def reset_text(text, reset=None):
     if m:
         return m.group(1).strip()
     if reset:
-        from . import gqlmeter
         return gqlmeter.when(reset)
     return None
 

@@ -145,13 +145,20 @@ def test_a_handoff_card_move_retries_a_rate_limit_and_logs_one_row():
     assert len(rows) == 1 and not rows[0]['error']
 
 
-def test_a_card_move_without_sleep_is_tried_once():
-    from tangentswarm import board
+def test_a_card_move_without_sleep_goes_through_cardmove_retry():
+    """tangentswarm #299 (after #284): a move with no sleep is no longer tried only once. It
+    goes through cardmove.retry: the column is read after the limit, read again after the short
+    wait, and the move is tried one more time. Still limited: a RateLimited, which the webhook
+    holds for a replay (#308)."""
+    import json
+    from tangentswarm import board, cardmove
     g = {'project_id': lambda: 'P', 'STATUS_FIELD': 'F'}
-    gh = Gh(RuntimeError(LIMIT), '')
-    with pytest.raises(RuntimeError):
+    col = json.dumps({'data': {'node': {'fieldValueByName': {'name': board.IN_PROGRESS}}}})
+    gh = Gh(RuntimeError(LIMIT), col, col, RuntimeError(LIMIT))
+    with pytest.raises(gqlmeter.RateLimited):
         board.move_card(g, 'I7', board.AUTO_REVIEW, gh, n=7)
-    assert len(gh.calls) == 1
+    edits = [c for c in gh.calls if c[:3] == ['gh', 'project', 'item-edit']]
+    assert len(edits) == 2 and len(gh.calls) == 4 and board.MOVE_SLEPT == [cardmove.DAEMON_WAIT]
 
 
 def test_retry_stops_with_stale_when_still_says_no():
