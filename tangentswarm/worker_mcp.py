@@ -123,7 +123,8 @@ def p6_done(wt, repo, sh=None, merge=None):
     """handoff in a Project 6 worktree: the worker is done. The worktree must be clean and
     pushed and GitHub must show that head on the open PR; then the swarm verifies, merges and
     cleans up with no AI (p6merge, tangentswarm #89). A check that fails is one exception to
-    MethBot (once per PR and head), and the answer says why."""
+    MethBot (once per PR and head), and the answer says why. A PR that only waits for review
+    (a draft, no Codex result yet) is made ready and the worker parked instead (tangentswarm #270)."""
     from . import p6merge, stophook
     branch, head = stophook.pushed_head(wt)
     if not branch or len(head or '') != 40:
@@ -141,6 +142,10 @@ def p6_done(wt, repo, sh=None, merge=None):
     out = {'done': bool(res.get('merged')), 'pr': n, 'repo': repo, 'head': head}
     if res.get('merged'):
         return dict(out, log=f"{repo}#{n} merged at {head[:8]}" + ''.join(f"; {x}" for x in res.get('notes') or []))
+    if res.get('ready'):  # tangentswarm #270: it only waits for review
+        return dict(out, ready=True, log=f"{repo}#{n} at {head[:8]}: {res.get('why')}",
+                    next='The PR is ready and Codex is asked. End your turn now and run nothing after it: the '
+                         'swarm parks you, and Codex findings wake you with the text.')
     return dict(out, why=f"{repo}#{n} not merged at {head[:8]}: {res.get('why')}"
                 + ('; MethBot has the exception' if res.get('methbot') else ''))
 

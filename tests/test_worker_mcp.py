@@ -112,6 +112,15 @@ def test_project6_done_that_fails_a_check_says_why(p6):
     assert r['why'] == f'tangentcode/tangentswarm#71 not merged at {head[:8]}: the PR is a draft; MethBot has the exception'
 
 
+def test_project6_done_that_only_waits_for_review_says_end_your_turn(p6):
+    """tangentswarm #270: a draft with no Codex result is made ready and the worker parked."""
+    head = run(p6, 'rev-parse', 'HEAD')
+    merge = lambda *a, **k: {'merged': False, 'ready': True, 'why': 'it waits for review'}  # noqa: E731
+    r = W.p6_done(p6, 'tangentcode/tangentswarm', sh=gh_prs(head), merge=merge)
+    assert r['done'] is False and r['ready'] is True and 'it waits for review' in r['log']
+    assert 'End your turn' in r['next'] and 'why' not in r
+
+
 def test_project6_done_through_the_spool_never_posts_done_to_methbot(p6, monkeypatch):
     from tangentswarm import alerts, p6merge, spool, stophook
     head = run(p6, 'rev-parse', 'HEAD')

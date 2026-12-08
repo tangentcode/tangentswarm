@@ -64,7 +64,21 @@ class World:
             {'repo': TS, 'number': 95}, {'repo': METH, 'number': 120}, {'repo': TS, 'number': 99}]
         self.card_reads = []  # (repo, n) of each card read
 
+    cols = None  # tangentswarm #270: the card column of each fresh PR card read (the last one repeats)
+    card_heads = None  # and the PR head of each one (default: the PR read's head)
+
     def gql(self, q, **v):
+        if q is board.PR_CARD_Q:
+            pr = self.prs[0]
+            cols = self.cols or [board.IN_PROGRESS]
+            col = cols.pop(0) if len(cols) > 1 else cols[0]
+            heads = self.card_heads or [pr.get('headRefOid')]
+            head = heads.pop(0) if len(heads) > 1 else heads[0]
+            return {'repository': {'pullRequest': {'state': pr.get('state'), 'isDraft': pr.get('isDraft'),
+                                                   'headRefOid': head, 'projectItems': {'nodes': [
+                {'id': 'OTHER', 'project': {'id': 'P4'}},
+                {'id': f"ITEM{v['n']}", 'project': {'id': B6.id},
+                 'fieldValueByName': {'name': col, 'optionId': B6.option.get(col)}}]}}}}
         if 'issueOrPullRequest' in q:
             self.card_reads.append((f"{v['owner']}/{v['name']}", v['n']))
             return {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': [
@@ -283,7 +297,8 @@ def test_a_pr_merged_elsewhere_at_the_head_is_cleaned_up_with_no_merge():
 # -- any check fails: no merge, one MethBot exception per PR and head -----------------------
 
 def test_a_failed_check_posts_one_exception_per_pr_and_head_and_never_merges():
-    w = World([full(draft=True)])
+    red = [check(conclusion='FAILURE')]  # tangentswarm #270: a draft alone only waits; red CI does not
+    w = World([full(draft=True, checks=red)])
     r = w.run()
     assert r['merged'] is False and 'the PR is a draft' in r['why'] and r['methbot'] is True
     assert w.merges() == [] and w.tmuxed == [] and w.removed == [] and w.wakes == []
@@ -291,7 +306,7 @@ def test_a_failed_check_posts_one_exception_per_pr_and_head_and_never_merges():
     assert w.posts[0]['repo'] == TS and w.posts[0]['pr'] == 90 and 'the PR is a draft' in w.posts[0]['reason']
     again = w.run(trigger='comment')
     assert again['merged'] is False and len(w.posts) == 1  # deduped per PR and head
-    w.prs = [full(head=OLD, draft=True)]
+    w.prs = [full(head=OLD, draft=True, checks=red)]
     assert w.run(head=OLD)['merged'] is False and len(w.posts) == 2  # a new head is a new exception
     assert [x['action'] for x in eventdb.store().rows("source='p6merge'")] == ['refused'] * 3
 
@@ -745,3 +760,189 @@ def test_an_issue_that_rest_shows_closed_is_not_closed_again():
     r = w.run(sh=rest)
     assert r['merged'] is True and w.moves() == ['ITEM90', 'ITEM89']
     assert not any(a[:3] == ['gh', 'issue', 'close'] for a in w.gh)
+
+
+# -- tangentswarm #270: a done report that only waits for review ---------------------------------
+
+RUNNING = check(status='IN_PROGRESS', conclusion=None)
+
+
+def hold_tools():
+    asked, parked = [], []
+
+    def ask(n, head, by, full_, repo=None, sh=None):
+        asked.append((n, head, by, repo))
+        return {'posted': True, 'kind': 'ask', 'why': 'first ask for this head', 'round': 1}
+    return asked, parked, dict(ask=ask, park=lambda pr: parked.append(pr.get('headRefName')) or 'queued the park')
+
+
+def test_waits_are_a_draft_no_codex_result_and_running_ci_only():
+    pr = full(draft=True, comments=[], checks=[RUNNING])
+    why = M.problems(pr, HEAD)
+    assert len(why) == 3 and M.waits(pr, HEAD) == why and M.only_waits(pr, HEAD, why)
+    running = full(comments=[summary(status='running', anyf=None, unres=None)])
+    assert M.only_waits(running, HEAD, M.problems(running, HEAD))  # a Codex review that still runs
+    for pr in (full(draft=True, comments=[], checks=[check(conclusion='FAILURE')]),  # red CI
+               full(draft=True, comments=[summary(anyf=True, unres=True)]),          # Codex findings
+               full(draft=True, comments=[], mergeable='CONFLICTING'),               # a conflict
+               full(draft=True, comments=[], base='work'),                           # another base
+               full(draft=True, state='CLOSED')):                                    # not open
+        assert not M.only_waits(pr, HEAD, M.problems(pr, HEAD))
+    assert not M.only_waits(full(), HEAD, [])  # no reason is not a wait
+
+
+@pytest.mark.parametrize('checks', [None, [RUNNING]])
+def test_a_draft_with_no_codex_result_is_made_ready_and_parked_with_no_exception(checks):
+    w = World([full(draft=True, comments=[], checks=checks)])
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['merged'] is False and r['ready'] is True and 'methbot' not in r
+    assert w.posts == [] and w.merges() == [] and w.removed == [] and w.wakes == []
+    assert ['gh', 'pr', 'ready', '90', '-R', TS] in w.gh
+    assert asked == [(90, HEAD, 'p6merge', TS)] and parked == ['p6-done-automerge']
+    edits = [a for a in w.gh if a[:3] == ['gh', 'project', 'item-edit']]
+    assert len(edits) == 1 and 'ITEM90' in edits[0] and B6.option[board.AUTO_REVIEW] in edits[0]
+    assert [x['action'] for x in eventdb.store().rows("source='p6merge'")] == ['ready']
+
+
+def test_a_ready_pr_in_auto_review_is_not_readied_or_moved_again():
+    w = World([full(comments=[])])
+    w.cols = [board.AUTO_REVIEW]
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is True and w.posts == [] and len(asked) == 1 and len(parked) == 1
+    assert not any(a[:3] in (['gh', 'pr', 'ready'], ['gh', 'project', 'item-edit']) for a in w.gh)
+
+
+def failing(w, cmd):
+    def sh(argv):
+        w.gh.append(argv)
+        if argv[:len(cmd)] == cmd:
+            raise RuntimeError('rate limit')
+        return ''
+    return sh
+
+
+def test_a_failed_ready_stops_the_hold_before_the_move_and_the_park():
+    """Codex on PR #272: a failed `gh pr ready` left a draft in Auto Review with its worker parked."""
+    w = World([full(draft=True, comments=[])])
+    asked, parked, tools = hold_tools()
+    w.sh = failing(w, ['gh', 'pr', 'ready'])
+    r = w.run(**tools)
+    assert r['ready'] is False and r['merged'] is False and 'gh pr ready failed' in r['why']
+    assert 'call handoff again' in r['why'] and w.posts == []
+    assert asked == [] and parked == [] and not any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)
+    assert [x['action'] for x in eventdb.store().rows("source='p6merge'")] == ['not-held']
+
+
+def test_a_failed_card_move_stops_the_hold_before_the_park():
+    w = World([full(draft=True, comments=[])])
+    asked, parked, tools = hold_tools()
+    w.sh = failing(w, ['gh', 'project', 'item-edit'])
+    r = w.run(**tools)
+    assert r['ready'] is False and 'card move failed' in r['why'] and parked == [] and w.posts == []
+
+
+def test_a_failed_codex_ask_does_not_stop_the_hold():
+    w = World([full(draft=True, comments=[])])
+    asked, parked, tools = hold_tools()
+
+    def ask(*a, **k):
+        raise RuntimeError('rate limit')
+    r = w.run(**dict(tools, ask=ask))
+    assert r['ready'] is True and 'Codex ask failed' in r['why'] and len(parked) == 1
+
+
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.PARKED, board.CANCELED, board.READY])
+def test_a_card_a_person_moved_is_never_held(col):
+    """Codex on PR #272: the hold moved a card out of Needs Input, Parked or Canceled."""
+    w = World([full(draft=True, comments=[])])
+    w.cols = [col]
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and f"its card is in {col}" in r['why'] and w.posts == []
+    assert w.gh == [] and asked == [] and parked == []
+
+
+@pytest.mark.parametrize('col', [board.NEEDS_INPUT, board.CANCELED])
+def test_a_card_moved_during_the_codex_ask_is_not_moved_or_parked(col):
+    w = World([full(draft=True, comments=[])])
+    w.cols = [board.IN_PROGRESS, col]  # the read before the move sees the person's move
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and f"its card is in {col}" in r['why'] and len(asked) == 1
+    assert parked == [] and not any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)
+
+
+def test_a_new_head_during_the_hold_stops_it():
+    w = World([full(draft=True, comments=[])])
+    w.card_heads = [HEAD, OLD]
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and f"head is {OLD[:8]} now" in r['why'] and parked == []
+
+
+@pytest.mark.parametrize('pr', [
+    full(draft=True, comments=[], checks=[check(conclusion='FAILURE')]),  # the issue's test: a draft plus red CI
+    full(draft=True, comments=[summary(anyf=True, unres=True)]),          # Codex findings are no wait
+    full(draft=True, comments=[], mergeable='CONFLICTING'),
+])
+def test_a_draft_with_another_failing_check_is_still_an_exception(pr):
+    w = World([pr])
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['merged'] is False and r['methbot'] is True and 'ready' not in r
+    assert len(w.posts) == 1 and w.posts[0]['kind'] == 'exception' and 'the PR is a draft' in w.posts[0]['reason']
+    assert asked == [] and parked == [] and not any(a[:3] == ['gh', 'pr', 'ready'] for a in w.gh)
+
+
+@pytest.mark.parametrize('trigger', ['comment', 'merged'])
+def test_only_a_done_report_holds(trigger):
+    w = World([full(draft=True, comments=[])])
+    asked, parked, tools = hold_tools()
+    r = w.run(trigger=trigger, **tools)
+    assert r.get('ready') is None and asked == [] and parked == []
+
+
+def test_the_park_request_is_the_spool_op_park(monkeypatch):
+    from tangentswarm import parking, spool
+    sent = []
+    monkeypatch.setattr(spool, 'submit', lambda op, cwd, **kw: sent.append((op, kw)) or {'queued': 1})
+    m = M.P6Merge(TS, 90, HEAD, 'done')
+    note = m.request_park({'headRefName': 'p6-x'})
+    assert 'queued the park' in note and parking.intent(TS, 90) == 'park'
+    assert sent == [('park', dict(mode='park', repo=TS, pr=90, branch='p6-x',
+                                  why='its done report waits for review (tangentswarm #270)'))]
+
+
+# Codex on PR #272 (9382e758): a review result that comes while the hold runs is read again
+
+WAIT = full(draft=True, comments=[])
+
+
+@pytest.mark.parametrize('late', [
+    full(comments=[summary(anyf=True, unres=True)]),           # Codex findings came during the ask
+    full(comments=[], checks=[check(conclusion='FAILURE')]),  # red CI came during the ask
+])
+def test_findings_that_come_during_the_codex_ask_stop_the_move_and_the_park(late):
+    w = World([WAIT, late])  # the run's read, then the ask's read and every later read
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and 'no longer only waits' in r['why'] and len(asked) == 1
+    assert parked == [] and w.posts == [] and not any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)
+
+
+def test_findings_that_come_after_the_move_stop_the_park():
+    late = full(comments=[summary(anyf=True, unres=True)])
+    w = World([WAIT, WAIT, WAIT, late])  # run, ask, before the move: waits; before the park: findings
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is False and 'no longer only waits' in r['why'] and parked == [] and w.posts == []
+    assert any(a[:3] == ['gh', 'project', 'item-edit'] for a in w.gh)  # moved; a move back wakes the worker
+
+
+def test_a_review_that_still_only_waits_keeps_the_hold():
+    w = World([WAIT, full(comments=[summary(status='running', anyf=None, unres=None)])])  # Codex now runs
+    asked, parked, tools = hold_tools()
+    r = w.run(**tools)
+    assert r['ready'] is True and len(parked) == 1 and w.posts == []
