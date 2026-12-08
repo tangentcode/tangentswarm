@@ -118,3 +118,27 @@ def test_info_reads_the_pr_and_never_raises():
 ])
 def test_text_with_no_question_asks_nothing(q, nothing):
     assert qc.asks_nothing(q) is nothing
+
+
+# tangentswarm #449: platform #826's merge and test report. Its only open point is a follow-up.
+REPORT_826 = ('Merged main into the branch. New head eb1ccfdc; the conflicts are resolved.\n\n'
+              '42/42 Node and 45/45 Vitest pass.\n\n**Possible follow-up**\n'
+              'Making the two share one kernel needs a decision, so I did not change it in this merge.')
+
+
+@pytest.mark.parametrize('q, nothing', [
+    (REPORT_826, True),
+    (REPORT_826.replace('**Possible follow-up**\n', '**Possible follow-up**: '), True),
+    (REPORT_826.replace('**Possible follow-up**\n', 'Follow-up: '), True),
+    (REPORT_826.replace('**Possible follow-up**\n', '## Out of scope\n'), True),
+    (REPORT_826.replace('**Possible follow-up**\n', ''), True),  # "so I did not change it"
+    ('Tests pass. The kernel needs a decision, but it is a separate decision and not part of this PR.', True),
+    # a follow-up section ends at the next heading; a label paragraph at the next blank line
+    ('## Out of scope\nThe kernel needs a decision.\n\n## Next\nPlease decide which port to use.', False),
+    ('Follow-up: the kernel needs a decision.\n\nPlease confirm the merge.', False),
+    ('Step 2 needs a decision. I did not change it until you decide.', False),  # it still waits
+    ('Step 2 needs your decision.', False),
+    ('**Possible follow-up**\nShould the two share one kernel?', False),  # a "?" still asks
+])
+def test_a_follow_up_that_is_not_part_of_the_pr_asks_nothing(q, nothing):
+    assert qc.asks_nothing(q) is nothing

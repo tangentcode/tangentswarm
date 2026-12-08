@@ -384,6 +384,10 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     if not found:
         return None
     n, item, col, _, issues = found
+    if question is None:  # the worker's own last text (tangentswarm #449): a status report asks nothing
+        why = no_question(q, col, f"{branch}@{pushed_head(cwd)[1]}" if cwd else None)
+        if why:
+            return not_asked(n, col, q, why, dry, out)
     every = qc.targets(n, issues)
     todo = [t for t in every if not seen(key + t[2])]
     if not todo:
@@ -415,6 +419,44 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     short = ' '.join(q.split())[-160:]
     return say(f"#{n} the {'Claude' if cwd else 'worker'} stopped with a question: ...{short} Moved the card to Needs Input and posted "
                f"the question on {where}; not marked ready." + (' (dry run)' if dry else ''), out)
+
+
+def no_question(q, col, key=None):
+    """Why the Claude's last text q is not a question for Michal, or None when it asks
+    (tangentswarm #449, platform #826: a merge and test report whose only open point was a
+    "Possible follow-up" that "needs a decision, so I did not change it" went to Needs Input):
+      - it asks nothing: no "?", and no ask words (questioncard.ASK_RE) or waiting words
+        (WAITING_RE) outside its follow-up parts (questioncard.open_part);
+      - its head (key, branch@head) was handed off and the card is in Auto Review: only a text
+        whose last line ends in "?" pulls the card back; a report at the next Stop does not."""
+    from . import questioncard as qc
+    if qc.asks_nothing(q) and not WAITING_RE.search(qc.open_part(q)):
+        return 'it asks nothing outside its follow-up parts (a status report)'
+    if key and col == board.AUTO_REVIEW and seen(HANDED + key) and not ends_in_question(q):
+        return 'this head was handed off and the card is in Auto Review; the text does not end in a question'
+    return None
+
+
+def ends_in_question(text):
+    lines = [l for l in (text or '').splitlines() if l.strip()]
+    return bool(lines) and lines[-1].strip().rstrip('*_` ').endswith('?')
+
+
+def not_asked(n, col, q, why, dry, out):
+    """The Stop hook does not take q as a question: nothing posted, the card not moved, and
+    the handoff goes on. When the card is in a column a question moves (ASK_COLS), the owner
+    bot gets an exception once per PR and text, as for needs_input with no question (#442)."""
+    import hashlib
+    from . import agent_report
+    short = ' '.join(q.split())
+    if not dry and col in ASK_COLS:
+        agent_report.owner_alert(
+            f"#{n}: the Claude stopped with text that is not a question ({why}): the card stays in {col} "
+            f"and nothing was posted. Check any follow-up in it: {short[:600]}",
+            f"no-question:{REPO}#{n}:{hashlib.sha1(q.encode()).hexdigest()[:12]}", n)
+    say(f"#{n}: the Claude stopped with text that is not a question ({why}): ...{short[-160:]} "
+        f"Not posted; the card stays in {col}." + (' (dry run)' if dry else ''), out)
+    return None
 
 
 def tell_worker(n, text):
