@@ -30,6 +30,9 @@ PASS_ENV = 'SWARM_GQL_PASS'  # a cascade pass id; child processes (hr-gate) inhe
 LOG = Path(os.environ.get('SWARM_GQL_LOG', str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'gql.log')))
 # tangentswarm #333: gh's 'unknown owner type' is a hidden rate limit on the owner lookup
 RATE_RE = re.compile(r'(?:API )?rate limit (?:already )?exceeded|secondary rate limit|unknown owner type', re.I)
+# tangentswarm #452: a secondary (burst) limit shows while `gh api rate_limit` still has points; it
+# clears in about a minute, not at the hourly reset. Wait this long, then try again.
+SECONDARY_WAIT = int(os.environ.get('SWARM_SECONDARY_WAIT', '120'))
 TALLY = {'calls': 0, 'points': 0, 'remaining': None, 'reset': None, 'by': {}}
 
 
@@ -102,18 +105,36 @@ def _epoch(iso):
         return None
 
 
-def reset_time(run=subprocess.run):
-    """Epoch seconds of the GraphQL quota reset, from `gh api rate_limit` (REST; through the
-    ghshim it reads the minbot installation's limits). None if unknown."""
+def reset_time(run=subprocess.run, now=time.time):
+    """Epoch seconds when GraphQL works again, from `gh api rate_limit` (REST; through the
+    ghshim it reads the minbot installation's limits). None if unknown.
+
+    tangentswarm #452: when the hourly quota still has points, the error was a secondary
+    (burst) limit or GitHub's "unknown owner type": it clears in about a minute, so the answer
+    is SECONDARY_WAIT s from now, not the hourly reset."""
     if TALLY['remaining'] == 0 and TALLY['reset']:
         return TALLY['reset']
     try:
         r = run(['gh', 'api', 'rate_limit'], capture_output=True, text=True, timeout=30)
         res = json.loads(r.stdout)['resources']
         g = res.get('graphql') or {}
+        if int(g.get('remaining') or 0) > 0:
+            return now() + SECONDARY_WAIT
         return float(g['reset']) if 'reset' in g else None
     except Exception:
         return None
+
+
+def retry_at(e=None, now=time.time):
+    """Epoch seconds when work that failed on rate limit e may run again: e.reset when it is
+    still ahead, else SECONDARY_WAIT s from now (the reset is unknown or past; a call that is
+    still limited then waits again)."""
+    t = now()
+    reset = getattr(e, 'reset', None)
+    if reset is None and e is not None:
+        limited(e)
+        reset = getattr(e, 'reset', None)
+    return reset if reset and reset > t else t + SECONDARY_WAIT
 
 
 def record(q, rl, prog=None, log=None):

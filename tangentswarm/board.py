@@ -742,7 +742,8 @@ def make_draft(n, repo, sh=None):
     """Convert PR n of repo to a draft (tangentswarm #95: the pull sent platform #447 from
     Staging to In Progress and left it ready for review; the sanity check flagged it).
     gh does nothing for a PR that is a draft already. Never raises: the card has moved,
-    and a failed conversion is a logged event that the sanity check reports. Returns
+    and a failed conversion is a logged event that the sanity check reports (tangentswarm #452:
+    one that failed on a rate limit is also kept in draftq and tried again after the reset). Returns
     True if the gh call and the label removal ran without an error.
 
     tangentswarm #134: a draft is work in progress, never merge-ready. The same step
@@ -785,10 +786,22 @@ def _draft(n, repo, sh=None):
             from . import tick
             tick.sh(argv, check=True)
     except Exception as e:
+        from . import draftq, gqlmeter
+        held = ''
+        if gqlmeter.limited(e):  # tangentswarm #452: kept and tried again after the limit clears
+            try:
+                held = f"; kept: tried again at {gqlmeter.when(draftq.hold(repo, n, gqlmeter.retry_at(e), why=str(e))['due'])}"
+            except OSError as oe:
+                held = f"; NOT kept ({oe})"
         eventdb.log_event('draft', source='board', action='undo-ready', pr=n, actor=eventdb.SOURCE or None,
-                          repo=repo, error=f'{type(e).__name__}: {str(e)[:300]}')
+                          repo=repo, error=f'{type(e).__name__}: {str(e)[:300]}{held}')
         return False
     eventdb.log_event('draft', source='board', action='undo-ready', pr=n, actor=eventdb.SOURCE or None, repo=repo)
+    try:
+        from . import draftq
+        draftq.drop(repo, n)  # a draft now: a kept conversion is not needed
+    except OSError:
+        pass
     return True
 
 
