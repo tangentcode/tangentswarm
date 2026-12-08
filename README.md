@@ -1783,7 +1783,9 @@ host routes `/api/` to it. It answers only `/api/*`; the app (`/`) and the MCP r
 (`/mcp/*`, `/login`, `/token`, `/authorize`, `/register`, `/revoke`, `/.well-known/`) are not
 its routes. It refuses to bind a non-loopback address.
 
-Read (per swarm; `{b}` is the board number): `GET /api/swarms`, `/api/swarms/{b}/places`
+Read (per swarm; `{b}` is the board number): `GET /api/swarms` (each board with its number,
+display `name`, `owner`, `repos`, `staging`, `flow` and `path`; the name is the `name` key of
+its `[[boards]]` entry, else its repo names), `/api/swarms/{b}/places`
 (each column with its open cards and a count), `/transitions` (the steps, who fires each,
 the rules and the limits; Human Review has none), `/events` (the events DB, each row
 handled, unhandled, pending, dropped or error; `?since=&limit=&source=&pr=`), `/messages`

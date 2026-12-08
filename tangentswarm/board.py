@@ -63,10 +63,12 @@ class Board:
       hold_merge   tangentswarm #356: [repo, ...] whose PRs the swarm never merges (a done report
                    or MERGE-READY is refused, and the owner bot gets the exception); Michal
                    merges them by hand, and the merge event still runs the cleanup. true holds
-                   every repo of the board. Default: none."""
+                   every repo of the board. Default: none.
+      name         the board's display name on the swarm page switcher (tangentswarm #216;
+                   default: its repo names, for example "tangentswarm + methodology")."""
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
-                 checks=None, base=None, owner_bot=None, flow=None, hold_merge=None):
+                 checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
         self.owner = str(owner or DEFAULT_OWNER)
@@ -75,6 +77,8 @@ class Board:
         self.base = _per_repo(base, self.repos)
         self.owner_bot = dict(owner_bot) if isinstance(owner_bot, dict) and owner_bot.get('url_file') else None
         self.flow = str(flow or FLOW_SWARM).strip().lower()
+        self.name = str(name or '').strip() or (' + '.join(r.split('/')[-1] for r in self.repos)
+                                                 or f'Project {number}')
         if self.flow not in FLOWS:
             raise ValueError(f"board {number}: flow must be one of {', '.join(FLOWS)} (got {flow!r})")
         if hold_merge is True:
@@ -118,7 +122,7 @@ def _board(d, options, default_staging):
     return Board(int(d['number']), d.get('id'), d.get('status_field'), options, d.get('repos') or [],
                  d.get('staging', default_staging), owner=d.get('owner'), window_code=d.get('window_code'),
                  checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
-                 hold_merge=d.get('hold_merge'))
+                 hold_merge=d.get('hold_merge'), name=d.get('name'))
 
 
 # Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.
