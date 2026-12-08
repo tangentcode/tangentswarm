@@ -910,8 +910,19 @@ class Executor:
             except Exception as e2:  # the wake itself must never drop the delivery
                 self.errors.append(f"wake failed: {type(e2).__name__}: {str(e2)[:200]}")
 
-    def _tool_key(self, a):
-        return f"{self.repo}:{a.kind}:{a.pr}"
+    @staticmethod
+    def _tool_key(a):
+        """The tooling count's key, from the action alone (Codex on PR #346): a handler can
+        change self.repo while it runs (do_ready), and a card action has pr 0, so neither is a
+        stable key. Repo and board as the action names them, its kind, and its card node (a
+        board action) or PR number."""
+        b = a.args.get('board')
+        who = f"card {a.args['node']}" if a.args.get('node') else f"#{a.pr}"
+        return f"{a.args.get('repo') or REPO}:{f'p{b}:' if b else ''}{a.kind}:{who}"
+
+    @staticmethod
+    def _tool_name(a):
+        return f"card {a.args['node']}" if a.args.get('node') and not a.pr else f"#{a.pr}"
 
     def tooling_ok(self, a):
         """The action ran: its tooling errors no longer count toward a wake."""
@@ -925,12 +936,12 @@ class Executor:
 
     def tooling(self, a, e, now=time.time):
         """tangentswarm #205: action a failed on a timeout or a truncated GitHub reply. Counted
-        per repo, action kind and PR under the SEEN lock. Below TOOL_WAKE_AFTER in TOOL_WINDOW s:
+        per _tool_key (repo, board, action kind, card node or PR) under the SEEN lock. Below TOOL_WAKE_AFTER in TOOL_WINDOW s:
         held for replay after TOOL_RETRY s, no wake and no error. At TOOL_WAKE_AFTER: one wake
         with every error in one report, the count starts again and the delivery is not held."""
         msg = f"{type(e).__name__}: {str(e)[:160]}"
         if self.dry:
-            return self.note(f"{a.kind} #{a.pr}: tooling error, not a CI failure: would hold it for replay: {msg}")
+            return self.note(f"{a.kind} {self._tool_name(a)}: tooling error, not a CI failure: would hold it for replay: {msg}")
         key, t = self._tool_key(a), now()
         with _lock:
             st = _seen()
@@ -947,14 +958,15 @@ class Executor:
             _save_seen(st)
         if not give_up:
             self.limited = t + TOOL_RETRY
-            return self.note(f"{a.kind} #{a.pr}: tooling error {len(fails)} of {TOOL_WAKE_AFTER}, not a CI "
+            return self.note(f"{a.kind} {self._tool_name(a)}: tooling error {len(fails)} of {TOOL_WAKE_AFTER}, not a CI "
                              f"failure: held for replay in {TOOL_RETRY}s: {msg}")
         report = '; '.join(f"{_et(f['at'])} {f['err']}" for f in fails)
-        why = (f"{a.kind} on #{a.pr}: {len(fails)} tooling errors in {TOOL_WINDOW // 60} min (timeouts or "
+        why = (f"{a.kind} on {self._tool_name(a)}: {len(fails)} tooling errors in {TOOL_WINDOW // 60} min (timeouts or "
                f"truncated GitHub replies, not a CI failure): {report}")
         self.errors.append(why[:300])
+        self.repo = a.args.get('repo') or REPO  # the action's repo, not one a handler set meanwhile
         try:
-            self.wake(a.pr, why, key=f'tooling:{a.kind}:{a.pr}')
+            self.wake(a.pr, why, key=f'tooling:{key}')
         except Exception as e2:  # the wake itself must never drop the delivery
             self.errors.append(f"wake failed: {type(e2).__name__}: {str(e2)[:200]}")
 

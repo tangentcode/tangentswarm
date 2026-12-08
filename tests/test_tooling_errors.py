@@ -210,11 +210,16 @@ class World:
         self.ran, self.wakes = [], []
 
 
+WAKES = 3  # the threshold these tests set (SWARM_WEBHOOK_TOOL_WAKE_AFTER is a knob: AGENTS.md)
+
+
 @pytest.fixture
 def world(monkeypatch):
+    monkeypatch.setattr(W, 'TOOL_WAKE_AFTER', WAKES)
     w = World()
     monkeypatch.setattr(W, 'classify', lambda event, p, poke=True: [
-        W.Action(k, p.get('n', 1), f'test {k}', {'d': p.get('d'), 'repo': p.get('repo')}) for k in p.get('acts', [])])
+        W.Action(k, p.get('n', 1), f'test {k}', {'d': p.get('d'), 'repo': p.get('repo'), 'node': p.get('node'),
+                                              'board': p.get('board')}) for k in p.get('acts', [])])
     from tangentswarm import boardcache
     monkeypatch.setattr(boardcache, 'apply_event', lambda event, p: None)
 
@@ -255,7 +260,7 @@ def test_a_timeout_is_held_for_replay_and_wakes_no_one(world):
     [p] = replayq.entries()
     assert replayq.read(p)['delivery'] == 'd1'
     rows = W.eventdb.store().rows("delivery='d1' AND stage='handled'")
-    assert 'tooling error 1 of 3, not a CI failure' in rows[0]['notes']
+    assert f'tooling error 1 of {WAKES}, not a CI failure' in rows[0]['notes']
     assert not rows[0]['error'] and 'CI failed' not in rows[0]['notes']
 
 
@@ -278,7 +283,7 @@ def test_repeated_tooling_errors_wake_once_with_one_combined_report(world):
     W.replay_pending(world.Ex, now=later)  # 3 of 3: one wake, and the delivery is let go
     assert len(world.wakes) == 1
     text = _wake_text(world)
-    assert '3 tooling errors' in text and 'not a CI failure' in text
+    assert f'{WAKES} tooling errors' in text and 'not a CI failure' in text
     assert text.count('timed out after 120s') == 2 and 'unexpected end of JSON input' in text
     assert 'ci on #736 failed' not in text
     assert replayq.entries() == [] and not W._seen().get('tooling')
@@ -305,16 +310,49 @@ def test_a_real_error_still_wakes_at_once(world):
 def test_the_same_pr_number_in_two_repos_counts_apart(world):
     """Class 4: the count is keyed by repo, action kind and PR."""
     ex = world.Ex()
-    a1 = W.Action('ci', 736, 'x', {'d': 'd1'})
-    for repo in ('tangentcode/platform', 'tangentcode/tangentswarm'):
-        ex.repo = repo
-        ex.tooling(a1, TIMEOUT)
+    plat = W.Action('ci', 736, 'x', {'d': 'd1', 'repo': 'tangentcode/platform'})
+    swarm = W.Action('ci', 736, 'x', {'d': 'd1', 'repo': 'tangentcode/tangentswarm'})
+    for a in (plat, swarm, plat):
+        ex.tooling(a, TIMEOUT)
         ex.limited = None
-    ex.repo = 'tangentcode/platform'
-    ex.tooling(a1, TIMEOUT)
     assert world.wakes == []
     led = W._seen()['tooling']
-    assert len(led['tangentcode/platform:ci:736']) == 2 and len(led['tangentcode/tangentswarm:ci:736']) == 1
+    assert len(led[ex._tool_key(plat)]) == 2 and len(led[ex._tool_key(swarm)]) == 1
+    assert ex._tool_key(plat) != ex._tool_key(swarm)
+
+
+def test_a_card_action_is_keyed_by_its_card_not_by_the_repo_a_handler_sets(world):
+    """Codex on PR #346: a Project 6 'ready' action has pr 0, and do_ready sets self.repo to the
+    card's repo while it runs. The count must stay on that card: the replay that works clears
+    it, and another card's errors never add to it."""
+    calls = []
+
+    class Ex(world.Ex):
+        def do_ready(self, a):
+            calls.append(a.args['node'])
+            if world.fail is not None:  # the node read times out before the repo is known
+                raise world.fail
+            self.repo = 'tangentcode/tangentswarm'  # what the real do_ready does after the read
+            self.note('ready done')
+    world.Ex = Ex
+
+    def card(d, node):
+        W.enqueue('projects_v2_item', d, {'d': d, 'acts': ['ready'], 'n': 0, 'node': node, 'board': 6})
+        W.drain(world.Ex)
+    world.fail = TIMEOUT
+    card('d1', 'PVTI_a')
+    card('d2', 'PVTI_b')  # waits behind d1 in the queue: not run yet
+    led = W._seen()['tooling']
+    assert list(led) == [Ex._tool_key(W.Action('ready', 0, '', {'node': 'PVTI_a', 'board': 6}))]
+    world.fail = None
+    W.replay_pending(world.Ex, now=later)  # both run now
+    assert calls == ['PVTI_a', 'PVTI_a', 'PVTI_b'] and replayq.entries() == []
+    assert not W._seen().get('tooling')  # the success cleared the very key the failure wrote
+    ex = world.Ex()
+    for i in range(WAKES):  # one error on each of WAKES other cards: no card reaches the threshold
+        ex.tooling(W.Action('ready', 0, '', {'node': f'PVTI_other{i}', 'board': 6}), TIMEOUT)
+        ex.repo, ex.limited = 'tangentcode/tangentswarm', None  # as a handler left it
+    assert world.wakes == [] and len(W._seen()['tooling']) == WAKES
 
 
 def test_two_writers_at_once_lose_no_count(world, monkeypatch):
@@ -334,7 +372,7 @@ def test_two_writers_at_once_lose_no_count(world, monkeypatch):
         t.start()
     for t in ts:
         t.join()
-    assert not errs and len(W._seen()['tooling'][f'{W.REPO}:ci:736']) == 40
+    assert not errs and len(W._seen()['tooling'][W.Executor._tool_key(a)]) == 40
 
 
 def test_a_duplicate_delivery_is_held_once(world):
@@ -353,4 +391,4 @@ def test_old_errors_drop_out_of_the_window(world, monkeypatch):
     ex.tooling(a, TIMEOUT, now=lambda: t0 + 1)
     ex.tooling(a, TIMEOUT, now=lambda: t0 + W.TOOL_WINDOW + 2)  # the first two are too old
     assert world.wakes == []
-    assert len(W._seen()['tooling'][f'{W.REPO}:ci:736']) == 1
+    assert len(W._seen()['tooling'][ex._tool_key(a)]) == 1
