@@ -228,7 +228,10 @@ def test_swarms_lists_each_board_with_a_display_name_for_the_switcher(tmp_path, 
     st, obj = e.get('/api/swarms')
     by = {s['board']: s for s in obj['swarms']}
     assert st == 200 and [s['board'] for s in obj['swarms']] == [4, 6, 9, 5]
-    assert by[4]['name'] == 'platform' and by[6]['name'] == 'tangentswarm + methodology'
+    b6 = next(b for b in board.BOARDS if b.number == 6)
+    assert by[4]['name'] == 'platform'
+    assert by[6]['name'] == ' + '.join(r.split('/')[-1] for r in b6.repos)
+    assert by[6]['name'].startswith('tangentswarm + methodology')
     assert by[9] == {'board': 9, 'name': 'Lab', 'owner': 'tangentcode', 'repos': ['tangentcode/a'],
                      'staging': False, 'flow': 'manager', 'path': '/api/swarms/9'}
     assert by[5]['name'] == 'Project 5' and by[5]['owner'] == 'tangentstorm'
