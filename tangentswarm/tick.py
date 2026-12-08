@@ -26,7 +26,8 @@ bot holding it together by hand. Each pass:
      the queue, and the cascade retries a launched PR's worker start.)
   4. Runs `active-gate --sweep --demote` and `active-gate --promote-missing`.
   4b. Each flow-column PR that does not belong to exactly one Active issue: flag it to Needs
-     Input, or retarget it to its refiled issue (tangentswarm #264, tangentswarm.oneactive).
+     Input, retarget it to its refiled issue, reopen its closed issue, link the issue its Refs
+     line, title or branch names, or file one (tangentswarm #264, #407, tangentswarm.oneactive).
   5. Runs one swarm-flow step (tangentswarm.flow): move each gated Staging PR on by its
      label (Human Review or Ready, tangentswarm #210), and pull one Ready PR into Staging.
   6. Closes every tmux window in session `agents` that belongs to a MERGED or CLOSED

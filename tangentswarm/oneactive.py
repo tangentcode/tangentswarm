@@ -14,11 +14,26 @@ reports a PR that does not (flow-pr-active-count). This module fixes it:
                is open, in this repo and on this board in an issue column, the PR is
                retargeted: a "Fixes #N" line is added to its body and the new issue's card
                moves to Active.
-  zero, no issue  the PR closes no issue (tangentswarm #263, merged into #264). When the
-               launch record names an open issue of this repo on the board, or the branch name
-               (issue-264, gh-264, 264-name, name-264) names one that is in Active already, a
-               "Fixes #N" line is added and that issue's card moves to Active.
-  zero, else   the PR goes to Needs Input (a draft) with one comment that says why.
+  zero, closed  every issue the PR closes is closed, none was refiled or closed as a duplicate,
+               and no other open PR closes it (tangentswarm #407: platform #789, its issue
+               closed by hand). The issue is reopened and its card moves to Active (it is
+               added to the board when it has no card). With two or more, the one the launch
+               record or the branch name names is taken, else the lowest number.
+  zero, no issue  the PR closes no issue (tangentswarm #263, #407). The issue is derived, in
+               this order, from the launch record, a "Refs #N" (or "Ref", "References",
+               "Related to", "Part of", "See") line in the body, a #N in the title, and the
+               branch name (issue-264, gh-264, 264-name, name-264). The first open issue of
+               this repo on the board in an issue column that no other open PR closes is taken
+               (from the branch name only when it is in Active already: the number may be a
+               version). When none is open, the first closed one is reopened. The PR gets a
+               "Closes #N" line ("Fixes #N" from the launch record or the branch name) and
+               the issue's card moves to Active.
+  zero, filed  no issue was named at all: one is filed from the PR title, added to the board,
+               moved to Active and linked with "Closes #N". The filed number is kept in a state
+               file (SWARM_ONE_ACTIVE_FILED) keyed by repo and PR, so a retry never files two.
+  zero, else   the PR goes to Needs Input (a draft) with one comment that says why: for
+               example the launch record or the branch name names an issue that cannot be
+               taken, or the issue was refiled into another repo.
 
 An issue is never taken when the Triage hold refuses its move (board.triage_hold, tangentswarm
 #220: a human-review issue in Triage waits for Michal); the PR goes to Needs Input. The issue
@@ -42,8 +57,10 @@ swarm-webhook when a PR opens and before a PR moves from In Progress to Auto Rev
 """
 import contextlib
 import fcntl
+import json
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from . import board
@@ -59,23 +76,37 @@ WORK2 = 'work2'
 MARK = '<!-- swarm-one-active'
 LOCK = Path(os.environ.get('SWARM_ONE_ACTIVE_LOCK',
                            str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'one-active.lock')))
+# tangentswarm #407: the issues filed for PRs that named none, {"owner/repo#pr": issue number}
+FILED = Path(os.environ.get('SWARM_ONE_ACTIVE_FILED',
+                            str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'one-active-filed.json')))
+REOPEN_COLS = (board.DONE, board.CANCELED)  # a closed issue's card: it moves back to Active
 
 STATUS = '{...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
 CARDS = f'projectItems(first:20){{nodes{{id project{{id}} fieldValueByName(name:"Status"){STATUS}}}}}'
+TIMELINE = ('timelineItems(last:40,itemTypes:[MARKED_AS_DUPLICATE_EVENT,ISSUE_COMMENT]){nodes{__typename '
+            '...on MarkedAsDuplicateEvent{canonical{__typename ...on Issue{number repository{nameWithOwner}}}} '
+            '...on IssueComment{body}}}')
 PR_Q = f"""query($owner:String!,$name:String!,$n:Int!){{repository(owner:$owner,name:$name){{pullRequest(number:$n){{
- number state isDraft headRefName body {CARDS}
+ number state isDraft headRefName title body {CARDS}
  comments(last:60){{nodes{{body}}}}
  closingIssuesReferences(first:20){{nodes{{number state stateReason repository{{nameWithOwner}}
   labels(first:20){{nodes{{name}}}} {CARDS}
-  timelineItems(last:40,itemTypes:[MARKED_AS_DUPLICATE_EVENT,ISSUE_COMMENT]){{nodes{{__typename
-   ...on MarkedAsDuplicateEvent{{canonical{{__typename ...on Issue{{number repository{{nameWithOwner}}}}}}}}
-   ...on IssueComment{{body}}}}}}}}}}}}}}}}"""
-ISSUE_Q = f"""query($owner:String!,$name:String!,$n:Int!){{repository(owner:$owner,name:$name){{issue(number:$n){{
- number state repository{{nameWithOwner}} labels(first:20){{nodes{{name}}}} {CARDS}}}}}}}"""
+  {TIMELINE}}}}}}}}}}}"""
+# tangentswarm #407: closedByPullRequestsReferences lists the open PRs that close the issue. A
+# Refs line or a title may name a pull request: issueOrPullRequest reads it without an error.
+ISSUE_Q = f"""query($owner:String!,$name:String!,$n:Int!){{repository(owner:$owner,name:$name){{
+ issueOrPullRequest(number:$n){{__typename ...on Issue{{
+ number state stateReason repository{{nameWithOwner}} labels(first:20){{nodes{{name}}}} {CARDS}
+ closedByPullRequestsReferences(first:10){{nodes{{number repository{{nameWithOwner}}}}}}
+ {TIMELINE}}}}}}}}}"""
 
 REFILE = re.compile(r'(?i)\b(?:re-?filed(?:\s+(?:as|in|at|to))?|moved\s+to|replaced\s+by|superseded\s+by|'
                     r'duplicate\s+of|continued\s+in)\s*:?\s*'
                     r'(?:https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)|([\w.-]+/[\w.-]+)?#(\d+))')
+_ITEM = r'(?:https://github\.com/[\w.-]+/[\w.-]+/issues/\d+|(?:[\w.-]+/[\w.-]+)?#\d+)'
+ITEM = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)|(?<![\w&])(?:([\w.-]+/[\w.-]+))?#(\d+)\b')
+REFS = re.compile(rf'(?i)\b(?:refs?|references?|related\s+to|part\s+of|see(?:\s+also)?)\b\s*:?\s*'
+                  rf'({_ITEM}(?:\s*(?:,|and|&)\s*{_ITEM})*)')
 BRANCH = (re.compile(r'(?i)(?:^|[/_-])(?:issue|gh)[-_]?(\d+)(?=$|[/_-])'),
           re.compile(r'^(\d+)[-_]'), re.compile(r'[-_](\d+)$'))
 
@@ -108,8 +139,10 @@ def read_pr(gql, repo, n):
 
 
 def read_issue(gql, repo, n):
+    """The issue node of repo#n, or None when n is a pull request."""
     owner, name = repo.split('/')
-    return ((gql(ISSUE_Q, owner=owner, name=name, n=int(n)) or {}).get('repository') or {}).get('issue')
+    node = ((gql(ISSUE_Q, owner=owner, name=name, n=int(n)) or {}).get('repository') or {}).get('issueOrPullRequest')
+    return node if node and node.get('__typename', 'Issue') == 'Issue' else None
 
 
 def refile_target(issue, repo):
@@ -128,6 +161,58 @@ def refile_target(issue, repo):
                 if m.group(2):
                     return m.group(1), int(m.group(2))
                 return m.group(3) or repo, int(m.group(4))
+    return None
+
+
+def named_refs(text, repo):
+    """The issue numbers of this repo that a "Refs #N" line (or Ref, References, Related to,
+    Part of, See) in text names, in order (tangentswarm #407: platform #783 says "Refs #693, #743")."""
+    out = []
+    for m in REFS.finditer(text or ''):
+        out += [k for k in _items(m.group(1), repo) if k not in out]
+    return out
+
+
+def title_refs(title, repo):
+    """The issue numbers of this repo that a PR title names (#N, owner/repo#N or an issue URL)."""
+    return _items(title, repo)
+
+
+def _items(text, repo):
+    """Issue numbers of repo in text. Class 4: "platform #782" in a tangentswarm PR is another
+    repo's issue: a bare #N right after the name of another board repo is skipped."""
+    others = {r.split('/')[-1].lower() for r in board.all_repos()} - {repo.split('/')[-1].lower()}
+    out, skipped = [], None  # skipped: the end of the last skipped #N ("platform #782, #783")
+    text = text or ''
+    for m in ITEM.finditer(text):
+        r, k = (m.group(1), m.group(2)) if m.group(2) else (m.group(3) or repo, m.group(4))
+        if not (m.group(2) or m.group(3)):
+            before = re.search(r'([\w.-]+)\s+$', text[:m.start()])
+            listed = skipped is not None and re.fullmatch(r'\s*(?:,|and|&)\s*', text[skipped:m.start()])
+            if listed or (before and before.group(1).lower() in others):
+                skipped = m.end()
+                continue
+        skipped = None
+        if r.lower() == repo.lower() and int(k) not in out:
+            out.append(int(k))
+    return out
+
+
+def taken_by(issue, repo, n):
+    """The other open PRs of repo that close issue (not PR n): an issue has one flow PR."""
+    return sorted(p['number'] for p in _nodes((issue or {}).get('closedByPullRequestsReferences'))
+                  if _repo_of(p, repo) == repo and p.get('number') != n)
+
+
+def reopenable(issue, repo, n):
+    """Why closed issue cannot be reopened for PR n, or None (tangentswarm #407)."""
+    if WORK2 in _labels(issue):
+        return 'has the work2 label'
+    if issue.get('stateReason') == 'DUPLICATE' or refile_target(issue, repo):
+        return 'was closed as a duplicate or refiled'
+    other = taken_by(issue, repo, n)
+    if other:
+        return f"is closed by another open PR ({', '.join(f'#{k}' for k in other)})"
     return None
 
 
@@ -165,12 +250,23 @@ def judge(pr, b, repo, launched=None, issue_reader=None):
         extra = sorted(i['number'] for i, _ in owners if i['number'] != keep)
         return dict(kind='two', keep=keep, extra=extra,
                     why=f"closes {len(owners)} Active issues ({', '.join(f'#{i}' for i in [keep] + extra)})")
-    for i in mine:
-        if i.get('state') == 'OPEN':
-            if card(i, b)[0]:  # its card is in the wrong column: active-gate or the sanity check says so
-                return dict(kind='skip', why=f"its issue #{i['number']} is in {card(i, b)[1]}")
-            return dict(kind='needs_input', why=f"its issue #{i['number']} has no card on Project {b.number}")
     reader = issue_reader or (lambda r, n: None)
+    for i in mine:
+        if i.get('state') == 'OPEN' and card(i, b)[0]:
+            # its card is in the wrong column: active-gate or the sanity check says so
+            return dict(kind='skip', why=f"its issue #{i['number']} is in {card(i, b)[1]}")
+    cardless = [i for i in mine if i.get('state') == 'OPEN']
+    if cardless:
+        # tangentswarm #407: an open issue with no card (a filed issue whose add did not show
+        # yet, or one never put on the board) is added to the board and moved to Active
+        named = launched or branch_issue(pr.get('headRefName'))
+        k = min(cardless, key=lambda i: (i['number'] != named, i['number']))['number']
+        other = taken_by(reader(repo, k), repo, pr.get('number'))
+        if other:
+            return dict(kind='needs_input', why=f"its issue #{k} has no card on Project {b.number} and is "
+                                                f"closed by another open PR ({', '.join(f'#{o}' for o in other)})")
+        return dict(kind='fixes', new=k, item=None, col=None, line=f"Fixes #{k}",
+                    why=f"its issue #{k} has no card on Project {b.number}; it is added")
     if mine:
         olds = sorted(i['number'] for i in mine)
         targets = {t for t in (refile_target(i, repo) for i in mine) if t}
@@ -181,7 +277,7 @@ def judge(pr, b, repo, launched=None, issue_reader=None):
                 return dict(kind='needs_input', why=f"its issue {shown} is closed and was refiled as {trepo}#{tn}, "
                                                     f"in another repo")
             got = _usable(reader(trepo, tn), b, tn)
-            if got.get('item'):
+            if got.get('ok'):
                 return dict(kind='retarget', old=olds, new=tn, item=got['item'], col=got['col'],
                             why=f"its issue {shown} is closed and was refiled as #{tn}")
             return dict(kind='needs_input', why=f"its issue {shown} is closed and was refiled as #{tn}, "
@@ -189,24 +285,79 @@ def judge(pr, b, repo, launched=None, issue_reader=None):
         if len(targets) > 1:
             return dict(kind='needs_input', why=f"its issues {shown} are closed and were refiled as "
                                                 + ', '.join(f'{r}#{n}' for r, n in sorted(targets)))
-        return dict(kind='needs_input', why=f"its issue {shown} is closed and no refiled issue was found")
-    cand = launched or branch_issue(pr.get('headRefName'))
-    if cand:
-        got = _usable(reader(repo, cand), b, cand)
-        if got.get('item') and not launched and got['col'] != board.ACTIVE:
+        # tangentswarm #407 (platform #789): its issue was closed by hand while the PR was open
+        named = launched or branch_issue(pr.get('headRefName'))
+        pick = min(mine, key=lambda i: (i['number'] != named, i['number']))
+        full = reader(repo, pick['number']) or pick
+        no = reopenable(full, repo, pr.get('number'))
+        if no:
+            return dict(kind='needs_input', why=f"its issue {shown} is closed, no refiled issue was found, "
+                                                f"and #{pick['number']} {no}")
+        return dict(kind='reopen', new=pick['number'], link=False,
+                    why=f"its issue #{pick['number']} is closed (no refiled issue); it is reopened")
+    return _derive(pr, b, repo, launched, reader)
+
+
+def _derive(pr, b, repo, launched, reader):
+    """The verdict for a PR that closes no issue (tangentswarm #263, #407): take the issue the
+    launch record, a Refs line, the title or the branch name names; reopen a closed one; file
+    one when none is named. Needs Input only when the launch record or the branch name names an
+    issue that cannot be taken (filing a second issue for it would split the work)."""
+    n = pr.get('number')
+    sources = [(launched, 'launch record')] if launched else []
+    sources += [(k, 'Refs line') for k in named_refs(pr.get('body'), repo)]
+    sources += [(k, 'title') for k in title_refs(pr.get('title'), repo)]
+    br = branch_issue(pr.get('headRefName'))
+    if br:
+        sources.append((br, 'branch name'))
+    seen, closed, blocked = set(), None, None
+    for k, src in sources:
+        if k in seen:
+            continue
+        seen.add(k)
+        issue = reader(repo, k)
+        if issue and issue.get('state') == 'CLOSED':
+            no = reopenable(issue, repo, n)
+            if src == 'launch record':  # the launch record names the ticket: it decides
+                if no:
+                    return dict(kind='needs_input', why=f"it closes no issue, and #{k} (named by the {src}) "
+                                                        f"is closed and {no}")
+                return dict(kind='reopen', new=k, link=True, src=src,
+                            why=f"it closes no issue; the {src} names #{k}, which is closed; it is reopened")
+            if not no and closed is None and src != 'branch name':
+                closed = (k, src)
+            continue
+        got = _usable(issue, b, k, cardless=src in ('Refs line', 'title'))
+        if got.get('ok') and src == 'branch name' and got['col'] != board.ACTIVE:
             # a number in a branch name may be a version, not a ticket: only an issue already in
             # Active (launched, waiting for its PR) is taken from it
             got = dict(why=f"is in {got['col']}, not Active")
-        if got.get('item'):
-            return dict(kind='fixes', new=cand, item=got['item'], col=got['col'],
-                        why=f"it closes no issue; the {'launch record' if launched else 'branch name'} names #{cand}")
-        return dict(kind='needs_input', why=f"it closes no issue, and #{cand} (named by the "
-                                            f"{'launch record' if launched else 'branch name'}) {got['why']}")
-    return dict(kind='needs_input', why='it closes no issue (no Fixes line), and the branch name names none')
+        other = taken_by(issue, repo, n) if got.get('ok') else []
+        if other:
+            got = dict(why=f"is closed by another open PR ({', '.join(f'#{o}' for o in other)})")
+        if got.get('ok'):
+            word = 'Fixes' if src in ('launch record', 'branch name') else 'Closes'
+            return dict(kind='fixes', new=k, item=got['item'], col=got['col'], line=f"{word} #{k}",
+                        why=f"it closes no issue; the {src} names #{k}")
+        if src == 'launch record':
+            return dict(kind='needs_input', why=f"it closes no issue, and #{k} (named by the {src}) {got['why']}")
+        if blocked is None and src == 'branch name' and got['why'] != 'was not found':
+            blocked = f"#{k} (named by the {src}) {got['why']}"
+    if closed:
+        k, src = closed
+        return dict(kind='reopen', new=k, link=True, src=src,
+                    why=f"it closes no issue; the {src} names #{k}, which is closed; it is reopened")
+    if blocked:
+        return dict(kind='needs_input', why=f"it closes no issue, and {blocked}")
+    if not (pr.get('title') or '').strip():
+        return dict(kind='needs_input', why='it closes no issue, names none, and has no title to file one from')
+    return dict(kind='file', why='it closes no issue and names none; an issue is filed from its title')
 
 
-def _usable(issue, b, n):
-    """{'item', 'col'} when issue can be a flow PR's Active issue, else {'why'}."""
+def _usable(issue, b, n, also=(), cardless=False):
+    """{'ok', 'item', 'col'} when issue can be a flow PR's Active issue, else {'why'}. also: more
+    columns it may come from (Done, Canceled for a reopened issue). cardless: an issue with no
+    card is usable (item None): it is added to the board (tangentswarm #407)."""
     if not issue:
         return dict(why='was not found')
     if issue.get('state') != 'OPEN':
@@ -215,23 +366,27 @@ def _usable(issue, b, n):
         return dict(why='has the work2 label')
     item, col = card(issue, b)
     if not item:
+        if cardless:
+            return dict(ok=True, item=None, col=None)
         return dict(why=f'has no card on Project {b.number}')
-    if col not in ISSUE_COLS + OWNER_COLS:
+    if col not in ISSUE_COLS + OWNER_COLS + tuple(also):
         return dict(why=f'is in {col}, not an issue column')
     # Codex on PR #306: a human-review issue in Triage waits for Michal (tangentswarm #220)
     held = col != board.ACTIVE and board.triage_hold(
         dict(kind='issue', col=col, labels=sorted(_labels(issue)), number=n), board.ACTIVE)
     if held:
         return dict(why=held)
-    return dict(item=item, col=col)
+    return dict(ok=True, item=item, col=col)
 
 
 def sig(v):
     """The marker text of a verdict: the same verdict is never posted twice."""
     if v['kind'] == 'two':
         return f"two {v['keep']} {' '.join(map(str, v['extra']))}"
-    if v['kind'] in ('retarget', 'fixes'):
+    if v['kind'] in ('retarget', 'fixes', 'reopen'):
         return f"{v['kind']} {v['new']}"
+    if v['kind'] == 'file':
+        return 'file'
     return f"needs_input {v['why']}"
 
 
@@ -259,7 +414,8 @@ class Fixer:
     """Reads, judges and fixes one PR at a time. g: the hr-gate globals (gql, board moves);
     sh(argv) runs gh. Every tool is injectable for tests."""
 
-    def __init__(self, g, sh, b=None, repo=None, dry=False, out=None, move=None, make_draft=None):
+    def __init__(self, g, sh, b=None, repo=None, dry=False, out=None, move=None, make_draft=None, add=None,
+                 filed=None):
         self.g, self.sh, self.dry = g, sh, dry
         self.b = b or board.DEFAULT
         self.repo = repo or self.b.repos[0]
@@ -267,6 +423,12 @@ class Fixer:
         self._move = move or (lambda item, col, n, kind: board.move_card(self.g, item, col, self.sh, n=n, b=self.b,
                                                                          repo=self.repo, kind=kind))
         self._draft = make_draft or (lambda n: board.make_draft(n, self.repo, self.sh))
+        self._add = add or self._project_add
+        self.filed = Path(filed or FILED)
+
+    def _project_add(self, k):
+        from . import alerts
+        alerts.project_add(f"https://github.com/{self.repo}/issues/{k}", self.sh, project=self.b.number)
 
     def say(self, line):
         self.out(f"{self.repo}#{line}")
@@ -286,7 +448,9 @@ class Fixer:
             if posted(pr, v):  # done before; a later move by Michal (back to In Progress) stands
                 v['done_before'] = True
                 return v
-            getattr(self, 'do_' + v['kind'])(n, pr, v)
+            # tangentswarm #407: an action that did not finish (False) posts no comment; the
+            # webhook does not move such a PR to Auto Review, and the next pass tries again
+            v['incomplete'] = getattr(self, 'do_' + v['kind'])(n, pr, v) is False
             return v
 
     def comment(self, n, pr, v, text, question=False):
@@ -330,36 +494,153 @@ class Fixer:
     def do_retarget(self, n, pr, v):
         old = ', '.join(f'#{i}' for i in v['old'])
         if not self.add_fixes(n, pr, v, f"Fixes #{v['new']} (refiled from {old})"):
-            return
+            return False
         self.comment(n, pr, v, f"Retargeted: {v['why']}. Added \"Fixes #{v['new']}\" to the body and moved "
                                f"#{v['new']} to Active (tangentswarm #264).")
 
     def do_fixes(self, n, pr, v):
-        if not self.add_fixes(n, pr, v, f"Fixes #{v['new']}"):
-            return
-        self.comment(n, pr, v, f"This PR closed no issue; {v['why'].split('; ', 1)[-1]}. Added \"Fixes "
-                               f"#{v['new']}\" to the body and moved #{v['new']} to Active (tangentswarm #264).")
+        line = v.get('line') or f"Fixes #{v['new']}"
+        if not self.add_fixes(n, pr, v, line):
+            return False
+        self.comment(n, pr, v, f"This PR had no Active issue: {v['why']}. Its closing link is \"{line}\", and "
+                               f"#{v['new']} moved to Active (tangentswarm #264, #407).")
+
+    def do_reopen(self, n, pr, v):
+        """tangentswarm #407: the PR's issue (its closing link, or the one a Refs line or the title
+        names) is closed: reopen it and move it to Active."""
+        k = v['new']
+        line = f"Closes #{k}"
+        if v.get('link') and not self.link(n, pr, k, line, v):
+            return False
+        if not self.to_active(n, v, k, reopen=True):
+            return False
+        added = f" Added \"{line}\" to the body." if v.get('link') else ''
+        self.comment(n, pr, v, f"This PR had no Active issue: {v['why']}.{added} Reopened #{k} and moved it "
+                               f"to Active (tangentswarm #264, #407).")
+
+    def do_file(self, n, pr, v):
+        """tangentswarm #407: the PR names no issue at all: file one from its title, link it and
+        move it to Active. The number is recorded as soon as the issue exists, so a retry after a
+        failed edit or move reuses it and never files a second issue."""
+        k = filed_issue(self.repo, n, self.filed)
+        if k is None:
+            title = (pr.get('title') or '').strip()
+            if self.dry:
+                v['did'].append(self.say(f"{n}: would file an issue \"{title}\", link it and move it to Active"))
+                return True
+            out = self.sh(['gh', 'issue', 'create', '-R', self.repo, '--title', title, '--body',
+                           f"Filed by the swarm for https://github.com/{self.repo}/pull/{n}, which closed no "
+                           f"issue and named none. A PR in a flow column belongs to exactly one Active issue "
+                           f"(tangentswarm #264, #407)."])
+            m = re.search(r'/issues/(\d+)', out or '')
+            if not m:
+                raise RuntimeError(f"gh issue create gave no issue URL: {(out or '').strip()[:120]}")
+            k = int(m.group(1))
+            record_filed(self.repo, n, k, self.filed)
+            v['did'].append(self.say(f"{n}: filed #{k} \"{title}\""))
+        v['new'] = k
+        if not self.link(n, pr, k, f"Closes #{k}", v):
+            return False
+        if not self.to_active(n, v, k, add=True):
+            return False
+        self.comment(n, pr, v, f"This PR closed no issue and named none. Filed #{k} from its title, added "
+                               f"\"Closes #{k}\" to the body and moved #{k} to Active (tangentswarm #264, #407).")
 
     def add_fixes(self, n, pr, v, line):
         """Append the Fixes line to the body read just now, then move the issue's card to Active.
         A failed edit raises before the move: the next pass tries again. Returns True when the
         issue is in Active at the end; False leaves no comment, so the next pass judges again."""
-        body = pr.get('body') or ''
-        if self.dry:
-            v['did'].append(self.say(f"{n}: would add \"{line}\" and move #{v['new']} {v['col']} -> Active"))
-            return True
-        if not re.search(rf'(?im)^\s*(?:fixes|closes|resolves)\s+#{v["new"]}\b', body):
-            self.sh(['gh', 'pr', 'edit', str(n), '-R', self.repo, '--body', body.rstrip() + f"\n\n{line}\n"])
-            v['did'].append(self.say(f"{n}: added \"{line}\""))
-        # Codex on PR #306: the issue may have closed or moved while the edit ran: read it again
-        got = _usable(read_issue(self.g['gql'], self.repo, v['new']), self.b, v['new'])
-        if not got.get('item'):
-            v['did'].append(self.say(f"{v['new']}: not moved to Active: it {got['why']} now"))
+        if not self.link(n, pr, v['new'], line, v):
             return False
-        if got['col'] != board.ACTIVE:
-            self._move(got['item'], board.ACTIVE, v['new'], 'issue')
-            v['did'].append(self.say(f"{v['new']}: {got['col']} -> Active (the issue of #{n})"))
+        return self.to_active(n, v, v['new'], add=v.get('item') is None and v['kind'] == 'fixes')
+
+    def link(self, n, pr, k, line, v):
+        """Append line (a closing link to #k) to the PR body read just now, unless it has one."""
+        body = pr.get('body') or ''
+        if re.search(rf'(?im)^\s*(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?)\s*:?\s+#{k}\b', body):
+            return True
+        if self.dry:
+            v['did'].append(self.say(f"{n}: would add \"{line}\""))
+            return True
+        self.sh(['gh', 'pr', 'edit', str(n), '-R', self.repo, '--body', body.rstrip() + f"\n\n{line}\n"])
+        v['did'].append(self.say(f"{n}: added \"{line}\""))
         return True
+
+    def to_active(self, n, v, k, reopen=False, add=False):
+        """Move issue k of PR n to Active, on a read made now (Codex on PR #306: it may have closed
+        or moved since the verdict). reopen: a closed issue is reopened first (tangentswarm #407).
+        add (or reopen): an issue with no card is added to the board first. True when the issue
+        is in Active at the end; False leaves no comment, so the next pass judges again."""
+        issue = read_issue(self.g['gql'], self.repo, k)
+        if reopen and issue and issue.get('state') == 'CLOSED':
+            no = reopenable(issue, self.repo, n)
+            if no:
+                return self._not_moved(v, k, f"is closed and {no}")
+            if self.dry:
+                v['did'].append(self.say(f"{k}: would reopen it and move it to Active (the issue of #{n})"))
+                return True
+            self.sh(['gh', 'issue', 'reopen', str(k), '-R', self.repo])
+            v['did'].append(self.say(f"{k}: reopened (the issue of #{n})"))
+            issue = read_issue(self.g['gql'], self.repo, k)
+        other = taken_by(issue, self.repo, n)
+        if other:  # class 1: another PR took the issue since the verdict
+            return self._not_moved(v, k, f"is closed by another open PR ({', '.join(f'#{o}' for o in other)})")
+        also = (REOPEN_COLS if reopen else ()) + ((None,) if add or reopen else ())  # None: a new card
+        got = _usable(issue, self.b, k, also=also, cardless=add or reopen)
+        if got.get('ok') and not got['item']:
+            if self.dry:
+                v['did'].append(self.say(f"{k}: would add it to Project {self.b.number} and move it to Active"))
+                return True
+            self._add(k)
+            v['did'].append(self.say(f"{k}: added to Project {self.b.number}"))
+            got = _usable(read_issue(self.g['gql'], self.repo, k), self.b, k, also=also)
+        if not got.get('ok'):
+            return self._not_moved(v, k, got['why'])
+        if got['col'] != board.ACTIVE:
+            if self.dry:
+                v['did'].append(self.say(f"{k}: would move {got['col']} -> Active (the issue of #{n})"))
+                return True
+            self._move(got['item'], board.ACTIVE, k, 'issue')
+            v['did'].append(self.say(f"{k}: {got['col']} -> Active (the issue of #{n})"))
+        return True
+
+    def _not_moved(self, v, k, why):
+        v['did'].append(self.say(f"{k}: not moved to Active: it {why} now"))
+        return False
+
+
+# -- the filed issues (tangentswarm #407) ---------------------------------------------------------
+
+def _filed_key(repo, n):
+    return f"{repo.lower()}#{int(n)}"
+
+
+def _read_filed(path):
+    try:
+        d = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def filed_issue(repo, n, path=None):
+    """The issue number filed before for PR repo#n, or None."""
+    k = _read_filed(path or FILED).get(_filed_key(repo, n))
+    return k if isinstance(k, int) else None
+
+
+def record_filed(repo, n, k, path=None):
+    """Keep issue k as the one filed for PR repo#n: a locked read-modify-write, written
+    atomically (a temp file and a rename)."""
+    path = Path(path or FILED)
+    with locked(path.with_name(path.name + '.lock')):
+        d = _read_filed(path)
+        d[_filed_key(repo, n)] = int(k)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + '.')
+        with os.fdopen(fd, 'w') as f:
+            json.dump(d, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
 
 
 # -- the board pass -------------------------------------------------------------------------------
