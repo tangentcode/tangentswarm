@@ -412,7 +412,26 @@ def transitions(b):
            'Codex findings on the head, red CI, a merge conflict or a human comment: relayed to the worker'),
     ]
     gate = 'not a draft, mergeable, Codex clean on the exact head, CI green, no open question'
-    if b.staging:
+    from . import stagingplace
+    place = b.staging and stagingplace.enabled()  # read per call, as the daemons do (#211, #334)
+    if place:
+        by = 'swarm-advance (Staging place)'
+        ts += [
+            _t('MinBot pass', [board.AUTO_REVIEW], board.AUTO_REVIEW, 'swarm-advance --minbot',
+               f'{gate}: the PR waits in Auto Review for the Staging place on that head'),
+            _t('to Staging', [board.AUTO_REVIEW], board.STAGING, by,
+               f'the Staging column is empty: the next waiting PR in pick order (board.pick_key); a PR '
+               f'without the {board.HUMAN_REVIEW_LABEL} label also needs no other unlabeled PR in Staging '
+               f'or Ready; one PR at a time'),
+            _t('new head', [board.STAGING], board.AUTO_REVIEW, by,
+               'a new head in Staging: Codex and the MinBot check must see it'),
+            _t('to Human Review', [board.STAGING], board.HUMAN_REVIEW, by,
+               f'the PR passed tests, deploy, served and gate on its head: {label} (no cap)'),
+            _t('to Ready', [board.STAGING], board.READY, by,
+               f'the PR passed tests, deploy, served and gate on its head: no {board.HUMAN_REVIEW_LABEL} '
+               'label; the board owner bot is woken'),
+        ]
+    elif b.staging:
         ts += [
             _t('MinBot pass', [board.AUTO_REVIEW], board.READY, 'swarm-advance --minbot', gate),
             _t('pull', [board.READY], board.STAGING, 'swarm-flow',
@@ -443,7 +462,9 @@ def transitions(b):
         _t('closed', ['(any)'], board.CANCELED, 'swarm-webhook', 'the PR is closed without a merge'),
     ]
     limits = {}
-    if b.staging:
+    if place:  # one PR at a time, no floor (tangentswarm #211)
+        limits[board.STAGING] = {'target': 1, 'min': 0, 'max': 1}
+    elif b.staging:
         limits[board.STAGING] = {'target': flow.STAGING_TARGET, 'min': flow.STAGING_MIN, 'max': flow.STAGING_MAX}
     return {'board': b.number, 'transitions': ts, 'limits': limits}
 
