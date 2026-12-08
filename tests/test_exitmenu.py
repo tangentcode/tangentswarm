@@ -157,6 +157,41 @@ def test_park_picks_the_exit_line_by_its_digit_when_the_cursor_is_elsewhere(tmp_
     assert ops.keys == ['1']
 
 
+class CursorOps(MenuOps):
+    """The digit only moves the menu cursor to 'Exit and stop tasks'; Enter then picks it.
+    work_after_digit: a watcher shell starts real work right after the digit."""
+
+    def __init__(self, work_after_digit=False, **kw):
+        super().__init__(screen=ON_STAY, **kw)
+        self.work_after_digit = work_after_digit
+
+    def tmux(self, *args):
+        if args[0] == 'send-keys' and not self.gone and args[3:] == ('1',):
+            self.keys.append('1')
+            self.screen = MENU                              # the cursor is on the exit line now
+            if self.work_after_digit:
+                self.table = dict(WORK)
+            return ''
+        return super().tmux(*args)
+
+
+def test_the_confirming_enter_follows_the_digit_when_the_digit_only_moves_the_cursor(tmp_path):
+    ops = CursorOps(cwd=worktree(tmp_path))
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert ok, note
+    assert ops.keys == ['1', 'Enter']
+
+
+def test_real_work_started_after_the_digit_stops_the_confirming_enter(tmp_path):
+    """Codex on PR #393 (class 1): every menu key, the confirming Enter too, is sent only
+    after the screen and the process table are read again."""
+    ops = CursorOps(cwd=worktree(tmp_path), work_after_digit=True)
+    ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)
+    assert not ok and 'menu not answered' in note and 'python' in note
+    assert ops.keys == ['1'] and not ops.gone               # no Enter: the test keeps running
+    assert [r['event'] for r in parking.read_rows()] == ['park', 'live'] and parking.active() == {}
+
+
 def test_park_never_answers_the_menu_over_real_work(tmp_path):
     ops = MenuOps(cwd=worktree(tmp_path), procs=dict(WORK))
     ok, note = parking.park('%55', ops=ops, settle=0, lock=open_lock)

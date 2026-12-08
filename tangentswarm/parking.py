@@ -673,19 +673,32 @@ def _send_exit(ops, pane, pid, menu):
         except Exception as e:  # the input box can vanish as Claude exits: judge by the process
             return str(e).splitlines()[0][:120] if str(e) else type(e).__name__
         return ''
-    raw = ops.raw(pane)
-    why = menu_problem(ops, pane, pid, raw)
+    key, why = _menu_key(ops, pane, pid)
     if why:
         return f"menu not answered: {why}"
-    key = exitmenu.keys(ops.plain(raw))
-    ops.tmux('send-keys', '-t', pane, key)
     if key != 'Enter':  # a digit may only move the menu cursor: confirm once it is on the line
         ops.sleep(1)
         if ops.alive(pid):
-            raw = ops.raw(pane)
-            if exitmenu.on_menu(ops.plain(raw)) and exitmenu.keys(ops.plain(raw)) == 'Enter':
-                ops.tmux('send-keys', '-t', pane, 'Enter')
+            key, why = _menu_key(ops, pane, pid, only='Enter')
+            if why:  # Codex on PR #393: real work may have started since the digit
+                return f"menu not answered: {why}"
     return ''
+
+
+def _menu_key(ops, pane, pid, only=None):
+    """Send one menu key, after the full check (menu_problem: the screen and the process table,
+    read now). Every key that answers the menu goes through here (Codex on PR #393: the
+    confirming Enter once skipped the process check). only: send only this key, else none.
+    Returns (key sent or None, why not or None)."""
+    raw = ops.raw(pane)
+    why = menu_problem(ops, pane, pid, raw)
+    if why:
+        return None, why
+    key = exitmenu.keys(ops.plain(raw))
+    if only and key != only:
+        return None, None
+    ops.tmux('send-keys', '-t', pane, key)
+    return key, None
 
 
 def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None, menu=False):
