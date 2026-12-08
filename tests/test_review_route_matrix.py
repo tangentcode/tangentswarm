@@ -302,7 +302,9 @@ def test_a_reread_in_the_fast_path_routes_from_the_new_labels(tmp_path, monkeypa
     from test_promoted import G, H5, H8, LOG8, detail
     monkeypatch.setattr(flow, 'merge_commit', lambda s, a, b, m: f'{a}+{b}')
     monkeypatch.setattr(P.Promoter, '_pair_clean', lambda self, a, b: not (a == H5 and b == 'c' * 40))
-    g = G(tmp_path, details={5: detail(5, H5), 8: detail(8, H8)})
+    # #157 (PR #343): merge_hold reads GitHub mergeable; both PRs merge cleanly with main
+    clean = {'mergeable': 'MERGEABLE', 'mergeStateStatus': 'CLEAN'}
+    g = G(tmp_path, details={5: dict(detail(5, H5), **clean), 8: dict(detail(8, H8), **clean)})
     g['OPT'] = {board.HUMAN_REVIEW: 'x', board.STAGING: 'y', board.READY: 'z'}
     (tmp_path / 'hr.log').write_text(LOG8)
     first = {board.HUMAN_REVIEW: [dict(number=1, head='c' * 40, item='I1')],

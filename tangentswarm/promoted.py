@@ -734,7 +734,7 @@ class Promoter:
         read still shows it in Staging."""
         from . import fill, flow, mainmerge
         staged = fill.staged(cols, gate_times(self.log_text()))
-        staging = [p if p['number'] not in moved else dict(p, col=board.after_staging(p))
+        staging = [p if p['number'] not in moved else dict(p, col=boards.card_route(p))
                    for p in cols.get(board.STAGING, [])]
         staging += [dict(p, col=board.READY) for p in cols.get(board.READY, []) if p['number'] in staged]
         staging += [dict(p, col=board.HUMAN_REVIEW) for p in cols.get(board.HUMAN_REVIEW, [])]
