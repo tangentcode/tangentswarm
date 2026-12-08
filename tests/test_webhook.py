@@ -1404,6 +1404,7 @@ def _answer_fake(col=board.NEEDS_INPUT, worker=True):
     ex = _node_fake('PullRequest')
     ex.col = col
     ex.give = lambda n, text: (ex.relays.append((n, text)) or (worker, 'sent'))
+    ex.card_direct = lambda n, repo=None: ('ITEM', ex.col)  # the live read of the item
     return ex
 
 
@@ -1971,3 +1972,20 @@ def test_a_card_move_answer_gives_the_worker_a_minbot_relay_on_the_pr(platform):
     assert ex.errors == [] and len(ex.relays) == 1
     text = ex.relays[0][1]
     assert 'neither A, B nor C' in text and 'keep the route small' in text and 'drop the tests' not in text
+
+
+def test_a_comment_answer_does_not_undo_a_newer_move_the_cache_has_not_seen():
+    """Class 1 (Codex on PR #351): the board cache still says Needs Input, but his newer move to
+    Parked waits behind this handler. The live read of the item wins: the card is not moved."""
+    ex = _answer_fake()
+    ex.card = lambda n: ('ITEM', board.NEEDS_INPUT)  # the stale cache
+    real = ex.give
+
+    def give(n, text):
+        ex.col = board.PARKED  # the item itself moved on while the worker got the answer
+        return real(n, text)
+    ex.give = give
+    ex.run(_michal_says())
+    assert len(ex.relays) == 1 and ex.errors == []
+    assert not any(c[-1] == board.OPTION[board.IN_PROGRESS] for c in ex.calls)
+    assert any(f'is in {board.PARKED} now, not {board.NEEDS_INPUT}: not moved' in d for d in ex.done)

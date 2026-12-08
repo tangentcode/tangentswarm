@@ -1572,8 +1572,14 @@ class Executor:
             return self.note(f"#{n}: comment while in {board.NEEDS_INPUT}: the answer was relayed already")
         if not ok:
             return self.wake(n, f"#{n} answered by a comment; no worker could take it ({note})", key=f'answered:{n}')
-        # the worker has the answer: the claim stays even if this move fails (no second revive)
-        if item:  # the move to In Progress also makes the PR a draft (board.move_card, #95)
+        # the worker has the answer: the claim stays even if this move fails (no second revive).
+        # The column is read again from the item itself just before the move, never from the
+        # board cache (Codex on PR #351, as for #375): a newer move of his can wait behind this
+        # handler, and the cache still says Needs Input. The move also makes the PR a draft (#95).
+        item, col = self.card_direct(n)
+        if not item or col != board.NEEDS_INPUT:
+            self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.NEEDS_INPUT}: not moved")
+        else:
             self.move(n, item, board.IN_PROGRESS)
         self.note(f"#{n}: Michal's comment relayed as his answer ({note})")
 
