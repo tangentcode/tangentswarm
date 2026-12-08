@@ -155,6 +155,46 @@ def test_codex_api_key_login_has_no_source(tmp_path):
     assert not f.calls
 
 
+def test_codex_near_limit_shows_the_weekly_window_when_it_is_fuller(tmp_path):
+    near = {'plan_type': 'plus', 'rate_limit': {
+        'primary_window': {'used_percent': 40, 'limit_window_seconds': 18000, 'reset_at': NOW + 600},
+        'secondary_window': {'used_percent': 99.46, 'limit_window_seconds': 604800, 'reset_at': NOW + 2 * 86400}}}
+    f = Fake(tmp_path, {U.CODEX_URL: near})
+    write_cred(f.home, '.codex/auth.json', {'tokens': {'access_token': TOKEN}})
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert (r['plan'], r['used'], r['limit'], r['window'], r['error']) == ('plus', 99.5, 100, '7-day', None)
+    assert r['resets_at'] == U.iso(NOW + 2 * 86400)
+    assert 'ChatGPT-Account-Id' not in f.calls[0][1]
+
+
+def test_codex_without_a_login_file_has_no_source(tmp_path):
+    f = Fake(tmp_path, {U.CODEX_URL: CODEX_ANSWER})
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert r['error'] == U.NO_SOURCE and r['used'] is None and not f.calls
+
+
+@pytest.mark.parametrize('answer, error', [
+    (U.UsageError('HTTP 401'), 'HTTP 401'),
+    (U.UsageError('fetch failed: timeout'), 'fetch failed: timeout'),
+    (['not', 'an', 'object'], 'the answer is not an object'),
+    ({'plan_type': 'pro', 'rate_limit': None}, 'the answer has no usage window'),
+    ({'plan_type': 'pro', 'rate_limit': {'primary_window': {'used_percent': None}}}, 'the answer has no usage window'),
+])
+def test_codex_error_shapes_are_honest_errors_without_the_token(tmp_path, answer, error):
+    f = Fake(tmp_path, {U.CODEX_URL: answer})
+    write_cred(f.home, '.codex/auth.json', {'tokens': {'access_token': TOKEN, 'account_id': 'acct-1'}})
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert r['error'] == error and r['used'] is None and r['resets_at'] is None
+    assert TOKEN not in json.dumps(r)
+
+
+def test_codex_login_file_others_can_read_is_refused(tmp_path):
+    f = Fake(tmp_path, {U.CODEX_URL: CODEX_ANSWER})
+    write_cred(f.home, '.codex/auth.json', {'tokens': {'access_token': TOKEN}}, mode=0o640)
+    r = U.read_one('Codex', U.read_codex, f.host)
+    assert 'chmod 600' in r['error'] and not f.calls
+
+
 # -- Muse --------------------------------------------------------------------------------------
 
 def test_muse_reads_its_own_usage_command(tmp_path):
