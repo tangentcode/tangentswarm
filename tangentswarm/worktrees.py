@@ -590,7 +590,8 @@ def _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refus
             if why:
                 raise WorktreeError(why)
         if p6:
-            full = (cap or p6cap.full)() if got else "another worker start holds the Project 6 cap lock"
+            # tangentswarm #317: cap only adds a hold; the gate (cap, memory, load) always runs
+            full = ((cap and cap()) or p6cap.full()) if got else "another worker start holds the Project 6 cap lock"
             if full:
                 raise WorktreeError(f"REFUSING: the Project 6 worker cap holds the start ({full}). Ask again "
                                     "when a worker ends, or put the issue in Backlog for the pull")

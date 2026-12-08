@@ -65,7 +65,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board, gatelock
+from . import board, boards, gatelock
 
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
@@ -103,6 +103,9 @@ def read_board(gql, max_age=None, stale_ok=True):
     that is only stale is used as is (tangentswarm #136)."""
     from . import boardcache
     snap = boardcache.snapshot(gql, max_age, stale_ok=stale_ok)
+    # tangentswarm #242: a stale cache may lag a body edit that changed the closing issues
+    # (boardcache: such an edit marks it stale), so its cards' routes are read again
+    stale = bool(snap.get('stale'))
     cols, ft = {}, []
     for it, c in boardcache.open_prs(snap):
         col = boardcache.col(it)
@@ -110,11 +113,14 @@ def read_board(gql, max_age=None, stale_ok=True):
         ft.append(dict(number=c['number'], kind='PullRequest', state='OPEN', col=col, labels=_names(c), closes=closes,
                        head=c.get('headRefOid')))  # a push is progress (tangentswarm #201)
         due, ms = boardcache.pr_due(c)
+        route = boards.route_fields(c, trust_cross_repo=False)
+        route['route_complete'] = route['route_complete'] and not stale
         names = boardcache.pr_labels(c)  # tangentswarm #65: the promote order sees every fast-track label
         cols.setdefault(col, []).append(dict(number=c['number'], head=c['headRefOid'], item=it['id'],
                                              closes=[i['number'] for i in closes], due=due, milestone=ms,
                                              labels=names, own_labels=_names(c), ft=board.is_fast_track(names),
-                                             draft=bool(c.get('isDraft'))))
+                                             draft=bool(c.get('isDraft')), repo=REPO,
+                                             **route))  # tangentswarm #242: events follow this repo's issues only
     for it, c in boardcache.open_issues(snap):
         ft.append(dict(number=c['number'], kind='Issue', state='OPEN', col=boardcache.col(it),
                        labels=_names(c), closes=[]))
@@ -474,6 +480,7 @@ class Promoter:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_p6launch()
         self.retry_ready_wakes()
+        self.retry_blocked()
         self.retry_p6held()
         self.p6_pull()
         self.retry_prestaging()
@@ -535,6 +542,23 @@ class Promoter:
                 say(f"ready wake: {sent} kept wake(s) sent, {left} still kept")
         except Exception as e:
             say(f"ready wake retry: {type(e).__name__}: {e}")
+    def retry_blocked(self, now=None, sweep=None):
+        """tangentswarm #245: lift the `blocked` holds whose blockers closed. At once after the
+        webhook's poke (a close or merge in a swarm repo), and every blocked.SWEEP_EVERY s (a
+        missed event, or a blocker outside the swarm repos). Never raises."""
+        from . import blocked
+        now = time.time() if now is None else now
+        last = getattr(self, 'blocked_at', 0.0)
+        if now - last < blocked.SWEEP_EVERY and blocked.poked_at() <= last:
+            return
+        self.blocked_at = now
+        try:
+            for r in (sweep or blocked.sweep)():
+                if r['state'] in ('lifted', 'error'):
+                    say(f"blocked: {r['state']}: {r['why']}")
+        except Exception as e:
+            say(f"blocked sweep: {type(e).__name__}: {e}")
+
     def retry_p6held(self, now=None, retry=None, every=60):
         """tangentswarm #285: every `every` s, queue again the Project 6 launches that the worker
         cap held (p6launch.retry_held), while a slot is free. Never raises."""
@@ -811,7 +835,15 @@ class Promoter:
         reread = reread or (lambda: read_columns(self.g['gql']))
         gated = gate_times(self.log_text())
         moved, done = [], {}  # done: {n: the Staging card moved in this pass}
+        routes = {}  # tangentswarm #242: (repo, n, head) -> route, for the cols of this loop only
+
+        def route(p):
+            k = (p.get('repo') or REPO, p['number'], p.get('head'))
+            if k not in routes:
+                routes[k] = boards.review_route(self.g['gql'], p, REPO)
+            return routes[k]
         while True:
+            routes.clear()  # Codex on PR #300: a reread can change labels at the same head
             staging = [q for q in cols.get(board.STAGING, []) if q['number'] not in done]
             self.board = cols
             self.hr_count = len(cols.get(board.HUMAN_REVIEW, [])) + sum(
@@ -827,7 +859,7 @@ class Promoter:
                     say(f"#{p['number']} stays in Staging: {why}")
                     self.left.append((p['number'], p['head'], why))
                     continue
-                if board.after_staging(p) == board.HUMAN_REVIEW:
+                if route(p) == board.HUMAN_REVIEW:
                     hr = [q for q in cols.get(board.HUMAN_REVIEW, []) if q['number'] not in done]
                     hr += [q for q in done.values() if q.get('to') == board.HUMAN_REVIEW]
                     why = self.hr_conflict(p, hr)
@@ -840,7 +872,7 @@ class Promoter:
             if pick is None:
                 break
             n, head = pick['number'], pick['head']
-            to = board.after_staging(pick)
+            to = route(pick)
             name = 'Human Review' if to == board.HUMAN_REVIEW else 'Ready'
             if self.dry:
                 say(f"would move #{n} Staging -> {name} (gate pass at {head[:8]})")

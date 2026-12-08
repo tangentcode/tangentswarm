@@ -54,7 +54,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, fill, gatelock, gqlmeter, proc
+from . import board, fill, gatelock, gqlmeter, harmless, proc
 
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
@@ -258,7 +258,10 @@ def same_build(a, b):
     return all(a.get(k) == b.get(k) for k in ('vbranch', 'head', 'base', 'seed'))
 
 
-FIX_STATE = STATE.with_name('fix-in-place.json')  # {PR: {head, kind, why, files, relayed, since}}
+FIX_STATE = STATE.with_name('fix-in-place.json')  # {PR: {head, kind, why, files, relayed, relayed_at, conflict_head, since}}
+# tangentswarm #153 item 3: a fix relay with no Claude in the worktree this long after it went
+# out is sent again (platform #567 waited 14 hours on a relay its worker never got)
+FIX_RELAY_AGAIN = int(os.environ.get('SWARM_FIX_RELAY_AGAIN', '1800'))
 
 
 def load_fixes():
@@ -290,6 +293,19 @@ def drop_fix(n):
     if str(n) in load_fixes():
         with fix_update() as recs:
             recs.pop(str(n), None)
+
+
+def clear_main_conflict(n, head):
+    """tangentswarm #153: head of Ready PR n merges cleanly onto main now. The fix-in-place
+    record keeps its other fields (a later push still stays in Ready), but its conflict_head
+    (the head that conflicts with main) goes, under the lock and only when it names that head,
+    so it does not hold back the pre-merge relay (Flow.vn_worker). True when it went."""
+    with fix_update() as recs:
+        r = recs.get(str(n))
+        if r and r.get('conflict_head') == head:
+            r.pop('conflict_head')
+            return True
+    return False
 
 
 def fixing(n):
@@ -366,7 +382,8 @@ def drop_premerge_labels(n, repo=REPO):
     errs = []
     for name in (MERGE_READY, PRE_MERGING):
         err = label_write(n, 'remove', [name], repo=repo)
-        if err and 'not found' not in err.lower() and '404' not in err:
+        if err and 'not found' not in err.lower() and '404' not in err \
+                and not harmless.reason(err, ['label', 'remove']):
             errs.append(f"{name}: {err}")
     return errs
 RELAY_DIR = Path(os.environ.get('SWARM_RELAY_DIR', '/tmp'))  # relay-<N>-<kind>.md for swarm-resume
@@ -725,9 +742,12 @@ class Flow:
         from . import tick
         prs = tick.board_prs_open({'gql': self.g['gql'], 'PARKED': self.g.get('PARKED', set())},
                                   stale_ok=self.stale_ok)
+        from . import blocked
         cols = {}
         for n, p in prs.items():
-            if p['state'] == 'OPEN' and not p['parked']:
+            # tangentswarm #245: a blocked PR is held like a parked one: no pull, no hr-gate run
+            own = p.get('own_labels') if p.get('own_labels') is not None else p.get('labels')
+            if p['state'] == 'OPEN' and not p['parked'] and not blocked.is_blocked(own):
                 cols.setdefault(p['col'], []).append(p)
         return prs, cols
 
@@ -790,6 +810,10 @@ class Flow:
         if not ready:
             self.note(f"Staging {len(staging)}/{st_t} and Ready is empty: refill needed")
             return
+        ready = self.held_back(ready)
+        if not ready:
+            self.note(f"Staging {len(staging)}/{st_t}: every Ready PR is held (tangentswarm #174)")
+            return None
         scratch.ensure_main()
         main = self.sha_of(scratch, scratch.main)  # a SHA, so the conflict map can key on it
         # tangentswarm #146 (Michal 2026-11-18 2:09 PM ET): only the top Ready PR is looked at;
@@ -811,6 +835,8 @@ class Flow:
             self.note(f"#{n} (the top Ready PR) is fixed in place (pre-merging): the fill waits; nothing behind "
                       "it is checked")
             return None
+        if not strict and not self.dry and clear_main_conflict(n, p['head']):
+            self.note(f"#{n}: head {p['head'][:8]} merges with main now: no conflict with main is on record")
         # tangentswarm #65: strict order; the next PR must be pre-merged onto future main
         # (Codex on PR #66: also for swarm-flow step, so a queue conflict gets its preview-branch worker)
         fm = self.future_main(scratch, cols)
@@ -823,6 +849,40 @@ class Flow:
             self.note(f"#{n} is next in the pick order: {why}: nothing behind it is pulled")
             return None
         return p if self.start_pull(p, scratch, tip, pre_merged=True, fm=fm) else None
+
+    def held_back(self, ready):
+        """tangentswarm #174: the Ready PRs the pull may take. One read of the open PRs:
+        a PR with an empty diff against its base goes to Needs Input with the close-as-
+        superseded question; a PR that carries another open PR's commits (not on main yet)
+        is held in Ready, and the note names the PR that has to land first. Held PRs are
+        skipped, so the PR behind one can still be pulled (else the PR it carries, behind
+        it in Ready, could never land). A failed read holds nothing: hr-gate condition 4
+        runs the same checks."""
+        from . import advance
+        try:
+            prs = advance.open_pr_commits(REPO, gql=self.g.get('gql'))
+        except Exception as e:
+            self.note(f"the open PR read for the empty-diff and shared-commit checks failed: "
+                      f"{type(e).__name__}: {str(e)[:120]}; hr-gate condition 4 runs them")
+            return ready
+        by = {o['number']: o for o in prs}
+        keep = []
+        for p in ready:
+            n, o = p['number'], by.get(p['number'])
+            if o and o['changed'] == 0 and o['head'] == p['head']:
+                try:
+                    advance.superseded_to_needs_input(self.g, n, p['item'], board.READY, p['head'], base=o['base'],
+                                                      dry=self.dry, out=self.change)
+                except Exception as e:
+                    self.note(f"#{n} is held in Ready ({advance.EMPTY_WHY}); not moved to Needs Input: "
+                              f"{type(e).__name__}: {str(e)[:120]}")
+                continue
+            others = advance.carried(n, prs)
+            if others:
+                self.note(f"#{n} is held in Ready: {advance.carried_why(others)}")
+                continue
+            keep.append(p)
+        return keep
 
     def staging_order(self, staging):
         """Staging in the shared pick order (board.pick_key; tangentswarm #35)."""
@@ -927,6 +987,9 @@ class Flow:
         staged = fill.staged_by_log(cols, self.g)  # tangentswarm #210: on staging, waiting for its merge
         ready = [p for p in cols.get(board.READY, []) if not p['draft'] and p['number'] not in staged]
         if not ready or room < 1:
+            return []
+        ready = self.held_back(ready)  # tangentswarm #174
+        if not ready:
             return []
         fm = self.future_main(scratch, cols)
         work = self.fetch_work(scratch)
@@ -1437,7 +1500,9 @@ class Flow:
         with fix_update() as recs:
             r = recs.setdefault(str(n), dict(since=self.now()))
             r.update(head=head, kind=kind, why=why[:300], files=list(files))
-        if rec.get('relayed') == token:
+            if kind == 'conflict':  # tangentswarm #153 item 2: no pre-merge relay for this head
+                r['conflict_head'] = head
+        if rec.get('relayed') == token and not self.relay_again(p, rec):
             return True
         text = fix_text(n, p.get('branch') or '', kind, why)
         relay_path = RELAY_DIR / f"relay-{n}-fix.md"
@@ -1449,15 +1514,39 @@ class Flow:
         if rc != 0 and said.startswith(STUCK):
             self.stuck_worker(p, text, relay_path, said)
             return False
+        got = rc == 0
         if rc != 0 and no_worker(said):
             said = self.start_worker(p, relay_path, said)
-        if rc != 0 and 'worker start' not in said:  # a queued start gives the new Claude the relay
+            # tangentswarm #153 (platform #567): a queued start counts only when its brief is this
+            # fix relay; a start queued with the pre-merge relay left the fix unsent for 14 hours
+            from . import slots
+            got = slots.start_carries(n, relay_path)
+            if not got and 'already queued' in said:
+                said += f" with another brief, not {relay_path.name}"
+        if not got:
             self.note(f"NEEDS_WORKER #{n}: {why[:160]}; no worker took the fix ({said}); the next pass tries again")
             return False
         with fix_update() as recs:
             if str(n) in recs:
-                recs[str(n)]['relayed'] = token
+                recs[str(n)].update(relayed=token, relayed_at=self.now())
         self.change(f"#{n} stays in Ready (pre-merging); its worker fixes it in place: {why[:200]} ({said})")
+        return True
+
+    def relay_again(self, p, rec):
+        """tangentswarm #153 item 3: True when the fix relay of rec (the fix-in-place record of
+        Ready PR p) must go out again: it went out FIX_RELAY_AGAIN s ago or more, no queued revive
+        or worker start of p waits (slots.waiting), and no Claude runs in its worktree. The fill
+        waits on p, so a relay its worker never got must not hold it for good."""
+        from . import launches, slots
+        n = p['number']
+        age = self.now() - float(rec.get('relayed_at') or rec.get('since') or 0)
+        if age < FIX_RELAY_AGAIN or n in slots.waiting():
+            return False
+        branch = pr_branch(p)
+        if not branch or (self.g.get('claude_live') or launches.claude_live)(branch):
+            return False
+        self.note(f"#{n}: its fix relay went out {int(age) // 60} min ago and no Claude runs in its worktree: "
+                  "it is sent again")
         return True
 
     def preview_taken(self, name):
@@ -1586,6 +1675,8 @@ class Flow:
                 self.change(f"#{n} would {op} label {', '.join(names)}")
                 continue
             err = label_write(n, op, names)
+            if err and op == 'remove' and harmless.reason(err, ['label', 'remove']):
+                err = None  # tangentswarm #177 (#206): the label is gone already: done
             if err:
                 self.note(f"#{n}: label {op} {', '.join(names)} failed: {err}")
                 continue
@@ -1607,6 +1698,13 @@ class Flow:
                  + (f"@{rec['bad_tip']}" if rec.get('bad_tip') else ''))
         if rec.get('relayed') == token:
             return True
+        fx = load_fixes().get(str(n)) or {}
+        if p.get('head') and fx.get('conflict_head') == p.get('head'):
+            # tangentswarm #153 item 2: its head conflicts with main and is fixed in place; a
+            # pre-merge relay is pointless until the head merges with main (only the fix goes out)
+            self.note(f"#{n}: its head {str(p.get('head'))[:8]} is fixed in place for a conflict with main: no "
+                      f"pre-merge relay for {rec['vbranch']}")
+            return False
         # tangentswarm #151: the preview branch is for a Ready PR only. tangentswarm #209 (Michal,
         # through MethBot on PR #229): pre-staging also gives it to Human Review and Staging PRs
         # (vn_cols), so they stay current with main and keep their place
@@ -1723,6 +1821,13 @@ class Flow:
         if verdict == 'wait':  # a pass keeps the flag for no_slot; a fail ends the pull
             self.mark_body_blocked(d, len(jobs) == len(why))
             self.note(f"#{n} pull waiting ({age // 60} min): " + '; '.join(w[:120] for w in why))
+            return
+        from . import advance
+        if verdict == 'fail' and any(advance.EMPTY_WHY in w for w in why):  # tangentswarm #174
+            if not self.dry:
+                drop_pull(n)
+            advance.superseded_to_needs_input(self.g, n, p['item'], p['col'], d['head'],
+                                              base=full.get('baseRefName') or 'main', dry=self.dry, out=self.change)
             return
         if verdict == 'fail':
             self.mark_body_blocked(d, False)  # a pull that stays (a fix in place) holds its slot again

@@ -1,0 +1,105 @@
+"""tangentswarm #245 state matrix: the `blocked` label on each board, route and column that
+the change reaches (tangentswarm #243). No network: every read and write is a fake."""
+import pytest
+
+from tangentswarm import board, p6merge, readymerge as R
+
+PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
+S = 's' * 40
+COLS = (board.AUTO_REVIEW, board.READY, board.HUMAN_REVIEW, board.STAGING)
+
+
+def _labels(*names):
+    return {'nodes': [{'name': x} for x in names]}
+
+
+class Ex:
+    g = {}
+
+    def card_direct(self, n, repo=None):
+        return 'I7', board.READY
+
+    def move(self, n, item, col, repo=None):
+        raise AssertionError('no move in these rows')
+
+
+# (board repo, route out of Staging, labels on the PR, expected ready-merge state)
+STATE_MATRIX = [
+    (PTW, 'ready', (), 'merged'),
+    (PTW, 'ready', ('blocked',), 'refused'),
+    (PTW, 'ready', ('human-review', 'blocked'), 'refused'),
+    (PTW, 'human-review', ('human-review',), 'merged'),
+    (PTW, 'human-review', ('human-review', 'blocked'), 'refused'),
+    (TS, 'ready', (), 'merged'),
+    (TS, 'ready', ('Blocked',), 'refused'),
+    (TS, 'human-review', ('human-review',), 'merged'),
+    (TS, 'human-review', ('blocked', 'human-review'), 'refused'),
+]
+
+
+@pytest.mark.parametrize('repo,route,labels,want', STATE_MATRIX)
+def test_ready_merge_matrix(repo, route, labels, want):
+    R.note_staged(repo, 7, S, board.READY if route == 'ready' else board.HUMAN_REVIEW)
+    if route == 'human-review':
+        R.note_approved(repo, 7, S)  # Michal moved it from Human Review to Ready at the head
+    pr = {'number': 7, 'state': 'OPEN', 'isDraft': False, 'baseRefName': 'main', 'headRefOid': S,
+          'headRefName': 'f', 'headRepository': {'nameWithOwner': repo}, 'mergeable': 'MERGEABLE',
+          'labels': _labels(*labels),
+          'files': {'totalCount': 1, 'nodes': [{'path': 'tests/test_blocked_matrix.py'}]}}
+    calls = []
+
+    def sh(argv):
+        calls.append(argv)
+        if argv[:3] == ['gh', 'pr', 'merge']:
+            pr['state'] = 'MERGED'
+        return ''
+    res = R.ReadyMerge(repo, 7, head=S, gql=lambda q, **v: {'repository': {'p': dict(pr)}}, sh=sh, ex=Ex(),
+                       sleep=lambda s: None, p6cleanup=lambda *a, **k: {'notes': []}).run()
+    assert res['state'] == want, res
+    merged = any(c[:3] == ['gh', 'pr', 'merge'] for c in calls)
+    assert merged == (want == 'merged')
+    if want == 'refused':
+        assert 'blocked label' in res['why']
+
+
+# Project 6 MERGE-READY merge: (labels, blocked reason expected)
+P6_MATRIX = [((), False), (('blocked',), True), (('human-review', 'blocked'), True), (('human-review',), False)]
+
+
+@pytest.mark.parametrize('labels,held', P6_MATRIX)
+def test_p6_merge_matrix(labels, held):
+    pr = {'state': 'OPEN', 'isDraft': False, 'baseRefName': 'main', 'headRefOid': S, 'labels': _labels(*labels)}
+    assert any('blocked label' in w for w in p6merge.problems(pr, S)) == held
+
+
+# The flow's columns (the cascade, the fill and the hr-gate pull read them): (column, own
+# labels, closing-issue labels, the PR stays in its column)
+COLUMN_MATRIX = [(col, own, close, not ('blocked' in own))
+                 for col in COLS
+                 for own, close in [((), ()), (('blocked',), ()), (('human-review', 'blocked'), ()),
+                                    ((), ('blocked',)), (('human-review',), ())]]
+
+
+@pytest.mark.parametrize('col,own,close,kept', COLUMN_MATRIX)
+def test_flow_columns_matrix(monkeypatch, col, own, close, kept):
+    from tangentswarm import flow, tick
+    prs = {1: dict(number=1, state='OPEN', parked=False, col=col, own_labels=list(own),
+                   labels=list(own) + list(close)),
+           2: dict(number=2, state='OPEN', parked=False, col=col, own_labels=[], labels=[])}
+    monkeypatch.setattr(tick, 'board_prs_open', lambda g, stale_ok=False: prs)
+    f = flow.Flow.__new__(flow.Flow)
+    f.g, f.stale_ok = {'gql': None}, False
+    all_prs, cols = f.columns()
+    assert [p['number'] for p in cols[col]] == ([1, 2] if kept else [2])
+    assert set(all_prs) == {1, 2}  # the PR stays known; only the columns leave it out
+
+
+@pytest.mark.parametrize('col', COLS)
+def test_a_column_of_only_blocked_prs_is_empty_to_the_flow(monkeypatch, col):
+    from tangentswarm import flow, tick
+    prs = {n: dict(number=n, state='OPEN', parked=False, col=col, own_labels=['blocked'], labels=['blocked'])
+           for n in (1, 2)}
+    monkeypatch.setattr(tick, 'board_prs_open', lambda g, stale_ok=False: prs)
+    f = flow.Flow.__new__(flow.Flow)
+    f.g, f.stale_ok = {'gql': None}, False
+    assert f.columns()[1].get(col, []) == []

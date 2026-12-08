@@ -1,0 +1,12 @@
+# Every 15 minutes: refresh the AI account usage cache (tangentswarm #232). See swarm-usage.service.
+[Unit]
+Description=Every 15 minutes: refresh the AI account usage cache
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -393,17 +393,52 @@ def test_a_dry_run_says_what_it_would_do_and_writes_nothing():
 
 
 def test_the_default_incident_goes_to_project_6_once_per_key(monkeypatch):
-    calls = []
-
-    def sh(argv):
-        calls.append(argv)
-        return 'https://github.com/tangentcode/methodology/issues/900\n' if argv[1] == 'issue' else ''
+    from incidentfake import FakeGh
+    sh = FakeGh(900)
+    calls = sh.calls
     monkeypatch.setattr(alerts, 'record', lambda *a, **k: None)
     inc = lambda key, title, what, **kw: alerts.incident(key, title, what, sh=sh, now=lambda: T0, **kw)  # noqa: E731
     sanity.report([F1], T0, apply=True, alert=lambda *a, **k: None, incident=inc, grace=0)
     sanity.report([F1], T0 + 60, apply=True, alert=lambda *a, **k: None, incident=inc, grace=0)
-    assert [c[:3] for c in calls] == [['gh', 'issue', 'create'], ['gh', 'project', 'item-add']]
-    assert calls[0][calls[0].index('--repo') + 1] == 'tangentcode/methodology' and '6' in calls[1]
+    assert sh.steps().count('create') == 1 and sh.steps()[-1] == 'add'
+    assert calls[0][calls[0].index('--repo') + 1] == 'tangentcode/methodology'
+
+
+def test_a_failed_ticket_is_retried_with_its_key_and_never_files_a_duplicate(monkeypatch):
+    """tangentswarm #333: the issue was created, the project add hit 'unknown owner type', and
+    a new finding came in before the retry. The retry reuses the issue under the same key; the
+    new finding waits for its own ticket."""
+    from incidentfake import FakeGh
+    sh = FakeGh(242, fail={'add': ['unknown owner type']}, reset=T0 + 1500)
+    monkeypatch.setattr(alerts, 'record', lambda *a, **k: None)
+    t = [T0]
+    keys = []
+
+    def inc(key, title, what, **kw):
+        keys.append(key)
+        return alerts.incident(key, title, what, sh=sh, now=lambda: t[0], **kw)
+    F3 = sanity.finding('draft', 'PR tangentcode/platform#9 is in Ready but is a draft', P, 9, board_no=4)
+    rep = lambda found: sanity.report(found, t[0], apply=True, alert=lambda *a, **k: None,  # noqa: E731
+                                      incident=inc, grace=600)
+    rep([F1])  # first seen
+    t[0] = T0 + 600
+    lines, due = rep([F1])
+    assert any('not filed (limited' in x for x in lines) and due == T0 + 1500  # waits for the reset
+    t[0] = T0 + 900  # a board poke inside the backoff: no gh call
+    rep([F1, F3])
+    n = len(sh.calls)
+    t[0] = T0 + 1300
+    rep([F1, F3])
+    assert len(sh.calls) == n
+    t[0] = T0 + 1501
+    lines, due = rep([F1, F3])
+    assert sh.steps().count('create') == 1 and keys[-1] == keys[0]
+    assert any('/issues/242' in x for x in lines) and due == T0 + 1501 + sanity.RETRY
+    t[0] = T0 + 1501 + sanity.RETRY
+    rep([F1, F3])
+    assert sh.steps().count('create') == 2 and keys[-1] != keys[0]  # F3 alone, on its own ticket
+    st = json.loads(sanity.state_path().read_text())['open']
+    assert st[F1['key']]['filed'].endswith('/issues/242') and st[F3['key']]['filed'].endswith('/issues/243')
 
 
 # -- triggers: startup, board change, hourly, recheck -------------------------------------------

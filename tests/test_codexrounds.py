@@ -2,6 +2,7 @@
 test_codex_round_limit.py), and the hr-gate re-run on an edit of a Staging PR (item 5)."""
 import json
 
+from tangentswarm import ghretry
 from tangentswarm import board, codexrounds as CR, tick, webhook as W
 
 from test_webhook import Fake, codex_pr
@@ -12,7 +13,7 @@ def test_every_round_up_to_the_limit_is_posted_and_logged():
     for k in range(1, 13):
         CR.ask(7, f'{k:040d}', 'test', {}, sh=calls.append, state=st, route=lambda *a: sent.append(a) or True)
     assert len(calls) == CR.LIMIT == 10
-    assert calls[0] == ['gh', 'pr', 'comment', '7', '-R', CR.REPO, '--body', '@codex review']
+    assert calls[0] == ghretry.comment_argv(CR.REPO, 7, '@codex review')
     assert st.done(f"codex-request:7@{10:040d}") and not st.done(f"codex-request:7@{11:040d}")
     rows = CR.rounds(7)
     assert len(rows) == 10 and json.loads(rows[-1]['body'])['round'] == 10 and rows[-1]['source'] == 'codex'
@@ -38,7 +39,7 @@ def test_the_report_lists_the_prs_with_most_rounds_and_what_round_1_missed():
 def test_the_webhook_handoff_logs_a_round_and_codex_results_are_logged():
     ex = Fake(col=board.AUTO_REVIEW, full=dict(codex_pr(), isDraft=False))
     ex.run(W.Action('handoff', 9, 'new head', dict(head='a' * 40, push=True)))
-    assert ['gh', 'pr', 'comment', '9', '-R', W.REPO, '--body', '@codex review'] in ex.calls
+    assert ghretry.comment_argv(W.REPO, 9, '@codex review') in ex.calls
     assert len(CR.rounds(9)) == 1
     ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(findings=True))
     ex.run(W.Action('codex', 9))

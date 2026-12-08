@@ -8,6 +8,7 @@ import urllib.request
 
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import board, webhook as W
 
 REPO = {'full_name': 'tangentcode/platform'}
@@ -165,7 +166,9 @@ class Fake(W.Executor):
         self.calls, self.queued, self.cascades, self.relays, self.wakes = [], [], [], [], []
         self.col, self.full = col, full or {}
         self._g['fetch'] = lambda n, refresh=False: self.full
-        self._g['gql'] = lambda q, **v: {'repository': {'p': self.full, 'pullRequest': self.full}}
+        self._g['gql'] = lambda q, **v: (
+            {'node': {'fieldValueByName': {'name': self.col, 'optionId': board.OPTION.get(self.col)}}}
+            if q == board.ITEM_COL_Q else {'repository': {'p': self.full, 'pullRequest': self.full}})
 
     def card(self, n):
         return ('ITEM', self.col)
@@ -357,7 +360,7 @@ def test_an_undelivered_startup_notice_is_sent_on_the_next_event(monkeypatch):
     assert len(sent) == 1 and len(sent2) == 1
 
 
-CODEX_REVIEW = ['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review']
+CODEX_REVIEW = ghretry.comment_argv(W.REPO, 7, '@codex review')
 
 
 def test_a_push_to_a_non_draft_pr_in_in_progress_goes_to_auto_review_with_codex_for_the_head():
@@ -415,7 +418,7 @@ def test_a_new_head_past_in_progress_returns_to_auto_review():
     ex = Fake(col=board.HUMAN_REVIEW, full=dict(codex_pr(), isDraft=False))
     ex.run(W.Action('handoff', 7, args={'push': True}))
     assert ex.calls[0][-1] == board.OPTION[board.AUTO_REVIEW]
-    assert ['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review'] in ex.calls and ex.cascades == [1]
+    assert ghretry.comment_argv(W.REPO, 7, '@codex review') in ex.calls and ex.cascades == [1]
 
 
 def test_a_human_comment_in_human_review_waits_for_michals_move():
@@ -1536,3 +1539,68 @@ def test_a_merge_does_not_close_an_issue_that_fixes_closed_and_retries_a_rate_li
     closes = [c for c in ex.calls if c[:3] == ['gh', 'issue', 'close']]
     assert [c[3] for c in closes] == ['419', '419'] and len(slept) == 1
     assert [c[-1] for c in ex.calls if c[:3] == ['gh', 'project', 'item-edit']].count(board.OPTION[board.DONE]) == 3
+
+
+# -- tangentswarm #179: a feature request on a Codex-passed PR goes into a new PR -------------
+
+def _comment(body='add a dark mode too'):
+    return W.Action('relay', 541, args={'author': 'someone', 'url': 'u', 'body': body})
+
+
+def test_a_comment_on_a_codex_passed_pr_tells_the_worker_to_open_a_new_pr():
+    ex = Fake(col=board.AUTO_REVIEW, full=codex_pr(clean=True))
+    ex.run(_comment())
+    (n, text), = ex.relays
+    assert n == 541 and 'add a dark mode too' in text and 'ROOT-CAUSE RULE' in text
+    assert f'CODEX-PASSED RULE: Codex has passed this PR on {"a" * 8}' in text
+    assert 'needs_input to file a new issue' in text and 'leave this PR unchanged' in text
+    assert 'Fixes for review findings' in text  # fixes still go on the same PR
+
+
+@pytest.mark.parametrize('full', [codex_pr(), codex_pr(findings=True)], ids=['no-result', 'findings'])
+def test_a_comment_on_a_pr_codex_has_not_passed_has_no_passed_rule(full):
+    ex = Fake(col=board.IN_PROGRESS, full=full)
+    ex.run(_comment())
+    (n, text), = ex.relays
+    assert 'add a dark mode too' in text and 'CODEX-PASSED' not in text
+
+
+def test_a_codex_pass_of_an_older_head_is_no_pass():
+    """AGENTS.md class 1: Codex passed head a, then a push made head b. The verdict is read
+    just before the relay: the new head has no Codex result, so no passed rule."""
+    full = codex_pr(head='a' * 40, clean=True)
+    ex = Fake(col=board.IN_PROGRESS, full=full)
+    full['headRefOid'] = 'b' * 40  # the push lands between the Codex pass and the comment
+    ex.run(_comment())
+    (n, text), = ex.relays
+    assert 'CODEX-PASSED' not in text
+
+
+def test_a_reject_of_a_codex_passed_pr_carries_the_passed_rule():
+    ex = _node_fake('PullRequest')
+    ex.full = codex_pr(clean=True)
+    ex.run(W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
+    (n, text), = ex.relays
+    assert 'Michal sent it back from Human Review' in text and 'CODEX-PASSED RULE' in text
+
+
+def test_a_sendback_of_a_codex_passed_pr_carries_the_passed_rule():
+    ex = _node_fake('PullRequest')
+    full = codex_pr(clean=True)
+    full['comments']['nodes'].append({'author': {'__typename': 'Bot', 'login': 'tangentcode-ownerbot'},
+                                      'body': 'please also add an export button', 'createdAt': '2026-11-16T00:00:00Z'})
+    ex.full = full
+    ex.run(W.Action('sendback', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number)))
+    (n, text), = ex.relays
+    assert 'please also add an export button' in text and 'CODEX-PASSED RULE' in text
+
+
+def test_codex_and_ci_relays_never_carry_the_passed_rule(monkeypatch):
+    """A red CI or a Codex finding is a fix on the same PR, never a feature request."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: RED_RUNS)
+    ex = Fake(col=board.READY, full=codex_pr(head='c' * 40, clean=True))
+    ex.run(W.Action('ci', 541, args={'sha': 'c' * 40, 'conclusion': 'failure'}))
+    (n, text), = ex.relays
+    assert 'Linux mna tests' in text and 'CODEX-PASSED' not in text
+

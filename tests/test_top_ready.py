@@ -6,11 +6,14 @@ import subprocess
 
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import advance as A, board, flow, stall, webhook as W
 
 from test_advance import CascadeGate, pr
 from test_premerge import card, make, remote, run
 from test_webhook import Fake, codex_pr
+
+pytestmark = pytest.mark.usefixtures('staging_floor')  # tangentswarm #321: Staging target 2, conftest.py
 
 RD, ST, HR, IP = board.READY, board.STAGING, board.HUMAN_REVIEW, board.IN_PROGRESS
 GREEN = [{'name': 'rs.yml', 'status': 'completed', 'conclusion': 'success'}]
@@ -245,7 +248,7 @@ def test_a_push_to_a_ready_pr_fixed_in_place_stays_in_ready_and_asks_codex():
     ex = Fake(col=RD, full=dict(codex_pr(head='e' * 40), isDraft=False))
     ex.run(W.Action('handoff', 7, args={'push': True}))
     assert not any(c[:3] == ['gh', 'project', 'item-edit'] for c in ex.calls)
-    assert ex.calls.count(['gh', 'pr', 'comment', '7', '-R', W.REPO, '--body', '@codex review']) == 1
+    assert ex.calls.count(ghretry.comment_argv(W.REPO, 7, '@codex review')) == 1
     assert ex.cascades == [1] and any('the card stays in Ready' in d for d in ex.done)
 
 

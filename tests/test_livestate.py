@@ -107,7 +107,8 @@ def h(**kw):
     return d
 
 
-def test_capacity_from_live_claudes_memory_and_cpu():
+def test_capacity_from_live_claudes_memory_and_cpu(monkeypatch):
+    monkeypatch.setattr(launches, 'LOAD_PER_CPU', 1.5)  # tangentswarm #321: 6.0 on 4 CPUs, set here
     assert LS.capacity(h()) == (7, '')
     assert LS.capacity(h(claudes=10)) == (0, '10 Claudes run (cap 10)')
     free, why = LS.capacity(h(load=[1, 7.0, 1]))
@@ -216,6 +217,7 @@ def test_collect_is_json_for_the_sanity_check(monkeypatch):
 
 def test_agents_screen_lines(monkeypatch):
     monkeypatch.setattr(LS, 'branch_of', BRANCH.get)
+    monkeypatch.setattr(launches, 'LOAD_PER_CPU', 1.5)  # tangentswarm #321: 6.0 on 4 CPUs, set here
     lines = AV.render(sample(), color=False)
     assert lines[0].startswith('load 0.50 0.50 0.50 on 4 CPUs (holds at 6.0)') and 'Claudes 3/10' in lines[0]
     assert lines[1] == 'capacity: 7 start(s) free'
@@ -259,7 +261,8 @@ def test_swarm_events_keys_switch_screens_and_quit(monkeypatch, tmp_path):
     assert 'ping' in frames[0] and frames[1].startswith('load 0.50') and 'ping' in frames[2]
 
 
-def test_admits_uses_the_cpu_load():
+def test_admits_uses_the_cpu_load(monkeypatch):
+    monkeypatch.setattr(launches, 'LOAD_PER_CPU', 1.5)  # tangentswarm #321: the limit is config; set it here
     m = dict(current=1000 * MB, high=4608 * MB, max=5120 * MB, avail=4 * 1024 ** 3)
     assert launches.admits(dict(m, load=[0, 1, 0], cpus=4))
     assert not launches.admits(dict(m, load=[0, 6.5, 0], cpus=4))

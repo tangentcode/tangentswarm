@@ -1062,6 +1062,31 @@ def start_later(n, branch, brief, path=None):
     return True
 
 
+def start_carries(n, brief, path=None, in_flight=None):
+    """tangentswarm #153 (platform #567): True when the queued worker start of PR n has brief (a
+    relay file) as its brief, so the new Claude gets that text. A start queued with another
+    brief ("its worker start is already queued") does not carry it. A pre-merge relay brief
+    (conflict_relay 'premerge') is replaced by brief, but only while no spool start of n is in
+    flight (in_flight: the spool's start requests, read under the lock): a running start has read
+    its record already. Any other brief (a launcher brief, another relay) is kept."""
+    n, brief = int(str(n).lstrip('#')), str(brief)
+    with update(path) as st:
+        rec = st['unstarted'].get(str(n))
+        if not rec:
+            return False
+        if str(rec.get('brief') or '') == brief:
+            return True
+        if conflict_relay(rec.get('brief')) != 'premerge':
+            return False
+        if in_flight is None:
+            from . import spool
+            in_flight = lambda: spool.in_flight(('start',))  # noqa: E731
+        if any(int(r.get('pr') or 0) == n for r in in_flight()):
+            return False
+        rec['brief'] = brief
+        return True
+
+
 def waiting(path=None, st=None):
     """{PR number} of the PRs that wait for a Claude: a queued revive or an unstarted worker
     (tangentswarm #101), or a PR whose worker is a Cursor cloud agent that has not ended

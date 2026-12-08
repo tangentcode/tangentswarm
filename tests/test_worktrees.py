@@ -477,6 +477,19 @@ def test_start_agent_in_a_project_6_repo_over_the_cap_is_refused(w, claude_bin):
     assert len(rec.new_windows()) == 1
 
 
+def test_start_agent_in_a_project_6_repo_is_held_by_the_memory_gate_with_no_bypass(w, claude_bin, monkeypatch):
+    """tangentswarm #317: an injected cap=lambda: None (the force launcher's) adds no bypass:
+    the memory and load gate (p6cap.full) still holds the start."""
+    from tangentswarm import p6cap
+    monkeypatch.setattr(p6cap, 'host_state', lambda: dict(current=None, high=None, max=None, avail=1400 * 1024 ** 2,
+                                                          load=[0.0] * 3, cpus=8))
+    sh('git', 'clone', '-q', w.origin, 'tangentswarm', cwd=w.top)
+    rec = Recorder()
+    with pytest.raises(WorktreeError, match='MemAvailable 1400 MB'):
+        worktrees.spawn_agent('claude', 'tangentswarm', 'feat', run=rec, refuse=lambda p: None, cap=lambda: None)
+    assert rec.new_windows() == []
+
+
 def test_start_agent_in_another_repo_does_not_read_the_project_6_cap(w, claude_bin):
     rec = Recorder()
 

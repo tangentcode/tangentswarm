@@ -261,6 +261,30 @@ Working on feature X
 - PyYAML, `mcp` (>=2.3), PyJWT, uvicorn (installed by pip)
 - For the optional `[cloud]` extra, Playwright (plus `playwright install chromium`) and websockets
 
+## Tests
+
+Run the suite with `~/.venvs/swarm-tmux/bin/python -m pytest`. Tests use no network: they use the
+fakes in `tests/`.
+
+**No test may hardcode a configuration value** (Michal, 2026-12-07, tangentswarm #321). The
+Project 6 worker cap, the Claude caps, the memory floors, the slot counts, the Staging target and
+the timeouts are config (`SWARM_*` settings, read at import). A test reads the configured value
+(for example `p6cap.LIVE_TARGET - 2` for "two free slots"), or sets it with
+`monkeypatch.setattr(...)` and asserts on what it set. A config change on the host must never
+break an unrelated test.
+
+`tests/conftest.py` drops every `SWARM_*` and `TANGENTSWARM_*` setting of the caller before any
+import (#360). `TANGENTSWARM_TEST_KNOBS` sets chosen knobs to other values for one run:
+
+```bash
+TANGENTSWARM_TEST_KNOBS='SWARM_P6_LIVE_TARGET=10,SWARM_MAX_CLAUDES=13' ~/.venvs/swarm-tmux/bin/python -m pytest
+```
+
+The deploy's test run (`tangentswarm.deploy`) always sets `TANGENTSWARM_TEST_KNOBS` to
+`deploy.TEST_KNOBS`: values that are neither the defaults nor the live ones
+(`SWARM_DEPLOY_TEST_KNOBS` overrides the list). A local run keeps the defaults, so both sides
+run, and a test that assumes a default fails at review time, not at the next deploy.
+
 ## Package layout
 
 ```
@@ -1138,6 +1162,28 @@ threads; a conflict, a stacked PR or an open thread on the head sends it back to
 only resolves the addressed threads and queues the cascade. Green CI on a Ready head queues
 the check. Every run writes one `minbot-check` event row.
 
+**Empty diff and shared commits (tangentswarm #174, Michal 2026-12-01).** `minbot_check`
+has two more plain facts, with no AI and no comment needed. So they run on every card move:
+the MinBot step, the Staging pull and its pre-merged shortcut (#136), and hr-gate condition 4.
+
+- **Empty diff.** GitHub says the PR changes no file against its base (`changedFiles` is 0).
+  The card goes to Needs Input, and the PR gets the question once per head: "This PR has no
+  changes left, probably because another PR already merged them. Close it as superseded?"
+  (platform #611: #613 had pulled in its branch, #613 merged, then #611 merged main).
+- **Commits from another open PR.** The PR has a commit (not on main yet) that another open PR
+  also has (`advance.carried`, a GraphQL read of ALL the open PRs, page by page, and their
+  last 100 commits; a page that fails is a failed read, never a part of the list). Of PRs
+  that share work, the one first in one order for all open PRs owns it (`advance.land_order`):
+  fewer commits first (so a PR whose branch another PR merged lands first), then the lower
+  number. One order means the holds can never make a cycle. The other PRs are held back
+  from Ready, Staging and Human Review. The reason names the PR that has to land first; in
+  Auto Review and Ready it is also a "MinBot check" comment, once per head. The failed-check
+  record of a held Auto Review PR names the PRs it waits on, so the cascade retries it when
+  one of them merges or closes (a close without a merge wakes the cascade for it).
+
+The fill skips a held Ready PR (an exception to "it never skips ahead" below): the PR it
+carries is often behind it in Ready and must be able to land first.
+
 **A PR built on unmerged work shows only its own changes (tangentswarm #164).** Platform
 PR #614 was built on the work branch but targeted main: GitHub showed 636 commits and 779
 changed files, of which 27 commits were its own, and Codex reviewed the whole work branch.
@@ -1193,6 +1239,19 @@ the top. If the top PR is blocked, the fill waits on it; it never skips ahead.
   when, the run link) per repo, PR and head, through the stall notice's URL (or a swarmbot
   wake). It is marked as sent only after a delivered POST. Every cascade pass checks such a
   PR again, so a re-run that starts lets it move on.
+- **Failed workflow runs: one alert per run** (tangentswarm #322, Michal 2026-12-07). A
+  failed run (failure, timed_out, startup_failure) with no PR on a swarm-flow repo is
+  alerted once, through the stall notice's URL (or a swarmbot wake), and never again. Every
+  path uses the same check (`tangentswarm/runalerts.py`): the webhook's `workflow_run`
+  event, the swarm-watch pass every `SWARM_RUNS_EVERY` s (900), and bots and hooks through
+  `python -m tangentswarm.runalerts check REPO` (exit 1 when it alerted a new failure;
+  `status REPO` lists the open ones). The record of alerted run ids, keyed by repo, is
+  `~/.local/state/swarm-flow/run-alerts.json` (`SWARM_RUN_ALERTS`); a run is marked only
+  after a delivered notice. The failed runs of a gone workflow (deleted, or its file is no
+  longer on the default branch) are reported once per workflow, with "the workflow is
+  gone". A later success of the same workflow on the same branch resolves a failure, and a
+  failure older than that success is not alerted. A new failure is still alerted on the
+  first pass that sees it.
 
 There is no parking (tangentswarm #101, Michal 2026-11-17: this replaces the Nov 15 rule
 never to move a card into a column with no worker). A conflicting PR out of Ready (the
@@ -1206,6 +1265,33 @@ old `held.json`; the next passes find each conflict again.
 
 Only the pulled PR is merged, deployed or gated. swarm-tick runs one step per pass; the
 GitHub hook runs `swarm-flow event` on `projects_v2_item` and merge events.
+
+### The blocked label: a merge held on purpose (tangentswarm #245)
+
+A bot that holds the merge of a PR (or an issue) until another item lands puts the `blocked`
+label on it, together with a comment that names the blocker and the reason. `swarm-blocked`
+does both, comment first:
+
+```sh
+swarm-blocked hold tangentcode/platform 748 --by tangentcode/tangentswarm#203 \
+    --reason "Merging first leaves PRs with manual-dispatch CI only."
+swarm-blocked check OWNER/REPO N             # lift one hold if its blockers closed
+swarm-blocked sweep [--blocker OWNER/REPO#N] # the same for every open blocked item
+swarm-blocked labels                         # create or update the label on every swarm repo
+```
+
+The comment has one `Blocked by: owner/repo#N` line per blocker; the latest comment with such
+a line names the current blockers. The label description points readers to that comment.
+The board card shows the label, as it shows every label of the PR.
+
+- `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
+- The flow leaves a `blocked` PR out of its columns, as it does a parked one: no pull to
+  Staging and no `hr-gate --apply` from the cascade.
+- When every blocker is closed or merged, the sweep posts one comment that the hold is
+  lifted, takes the label off, and wakes the board's owner bot (or swarmbot) to final-check
+  and merge. swarm-promoted runs the sweep at once after swarm-webhook sees a close or merge
+  in a swarm repo, and every 5 minutes. A failed step leaves the hold, and the next sweep
+  finishes it without a second comment.
 
 ### Fast-track (methodology#60)
 
@@ -1406,8 +1492,22 @@ main checkout at `~/ver/<repo name>` for the launch, and the long-running servic
 config only at start.
 
 The worker cap (tangentswarm #285, `tangentswarm.p6cap`) holds on every start of a Project 6
-worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 4) is its one source. Under
-one lock, held across the check and the start:
+worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 10) is its one source.
+
+The rule (tangentswarm #317, Michal 2026-12-07): the cap is fixed at 10, and the memory and the
+load of the host are the dynamic gate. With headroom, up to 10 workers run in parallel. When
+memory or load is tight, fewer start. The cap is never removed. `p6cap.headroom()` is the one
+gate: the minimum of (cap - live workers - queued launches) and what the host admits:
+
+- memory: host MemAvailable over 1.5 GB, and the `swarm-workers.slice` headroom over 700 MB
+  (the `launches.admits` floors), with `SWARM_P6_WORKER_MB` (default 1500) for each start.
+- load: the 1-minute load under `SWARM_P6_LOAD_PER_CPU` (default 1.5) per core, with
+  `SWARM_P6_LOAD_PER_START` (default 1.0) for each start.
+
+A held start logs the reason in plain words, for example `MemAvailable 1400 MB (needs 3036 MB:
+1536 MB floor + 1500 MB for a worker)` or `load 6.1 on 4 cores (holds at 6.0)`. An injected cap
+(the force launcher's `cap=lambda: None`) can only add a hold; it never bypasses the gate.
+Under one lock, held across the check and the start:
 
 - a launch (`P6Launcher.run`: the pull, the idle sweep, `swarm-p6-launch` and any spool
   `p6launch` request) at the cap makes nothing. It goes to the held queue
@@ -1614,6 +1714,21 @@ human action with 403, and `/api/whoami` shows `can_write: false`. The site unit
 `deploy/swarm-api.service` runs this way behind swarm.tangentcode.com's basic auth; see
 [docs/swarm-api-site.md](docs/swarm-api-site.md) for the unit, the nginx block and the
 steps (tangentswarm #215).
+
+### swarm-usage: AI account usage (tangentswarm #232)
+
+`swarm-usage` (`tangentswarm/usage.py`, stdlib, no LLM) reads the usage of each AI account
+and writes the rows to `~/.local/state/tangentswarm/usage.json`. Each row is `{provider, plan,
+used, limit, unit, resets_at, fetched_at, source, error}`. The sources: Claude from the OAuth
+usage endpoint that Claude Code reads (token from `~/.claude/.credentials.json`), Codex from
+the ChatGPT usage endpoint that the Codex CLI reads (`~/.codex/auth.json`), Muse from `muse
+usage --json`. Gemini has no source and shows `error: "no source"`. The module docstring
+records each source. Credential files must be mode 0600, and no token is logged.
+
+A refresh is a no-op while the cache is younger than `$SWARM_USAGE_MIN_AGE_MIN` minutes
+(default 3). `deploy/swarm-usage.timer` runs one every 15 minutes. `GET /api/usage` serves
+the cache with `next_refresh_at`. `POST /api/usage/refresh` runs a debounced refresh: any
+signed-in identity may call it (also in read-only mode), from the same origin.
 
 ## swarm-webhook, the events DB and swarm-events
 

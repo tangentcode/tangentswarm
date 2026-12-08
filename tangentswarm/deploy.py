@@ -15,7 +15,8 @@ The run, on the live checkout ($SWARM_FLOW_LIVE, default ~/ver/tangentswarm.flow
      the live HEAD already contains the target: nothing to do. A live checkout with local
      changes is never touched (a failure, reported).
   2. The test suite runs on the target in a scratch worktree (git worktree add --detach),
-     not in the live checkout, so the services keep the old code. A failure: no deploy,
+     not in the live checkout, so the services keep the old code. It runs with no service
+     setting and with the non-default TEST_KNOBS (#360, #321). A failure: no deploy,
      the services stay on the old sha, one report.
   3. Pass: the live checkout goes to the target (git checkout --detach), the four UNITS are
      restarted, and after SETTLE s each must be active and swarm-unit-check must pass.
@@ -110,14 +111,31 @@ def write_log(row, path=None):
 
 
 SCRUB_PREFIXES = ('SWARM_', 'TANGENTSWARM_')
+# tangentswarm #321: no test may hardcode a config value. The deploy's test run sets these knobs
+# to values that are neither the defaults nor the live ones (tests/conftest.py reads them from
+# TANGENTSWARM_TEST_KNOBS before any import), so a test that assumes a default fails here, at
+# review time on the PR's own run, and not on the next config change on the host.
+# A local run (pytest with no knobs) keeps the defaults, so both sides are run.
+TEST_KNOBS = os.environ.get('SWARM_DEPLOY_TEST_KNOBS', ','.join([
+    'SWARM_P6_LIVE_TARGET=7', 'SWARM_MAX_CLAUDES=13', 'SWARM_CONFLICT_MAX_CLAUDES=12',
+    'SWARM_CONFLICT_AVAIL_MIN_GB=2.5', 'SWARM_NEW_SLOTS=5', 'SWARM_NEW_SLOTS_SHORT=6',
+    'SWARM_REWORK_SLOTS=4', 'SWARM_READY_TARGET=8', 'SWARM_STAGING_FLOOR=3',
+    'SWARM_LOAD_PER_CPU=2.5', 'SWARM_REDEPLOY_LATE=700', 'SWARM_CURSOR_MAX=3',
+    'SWARM_CURSOR_MODEL=deploy-test-model',
+]))
 
 
-def test_env(environ=None):
+def test_env(environ=None, knobs=None):
     """tangentswarm #360: the environment for the deploy's test run. The live service settings
     (SWARM_CURSOR_MODEL, SWARM_P6_LIVE_TARGET, the state paths ...) must not reach the suite, so
-    every SWARM_* and TANGENTSWARM_* variable is dropped. The rest (PATH, HOME ...) stays."""
+    every SWARM_* and TANGENTSWARM_* variable is dropped. The rest (PATH, HOME ...) stays.
+    tangentswarm #321: TANGENTSWARM_TEST_KNOBS carries the non-default knobs (TEST_KNOBS)."""
     environ = os.environ if environ is None else environ
-    return {k: v for k, v in environ.items() if not k.startswith(SCRUB_PREFIXES)}
+    env = {k: v for k, v in environ.items() if not k.startswith(SCRUB_PREFIXES)}
+    knobs = TEST_KNOBS if knobs is None else knobs
+    if knobs:
+        env['TANGENTSWARM_TEST_KNOBS'] = knobs
+    return env
 
 
 def run_cmd(argv, cwd=None, env=None, timeout=300):

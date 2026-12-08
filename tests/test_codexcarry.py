@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import advance, board, codexcarry as CC, codexrounds as CR, p6merge, tick, watchdog
 from tangentswarm import webhook as W
 
@@ -77,8 +78,8 @@ def test_same_patch_as_a_clean_head_carries_instead_of_asking():
     res, calls, of = ask(pr(comments=[receipt(A)]))
     assert res['kind'] == 'carry' and not res['posted'] and 'skipped: same patch' in res['why']
     (call,) = calls
-    assert call[:6] == ['gh', 'pr', 'comment', '7', '-R', CR.REPO] and call[-1] != CR.ASK
-    assert json.loads(CC.MARK_RE.search(call[-1]).group(1)) == {'head': B, 'from': A, 'patch': 'P1'}
+    assert call[:5] == ghretry.comment_argv(CR.REPO, 7, '')[:5] and ghretry.comment_body(call) != CR.ASK
+    assert json.loads(CC.MARK_RE.search(ghretry.comment_body(call)).group(1)) == {'head': B, 'from': A, 'patch': 'P1'}
     (r,) = rows(CR.CARRY)
     assert r['action'] == 'skipped: same patch' and json.loads(r['body'])['from'] == A and r['repo'] == CR.REPO
     assert len(CR.rounds(7)) == 1  # a carry is not a round
@@ -89,7 +90,7 @@ def test_same_patch_as_a_clean_head_carries_instead_of_asking():
 def test_another_patch_gets_a_codex_review():
     CR.log_round(7, A, 'test')
     res, calls, _ = ask(pr(comments=[receipt(A)]), table={A: 'P1', B: 'P2'})
-    assert res['kind'] == 'ask' and calls[-1][-1] == CR.ASK and rows(CR.CARRY) == []
+    assert res['kind'] == 'ask' and ghretry.comment_body(calls[-1]) == CR.ASK and rows(CR.CARRY) == []
 
 
 def test_a_carry_at_the_round_limit_is_still_a_carry_and_not_a_needs_input():
@@ -116,7 +117,7 @@ def test_another_patch_at_the_round_limit_goes_to_needs_input_and_never_asks():
 def test_findings_on_the_last_head_get_a_review_and_no_patch_read():
     CR.log_round(7, A, 'test')
     res, calls, of = ask(pr(comments=[summary(A, findings=True)]))
-    assert res['kind'] == 'ask' and calls[-1][-1] == CR.ASK and of.reads == []
+    assert res['kind'] == 'ask' and ghretry.comment_body(calls[-1]) == CR.ASK and of.reads == []
 
 
 def test_no_codex_result_on_the_last_head_gets_a_review():
@@ -151,7 +152,7 @@ def test_a_chain_of_carries_compares_with_the_codex_reviewed_head():
     assert res['kind'] == 'carry'
     res, calls, of = ask(pr(head=C, comments=[receipt(A), marker(B, A)]), head=C)
     assert res['kind'] == 'carry' and of.reads[0][2] == A
-    assert json.loads(CC.MARK_RE.search(calls[-1][-1]).group(1))['from'] == A
+    assert json.loads(CC.MARK_RE.search(ghretry.comment_body(calls[-1])).group(1))['from'] == A
 
 
 def test_a_dry_run_does_not_post_or_log_a_carry():
@@ -189,14 +190,14 @@ def test_an_unseen_carry_turns_into_a_codex_retry_after_the_wait():
     t0 = time.time()
     ask(pr(comments=[receipt(A)]), now=t0)
     res, calls, _ = ask(pr(), now=t0 + CR.ASK_WAIT + 1)  # the marker fell out of the read
-    assert res['kind'] == 'retry' and calls[-1][-1] == CR.ASK
+    assert res['kind'] == 'retry' and ghretry.comment_body(calls[-1]) == CR.ASK
 
 
 # class 4: keys by repo
 def test_the_same_pr_number_in_another_repo_does_not_carry():
     CR.log_round(7, A, 'test', repo=CR.REPO)
     res, calls, of = ask(pr(comments=[receipt(A)]), repo=OTHER)
-    assert res['kind'] == 'ask' and of.reads == [] and calls[-1][4:6] == ['-R', OTHER]
+    assert res['kind'] == 'ask' and of.reads == [] and calls[-1][4] == f'repos/{OTHER}/issues/7/comments'
 
 
 def test_a_carry_in_one_repo_is_not_a_carry_in_another():
@@ -295,8 +296,8 @@ def test_webhook_handoff_with_the_same_patch_queues_the_minbot_check_and_no_ask(
     CR.log_round(541, A, 'test')
     ex = Fake(col=board.AUTO_REVIEW, full=pr(comments=[receipt(A)]))
     ex.run(W.Action('handoff', 541, args={'push': True}))
-    assert not any(c[-1] == CR.ASK for c in ex.calls)
-    assert any(CC.MARK in c[-1] for c in ex.calls if c[:3] == ['gh', 'pr', 'comment'])
+    assert not any(ghretry.comment_body(c) == CR.ASK for c in ex.calls)
+    assert any(CC.MARK in (ghretry.comment_body(c) or '') for c in ex.calls)
     assert ex.queued == [['--minbot', '541']] and ex.cascades
 
 
@@ -305,17 +306,17 @@ def test_webhook_handoff_with_another_patch_asks_codex(monkeypatch):
     CR.log_round(541, A, 'test')
     ex = Fake(col=board.AUTO_REVIEW, full=pr(comments=[receipt(A)]))
     ex.run(W.Action('handoff', 541, args={'push': True}))
-    assert any(c[-1] == CR.ASK for c in ex.calls) and ex.queued == []
+    assert any(ghretry.comment_body(c) == CR.ASK for c in ex.calls) and ex.queued == []
 
 
 def test_the_stop_hook_carries_moves_the_card_and_runs_the_minbot_check(monkeypatch):
     from tangentswarm import stophook
     monkeypatch.setattr(CC, 'patch', patches({A: 'P', B: 'P'}))
     moves, calls, ran, out = [], [], [], []
-    monkeypatch.setattr(stophook, 'move_card', lambda g, item, col, sh, n: moves.append((col, list(ran))))
+    monkeypatch.setattr(stophook, 'move_card', lambda g, item, col, sh, n, sleep=None, expect=None: moves.append((col, list(ran))))
     CR.log_round(7, A, 'test')
     stophook._hand(7, 'ITEM', board.IN_PROGRESS, B, pr(comments=[receipt(A)]), f'x@{B}', {}, calls.append,
                    False, out.append, lambda n: ran.append(n) or 'pass', True, {}, lambda k: None, lambda: True)
-    assert not any(c[-1] == CR.ASK for c in calls) and any(CC.MARK in c[-1] for c in calls)
+    assert not any(ghretry.comment_body(c) == CR.ASK for c in calls) and any(CC.MARK in (ghretry.comment_body(c) or '') for c in calls)
     assert moves == [(board.AUTO_REVIEW, [])] and ran == [7]  # the move first, then the MinBot check
     assert 'carried the clean codex result forward (skipped: same patch as aaaaaaaa' in out[-1].lower()

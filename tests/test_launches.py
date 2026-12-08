@@ -39,8 +39,9 @@ def test_memory_refuses_unreadable_slice():
         L.memory(show=lambda s: "MemoryCurrent=[not set]\n", meminfo=meminfo(1))
 
 
-def test_admits_needs_cpu_load_under_the_per_cpu_limit():
+def test_admits_needs_cpu_load_under_the_per_cpu_limit(monkeypatch):
     """tangentswarm #44: starts are decided on the live CPU load too (the 5-minute average)."""
+    monkeypatch.setattr(L, 'LOAD_PER_CPU', 1.5)  # tangentswarm #321: the limit is config; set it here
     assert L.admits(dict(mem(3000 * MB), load=[9.0, 5.9, 3.0], cpus=4))
     assert not L.admits(dict(mem(3000 * MB), load=[1.0, 6.0, 3.0], cpus=4))
     assert not L.cpu_admits(dict(load=[0, 2.0, 0], cpus=1)) and L.cpu_admits({})

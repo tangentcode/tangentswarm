@@ -9,6 +9,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # inherits them. Drop them all before any tangentswarm import, so the suite never depends on the
 # caller's environment. A test that needs one sets it with monkeypatch.setenv.
 SCRUBBED_ENV = {k: os.environ.pop(k) for k in list(os.environ) if k.startswith(('SWARM_', 'TANGENTSWARM_'))}
+# tangentswarm #321: no test may hardcode a config value (the Project 6 cap, a memory floor ...).
+# TANGENTSWARM_TEST_KNOBS sets chosen SWARM_* knobs to other values for one run, before the
+# imports read them. The deploy test run uses deploy.TEST_KNOBS, so a test that assumes a
+# default fails at review time, not at deploy.
+import testknobs  # noqa: E402
+TEST_KNOBS = testknobs.ACTIVE
+TEST_KNOBS.update(testknobs.parse_knobs(SCRUBBED_ENV.get('TANGENTSWARM_TEST_KNOBS', '')))
+os.environ.update(TEST_KNOBS)
 # the private infra config: the tests use the placeholders of config.example.toml, never the real file
 os.environ['TANGENTSWARM_CONFIG'] = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                                  'tangentswarm', 'config.example.toml')
@@ -65,6 +73,17 @@ def codex_reads(monkeypatch):
 
 
 @pytest.fixture
+def staging_floor(monkeypatch):
+    """tangentswarm #321: the Staging target is config (SWARM_STAGING_FLOOR). The cascade
+    scenarios of test_advance, test_fill and test_top_ready are built for a target of 2, so those
+    modules set it with pytestmark = pytest.mark.usefixtures('staging_floor'), and never take the
+    host's value. A test that needs another target sets advance.FLOOR itself."""
+    from tangentswarm import advance
+    monkeypatch.setattr(advance, 'FLOOR', 2)
+    return 2
+
+
+@pytest.fixture
 def world(tmp_path):
     """The pre-merge scratch repo (premergeworld.make_world): (w, s, h, origin)."""
     from premergeworld import make_world
@@ -82,13 +101,10 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
     for var in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME'):
         monkeypatch.delenv(var, raising=False)
-    from tangentswarm import p6cap  # the host sets SWARM_P6_LIVE_TARGET (10 on tcode since 2026-12-07); tests assume 4
-    monkeypatch.setattr(p6cap, 'LIVE_TARGET', 4)
-    # tangentswarm #360: the host sets SWARM_CURSOR_MODEL (grok-4.7 on tcode); tests assume no model
-    from tangentswarm import cursor_workers
-    monkeypatch.setattr(cursor_workers, 'MODEL', None)
+    # tangentswarm #321: no pin of a config value here (#320 pinned p6cap.LIVE_TARGET to 4).
+    # A test that depends on a knob reads it, or sets it with monkeypatch and asserts on that.
     for var in list(os.environ):  # a SWARM_* set after the import-time scrub (a test module, a plugin)
-        if var.startswith('SWARM_'):
+        if var.startswith('SWARM_') and var not in TEST_KNOBS:
             monkeypatch.delenv(var, raising=False)
     from tangentswarm import worktrees
     monkeypatch.setattr(worktrees, '_watch_startup',
@@ -166,6 +182,14 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(flow, 'REAL_TIP_RUNS', flow.tip_runs, raising=False)
     monkeypatch.setattr(flow, 'dispatch_tests', no_gh)
     monkeypatch.setattr(flow, 'tip_runs', no_gh)
+    from tangentswarm import runalerts  # tangentswarm #322: never a real run read or the real record
+    monkeypatch.setattr(runalerts, 'RECORD', tmp_path / 'run-alerts.json')
+
+    def no_runs_read(path, sh=None, paginate=False):
+        if sh is not None:
+            return [sh(path)]
+        raise RuntimeError('a test called the real gh api run read')
+    monkeypatch.setattr(runalerts, '_gh', no_runs_read)
     from tangentswarm import stall
     monkeypatch.setattr(stall, 'STALL_URL_FILE', tmp_path / 'stall-url')
     monkeypatch.setattr(stall, 'STALL_KEY_FILE', tmp_path / 'stall-key')
@@ -205,6 +229,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(_events, 'MN_CONFIG', tmp_path / 'mn-workflow-config.json')  # absent: platform only
     monkeypatch.setattr(spool, 'SPOOL', tmp_path / 'spool')
     monkeypatch.setattr(advance, 'check_runs', lambda head, repo=None: [])  # no real GitHub read in a test
+    monkeypatch.setattr(advance, 'REAL_OPEN_PR_COMMITS', advance.open_pr_commits, raising=False)
+    monkeypatch.setattr(advance, 'open_pr_commits', lambda repo=None, gql=None: [])  # tangentswarm #174
     from tangentswarm import startupfail as _sf  # tangentswarm #163: no real workflow-run read in a test
     monkeypatch.setattr(_sf, 'head_runs', lambda head, repo=None: [])
     from tangentswarm import gatechecks as _gc  # tangentswarm #154: head_check's own GraphQL read
@@ -248,6 +274,9 @@ def isolated_state(tmp_path, monkeypatch):
     # tangentswarm #285: the worker cap never reads the real tmux panes; a test sets its own count
     from tangentswarm import p6cap
     monkeypatch.setattr(p6cap, 'live_workers', lambda **kw: 0)
+    # tangentswarm #317: the gate never reads the real host memory or load; ample by default
+    monkeypatch.setattr(p6cap, 'host_state', lambda: dict(current=None, high=None, max=None,
+                                                          avail=64 * 1024 ** 3, load=[0.0, 0.0, 0.0], cpus=8))
     # tangentswarm #209: pre-staging is off, its state is scratch, and never a real systemd-run
     from tangentswarm import prestaging
     monkeypatch.delenv('SWARM_PRESTAGING', raising=False)

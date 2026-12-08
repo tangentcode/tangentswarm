@@ -51,7 +51,8 @@ A finding is reported only when it is still there SANITY_GRACE s after it was fi
 swarmbot alert per pass for the new findings, and one incident ticket per
 pass that lists all its new findings (#82: one report per run, not one per finding;
 alerts.incident: methodology, Project 6, at most INCIDENTS_PER_HOUR an hour; a capped or
-failed ticket is tried again on the next pass). A finding is told and filed once only. A
+failed ticket is tried again on the next pass, with the same key so that it reuses an issue it
+already opened, and after a GitHub rate limit not before the reset, tangentswarm #333). A finding is told and filed once only. A
 finding that goes away is forgotten; if it comes back later, it is new again.
 
     swarm-sanity            dry run: print every finding and what --apply would do now
@@ -559,9 +560,19 @@ def report(findings, now, apply=False, alert=None, incident=None, path=None, gra
         unfiled = [f for f in ready if not recs[f['key']]['filed']]
         tell = [f for f in ready if not recs[f['key']]['told']]
         got = None
+        # tangentswarm #333: a ticket that was tried and not filed keeps its key, so a retry
+        # reuses the issue it may already have opened. Its findings go first, on their own;
+        # new findings wait for the next pass.
+        tried = next((recs[f['key']]['ikey'] for f in unfiled if recs[f['key']].get('ikey')), None)
+        if tried:
+            rest = [f for f in unfiled if recs[f['key']].get('ikey') != tried]
+            unfiled = [f for f in unfiled if recs[f['key']].get('ikey') == tried]
+            if rest:
+                due.append(now + RETRY)
+                lines.append(f"waits for the retry of an earlier ticket: {len(rest)} finding(s)")
         if unfiled:
-            ikey = 'sanity:' + hashlib.sha1('|'.join(f"{f['key']}@{recs[f['key']]['first']}" for f in unfiled)
-                                            .encode()).hexdigest()[:16]
+            ikey = tried or 'sanity:' + hashlib.sha1('|'.join(f"{f['key']}@{recs[f['key']]['first']}" for f in unfiled)
+                                                     .encode()).hexdigest()[:16]
             if not apply:
                 lines.append(f"would file one incident for {len(unfiled)} finding(s): "
                              + ' | '.join(f['text'] for f in unfiled))
@@ -574,7 +585,10 @@ def report(findings, now, apply=False, alert=None, incident=None, path=None, gra
                         recs[f['key']]['filed'] = got
                     lines.append(f"incident {got}: {len(unfiled)} finding(s)")
                 else:
-                    due.append(now + RETRY)
+                    for f in unfiled:
+                        recs[f['key']]['ikey'] = ikey
+                    # tangentswarm #333: a rate limit waits until its reset, not RETRY
+                    due.append(max(now + RETRY, alerts.incident_backoff(now) or 0))
                     lines.append(f"incident not filed ({got}); retry: {len(unfiled)} finding(s)")
         if tell:
             filed = f" Incident ticket: {got}." if got and str(got).startswith('http') else ''

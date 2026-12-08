@@ -258,3 +258,48 @@ def test_ready_label_adds_no_pre_merge_label_after_a_stuck_test_fix(monkeypatch,
     f.set_labels(p, flow.PRE_MERGING)
     assert moved == [(733, board.IN_PROGRESS)] and p['own_labels'] == [] and 733 not in f.blocked
     assert list(slots.load()['queued']) == ['733']
+
+
+# -- tangentswarm #153 items 2 and 3: one relay kind per pass, and a fix relay that went nowhere --
+
+def test_no_premerge_relay_while_the_head_conflicts_with_main(monkeypatch):
+    """tangentswarm #153 item 2 (platform #567, #643): the head itself conflicts with main, so
+    only the fix in place goes out. The pre-merge relay waits until the head merges with main
+    (clear_main_conflict), then it is sent."""
+    sent = []
+    monkeypatch.setattr(slots, 'revive', lambda n, text, out=print, **k: sent.append(text) or out('ok') or 0)
+    f = flow.Flow(out=lambda line: None, g={}, now=lambda: 1000)
+    p = ready(567)
+    assert f.fix_in_place(p, 'conflict', 'it conflicts with main in a.ts', ['a.ts']) is True
+    assert len(sent) == 1 and flow.load_fixes()['567']['conflict_head'] == p['head']
+    rec = dict(head=p['head'], vbranch='b567-premerge', seed='s' * 40, files=['a.ts'], relayed='')
+    assert f.vn_worker(p, rec) is False and len(sent) == 1
+    assert any('no pre-merge relay' in n for n in f.notes)
+    assert flow.clear_main_conflict(567, 'other') is False  # another head: the record stays
+    assert flow.clear_main_conflict(567, p['head']) is True
+    assert flow.fixing(567)  # the record stays: a later push still stays in Ready
+    assert f.vn_worker(p, rec) is True and len(sent) == 2
+
+
+def test_a_fix_relay_with_no_claude_after_thirty_minutes_is_sent_again(monkeypatch):
+    """tangentswarm #153 item 3: the fill waits on a PR whose fix relay went out, but no Claude
+    runs in its worktree. After FIX_RELAY_AGAIN the relay goes out again (not "notice already
+    sent" for hours); before that, or with a live Claude or a waiting start, it does not."""
+    sent, live, now = [], {'v': None}, {'v': 1000}
+    monkeypatch.setattr(slots, 'revive', lambda n, text, out=print, **k: sent.append(text) or out('ok') or 0)
+    f = flow.Flow(out=lambda line: None, g={'claude_live': lambda branch: live['v']}, now=lambda: now['v'])
+    p = ready(567)
+    fix = lambda: f.fix_in_place(p, 'conflict', 'it conflicts with main in a.ts', ['a.ts'])  # noqa: E731
+    assert fix() is True and len(sent) == 1
+    now['v'] = 1000 + flow.FIX_RELAY_AGAIN - 1
+    assert fix() is True and len(sent) == 1  # too soon
+    now['v'] = 1000 + flow.FIX_RELAY_AGAIN
+    live['v'] = 'another Claude is live in the worktree'
+    assert fix() is True and len(sent) == 1  # its Claude runs: it has the relay
+    live['v'] = None
+    slots.start_later(567, 'b567', '/tmp/relay-567-fix.md')
+    assert fix() is True and len(sent) == 1  # a start waits with the relay
+    slots.unstarted_done(567)
+    assert fix() is True and len(sent) == 2  # no Claude, nothing waits: sent again
+    assert flow.load_fixes()['567']['relayed_at'] == now['v']
+    assert fix() is True and len(sent) == 2  # and the timer starts again

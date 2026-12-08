@@ -40,6 +40,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import anyio
@@ -226,7 +227,8 @@ def do_handoff(wt=None, transcript=None, g=None, run=None):
     return {'done': bool(outcome.get('state')), 'state': outcome.get('state'), 'head': head, 'log': line}
 
 
-def do_request_review(wt=None, sh=None):
+def do_request_review(wt=None, sh=None, sleep=None):
+    """sleep: ghretry's backoff wait (tangentswarm #284; None: time.sleep)."""
     from . import stophook
     wt = wt or worktree()
     p6_only(wt, 'request_review')
@@ -236,12 +238,14 @@ def do_request_review(wt=None, sh=None):
     found = stophook.find_pr(gate(), branch, cwd=wt)
     if not found:
         return {'posted': False, 'why': 'no open PR on the board has this branch or this worktree'}
-    n = found[0]
+    n, item, col = found[0], found[1], found[2]
     full = gate()['fetch'](n, refresh=True)
     if full.get('headRefOid') != head:
         return {'posted': False, 'why': f"GitHub does not show head {head[:8]} yet; try again in a minute"}
-    from . import codexrounds  # tangentswarm #63: the one guarded poster
-    res = codexrounds.ask(n, head, 'worker request_review', full, sh=sh)
+    from . import board, codexrounds  # tangentswarm #63: the one guarded poster
+    # Codex on PR #329: a rate-limited ask is retried only while the card has not moved
+    res = codexrounds.ask(n, head, 'worker request_review', full, sh=sh, sleep=sleep or time.sleep,
+                          still=board.still_in(gate(), item, (col, board.AUTO_REVIEW)))
     if not res['posted']:
         return {'posted': False, 'why': f"#{n} head {head[:8]}: {res['why']}"}
     return {'posted': True, 'pr': n, 'head': head, 'kind': res['kind']}

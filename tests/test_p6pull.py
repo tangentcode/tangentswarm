@@ -23,15 +23,16 @@ def pull(live, inflight=(), issues=ISSUES, **kw):
 # -- the shared pull --------------------------------------------------------------------------
 
 def test_the_pull_queues_the_free_slots_in_order_and_skips_queued_ones():
-    res, launched = pull(1, inflight={(TS, 95)})
+    res, launched = pull(p6cap.LIVE_TARGET - 3, inflight={(TS, 95)})  # #321: 2 free under any cap
     assert launched == [f'{METH}#120', f'{TS}#99'] and res['ran'] and res['failed'] == []
 
 
 def test_the_live_count_is_read_again_after_the_backlog_read():
     """Class 1: a worker resumed while the Backlog was read takes a slot: one pick less."""
-    res, launched = pull([1, 2])  # 3 free before the read, 2 after it
+    cap = p6cap.LIVE_TARGET  # tangentswarm #321: counts are in terms of the configured cap
+    res, launched = pull([cap - 3, cap - 2])  # 3 free before the read, 2 after it
     assert launched == [f'{TS}#95', f'{METH}#120']
-    res, launched = pull([3, 4])  # the last slot went during the read: nothing queued
+    res, launched = pull([cap - 1, cap])  # the last slot went during the read: nothing queued
     assert launched == [] and res['ran'] and 'none pulled' in res['note']
 
 
@@ -71,14 +72,14 @@ def test_two_pulls_at_once_fill_each_slot_only_once(tmp_path):
         launched.append(i['number'])
 
     def one():
-        M.backlog_pull(B6, gql=None, live=lambda: 2, inflight=lambda: set(queued), backlog=backlog,
+        M.backlog_pull(B6, gql=None, live=lambda: p6cap.LIVE_TARGET - 2, inflight=lambda: set(queued), backlog=backlog,
                        launch=launch, lock_path=lock, lock_wait=10)
     ts = [threading.Thread(target=one) for _ in range(2)]
     for t in ts:
         t.start()
     for t in ts:
         t.join(20)
-    assert sorted(launched) == [95, 120]  # 2 free slots in all, never 4 launches
+    assert sorted(launched) == [95, 120]  # 2 free slots in all, never 4 launches (#321: cap - 2 live)
 
 
 def test_a_launch_that_fails_is_reported_and_the_rest_still_go():

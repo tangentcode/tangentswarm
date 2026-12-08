@@ -6,6 +6,7 @@ import subprocess
 
 import pytest
 
+from tangentswarm import ghretry
 from tangentswarm import board, slots, stophook, tick
 
 
@@ -47,7 +48,7 @@ def test_a_finished_pushed_draft_is_marked_ready_asked_for_codex_and_moved(wt):
     g = G(head)
     line, calls = handoff(wt, g)
     assert calls == [['gh', 'pr', 'ready', '7', '-R', stophook.REPO],
-                     ['gh', 'pr', 'comment', '7', '-R', stophook.REPO, '--body', '@codex review']]
+                     ghretry.comment_argv(stophook.REPO, 7, '@codex review')]
     assert g.moves == [('ITEM7', 'Auto Review')]
     assert line.endswith(f'#7 head {head[:7]} pushed. Marked the pull request ready, posted "@codex review", '
                          'and moved the card to Auto Review.')
@@ -218,7 +219,7 @@ def test_a_push_after_codex_findings_is_handed_off_for_a_new_review(wt):
     calls = []
     line = stophook.run(wt, g=g, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None)
     assert calls == [['gh', 'pr', 'ready', '7', '-R', stophook.REPO],
-                     ['gh', 'pr', 'comment', '7', '-R', stophook.REPO, '--body', '@codex review']]
+                     ghretry.comment_argv(stophook.REPO, 7, '@codex review')]
     assert g.moves == [('ITEM7', 'Auto Review')] and 'Codex re-reviews this head' in line
 
 
@@ -275,7 +276,7 @@ def test_a_question_with_a_clean_pushed_head_goes_to_needs_input_never_ready(wt,
     line = stophook.run(wt, g=g, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None,
                         minbot=lambda n: ran.append(n), transcript=str(t))
     assert 'Moved the card to Needs Input' in line and ran == []
-    assert not any(c[:3] == ['gh', 'pr', 'ready'] or '@codex review' in c for c in calls)
+    assert not any(c[:3] == ['gh', 'pr', 'ready'] or ghretry.comment_body(c) == '@codex review' for c in calls)
     assert calls[0][-1] == board.OPTION[board.NEEDS_INPUT]
 
 
@@ -435,7 +436,7 @@ def test_a_skipped_stop_hook_still_gets_the_pane_watcher_handoff(wt):
         stophook.run, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None))
     assert res['done'] and res['state'] == 'handed' and res['head'] == head
     assert calls == [['gh', 'pr', 'ready', '7', '-R', stophook.REPO],
-                     ['gh', 'pr', 'comment', '7', '-R', stophook.REPO, '--body', '@codex review']]
+                     ghretry.comment_argv(stophook.REPO, 7, '@codex review')]
     assert g.moves == [('ITEM7', 'Auto Review')]
 
 
@@ -449,7 +450,7 @@ def test_a_forced_handoff_asks_codex_again_on_a_head_with_findings(wt):
     line = stophook.run(wt, g=g, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None,
                         force=True, outcome=out)
     assert calls == [['gh', 'pr', 'ready', '7', '-R', stophook.REPO],
-                     ['gh', 'pr', 'comment', '7', '-R', stophook.REPO, '--body', '@codex review']]
+                     ghretry.comment_argv(stophook.REPO, 7, '@codex review')]
     assert g.moves == [('ITEM7', 'Auto Review')] and out == {'state': 'handed'} and 'left to' not in line
 
 
@@ -497,7 +498,7 @@ def test_a_main_conflict_no_worker_takes_opens_an_incident(wt, how):
     assert stophook.INCIDENTS == [f'merge-main:7@{head}']
 
 
-@pytest.mark.parametrize('result', ['failed: gh down', 'capped', 'raise'])
+@pytest.mark.parametrize('result', ['failed: gh down', 'capped', 'limited: until 10:00:00 ET (in 60s)', 'raise'])
 def test_an_incident_that_did_not_open_is_tried_again_on_the_next_plain_stop(wt, monkeypatch, result):
     """Codex on PR #255: a failed or capped incident (or one that raises) marks nothing, so
     the next ordinary Stop (no force, as the spool runs it) tries the relay and the incident
@@ -617,3 +618,38 @@ def test_the_cloud_handoff_at_the_limit_goes_to_needs_input_never_ready(monkeypa
     ok[0] = True
     line = stophook.hand_off_remote('cloud-7', g=g, sh=calls.append, outcome=out)
     assert calls == [] and g.moves == [] and out == {'state': 'question'} and sent == ['cloud-7', 'cloud-7']
+
+
+def test_the_stop_hook_handoff_rides_out_a_graphql_burst_limit(wt):
+    """tangentswarm #284: gh pr ready, the "@codex review" comment (REST) and the card move
+    each hit a rate limit once; each is tried again after a backoff and the handoff completes."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    g = G(head)
+    limit = 'gh: API rate limit already exceeded for user ID 2150613. (HTTP 403)'
+    calls, slept, left = [], [], {'ready': 1, 'POST': 1, 'move': 1}
+
+    def sh(argv):
+        calls.append(argv)
+        k = 'ready' if argv[:3] == ['gh', 'pr', 'ready'] else 'POST' if argv[:4] == ['gh', 'api', '-X', 'POST'] else None
+        if k and left[k]:
+            left[k] -= 1
+            raise RuntimeError(limit)
+        if argv[-1] == '.state + " " + .head.sha':
+            return f'open {head}'
+        return 'true' if argv[-1] == '.draft' else ''
+    move = g['move']
+
+    def flaky_move(item, col):
+        if left['move']:
+            left['move'] -= 1
+            raise RuntimeError(f"gh project item-edit...: {limit}")
+        move(item, col)
+    g['move'] = flaky_move
+    gql = g['gql']
+    g['gql'] = lambda q, **v: ({'node': {'fieldValueByName': {'name': 'In Progress', 'optionId': board.OPTION[board.IN_PROGRESS]}}}
+                               if q == board.ITEM_COL_Q else gql(q, **v))
+    line = stophook.run(wt, g=g, sh=sh, merges=lambda cwd, h: True, sleep=slept.append)
+    ready, ask = ['gh', 'pr', 'ready', '7', '-R', stophook.REPO], ghretry.comment_argv(stophook.REPO, 7, '@codex review')
+    assert calls.count(ready) == 2 and calls.count(ask) == 2 and g.moves == [('ITEM7', 'Auto Review')]
+    assert len(slept) == 3 and 'moved the card to Auto Review' in line
+    assert tick.State(tick.STATE_DIR / 'state.json').done(f'codex-request:7@{head}')

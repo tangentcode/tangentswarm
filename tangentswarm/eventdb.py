@@ -335,6 +335,11 @@ def log_command(argv, rc, who='', output=''):
             pr = int(a)
             break
     words = [a for a in argv[1:] if not a.startswith('-')][:3]
+    # tangentswarm #177: a harmless GitHub reply (label already gone, card already on the
+    # board, card archived) is a skipped step, not a failed one
+    from . import harmless
+    skip = harmless.reason(output, argv) if rc else None
     return log_event('command', source=kind, action=' '.join(words), pr=pr, actor=who or SOURCE or None,
+                     decisions=[f'skipped: {skip}'] if skip else (),
                      notes=[' '.join(a if len(a) < 200 else a[:200] + '...' for a in argv)[:1500]],
-                     error=None if rc == 0 else f'rc={rc}: {str(output or "")[:300]}')
+                     error=None if rc == 0 or skip else f'rc={rc}: {str(output or "")[:300]}')

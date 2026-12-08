@@ -8,6 +8,9 @@ README.md describes the package. This file gives the rules for changes and revie
 - Run the full suite before you push: `~/.venvs/swarm-tmux/bin/python -m pytest`.
 - Tests use no network. Use the fakes in `tests/` (for example `boardfake.py`, `minbotfake.py`, `fake_shell.py`).
 - NEVER delete or weaken a test unless you are told to.
+- No test may hardcode a config value (a cap, a memory floor, a slot count, a timeout). Read the
+  configured value, or set it with monkeypatch and assert on what you set. Check with
+  `TANGENTSWARM_TEST_KNOBS` (README, "Tests"); the deploy runs the suite with non-default knobs. (#321)
 
 ## After you report
 

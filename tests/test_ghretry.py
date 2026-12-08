@@ -79,3 +79,106 @@ def test_a_close_that_fails_on_an_open_issue_is_raised():
     gh = Gh('open', RuntimeError('gh: Resource not accessible (HTTP 403)'), 'open')
     with pytest.raises(RuntimeError, match='not accessible'):
         ghretry.close_issue(gh, REPO, 233, sleep=gh.sleep)
+
+
+# -- tangentswarm #284: the ready-for-review handoff under a GraphQL burst limit -------------
+
+def test_a_comment_goes_through_rest_and_a_rate_limit_is_retried():
+    gh = Gh(RuntimeError(LIMIT), 'https://github.com/x/y/pull/7#issuecomment-1\n')
+    ghretry.comment(gh, REPO, 7, '@codex review', sleep=gh.sleep)
+    assert gh.calls == [ghretry.comment_argv(REPO, 7, '@codex review')] * 2 and gh.slept == [ghretry.BACKOFF[0]]
+    assert gh.calls[0][:5] == ['gh', 'api', '-X', 'POST', f'repos/{REPO}/issues/7/comments']
+    assert ghretry.comment_body(gh.calls[0]) == '@codex review'
+
+
+def test_a_comment_whose_rate_limit_holds_raises_rate_limited():
+    gh = Gh(*[RuntimeError(LIMIT)] * (len(ghretry.BACKOFF) + 1))
+    with pytest.raises(gqlmeter.RateLimited):
+        ghretry.comment(gh, REPO, 7, '@codex review', sleep=gh.sleep)
+    assert gh.slept == list(ghretry.BACKOFF)
+
+
+def test_comment_body_reads_both_forms_and_nothing_else():
+    assert ghretry.comment_body(ghretry.comment_argv(REPO, 7, 'hi there')) == 'hi there'
+    assert ghretry.comment_body(['gh', 'pr', 'comment', '7', '-R', REPO, '--body', 'x']) == 'x'
+    assert ghretry.comment_body(['gh', 'pr', 'ready', '7', '-R', REPO]) is None
+    assert ghretry.comment_body(['gh', 'api', f'repos/{REPO}/pulls/7', '--jq', '.draft']) is None
+
+
+def test_mark_ready_retries_a_rate_limit_until_it_succeeds():
+    ready = ['gh', 'pr', 'ready', '7', '-R', REPO]
+    draft = ['gh', 'api', f'repos/{REPO}/pulls/7', '--jq', '.draft']
+    gh = Gh(RuntimeError(LIMIT), 'true\n', '')
+    assert ghretry.mark_ready(gh, REPO, 7, sleep=gh.sleep) == 'ready'
+    assert gh.calls == [ready, draft, ready] and gh.slept == [ghretry.BACKOFF[0]]
+
+
+def test_mark_ready_takes_a_pr_made_ready_meanwhile_as_done():
+    """Interleaving (class 1, 5): gh pr ready is rate-limited, but another process (or a try
+    whose answer was lost) made the PR ready. REST says so: no second gh pr ready, no wait."""
+    gh = Gh(RuntimeError(LIMIT), 'false\n')
+    assert ghretry.mark_ready(gh, REPO, 7, sleep=gh.sleep) == 'already ready'
+    assert len(gh.calls) == 2 and gh.slept == []
+
+
+def test_mark_ready_whose_rate_limit_holds_raises_and_never_says_ready():
+    gh = Gh(*[RuntimeError(LIMIT), RuntimeError(LIMIT)] * (len(ghretry.BACKOFF) + 1))
+    with pytest.raises(gqlmeter.RateLimited):
+        ghretry.mark_ready(gh, REPO, 7, sleep=gh.sleep)
+    assert gh.slept == list(ghretry.BACKOFF)
+
+
+def test_mark_ready_raises_another_error_at_once():
+    gh = Gh(RuntimeError('gh: Resource not accessible (HTTP 403)'))
+    with pytest.raises(RuntimeError, match='not accessible'):
+        ghretry.mark_ready(gh, REPO, 7, sleep=gh.sleep)
+    assert len(gh.calls) == 1 and gh.slept == []
+
+
+def test_a_handoff_card_move_retries_a_rate_limit_and_logs_one_row():
+    from tangentswarm import board, eventdb
+    g = {'project_id': lambda: 'P', 'STATUS_FIELD': 'F'}
+    gh = Gh(RuntimeError(LIMIT), '')
+    board.move_card(g, 'I7', board.AUTO_REVIEW, gh, n=7, sleep=gh.sleep)
+    assert len(gh.calls) == 2 and gh.slept == [ghretry.BACKOFF[0]]
+    rows = eventdb.store().rows("stage='event' AND event='move'")
+    assert len(rows) == 1 and not rows[0]['error']
+
+
+def test_a_card_move_without_sleep_is_tried_once():
+    from tangentswarm import board
+    g = {'project_id': lambda: 'P', 'STATUS_FIELD': 'F'}
+    gh = Gh(RuntimeError(LIMIT), '')
+    with pytest.raises(RuntimeError):
+        board.move_card(g, 'I7', board.AUTO_REVIEW, gh, n=7)
+    assert len(gh.calls) == 1
+
+
+def test_retry_stops_with_stale_when_still_says_no():
+    gh = Gh(RuntimeError(LIMIT), '')
+    with pytest.raises(ghretry.Stale):
+        ghretry.retry(lambda: gh(['x']), gh.sleep, still=lambda: False)
+    assert len(gh.calls) == 1 and gh.slept == [ghretry.BACKOFF[0]]
+
+
+def test_a_rate_limited_recheck_waits_again_and_does_not_count_as_a_change():
+    gh = Gh(RuntimeError(LIMIT), 'ok')
+    checks = [RuntimeError(LIMIT), True]
+
+    def still():
+        c = checks.pop(0)
+        if isinstance(c, Exception):
+            raise c
+        return c
+    assert ghretry.retry(lambda: gh(['x']), gh.sleep, still=still) == 'ok'
+    assert gh.slept == list(ghretry.BACKOFF[:2]) and len(gh.calls) == 2
+
+
+def test_a_card_move_is_not_retried_when_the_card_left_its_column():
+    from tangentswarm import board
+    g = {'project_id': lambda: 'P', 'STATUS_FIELD': 'F',
+         'gql': lambda q, **v: {'node': {'fieldValueByName': {'name': 'Parked', 'optionId': board.OPTION[board.PARKED]}}}}
+    gh = Gh(RuntimeError(LIMIT), '')
+    with pytest.raises(ghretry.Stale):
+        board.move_card(g, 'I7', board.AUTO_REVIEW, gh, n=7, sleep=gh.sleep, expect=(board.IN_PROGRESS,))
+    assert len(gh.calls) == 1

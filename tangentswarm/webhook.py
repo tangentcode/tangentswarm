@@ -115,6 +115,8 @@ LOG_ONLY = ('push', 'commit_comment', 'discussion', 'discussion_comment', 'pull_
             'pull_request_review_comment')
 # The event types classify() has rules for (a skip is a rule). Any other type is log-only too:
 # a 2xx answer and one row, never an error (Michal 1:58 PM ET).
+RUN_FIELDS = ('id', 'run_attempt', 'name', 'path', 'workflow_id', 'head_branch', 'head_sha', 'status', 'conclusion',
+              'created_at', 'html_url')  # tangentswarm #322: the run fields the shared run check reads
 HANDLED = ('ping', 'projects_v2_item', 'issue_comment', 'pull_request_review', 'check_suite', 'workflow_run',
            'pull_request', 'issues', 'check_run', 'status', 'workflow_job', 'create', 'delete')
 
@@ -122,7 +124,8 @@ HANDLED = ('ping', 'projects_v2_item', 'issue_comment', 'pull_request_review', '
 def log_only(event):
     return event in LOG_ONLY or event not in HANDLED
 OUR_MARKS = ('<!-- swarm-needs-input -->', '### MinBot', 'MinBot pass', 'MinBot check',
-             '<!-- swarm-brief', 'Coordinator: #', '<!-- swarm-codex-carry')
+             '<!-- swarm-brief', 'Coordinator: #', '<!-- swarm-codex-carry', '<!-- swarm-blocked-label -->',
+             '<!-- swarm-blocked-lifted -->')
 
 # First-line markers of a worker's status comment (tangentswarm #76; local_step.py reads the same words).
 WORKER_STATUS = ('MERGE-READY', 'NEEDS-INPUT', 'BLOCKED', 'STEP-DONE')
@@ -135,6 +138,14 @@ ROOT_CAUSE = ("ROOT-CAUSE RULE: fix the root cause, list the neighbor cases, add
 ROOT_CAUSE_P6 = ("ROOT-CAUSE RULE: fix the root cause, list the neighbor cases, add tests, and say which "
                  "ones they cover. Fix and push, then follow your brief for the Codex threads and the next review. "
                  "If a finding is already fixed and you change nothing, still report done (the handoff tool).")
+# tangentswarm #179 (methodology #145, Michal 2026-11-30 11:22 AM ET): once Codex has passed
+# a PR, a later feature request goes into a new PR, not the passed one. The coordinator files
+# the issue; fixes for review findings still go on the same PR. Added to each relay of a
+# human or bot comment (comment, reject, send-back) when Codex is clean on the head.
+CODEX_PASSED = ("CODEX-PASSED RULE: Codex has passed this PR on {head}. If this asks for a NEW feature, do not "
+                "add it to this PR and do not push for it: ask the coordinator through needs_input to file a new "
+                "issue for the feature, which then gets its own PR, and leave this PR unchanged. Fixes for review "
+                "findings and bugs in this PR's own change still go on this PR.")
 P6_NO_WAKE = ('Codex findings',)  # tangentswarm #99: on Project 6, no live worker is logged only
 
 
@@ -291,10 +302,19 @@ def classify(event, p, poke=True):
         sanity.poke()  # a board change: the watchdog runs the sanity check (tangentswarm #43)
     acts = _classify(event, p)
     repo = ((p.get('repository') or {}).get('full_name') or '')
+    if poke and closes_item(event, p) and board.for_repo(repo) is not None:
+        from . import blocked
+        blocked.poke()  # tangentswarm #245: it may be a blocker: swarm-promoted sweeps the holds at once
     if repo:
         for a in acts:
             a.args.setdefault('repo', repo)
     return acts
+
+
+def closes_item(event, p):
+    """True for the close or merge of an issue or PR: it may be the blocker of a `blocked`
+    item (tangentswarm #245)."""
+    return event in ('pull_request', 'issues') and p.get('action') == 'closed'
 
 
 def _classify(event, p):
@@ -368,6 +388,13 @@ def _classify(event, p):
                                         f"{(o.get('head_sha') or '')[:8]}",
                            dict(branch=o.get('head_branch'), base=vn.group(1), sha=o.get('head_sha'),
                                 conclusion=o.get('conclusion')))]
+        if (event == 'workflow_run' and action == 'completed' and not prs and o.get('id')
+                and board.is_flow_repo(repo)):
+            # tangentswarm #322: a run with no PR on a swarm-flow repo (a deploy on main, a
+            # schedule) goes through the shared run check: alerted once, resolved by a success
+            return [Action('run_alert', 0, f"workflow_run {o.get('conclusion')} on {o.get('head_branch')} "
+                                           f"{(o.get('head_sha') or '')[:8]} (run {o.get('id')})",
+                           dict(run={k: o.get(k) for k in RUN_FIELDS}))]
         if action != 'completed' or not prs:
             return [Action('skip', why=f'{event} {action} (no open PR, or not completed)')]
         return [Action('ci', n, f"{event} {o.get('conclusion')} on {(o.get('head_sha') or '')[:8]}",
@@ -571,6 +598,7 @@ class Executor:
         self.merge_cleanup = merge_cleanup
         self.check_runs = check_runs  # the CI read of a head (the Meth Lab fake, tangentswarm #115)
         self.workflow_runs = None  # the workflow-run read of a head (tangentswarm #163); None: startupfail.head_runs
+        self.run_check = None  # the shared run check (tangentswarm #322); None: runalerts.check
         self.p6merge = p6merge
         self.deploy_start = deploy_start
         self.sh = sh
@@ -654,12 +682,23 @@ class Executor:
                 return it['id'], board.column(it.get('fieldValueByName'))
         return None, None
 
-    def move(self, n, item, col, repo=None):
+    def move(self, n, item, col, repo=None, retry=False, expect=None):
+        """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
+        each ghretry.BACKOFF delay, while the card is still in expect (or col).
+        tangentswarm #177 (#184): an archived card is not moved: a note, no error, no wake, and
+        the action goes on. Returns False then, else True."""
+        from . import harmless
         name = f"#{n}" if not repo or repo == self.repo else f"{repo}#{n}"
         if self.dry:
             return self.note(f"would move {name} to {col}")
-        board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo)
+        try:
+            board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
+                            sleep=self.gh_sleep if retry else None, expect=expect)
+        except harmless.Skip as e:
+            self.note(f"{name} not moved to {col}: skipped ({e.reason})")
+            return False
         self.note(f"{name} -> {col}")
+        return True
 
     def draft(self, n):
         """tangentswarm #95: Michal moved the card into In Progress (reject, answer); In
@@ -755,18 +794,33 @@ class Executor:
     def root_cause(self):
         return ROOT_CAUSE if self.platform() else ROOT_CAUSE_P6
 
-    def back_to_work(self, n, text, why):
+    def codex_passed(self, n, details=None):
+        """tangentswarm #179: ' ' + CODEX_PASSED when Codex is clean on PR n's head (a carry
+        of the same patch counts), else ''. Read just before the relay (AGENTS.md class 1): a
+        verdict from an older head never counts. details: a CODEX_FIELDS read made now."""
+        from . import advance
+        if details is None:
+            details = advance.codex_details(self.g['gql'], n, self.repo)
+        if advance.codex_decision(details)[0] != 'clean':
+            return ''
+        return ' ' + CODEX_PASSED.format(head=(details.get('headRefOid') or '')[:8])
+
+    def back_to_work(self, n, text, why, passed_rule=False):
         """Relay, then In Progress, only when a worker has it (never demote into a column with
         no worker); else wake swarmbot. A merged or closed PR, or a card in Done, Canceled or
         Parked, is left alone (Codex on PR #26: a late Codex or CI delivery restarted done work).
+        passed_rule: add CODEX_PASSED when Codex has passed the head (tangentswarm #179).
         tangentswarm #146: a Ready PR fixed in place (flow.fixing) gets the relay and stays in Ready.
         tangentswarm #99: Codex findings on a Project 6 PR with no live worker never wake
         swarmbot; they are one deduped log line (the worker polls its own review)."""
         from . import advance
-        state = (advance.codex_details(self.g['gql'], n, self.repo).get('state') or 'OPEN')
+        details = advance.codex_details(self.g['gql'], n, self.repo)
+        state = (details.get('state') or 'OPEN')
         item, col = self.card(n)
         if state != 'OPEN' or col in (board.DONE, board.CANCELED, board.PARKED):
             return self.note(f"#{n}: {why}, but the PR is {state.lower()} and its card is in {col}: no rework")
+        if passed_rule:
+            text += self.codex_passed(n, details)
         ok, said = self.to_worker(n, text)
         if not ok:
             if not self.platform() and why in P6_NO_WAKE:
@@ -823,8 +877,11 @@ class Executor:
             return self.note(f"skip: {a.why}")
         if self.limited is not None:  # tangentswarm #308: after a limit the rest waits, in order
             return self.note(f"{a.kind} #{a.pr}: held for replay (GitHub rate limit)")
+        from . import harmless
         try:
             fn(a)
+        except harmless.Skip as e:  # tangentswarm #177: a harmless GitHub reply: no error, no wake
+            return self.note(f"{a.kind} #{a.pr}: skipped ({e.reason})")
         except Exception as e:  # one action failing never stops the rest
             from . import gqlmeter
             if gqlmeter.limited(e):  # tangentswarm #308: held and run again after the reset, no wake
@@ -871,20 +928,23 @@ class Executor:
         if a.args.get('commit') is None and full.get('headRefOid'):
             self.ask_codex(a.pr, full['headRefOid'], full, retry_only=True)  # "Something went wrong": retry
 
-    def ask_codex(self, n, head, full, retry_only=False, col=None):
+    def ask_codex(self, n, head, full, retry_only=False, col=None, item=None):
         """ "@codex review" for head through the one guarded poster (tangentswarm #63): every
         ask and retry is logged with its head; a skip is a note. A card in Done, Canceled,
         Parked or Needs Input gets no ask (Codex on PR #92: a late Codex error reply on
         stopped work); ask() itself skips a PR that is not open. A head with the same patch
         as a Codex-clean head gets no ask: the clean result carries forward (tangentswarm #162),
-        and the MinBot check and a cascade are queued, the same as for a Codex clean result."""
+        and the MinBot check and a cascade are queued, the same as for a Codex clean result.
+        A rate-limited ask is retried only while the card is still in col or Auto Review
+        (Codex on PR #329)."""
         from . import codexrounds
         if col is None:
-            _, col = self.card(n)
+            item, col = self.card(n)
         if col in (board.DONE, board.CANCELED, board.PARKED, board.NEEDS_INPUT):
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: the card is in {col}")
         res = codexrounds.ask(n, head, 'swarm-webhook', full, repo=self.repo, sh=self._sh, dry=self.dry,
-                                retry_only=retry_only)
+                                retry_only=retry_only, sleep=self.gh_sleep,
+                                still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)) if item else None)
         if res['kind'] in ('skip', 'limit'):  # 'limit': tangentswarm #183, sent to Needs Input instead
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
         if res['kind'] == 'carry':
@@ -971,6 +1031,17 @@ class Executor:
                     if (st.get('cifix') or {}).pop(key, None) is not None:
                         _save_seen(st)
 
+    def do_run_alert(self, a):
+        """tangentswarm #322: one completed run with no PR on a swarm-flow repo. A failure is
+        alerted once (a duplicate or late delivery is not alerted again); a success resolves
+        the earlier failures of its workflow on its branch."""
+        from . import runalerts
+        run = a.args.get('run') or {}
+        if self.dry:
+            return self.note(f"run {run.get('id')} {run.get('conclusion')}: would run the shared run check")
+        res = (self.run_check or runalerts.check)(self.repo, runs=[run], read_live_too=False)
+        self.note('run check: ' + runalerts.summary(self.repo, res))
+
     def do_tip_ci(self, a):
         """tangentswarm #149: a run on a <branch>-vN pre-merge tip has no open PR, so it was
         skipped and nothing woke the fill (2026-11-18: about 80 min with no cascade pass). Map
@@ -988,29 +1059,33 @@ class Executor:
 
     def do_handoff(self, a):
         """A new head on a non-draft PR in In Progress or past it (or ready_for_review): to
-        Auto Review, with "@codex review" once per head (tangentswarm #84, #63)."""
+        Auto Review, with "@codex review" once per head (tangentswarm #84, #63). tangentswarm
+        #284: the PR read, ready, the comment (REST) and the move try a rate-limited call again
+        after each ghretry.BACKOFF delay, so a short GraphQL burst limit does not fail it."""
+        from . import ghretry
         item, col = self.card(a.pr)
         if col is None and a.args.get('push'):
             return self.note(f"#{a.pr}: a push with no card: not moved")
         if col in (board.NEEDS_INPUT, board.DONE, board.CANCELED, board.PARKED):
             return self.note(f"#{a.pr}: card in {col}: not moved")
-        full = self.pr_full(a.pr)
+        full = ghretry.retry(lambda: self.pr_full(a.pr), self.gh_sleep)
         head = full.get('headRefOid')
         if col == board.IN_PROGRESS and a.args.get('push') and full.get('isDraft'):
             # the payload said ready, but the PR is a draft now: a draft in work is the Stop hook's
             return self.note(f"#{a.pr}: a push to a draft PR in In Progress: left to the Stop hook")
         if full.get('isDraft') and not self.dry:
-            self._sh(['gh', 'pr', 'ready', str(a.pr), '-R', self.repo])
+            ghretry.mark_ready(self._sh, self.repo, a.pr, sleep=self.gh_sleep,
+                              still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)))
         if col == board.READY and a.args.get('push') and self.platform():
             from . import flow
             if flow.fixing(a.pr):  # tangentswarm #146: a fix in place keeps the card in Ready
-                self.ask_codex(a.pr, head, full, col=col)
+                self.ask_codex(a.pr, head, full, col=col, item=item)
                 self.cascade(f'#{a.pr} fixed in place in Ready: new head {(head or "")[:8]}')
                 return self.note(f"#{a.pr}: new head {(head or '')[:8]} of a fix in place: the card stays in Ready "
                                  "(pre-merging); Codex reviews it")
         if col != board.AUTO_REVIEW:
-            self.move(a.pr, item, board.AUTO_REVIEW)
-        self.ask_codex(a.pr, head, full, col=col)
+            self.move(a.pr, item, board.AUTO_REVIEW, retry=True, expect=(col,))
+        self.ask_codex(a.pr, head, full, col=col, item=item)
         if col in (board.READY, board.STAGING, board.HUMAN_REVIEW):
             self.cascade(f'#{a.pr} left {col} with a new head')
 
@@ -1024,7 +1099,7 @@ class Executor:
             return self.note(f"#{a.pr}: comment while in {col}: no relay")
         text = (f"Coordinator: #{a.pr}: {a.args.get('author')} commented ({a.args.get('url')}): "
                 f"{' '.join((a.args.get('body') or '').split())[:600]} {self.root_cause()}")
-        self.back_to_work(a.pr, text, f"comment by {a.args.get('author')}")
+        self.back_to_work(a.pr, text, f"comment by {a.args.get('author')}", passed_rule=True)
 
     def do_issue_comment(self, a):
         item, col = self.card(a.pr)
@@ -1127,7 +1202,7 @@ class Executor:
         cs = self.comments_since_head(n, before=a.args.get('at'))
         said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs) or '(no comment: see the PR)'
         ok, note = self.to_worker(n, f"Coordinator: #{n}: Michal sent it back from Human Review: {said} "
-                                     f"{self.root_cause()}")
+                                     f"{self.root_cause()}{self.codex_passed(n)}")
         if not ok:
             return self.wake(n, f"#{n} rejected; no worker could take it ({note})", key=f'reject:{n}')
         self.note(f"#{n}: Michal's rejection relayed ({note})")
@@ -1148,7 +1223,7 @@ class Executor:
         self.draft(n)
         said = ' | '.join(f"{login(c.get('author'))}: " + ' '.join((c.get('body') or '').split())[:400] for c in cs)
         ok, note = self.to_worker(n, f"Coordinator: #{n}: the board owner bot sent it back from Ready: {said} "
-                                     f"{self.root_cause()}")
+                                     f"{self.root_cause()}{self.codex_passed(n)}")
         if not ok:
             return self.wake(n, f"#{n} sent back from Ready; no worker could take it ({note})", key=f'sendback:{n}')
         self.note(f"#{n}: the owner bot's send-back relayed ({note})")
@@ -1418,6 +1493,8 @@ class Executor:
             self.move(a.pr, item, board.CANCELED)
         if col in (board.HUMAN_REVIEW, board.STAGING) and self.board_ is board.DEFAULT:
             self.cascade(f"#{a.pr} closed in {col}")  # its slot is free: restock
+        elif self.waited_on(a.pr):  # tangentswarm #174 (Codex on PR #175): a held PR may go on now
+            self.cascade(f"#{a.pr} closed: an Auto Review PR waited on it")
         if not self.dry and self.platform() and a.args.get('branch'):
             try:  # tangentswarm #172: a closed PR keeps no preview branch and no pre-merge record
                 from . import flow
@@ -1429,6 +1506,20 @@ class Executor:
             from . import slots
             if self.platform():  # Codex on PR #47: launch records are platform PR numbers
                 slots.unstarted_done(a.pr)
+
+    def waited_on(self, n):
+        """True when the failed MinBot check of an Auto Review PR waits on PR n (it carries
+        n's commits, tangentswarm #174), so the close of n must wake the cascade's retry. The
+        failed-check store holds platform PRs only, so a PR of another repo with the same
+        number never matches (AGENTS.md class 4)."""
+        from . import advance
+        if not self.platform():
+            return False
+        try:
+            return any(int(n) in (rec.get('waits') or ()) for rec in advance.load_failed().values()
+                       if isinstance(rec, dict))
+        except (TypeError, ValueError):
+            return False
 
     def do_issue_closed(self, a):
         """tangentswarm #122 (Michal 2026-11-17 11:52 AM ET): a closed issue must not stay in
@@ -1467,10 +1558,11 @@ class Executor:
         # Codex on PR #26: a reopened PR left its card in Canceled, where nothing works on it
         if self.dry:
             return self.note(f"would put #{a.pr} on Project {self.board_.number} in {col}")
-        # tangentswarm #220: the board's owner, also for a repo of another owner (tangentstorm/b4)
-        item = item or json.loads(self._sh(['gh', 'project', 'item-add', str(self.board_.number), '--owner',
-                                            self.board_.owner, '--url', url,
-                                            '--format', 'json']))['id']
+        if not item:
+            item, cur = self.add_card(a.pr, url)
+            # tangentswarm #177: a bot put it on the board already, with a Status
+            if cur and not (a.args.get('reopened') and cur in (board.CANCELED, board.DONE)):
+                return self.note(f"#{a.pr} already has a card in {cur}")
         self.move(a.pr, item, col)
         if a.args.get('what') == 'pr':
             from .promoted import BIN
@@ -1478,6 +1570,25 @@ class Executor:
                 self._sh([str(BIN / 'swarm-label-sync'), str(a.pr), '--repo', self.repo, '--apply'])
             except Exception as e:
                 self.note(f"label sync: {str(e)[:120]}")
+
+    def add_card(self, n, url):
+        """(item id, column) of n after it is added to the board. tangentswarm #177: GitHub's
+        "Content already exists in this project" means a bot added it already (MethBot by hand,
+        a race of two events): the existing item is read and the card logic goes on. No error
+        and no wake. The column is None for an item with no Status."""
+        from . import harmless
+        try:  # tangentswarm #220: the board's owner, also for a repo of another owner (tangentstorm/b4)
+            return json.loads(self._sh(['gh', 'project', 'item-add', str(self.board_.number), '--owner',
+                                        self.board_.owner, '--url', url, '--format', 'json']))['id'], None
+        except Exception as e:
+            if not harmless.is_(e, harmless.ALREADY_ON_BOARD):
+                raise
+        item, cur = self.card_direct(n)
+        if not item:  # it is on the board but its item is not found: a real error
+            raise RuntimeError(f"#{n}: {harmless.ALREADY_ON_BOARD}, but no item of Project "
+                               f"{self.board_.number} was found")
+        self.note(f"#{n}: {harmless.ALREADY_ON_BOARD} (item {item}, {cur or 'no Status'})")
+        return item, cur
 
     def do_edited(self, a):
         """An edit of a Staging PR's body or screenshots: hr-gate --apply again at once (#40

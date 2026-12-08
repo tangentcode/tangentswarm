@@ -341,8 +341,8 @@ def answered(key, col):
     return col != board.NEEDS_INPUT and seen(key + MOVED)
 
 
-def move_card(g, item, col, sh, *, n):
-    board.move_card(g, item, col, sh, n=n)
+def move_card(g, item, col, sh, *, n, sleep=None, expect=None):
+    board.move_card(g, item, col, sh, n=n, sleep=sleep, expect=expect)
 
 
 def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, merges=None, question=None):
@@ -504,8 +504,9 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
         return say(f"#{n} head {head[:7]} pushed, but {len(left)} process(es) still run in the worktree "
                    f"({', '.join(str(p) for p, _ in left[:5])}): asked the worker to stop them; no handoff yet", out)
     full = None
+    from . import ghretry
     for i in range(HEAD_TRIES):
-        full = g['fetch'](n, refresh=True)
+        full = ghretry.retry(lambda: g['fetch'](n, refresh=True), sleep)  # tangentswarm #284
         if full.get('headRefOid') == head:
             break
         sleep(HEAD_WAIT)
@@ -513,7 +514,7 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
         return say(f"#{n} head {head[:7]} pushed, but GitHub still shows {str(full.get('headRefOid'))[:7]}: "
                    "the pane watcher tries again", out)
     return _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen,
-                 lambda: merges(cwd, head), branch=branch, tell=tell)
+                 lambda: merges(cwd, head), branch=branch, tell=tell, sleep=sleep)
 
 
 def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_check, outcome=None):
@@ -533,7 +534,8 @@ def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_
         return say(f"#{n}: the cloud worker finished, but a needs-input report is not handled yet: no handoff", out)
     if col not in (board.IN_PROGRESS, board.AUTO_REVIEW):
         return say(f"#{n}: the cloud worker finished; the card is in {col}: nothing to do", out)
-    full = g['fetch'](n, refresh=True)
+    from . import ghretry
+    full = ghretry.retry(lambda: g['fetch'](n, refresh=True))  # tangentswarm #284
     head = full.get('headRefOid') or ''
     if len(head) != 40:
         return say(f"#{n}: the cloud worker finished, but GitHub shows no head: no handoff", out)
@@ -586,16 +588,20 @@ def relay_merge_main(n, branch, head, tell=None, dry=False, state=None, incident
     except Exception as e:
         res = f"failed: {type(e).__name__}: {str(e)[:160]}"
     res = str(res)
-    if res == 'capped' or res.startswith('failed'):  # no ticket: the next run tries again
+    if res == 'capped' or res.startswith(('failed', 'limited')):  # no ticket: the next run tries again
         return False, f"the merge-main relay failed ({why}) and no incident was opened ({res}); the next run tries again"
     state.mark(key)  # the incident is the escalation ('dup': it is open already): no new ticket per retry
     return True, f"the merge-main relay failed ({why}): opened an incident ({res})"
 
 
 def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome, mark_seen, merges,
-          branch=None, tell=None, incident=None):
-    """The shared end of a handoff: Codex state, the merge check, ready, Auto Review, Codex."""
-    from . import tick
+          branch=None, tell=None, incident=None, sleep=time.sleep):
+    """The shared end of a handoff: Codex state, the merge check, ready, Auto Review, Codex.
+    tangentswarm #284: ready, the "@codex review" comment (REST) and the card move try a
+    rate-limited call again after each ghretry.BACKOFF delay (sleep), only while the card is
+    still in col or Auto Review (Codex on PR #329: a person's move during the backoff wins)."""
+    from . import ghretry, tick
+    still = board.still_in(g, item, (col, board.AUTO_REVIEW))
     status, detail = tick.codex_status(full)
     pushed_after = status == 'findings' and not tick.codex_reviewed_head(full)
     if status == 'findings' and not pushed_after and not force:
@@ -621,24 +627,25 @@ def _hand(n, item, col, head, full, key, g, sh, dry, out, minbot, force, outcome
     did = []
     if full.get('isDraft'):
         if not dry:
-            sh(['gh', 'pr', 'ready', str(n), '-R', REPO])
+            ghretry.mark_ready(sh, REPO, n, sleep=sleep, still=still)
         did.append('marked the pull request ready')
     if status == 'clean':
         if col == board.IN_PROGRESS and not dry:
-            move_card(g, item, board.AUTO_REVIEW, sh, n=n)
+            move_card(g, item, board.AUTO_REVIEW, sh, n=n, sleep=sleep, expect=(board.IN_PROGRESS,))
         last = minbot(n) if not dry else f'would run swarm-advance --minbot {n}'
         what = (', '.join(did) + ', and ' if did else '') + 'ran the MinBot check'
         line = f"#{n} head {head[:7]} is already Codex-clean. {what[0].upper() + what[1:]}: {last}"
     else:
         from . import codexrounds  # tangentswarm #63: the one guarded poster
-        res = codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=dry, again=force)
+        res = codexrounds.ask(n, head, 'stop-hook', full, sh=sh, dry=dry, again=force, sleep=sleep,
+                              still=still)
         if res['kind'] == 'carry':  # tangentswarm #162: the same patch as a Codex-clean head
             did.append(f"carried the clean Codex result forward ({res['why']})")
         elif res['kind'] not in ('skip', 'limit'):
             did.append('posted "@codex review"')
         if col == board.IN_PROGRESS:
             if not dry:
-                move_card(g, item, board.AUTO_REVIEW, sh, n=n)
+                move_card(g, item, board.AUTO_REVIEW, sh, n=n, sleep=sleep, expect=(board.IN_PROGRESS,))
             did.append('moved the card to Auto Review')
         if res['kind'] == 'carry':  # as for a Codex-clean head: the MinBot check, in Auto Review
             did.append('ran the MinBot check: ' + (minbot(n) if not dry else f'would run swarm-advance --minbot {n}'))
