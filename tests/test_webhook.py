@@ -1940,3 +1940,34 @@ def test_a_relayed_copy_and_his_own_copy_of_one_answer_revive_once(relayed, firs
                                         ('Michal chose option 1.', 'option 1.', False)])
 def test_answer_hash_drops_only_the_wrapper(a, b, same):
     assert (W.answer_hash(a) == W.answer_hash(b)) is same
+
+
+# Codex on PR #303: a card-move answer reads the PR comments with their author type
+@pytest.mark.parametrize('platform', [True, False])
+def test_a_card_move_answer_gives_the_worker_a_minbot_relay_on_the_pr(platform):
+    """Michal moves the card out of Needs Input before the relay's comment webhook is handled:
+    the move's own read must still find minbot's relay, and only the real App's."""
+    ex = _answer_fake(col=board.IN_PROGRESS)
+    head = {'nodes': [{'commit': {'committedDate': '2026-12-05T00:00:00Z'}}]}
+    typed = [{'author': {'__typename': 'Bot', 'login': 'tangentcode-minbot'}, 'createdAt': '2026-12-05T18:13:14Z',
+              'body': 'Michal (1:13 PM ET): neither A, B nor C.'},
+             {'author': {'__typename': 'User', 'login': 'tangentcode-minbot'}, 'createdAt': '2026-12-05T18:14:00Z',
+              'body': 'Michal: drop the tests.'},
+             {'author': {'__typename': 'User', 'login': 'tangentstorm'}, 'createdAt': '2026-12-05T18:15:00Z',
+              'body': 'and keep the route small'}]
+    untyped = [dict(c, author={'login': c['author']['login']}) for c in typed]
+    ex._g['fetch'] = lambda n, refresh=False: {'commits': head, 'comments': {'nodes': untyped}}
+    full = ex._g['gql']
+    ex._g['gql'] = lambda q, **v: ({'repository': {'pullRequest': {'commits': head, 'comments': {'nodes': typed}}}}
+                                   if q == W.SENDBACK_Q else full(q, **v))
+    node = W.Action('answered', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number))
+    if not platform:
+        node.args['repo'] = 'tangentcode/methodology'
+        ex._g['gql'] = (lambda g: lambda q, **v: ({'node': {'__typename': 'PullRequest', 'number': 541,
+                                                            'repository': {'nameWithOwner': 'tangentcode/methodology'}}}
+                                                  if 'node(id:' in q else g(q, **v)))(ex._g['gql'])
+        node.args['board'] = board.for_repo('tangentcode/methodology').number
+    ex.run(node)
+    assert ex.errors == [] and len(ex.relays) == 1
+    text = ex.relays[0][1]
+    assert 'neither A, B nor C' in text and 'keep the route small' in text and 'drop the tests' not in text

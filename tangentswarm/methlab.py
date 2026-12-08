@@ -109,7 +109,7 @@ class FakeGitHub:
 
     def _comment(self, p, body, user):
         c = {'author': {'login': user.removesuffix('[bot]')}, 'body': body, 'createdAt': self._now(),
-             'head': p['headRefOid']}
+             'head': p['headRefOid'], 'bot': user.endswith('[bot]')}
         p['comments']['nodes'].append(c)
         return c
 
@@ -291,7 +291,8 @@ class FakeGitHub:
         if p is None:
             return {}
         out = {k: v for k, v in p.items() if k not in ('closes', 'id', 'mergeCommit')}
-        out['comments'] = {'nodes': [{k: v for k, v in c.items() if k != 'head'} for c in p['comments']['nodes']]}
+        out['comments'] = {'nodes': [{k: v for k, v in c.items() if k not in ('head', 'bot')}
+                                     for c in p['comments']['nodes']]}
         out['closingIssuesReferences'] = {'nodes': [
             {'number': i, 'repository': {'nameWithOwner': repo},
              'comments': {'nodes': list((self.issues.get((repo, i)) or {}).get('comments') or [])}}
@@ -329,6 +330,11 @@ class FakeGitHub:
             return {'organization': {'projectV2': {'prs': empty, 'issues': empty}}}
         if num and 'p: pullRequest' in q:
             return {'repository': {'p': self._pr_full(repo, int(num.group(1)))}}
+        if 'pullRequest(number:$n)' in q and 'comments(last:40)' in q:  # webhook.SENDBACK_Q (author_read)
+            p = self.prs.get((repo, v['n'])) or {}
+            return {'repository': {'pullRequest': {'commits': p.get('commits'), 'comments': {'nodes': [
+                {'author': dict(c['author'], __typename='Bot' if c.get('bot') else 'User'),
+                 'body': c['body'], 'createdAt': c['createdAt']} for c in (p.get('comments') or {}).get('nodes') or []]}}}}
         if 'pullRequest(number:$n)' in q and 'closingIssuesReferences' in q:  # ANSWERS_Q
             return {'repository': {'pullRequest': self._pr_full(repo, v['n'])}}
         if num and 'closingIssuesReferences' in q:

@@ -1368,10 +1368,12 @@ class Executor:
     def comments_since_head(self, n, before=None, anyone=False):
         """Michal's comments on PR n after its head commit (anyone: every author but the swarm's
         own text and Codex). before: an ISO time (the card move); tangentswarm #210: only the
-        comments posted before the move reach the worker. anyone reads the comments with
+        comments posted before the move reach the worker. Both read the comments with
         their author's type (author_read): an app's GraphQL login has no "[bot]" suffix
-        (Codex on PR #233), and the platform read (hr-gate fetch) does not give the type."""
-        full = self.author_read(n) if anyone else self.pr_full(n)
+        (Codex on PR #233), and the platform read (hr-gate fetch) does not give the type.
+        Michal's comments need it too: a minbot relay of his words counts only with the
+        author type Bot (tangentswarm #249; Codex on PR #303)."""
+        full = self.author_read(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         return [c for c in (full.get('comments') or {}).get('nodes') or []
                 if (michal_said(c) if not anyone else bare_login(c.get('author')) not in NOT_REVIEWERS)
