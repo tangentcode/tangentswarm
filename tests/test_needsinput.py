@@ -169,7 +169,8 @@ def test_the_worker_tool_queues_a_needs_input_report_for_its_own_pr_only(wt, mon
     assert out == {'posted': False, 'why': '#8 is not your PR; yours is #7'} and sent == []
     out = W.do_needs_input(wt, 7, 'Blue or red?', accept=accept, window_of=lambda n: 'mn-7-feat')
     assert out['posted'] and out['queued'] == 'r1'
-    assert sent == [(('needs-input', 7, 'mn-7-feat'), {'question': 'Blue or red?', 'agent': 'needs_input tool'})]
+    assert sent == [(('needs-input', 7, 'mn-7-feat'), {'question': 'Blue or red?', 'agent': 'needs_input tool',
+                                                       'worktree': str(wt)})]  # tangentswarm #453
 
 
 def test_the_queued_report_is_the_spool_op_agent_report_runs(monkeypatch):

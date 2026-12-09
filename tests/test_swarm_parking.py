@@ -154,9 +154,10 @@ class FakeHost:
         """gh only, answered from self.prs. Anything else is a test bug."""
         ok = lambda out='': SimpleNamespace(returncode=0, stdout=out, stderr='')  # noqa: E731
         self.gh_calls.append(argv)
-        if argv[:3] == ('gh', 'pr', 'view'):
-            b = self.prs.get((argv[argv.index('--repo') + 1], argv[3]))
-            return ok(b + '\n') if b else SimpleNamespace(returncode=1, stdout='', stderr='no PR')
+        if argv[:2] == ('gh', 'api'):  # tangentswarm #453: the PR branch is read through REST
+            _, owner, repo, _, n = argv[2].split('/')
+            b = self.prs.get((f'{owner}/{repo}', n))
+            return ok(b + '\n') if b else SimpleNamespace(returncode=1, stdout='', stderr='gh: Not Found (HTTP 404)')
         if argv[:3] == ('gh', 'pr', 'list'):
             repo, head = argv[argv.index('--repo') + 1], argv[argv.index('--head') + 1]
             rows = [{'number': int(n), 'state': 'OPEN'} for (r, n), b in self.prs.items() if r == repo and b == head]

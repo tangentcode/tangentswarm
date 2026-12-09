@@ -722,30 +722,89 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
     return done
 
 
-def resolve(sp, host, n):
-    """(window, worktree, branch, registry entry or None) of PR n: swarm_parking.resolve, with
-    the worktree found by its folder name when swarm_parking matches only the checked-out
-    branch (tangentswarm #168: a worker on a speculative copy <branch>-v38 has no worktree "on
-    branch <branch>", so its PR was refused "no surviving worktree has branch"). The folder
-    ~/ver/platform.<branch slug> never changes. No suffix stripping. The branch is the PR's
-    own branch. ~/bin/swarm_parking.py itself still has the exact compare (it is not in
-    this repo)."""
+def resolve(sp, host, n, wt=None, path=None):
+    """(window, worktree, branch, registry entry or None) of platform PR n.
+
+    1. swarm_parking.resolve: the parking registry, then the worktree on the PR's head branch
+       (its branch read from GitHub through REST, resume_resolve.pr_branch).
+    2. tangentswarm #453 (platform #789): when that fails (no registry row, no worktree on the
+       head branch, or GitHub could not be read), the worktree is found without it:
+       a. the slots.json parked record of n with a Claude session (agent_report.close keeps
+          it there, not in the registry), when its worktree is still there;
+       b. wt, the worktree the caller already knows (the needs_input tool gives its own;
+          the report check then matches it to the PR's board card);
+       c. tangentswarm #168: the folder ~/ver/platform.<slug of the PR branch> (a worker on a
+          speculative copy <branch>-v38 is not "on" the PR branch). The branch is read again
+          through REST here.
+       The window is the live window of that worktree's repo (resume_resolve.same_repo_panes:
+       methodology #789 is not platform #789), else its canonical name. Nothing is
+       written to the registry: it lists parked workers, and the close (parking) records
+       the worker there when it parks it.
+    When all fail, the refusal names each lookup that was tried and why it failed. A first
+    error that was not a refusal (a rate limit) is raised as it is, so a relay stays queued."""
+    from . import resume_resolve
     try:
         return sp.resolve(host, str(n))
-    except sp.Refused as e:
-        if 'no surviving worktree has branch' not in str(e):
-            raise
-        branch = host.pr_branch(str(n))
-        if not branch:
-            raise
-        from .stophook import branch_slug
-        name = 'platform.' + branch_slug(branch)
-        wt = next((p for p in host.worktrees().values() if Path(p).name == name), None)
-        if not wt:
-            raise
-        live = sp.pick_live_window(host.panes(), pr=str(n), branch=branch, wt=wt)
-        window = live['window'] if live else sp.canonical_window_name(wt, branch, str(n), host)
-        return window, str(wt), branch, None
+    except Exception as e:
+        first = e
+    tried = [f"registry and PR branch: {str(first)[:300]}"]
+    for how, find in (('parked record', lambda: _parked_worktree(n, path)),
+                      ('worktree of the report', lambda: _hint_worktree(wt)),
+                      ('folder of the PR branch', lambda: _folder_worktree(host, n))):
+        try:
+            got = find()
+        except Exception as e:
+            tried.append(f"{how}: {type(e).__name__}: {str(e)[:160]}")
+            continue
+        if isinstance(got, str):
+            tried.append(f"{how}: {got}")
+            continue
+        found, branch = got
+        try:  # Codex on #458: only this repo's panes (a bare PR number is not unique across repos)
+            panes = resume_resolve.same_repo_panes(host.panes(), found, WORKTREE_PARENT)
+            live = sp.pick_live_window(panes, pr=str(n), branch=branch, wt=found)
+        except Exception:
+            live = None
+        window = live['window'] if live else sp.canonical_window_name(found, branch, str(n), host)
+        return window, str(found), branch, None
+    if not isinstance(first, sp.Refused):
+        raise first
+    raise sp.Refused('; '.join(tried))
+
+
+def _is_worker_tree(p):
+    return bool(p) and is_platform_worktree(p) and Path(p).is_dir()
+
+
+def _parked_worktree(n, path=None):
+    """(worktree, branch) of PR n's slots.json parked record with a Claude session, or why not."""
+    rec = load(path)['parked'].get(str(n)) or {}
+    if not rec.get('session'):
+        return 'none with a Claude session'
+    wt, branch = rec.get('worktree') or '', rec.get('branch') or ''
+    if not _is_worker_tree(wt) or not branch:
+        return f"its worktree {wt or '-'} is not a platform worker worktree that is still there"
+    return wt, branch
+
+
+def _hint_worktree(wt):
+    """(worktree, branch) of the worktree the caller gave, or why not."""
+    if not wt:
+        return 'none given'
+    if not _is_worker_tree(wt):
+        return f"{wt} is not a platform worker worktree that is still there"
+    branch = _branch_of(wt)
+    return (wt, branch) if branch else f"{wt} has no branch checked out"
+
+
+def _folder_worktree(host, n):
+    """(worktree, PR branch) of the folder ~/ver/platform.<slug of PR n's branch>, or why not."""
+    from .stophook import branch_slug
+    branch = host.pr_branch(str(n))
+    if not branch:
+        return 'GitHub has no PR'
+    wt = WORKTREE_PARENT / ('platform.' + branch_slug(branch))
+    return (str(wt), branch) if wt.is_dir() else f"no folder {wt}"
 
 
 def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
