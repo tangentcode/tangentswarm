@@ -2225,3 +2225,59 @@ def test_issue_answers_counts_the_owner_bot_answer_after_the_question():
     ex._g['gql'] = lambda q, **v: {'repository': {'pullRequest': {'closingIssuesReferences': {
         'nodes': [{'comments': {'nodes': cs}}]}}}}
     assert [c['body'] for c in ex.issue_answers(541)] == [MINBOT_ANSWER]
+
+
+# -- tangentswarm #450 (Codex on PR #455): an answer older than the newest question -----------
+
+def _asked_at(ex, asked):
+    """The fresh question read (advance.ANSWERED_Q) gives one question on issue 327 at asked."""
+    from tangentswarm.stophook import QUESTION_MARK
+    inner = ex._g['gql']
+    pr = {'body': '', 'comments': {'nodes': []}, 'closingIssuesReferences': {'nodes': [
+        {'number': ISSUE, 'comments': {'nodes': [{'body': f'{QUESTION_MARK} A or B?', 'createdAt': asked}]}}]}}
+    ex._g['gql'] = lambda q, **v: ({'repository': {'pullRequest': pr}} if 'pullRequest(number:$n){body' in q
+                                   else inner(q, **v))
+
+
+def _dated(body, user, is_pr, created):
+    p = comment('tangentcode/platform', body, user=user, n=541 if is_pr else ISSUE, is_pr=is_pr)
+    p['comment']['created_at'] = created
+    return W.classify('issue_comment', p)
+
+
+@pytest.mark.parametrize('user, body', [
+    (MINBOT, MINBOT_ANSWER),                                     # the owner bot's answer
+    (MICHAL, 'Option B.'),                                       # Michal's own comment (same class)
+    (MINBOT, 'Michal (2026-12-08 7:00 PM ET): option B'),        # minbot's relay of his words
+])
+@pytest.mark.parametrize('is_pr', [True, False])
+def test_a_late_answer_to_an_older_question_does_not_clear_the_newer_one(user, body, is_pr):
+    """Out of order (class 5): the answer was made at 19:00, the worker asked again at 20:00
+    and the card is back in Needs Input; the delivery comes now. No relay, no move."""
+    ex = _issue_fake()
+    _asked_at(ex, '2026-12-08T20:00:00Z')
+    _run(ex, _dated(body, user, is_pr, '2026-12-08T19:00:00Z'))
+    assert ex.errors == [] and ex.relays == [] and ex.calls == []
+    assert any('older than the newest question' in d for d in ex.done)
+
+
+@pytest.mark.parametrize('user, body', [(MINBOT, MINBOT_ANSWER), (MICHAL, 'Option B.')])
+def test_an_answer_after_the_newest_question_is_relayed(user, body):
+    ex = _issue_fake()
+    _asked_at(ex, '2026-12-08T20:00:00Z')
+    _run(ex, _dated(body, user, True, '2026-12-08T20:30:00Z'))
+    assert ex.errors == [] and len(ex.relays) == 1
+    assert ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_a_failed_question_read_relays_and_moves_nothing():
+    """Class 3: the read fails, the action fails; a replay decides again."""
+    ex = _issue_fake()
+    inner = ex._g['gql']
+    def gql(q, **v):
+        if 'pullRequest(number:$n){body' in q:
+            raise RuntimeError('GraphQL timeout')
+        return inner(q, **v)
+    ex._g['gql'] = gql
+    _run(ex, _dated(MINBOT_ANSWER, MINBOT, True, '2026-12-08T20:30:00Z'))
+    assert ex.relays == [] and ex.calls == [] and ex.errors

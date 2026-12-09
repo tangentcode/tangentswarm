@@ -293,10 +293,8 @@ def question_answered(pr, repo=None):
     repo = repo or REPO
     if OPEN_QUESTION_RE.search(pr.get('body') or ''):
         return False, 'the PR body has an open question for Michal'
-    cs = list((pr.get('comments') or {}).get('nodes') or [])
-    for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or []:
-        cs += (i.get('comments') or {}).get('nodes') or []
-    asked = max((c.get('createdAt') or '' for c in cs if QUESTION_MARK in (c.get('body') or '')), default='')
+    cs = _pr_and_issue_comments(pr)
+    asked = latest_question(pr)
     if not asked:
         return False, 'no Needs Input question found on the PR or its issue'
     for c in sorted(cs, key=lambda c: c.get('createdAt') or ''):
@@ -306,12 +304,31 @@ def question_answered(pr, repo=None):
     return False, f"no answer after the question of {asked}"
 
 
+def _pr_and_issue_comments(pr):
+    cs = list((pr.get('comments') or {}).get('nodes') or [])
+    for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or []:
+        cs += (i.get('comments') or {}).get('nodes') or []
+    return cs
+
+
+def latest_question(pr):
+    """tangentswarm #450: the time (ISO) of the newest Needs Input question (QUESTION_MARK) on
+    PR pr (an ANSWERED_Q read) or on an issue it closes, or '' when there is none."""
+    from .stophook import QUESTION_MARK
+    return max((c.get('createdAt') or '' for c in _pr_and_issue_comments(pr)
+                if QUESTION_MARK in (c.get('body') or '')), default='')
+
+
+def read_question_pr(gql, n, repo=None):
+    """The ANSWERED_Q read of PR n of repo (fresh)."""
+    owner, name = (repo or REPO).split('/')
+    d = gql(ANSWERED_Q, owner=owner, name=name, n=int(n))
+    return ((d or {}).get('repository') or {}).get('pullRequest') or {}
+
+
 def read_answered(gql, n, repo=None):
     """question_answered of PR n of repo, from one fresh ANSWERED_Q read."""
-    repo = repo or REPO
-    owner, name = repo.split('/')
-    d = gql(ANSWERED_Q, owner=owner, name=name, n=int(n))
-    return question_answered(((d or {}).get('repository') or {}).get('pullRequest') or {}, repo)
+    return question_answered(read_question_pr(gql, n, repo), repo or REPO)
 
 
 def minbot_order(prs, active=None):

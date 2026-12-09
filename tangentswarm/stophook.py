@@ -611,7 +611,8 @@ def release_answered(g, n, item, sh, dry, out):
     a card that left Needs Input since is not moved (its new column decides). The worker
     reports done, so it has the answer: the answer is claimed first (webhook.claim_answer), and
     the webhook does not relay it to the worker again for this move. A failed read or move
-    leaves the card held, and the next Stop tries again (nothing is marked seen)."""
+    leaves the card held, and the next Stop tries again (nothing is marked seen); a failed
+    move gives back the claim it took, so a later answer relay still revives the worker."""
     from . import advance, webhook
     try:
         ok, why = advance.read_answered(g['gql'], n, REPO)
@@ -629,8 +630,13 @@ def release_answered(g, n, item, sh, dry, out):
         if now != board.NEEDS_INPUT:
             say(f"#{n}: the question is {why}, but the card is in {now} now: not moved", out)
             return now
-        webhook.claim_answer(REPO, n)
-        move_card(g, item, board.IN_PROGRESS, sh, n=n, expect=(board.NEEDS_INPUT,))
+        claimed = webhook.claim_answer(REPO, n)
+        try:
+            move_card(g, item, board.IN_PROGRESS, sh, n=n, expect=(board.NEEDS_INPUT,))
+        except BaseException:
+            if claimed:  # Codex on PR #455: only this call's claim; a relay's own claim stays
+                webhook.release_claim(REPO, n)
+            raise
     except Exception as e:
         say(f"#{n}: the question is {why}, but the card did not move to {board.IN_PROGRESS} "
             f"({type(e).__name__}: {str(e)[:120]}): held; the next Stop tries again", out)

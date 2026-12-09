@@ -451,12 +451,14 @@ def _classify(event, p):
             skip = no_relay_skip(repo, {'login': MICHAL}, body, n)
             if skip:
                 return skip
-            args = dict(author=MICHAL, body=body[:2000], url=c.get('html_url'), via=login(c.get('user')))
+            args = dict(author=MICHAL, body=body[:2000], url=c.get('html_url'), via=login(c.get('user')),
+                        created=c.get('created_at'))
             return [Action('relay' if is_pr else 'issue_comment', n,
                            f"minbot relays Michal's words on {'PR' if is_pr else 'issue'} #{n}", args)]
         if owner_bot_said(c, repo):  # tangentswarm #450: the board owner bot's own answer
             who = bare_login(c.get('user'))
-            args = dict(author=who, body=body[:2000], url=c.get('html_url'), owner_bot=True)
+            args = dict(author=who, body=body[:2000], url=c.get('html_url'), owner_bot=True,
+                        created=c.get('created_at'))
             return [Action('relay' if is_pr else 'issue_comment', n,
                            f"owner bot {who} comments on {'PR' if is_pr else 'issue'} #{n}", args)]
         if is_bot_self(c.get('user')) or ours(body):
@@ -468,9 +470,11 @@ def _classify(event, p):
             return skip
         if is_pr:
             return [Action('relay', n, f"comment by {login(c.get('user'))} on PR #{n}",
-                           dict(author=login(c.get('user')), body=body[:2000], url=c.get('html_url')))]
+                           dict(author=login(c.get('user')), body=body[:2000], url=c.get('html_url'),
+                                created=c.get('created_at')))]
         return [Action('issue_comment', n, f"comment by {login(c.get('user'))} on issue #{n}",
-                       dict(author=login(c.get('user')), body=body[:2000], url=c.get('html_url')))]
+                       dict(author=login(c.get('user')), body=body[:2000], url=c.get('html_url'),
+                            created=c.get('created_at')))]
 
     if event == 'pull_request_review':
         r, pr = p.get('review') or {}, p.get('pull_request') or {}
@@ -765,6 +769,15 @@ def claim_answer(repo, n, now=time.time):
         got[answer_key(repo, n)] = t
         _save_seen(st)
     return True
+
+
+def release_claim(repo, n):
+    """Give back the answer claim of repo#n (claim_answer), so the next answer relay revives
+    the worker (tangentswarm #450, Codex on PR #455: the Stop hook's move failed)."""
+    with _lock:
+        st = _seen()
+        if (st.get('answered') or {}).pop(answer_key(repo, n), None) is not None:
+            _save_seen(st)
 
 
 # -- the executor ------------------------------------------------------------------------
@@ -1784,8 +1797,15 @@ class Executor:
     def answer_by_comment(self, a, item):
         """tangentswarm #176 (Michal 2026-12-01 2:36 PM ET): his comment on a PR whose card is in
         Needs Input is his answer: the worker gets that comment, and the card goes to In Progress
-        (a draft). The card move this makes does not revive the worker a second time."""
+        (a draft). The card move this makes does not revive the worker a second time.
+        tangentswarm #450 (Codex on PR #455): a comment that is not newer than the newest
+        question (a late or replayed delivery of an answer to an older question) answers
+        nothing: no relay, no move. The question is read fresh; a failed read raises, so
+        nothing is relayed or moved, and a replay decides again."""
         n = a.pr
+        stale = self.older_than_question(n, a.args.get('created'))
+        if stale:
+            return self.note(stale)
         said = ' '.join((a.args.get('body') or '').split())[:600]
         who = f"the owner bot {a.args.get('author')}" if a.args.get('owner_bot') else 'Michal'  # tangentswarm #450
         ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: {who} answered ({a.args.get('url')}): "
@@ -1805,6 +1825,19 @@ class Executor:
             self.move(n, item, board.IN_PROGRESS)
         self.note(f"#{n}: the owner bot's comment relayed as its answer ({note})" if a.args.get('owner_bot')
                   else f"#{n}: Michal's comment relayed as his answer ({note})")
+
+    def older_than_question(self, n, created):
+        """tangentswarm #450: why a comment made at created (ISO) does not answer PR n's newest
+        Needs Input question (advance.latest_question), or None. No time (an older queued
+        action): None, as before."""
+        if not created:
+            return None
+        from . import advance
+        asked = advance.latest_question(advance.read_question_pr(self.g['gql'], n, self.repo))
+        if asked and created <= asked:
+            return (f"#{n}: the comment of {created} is older than the newest question ({asked}): "
+                    "not an answer to it; not relayed, not moved")
+        return None
 
     def deliver_answer(self, n, text, body=None):
         """(ok, note) of the one answer relay of PR n's question (tangentswarm #176): ok None when

@@ -876,3 +876,18 @@ def test_a_dry_run_moves_nothing_and_claims_nothing(wt):
     line = stophook.run(wt, g=g, sh=calls.append, dry=True, merges=lambda cwd, head: True, sleep=lambda s: None)
     assert g.moves == [] and calls == [] and '(held)' not in (line or '')
     assert webhook.claim_answer(stophook.REPO, 7)  # not claimed by the dry run
+
+
+@pytest.mark.parametrize('held_before', [False, True])
+def test_a_failed_move_gives_back_only_its_own_claim(wt, held_before):
+    """Codex on PR #455 (class 3): the move failed, so the worker is parked held. The claim this
+    Stop took is given back, so a later answer relay revives the worker. A claim that a relay
+    took before (the worker got the answer that way) is not removed."""
+    from tangentswarm import webhook
+    if held_before:
+        assert webhook.claim_answer(stophook.REPO, 7)
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls, outcome = needs_input_g(head, _asked('Answer: A.'), fail_move=True), [], {}
+    stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None, outcome=outcome)
+    assert outcome == {'state': 'held'}
+    assert webhook.claim_answer(stophook.REPO, 7) is (not held_before)
