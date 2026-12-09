@@ -207,6 +207,8 @@ def brief_text(c, rule, why, original=None):
     issue = ', '.join(f"#{i}" for i, _ in c['issues']) or 'none linked'
     first = (f"Read the original brief first: {original}. Its rules still hold."
              if original else "No launch brief was found: the PR body and the issue it closes are the spec.")
+    if not c['issues']:  # tangentswarm #474: the swarm cannot merge it until it closes an issue
+        first += "\n\nThis PR closes no issue in its repo. " + closing_rule()
     return f"""# {c['repo']} PR #{c['n']}: pick up idle work (tangentswarm #250)
 
 The idle sweep started you. PR #{c['n']} ({c['url']}) on branch {c['branch']} is {why}.
@@ -227,6 +229,11 @@ Do not ask questions in the pane. Ask only through the swarm MCP needs_input too
 """
 
 
+def closing_rule():
+    from .p6launch import CLOSING_RULE
+    return CLOSING_RULE
+
+
 def write_brief(c, rule, why):
     from . import brief
     path = Path(brief.BRIEF_DIR) / f"sweep-{_name(c['repo'])}-{int(c['n'])}.md"
@@ -235,8 +242,9 @@ def write_brief(c, rule, why):
     return path
 
 
-def start(c, path, start_later=None, p6queue=None):
-    """Queue the worker start of card c with brief path. Returns (ok, note)."""
+def start(c, path, start_later=None, p6queue=None, p6queue_pr=None):
+    """Queue the worker start of card c with brief path. Returns (ok, note). A Project 6 PR
+    that closes no issue in its repo gets a launch keyed by the PR (tangentswarm #474)."""
     from . import p6launch
     if c['repo'] == PLATFORM:
         from . import slots
@@ -245,7 +253,8 @@ def start(c, path, start_later=None, p6queue=None):
         return True, f"unstarted record with brief {path}: the cascade's start retry starts it"
     if board.is_flow_repo(c['repo']):  # tangentswarm #220: a board that runs the swarm flow
         if not c['issues']:
-            return False, 'it closes no issue in its repo, so p6launch cannot start it: start it by hand'
+            (p6queue_pr or p6launch.queue_pr)(c['repo'], c['n'], f"PR #{c['n']}", str(path))
+            return True, f"it closes no issue in its repo: p6launch of PR #{c['n']} queued with brief {path}"
         n, title = c['issues'][0]
         (p6queue or p6launch.queue)(c['repo'], n, title, brief=str(path))
         return True, f"p6launch of issue #{n} queued with brief {path}"
@@ -289,7 +298,8 @@ def waiting_test(st=None, p6flying=None):
     def waiting(c):
         if c['repo'] == PLATFORM:
             return int(c['n']) in plat
-        return any((c['repo'], int(i)) in p6flying for i, _ in c['issues'])
+        # tangentswarm #474: a launch keyed by the PR (it closes no issue) waits as (repo, PR)
+        return (c['repo'], int(c['n'])) in p6flying or any((c['repo'], int(i)) in p6flying for i, _ in c['issues'])
     return waiting
 
 
