@@ -268,6 +268,37 @@ class ParkRefusals(Base):
     def test_missing_upstream(self):
         self.refused(Worker('a', upstream=False), 'no upstream')
 
+    def test_local_merge_of_main_counts_only_branch_commits(self):
+        """tangentswarm #451: the count comes from real git. A local merge of 7 main commits
+        is 1 unpushed commit (the merge), not 8."""
+        repo = Path(tempfile.mkdtemp(prefix='park451-'))
+        self.addCleanup(shutil.rmtree, repo, True)
+        g = lambda *a: subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t', *a],  # noqa: E731
+                                      check=True, capture_output=True, text=True)
+        g('init', '-q', '-b', 'main')
+        g('commit', '-q', '--allow-empty', '-m', 'base')
+        g('checkout', '-q', '-b', 'feat')
+        g('commit', '-q', '--allow-empty', '-m', 'own')
+        g('update-ref', 'refs/remotes/origin/feat', 'HEAD')
+        g('config', 'branch.feat.remote', 'origin')
+        g('config', 'branch.feat.merge', 'refs/heads/feat')
+        g('remote', 'add', 'origin', str(repo))
+        g('checkout', '-q', 'main')
+        for i in range(7):
+            g('commit', '-q', '--allow-empty', '-m', f'main {i}')
+        g('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        g('checkout', '-q', 'feat')
+        g('merge', '-q', '--no-edit', '--no-ff', 'origin/main')
+        host = FakeHost([Worker('a')])
+        fake_git = host.git
+
+        def git(wt, *args):
+            if args[:2] == ('rev-list', '--count'):
+                return subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True)
+            return fake_git(wt, *args)
+        host.git = git
+        self.refused(Worker('a'), '1 commit(s) ahead', host=host)
+
     def test_detached_head(self):
         self.refused(Worker('a', branch=''), 'detached HEAD')
 

@@ -66,7 +66,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import board, brief, codexcarry, codexsummary, flow, gatelock
+from . import board, brief, codexcarry, codexsummary, flow, gatelock, gitahead
 
 ET = ZoneInfo('America/New_York')
 HOME = Path.home()
@@ -508,14 +508,15 @@ def git(path, *args):
 
 
 def worktree_facts(path):
-    """Branch, HEAD, dirty and ahead-of-upstream for a platform worktree; None otherwise."""
+    """Branch, HEAD, dirty and unpushed count for a platform worktree; None otherwise.
+    ahead counts commits on neither the upstream nor origin/main (#451); None means no upstream."""
     if not path or path.endswith(' (deleted)') or not os.path.isdir(path):
         return None
     common = git(path, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     if not common or Path(common).resolve() != (PLATFORM_GIT / '.git').resolve():
         return None
     status = git(path, 'status', '--porcelain')
-    ahead = git(path, 'rev-list', '--count', '@{u}..HEAD')
+    ahead = git(path, *gitahead.unpushed_args())
     return dict(top=git(path, 'rev-parse', '--show-toplevel'),
                 branch=git(path, 'symbolic-ref', '--short', '-q', 'HEAD'),
                 head=git(path, 'rev-parse', 'HEAD'),
