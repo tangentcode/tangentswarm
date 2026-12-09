@@ -689,3 +689,51 @@ def test_the_stop_hook_handoff_rides_out_a_graphql_burst_limit(wt):
     assert calls.count(ready) == 2 and calls.count(ask) == 2 and g.moves == [('ITEM7', 'Auto Review')]
     assert len(slept) == 3 and 'moved the card to Auto Review' in line
     assert tick.State(tick.STATE_DIR / 'state.json').done(f'codex-request:7@{head}')
+
+
+REPORT_826 = ('Merged main into the branch. New head eb1ccfdc; the conflicts are resolved.\n\n'
+              '42/42 Node and 45/45 Vitest pass.\n\n**Possible follow-up**\n'
+              'Making the two share one kernel needs a decision, so I did not change it in this merge.')
+
+
+def asked_gate(head, col=board.IN_PROGRESS):
+    g = G(head, col=col)
+    g['OPT'] = {'In Progress': 'x', 'Auto Review': 'y'}
+    g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
+    return g
+
+
+def test_a_status_report_with_a_follow_up_is_handed_off_not_parked(wt, tmp_path, monkeypatch):
+    """tangentswarm #449, platform #826: the Stop hook took a merge report whose only open point
+    was a "Possible follow-up" that "needs a decision" as a question, moved the card to Needs
+    Input and posted it. Now the head is handed off, nothing is posted as a question, and the
+    owner bot gets one exception for the text."""
+    from tangentswarm import agent_report
+    told = []
+    monkeypatch.setattr(agent_report, 'owner_alert', lambda text, key, pr=None: told.append((text, key, pr)) or True)
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls = asked_gate(head), []
+    t = transcript(tmp_path, REPORT_826)
+    line = stophook.run(wt, g=g, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None, transcript=str(t))
+    assert 'moved the card to Auto Review' in line and g.moves == [('ITEM7', 'Auto Review')]
+    assert not any(stophook.QUESTION_MARK in str(c) or board.OPTION[board.NEEDS_INPUT] in c for c in calls)
+    assert len(told) == 1 and told[0][2] == 7 and 'Possible follow-up' in told[0][0]
+    assert told[0][1].startswith(f'no-question:{stophook.REPO}#7:')
+
+
+def test_a_report_after_the_handoff_does_not_pull_the_card_back_from_auto_review(wt, tmp_path, monkeypatch):
+    """tangentswarm #449: #826 was handed off at 17:01:48 and its next Stop at 17:02:06 moved
+    the card from Auto Review to Needs Input. After a handoff of this head, only a text that
+    ends in "?" pulls the card back."""
+    from tangentswarm import agent_report
+    monkeypatch.setattr(agent_report, 'owner_alert', lambda *a, **k: True)
+    head = run(wt, 'rev-parse', 'HEAD')
+    line, calls = handoff(wt, G(head))
+    assert 'moved the card to Auto Review' in line
+    t = transcript(tmp_path, 'Handed off. Step 2 is partial scope and waits for your decision.')
+    g, calls = asked_gate(head, col=board.AUTO_REVIEW), []
+    stophook.run(wt, g=g, sh=calls.append, transcript=str(t))
+    assert calls == [] and g.moves == []
+    t = transcript(tmp_path, 'Handed off. Step 2: port 80 or 8080?')
+    line = stophook.run(wt, g=g, sh=calls.append, transcript=str(t))
+    assert 'Moved the card to Needs Input' in line and calls[0][-1] == board.OPTION[board.NEEDS_INPUT]

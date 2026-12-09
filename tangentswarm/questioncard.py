@@ -16,6 +16,10 @@ questions on it ... it should not be a needs input without a lot of clarificatio
   asks_nothing()  a status report or handoff note with no question in it (tangentswarm #442:
                   refused by agent_report.check and the needs_input tool; the owner bot gets
                   an exception instead of a silent park in Needs Input).
+  open_part()     the text without its follow-up parts: a "Possible follow-up" or "Out of
+                  scope" section, and a sentence that says the worker did not block on it
+                  (tangentswarm #449, platform #826). asks_nothing() and the Stop hook read
+                  only this part for ask words.
 """
 import re
 
@@ -47,12 +51,74 @@ NO_QUESTION = ('needs_input is for a question only Michal can answer, and this t
                '(done) instead. When you do need a decision, ask it: the choice, the options and your pick.')
 
 
+# tangentswarm #449: a follow-up that is not part of this PR is not a question for Michal.
+# A heading or a label of such a part: "**Possible follow-up**", "## Out of scope", "Follow-up:".
+FOLLOW_UP = (r"(?:possible\s+|optional\s+|suggested\s+|later\s+)?follow[- ]?ups?(?:\s+\w+){0,2}|"
+             r"out\s+of\s+scope|not\s+in\s+(?:this\s+pr|scope)|non-blocking|future\s+work")
+HEADING_RE = re.compile(r"^\s*(?:#{1,6}\s+(?P<h>.+?)\s*#*|(?:\*\*|__)(?P<b>[^*_]+?):?(?:\*\*|__):?|"
+                        r"(?P<l>[A-Za-z][\w ()/-]{0,40}):)\s*$")
+LABEL_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*|__)?(?:" + FOLLOW_UP + r")(?:\*\*|__)?\s*:?(?:\*\*|__)?\s*:?\s+\S",
+                      re.I)
+FOLLOW_UP_RE = re.compile(r"^(?:" + FOLLOW_UP + r")$", re.I)
+# A sentence that says the worker did not block on its point: "..., so I did not change it in
+# this merge.", "not part of this PR", "a separate decision".
+NOT_BLOCKING_RE = re.compile(
+    r"\b(?:did\s+not|didn.t|do\s+not|don.t|will\s+not|won.t)\s+(?:block|wait)\b|"
+    # a deferred change is not blocking only when it is limited to this merge or PR (Codex on
+    # #456: "I did not change the API because it needs your decision." still waits)
+    r"\b(?:did\s+not|didn.t|will\s+not|won.t)\s+(?:change|touch)\b[^.!?;]*?\bin\s+this\s+"
+    r"(?:merge|pr|pull\s+request|change|branch|round)\b|"
+    r"\bnot\s+block(?:ing|ed)?\b|\bnon-blocking\b|\bnot\s+(?:part\s+of|needed\s+(?:for|in))\s+this\b|"
+    r"\bout\s+of\s+(?:the\s+|this\s+(?:pr.s\s+)?)?scope\b|"
+    r"\b(?:as|for|in)\s+a\s+(?:possible\s+|separate\s+|later\s+)?follow[- ]?up\b|"
+    r"\bseparate\s+(?:decision|ticket|issue|pr)\b", re.I)
+# ... unless it waits for the answer all the same: "I did not change it until you decide".
+STILL_WAITS_RE = re.compile(r"\b(?:until|unless|before|once)\b", re.I)
+# An ask put to Michal himself is kept wherever it stands, in a follow-up part too (Codex on
+# #456): "your decision", "you decide", "please confirm", "Michal".
+ADDRESSED_RE = re.compile(
+    r"\byour\s+(?:decision|answer|call|choice|approval|go-ahead|ok|pick)\b|"
+    r"\byou\s+(?:decide|choose|pick|confirm|approve)\b|\bmichal\b|"
+    r"\bplease\s+(?:decide|confirm|choose|pick|approve|advise|answer)\b", re.I)
+
+
+def open_part(q):
+    """q without its follow-up parts (tangentswarm #449): a section under a follow-up or
+    out-of-scope heading (to the next heading), a paragraph that starts with such a label, and
+    a sentence that says the worker did not block on it. A sentence that asks Michal himself
+    (ADDRESSED_RE) stays, and so does one that still waits (STILL_WAITS_RE). Platform #826: "**Possible
+    follow-up**: Making the two share one kernel needs a decision, so I did not change it in
+    this merge." is a merge report, not a question."""
+    kept, dropped, section, label = [], [], False, False
+    for line in (q or '').splitlines():
+        if not line.strip():
+            label = False
+            kept.append(line)
+            continue
+        m = HEADING_RE.match(line)
+        if m:
+            section, label = bool(FOLLOW_UP_RE.match((m.group('h') or m.group('b') or m.group('l')).strip(' *_:'))), False
+            if not section:
+                kept.append(line)
+            continue
+        if LABEL_RE.match(line):
+            label = True
+        (dropped if section or label else kept).append(line)
+
+    def sentences(lines):
+        return SENTENCE_RE.split(' '.join(' '.join(lines).split()))
+    return ' '.join([s for s in sentences(kept) if ADDRESSED_RE.search(s) or STILL_WAITS_RE.search(s)
+                     or not NOT_BLOCKING_RE.search(s)]
+                    + [s for s in sentences(dropped) if ADDRESSED_RE.search(s)]).strip()
+
+
 def asks_nothing(q):
-    """True when q is text with no question in it: no "?" and no ask words (ASK_RE), such as
-    "Merged main as 12bc8fb6, staged it onto work as 348b0f19; 114 tests pass." (platform
-    #811, tangentswarm #442). Empty text is not this case (it has its own refusal)."""
+    """True when q is text with no question in it: no "?" and no ask words (ASK_RE) outside its
+    follow-up parts (open_part), such as "Merged main as 12bc8fb6, staged it onto work as
+    348b0f19; 114 tests pass." (platform #811, tangentswarm #442). Empty text is not this case
+    (it has its own refusal)."""
     text = ' '.join((q or '').split())
-    return bool(text) and '?' not in text and not ASK_RE.search(text)
+    return bool(text) and '?' not in text and not ASK_RE.search(open_part(q))
 
 
 def pointer_only(q):
