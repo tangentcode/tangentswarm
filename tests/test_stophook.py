@@ -737,3 +737,39 @@ def test_a_report_after_the_handoff_does_not_pull_the_card_back_from_auto_review
     t = transcript(tmp_path, 'Handed off. Step 2: port 80 or 8080?')
     line = stophook.run(wt, g=g, sh=calls.append, transcript=str(t))
     assert 'Moved the card to Needs Input' in line and calls[0][-1] == board.OPTION[board.NEEDS_INPUT]
+
+
+def test_a_finish_summary_whose_only_ask_is_a_follow_up_is_handed_off(wt, tmp_path, monkeypatch):
+    """tangentswarm #463, platform #706: the Stop hook took a finish summary as the question (its
+    "Not in this PR" list said a follow-up "needs a decision from Michal"), moved the card to
+    Needs Input and posted the whole summary, cut mid-word. Now the head is handed off, and the
+    owner bot gets one exception for the text, as for #449."""
+    from tangentswarm import agent_report
+    from test_questioncard import SUMMARY_706
+    told = []
+    monkeypatch.setattr(agent_report, 'owner_alert', lambda text, key, pr=None: told.append((text, key, pr)) or True)
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls = asked_gate(head), []
+    assert stophook.last_question(str(transcript(tmp_path, SUMMARY_706))) is None
+    line = stophook.run(wt, g=g, sh=calls.append, merges=lambda c, h: True, sleep=lambda s: None,
+                        transcript=str(transcript(tmp_path, SUMMARY_706)))
+    assert 'moved the card to Auto Review' in line and g.moves == [('ITEM7', 'Auto Review')]
+    assert not any(stophook.QUESTION_MARK in str(c) or board.OPTION[board.NEEDS_INPUT] in c for c in calls)
+    assert len(told) == 1 and told[0][2] == 7 and 'follow-up part' in told[0][0]
+
+
+def test_a_question_in_a_long_summary_posts_only_the_question_part(wt, tmp_path):
+    """tangentswarm #463: a real question inside a long summary posts the part that asks (with its
+    options), whole lines only."""
+    from test_questioncard import LONG_ASK, OPTIONS
+    (wt / 'b.txt').write_text('half done\n')
+    g = G(run(wt, 'rev-parse', 'HEAD'))
+    g['OPT'] = {'In Progress': 'x'}
+    g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
+    calls = []
+    line = stophook.run(wt, g=g, sh=calls.append, transcript=str(transcript(tmp_path, LONG_ASK)))
+    move, post = calls
+    assert move[-1] == board.OPTION[board.NEEDS_INPUT] and stophook.QUESTION_MARK in post[-1]
+    assert '\n'.join('> ' + l for l in OPTIONS.splitlines()) in post[-1]
+    assert 'Step 1 is done' not in post[-1] and 'tidy the docs' not in post[-1]
+    assert 'I pick B. Port 80 or 8080? Moved the card to Needs Input' in line

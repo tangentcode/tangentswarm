@@ -312,8 +312,24 @@ QUESTION_MARK = '<!-- swarm-needs-input -->'
 
 
 def last_question(transcript):
-    """The last assistant text of a Claude transcript (JSONL) when it ends in a question
-    (its last non-empty line ends with "?"), else None."""
+    """The question in the last assistant text of a Claude transcript (JSONL), else None: the
+    text, without its follow-up parts, asks when its last non-empty line ends with "?" or its
+    end holds waiting words (WAITING_RE). A long finish summary gives only the part that asks
+    (questioncard.question_part, tangentswarm #463)."""
+    from . import questioncard as qc
+    text = last_text(transcript)
+    return qc.question_part(text, WAITING_RE) if text else None
+
+
+def looks_like_asking(text):
+    """True when text, read whole, ends in "?" or holds waiting words at its end: the old test
+    for a question, before follow-up parts were dropped (tangentswarm #463). A text that passes
+    this but has no question part is a status report for the owner bot (#449)."""
+    return bool(text) and (ends_in_question(text) or bool(WAITING_RE.search(text[-600:])))
+
+
+def last_text(transcript):
+    """The last assistant text of a Claude transcript (JSONL), or None."""
     try:
         lines = Path(transcript).read_text(errors='replace').splitlines()[-400:]
     except (OSError, TypeError):
@@ -332,8 +348,7 @@ def last_question(transcript):
         text = '\n'.join(t for t in texts if t).strip()
         if not text:
             continue  # a tool call: look further back
-        last = [l for l in text.splitlines() if l.strip()][-1].strip().rstrip('*_` ')
-        return text if last.endswith('?') or WAITING_RE.search(text[-600:]) else None
+        return text
     return None
 
 
@@ -371,9 +386,13 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     #188: no transcript; cwd is None, so only GitHub's mergeable state says it conflicts)."""
     import hashlib
     from . import questioncard as qc
-    q = question or last_question(transcript)
-    if not q:
+    text = None if question else last_text(transcript)
+    # tangentswarm #463: the question part of the text, not the whole finish summary
+    q = question or (qc.question_part(text, WAITING_RE) if text else None)
+    if not q and not looks_like_asking(text):
         return None
+    follow_up_only = not q  # it asks only in a follow-up part: a status report, the owner bot is told (#449)
+    q = q or text
     key = f"q:{branch}:{hashlib.sha1(q.encode()).hexdigest()[:12]}"
     g = g if g is not None else hr_gate()
     if sh is None:  # Codex on #195: a caller with no runner (the cloud poll) posts for real, as run() does
@@ -385,7 +404,8 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
         return None
     n, item, col, _, issues = found
     if question is None:  # the worker's own last text (tangentswarm #449): a status report asks nothing
-        why = no_question(q, col, f"{branch}@{pushed_head(cwd)[1]}" if cwd else None)
+        why = ('its only ask is in a follow-up part (a status report)' if follow_up_only else
+               no_question(q, col, f"{branch}@{pushed_head(cwd)[1]}" if cwd else None))
         if why:
             return not_asked(n, col, q, why, dry, out)
     every = qc.targets(n, issues)
@@ -416,7 +436,7 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
         for noun, num, suffix in todo:
             sh(qc.comment_argv(noun, num, REPO, body))
             _mark_seen(key + suffix)
-    short = ' '.join(q.split())[-160:]
+    short = qc.tail_words(q, 160)  # #463: never cut mid-word
     return say(f"#{n} the {'Claude' if cwd else 'worker'} stopped with a question: ...{short} Moved the card to Needs Input and posted "
                f"the question on {where}; not marked ready." + (' (dry run)' if dry else ''), out)
 
