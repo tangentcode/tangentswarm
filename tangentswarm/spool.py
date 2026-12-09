@@ -14,6 +14,10 @@ worker MCP tools) gets a result file, which the worker side waits for.
   <id>.req.json   {op, cwd, transcript, at}: written by the worker side (atomic rename)
   <id>.run.json   claimed by the daemon (rename), being served
   <id>.res.json   the answer {ok, ...} or {ok: false, error: "<real error text>"}
+  <id>.wait.json  tangentswarm #452: a stophook request that failed on a GitHub rate limit, kept
+                  with {due}: dispatch puts it back as <id>.req.json at that time, so the
+                  handoff runs again after the limit clears (the head is not marked seen until
+                  a handoff of it is done). Given up HOLD_MAX s after the first request.
 
 ops: stophook (the Stop hook; no answer), handoff, status, request_review, needs_input (worker MCP),
 report (an agent's report_status from swarm-agent, tangentswarm #53; no answer), p6launch (a
@@ -80,6 +84,44 @@ def peek(rid, spool=None):
     return out
 
 
+RETRY_OPS = ('stophook',)  # no-answer ops that are safe to run again (once per head)
+HOLD_MAX = int(os.environ.get('SWARM_SPOOL_HOLD_MAX', '14400'))  # s after the first request
+
+
+def hold(run_path, req, error, now=time.time):
+    """tangentswarm #452: keep a rate-limited request: <id>.wait.json with the time it is due
+    (gqlmeter.retry_at). Returns a note, or None when it is too old to keep."""
+    from . import gqlmeter
+    t = now()
+    if t - float(req.get('at') or t) > HOLD_MAX:
+        return None
+    due = gqlmeter.retry_at(error, now=now)
+    _write(run_path.with_name(run_path.name.split('.')[0] + '.wait.json'),
+           dict(req, due=due, tries=int(req.get('tries') or 0) + 1))
+    return f"kept: runs again at {gqlmeter.when(due)}"
+
+
+def release(spool=None, now=time.time):
+    """Put each kept request that is due back into the queue. Returns the request ids."""
+    spool = spool or SPOOL
+    back = []
+    for w in sorted(spool.glob('*.wait.json')) if spool.is_dir() else ():
+        try:
+            due = float(json.loads(w.read_text()).get('due') or 0)
+        except (OSError, ValueError):
+            continue
+        if due > now():
+            continue
+        req = w.with_name(w.name.replace('.wait.json', '.req.json'))
+        try:
+            os.replace(w, req)
+            os.utime(req)  # MAX_AGE counts from the release
+        except OSError:
+            continue
+        back.append(w.name.split('.')[0])
+    return back
+
+
 RUN_STALE = 900  # s: a claimed request older than this lost its serve process: queue it again
 
 
@@ -122,6 +164,7 @@ def dispatch(spool=None, spawn=subprocess.Popen, command=None, log=None, now=tim
     if not spool.is_dir():
         return []
     reclaim(spool, older_than=RUN_STALE, now=now)
+    release(spool, now=now)
     started = []
     for req in sorted(spool.glob('*.req.json')):
         try:
@@ -202,11 +245,19 @@ def serve(run_path):
         print(f'spool: unreadable request {run_path.name}: {e}', file=sys.stderr)
         run_path.unlink(missing_ok=True)
         return 2
+    kept = None
     try:
         out = execute(req)
     except Exception as e:
         out = {'ok': False, 'error': f'{type(e).__name__}: {str(e)[:600]}'}
+        from . import gqlmeter
+        if req.get('op') in RETRY_OPS and gqlmeter.limited(e):
+            kept = hold(run_path, req, e)  # tangentswarm #452: not dropped; runs after the reset
+            if not kept:
+                out['error'] += f'; not kept: older than {HOLD_MAX}s'
     if req.get('op') in ('stophook', 'launch', 'start', 'report', 'p6launch', 'park'):
+        if kept:
+            out['error'] += f'; {kept}'
         if not out.get('ok'):
             from .stophook import say
             what = (f"launch #{req.get('issue')}" if req.get('op') == 'launch' else

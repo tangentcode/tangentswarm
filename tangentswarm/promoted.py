@@ -403,6 +403,7 @@ class Promoter:
                 say(f"spool: serving {rid}")
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
+        self.retry_drafts()
         self.retry_p6launch()
         self.retry_ready_wakes()
         self.retry_blocked()
@@ -576,6 +577,24 @@ class Promoter:
             threading.Thread(target=go, name='p6-pull', daemon=True).start()
         else:
             go()
+
+    def retry_drafts(self, now=None, card=None, draft=None):
+        """tangentswarm #452: every draftq.EVERY s, the draft conversions that a rate limit
+        stopped (draftq.retry_due: the PR and card are read again first). Never raises."""
+        from . import board, draftq
+        now = time.time() if now is None else now
+        if now - getattr(self, 'draft_retry_at', 0.0) < draftq.EVERY:
+            return None
+        self.draft_retry_at = now
+        try:
+            if not draftq.pending():
+                return None
+            card = card or (lambda repo, n: board.pr_card(self.g['gql'], repo, n))
+            draft = draft or (lambda repo, n: board.make_draft(n, repo))
+            return draftq.retry_due(card, draft, out=lambda line: say(line))
+        except Exception as e:
+            say(f"draft retry: {type(e).__name__}: {e}")
+            return None
 
     def retry_prestaging(self, now=None, every=60):
         """tangentswarm #209 (Codex on PR #229): a pre-staging run that was asked for but did
