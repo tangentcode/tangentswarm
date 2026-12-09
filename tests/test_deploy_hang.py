@@ -1,0 +1,232 @@
+"""tangentswarm #470: the deploy's test run hung for 3 hours (Dec 9, 742e5145). The run now has a
+per-test and a hard timeout, names the test that hung, kills every process of the run, and the
+sha is tried again after a timeout (TIMEOUT_TRIES runs in all). Real child processes, no network."""
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import innerpytest
+from tangentswarm import deploy as D
+from test_deploy import MERGED, NEW, OLD, Fake, deploy
+
+HUNG = 'tests/test_x.py::test_hangs'
+
+
+class HangFake(Fake):
+    """pytest times out (rc 124) while HUNG runs, as run_watched reports it."""
+
+    def __init__(self, runs=('timeout',), **kw):
+        super().__init__(**kw)
+        self.runs, self.watches = list(runs), []
+
+    def __call__(self, argv, cwd=None, env=None, timeout=None, watch=None):
+        if [str(a) for a in argv][1:3] == ['-m', 'pytest']:
+            self.watches.append(watch)
+            what = self.runs.pop(0) if len(self.runs) > 1 else self.runs[0]
+            if what == 'timeout':
+                Path(watch['current']).write_text(HUNG + '\n')
+                return 124, f"....\ntimed out: {HUNG} ran past the per-test timeout of {watch['per_test']}s"
+            return (0, '5 passed') if what == 'pass' else (1, 'FAILED tests/test_x.py::test_y')
+        return super().__call__(argv, cwd=cwd, env=env, timeout=timeout, watch=watch)
+
+
+def test_the_suite_runs_watched_with_the_configured_limits(tmp_path):
+    f = HangFake(runs=('pass',))
+    row, _ = deploy(f, tmp_path=tmp_path)
+    assert row['result'] == 'deployed'
+    (watch,) = f.watches  # one test run
+    assert watch['per_test'] == D.PER_TEST_TIMEOUT
+    assert watch['current'].startswith(str(tmp_path / 'scratch')) and not Path(watch['current']).exists()
+
+
+def test_a_timeout_names_the_test_wakes_methbot_and_is_not_a_final_result(tmp_path):
+    f = HangFake()
+    row, reports = deploy(f, tmp_path=tmp_path)
+    assert row['result'] == 'not-deployed' and row['tests'] == 'timeout' and row['hung'] == HUNG
+    assert HUNG in row['detail'] and f.git('checkout') == [] and f.did('systemctl') == []
+    (why, key, pr), = reports
+    assert HUNG in why and 'timed out' in why and key.startswith(f"deploy:{MERGED}")
+    assert D.timeouts(NEW) == 1
+    assert (not D.tried(NEW)) == (D.TIMEOUT_TRIES > 1)  # tried again while tries are left
+
+
+@pytest.mark.parametrize('tries', [1, 2, 3])
+def test_a_sha_is_tried_again_after_a_timeout_until_its_tries_are_used(tmp_path, monkeypatch, tries):
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', tries)
+    keys = []
+    for i in range(tries):
+        assert not D.tried(NEW) and not D.tried(MERGED)
+        row, reports = deploy(HangFake(), tmp_path=tmp_path)
+        assert row['tests'] == 'timeout'
+        keys.append(reports[0][1])
+        last = 'no more automatic tries' in reports[0][0]
+        assert last == (i == tries - 1)
+    assert len(set(keys)) == tries  # each timeout wakes MethBot: no report deduped away
+    assert D.tried(NEW) and D.tried(MERGED)
+    row, reports = deploy(HangFake(runs=('pass',)), tmp_path=tmp_path)
+    assert row['result'] == 'already-tried' and reports == []  # checked again under the lock
+
+
+def test_a_retry_after_a_timeout_that_passes_deploys(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 2)
+    deploy(HangFake(), tmp_path=tmp_path)
+    started = []
+    run = lambda argv, **kw: (0, f"{NEW}\trefs/heads/main") if 'ls-remote' in argv else (0, OLD)  # noqa: E731
+    monkeypatch.setattr(D, 'live_path', lambda: str(tmp_path))
+    assert D.pass_check(run=run, begin=started.append) is None and started == [NEW]  # the pass starts it again
+    f = HangFake(runs=('pass',))
+    row, _ = deploy(f, tmp_path=tmp_path)
+    assert row['result'] == 'deployed' and f.head == NEW
+
+
+def test_a_failure_that_is_not_a_timeout_is_still_final(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 5)
+    row, _ = deploy(HangFake(runs=('fail',)), tmp_path=tmp_path)
+    assert row['tests'] == 'fail' and D.tried(NEW)
+
+
+def test_a_timeout_after_a_real_failure_does_not_reopen_the_sha(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 5)
+    D.write_log({'sha': MERGED, 'target': NEW, 'result': 'not-deployed', 'tests': 'fail'})
+    D.write_log({'sha': MERGED, 'target': NEW, 'result': 'not-deployed', 'tests': 'timeout'})
+    assert D.tried(NEW)
+
+
+# -- run_watched, with real processes ---------------------------------------------------------
+
+HANG = """
+import os, sys, time
+open(sys.argv[1], 'w').write(sys.argv[2] + '\\n')
+print('started', flush=True)
+time.sleep(60)
+"""
+
+
+def script(tmp_path, body, name='s.py'):
+    p = tmp_path / name
+    p.write_text(body)
+    return p
+
+
+def gone(pid, wait=5.0):
+    end = time.time() + wait
+    while time.time() < end:
+        try:
+            state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+        except OSError:
+            return True
+        if state == 'Z':
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_a_test_past_the_per_test_limit_is_stopped_and_named(tmp_path):
+    cur = tmp_path / 'current'
+    s = script(tmp_path, HANG)
+    t0 = time.monotonic()
+    rc, out = D.run_watched([sys.executable, s, cur, HUNG], timeout=60, per_test=1, current=str(cur), poll=0.2)
+    assert rc == 124 and time.monotonic() - t0 < 20
+    assert 'started' in out and out.splitlines()[-1] == f"timed out: {HUNG} ran past the per-test timeout of 1s"
+
+
+def test_the_whole_run_past_its_timeout_is_stopped(tmp_path):
+    s = script(tmp_path, 'import time\nprint("up", flush=True)\ntime.sleep(60)\n')
+    rc, out = D.run_watched([sys.executable, s], timeout=1, per_test=0, current=None, poll=0.2)
+    assert rc == 124 and 'passed its timeout of 1s' in out.splitlines()[-1]
+
+
+DAEMON = """
+import os, sys, time
+if os.fork() == 0:
+    os.setsid()  # leaves the process group of the run
+    for fd in (0, 1, 2):
+        os.close(fd)
+    open(sys.argv[1], 'w').write(str(os.getpid()))
+    time.sleep(60)
+    os._exit(0)
+end = time.time() + 5
+while not os.path.exists(sys.argv[1]) and time.time() < end:
+    time.sleep(0.02)
+print('parent done', flush=True)
+"""
+
+
+def test_a_forked_child_left_after_the_run_is_killed(tmp_path):
+    """The Dec 9 hang: a pytest process stayed in do_wait for 3 hours after the run ended."""
+    pidfile = tmp_path / 'child.pid'
+    s = script(tmp_path, DAEMON)
+    rc, out = D.run_watched([sys.executable, s, pidfile], timeout=60, per_test=0, current=None, poll=0.2)
+    pid = int(pidfile.read_text())
+    assert rc == 0 and 'parent done' in out and f'[{pid}]' in out
+    assert gone(pid)
+
+
+def test_a_hung_child_that_left_the_group_is_killed_on_a_timeout(tmp_path):
+    pidfile = tmp_path / 'child.pid'
+    s = script(tmp_path, DAEMON.replace("print('parent done', flush=True)", "time.sleep(60)"))
+    rc, out = D.run_watched([sys.executable, s, pidfile], timeout=1, per_test=0, current=None, poll=0.2)
+    assert rc == 124 and gone(int(pidfile.read_text()))
+
+
+def test_another_process_is_never_killed(tmp_path):
+    """Only the tagged processes of this run are killed, not a process outside it."""
+    other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+    try:
+        s = script(tmp_path, 'print("ok")\n')
+        rc, out = D.run_watched([sys.executable, s], timeout=60, per_test=0, current=None, poll=0.2)
+        assert rc == 0 and 'killed' not in out and other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_hang_in_a_real_suite_is_named_with_its_stack(tmp_path):
+    """End to end: this suite's conftest writes the running test, the deploy's watch stops the
+    run past the per-test limit, and faulthandler shows where the test hung."""
+    f = innerpytest.write(tmp_path, (
+        "import time\n"
+        "def test_fine():\n"
+        "    pass\n"
+        "def test_hangs_here():\n"
+        "    time.sleep(120)\n"))
+    cur = tmp_path / 'current'
+    rc, out = D.run_watched(innerpytest.argv(f), cwd=str(f.parent), env=innerpytest.env(), timeout=120,
+                            per_test=2, current=str(cur), poll=0.3)
+    assert rc == 124, out
+    assert out.splitlines()[-1] == 'timed out: test_inner.py::test_hangs_here ran past the per-test timeout of 2s'
+    stack = out[out.index('the stacks at the timeout'):]
+    assert 'test_inner.py", line 5 in test_hangs_here' in stack  # the dump shows where it hung
+    assert not Path(f"{cur}{D.STACK_SUFFIX}").exists()
+    assert D.current_test(cur)[0] == 'test_inner.py::test_hangs_here'
+
+
+def test_a_missing_program_is_rc_127(tmp_path):
+    rc, out = D.run_watched([str(tmp_path / 'nope')], timeout=5, per_test=0, current=None)
+    assert rc == 127
+
+
+def test_run_cmd_uses_the_watch_only_when_asked(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(D, 'run_watched', lambda argv, **kw: seen.append(kw) or (0, 'w'))
+    assert D.run_cmd(['true'], timeout=5) == (0, '')
+    assert D.run_cmd(['true'], timeout=5, watch={'per_test': 3, 'current': 'c'}) == (0, 'w')
+    assert seen == [{'cwd': None, 'env': None, 'timeout': 5, 'per_test': 3, 'current': 'c'}]
+
+
+def test_the_suite_env_keeps_no_live_setting_but_gets_the_watch_file(tmp_path, monkeypatch):
+    monkeypatch.setenv('TANGENTSWARM_TEST_CURRENT', '/live/elsewhere')
+    env = D.test_env()
+    assert D.CURRENT_ENV not in env  # the live value never reaches the suite
+    s = script(tmp_path, 'import os\nprint(os.environ.get("TANGENTSWARM_TEST_CURRENT"), os.environ.get("DEPLOY_TEST_RUN_TAG"))\n')
+    before = dict(env)
+    rc, out = D.run_watched([sys.executable, s], env=env, timeout=10, per_test=0, current=str(tmp_path / 'c'), poll=0.2)
+    cur, tag = out.split()
+    assert tag != os.environ.get(D.TAG_ENV)  # its own tag, also inside a tagged run
+    assert rc == 0 and cur == str(tmp_path / 'c') and len(tag) == 32
+    assert env == before  # the caller's env is not changed
+    assert not Path(f"{tmp_path / 'c'}{D.STACK_SUFFIX}").exists()  # no stack file is left

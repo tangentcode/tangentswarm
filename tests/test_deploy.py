@@ -28,7 +28,7 @@ class Fake:
         v = self.res[k]
         return v.pop(0) if len(v) > 1 else v[0]
 
-    def __call__(self, argv, cwd=None, env=None, timeout=None):
+    def __call__(self, argv, cwd=None, env=None, timeout=None, watch=None):
         argv = [str(a) for a in argv]
         self.calls.append(argv)
         self.envs.append(env)

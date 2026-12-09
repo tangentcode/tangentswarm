@@ -510,15 +510,23 @@ def test_a_deploy_that_ended_behind_origin_work_is_started_again_once():
     assert len(started) == 1
 
 
+EACH_SECOND_PASSES = ('retry_drafts', 'retry_p6launch', 'retry_ready_wakes', 'retry_blocked', 'retry_p6held',
+                      'p6_pull', 'retry_prestaging', 'retry_wakes', 'park_idle_workers', 'poll_cursor',
+                      'cleanup_pass')
+
+
 def test_the_each_second_thread_runs_the_deploy_watch(monkeypatch):
+    """tangentswarm #470: every other pass is a fake here. The real retry_blocked ran a full
+    blocked sweep against the live GitHub API (76 minbot calls per deploy test run), and the
+    real cleanup_pass started a merge-cleanup thread."""
     p = P.Promoter(g={}, dry_run=False)
     ran = []
-    monkeypatch.setattr(p, 'deploy_watch', lambda: ran.append(1))
-    monkeypatch.setattr(p, 'retry_p6launch', lambda: None)
-    monkeypatch.setattr(p, 'p6_pull', lambda: None)  # tangentswarm #282: no tmux, no GitHub here
+    monkeypatch.setattr(p, 'deploy_watch', lambda: ran.append('deploy_watch'))
+    for name in EACH_SECOND_PASSES:
+        monkeypatch.setattr(p, name, lambda name=name: ran.append(name))
     p.events = type('E', (), {'mn_pending': False, 'poll': lambda self: []})()
     p.each_second()
-    assert ran == [1]
+    assert ran == ['deploy_watch', *EACH_SECOND_PASSES]
 
 
 def test_the_deploy_watch_reads_the_deploy_sha_files_only(tmp_path):

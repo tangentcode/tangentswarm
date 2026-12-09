@@ -92,11 +92,15 @@ def make_handler(queue):
     return Handler
 
 
-def run_hub(db_path, host='127.0.0.1', port=DEFAULT_PORT, ttl_days=30, ready=None):
+def run_hub(db_path, host='127.0.0.1', port=DEFAULT_PORT, ttl_days=30, ready=None, on_server=None):
+    """Serve until server.shutdown(). on_server(server) gets the server first, so a caller that
+    runs the hub in a thread can stop it (tangentswarm #470: the tests stop theirs)."""
     queue = Queue(db_path, ttl_days=ttl_days)
     server = ThreadingHTTPServer((host, port), make_handler(queue))
     actual = server.server_address[1]
     log(f"[tangentswarm-hub] http://{host}:{actual} (db={db_path}, ttl_days={ttl_days})")
+    if on_server is not None:
+        on_server(server)
     if ready is not None:
         ready(actual)
     try:

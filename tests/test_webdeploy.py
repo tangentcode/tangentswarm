@@ -381,13 +381,13 @@ class Both(Fake):
         super().__init__(**kw)
         self.web = webfake
 
-    def __call__(self, argv, cwd=None, env=None, timeout=None):
+    def __call__(self, argv, cwd=None, env=None, timeout=None, watch=None):
         argv = [str(a) for a in argv]
         if argv[0] == 'npm' or argv[0] == 'restart-status' or (
                 argv[0] == 'git' and (argv[3] == 'cat-file' or ':web' in argv[-1] or argv[2] != self.live_dir
                                       or argv[3:5] == ['worktree', 'add'] and 'web-build' in argv[-2])):
             return self.web(argv, cwd=cwd, env=env, timeout=timeout)
-        return super().__call__(argv, cwd=cwd, env=env, timeout=timeout)
+        return super().__call__(argv, cwd=cwd, env=env, timeout=timeout, watch=watch)
 
 
 def deploy_with_web(tmp_path, **kw):
