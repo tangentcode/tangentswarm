@@ -7,7 +7,7 @@ import pytest
 
 from tangentswarm.queue import client
 from tangentswarm.queue.db import Queue
-from tangentswarm.queue.hub import run_hub
+from hubthread import running_hub
 
 
 # ---------------------------------------------------------------------------
@@ -156,19 +156,8 @@ def test_concurrent_sends_are_serialized(tmp_path):
 
 @pytest.fixture
 def hub_url(tmp_path):
-    db = str(tmp_path / 'hub.sqlite3')
-    port_box = {}
-    ready = threading.Event()
-
-    def on_ready(port):
-        port_box['port'] = port
-        ready.set()
-
-    t = threading.Thread(target=run_hub, args=(db,), kwargs={'port': 0, 'ready': on_ready}, daemon=True)
-    t.start()
-    assert ready.wait(5), 'hub did not start'
-    yield f"http://127.0.0.1:{port_box['port']}"
-    # daemon thread; process teardown is enough for a test server
+    with running_hub(str(tmp_path / 'hub.sqlite3')) as url:  # stopped at the end (tangentswarm #470)
+        yield url
 
 
 def test_end_to_end_one_agent_sends_one_consumer_reads(hub_url):

@@ -285,6 +285,19 @@ The deploy's test run (`tangentswarm.deploy`) always sets `TANGENTSWARM_TEST_KNO
 (`SWARM_DEPLOY_TEST_KNOBS` overrides the list). A local run keeps the defaults, so both sides
 run, and a test that assumes a default fails at review time, not at the next deploy.
 
+**No test may reach the real `gh`, `minbot` or `sudo`** (tangentswarm #470). `tests/realcalls.py`
+puts shims for the three first on `PATH` (a child process gets them too) and makes `Popen`
+refuse the real programs by path. A refused call fails the test that made it; a fake `gh` that
+a test writes in its `tmp_path` still runs. **No test may leave a thread running**: a leftover
+thread makes every later `os.fork()` a fork of a threaded process, which can deadlock the child.
+A test that starts a hub or a server stops it in its teardown (`tests/hubthread.py`).
+
+The deploy's test run has a hard timeout (`SWARM_DEPLOY_TEST_TIMEOUT`, 900 s) and a per-test
+timeout (`SWARM_DEPLOY_PER_TEST_TIMEOUT`, 300 s): `tests/testwatch.py` writes the running test to
+a file, and the deploy dumps the stacks, kills every process of the run, and names the test.
+A timeout is retried by the next deploy pass until `SWARM_DEPLOY_TIMEOUT_TRIES` (2) runs of the
+sha timed out.
+
 ## Package layout
 
 ```

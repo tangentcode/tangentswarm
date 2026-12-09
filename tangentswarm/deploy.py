@@ -35,6 +35,13 @@ Reports go to swarmbot (alerts.wake_swarmbot: deduped by key, one per sha). A sh
 already has a final result for is not deployed again by start(), so a failing merge is
 reported once and stays undeployed until the next merge.
 
+Hangs (tangentswarm #470): the suite runs in its own session (run_watched). It is stopped when
+it passes TEST_TIMEOUT s, or when one test (tests/testwatch.py writes the running test to a file)
+runs past PER_TEST_TIMEOUT s. Its stacks are dumped first, then every process of the run is
+killed, also a forked child that left the group. The row is not-deployed with tests 'timeout'
+and the test's name, and MethBot is woken. A timeout is a flaky hang, not a result: the next
+pass tries the sha again, until TIMEOUT_TRIES of its runs timed out.
+
 GitHub events during the restart: swarm-webhook writes each delivery to its inbox before it
 answers 200, and its worker handles the inbox at start, so a delivery that was received is
 handled after the restart (an inbox file is removed only after it was handled). A delivery
@@ -51,15 +58,24 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 REPO = 'tangentcode/tangentswarm'
 UNITS = ('swarm-mcp-apikey', 'swarm-mcp-oauth', 'swarm-promoted', 'swarm-webhook')
 SETTLE = int(os.environ.get('SWARM_DEPLOY_SETTLE', '10'))       # s after a restart before the checks
-TEST_TIMEOUT = int(os.environ.get('SWARM_DEPLOY_TEST_TIMEOUT', '1200'))
+TEST_TIMEOUT = int(os.environ.get('SWARM_DEPLOY_TEST_TIMEOUT', '900'))  # s for the whole suite (#470)
+PER_TEST_TIMEOUT = int(os.environ.get('SWARM_DEPLOY_PER_TEST_TIMEOUT', '300'))  # s for one test (#470)
+TIMEOUT_TRIES = int(os.environ.get('SWARM_DEPLOY_TIMEOUT_TRIES', '2'))  # test runs of a sha that may time out
+WATCH_POLL = 5.0  # s between the looks at the running suite
+CURRENT_ENV = 'TANGENTSWARM_TEST_CURRENT'  # tests/testwatch.py writes the running test's node id there
+DUMP_SIGNAL = signal.SIGUSR2  # tests/testwatch.py: faulthandler dumps every thread's stack on it
+STACK_SUFFIX = '.stack'  # tests/testwatch.py: the dump goes to the current file's path + this
+TAG_ENV = 'DEPLOY_TEST_RUN_TAG'  # every process of one test run carries it (no SWARM_ prefix: kept by conftest)
 PASS_EVERY = int(os.environ.get('SWARM_DEPLOY_PASS_EVERY', '300'))  # s between swarm-promoted's checks
 UNIT_PREFIX = 'deploy-tangentswarm-'  # not swarm*: swarm-unit-check does not check the deploy itself
 FINAL = ('deployed', 'not-deployed', 'rolled-back', 'rollback-failed', 'already-live', 'already-tried')
@@ -99,11 +115,23 @@ def read_log(path=None):
     return out
 
 
+def timed_out(row):
+    """True for a run whose test run timed out (tangentswarm #470): a hang, not a failure."""
+    return row.get('result') == 'not-deployed' and row.get('tests') == 'timeout'
+
+
+def timeouts(sha, path=None):
+    """The number of runs of sha whose test run timed out."""
+    return sum(1 for r in read_log(path) if sha in (r.get('sha'), r.get('target')) and timed_out(r))
+
+
 def tried(sha, path=None):
     """True when the log has a final result for sha, as the merged sha or as the fetched
     target (Codex on PR #123: a later merge can make the target differ from the merged sha,
-    and the pass checks the target)."""
-    return any(sha in (r.get('sha'), r.get('target')) and r.get('result') in FINAL for r in read_log(path))
+    and the pass checks the target). tangentswarm #470: a test run that timed out is a flaky
+    hang, not a result: the sha is tried again until TIMEOUT_TRIES of its runs timed out."""
+    rows = [r for r in read_log(path) if sha in (r.get('sha'), r.get('target')) and r.get('result') in FINAL]
+    return any(not timed_out(r) for r in rows) or len(rows) >= TIMEOUT_TRIES
 
 
 def write_log(row, path=None):
@@ -143,8 +171,11 @@ def test_env(environ=None, knobs=None):
     return env
 
 
-def run_cmd(argv, cwd=None, env=None, timeout=300):
-    """(returncode, output tail). Never raises: a timeout or a missing program is rc 124/127."""
+def run_cmd(argv, cwd=None, env=None, timeout=300, watch=None):
+    """(returncode, output tail). Never raises: a timeout or a missing program is rc 124/127.
+    watch: dict(per_test=s, current=path) runs a test suite with run_watched instead."""
+    if watch:
+        return run_watched(argv, cwd=cwd, env=env, timeout=timeout, **watch)
     try:
         r = subprocess.run([str(a) for a in argv], cwd=cwd, env=env, capture_output=True, text=True,
                            timeout=timeout)
@@ -153,6 +184,128 @@ def run_cmd(argv, cwd=None, env=None, timeout=300):
     except OSError as e:
         return 127, f"{type(e).__name__}: {e}"
     return r.returncode, ((r.stdout or '') + (r.stderr or '')).strip()[-2000:]
+
+
+def tagged(tag, proc=Path('/proc')):
+    """The pids whose environment carries TAG_ENV=tag: every process of one test run, also one
+    that left the process group (setsid) or was forked from pytest."""
+    want, out = f"{TAG_ENV}={tag}".encode(), []
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return out
+    for d in entries:
+        if not d.name.isdigit():
+            continue
+        try:
+            if want in (d / 'environ').read_bytes().split(b'\0'):
+                out.append(int(d.name))
+        except OSError:
+            continue
+    return out
+
+
+def current_test(path):
+    """(node id, seconds since it started) of the running test, from tests/testwatch.py's file;
+    (None, None) when there is none."""
+    try:
+        st = os.stat(path)
+        with open(path) as f:
+            return f.read().strip() or None, time.time() - st.st_mtime
+    except (OSError, TypeError):
+        return None, None
+
+
+def run_watched(argv, cwd=None, env=None, timeout=TEST_TIMEOUT, per_test=PER_TEST_TIMEOUT, current=None,
+                poll=None, proc=Path('/proc'), kill=os.kill, killpg=os.killpg, clock=time.monotonic):
+    """tangentswarm #470: run the test suite with a hard timeout and a per-test timeout.
+    The suite runs in its own session, and each of its processes carries a TAG_ENV tag. When the
+    whole run passes timeout s, or one test (the `current` file of tests/testwatch.py) runs past
+    per_test s, the pytest process gets DUMP_SIGNAL (its stacks go to the output), then the
+    process group and every tagged process are killed: rc 124, the last line names the test.
+    After any run, a tagged process that is still alive (a forked child that hangs on) is killed.
+    (rc, output tail)."""
+    tag = uuid.uuid4().hex
+    env = dict(os.environ if env is None else env, **{TAG_ENV: tag})
+    if current:
+        env[CURRENT_ENV] = str(current)
+    try:
+        p = subprocess.Popen([str(a) for a in argv], cwd=cwd, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    except OSError as e:
+        return 127, f"{type(e).__name__}: {e}"
+    start, chunks, why = clock(), [], None
+    while True:
+        try:
+            out, _ = p.communicate(timeout=poll or WATCH_POLL)
+            chunks.append(out or '')
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        test, age = current_test(current) if current else (None, None)
+        if clock() - start > timeout:
+            why = f"the test run passed its timeout of {timeout}s (running: {test or 'unknown test'})"
+        elif per_test and age is not None and age > per_test and test and not test.startswith('('):
+            why = f"{test} ran past the per-test timeout of {per_test}s"
+        if why:
+            break
+    left = _kill_run(p, tag, proc, kill, killpg, dump=why is not None)
+    if why:
+        try:
+            out, _ = p.communicate(timeout=10)
+            chunks.append(out or '')
+        except subprocess.TimeoutExpired as e:  # a process that left the group holds the pipe
+            chunks.append(e.output.decode(errors='replace') if isinstance(e.output, bytes) else (e.output or ''))
+            p.kill()
+        text = ''.join(chunks).strip()[-1500:]
+        stack = _read_stack(current)
+        if stack:
+            text += f"\nthe stacks at the timeout (newest frame first):\n{stack[:2500]}"
+        return 124, f"{text}\ntimed out: {why}"
+    _read_stack(current)  # no timeout: the (empty) stack file goes
+    text = ''.join(chunks).strip()
+    if left:
+        text += f"\nkilled {len(left)} process(es) of the test run that were still alive after it: {left}"
+    return p.returncode, text[-2000:]
+
+
+def _read_stack(current):
+    """The faulthandler dump of tests/testwatch.py for current, or ''. The file is removed."""
+    if not current:
+        return ''
+    path = f"{current}{STACK_SUFFIX}"
+    try:
+        text = Path(path).read_text(errors='replace').strip()
+        os.unlink(path)
+    except OSError:
+        return ''
+    return text
+
+
+def _kill_run(p, tag, proc, kill, killpg, dump):
+    """Kill what is left of one test run. dump: first ask pytest for its stacks (DUMP_SIGNAL).
+    Returns the tagged pids that were killed."""
+    if dump and p.poll() is None:
+        try:
+            kill(p.pid, DUMP_SIGNAL)
+        except OSError:
+            pass
+        try:
+            p.wait(3)  # the stacks are written; pytest does not exit on the signal
+        except subprocess.TimeoutExpired:
+            pass
+    if p.poll() is None:  # the group still has its leader: its pid cannot be reused yet
+        try:
+            killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    left = [pid for pid in tagged(tag, proc) if pid != p.pid]
+    for pid in left:
+        try:
+            kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return left
 
 
 class Deploy:
@@ -185,30 +338,40 @@ class Deploy:
         """True when commit new contains commit old (old is an ancestor of new, or the same)."""
         return new == old or self.git('merge-base', '--is-ancestor', old, new)[0] == 0
 
-    def report(self, why):
+    def report(self, why, key=None):
+        key = key or f"deploy:{self.sha}"
         if self._report:
-            return self._report(why, f"deploy:{self.sha}", self.pr)
+            return self._report(why, key, self.pr)
         from . import alerts, webhook
-        note = alerts.wake_swarmbot(why, f"deploy:{self.sha}", pr=self.pr, kind='deploy')
+        note = alerts.wake_swarmbot(why, key, pr=self.pr, kind='deploy')
         webhook.drain_posts(60)
         return note
 
     # -- the steps --------------------------------------------------------------------------
     def tests(self, target):
-        """(passed, output) of the full suite on target, in a scratch worktree."""
+        """(passed, output, hung) of the full suite on target, in a scratch worktree. hung is
+        None, or the node id of the test that ran when the run timed out ('' when unknown)."""
         tree = self.scratch / target[:12]
+        current = self.scratch / f"{target[:12]}.current"
         self.drop_tree(tree)
         tree.parent.mkdir(parents=True, exist_ok=True)
         rc, out = self.git('worktree', 'add', '--detach', str(tree), target)
         if rc:
-            return False, f"git worktree add failed: {out[-300:]}"
+            return False, f"git worktree add failed: {out[-300:]}", None
         try:
+            current.unlink(missing_ok=True)
             env = dict(test_env(), PYTHONPATH=str(tree), PYTHONDONTWRITEBYTECODE='1')
             rc, out = self._run([self.python, '-m', 'pytest', '-q', '-x', '-p', 'no:cacheprovider'],
-                                cwd=str(tree), env=env, timeout=TEST_TIMEOUT)
-            return rc == 0, out
+                                cwd=str(tree), env=env, timeout=TEST_TIMEOUT,
+                                watch=dict(per_test=PER_TEST_TIMEOUT, current=str(current)))
+            hung = (current_test(current)[0] or '') if rc == 124 else None
+            return rc == 0, out, hung
         finally:
             self.drop_tree(tree)
+            try:
+                current.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def drop_tree(self, tree):
         self.git('worktree', 'remove', '--force', str(tree))
@@ -289,8 +452,22 @@ class Deploy:
             row['detail'] = f"the live checkout {self.live} has local changes: not touched"
             self.report(f"tangentswarm deploy of {target[:8]} not done: {row['detail']}")
             return
-        ok, out = self.tests(target)
-        row['tests'] = 'pass' if ok else 'fail'
+        ok, out, hung = self.tests(target)
+        row['tests'] = 'pass' if ok else 'timeout' if hung is not None else 'fail'
+        if hung is not None:
+            # tangentswarm #470: a hang is not a test failure: name the test, and let the next
+            # pass try the sha again until TIMEOUT_TRIES of its runs timed out
+            row['result'] = 'not-deployed'
+            row['hung'] = hung or None
+            row['detail'] = f"tests timed out in {hung or 'an unknown test'}: " + out[-800:]
+            n = timeouts(target, self.log) + 1  # this run is not in the log yet
+            again = n < TIMEOUT_TRIES
+            self.report(f"tangentswarm main {target[:8]}: the test run timed out in {hung or 'an unknown test'}: "
+                        f"not deployed, the services stay on {prev[:8]}. "
+                        + ('The next deploy pass tries it once more. ' if again else
+                           f"{n} runs timed out: no more automatic tries. ") + out[-400:],
+                        key=f"deploy:{self.sha}:timeout:{n}")  # each timeout wakes MethBot: not deduped away
+            return
         if not ok:
             row['result'] = 'not-deployed'
             row['detail'] = 'tests failed: ' + out[-800:]

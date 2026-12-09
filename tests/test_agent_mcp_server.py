@@ -16,7 +16,7 @@ from tangentswarm import agent_mcp_server as S
 from tangentswarm import apikey as K
 from tangentswarm import auth as A
 from tangentswarm.queue import client
-from tangentswarm.queue.hub import run_hub
+from hubthread import running_hub
 from test_http_auth import Mcp, Server, free_port, http
 
 AGENT_KEY = 'tsw_' + 'a' * 40
@@ -35,20 +35,9 @@ def fresh_identities(monkeypatch):
 
 @pytest.fixture
 def hub_url(monkeypatch):
-    ready = threading.Event()
-    box = {}
-
-    def on_ready(port):
-        box['port'] = port
-        ready.set()
-
-    t = threading.Thread(target=run_hub, args=(':memory:',), kwargs={'port': 0, 'ready': on_ready},
-                         daemon=True)
-    t.start()
-    assert ready.wait(5), 'hub did not start'
-    url = f"http://127.0.0.1:{box['port']}"
-    monkeypatch.setenv('TANGENTSWARM_HUB_URL', url)
-    return url
+    with running_hub(':memory:') as url:  # stopped at the end (tangentswarm #470)
+        monkeypatch.setenv('TANGENTSWARM_HUB_URL', url)
+        yield url
 
 
 def call(server, name, args):

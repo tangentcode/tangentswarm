@@ -314,6 +314,12 @@ def isolated_state(tmp_path, monkeypatch):
 # tangentswarm #365: a real-tmux test runs its own tmux server, which is not a child of pytest.
 # It must never outlive the run: see tests/realtmux.py for the three guards.
 import realtmux  # noqa: E402
+# tangentswarm #470: no test may reach the real gh, minbot or sudo (the shims and the Popen
+# check of tests/realcalls.py). no_real_calls fails the test that tried; a call that no test
+# owns (a leftover child) fails the session.
+import realcalls  # noqa: E402
+import testwatch  # noqa: E402
+REAL_CALLS_SEEN = [0]
 
 
 def pytest_configure(config):
@@ -321,10 +327,61 @@ def pytest_configure(config):
     before pytest makes its basetemp, which deletes a --basetemp dir and old pytest-N dirs."""
     realtmux.install()
     realtmux.reap_orphans()
+    realcalls.install()
+    testwatch.install(SCRUBBED_ENV.get(testwatch.ENV))
+
+
+def pytest_runtest_logstart(nodeid, location):
+    testwatch.started(nodeid)
+
+
+@pytest.fixture(autouse=True)
+def no_real_calls():
+    """tangentswarm #470: fail the test that ran the real gh, minbot or sudo (or its child did)."""
+    log = realcalls.SESSION_LOG  # also when the test points realcalls.LOG elsewhere
+    yield
+    calls = realcalls.lines(log)
+    new, REAL_CALLS_SEEN[0] = calls[REAL_CALLS_SEEN[0]:], len(calls)
+    if new:
+        pytest.fail('a test called the real gh/minbot/sudo; fake it (tests/realcalls.py):\n' + '\n'.join(new[:20]),
+                    pytrace=False)
+
+
+THREAD_GRACE = 3.0  # s a test's threads get to end after it, in all
+
+
+@pytest.fixture(autouse=True)
+def no_thread_left():
+    """tangentswarm #470: fail a test that leaves a thread running. A leftover thread (a hub
+    server that was never stopped) makes every later os.fork() in the suite a fork of a threaded
+    process, which can deadlock the child: the Dec 9 deploy test run hung for 3 hours."""
+    import threading
+    import time
+    before = set(threading.enumerate())
+    yield
+    end = time.monotonic() + THREAD_GRACE
+    left = []
+    for t in threading.enumerate():
+        if t in before or t is threading.current_thread():
+            continue
+        t.join(max(0.0, end - time.monotonic()))
+        if t.is_alive():
+            left.append(t)
+    if left:
+        pytest.fail('the test left threads running (stop them in its teardown): '
+                    + ', '.join(f"{t.name} ({getattr(t, '_target', None)})" for t in left), pytrace=False)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    left = realcalls.lines(realcalls.SESSION_LOG)[REAL_CALLS_SEEN[0]:]
+    if left:
+        print('\ntangentswarm tests: real gh/minbot/sudo calls after their test ended:\n' + '\n'.join(left[:20]))
+        session.exitstatus = 1
 
 
 def pytest_unconfigure(config):
     realtmux.kill_all()
+    realcalls.uninstall()
 
 
 @pytest.fixture
