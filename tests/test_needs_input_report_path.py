@@ -211,3 +211,42 @@ def test_a_question_that_could_not_be_posted_goes_to_swarmbot_with_what_was_trie
     ok, _ = agent_report.ask_anyway({}, wt, 789, [765], 'ITEM', 'Which?', why, reporter=Rep(False, owned))
     assert ok is False and len(owned) == 1
     assert 'could NOT be posted' in owned[0][1] and 'worktree of the report: none given' in owned[0][1]
+
+
+# -- Codex on #458: the live window comes from this repo's panes only ------------------------------
+
+class RealPick(Sp):
+    """Sp with swarm_parking's real pick_live_window (it matches by bare PR number)."""
+
+    def pick_live_window(self, panes, **kw):
+        from tangentswarm import swarm_parking
+        return swarm_parking.pick_live_window(panes, **kw)
+
+
+class PaneHost(Host):
+    def __init__(self, panes, **kw):
+        super().__init__(**kw)
+        self._panes = panes
+
+    def panes(self):
+        return list(self._panes)
+
+
+def pane(window, path):
+    return {'session': 'agents', 'window': window, 'path': str(path), 'pane': '%1'}
+
+
+@pytest.mark.parametrize('how', ['hint', 'parked', 'folder'])
+def test_a_fallback_never_picks_another_repos_window_with_the_same_pr_number(wt, tmp_path, how):
+    """Class 4: methodology #789 runs in meth-789-other (it sorts before mn-789-feat). Each
+    fallback for platform #789 gives the platform window, never the methodology one."""
+    meth = tmp_path / 'methodology.other'
+    meth.mkdir()
+    if how == 'parked':
+        park_record(789, wt)
+    panes = [pane('meth-789-other', meth), pane('mn-789-feat', wt)]
+    got = slots.resolve(RealPick(), PaneHost(panes, branch='feat'), 789, wt=str(wt) if how == 'hint' else None)
+    assert got[:2] == ('mn-789-feat', str(wt))
+    # with only the other repo's window live, the platform PR gets its canonical name
+    got = slots.resolve(RealPick(), PaneHost(panes[:1], branch='feat'), 789, wt=str(wt) if how == 'hint' else None)
+    assert got[:2] == ('mn-789-feat', str(wt))

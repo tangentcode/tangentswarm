@@ -736,11 +736,13 @@ def resolve(sp, host, n, wt=None, path=None):
        c. tangentswarm #168: the folder ~/ver/platform.<slug of the PR branch> (a worker on a
           speculative copy <branch>-v38 is not "on" the PR branch). The branch is read again
           through REST here.
-       The window is the live window in that worktree, else its canonical name. Nothing is
+       The window is the live window of that worktree's repo (resume_resolve.same_repo_panes:
+       methodology #789 is not platform #789), else its canonical name. Nothing is
        written to the registry: it lists parked workers, and the close (parking) records
        the worker there when it parks it.
     When all fail, the refusal names each lookup that was tried and why it failed. A first
     error that was not a refusal (a rate limit) is raised as it is, so a relay stays queued."""
+    from . import resume_resolve
     try:
         return sp.resolve(host, str(n))
     except Exception as e:
@@ -758,8 +760,9 @@ def resolve(sp, host, n, wt=None, path=None):
             tried.append(f"{how}: {got}")
             continue
         found, branch = got
-        try:
-            live = sp.pick_live_window(host.panes(), pr=str(n), branch=branch, wt=found)
+        try:  # Codex on #458: only this repo's panes (a bare PR number is not unique across repos)
+            panes = resume_resolve.same_repo_panes(host.panes(), found, WORKTREE_PARENT)
+            live = sp.pick_live_window(panes, pr=str(n), branch=branch, wt=found)
         except Exception:
             live = None
         window = live['window'] if live else sp.canonical_window_name(found, branch, str(n), host)
