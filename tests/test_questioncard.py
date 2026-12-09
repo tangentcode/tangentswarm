@@ -250,3 +250,15 @@ def test_a_long_summary_keeps_the_options_and_the_pick_with_the_ask(tail, want):
     part = qc.question_part(PAD + '\n\nThe build is green.\n\n' + tail + '\n\nPort 80 or 8080?', WAITING_RE)
     assert part.startswith(qc.CUT + '\n\n' + want) and 'Step 1 is done' not in part
     assert 'The build is green' not in part
+
+
+# Codex on #464: a follow-up heading stays a follow-up heading even when it asks.
+@pytest.mark.parametrize('text', [
+    'Done. Tests pass.\n\n## Future work needs a decision\n- Choose a replacement API later.',
+    'Done. Tests pass.\n\n## Follow-ups: should I add a cache later?\n- A cache for the board.',
+    'Done. Tests pass.\n\n**Out of scope: needs a decision**\n- The kernel.',
+    'Done. Tests pass.\n\nNot in this PR, needs a decision:\n- The kernel.',
+    PAD + '\n\n## Future work needs a decision\n- Choose a replacement API later.',
+])
+def test_a_follow_up_heading_that_asks_is_still_a_follow_up(text):
+    assert qc.question_part(text, WAITING_RE) is None

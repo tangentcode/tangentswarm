@@ -202,14 +202,16 @@ def blocks(text, waiting=None):
     """The paragraphs and list items of text: [(heading line or None, [lines])]. A list item
     keeps its indented lines; a line that is not indented after it starts a new block. A
     heading that asks ("## Port 80 or 8080?", Codex on #464) is a block of its own, not a
-    heading: it ends the section above it and is kept even with nothing under it."""
+    heading: it ends the section above it and is kept even with nothing under it. A follow-up
+    heading stays a heading even when it asks ("## Future work needs a decision", Codex on #464)."""
     out, head, cur, item = [], None, None, False
     for line in (text or '').splitlines():
         if not line.strip():
             cur = None
             continue
-        if heading(line) is not None:
-            if asks(line, waiting):
+        title = heading(line)
+        if title is not None:
+            if asks(line, waiting) and not FOLLOW_UP_RE.match(title):  # a follow-up heading stays one
                 head, cur, item = None, [line], False
                 out.append((head, cur))
             else:
