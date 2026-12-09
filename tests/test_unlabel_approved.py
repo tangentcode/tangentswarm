@@ -1,5 +1,7 @@
 """tangentswarm #472: Michal's own move from Human Review to Ready removes the human-review
 label from the PR and from every issue it closes, so a later head routes to Ready."""
+import subprocess
+
 import pytest
 
 from tangentswarm import board, boards, gqlmeter, readymerge, webhook as W
@@ -8,6 +10,7 @@ HR = board.HUMAN_REVIEW_LABEL
 P6 = ('tangentcode/tangentswarm', 'tangentcode/methodology')
 REPOS = (W.REPO,) + P6
 HEAD = 'c' * 40
+MOVED = '2026-12-09T15:30:00Z'  # Michal's move to Ready (the item's updated_at)
 
 
 class GitHub:
@@ -19,11 +22,29 @@ class GitHub:
         self.labels = {(repo, 541): {HR, 'bug'}, (repo, 472): {HR}, (other, 9): {'Human-Review'},
                        (repo, 10): {'docs'}}
         self.closes = [(repo, 472), (other, 9), (repo, 10)]
+        self.col, self.status_at, self.labeled_at = board.READY, MOVED, {}  # labeled_at: (repo, n) -> time
+        self.reads = []
+
+    def status(self):
+        b = board.for_repo(self.repo)
+        return {'name': self.col, 'optionId': b.option[self.col], 'updatedAt': self.status_at}
 
     def gql(self, q, **v):
         if 'node(id:' in q:
             return {'node': {'__typename': 'PullRequest', 'number': 541, 'headRefOid': HEAD,
                              'repository': {'nameWithOwner': self.repo}}}
+        if q == W.STATUS_AT_Q:
+            self.reads.append('status')
+            b = board.for_repo(self.repo)
+            return {'repository': {'pullRequest': {'projectItems': {'nodes': [
+                {'id': 'OTHER', 'project': {'id': 'PVT_other'}, 'fieldValueByName': {'name': 'Done'}},
+                {'id': 'ITEM', 'project': {'id': b.id}, 'fieldValueByName': self.status()}]}}}}
+        if q == boards.LABELED_Q:
+            key = (f"{v['o']}/{v['r']}", v['n'])
+            ev = [{'createdAt': '2026-12-01T00:00:00Z', 'label': {'name': HR}}]
+            if key in self.labeled_at:
+                ev.append({'createdAt': self.labeled_at[key], 'label': {'name': HR}})
+            return {'repository': {'issueOrPullRequest': {'timelineItems': {'nodes': ev}}}}
         if q == boards.ROUTE_Q:
             if self.limit_reads:
                 raise gqlmeter.RateLimited('API rate limit exceeded')
@@ -45,7 +66,10 @@ class GitHub:
             parts = path.split('/')
             key = (f'{parts[1]}/{parts[2]}', int(parts[4]))
             if key in self.fail:
-                raise RuntimeError('HTTP 500')
+                err = self.fail[key] if isinstance(self.fail, dict) else RuntimeError('HTTP 500')
+                if isinstance(self.fail, dict):
+                    del self.fail[key]  # fails once
+                raise err
             if not {l for l in self.labels[key] if l.lower() == parts[6]}:
                 raise RuntimeError('HTTP 404: Label does not exist')
             self.labels[key] = {l for l in self.labels[key] if l.lower() != parts[6]}
@@ -59,9 +83,9 @@ def executor(gh):
     return ex
 
 
-def move(frm, to, b, who=W.MICHAL):
+def move(frm, to, b, who=W.MICHAL, at=MOVED):
     return {'action': 'edited', 'sender': {'login': who},
-            'projects_v2_item': {'content_node_id': 'PR_x', 'project_node_id': b.id},
+            'projects_v2_item': {'content_node_id': 'PR_x', 'project_node_id': b.id, 'updated_at': at},
             'changes': {'field_value': {'field_node_id': b.status_field, 'from': {'id': b.option[frm]},
                                         'to': {'id': b.option[to]}}}}
 
@@ -156,3 +180,60 @@ def test_a_dry_run_removes_nothing():
     ex.dry = True
     ex.run(W.Action('ready', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number, approved=True)))
     assert gh.deletes == []
+
+
+# -- Codex on PR #473: a late, replayed or duplicate approval ---------------------------------
+
+@pytest.mark.parametrize('repo', REPOS)
+@pytest.mark.parametrize('col,status_at,why', [
+    (board.IN_PROGRESS, '2026-12-09T15:31:00Z', 'the card is in In Progress now, not in Ready'),
+    (board.HUMAN_REVIEW, '2026-12-09T15:31:00Z', 'the card is in Human Review now, not in Ready'),
+    (board.READY, '2026-12-09T15:40:00Z', 'the card moved again at 2026-12-09T15:40:00Z'),
+])
+def test_an_approval_that_a_later_move_superseded_removes_nothing(repo, col, status_at, why):
+    from tangentswarm import readywake
+    gh = GitHub(repo)
+    gh.col, gh.status_at = col, status_at  # he moved it on after the move that this delivery reports
+    ex = executor(gh)
+    W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex)
+    assert gh.deletes == [] and has_label(gh, (repo, 541)) and has_label(gh, (repo, 472))
+    assert ex.errors == [] and any(why in d and 'label is not removed' in d for d in ex.done)
+    assert readywake.CALLS == [[str(board.for_repo(repo).number), repo, '541', HEAD]]
+
+
+@pytest.mark.parametrize('repo', REPOS)
+def test_the_status_time_of_the_same_move_is_no_new_move(repo):
+    gh = GitHub(repo)
+    gh.status_at = '2026-12-09T15:30:02Z'  # the Status value's updatedAt of this same move
+    ex = executor(gh)
+    W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex)
+    assert ex.errors == [] and not has_label(gh, (repo, 541))
+
+
+@pytest.mark.parametrize('repo', REPOS)
+def test_a_label_put_back_after_his_move_is_kept(repo):
+    gh = GitHub(repo)
+    gh.labeled_at[(repo, 472)] = '2026-12-09T15:35:00Z'
+    ex = executor(gh)
+    W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex)
+    assert has_label(gh, (repo, 472)) and not has_label(gh, (repo, 541))
+    assert f'repos/{repo}/issues/472/labels/{HR}' not in gh.deletes and ex.errors == []
+    assert f"{repo}#541: the {HR} label was added again after his move: kept on {repo}#472" in ex.done
+
+
+@pytest.mark.parametrize('repo', REPOS)
+@pytest.mark.parametrize('err', [subprocess.TimeoutExpired(['gh'], 30),
+                                 gqlmeter.RateLimited('API rate limit exceeded', reset=1)])
+def test_a_transient_or_rate_limited_removal_is_held_and_the_replay_removes_it(repo, err):
+    from tangentswarm import readywake
+    gh = GitHub(repo)
+    gh.fail = {(repo, 472): err}
+    ex = executor(gh)
+    W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex)
+    assert has_label(gh, (repo, 472)) and ex.held is not None and readywake.CALLS == []
+    assert not any('still on' in e for e in ex.errors)
+    ex = executor(gh)  # the replay of the held delivery
+    W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex,
+             replayed=True)
+    assert not any(has_label(gh, k) for k in gh.labels) and ex.errors == []
+    assert readywake.CALLS == [[str(board.for_repo(repo).number), repo, '541', HEAD]]

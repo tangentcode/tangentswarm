@@ -147,26 +147,49 @@ def route_items(gql, repo, n):
         cursor = refs['pageInfo'].get('endCursor')
 
 
-def drop_review_label(gql, sh, repo, n):
+LABELED_Q = """query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issueOrPullRequest(number:$n){
+ ...on Issue{timelineItems(itemTypes:[LABELED_EVENT], last:50){nodes{...on LabeledEvent{createdAt label{name}}}}}
+ ...on PullRequest{timelineItems(itemTypes:[LABELED_EVENT], last:50){nodes{...on LabeledEvent{createdAt label{name}}}}}}}}"""
+
+
+def labeled_after(gql, repo, n, since):
+    """True when the human-review label was added to issue or PR n of repo after the ISO time
+    since (a person put it back after the approval). A failed read raises."""
+    owner, name = repo.split('/', 1)
+    node = ((gql(LABELED_Q, o=owner, r=name, n=int(n)) or {}).get('repository') or {}).get('issueOrPullRequest') or {}
+    return any(board.item_human_review({'labels': [((e or {}).get('label') or {}).get('name')]})
+               and ((e or {}).get('createdAt') or '') > since
+               for e in (node.get('timelineItems') or {}).get('nodes') or [])
+
+
+def drop_review_label(gql, sh, repo, n, since=None):
     """tangentswarm #472: Michal approved PR n of repo (his own move from Human Review to
     Ready): remove the human-review label from the PR and from every issue it closes, in any
     repo, so a later head routes to Ready with no second Human Review stop. Reads the labels
-    now, removes each one, then reads again: (removed, failed), lists of "repo#n". Only an
-    item whose label is gone on the read after the removal counts as removed. A failed read
-    raises."""
-    tried = []
+    now, removes each one, then reads again: (removed, failed, kept, errors). removed, failed
+    and kept are lists of "repo#n". Only an item whose label is gone on the read after the
+    removal counts as removed. since (the ISO time of his move): an item whose label was
+    added after it is kept (Codex on PR #473: a late approval never takes off a label he put
+    back). errors: the removal error of each failed item, so the caller can raise a
+    rate limit or a transient one for the replay (Codex on PR #473). A failed read raises."""
+    tried, kept, errs = [], [], {}
     for irepo, i, names in route_items(gql, repo, n):
         if not board.item_human_review({'labels': names}):
             continue
+        key = f'{irepo}#{i}'
+        if since and labeled_after(gql, irepo, i, since):
+            kept.append(key)
+            continue
         try:
             sh(['gh', 'api', '-X', 'DELETE', f'repos/{irepo}/issues/{int(i)}/labels/{board.HUMAN_REVIEW_LABEL}'])
-        except Exception:
-            pass  # a 404 (gone meanwhile) or a real failure: the read below decides
-        tried.append(f'{irepo}#{i}')
+        except Exception as e:
+            errs[key] = e  # a 404 (gone meanwhile) or a real failure: the read below decides
+        tried.append(key)
     if not tried:
-        return [], []
+        return [], [], kept, []
     still = {f'{r}#{i}' for r, i, names in route_items(gql, repo, n) if board.item_human_review({'labels': names})}
-    return [k for k in tried if k not in still], [k for k in tried if k in still]
+    failed = [k for k in tried if k in still]
+    return [k for k in tried if k not in still], failed, kept, [errs[k] for k in failed if k in errs]
 
 
 def issue_tagged(node):
