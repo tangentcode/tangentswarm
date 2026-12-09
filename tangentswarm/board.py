@@ -776,6 +776,11 @@ def _draft(n, repo, sh=None):
                           error='no repo for the PR: the board has more than one repo')
         return False
     argv = ['gh', 'pr', 'ready', str(n), '-R', repo, '--undo']
+    from . import draftq
+    try:
+        kept = draftq.token(repo, n)  # Codex on PR #457: only this hold is dropped on a success
+    except OSError:
+        kept = None
     try:
         if sh:
             r = sh(argv)
@@ -798,8 +803,7 @@ def _draft(n, repo, sh=None):
         return False
     eventdb.log_event('draft', source='board', action='undo-ready', pr=n, actor=eventdb.SOURCE or None, repo=repo)
     try:
-        from . import draftq
-        draftq.drop(repo, n)  # a draft now: a kept conversion is not needed
+        draftq.drop(repo, n, kept)  # a draft now: the hold read before is not needed; a newer one stays
     except OSError:
         pass
     return True

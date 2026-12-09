@@ -161,10 +161,40 @@ def test_a_later_draft_success_drops_the_kept_conversion(monkeypatch):
     assert board.REAL_MAKE_DRAFT(657, P4, sh) and draftq.load() == {}
 
 
+def test_a_draft_success_keeps_a_hold_made_during_the_conversion(monkeypatch):
+    """Codex on PR #457: another process holds a newer conversion of the same PR while this
+    gh call runs (ready again, then a rate-limited move back to In Progress). The success of
+    the older conversion must not drop the newer hold."""
+    monkeypatch.setattr(board, '_drop_premerge_labels', lambda n, repo: True)
+    draftq.hold(P4, 657, 0)
+
+    def sh(argv):
+        draftq.hold(P4, 657, 999.0)  # the newer hold, made during the gh call
+        return subprocess.CompletedProcess(argv, 0, '', '')
+    assert board.REAL_MAKE_DRAFT(657, P4, sh)
+    assert draftq.load()[f'{P4}#657']['due'] == 999.0
+
+
+def test_a_draft_success_with_no_hold_before_keeps_a_hold_made_during_it(monkeypatch):
+    """The neighbor: no entry before the call (a webhook draft), a new hold during it."""
+    monkeypatch.setattr(board, '_drop_premerge_labels', lambda n, repo: True)
+
+    def sh(argv):
+        draftq.hold(P6, 3, 999.0)
+        return subprocess.CompletedProcess(argv, 0, '', '')
+    assert board.REAL_MAKE_DRAFT(3, P6, sh) and f'{P6}#3' in draftq.load()
+
+
+def test_drop_needs_the_token_it_read():
+    draftq.hold(P4, 7, 0)
+    assert draftq.drop(P4, 7, None) is False and draftq.drop(P4, 7, 12345) is False
+    assert f'{P4}#7' in draftq.load()
+
+
 def test_the_same_number_in_two_repos_does_not_collide():
     draftq.hold(P4, 7, 0)
     draftq.hold(P6, 7, 0)
-    draftq.drop(P4, 7)
+    draftq.drop(P4, 7, draftq.token(P4, 7))
     assert list(draftq.load()) == [f'{P6}#7']
 
 
@@ -196,7 +226,7 @@ def test_draft_retry_matrix(repo, col, draft, state, outcome):
     draftq.hold(repo, 9, 100.0, now=lambda: 50.0)
     drafted = []
     got = draftq.retry_due(lambda r, n: dict(state=state, draft=draft, col=col, head='h', item='I'),
-                           lambda r, n: drafted.append((r, n)) or draftq.drop(r, n) or True,
+                           lambda r, n: drafted.append((r, n)) or draftq.drop(r, n, draftq.token(r, n)) or True,
                            now=lambda: 101.0, out=lambda line: None)
     assert got == [(f'{repo}#9', outcome)]
     assert drafted == ([(repo, 9)] if outcome == 'draft' else [])

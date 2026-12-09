@@ -78,12 +78,22 @@ def hold(repo, n, due, why='', now=time.time):
     return d[k]
 
 
-def drop(repo, n, token=None):
-    """Forget PR repo#n; with token, only while the entry is still the one that was read."""
+def token(repo, n):
+    """The token of the entry of PR repo#n now, or None when there is none. Read it before an
+    action, and give it to drop() after: a hold made meanwhile has a new token and stays."""
+    return (load().get(key(repo, n)) or {}).get('token')
+
+
+def drop(repo, n, token):
+    """Forget PR repo#n, only while its entry still has token (the one read before the
+    action). Codex on PR #457: never an unconditional drop, so a newer hold made by another
+    process during the action is kept."""
+    if token is None:
+        return False
     with lock():
         d = load()
         e = d.get(key(repo, n))
-        if e is None or (token is not None and e.get('token') != token):
+        if e is None or e.get('token') != token:
             return False
         del d[key(repo, n)]
         _save(d)
