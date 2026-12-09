@@ -14,6 +14,7 @@ REPORT = ('Merged main; 42/42 tests pass.\n\n**Possible follow-up**\n'
           'Making the two share one kernel needs a decision, so I did not change it in this merge.')
 ASK = 'Two ways to do step 2. Port 80 or 8080?'
 WAIT = 'Step 1 is pushed (partial scope). Step 2 needs your decision.'
+DEFER = 'Tests pass. I did not change the API because it needs your decision.'  # Codex on #456
 COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.NEEDS_INPUT, board.HUMAN_REVIEW)
 ASKS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY)  # stophook.ASK_COLS
 
@@ -21,13 +22,13 @@ ASKS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY)  # stophook.ASK_COLS
 def want(col, text, handed):
     """'moved' (Needs Input and posted), 'left' (a question, but not in an ask column), or
     'report' (not a question: nothing posted, no move; the owner bot is told in an ask column)."""
-    if text == 'report' or (handed and col == board.AUTO_REVIEW and text == 'wait'):
+    if text == 'report' or (handed and col == board.AUTO_REVIEW and text in ('wait', 'defer')):
         return 'report'
     return 'moved' if col in ASKS else 'left'
 
 
 STATE_MATRIX = [(col, text, handed, want(col, text, handed))
-                for col in COLS for text in ('report', 'ask', 'wait') for handed in (False, True)]
+                for col in COLS for text in ('report', 'ask', 'wait', 'defer') for handed in (False, True)]
 
 
 @pytest.mark.parametrize('col, text, handed, expect', STATE_MATRIX)
@@ -42,7 +43,7 @@ def test_stop_hook_question_matrix(wt, tmp_path, monkeypatch, col, text, handed,
     g['OPT'] = {'In Progress': 'x', 'Auto Review': 'y'}
     g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
     calls = []
-    t = transcript(tmp_path, {'report': REPORT, 'ask': ASK, 'wait': WAIT}[text])
+    t = transcript(tmp_path, {'report': REPORT, 'ask': ASK, 'wait': WAIT, 'defer': DEFER}[text])
     line = stophook.needs_input(wt, 'feat', str(t), g=g, sh=calls.append, merges=lambda c, h: True)
     posted = [c for c in calls if stophook.QUESTION_MARK in str(c)]
     moved = [c for c in calls if board.OPTION[board.NEEDS_INPUT] in c]

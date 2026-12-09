@@ -139,6 +139,15 @@ REPORT_826 = ('Merged main into the branch. New head eb1ccfdc; the conflicts are
     ('Step 2 needs a decision. I did not change it until you decide.', False),  # it still waits
     ('Step 2 needs your decision.', False),
     ('**Possible follow-up**\nShould the two share one kernel?', False),  # a "?" still asks
+    # Codex on #456: a deferred change that waits for Michal still asks
+    ('I did not change the API because it needs your decision.', False),
+    ('I did not change the API; it needs a decision.', False),
+    ('I did not change the API, so it needs a decision.', False),  # not limited to this merge
+    ('**Possible follow-up**\nThe kernel needs your decision before this merges.', False),
+    ('## Out of scope\nPlease confirm the kernel plan.', False),
+    ('Out of scope: you decide which port we use.', False),
+    ('Follow-up: Michal needs a decision on the kernel.', False),
+    ('The kernel needs a decision, so I did not touch it in this PR.', True),
 ])
 def test_a_follow_up_that_is_not_part_of_the_pr_asks_nothing(q, nothing):
     assert qc.asks_nothing(q) is nothing

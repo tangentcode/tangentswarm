@@ -63,22 +63,33 @@ FOLLOW_UP_RE = re.compile(r"^(?:" + FOLLOW_UP + r")$", re.I)
 # A sentence that says the worker did not block on its point: "..., so I did not change it in
 # this merge.", "not part of this PR", "a separate decision".
 NOT_BLOCKING_RE = re.compile(
-    r"\b(?:did\s+not|didn.t|do\s+not|don.t|will\s+not|won.t)\s+(?:block|wait|change|touch)\b|"
+    r"\b(?:did\s+not|didn.t|do\s+not|don.t|will\s+not|won.t)\s+(?:block|wait)\b|"
+    # a deferred change is not blocking only when it is limited to this merge or PR (Codex on
+    # #456: "I did not change the API because it needs your decision." still waits)
+    r"\b(?:did\s+not|didn.t|will\s+not|won.t)\s+(?:change|touch)\b[^.!?;]*?\bin\s+this\s+"
+    r"(?:merge|pr|pull\s+request|change|branch|round)\b|"
     r"\bnot\s+block(?:ing|ed)?\b|\bnon-blocking\b|\bnot\s+(?:part\s+of|needed\s+(?:for|in))\s+this\b|"
     r"\bout\s+of\s+(?:the\s+|this\s+(?:pr.s\s+)?)?scope\b|"
     r"\b(?:as|for|in)\s+a\s+(?:possible\s+|separate\s+|later\s+)?follow[- ]?up\b|"
     r"\bseparate\s+(?:decision|ticket|issue|pr)\b", re.I)
 # ... unless it waits for the answer all the same: "I did not change it until you decide".
 STILL_WAITS_RE = re.compile(r"\b(?:until|unless|before|once)\b", re.I)
+# An ask put to Michal himself is kept wherever it stands, in a follow-up part too (Codex on
+# #456): "your decision", "you decide", "please confirm", "Michal".
+ADDRESSED_RE = re.compile(
+    r"\byour\s+(?:decision|answer|call|choice|approval|go-ahead|ok|pick)\b|"
+    r"\byou\s+(?:decide|choose|pick|confirm|approve)\b|\bmichal\b|"
+    r"\bplease\s+(?:decide|confirm|choose|pick|approve|advise|answer)\b", re.I)
 
 
 def open_part(q):
     """q without its follow-up parts (tangentswarm #449): a section under a follow-up or
     out-of-scope heading (to the next heading), a paragraph that starts with such a label, and
-    a sentence that says the worker did not block on it. Platform #826: "**Possible
+    a sentence that says the worker did not block on it. A sentence that asks Michal himself
+    (ADDRESSED_RE) stays, and so does one that still waits (STILL_WAITS_RE). Platform #826: "**Possible
     follow-up**: Making the two share one kernel needs a decision, so I did not change it in
     this merge." is a merge report, not a question."""
-    kept, section, label = [], False, False
+    kept, dropped, section, label = [], [], False, False
     for line in (q or '').splitlines():
         if not line.strip():
             label = False
@@ -92,10 +103,13 @@ def open_part(q):
             continue
         if LABEL_RE.match(line):
             label = True
-        if not (section or label):
-            kept.append(line)
-    sentences = SENTENCE_RE.split(' '.join(' '.join(kept).split()))
-    return ' '.join(s for s in sentences if not (NOT_BLOCKING_RE.search(s) and not STILL_WAITS_RE.search(s)))
+        (dropped if section or label else kept).append(line)
+
+    def sentences(lines):
+        return SENTENCE_RE.split(' '.join(' '.join(lines).split()))
+    return ' '.join([s for s in sentences(kept) if ADDRESSED_RE.search(s) or STILL_WAITS_RE.search(s)
+                     or not NOT_BLOCKING_RE.search(s)]
+                    + [s for s in sentences(dropped) if ADDRESSED_RE.search(s)]).strip()
 
 
 def asks_nothing(q):
