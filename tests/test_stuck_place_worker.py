@@ -227,3 +227,44 @@ def test_the_report_rule_names_the_tangentswarm_tools_when_report_status_is_miss
 @pytest.fixture(autouse=True)
 def _no_events(monkeypatch):
     monkeypatch.setattr(parking, '_event', lambda *a, **k: None)
+
+
+# -- Codex on PR #481: the test-slot rule on every park path ----------------------------------
+
+SLOT = {**WATCHER, 4500: dict(ppid=4100, comm='bash', cmd='bash -c ~/bin/test-slot npm run e2e'),
+        4501: dict(ppid=4500, comm='node', cmd='node e2e.js')}
+
+
+def test_a_menu_with_a_test_slot_run_is_not_answered_even_when_its_work_is_pushed(tmp_path, monkeypatch):
+    monkeypatch.setattr(exitmenu, 'unpushed', lambda cwd: None)   # clean and pushed: #406 would answer
+    ops = MenuOps(cwd=str(tmp_path), procs=dict(SLOT))
+    assert 'test-slot run' in parking.menu_problem(ops, '%630', 4100)
+    ok, note = parking.park('%630', ops=ops, wait=0, settle=0, lock=open_lock)
+    assert not ok and 'test-slot run' in note and ops.keys == []          # never 'Exit and stop tasks'
+    assert ('send-keys', '-t', '%630', 'Escape') in ops.calls              # Stay: it reads its run
+    ops2 = MenuOps(cwd=str(tmp_path), procs=dict(WORK))                    # a plain pytest: #406 stays
+    assert parking.menu_problem(ops2, '%630', 4100) is None
+
+
+def test_the_idle_backup_pass_presses_esc_for_a_test_slot_run(tmp_path, monkeypatch):
+    from test_parking import IdleOps
+    monkeypatch.setattr(exitmenu, 'unpushed', lambda cwd: None)
+    now = 1_800_000_000
+    ops = IdleOps([('agents', 'swarm-864-fix', '%630', now - 3600)], cwd=str(tmp_path), screen=MENU,
+                  procs=dict(SLOT))
+    parked = []
+    parking.idle_pass(ops=ops, out=lambda line: None, state_path=tmp_path / 'idle.json', now=now, excludes=[],
+                      hz=100, park_fn=lambda pane, **k: parked.append(pane) or (True, 'parked'), sample=0)
+    assert parked == [] and any(c[:1] == ('send-keys',) and c[-1] == 'Escape' for c in ops.calls)
+
+
+def test_the_flow_park_keeps_a_worker_with_a_test_slot_run(monkeypatch):
+    parked = []
+    claudes = [dict(pr=865, pane='%631', session='t' * 36, cwd='/v', pid=4100, status='idle'),
+               dict(pr=866, pane='%632', session='u' * 36, cwd='/u', pid=7000, status='idle')]
+    monkeypatch.setattr(slots, 'attach_prs', lambda c, prs: c)
+    prs = {865: dict(state='OPEN', head='b' * 40), 866: dict(state='OPEN', head='c' * 40)}
+    out = []
+    slots.park_ready(prs, {board.READY: [dict(number=865), dict(number=866)]}, out=out.append, claudes=claudes,
+                     park=lambda c, o: parked.append(c['pr']) or None, table=dict(SLOT))
+    assert parked == [866] and any('#865' in line and 'test-slot run' in line for line in out)

@@ -750,6 +750,7 @@ def split_children(table, root):
     return mcp, other
 
 
+TEST_SLOT_HOLD = 'a test-slot run in flight'
 TEST_SLOT_RE = re.compile(r'(^|[\s/])test-slot(\s|$)|tangentswarm\.testslot\b')
 
 
@@ -791,7 +792,7 @@ def hold_reason(repo=None, pr=None, cwd=None, table=None, root=None):
     if table is not None and root:
         runs = test_slot_runs(table, root)
         if runs:
-            return f"its Claude still has a test-slot run in flight (pid {runs[0]})"
+            return f"its Claude still has {TEST_SLOT_HOLD} (pid {runs[0]})"
     return None
 
 
@@ -988,6 +989,8 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
             if NOT_IN_TABLE in why_not and ops.alive(pid):  # tangentswarm #475: a bug, not a wait
                 pid_bug(ops, pane, pid, repo, pr)
                 return False, f"{pane}: not parked: {why_not} (a swarm bug: the owner was told once)"
+            if TEST_SLOT_HOLD in why_not:  # Codex on PR #481: it must keep running: 'Stay' (Esc)
+                return False, f"{pane}: not parked: {why_not}; " + stay(ops, pane)
 
             if ops.now() >= end:
                 return False, f"{pane}: not parked: {why_not}"
@@ -1050,10 +1053,10 @@ def menu_problem(ops, pane, pid, raw=None, table=None):
         return "it left Claude's /exit menu"
     if not exitmenu.keys(ops.plain(raw)):
         return f"no '{exitmenu.EXIT_OPTION}' line on Claude's /exit menu"
-    held = hold_reason(cwd=lambda: ops.cwd_of(pid))
+    table = ops.procs() if table is None else table
+    held = hold_reason(cwd=lambda: ops.cwd_of(pid), table=table, root=pid)  # Codex on PR #481: test-slot too
     if held:
         return f"on Claude's /exit menu: {held}"
-    table = ops.procs() if table is None else table
     why = exitmenu.problem(table, pid, cwd=ops.cwd_of(pid) if exitmenu.work(table, pid) else None)
     return f"on Claude's /exit menu: {why}" if why else None
 
@@ -1593,7 +1596,7 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
                     new_state[pane]['told'] = True
             new_state[pane]['menu_since'] = since
             why = menu_problem(ops, pane, pid, raw, table2)
-            if why and not dry and hold_reason(cwd=cwd_of[pane]):  # tangentswarm #475: keep it running
+            if why and not dry and hold_reason(cwd=cwd_of[pane], table=table2, root=pid):  # #475: keep it running
                 why += '; ' + stay(ops, pane)
             if not why and now - since < exitmenu.MENU_WAIT:
                 why = f"on Claude's /exit menu for {(now - since) / 60:.1f} min (answered after " \

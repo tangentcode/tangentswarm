@@ -399,6 +399,7 @@ class Place:
         gone = [k for k in self.d['waiting'] if k not in ar]
         for k in gone:  # a PR that left Auto Review waits no more
             self.d['waiting'].pop(k)
+        self.retry_stalls()
         for _ in range(4):  # each failure frees the place; the next PR starts in the same pass
             st = [p for p in cols.get(board.STAGING) or [] if isinstance(p, dict)]
             if len(st) > 1:
@@ -789,6 +790,28 @@ class Place:
                      f"its worker is {st}" + ('' if st == 'busy' else ': sent the jobs again'))
         return None
 
+    def send_stall(self, k, text, n):
+        """One stall notice (stall.send). True once delivered; a failure is logged."""
+        from . import stall
+        try:
+            ok, note = stall.send(text, k, pr=n)
+        except Exception as e:  # a notice never keeps the place
+            ok, note = False, f"{type(e).__name__}: {str(e)[:120]}"
+        self.out(f"place: #{n} stall notice: {note}")
+        return ok
+
+    def retry_stalls(self):
+        """Codex on PR #481: a stall notice that failed after its PR left the place is tried
+        again each pass (place.json 'stall_retry', keyed by the stall key, which names the PR
+        and head) until it is delivered, without holding the place."""
+        if self.dry:
+            return
+        for k, v in list((self.d.get('stall_retry') or {}).items()):
+            if self.send_stall(k, v.get('text') or '', v.get('pr')):
+                self.d['stall_retry'].pop(k, None)
+        if not self.d.get('stall_retry'):
+            self.d.pop('stall_retry', None)
+
     def job_timeout(self, p, rec, jobs_now, why, waited, st, sig):
         """The PR leaves the place for In Progress with its jobs; one stall notice to Michal
         (tangentswarm #202 channel: stall.send). The notice is marked only once delivered."""
@@ -802,13 +825,12 @@ class Place:
                 f"its worker's jobs only ({waits}), with no new head and no PR body change. Its worker is "
                 f"{st}. The swarm sends #{n} back to In Progress with its jobs, and the next PR takes the place.")
         if rec.get('stall_told') != sig and not self.dry:
-            try:
-                ok, note = stall.send(text, stall.key(n, head, 'place job wait'), pr=n)
-            except Exception as e:  # a notice never keeps the place
-                ok, note = False, f"{type(e).__name__}: {str(e)[:120]}"
+            k = stall.key(n, head, 'place job wait')
+            ok = self.send_stall(k, text, n)
             if ok:
                 rec['stall_told'] = sig
-            self.out(f"place: #{n} stall notice: {note}")
+            else:  # Codex on PR #481: the place lets the PR go, so the retry lives outside it
+                self.d.setdefault('stall_retry', {})[k] = {'text': text, 'pr': n, 'repo': self.repo}
         relay = (f"Coordinator: #{n} left the Staging place: {reason}. Do these jobs, edit the PR body "
                  "(and push if you change code), then report done.\n\n" + '\n\n'.join(t for _, t in jobs_now))
         return 'fail', reason, relay

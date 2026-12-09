@@ -181,3 +181,20 @@ def test_the_real_worker_state_reads_tmux_proc_and_the_parked_records(monkeypatc
     table.pop(11)
     monkeypatch.setattr(parking, 'find_of_pr', lambda repo=None, branch=None: {'pane': '%630'})
     assert real('tangentcode/platform', 864, 'fix-864') == 'parked'
+
+
+@pytest.mark.parametrize('worker', WORKER)
+def test_a_failed_stall_notice_is_retried_after_the_pr_left_until_it_is_delivered(monkeypatch, worker):
+    """Codex on PR #481 (class 3): the PR leaves, so the retry lives outside the place record."""
+    g, f, p, _ = setup('7a', 'timeout', worker, (), monkeypatch)
+    tries = []
+    monkeypatch.setattr(stall, 'send', lambda text, k, pr=None, **kw: tries.append(k) or (False, 'the POST failed'))
+    assert place(g, f, [], now=T).run({board.STAGING: [p]}) == [(5, board.IN_PROGRESS)]
+    assert S.load()['current'] is None and len(S.load()['stall_retry']) == 1
+    place(g, f, [], now=T + 60).run({})                  # still failing: kept
+    assert len(tries) == 2 and len(S.load()['stall_retry']) == 1
+    monkeypatch.setattr(stall, 'send', lambda text, k, pr=None, **kw: tries.append(k) or (True, 'sent'))
+    place(g, f, [], now=T + 120).run({})                 # delivered: removed
+    assert len(tries) == 3 and 'stall_retry' not in S.load()
+    place(g, f, [], now=T + 180).run({})                 # duplicate pass: nothing sent again
+    assert len(tries) == 3 and '#5 held the one-at-a-time Staging place' not in ''.join(tries)
