@@ -23,9 +23,16 @@ The lift, when every blocker (native and named) is closed or merged: one comment
 hold is lifted, then the label comes off, then the next step (next_step, a fresh card read):
   - an issue in Blocked goes to Backlog; an issue in Backlog stays there, and the pull picks it
     like any other unblocked Backlog card;
-  - a PR in Blocked goes to In Progress; a PR in In Progress or Needs Input stays with its worker;
+  - a PR in Blocked goes to In Progress, and a PR in In Progress stays there; either way its
+    worker is resumed, or started when it has none (resume_worker, tangentswarm #465: platform
+    #748 sat as a draft in In Progress with no worker after its hold was lifted);
+  - a PR in Needs Input stays with its worker (it waits for an answer);
   - a PR in a merge column gets the final-check wake (the owner bot of the item's board, else
     swarmbot/minbot through the exception wake).
+A person who removes the label by hand lifts the hold too (tangentswarm #465): swarm-webhook
+runs the same next step for an `unlabeled` event of the `blocked` label (unlabeled()). The
+removal the lift makes itself is recorded first (own_unlabel), so that event is not a second
+lift.
 swarm-webhook pokes swarm-promoted with each close or merge in a swarm repo; it reads at once
 what the closed item blocks (the reverse relationship, issues/N/dependencies/blocking, also
 for the issues a merged PR closes) and checks only those (recheck). The full sweep runs every
@@ -57,8 +64,8 @@ _CARD = ('projectItems(first:20){nodes{id project{id} '
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){__typename
   ...on Issue{state labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}} %s}
-  ...on PullRequest{state headRefOid labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
-   closingIssuesReferences(first:20){nodes{number repository{nameWithOwner}}} %s}}}}""" % (_CARD, _CARD)
+  ...on PullRequest{state headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
+   closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner}}} %s}}}}""" % (_CARD, _CARD)
 
 SEARCH_Q = """query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{
  ...on Issue{number repository{nameWithOwner} comments(last:100){nodes{body}}}
@@ -310,6 +317,7 @@ def _check(repo, n, gql, sh, wake, dry):
     # removal cannot lose it (the label-free item is not found by the next search)
     keep_wake(repo, int(n), blockers, item.get('headRefOid'), key)
     if is_blocked(_names(now)):
+        own_unlabel(repo, n)  # tangentswarm #465: its `unlabeled` event is this lift, not a person's
         try:
             sh(['gh', 'api', '-X', 'DELETE', f'repos/{repo}/issues/{int(n)}/labels/{LABEL}'])
         except Exception as e:
@@ -455,15 +463,17 @@ def _retry_wake(gql, repo, n, key, wake, dry):
 NO_WAKE_COLS = ('In Progress', 'Needs Input')  # a PR here is still a worker's: no merge wake
 
 
-def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None):
+def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, resume=None):
     """tangentswarm #431: what follows a lift, from a fresh read of the card (the label is off).
       - an issue in Blocked goes to Backlog; an issue in Backlog (or any other column) stays, and
         the pull picks it like any other unblocked Backlog card (its cached blocker read is
         dropped, so the next pick reads it again);
-      - a PR in Blocked goes to In Progress, the normal flow; a PR in In Progress or Needs Input
-        is left to its worker;
+      - a PR in Blocked goes to In Progress, the normal flow, and a PR in In Progress stays: its
+        worker is resumed, or started when it has none (resume_worker, tangentswarm #465);
+      - a PR in Needs Input is left to its worker (it waits for an answer);
       - a PR in a merge column (or with no card) gets the final-check wake (wake_owner).
-    A failed move raises: the kept wake stays on disk and the next sweep tries again.
+    A failed move or worker start raises: the kept wake stays on disk and the next sweep tries
+    again (the move is not made twice: the column is read fresh; the start is once per key).
     Returns a note line."""
     from . import blockers as N, board
     gql = gql or _gql()
@@ -480,10 +490,122 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None):
         return f"{repo}#{n} stays in {col or 'no column'}; the pull may pick it"
     if col == board.BLOCKED:
         (move or _move)(repo, n, kind, card, board.IN_PROGRESS, col)
-        return f"moved {repo}#{n} Blocked -> In Progress"
+        note = (resume or resume_worker)(repo, n, item, _why(blockers), key)
+        return f"moved {repo}#{n} Blocked -> In Progress; {note}"
+    if col == board.IN_PROGRESS:
+        return f"{repo}#{n} stays in {col}; " + (resume or resume_worker)(repo, n, item, _why(blockers), key)
     if col in NO_WAKE_COLS:
         return f"{repo}#{n} stays in {col} with its worker"
     return (owner or wake_owner)(repo, n, blockers, head or item.get('headRefOid'), key)
+
+
+def _why(blockers):
+    return (f"{', '.join(ref(b) for b in blockers)} closed" if blockers
+            else f"the {LABEL} label was removed by hand")
+
+
+def resume_text(repo, n, why):
+    return (f"Coordinator: {repo}#{n}: the {LABEL} hold is lifted ({why}). Go on with the work: rebase on "
+            "the base branch if a blocker changed it, finish the work with tests, run the checks and push, "
+            "then mark the PR ready and report as your brief says.")
+
+
+def resume_worker(repo, n, item, why, key, p4=None, p6=None):
+    """tangentswarm #465: after a lift, the worker of PR repo#n (In Progress) gets the work back
+    at once, with no wait for the idle sweep: its live or parked Claude gets one line, and a PR
+    with no worker gets a new one. Once per key (the lift): a retry of a kept wake after a
+    start does not start a second worker. The mark is set only after the start or resume
+    returned; a failure raises, and the kept wake is tried again.
+      - platform (Project 4): Flow.hand_off, the relay path of the swarm (slots.revive; with no
+        worktree or window, a worker start with the relay as its brief, slots.start_later);
+      - a board that runs the swarm flow (Project 6): _resume_p6.
+    Returns a note line."""
+    from . import alerts, board, slots
+    once = f"{key}:worker"
+    st = alerts.state()
+    with alerts.once_lock(once):
+        if alerts.done_now(st, once):
+            return f"the worker of {repo}#{n} was resumed or started before"
+        text = resume_text(repo, n, why)
+        if repo == slots.REPO:
+            note = (p4 or _resume_p4)(int(n), item.get('headRefName') or '', text)
+        elif board.is_flow_repo(repo):
+            note = (p6 or _resume_p6)(repo, int(n), item, text)
+        else:
+            return f"{repo}#{n}: its board has no swarm worker; no worker started"
+        st.mark(once)
+    return note
+
+
+def _resume_p4(n, branch, text):
+    from . import flow
+    relay = flow.RELAY_DIR / f"relay-{int(n)}-unblocked.md"
+    relay.write_text(text + '\n')
+    ok, said = flow.Flow(dry_run=False, out=lambda line: None, g={}).hand_off(
+        {'number': int(n), 'branch': branch}, text, relay)
+    return f"its worker: {said}"
+
+
+def _resume_p6(repo, n, item, text, has_worker=None, revive=None, launch=None):
+    """A Project 6 PR: a live or parked Claude (slots.revive_p6) gets the line; a refused send
+    raises (retried: never a second worker beside one that exists). With no worker at all,
+    read right before the start, p6launch starts one on the PR's branch for the issue it
+    closes, with a brief that points at the launch brief."""
+    from . import p6launch, slots
+    branch = item.get('headRefName') or slots.gh_pr_branch(repo, n)  # a failed read raises: retried
+    if not branch:
+        raise RuntimeError(f"{repo}#{n}: its head branch is not known: no worker started")
+    if (has_worker or _p6_has_worker)(repo, n, branch):
+        lines = []
+        rc = (revive or slots.revive_p6)(repo, n, text, out=lines.append, branch_of=lambda r, x: branch)
+        said = lines[-1] if lines else f'rc={rc}'
+        if rc != 0:
+            raise RuntimeError(f"{repo}#{n}: the resume of its worker was refused: {said}")
+        return f"its worker: {said}"
+    issues = [(i['number'], i.get('title') or '') for i in
+              ((item.get('closingIssuesReferences') or {}).get('nodes') or [])
+              if i.get('number') and ((i.get('repository') or {}).get('nameWithOwner') or repo) == repo]
+    if not issues:
+        raise RuntimeError(f"{repo}#{n} has no worker and closes no issue of {repo}, so p6launch cannot "
+                           "start one: start it by hand")
+    i, title = issues[0]
+    if launch is None:
+        if (repo, int(i)) in p6launch.spooled():
+            return f"a launch of {repo}#{i} is on its way already"
+        path = write_brief(repo, n, branch, item.get('url') or '', issues, text)
+        p6launch.queue(repo, i, title, brief=str(path))
+        return f"no worker: p6launch of {repo}#{i} queued with brief {path}"
+    return launch(repo, i, title)
+
+
+def _p6_has_worker(repo, n, branch):
+    """True when PR repo#n has a live Claude or a parked session (read now)."""
+    from . import parking, slots
+    if slots.p6_worker(repo, branch, recover=True)[0] is not None:
+        return True
+    return bool(parking.find_of_pr(repo=repo, branch=branch) or slots.closed_record(repo, n, branch))
+
+
+def write_brief(repo, n, branch, url, issues, text):
+    from . import brief, sweep
+    c = {'repo': repo, 'n': int(n)}
+    original = sweep.original_brief(c)
+    first = (f"Read the original brief first: {original}. Its rules still hold." if original
+             else "No launch brief was found: the PR body and the issue it closes are the spec.")
+    path = Path(brief.BRIEF_DIR) / f"unblocked-{repo.split('/')[-1].lower()}-{int(n)}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"""# {repo} PR #{n}: its hold is lifted (tangentswarm #465)
+
+The swarm started you because the hold on PR #{n} ({url}) on branch {branch} is lifted, and
+no worker had it. You own it now. The issue it closes: {', '.join(f'#{i}' for i, _ in issues)}.
+
+{first}
+
+{text}
+
+Do not ask questions in the pane. Ask only through the swarm MCP needs_input tool.
+""")
+    return path
 
 
 def _move(repo, n, kind, card, to, frm):
@@ -499,8 +621,7 @@ def wake_owner(repo, n, blockers, head, key, post=None, fallback=None):
     through the exception wake (webhook.wake_exception keeps it and sends it again)."""
     from . import alerts, webhook
     st = alerts.state()
-    why = (f"{repo}#{n}: hold lifted ({', '.join(ref(b) for b in blockers)} closed): "
-           "final-check and merge it")
+    why = f"{repo}#{n}: hold lifted ({_why(blockers)}): final-check and merge it"
     with alerts.once_lock(key):
         if alerts.done_now(st, key):
             return 'the bot was woken before'
@@ -648,6 +769,86 @@ def recheck(items, gql=None, sh=None, wake=None, dry=False, out=None):
         if out:
             out(f"{res['state']}: {res['why']}")
     return results
+
+
+# -- tangentswarm #465: a person removes the label by hand ---------------------------------------
+
+OWN_TTL = 6 * 3600  # s a record of the lift's own removal counts (its event comes in seconds)
+
+
+def own_path():
+    return poke_path().with_name('blocked-own-unlabels.json')
+
+
+def _own(change):
+    """Read, change and write the own-removal records {'owner/repo#N': time} under one lock
+    (atomic write). Returns what change returns."""
+    import fcntl
+    import json
+    path = own_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{path}.lock", 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            try:
+                d = json.loads(path.read_text())
+                d = d if isinstance(d, dict) else {}
+            except (OSError, ValueError):
+                d = {}
+            new, out = change(dict(d))
+            if new != d:
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(new))
+                os.replace(tmp, path)
+            return out
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def own_unlabel(repo, n, now=None):
+    """The lift removes the label next: record it first, so its `unlabeled` event is known."""
+    t = time.time() if now is None else now
+    _own(lambda d: (dict(d, **{f"{repo}#{int(n)}": t}), None))
+
+
+def take_own_unlabel(repo, n, now=None):
+    """True (and the record goes) when the lift removed the label of repo#n itself."""
+    t, k = (time.time() if now is None else now), f"{repo}#{int(n)}"
+
+    def change(d):
+        at = d.pop(k, None)
+        d = {x: v for x, v in d.items() if isinstance(v, (int, float)) and t - v < OWN_TTL}
+        return d, isinstance(at, (int, float)) and t - at < OWN_TTL
+    return _own(change)
+
+
+def unlabeled(repo, n, stamp, gql=None, wake=None, now=None):
+    """tangentswarm #465 (minbot on platform #748, 2026-12-08: the webhook log said "skip:
+    pull_request unlabeled"): a person removed the `blocked` label by hand. That lifts the
+    hold: the card gets the same next step as after a lift (next_step: the worker is resumed
+    or started, an issue goes Blocked -> Backlog). Under the item's lock (the lift takes it
+    too) and on a fresh read:
+      - the lift removed the label itself (own_unlabel): nothing more, the lift did the step;
+      - the item is closed, or has the label again (a late event): nothing;
+      - else the wake is kept on disk before it is sent, so a failure is retried by the sweep.
+    stamp: the event's time; a duplicate delivery has the same key, so the worker start or
+    resume and the owner wake run once. Returns a note line."""
+    from . import alerts
+    what = f"{repo}#{int(n)}"
+    with alerts.once_lock(_lock_key(repo, n)):
+        if take_own_unlabel(repo, n, now):
+            return f"{what}: the label removal was the swarm's own lift: nothing more"
+        gql = gql or _gql()
+        item = read_item(gql, repo, n)
+        if not item or item.get('state') != 'OPEN':
+            return f"{what} is {((item or {}).get('state') or 'gone').lower()}: nothing to do"
+        if is_blocked(_names(item)):
+            return f"{what} has the {LABEL} label again: it stays held"
+        key = f"blocked-unlabel:{what}:{stamp}:{_current(item)[0]}"
+        keep_wake(repo, int(n), [], item.get('headRefOid'), key)
+        note = send_wake(key, wake, gql)
+    _log('unlabel', repo, n, ['the label was removed by hand', note])
+    return f"{what}: the {LABEL} label was removed by hand; {note}"
 
 
 def poked_at():
