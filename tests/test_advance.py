@@ -1294,7 +1294,19 @@ def pr835(threads=None, comments=None, reviews=()):
         threads = [head_thread(commit=OLD, tid='OPEN'), head_thread(commit=OLD, outdated=True, tid='OUTDATED')]
     if comments is None:
         comments = [stale_flags(), receipt(H)]
-    return dict(codex_pr(comments=comments, reviews=reviews, threads=threads), mergeable='MERGEABLE')
+    pr = dict(codex_pr(comments=comments, reviews=reviews, threads=threads), mergeable='MERGEABLE')
+    for key in ('reviews', 'reviewThreads'):  # a CODEX_FIELDS read: both are read in full
+        pr[key]['pageInfo'] = {'hasPreviousPage': False}
+    return pr
+
+
+def cut(pr, key, info):
+    """pr with the pageInfo of connection key set to info (None: no pageInfo in the read)."""
+    conn = dict(pr[key])
+    conn.pop('pageInfo', None)
+    if info is not None:
+        conn['pageInfo'] = info
+    return dict(pr, **{key: conn})
 
 
 def test_a_clean_receipt_outweighs_summary_flags_from_older_head_threads():
@@ -1328,12 +1340,38 @@ def test_the_summary_stays_clean_after_the_minbot_pass_resolved_the_threads():
      pr835(threads=[head_thread(commit=OLD, tid='OPEN'),
                     dict(head_thread(tid='X'), comments={'nodes': [{'author': CODEX, 'originalCommit': None}]})])),
     ('a Codex review of the head with comments', pr835(reviews=[codex_review('P1: a real bug')])),
+    # Codex on PR #428: a review or thread of the head can be cut off by the last:N window
+    ('more reviews than the read has', cut(pr835(), 'reviews', {'hasPreviousPage': True})),
+    ('more threads than the read has', cut(pr835(), 'reviewThreads', {'hasPreviousPage': True})),
+    ('a reviews read with no pageInfo', cut(pr835(), 'reviews', None)),
+    ('a threads read with no pageInfo', cut(pr835(), 'reviewThreads', None)),
+    ('a pageInfo with no hasPreviousPage', cut(pr835(), 'reviewThreads', {})),
 ])
 def test_summary_flags_stay_findings_unless_older_head_threads_explain_them(why, pr):
     """Fail closed: only the #835 shape makes stale flags clean."""
     assert not A.stale_summary(pr), why
     assert A.codex_decision(pr)[0] != 'clean', why
     assert A.addressed_threads(pr) == [], why
+
+
+def test_codex_fields_read_the_page_info_that_stale_summary_needs():
+    """Codex on PR #428: the real read asks for the pageInfo of both connections, else
+    stale_summary could never establish a complete read."""
+    for conn in ('reviews(last:', 'reviewThreads(last:'):
+        rest = A.CODEX_FIELDS.split(conn, 1)[1]
+        assert rest.split('nodes{', 1)[0].count('pageInfo{hasPreviousPage}') == 1, conn
+
+
+def test_a_cut_off_review_of_the_head_with_findings_keeps_the_summary_findings():
+    """Codex on PR #428 (advance.py stale_summary): a findings review of the head fell out of
+    the reviews window and its thread is resolved. The read looks like the #835 shape, but the
+    reviews page says there is more: the summary findings stay."""
+    pr = pr835()
+    assert A.codex_decision(pr)[0] == 'clean'
+    pr = cut(pr, 'reviews', {'hasPreviousPage': True})
+    assert A.codex_decision(pr) == ('findings', f'the Codex summary of {H[:8]} has findings')
+    assert A.addressed_threads(pr) == []
+    assert A.minbot_check(pr, H, runs=lambda h, r: [], prs=[]) is not None
 
 
 def note_gql(d, fail=()):

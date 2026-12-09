@@ -406,6 +406,15 @@ def test_stale_summary_flags_from_older_head_threads_with_a_clean_receipt_are_cl
            'comments': {'nodes': [{'author': CODEX, 'originalCommit': {'oid': 'b' * 40}}]}}
     rec = {'author': CODEX, 'createdAt': 'x', 'body': "**Reviewed commit:** `aaaaaaaa`\nDidn't find any major issues"}
     flags = summary(any_findings=True, unresolved=True)
-    assert tick.codex_status(pr(threads=[old], comments=[flags, rec])) == ('clean', 'clean receipt on head')
+
+    def whole(p):  # both connections read in full (advance.stale_summary needs pageInfo)
+        for key in ('reviews', 'reviewThreads'):
+            p[key] = dict(p[key], pageInfo={'hasPreviousPage': False})
+        return p
+    assert tick.codex_status(whole(pr(threads=[old], comments=[flags, rec]))) == ('clean', 'clean receipt on head')
+    assert tick.codex_status(pr(threads=[old], comments=[flags, rec]))[0] == 'findings'  # no pageInfo
+    cut = whole(pr(threads=[old], comments=[flags, rec]))
+    cut['reviewThreads']['pageInfo'] = {'hasPreviousPage': True}
+    assert tick.codex_status(cut)[0] == 'findings'  # more threads than the read has
     assert tick.codex_status(pr(threads=[old], comments=[flags]))[0] == 'findings'  # no receipt
     assert tick.codex_status(pr(comments=[flags, rec]))[0] == 'findings'  # no older-head thread

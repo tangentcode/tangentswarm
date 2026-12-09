@@ -66,8 +66,8 @@ CODEX_FIELDS = """number state isDraft headRefOid headRefName baseRefName mergea
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
  comments(last:40){nodes{author{login} body createdAt}}
  commits(last:1){nodes{commit{committedDate}}}
- reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
- reviewThreads(last:60){nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}}
+ reviews(last:30){pageInfo{hasPreviousPage} nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
+ reviewThreads(last:60){pageInfo{hasPreviousPage} nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}}
  """ + stacked.FIELDS
 
 
@@ -181,9 +181,12 @@ def stale_summary(pr):
     Codex review of the head has a comment, every unresolved Codex thread (outdated or not) has
     a known commit that is not the head, and at least one Codex thread is from an older head
     (resolved or not: Codex does not edit the flags when the MinBot pass resolves the thread).
+    Both the reviews and the review threads must be read in full (Codex on PR #428: a review
+    of the head with findings, or a thread on the head, can be cut off by the last:N window):
+    a read with no pageInfo, or with hasPreviousPage, is not known complete.
     Anything else keeps the summary's findings (fail closed)."""
     head = pr.get('headRefOid') or ''
-    if not head:
+    if not head or not (_read_whole(pr, 'reviews') and _read_whole(pr, 'reviewThreads')):
         return False
     comments = (pr.get('comments') or {}).get('nodes') or []
     if not any(_codex(c) and _receipt(c.get('body') or '', head) for c in comments):
@@ -202,6 +205,13 @@ def stale_summary(pr):
             continue
         older = True
     return older
+
+
+def _read_whole(pr, key):
+    """True when the read of connection key has every node: its pageInfo says there is no
+    earlier page. No pageInfo (a reader that did not ask for it) is not known complete."""
+    info = (pr.get(key) or {}).get('pageInfo')
+    return isinstance(info, dict) and info.get('hasPreviousPage') is False
 
 
 def codex_clean(pr):
