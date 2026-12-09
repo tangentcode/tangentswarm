@@ -79,6 +79,9 @@ class Board:
       base         the base branch: one string, or {repo: string} (default main)
       owner_bot    {name, url_file, key_file}: the bot woken for an exception, a worker's
                    question and a card that enters Ready. Each file is read at call time.
+                   tangentswarm #450: optional "login" (one or a list: the bot's GitHub
+                   login, whose answer to a Needs Input question counts as Michal's) and
+                   "answer_key_file" (its key for POST /api/swarms/{b}/cards/{n}/bot-answer).
       exception_bot {name, url_file, key_file}: tangentswarm #439: the bot that gets only the
                    judgment exceptions of the plain Ready sweep (readysweep), so the swarm
                    still merges the board by script (owner_bot turns the sweep off). Default:

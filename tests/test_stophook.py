@@ -773,3 +773,121 @@ def test_a_question_in_a_long_summary_posts_only_the_question_part(wt, tmp_path)
     assert '\n'.join('> ' + l for l in OPTIONS.splitlines()) in post[-1]
     assert 'Step 1 is done' not in post[-1] and 'tidy the docs' not in post[-1]
     assert 'I pick B. Port 80 or 8080? Moved the card to Needs Input' in line
+
+
+# -- tangentswarm #450: an answered Needs Input card is not held ------------------------------
+
+BOT = {'__typename': 'Bot', 'login': 'tangentcode-minbot'}
+
+
+def _asked(answer=None, who=BOT, on='pr'):
+    """The ANSWERED_Q read of PR 7: the question on issue 70 at t2, maybe an answer at t3."""
+    from tangentswarm.stophook import QUESTION_MARK
+    q = {'author': {'login': 'tangentstorm'}, 'body': f'{QUESTION_MARK}\nA or B?', 'createdAt': '2026-12-08T20:00:00Z'}
+    a = [{'author': who, 'body': answer, 'createdAt': '2026-12-08T20:30:00Z'}] if answer else []
+    pr = {'body': 'Closes #70', 'comments': {'nodes': a if on == 'pr' else []},
+          'closingIssuesReferences': {'nodes': [{'number': 70, 'comments': {'nodes': [q] + (a if on == 'issue' else [])}}]}}
+    return {'repository': {'pullRequest': pr}}
+
+
+def needs_input_g(head, read, live=board.NEEDS_INPUT, fail_move=False):
+    """G with the card in Needs Input; read: the ANSWERED_Q answer; live: the column the item
+    itself gives right before the move (another mover may have moved it since the snapshot)."""
+    g = G(head, col=board.NEEDS_INPUT)
+    snap = g['gql']
+    def gql(q, **v):
+        if 'pullRequest(number:$n){body' in q:
+            return read() if callable(read) else read
+        if 'node(id:$id)' in q:
+            return {'node': {'fieldValueByName': {'name': live, 'optionId': board.OPTION.get(live)}}}
+        return snap(q, **v)
+    g['gql'] = gql
+    if fail_move:
+        def boom(item, col):
+            raise RuntimeError('the move failed')
+        g['move'] = boom
+    return g
+
+
+@pytest.mark.parametrize('who, on', [(BOT, 'pr'), (BOT, 'issue'), ({'login': 'tangentstorm'}, 'pr')])
+def test_an_answered_needs_input_card_goes_to_in_progress_and_is_handed_off(wt, who, on):
+    """platform #735 (17:38:57): minbot answered on the PR, the worker was resumed and reported
+    done, and the hook parked it as held. Now the card moves to In Progress and on to Auto
+    Review. The answer is claimed first, so the webhook does not relay it to the worker again."""
+    from tangentswarm import webhook
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls, outcome = needs_input_g(head, _asked('Answer from minbot: A.', who, on)), [], {}
+    line = stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None,
+                        force=True, outcome=outcome)
+    assert outcome == {'state': 'handed'} and '(held)' not in line
+    assert g.moves == [('ITEM7', board.IN_PROGRESS), ('ITEM7', board.AUTO_REVIEW)]
+    assert not webhook.claim_answer(stophook.REPO, 7)  # claimed: the move's relay says "relayed already"
+
+
+@pytest.mark.parametrize('read', [
+    _asked(None),                                       # asked, no answer yet
+    _asked('#713 is merged to main.'),                  # a minbot note, not an answer
+    _asked('Answer: A.', {'__typename': 'User', 'login': 'tangentcode-minbot'}),  # a look-alike
+    _asked('Answer: A.', {'__typename': 'Bot', 'login': 'methbot'}),  # not the platform owner bot
+    {'repository': {'pullRequest': {'body': '', 'comments': {'nodes': []},
+                                    'closingIssuesReferences': {'nodes': []}}}},  # no question at all
+])
+def test_an_unanswered_needs_input_card_stays_held(wt, read):
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls, outcome = needs_input_g(head, read), [], {}
+    line = stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None,
+                        force=True, outcome=outcome)
+    assert f'the card is in {board.NEEDS_INPUT} (held): no handoff' in line
+    assert outcome == {'state': 'held'} and calls == [] and g.moves == []
+
+
+def test_a_card_that_left_needs_input_before_the_move_is_not_moved_back(wt):
+    """Class 1: the snapshot says Needs Input, but a person moved the card to Blocked since.
+    The item is read again right before the move: no move, and the new column decides."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls, outcome = needs_input_g(head, _asked('Answer: A.'), live=board.BLOCKED), [], {}
+    line = stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None,
+                        force=True, outcome=outcome)
+    assert f'the card is in {board.BLOCKED} (held)' in line and g.moves == [] and calls == []
+
+
+@pytest.mark.parametrize('fail', ['read', 'move'])
+def test_a_failed_answer_read_or_move_leaves_the_card_held_for_the_next_stop(wt, fail):
+    """Class 3: no handoff is recorded when the read or the move failed; the head is not
+    marked seen, so the next Stop tries again and hands it off."""
+    head = run(wt, 'rev-parse', 'HEAD')
+    def broken():
+        raise RuntimeError('GraphQL timeout')
+    g = needs_input_g(head, broken if fail == 'read' else _asked('Answer: A.'), fail_move=fail == 'move')
+    calls, outcome = [], {}
+    line = stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None,
+                        outcome=outcome)
+    assert '(held): no handoff' in line and outcome == {'state': 'held'} and calls == []
+    g = needs_input_g(head, _asked('Answer: A.'))
+    outcome = {}
+    stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None, outcome=outcome)
+    assert outcome == {'state': 'handed'} and g.moves[-1] == ('ITEM7', board.AUTO_REVIEW)
+
+
+def test_a_dry_run_moves_nothing_and_claims_nothing(wt):
+    from tangentswarm import webhook
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls = needs_input_g(head, _asked('Answer: A.')), []
+    line = stophook.run(wt, g=g, sh=calls.append, dry=True, merges=lambda cwd, head: True, sleep=lambda s: None)
+    assert g.moves == [] and calls == [] and '(held)' not in (line or '')
+    assert webhook.claim_answer(stophook.REPO, 7)  # not claimed by the dry run
+
+
+@pytest.mark.parametrize('held_before', [False, True])
+def test_a_failed_move_gives_back_only_its_own_claim(wt, held_before):
+    """Codex on PR #455 (class 3): the move failed, so the worker is parked held. The claim this
+    Stop took is given back, so a later answer relay revives the worker. A claim that a relay
+    took before (the worker got the answer that way) is not removed."""
+    from tangentswarm import webhook
+    if held_before:
+        assert webhook.claim_answer(stophook.REPO, 7)
+    head = run(wt, 'rev-parse', 'HEAD')
+    g, calls, outcome = needs_input_g(head, _asked('Answer: A.'), fail_move=True), [], {}
+    stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None, outcome=outcome)
+    assert outcome == {'state': 'held'}
+    assert webhook.claim_answer(stophook.REPO, 7) is (not held_before)

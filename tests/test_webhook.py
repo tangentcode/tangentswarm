@@ -2158,3 +2158,126 @@ def test_a_comment_answer_does_not_undo_a_newer_move_the_cache_has_not_seen():
     assert len(ex.relays) == 1 and ex.errors == []
     assert not any(c[-1] == board.OPTION[board.IN_PROGRESS] for c in ex.calls)
     assert any(f'is in {board.BLOCKED} now, not {board.NEEDS_INPUT}: not moved' in d for d in ex.done)
+
+
+# -- tangentswarm #450: the board owner bot's own answer counts as Michal's ------------------
+
+MINBOT_ANSWER = 'Answer from minbot: A. Keep the TypeScript front door.'
+
+
+@pytest.mark.parametrize('is_pr', [False, True])
+def test_an_owner_bot_answer_classifies_as_an_answer_on_the_issue_and_on_the_pr(is_pr):
+    acts = _issue_comment(MINBOT_ANSWER, user=MINBOT, is_pr=is_pr, n=541 if is_pr else ISSUE)
+    assert [(a.kind, a.args['author'], a.args.get('owner_bot')) for a in acts] == \
+        [('relay' if is_pr else 'issue_comment', 'tangentcode-minbot', True)]
+
+
+@pytest.mark.parametrize('user', [{'login': 'tangentcode-minbot'}, {'login': 'someone'}])
+def test_an_answer_shaped_comment_by_a_look_alike_or_another_login_is_no_owner_bot_answer(user):
+    """A user login (no "[bot]", no Bot type) named like the app is not the app (as #303)."""
+    acts = _issue_comment(MINBOT_ANSWER, user=user)
+    assert not any(a.args.get('owner_bot') for a in acts)
+
+
+def test_minbot_is_not_the_owner_bot_of_a_project_6_repo():
+    """Keys by repo (class 4): minbot answers for the platform board only; on Project 6 the
+    owner bot is MethBot."""
+    c = {'author': {'__typename': 'Bot', 'login': 'tangentcode-minbot'}, 'body': MINBOT_ANSWER}
+    m = {'author': {'__typename': 'Bot', 'login': 'methbot'}, 'body': 'Answer: option 2.'}
+    assert W.owner_bot_said(c, W.REPO) and not W.owner_bot_said(c, 'tangentcode/tangentswarm')
+    assert W.owner_bot_said(m, 'tangentcode/tangentswarm') and not W.owner_bot_said(m, W.REPO)
+
+
+def test_an_owner_bot_answer_on_the_issue_revives_the_worker_and_moves_the_pr_to_in_progress():
+    ex = _issue_fake()
+    _run(ex, _issue_comment(MINBOT_ANSWER, user=MINBOT))
+    assert ex.errors == [] and ex.wakes == []
+    (n, text), = ex.relays
+    assert n == 541 and f'the owner bot tangentcode-minbot answered (u): {MINBOT_ANSWER}' in text
+    assert ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+    assert any("the owner bot's comment relayed as its answer" in d for d in ex.done)
+
+
+def test_an_owner_bot_answer_on_the_pr_then_its_copy_on_the_issue_revives_once():
+    """Duplicate events (class 5): minbot answered on the PR (#735 20:30 UTC), then a copy
+    went on the issue (22:37 UTC) after the card left Needs Input."""
+    ex = _issue_fake()
+    _run(ex, _issue_comment(MINBOT_ANSWER, user=MINBOT, is_pr=True, n=541))
+    ex.col = board.IN_PROGRESS
+    _run(ex, _issue_comment(MINBOT_ANSWER, user=MINBOT))
+    assert ex.errors == [] and ex.wakes == [] and len(ex.relays) == 1
+
+
+def test_an_owner_bot_comment_out_of_needs_input_is_not_relayed():
+    ex = _issue_fake(pr_col=board.AUTO_REVIEW)
+    _run(ex, _issue_comment(MINBOT_ANSWER, user=MINBOT, is_pr=True, n=541))
+    assert ex.relays == [] and ex.calls == [] and any('owner bot comment while in' in d for d in ex.done)
+
+
+def test_issue_answers_counts_the_owner_bot_answer_after_the_question():
+    from tangentswarm.stophook import QUESTION_MARK
+    ex = _node_fake('PullRequest')
+    bot = {'__typename': 'Bot', 'login': 'tangentcode-minbot'}
+    cs = [{'author': bot, 'body': 'Answer: an old answer', 'createdAt': '1'},
+          {'author': {'login': 'tangentstorm'}, 'body': f'{QUESTION_MARK}\nA or B?', 'createdAt': '2'},
+          {'author': bot, 'body': '#713 is merged to main.', 'createdAt': '3'},
+          {'author': bot, 'body': MINBOT_ANSWER, 'createdAt': '4'}]
+    ex._g['gql'] = lambda q, **v: {'repository': {'pullRequest': {'closingIssuesReferences': {
+        'nodes': [{'comments': {'nodes': cs}}]}}}}
+    assert [c['body'] for c in ex.issue_answers(541)] == [MINBOT_ANSWER]
+
+
+# -- tangentswarm #450 (Codex on PR #455): an answer older than the newest question -----------
+
+def _asked_at(ex, asked):
+    """The fresh question read (advance.ANSWERED_Q) gives one question on issue 327 at asked."""
+    from tangentswarm.stophook import QUESTION_MARK
+    inner = ex._g['gql']
+    pr = {'body': '', 'comments': {'nodes': []}, 'closingIssuesReferences': {'nodes': [
+        {'number': ISSUE, 'comments': {'nodes': [{'body': f'{QUESTION_MARK} A or B?', 'createdAt': asked}]}}]}}
+    ex._g['gql'] = lambda q, **v: ({'repository': {'pullRequest': pr}} if 'pullRequest(number:$n){body' in q
+                                   else inner(q, **v))
+
+
+def _dated(body, user, is_pr, created):
+    p = comment('tangentcode/platform', body, user=user, n=541 if is_pr else ISSUE, is_pr=is_pr)
+    p['comment']['created_at'] = created
+    return W.classify('issue_comment', p)
+
+
+@pytest.mark.parametrize('user, body', [
+    (MINBOT, MINBOT_ANSWER),                                     # the owner bot's answer
+    (MICHAL, 'Option B.'),                                       # Michal's own comment (same class)
+    (MINBOT, 'Michal (2026-12-08 7:00 PM ET): option B'),        # minbot's relay of his words
+])
+@pytest.mark.parametrize('is_pr', [True, False])
+def test_a_late_answer_to_an_older_question_does_not_clear_the_newer_one(user, body, is_pr):
+    """Out of order (class 5): the answer was made at 19:00, the worker asked again at 20:00
+    and the card is back in Needs Input; the delivery comes now. No relay, no move."""
+    ex = _issue_fake()
+    _asked_at(ex, '2026-12-08T20:00:00Z')
+    _run(ex, _dated(body, user, is_pr, '2026-12-08T19:00:00Z'))
+    assert ex.errors == [] and ex.relays == [] and ex.calls == []
+    assert any('older than the newest question' in d for d in ex.done)
+
+
+@pytest.mark.parametrize('user, body', [(MINBOT, MINBOT_ANSWER), (MICHAL, 'Option B.')])
+def test_an_answer_after_the_newest_question_is_relayed(user, body):
+    ex = _issue_fake()
+    _asked_at(ex, '2026-12-08T20:00:00Z')
+    _run(ex, _dated(body, user, True, '2026-12-08T20:30:00Z'))
+    assert ex.errors == [] and len(ex.relays) == 1
+    assert ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_a_failed_question_read_relays_and_moves_nothing():
+    """Class 3: the read fails, the action fails; a replay decides again."""
+    ex = _issue_fake()
+    inner = ex._g['gql']
+    def gql(q, **v):
+        if 'pullRequest(number:$n){body' in q:
+            raise RuntimeError('GraphQL timeout')
+        return inner(q, **v)
+    ex._g['gql'] = gql
+    _run(ex, _dated(MINBOT_ANSWER, MINBOT, True, '2026-12-08T20:30:00Z'))
+    assert ex.relays == [] and ex.calls == [] and ex.errors

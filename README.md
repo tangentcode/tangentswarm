@@ -1904,6 +1904,22 @@ the question, else the card itself; then Needs Input
 one uses the swarm's own tools (`board.move_card`, `tick.sh` for the gh write, the hub
 client) and logs a `human-action` row with the human as actor.
 
+Owner bot answer (tangentswarm #450): `POST /api/swarms/{b}/cards/{n}/bot-answer {"body"}`
+is the answer route for the owner bot of board b (minbot on Project 4, MethBot on Project 6,
+or the board's `owner_bot` entry). It needs no human login: the bot sends `Authorization:
+Bearer <key>` with the key in its answer key file (`minbot-answer-key` or
+`methbot-answer-key` in `~/.config/tangentswarm/`, or the entry's `answer_key_file`; mode
+600, 32+ characters; no file: 503). It works in read-only mode. The comment's first line
+names the bot, then the card moves Needs Input -> In Progress and swarm-webhook relays the
+answer to the worker.
+
+The owner bot's own answer on the PR or on the linked issue counts as Michal's (the MinBot
+check's open question, the answer relay, the Stop hook): a comment by the bot's login (an app
+login only as an app; the entry's `login` key for another board) whose first line starts with
+"Answer" ("Answer from minbot: A. ..."). Its other comments are no answer. A worker that
+reports done on a Needs Input card whose question has such an answer (or Michal's) is not held:
+the Stop hook moves the card to In Progress and runs the handoff.
+
 Auth:
 
 - Work login (browser): the front proxy does the work login and forwards `X-Swarm-User:

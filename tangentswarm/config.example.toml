@@ -91,6 +91,10 @@ hold_merge = ["tangentcode/minbot"]
 # files are read at call time; the key goes as a bearer key and is never printed. With no
 # owner_bot, a "swarm" board wakes MethBot (methbot-alert-url, methbot-alert-key) and a
 # "manager" board wakes nobody (swarmbot gets the alert).
+# tangentswarm #450: "login" (the bot's GitHub login: its answer to a Needs Input question
+# counts as Michal's) and "answer_key_file" (the bearer key of its swarm-api answer route
+# POST /api/swarms/{b}/cards/{n}/bot-answer) are optional. With no owner_bot, Project 4 has
+# minbot (minbot-answer-key) and a "swarm" board has MethBot (methbot-answer-key).
 # owner_bot = { name = "ImplishBot", url_file = "~/.config/tangentswarm/implish-ready-wake.url", key_file = "~/.config/tangentswarm/implish-ready-wake.secret" }
 # exception_bot (tangentswarm #439): the bot that gets only the plain Ready sweep's judgment
 # exceptions. Unlike owner_bot, it does not turn the swarm's script merge off. Default: the
