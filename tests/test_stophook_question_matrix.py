@@ -2,12 +2,14 @@
 
 The Stop hook reads the Claude's last text. A question goes to Needs Input; a status report
 (its only ask is a follow-up, platform #826) and, after a handoff of the head, a text that
-does not end in "?" do not. One row per reachable cell: the card's column x the text x
+does not end in "?" do not. 'summary' is platform #706's finish summary, whose only ask is in
+its "Not in this PR" list (tangentswarm #463). One row per reachable cell: the card's column x the text x
 whether this head was handed off. The Stop hook runs only on Project 4 (platform worktrees:
 stophook.run returns None for others), and this path reads no feature flag."""
 import pytest
 
 from tangentswarm import agent_report, board, stophook
+from test_questioncard import SUMMARY_706
 from test_stophook import G, run, transcript
 
 REPORT = ('Merged main; 42/42 tests pass.\n\n**Possible follow-up**\n'
@@ -22,13 +24,13 @@ ASKS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY)  # stophook.ASK_COLS
 def want(col, text, handed):
     """'moved' (Needs Input and posted), 'left' (a question, but not in an ask column), or
     'report' (not a question: nothing posted, no move; the owner bot is told in an ask column)."""
-    if text == 'report' or (handed and col == board.AUTO_REVIEW and text in ('wait', 'defer')):
+    if text in ('report', 'summary') or (handed and col == board.AUTO_REVIEW and text in ('wait', 'defer')):
         return 'report'
     return 'moved' if col in ASKS else 'left'
 
 
 STATE_MATRIX = [(col, text, handed, want(col, text, handed))
-                for col in COLS for text in ('report', 'ask', 'wait', 'defer') for handed in (False, True)]
+                for col in COLS for text in ('report', 'summary', 'ask', 'wait', 'defer') for handed in (False, True)]
 
 
 @pytest.mark.parametrize('col, text, handed, expect', STATE_MATRIX)
@@ -43,7 +45,7 @@ def test_stop_hook_question_matrix(wt, tmp_path, monkeypatch, col, text, handed,
     g['OPT'] = {'In Progress': 'x', 'Auto Review': 'y'}
     g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
     calls = []
-    t = transcript(tmp_path, {'report': REPORT, 'ask': ASK, 'wait': WAIT, 'defer': DEFER}[text])
+    t = transcript(tmp_path, {'report': REPORT, 'summary': SUMMARY_706, 'ask': ASK, 'wait': WAIT, 'defer': DEFER}[text])
     line = stophook.needs_input(wt, 'feat', str(t), g=g, sh=calls.append, merges=lambda c, h: True)
     posted = [c for c in calls if stophook.QUESTION_MARK in str(c)]
     moved = [c for c in calls if board.OPTION[board.NEEDS_INPUT] in c]

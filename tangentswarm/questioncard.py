@@ -211,7 +211,7 @@ def blocks(text, waiting=None):
             continue
         title = heading(line)
         if title is not None:
-            if asks(line, waiting) and not FOLLOW_UP_RE.match(title):  # a follow-up heading stays one
+            if asks(line, waiting) and not OFF_PR_RE.match(title):  # a follow-up heading stays one
                 head, cur, item = None, [line], False
                 out.append((head, cur))
             else:
