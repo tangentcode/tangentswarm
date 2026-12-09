@@ -689,6 +689,11 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
         if keep:
             out(f"park: #{n} is in rework and {keep}: it keeps running")
             continue
+        from . import parking as parking_rule  # tangentswarm #475: the one park rule of every path
+        keep = parking_rule.hold_reason(REPO, n, cwd=c.get('cwd'))
+        if keep:
+            out(f"park: #{n}: {keep}: it keeps running")
+            continue
         if not c.get('pane'):
             out(f"park: #{n} Claude pid {c['pid']} is not in the {TMUX_SESSION} tmux session: not parked")
             continue

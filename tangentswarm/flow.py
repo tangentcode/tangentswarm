@@ -1310,11 +1310,14 @@ class Flow:
             return None, None
         return STATUS_ROW + why, status_text(n, status_lines(body))
 
-    def body_alert(self, n, head, age, why):
+    def body_alert(self, n, head, age, why, worker=None):
         """tangentswarm #149 (and #146): a pull still held by the PR body template after
-        BODY_ALERT_AFTER s alerts Michal (a swarmbot wake), once per PR and head."""
+        BODY_ALERT_AFTER s alerts Michal (a swarmbot wake), once per PR and head. worker: the
+        state of its worker now (tangentswarm #475: idle, busy, blocked on a menu, parked or
+        gone), so the note does not say only that it got the job."""
+        state = f" (its worker is {worker} now)" if worker else ''
         text = (f"BODY_BLOCKED #{n}: its pull has waited {age // 60} min on the PR body template "
-                f"({'; '.join(why)[:200]}); its worker got the job. Fix the body or the worker.")
+                f"({'; '.join(why)[:200]}); its worker got the job{state}. Fix the body or the worker.")
         self.note(text)
         if self.dry:
             return
@@ -1324,18 +1327,21 @@ class Flow:
         except Exception as e:  # an alert never stops the pass
             self.note(f"#{n}: body alert failed: {type(e).__name__}: {str(e)[:120]}")
 
-    def worker_jobs(self, n, head, jobs, p=None):
+    def worker_jobs(self, n, head, jobs, p=None, again=False):
         """Give PR n's worker its open jobs [(kind, text)] while its pull waits. Each kind is
         sent once per head. When one is new, ALL open jobs go in one relay, saved to
         relay-<n>-jobs.md (Codex on PR #133): the revive queue keeps one entry per PR and a
         queued worker start keeps its first brief path, so a message that held only the
         newest job would drop the others. The relay goes through to_worker: a Claude that
         cannot take it now gets a queued revive, and a gone worktree gets a worker start
-        with the relay as its brief. A refusal never just repeats every pass."""
+        with the relay as its brief. A refusal never just repeats every pass. again
+        (tangentswarm #475): send them even when they were sent for this head (the Staging
+        place resumes a parked or stalled worker with its jobs; the place keeps its own
+        once-mark for that, so this is not every pass)."""
         from . import tick
         state = tick.State(tick.STATE_DIR / 'state.json')
         keys = [f"{kind}-job:{n}@{head}" for kind, _ in jobs]  # shots-job:N@H, status-job:N@H
-        if all(state.done(k) for k in keys):
+        if not again and all(state.done(k) for k in keys):
             return
         what = ' and '.join({'shots': 'screenshot job', 'body': 'PR body job', 'status': 'status-text job'}.get(k, k)
                             for k, _ in jobs)

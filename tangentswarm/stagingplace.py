@@ -34,7 +34,10 @@ waits in the lock):
   4. gate    hr-gate's rows on the same head. A pass moves the card out at once: with the
              label to Human Review, without it to Ready. A hard failure sends the card to
              In Progress with the reason. A wait (CI, served, screenshots, body) holds; a
-             wait that is not a worker job fails after TIMEOUT.
+             wait that is not a worker job fails after TIMEOUT. Worker jobs only (tangentswarm
+             #475): the worker keeps running (parking.hold_reason), and with no new head and no
+             body change it is resumed with its jobs (JOB_RECHECK, JOB_WAIT); after JOB_TIMEOUT
+             the PR goes to In Progress with its jobs, and Michal gets one stall notice.
 tangentswarm #467 (platform #783): a PR that closes no issue never takes the place. The
 MinBot check sends it back to its worker before it waits; the place reads the PR again at
 entry (no_entry) and in the gate step, and sends such a PR back to In Progress. The next
@@ -45,6 +48,7 @@ the new head). When the PR leaves, the next waiting PR starts in the same pass.
 The place is the only Staging behavior (tangentswarm #381, Michal 2026-12-07: "I don't even
 want it to be a flag. I want this to be the behavior."). There is no switch and no old fill.
 """
+import hashlib
 import json
 import os
 import re
@@ -64,6 +68,14 @@ SKIP = 'skip'  # Place.no_entry: the admitted PR does not enter, and nothing is 
 HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
 # the daemon's backstop: a cascade at least this often while the place holds or a PR waits
 EVERY = int(os.environ.get('SWARM_PLACE_EVERY', '300'))
+# tangentswarm #475 (platform #864 held the place 15 hours on worker jobs): the progress limit of
+# a gate that waits on worker jobs only. No new head and no PR body change for JOB_RECHECK s: a
+# parked or gone worker is resumed with its jobs; for JOB_WAIT s: the worker is checked and
+# resumed with its jobs; for JOB_TIMEOUT s: the PR leaves the place for In Progress with its
+# jobs, the next PR takes the place, and Michal gets one stall notice.
+JOB_RECHECK = int(os.environ.get('SWARM_PLACE_JOB_RECHECK', str(5 * 60)))
+JOB_WAIT = int(os.environ.get('SWARM_PLACE_JOB_WAIT', str(20 * 60)))
+JOB_TIMEOUT = int(os.environ.get('SWARM_PLACE_JOB_TIMEOUT', str(60 * 60)))
 
 
 # -- labels and admission (pure) ----------------------------------------------------------
@@ -207,6 +219,48 @@ def occupant():
     """The record of the PR in the place ({pr, head, step, ...}), or None (the place is
     empty). swarm-promoted watches staging deploys for it."""
     return load()['current']
+
+
+def job_holder():
+    """tangentswarm #475: {pr, repo, branch, jobs} of the PR in the place while its gate waits on
+    open worker jobs (jobs: 'shots', 'body', 'status'), else None. The park rule
+    (parking.hold_reason) keeps that PR's worker running: the place waits on it."""
+    cur = load()['current'] or {}
+    jobs = [str(j) for j in cur.get('jobs') or []]
+    if not jobs or not cur.get('pr'):
+        return None
+    return dict(pr=cur['pr'], repo=cur.get('repo') or '', branch=cur.get('branch') or '', jobs=jobs)
+
+
+def worker_state(repo, n, branch):
+    """tangentswarm #475: the state of PR n's worker now, in words: 'busy', 'idle', 'blocked on
+    <screen>' (its /exit menu, a login, ...), 'parked' (a parked record and no Claude) or
+    'gone' (no Claude and no parked record). Read from tmux, /proc and the parked records
+    (livestate), never from the board. The pane is found by the repo and branch of its
+    worktree."""
+    from . import livestate, parking
+    try:
+        panes, table, sess = livestate.tmux_panes(), livestate.procs(), livestate.sessions()
+    except Exception as e:  # a state read never stops the place
+        return f"unknown ({type(e).__name__})"
+    for p in panes:
+        r, b = livestate.git_of(p['cwd'])
+        if not branch or b != branch or not parking._same_repo(r, repo):
+            continue
+        pids = livestate.tree(table, p['pid'])
+        claude = next((q for q in pids if livestate.kind(table[q]) == 'claude'), None)
+        if claude is None:
+            continue
+        blocked = livestate.blocked_kind(livestate.capture(p['pane']) or '')
+        if blocked:
+            return f"blocked on {blocked.replace('_', ' ')}"
+        return 'busy' if (sess.get(claude) or {}).get('status') not in (None, '', 'idle') else 'idle'
+    if parking.find_of_pr(repo=repo, branch=branch):
+        return 'parked'
+    return 'gone'
+
+
+REAL_WORKER_STATE = worker_state  # tests patch worker_state (no real tmux); this keeps the real one
 
 
 def last_result(n):
@@ -432,14 +486,15 @@ class Place:
             from . import readywake  # tangentswarm #208: the board owner bot reviews and merges
             self.out(readywake.wake(board.DEFAULT.number, self.repo, p['number'], p['head']))
 
-    def send_back(self, p, reason, frm=board.STAGING):
+    def send_back(self, p, reason, frm=board.STAGING, text=None):
         """Red tests, a conflict, a failed smoke test or a failed gate: one PR comment with the
         reason, the card to In Progress, the reason to its worker. The place is free. frm: the
-        column the card leaves (tangentswarm #467: Auto Review for a PR refused at entry)."""
+        column the card leaves (tangentswarm #467: Auto Review for a PR refused at entry).
+        text: the worker's relay, when the reason alone is not the job (tangentswarm #475)."""
         n, head = p['number'], p.get('head') or ''
         left = 'left the Staging place' if frm == board.STAGING else 'may not enter the Staging place'
-        text = (f"Coordinator: #{n} {left}: {reason}. Fix the root cause, push, and "
-                "report the head commit and test counts.")
+        text = text or (f"Coordinator: #{n} {left}: {reason}. Fix the root cause, push, and "
+                        "report the head commit and test counts.")
         if self.dry:
             self.out(f"place: would send #{n} back to In Progress: {reason[:200]}")
             self.d['current'] = None
@@ -478,7 +533,7 @@ class Place:
             if res == 'next':
                 continue
             if isinstance(res, tuple) and res[0] == 'fail':
-                return self.send_back(p, res[1])
+                return self.send_back(p, res[1], text=res[2] if len(res) > 2 else None)
             return res  # a column: it left
         self.checked(rec)
         return None
@@ -669,12 +724,91 @@ class Place:
         jobs_now = worker_job_list(n, why, status_job)  # every worker job row (Codex on PR #235)
         if jobs_now:  # every open job in one relay (Flow.worker_jobs)
             self.f.worker_jobs(n, head, jobs_now, p)
+            # tangentswarm #475: the park rule (parking.hold_reason) keeps this worker running
+            rec.update(jobs=[k for k, _ in jobs_now], repo=self.repo, branch=p.get('branch') or '')
+        else:
+            rec.pop('jobs', None)
         jobs = [w for w in why if w.startswith(WORKER_JOB_ROWS)]
         age = int(self.now() - rec.get('gate_at', self.now()))
         body = [w for w in why if w.startswith(BODY_ROW)]
+        seen = {}
+
+        def state():  # the worker's state, read at most once a pass
+            if 'v' not in seen:
+                seen['v'] = (self.g.get('worker_state') or worker_state)(self.repo, n, p.get('branch') or '')
+            return seen['v']
         if body and age >= BODY_ALERT_AFTER:  # tangentswarm #149: the only slot waits on a body: tell Michal
-            self.f.body_alert(n, head, age, body)
+            self.f.body_alert(n, head, age, body, worker=state())
         if age > TIMEOUT and len(jobs) < len(why):
             return 'fail', f"the gate still waits after {age // 60} min: " + '; '.join(why)[:300]
+        if jobs_now and len(jobs) == len(why):  # tangentswarm #475: worker jobs only
+            res = self.job_progress(p, rec, full, jobs_now, why, state)
+            if res:
+                return res
+        else:
+            for k in ('job_sig', 'job_since', 'job_resent', 'job_nudged', 'stall_told'):
+                rec.pop(k, None)
         self.out(f"place: #{n} gate waits: " + '; '.join(w[:120] for w in why))
         return 'hold'
+
+    def job_progress(self, p, rec, full, jobs_now, why, state):
+        """tangentswarm #475: the progress limit of a gate that waits on worker jobs only.
+        Progress is a new head (the place lets the PR go) or a PR body change (the clock starts
+        again). With no progress: a parked or gone worker is resumed with its jobs after
+        JOB_RECHECK s (once per state and body); after JOB_WAIT s the worker is checked and
+        resumed with its jobs once (not while it is busy); after JOB_TIMEOUT s the PR leaves
+        the place for In Progress with its jobs, and Michal gets one stall notice. Returns
+        None (hold) or ('fail', reason, the worker's relay)."""
+        n, head = p['number'], p['head']
+        now = int(self.now())
+        sig = hashlib.sha256((full.get('body') or '').encode('utf-8', 'replace')).hexdigest()[:16]
+        if rec.get('job_sig') != sig:
+            if rec.get('job_sig'):
+                self.out(f"place: #{n}: its PR body changed: the job wait starts again")
+            for k in ('job_resent', 'job_nudged', 'stall_told'):
+                rec.pop(k, None)
+            rec.update(job_sig=sig, job_since=now)
+        waited = now - int(rec.get('job_since', now))
+        if waited >= JOB_TIMEOUT:
+            return self.job_timeout(p, rec, jobs_now, why, waited, state(), sig)
+        if waited < JOB_RECHECK:
+            return None
+        st = state()
+        if st in ('parked', 'gone') and rec.get('job_resent') != f"{st}@{sig}":
+            self.f.worker_jobs(n, head, jobs_now, p, again=True)
+            rec['job_resent'] = f"{st}@{sig}"  # after the send: a raise sends it again next pass
+            if waited >= JOB_WAIT:  # this resend is the JOB_WAIT one too: never two in a row
+                rec['job_nudged'] = now
+            self.out(f"place: #{n}: its worker is {st} while the place waits on its jobs: "
+                     "sent the jobs again (a resume)")
+        elif waited >= JOB_WAIT and not rec.get('job_nudged'):
+            if st != 'busy':
+                self.f.worker_jobs(n, head, jobs_now, p, again=True)
+            rec['job_nudged'] = now
+            self.out(f"place: #{n}: the place waited {waited // 60} min on its worker jobs with no progress; "
+                     f"its worker is {st}" + ('' if st == 'busy' else ': sent the jobs again'))
+        return None
+
+    def job_timeout(self, p, rec, jobs_now, why, waited, st, sig):
+        """The PR leaves the place for In Progress with its jobs; one stall notice to Michal
+        (tangentswarm #202 channel: stall.send). The notice is marked only once delivered."""
+        from . import stall
+        n, head = p['number'], p['head']
+        held = int(self.now() - rec.get('started', self.now())) // 60
+        waits = '; '.join(w[:120] for w in why)[:300]
+        reason = (f"the gate waited {waited // 60} min on worker jobs only ({waits}) with no new head and "
+                  f"no PR body change; its worker is {st}")
+        text = (f"#{n} held the one-at-a-time Staging place for {held} min. It waited {waited // 60} min on "
+                f"its worker's jobs only ({waits}), with no new head and no PR body change. Its worker is "
+                f"{st}. The swarm sends #{n} back to In Progress with its jobs, and the next PR takes the place.")
+        if rec.get('stall_told') != sig and not self.dry:
+            try:
+                ok, note = stall.send(text, stall.key(n, head, 'place job wait'), pr=n)
+            except Exception as e:  # a notice never keeps the place
+                ok, note = False, f"{type(e).__name__}: {str(e)[:120]}"
+            if ok:
+                rec['stall_told'] = sig
+            self.out(f"place: #{n} stall notice: {note}")
+        relay = (f"Coordinator: #{n} left the Staging place: {reason}. Do these jobs, edit the PR body "
+                 "(and push if you change code), then report done.\n\n" + '\n\n'.join(t for _, t in jobs_now))
+        return 'fail', reason, relay

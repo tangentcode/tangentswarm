@@ -24,7 +24,8 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             (parking.park); no handoff and no incident
             card in Needs Input (dirty work is fine: --resume brings it back), or the work
             is handed off (card past In Progress, PR closed, no PR): /exit, the window and
-            its shell stay
+            its shell stay; never while its PR holds the Staging place with an open worker
+            job or its Claude has a test-slot run in flight (parking.hold_reason, #475)
             card In Progress or draft with a clean, pushed head: the Stop hook missed it,
             so the pane watcher runs the handoff itself, right then (tangentswarm #120: mark
             ready, Auto Review, ask Codex, even for a head handed off before), and an
@@ -244,7 +245,7 @@ class PaneWatch:
 
     def __init__(self, dry=False, sh=_sh, panes=None, cap=None, facts=worktree, is_claude=None, tell=None,
                  handoff=None, route=None, reported=None, wake=None, incident=None, st=None, shell_root=root_is_shell,
-                 report=None, transcript=None, spawn=None, park=None):
+                 report=None, transcript=None, spawn=None, park=None, held=None):
         from . import alerts
         self.dry, self.sh = dry, sh
         self.panes_fn = panes or (lambda: list_panes(self.sh))
@@ -254,6 +255,8 @@ class PaneWatch:
         self.tell = tell or self._tell
         self.handoff = handoff or self._handoff
         self.park = park or self._park
+        self.held = held or self._held
+        self.said_held = {}  # pane id -> the hold reason last logged for it
         self.transcript = transcript or transcript_of
         self.tries = {}  # once-key -> the time of the first try of a handoff that did not finish
         self.jobs = {}  # once-key -> the box of a handoff running in its own thread ({'res': ...} when done)
@@ -575,7 +578,22 @@ class PaneWatch:
                      f"{why}.", fix=f"{tried[0].upper() + tried[1:]}; swarmbot was woken to diagnose and fix it "
                      "(tokens spent on the fix).")
 
+    @staticmethod
+    def _held(p, n):
+        """tangentswarm #475: the one park rule (parking.hold_reason): why this worker must
+        keep running (its PR holds the Staging place with an open worker job, or its Claude has
+        a test-slot run in flight), or None."""
+        from . import livestate, parking, stophook
+        return parking.hold_reason(stophook.REPO, n, cwd=p.get('path'), table=livestate.procs(),
+                                   root=p.get('pane_pid'))
+
     def exit(self, p, tag, where, why):
+        held = self.held(p, p.get('pr'))
+        if held:  # tangentswarm #475 (platform #864: /exit at 1:01 AM while its test run went on)
+            if self.said_held.get(p['id']) == held:  # one log line per spell, not one a minute
+                return None
+            self.said_held[p['id']] = held
+            return f"{tag}{where}: idle ({why}), but not closed: {held}"
         if not self.shell_root(p.get('pane_pid')):
             if self.seen(f"watch-noexit:{p['id']}"):
                 return None

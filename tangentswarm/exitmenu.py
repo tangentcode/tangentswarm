@@ -40,6 +40,7 @@ WATCHERS = frozenset({'bash', 'sh', 'dash', 'zsh', 'fish', 'sleep', 'gh', 'timeo
                       'cut', 'sort', 'true', 'test', 'env'})
 EXIT_RE = re.compile(r'^\s*(?P<sel>❯|>|›)?\s*(?P<n>\d)\.\s+Exit and stop tasks\b')
 EXIT_OPTION = 'Exit and stop tasks'
+NOT_IN_TABLE = 'is not in the process table'
 
 
 def on_menu(screen):
@@ -85,8 +86,10 @@ def problem(table, pid, cwd=None):
     only watchers (or nothing) besides its MCP servers, or (cwd given; tangentswarm #406) when
     the worktree at cwd is clean and its HEAD is pushed: then the work is committed, and the
     rest (a queued test run, say) is not needed."""
+    from .registry import as_pid
+    pid = as_pid(pid)  # tangentswarm #475: the table is keyed by int; ps gives a str
     if pid not in table:
-        return f"Claude pid {pid} is not in the process table"
+        return f"Claude pid {pid} {NOT_IN_TABLE}"
     w = work(table, pid)
     if not w:
         return None
