@@ -233,3 +233,111 @@ def test_the_executor_runs_the_unblock_step_for_the_events_repo():
     ex.unlabeled = lambda repo, n, stamp: got.append((repo, n, stamp)) or 'done'
     ex.run(W.classify('pull_request', _payload('pull_request', 'blocked', repo=TS), poke=False)[0])
     assert got == [(TS, 748, '2026-12-08T20:55:00Z')]
+
+
+# -- Codex on PR #468, finding 1: the own-removal record is for a removal that took ---------------
+
+def _lift_then_his_removal(monkeypatch, sh_for):
+    """Lift platform #748 with sh_for(h) as the gh runner; then a person removes the label."""
+    h = Hub().add(TS, 203, state='CLOSED').add(PTW, 748, labels=['blocked'], comments=[held()],
+                                                col=board.IN_PROGRESS)
+    r = Resumes(monkeypatch)
+    res = B.check(PTW, 748, gql=h.gql, sh=sh_for(h))
+    assert res['state'] == 'error' and h.items[(PTW, 748)]['labels'] == ['blocked'] and r.calls == []
+    h.items[(PTW, 748)]['labels'] = []  # his removal by hand
+    note = B.unlabeled(PTW, 748, 'his', gql=h.gql)
+    return note, r
+
+
+def test_a_delete_that_raises_and_leaves_the_label_does_not_hide_his_removal(monkeypatch):
+    def sh_for(h):
+        h.fail.add(('gh', 'api', '-X', 'DELETE'))
+        return h.sh
+    note, r = _lift_then_his_removal(monkeypatch, sh_for)
+    assert 'by hand' in note and r.calls == [('p4', PTW, 748)]
+
+
+# neighbor: the DELETE returns, but the label is still on (it did not take)
+def test_a_delete_that_does_not_take_does_not_hide_his_removal(monkeypatch):
+    def sh_for(h):
+        real = h.sh
+        return lambda argv: '' if argv[3:4] == ['DELETE'] else real(argv)
+    note, r = _lift_then_his_removal(monkeypatch, sh_for)
+    assert 'by hand' in note and r.calls == [('p4', PTW, 748)]
+
+
+# neighbor: a new hold right after the removal puts the label back; the late own event and a
+# later removal by hand
+def test_a_label_put_back_after_a_new_hold_drops_the_record(monkeypatch):
+    h = Hub().add(TS, 203, state='CLOSED').add(TS, 9).add(PTW, 748, labels=['blocked'], comments=[held()],
+                                                          col=board.IN_PROGRESS)
+    real = h.sh
+
+    def sh(argv):
+        out = real(argv)
+        if argv[3:4] == ['DELETE']:
+            h.block((PTW, 748), (TS, 9))
+        return out
+    r = Resumes(monkeypatch)
+    assert B.check(PTW, 748, gql=h.gql, sh=sh)['state'] == 'held'
+    assert 'again' in B.unlabeled(PTW, 748, 'own-late', gql=h.gql)  # its own late event: the label is on
+    h.items[(PTW, 748)]['labels'] = []
+    assert 'by hand' in B.unlabeled(PTW, 748, 'his', gql=h.gql) and r.calls == [('p4', PTW, 748)]
+
+
+# neighbor: the DELETE raises but the label is gone: the own event comes, and it is hidden
+def test_a_delete_that_raises_but_took_keeps_the_record(monkeypatch):
+    h = Hub().add(TS, 203, state='CLOSED').add(PTW, 748, labels=['blocked'], comments=[held()],
+                                                col=board.IN_PROGRESS)
+    real = h.sh
+
+    def sh(argv):
+        out = real(argv)
+        if argv[3:4] == ['DELETE']:
+            raise RuntimeError('502 after the change')
+        return out
+    r = Resumes(monkeypatch)
+    assert B.check(PTW, 748, gql=h.gql, sh=sh)['state'] == 'lifted'
+    assert 'own lift' in B.unlabeled(PTW, 748, 'own', gql=h.gql) and r.calls == [('p4', PTW, 748)]
+
+
+# -- Codex on PR #468, finding 2: the unblock launch keeps the override ---------------------------
+
+def test_the_resume_launch_is_queued_as_an_unblock(monkeypatch, tmp_path):
+    from tangentswarm import brief, p6launch
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path)
+    monkeypatch.setattr(p6launch, 'spooled', lambda: set())
+    got = []
+    monkeypatch.setattr(p6launch, 'queue', lambda repo, n, title, **kw: got.append((repo, n, kw.get('by'))))
+    B._resume_p6(TS, 468, ITEM, 'T', has_worker=lambda *a: False, revive=pytest.fail)
+    assert got == [(TS, 465, p6launch.UNBLOCKED)]
+
+
+def test_an_unblock_launch_skips_the_blocker_check_and_a_pull_launch_does_not(tmp_path, monkeypatch):
+    from test_blockers import Gh, issue
+    from test_p6launch import World
+    from tangentswarm import blockers, p6launch as L
+    monkeypatch.setattr(blockers, '_gh', Gh({f'{TS}#98': [issue(97)]}))  # an open native blocker
+    with pytest.raises(blockers.Blocked):
+        World(tmp_path / 'a').launcher(by='pull').run()
+    w = World(tmp_path / 'b')
+    w.launcher(by=L.UNBLOCKED).run()
+    assert w.starts  # his override: the worker starts
+
+
+@pytest.mark.parametrize('err', ['deferred', 'failed'])
+def test_an_unblock_launch_that_does_not_start_wakes_swarmbot(monkeypatch, err):
+    from tangentswarm import p6launch as L
+
+    class Lz:
+        agent = None
+
+        def __init__(self, *a, **k):
+            pass
+
+        def run(self):
+            raise (L.Deferred('no memory') if err == 'deferred' else RuntimeError('boom'))
+    woke = []
+    monkeypatch.setattr(W, 'wake_exception', lambda n, why, **k: woke.append((n, k.get('key'))) or 'sent')
+    L.execute({'repo': TS, 'issue': 465, 'title': 't', 'by': L.UNBLOCKED}, launcher=Lz, tell=pytest.fail)
+    assert woke == [(465, f'launch:{TS}#465')]

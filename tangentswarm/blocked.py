@@ -322,6 +322,7 @@ def _check(repo, n, gql, sh, wake, dry):
             sh(['gh', 'api', '-X', 'DELETE', f'repos/{repo}/issues/{int(n)}/labels/{LABEL}'])
         except Exception as e:
             if is_blocked(_names(read_item(gql, repo, n))):
+                drop_own_unlabel(repo, n)  # Codex on PR #468: no removal, so no own event to hide
                 return _res('error', f"{what}: the label removal failed ({type(e).__name__}: {str(e)[:120]}); "
                                      "the next pass tries again")
     now = read_item(gql, repo, n)
@@ -329,8 +330,12 @@ def _check(repo, n, gql, sh, wake, dry):
         drop_wake(key)
         if not is_blocked(_names(now)):
             sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/labels', '-f', f'labels[]={LABEL}'])
+        # Codex on PR #468: the label is on again, so a late own event finds it on (unlabeled
+        # reads it fresh) and a later removal by a person is his, not hidden by this record
+        drop_own_unlabel(repo, n)
         return _res('held', changed)
     if is_blocked(_names(now)):
+        drop_own_unlabel(repo, n)  # Codex on PR #468: the removal did not take
         return _res('error', f"{what}: the {LABEL} label is still on it; the next pass tries again")
     note = send_wake(key, wake, gql)
     _log('lift', repo, n, [f"{', '.join(ref(b) for b in blockers)} closed", note])
@@ -573,7 +578,7 @@ def _resume_p6(repo, n, item, text, has_worker=None, revive=None, launch=None):
         if (repo, int(i)) in p6launch.spooled():
             return f"a launch of {repo}#{i} is on its way already"
         path = write_brief(repo, n, branch, item.get('url') or '', issues, text)
-        p6launch.queue(repo, i, title, brief=str(path))
+        p6launch.queue(repo, i, title, brief=str(path), by=p6launch.UNBLOCKED)
         return f"no worker: p6launch of {repo}#{i} queued with brief {path}"
     return launch(repo, i, title)
 
@@ -773,7 +778,7 @@ def recheck(items, gql=None, sh=None, wake=None, dry=False, out=None):
 
 # -- tangentswarm #465: a person removes the label by hand ---------------------------------------
 
-OWN_TTL = 6 * 3600  # s a record of the lift's own removal counts (its event comes in seconds)
+OWN_TTL = 600  # s a record of the lift's own removal counts (its event comes in seconds)
 
 
 def own_path():
@@ -809,6 +814,13 @@ def own_unlabel(repo, n, now=None):
     """The lift removes the label next: record it first, so its `unlabeled` event is known."""
     t = time.time() if now is None else now
     _own(lambda d: (dict(d, **{f"{repo}#{int(n)}": t}), None))
+
+
+def drop_own_unlabel(repo, n):
+    """The lift's removal did not take (the label is on): its record goes, so a later removal
+    by a person is not taken for the lift's own (Codex on PR #468)."""
+    k = f"{repo}#{int(n)}"
+    _own(lambda d: ({x: v for x, v in d.items() if x != k}, None))
 
 
 def take_own_unlabel(repo, n, now=None):

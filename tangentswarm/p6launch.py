@@ -701,11 +701,14 @@ class P6Launcher:
                 self.note(f"PR #{pr}: held mark taken off ({self.repo}#{self.n} is {state.lower()})")
             return
         self.same_repo(node)
-        try:  # tangentswarm #189: a fresh read right before anything is made
-            blockers.check(self.repo, self.n)
-        except blockers.Blocked:
-            drop_held(self.repo, self.n)  # the pull picks it again once its blockers close
-            raise
+        if self.by == UNBLOCKED:  # tangentswarm #465 (Codex on PR #468): the hold was lifted, maybe by hand
+            self.note(f"{self.repo}#{self.n}: launched after its hold was lifted: no blocker check")
+        else:
+            try:  # tangentswarm #189: a fresh read right before anything is made
+                blockers.check(self.repo, self.n)
+            except blockers.Blocked:
+                drop_held(self.repo, self.n)  # the pull picks it again once its blockers close
+                raise
         self.pick_agent(node)
         ok, why = (self._admit or admit)()
         if not ok:
@@ -885,6 +888,12 @@ class P6Launcher:
                   not_before=time.time() + INCOMPLETE_WAIT)
         return self.note(f"launch incomplete: PR #{self.pr} has no worker ({text}); kept in the held queue, "
                          f"fail {fails} of {INCOMPLETE_TRIES}: it is launched again after {INCOMPLETE_WAIT} s")
+
+
+# tangentswarm #465: by of a launch that blocked.resume_worker asks for after a lift (a person
+# may have removed the label with a blocker still open: that is his override). It skips the
+# blocker check, and a failed or deferred one is one swarmbot exception, so it is never silent.
+UNBLOCKED = 'unblocked'
 
 
 def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None, fails=0, by=None):
@@ -1424,6 +1433,10 @@ def execute(req, launcher=None, tell=None, alert=None):
                               'key': f"launch:{repo}#{n}",
                               'reason': f"Backlog pull after {after['repo']}#{after['pr']} merged: {repo}#{n} "
                                         f"was not started: {text}"}, tell=tell)
+        elif by == UNBLOCKED:
+            from . import webhook
+            sent = webhook.wake_exception(n, f"{repo}#{n}: the launch after its hold was lifted did not start "
+                                             f"a worker: {text}", key=f"launch:{repo}#{n}", source='p6launch')
         elif by == 'pull' and not deferred:
             wait = f"; the pull skips it for {int(backoff_for(rec['count']) // 60)} min" if rec else ''
             sent = tell_kept({'repo': repo, 'pr': n, 'head': fingerprint(text), 'key': f"launch:{repo}#{n}",
