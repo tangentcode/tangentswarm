@@ -107,7 +107,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import board, config, eventdb
+from . import board, boards, config, eventdb
 
 HOME = Path.home()
 STATE = HOME / '.local' / 'state' / 'swarm-flow'
@@ -686,9 +686,10 @@ def _project_move(p):
     # (Michal's hand move from Human Review, or the swarm's own move). Human Review wakes nobody.
     # tangentswarm #212: only Michal's own move from Human Review to Ready approves the PR
     approved = frm == board.HUMAN_REVIEW and login(p.get('sender')) == MICHAL
-    wake = [Action('ready', 0, f"card entered Ready from {frm}", dict(node=node, board=b.number, approved=approved))] \
-        if to == board.READY and frm != board.READY else []
     moved_at = item.get('updated_at') or ''
+    wake = [Action('ready', 0, f"card entered Ready from {frm}",
+                   dict(node=node, board=b.number, approved=approved, at=moved_at))] \
+        if to == board.READY and frm != board.READY else []
     if frm == board.READY and to == board.IN_PROGRESS:  # tangentswarm #210: the owner bot sent it back
         return [Action('cascade', 0, f"card moved {frm} -> {to}", dict(board=b.number, freed=False)),
                 Action('sendback', 0, f"{login(p.get('sender'))} sent the PR back from Ready",
@@ -749,6 +750,26 @@ CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
   ...on Issue{projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
+
+
+STATUS_SLACK = 5  # s: the item's updated_at and its Status updatedAt of one move may differ a little
+
+
+def _later(t, ref, slack=0):
+    """True when ISO time t is more than slack seconds after ISO time ref. A time that does not
+    parse compares as text."""
+    from datetime import datetime
+    try:
+        f = lambda x: datetime.fromisoformat(x.replace('Z', '+00:00')).timestamp()
+        return f(t) - f(ref) > slack
+    except (AttributeError, ValueError):
+        return (t or '') > (ref or '')
+
+
+# tangentswarm #472 (Codex on PR #473): the card's column and the time of its last Status change
+STATUS_AT_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  pullRequest(number:$n){projectItems(first:20){nodes{id project{id}
+    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt}}}}}}}"""
 
 
 # tangentswarm #432: the hold read of a Needs Input -> Backlog move (Executor.blocked_why)
@@ -1613,7 +1634,63 @@ class Executor:
             from . import readymerge
             readymerge.note_approved(repo, nd.get('number'), nd.get('headRefOid'))
             self.note(f"{repo}#{nd.get('number')}: Michal approved it at {(nd.get('headRefOid') or '')[:8]}")
+            self.unlabel_approved(repo, nd.get('number'), a.args.get('at') or '')
         self.note(readywake.wake(self.board_.number, repo, nd.get('number'), nd.get('headRefOid'), dry=self.dry))
+
+    def unlabel_approved(self, repo, n, at=''):
+        """tangentswarm #472: Michal's own move from Human Review to Ready removes the
+        human-review label from PR n and from every issue it closes, so a later head routes
+        Staging -> Ready with no second Human Review stop. Only his move calls this (the
+        approved path of do_ready), never a swarm move. at: the time of his move.
+        Codex on PR #473: a late or replayed approval removes nothing when the card is no
+        longer in Ready, or its Status changed after at (he moved it again), and it keeps a
+        label he put back after at (boards.drop_review_label). A rate limit or a transient
+        error, of a read or of a removal that did not take, is raised, so the action is held
+        and replayed; another failure is an error, and the owner bot wake still runs."""
+        from . import gqlmeter, proc
+        retry = lambda e: gqlmeter.limited(e) or proc.transient(e)
+        try:
+            why = self.approval_superseded(repo, n, at)
+            if why:
+                return self.note(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label is not removed: {why}")
+            removed, failed, kept, errs = self.once(
+                'unlabel', n, lambda: boards.drop_review_label(self.g['gql'], self._sh, repo, n, since=at or None),
+                done=lambda r: not r[1], skipped=([], [], [], []))
+        except Exception as e:
+            if retry(e):
+                raise
+            self.errors.append(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label was not removed: "
+                               f"{type(e).__name__}: {str(e)[:200]}")
+            return
+        if removed:
+            self.note(f"{repo}#{n}: Michal approved it: the {board.HUMAN_REVIEW_LABEL} label is removed from "
+                      f"{', '.join(removed)}")
+        if kept:
+            self.note(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label was added again after his move: "
+                      f"kept on {', '.join(kept)}")
+        for e in errs:
+            if retry(e):
+                raise e
+        if failed:
+            self.errors.append(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label is still on {', '.join(failed)}")
+
+    def approval_superseded(self, repo, n, at):
+        """Why Michal's approval of PR n (his move to Ready at the ISO time at) no longer
+        stands, read now from the card itself; or None. The card is not in Ready on this
+        board, or its Status changed after at."""
+        owner, name = repo.split('/')
+        d = self.g['gql'](STATUS_AT_Q, owner=owner, name=name, n=int(n))
+        node = (((d or {}).get('repository') or {}).get('pullRequest') or {})
+        for it in (node.get('projectItems') or {}).get('nodes') or []:
+            if ((it.get('project') or {}).get('id')) == self.board_.id:
+                st = it.get('fieldValueByName') or {}
+                col = board.column(st)
+                if col != board.READY:
+                    return f"the card is in {col} now, not in Ready"
+                if at and _later(st.get('updatedAt'), at, slack=STATUS_SLACK):
+                    return f"the card moved again at {st.get('updatedAt')}, after his move at {at}"
+                return None
+        return 'the card is not on the board now'
 
     def do_reject(self, a):
         n = self.pr_of(a.args['node'])
