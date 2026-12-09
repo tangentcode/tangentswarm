@@ -1419,16 +1419,11 @@ class Cascade(Advance):
                 self.out(f"place: stopped: {type(e).__name__}: {str(e)[:200]}; the cascade runs again")
                 raise
             self.out(f"place: skipped: {type(e).__name__}: {str(e)[:200]}")
-            if rate_limited(e):  # tangentswarm #452: the pass ends with it: one rerun after the reset
-                self.place_limited = e
         return cols
 
     def _run(self, t0):
         """The Staging place (tangentswarm #211, #381: the only Staging behavior), then the
-        rest of the cascade. There is no old fill: no pull, no hr-gate --apply, no promote.
-        tangentswarm #452: a place that a rate limit skipped is not lost: the rest of the pass
-        runs, then its error is raised, so run_locked keeps the rerun flag and schedules one
-        rerun after the limit clears."""
+        rest of the cascade. There is no old fill: no pull, no hr-gate --apply, no promote."""
         self.place()
         _, cols = self.columns()
         self.copy_fast_track()
@@ -1439,10 +1434,6 @@ class Cascade(Advance):
         self.flush()
         self.signal(cols)
         self.out(f"cascade: done in {int(self.clock() - t0)}s")
-        limited = getattr(self, 'place_limited', None)
-        if limited is not None:  # tangentswarm #452: run_locked keeps the rerun flag and schedules it
-            self.place_limited = None
-            raise limited
         return 0
 
 

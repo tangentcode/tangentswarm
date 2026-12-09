@@ -295,9 +295,9 @@ def test_the_daemon_runs_the_draft_retry_at_most_every_every_seconds():
     assert seen == [(P6, 3)]
 
 
-# -- the Staging place: a rate limit ends the pass with one rerun (B4) --------------------------
+# -- the Staging place: a rate limit ends the pass with one rerun (B4, #443 on main) ------------
 
-def test_a_rate_limited_place_raises_after_the_rest_of_the_pass(monkeypatch):
+def test_a_rate_limited_place_ends_the_pass_for_run_locked(monkeypatch):
     a = advance.Cascade.__new__(advance.Cascade)
     lines, ran = [], []
     a.out, a.dry, a.g, a.f = lines.append, False, {'gql': lambda q, **v: {}}, None
@@ -317,8 +317,8 @@ def test_a_rate_limited_place_raises_after_the_rest_of_the_pass(monkeypatch):
     monkeypatch.setattr(a, 'columns', lambda: (None, {}), raising=False)
     with pytest.raises(RuntimeError) as e:
         a._run(0.0)
-    assert advance.rate_limited(e.value) and 'signal' in ran  # the rest of the pass ran first
-    assert any(l.startswith('place: skipped') for l in lines)
+    assert advance.rate_limited(e.value)  # run_locked keeps the rerun flag and requeues it (#443)
+    assert any(l.startswith('place: stopped') for l in lines) and ran == []
 
 
 def test_a_place_error_that_is_not_a_limit_does_not_end_the_pass(monkeypatch):
