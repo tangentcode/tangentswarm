@@ -141,3 +141,51 @@ def test_the_spool_request_is_json(tmp_path):
     rid = L.queue_pr(TS, 40, 'PR #40', '/b.md')
     req = json.loads((spool.SPOOL / f'{rid}.req.json').read_text())
     assert req['kind'] == L.PR and L.in_flight() == {(TS, 40)}
+
+
+@pytest.mark.parametrize('change', [{'pr_state': 'CLOSED'}, {'pr_state': 'MERGED'}, {'branch': 'other-branch'}])
+def test_a_pr_closed_or_moved_during_the_worktree_step_gets_no_worker(tmp_path, change):
+    """Codex on PR #480 (class 1): the PR is read again right before the start. It closes,
+    merges or gets another head branch while the worktree is made: no worker starts."""
+    w = PRWorld(tmp_path)
+    w.branch = BR
+    real_gql, real_wt = w.gql, w.worktree
+
+    def gql(q, owner=None, name=None, n=None, **kw):
+        d = real_gql(q, owner, name, n, **kw)
+        d['repository']['issueOrPullRequest']['headRefName'] = w.branch
+        return d
+
+    def worktree(name, branch):
+        out = real_wt(name, branch)
+        if 'pr_state' in change:
+            w.pr_state = change['pr_state']
+        else:
+            w.branch = change['branch']
+        return out
+    w.gql, w.worktree = gql, worktree
+    notes = w.pr_launcher().run()
+    assert w.worktrees == [('tangentswarm', BR)] and w.starts == []
+    assert any('no start' in x for x in notes)
+
+
+def test_the_issue_launch_reads_its_pr_state_before_the_start(tmp_path):
+    """The same class in the issue launcher: its PR closed during the steps: no worker."""
+    from test_p6launch import World as IW
+    w = IW(tmp_path)
+    real = w.gql
+    closed = {'now': False}
+
+    def gql(q, owner, name, n):
+        d = real(q, owner, name, n)
+        if n != 98 and closed['now']:
+            d['repository']['issueOrPullRequest']['state'] = 'CLOSED'
+        return d
+    real_wt = w.worktree
+
+    def worktree(name, branch):
+        closed['now'] = True
+        return real_wt(name, branch)
+    w.gql, w.worktree = gql, worktree
+    w.launcher().run()
+    assert w.starts == []

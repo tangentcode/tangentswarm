@@ -832,12 +832,24 @@ class P6Launcher:
         Read now: a person may have set the hold after the launch was queued or kept."""
         from .sweep import HOLD_COLS, HOLD_LABELS
         node = self.node(pr)
+        # Codex on PR #480 (class 1): a PR closed or merged during the worktree or card steps
+        # gets no worker; this is the read right before each step and the start
+        state = node.get('state')
+        if state != 'OPEN':
+            return f"it is {(state or 'gone').lower()}"
+        moved = self.head_moved(node)
+        if moved:
+            return moved
         _, _, col = self.issue_item(pr, node)
         if col in HOLD_COLS:
             return f"its card is in {col}"
         labels = {(x.get('name') or '').lower() for x in ((node.get('labels') or {}).get('nodes') or [])}
         hit = sorted(labels & HOLD_LABELS)
         return f"it has the label {', '.join(hit)}" if hit else None
+
+    def head_moved(self, node):
+        """Why the PR node's head branch is no longer the one this launch works on, or None."""
+        return None
 
     def stop_if_held(self, pr, step):
         """True (and one note) when PR pr is held on purpose: the launch stops before step, and
@@ -930,6 +942,11 @@ class P6PRLauncher(P6Launcher):
     def owns(self, pr, body):
         return int(pr) == self.n  # the branch's open PR is this PR, not another one
 
+    def head_moved(self, node):
+        branch = self.on_branch
+        now = node.get('headRefName')
+        return f"its head branch is {now or 'gone'} now, not {branch}" if now != branch else None
+
     def launch(self):
         """The body of run(), under the PR's launch lock: read the PR now, then start."""
         node = self.node(self.n)
@@ -956,6 +973,7 @@ class P6PRLauncher(P6Launcher):
 
     def make_on(self, branch):
         self.pr, self.made_pr = self.n, False
+        self.on_branch = branch
         o = self.owner(branch)
         if o == 'conflict':
             raise self.conflict(branch)
