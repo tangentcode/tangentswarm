@@ -135,6 +135,61 @@ def exception_bot(repo):
     return owner_bot(repo)
 
 
+# tangentswarm #450: the GitHub logins of the default owner bots. Both are GitHub Apps, so
+# only an author of type Bot (GraphQL) or with the "[bot]" suffix (REST) is the bot.
+MINBOT_LOGIN = 'tangentcode-minbot'   # the platform board's owner bot (webhook.MINBOT_APP)
+METHBOT_LOGIN = 'methbot'             # MethBot, the default owner bot of a "swarm" flow board
+MINBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_MINBOT_ANSWER_KEY_FILE', str(CONF / 'minbot-answer-key')))
+METHBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_METHBOT_ANSWER_KEY_FILE', str(CONF / 'methbot-answer-key')))
+
+
+def owner_bot_logins(repo):
+    """tangentswarm #450: {bare lowercase login: app only} of the owner bot of repo's board,
+    whose answer to a Needs Input question counts as Michal's. A board's owner_bot "login"
+    key (one login or a list) wins, and matches any author type (the config is trusted).
+    Else: the platform board (Project 4) has minbot, a board with the default MethBot
+    (owner_bot() 'default') has MethBot; both only as an app. Any other board: {}."""
+    from . import board
+    b = board.for_repo(repo) if repo else None
+    if b is None:
+        return {}
+    v = (b.owner_bot or {}).get('login')
+    if v:
+        names = [v] if isinstance(v, str) else list(v)
+        out = {}
+        for x in names:
+            x = str(x).strip().lower()
+            x = x[:-len('[bot]')] if x.endswith('[bot]') else x
+            if x:
+                out[x] = False
+        return out
+    if b.number == board.DEFAULT.number:
+        return {MINBOT_LOGIN: True}
+    bot = owner_bot(repo)
+    if bot and bot.get('default'):
+        return {METHBOT_LOGIN: True}
+    return {}
+
+
+def owner_bot_answer_key_file(number):
+    """tangentswarm #450: the key file of board number's owner bot for the swarm-api answer
+    route (status_api.bot_answer), or None when the board has no owner bot. The owner_bot
+    "answer_key_file" key wins; else minbot's (Project 4) or MethBot's default file. It is
+    never the wake key (key_file): the bot proves itself with a key only it and the API hold."""
+    from . import board
+    b = board.by_number(number)
+    if b is None:
+        return None
+    f = (b.owner_bot or {}).get('answer_key_file')
+    if f:
+        return Path(os.path.expanduser(str(f)))
+    if b.number == board.DEFAULT.number:
+        return MINBOT_ANSWER_KEY_FILE
+    if b.swarm_flow and not b.owner_bot:
+        return METHBOT_ANSWER_KEY_FILE
+    return None
+
+
 def bot_post(payload, bot):
     """The POST to bot's URL with its bearer key (owner_bot). MethBot's goes through
     methbot_post. True on a 2xx; False with no URL or after the last failed try."""

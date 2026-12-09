@@ -64,7 +64,8 @@ DEPLOY_FALLBACK = int(os.environ.get('SWARM_DEPLOY_FALLBACK', '180'))  # then ac
 
 CODEX_FIELDS = """number state isDraft headRefOid headRefName baseRefName mergeable body changedFiles
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
- comments(last:40){nodes{author{login} body createdAt}}
+ comments(last:40){nodes{author{__typename login} body createdAt}}
+ repository{nameWithOwner}
  commits(last:1){nodes{commit{committedDate}}}
  reviews(last:30){pageInfo{hasPreviousPage} nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
  reviewThreads(last:60){pageInfo{hasPreviousPage} nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}}
@@ -237,37 +238,80 @@ def addressed_threads(pr):
 OPEN_QUESTION_RE = re.compile(r'(?im)^\s*(?:#+\s*|\*\*)?(?:open\s+)?questions?\s+for\s+michal')
 
 
-def open_question(pr):
+def open_question(pr, repo=None):
     """platform #541 (2026-11-15): no MinBot pass while the PR has an open question for Michal:
     a "Question(s) for Michal" heading or line in the PR body, or a linked issue whose
     latest comment is the Stop hook's Needs Input question (nobody answered after it).
     tangentswarm #156: the question is on the PR too, so an answer there answers the issue's
-    question as well, but only an answer after that issue question (answered_on_pr)."""
+    question as well, but only an answer after that issue question (answered_on_pr).
+    tangentswarm #450: repo (default: the PR's own repository, else platform) picks the board
+    owner bot whose answer counts too."""
     from .stophook import QUESTION_MARK
     if OPEN_QUESTION_RE.search(pr.get('body') or ''):
         return 'the PR body has an open question for Michal'
     for i in ((pr.get('closingIssuesReferences') or {}).get('nodes') or []):
         last = ((i.get('comments') or {}).get('nodes') or [{}])[-1]
-        if QUESTION_MARK in (last.get('body') or '') and not answered_on_pr(pr, last.get('createdAt')):
+        if QUESTION_MARK in (last.get('body') or '') and not answered_on_pr(pr, last.get('createdAt'), repo):
             return f"issue #{i.get('number')} has an unanswered question for Michal"
     return None
 
 
-def answered_on_pr(pr, asked_at):
+def answered_on_pr(pr, asked_at, repo=None):
     """True when Michal commented on the PR after the issue question of asked_at (an ISO
     time) and after the PR's own last Needs Input question (Codex on PR #159: an answer to an
     older question must not clear a newer one). No time: False (the hold stays). Only Michal's
-    own comments count, as in webhook.comments_since_head and issue_answers: never a bot
-    (Codex, MinBot, github-actions, a deploy bot) and never a swarm comment."""
+    own comments count, as in webhook.comments_since_head and issue_answers, and since
+    tangentswarm #450 the answers of the board's owner bot (webhook.answer_said: minbot on the
+    platform board, MethBot on Project 6): never another bot (Codex, github-actions, a deploy
+    bot), never a swarm comment and never a worker status line."""
     from .stophook import QUESTION_MARK
-    from .webhook import MICHAL, login, ours, worker_status
+    from .webhook import answer_said, worker_status
+    repo = repo or (pr.get('repository') or {}).get('nameWithOwner') or REPO
     if not asked_at:
         return False
     cs = (pr.get('comments') or {}).get('nodes') or []
     asked = [k for k, c in enumerate(cs) if QUESTION_MARK in (c.get('body') or '')]
     after = cs[asked[-1] + 1:] if asked else cs
-    return any((c.get('createdAt') or '') > asked_at and login(c.get('author')) == MICHAL
-               and not ours(c.get('body')) and not worker_status(c.get('body')) for c in after)
+    return any((c.get('createdAt') or '') > asked_at and answer_said(c, repo)
+               and not worker_status(c.get('body')) for c in after)
+
+
+ANSWERED_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+ pullRequest(number:$n){body comments(last:40){nodes{author{__typename login} body createdAt}}
+  closingIssuesReferences(first:5){nodes{number comments(last:30){nodes{author{__typename login} body createdAt}}}}}}}"""
+
+
+def question_answered(pr, repo=None):
+    """tangentswarm #450: (True, why) when the Needs Input question of PR pr (an ANSWERED_Q
+    read) has an answer, else (False, why). The question is the newest comment with
+    QUESTION_MARK on the PR or on an issue it closes; the answer is a later comment on either
+    one by Michal or by the board owner bot (webhook.answer_said), not a worker status line.
+    No question found, or a "Question(s) for Michal" line in the PR body: not answered (the
+    hold stays: a card that went to Needs Input with no question is not released here)."""
+    from .stophook import QUESTION_MARK
+    from .webhook import answer_said, worker_status
+    repo = repo or REPO
+    if OPEN_QUESTION_RE.search(pr.get('body') or ''):
+        return False, 'the PR body has an open question for Michal'
+    cs = list((pr.get('comments') or {}).get('nodes') or [])
+    for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or []:
+        cs += (i.get('comments') or {}).get('nodes') or []
+    asked = max((c.get('createdAt') or '' for c in cs if QUESTION_MARK in (c.get('body') or '')), default='')
+    if not asked:
+        return False, 'no Needs Input question found on the PR or its issue'
+    for c in sorted(cs, key=lambda c: c.get('createdAt') or ''):
+        if (c.get('createdAt') or '') > asked and answer_said(c, repo) and not worker_status(c.get('body')):
+            who = ((c.get('author') or {}).get('login') or '?')
+            return True, f"answered by {who} at {c.get('createdAt')}"
+    return False, f"no answer after the question of {asked}"
+
+
+def read_answered(gql, n, repo=None):
+    """question_answered of PR n of repo, from one fresh ANSWERED_Q read."""
+    repo = repo or REPO
+    owner, name = repo.split('/')
+    d = gql(ANSWERED_Q, owner=owner, name=name, n=int(n))
+    return question_answered(((d or {}).get('repository') or {}).get('pullRequest') or {}, repo)
 
 
 def minbot_order(prs, active=None):
@@ -554,7 +598,7 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
         return 'empty', f"{EMPTY_WHY} at {head[:8]}"
     if d.get('isDraft'):
         return 'draft', 'draft'
-    q = open_question(d)
+    q = open_question(d, repo)
     if q:
         return 'question', q
     if d.get('mergeable') == 'CONFLICTING':

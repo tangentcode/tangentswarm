@@ -268,6 +268,38 @@ def michal_said(c):
     return (login(user) == MICHAL or minbot_relay(user, c.get('body'))) and not ours(c.get('body'))
 
 
+# tangentswarm #450: the first line of an owner bot's answer: "Answer from minbot: A. ...",
+# "**Answer:** ...". Its other comments (a status note, "#713 is merged to main") are no answer.
+OWNER_BOT_ANSWER_RE = re.compile(r'^[\W_]*answer\b', re.I)
+
+
+def owner_bot_said(c, repo):
+    """tangentswarm #450: True for a comment (GraphQL author or REST user) that the owner bot
+    of repo's board posted as its own answer (alerts.owner_bot_logins: minbot on the platform
+    board, MethBot on Project 6, a configured login elsewhere): its first non-blank line starts
+    with "Answer" (OWNER_BOT_ANSWER_RE). Never the swarm's own text, a worker status line or a
+    Needs Input question. An app-only login counts only with the author type Bot or the REST
+    "[bot]" suffix, so a look-alike user login is not the bot."""
+    from . import alerts
+    from .stophook import QUESTION_MARK
+    user, body = c.get('author') or c.get('user'), c.get('body') or ''
+    want = alerts.owner_bot_logins(repo)
+    name = bare_login(user)
+    if name not in want:
+        return False
+    if want[name] and not (login(user).endswith('[bot]') or (user or {}).get('__typename') == 'Bot'):
+        return False
+    first = next((l.strip() for l in body.splitlines() if l.strip()), '')
+    return (bool(OWNER_BOT_ANSWER_RE.match(first)) and not ours(body) and not worker_status(body)
+            and QUESTION_MARK not in body)
+
+
+def answer_said(c, repo):
+    """tangentswarm #450: an answer to a Needs Input question: Michal's own words (michal_said,
+    with minbot's relay of them) or the board owner bot's answer (owner_bot_said)."""
+    return michal_said(c) or owner_bot_said(c, repo)
+
+
 def answer_text(body):
     """The words of an answer: no relay wrapper, no markdown emphasis, one case, one space."""
     b = RELAY_WRAPPER_RE.sub('', (body or '').strip(), count=1)
@@ -422,6 +454,11 @@ def _classify(event, p):
             args = dict(author=MICHAL, body=body[:2000], url=c.get('html_url'), via=login(c.get('user')))
             return [Action('relay' if is_pr else 'issue_comment', n,
                            f"minbot relays Michal's words on {'PR' if is_pr else 'issue'} #{n}", args)]
+        if owner_bot_said(c, repo):  # tangentswarm #450: the board owner bot's own answer
+            who = bare_login(c.get('user'))
+            args = dict(author=who, body=body[:2000], url=c.get('html_url'), owner_bot=True)
+            return [Action('relay' if is_pr else 'issue_comment', n,
+                           f"owner bot {who} comments on {'PR' if is_pr else 'issue'} #{n}", args)]
         if is_bot_self(c.get('user')) or ours(body):
             return [Action('skip', pr=n, why='the swarm\'s own comment')]
         if login(c.get('user')).endswith('[bot]'):
@@ -706,6 +743,28 @@ BLOCKED_HOLD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner
 
 ANSWERS_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n)'
              '{closingIssuesReferences(first:3){nodes{comments(last:30){nodes{author{__typename login} body createdAt}}}}}}}')
+
+
+def answer_key(repo, n):
+    return f"{repo}:{n}"
+
+
+def claim_answer(repo, n, now=time.time):
+    """True once per question of repo#n (tangentswarm #176; Executor.claim_answer): the claim
+    that its worker has the answer, so the next answer relay of the same question does not
+    revive it again. tangentswarm #450: the Stop hook claims it too before it moves an answered
+    Needs Input card of a running worker to In Progress (the move's webhook relays nothing)."""
+    t = now()
+    with _lock:
+        st = _seen()
+        got = st.setdefault('answered', {})
+        for k in [k for k, v in got.items() if t - float(v) >= WAKE_DEDUPE]:
+            del got[k]
+        if answer_key(repo, n) in got:
+            return False
+        got[answer_key(repo, n)] = t
+        _save_seen(st)
+    return True
 
 
 # -- the executor ------------------------------------------------------------------------
@@ -1382,13 +1441,16 @@ class Executor:
 
     def do_relay(self, a):
         item, col = self.card(a.pr)
-        if col == board.NEEDS_INPUT and a.args.get('author') == MICHAL and not worker_status(a.args.get('body')):
+        answerer = a.args.get('author') == MICHAL or a.args.get('owner_bot')  # tangentswarm #450
+        if col == board.NEEDS_INPUT and answerer and not worker_status(a.args.get('body')):
             return self.answer_by_comment(a, item)
-        if a.args.get('author') == MICHAL and self.answered_with(a.pr, a.args.get('body')):
+        if answerer and self.answered_with(a.pr, a.args.get('body')):
             # tangentswarm #249: the same answer came on the issue first and revived the worker
             return self.note(f"#{a.pr}: comment while in {col}: the same answer was relayed already")
         if a.args.get('via'):  # a minbot relay out of Needs Input: as before, not relayed
             return self.note(f"#{a.pr}: minbot relay of Michal's words while in {col}: no relay")
+        if a.args.get('owner_bot'):  # tangentswarm #450: an answer only while the card is in Needs Input
+            return self.note(f"#{a.pr}: owner bot comment while in {col}: no relay")
         if col in (board.HUMAN_REVIEW, board.NEEDS_INPUT):
             return self.note(f"#{a.pr}: comment while in {col}: waiting for Michal's card move")
         if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING):
@@ -1398,9 +1460,11 @@ class Executor:
         self.back_to_work(a.pr, text, f"comment by {a.args.get('author')}", passed_rule=True)
 
     def do_issue_comment(self, a):
-        if a.args.get('author') == MICHAL and not worker_status(a.args.get('body')):
-            if self.answer_on_issue(a):
+        if (a.args.get('author') == MICHAL or a.args.get('owner_bot')) and not worker_status(a.args.get('body')):
+            if self.answer_on_issue(a):  # tangentswarm #450: the owner bot's answer too
                 return
+        if a.args.get('owner_bot'):
+            return self.note(f"issue #{a.pr}: owner bot comment: no Needs Input PR")
         if a.args.get('via'):  # a minbot relay that answers no question: as before, not acted on
             return self.note(f"issue #{a.pr}: minbot relay of Michal's words: no Needs Input PR")
         item, col = self.card(a.pr)
@@ -1463,18 +1527,20 @@ class Executor:
         from . import advance
         return advance.codex_details(self.g['gql'], n, self.repo)
 
-    def comments_since_head(self, n, before=None, anyone=False):
+    def comments_since_head(self, n, before=None, anyone=False, answers=False):
         """Michal's comments on PR n after its head commit (anyone: every author but the swarm's
         own text and Codex). before: an ISO time (the card move); tangentswarm #210: only the
         comments posted before the move reach the worker. Both read the comments with
         their author's type (author_read): an app's GraphQL login has no "[bot]" suffix
         (Codex on PR #233), and the platform read (hr-gate fetch) does not give the type.
         Michal's comments need it too: a minbot relay of his words counts only with the
-        author type Bot (tangentswarm #249; Codex on PR #303)."""
+        author type Bot (tangentswarm #249; Codex on PR #303). answers (tangentswarm #450):
+        the board owner bot's answers count too (answer_said)."""
         full = self.author_read(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         return [c for c in (full.get('comments') or {}).get('nodes') or []
-                if (michal_said(c) if not anyone else bare_login(c.get('author')) not in NOT_REVIEWERS)
+                if ((answer_said(c, self.repo) if answers else michal_said(c)) if not anyone
+                    else bare_login(c.get('author')) not in NOT_REVIEWERS)
                 and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))
                 and (not before or (c.get('createdAt') or '') <= before)]
 
@@ -1487,7 +1553,8 @@ class Executor:
 
     def issue_answers(self, n):
         """Michal's comments on the issues PR n closes, after the last needs_input question
-        there (needs_input posts the question on the ticket, so he answers there)."""
+        there (needs_input posts the question on the ticket, so he answers there).
+        tangentswarm #450: the board owner bot's answers there count too (answer_said)."""
         from .stophook import QUESTION_MARK
         owner, name = self.repo.split('/')  # tangentswarm #105: this PR's repo, not always platform
         try:  # Codex on PR #51: a failed read must never stop the resume
@@ -1501,7 +1568,7 @@ class Executor:
             cs = (i.get('comments') or {}).get('nodes') or []
             asked = [k for k, c in enumerate(cs) if QUESTION_MARK in (c.get('body') or '')]
             if asked:
-                out += [c for c in cs[asked[-1] + 1:] if michal_said(c)]  # #249: minbot relays too
+                out += [c for c in cs[asked[-1] + 1:] if answer_said(c, self.repo)]  # #249, #450
         return out
 
     def do_ready(self, a):
@@ -1636,7 +1703,7 @@ class Executor:
         def text():
             self.draft(n)
             # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
-            cs = self.comments_since_head(n)
+            cs = self.comments_since_head(n, answers=True)  # tangentswarm #450
             said = ' | '.join(' '.join((c.get('body') or '').split())[:600]
                               for c in cs + self.issue_answers(n)) or '(see the issue)'
             return f"Coordinator: #{n}: Michal answered: {said} Build it, then push."
@@ -1720,7 +1787,8 @@ class Executor:
         (a draft). The card move this makes does not revive the worker a second time."""
         n = a.pr
         said = ' '.join((a.args.get('body') or '').split())[:600]
-        ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: Michal answered ({a.args.get('url')}): "
+        who = f"the owner bot {a.args.get('author')}" if a.args.get('owner_bot') else 'Michal'  # tangentswarm #450
+        ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: {who} answered ({a.args.get('url')}): "
                                                   f"{said} Build it, then push.", body=a.args.get('body'))
         if ok is None:
             return self.note(f"#{n}: comment while in {board.NEEDS_INPUT}: the answer was relayed already")
@@ -1735,7 +1803,8 @@ class Executor:
             self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.NEEDS_INPUT}: not moved")
         else:
             self.move(n, item, board.IN_PROGRESS)
-        self.note(f"#{n}: Michal's comment relayed as his answer ({note})")
+        self.note(f"#{n}: the owner bot's comment relayed as its answer ({note})" if a.args.get('owner_bot')
+                  else f"#{n}: Michal's comment relayed as his answer ({note})")
 
     def deliver_answer(self, n, text, body=None):
         """(ok, note) of the one answer relay of PR n's question (tangentswarm #176): ok None when
@@ -1764,7 +1833,7 @@ class Executor:
         self.note(f"#{n or '?'}: in {board.NEEDS_INPUT}: waiting for Michal's answer")
 
     def _answer_key(self, n):
-        return f"{self.repo}:{n}"
+        return answer_key(self.repo, n)
 
     def claim_answer(self, n, now=time.time):
         """True once per question of PR n (tangentswarm #176): his comment and the card move it
@@ -1772,17 +1841,7 @@ class Executor:
         ends when the card comes into Needs Input again, or after WAKE_DEDUPE s."""
         if self.dry:
             return True
-        t = now()
-        with _lock:
-            st = _seen()
-            got = st.setdefault('answered', {})
-            for k in [k for k, v in got.items() if t - float(v) >= WAKE_DEDUPE]:
-                del got[k]
-            if self._answer_key(n) in got:
-                return False
-            got[self._answer_key(n)] = t
-            _save_seen(st)
-        return True
+        return claim_answer(self.repo, n, now)
 
     def release_answer(self, n):
         if self.dry:

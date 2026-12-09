@@ -30,7 +30,9 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
      handed off as the PR. Only a card in In Progress or Auto Review is handled. A card in a
      hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Needs Input, Triage) is held on
      purpose (tangentswarm #404): no handoff, and the outcome is 'held', so the pane watcher
-     parks the worker and files no incident.
+     parks the worker and files no incident. tangentswarm #450: a Needs Input card whose
+     question has an answer (Michal's, or the board owner bot's) is not held: it moves to In
+     Progress first (release_answered), and the handoff runs.
   4. Codex findings open AND Codex already reviewed this exact head: nothing (mn-workflow
      relays them). Findings from an older head, with a new push Codex has not reviewed: the
      handoff goes on, so Codex reviews the fix (MethBot 2026-11-15: #518, #524, #525 sat
@@ -570,6 +572,8 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
     if agent_report.pending_input(n):  # tangentswarm #53: the report goes first; not marked seen
         return say(f"#{n} head {head[:7]} pushed, but its worker reported needs-input or blocked and the "
                    "report is not handled yet: no handoff", out)
+    if col == board.NEEDS_INPUT:  # tangentswarm #450: an answered question ends the hold
+        col = release_answered(g, n, item, sh, dry, out) or col
     if col in board.HOLD_COLS:  # tangentswarm #404: held on purpose: handled, not a missed handoff
         # Codex on PR #418: not marked seen: a hold ends, and a later Stop at this head with the
         # card back in In Progress must run the handoff
@@ -599,6 +603,42 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
                  lambda: merges(cwd, head), branch=branch, tell=tell, sleep=sleep)
 
 
+def release_answered(g, n, item, sh, dry, out):
+    """tangentswarm #450: board.IN_PROGRESS when PR n's card, in Needs Input, was moved to In
+    Progress because its question has an answer (Michal's, or the board owner bot's:
+    advance.read_answered, a fresh read), so the done report runs the handoff; else None (the
+    card stays held). The column is read again from the item itself right before the move:
+    a card that left Needs Input since is not moved (its new column decides). The worker
+    reports done, so it has the answer: the answer is claimed first (webhook.claim_answer), and
+    the webhook does not relay it to the worker again for this move. A failed read or move
+    leaves the card held, and the next Stop tries again (nothing is marked seen)."""
+    from . import advance, webhook
+    try:
+        ok, why = advance.read_answered(g['gql'], n, REPO)
+    except Exception as e:
+        say(f"#{n}: the card is in {board.NEEDS_INPUT}; the answer could not be read "
+            f"({type(e).__name__}: {str(e)[:120]}): held", out)
+        return None
+    if not ok:
+        return None
+    if dry:
+        say(f"#{n}: the question is {why}: would move the card {board.NEEDS_INPUT} -> {board.IN_PROGRESS}", out)
+        return board.IN_PROGRESS
+    try:
+        now = board.item_column(g, item)
+        if now != board.NEEDS_INPUT:
+            say(f"#{n}: the question is {why}, but the card is in {now} now: not moved", out)
+            return now
+        webhook.claim_answer(REPO, n)
+        move_card(g, item, board.IN_PROGRESS, sh, n=n, expect=(board.NEEDS_INPUT,))
+    except Exception as e:
+        say(f"#{n}: the question is {why}, but the card did not move to {board.IN_PROGRESS} "
+            f"({type(e).__name__}: {str(e)[:120]}): held; the next Stop tries again", out)
+        return None
+    say(f"#{n}: the question is {why}: moved the card {board.NEEDS_INPUT} -> {board.IN_PROGRESS}", out)
+    return board.IN_PROGRESS
+
+
 def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_check, outcome=None):
     """The handoff of a worker with no worktree on tcode (a Cursor cloud agent, tangentswarm
     #188), from GitHub state only: the same steps as run() with force (the agent says it is
@@ -614,6 +654,8 @@ def hand_off_remote(branch, g=None, dry=False, out=None, sh=None, minbot=minbot_
     n, item, col, _ = found
     if agent_report.pending_input(n):
         return say(f"#{n}: the cloud worker finished, but a needs-input report is not handled yet: no handoff", out)
+    if col == board.NEEDS_INPUT:  # tangentswarm #450: an answered question ends the hold
+        col = release_answered(g, n, item, sh, dry, out) or col
     if col in board.HOLD_COLS:  # tangentswarm #404: held on purpose: handled
         outcome['state'] = 'held'
         return say(f"#{n}: the cloud worker finished; the card is in {col} (held): no handoff", out)

@@ -60,6 +60,20 @@ Human-action endpoints (JSON body; a human identity only, see below):
   POST /api/swarms/{b}/messages/{id}/answer {"body": "..."}: a reply to a hub question or
                                            blocker, sent to its sender; the question is acked
 
+Owner bot answer (the board owner bot's key, not a login; tangentswarm #450):
+
+  POST /api/swarms/{b}/cards/{n}/bot-answer {"body": "...", "repo": optional}: the same as
+                                           the answer route above, for the owner bot of board
+                                           b (minbot on Project 4, MethBot on Project 6, or
+                                           its owner_bot entry). The comment says the answer
+                                           is the bot's; the card moves Needs Input -> In
+                                           Progress, and swarm-webhook relays the answer to
+                                           the worker. Authorization: Bearer <the key in the
+                                           board's owner bot answer key file
+                                           (alerts.owner_bot_answer_key_file: chmod 600, 32+
+                                           characters)>. No key file: 503. As the usage push,
+                                           it works in read-only mode: it is no human action.
+
 Auth (see AuthConfig). Every /api/ route except /api/health needs one of:
 
   * Work login (browser). The front proxy does the work login (its redirect goes to the
@@ -422,6 +436,9 @@ def transitions(b):
         _t('answer', [board.NEEDS_INPUT], board.IN_PROGRESS, 'human',
            'a human answers on the ticket and moves the card; swarm-webhook relays the answer to the worker',
            True, f'POST /api/swarms/{b.number}/cards/{{n}}/answer {{"body": "..."}}'),
+        _t('owner bot answer', [board.NEEDS_INPUT], board.IN_PROGRESS, 'the board owner bot',
+           'the owner bot answers with its answer key (tangentswarm #450); swarm-webhook relays the answer',
+           False, f'POST /api/swarms/{b.number}/cards/{{n}}/bot-answer {{"body": "..."}}'),
         _t('back to work', list(work), board.IN_PROGRESS, 'swarm-webhook',
            'Codex findings on the head, red CI, a merge conflict or a human comment: relayed to the worker'),
     ]
@@ -604,6 +621,17 @@ def triage(src, b, n, action, who, repo=None):
     return {'ok': True, 'changed': True, 'number': n, 'from': card['col'], 'col': to}
 
 
+def bot_answer(src, b, n, body, who, repo=None):
+    """tangentswarm #450: the owner bot's answer (the answer route, as the bot). The gh comment
+    goes out as the swarm's login, so its first line names the bot: nobody reads it as a new
+    answer from Michal. The answer counts as his (an owner bot's answer does)."""
+    body = (body or '').strip()
+    if not body:
+        raise ApiError(400, 'body is required')
+    return answer(src, b, n, f"Answer from {who.name} (the board owner bot, through the swarm API):\n\n{body}",
+                  who, repo)
+
+
 def answer(src, b, n, body, who, repo=None):
     body = (body or '').strip()
     if not body:
@@ -671,9 +699,11 @@ def answer_message(hub, mid, body, who):
 ROUTES = []
 
 
-def route(method, pattern, write=False, push=False):
-    """push: the caller signs with the usage push key (usage.push_key), not a login."""
+def route(method, pattern, write=False, push=False, bot=False):
+    """push: the caller signs with the usage push key (usage.push_key), not a login. bot
+    (tangentswarm #450): the caller signs with the owner bot answer key of the route's board."""
     rx = re.compile('^' + pattern + '$')
+    push = 'bot' if bot else push
 
     def deco(fn):
         ROUTES.append((method, rx, write, push, fn))
@@ -744,6 +774,11 @@ def _answer(ctx, who, qs, body, b, n):
     return answer(ctx.src, swarm(int(b)), int(n), body.get('body'), who, body.get('repo'))
 
 
+@route('POST', r'/api/swarms/(?P<b>\d+)/cards/(?P<n>\d+)/bot-answer', bot=True)
+def _bot_answer(ctx, who, qs, body, b, n):
+    return bot_answer(ctx.src, swarm(int(b)), int(n), body.get('body'), who, body.get('repo'))
+
+
 @route('POST', r'/api/swarms/(?P<b>\d+)/messages/(?P<mid>\d+)/answer', write=True)
 def _answer_message(ctx, who, qs, body, b, mid):
     swarm(int(b))
@@ -794,13 +829,38 @@ def push_identity(h, path=None):
     return Identity('push', 'usage-push', None, [])
 
 
+def bot_identity(h, number, path=None):
+    """tangentswarm #450: the owner bot of board number as the caller, or None when the
+    bearer key is not its answer key. The key file is read on each call (no restart for a new
+    key); no owner bot, no file or a bad file: 503."""
+    from . import alerts
+    f = path or alerts.owner_bot_answer_key_file(number)
+    if f is None:
+        raise ApiError(503, f'board {number} has no owner bot answer key')
+    try:
+        key = U.push_key(f)
+    except (ValueError, OSError) as e:
+        raise ApiError(503, f'the owner bot answer is off: {e}') from None
+    if key is None:
+        raise ApiError(503, 'the owner bot answer is off: no answer key file')
+    auth = (h.get('authorization') or '').strip()
+    if auth[:7].lower() != 'bearer ' or not _same(auth[7:].strip(), key):
+        return None
+    b = board.by_number(number)
+    bot = alerts.owner_bot(b.repos[0]) if b and b.repos else None
+    name = (bot or {}).get('name') or ('minbot' if b is board.DEFAULT else f'the board {number} owner bot')
+    return Identity('bot', name, None, [])
+
+
 class Api:
     """handle(method, target, headers, body bytes) -> (status, {header: value}, JSON-able)."""
 
-    def __init__(self, src: Sources | None = None, auth: AuthConfig | None = None, push_key_file=None):
+    def __init__(self, src: Sources | None = None, auth: AuthConfig | None = None, push_key_file=None,
+                 bot_key_file=None):
         self.src = src or Sources()
         self.auth = auth if auth is not None else AuthConfig.load()
         self.push_key_file = push_key_file     # None: push_key_path()
+        self.bot_key_file = bot_key_file       # None: alerts.owner_bot_answer_key_file(b)
 
     def handle(self, method, target, headers, raw=b''):
         h = {k.lower(): v for k, v in (headers or {}).items()}
@@ -819,6 +879,15 @@ class Api:
                 return self._err(405, f'{method} is not allowed on {path}',
                                  {'Allow': ', '.join(sorted({m for m, *_ in matched}))})
             rm, write, push, fn = hit
+            if push == 'bot':  # tangentswarm #450: the owner bot's answer key
+                b = int(rm.group('b'))
+                swarm(b)  # an unknown board: 404 before the key is read
+                who = bot_identity(h, b, self.bot_key_file)
+                if who is None:
+                    return self._err(401, 'send Authorization: Bearer <the owner bot answer key>',
+                                     {'WWW-Authenticate': 'Bearer realm="tangentswarm-owner-bot"'})
+                qs = {k: v[0] for k, v in parse_qs(parts.query).items()}
+                return self._ok(fn(self, who, qs, self._json_body(h, raw, 'an owner bot answer'), **rm.groupdict()))
             if push:
                 who = push_identity(h, self.push_key_file)
                 if who is None:
