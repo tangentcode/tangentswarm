@@ -384,12 +384,12 @@ def test_a_new_reason_or_head_is_a_new_exception(posts, monkeypatch):
     run = lambda: readysweep.Sweep(board.DEFAULT, sh=w.sh, merge=w.merge, ready=w.ready, out=lambda x: None,
                                    fallback=lambda *a: pytest.fail('no swarmbot')).run()
     run()
-    w.prs[7] = pr(threads=(), closes=False)  # another reason, the same head
+    w.prs[7] = pr(threads=(), mergeable='CONFLICTING')  # another reason, the same head
     run()
     R.note_staged(PTW, 7, NEW, board.READY)
-    w.prs[7] = pr(head=NEW, closes=False)  # the same reason, a new head
+    w.prs[7] = pr(head=NEW, mergeable='CONFLICTING')  # the same reason, a new head
     run()
-    assert [(p['head'], 'closing link' in p['reason']) for p, _ in posts] == [(S, False), (S, True), (NEW, True)]
+    assert [(p['head'], 'conflicts with main' in p['reason']) for p, _ in posts] == [(S, False), (S, True), (NEW, True)]
 
 
 def test_no_exception_bot_on_project_4_still_goes_to_swarmbot(posts):
@@ -404,7 +404,7 @@ def test_no_exception_bot_on_project_4_still_goes_to_swarmbot(posts):
 
 def test_project_6_with_no_exception_bot_still_tells_methbot(posts):
     R.note_staged(TS, 7, S, board.READY)
-    w = World([pr(repo=TS, closes=False)], repo=TS)
+    w = World([pr(repo=TS, mergeable='CONFLICTING')], repo=TS)
     readysweep.Sweep(board.for_repo(TS), sh=w.sh, merge=w.merge, ready=w.ready, out=lambda x: None,
                      fallback=lambda *a: pytest.fail('no swarmbot')).run()
     assert len(posts) == 1 and posts[0][1]['name'] == 'MethBot'

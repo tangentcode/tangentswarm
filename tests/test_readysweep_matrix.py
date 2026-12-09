@@ -123,7 +123,7 @@ def test_every_rule_passes_merges_with_a_merge_commit_at_the_head(repo):
 
 @pytest.mark.parametrize('repo', [PTW, TS])
 @pytest.mark.parametrize('kw, why, wait', [
-    (dict(closes=False), 'no closing link', False),
+    # tangentswarm #467: no closing link is a send-back now, not a stay (test_closing_link_matrix)
     (dict(threads=('T1',)), '1 unresolved review thread', False),
     (dict(labels=('blocked',)), 'blocked', True),
     (dict(mergeable='CONFLICTING'), 'conflicts with main', False),
@@ -346,7 +346,7 @@ def test_a_judgment_no_owner_bot_took_goes_to_swarmbot_once(answer):
 
 def test_a_judgment_the_owner_bot_took_wakes_no_swarmbot():
     R.note_staged(TS, 7, S, board.READY)
-    w = World([pr(repo=TS, closes=False)], repo=TS)
+    w = World([pr(repo=TS, mergeable='CONFLICTING')], repo=TS)
     woke = []
     sweep(w, woke=woke)
     assert woke == []
@@ -354,7 +354,7 @@ def test_a_judgment_the_owner_bot_took_wakes_no_swarmbot():
 
 def test_a_failed_swarmbot_wake_is_not_marked_and_the_next_sweep_sends_it():
     R.note_staged(PTW, 7, S, board.READY)
-    w = World([pr(closes=False)])
+    w = World([pr(mergeable='CONFLICTING')])
     tries = []
 
     def wake(n, why, key):
@@ -369,10 +369,10 @@ def test_a_failed_swarmbot_wake_is_not_marked_and_the_next_sweep_sends_it():
 
 def test_a_new_head_gets_a_new_note():
     R.note_staged(PTW, 7, S, board.READY)
-    w = World([pr(closes=False)])
+    w = World([pr(mergeable='CONFLICTING')])
     sweep(w)
     R.note_staged(PTW, 7, NEW, board.READY)
-    w.prs[7] = pr(head=NEW, closes=False, checks=required(head=NEW))
+    w.prs[7] = pr(head=NEW, mergeable='CONFLICTING', checks=required(head=NEW))
     sweep(w)
     assert len(w.notes()) == 2
 
@@ -380,7 +380,7 @@ def test_a_new_head_gets_a_new_note():
 def test_a_failed_card_note_is_not_marked_and_the_next_sweep_posts_it():
     """Class 3: the once-key is marked only after the comment went through."""
     R.note_staged(PTW, 7, S, board.READY)
-    w = World([pr(closes=False)], fail={NOTE})
+    w = World([pr(mergeable='CONFLICTING')], fail={NOTE})
     sweep(w)
     w.fail = ()
     sweep(w)
@@ -426,7 +426,7 @@ def test_the_same_pr_number_in_two_repos_does_not_collide():
     """Class 4: the notes' once-keys and the sweep's tried set are keyed by repo."""
     R.note_staged(TS, 7, S, board.READY)
     R.note_staged(METH, 7, S, board.READY)
-    a, b = World([pr(repo=TS, closes=False)], repo=TS), World([pr(repo=METH, closes=False)], repo=METH)
+    a, b = World([pr(repo=TS, mergeable='CONFLICTING')], repo=TS), World([pr(repo=METH, mergeable='CONFLICTING')], repo=METH)
     sweep(a)
     sweep(b)
     assert len(a.notes()) == 1 and len(b.notes()) == 1
@@ -449,7 +449,7 @@ def test_one_broken_pr_never_stops_the_sweep():
 
 def test_a_dry_sweep_changes_nothing():
     R.note_staged(PTW, 7, S, board.READY)
-    w = World([pr(closes=False), pr(8)])
+    w = World([pr(mergeable='CONFLICTING'), pr(8)])
     s = readysweep.Sweep(board.DEFAULT, sh=w.sh, ready=w.ready, dry=True, out=lambda x: None,
                          merge=lambda p: dict(w.m(p['number'], dry=True).run(), wait=False))
     s.run()

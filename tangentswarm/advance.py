@@ -37,6 +37,7 @@ the daemon, and exits 0. The holder runs the cascade again until no flag is left
 releases the lock. Lines for swarmbot: START_CLAUDE n=K issues=#A,#B ..., NEEDS_REWORK and RELAY.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -853,6 +854,10 @@ class Advance:
                     {'waits': carried(n, inventory())} if kind == 'carries' else None
                 self.note_failed(n, d, extra=extra)
                 continue
+            back = self.no_closing(p, d)  # tangentswarm #467: never wait for the place without one
+            if back:
+                skipped.append(f"#{n} {back}")
+                continue
             # tangentswarm #185: Codex is clean on the head (minbot_check), so the open Codex
             # threads from older heads are addressed. Resolve them BEFORE hr-gate row 3 counts
             # them, or the check fails on them for ever (platform #665).
@@ -992,7 +997,20 @@ class Advance:
         self.out(f"#{n} stays in Auto Review: " + (self.why[-1] if self.why else 'no MinBot pass'))
         return False
 
-    def back_to_rework(self, p, d):
+    def no_closing(self, p, d):
+        """tangentswarm #467 (platform #783 held the one-at-a-time place in Ready for hours): an
+        Auto Review PR that passed minbot_check but closes no issue goes back to rework, so it
+        never waits for the Staging place. Returns the skip note, or None when it closes one."""
+        from . import readymerge
+        why = readymerge.closing_problem(d)
+        if not why:
+            return None
+        head = p.get('head') or ''
+        kind = 'closing-' + hashlib.sha1((d.get('body') or '').encode()).hexdigest()[:8]  # a new body: a new relay
+        return self.back_to_rework(p, d, reason=(kind, why, readymerge.closing_text(REPO, p['number'], head,
+                                                                                    board.AUTO_REVIEW)))
+
+    def back_to_rework(self, p, d, reason=None):
         """tangentswarm #102 (methodology #106: platform #528 and #546 sat in Auto Review for
         hours with an open Codex thread on the head, #539 with a conflict with main): an Auto
         Review PR that stays only because of an open, not outdated Codex thread on its head,
@@ -1005,8 +1023,10 @@ class Advance:
         the card moves too. One revive per head and reason. Returns the skip note, or None
         when no reason holds."""
         n, head = p['number'], p.get('head') or ''
-        stack = stacked.problem(d)
-        if d.get('mergeable') == 'CONFLICTING':
+        stack = None if reason else stacked.problem(d)
+        if reason:  # tangentswarm #467: the caller's (kind, why, text)
+            kind, why, text = reason
+        elif d.get('mergeable') == 'CONFLICTING':
             kind, why, text = 'conflict', 'conflicts with main (GitHub mergeable)', conflict_rework_text(n, head)
         elif stack:  # tangentswarm #164: stacked on unmerged work
             kind, why, text = 'stacked', stack, stacked.rework_text(REPO, n, head, stack)

@@ -12,6 +12,7 @@ def codex_read(n, head=None, **kw):
     head = head or f'{n:040d}'
     d = {'number': n, 'isDraft': False, 'headRefOid': head, 'mergeable': 'MERGEABLE', 'body': '',
          'comments': {'nodes': [{'author': CODEX_BOT, 'body': f"Didn't find any major issues. Reviewed commit `{head[:10]}`"}]},
-         'reviews': {'nodes': []}, 'reviewThreads': {'nodes': []}, 'closingIssuesReferences': {'nodes': []}}
+         'reviews': {'nodes': []}, 'reviewThreads': {'nodes': []},
+         'closingIssuesReferences': {'nodes': [{'number': 900 + n}]}}  # tangentswarm #467: it closes an issue
     d.update(kw)
     return d

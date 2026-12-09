@@ -27,7 +27,7 @@ def receipt(head):
 def codex_pr(n=7, head=H, changed=3, **kw):
     d = {'number': n, 'isDraft': False, 'headRefOid': head, 'baseRefName': 'main', 'changedFiles': changed,
          'comments': {'nodes': [receipt(head)]}, 'reviews': {'nodes': []}, 'reviewThreads': {'nodes': []},
-         'closingIssuesReferences': {'nodes': []}}
+         'closingIssuesReferences': {'nodes': [{'number': 900 + n}]}}  # tangentswarm #467: it closes an issue
     d.update(kw)
     return d
 
