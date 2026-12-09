@@ -49,6 +49,11 @@ path filters exclude every changed file makes no check on the head, so it is not
 The send-back (and step 3): one PR comment with the reason, then the card to In Progress (a
 draft). swarm-webhook's sendback action relays that comment to the worker.
 
+tangentswarm #467 (platform #783 held Ready for hours with no closing link): in the plain sweep,
+a refusal that the worker can fix (no closing link, or no state-matrix test: self.fixable) is a
+send-back too, after a fresh read of the card and the PR shows the same head and the same kind
+of reason. So the PR gives up the place, and the next one can enter Staging.
+
 Every swarm move out of Staging calls note_staged: the Staging place's pass on Project 4
 (stagingplace.Place.leave, tangentswarm #381; the old promoted fast path is gone); on a board without a staging site (Project 6), the MinBot pass that
 routes the card is that step.
@@ -83,6 +88,29 @@ LINUX_OK = ('success',)  # tangentswarm #414: a skipped or cancelled Linux run d
 RESOLVE_Q = 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}'
 REPLY_Q = ('mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply('
            'input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}')
+
+
+NO_CLOSING = 'the PR body lists no issue that it closes (no closing link)'
+
+
+def closing_problem(pr):
+    """tangentswarm #467 (platform #783): NO_CLOSING when PR read pr closes no issue, else None.
+    A read without the closingIssuesReferences field cannot tell: None (the next read that
+    has it decides)."""
+    if not isinstance(pr, dict) or 'closingIssuesReferences' not in pr:
+        return None
+    if [i for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or [] if i]:
+        return None
+    return NO_CLOSING
+
+
+def closing_text(repo, n, head, frm):
+    """tangentswarm #467: the worker relay of a PR that may not leave column frm because it
+    closes no issue (closing_problem)."""
+    return (f"Coordinator: {repo}#{n} cannot leave {frm}: {NO_CLOSING}, so the swarm cannot merge it "
+            f"(head {head[:8]}). Add a closing line for the issue that this PR builds to the PR body, "
+            "for example \"Closes #N\" (or \"Closes OWNER/REPO#N\" for an issue in another repo). "
+            "Then follow your brief for the next review.")
 
 
 def latest_receipt(pr, head):
@@ -208,6 +236,9 @@ class ReadyMerge:
         self.wait = False  # a refusal that only waits (CI running, Michal's approval, a hold): no judgment needed
         self.passed = ([], None, '')  # tangentswarm #445: outdated Codex threads the head's receipt passed
         self.gone = False  # the card left Ready or the PR is not open: nothing to record
+        # tangentswarm #467: a refusal its worker can fix (no closing link, no state-matrix
+        # test): the plain sweep sends the PR back, so it does not hold the place in Ready
+        self.fixable = False
         self.notes = []
 
     # -- tools ------------------------------------------------------------------------------
@@ -290,6 +321,8 @@ class ReadyMerge:
             return self.result('refused', f"{self.repo}#{self.n} went to Human Review after staging, and Michal did "
                                           f"not move it to Ready at {staged_at[:8]}: it stays in Ready")
         why = self.merge_problem(pr)
+        if why and self.plain and self.fixable:
+            return self.send_back_fixable(item, staged_at, why)
         if why:
             return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
         if self.dry:
@@ -315,13 +348,14 @@ class ReadyMerge:
         (tangentswarm #243, #245)."""
         from . import blocked
         for i in range(MERGEABLE_TRIES):
-            self.wait = False
+            self.wait = self.fixable = False
             if blocked.is_blocked(x.get('name') for x in (pr.get('labels') or {}).get('nodes') or []):
                 self.wait = True  # a bot holds it on purpose; the hold's lift wakes it
                 return (f"it has the {blocked.LABEL} label (a bot holds the merge; see its "
                         "\"Blocked by:\" comment)")  # tangentswarm #245, on each fresh read
             why = statematrix.pr_problem(pr, self.repo)
             if why:
+                self.fixable = True  # tangentswarm #467: the worker adds the matrix test
                 return why
             if pr.get('isDraft'):
                 return 'it is a draft'
@@ -385,9 +419,9 @@ class ReadyMerge:
         """tangentswarm #414: the checks the plain sweep adds, on the same read, or None: the
         closing link, no unresolved review thread, and CI passed on the head (ci_problem)."""
         from . import p6merge
-        closes = [i for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or [] if i]
-        if not closes:
-            return 'the PR body lists no issue that it closes (no closing link)'
+        if closing_problem(dict(pr, closingIssuesReferences=pr.get('closingIssuesReferences'))):  # PLAIN_FIELDS has it
+            self.fixable = True  # tangentswarm #467: the worker fixes it; it must not hold the place
+            return NO_CLOSING
         if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
             return 'more than 100 review threads: they cannot all be read'
         threads = p6merge.unresolved_threads(pr)
@@ -502,6 +536,34 @@ class ReadyMerge:
         self.sh(['gh', 'pr', 'comment', str(self.n), '-R', self.repo, '--body', f"Sent back from Ready: {why}"])
         self.ex.move(self.n, item, board.IN_PROGRESS)
         return self.result('sent-back', why)
+
+    def send_back_fixable(self, item, staged_at, why):
+        """tangentswarm #467 (platform #783 held Ready for hours with no closing link, and 11 PRs
+        waited behind it): a plain-sweep refusal that its worker can fix (self.fixable) sends
+        the PR back to In Progress, so it gives up the place. The card and the PR are read
+        again right before the send-back (AGENTS.md class 1): a card that left Ready, a new
+        head or a reason that went away meanwhile is left alone, and the next sweep judges it
+        again. The send-back comment goes first; swarm-webhook relays it to the worker and
+        resumes it."""
+        item2, col = self.ex.card_direct(self.n)
+        if col != board.READY:
+            self.wait = self.gone = True
+            return self.result('refused', f"{self.repo}#{self.n} is in {col or 'no column'} now, not in Ready: "
+                                          "no send-back")
+        pr = self.read()
+        if pr.get('state') != 'OPEN' or (pr.get('headRefOid') or '') != staged_at:
+            return self.result('refused', f"{self.repo}#{self.n} changed before the send-back "
+                                          f"({(pr.get('state') or '?').lower()} at {(pr.get('headRefOid') or '?')[:8]}): "
+                                          "it stays in Ready; the next sweep reads it again")
+        now = self.merge_problem(pr)
+        if not (now and self.fixable):
+            return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: the reason changed before the "
+                                          f"send-back ({now or 'none now'}): it stays in Ready; the next sweep "
+                                          "reads it again")
+        fix = (f"add a closing line for the issue it builds (for example \"Closes #N\") to the PR body"
+               if now == NO_CLOSING else "fix it and push")
+        return self.send_back(item2 or item, f"{now}: the plain Ready merge cannot merge {staged_at[:8]}; "
+                                             f"{fix}, then follow your brief for the next review")
 
     def after_merge(self, pr, head):
         """Each step on its own: a failed step is a note, and the rest go on."""

@@ -3,7 +3,8 @@
 
   minbot_repo   the MinBot check of one Auto Review PR of such a repo: not a draft, merges
                 cleanly (GitHub mergeable), Codex clean on the exact head, CI green on the
-                head, no open question for Michal (advance.minbot_check, tangentswarm #154).
+                head, no open question for Michal (advance.minbot_check, tangentswarm #154),
+                and it closes an issue (tangentswarm #467: else back to its worker).
                 A pass routes the card by its label (tangentswarm #210, board.after_staging):
                 human-review on the PR or an issue it closes: Human Review, with no cap;
                 no label: Ready, where the board owner bot merges it. The board has no
@@ -22,6 +23,8 @@ On every board a human-review issue stays in Triage until Michal moves it (board
 Run as `swarm-advance --minbot N --repo OWNER/NAME` and `swarm-advance --promote-board N`
 (queued by swarm-webhook), under the serial lock. --promote-board runs the board pass.
 """
+import hashlib
+
 from . import board, boards
 
 
@@ -82,6 +85,13 @@ def minbot_repo(adv, n, repo, card=None):
         if not back_to_rework(adv, n, repo, b, card, d):  # tangentswarm #408
             _say(adv, f"{repo}#{n} stays in Auto Review: {why}")
         return False
+    from . import readymerge
+    why = readymerge.closing_problem(d)
+    if why:  # tangentswarm #467: the Ready merge cannot merge it; it never goes to Ready
+        kind = 'closing-' + hashlib.sha1((d.get('body') or '').encode()).hexdigest()[:8]  # a new body: a new relay
+        back_to_rework(adv, n, repo, b, card, d,
+                       reason=(kind, why, readymerge.closing_text(repo, n, card['head'], board.AUTO_REVIEW)))
+        return False
     to = boards.review_route(adv.g['gql'], card)  # tangentswarm #210, #242: the label routes it
     if adv.dry:
         _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}")
@@ -133,15 +143,30 @@ def rework_reason(n, repo, b, card, d):
     return None
 
 
-def back_to_rework(adv, n, repo, b, card, d):
+def reason_gone(kind, n, repo, b, card, d):
+    """Codex on PR #469: why the rework reason of kind no longer holds on the fresh read d
+    (advance.codex_details) of repo#n, or None when it still holds. A 'closing-*' kind holds
+    while the PR closes no issue (readymerge.closing_problem); any other kind holds while
+    rework_reason finds a reason. A head that moved: the reason was for the old head."""
+    from . import readymerge
+    head = card.get('head') or ''
+    if (d.get('headRefOid') or '') != head:
+        return f"its head moved to {(d.get('headRefOid') or '?')[:8]}"
+    if kind.startswith('closing'):
+        return None if readymerge.closing_problem(d) else 'a closing link was added'
+    return None if rework_reason(n, repo, b, card, d) else 'the reason went away'
+
+
+def back_to_rework(adv, n, repo, b, card, d, reason=None):
     """tangentswarm #408 (the platform's #102 path, for a board without staging): an Auto
     Review PR with a rework_reason goes back to its worker. The finding text goes to its
     Claude (slots.tell_p6: a parked session is resumed first); when no Claude can take it
     now, the relay is kept (parking.hold_wake) and parking.retry_held sends it later. Then
     the card moves to In Progress, and board.move_card makes the PR a draft. The relay is sent
     once per repo, PR, head and reason (a state key), and the key is set only after the relay
-    went in or was kept. Returns the note, or None when no reason holds."""
-    reason = rework_reason(n, repo, b, card, d)
+    went in or was kept. Returns the note, or None when no reason holds. reason: the caller's
+    (kind, why, text) (tangentswarm #467: no closing link), else rework_reason's."""
+    reason = reason or rework_reason(n, repo, b, card, d)
     if not reason:
         return None
     kind, why, text = reason
@@ -149,7 +174,7 @@ def back_to_rework(adv, n, repo, b, card, d):
     if adv.dry:
         _say(adv, f"would send {repo}#{n} back to rework ({why}): relay, Auto Review -> In Progress, draft")
         return why
-    from . import parking, slots, tick
+    from . import advance as A, parking, slots, tick
     branch = d.get('headRefName') or card.get('branch') or ''
     state = tick.State(tick.STATE_DIR / 'state.json')
     key = f"p6-rework:{repo}#{n}@{head}:{kind}"
@@ -164,9 +189,16 @@ def back_to_rework(adv, n, repo, b, card, d):
             return why
         state.mark(key)
         _say(adv, f"{repo}#{n} {why}: {said}")
-    # Codex on PR #423 (AGENTS.md class 1): the relay can wait for a parked session to resume.
-    # Read the card again: a card that left Auto Review (a person, the worker's needs_input) or
-    # a new head pushed meanwhile is not moved on the old read.
+    # Codex on PR #469 (AGENTS.md class 1): the relay can wait for a parked session to resume,
+    # and the reason can go away meanwhile with no new head or move (a "Closes #N" added to
+    # the body, a thread resolved). Read the PR again: a reason that went away is not acted on.
+    gone = reason_gone(kind, n, repo, b, card, A.codex_details(adv.g['gql'], n, repo))
+    if gone:
+        _say(adv, f"{repo}#{n} {why}: {gone} during the relay: not moved")
+        return why
+    # Codex on PR #423 (AGENTS.md class 1): read the card again: a card that left Auto Review
+    # (a person, the worker's needs_input) or a new head pushed meanwhile is not moved on the
+    # old read.
     col, now = boards.item_card(adv.g['gql'], b, card['item'])
     if now is None or col != board.AUTO_REVIEW or now.get('number') != n or now.get('repo') != repo \
             or now.get('head') != head:

@@ -35,6 +35,10 @@ waits in the lock):
              label to Human Review, without it to Ready. A hard failure sends the card to
              In Progress with the reason. A wait (CI, served, screenshots, body) holds; a
              wait that is not a worker job fails after TIMEOUT.
+tangentswarm #467 (platform #783): a PR that closes no issue never takes the place. The
+MinBot check sends it back to its worker before it waits; the place reads the PR again at
+entry (no_entry) and in the gate step, and sends such a PR back to In Progress. The next
+waiting PR may enter in the same pass.
 A new head in Staging sends the card back to Auto Review (Codex and the MinBot check must see
 the new head). When the PR leaves, the next waiting PR starts in the same pass.
 
@@ -56,6 +60,7 @@ START_LATE = int(os.environ.get('SWARM_PLACE_START_LATE', str(20 * 60)))  # a di
 PATH = Path(os.environ.get('SWARM_PLACE_STATE',
                            str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'place.json')))
 OK = ('success',)
+SKIP = 'skip'  # Place.no_entry: the admitted PR does not enter, and nothing is sent back
 HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
 # the daemon's backstop: a cascade at least this often while the place holds or a PR waits
 EVERY = int(os.environ.get('SWARM_PLACE_EVERY', '300'))
@@ -360,6 +365,13 @@ class Place:
             self.out(f"place: {why}")
             if p is None:
                 break
+            why = self.no_entry(p)
+            if why:  # tangentswarm #467: it never takes the place; the next waiting PR may
+                self.d['waiting'].pop(str(p['number']), None)
+                cols[board.AUTO_REVIEW] = [q for q in cols.get(board.AUTO_REVIEW) or [] if _n(q) != p['number']]
+                if why != SKIP:
+                    moved.append((p['number'], self.send_back(p, why, frm=board.AUTO_REVIEW)))
+                continue
             self.enter(p)
             moved.append((p['number'], board.STAGING))
             cols[board.AUTO_REVIEW] = [q for q in cols.get(board.AUTO_REVIEW) or [] if _n(q) != p['number']]
@@ -378,6 +390,26 @@ class Place:
         board.move_card(self.g, p['item'], to, n=n, repo=self.repo, frm=frm)
         moves.log_move(n, frm, to, head, note=f"Staging place: {note}"[:120])
         self.out(f"place: #{n} {frm} -> {to}: {note}")
+
+    def no_entry(self, p):
+        """tangentswarm #467 (platform #783): why the admitted PR p may not take the place, on a
+        fresh read of the PR, or None. No closing link: the swarm cannot merge it, so it goes
+        back to its worker (a reason). A head that moved since the board read: SKIP (it waits
+        no more; the MinBot check sees the new head). A failed read: None (the gate step reads
+        the PR again and checks the closing link there)."""
+        from . import readymerge
+        try:
+            full = self.g['fetch'](p['number'], refresh=True) or {}
+        except Exception as e:
+            self.out(f"place: #{p['number']} not read before entry: {type(e).__name__}: {str(e)[:120]}")
+            return None
+        now = full.get('headRefOid') or p.get('head')
+        if now != p.get('head'):
+            self.out(f"place: #{p['number']} head moved ({(p.get('head') or '')[:8]} -> {now[:8]}): "
+                     "it waits no more; the MinBot check sees the new head")
+            return SKIP
+        why = readymerge.closing_problem(full)
+        return f"{why}; add a closing line (for example \"Closes #N\") to the PR body" if why else None
 
     def enter(self, p):
         n = p['number']
@@ -400,11 +432,13 @@ class Place:
             from . import readywake  # tangentswarm #208: the board owner bot reviews and merges
             self.out(readywake.wake(board.DEFAULT.number, self.repo, p['number'], p['head']))
 
-    def send_back(self, p, reason):
+    def send_back(self, p, reason, frm=board.STAGING):
         """Red tests, a conflict, a failed smoke test or a failed gate: one PR comment with the
-        reason, the card to In Progress, the reason to its worker. The place is free."""
+        reason, the card to In Progress, the reason to its worker. The place is free. frm: the
+        column the card leaves (tangentswarm #467: Auto Review for a PR refused at entry)."""
         n, head = p['number'], p.get('head') or ''
-        text = (f"Coordinator: #{n} left the Staging place: {reason}. Fix the root cause, push, and "
+        left = 'left the Staging place' if frm == board.STAGING else 'may not enter the Staging place'
+        text = (f"Coordinator: #{n} {left}: {reason}. Fix the root cause, push, and "
                 "report the head commit and test counts.")
         if self.dry:
             self.out(f"place: would send #{n} back to In Progress: {reason[:200]}")
@@ -415,7 +449,7 @@ class Place:
                                                     "mechanical).")
         if err:
             self.out(f"place: #{n} comment not posted: {err}")
-        self.f.fail(dict(p, col=board.STAGING), reason, relay='staging', text=text)
+        self.f.fail(dict(p, col=frm), reason, relay='staging', text=text)
         for line in self.f.did[-1:]:
             self.out('place: ' + line)
         self.d['current'] = None
@@ -612,6 +646,10 @@ class Place:
                        f"head moved in Staging ({rec['head'][:8]} -> {now[:8]}): Codex and the "
                        "MinBot check must see the new head")
             return board.AUTO_REVIEW
+        from . import readymerge
+        why = readymerge.closing_problem(full)
+        if why:  # tangentswarm #467: no PR that the swarm cannot merge passes the place
+            return 'fail', f"{why}; add a closing line (for example \"Closes #N\") to the PR body"
         with self.g['ScratchRepo']() as scratch:
             rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](refresh=True), scratch=scratch)
         rows = gatechecks.row8(rows, full)  # tangentswarm #441: a swarm note is no request

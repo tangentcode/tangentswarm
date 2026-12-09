@@ -33,7 +33,12 @@ deleted; on Project 6 the p6merge cleanup moves the PR and issue cards to Done a
 the worker window and worktree). After a merge the column is read again, and each PR left is
 checked against the new main before the next merge.
 
-A PR that fails any check stays in Ready. The reason is recorded: one events DB row
+tangentswarm #467: a PR that fails only for a reason its worker can fix (no closing link, or
+no state-matrix test) does not stay: ReadyMerge sends it back to In Progress (a comment, then
+the move; swarm-webhook relays the comment to the worker and resumes it). So it does not hold
+the one-at-a-time place in Ready.
+
+A PR that fails any other check stays in Ready. The reason is recorded: one events DB row
 ('ready-sweep'), and one one-line card note (a PR comment "Ready check: ...", posted as minbot with
 the NOTE_MARK marker: tangentswarm #441) once per PR,
 head and reason. A reason that needs judgment (not only a wait: a wait is CI still running,
