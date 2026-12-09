@@ -216,3 +216,37 @@ def test_quote_cuts_one_long_line_at_a_word_boundary():
     out = qc.quote('Old ' * 100 + 'or new?\n' + 'note\n' * 200, limit=100).splitlines()
     assert out[0].startswith('> ' + qc.CUT + ' Old') and out[0].endswith('or new?') and out[1] == '> ' + qc.CUT
     assert qc.tail_words('one two three', 9) == 'three' and qc.tail_words('one two', 20) == 'one two'
+
+
+# Codex on #464: a heading that asks is the question, even with nothing under it, and after a
+# follow-up section.
+PAD = "Step 1 is done. " * (qc.QUESTION_MAX // 16 + 10)
+
+
+@pytest.mark.parametrize('text, want', [
+    ('Done.\n\n## Follow-ups\n- docs\n\n## Should I use port 80 or 8080?', 'Done.\n\n## Should I use port 80 or 8080?'),
+    ('## Follow-ups\n- docs\n## Should I use port 80 or 8080?', '## Should I use port 80 or 8080?'),
+    ('Done.\n\n## Follow-ups\n- docs\n\n## Step 2 needs your decision', 'Done.\n\n## Step 2 needs your decision'),
+    ('Done.\n\n## Follow-ups\n- docs\n\n## Port 80 or 8080?\nI pick 8080. Port 80 or 8080?',
+     'Done.\n\n## Port 80 or 8080?\nI pick 8080. Port 80 or 8080?'),
+    (PAD + '\n\n## Follow-ups\n- docs\n\n## Should I use port 80 or 8080?', qc.CUT + '\n\n## Should I use port 80 or 8080?'),
+])
+def test_a_heading_that_asks_is_the_question(text, want):
+    assert qc.question_part(text, WAITING_RE) == want
+
+
+# Codex on #464: the options, the worker's pick and the ask stay together across paragraphs.
+CHOICE = 'Options:\n- A: port 80, needs root.\n- B: port 8080, no root.\n\nI recommend B to avoid requiring root.\n\nShould I use A or B?'
+
+
+@pytest.mark.parametrize('tail, want', [
+    (CHOICE, CHOICE),                                                    # "Options:" is a heading line
+    (CHOICE.replace('Options:\n', 'Two ways to do step 2:\n'), CHOICE.replace('Options:\n', 'Two ways to do step 2:\n')),
+    ('Two ways:\n\n- A: old\n- B: new\n\nMy pick is B.\n\nOld or new?', 'Two ways:\n- A: old\n- B: new\n\nMy pick is B.\n\nOld or new?'),
+    ('Old or new?\n\nI pick new.\n\nThe docs are done.', 'Old or new?\n\nI pick new.'),   # the pick after the ask
+    ('Which one should I use:\n- A: old\n- B: new\n\nI pick B.', 'Which one should I use:\n- A: old\n- B: new\n\nI pick B.'),
+])
+def test_a_long_summary_keeps_the_options_and_the_pick_with_the_ask(tail, want):
+    part = qc.question_part(PAD + '\n\nThe build is green.\n\n' + tail + '\n\nPort 80 or 8080?', WAITING_RE)
+    assert part.startswith(qc.CUT + '\n\n' + want) and 'Step 1 is done' not in part
+    assert 'The build is green' not in part

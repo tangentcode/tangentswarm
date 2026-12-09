@@ -198,16 +198,22 @@ def heading(line):
     return None if m.group('b') and text.endswith(('.', '?', '!')) else text
 
 
-def blocks(text):
+def blocks(text, waiting=None):
     """The paragraphs and list items of text: [(heading line or None, [lines])]. A list item
-    keeps its indented lines; a line that is not indented after it starts a new block."""
+    keeps its indented lines; a line that is not indented after it starts a new block. A
+    heading that asks ("## Port 80 or 8080?", Codex on #464) is a block of its own, not a
+    heading: it ends the section above it and is kept even with nothing under it."""
     out, head, cur, item = [], None, None, False
     for line in (text or '').splitlines():
         if not line.strip():
             cur = None
             continue
         if heading(line) is not None:
-            head, cur = line, None
+            if asks(line, waiting):
+                head, cur, item = None, [line], False
+                out.append((head, cur))
+            else:
+                head, cur = line, None
             continue
         new_item = bool(LIST_RE.match(line))
         if cur is None or new_item or (item and not line[:1].isspace()):
@@ -243,6 +249,17 @@ def asks(text, waiting=None):
     return bool(QMARK_RE.search(text) or (waiting and waiting.search(text)))
 
 
+def intro(lines):
+    """True when a block ends in ":" (the options follow it)."""
+    return lines[-1].rstrip(' *_').endswith(':')
+
+
+def context(lines):
+    """True when a block belongs to the decision next to its ask: an option (a list item) or a
+    paragraph with decision words (ASK_RE: "I recommend B", "my pick", "Options:")."""
+    return bool(LIST_RE.match(lines[0]) or ASK_RE.search('\n'.join(lines)))
+
+
 def question_part(text, waiting=None, limit=QUESTION_MAX):
     """The part of the worker's last text that is the question, or None when it asks nothing
     (tangentswarm #463, platform #706: a finish summary was posted whole as "the question",
@@ -252,10 +269,12 @@ def question_part(text, waiting=None, limit=QUESTION_MAX):
       - The rest asks when its last line ends in "?" or its last 600 characters hold waiting
         words; else None.
       - Text up to limit characters is kept whole (the question with its context).
-      - A longer text is reduced to the blocks that ask, each with the options it lists: the
-        list items and the "...:" paragraph just before it, or the list items just after an
-        asking "...:" paragraph. CUT marks left-out text."""
-    bs = blocks(text)
+      - A longer text is reduced to the blocks that ask, each with its decision context
+        (Codex on #464): before it, the options (list items) and paragraphs with decision words
+        ("I recommend B") back to the "...:" that starts them; after it, the options of an
+        asking "...:" and paragraphs with decision words ("I pick new."). CUT marks left-out
+        text."""
+    bs = blocks(text, waiting)
     kept = [b for b in bs if not follow_up(*b)]
     rest = join(kept) if len(kept) < len(bs) else (text or '').strip()
     lines = [l for l in rest.splitlines() if l.strip()]
@@ -269,17 +288,20 @@ def question_part(text, waiting=None, limit=QUESTION_MAX):
         if not asks('\n'.join(ls), waiting):
             continue
         take.add(i)
-        j = i - 1
-        while j >= 0 and kept[j][0] == head and LIST_RE.match(kept[j][1][0]):
+        j = i - 1  # back over the options and the worker's pick, to the "...:" that starts them
+        while j >= 0 and kept[j][0] == head and context(kept[j][1]):
             take.add(j)
+            if intro(kept[j][1]):
+                break
             j -= 1
-        if j >= 0 and kept[j][0] == head and kept[j][1][-1].rstrip(' *_').endswith(':'):
-            take.add(j)  # the "...:" paragraph that the options follow
-        if ls[-1].rstrip(' *_').endswith(':'):
-            k = i + 1
-            while k < len(kept) and kept[k][0] == head and LIST_RE.match(kept[k][1][0]):
-                take.add(k)
-                k += 1
+        else:
+            if j >= 0 and kept[j][0] == head and intro(kept[j][1]):
+                take.add(j)
+        k = i + 1  # on over the options of an asking "...:" and the pick after the ask
+        while k < len(kept) and kept[k][0] == head and (
+                ASK_RE.search('\n'.join(kept[k][1])) or (intro(ls) and LIST_RE.match(kept[k][1][0]))):
+            take.add(k)
+            k += 1
     picked = [kept[i] for i in sorted(take)]
     part = join(picked)
     return part if len(picked) == len(kept) else CUT + '\n\n' + part
