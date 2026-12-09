@@ -535,7 +535,8 @@ def resume_worker(repo, n, item, why, key, p4=None, p6=None):
         if repo == slots.REPO:
             note = (p4 or _resume_p4)(int(n), item.get('headRefName') or '', text)
         elif board.is_flow_repo(repo):
-            note = (p6 or _resume_p6)(repo, int(n), item, text)
+            # by hand (an unlabel key): the open blockers now are his override (Codex on PR #468)
+            note = (p6 or _resume_p6)(repo, int(n), item, text, manual=key.startswith('blocked-unlabel:'))
         else:
             return f"{repo}#{n}: its board has no swarm worker; no worker started"
         st.mark(once)
@@ -551,12 +552,12 @@ def _resume_p4(n, branch, text):
     return f"its worker: {said}"
 
 
-def _resume_p6(repo, n, item, text, has_worker=None, revive=None, launch=None):
+def _resume_p6(repo, n, item, text, manual=False, has_worker=None, revive=None, launch=None, opened=None):
     """A Project 6 PR: a live or parked Claude (slots.revive_p6) gets the line; a refused send
     raises (retried: never a second worker beside one that exists). With no worker at all,
     read right before the start, p6launch starts one on the PR's branch for the issue it
     closes, with a brief that points at the launch brief."""
-    from . import p6launch, slots
+    from . import blockers, p6launch, slots
     branch = item.get('headRefName') or slots.gh_pr_branch(repo, n)  # a failed read raises: retried
     if not branch:
         raise RuntimeError(f"{repo}#{n}: its head branch is not known: no worker started")
@@ -574,13 +575,16 @@ def _resume_p6(repo, n, item, text, has_worker=None, revive=None, launch=None):
         raise RuntimeError(f"{repo}#{n} has no worker and closes no issue of {repo}, so p6launch cannot "
                            "start one: start it by hand")
     i, title = issues[0]
+    # Codex on PR #468: a removal by hand overrides only the blockers open now; the launch-time
+    # check still holds the launch for any other (a new one). A lift overrides none (all closed).
+    allow = (opened or (lambda r, x: blockers.open_blockers(r, x, max_age=0)))(repo, i) if manual else []
     if launch is None:
         if (repo, int(i)) in p6launch.spooled():
             return f"a launch of {repo}#{i} is on its way already"
         path = write_brief(repo, n, branch, item.get('url') or '', issues, text)
-        p6launch.queue(repo, i, title, brief=str(path), by=p6launch.UNBLOCKED)
+        p6launch.queue(repo, i, title, brief=str(path), by=p6launch.UNBLOCKED, allow=allow)
         return f"no worker: p6launch of {repo}#{i} queued with brief {path}"
-    return launch(repo, i, title)
+    return launch(repo, i, title, allow)
 
 
 def _p6_has_worker(repo, n, branch):

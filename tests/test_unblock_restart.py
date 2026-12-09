@@ -15,7 +15,9 @@ class Resumes:
     def __init__(self, monkeypatch, fail=0):
         self.calls, self.fail = [], fail
         monkeypatch.setattr(B, '_resume_p4', lambda n, branch, text: self('p4', PTW, n, text))
-        monkeypatch.setattr(B, '_resume_p6', lambda repo, n, item, text: self('p6', repo, n, text))
+        self.manual = []
+        monkeypatch.setattr(B, '_resume_p6', lambda repo, n, item, text, manual=False:
+                            self.manual.append(manual) or self('p6', repo, n, text))
 
     def __call__(self, path, repo, n, text):
         if self.fail:
@@ -117,7 +119,7 @@ def test_p6_a_refused_resume_raises_so_the_wake_is_retried():
 def test_p6_with_no_worker_launches_its_issue_in_the_same_repo():
     launched = []
     B._resume_p6(TS, 468, ITEM, 'T', has_worker=lambda *a: False, revive=pytest.fail,
-                 launch=lambda repo, i, title: launched.append((repo, i, title)) or 'queued')
+                 launch=lambda repo, i, title, allow: launched.append((repo, i, title)) or 'queued')
     assert launched == [(TS, 465, 'Unblock')]  # class 4: never the other repo's #9
 
 
@@ -303,26 +305,66 @@ def test_a_delete_that_raises_but_took_keeps_the_record(monkeypatch):
 
 # -- Codex on PR #468, finding 2: the unblock launch keeps the override ---------------------------
 
-def test_the_resume_launch_is_queued_as_an_unblock(monkeypatch, tmp_path):
+@pytest.mark.parametrize('manual,allow', [(False, []), (True, [f'{TS}#97'])])
+def test_the_resume_launch_allows_only_the_blockers_open_at_a_removal_by_hand(monkeypatch, tmp_path, manual, allow):
     from tangentswarm import brief, p6launch
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path)
     monkeypatch.setattr(p6launch, 'spooled', lambda: set())
     got = []
-    monkeypatch.setattr(p6launch, 'queue', lambda repo, n, title, **kw: got.append((repo, n, kw.get('by'))))
-    B._resume_p6(TS, 468, ITEM, 'T', has_worker=lambda *a: False, revive=pytest.fail)
-    assert got == [(TS, 465, p6launch.UNBLOCKED)]
+    monkeypatch.setattr(p6launch, 'queue', lambda repo, n, title, **kw: got.append((repo, n, kw['by'], kw['allow'])))
+    B._resume_p6(TS, 468, ITEM, 'T', manual=manual, has_worker=lambda *a: False, revive=pytest.fail,
+                 opened=lambda r, x: [f'{r}#97'] if (r, x) == (TS, 465) else pytest.fail('wrong issue'))
+    assert got == [(TS, 465, p6launch.UNBLOCKED, allow)]  # a lift overrides nothing
 
 
-def test_an_unblock_launch_skips_the_blocker_check_and_a_pull_launch_does_not(tmp_path, monkeypatch):
+def test_resume_worker_says_manual_only_for_a_removal_by_hand(monkeypatch):
+    r = Resumes(monkeypatch)
+    B.resume_worker(TS, 468, {}, 'x', 'blocked-lift:a:b:c')
+    B.resume_worker(TS, 468, {}, 'x', 'blocked-unlabel:a:s:c')
+    assert r.manual == [False, True]
+
+
+# Codex on PR #468 (round 2): the override is only for the blockers he overrode
+@pytest.mark.parametrize('deps,allow,starts', [
+    ([97], [], False),                     # a lift, a blocker open again: held
+    ([97], [f'{TS}#97'], True),            # his override of #97: starts
+    ([97, 96], [f'{TS}#97'], False),       # a new blocker #96 after his override: held
+    ([], [], True),                        # no blocker: starts
+])
+def test_the_launch_check_holds_any_blocker_not_overridden(tmp_path, monkeypatch, deps, allow, starts):
     from test_blockers import Gh, issue
     from test_p6launch import World
     from tangentswarm import blockers, p6launch as L
-    monkeypatch.setattr(blockers, '_gh', Gh({f'{TS}#98': [issue(97)]}))  # an open native blocker
-    with pytest.raises(blockers.Blocked):
-        World(tmp_path / 'a').launcher(by='pull').run()
-    w = World(tmp_path / 'b')
-    w.launcher(by=L.UNBLOCKED).run()
-    assert w.starts  # his override: the worker starts
+    monkeypatch.setattr(blockers, '_gh', Gh({f'{TS}#98': [issue(d) for d in deps]}))
+    w = World(tmp_path)
+    if starts:
+        w.launcher(by=L.UNBLOCKED, allow=allow).run()
+        assert w.starts
+    else:
+        with pytest.raises(blockers.Blocked):
+            w.launcher(by=L.UNBLOCKED, allow=allow).run()
+        assert w.starts == []
+
+
+def test_the_allow_list_goes_through_the_spool_and_the_held_queue(monkeypatch):
+    from tangentswarm import p6launch as L
+    sent = []
+    L.queue(TS, 98, 't', by=L.UNBLOCKED, allow=[f'{TS}#97'], submit=lambda op, cwd, **kw: sent.append(kw) or {'queued': 1})
+    assert sent[0]['allow'] == [f'{TS}#97'] and sent[0]['by'] == L.UNBLOCKED
+    made = []
+
+    class Lz:
+        agent = None
+
+        def __init__(self, repo, n, title, **kw):
+            made.append(kw)
+
+        def run(self):
+            return []
+    L.execute(dict(sent[0], repo=TS, issue=98), launcher=Lz)
+    assert made[0]['allow'] == [f'{TS}#97']
+    L.hold(TS, 98, 't', why='cap', by=L.UNBLOCKED, allow=[f'{TS}#97'])
+    assert L.held()[L._held_key(TS, 98)]['allow'] == [f'{TS}#97']
 
 
 @pytest.mark.parametrize('err', ['deferred', 'failed'])
