@@ -213,3 +213,15 @@ def test_the_key_of_another_board_does_not_answer_on_this_board(tmp_path, monkey
     e = Env(tmp_path, nodes4=[node(12, board.NEEDS_INPUT)])
     assert bot_post(e, '/api/swarms/4/cards/12/bot-answer', {'body': 'A.'}, key='e' * 40)[0] == 401
     assert bot_post(e, '/api/swarms/4/cards/12/bot-answer', {'body': 'A.'}, key='m' * 40)[0] == 200
+
+
+def test_project_4_with_an_owner_bot_entry_still_answers_as_minbot(monkeypatch, tmp_path):
+    """An owner_bot entry on Project 4 (a wake URL for minbot, #439) with no "login" and no
+    "answer_key_file" keeps minbot's login and minbot's answer key file."""
+    monkeypatch.setattr(alerts, 'MINBOT_ANSWER_KEY_FILE', tmp_path / 'm')
+    p4 = board.Board(4, board.DEFAULT.id, board.DEFAULT.status_field, board.DEFAULT.option, [PLATFORM], True,
+                     window_code='mn', owner_bot={'name': 'minbot', 'url_file': '/x'})
+    monkeypatch.setattr(board, 'DEFAULT', p4)
+    monkeypatch.setattr(board, 'BOARDS', [p4, board.for_repo(SWARM)])
+    assert alerts.owner_bot_logins(PLATFORM) == {'tangentcode-minbot': True}
+    assert alerts.owner_bot_answer_key_file(4) == tmp_path / 'm'
