@@ -20,6 +20,11 @@ questions on it ... it should not be a needs input without a lot of clarificatio
                   scope" section, and a sentence that says the worker did not block on it
                   (tangentswarm #449, platform #826). asks_nothing() and the Stop hook read
                   only this part for ask words.
+  question_part() the part of a long finish summary that asks (tangentswarm #463, platform
+                  #706): its follow-up parts dropped, and for a long text only the paragraphs
+                  and bullets that ask, with the options they list.
+  quote()         the text as a quote, cut at a line boundary (never mid-word) when it is too
+                  long, and kept around its question.
 """
 import re
 
@@ -168,8 +173,155 @@ def purpose(n, pr, issues=()):
     return line
 
 
-def quote(text):
-    return '\n'.join('> ' + line for line in (text or '').strip()[-3000:].splitlines())
+QUOTE_MAX = 3000      # the most characters of the worker's text a question comment quotes
+QUESTION_MAX = 1500   # a longer text is reduced to the paragraphs and bullets that ask
+CUT = '[...]'         # where quote() or question_part() left text out
+# A "?" that ends a sentence (not the "?" of a URL query, "?q=1").
+QMARK_RE = re.compile(r"\?(?=[\s*_`)\"']|$)")
+LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+HEAD_RE = re.compile(r"^\s*(?:#{1,6}\s+(?P<h>.+?)\s*#*|(?:\*\*|__)(?P<b>[^*_]{1,100}?)(?:\*\*|__)\s*:?|"
+                     r"(?P<l>[A-Za-z][\w ()/,'-]{0,60}):)\s*$")
+# A heading or a label of a part that is not this PR's work: "**Not in this PR (the follow-ups we
+# agreed)**", "## Out of scope", "- **Follow-up:** ..." (tangentswarm #463, platform #706).
+OFF_PR_RE = re.compile(
+    r"^\W*(?:(?:possible|optional|suggested|later|open|other|agreed)\s+)?(?:follow[- ]?ups?|out\s+of\s+scope|"
+    r"not\s+in\s+(?:this\s+pr|scope)|not\s+part\s+of\s+this\s+pr|non-blocking|future\s+work|later)\b", re.I)
+
+
+def heading(line):
+    """The text of line when it is a heading ("## X", a line that is only "**X**", or "X:"),
+    else None. A bold line that ends a sentence ("**It needs a decision.**") is not one."""
+    m = HEAD_RE.match(line)
+    if not m:
+        return None
+    text = (m.group('h') or m.group('b') or m.group('l') or '').strip(' *_:')
+    return None if m.group('b') and text.endswith(('.', '?', '!')) else text
+
+
+def blocks(text):
+    """The paragraphs and list items of text: [(heading line or None, [lines])]. A list item
+    keeps its indented lines; a line that is not indented after it starts a new block."""
+    out, head, cur, item = [], None, None, False
+    for line in (text or '').splitlines():
+        if not line.strip():
+            cur = None
+            continue
+        if heading(line) is not None:
+            head, cur = line, None
+            continue
+        new_item = bool(LIST_RE.match(line))
+        if cur is None or new_item or (item and not line[:1].isspace()):
+            cur, item = [], new_item
+            out.append((head, cur))
+        cur.append(line)
+    return out
+
+
+def follow_up(head, lines):
+    """True when a block is a follow-up part: under a follow-up heading, or with a follow-up label."""
+    label = LIST_RE.sub('', lines[0]).lstrip('*_ ')
+    return bool((head and OFF_PR_RE.match(heading(head) or '')) or
+                re.match(OFF_PR_RE.pattern + r"[^:\n]{0,40}:", label, re.I))
+
+
+def join(bs):
+    """Blocks back to text: each heading once, a blank line between paragraphs."""
+    out, last, item = [], None, False
+    for head, lines in bs:
+        new_item = bool(LIST_RE.match(lines[0]))
+        if head and head != last:
+            out += ['', head]
+        elif not (item and new_item):  # a list stays one list
+            out.append('')
+        last, item = head, new_item
+        out += lines
+    return '\n'.join(out).strip('\n')
+
+
+def asks(text, waiting=None):
+    """True when text asks: a sentence that ends in "?", or waiting words (stophook.WAITING_RE)."""
+    return bool(QMARK_RE.search(text) or (waiting and waiting.search(text)))
+
+
+def question_part(text, waiting=None, limit=QUESTION_MAX):
+    """The part of the worker's last text that is the question, or None when it asks nothing
+    (tangentswarm #463, platform #706: a finish summary was posted whole as "the question",
+    because its follow-up list said "needs a decision from Michal").
+      - Follow-up parts are dropped: a block under a follow-up heading ("Not in this PR",
+        "Out of scope", "Follow-ups") or with a follow-up label. They do not ask.
+      - The rest asks when its last line ends in "?" or its last 600 characters hold waiting
+        words; else None.
+      - Text up to limit characters is kept whole (the question with its context).
+      - A longer text is reduced to the blocks that ask, each with the options it lists: the
+        list items and the "...:" paragraph just before it, or the list items just after an
+        asking "...:" paragraph. CUT marks left-out text."""
+    bs = blocks(text)
+    kept = [b for b in bs if not follow_up(*b)]
+    rest = join(kept) if len(kept) < len(bs) else (text or '').strip()
+    lines = [l for l in rest.splitlines() if l.strip()]
+    if not lines or not (lines[-1].strip().rstrip('*_` ').endswith('?') or
+                         (waiting and waiting.search(rest[-600:]))):
+        return None
+    if len(rest) <= limit:
+        return rest
+    take = set()
+    for i, (head, ls) in enumerate(kept):
+        if not asks('\n'.join(ls), waiting):
+            continue
+        take.add(i)
+        j = i - 1
+        while j >= 0 and kept[j][0] == head and LIST_RE.match(kept[j][1][0]):
+            take.add(j)
+            j -= 1
+        if j >= 0 and kept[j][0] == head and kept[j][1][-1].rstrip(' *_').endswith(':'):
+            take.add(j)  # the "...:" paragraph that the options follow
+        if ls[-1].rstrip(' *_').endswith(':'):
+            k = i + 1
+            while k < len(kept) and kept[k][0] == head and LIST_RE.match(kept[k][1][0]):
+                take.add(k)
+                k += 1
+    picked = [kept[i] for i in sorted(take)]
+    part = join(picked)
+    return part if len(picked) == len(kept) else CUT + '\n\n' + part
+
+
+def tail_words(text, n):
+    """The last n characters at most of text on one line, cut at a word boundary (a log line)."""
+    flat = ' '.join((text or '').split())
+    if len(flat) <= n:
+        return flat
+    cut = flat[-n:]
+    return cut.split(' ', 1)[1] if ' ' in cut else cut
+
+
+def fit(lines, end, limit):
+    """(start, end): the most whole lines that fit in limit characters and end at lines[end - 1];
+    with room left, the lines after it too."""
+    start, size = end, 0
+    while start > 0 and size + len(lines[start - 1]) + 1 <= limit:
+        start -= 1
+        size += len(lines[start]) + 1
+    while start < end < len(lines) and size + len(lines[end]) + 1 <= limit:  # none fit: the caller cuts
+        size += len(lines[end]) + 1
+        end += 1
+    return start, end
+
+
+def quote(text, limit=QUOTE_MAX):
+    """text as a Markdown quote. Over limit characters, whole lines only, never cut mid-word
+    (tangentswarm #463: platform #706's quote began "s own code."): its last lines, or the lines
+    up to its last question line (a "?") when the end does not hold it. CUT marks each cut. A
+    line too long for limit keeps its end, cut at a word boundary."""
+    lines = (text or '').strip().splitlines()
+    if len('\n'.join(lines)) > limit:
+        start, end = fit(lines, len(lines), limit)
+        q = [i for i, l in enumerate(lines) if QMARK_RE.search(l)]
+        if q and q[-1] < start:  # the tail misses the question: keep the lines up to it
+            start, end = fit(lines, q[-1] + 1, limit)
+        if start == end:  # one line longer than limit
+            start, lines[end - 1] = end - 1, CUT + ' ' + tail_words(lines[end - 1], limit - len(CUT) - 1)
+        lines = ([CUT] if start else []) + lines[start:end] + ([CUT] if end < len(lines) else [])
+    return '\n'.join('> ' + line for line in lines)
 
 
 def body(mark, n, text, pr=None, issues=(), conflict=False, kind='question', how=''):

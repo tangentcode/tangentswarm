@@ -312,8 +312,10 @@ QUESTION_MARK = '<!-- swarm-needs-input -->'
 
 
 def last_question(transcript):
-    """The last assistant text of a Claude transcript (JSONL) when it ends in a question
-    (its last non-empty line ends with "?"), else None."""
+    """The question in the last assistant text of a Claude transcript (JSONL), else None: the
+    text, without its follow-up parts, asks when its last non-empty line ends with "?" or its
+    end holds waiting words (WAITING_RE). A long finish summary gives only the part that asks
+    (questioncard.question_part, tangentswarm #463)."""
     try:
         lines = Path(transcript).read_text(errors='replace').splitlines()[-400:]
     except (OSError, TypeError):
@@ -332,8 +334,8 @@ def last_question(transcript):
         text = '\n'.join(t for t in texts if t).strip()
         if not text:
             continue  # a tool call: look further back
-        last = [l for l in text.splitlines() if l.strip()][-1].strip().rstrip('*_` ')
-        return text if last.endswith('?') or WAITING_RE.search(text[-600:]) else None
+        from . import questioncard as qc  # tangentswarm #463: the question part, not the whole summary
+        return qc.question_part(text, WAITING_RE)
     return None
 
 
@@ -416,7 +418,7 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
         for noun, num, suffix in todo:
             sh(qc.comment_argv(noun, num, REPO, body))
             _mark_seen(key + suffix)
-    short = ' '.join(q.split())[-160:]
+    short = qc.tail_words(q, 160)  # #463: never cut mid-word
     return say(f"#{n} the {'Claude' if cwd else 'worker'} stopped with a question: ...{short} Moved the card to Needs Input and posted "
                f"the question on {where}; not marked ready." + (' (dry run)' if dry else ''), out)
 

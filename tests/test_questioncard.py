@@ -151,3 +151,68 @@ REPORT_826 = ('Merged main into the branch. New head eb1ccfdc; the conflicts are
 ])
 def test_a_follow_up_that_is_not_part_of_the_pr_asks_nothing(q, nothing):
     assert qc.asks_nothing(q) is nothing
+
+
+# tangentswarm #463, platform #706: a finish summary was posted whole as "the question", cut
+# mid-word at the front. The only ask was in its "Not in this PR" follow-up list.
+from tangentswarm.stophook import WAITING_RE  # noqa: E402
+
+SAVE = "The editor reads the take with its own code. Then it saves with the editor's own save. "
+SUMMARY_706 = ("Merged main; new head 9a22822. " + SAVE * 40 + "\n\n"
+               "Tests: 35 api/ts, 58 Python, 77 svc/mcp, 79 editor pass.\n\nChecked in the real app.\n\n"
+               "**Not in this PR (the follow-ups we agreed)**\n"
+               "- **A word-timings tool needs a decision from Michal.** It waits until that rule changes.\n"
+               "- **Hide muted:** it is a view setting in the URL hash, not in the file.\n"
+               "- **Split a long take into lines:** this waits for #160.")
+OPTIONS = "Step 2 has two ways:\n- A: port 80, needs root.\n- B: port 8080, no root.\n\nI pick B. Port 80 or 8080?"
+LONG_ASK = "Step 1 is done. " * (qc.QUESTION_MAX // 16 + 10) + "\n\n" + OPTIONS + "\n\n**Follow-ups**\n- tidy the docs"
+
+
+@pytest.mark.parametrize('text, want', [
+    (SUMMARY_706, None),                                             # its only ask is a follow-up
+    ('Done. Tests pass.\n\n- **Follow-up:** the kernel needs a decision.', None),        # a follow-up label
+    ('Done. Tests pass.\n\n## Out of scope\nThe kernel needs a decision.', None),
+    ('Tests pass. See https://x.test/a?b=1', None),                  # the "?" of a URL does not ask
+    (OPTIONS, OPTIONS),                                              # short: whole
+    ('Step 1 is pushed. Step 2 needs your decision.', 'Step 1 is pushed. Step 2 needs your decision.'),
+    ('Port 80 or 8080?\n\n## Out of scope\nThe docs.', 'Port 80 or 8080?'),  # a follow-up after the ask is dropped
+    ('Done.\n\n**Follow-ups**\n- the docs\n\n## Question\nPort 80 or 8080?', 'Done.\n\n## Question\nPort 80 or 8080?'),
+])
+def test_question_part_drops_follow_ups_and_keeps_a_short_question_whole(text, want):
+    assert qc.question_part(text, WAITING_RE) == want
+
+
+def test_a_long_summary_gives_only_the_part_that_asks_with_its_options():
+    part = qc.question_part(LONG_ASK, WAITING_RE)
+    assert part == qc.CUT + '\n\n' + OPTIONS
+    assert len(part) < qc.QUESTION_MAX and 'Step 1 is done' not in part and 'tidy' not in part
+    ask = qc.question_part("Done. " * qc.QUESTION_MAX + "\n\nWhich way should I go:\n- A: old\n- B: new\n\nOld or new?",
+                           WAITING_RE)
+    assert ask == qc.CUT + '\n\nWhich way should I go:\n- A: old\n- B: new\n\nOld or new?'  # the options after a "...:"
+
+
+def test_quote_cuts_at_a_line_boundary_never_mid_word():
+    text = '\n'.join(f'line {i}: ' + ' '.join(['word'] * 20) for i in range(400))
+    lines = text.splitlines()
+    q = qc.quote(text)
+    out = [l[2:] for l in q.splitlines()]
+    assert out[0] == qc.CUT and all(l in lines for l in out[1:])  # whole lines only
+    assert out[-1] == lines[-1] and len('\n'.join(out)) <= qc.QUOTE_MAX + len(qc.CUT) + 1
+    assert qc.quote('short\ntext') == '> short\n> text'
+
+
+def test_quote_keeps_the_question_when_it_is_not_at_the_end():
+    lines = ['Old or new?'] + [f'note {i}: ' + ' '.join(['word'] * 30) for i in range(200)]
+    out = [l[2:] for l in qc.quote('\n'.join(lines), limit=500).splitlines()]
+    assert out[0] == 'Old or new?' and out[-1] == qc.CUT and all(l in lines for l in out[:-1])
+    lines = [f'note {i}: ' + ' '.join(['word'] * 30) for i in range(50)] + ['Old or new?'] + ['I pick new.']
+    out = [l[2:] for l in qc.quote('\n'.join(lines), limit=500).splitlines()]
+    assert out[0] == qc.CUT and out[-2:] == ['Old or new?', 'I pick new.']
+
+
+def test_quote_cuts_one_long_line_at_a_word_boundary():
+    out = qc.quote('abcdefgh ' * 1000, limit=100)
+    assert out.startswith('> ' + qc.CUT + ' abcdefgh ') and len(out) <= 102 and out.endswith('abcdefgh')
+    out = qc.quote('Old ' * 100 + 'or new?\n' + 'note\n' * 200, limit=100).splitlines()
+    assert out[0].startswith('> ' + qc.CUT + ' Old') and out[0].endswith('or new?') and out[1] == '> ' + qc.CUT
+    assert qc.tail_words('one two three', 9) == 'three' and qc.tail_words('one two', 20) == 'one two'
