@@ -37,7 +37,7 @@ import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import resume_resolve
+from . import gitahead, resume_resolve
 
 HOME = Path.home()
 VAR = Path(os.environ.get('SWARM_PARK_VAR', HOME / 'var'))
@@ -627,11 +627,12 @@ def check_worker(host, p, procs=None):
     up = host.git(wt, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
     if up.returncode or not up.stdout.strip():
         raise Refused(f"{w}: {branch} has no upstream; cannot prove its commits are pushed")
-    ahead = host.git(wt, 'rev-list', '--count', '@{u}..HEAD')
+    # #451: a local merge of origin/main is not unpushed work; count only the branch's own commits
+    ahead = host.git(wt, *gitahead.unpushed_args())
     if ahead.returncode or not ahead.stdout.strip().isdigit():
         raise Refused(f"{w}: cannot count commits ahead of {up.stdout.strip()}")
     if int(ahead.stdout) > 0:
-        raise Refused(f"{w}: {ahead.stdout.strip()} commit(s) ahead of {up.stdout.strip()}")
+        raise Refused(f"{w}: {ahead.stdout.strip()} commit(s) ahead of {up.stdout.strip()} and origin/main")
     cg = host.cgroup(apid)
     if cg is None:
         raise Refused(f"{w}: cannot read the cgroup of Claude pid {apid}")
