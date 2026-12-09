@@ -181,7 +181,7 @@ def open_blockers(repo, n, sh=None, max_age=TTL, path=None, now=None):
     return got
 
 
-def why_blocked(repo, n, sh=None, max_age=TTL, path=None, now=None):
+def why_blocked(repo, n, sh=None, max_age=TTL, path=None, now=None, allow=()):
     """'' when repo#n may launch; else why not (its open blockers, or a failed read).
     Raises gqlmeter.RateLimited: the quota is out, so no other read can succeed now."""
     if not enabled():
@@ -193,14 +193,17 @@ def why_blocked(repo, n, sh=None, max_age=TTL, path=None, now=None):
         raise
     except Exception as e:
         return f"its blockers could not be read ({type(e).__name__}: {str(e)[:120]})"
+    got = [b for b in got if b not in set(allow or ())]
     return f"blocked by {', '.join(got)} (still open)" if got else ''
 
 
-def check(repo, n, sh=None, path=None):
-    """The launch-time check: a fresh read. Raises Blocked when repo#n may not launch."""
+def check(repo, n, sh=None, path=None, allow=()):
+    """The launch-time check: a fresh read. Raises Blocked when repo#n may not launch.
+    allow (tangentswarm #465): open blockers ('owner/repo#N') that a person overrode; any other
+    open blocker, or a failed read, still holds it."""
     from . import gqlmeter
     try:
-        why = why_blocked(repo, n, sh=sh, max_age=0, path=path)
+        why = why_blocked(repo, n, sh=sh, max_age=0, path=path, allow=allow)
     except gqlmeter.RateLimited as e:
         why = f"its blockers could not be read ({str(e)[:120]})"
     if why:

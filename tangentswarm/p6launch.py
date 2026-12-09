@@ -284,7 +284,7 @@ class P6Launcher:
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
                  check_agent=None, running=None, brief=None, after=None, cap=None, slot=None, held_at=None,
-                 hold=None, fails=0, by=None):
+                 hold=None, fails=0, by=None, allow=None):
         if not board.is_flow_repo(repo):
             raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
         twins = board.same_name(repo)
@@ -310,6 +310,9 @@ class P6Launcher:
         self.brief_file = Path(brief) if brief else None  # tangentswarm #250: the sweep's brief
         self.after = after or {}  # the merge whose pull asked for this launch (kept when it is held)
         self.by = by  # 'pull': the Backlog pull asked for it (tangentswarm #420; kept when it is held)
+        # tangentswarm #465: the blockers a person overrode when he removed the `blocked` label
+        # (['owner/repo#N']; kept when it is held). Only these: any other open blocker holds it.
+        self.allow = sorted(set(allow or ()))
         self.held_at = held_at    # when the launch was first held (its place in the held queue)
         self._cap, self._slot, self._hold = cap, slot, hold  # tangentswarm #285: the worker cap
         self.pick = None  # the issue's pick fields (pick_fields), read at launch: its place in the held queue
@@ -702,7 +705,7 @@ class P6Launcher:
             return
         self.same_repo(node)
         try:  # tangentswarm #189: a fresh read right before anything is made
-            blockers.check(self.repo, self.n)
+            blockers.check(self.repo, self.n, **({'allow': self.allow} if self.allow else {}))
         except blockers.Blocked:
             drop_held(self.repo, self.n)  # the pull picks it again once its blockers close
             raise
@@ -755,6 +758,8 @@ class P6Launcher:
         kw.setdefault('fails', self.fails)
         if self.by:
             kw['by'] = self.by
+        if self.allow:
+            kw['allow'] = self.allow  # tangentswarm #465: his override, only for those blockers
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
                              at=self.held_at, pick=self.pick, **kw)
@@ -887,7 +892,15 @@ class P6Launcher:
                          f"fail {fails} of {INCOMPLETE_TRIES}: it is launched again after {INCOMPLETE_WAIT} s")
 
 
-def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None, fails=0, by=None):
+# tangentswarm #465: by of a launch that blocked.resume_worker asks for after a lift. A failed
+# or deferred one is one swarmbot exception, so it is never silent. After a removal of the label
+# by hand, allow names the blockers he overrode (Codex on PR #468: only those; the launch-time
+# check still holds it for any other open blocker, a new one too).
+UNBLOCKED = 'unblocked'
+
+
+def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None, fails=0, by=None,
+          allow=None):
     """Queue one launch for the swarm-promoted daemon (spool op 'p6launch'). after: the
     {repo, pr, head} of the merge whose pull asked for it. pr_repo: the repo the PR is asked
     for (default: the issue's; another one is refused). brief: the brief file the worker
@@ -904,6 +917,8 @@ def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, hel
         extra['fails'] = int(fails)  # tangentswarm #372: the fails of a launch incomplete
     if by:
         extra['by'] = by
+    if allow:
+        extra['allow'] = sorted(set(allow))
     res = (submit or spool.submit)('p6launch', str(Path.home()), repo=repo, issue=int(n), title=title or '',
                                    after=after or {}, **extra)
     return res.get('queued')
@@ -1026,7 +1041,7 @@ def read_pick(recs, gql=None):
 
 
 def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None, pick=None,
-         fails=0, not_before=None, by=None):
+         fails=0, not_before=None, by=None, allow=None):
     """Keep one launch that the worker cap held. A launch held again keeps its first place
     (at). Idempotent: one record per repo and issue. pick: the issue's pick fields
     (pick_fields), read at this launch; a launch held again keeps the newest ones.
@@ -1046,6 +1061,8 @@ def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, 
             rec['brief'] = str(brief or old.get('brief'))
         if by or old.get('by'):
             rec['by'] = by or old.get('by')
+        if allow or old.get('allow'):
+            rec['allow'] = sorted(set(allow or old.get('allow')))
         f = max(int(fails or 0), int(old.get('fails') or 0))
         if f:
             rec['fails'] = f
@@ -1296,7 +1313,7 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
             try:
                 queue(rec['repo'], rec['issue'], rec.get('title') or '', after=rec.get('after'), submit=submit,
                       pr_repo=rec.get('pr_repo'), brief=rec.get('brief'), held_at=rec.get('at'),
-                      fails=rec.get('fails'), by=rec.get('by'))
+                      fails=rec.get('fails'), by=rec.get('by'), allow=rec.get('allow'))
             except Exception as e:  # kept: the next pass tries again
                 out(f"held launch {k}: not queued ({type(e).__name__}: {str(e)[:160]}); kept")
                 continue
@@ -1397,6 +1414,8 @@ def execute(req, launcher=None, tell=None, alert=None):
             kw['after'] = after  # kept with the launch when the worker cap holds it
         if by:
             kw['by'] = by  # kept with the launch when the worker cap holds it
+        if req.get('allow'):
+            kw['allow'] = list(req['allow'])  # tangentswarm #465: his override, kept when held
         lz = (launcher or P6Launcher)(repo, n, title, **kw)
         notes = lz.run()
     except blockers.Blocked as e:  # tangentswarm #189: it stays in Backlog; the pull picks it when unblocked
@@ -1424,6 +1443,10 @@ def execute(req, launcher=None, tell=None, alert=None):
                               'key': f"launch:{repo}#{n}",
                               'reason': f"Backlog pull after {after['repo']}#{after['pr']} merged: {repo}#{n} "
                                         f"was not started: {text}"}, tell=tell)
+        elif by == UNBLOCKED:
+            from . import webhook
+            sent = webhook.wake_exception(n, f"{repo}#{n}: the launch after its hold was lifted did not start "
+                                             f"a worker: {text}", key=f"launch:{repo}#{n}", source='p6launch')
         elif by == 'pull' and not deferred:
             wait = f"; the pull skips it for {int(backoff_for(rec['count']) // 60)} min" if rec else ''
             sent = tell_kept({'repo': repo, 'pr': n, 'head': fingerprint(text), 'key': f"launch:{repo}#{n}",

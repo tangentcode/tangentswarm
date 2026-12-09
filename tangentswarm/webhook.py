@@ -412,6 +412,16 @@ def classify(event, p, poke=True):
     return acts
 
 
+def unblocked_by_hand(action, p):
+    """tangentswarm #465: an `unlabeled` event of the `blocked` label (a person lifted the hold)."""
+    return action == 'unlabeled' and ((p.get('label') or {}).get('name') or '').strip().lower() == BLOCKED_LABEL
+
+
+def unblocked_action(n, item, what):
+    return Action('unblocked', n, f"{what} #{n}: the {BLOCKED_LABEL} label was removed",
+                  dict(stamp=item.get('updated_at') or ''))
+
+
 def closes_item(event, p):
     """True for the close or merge of an issue or PR: it may be the blocker of a `blocked`
     item (tangentswarm #245)."""
@@ -522,6 +532,8 @@ def _classify(event, p):
         n, base = pr.get('number'), (pr.get('base') or {}).get('ref')
         b = board.for_repo(repo)
         main = b.base_for(repo) if b else 'main'  # tangentswarm #220: the board's base branch
+        if unblocked_by_hand(action, p):
+            return [unblocked_action(n, pr, 'PR')]
         if action in ('labeled', 'unlabeled', 'assigned', 'unassigned', 'review_requested',
                       'review_request_removed', 'milestoned', 'demilestoned', 'locked', 'unlocked'):
             return [Action('skip', pr=n, why=f'pull_request {action}')]
@@ -576,6 +588,8 @@ def _classify(event, p):
             reason = i.get('state_reason') or 'completed'
             return [Action('issue_closed', i.get('number'), f"issue #{i.get('number')} closed ({reason})",
                            dict(reason=reason))]
+        if unblocked_by_hand(action, p):
+            return [unblocked_action(i.get('number'), i, 'issue')]
         return [Action('skip', pr=i.get('number'), why=f'issues {action}')]
 
     return [Action('skip', why=f'{event} {action}: no rule for this action')]
@@ -1698,6 +1712,16 @@ class Executor:
         self.once(mode, n, lambda: (self.park_queue or spool.submit)('park', str(Path.home()), mode=mode, repo=self.repo,
                                                                       pr=n, branch=branch, why=why))
         self.note(f"{self.repo}#{n}: queued the {mode} of its worker session ({why})")
+
+    unlabeled = None  # tangentswarm #465: blocked.unlabeled; tests set a fake
+
+    def do_unblocked(self, a):
+        """tangentswarm #465: a person removed the `blocked` label: the hold is lifted, and the
+        card gets the lift's next step (blocked.unlabeled reads the item again first)."""
+        from . import blocked
+        if self.dry:
+            return self.note(f"would run the unblock step of {self.repo}#{a.pr}")
+        self.note((self.unlabeled or blocked.unlabeled)(self.repo, a.pr, a.args.get('stamp') or ''))
 
     def do_answered(self, a):
         n = self.pr_of(a.args['node'])

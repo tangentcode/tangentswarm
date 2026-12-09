@@ -106,7 +106,8 @@ def test_a_column_of_only_blocked_prs_is_empty_to_the_flow(monkeypatch, col):
 
 
 # tangentswarm #431: the next step after a lift, by kind and column, on Project 4 and Project 6.
-# (kind, column of the card (None: no card), expected: a move target, 'wake' or 'stay')
+# (kind, column of the card (None: no card), expected: a move target, 'wake', 'resume' or 'stay').
+# tangentswarm #465: a PR that goes to or stays in In Progress gets its worker back (resume).
 NEXT_STEP_MATRIX = [
     ('Issue', board.BLOCKED, board.BACKLOG),
     ('Issue', 'Parked', board.BACKLOG),  # tangentswarm #432: the old name of Blocked
@@ -115,7 +116,7 @@ NEXT_STEP_MATRIX = [
     ('Issue', None, 'stay'),
     ('PullRequest', board.BLOCKED, board.IN_PROGRESS),
     ('PullRequest', 'Parked', board.IN_PROGRESS),
-    ('PullRequest', board.IN_PROGRESS, 'stay'),
+    ('PullRequest', board.IN_PROGRESS, 'resume'),
     ('PullRequest', board.NEEDS_INPUT, 'stay'),
     ('PullRequest', board.AUTO_REVIEW, 'wake'),
     ('PullRequest', board.READY, 'wake'),
@@ -133,15 +134,20 @@ def test_next_step_matrix(repo, kind, col, want):
     cards = [{'id': 'I1', 'project': {'id': b.id}, 'fieldValueByName': {'name': col}}] if col else []
     node = {'__typename': kind, 'state': 'OPEN', 'headRefOid': S, 'labels': _labels(),
             'comments': {'nodes': []}, 'projectItems': {'nodes': cards}}
-    moves, wakes = [], []
+    moves, wakes, resumed = [], [], []
     note = B.next_step(repo, 7, [(TS, 203)], None, 'k', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
-                       move=lambda *a: moves.append(a), owner=lambda *a: wakes.append(a) or 'woke')
+                       move=lambda *a: moves.append(a), owner=lambda *a: wakes.append(a) or 'woke',
+                       resume=lambda *a: resumed.append(a[:2]) or 'resumed')
     if want == 'stay':
-        assert moves == [] and wakes == [], note
+        assert moves == [] and wakes == [] and resumed == [], note
     elif want == 'wake':
-        assert moves == [] and len(wakes) == 1 and wakes[0][3] == S
+        assert moves == [] and len(wakes) == 1 and wakes[0][3] == S and resumed == []
+    elif want == 'resume':
+        assert moves == [] and wakes == [] and resumed == [(repo, 7)], note
     else:
         assert moves == [(repo, 7, 'issue' if kind == 'Issue' else 'pr', 'I1', want, board.BLOCKED)] and wakes == []
+        # tangentswarm #465: a PR moved to In Progress gets its worker; an issue waits for the pull
+        assert resumed == ([(repo, 7)] if kind == 'PullRequest' else [])
 
 
 @pytest.mark.parametrize('state', ['CLOSED', 'MERGED'])
