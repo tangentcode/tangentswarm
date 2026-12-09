@@ -107,7 +107,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import board, config, eventdb
+from . import board, boards, config, eventdb
 
 HOME = Path.home()
 STATE = HOME / '.local' / 'state' / 'swarm-flow'
@@ -1613,7 +1613,31 @@ class Executor:
             from . import readymerge
             readymerge.note_approved(repo, nd.get('number'), nd.get('headRefOid'))
             self.note(f"{repo}#{nd.get('number')}: Michal approved it at {(nd.get('headRefOid') or '')[:8]}")
+            self.unlabel_approved(repo, nd.get('number'))
         self.note(readywake.wake(self.board_.number, repo, nd.get('number'), nd.get('headRefOid'), dry=self.dry))
+
+    def unlabel_approved(self, repo, n):
+        """tangentswarm #472: Michal's own move from Human Review to Ready removes the
+        human-review label from PR n and from every issue it closes, so a later head routes
+        Staging -> Ready with no second Human Review stop. Only his move calls this (the
+        approved path of do_ready), never a swarm move. A rate limit or a transient error is
+        raised, so the action is held and replayed; another failure is an error, and the
+        owner bot wake still runs."""
+        from . import gqlmeter, proc
+        try:
+            removed, failed = self.once('unlabel', n, lambda: boards.drop_review_label(self.g['gql'], self._sh, repo, n),
+                                        done=lambda r: not r[1], skipped=([], []))
+        except Exception as e:
+            if gqlmeter.limited(e) or proc.transient(e):
+                raise
+            self.errors.append(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label was not removed: "
+                               f"{type(e).__name__}: {str(e)[:200]}")
+            return
+        if removed:
+            self.note(f"{repo}#{n}: Michal approved it: the {board.HUMAN_REVIEW_LABEL} label is removed from "
+                      f"{', '.join(removed)}")
+        if failed:
+            self.errors.append(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label is still on {', '.join(failed)}")
 
     def do_reject(self, a):
         n = self.pr_of(a.args['node'])

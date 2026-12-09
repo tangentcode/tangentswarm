@@ -122,23 +122,51 @@ def read_review_labels(gql, repo, n):
     """Every label that routes PR n of repo, read now: the PR's own labels and the labels of
     every issue it closes, in any repo, every page of each. Raises when a read fails, so the
     caller leaves the card where it is and the next pass tries again."""
+    return [l for _r, _n, names in route_items(gql, repo, n) for l in names]
+
+
+def route_items(gql, repo, n):
+    """(repo, number, label names) of PR n of repo and of every issue it closes, in any repo,
+    every page of each, read now. Raises when a read fails."""
     owner, name = repo.split('/', 1)
-    names, cursor, first = [], None, True
+    out, cursor, first = [], None, True
     while True:
         pr = ((gql(ROUTE_Q, o=owner, r=name, n=int(n), c=cursor) or {}).get('repository') or {}).get('pullRequest')
         if pr is None:
             raise LookupError(f"{repo}#{n}: no pull request to read its review route")
         if first:
-            names += _all_labels(gql, repo, n, pr.get('labels'))
+            out.append((repo, int(n), _all_labels(gql, repo, n, pr.get('labels'))))
             first = False
         refs = pr.get('closingIssuesReferences') or {}
         for i in refs.get('nodes') or []:
             if i:
                 irepo = (i.get('repository') or {}).get('nameWithOwner') or repo
-                names += _all_labels(gql, irepo, i['number'], i.get('labels'))
+                out.append((irepo, int(i['number']), _all_labels(gql, irepo, i['number'], i.get('labels'))))
         if not _cut(refs):
-            return names
+            return out
         cursor = refs['pageInfo'].get('endCursor')
+
+
+def drop_review_label(gql, sh, repo, n):
+    """tangentswarm #472: Michal approved PR n of repo (his own move from Human Review to
+    Ready): remove the human-review label from the PR and from every issue it closes, in any
+    repo, so a later head routes to Ready with no second Human Review stop. Reads the labels
+    now, removes each one, then reads again: (removed, failed), lists of "repo#n". Only an
+    item whose label is gone on the read after the removal counts as removed. A failed read
+    raises."""
+    tried = []
+    for irepo, i, names in route_items(gql, repo, n):
+        if not board.item_human_review({'labels': names}):
+            continue
+        try:
+            sh(['gh', 'api', '-X', 'DELETE', f'repos/{irepo}/issues/{int(i)}/labels/{board.HUMAN_REVIEW_LABEL}'])
+        except Exception:
+            pass  # a 404 (gone meanwhile) or a real failure: the read below decides
+        tried.append(f'{irepo}#{i}')
+    if not tried:
+        return [], []
+    still = {f'{r}#{i}' for r, i, names in route_items(gql, repo, n) if board.item_human_review({'labels': names})}
+    return [k for k in tried if k not in still], [k for k in tried if k in still]
 
 
 def issue_tagged(node):

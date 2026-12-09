@@ -1112,6 +1112,12 @@ picks the next column (`board.after_staging`):
   no slot count. Michal tests the PR on staging and approves it by moving the card to
   Ready. No tool makes that move: `board.move_card` refuses Human Review -> Ready
   (`HumanApprovalOnly`), and every tool move into Ready names its source column.
+  His approval removes the label (tangentswarm #472): on his own move from Human Review to
+  Ready, swarm-webhook takes `human-review` off the PR and off every issue it closes, in any
+  repo (`boards.drop_review_label`), and logs it in its `done` list. A later head (a merge
+  from main, a Codex fix) then routes Staging -> Ready like any unlabeled PR, with no second
+  Human Review stop. A swarm move into Ready removes nothing. A removal that did not take is
+  an error of the delivery; the label stays and the PR comes back to Human Review.
 - No label: **Ready**. The card's entry wakes the board owner bot (tangentswarm #208),
   which merges it to main or sends it back.
 
