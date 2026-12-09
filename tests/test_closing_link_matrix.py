@@ -113,8 +113,15 @@ def test_a_dry_run_sends_nothing_back_at_entry():
 
 @pytest.fixture
 def p4(monkeypatch):
-    revived = []
-    monkeypatch.setattr(slots, 'revive', lambda n, text, out=print, **k: revived.append((n, text)) or out('sent') or 0)
+    revived, during = [], []
+
+    def revive(n, text, out=print, **k):
+        revived.append((n, text))
+        for act in during:  # a change while the relay goes in (Codex on PR #469)
+            act(Gate.last)
+        out('sent')
+        return 0
+    monkeypatch.setattr(slots, 'revive', revive)
     from tangentswarm import flow
     monkeypatch.setattr(flow, 'load_pull', lambda: None)
 
@@ -123,7 +130,7 @@ def p4(monkeypatch):
         g = Gate(cols, details=details)
         out, _ = p4_run(g)
         return g, out
-    go.revived = revived
+    go.revived, go.during = revived, during
     return go
 
 
@@ -362,3 +369,55 @@ def test_closing_problem_reads_only_a_read_that_has_the_field():
     assert R.closing_problem(dict(LINK)) is None
     assert R.closing_problem(dict(NONE)) == R.NO_CLOSING
     assert R.closing_problem({'closingIssuesReferences': None}) == R.NO_CLOSING
+
+
+# -- Codex on PR #469: the reason can go away while the relay goes in ----------------------------
+
+def p4_thread():
+    from test_advance import head_thread
+    return [head_thread()]
+
+
+# (cell, first read, the read after the relay, moved)
+P4_DURING = [
+    ('p4 a closing link added during the relay: not moved', dict(p4_codex(), **NONE), dict(p4_codex(), **LINK), False),
+    ('p4 no link still: moved', dict(p4_codex(), **NONE), dict(p4_codex(), **NONE), True),
+    ('p4 the conflict went away during the relay: not moved', dict(p4_codex(), mergeable='CONFLICTING'),
+     dict(p4_codex(), mergeable='MERGEABLE'), False),
+    ('p4 the codex thread was resolved during the relay: not moved', p4_codex(threads=p4_thread()), p4_codex(), False),
+    ('p4 a new head during the relay: not moved', dict(p4_codex(), **NONE), dict(p4_codex(head='e' * 40), **NONE),
+     False),
+]
+
+
+@pytest.mark.parametrize('cell,first,after,moved', P4_DURING, ids=[r[0] for r in P4_DURING])
+def test_p4_the_reason_is_read_again_after_the_relay(p4, cell, first, after, moved):
+    p4.during.append(lambda g: g.details.update({7: after}))
+    g, out = p4({ST: [], AR: [dict(number=7, head=H, item='I7')]}, {7: first})
+    assert len(p4.revived) == 1
+    assert g.moves == ([('I7', IP)] if moved else [])
+    if not moved:
+        assert any('during the relay: not moved' in x for x in out)
+
+
+# (cell, first read, the read after the relay, moved)
+P6_DURING = [
+    ('p6 a closing link added during the relay: not moved', det(40, **NONE), det(40, **LINK), False),
+    ('p6 no link still: moved', det(40, **NONE), det(40, **NONE), True),
+    ('p6 the conflict went away during the relay: not moved', det(40, **CONFLICT), det(40, **LINK), False),
+    ('p6 a new head during the relay: not moved', det(40, **NONE), det(40, headRefOid='e' * 40, **NONE), False),
+]
+
+
+@pytest.mark.parametrize('cell,first,after,moved', P6_DURING, ids=[r[0] for r in P6_DURING])
+def test_p6_the_reason_is_read_again_after_the_relay(monkeypatch, cell, first, after, moved):
+    w = P6World(monkeypatch, [node(40, AR)], {(TS, 40): first})
+    w.during = lambda w: w.reads.update({(TS, 40): after})
+    boardflow.board_pass(w.adv, B6)
+    assert len(w.relays) == 1
+    assert [(m[0], m[2]) for m in w.moved] == ([('I40', IP)] if moved else [])
+    if not moved:
+        assert any('during the relay: not moved' in x for x in w.adv.lines)
+    if not moved and 'head' not in cell:  # the fixed PR passes on the next pass, with no second relay
+        assert boardflow.board_pass(w.adv, B6) == [40]
+        assert len(w.relays) == 1 and [(m[0], m[2]) for m in w.moved] == [('I40', RD)]

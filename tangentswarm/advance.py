@@ -1010,6 +1010,31 @@ class Advance:
         return self.back_to_rework(p, d, reason=(kind, why, readymerge.closing_text(REPO, p['number'], head,
                                                                                     board.AUTO_REVIEW)))
 
+    def rework_kind(self, p, d):
+        """(kind, why, text) of the rework reason of Auto Review PR p on read d (a conflict with
+        main, stacked on unmerged work, an open Codex thread on the head), or None."""
+        n, head = p['number'], p.get('head') or ''
+        if d.get('mergeable') == 'CONFLICTING':
+            return 'conflict', 'conflicts with main (GitHub mergeable)', conflict_rework_text(n, head)
+        stack = stacked.problem(d)
+        if stack:  # tangentswarm #164: stacked on unmerged work
+            return 'stacked', stack, stacked.rework_text(REPO, n, head, stack)
+        threads = head_threads(d)
+        if threads:
+            return 'codex', f"has {len(threads)} open Codex thread(s) on {head[:8]}", thread_rework_text(n, head, threads)
+        return None
+
+    def reason_gone(self, kind, p, d):
+        """Codex on PR #469: why the rework reason of kind no longer holds on the fresh read d
+        of Auto Review PR p, or None when it still holds (boardflow.reason_gone, Project 4)."""
+        from . import readymerge
+        head = p.get('head') or ''
+        if (d.get('headRefOid') or '') != head:
+            return f"its head moved to {(d.get('headRefOid') or '?')[:8]}"
+        if kind.startswith('closing'):
+            return None if readymerge.closing_problem(d) else 'a closing link was added'
+        return None if self.rework_kind(p, d) else 'the reason went away'
+
     def back_to_rework(self, p, d, reason=None):
         """tangentswarm #102 (methodology #106: platform #528 and #546 sat in Auto Review for
         hours with an open Codex thread on the head, #539 with a conflict with main): an Auto
@@ -1023,19 +1048,10 @@ class Advance:
         the card moves too. One revive per head and reason. Returns the skip note, or None
         when no reason holds."""
         n, head = p['number'], p.get('head') or ''
-        stack = None if reason else stacked.problem(d)
-        if reason:  # tangentswarm #467: the caller's (kind, why, text)
-            kind, why, text = reason
-        elif d.get('mergeable') == 'CONFLICTING':
-            kind, why, text = 'conflict', 'conflicts with main (GitHub mergeable)', conflict_rework_text(n, head)
-        elif stack:  # tangentswarm #164: stacked on unmerged work
-            kind, why, text = 'stacked', stack, stacked.rework_text(REPO, n, head, stack)
-        else:
-            threads = head_threads(d)
-            if not threads:
-                return None
-            kind, why, text = 'codex', f"has {len(threads)} open Codex thread(s) on {head[:8]}", \
-                thread_rework_text(n, head, threads)
+        reason = reason or self.rework_kind(p, d)  # tangentswarm #467: or the caller's (kind, why, text)
+        if not reason:
+            return None
+        kind, why, text = reason
         if self.dry:
             self.out(f"would send #{n} back to rework ({why}): draft, Auto Review -> In Progress, revive")
             return f"{why}: would go back to rework"
@@ -1053,6 +1069,13 @@ class Advance:
             waiting, said = flow.Flow(dry_run=False, out=lambda l: None, g=self.g).to_worker(pb, text, relay_path)
             state.mark(key)
             self.out(f"#{n} {why}: " + (f"WAITING_FOR_CLAUDE: {said}" if waiting else f"its Claude has the feedback ({said})"))
+        # Codex on PR #469 (AGENTS.md class 1): the relay takes time, and the reason can go
+        # away meanwhile with no new head (a "Closes #N" added, a thread resolved). Read the
+        # PR again: a reason that went away is not acted on.
+        gone = self.reason_gone(kind, p, (self.details([p]) or {}).get(n) or {})
+        if gone:
+            self.out(f"#{n} {why}: {gone} during the relay: not moved")
+            return f"{why}: {gone}, not moved"
         board.move_card(self.g, p['item'], board.IN_PROGRESS, n=n, repo=REPO)
         moves.log_move(n, 'Auto Review', 'In Progress', head, note=f"swarm-advance: {why}"[:120])
         self.out(f"NEEDS_REWORK #{n} {why}: Auto Review -> In Progress, draft")

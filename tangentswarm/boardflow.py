@@ -143,6 +143,20 @@ def rework_reason(n, repo, b, card, d):
     return None
 
 
+def reason_gone(kind, n, repo, b, card, d):
+    """Codex on PR #469: why the rework reason of kind no longer holds on the fresh read d
+    (advance.codex_details) of repo#n, or None when it still holds. A 'closing-*' kind holds
+    while the PR closes no issue (readymerge.closing_problem); any other kind holds while
+    rework_reason finds a reason. A head that moved: the reason was for the old head."""
+    from . import readymerge
+    head = card.get('head') or ''
+    if (d.get('headRefOid') or '') != head:
+        return f"its head moved to {(d.get('headRefOid') or '?')[:8]}"
+    if kind.startswith('closing'):
+        return None if readymerge.closing_problem(d) else 'a closing link was added'
+    return None if rework_reason(n, repo, b, card, d) else 'the reason went away'
+
+
 def back_to_rework(adv, n, repo, b, card, d, reason=None):
     """tangentswarm #408 (the platform's #102 path, for a board without staging): an Auto
     Review PR with a rework_reason goes back to its worker. The finding text goes to its
@@ -160,7 +174,7 @@ def back_to_rework(adv, n, repo, b, card, d, reason=None):
     if adv.dry:
         _say(adv, f"would send {repo}#{n} back to rework ({why}): relay, Auto Review -> In Progress, draft")
         return why
-    from . import parking, slots, tick
+    from . import advance as A, parking, slots, tick
     branch = d.get('headRefName') or card.get('branch') or ''
     state = tick.State(tick.STATE_DIR / 'state.json')
     key = f"p6-rework:{repo}#{n}@{head}:{kind}"
@@ -175,9 +189,16 @@ def back_to_rework(adv, n, repo, b, card, d, reason=None):
             return why
         state.mark(key)
         _say(adv, f"{repo}#{n} {why}: {said}")
-    # Codex on PR #423 (AGENTS.md class 1): the relay can wait for a parked session to resume.
-    # Read the card again: a card that left Auto Review (a person, the worker's needs_input) or
-    # a new head pushed meanwhile is not moved on the old read.
+    # Codex on PR #469 (AGENTS.md class 1): the relay can wait for a parked session to resume,
+    # and the reason can go away meanwhile with no new head or move (a "Closes #N" added to
+    # the body, a thread resolved). Read the PR again: a reason that went away is not acted on.
+    gone = reason_gone(kind, n, repo, b, card, A.codex_details(adv.g['gql'], n, repo))
+    if gone:
+        _say(adv, f"{repo}#{n} {why}: {gone} during the relay: not moved")
+        return why
+    # Codex on PR #423 (AGENTS.md class 1): read the card again: a card that left Auto Review
+    # (a person, the worker's needs_input) or a new head pushed meanwhile is not moved on the
+    # old read.
     col, now = boards.item_card(adv.g['gql'], b, card['item'])
     if now is None or col != board.AUTO_REVIEW or now.get('number') != n or now.get('repo') != repo \
             or now.get('head') != head:
