@@ -320,7 +320,7 @@ class P6Launcher:
         self.made_branch = self.made_wt = None  # the branch and worktree of this run (#409: a rate hold)
 
     # -- tools ------------------------------------------------------------------------------
-    def gql(self, q, **v):
+    def gql(self, q, /, **v):
         if self._gql is None:
             from .advance import hr_gate
             self._gql = hr_gate()['gql']

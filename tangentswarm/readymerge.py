@@ -225,7 +225,7 @@ class ReadyMerge:
         self._ex.repo, self._ex.board_ = self.repo, self.b
         return self._ex
 
-    def gql(self, q, **v):
+    def gql(self, q, /, **v):
         if self._gql is None:
             self._gql = self.ex.g['gql']
         return self._gql(q, **v)

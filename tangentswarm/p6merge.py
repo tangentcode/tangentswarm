@@ -267,7 +267,7 @@ class P6Merge:
         self.notes = []
 
     # -- tools ------------------------------------------------------------------------------
-    def gql(self, q, **v):
+    def gql(self, q, /, **v):
         if self._gql is None:
             from .advance import hr_gate
             self._gql = hr_gate()['gql']

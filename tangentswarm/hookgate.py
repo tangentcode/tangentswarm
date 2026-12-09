@@ -97,7 +97,7 @@ def gh(*args, input=None, timeout=120, sleep=time.sleep):
     return r.stdout
 
 
-def gql(q, **v):
+def gql(q, /, **v):  # positional-only: a GraphQL variable named $q must not clash with it
     args = ['api', 'graphql', '-f', f'query={q}']
     for k, val in v.items():
         if val is not None:
