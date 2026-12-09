@@ -13,6 +13,11 @@ A done report whose every failing check is only a wait for review (waits(): a dr
 result on the head yet, required CI still running) is no exception (tangentswarm #270): hold()
 makes the PR ready, asks Codex, moves the card to Auto Review and parks the worker.
 
+A done report or MERGE-READY comment first resolves the Codex threads the worker addressed
+(tangentswarm #454, addressed_threads): Codex is clean on the head, and a worker reply in the
+thread names a fix commit on the branch. Workers never resolve threads themselves (the Claude
+Code auto-mode classifier denies resolveReviewThread). Then the checks are read again.
+
 Verify, all on the exact reported head (problems() lists every check that fails):
   - the PR is open, not a draft, and its base is main
   - head == the reported sha
@@ -79,6 +84,9 @@ WORKER_LOGIN = 'tangentstorm'  # the workers' gh identity (webhook.MICHAL)
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 MERGE_READY_RE = re.compile(r'^\s*MERGE-READY\s+([0-9a-f]{40})\b')
 CI_OK = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
+SHA_WORD_RE = re.compile(r'\b[0-9a-f]{7,40}\b')
+RESOLVE_TRIGGERS = ('done', 'comment')  # the worker's own done reports (tangentswarm #454)
+RESOLVE_Q = 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}'
 
 FIELDS = """number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable
  %s
@@ -87,7 +95,8 @@ FIELDS = """number state isDraft baseRefName headRefOid headRefName headReposito
  comments(last:60){nodes{author{login} body createdAt}}
  reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
  reviewThreads(last:100){pageInfo{hasPreviousPage}
-  nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid}}}}}
+  nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid} body}}}}
+ branchCommits: commits(last:100){nodes{commit{oid}}}
  commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
   ...on CheckRun{name status conclusion isRequired(pullRequestNumber:%d)}
   ...on StatusContext{context state isRequired(pullRequestNumber:%d)}}}}}}}""" + ' ' + stacked.FIELDS
@@ -130,6 +139,56 @@ def unresolved_threads(pr):
         if t.get('isOutdated') and replied:
             continue
         out.append(t.get('id') or '?')
+    return out
+
+
+def _branch_oids(pr):
+    """The PR's commit oids, oldest first (the last 100: an older commit is not found, so its
+    thread stays open)."""
+    return [((x or {}).get('commit') or {}).get('oid') or ''
+            for x in ((pr.get('branchCommits') or {}).get('nodes') or [])]
+
+
+def named_fix(replies, oids, orig):
+    """The full oid of the fix commit that a worker reply names, or None. The reply must be by
+    WORKER_LOGIN; the named sha (7 to 40 hex digits) must be one commit of the branch (a
+    prefix of exactly one oid in oids), not the commit Codex reviewed (orig), and after orig
+    when orig is still on the branch."""
+    at = oids.index(orig) if orig in oids else -1
+    for c in replies:
+        if _login(c) != WORKER_LOGIN:
+            continue
+        for word in SHA_WORD_RE.findall(c.get('body') or ''):
+            hits = [i for i, o in enumerate(oids) if o and o.startswith(word)]
+            if len(hits) == 1 and hits[0] > at and oids[hits[0]] != orig:
+                return oids[hits[0]]
+    return None
+
+
+def addressed_threads(pr, head):
+    """[(thread id, fix oid)] of the open Codex threads that the worker addressed (tangentswarm
+    #454): the PR is open at head, Codex is clean on head (codex_problem), the thread was
+    opened by Codex on an older commit, and a worker reply in it names a fix commit that is on
+    the branch (named_fix). Anything else stays open."""
+    from . import advance
+    if not pr or pr.get('state') != 'OPEN' or (pr.get('headRefOid') or '') != head:
+        return []
+    if codex_problem(pr, head):
+        return []
+    oids = _branch_oids(pr)
+    if head not in oids:
+        return []  # the commit read is not of this head
+    out = []
+    for t in (pr.get('reviewThreads') or {}).get('nodes') or []:
+        cs = (t.get('comments') or {}).get('nodes') or []
+        if t.get('isResolved') or not t.get('id') or not cs or not advance._codex(cs[0]):
+            continue
+        orig = (cs[0].get('originalCommit') or {}).get('oid')
+        if not orig or orig == head:
+            continue
+        fix = named_fix(cs[1:], oids, orig)
+        if fix:
+            out.append((t['id'], fix))
     return out
 
 
@@ -308,6 +367,10 @@ class P6Merge:
                         'notes': self.notes, 'undelivered': left,
                         'why': f"{self.repo}#{self.n} at {self.head[:8]} was already merged by the swarm"}
             pr, why = self.verify()
+            # Codex on PR #459: also when every check passes (an outdated thread the worker
+            # replied in does not block the merge, but it must not stay open)
+            if self.trigger in RESOLVE_TRIGGERS and self.resolve_addressed(pr):
+                pr, why = self.verify()  # the resolves changed the threads: read it all again
             # merged at this head into main (Codex on PR #90: a merge into another base is not done)
             elsewhere = pr.get('state') == 'MERGED' and pr.get('headRefOid') == self.head \
                 and pr.get('baseRefName') == self.base()
@@ -348,6 +411,25 @@ class P6Merge:
             if i + 1 < MERGEABLE_TRIES:
                 self.sleep(MERGEABLE_WAIT)
         return pr, problems(pr, self.head, self.base(), self.repo)
+
+    def resolve_addressed(self, pr):
+        """tangentswarm #454: resolve the Codex threads the worker addressed (addressed_threads
+        of pr, a fresh verify read), so workers never call resolveReviewThread (the auto-mode
+        classifier denies it). Only a thread GitHub then shows resolved counts. Returns how many
+        were resolved; a failure is a note, never fatal."""
+        done = 0
+        for tid, fix in addressed_threads(pr, self.head):
+            try:
+                r = self.gql(RESOLVE_Q, id=tid)
+            except Exception as e:
+                self.note(f"Codex thread {tid} not resolved: {type(e).__name__}: {str(e)[:120]}")
+                continue
+            if (((r or {}).get('resolveReviewThread') or {}).get('thread') or {}).get('isResolved'):
+                done += 1
+                self.note(f"resolved Codex thread {tid} (fixed in {fix[:8]}; Codex clean on {self.head[:8]})")
+            else:
+                self.note(f"Codex thread {tid} not resolved: GitHub did not confirm it")
+        return done
 
     def confirm_merged(self):
         """None when GitHub shows the PR MERGED at the head (read again a few times), else why

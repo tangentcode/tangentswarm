@@ -63,7 +63,11 @@ class World:
         self.backlog = backlog if backlog is not None else [
             {'repo': TS, 'number': 95}, {'repo': METH, 'number': 120}, {'repo': TS, 'number': 99}]
         self.card_reads = []  # (repo, n) of each card read
+        self.resolves = []
 
+    resolves = None  # tangentswarm #454: the thread ids of each resolve mutation
+    resolve_fails = False
+    resolve_ok = True
     cols = None  # tangentswarm #270: the card column of each fresh PR card read (the last one repeats)
     card_heads = None  # and the PR head of each one (default: the PR read's head)
 
@@ -83,6 +87,15 @@ class World:
             self.card_reads.append((f"{v['owner']}/{v['name']}", v['n']))
             return {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': [
                 {'id': f"ITEM{v['n']}", 'project': {'id': B6.id}}, {'id': 'OTHER', 'project': {'id': 'P4'}}]}}}}
+        if 'resolveReviewThread' in q:  # tangentswarm #454
+            self.resolves.append(v['id'])
+            if self.resolve_fails:
+                raise RuntimeError('resolve refused')
+            for pr in self.prs:
+                for t in pr['reviewThreads']['nodes']:
+                    if t['id'] == v['id']:
+                        t['isResolved'] = self.resolve_ok
+            return {'resolveReviewThread': {'thread': {'id': v['id'], 'isResolved': self.resolve_ok}}}
         pr = self.prs.pop(0) if len(self.prs) > 1 else self.prs[0]
         return {'repository': {'p': pr}}
 
@@ -946,3 +959,127 @@ def test_a_review_that_still_only_waits_keeps_the_hold():
     asked, parked, tools = hold_tools()
     r = w.run(**tools)
     assert r['ready'] is True and len(parked) == 1 and w.posts == []
+
+
+# -- tangentswarm #454: the swarm resolves the Codex threads the worker addressed --------------
+
+FIX = 'c' * 40
+
+
+def addressed(tid='TA', oid=OLD, reply=f'Fixed in {FIX[:9]}.', by=WORKER, resolved=False):
+    return {'id': tid, 'isResolved': resolved, 'isOutdated': False, 'comments': {'nodes': [
+        {'author': CODEX, 'originalCommit': {'oid': oid}, 'body': 'P1: a bug'},
+        {'author': by, 'originalCommit': {'oid': oid}, 'body': reply}]}}
+
+
+def on_branch(pr, oids=(OLD, FIX, HEAD)):
+    return dict(pr, branchCommits={'nodes': [{'commit': {'oid': o}} for o in oids]})
+
+
+def test_the_merge_read_asks_for_the_thread_bodies_and_the_branch_commits():
+    assert 'originalCommit{oid} body' in M.FIELDS and 'branchCommits: commits(last:100)' in M.FIELDS
+
+
+@pytest.mark.parametrize('trigger', ['done', 'comment'])
+def test_a_reply_that_names_a_fix_on_the_branch_is_resolved_when_codex_is_clean(trigger):
+    w = World([on_branch(full(threads=[addressed()]))])
+    r = w.run(trigger=trigger)
+    assert w.resolves == ['TA']
+    assert r['merged'] is True  # the read after the resolve has no open thread left
+    assert any(f'resolved Codex thread TA (fixed in {FIX[:8]}' in x for x in r['notes'])
+
+
+@pytest.mark.parametrize('pr', [
+    on_branch(full(threads=[addressed()], comments=[])),  # no Codex result on the head
+    on_branch(full(threads=[addressed()], comments=[summary(anyf=True, unres=True)])),  # findings
+    on_branch(full(threads=[addressed()], comments=[summary(head=OLD)])),  # clean on another head
+    on_branch(full(threads=[addressed()]), oids=(OLD, HEAD)),  # the named fix is not on the branch
+    on_branch(full(threads=[addressed(reply='Fixed, see the push.')])),  # no commit named
+    on_branch(full(threads=[addressed(by={'login': 'someone'})])),  # not the worker's reply
+    on_branch(full(threads=[addressed()]), oids=(FIX, OLD, HEAD)),  # the "fix" is older than the finding
+    on_branch(full(threads=[addressed(oid=HEAD)])),  # a thread on the head itself
+    on_branch(full(threads=[addressed()]), oids=(OLD, FIX)),  # the commit read is not of this head
+    on_branch(full(head=OLD, threads=[addressed()])),  # the PR is at another head than the report
+], ids=['no-codex', 'codex-findings', 'codex-other-head', 'fix-not-on-branch', 'no-sha', 'other-author',
+        'fix-before-finding', 'thread-on-head', 'commits-of-other-head', 'other-head'])
+def test_the_thread_stays_open_otherwise(pr):
+    w = World([pr])
+    r = w.run()
+    assert w.resolves == [] and r['merged'] is False
+    assert not any('resolved Codex thread' in x for x in r.get('notes') or [])
+
+
+def test_a_short_sha_that_matches_two_commits_is_no_fix():
+    a, b = 'c1234567' + 'a' * 32, 'c1234567' + 'b' * 32
+    pr = on_branch(full(threads=[addressed(reply='fixed in c1234567')]), oids=(OLD, a, b, HEAD))
+    assert M.addressed_threads(pr, HEAD) == []
+
+
+def test_the_merged_trigger_never_resolves():
+    w = World([on_branch(full(threads=[addressed()]))])
+    w.run(trigger='merged')
+    assert w.resolves == []
+
+
+@pytest.mark.parametrize('fails,ok', [(True, True), (False, False)], ids=['mutation-fails', 'not-confirmed'])
+def test_a_resolve_that_fails_is_not_counted_and_nothing_merges(fails, ok):
+    w = World([on_branch(full(threads=[addressed()]))])
+    w.resolve_fails, w.resolve_ok = fails, ok
+    r = w.run()
+    assert w.resolves == ['TA'] and r['merged'] is False and w.merges() == []
+    assert '1 unresolved review thread(s)' in r['why']
+
+
+def test_an_already_resolved_thread_is_not_resolved_again():
+    w = World([on_branch(full(threads=[addressed(resolved=True)]))])
+    assert w.run()['merged'] is True and w.resolves == []
+
+
+def test_a_done_report_sent_twice_resolves_once():
+    w = World([on_branch(full(threads=[addressed()]))])
+    w.run()
+    w.run(trigger='comment')
+    assert w.resolves == ['TA']
+
+
+def test_the_checks_are_read_again_after_the_resolve():
+    """Class 1: a push that came while the threads were resolved stops the merge."""
+    first = on_branch(full(threads=[addressed()]))
+    moved = on_branch(full(head=FIX, threads=[addressed()]), oids=(OLD, FIX))
+    w = World([first, moved])
+    r = w.run()
+    assert w.resolves == ['TA'] and r['merged'] is False and w.merges() == []
+
+
+def test_two_repos_with_the_same_thread_numbers_resolve_by_their_own_read():
+    """Class 4: the resolve uses the node id from this repo's read, never a bare PR number."""
+    w = World([on_branch(full(threads=[addressed(tid='TS-THREAD')]))])
+    w.run(repo=TS)
+    m = World([on_branch(full(threads=[addressed(tid='METH-THREAD')]))])
+    m.run(repo=METH)
+    assert w.resolves == ['TS-THREAD'] and m.resolves == ['METH-THREAD']
+
+
+def outdated(t):
+    return dict(t, isOutdated=True)
+
+
+@pytest.mark.parametrize('trigger', ['done', 'comment'])
+def test_an_outdated_addressed_thread_is_resolved_when_every_check_already_passes(trigger):
+    """Codex on PR #459: an outdated thread with a worker reply does not block the merge, so
+    the resolve must run when the checks pass too, not only when one fails."""
+    pr = on_branch(full(threads=[outdated(addressed())]))
+    assert M.problems(pr, HEAD) == []  # nothing blocks the merge before the resolve
+    w = World([pr])
+    r = w.run(trigger=trigger)
+    assert w.resolves == ['TA'] and r['merged'] is True
+
+
+def test_an_outdated_thread_with_no_named_fix_still_merges_and_stays_open():
+    w = World([on_branch(full(threads=[outdated(addressed(reply='done, thanks'))]))])
+    assert w.run()['merged'] is True and w.resolves == []
+
+
+def test_an_outdated_addressed_thread_is_not_resolved_when_codex_is_not_clean():
+    w = World([on_branch(full(threads=[outdated(addressed())], comments=[]))])
+    assert w.run()['merged'] is False and w.resolves == []
