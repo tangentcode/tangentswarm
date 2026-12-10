@@ -214,16 +214,19 @@ def promote_stall(hr, staging, left, since, now, grace=None, seen=None, held=Non
 def stalled(staging, since, now, grace=None, seen=None, held=None):
     """{n: the time its clock started} of the stalled Staging PRs (promote_stall). The clock
     of a PR that the place holds starts at the last change of its place record; of another
-    PR, at its last promote pass. since must hold every PR in staging."""
+    PR, at its last promote pass. A time from the place (place.json) is the clock and the
+    alert key by itself: a watchdog restart does not start it again (Codex on PR #482: the
+    same stall got a new key and a second incident). since (this watchdog's first look) is
+    the clock only when the place has no time. since must hold every PR in staging."""
     seen, held = seen or {}, held or {}
     g = PROMOTE_GRACE if grace is None else grace
     out = {}
     for n in staging:
         if n in held:
             _, at, limit = held[n]
-            last, lim = max(since[n], at or 0), limit + g
+            last, lim = at or since[n], limit + g
         else:
-            last, lim = max(since[n], seen.get(n) or 0), g
+            last, lim = seen.get(n) or since[n], g
         if now - last >= lim:
             out[n] = last
     return out

@@ -276,3 +276,47 @@ def test_a_good_pass_after_failed_reads_is_progress_again():
     g.runs[H] = {'rs.yml': running(), 'mna.yml': running()}
     place(g, f, out, now=T0 + 2 * MIN).run({board.STAGING: [card(5)]})
     assert S.held(5)['changed'] == T0 + 2 * MIN and 'tests still running' in S.held(5)['note']
+
+
+@pytest.mark.parametrize('step,extra', [('tests', {}), ('served', {}), ('gate', {'jobs_only': True, 'job_since': T0})],
+                         ids=['tests', 'served', 'gate worker job'])
+def test_a_watchdog_restart_keeps_the_key_of_the_same_stall(staged, step, extra):
+    """Codex on PR #482 (class 5): a new watchdog (a restart) starts its first-look clock
+    again. The place time is the clock and the key, so the same stall keeps its key, and
+    alerts.alert (once per key, persisted) sends no second incident."""
+    staged['staging'] = [5]
+    S.save({'waiting': {}, 'current': rec(step, T0, **extra)})
+    lim = S.wait_of(S.held(5))[2] + WD.PROMOTE_GRACE
+    sent = set()
+    keys = []
+
+    def alert(text, key, st=None):  # the persisted once-per-key store of alerts.alert
+        keys.append(key)
+        if key in sent:
+            return False
+        sent.add(key)
+        return True
+    incidents = []
+
+    def watchdog():
+        return WD.Watchdog(g={'gql': None}, alert=alert, incident=lambda k, t, x: incidents.append(k),
+                           st=type('St', (), {})(), panes=object())
+    w = watchdog()
+    w.promote_pass({}, T0 + lim)
+    w = watchdog()  # restart
+    w.promote_pass({}, T0 + lim + 5 * MIN)
+    w.promote_pass({}, T0 + 2 * lim + 10 * MIN)
+    assert set(keys) == {f'promote-stall:5@{T0}'} and incidents == [f'promote-stall:5@{T0}']
+
+
+def test_a_restart_with_no_place_time_still_waits_the_grace(staged):
+    """The neighbor case: a PR that the place does not hold has no place time; its clock is
+    the first look of this watchdog, so a restart waits the grace again, and its key has no
+    time in it (the same key after a restart)."""
+    staged['staging'] = [5]
+    rig = Rig()
+    rig.look(T0)
+    rig.look(T0 + WD.PROMOTE_GRACE - 1)
+    assert rig.incidents == []
+    rig.look(T0 + WD.PROMOTE_GRACE)
+    assert [k for k, _, _ in rig.incidents] == ['promote-stall:5']
