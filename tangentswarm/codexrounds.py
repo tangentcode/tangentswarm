@@ -482,7 +482,11 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         times = logged + asks_on_github(full) + ([t] if t is not None else [])
         kind, why = decide(full, max(times) if times else None, now, wait, again=again,
                            fails=fail_retries(n, head, repo, store))
-        failing = not dry and failed_after(full, None) is not None
+        if not dry and failed_after(full, None) is not None:
+            # tangentswarm #490, Codex on PR #491: note it BEFORE any outcome, so the daemon tries
+            # again after the backoff, and after a Needs Input route that failed or did not run
+            # (a gh error, a stale read). Only a sent Needs Input drops the note.
+            _fail_queue().note(repo, n, head, now=now)
         if kind == GAVE_UP:  # tangentswarm #490: Codex keeps failing this head
             if dry:
                 return {'posted': False, 'kind': 'skip', 'why': why + ': would send it to Needs Input',
@@ -497,8 +501,6 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
             if res.get('sent'):
                 _fail_queue().drop(repo, n, head)
             return res
-        if failing:  # tangentswarm #490, Codex on PR #491: the daemon tries again after the backoff
-            _fail_queue().note(repo, n, head, now=now)
         if retry_only and kind == 'ask':
             kind, why = 'skip', 'no earlier ask for this head to retry'
         if kind == 'ask':

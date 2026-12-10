@@ -295,3 +295,33 @@ def test_the_daemon_pass_runs_once_a_minute_and_never_raises():
     t = time.time()
     assert d.retry_failed_asks(now=t, read=boom, card=boom, ask=None) == [(codexfail.key(CR.REPO, 7), 'kept')]
     assert d.retry_failed_asks(now=t + codexfail.EVERY - 1, read=boom, card=boom) is None and seen == [7]
+
+
+@pytest.mark.parametrize('how', ['route fails', 'route raises', 'head read raises'])
+def test_an_unsent_needs_input_leaves_a_note_for_the_daemon(monkeypatch, how):
+    """Class 3 (Codex on PR #491): the daemon dropped its note while the last retry ran; the
+    failure then reaches the webhook, whose Needs Input does not go out. A note must stay, and
+    the next daemon pass sends the Needs Input."""
+    from tangentswarm import codexfail
+    monkeypatch.setattr(CR, 'FAIL_RETRIES', 0)
+    t0 = time.time() - 3600
+    ask(full(), t0)
+    assert codexfail.load() == {}
+    pr = full(summary('failed', t0 + 60))
+
+    def raises(*a):
+        raise OSError('down')
+    route = raises if how == 'route raises' else (lambda *a: 'GitHub said no')
+    if how == 'head read raises':
+        with pytest.raises(OSError):
+            CR.ask(7, H, 'test', pr, sh=raises, now=t0 + 600, route=lambda *a: True)
+    else:
+        res, _ = ask(pr, t0 + 600, route=route)
+        assert not res['sent']
+    assert list(codexfail.load()) == [codexfail.key(CR.REPO, 7)]
+    sent = []
+    out = codexfail.retry(lambda repo, n: pr, lambda repo, n: card(),
+                          lambda repo, n, head, f, c: CR.ask(n, head, 'test', f, repo=repo, sh=gh([]), now=t0 + 700,
+                                                             retry_only=True, route=lambda *a: sent.append(a) or True),
+                          out=lambda line: None, now=t0 + 700)
+    assert len(sent) == 1 and out == [(codexfail.key(CR.REPO, 7), 'skip')] and codexfail.load() == {}
