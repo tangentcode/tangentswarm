@@ -1,5 +1,6 @@
-"""tangentswarm #472: Michal's own move from Human Review to Ready removes the human-review
-label from the PR and from every issue it closes, so a later head routes to Ready."""
+"""tangentswarm #472: a move from Human Review to Ready removes the human-review label from
+the PR and from every issue it closes, so a later head routes to Ready. tangentswarm #487:
+whoever made the move (Michal or a bot such as minbot)."""
 import subprocess
 
 import pytest
@@ -94,26 +95,32 @@ def has_label(gh, key):
     return any(l.lower() == HR for l in gh.labels[key])
 
 
+MINBOT = 'tangentcode-minbot[bot]'
+
+
 @pytest.mark.parametrize('repo', REPOS)
-def test_michals_move_removes_the_label_from_the_pr_and_its_closing_issues(repo):
+@pytest.mark.parametrize('who', [W.MICHAL, MINBOT, 'tangentcode-swarm'])
+def test_a_move_from_human_review_removes_the_label_from_the_pr_and_its_closing_issues(repo, who):
+    """tangentswarm #487 (platform #762): the sender does not matter; minbot's move counts."""
     from tangentswarm import readywake
     gh = GitHub(repo)
     ex = executor(gh)
-    W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex)
+    W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo), who=who), ex=ex)
     assert ex.errors == []
     assert not any(has_label(gh, k) for k in gh.labels)
     assert gh.labels[(repo, 541)] == {'bug'} and gh.labels[(repo, 10)] == {'docs'}
     assert f'repos/{repo}/issues/10/labels/{HR}' not in gh.deletes  # no label there: no removal
-    assert (f"{repo}#541: Michal approved it: the {HR} label is removed from "
+    assert (f"{repo}#541: approved: the {HR} label is removed from "
             f"{repo}#541, {repo}#472, tangentcode/other#9") in ex.done
     assert readymerge.approved_head(repo, 541) == HEAD
     assert readywake.CALLS == [[str(board.for_repo(repo).number), repo, '541', HEAD]]
 
 
 @pytest.mark.parametrize('repo', REPOS)
-@pytest.mark.parametrize('frm,who', [(board.HUMAN_REVIEW, 'tangentcode-swarm'), (board.STAGING, W.MICHAL),
-                                     (board.STAGING, 'tangentcode-swarm'), (board.AUTO_REVIEW, W.MICHAL)])
-def test_a_move_into_ready_that_is_not_michals_approval_removes_nothing(repo, frm, who):
+@pytest.mark.parametrize('frm,who', [(board.STAGING, W.MICHAL), (board.STAGING, 'tangentcode-swarm'),
+                                     (board.STAGING, MINBOT), (board.AUTO_REVIEW, W.MICHAL),
+                                     (board.AUTO_REVIEW, MINBOT)])
+def test_a_move_into_ready_not_from_human_review_removes_nothing(repo, frm, who):
     gh = GitHub(repo)
     ex = executor(gh)
     W.handle('projects_v2_item', move(frm, board.READY, board.for_repo(repo), who=who), ex=ex)
@@ -141,7 +148,7 @@ def test_a_failed_removal_records_no_success_and_still_wakes_the_owner_bot(repo)
     W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex)
     assert has_label(gh, (repo, 472)) and not has_label(gh, (repo, 541))
     assert ex.errors == [f"{repo}#541: the {HR} label is still on {repo}#472"]
-    assert (f"{repo}#541: Michal approved it: the {HR} label is removed from "
+    assert (f"{repo}#541: approved: the {HR} label is removed from "
             f"{repo}#541, tangentcode/other#9") in ex.done
     assert readywake.CALLS == [[str(board.for_repo(repo).number), repo, '541', HEAD]]
 
@@ -218,7 +225,7 @@ def test_a_label_put_back_after_his_move_is_kept(repo):
     W.handle('projects_v2_item', move(board.HUMAN_REVIEW, board.READY, board.for_repo(repo)), ex=ex)
     assert has_label(gh, (repo, 472)) and not has_label(gh, (repo, 541))
     assert f'repos/{repo}/issues/472/labels/{HR}' not in gh.deletes and ex.errors == []
-    assert f"{repo}#541: the {HR} label was added again after his move: kept on {repo}#472" in ex.done
+    assert f"{repo}#541: the {HR} label was added again after the move: kept on {repo}#472" in ex.done
 
 
 @pytest.mark.parametrize('repo', REPOS)

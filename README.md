@@ -1112,8 +1112,10 @@ picks the next column (`board.after_staging`):
   no slot count. Michal tests the PR on staging and approves it by moving the card to
   Ready. No tool makes that move: `board.move_card` refuses Human Review -> Ready
   (`HumanApprovalOnly`), and every tool move into Ready names its source column.
-  His approval removes the label (tangentswarm #472): on his own move from Human Review to
-  Ready, swarm-webhook takes `human-review` off the PR and off every issue it closes, in any
+  Any move of the card from Human Review to Ready is the approval, whoever made it: Michal,
+  or a bot such as minbot that moves the card outside the swarm tools (tangentswarm #487).
+  The webhook does not check the sender. The approval removes the label (tangentswarm #472): on a move from Human Review to Ready,
+  swarm-webhook takes `human-review` off the PR and off every issue it closes, in any
   repo (`boards.drop_review_label`), and logs it in its `done` list. A later head (a merge
   from main, a Codex fix) then routes Staging -> Ready like any unlabeled PR, with no second
   Human Review stop. A swarm move into Ready removes nothing. A removal that did not take is
@@ -1339,7 +1341,7 @@ time, top first, and reads each card and PR again. It merges a PR only when all 
 are true on one fresh read:
 
 1. The head is the reviewed head (the MinBot pass or Staging record). A PR routed to Human
-   Review needs Michal's own move to Ready at that head.
+   Review needs a move from Human Review to Ready at that head.
 2. GitHub says MERGEABLE against main.
 3. CI passed on the head. Project 4: real Linux `rs.yml` and `mna.yml` runs concluded
    success (`SWARM_STAGING_TESTS`); a skipped or cancelled run is no pass. A workflow whose

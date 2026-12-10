@@ -14,9 +14,10 @@ The merge, on a fresh read, in this order:
      the PR was never on staging, so no change.
   3. The head changed since the Staging step (the PR head, or the --head the bot reviewed, is
      not the staged head): the card goes back to In Progress (see the send-back).
-  4. A PR that went to Human Review after staging needs Michal's own move from Human Review
-     to Ready at that head (note_approved, from the webhook). Nothing else counts as his
-     approval, and board.move_card refuses that move for every tool (#210). The recorded
+  4. A PR that went to Human Review after staging needs a move of its card from Human Review
+     to Ready at that head (note_approved, from the webhook). Whoever made the move counts
+     (Michal or a bot such as minbot, tangentswarm #487); board.move_card refuses that move
+     for every swarm tool (#210). The recorded
      route decides it, not a second label read, so the merge and the routing always agree.
   5. No `blocked` label (tangentswarm #245: a bot holds the merge), not a draft, base main (the
      board's base, tangentswarm #220), and GitHub says MERGEABLE (UNKNOWN is read again a few
@@ -212,7 +213,8 @@ def staged_head(repo, n):
 
 
 def note_approved(repo, n, head, now=None):
-    """Michal moved PR n from Human Review to Ready at head (the webhook, never a swarm move)."""
+    """PR n moved from Human Review to Ready at head (the webhook; whoever moved it, #487;
+    never a swarm tool, #210)."""
     _note('approved', repo, n, head, now)
 
 
@@ -233,7 +235,7 @@ class ReadyMerge:
         self.sleep, self.dry = sleep, dry
         self.plain, self._runs = plain, runs  # tangentswarm #414: the swarm's own sweep, no AI
         self._doc, self._dispatch = doc, dispatch  # the workflow YAML read and the workflow start
-        self.wait = False  # a refusal that only waits (CI running, Michal's approval, a hold): no judgment needed
+        self.wait = False  # a refusal that only waits (CI running, the approval, a hold): no judgment needed
         self.passed = ([], None, '')  # tangentswarm #445: outdated Codex threads the head's receipt passed
         self.gone = False  # the card left Ready or the PR is not open: nothing to record
         # tangentswarm #467: a refusal its worker can fix (no closing link, no state-matrix
@@ -315,11 +317,11 @@ class ReadyMerge:
             return self.send_back(item, f"the head changed after the Staging step (staged {staged_at[:8]}, "
                                         f"now {seen[:8]}): it goes back to In Progress, not to {self.base()}")
         # Rule 2: the route the swarm took decides it, not a second label read (the two reads
-        # could disagree, Codex on PR #236). A PR sent to Human Review needs Michal's own move.
+        # could disagree, Codex on PR #236). A PR sent to Human Review needs a move from Human Review to Ready.
         if rec.get('to') != board.READY and approved_head(self.repo, self.n) != staged_at:
-            self.wait = True  # Michal's own move approves it
-            return self.result('refused', f"{self.repo}#{self.n} went to Human Review after staging, and Michal did "
-                                          f"not move it to Ready at {staged_at[:8]}: it stays in Ready")
+            self.wait = True  # a move from Human Review to Ready approves it
+            return self.result('refused', f"{self.repo}#{self.n} went to Human Review after staging, and no move "
+                                          f"from Human Review to Ready approved it at {staged_at[:8]}: it stays in Ready")
         why = self.merge_problem(pr)
         if why and self.plain and self.fixable:
             return self.send_back_fixable(item, staged_at, why)

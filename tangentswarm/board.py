@@ -662,8 +662,9 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     which has no draft state.
 
     tangentswarm #210: frm is the column the card leaves. Every tool move into Ready names
-    it, and Human Review -> Ready is refused (HumanApprovalOnly): that move is Michal's
-    approval, and only his own move on the board makes it.
+    it, and Human Review -> Ready is refused (HumanApprovalOnly): that move is the approval,
+    and no swarm tool makes it. tangentswarm #487: the webhook counts that move by anyone
+    (Michal, or a bot such as minbot that moves the card outside the swarm).
 
     tangentswarm #284: sleep (the handoff's movers give it) tries a rate-limited move again
     after each ghretry.BACKOFF delay; a move is the same move when it is tried again. The
@@ -680,7 +681,7 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     from . import cardmove, eventdb
     if col == READY and frm == HUMAN_REVIEW:
         raise HumanApprovalOnly(f"refused: a tool may not move #{n} Human Review -> Ready "
-                                "(only Michal's own move approves it, tangentswarm #210)")
+                                "(only a move outside the swarm tools approves it, tangentswarm #210)")
     # the row names the repo (tangentswarm #231: swarm-agents report tells a Project 6
     # tangentswarm PR from a methodology PR with the same number)
     row_repo = repo or _only_repo(b)

@@ -118,13 +118,13 @@ def test_a_closed_pr_is_left_alone():
     assert m.run()['state'] == 'refused' and m.calls == []
 
 
-def test_a_pr_routed_to_human_review_needs_michals_own_move_at_this_head():
+def test_a_pr_routed_to_human_review_needs_an_approval_at_this_head():
     """Rule 2: the route recorded at the Staging step decides it (board.after_staging), not a
     second label read, so the merge and the routing always agree (Codex on PR #236)."""
     R.note_staged(PTW, 7, S, board.HUMAN_REVIEW)
     m = make([pr()])
     res = m.run()
-    assert res['state'] == 'refused' and 'Michal did not move it' in res['why'] and m.calls == []
+    assert res['state'] == 'refused' and 'no move from Human Review to Ready approved it' in res['why'] and m.calls == []
     R.note_approved(PTW, 7, 'o' * 40)  # an approval of another head does not count
     assert make([pr()]).run()['state'] == 'refused'
     R.note_approved(PTW, 7, S)

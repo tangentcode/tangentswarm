@@ -685,8 +685,11 @@ def _project_move(p):
     node = item.get('content_node_id')
     # tangentswarm #208: a card that enters Ready wakes its board's owner bot, whoever moved it
     # (Michal's hand move from Human Review, or the swarm's own move). Human Review wakes nobody.
-    # tangentswarm #212: only Michal's own move from Human Review to Ready approves the PR
-    approved = frm == board.HUMAN_REVIEW and login(p.get('sender')) == MICHAL
+    # tangentswarm #212: a move from Human Review to Ready approves the PR. tangentswarm #487
+    # (platform #762, Michal 2026-12-10: "The system should not know or care who made the
+    # move"): whoever made it, Michal or a bot such as minbot. The swarm's own tools never
+    # make this move (board.move_card refuses it, #210).
+    approved = frm == board.HUMAN_REVIEW and to == board.READY
     moved_at = item.get('updated_at') or ''
     wake = [Action('ready', 0, f"card entered Ready from {frm}",
                    dict(node=node, board=b.number, approved=approved, at=moved_at))] \
@@ -1634,15 +1637,17 @@ class Executor:
         if a.args.get('approved') and not self.dry:  # tangentswarm #212: the merge needs this record
             from . import readymerge
             readymerge.note_approved(repo, nd.get('number'), nd.get('headRefOid'))
-            self.note(f"{repo}#{nd.get('number')}: Michal approved it at {(nd.get('headRefOid') or '')[:8]}")
+            self.note(f"{repo}#{nd.get('number')}: approved at {(nd.get('headRefOid') or '')[:8]} "
+                      "(the card moved from Human Review to Ready)")
             self.unlabel_approved(repo, nd.get('number'), a.args.get('at') or '')
         self.note(readywake.wake(self.board_.number, repo, nd.get('number'), nd.get('headRefOid'), dry=self.dry))
 
     def unlabel_approved(self, repo, n, at=''):
-        """tangentswarm #472: Michal's own move from Human Review to Ready removes the
-        human-review label from PR n and from every issue it closes, so a later head routes
-        Staging -> Ready with no second Human Review stop. Only his move calls this (the
-        approved path of do_ready), never a swarm move. at: the time of his move.
+        """tangentswarm #472: a move from Human Review to Ready removes the human-review
+        label from PR n and from every issue it closes, so a later head routes Staging -> Ready
+        with no second Human Review stop. tangentswarm #487: whoever made the move (Michal or
+        a bot). Only that move calls this (the approved path of do_ready); the swarm's own
+        tools never make it (#210). at: the time of the move.
         Codex on PR #473: a late or replayed approval removes nothing when the card is no
         longer in Ready, or its Status changed after at (he moved it again), and it keeps a
         label he put back after at (boards.drop_review_label). A rate limit or a transient
@@ -1664,10 +1669,10 @@ class Executor:
                                f"{type(e).__name__}: {str(e)[:200]}")
             return
         if removed:
-            self.note(f"{repo}#{n}: Michal approved it: the {board.HUMAN_REVIEW_LABEL} label is removed from "
+            self.note(f"{repo}#{n}: approved: the {board.HUMAN_REVIEW_LABEL} label is removed from "
                       f"{', '.join(removed)}")
         if kept:
-            self.note(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label was added again after his move: "
+            self.note(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label was added again after the move: "
                       f"kept on {', '.join(kept)}")
         for e in errs:
             if retry(e):
@@ -1676,7 +1681,7 @@ class Executor:
             self.errors.append(f"{repo}#{n}: the {board.HUMAN_REVIEW_LABEL} label is still on {', '.join(failed)}")
 
     def approval_superseded(self, repo, n, at):
-        """Why Michal's approval of PR n (his move to Ready at the ISO time at) no longer
+        """Why the approval of PR n (the move to Ready at the ISO time at) no longer
         stands, read now from the card itself; or None. The card is not in Ready on this
         board, or its Status changed after at."""
         owner, name = repo.split('/')
@@ -1689,7 +1694,7 @@ class Executor:
                 if col != board.READY:
                     return f"the card is in {col} now, not in Ready"
                 if at and _later(st.get('updatedAt'), at, slack=STATUS_SLACK):
-                    return f"the card moved again at {st.get('updatedAt')}, after his move at {at}"
+                    return f"the card moved again at {st.get('updatedAt')}, after the move at {at}"
                 return None
         return 'the card is not on the board now'
 
