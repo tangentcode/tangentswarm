@@ -65,7 +65,7 @@ DEPLOY_FALLBACK = int(os.environ.get('SWARM_DEPLOY_FALLBACK', '180'))  # then ac
 
 CODEX_FIELDS = """number state isDraft headRefOid headRefName baseRefName mergeable body changedFiles
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
- comments(last:40){nodes{author{__typename login} body createdAt}}
+ comments(last:40){nodes{author{__typename login} body createdAt updatedAt}}
  repository{nameWithOwner}
  commits(last:1){nodes{commit{committedDate}}}
  reviews(last:30){pageInfo{hasPreviousPage} nodes{author{login} submittedAt commit{oid} comments(first:20){totalCount nodes{body}}}}
@@ -278,7 +278,7 @@ def answered_on_pr(pr, asked_at, repo=None):
 
 
 ANSWERED_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
- pullRequest(number:$n){body comments(last:40){nodes{author{__typename login} body createdAt}}
+ pullRequest(number:$n){body comments(last:40){nodes{author{__typename login} body createdAt updatedAt}}
   closingIssuesReferences(first:5){nodes{number comments(last:30){nodes{author{__typename login} body createdAt}}}}}}}"""
 
 

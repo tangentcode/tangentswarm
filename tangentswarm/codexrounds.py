@@ -17,6 +17,12 @@ the worker MCP and the webhook cannot post two asks for one head:
   - skip when an ask for the head is less than ASK_WAIT s old and still pending;
   - ask again (a logged retry, not a new round) only after a Codex "Something went wrong"
     reply to the last ask, or when the last ask is ASK_WAIT s old with no answer.
+  - ask again (a logged retry) when Codex's review-state summary of the head says the review
+    FAILED after the last ask ("We couldn't complete this review", tangentswarm #490), at most
+    FAIL_RETRIES times per head, each after a backoff of FAIL_BACKOFF * 2**k s from the
+    failure. When the retries are used up, no more asks: the PR goes to Needs Input once per
+    head (route_limit: the board's owner bot, or the worker's Needs Input), so a parked PR
+    does not sit in Auto Review with nobody asking.
 An ask is known from the events DB (a round, retry or carry row with the head), the shared
 once-key in the tick state, or a person's "@codex review" on GitHub after the head commit.
 Before a first ask, a head with the same patch as the last reviewed head, where Codex was
@@ -46,6 +52,10 @@ CODEX = 'chatgpt-codex-connector'
 ASK_WAIT = int(os.environ.get('SWARM_CODEX_ASK_WAIT', '1800'))  # the watchdog's CODEX_SILENT
 ERROR_RE = re.compile(r'something went wrong', re.I)
 LIMIT = int(os.environ.get('SWARM_CODEX_ROUND_LIMIT', '10'))  # tangentswarm #183
+FAIL_RETRIES = int(os.environ.get('SWARM_CODEX_FAIL_RETRIES', '3'))  # tangentswarm #490
+FAIL_BACKOFF = int(os.environ.get('SWARM_CODEX_FAIL_BACKOFF', '120'))  # s; doubled after each retry
+FAILED_WHY = 'Codex said the review failed'  # the why of a failure retry (counted by fail_retries)
+GAVE_UP = 'gave-up'  # decide(): the failure retries are used up
 
 
 def _store():
@@ -177,6 +187,48 @@ def at_limit(n, head, by, full, repo, state, store, route):
             'round': count, 'sent': False}
 
 
+def fail_key(n, head, repo=REPO):
+    return f"codex-failed:{repo}#{n}@{head}"
+
+
+def fail_question(n, head, why):
+    """The plain-English Needs Input question when Codex keeps failing its review of head."""
+    return (f"PR #{n}: Codex could not complete its review of head {head[:8]} (\"We couldn't complete this "
+            f"review\"). {why[0].upper() + why[1:]}, so the swarm does not ask Codex again for this head.\n\n"
+            "Please check Codex, then comment `@codex review` on the PR, or tell the worker what to do.")
+
+
+def gave_up(n, head, by, full, repo, why, state, store, route):
+    """The failure retries of head are used up: send PR n to Needs Input once per head
+    (tangentswarm #490). The once-key is marked only after the report went through. Returns
+    the result dict of ask() (kind 'skip', so no caller takes it for a posted ask)."""
+    key = fail_key(n, head, repo)
+    if state.done(key):
+        return {'posted': False, 'kind': 'skip', 'why': why + ': sent to Needs Input before', 'round': None,
+                'gave_up': True, 'sent': True}
+    q = fail_question(n, head, why)
+    try:
+        sent = (route or route_limit)(n, repo, q, full.get('headRefName'))
+    except Exception as e:
+        sent = f"{type(e).__name__}: {str(e)[:200]}"
+    if sent is True or sent == 'already sent':
+        state.mark(key)
+        try:
+            (store or _store()).add_event('codex', 'codex-failed', action='retries used up', pr=int(n), actor=by,
+                                          repo=repo, notes=[q[:2000]], detail={'head': head})
+        except Exception:
+            pass
+        return {'posted': False, 'kind': 'skip', 'why': why + ': sent to Needs Input', 'round': None,
+                'gave_up': True, 'sent': True}
+    return {'posted': False, 'kind': 'skip', 'why': f"{why}, but the Needs Input report failed: {sent}",
+            'round': None, 'gave_up': True, 'sent': False}
+
+
+def _fail_queue():
+    from . import codexfail
+    return codexfail
+
+
 def once_key(n, head, repo=REPO):
     """The shared once-per-head key in the tick state (platform keeps its old form)."""
     return f"codex-request:{n}@{head}" if repo == REPO else f"codex-request:{repo}#{n}@{head}"
@@ -255,6 +307,51 @@ def running(full):
     return False
 
 
+def failed_after(full, t):
+    """The time of a "failed" Codex review-state summary of the head after time t, or None
+    (tangentswarm #490). t None: any failure counts."""
+    from . import codexsummary
+    f = codexsummary.failed_at((full.get('comments') or {}).get('nodes') or [], full.get('headRefOid') or '',
+                               lambda c: _login(c).startswith(CODEX))
+    return f if f is not None and (t is None or f > t) else None
+
+
+def fail_retries(n, head, repo=REPO, store=None):
+    """The number of logged failure retries (FAILED_WHY) of PR n in repo for head."""
+    try:
+        rows = (store or _store()).rows("stage='event' AND event=? AND pr=?", (RETRY, int(n)))
+    except Exception:
+        return 0
+    k = 0
+    for r in rows:
+        if (r.get('repo') or REPO) != repo:
+            continue
+        try:
+            d = json.loads(r['body'] or '{}')
+        except ValueError:
+            continue
+        if d.get('head') == head and str(d.get('why') or '').startswith(FAILED_WHY):
+            k += 1
+    return k
+
+
+def fail_step(full, last, now, fails):
+    """(kind, why) when a Codex summary of the head says the review failed after the last ask,
+    else None (tangentswarm #490). fails: the failure retries already logged for the head.
+    Pure."""
+    f = failed_after(full, last)
+    if f is None:
+        return None
+    if fails >= FAIL_RETRIES:
+        return GAVE_UP, (f"Codex could not complete its review of this head, {fails + 1} times; "
+                         f"the {FAIL_RETRIES} retries are used up")
+    delay = FAIL_BACKOFF * 2 ** fails
+    if now - f < delay:
+        return 'skip', (f"Codex said the review failed {int(now - f)} s ago: retry {fails + 1} of "
+                        f"{FAIL_RETRIES} waits {delay} s (backoff)")
+    return 'retry', f"{FAILED_WHY} (retry {fails + 1} of {FAIL_RETRIES})"
+
+
 def errored_after(full, t):
     """True when Codex replied "Something went wrong" after time t."""
     for c in ((full.get('comments') or {}).get('nodes')) or []:
@@ -272,18 +369,25 @@ def answered_after(full, t):
     return False
 
 
-def decide(full, last, now, wait=ASK_WAIT, again=False):
+def decide(full, last, now, wait=ASK_WAIT, again=False, fails=0):
     """(kind, why) for an ask on full's head; last is the time of the latest earlier ask
-    for the head, or None. kind: 'ask' (first ask), 'retry' or 'skip'. again: ask even when
-    Codex answered the head, unless an ask of it is still pending (tangentswarm #120). Pure."""
+    for the head, or None. kind: 'ask' (first ask), 'retry', 'skip' or GAVE_UP. again: ask
+    even when Codex answered the head, unless an ask of it is still pending (tangentswarm
+    #120). fails: the failure retries logged for the head (fail_step, tangentswarm #490). Pure."""
     if answered(full):
         if not again or running(full):
             return 'skip', 'Codex already answered this head'
+        step = fail_step(full, last, now, fails)
+        if step:
+            return step
         if last is not None and now - last < wait and not answered_after(full, last):
             return 'skip', f"an ask for this head is {int((now - last) // 60)} min old and still pending"
         return 'retry', 'the worker says this head is done: ask Codex again'
     if running(full):
         return 'skip', 'a Codex review of this head is running'
+    step = fail_step(full, last, now, fails)  # before the first-ask rule: Codex's own trigger
+    if step:  # (a draft marked ready) failed with no ask of ours, and retry_only must retry it
+        return step
     if last is None:
         return 'ask', 'first ask for this head'
     if errored_after(full, last):
@@ -376,7 +480,27 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         logged = asks_logged(n, head, repo, store)
         t = None if logged else _state_time(state, key)  # the key alone: an ask before #63
         times = logged + asks_on_github(full) + ([t] if t is not None else [])
-        kind, why = decide(full, max(times) if times else None, now, wait, again=again)
+        kind, why = decide(full, max(times) if times else None, now, wait, again=again,
+                           fails=fail_retries(n, head, repo, store))
+        if not dry and failed_after(full, None) is not None:
+            # tangentswarm #490, Codex on PR #491: note it BEFORE any outcome, so the daemon tries
+            # again after the backoff, and after a Needs Input route that failed or did not run
+            # (a gh error, a stale read). Only a sent Needs Input drops the note.
+            _fail_queue().note(repo, n, head, now=now)
+        if kind == GAVE_UP:  # tangentswarm #490: Codex keeps failing this head
+            if dry:
+                return {'posted': False, 'kind': 'skip', 'why': why + ': would send it to Needs Input',
+                        'round': None, 'gave_up': True}
+            sh = sh or (lambda argv: tick.sh(argv, check=True))
+            # Codex on PR #491: the read can be stale. Read the PR head and the caller's guard
+            # (the card column) again right before the Needs Input route.
+            if ghretry.pr_head(sh, repo, n) != ('open', head) or (still is not None and not still()):
+                return {'posted': False, 'kind': 'skip', 'round': None,
+                        'why': why + ': no Needs Input: the PR or its card changed since the read'}
+            res = gave_up(n, head, by, full, repo, why, state, store, route)
+            if res.get('sent'):
+                _fail_queue().drop(repo, n, head)
+            return res
         if retry_only and kind == 'ask':
             kind, why = 'skip', 'no earlier ask for this head to retry'
         if kind == 'ask':

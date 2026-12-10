@@ -405,6 +405,7 @@ class Promoter:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_drafts()
         self.retry_ready_asks()
+        self.retry_failed_asks()
         self.retry_p6launch()
         self.retry_ready_wakes()
         self.retry_blocked()
@@ -616,6 +617,29 @@ class Promoter:
             return draftclean.retry_asks(read, ask, out=lambda line: say(line))
         except Exception as e:
             say(f"ready ask retry: {type(e).__name__}: {e}")
+            return None
+
+    def retry_failed_asks(self, now=None, read=None, card=None, ask=None):
+        """tangentswarm #490 (Codex on PR #491): every codexfail.EVERY s, a new Codex ask for each
+        PR whose review Codex could not complete, on every board, once its backoff ended
+        (codexfail.retry; codexrounds.ask keeps the retry limit and the backoff). Never raises."""
+        from . import codexfail
+        now = time.time() if now is None else now
+        if now - getattr(self, 'failed_ask_at', 0.0) < codexfail.EVERY:
+            return None
+        self.failed_ask_at = now
+        try:
+            if not codexfail.load():
+                return None
+            from . import advance, board, codexrounds
+            read = read or (lambda repo, n: advance.codex_details(self.g['gql'], n, repo))
+            card = card or (lambda repo, n: board.pr_card(self.g['gql'], repo, n))
+            ask = ask or (lambda repo, n, head, full, c: codexrounds.ask(
+                n, head, 'swarm-promoted', full, repo=repo, retry_only=True,
+                still=board.still_in(self.g, c.get('item'), (c.get('col'),))))
+            return codexfail.retry(read, card, ask, out=lambda line: say(line), now=now)
+        except Exception as e:
+            say(f"codex failed retry: {type(e).__name__}: {e}")
             return None
 
     def retry_prestaging(self, now=None, every=60):

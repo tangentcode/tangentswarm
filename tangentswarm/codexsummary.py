@@ -5,13 +5,19 @@ Codex edits one summary comment while it reviews. Its hidden state JSON goes fro
 reader that used `not has_any_findings` took the running state as clean (methodology #96,
 tangentswarm #74, 2026-11-16). advance.codex_clean, advance.codex_decision and
 tick.codex_status all read the summary through this module, so they cannot drift apart.
+
+tangentswarm #490: a review that Codex could not complete is "status":"failed" ("We couldn't
+complete this review"), told by an EDIT of the same summary comment. result() reads it as
+pending (never clean). failed_at() gives the time of that edit, so codexrounds can ask again.
 """
 import json
 import re
+from datetime import datetime
 
 STATE_RE = re.compile(r'codex-review-state:v1\s*(\{.*?\})\s*-->', re.S)
 
 CLEAN, FINDINGS, PENDING = 'clean', 'findings', 'pending'
+FAILED = 'failed'  # a code_review status: Codex could not complete the review (#490)
 
 
 def state(body):
@@ -53,3 +59,28 @@ def on_head(comments, head, is_codex):
         if r in seen:
             return r
     return None
+
+
+def _ts(iso):
+    try:
+        return datetime.fromisoformat((iso or '').replace('Z', '+00:00')).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def failed_at(comments, head, is_codex):
+    """The latest time (epoch s) at which a Codex summary said the review of head FAILED, or
+    None (tangentswarm #490). Codex tells a failure by editing its summary comment, so the time
+    is the comment's updatedAt (else lastEditedAt, else createdAt): the edit, not the first post."""
+    out = None
+    for c in comments or []:
+        if not is_codex(c):
+            continue
+        st = state(c.get('body'))
+        if not st or not head or st.get('commit_sha') != head or st.get('status') != FAILED:
+            continue
+        t = next((x for x in (_ts(c.get(k)) for k in ('updatedAt', 'lastEditedAt', 'createdAt')) if x is not None),
+                 None)
+        if t is not None and (out is None or t > out):
+            out = t
+    return out
