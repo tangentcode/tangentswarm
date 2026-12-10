@@ -77,7 +77,35 @@ def test_a_deferred_pr_counts_as_the_pr_of_its_active_issue():
     assert sanity.check(cards, []) == []
     cards.append(pr(487, board.READY, closes=[(471, ())]))  # a second PR is still one too many
     assert rules(sanity.check(cards, [])) == [('active-pr-count', 471)]
-    assert 'flow column or Deferred (#486, #487' in sanity.check(cards, [])[0]['text']
+    assert 'flow column, Deferred or Blocked (#486, #487' in sanity.check(cards, [])[0]['text']
+
+
+def blocked_pr(n, closes, repo=P, b=4, labels=(sanity.BLOCKED_LABEL,)):
+    c = pr(n, board.BLOCKED, closes=closes, repo=repo, b=b)
+    c['labels'] = set(labels)
+    return c
+
+
+def test_a_blocked_pr_counts_as_the_pr_of_its_active_issue():
+    """tangentswarm #478: platform #794 in Active with its only PR #834 in Blocked (blocked label) is not an
+    active-pr-count finding, on Project 4 and Project 6."""
+    for b, repo in ((4, P), (6, TS)):
+        cards = [issue(794, board.ACTIVE, repo=repo, b=b), blocked_pr(834, [(794, ())], repo=repo, b=b)]
+        assert sanity.check(cards, []) == []
+        cards.append(pr(835, board.READY, closes=[(794, ())], repo=repo, b=b))  # a second PR is one too many
+        got = sanity.check(cards, [])
+        assert rules(got) == [('active-pr-count', 794)]
+        assert 'flow column, Deferred or Blocked (#834, #835' in got[0]['text']
+
+
+def test_an_active_issue_with_no_pr_or_an_unlabeled_blocked_pr_still_has_the_finding():
+    """tangentswarm #478: no PR at all is still a finding; a PR in Blocked without the blocked label does not
+    count, and the same number in another repo does not count either."""
+    assert rules(sanity.check([issue(794, board.ACTIVE)], [])) == [('active-pr-count', 794)]
+    cards = [issue(794, board.ACTIVE), blocked_pr(834, [(794, ())], labels=())]
+    assert rules(sanity.check(cards, [])) == [('active-pr-count', 794)]
+    cards = [issue(794, board.ACTIVE), blocked_pr(834, [(794, ())], repo=TS)]
+    assert rules(sanity.check(cards, [])) == [('active-pr-count', 794)]
 
 
 def test_a_flow_pr_of_a_deferred_issue_is_not_flagged():
