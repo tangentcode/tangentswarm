@@ -1010,7 +1010,7 @@ def wait_ready(host, pane, unit):
             if not blank and not answered and resumedialog.on_dialog(text):  # tangentswarm #476: once
                 answered = True
                 res = resumedialog.answer(lambda: host.screen(pane)[0], lambda k: host.send_key(pane, k),
-                                          host.sleep)
+                                          host.sleep, pane=pane)
                 resumedialog.log(res, pane, 'swarm-resume')
                 text, blank = host.screen(pane)
             if blank:

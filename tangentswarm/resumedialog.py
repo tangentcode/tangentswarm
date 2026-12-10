@@ -21,7 +21,11 @@ The rules:
   3. The choice: 'Resume full session as-is' (2), so the worker keeps its own context, unless
      the session has more than FULL_MAX_TOKENS tokens: then 'Resume from summary' (1). A
      session whose size is not on the screen is resumed in full.
-  4. The screen is read again right before each key. A digit may only move the cursor, so
+  4. One answer at a time per pane: swarm-resume, the relay and the pane watcher can find the
+     same dialog at once, and a second '2' would land in the resumed Claude's input box (Codex
+     on PR #485). answer() holds a lock file per pane (LOCKS) across the whole read and answer,
+     and reads the screen only after it got the lock.
+     The screen is read again right before each key. A digit may only move the cursor, so
      Enter follows only when the cursor is on the chosen line and the dialog is still up.
   5. Each answer is logged (eventdb event 'resume-dialog'): the pane, the choice and why.
 
@@ -29,9 +33,12 @@ The dialog does not show when the global Claude config (~/.claude.json) has
 "resumeReturnDismissed": true; '3. Don't ask again' sets it. That file belongs to the user
 and every Claude of this user writes it, so the swarm does not change it.
 """
+import contextlib
+import fcntl
 import os
 import re
 import time
+from pathlib import Path
 
 FULL_MAX_TOKENS = int(os.environ.get('SWARM_RESUME_FULL_MAX_TOKENS', '500000'))
 SUMMARY = 'Resume from summary'
@@ -41,6 +48,33 @@ OPTION_RE = re.compile(r'^\s*(?P<sel>❯|>|›)?\s*(?P<n>\d)\.\s+(?P<label>' + r
                        + re.escape(FULL) + r')')
 TOKENS_RE = re.compile(r'old and\s+(?P<n>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>[kKmM]?)\s+tokens')
 KEY_WAIT = 1.0  # s after a key before the screen is read again
+LOCKS = Path(os.environ.get('SWARM_RESUME_DIALOG_LOCKS',
+                            str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'resume-dialog-locks')))
+LOCK_WAIT = float(os.environ.get('SWARM_RESUME_DIALOG_LOCK_WAIT', '30'))  # s to wait for another answer
+
+
+@contextlib.contextmanager
+def pane_lock(pane, timeout=None, sleep=time.sleep, clock=time.monotonic):
+    """Hold the answer lock of pane (rule 4). Yields True when held, False after timeout s.
+    Its own lock files, not parking.hold: a wake and a relay hold that one while they answer."""
+    timeout = LOCK_WAIT if timeout is None else timeout
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    name = re.sub(r'[^A-Za-z0-9_.-]', '_', str(pane)) or '_'
+    with open(LOCKS / f'{name}.lock', 'a') as f:
+        end = clock() + timeout
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if clock() >= end:
+                    yield False
+                    return
+                sleep(0.2)
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def _plain(screen):
@@ -86,11 +120,20 @@ def option(screen, label):
     return None
 
 
-def answer(read, send, sleep=time.sleep, full_max=None):
-    """Answer the resume dialog. read() -> the pane's screen now; send(key) sends one tmux key.
-    Returns None when the screen is not the dialog, else {'answered', 'choice', 'why', 'keys',
-    'tokens'}: answered is True only when the dialog is gone after the keys."""
-    screen = read()
+def answer(read, send, sleep=time.sleep, full_max=None, *, pane, lock_wait=None):
+    """Answer the resume dialog of pane, under its lock (rule 4). read() -> the pane's screen
+    now; send(key) sends one tmux key. Returns None when the screen is not the dialog (another
+    caller may just have answered it), else {'answered', 'choice', 'why', 'keys', 'tokens'}:
+    answered is True only when the dialog is gone after the keys."""
+    with pane_lock(pane, lock_wait) as got:
+        if not got:
+            return dict(answered=False, choice=None, keys=[], tokens=None,
+                        why=f"another answer held the pane {pane} for {LOCK_WAIT if lock_wait is None else lock_wait:.0f}s")
+        return _answer(read, send, sleep, full_max)
+
+
+def _answer(read, send, sleep, full_max):
+    screen = read()  # read only now that the lock is held
     if not on_dialog(screen):
         return None
     label, why = choose(screen, full_max)
@@ -119,6 +162,8 @@ def note(res):
     """One line about an answer() result."""
     if res is None:
         return "not on Claude's resume dialog"
+    if not res['choice']:
+        return f"did not answer Claude's resume dialog: {res['why']}"
     did = 'answered' if res['answered'] else 'tried to answer'
     keys = ' '.join(res['keys']) or 'no key'
     return f"{did} Claude's resume dialog: '{res['choice']}' ({res['why']}; keys: {keys})"
@@ -139,6 +184,6 @@ def answer_pane(pane, source, capture=None, sendkey=None, sleep=time.sleep, pr=N
     from . import tmux
     capture = capture or (lambda: tmux.capture_pane(pane, escapes=True))
     sendkey = sendkey or (lambda k: tmux.run_checked([tmux.TMUX, 'send-keys', '-t', pane, k]))
-    res = answer(capture, sendkey, sleep)
+    res = answer(capture, sendkey, sleep, pane=pane)
     log(res, pane, source, pr=pr, repo=repo)
     return res

@@ -143,7 +143,9 @@ reaches it there, so the swarm answers it (`tangentswarm/resumedialog.py`):
   to swarmbot like a menu.
 - The choice: "Resume full session as-is", so the worker keeps its own context, unless the
   session has more than `SWARM_RESUME_FULL_MAX_TOKENS` tokens (default 500000): then
-  "Resume from summary". The screen is read again before each key. Each answer is an event
+  "Resume from summary". One answer at a time per pane: every caller holds the pane's lock
+  file (`resumedialog.pane_lock`) across the read and the keys, so a second caller never types
+  a stray digit into the resumed Claude. The screen is read again before each key. Each answer is an event
   `resume-dialog` in the event log, with the choice and why.
 - The dialog does not show when `~/.claude.json` has `"resumeReturnDismissed": true` (what
   "Don't ask again" sets). That file is the user's global Claude config, which every Claude

@@ -792,7 +792,7 @@ def test_a_worker_on_the_resume_dialog_is_answered_in_one_pass(worker, monkeypat
 
     def resume(pane, n):
         answered.append((pane, n))
-        return resumedialog.answer(p.screen, p.send, lambda s: None)
+        return resumedialog.answer(p.screen, p.send, lambda s: None, pane='%1')
     r.w.resume = resume
     assert r.run(0) == []  # the first capture
     out = r.run(60)
@@ -806,7 +806,7 @@ def test_a_resume_dialog_that_stays_goes_to_swarmbot(worker, monkeypatch):
     import test_resumedialog as T
     monkeypatch.setattr(resumedialog, 'KEY_WAIT', 0)
     r = Rig(worker, (T.dialog(), False), pr=AR)
-    r.w.resume = lambda pane, n: resumedialog.answer(T.dialog, lambda k: None, lambda s: None)
+    r.w.resume = lambda pane, n: resumedialog.answer(T.dialog, lambda k: None, lambda s: None, pane='%1')
     r.run(0)
     out = r.run(60)
     assert len(r.wakes) == 1 and "tried to answer Claude's resume dialog" in r.wakes[0][0]

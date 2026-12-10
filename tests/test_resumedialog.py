@@ -2,6 +2,7 @@
 ('Resume from summary' / 'Resume full session as-is'), and no relay reached it for hours.
 The swarm now knows the dialog, answers it (swarm-resume, the relay, the pane watcher), logs
 the choice, and the stuck-worker alert names an unknown menu and the key it needs."""
+import time
 from pathlib import Path
 
 import pytest
@@ -44,14 +45,15 @@ class Pane:
 
     def __init__(self, tokens='362.4k', digit_moves=False):
         self.tokens, self.digit_moves = tokens, digit_moves
-        self.cursor, self.picked, self.keys = 1, None, []
+        self.cursor, self.picked, self.keys, self.typed = 1, None, [], ''
 
     def screen(self):
         return READY if self.picked else dialog(self.tokens, self.cursor)
 
     def send(self, key):
         self.keys.append(key)
-        if self.picked:
+        if self.picked:  # the dialog is gone: a key lands in the input box
+            self.typed += key if key != 'Enter' else ''
             return
         if key == 'Enter':
             self.picked = self.cursor
@@ -102,7 +104,7 @@ def test_the_choice_is_the_full_session_unless_the_session_is_large(monkeypatch)
 def test_answer_picks_the_full_session(monkeypatch, digit_moves):
     monkeypatch.setattr(resumedialog, 'FULL_MAX_TOKENS', resumedialog.tokens(dialog()))
     p = Pane(digit_moves=digit_moves)
-    res = resumedialog.answer(p.screen, p.send, lambda s: None)
+    res = resumedialog.answer(p.screen, p.send, lambda s: None, pane='%1')
     assert res['answered'] and res['choice'] == resumedialog.FULL and p.picked == 2
     assert p.keys == (['2', 'Enter'] if digit_moves else ['2'])
 
@@ -110,13 +112,13 @@ def test_answer_picks_the_full_session(monkeypatch, digit_moves):
 def test_answer_picks_the_summary_for_a_large_session_with_enter_on_the_cursor(monkeypatch):
     monkeypatch.setattr(resumedialog, 'FULL_MAX_TOKENS', resumedialog.tokens(dialog()) - 1)
     p = Pane()
-    res = resumedialog.answer(p.screen, p.send, lambda s: None)
+    res = resumedialog.answer(p.screen, p.send, lambda s: None, pane='%1')
     assert res['answered'] and res['choice'] == resumedialog.SUMMARY and p.keys == ['Enter'] and p.picked == 1
 
 
 def test_answer_rereads_the_screen_and_sends_nothing_off_the_dialog():
     keys = []
-    assert resumedialog.answer(lambda: READY, keys.append, lambda s: None) is None and keys == []
+    assert resumedialog.answer(lambda: READY, keys.append, lambda s: None, pane='%1') is None and keys == []
 
 
 def test_answer_sends_no_enter_when_the_dialog_changed_after_the_digit(monkeypatch):
@@ -125,7 +127,7 @@ def test_answer_sends_no_enter_when_the_dialog_changed_after_the_digit(monkeypat
     monkeypatch.setattr(resumedialog, 'FULL_MAX_TOKENS', resumedialog.tokens(dialog()))
     screens = iter([dialog(), dialog(cursor=1), dialog(cursor=1)])
     keys = []
-    res = resumedialog.answer(lambda: next(screens), keys.append, lambda s: None)
+    res = resumedialog.answer(lambda: next(screens), keys.append, lambda s: None, pane='%1')
     assert keys == ['2'] and res['answered'] is False
 
 
@@ -137,6 +139,70 @@ def test_the_answer_is_logged(monkeypatch):
     assert res['answered']
     (row,) = eventdb.store().rows("stage='event' AND event='resume-dialog'")
     assert 'answered' in str(row) and resumedialog.FULL in str(row) and '%445' in str(row)
+
+
+# -- one answer at a time per pane (Codex on PR #485) --------------------------------------------
+
+def test_two_callers_on_one_pane_send_one_answer(monkeypatch):
+    """swarm-resume, the relay and the pane watcher can find the same dialog at once. Without the
+    pane lock both read the dialog, both send '2', and the second '2' is typed into the resumed
+    Claude's input box. With it, the second caller reads the screen after the first answer: no key."""
+    import threading
+    monkeypatch.setattr(resumedialog, 'FULL_MAX_TOKENS', resumedialog.tokens(dialog()))
+    p = Pane()
+
+    def slow_read():
+        s = p.screen()
+        time.sleep(0.2)  # both callers would read the dialog in this window without the lock
+        return s
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(resumedialog.answer(slow_read, p.send, lambda s: None,
+                                                                         pane='%445'))) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert p.keys == ['2'] and p.typed == ''
+    assert sorted(r is None for r in out) == [False, True]
+
+
+def test_a_held_pane_lock_sends_no_key(monkeypatch):
+    p = Pane()
+    with resumedialog.pane_lock('%445') as got:
+        assert got
+        res = resumedialog.answer(p.screen, p.send, lambda s: None, pane='%445', lock_wait=0)
+    assert p.keys == [] and res['answered'] is False and 'another answer held' in resumedialog.note(res)
+    res = resumedialog.answer(p.screen, p.send, lambda s: None, pane='%999', lock_wait=0)
+    assert res['answered']  # the lock is per pane
+
+
+@pytest.mark.parametrize('entry', ['relay', 'wait_ready'])
+def test_every_entry_point_takes_the_pane_lock(monkeypatch, entry):
+    """The relay (answer_pane) and wait_ready (swarm-resume, wake) wait for the lock; the pane
+    watcher goes through answer_pane too. A held lock: no key from either."""
+    monkeypatch.setattr(resumedialog, 'LOCK_WAIT', 0)
+    p = Pane()
+    with resumedialog.pane_lock('%445'):
+        if entry == 'relay':
+            res = resumedialog.answer_pane('%445', 'relay', capture=p.screen, sendkey=p.send, sleep=lambda s: None)
+            assert res['answered'] is False
+        else:
+            h = Host(p)
+            monkeypatch.setattr(swarm_parking, 'READY_WAIT', 10)
+            ok, _ = swarm_parking.wait_ready(h, '%445', 'u1')
+            assert not ok
+    assert p.keys == []
+
+
+def test_the_relay_waits_for_the_prompt_when_another_caller_answered(relay_pane, monkeypatch):
+    """The relay saw the dialog, but swarm-resume answered it first (answer_pane returns None):
+    the relay still waits for the prompt and then sends, once."""
+    def other(pane, source, **kw):
+        relay_pane.send('2')
+        return None
+    monkeypatch.setattr(resumedialog, 'answer_pane', other)
+    agents.tell_agent('%445', 'Codex found 1 issue')
+    assert relay_pane.sent == ['Codex found 1 issue'] and relay_pane.keys == ['2']
 
 
 # -- the relay: answer the dialog, then the relay goes through ----------------------------------

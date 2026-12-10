@@ -1048,7 +1048,9 @@ def tell_agent(target, text, new_conversation=False, require_empty_prompt=True,
     blocked = pane_blocked(pane, agent)        # even with require_empty_prompt=false
     answered = None
     if blocked and blocked['kind'] == 'resume_dialog':  # tangentswarm #476: answer it, then relay
-        answered = resume_dialog(pane)
+        # None: another caller (swarm-resume, the pane watcher) answered it first; the relay
+        # still waits for the prompt that follows (Codex on PR #485)
+        answered = resume_dialog(pane) or "another caller answered Claude's resume dialog"
         blocked = pane_blocked(pane, agent)
     if blocked:
         raise AgentBlocked(target, blocked)
