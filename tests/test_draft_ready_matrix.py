@@ -292,3 +292,135 @@ def test_a_failed_ready_after_the_conversion_is_reported_and_kept_a_draft():
     got = draftq.retry_due(lambda r, n: reads.pop(0), lambda r, n: True, now=lambda: 101.0, out=said.append,
                            ready=fail)
     assert got == [(f'{TS}#480', 'draft')] and any('gh pr ready failed' in x for x in said)
+
+
+# -- Codex on PR #489 (61cdb4bf): only a result for the marked head ends the wait --------------
+
+def _marked_pr(*comments, reviews=()):
+    return {'number': 7, 'isDraft': False, 'headRefOid': HEAD, 'state': 'OPEN',
+            'comments': {'nodes': [RECEIPT, *comments]}, 'reviews': {'nodes': list(reviews)},
+            'reviewThreads': {'nodes': []}}
+
+
+LATE = '2027-01-15T09:00:00Z'  # after the mark at 1_800_000_000
+CODEX_LOGIN = {'login': 'chatgpt-codex-connector'}
+
+# (name, comments after the mark, reviews after the mark, wait ends)
+RESULT_MATRIX = [
+    ('error-reply', [{'author': CODEX_LOGIN, 'createdAt': LATE, 'body': 'Something went wrong. Try again.'}], [], False),
+    ('older-head-review', [], [{'author': CODEX_LOGIN, 'submittedAt': LATE, 'commit': {'oid': OLD},
+                                'comments': {'totalCount': 0, 'nodes': []}}], False),
+    ('older-head-receipt', [dict(RECEIPT, createdAt=LATE, body=RECEIPT['body'].replace(HEAD[:10], OLD[:10]))], [],
+     False),
+    ('running-summary', [dict(summary(status='running', anyf=None, unres=None), createdAt=LATE)], [], False),
+    ('head-receipt', [dict(RECEIPT, createdAt=LATE)], [], True),
+    ('head-review', [], [{'author': CODEX_LOGIN, 'submittedAt': LATE, 'commit': {'oid': HEAD},
+                          'comments': {'totalCount': 0, 'nodes': []}}], True),
+    ('head-completed-summary', [dict(summary(), createdAt=LATE)], [], True),
+]
+
+
+@pytest.mark.parametrize('name,comments,reviews,ends', RESULT_MATRIX, ids=[r[0] for r in RESULT_MATRIX])
+def test_only_a_result_for_the_marked_head_ends_the_wait(name, comments, reviews, ends):
+    draftclean.mark(TS, 7, HEAD, now=lambda: 1_800_000_000.0)
+    pr = _marked_pr(*comments, reviews=reviews)
+    assert (draftclean.problem(pr, TS) is None) is ends
+    fail = A.minbot_check(pr, HEAD, TS, runs=lambda h, r: [], prs=[], wf_runs=lambda h, r: [])
+    assert (fail is None) is ends
+
+
+# -- Codex on PR #489: a failed post-ready ask is retried until Codex answers -------------------
+
+def test_every_ask_of_a_marked_head_asks_again_although_codex_answered_it():
+    from tangentswarm import codexrounds as CR
+    s = eventdb.store()
+    full_ = dict(_marked_pr(), comments={'nodes': [dict(RECEIPT, createdAt='2020-01-01T00:00:00Z')]})
+    posted = []
+    assert CR.ask(7, HEAD, 't', full_, repo=TS, sh=posted.append, store=s, dry=True)['kind'] == 'skip'
+    draftclean.mark(TS, 7, HEAD)
+    res = CR.ask(7, HEAD, 't', full_, repo=TS, sh=posted.append, store=s, dry=True)
+    assert res['kind'] == 'retry'
+    assert CR.ask(7, HEAD, 't', full_, repo=METH, sh=posted.append, store=s, dry=True)['kind'] == 'skip'  # class 4
+
+
+def test_the_daemon_pass_asks_until_a_result_and_drops_a_settled_mark():
+    draftclean.mark(TS, 7, HEAD, now=lambda: 1_800_000_000.0)
+    draftclean.mark(METH, 7, HEAD, now=lambda: 1_800_000_000.0)
+    draftclean.mark(TS, 8, HEAD, now=lambda: 1_800_000_000.0)
+    draftclean.mark(TS, 9, HEAD, now=lambda: 1_800_000_000.0)
+    reads = {(TS, 7): _marked_pr(),                                         # still waits: ask
+             (METH, 7): _marked_pr(dict(RECEIPT, createdAt=LATE)),          # answered: drop
+             (TS, 8): dict(_marked_pr(), headRefOid=OLD),                   # a new head: drop
+             (TS, 9): dict(_marked_pr(), state='CLOSED')}                   # closed: drop
+    asked = []
+    got = draftclean.retry_asks(lambda r, n: reads[(r, n)],
+                                lambda r, n, h, f: asked.append((r, n, h)) or {'posted': True, 'kind': 'retry'},
+                                out=lambda l: None)
+    assert dict(got) == {f'{METH}#7': 'dropped', f'{TS}#7': 'retry', f'{TS}#8': 'dropped', f'{TS}#9': 'dropped'}
+    assert asked == [(TS, 7, HEAD)] and sorted(draftclean.load()) == [f'{TS}#7']
+
+
+@pytest.mark.parametrize('fail', ['read', 'ask'])
+def test_a_failed_read_or_ask_keeps_the_mark_for_the_next_pass(fail):
+    draftclean.mark(TS, 7, HEAD, now=lambda: 1_800_000_000.0)
+
+    def boom(*a):
+        raise RuntimeError('rate limit')
+    read = boom if fail == 'read' else (lambda r, n: _marked_pr())
+    got = draftclean.retry_asks(read, boom, out=lambda l: None)
+    assert got == [(f'{TS}#7', 'kept')] and draftclean.get(TS, 7)
+
+
+def test_the_daemon_runs_the_ask_retry_at_most_every_every_seconds():
+    from tangentswarm import promoted
+    p = promoted.Promoter.__new__(promoted.Promoter)
+    draftclean.mark(TS, 7, HEAD, now=lambda: 1_800_000_000.0)
+    asked = []
+    kw = dict(read=lambda r, n: _marked_pr(), ask=lambda r, n, h, f: asked.append(n) or {'kind': 'skip'})
+    assert p.retry_ready_asks(now=1000.0, **kw) == [(f'{TS}#7', 'skip')]
+    assert p.retry_ready_asks(now=1000.0 + draftclean.EVERY - 1, **kw) is None
+    assert asked == [7]
+
+
+# -- Codex on PR #489: a failed ready restore after a draft conversion is kept -----------------
+
+def test_a_failed_ready_restore_is_kept_and_retried_until_it_works():
+    draftq.hold(TS, 480, 100.0, now=lambda: 90.0)
+    reads = [dict(state='OPEN', draft=False, col=board.IN_PROGRESS, head='h', item='I'),
+             dict(state='OPEN', draft=True, col=board.AUTO_REVIEW, head='h', item='I')]
+
+    def fail(r, n):
+        raise RuntimeError('boom')
+    draftq.retry_due(lambda r, n: reads.pop(0), lambda r, n: True, now=lambda: 101.0, out=lambda l: None, ready=fail)
+    e = draftq.load()[f'{TS}#480']
+    assert e['action'] == 'ready'
+    moved = dict(state='OPEN', draft=True, col=board.AUTO_REVIEW, head='h', item='I')
+    got = draftq.retry_due(lambda r, n: moved, lambda r, n: pytest.fail('no second draft'),
+                           now=lambda: e['due'] + 1, out=lambda l: None, ready=fail)
+    assert got == [(f'{TS}#480', 'kept')] and draftq.load()[f'{TS}#480']['action'] == 'ready'
+    made = []
+    got = draftq.retry_due(lambda r, n: moved, lambda r, n: pytest.fail('no second draft'),
+                           now=lambda: draftq.load()[f'{TS}#480']['due'] + 1, out=lambda l: None,
+                           ready=lambda r, n: made.append(n))
+    assert got == [(f'{TS}#480', 'readied')] and made == [480] and draftq.load() == {}
+
+
+@pytest.mark.parametrize('card', [
+    dict(state='OPEN', draft=True, col=board.IN_PROGRESS, head='h', item='I'),   # back in a draft column
+    dict(state='OPEN', draft=False, col=board.AUTO_REVIEW, head='h', item='I'),  # ready already
+    dict(state='CLOSED', draft=True, col=board.AUTO_REVIEW, head='h', item='I'),  # closed
+])
+def test_a_ready_restore_that_is_not_needed_any_more_is_dropped(card):
+    draftq.hold(TS, 480, 100.0, now=lambda: 90.0, action='ready')
+    got = draftq.retry_due(lambda r, n: card, lambda r, n: pytest.fail('no draft'), now=lambda: 101.0,
+                           out=lambda l: None, ready=lambda r, n: pytest.fail('no ready'))
+    assert got == [(f'{TS}#480', 'dropped')] and draftq.load() == {}
+
+
+def test_a_failed_read_keeps_a_ready_restore_a_ready_restore():
+    draftq.hold(TS, 480, 100.0, now=lambda: 90.0, action='ready')
+
+    def boom(r, n):
+        raise RuntimeError('net')
+    draftq.retry_due(boom, lambda r, n: pytest.fail('no draft'), now=lambda: 101.0, out=lambda l: None)
+    assert draftq.load()[f'{TS}#480']['action'] == 'ready'
