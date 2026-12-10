@@ -33,6 +33,29 @@ def _say(adv, line):
     adv.out(line)
 
 
+def failed_ask(adv, n, repo, card, d, ask=None):
+    """tangentswarm #490: the periodic check of a PR that stays in Auto Review. When Codex's
+    summary of the card's head says the review failed, ask Codex again through the one guarded
+    poster (codexrounds.ask, retry_only: its failure retry limit and backoff, then Needs Input).
+    A PR whose head moved since the board read gets no ask. Never raises."""
+    from . import codexrounds
+    head = d.get('headRefOid') or ''
+    if not head or head != card.get('head') or codexrounds.failed_after(d, None) is None:
+        return None
+    try:
+        res = (ask or codexrounds.ask)(n, head, 'swarm-advance', d, repo=repo, dry=adv.dry, retry_only=True,
+                                       still=board.still_in(adv.g, card.get('item'), (board.AUTO_REVIEW,)))
+    except Exception as e:
+        _say(adv, f"{repo}#{n}: the Codex ask after a failed review did not go out: {type(e).__name__}: "
+                  f"{str(e)[:200]}")
+        return None
+    if res.get('posted'):
+        _say(adv, f'{repo}#{n}: Codex said the review of {head[:8]} failed: posted "@codex review" ({res["why"]})')
+    else:
+        _say(adv, f"{repo}#{n}: no Codex ask for {head[:8]}: {res.get('why')}")
+    return res
+
+
 def gate_problem(d, head, repo):
     """Why PR d (advance.codex_details) does not pass the MinBot gate at this head, or None.
     The ONE gate of a board without staging: the MinBot check runs it before the card leaves
@@ -85,6 +108,7 @@ def minbot_repo(adv, n, repo, card=None):
     if why:
         if not back_to_rework(adv, n, repo, b, card, d):  # tangentswarm #408
             _say(adv, f"{repo}#{n} stays in Auto Review: {why}")
+            failed_ask(adv, n, repo, card, d)
         return False
     from . import readymerge
     why = readymerge.closing_problem(d)

@@ -380,6 +380,14 @@ CODE_REVIEW_STATUS_RE = re.compile(r'"code_review"\s*:\s*\{[^{}]*?"status"\s*:\s
 STATUS_RE = re.compile(r'"status"\s*:\s*"running"', re.I)
 
 
+def codex_failed(body):
+    """True for a Codex review-state summary whose code_review status is "failed" ("We couldn't
+    complete this review", tangentswarm #490). do_codex reads the PR again and checks the head."""
+    from . import codexsummary
+    st = codexsummary.state(body)
+    return bool(st) and st.get('status') == codexsummary.FAILED
+
+
 def codex_running(body):
     """True for Codex's in-progress status comment (not a result). The state JSON has no
     spaces ("status":"running"), so a check for the spaced form never matched. The
@@ -447,6 +455,9 @@ def _classify(event, p):
     if event == 'issue_comment':
         c, issue = p.get('comment') or {}, p.get('issue') or {}
         n, body, is_pr = issue.get('number'), c.get('body') or '', 'pull_request' in issue
+        if action == 'edited' and is_pr and 'codex' in login(c.get('user')) and codex_failed(body):
+            # tangentswarm #490: Codex tells a failed review by editing its summary comment
+            return [Action('codex', n, 'Codex summary edited: the review failed')]
         if action != 'created':
             return [Action('skip', why=f'issue_comment {action}')]
         if is_codex(c.get('user'), body):

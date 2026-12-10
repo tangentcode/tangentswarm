@@ -1570,6 +1570,17 @@ or is reviewing, and a head with a pending ask younger than `SWARM_CODEX_ASK_WAI
 It asks again only after a Codex "Something went wrong" reply or that timeout. A re-ask is
 a `codex-retry` row in the events DB, not a new round.
 
+A review that Codex could not complete ("We couldn't complete this review") is an edit of its
+review-state summary comment to `"status":"failed"` (tangentswarm #490). When the summary of
+the head says so after the last ask, `ask()` asks again. It does this at most
+`SWARM_CODEX_FAIL_RETRIES` (3) times per head. Before retry k (from 0) it waits
+`SWARM_CODEX_FAIL_BACKOFF` * 2**k s (120 s) from the failure. When the retries are used up,
+it does not ask again and sends the PR to Needs Input once per head (the board's owner bot,
+or the worker's Needs Input). Two paths see a failure: the webhook takes the edited Codex
+comment as a Codex event, and the Auto Review check of a board without staging
+(`boardflow.minbot_repo`) asks again for a PR that stays there. The time of a failure is the
+comment's `updatedAt` (the edit), never its `createdAt`.
+
 A rebase or a merge of main gives a new head but often the same change (tangentswarm #162,
 `tangentswarm.codexcarry`). Before a first ask for a head, `ask()` takes the last head that
 was asked or carried. When Codex is clean on that head, no Codex thread is open, and the
