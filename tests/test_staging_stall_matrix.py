@@ -235,3 +235,44 @@ def test_the_place_record_of_another_pr_is_not_this_prs_record(staged):
     rig.look(T0)
     rig.look(T0 + WD.PROMOTE_GRACE)
     assert len(rig.incidents) == 1 and rig.incidents[0][0] == 'promote-stall:5'
+
+
+def test_failed_test_reads_with_new_notes_do_not_restart_the_stall_clock(staged):
+    """Codex on PR #482 (class 3): a read error holds the place with no result. Each error
+    has its own note, but a failed read is no progress: the clock keeps the last real change,
+    and the incident fires at the step's limit."""
+    staged['staging'] = [5]
+    g, f, out = G(), F(), []
+    place(g, f, out, now=T0).run({board.STAGING: [card(5)]})  # starts the tests
+    start = S.held(5)['changed']
+    errs = iter(['HTTP 502', 'HTTP 503'] * 50)
+
+    def broken(*a, **k):
+        raise OSError(next(errs))
+    g['place_runs'] = broken
+    rig = Rig()
+    rig.look(T0)
+    t = T0
+    while t < start + limit():
+        t += 5 * MIN
+        place(g, f, out, now=t).run({board.STAGING: [card(5)]})
+        assert S.held(5)['changed'] == start and 'tests not read' in S.held(5)['note']
+        rig.look(t)
+    assert len(rig.incidents) == 1 and rig.incidents[0][0] == f'promote-stall:5@{start}'
+    assert 'tests not read: OSError: HTTP' in rig.incidents[0][2]
+
+
+def test_a_good_pass_after_failed_reads_is_progress_again():
+    g, f, out = G(), F(), []
+    place(g, f, out, now=T0).run({board.STAGING: [card(5)]})
+
+    def broken(*a, **k):
+        raise OSError('HTTP 502')
+    ok_runs = g['place_runs']
+    g['place_runs'] = broken
+    place(g, f, out, now=T0 + MIN).run({board.STAGING: [card(5)]})
+    assert S.held(5)['changed'] == T0
+    g['place_runs'] = ok_runs
+    g.runs[H] = {'rs.yml': running(), 'mna.yml': running()}
+    place(g, f, out, now=T0 + 2 * MIN).run({board.STAGING: [card(5)]})
+    assert S.held(5)['changed'] == T0 + 2 * MIN and 'tests still running' in S.held(5)['note']

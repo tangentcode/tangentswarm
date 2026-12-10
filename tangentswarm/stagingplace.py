@@ -571,8 +571,12 @@ class Place:
         has no recent 'checked' time had no promote pass (the lock was busy, a rate limit hit,
         a queued run was lost): the watchdog wakes the owner bot (watchdog.promote_stall)."""
         note = self.last_line[:200] if self.last_line else rec.get('note')
-        if not rec.get('changed') or rec.get('step') != rec.get('changed_step') or note != rec.get('note'):
-            rec['changed'], rec['changed_step'] = int(self.now()), rec.get('step')  # tangentswarm #477
+        # tangentswarm #477: the stall clock of the watchdog. A pass with no result (a failed
+        # read) is no progress, even when its note differs (Codex on PR #482): it starts the
+        # clock only when there is none.
+        moved = rec.get('step') != rec.get('changed_step') or note != rec.get('note')
+        if not rec.get('changed') or (moved and not self.no_result):
+            rec['changed'], rec['changed_step'] = int(self.now()), rec.get('step')
         if not self.no_result:
             rec['checked'] = int(self.now())
         if note:
