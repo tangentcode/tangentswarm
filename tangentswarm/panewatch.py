@@ -30,8 +30,12 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             so the pane watcher runs the handoff itself, right then (tangentswarm #120: mark
             ready, Auto Review, ask Codex, even for a head handed off before), and an
             incident ticket; a handoff that cannot finish in HANDOFF_WAIT goes to swarmbot
-            dirty or unpushed: one nudge to commit and push or call needs_input, and the
-            case goes once to swarmbot (the board's bot) with an incident ticket
+            dirty or unpushed: while the worker's own processes (a test run that waits for
+            a test slot) still run in its worktree, it waits for them, up to BUSY_WAIT s of an
+            unchanged screen; then one nudge to commit and push or call needs_input. Only a
+            worker still idle in the same state NUDGE_WAIT s after the nudge goes once to
+            swarmbot (the board's bot) with an incident ticket (tangentswarm #479: a nudge that
+            works wakes no one)
   dialog    press Enter (trust the worktree)
   menu, frozen   swarmbot diagnoses (a wake with the capture), and an incident ticket
 
@@ -62,6 +66,8 @@ PANE_FMT = '\t'.join(['#{pane_id}', '#{window_index}', '#{window_name}', '#{pane
                       '#{pane_current_path}', '#{pane_dead}', '#{pane_pid}'])
 TRUST_RE = re.compile(r'Do you trust the files in this folder|trust this folder', re.I)
 HANDOFF_WAIT = int(os.environ.get('SWARM_HANDOFF_WAIT', '900'))  # s a missed handoff is retried before swarmbot gets it
+NUDGE_WAIT = int(os.environ.get('SWARM_NUDGE_WAIT', '600'))  # s after a nudge before an idle dirty worker goes to swarmbot
+BUSY_WAIT = int(os.environ.get('SWARM_BUSY_WAIT', '1800'))  # s an idle dirty worker with its own processes running is left alone
 REPORT_QUIET = int(os.environ.get('SWARM_REPORT_QUIET', '600'))  # s an agent's own report holds the watcher off
 INCIDENT_RETRY = int(os.environ.get('SWARM_PANE_INCIDENT_RETRY', '300'))  # s before a failed combined incident is tried again
 INCIDENT_BODY_MAX = 60000  # GitHub takes at most 65536 characters in an issue body
@@ -245,7 +251,7 @@ class PaneWatch:
 
     def __init__(self, dry=False, sh=_sh, panes=None, cap=None, facts=worktree, is_claude=None, tell=None,
                  handoff=None, route=None, reported=None, wake=None, incident=None, st=None, shell_root=root_is_shell,
-                 report=None, transcript=None, spawn=None, park=None, held=None):
+                 report=None, transcript=None, spawn=None, park=None, held=None, procs=None):
         from . import alerts
         self.dry, self.sh = dry, sh
         self.panes_fn = panes or (lambda: list_panes(self.sh))
@@ -258,6 +264,8 @@ class PaneWatch:
         self.held = held or self._held
         self.said_held = {}  # pane id -> the hold reason last logged for it
         self.transcript = transcript or transcript_of
+        self.procs = procs or self._procs
+        self.nudged = {}  # nudge once-key -> the time the nudge was sent (or first seen sent, after a restart)
         self.tries = {}  # once-key -> the time of the first try of a handoff that did not finish
         self.jobs = {}  # once-key -> the box of a handoff running in its own thread ({'res': ...} when done)
         self.spawn = spawn or run_in_thread
@@ -279,6 +287,12 @@ class PaneWatch:
     def _tell(self, pane, text):
         from . import agents
         agents.tell_agent(pane, text)
+
+    @staticmethod
+    def _procs(top):
+        """[(pid, command line)] of the worker's own processes still running in its worktree."""
+        from . import workerprocs
+        return workerprocs.leftovers(top)
 
     @staticmethod
     def _handoff(wt, transcript):
@@ -476,17 +490,39 @@ class PaneWatch:
         if action == 'park':
             return self.park_held(p, n, tag, where, detail)
         if action == 'nudge':
-            key = f"watch-nudge:{p['id']}:{p['wt'].get('head')}:{detail}"
-            told = f"watch-stuck:{p['id']}:{p['wt'].get('head')}:{detail}"
-            if self.seen(key) and self.seen(told):
-                return None
-            if not self.seen(key):
-                self.tell(p['id'], NUDGE.format(n=n or '?', bits=detail))
-                self.mark(key)
-            self.stuck(p, n, where, f"idle with {detail} in its worktree", 'nudged the worker to commit and push')
-            self.mark(told)  # Codex on PR #129: only after the escalation went through
-            return f"{tag}{where}: idle with {detail}: nudged; swarmbot told"
+            return self.nudge(p, n, tag, where, detail, now)
         return None
+
+    def nudge(self, p, n, tag, where, detail, now):
+        """A worker idle with uncommitted or unpushed work (tangentswarm #479). In methodology
+        #333, #334, #344 and #345 each worker had ended its turn while its own test run still
+        waited for a test slot: it pushes only on green tests, and Claude Code resumes it when
+        the run ends. So: while its own processes run in the worktree, the watcher waits, up to
+        BUSY_WAIT s of an unchanged screen. Then one nudge. swarmbot is woken (with an incident)
+        only when the worker is still idle in the same state NUDGE_WAIT s after the nudge, and
+        no process of its own runs then; a nudge that works wakes no one."""
+        head = p['wt'].get('head')
+        key = f"watch-nudge:{p['id']}:{head}:{detail}"
+        told = f"watch-stuck:{p['id']}:{head}:{detail}"
+        if self.seen(key) and self.seen(told):
+            return None
+        left = self.procs(p['wt'].get('top') or p.get('path'))
+        if left and (p.get('unchanged_s') or 0) < BUSY_WAIT:
+            p['note'] = f"idle with {detail}, but {len(left)} process(es) of its own still run in its worktree: waits"
+            return None
+        if not self.seen(key):
+            self.tell(p['id'], NUDGE.format(n=n or '?', bits=detail))
+            self.mark(key)
+            self.nudged[key] = now
+            return f"{tag}{where}: idle with {detail}: nudged"
+        since = self.nudged.setdefault(key, now)  # a restarted watcher waits a full NUDGE_WAIT again
+        if now - since < NUDGE_WAIT:
+            return None
+        self.stuck(p, n, where, f"idle with {detail} in its worktree {NUDGE_WAIT // 60} min after a nudge",
+                   'nudged the worker to commit and push')
+        self.mark(told)  # Codex on PR #129: only after the escalation went through
+        self.nudged.pop(key, None)
+        return f"{tag}{where}: idle with {detail} {NUDGE_WAIT // 60} min after the nudge: swarmbot told"
 
     def run_handoff(self, p, n, tag, where, detail, now):
         head = p['wt'].get('head') or ''
