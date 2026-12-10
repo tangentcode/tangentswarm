@@ -30,6 +30,7 @@ TYPED_POLL = 0.25        # while waiting for typed text to show in the input box
 TYPED_TIMEOUT = 8.0      # give up waiting for it after this long (a loaded box can be slow to draw)
 SUBMIT_BACKOFF = (0.5, 1.0, 2.0, 4.0)   # waits before each check that the text left the box
 NEW_CONVERSATION_WAIT = 10.0   # after "/new" is submitted
+RESUME_READY_WAIT = 30.0  # s a relay waits for the prompt after it answered the resume dialog (#476)
 STARTUP_WAIT = 5.0       # how long start_agent watches a new pane for a first-run screen
 STARTUP_POLL = 0.5
 
@@ -276,6 +277,8 @@ BLOCKING_SCREENS = [
     # tangentswarm #207: /exit with a background task still running (a leftover waiter shell)
     # stops on this menu. The worker is stuck, not a user typing.
     ('exit_menu', {'claude'}, ('Background work is running', 'Exit and stop tasks')),
+    # tangentswarm #476: a resumed session can stop on this dialog; resumedialog answers it
+    ('resume_dialog', {'claude'}, ('Resume from summary', 'Resume full session as-is')),
     ('update_prompt', {'codex'}, ('Update available', 'Update now')),
     ('trust_prompt', {'grok'}, ('Do you trust the contents of this directory?', 'Yes, proceed')),
     ('login', {'grok'}, ('Approve in your browser to finish signing in',)),
@@ -293,6 +296,9 @@ BLOCKING_HINTS = {
     'update_prompt': "the agent is offering an update; answer it once by hand or update it",
     'exit_menu': "the worker is stuck on Claude's /exit menu ('Background work is running'): a "
                  "background task keeps it open; answer the menu by hand or stop that task",
+    'resume_dialog': "the worker is on Claude's resume dialog ('Resume from summary' / 'Resume full "
+                     "session as-is'): press 2 for the full session or 1 for the summary, then Enter "
+                     "if the dialog stays",
 }
 
 
@@ -1040,6 +1046,12 @@ def tell_agent(target, text, new_conversation=False, require_empty_prompt=True,
     agent = (agent or info['agent']).lower()
     pane = info['pane_id']
     blocked = pane_blocked(pane, agent)        # even with require_empty_prompt=false
+    answered = None
+    if blocked and blocked['kind'] == 'resume_dialog':  # tangentswarm #476: answer it, then relay
+        # None: another caller (swarm-resume, the pane watcher) answered it first; the relay
+        # still waits for the prompt that follows (Codex on PR #485)
+        answered = resume_dialog(pane) or "another caller answered Claude's resume dialog"
+        blocked = pane_blocked(pane, agent)
     if blocked:
         raise AgentBlocked(target, blocked)
     tui = tui_for(agent, pane)
@@ -1048,13 +1060,67 @@ def tell_agent(target, text, new_conversation=False, require_empty_prompt=True,
         if require_empty_prompt:
             raise AgentNotReady(f"no prompt detector for agent {agent!r}; "
                                 "pass require_empty_prompt=false to send anyway")
+    elif require_empty_prompt and answered and not _await_blank(tui, pane, agent, RESUME_READY_WAIT):
+        raise AgentNotReady(f"{target}: never reached an empty prompt after {answered}; nothing sent")
     elif require_empty_prompt and not tui.ensure_prompt_is_empty():
-        raise AgentNotReady(f"{target}: never reached an empty prompt (the user may be typing); nothing sent")
+        try:  # the note is extra: a failed read must not change the refusal callers see
+            menu = menu_note(strip_ansi(tmux.capture_pane(pane, escapes=True)))
+        except Exception:
+            menu = None
+        raise AgentNotReady(f"{target}: never reached an empty prompt (the user may be typing); nothing sent"
+                            + (f"; {menu}" if menu else ''))
     if new_conversation:
         tui.new_conversation()
     sent = tui.send_text(text)
     return {'target': target, 'pane_id': pane, 'agent': agent, 'sent_chars': len(text),
             'new_conversation': bool(new_conversation), **sent}
+
+
+def resume_dialog(pane, source='relay'):
+    """tangentswarm #476: answer Claude's resume dialog on pane (resumedialog). Returns the
+    note of what was chosen, or None when the pane was not on it."""
+    from . import resumedialog
+    res = resumedialog.answer_pane(pane, source)
+    return resumedialog.note(res) if res else None
+
+
+def _await_blank(tui, pane, agent, wait, poll=1.0, clock=time.monotonic):
+    """True once tui's prompt is blank, within wait s. It only reads the screen while it waits
+    (a probe space could pick an option of a dialog that comes next); the space probe runs once
+    at the end, and never on a blocking screen."""
+    end = clock() + wait
+    while clock() < end:
+        if tui.is_prompt_blank():
+            return True
+        tui._sleep(poll)
+    return not pane_blocked(pane, agent) and tui.ensure_prompt_is_empty()
+
+
+MENU_OPTION_RE = re.compile(r'^\s*(?P<sel>❯|>|›)?\s*(?P<n>\d)\.\s+(?P<label>\S.*?)\s*$')
+MENU_DEPTH = 20  # a live menu's options sit this close to the bottom of the screen
+
+
+def menu_note(screen):
+    """tangentswarm #476: what a numbered menu at the bottom of screen is and which key it needs,
+    as one line, or None when there is no such menu. For the not-ready note, so the stuck-worker
+    alert names the menu instead of 'its prompt was never empty'."""
+    lines = [l.rstrip() for l in (screen or '').split('\n') if l.strip()][-MENU_DEPTH:]
+    opts = [(i, MENU_OPTION_RE.match(l)) for i, l in enumerate(lines)]
+    opts = [(i, m) for i, m in opts if m]
+    if len(opts) < 2:
+        return None
+    first = opts[0][0]
+    title = ''
+    for l in reversed(lines[:first]):
+        t = l.strip().strip('│─╭╮╰╯ ')
+        if t:
+            title = t
+            break
+    labels = '; '.join(f"{m.group('n')}. {m.group('label')[:60]}" for _, m in opts)
+    cur = next((m.group('n') for _, m in opts if m.group('sel')), None)
+    key = (f"Enter picks {cur}, the option under the cursor; a digit picks another" if cur
+           else "type the digit of an option, then Enter if the menu stays")
+    return f"it shows a menu {title[:100]!r} ({labels}): {key}"
 
 
 def wait_for_idle(target, timeout=120.0, poll=1.0, settle=3.0, agent=None, cdir=None,

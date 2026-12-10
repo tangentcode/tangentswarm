@@ -8,7 +8,7 @@ capture of every pane is kept (REPORT) so it can be read at any moment (`swarm-w
 
 Classes: shell (no Claude), new (first capture), working (changed since the last
 capture), frozen (the busy line is on screen but nothing moved for FROZEN_S), dialog (the
-trust-folder dialog), menu (a choice or permission menu), asking (the last message asks
+trust-folder dialog), resume (Claude's resume dialog, tangentswarm #476), menu (a choice or permission menu), asking (the last message asks
 Michal something), input (unsent text in the prompt), idle (an empty prompt).
 
 Agents report their own state (report_status, tangentswarm #53), so the pane capture is
@@ -37,6 +37,8 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             swarmbot (the board's bot) with an incident ticket (tangentswarm #479: a nudge that
             works wakes no one)
   dialog    press Enter (trust the worktree)
+  resume    answer Claude's resume dialog (resumedialog: the full session, or the summary when
+            the session is large); a dialog that stays goes to swarmbot like a menu
   menu, frozen   swarmbot diagnoses (a wake with the capture), and an incident ticket
 
 Incident tickets (tangentswarm #180): the findings of one pass go into ONE combined incident
@@ -53,7 +55,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import board
+from . import board, resumedialog
 
 HOME = Path.home()
 SESSION = os.environ.get('SWARM_TICK_SESSION', 'agents')
@@ -121,6 +123,8 @@ def classify(screen, blank, claude, unchanged_s, frozen_s=FROZEN_S):
         return 'working'
     if tick.BUSY_RE.search(tail):
         return 'frozen' if unchanged_s >= frozen_s else 'working'
+    if resumedialog.on_dialog(tail):  # tangentswarm #476: before 'menu', which it also looks like
+        return 'resume'
     if TRUST_RE.search(tail):
         return 'dialog'
     if tick.MENU_RE.search(tail):
@@ -154,6 +158,8 @@ def decide(p, pr):
         return [('submit', '')]
     if cls == 'dialog':
         return [('trust', '')]
+    if cls == 'resume':
+        return [('resume', '')]
     if cls in ('menu', 'frozen'):
         return [(cls, '')]
     if pr and pr.get('col') == board.NEEDS_INPUT:  # the question is on the ticket already
@@ -251,7 +257,7 @@ class PaneWatch:
 
     def __init__(self, dry=False, sh=_sh, panes=None, cap=None, facts=worktree, is_claude=None, tell=None,
                  handoff=None, route=None, reported=None, wake=None, incident=None, st=None, shell_root=root_is_shell,
-                 report=None, transcript=None, spawn=None, park=None, held=None, procs=None):
+                 report=None, transcript=None, spawn=None, park=None, held=None, procs=None, resume=None):
         from . import alerts
         self.dry, self.sh = dry, sh
         self.panes_fn = panes or (lambda: list_panes(self.sh))
@@ -263,6 +269,7 @@ class PaneWatch:
         self.park = park or self._park
         self.held = held or self._held
         self.said_held = {}  # pane id -> the hold reason last logged for it
+        self.resume = resume or self._resume
         self.transcript = transcript or transcript_of
         self.procs = procs or self._procs
         self.nudged = {}  # nudge once-key -> the time the nudge was sent (or first seen sent, after a restart)
@@ -467,6 +474,13 @@ class PaneWatch:
             self.keys(['tmux', 'send-keys', '-t', p['id'], 'Enter'])
             self.mark(key)
             return f"{tag}{where}: accepted the trust dialog for its worktree"
+        if action == 'resume':  # tangentswarm #476: answer it now; a failure goes to swarmbot
+            res = self.resume(p['id'], n)
+            if res is None:
+                return None  # it left the dialog since the capture
+            if res['answered']:
+                return f"{tag}{where}: {resumedialog.note(res)}"
+            return self.diagnose('resume', p, n, resumedialog.note(res))
         if action in ('menu', 'frozen'):
             what = ('a menu blocks the Claude: ' + self._menu(p['screen'])) if action == 'menu' else \
                 f"the busy screen has not changed for {int((p.get('unchanged_s') or 0) // 60)} min"
@@ -600,6 +614,11 @@ class PaneWatch:
             return {'ok': ok, 'note': note}
         self.jobs[key] = self.spawn(go)
         return f"{tag}{where}: idle ({detail}): handled, parking the worker{again}"
+
+    @staticmethod
+    def _resume(pane, n):
+        """Answer Claude's resume dialog on pane (resumedialog.answer_pane, logged)."""
+        return resumedialog.answer_pane(pane, 'pane-watch', pr=n)
 
     @staticmethod
     def _park(pane, n, why):

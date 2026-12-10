@@ -19,6 +19,7 @@ through the stall channel (stall.send: the "tell me right away" channel of tange
 """
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -62,8 +63,25 @@ def why_stuck(said, age):
         return ("its Claude is stuck on the /exit menu 'Background work is running' "
                 "(a background task keeps it open)")
     if age >= STUCK_AFTER:
-        return f"its Claude did not take a relay for {int(age) // 60} minutes (its prompt was never empty)"
+        return f"its Claude did not take a relay for {int(age) // 60} minutes ({screen_of(said)})"
     return None
+
+
+BLOCKED_RE = re.compile(r"agent is on the (?P<kind>\w+) screen; nothing sent \((?P<hint>.*)\)")
+
+
+def screen_of(said):
+    """tangentswarm #476: what holds the prompt, from the not-ready note: the blocking screen and
+    its hint (agents.AgentBlocked), the menu and the key it needs (agents.menu_note), or the
+    old 'its prompt was never empty' when the note names neither."""
+    s = said or ''
+    m = BLOCKED_RE.search(s)
+    if m:
+        return f"it is on the {m.group('kind')} screen: {m.group('hint')}"
+    i = s.find('; it shows a menu ')
+    if i >= 0:
+        return s[i + 2:].splitlines()[0][:400]
+    return 'its prompt was never empty'
 
 
 def alert_text(n, why, said):

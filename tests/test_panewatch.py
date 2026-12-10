@@ -778,3 +778,36 @@ def test_every_finding_of_an_incident_fits_in_its_body_and_the_rest_wait(worker)
         keys += [k for k in (f'k{i}' for i in range(n)) if f'Finding key `{k}`.' in what]
     assert sorted(keys) == sorted(f'k{i}' for i in range(n))
     assert all(m.w.filed(f'k{i}') for i in range(n))
+
+
+def test_a_worker_on_the_resume_dialog_is_answered_in_one_pass(worker, monkeypatch):
+    """tangentswarm #476 (methodology #349, #352): Claude's resume dialog is its own class, not
+    a generic menu for swarmbot: the next pass answers it (resumedialog) and says what it chose."""
+    from tangentswarm import resumedialog
+    import test_resumedialog as T
+    monkeypatch.setattr(resumedialog, 'KEY_WAIT', 0)
+    p = T.Pane()
+    r = Rig(worker, (T.dialog(), False), pr=dict(AR, col=board.IN_PROGRESS))
+    answered = []
+
+    def resume(pane, n):
+        answered.append((pane, n))
+        return resumedialog.answer(p.screen, p.send, lambda s: None, pane='%1')
+    r.w.resume = resume
+    assert r.run(0) == []  # the first capture
+    out = r.run(60)
+    assert answered == [('%1', 7)] and p.picked in (1, 2) and r.wakes == []
+    assert len(out) == 1 and "answered Claude's resume dialog" in out[0]
+    assert PW.decide(dict(pane(worker, 'resume')), AR) == [('resume', '')]
+
+
+def test_a_resume_dialog_that_stays_goes_to_swarmbot(worker, monkeypatch):
+    from tangentswarm import resumedialog
+    import test_resumedialog as T
+    monkeypatch.setattr(resumedialog, 'KEY_WAIT', 0)
+    r = Rig(worker, (T.dialog(), False), pr=AR)
+    r.w.resume = lambda pane, n: resumedialog.answer(T.dialog, lambda k: None, lambda s: None, pane='%1')
+    r.run(0)
+    out = r.run(60)
+    assert len(r.wakes) == 1 and "tried to answer Claude's resume dialog" in r.wakes[0][0]
+    assert out and 'woke swarmbot' in out[0]

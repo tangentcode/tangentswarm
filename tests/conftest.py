@@ -229,6 +229,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(_wh, 'REAL_SIGNAL_PROMOTED', _wh.signal_promoted, raising=False)
     monkeypatch.setattr(_wh, 'signal_promoted', lambda: promoted_woken.append(1) or 'woken (test)')
     _wh.PROMOTED_WOKEN = promoted_woken
+    from tangentswarm import resumedialog  # tangentswarm #476: never the real resume-dialog locks
+    monkeypatch.setattr(resumedialog, 'LOCKS', tmp_path / 'resume-dialog-locks')
     from tangentswarm import eventdb
     monkeypatch.setattr(eventdb, 'PATH', str(tmp_path / 'webhook-events.sqlite'))
     monkeypatch.setattr(eventdb, '_store', None)
