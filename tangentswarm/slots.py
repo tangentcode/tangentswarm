@@ -663,7 +663,7 @@ def rework_open(rw, pr, head):
     return None
 
 
-def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=None):
+def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=None, table=None):
     """(a) Park the Claude of each PR in Ready, Staging or Human Review: record its session
     id, then /exit it (swarm_parking.park_one parks only an idle Claude at an empty prompt).
     MethBot 2026-11-15 4:13 AM ET: #531 and #532 sat in Staging with idle Claudes that held
@@ -688,6 +688,14 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
         keep = rework_open(rw, prs.get(n) or {}, head)
         if keep:
             out(f"park: #{n} is in rework and {keep}: it keeps running")
+            continue
+        from . import parking as parking_rule  # tangentswarm #475: the one park rule of every path
+        if table is None:  # read once, only when a Claude may be parked (Codex on PR #481)
+            from . import livestate
+            table = livestate.procs()
+        keep = parking_rule.hold_reason(REPO, n, cwd=c.get('cwd'), table=table, root=c.get('pid'))
+        if keep:
+            out(f"park: #{n}: {keep}: it keeps running")
             continue
         if not c.get('pane'):
             out(f"park: #{n} Claude pid {c['pid']} is not in the {TMUX_SESSION} tmux session: not parked")

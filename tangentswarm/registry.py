@@ -505,11 +505,20 @@ def classify_process(comm, args):
 def agent_from_processes(procs):
     """procs is [(pid, stat, comm, args)] for a pane's tty. Only processes in the terminal's
     foreground process group ('+' in stat) count, so a suspended agent under a shell
-    prompt does not let anyone type into that shell."""
+    prompt does not let anyone type into that shell. The pid is an int (tangentswarm #475: ps
+    gives it as a string, and livestate.procs() keys the process table by int, so a string pid
+    was never in the table: the /exit-menu answer never fired, and busy() saw no children)."""
     for pid, stat, comm, args in procs:
         if '+' not in stat:
             continue
         a = classify_process(comm, args)
         if a:
-            return a, pid
+            return a, as_pid(pid)
     return None, None
+
+
+def as_pid(pid):
+    """pid as an int when it is a number (a str from ps, or an int), else pid unchanged."""
+    if isinstance(pid, str) and pid.strip().isdigit():
+        return int(pid.strip())
+    return pid

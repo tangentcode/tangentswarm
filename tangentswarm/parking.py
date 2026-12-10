@@ -59,6 +59,8 @@ import time
 from pathlib import Path
 
 from . import exitmenu
+from .exitmenu import NOT_IN_TABLE
+from .registry import as_pid
 
 HOME = Path.home()
 STATE_DIR = HOME / '.local' / 'state' / 'swarm-flow'
@@ -730,6 +732,8 @@ class Ops:
 
 def split_children(table, root):
     """(MCP server pids, other pids) among the descendants of root."""
+    from .registry import as_pid
+    root = as_pid(root)  # tangentswarm #475: a str pid found no children in the int-keyed table
     kids = {}
     for pid, p in table.items():
         kids.setdefault(p['ppid'], []).append(pid)
@@ -746,9 +750,59 @@ def split_children(table, root):
     return mcp, other
 
 
+TEST_SLOT_HOLD = 'a test-slot run in flight'
+TEST_SLOT_RE = re.compile(r'(^|[\s/])test-slot(\s|$)|tangentswarm\.testslot\b')
+
+
+def test_slot_runs(table, root):
+    """The pids under root (in the process table) that run test-slot (tangentswarm #475)."""
+    from .livestate import tree
+    root = as_pid(root)
+    return [q for q in tree(table, root)[1:]
+            if TEST_SLOT_RE.search(table[q].get('cmd') or '') or (table[q].get('comm') or '') == 'test-slot']
+
+
+def _same_repo(a, b):
+    return bool(a) and bool(b) and str(a).lower() == str(b).lower()
+
+
+def hold_reason(repo=None, pr=None, cwd=None, table=None, root=None):
+    """tangentswarm #475: the one park rule of every park path (the watch, the Stop hook and
+    close, the idle sweep, the flow's park). Why the worker must not be parked or get /exit
+    now, or None:
+      - its PR holds the Staging place with an open worker job (stagingplace.job_holder),
+        found by repo and PR number, or by the repo and branch of its worktree cwd (a path,
+        or a function that returns it);
+      - table and root given: its Claude (root: the Claude pid or the pane's shell) still has
+        a test-slot run in flight.
+    Keys are repo-qualified: #864 of another repo is not the place's #864."""
+    from . import stagingplace
+    h = stagingplace.job_holder()
+    if h:
+        mine = str(pr or '') == str(h['pr']) and _same_repo(repo, h['repo'])
+        cwd = cwd() if callable(cwd) else cwd  # read only when the place waits on a job
+        if not mine and cwd and h['branch']:
+            from . import sanity
+            top = sanity.worktree_root(str(cwd))
+            r, b = sanity.git_info(top) if top else (None, None)
+            mine = b == h['branch'] and _same_repo(r, h['repo'])
+        if mine:
+            return (f"its PR {h['repo']}#{h['pr']} holds the Staging place with an open worker job "
+                    f"({', '.join(h['jobs'])})")
+    if table is not None and root:
+        runs = test_slot_runs(table, root)
+        if runs:
+            return f"its Claude still has {TEST_SLOT_HOLD} (pid {runs[0]})"
+    return None
+
+
 def busy(ops, pane, pid, raw=None, table=None):
-    """Why the Claude (pid) in pane must not be parked now, or None: a child process other than
+    """Why the Claude (pid) in pane must not be parked now, or None: its PR holds the Staging
+    place with an open worker job (hold_reason, tangentswarm #475), a child process other than
     MCP servers (a tool, a test, a shell), work on screen, text in the input box, a dialog."""
+    held = hold_reason(cwd=lambda: ops.cwd_of(pid))
+    if held:
+        return held
     table = ops.procs() if table is None else table
     _, other = split_children(table, pid)
     if other:
@@ -915,6 +969,7 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
     end = ops.now() + wait
     while True:
         agent, pid = ops.agent(pane)
+        pid = as_pid(pid)
         if agent != 'claude' or not pid:
             if not agent and find(pane=pane, path=path):
                 return True, f"{pane}: already parked"
@@ -922,11 +977,21 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
         stop = keep() if keep else None
         if stop:
             return False, f"{pane}: not parked: {stop}"
+        held = hold_reason(repo, pr, cwd=lambda: ops.cwd_of(pid))
+        if held:  # tangentswarm #475: it must keep running; on the /exit menu: 'Stay' (Esc)
+            on = exitmenu.on_menu(ops.plain(ops.raw(pane)))
+            return False, f"{pane}: not parked: {held}; " + (stay(ops, pane) if on else 'it keeps running')
         raw = ops.raw(pane)
         if exitmenu.on_menu(ops.plain(raw)):  # tangentswarm #366: Claude's /exit menu
             done, why_not = _menu_park(ops, pane, pid, raw, repo, pr, why, path, lock, keep, settle)
             if done is not None:
                 return done
+            if NOT_IN_TABLE in why_not and ops.alive(pid):  # tangentswarm #475: a bug, not a wait
+                pid_bug(ops, pane, pid, repo, pr)
+                return False, f"{pane}: not parked: {why_not} (a swarm bug: the owner was told once)"
+            if TEST_SLOT_HOLD in why_not:  # Codex on PR #481: it must keep running: 'Stay' (Esc)
+                return False, f"{pane}: not parked: {why_not}; " + stay(ops, pane)
+
             if ops.now() >= end:
                 return False, f"{pane}: not parked: {why_not}"
             ops.sleep(POLL)
@@ -950,17 +1015,48 @@ def park(pane, repo='', pr='', why='', ops=None, wait=0, settle=None, path=None,
         ops.sleep(POLL)
 
 
+def stay(ops, pane):
+    """tangentswarm #475: leave Claude's /exit menu with Esc ('Stay'), so the Claude keeps
+    running and reads its finished background work (platform #864: Esc at 3:47 PM let the
+    worker read its test run after 15 hours on the menu). The screen is read again right
+    before the key. Returns a note."""
+    if not exitmenu.on_menu(ops.plain(ops.raw(pane))):
+        return "it left the /exit menu already"
+    ops.tmux('send-keys', '-t', pane, 'Escape')
+    return "pressed Esc on Claude's /exit menu (Stay), so it keeps running"
+
+
+def pid_bug(ops, pane, pid, repo='', pr=''):
+    """tangentswarm #475: the Claude pid of pane is alive, but it is not in the process table
+    (platform #864: a str pid against the int-keyed table; the park retried every 5 s for 15
+    hours). That is a swarm bug, not a wait: one alert per pane and pid, and an event row."""
+    text = (f"A swarm bug: the park of tmux pane {pane} (Claude pid {pid}{f', {repo}#{pr}' if pr else ''}) "
+            f"sees a live Claude that {NOT_IN_TABLE}, so it cannot answer Claude's /exit menu. "
+            "The park stops retrying. Answer the menu by hand, and fix the process table lookup.")
+    _event('park-pid-bug', pr=int(pr) if str(pr or '').isdigit() else None, repo=repo or None, actor=pane,
+           notes=[text[:600]])
+    try:
+        from . import alerts
+        alerts.alert(text, f"park-pid-bug:{pane}:{pid}", pr=int(pr) if str(pr or '').isdigit() else None)
+    except Exception:  # an alert never stops the park
+        pass
+
+
 def menu_problem(ops, pane, pid, raw=None, table=None):
     """tangentswarm #366: why the /exit menu of pane must not be answered now, or None: the
     screen is not the menu any more, the menu has no 'Exit and stop tasks' line, or Claude
     still runs work that is not a watcher while its worktree is dirty or not pushed
-    (exitmenu.problem; tangentswarm #406)."""
+    (exitmenu.problem; tangentswarm #406), or its PR holds the Staging place with an open
+    worker job (hold_reason, tangentswarm #475: the worker must keep running)."""
     raw = ops.raw(pane) if raw is None else raw
     if not exitmenu.on_menu(ops.plain(raw)):
         return "it left Claude's /exit menu"
     if not exitmenu.keys(ops.plain(raw)):
         return f"no '{exitmenu.EXIT_OPTION}' line on Claude's /exit menu"
     table = ops.procs() if table is None else table
+    held = hold_reason(cwd=lambda: ops.cwd_of(pid), table=table, root=pid)  # Codex on PR #481: test-slot too
+    if held:
+        return f"on Claude's /exit menu: {held}"
     why = exitmenu.problem(table, pid, cwd=ops.cwd_of(pid) if exitmenu.work(table, pid) else None)
     return f"on Claude's /exit menu: {why}" if why else None
 
@@ -1452,7 +1548,7 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
         state = {}
     pats = _excludes() if excludes is None else excludes
     table = ops.procs()
-    cands = []
+    cands, cwd_of = [], {}
     for p in list_panes(ops):
         if p['dead'] or p['session'] != SESSION or p['panes'] != 1:
             continue
@@ -1472,6 +1568,7 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
             keep_out(f"keep {p['pane']} {p['window']}: {why}")
             continue
         cands.append((p, pid))
+        cwd_of[p['pane']] = cwd
     before = {pid: _tree_ticks(table, pid) for _, pid in cands}
     if cands and sample:
         ops.sleep(sample)
@@ -1499,6 +1596,8 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
                     new_state[pane]['told'] = True
             new_state[pane]['menu_since'] = since
             why = menu_problem(ops, pane, pid, raw, table2)
+            if why and not dry and hold_reason(cwd=cwd_of[pane], table=table2, root=pid):  # #475: keep it running
+                why += '; ' + stay(ops, pane)
             if not why and now - since < exitmenu.MENU_WAIT:
                 why = f"on Claude's /exit menu for {(now - since) / 60:.1f} min (answered after " \
                       f"{exitmenu.MENU_WAIT / 60:.0f})"

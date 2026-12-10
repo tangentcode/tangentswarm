@@ -427,7 +427,7 @@ def test_only_foreground_processes_count():
     assert registry.agent_from_processes(procs) == (None, None)
     procs = [('1', 'Ss', 'bash', '-bash'), ('2', 'S+', 'start-x', '/bin/bash /tmp/start-x.sh'),
              ('3', 'Sl+', 'claude', 'claude do things')]
-    assert registry.agent_from_processes(procs) == ('claude', '3')
+    assert registry.agent_from_processes(procs) == ('claude', 3)  # tangentswarm #475: an int pid
 
 
 def fake_pane(monkeypatch, procs, pane_id='%11', dead='0'):

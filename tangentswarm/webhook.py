@@ -154,7 +154,8 @@ WORKER_STATUS = ('MERGE-READY', 'NEEDS-INPUT', 'BLOCKED', 'STEP-DONE')
 
 ROOT_CAUSE = ("ROOT-CAUSE RULE: fix the root cause, list the neighbor cases, add tests, and say which "
               "ones they cover. Fix and push; do not touch the Codex threads and do not post on GitHub. "
-              "If a finding is already fixed and you change nothing, still call report_status(state='done').")
+              "If a finding is already fixed and you change nothing, still call report_status(state='done') "
+              "(or handoff of the tangentswarm MCP server).")
 # tangentswarm #99: a Project 6 worker replies on and resolves its Codex threads and asks for
 # the next review itself (its brief says so), so its relay keeps those steps.
 ROOT_CAUSE_P6 = ("ROOT-CAUSE RULE: fix the root cause, list the neighbor cases, add tests, and say which "

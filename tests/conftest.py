@@ -165,6 +165,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(flow, 'RELAY_DIR', tmp_path)
     from tangentswarm import stagingplace  # tangentswarm #211: never the real place record
     monkeypatch.setattr(stagingplace, 'PATH', tmp_path / 'place.json')
+    # tangentswarm #475: never the real tmux and /proc (tests that need it call REAL_WORKER_STATE)
+    monkeypatch.setattr(stagingplace, 'worker_state', lambda repo, n, branch: 'unknown')
     monkeypatch.setattr(flow, 'HELD', tmp_path / 'held.json')
     monkeypatch.setattr(flow, 'head_branch', lambda n: '')  # never a real gh pr view in a test
     monkeypatch.setattr(flow, 'PREMERGE_STATE', tmp_path / 'premerge.json')

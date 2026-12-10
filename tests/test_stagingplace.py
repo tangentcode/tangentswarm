@@ -75,11 +75,13 @@ class F:
         self.did.append(f"#{p['number']} -> In Progress: {reason}")
         return True
 
-    def worker_jobs(self, n, head, jobs, p=None):
+    def worker_jobs(self, n, head, jobs, p=None, again=False):
         self.jobs.append((n, [k for k, _ in jobs]))
+        self.again = getattr(self, 'again', []) + [again]
 
-    def body_alert(self, n, head, age, why):
+    def body_alert(self, n, head, age, why, worker=None):
         self.alerts = getattr(self, 'alerts', []) + [(n, age)]
+        self.worker = worker
 
 
 def ok(conclusion='success', job=''):

@@ -21,7 +21,10 @@ CLOUD_ASK = ("end your run with the question as your final message, with NEEDS-I
              "first line")
 
 # tangentswarm #53: a local worker tells the swarm its state over MCP HTTP (swarm-agent), not by
-# leaving a screen for the watchdog to read. launcher.REPORT_RULE is this text.
+# leaving a screen for the watchdog to read. launcher.REPORT_RULE is this text. tangentswarm #475:
+# a session that swarm-resume brought back (claude --resume / --continue) may have no swarm-agent
+# server; the user-scope tangentswarm server (worker_mcp: handoff, needs_input) loads in every
+# Claude, fresh or resumed, so the text names it as the next way.
 REPORT_RULE = (
     "Report your state to the swarm with the report_status tool of the swarm-agent MCP server "
     "(HTTP): pr={pr}; window is your tmux window name (tmux display-message -p '#W'). "
@@ -30,8 +33,10 @@ REPORT_RULE = (
     "already fixed): your pushed head is reviewed again; 'needs-input' with question='...' when only Michal can decide (the "
     "question goes on the ticket and you are closed until he answers), 'blocked' with message='...' "
     "when you cannot go on, 'working' with message='...' for progress. End your turn right after "
-    "done or needs-input. If the tool is missing, end with the question as your last line or push "
-    "and stop: the Stop hook is the fallback.")
+    "done or needs-input. If report_status is missing (a session that swarm-resume brought back, "
+    "or a worker with only the tangentswarm MCP server), use the tangentswarm MCP server: handoff "
+    "for done, needs_input(pr, question) for a question. If both are missing, push and stop: the "
+    "Stop hook is the fallback.")
 
 # (local text, cloud text). {pr} is the PR number. Each local text must appear word for word in
 # the text it is for (tests/test_runners.py checks every pair against the real brief and relay).
@@ -57,7 +62,8 @@ SWAPS = (
     ("call report_status(state='done', pr={pr}, window=<your window>) and end your turn.",
      CLOUD_DONE + "."),
     # webhook.ROOT_CAUSE (the Codex and CI relays)
-    ("still call report_status(state='done').", "still " + CLOUD_DONE + "."),
+    ("still call report_status(state='done') (or handoff of the tangentswarm MCP server).",
+     "still " + CLOUD_DONE + "."),
 )
 
 
