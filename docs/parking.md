@@ -129,3 +129,25 @@ A worker that gets /exit while it holds a background task stops on Claude's menu
   and the pass did not close it, the board owner gets one alert for that spell through the
   stall channel (`stall.send`, kind `exit-menu`). A failed alert is tried again on the next
   pass.
+
+## Claude's resume dialog (tangentswarm #476)
+
+A resumed session can stop on Claude's dialog "This session is ... old and ... tokens"
+(1. Resume from summary, 2. Resume full session as-is, 3. Don't ask again). Nothing
+reaches it there, so the swarm answers it (`tangentswarm/resumedialog.py`):
+
+- It is a blocking screen (`resume_dialog`), so the status views show the Claude as BLOCKED.
+- `swarm-resume` and the wake answer it while they wait for the prompt. The relay
+  (`tell_agent`) answers it before it types, then waits up to 30 s for the empty prompt.
+  The pane watcher answers it on its next pass (class `resume`); a dialog that stays goes
+  to swarmbot like a menu.
+- The choice: "Resume full session as-is", so the worker keeps its own context, unless the
+  session has more than `SWARM_RESUME_FULL_MAX_TOKENS` tokens (default 500000): then
+  "Resume from summary". The screen is read again before each key. Each answer is an event
+  `resume-dialog` in the event log, with the choice and why.
+- The dialog does not show when `~/.claude.json` has `"resumeReturnDismissed": true` (what
+  "Don't ask again" sets). That file is the user's global Claude config, which every Claude
+  of the user writes, so the swarm does not change it. Set it by hand to turn the dialog off.
+
+When a relay cannot reach a worker because of another menu, the not-ready note and the
+stuck-worker alert name the menu, its options and the key it needs.

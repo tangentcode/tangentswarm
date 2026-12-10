@@ -37,7 +37,7 @@ import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import gitahead, resume_resolve
+from . import gitahead, resume_resolve, resumedialog
 
 HOME = Path.home()
 VAR = Path(os.environ.get('SWARM_PARK_VAR', HOME / 'var'))
@@ -511,6 +511,10 @@ class Host:
             if pid_ == pane:
                 return dead.strip() in ('', '0')
         return False
+
+    def send_key(self, pane, key):
+        """One tmux key (a menu digit or Enter) to pane."""
+        self.run('tmux', 'send-keys', '-t', pane, key)
 
     def tell(self, pane, text):
         self.agents.tell_agent(pane, text, require_empty_prompt=True)
@@ -995,13 +999,20 @@ def wait_ready(host, pane, unit):
     Claude exiting back to the shell (or never leaving it) fails fast; the shell is left open."""
     deadline = host.now() + READY_WAIT
     started, quiet_until = False, host.now() + SHELL_WAIT
+    answered = False  # the resume dialog is answered once per wait (a failure is logged once)
     while host.now() < deadline:
         if not host.pane_alive(pane):
             return False, f"pane {pane} closed before Claude was ready"
         agent, apid = host.agent(pane)
         if agent == 'claude' and apid:
             started = True
-            _, blank = host.screen(pane)
+            text, blank = host.screen(pane)
+            if not blank and not answered and resumedialog.on_dialog(text):  # tangentswarm #476: once
+                answered = True
+                res = resumedialog.answer(lambda: host.screen(pane)[0], lambda k: host.send_key(pane, k),
+                                          host.sleep)
+                resumedialog.log(res, pane, 'swarm-resume')
+                text, blank = host.screen(pane)
             if blank:
                 cg = host.cgroup(apid) or ''
                 if not cg.endswith(f'/{unit}.scope') or f'/{SLICE}/' not in cg:
