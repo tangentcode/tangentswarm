@@ -301,45 +301,53 @@ def staged(monkeypatch):
 
 
 WATCH_MATRIX = [
-    # (name, Staging column, place result, alert)
+    # (name, Staging column, place record changed (offset from T0 in limit units) or None, alert)
+    # tangentswarm #477: the clock of a PR that the place holds starts at the last change of
+    # its record, and the limit is the step's limit (stagingplace.TIMEOUT) plus the grace
     ('Staging empty', [], None, False),
-    ('place checked it recently', [5], 'recent', False),
-    ('place checked it long ago', [5], 'old', True),
+    ('place record changed recently', [5], 0.5, False),
+    ('place record unchanged past the step limit', [5], 0, True),
     ('the place does not hold it (lost)', [5], None, True),
 ]
 
 
-@pytest.mark.parametrize('name,staging,result,alert', WATCH_MATRIX, ids=[r[0] for r in WATCH_MATRIX])
-def test_the_watchdog_wakes_the_owner_bot_only_without_a_promote_result(staged, name, staging, result, alert):
+def served_rec(changed):
+    return {'pr': 5, 'head': 'a' * 40, 'step': 'served', 'checked': changed, 'changed': changed,
+            'note': 'place: #5 waits for staging to serve aaaaaaaa'}
+
+
+@pytest.mark.parametrize('name,staging,changed,alert', WATCH_MATRIX, ids=[r[0] for r in WATCH_MATRIX])
+def test_the_watchdog_wakes_the_owner_bot_only_without_a_promote_result(staged, name, staging, changed, alert):
     g = WD.PROMOTE_GRACE
+    lim = S.TIMEOUT + g
     staged['staging'] = staging
-    when = {'recent': T0 + 2 * g - g // 2, 'old': T0 + g // 2}.get(result)
-    r = Rig(lambda n: (when, 'place: #5 waits for staging to serve aaaaaaaa') if when else (None, None))
+    when = None if changed is None else int(T0 + changed * lim)
+    r = Rig(lambda n: served_rec(when) if when is not None else None)
     r.w.promote_pass({}, T0)  # the first look starts each PR's clock
-    r.w.promote_pass({}, T0 + 2 * g)
+    r.w.promote_pass({}, T0 + lim)
     assert bool(r.alerts) == alert
     if alert:
         text, key = r.alerts[0]
         assert 'promote stalled' in text and '#5' in text
         assert key == ('promote-stall:5' if when is None else f'promote-stall:5@{int(when)}')
-        if when:
-            assert 'redeploy staging' in text  # the place's note picks the fix
+        if when is not None:
+            assert 'waits for the staging deploy' in text and 'redeploy staging' in text
 
 
 def test_a_second_stall_of_the_same_pr_gets_a_new_alert(staged):
-    """Class 5: the alert key carries the last promote pass, so a PR that the place checked
-    again and that stalls again later is alerted again (alerts.alert sends once per key)."""
-    g = WD.PROMOTE_GRACE
+    """Class 5: the alert key carries the start of the stall clock, so a PR whose place record
+    changed and that stalls again later is alerted again (alerts.alert sends once per key)."""
+    lim = S.TIMEOUT + WD.PROMOTE_GRACE
     staged['staging'] = [5]
     at = {'t': T0}
-    r = Rig(lambda n: (at['t'], 'place: #5 tests started'))
+    r = Rig(lambda n: served_rec(at['t']))
     r.w.promote_pass({}, T0)
-    r.w.promote_pass({}, T0 + 2 * g)
-    at['t'] = T0 + 3 * g  # a pass checked it again
-    r.w.promote_pass({}, T0 + 3 * g + 1)  # not stalled now
-    r.w.promote_pass({}, T0 + 5 * g)
+    r.w.promote_pass({}, T0 + lim)
+    at['t'] = T0 + 2 * lim  # the place record changed
+    r.w.promote_pass({}, T0 + 2 * lim + 1)  # not stalled now
+    r.w.promote_pass({}, T0 + 3 * lim)
     keys = [k for _, k in r.alerts]
-    assert keys == [f'promote-stall:5@{T0}', f'promote-stall:5@{T0 + 3 * g}']
+    assert keys == [f'promote-stall:5@{T0}', f'promote-stall:5@{T0 + 2 * lim}']
 
 
 def test_no_watchdog_thread_when_swarm_watch_is_off(monkeypatch):
