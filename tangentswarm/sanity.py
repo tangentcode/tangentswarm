@@ -122,7 +122,8 @@ RULES = {
     'draft': 'Auto Review holds pull requests that are marked ready; a draft does not go past In Progress.',
     'no-live-claude': 'In Progress holds draft pull requests that a worker works on now.',
     'active-work2': 'Active holds only issues without the work2 label.',
-    'active-pr-count': 'An Active issue has exactly one open linked pull request in a flow column.',
+    'active-pr-count': 'An Active issue has exactly one open linked pull request in a flow column. '
+                       'A pull request with the blocked label may wait in Blocked.',
     'flow-pr-active-count': 'A pull request in a flow column belongs to exactly one Active issue.',
     'duplicate-claudes': 'One Claude per worktree.',
     'exit-menu': 'Nothing of a worker runs after its report (tangentswarm #307), so no Claude stays on '
@@ -393,7 +394,7 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), he
         if c['kind'] == 'issue':
             if col == board.NEEDS_INPUT:
                 continue  # issue-in-needs-input, in _active_rules (it needs the PRs)
-            if col == board.BLOCKED and BLOCKED_LABEL in (c.get('labels') or ()):
+            if _waits_blocked(c):
                 continue  # tangentswarm #432: it waits in Blocked for its blockers
             if col not in ISSUE_COLS:
                 add('issue-in-pr-column', f"is an open issue in {col}")
@@ -464,6 +465,11 @@ def _claude_rules(cards, claudes, hold_prs, parked=(), left_ni=(), held=False):
     return out
 
 
+def _waits_blocked(card):
+    """True when the card waits in Blocked with the blocked label (tangentswarm #432, #478)."""
+    return card['col'] == board.BLOCKED and BLOCKED_LABEL in (card.get('labels') or ())
+
+
 def _active_rules(cards, hold_issues):
     """The Active rules, on boards with issue data (closes is not None)."""
     out = []
@@ -471,18 +477,19 @@ def _active_rules(cards, hold_issues):
     issues = {(c['board'], c['repo'], c['n']): c for c in cards if c['kind'] == 'issue'}
     active = {k for k, c in issues.items() if c['col'] == board.ACTIVE}
     owners = active | {k for k, c in issues.items() if c['col'] in valid_extra(c['board'])}  # #82 addendum
-    # issue key -> PR numbers: open (any column), counted (flow or Deferred: #82 addendum), flow
+    # issue key -> PR numbers: open (any column), counted (flow, Deferred: #82 addendum, or Blocked with
+    # the blocked label: tangentswarm #478), flow
     open_by_issue, counted_by_issue, flow_by_issue = {}, {}, {}
     for p in prs:
         for i, _ in p['closes']:
             k = (p['board'], p['repo'], i)
             open_by_issue.setdefault(k, []).append(p['n'])
-            if p['col'] in FLOW_COLS + valid_extra(p['board']):
+            if p['col'] in FLOW_COLS + valid_extra(p['board']) or _waits_blocked(p):
                 counted_by_issue.setdefault(k, []).append(p['n'])
             if p['col'] in FLOW_COLS:
                 flow_by_issue.setdefault(k, []).append(p['n'])
         if p['col'] not in FLOW_COLS:
-            continue  # a Deferred PR counts for its issue but is never a finding
+            continue  # a Deferred or Blocked PR counts for its issue but is never a finding
         mine = [i for i, labels in p['closes'] if WORK2 not in labels]
         if p['closes'] and not mine:
             continue  # the PR of a work2 issue: no Active card
@@ -517,7 +524,7 @@ def _active_rules(cards, hold_issues):
             continue
         which = ', '.join(f"#{n}" for n in sorted(got)) or 'none'
         out.append(finding('active-pr-count', f"issue {c['repo']}#{c['n']} is in Active with {len(got)} open PRs "
-                                              f"in a flow column or Deferred ({which}; must be exactly 1)",
+                                              f"in a flow column, Deferred or Blocked ({which}; must be exactly 1)",
                            c['repo'], c['n'], board_no=c['board']))
     return out
 
