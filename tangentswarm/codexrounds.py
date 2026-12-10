@@ -224,6 +224,11 @@ def gave_up(n, head, by, full, repo, why, state, store, route):
             'round': None, 'gave_up': True, 'sent': False}
 
 
+def _fail_queue():
+    from . import codexfail
+    return codexfail
+
+
 def once_key(n, head, repo=REPO):
     """The shared once-per-head key in the tick state (platform keeps its old form)."""
     return f"codex-request:{n}@{head}" if repo == REPO else f"codex-request:{repo}#{n}@{head}"
@@ -477,11 +482,23 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         times = logged + asks_on_github(full) + ([t] if t is not None else [])
         kind, why = decide(full, max(times) if times else None, now, wait, again=again,
                            fails=fail_retries(n, head, repo, store))
+        failing = not dry and failed_after(full, None) is not None
         if kind == GAVE_UP:  # tangentswarm #490: Codex keeps failing this head
             if dry:
                 return {'posted': False, 'kind': 'skip', 'why': why + ': would send it to Needs Input',
                         'round': None, 'gave_up': True}
-            return gave_up(n, head, by, full, repo, why, state, store, route)
+            sh = sh or (lambda argv: tick.sh(argv, check=True))
+            # Codex on PR #491: the read can be stale. Read the PR head and the caller's guard
+            # (the card column) again right before the Needs Input route.
+            if ghretry.pr_head(sh, repo, n) != ('open', head) or (still is not None and not still()):
+                return {'posted': False, 'kind': 'skip', 'round': None,
+                        'why': why + ': no Needs Input: the PR or its card changed since the read'}
+            res = gave_up(n, head, by, full, repo, why, state, store, route)
+            if res.get('sent'):
+                _fail_queue().drop(repo, n, head)
+            return res
+        if failing:  # tangentswarm #490, Codex on PR #491: the daemon tries again after the backoff
+            _fail_queue().note(repo, n, head, now=now)
         if retry_only and kind == 'ask':
             kind, why = 'skip', 'no earlier ask for this head to retry'
         if kind == 'ask':

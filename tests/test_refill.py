@@ -510,7 +510,7 @@ def test_a_deploy_that_ended_behind_origin_work_is_started_again_once():
     assert len(started) == 1
 
 
-EACH_SECOND_PASSES = ('retry_drafts', 'retry_ready_asks', 'retry_p6launch', 'retry_ready_wakes', 'retry_blocked', 'retry_p6held',
+EACH_SECOND_PASSES = ('retry_drafts', 'retry_ready_asks', 'retry_failed_asks', 'retry_p6launch', 'retry_ready_wakes', 'retry_blocked', 'retry_p6held',
                       'p6_pull', 'retry_prestaging', 'retry_wakes', 'park_idle_workers', 'poll_cursor',
                       'cleanup_pass')
 

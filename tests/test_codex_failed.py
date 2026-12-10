@@ -39,9 +39,18 @@ def full(*comments, head=H):
     return pr
 
 
-def ask(pr, now, repo=CR.REPO, **kw):
+def gh(calls, live=('open', H)):
+    """A fake gh: the REST head read answers live; every other call is recorded."""
+    def sh(argv):
+        if argv[:2] == ['gh', 'api'] and '-X' not in argv:
+            return ' '.join(live)
+        calls.append(argv)
+    return sh
+
+
+def ask(pr, now, repo=CR.REPO, live=('open', H), **kw):
     calls = kw.pop('calls', [])
-    res = CR.ask(7, H, 'test', pr, repo=repo, sh=calls.append, now=now, **kw)
+    res = CR.ask(7, H, 'test', pr, repo=repo, sh=gh(calls, live), now=now, **kw)
     return res, calls
 
 
@@ -202,3 +211,87 @@ def test_the_webhook_asks_again_after_a_failed_review():
     ex.calls.clear()
     ex.run(W.Action('codex', 9, 'Codex summary edited: the review failed'))  # the same event again
     assert ghretry.comment_argv(W.REPO, 9, '@codex review') not in ex.calls
+
+
+# -- Codex on PR #491: a stale read never routes; the daemon retries after the backoff --------
+
+@pytest.mark.parametrize('live,still', [(('open', 'b' * 40), None), (('closed', H), None), (('open', H), False)])
+def test_no_needs_input_when_the_pr_or_card_changed_since_the_read(monkeypatch, live, still):
+    """Class 1: a new head, a closed PR or a card moved away (still() False) after the read."""
+    monkeypatch.setattr(CR, 'FAIL_RETRIES', 0)
+    t0 = time.time() - 3600
+    ask(full(), t0)
+    sent = []
+    res, calls = ask(full(summary('failed', t0 + 60)), t0 + 600, live=live, route=lambda *a: sent.append(a) or True,
+                     still=None if still is None else (lambda: still))
+    assert sent == [] and calls == [] and 'changed since the read' in res['why']
+    assert not tick.State(tick.STATE_DIR / 'state.json').done(CR.fail_key(7, H))
+
+
+def card(col=board.AUTO_REVIEW, head=H):
+    return {'state': 'OPEN', 'draft': False, 'head': head, 'item': 'I7', 'col': col}
+
+
+def run_retry(pr, c, asks, now):
+    from tangentswarm import codexfail
+    return codexfail.retry(lambda repo, n: pr, lambda repo, n: c,
+                           lambda repo, n, head, f, cc: asks.append((repo, n, head)) or
+                           CR.ask(n, head, 'test', f, repo=repo, sh=gh([]), now=now, retry_only=True),
+                           out=lambda line: None, now=now)
+
+
+def test_a_failure_inside_the_backoff_is_retried_later_by_the_daemon_pass():
+    """The webhook sees the failure once, inside the backoff: the note makes the later retry."""
+    from tangentswarm import codexfail
+    t0 = time.time() - 3600
+    ask(full(), t0)
+    f = t0 + 60
+    pr = full(summary('failed', f))
+    res, calls = ask(pr, f + 1)
+    assert not res['posted'] and 'backoff' in res['why']
+    assert codexfail.load()[codexfail.key(CR.REPO, 7)]['head'] == H
+    asks = []
+    assert run_retry(pr, card(), asks, f + 2) == [(codexfail.key(CR.REPO, 7), 'skip')]  # still in the backoff
+    assert run_retry(pr, card(), asks, f + CR.FAIL_BACKOFF) == [(codexfail.key(CR.REPO, 7), 'retry')]
+    assert len(retries()) == 1 and len(asks) == 2
+
+
+@pytest.mark.parametrize('pr_of,c', [
+    (lambda: full(summary('failed', time.time() - 3000), head='b' * 40), card()),  # new head
+    (lambda: dict(full(summary('failed', time.time() - 3000)), state='MERGED'), card()),
+    (lambda: full(summary('completed', time.time() - 3000)), card()),  # Codex reviewed it after all
+    (lambda: full(summary('failed', time.time() - 3000)), card(col=board.BLOCKED)),
+    (lambda: full(summary('failed', time.time() - 3000)), card(col=board.NEEDS_INPUT)),
+    (lambda: full(summary('failed', time.time() - 3000)), None),
+])
+def test_the_daemon_drops_a_note_whose_pr_or_card_moved_on(pr_of, c):
+    from tangentswarm import codexfail
+    codexfail.note(CR.REPO, 7, H)
+    asks = []
+    assert run_retry(pr_of(), c, asks, time.time()) == [(codexfail.key(CR.REPO, 7), 'dropped')]
+    assert asks == [] and codexfail.load() == {}
+
+
+def test_notes_are_kept_per_repo_and_a_sent_needs_input_drops_only_its_own(monkeypatch):
+    """Class 4: PR 7 of two repos."""
+    from tangentswarm import codexfail
+    monkeypatch.setattr(CR, 'FAIL_RETRIES', 0)
+    codexfail.note(OTHER, 7, H)
+    t0 = time.time() - 3600
+    ask(full(), t0)
+    res, _ = ask(full(summary('failed', t0 + 60)), t0 + 600, route=lambda *a: True)
+    assert res['sent'] and list(codexfail.load()) == [codexfail.key(OTHER, 7)]
+
+
+def test_the_daemon_pass_runs_once_a_minute_and_never_raises():
+    from tangentswarm import codexfail, promoted
+    codexfail.note(CR.REPO, 7, H)
+    d = promoted.Promoter.__new__(promoted.Promoter)
+    seen = []
+
+    def boom(repo, n):
+        seen.append(n)
+        raise OSError('gh down')
+    t = time.time()
+    assert d.retry_failed_asks(now=t, read=boom, card=boom, ask=None) == [(codexfail.key(CR.REPO, 7), 'kept')]
+    assert d.retry_failed_asks(now=t + codexfail.EVERY - 1, read=boom, card=boom) is None and seen == [7]
