@@ -20,7 +20,8 @@ moves, and a request while one runs waits for the next drain):
 One sweep: the Ready PRs of the board, one at a time, top first. For each, readymerge.ReadyMerge
 with plain=True reads the card and the PR again and checks, on one fresh read:
   1. the head equals the reviewed head (the staged record: the MinBot pass or the Staging
-     place's pass); a PR routed to Human Review needs Michal's own move to Ready at that head;
+     place's pass); a PR routed to Human Review needs a move from Human Review to Ready at that head
+     (whoever made it, tangentswarm #487);
   2. GitHub says MERGEABLE (UNKNOWN is read again a few times), base main, not a draft;
   3. CI passed on the head (Project 4: real Linux rs and mna runs; Project 6: the required
      checks; see readymerge.ReadyMerge.ci_problem);
@@ -57,7 +58,7 @@ head, so the sweep never merges them. One command fixes them, under the gate loc
 For each Ready PR of board N (a board with staging) with no staged record, on a fresh read
 of the card and the PR: a head that is already in the staging branch (work) gets its staged
 record (readymerge.note_staged, with its review route), so the next sweep can merge it. A
-human-review PR that Michal did not approve at that head goes to Human Review for his move.
+human-review PR with no approval at that head goes to Human Review for its move to Ready.
 Any other PR goes back to Auto Review: the MinBot pass queues it for the Staging place, which
 takes one PR at a time.
 """
@@ -357,12 +358,12 @@ class Backfill:
                 readymerge.note_staged(repo, n, head, route)
                 return 'staged', f"{head[:8]} is in the staging branch: the sweep can merge it"
             if self.dry:
-                return 'dry', f"would move it to Human Review: Michal did not approve {head[:8]}"
-            # a human-review PR needs Michal's own move from Human Review to Ready at this head
+                return 'dry', f"would move it to Human Review: no approval at {head[:8]}"
+            # a human-review PR needs a move from Human Review to Ready at this head (anyone's, #487)
             self.move(c, board.HUMAN_REVIEW)
             readymerge.note_staged(repo, n, head, board.HUMAN_REVIEW)
-            return 'to-human-review', (f"{head[:8]} is in the staging branch, but Michal did not approve it at "
-                                       "that head: it goes to Human Review for his move to Ready")
+            return 'to-human-review', (f"{head[:8]} is in the staging branch, but no move from Human Review "
+                                       "approved it at that head: it goes to Human Review for its move to Ready")
         if self.dry:
             return 'dry', f"would move it to Auto Review: {head[:8]} is not in the staging branch"
         self.move(c, board.AUTO_REVIEW)

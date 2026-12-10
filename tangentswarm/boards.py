@@ -163,12 +163,12 @@ def labeled_after(gql, repo, n, since):
 
 
 def drop_review_label(gql, sh, repo, n, since=None):
-    """tangentswarm #472: Michal approved PR n of repo (his own move from Human Review to
-    Ready): remove the human-review label from the PR and from every issue it closes, in any
+    """tangentswarm #472: PR n of repo was approved (a move from Human Review to Ready, by
+    anyone, tangentswarm #487): remove the human-review label from the PR and from every issue it closes, in any
     repo, so a later head routes to Ready with no second Human Review stop. Reads the labels
     now, removes each one, then reads again: (removed, failed, kept, errors). removed, failed
     and kept are lists of "repo#n". Only an item whose label is gone on the read after the
-    removal counts as removed. since (the ISO time of his move): an item whose label was
+    removal counts as removed. since (the ISO time of the move): an item whose label was
     added after it is kept (Codex on PR #473: a late approval never takes off a label he put
     back). errors: the removal error of each failed item, so the caller can raise a
     rate limit or a transient one for the replay (Codex on PR #473). A failed read raises."""

@@ -1525,18 +1525,21 @@ def test_the_dry_run_ready_wake_calls_nothing():
 
 
 @pytest.mark.parametrize('repo', (W.REPO,) + P6)
-def test_only_michals_move_from_human_review_records_his_approval(repo):
-    """tangentswarm #212: the merge of a human-review PR needs this record."""
+@pytest.mark.parametrize('who', [W.MICHAL, 'tangentcode-minbot[bot]', 'tangentcode-swarm'])
+def test_any_move_from_human_review_records_the_approval(repo, who):
+    """tangentswarm #212: the merge of a human-review PR needs this record. tangentswarm #487
+    (platform #762): whoever made the move; a move from another column records nothing."""
     from tangentswarm import readymerge
     b = board.for_repo(repo)
-    W.handle('projects_v2_item', ready_move(board.HUMAN_REVIEW, board.READY, b,
-                                            who={'login': 'tangentcode-swarm'}), ex=ready_fake(repo=repo))
-    W.handle('projects_v2_item', ready_move(board.STAGING, board.READY, b), ex=ready_fake(repo=repo))
+    W.handle('projects_v2_item', ready_move(board.STAGING, board.READY, b, who={'login': who}),
+             ex=ready_fake(repo=repo))
+    W.handle('projects_v2_item', ready_move(board.AUTO_REVIEW, board.READY, b, who={'login': who}),
+             ex=ready_fake(repo=repo))
     assert readymerge.approved_head(repo, 541) is None
     ex = ready_fake(repo=repo)
-    W.handle('projects_v2_item', ready_move(board.HUMAN_REVIEW, board.READY, b), ex=ex)
+    W.handle('projects_v2_item', ready_move(board.HUMAN_REVIEW, board.READY, b, who={'login': who}), ex=ex)
     assert readymerge.approved_head(repo, 541) == 'c' * 40
-    assert f"{repo}#541: Michal approved it at cccccccc" in ex.done
+    assert f"{repo}#541: approved at cccccccc (the card moved from Human Review to Ready)" in ex.done
 
 
 @pytest.mark.parametrize('repo', (W.REPO,) + P6)

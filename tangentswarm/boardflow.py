@@ -12,7 +12,8 @@
 
 There is no automatic Ready -> Human Review move and no Human Review target any more
 (tangentswarm #210: the old promote filled Human Review to two from Ready). A PR leaves
-Human Review for Ready only by Michal's own move: that move is his approval.
+Human Review for Ready only by a move on the board that no swarm tool makes (#210): that
+move is the approval, whoever made it (Michal or a bot such as minbot, tangentswarm #487).
 
 tangentswarm #220: the per-board flow switch (Board.flow). Both flows get this MinBot pass and
 its label routing. A "swarm" board also gets the MERGE-READY merge, the Backlog pull and the
