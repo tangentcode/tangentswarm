@@ -364,6 +364,9 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
                 'round': None}
     if (full.get('state') or 'OPEN') != 'OPEN':  # Codex on PR #92: never ask on a closed or merged PR
         return {'posted': False, 'kind': 'skip', 'why': f"the PR is {full['state'].lower()}", 'round': None}
+    if not again:  # tangentswarm #486: the draft's clean result is not final: ask the head again
+        from . import draftclean
+        again = draftclean.wants_ask(full, repo, n)
     if state is None:
         state = tick.State(tick.STATE_DIR / 'state.json')
     with _lock():

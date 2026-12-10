@@ -68,7 +68,7 @@ CODEX_FIELDS = """number state isDraft headRefOid headRefName baseRefName mergea
  comments(last:40){nodes{author{__typename login} body createdAt}}
  repository{nameWithOwner}
  commits(last:1){nodes{commit{committedDate}}}
- reviews(last:30){pageInfo{hasPreviousPage} nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
+ reviews(last:30){pageInfo{hasPreviousPage} nodes{author{login} submittedAt commit{oid} comments(first:20){totalCount nodes{body}}}}
  reviewThreads(last:60){pageInfo{hasPreviousPage} nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}}
  """ + stacked.FIELDS
 
@@ -592,7 +592,8 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
       stacked   the PR is not stacked on unmerged work: it does not have many times more
                 commits against its base than its own (tangentswarm #164, stacked.problem)
       threads   no open, not outdated Codex thread on the head
-      codex     Codex is clean on the head
+      codex     Codex is clean on the head, and it reviewed the head again after the swarm
+                marked a draft ready on a draft-time clean result (draftclean, tangentswarm #486)
       ci        every check run on the head is completed and green
       startup   no workflow's newest run on the head failed to start (tangentswarm #163:
                 a startup_failure runs no test, so it is never green; wf_runs reads the
@@ -630,6 +631,10 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
         return 'threads', f"has {len(threads)} open Codex thread(s) on {head[:8]}"
     if not codex_clean(d):
         return 'codex', f"not Codex-clean on {head[:8]}"
+    from . import draftclean  # tangentswarm #486: a clean result on the draft is not final
+    why = draftclean.problem(d, repo or REPO)
+    if why:
+        return 'codex', why
     n = d.get('number')
     if n is not None:
         # Codex on PR #175: open_pr_commits reads every page or raises, so a list is never a part

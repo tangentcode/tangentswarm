@@ -223,6 +223,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(replayq, 'PENDING', tmp_path / 'webhook-pending')
     from tangentswarm import draftq  # tangentswarm #452: never the real pending-draft file
     monkeypatch.setattr(draftq, 'PENDING', tmp_path / 'draft-pending.json')
+    from tangentswarm import draftclean  # tangentswarm #486: never the real ready-mark file
+    monkeypatch.setattr(draftclean, 'PATH', tmp_path / 'draft-clean.json')
     monkeypatch.setattr(_wh, 'WAKE_URL_FILE', tmp_path / 'wake-url')
     monkeypatch.setattr(_wh, 'WAKE_KEY_FILE', tmp_path / 'wake-key')
     promoted_woken = []  # tangentswarm #67: never a real SIGUSR1 to the live swarm-promoted in a test

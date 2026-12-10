@@ -14,7 +14,11 @@ clears:
              left In Progress, Needs Input and Blocked drops the entry: nothing to do. Else
              board.make_draft runs again. A success drops the entry (board._draft does it); a
              new rate limit holds it again. Given up MAX_AGE s after the first hold: the sweep
-             is the backstop.
+             is the backstop. tangentswarm #486: after a conversion the card is read once more.
+             A card that left those columns while the conversion ran (a push handoff moved it to
+             Auto Review: #480 became a draft in Auto Review at 23:31:07 UTC, one second before
+             the handoff's move) gets its PR marked ready again (gh pr ready), so no draft is
+             left in a column that holds ready PRs.
 
 Every read-modify-write of the file holds lock() (an flock) and writes atomically. An entry is
 dropped only with the token that was read, so a newer hold made during a retry is kept.
@@ -66,14 +70,16 @@ def key(repo, n):
     return f"{repo}#{int(n)}"
 
 
-def hold(repo, n, due, why='', now=time.time):
-    """Keep (or keep again) the draft conversion of PR repo#n, due at epoch due."""
+def hold(repo, n, due, why='', now=time.time, action='draft'):
+    """Keep (or keep again) the draft conversion of PR repo#n, due at epoch due. action 'ready'
+    (tangentswarm #486, Codex on PR #489): instead a `gh pr ready` that undoes a conversion whose
+    card left the draft columns meanwhile (undo_if_moved) and failed."""
     with lock():
         d = load()
         k = key(repo, n)
         old = d.get(k) or {}
         d[k] = dict(repo=repo, n=int(n), at=old['at'] if old.get('at') is not None else now(), due=due, tries=int(old.get('tries') or 0) + 1,
-                    why=str(why)[:200], token=time.time_ns())
+                    why=str(why)[:200], token=time.time_ns(), action=action)
         _save(d)
     return d[k]
 
@@ -104,14 +110,48 @@ def pending():
     return bool(load()) if PENDING.exists() else False
 
 
-def retry_due(card, draft, now=time.time, out=print):
+def retry_due(card, draft, now=time.time, out=print, ready=None):
     """Run each due conversion again (see the module text). card(repo, n): board.pr_card's
-    dict or None; draft(repo, n): board.make_draft. Returns [(key, outcome)]."""
+    dict or None; draft(repo, n): board.make_draft; ready(repo, n): `gh pr ready` (default
+    mark_ready). Returns [(key, outcome)]."""
     with lock(block=False, name='.pass') as got:  # one pass at a time; hold() takes the file lock
-        return _retry_due(card, draft, now, out) if got else []
+        return _retry_due(card, draft, now, out, ready or mark_ready) if got else []
 
 
-def _retry_due(card, draft, now, out):
+def mark_ready(repo, n):
+    from . import tick
+    tick.sh(['gh', 'pr', 'ready', str(int(n)), '-R', repo], check=True)
+
+
+def undo_if_moved(repo, n, card, ready, out):
+    """tangentswarm #486: PR repo#n was just made a draft. Read its card again; when it left
+    board.DRAFT_COLS meanwhile (open, a draft, in another column), mark it ready again. Returns
+    'draft' (it stays a draft: still in a draft column, or the read failed) or 'readied'."""
+    from . import board
+    k = key(repo, n)
+    try:
+        now_ = card(repo, n)
+    except Exception as err:
+        out(f"draft retry: {k}: the read after the conversion failed: {type(err).__name__}: {str(err)[:120]}")
+        return 'draft'
+    if not now_ or now_.get('state') != 'OPEN' or not now_.get('draft') or not now_.get('item') \
+            or now_.get('col') in board.DRAFT_COLS:
+        return 'draft'
+    try:
+        ready(repo, n)
+    except Exception as err:
+        # Codex on PR #489: kept as a 'ready' entry, tried again until it works or is not needed
+        from . import gqlmeter
+        due = gqlmeter.retry_at(err) if gqlmeter.limited(err) else time.time() + gqlmeter.SECONDARY_WAIT
+        hold(repo, n, due, why=str(err), action='ready')
+        out(f"draft retry: {k}: its card moved to {now_.get('col')} during the conversion, "
+            f"and gh pr ready failed: {type(err).__name__}: {str(err)[:120]}: kept")
+        return 'draft'
+    out(f"draft retry: READY {k}: its card moved to {now_.get('col')} during the conversion: ready again")
+    return 'readied'
+
+
+def _retry_due(card, draft, now, out, ready):
     from . import board, gqlmeter
     t = now()
     done = []
@@ -128,13 +168,33 @@ def _retry_due(card, draft, now, out):
             now_ = card(repo, n)  # class 1: the card or the PR may have changed since the hold
         except Exception as err:
             if gqlmeter.limited(err):
-                hold(repo, n, gqlmeter.retry_at(err, now=now), why=str(err), now=now)
+                hold(repo, n, gqlmeter.retry_at(err, now=now), why=str(err), now=now, action=e.get('action') or 'draft')
                 out(f"draft retry: {k}: the read is rate-limited: kept")
                 done.append((k, 'kept'))
             else:
-                hold(repo, n, t + gqlmeter.SECONDARY_WAIT, why=str(err), now=now)
+                hold(repo, n, t + gqlmeter.SECONDARY_WAIT, why=str(err), now=now, action=e.get('action') or 'draft')
                 out(f"draft retry: {k}: the read failed: {type(err).__name__}: {str(err)[:160]}: kept")
                 done.append((k, 'kept'))
+            continue
+        if e.get('action') == 'ready':  # tangentswarm #486: a ready restore that failed
+            if not now_ or now_.get('state') != 'OPEN' or not now_.get('draft') or not now_.get('item') \
+                    or now_.get('col') in board.DRAFT_COLS:
+                drop(repo, n, token)
+                out(f"draft retry: {k}: no ready restore needed now (col {now_ and now_.get('col')}, "
+                    f"draft={now_ and now_.get('draft')})")
+                done.append((k, 'dropped'))
+                continue
+            try:
+                ready(repo, n)
+            except Exception as err:
+                due = gqlmeter.retry_at(err, now=now) if gqlmeter.limited(err) else t + gqlmeter.SECONDARY_WAIT
+                hold(repo, n, due, why=str(err), now=now, action='ready')
+                out(f"draft retry: {k}: gh pr ready failed again: {type(err).__name__}: {str(err)[:120]}: kept")
+                done.append((k, 'kept'))
+                continue
+            drop(repo, n, token)
+            out(f"draft retry: READY {k}: ready again in {now_.get('col')}")
+            done.append((k, 'readied'))
             continue
         if not now_ or now_.get('state') != 'OPEN' or now_.get('draft') or now_.get('col') not in board.DRAFT_COLS:
             drop(repo, n, token)
@@ -144,6 +204,9 @@ def _retry_due(card, draft, now, out):
             continue
         if draft(repo, n):
             drop(repo, n, token)
+            if undo_if_moved(repo, n, card, ready, out) == 'readied':
+                done.append((k, 'readied'))
+                continue
             out(f"draft retry: DRAFT {k}: a draft now (in {now_['col']})")
             done.append((k, 'draft'))
             continue

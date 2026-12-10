@@ -404,6 +404,7 @@ class Promoter:
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
         self.retry_drafts()
+        self.retry_ready_asks()
         self.retry_p6launch()
         self.retry_ready_wakes()
         self.retry_blocked()
@@ -594,6 +595,27 @@ class Promoter:
             return draftq.retry_due(card, draft, out=lambda line: say(line))
         except Exception as e:
             say(f"draft retry: {type(e).__name__}: {e}")
+            return None
+
+    def retry_ready_asks(self, now=None, read=None, ask=None):
+        """tangentswarm #486 (Codex on PR #489): every draftclean.EVERY s, the post-ready Codex
+        ask of each PR the swarm made ready on a draft-time clean result, until Codex posts a
+        result for the head (draftclean.retry_asks; codexrounds.ask skips a pending ask). Never
+        raises."""
+        from . import draftclean
+        now = time.time() if now is None else now
+        if now - getattr(self, 'ready_ask_at', 0.0) < draftclean.EVERY:
+            return None
+        self.ready_ask_at = now
+        try:
+            if not draftclean.load():
+                return None
+            from . import advance, codexrounds
+            read = read or (lambda repo, n: advance.codex_details(self.g['gql'], n, repo))
+            ask = ask or (lambda repo, n, head, full: codexrounds.ask(n, head, 'swarm-promoted', full, repo=repo))
+            return draftclean.retry_asks(read, ask, out=lambda line: say(line))
+        except Exception as e:
+            say(f"ready ask retry: {type(e).__name__}: {e}")
             return None
 
     def retry_prestaging(self, now=None, every=60):

@@ -834,6 +834,7 @@ class Executor:
         self.workflow_runs = None  # the workflow-run read of a head (tangentswarm #163); None: startupfail.head_runs
         self.run_check = None  # the shared run check (tangentswarm #322); None: runalerts.check
         self.p6merge = p6merge
+        self.p6ready = None  # tangentswarm #486: p6merge.ready_draft; tests set a fake
         self.deploy_start = deploy_start
         self.sh = sh
         self.signal_promoted = signal_promoted
@@ -1239,6 +1240,7 @@ class Executor:
                     f"Read them with: gh pr view {a.pr} --comments (and the review threads). {self.root_cause()}")
             return self.back_to_work(a.pr, text, 'Codex findings')
         if status == 'clean':
+            self.ready_draft(a.pr, full)
             self.minbot(a.pr)
             return self.cascade(f'Codex clean on #{a.pr}')
         self.note(f"#{a.pr}: no Codex result on the head yet ({detail})")
@@ -1266,10 +1268,30 @@ class Executor:
             return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
         if res['kind'] == 'carry':
             self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
+            self.ready_draft(n, full)
             self.minbot(n)
             return self.cascade(f'Codex clean carried to #{n}')
         retry = f" ({res['why']}: retry)" if res['kind'] == 'retry' else ''
         self.note(f'#{n}: posted "@codex review" for {head[:8]}{retry}')
+
+    def ready_draft(self, n, full):
+        """tangentswarm #486: Codex is clean on the head of PR n (full: its codex_details read).
+        A draft of a swarm-flow board (Project 6) gets the done report's hold steps
+        (p6merge.ready_draft): a worker that pushed to its draft after a rework round (Codex
+        findings, a conflict send-back and rebase), asked Codex itself and ended its turn makes
+        no done report, so nothing else marks the PR ready. The step reads the PR and its card
+        again itself; a ready PR or another board is left to the MinBot check."""
+        head = full.get('headRefOid') or ''
+        if not full.get('isDraft') or not head or not board.is_flow_repo(self.repo):
+            return
+        if self.dry:
+            return self.note(f"would run the ready step of draft {self.repo}#{n} at {head[:8]}")
+        from . import p6merge
+        res = (self.p6ready or p6merge.ready_draft)(self.repo, n, head, gql=self.g['gql'], sh=self._sh)
+        if res.get('ready'):
+            return self.note(f"{self.repo}#{n}: Codex clean on its draft at {head[:8]}: made ready, "
+                             f"in {board.AUTO_REVIEW}, worker parked; " + '; '.join(res.get('notes') or []))
+        self.note(f"{self.repo}#{n}: draft not made ready at {head[:8]}: {res.get('why')}")
 
     def do_ci(self, a):
         from . import advance
