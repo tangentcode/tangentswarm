@@ -12,6 +12,10 @@ LLM run did fixed steps. Now the swarm does them. Triggers:
 A done report whose every failing check is only a wait for review (waits(): a draft, no Codex
 result on the head yet, required CI still running) is no exception (tangentswarm #270): hold()
 makes the PR ready, asks Codex, moves the card to Auto Review and parks the worker.
+tangentswarm #486: swarm-webhook runs the same steps when Codex is clean on the head of a draft
+whose card is in In Progress or Auto Review (ready_draft, trigger codex-clean): a worker that
+pushed, asked Codex itself and ended its turn makes no done report. That clean result is not
+final (draftclean): the PR waits for a Codex review after it was marked ready.
 
 A done report or MERGE-READY comment first resolves the Codex threads the worker addressed
 (tangentswarm #454, addressed_threads): Codex is clean on the head, and a worker reply in the
@@ -85,6 +89,7 @@ SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 MERGE_READY_RE = re.compile(r'^\s*MERGE-READY\s+([0-9a-f]{40})\b')
 CI_OK = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
 SHA_WORD_RE = re.compile(r'\b[0-9a-f]{7,40}\b')
+CLEAN_TRIGGER = 'codex-clean'  # tangentswarm #486: Codex clean on a draft's head (ready_draft)
 RESOLVE_TRIGGERS = ('done', 'comment')  # the worker's own done reports (tangentswarm #454)
 RESOLVE_Q = 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}'
 
@@ -93,7 +98,7 @@ FIELDS = """number state isDraft baseRefName headRefOid headRefName headReposito
  labels(first:50){nodes{name}}
  closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
  comments(last:60){nodes{author{login} body createdAt}}
- reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
+ reviews(last:30){nodes{author{login} submittedAt commit{oid} comments(first:20){totalCount nodes{body}}}}
  reviewThreads(last:100){pageInfo{hasPreviousPage}
   nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid} body}}}}
  branchCommits: commits(last:100){nodes{commit{oid}}}
@@ -241,11 +246,12 @@ def ci_problem(pr, head):
     return None
 
 
-def waits(pr, head):
-    """The reasons of problems(pr, head) that are only a wait for review (tangentswarm #270): the
-    PR is a draft, Codex has no result on the head yet (no review, or a running or missing
-    summary), required CI still runs. A failed check, Codex findings or anything else is not
-    a wait."""
+def waits(pr, head, repo=None):
+    """The reasons of problems(pr, head, repo=repo) that are only a wait for review (tangentswarm
+    #270): the PR is a draft, Codex has no result on the head yet (no review, or a running or
+    missing summary), Codex has not reviewed the head since the swarm marked the draft ready
+    (draftclean, tangentswarm #486), required CI still runs. A failed check, Codex findings or
+    anything else is not a wait."""
     if not pr or pr.get('state') != 'OPEN' or (pr.get('headRefOid') or '') != head:
         return []
     from . import advance
@@ -256,12 +262,23 @@ def waits(pr, head):
     why = ci_problem(pr, head)
     if why and why.startswith('required CI is still running'):
         out.append(why)
+    why = fresh_problem(pr, head, repo)
+    if why:
+        out.append(why)
     return out
 
 
-def only_waits(pr, head, why):
+def fresh_problem(pr, head, repo):
+    """tangentswarm #486: why the Codex result on head is not final yet (draftclean), or None."""
+    if not repo or (pr.get('headRefOid') or '') != head:
+        return None
+    from . import draftclean
+    return draftclean.problem(pr, repo)
+
+
+def only_waits(pr, head, why, repo=None):
     """True when there are reasons and each one is a wait (waits())."""
-    w = set(waits(pr, head))
+    w = set(waits(pr, head, repo))
     return bool(why) and all(x in w for x in why)
 
 
@@ -283,7 +300,7 @@ def problems(pr, head, base='main', repo=None):
     if now != head:
         out.append(f"the PR head is {now[:8] or 'unknown'}, not the reported {head[:8]}")
         return out  # the other checks would read another head
-    why = codex_problem(pr, head)
+    why = codex_problem(pr, head) or fresh_problem(pr, head, repo)
     if why:
         out.append(why)
     why = stacked.problem(pr, base=base)  # tangentswarm #164
@@ -379,7 +396,7 @@ class P6Merge:
                 # comes back here as 'merged' (elsewhere) and runs the cleanup
                 why = [f"{self.repo} has hold_merge: the swarm never merges its PRs; Michal merges by hand"] + why
             if why and not elsewhere:
-                if self.trigger == 'done' and only_waits(pr, self.head, why):
+                if self.trigger == 'done' and only_waits(pr, self.head, why, self.repo):
                     return self.hold(pr, why)  # tangentswarm #270: it only waits for review
                 return self.refuse(why)
             if elsewhere:
@@ -477,16 +494,26 @@ class P6Merge:
         if why_not:
             return self.not_held(why, why_not)
         card = self._card_now
+        if self.trigger == CLEAN_TRIGGER and not card['draft']:  # a duplicate run, or a person, readied it
+            return self.not_held(why, 'the PR is not a draft any more: left as it is')
         if card['draft']:
+            from . import draftclean
+            # tangentswarm #486: marked first, so no MinBot check counts the draft's result as final
+            tok = draftclean.mark(self.repo, self.n, self.head) if self.trigger == CLEAN_TRIGGER else None
             try:
                 self.sh(['gh', 'pr', 'ready', str(self.n), '-R', self.repo])
                 self.note(f"{self.repo}#{self.n} marked ready")
             except Exception as e:
+                if tok is not None:
+                    draftclean.unmark(self.repo, self.n, tok)
                 return self.not_held(why, f"gh pr ready failed: {type(e).__name__}: {str(e)[:160]}")
         try:
             from . import advance, codexrounds
             full = advance.codex_details(self.gql, self.n, self.repo)  # a fresh read for the ask
-            res = (self._ask or codexrounds.ask)(self.n, self.head, 'p6merge', full, repo=self.repo, sh=self.sh)
+            # tangentswarm #486: the draft's clean result is not final: ask once more
+            again = {'again': True} if self.trigger == CLEAN_TRIGGER else {}
+            res = (self._ask or codexrounds.ask)(self.n, self.head, 'p6merge', full, repo=self.repo, sh=self.sh,
+                                                 **again)
             self.note(f'posted "@codex review" for {self.head[:8]}' if res.get('posted')
                       else f"no Codex ask for {self.head[:8]}: {res.get('why')}")
         except Exception as e:
@@ -517,12 +544,42 @@ class P6Merge:
         return {'merged': False, 'ready': True, 'pr': self.n, 'repo': self.repo, 'head': self.head,
                 'notes': self.notes, 'why': f"it waits for review ({text}): " + '; '.join(self.notes)}
 
+    def only_waits(self, pr, why):
+        return only_waits(pr, self.head, why, self.repo)
+
+    def ready_draft(self):
+        """tangentswarm #486: Codex is clean on the head of this draft PR. A worker that pushed,
+        asked Codex itself and ended its turn made no done report, so nothing marked the PR ready
+        (#480, #482, #484, #485). When the PR is an open draft at the head, Codex is clean on it
+        and every other reason is a wait, run the hold() steps: mark it ready, ask Codex once
+        more (the draft's result is not final: draftclean), move the card from In Progress to
+        Auto Review (or leave it there) and park the worker. Never a merge and never an
+        exception to MethBot: anything else is a note, and the worker's own flow goes on. Runs
+        under a lock of the PR and head, so a duplicate Codex event waits and then finds the PR
+        ready (hold() stops it)."""
+        if not board.is_flow_repo(self.repo):
+            return {'ready': False, 'why': f"{self.repo} is not on a board that runs the swarm flow"}
+        if not SHA_RE.match(self.head or ''):
+            return {'ready': False, 'why': f"the full head sha is needed (got {self.head!r})"}
+        from . import advance
+        with alerts.once_lock(f"p6ready:{self.repo}#{self.n}@{self.head}"):
+            pr, why = self.verify()
+            if not pr.get('isDraft') or (pr.get('headRefOid') or '') != self.head:
+                return {'ready': False, 'why': f"{self.repo}#{self.n} is not a draft at {self.head[:8]}: nothing to do"}
+            if advance.codex_decision(pr)[0] != 'clean':
+                return {'ready': False, 'why': f"Codex is not clean on {self.head[:8]}: nothing to do"}
+            if self.held():
+                return {'ready': False, 'why': f"{self.repo} has hold_merge: left as it is"}
+            if not self.only_waits(pr, why):
+                return {'ready': False, 'why': 'it does not only wait for review: ' + '; '.join(why)}
+            return self.hold(pr, why)
+
     def review_blocker(self):
         """Why the hold must stop now, from a fresh read of the merge blockers (verify(): the
         same read and UNKNOWN retries as the run), or None. Codex on PR #272: Codex findings or
         red CI that came while the hold ran are not a wait, so the worker must not be parked."""
         pr, why = self.verify()
-        if why and not only_waits(pr, self.head, why):
+        if why and not self.only_waits(pr, why):
             return 'it no longer only waits for review: ' + '; '.join(why)
         return None
 
@@ -565,7 +622,9 @@ class P6Merge:
         from . import parking, spool
         parking.intend(self.repo, self.n, 'park')
         spool.submit('park', str(Path.home()), mode='park', repo=self.repo, pr=self.n,
-                     branch=pr.get('headRefName') or '', why='its done report waits for review (tangentswarm #270)')
+                     branch=pr.get('headRefName') or '',
+                     why=('Codex was clean on its draft: made ready, it waits for review (tangentswarm #486)'
+                          if self.trigger == CLEAN_TRIGGER else 'its done report waits for review (tangentswarm #270)'))
         return f"queued the park of the worker of {self.repo}#{self.n}"
 
     def refuse(self, why):
@@ -1003,6 +1062,17 @@ def backlog_issues(gql, b, org=None, slow=None):
         cursor = items['pageInfo']['endCursor']
     from . import slowtrack
     return slowtrack.order(out, lambda i: board.pick_key(i, None), slow)
+
+
+def ready_draft(repo, n, head, **kw):
+    """tangentswarm #486: P6Merge.ready_draft for one PR and head. Never raises."""
+    try:
+        return P6Merge(repo, n, head, CLEAN_TRIGGER, **kw).ready_draft()
+    except Exception as e:
+        from . import eventdb
+        eventdb.log_event('p6-merge', source='p6merge', action='error', pr=int(n), repo=repo,
+                          error=f"{type(e).__name__}: {str(e)[:300]}", detail={'head': head, 'trigger': CLEAN_TRIGGER})
+        return {'ready': False, 'why': f"the ready step failed: {type(e).__name__}: {str(e)[:200]}"}
 
 
 def run(repo, n, head, trigger, **kw):
