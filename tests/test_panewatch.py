@@ -99,6 +99,7 @@ class Rig:
         self.transcripts = []
         self.calls, self.told, self.handoffs, self.routes, self.wakes, self.incidents = [], [], [], [], [], []
         self.parks = []
+        self.procs = []  # the worker's own processes in its worktree (tangentswarm #479)
         self.results = {}
         self.st = alerts.state()
 
@@ -117,7 +118,8 @@ class Rig:
             wake=lambda why, key, pr=None, detail=None: self.wakes.append((why, detail)),
             incident=lambda key, title, what, **kw: self.incidents.append((key, title, what, kw.get('fix'))),
             st=self.st, shell_root=lambda pid: shell_root, spawn=sync,
-            park=lambda pane, n, why: self.parks.append((pane, n, why)) or (True, f'{pane}: parked'))
+            park=lambda pane, n, why: self.parks.append((pane, n, why)) or (True, f'{pane}: parked'),
+            procs=lambda top: list(self.procs))
         self.prs = {'feat': pr} if pr else {}
 
     def run(self, now):
@@ -405,15 +407,96 @@ def test_a_handoff_that_does_not_finish_is_retried_then_goes_to_swarmbot(worker,
     assert r.run(240) == [] and len(r.handoffs) == 3  # once per head
 
 
-def test_a_dirty_idle_worker_is_nudged_and_told_to_swarmbot_once(worker):
-    """tangentswarm #120: stray files or unpushed commits: not moved; reported once to the bot."""
+def test_a_dirty_idle_worker_is_nudged_and_told_to_swarmbot_once(worker, monkeypatch):
+    """tangentswarm #120: stray files or unpushed commits: not moved; reported once to the bot.
+    tangentswarm #479: the bot is told only when the worker is still idle in the same state
+    NUDGE_WAIT s after the nudge."""
+    monkeypatch.setattr(PW, 'NUDGE_WAIT', 300)
     r = Rig(dict(worker, dirty=True, ahead=2), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
     r.run(0)
-    out = r.run(60)
-    r.run(120)
+    assert 'nudged' in r.run(60)[0] and len(r.told) == 1 and r.wakes == []
+    assert r.run(60 + 299) == [] and r.wakes == [] and r.incidents == []
+    out = r.run(60 + 300)
     assert r.handoffs == [] and len(r.told) == 1 and 'swarmbot told' in out[0]
     assert len(r.wakes) == 1 and 'uncommitted changes, 2 unpushed commit(s)' in r.wakes[0][0]
     assert len(r.incidents) == 1
+    r.run(60 + 600)
+    assert len(r.wakes) == 1 and len(r.told) == 1  # once per head and state
+
+
+def test_a_nudge_that_works_wakes_no_one(worker, monkeypatch):
+    """tangentswarm #479 (methodology #333, #334, #344, #345): the worker commits and pushes
+    after the nudge, so swarmbot is never woken and no incident is filed."""
+    monkeypatch.setattr(PW, 'NUDGE_WAIT', 120)
+    r = Rig(dict(worker, dirty=True), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
+    r.run(0)
+    assert 'nudged' in r.run(60)[0]
+    r.worker = dict(worker)  # committed and pushed; the Stop hook handed it off
+    r.prs['feat'] = AR
+    for t in (120, 180, 60 + 120, 60 + 600):
+        r.run(t)
+    assert len(r.told) >= 1 and r.told[0][1].startswith('Coordinator: #7:')
+    assert r.wakes == [] and r.incidents == []
+
+
+def test_a_dirty_worker_that_waits_for_its_own_test_run_is_left_alone(worker, monkeypatch):
+    """tangentswarm #479: each of the four workers ended its turn while its own test run
+    waited for a test slot. While its own processes run in the worktree, no nudge and no wake,
+    up to BUSY_WAIT s of an unchanged screen; then the nudge."""
+    monkeypatch.setattr(PW, 'BUSY_WAIT', 400)
+    r = Rig(dict(worker, ahead=1), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
+    r.procs = [(4154130, 'python3 /home/memnar/bin/test-slot npx vitest run')]
+    for t in (0, 60, 120, 399):
+        assert r.run(t) == []
+    assert r.told == [] and r.wakes == [] and r.incidents == []
+    assert 'waits' in PW.read_report()['panes']['%1']['note']
+    assert 'nudged' in r.run(400)[0] and len(r.told) == 1 and r.wakes == []
+
+
+def test_the_worker_starts_a_test_run_after_the_nudge_so_no_wake_yet(worker, monkeypatch):
+    """tangentswarm #479 (class 1: the state is read again right before the escalation): the
+    nudged worker went back to wait for its tests; swarmbot is told only once nothing of its
+    own runs and it is still idle in the same state."""
+    monkeypatch.setattr(PW, 'NUDGE_WAIT', 100)
+    monkeypatch.setattr(PW, 'BUSY_WAIT', 10000)
+    r = Rig(dict(worker, dirty=True), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
+    r.run(0)
+    assert 'nudged' in r.run(60)[0]
+    r.procs = [(1665525, 'cargo test')]
+    assert r.run(300) == [] and r.wakes == []
+    r.procs = []
+    assert 'swarmbot told' in r.run(360)[0] and len(r.wakes) == 1 and len(r.told) == 1
+
+
+def test_a_test_run_past_busy_wait_gets_the_nudge_but_never_the_wake(worker, monkeypatch):
+    """Codex on PR #484: BUSY_WAIT bounds only the wait before the nudge. A test run that
+    still runs past BUSY_WAIT + NUDGE_WAIT gets the nudge, but swarmbot is woken only once
+    no process of the worker's own runs."""
+    monkeypatch.setattr(PW, 'BUSY_WAIT', 300)
+    monkeypatch.setattr(PW, 'NUDGE_WAIT', 100)
+    r = Rig(dict(worker, ahead=1), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
+    r.procs = [(4154130, 'python3 /home/memnar/bin/test-slot npx vitest run')]
+    r.run(0)
+    assert r.run(299) == [] and r.told == []
+    assert 'nudged' in r.run(300)[0] and len(r.told) == 1
+    for t in (400, 500, 2000):
+        assert r.run(t) == [] and r.wakes == [] and r.incidents == []
+    assert 'waits' in PW.read_report()['panes']['%1']['note']
+    r.procs = []
+    assert 'swarmbot told' in r.run(2060)[0] and len(r.wakes) == 1 and len(r.told) == 1
+
+
+def test_a_restarted_watcher_waits_a_full_nudge_wait_before_the_wake(worker, monkeypatch):
+    """tangentswarm #479: the nudge time is kept in memory; a watcher that starts after the
+    nudge was sent (the once-key is on disk) does not nudge again and waits NUDGE_WAIT s."""
+    monkeypatch.setattr(PW, 'NUDGE_WAIT', 200)
+    r = Rig(dict(worker, dirty=True), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
+    r.run(0)
+    assert 'nudged' in r.run(60)[0]
+    r2 = Rig(dict(worker, dirty=True), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
+    r2.run(1000)
+    assert r2.run(1060) == [] and r2.run(1060 + 199) == [] and r2.told == [] and r2.wakes == []
+    assert 'swarmbot told' in r2.run(1060 + 200)[0] and len(r2.wakes) == 1 and r2.told == []
 
 
 def test_the_watcher_runs_the_handoff_itself_not_through_the_spool(worker, monkeypatch):
@@ -478,6 +561,7 @@ def test_a_failed_escalation_is_retried_not_marked_done(worker, monkeypatch, wt_
     """Codex on PR #129: the once-key of a timed-out handoff or a dirty worker is saved only
     after swarmbot was told; a failed wake is tried again next pass (the nudge is not repeated)."""
     monkeypatch.setattr(PW, 'HANDOFF_WAIT', 0)
+    monkeypatch.setattr(PW, 'NUDGE_WAIT', 0)
     r = Rig(dict(worker, **wt_extra), (IDLE, True), pr=dict(AR, col=col))
     r.results = {i: {'done': False, 'why': 'GitHub lag'} for i in range(1, 9)}
     real = r.w.wake
@@ -489,10 +573,14 @@ def test_a_failed_escalation_is_retried_not_marked_done(worker, monkeypatch, wt_
         return real(*a, **k)
     r.w.wake = flaky
     r.run(0)
-    assert 'OSError: disk full' in r.run(60)[0] and r.wakes == []
-    out = r.run(120)
+    t = 60
+    if wt_extra:  # tangentswarm #479: the nudge goes first, on its own pass
+        assert 'nudged' in r.run(t)[0] and r.wakes == []
+        t += 60
+    assert 'OSError: disk full' in r.run(t)[0] and r.wakes == []
+    out = r.run(t + 60)
     assert len(r.wakes) == 1 and ('woke swarmbot' in out[0] or 'swarmbot told' in out[0])
-    assert r.run(180) == [] and len(r.wakes) == 1 and len(r.told) == (1 if wt_extra else 0)
+    assert r.run(t + 120) == [] and len(r.wakes) == 1 and len(r.told) == (1 if wt_extra else 0)
 
 
 # -- tangentswarm #180: one combined incident per pass, each finding filed once -------------

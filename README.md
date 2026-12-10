@@ -1509,8 +1509,12 @@ did not change for a minute has finished or stopped. It then acts on a worker pa
   moves the card to Auto Review and asks Codex, also for a head that was handed off before
   (a finding the worker found already fixed). A handoff that does not finish in
   `SWARM_HANDOFF_WAIT` s goes to swarmbot once, with an incident
-- idle with uncommitted files or unpushed commits: one nudge, and swarmbot is told once,
-  with an incident; the card is not moved
+- idle with uncommitted files or unpushed commits: while the worker's own processes still
+  run in its worktree (a test run that waits for a test slot), the watcher waits, up to
+  `SWARM_BUSY_WAIT` s (1800) of an unchanged screen. Then one nudge. swarmbot is told once,
+  with an incident, only when the worker is still idle in the same state `SWARM_NUDGE_WAIT` s
+  (600) after the nudge: a nudge that works wakes no one (tangentswarm #479). The card is not
+  moved
 - a question in the pane: queued as a needs-input report (a worker never asks in its pane)
 - a menu, a frozen busy screen, or a trust dialog that stays: swarmbot diagnoses
 
