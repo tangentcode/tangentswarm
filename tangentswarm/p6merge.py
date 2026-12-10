@@ -17,8 +17,8 @@ whose card is in In Progress or Auto Review (ready_draft, trigger codex-clean): 
 pushed, asked Codex itself and ended its turn makes no done report. That clean result is not
 final (draftclean): the PR waits for a Codex review after it was marked ready.
 
-A done report or MERGE-READY comment first resolves the Codex threads the worker addressed
-(tangentswarm #454, addressed_threads): Codex is clean on the head, and a worker reply in the
+A done report, a MERGE-READY comment or the draft-ready step (tangentswarm #492) first
+resolves the Codex threads the worker addressed (tangentswarm #454, addressed_threads): Codex is clean on the head, and a worker reply in the
 thread names a fix commit on the branch. Workers never resolve threads themselves (the Claude
 Code auto-mode classifier denies resolveReviewThread). Then the checks are read again.
 
@@ -564,15 +564,29 @@ class P6Merge:
         from . import advance
         with alerts.once_lock(f"p6ready:{self.repo}#{self.n}@{self.head}"):
             pr, why = self.verify()
-            if not pr.get('isDraft') or (pr.get('headRefOid') or '') != self.head:
-                return {'ready': False, 'why': f"{self.repo}#{self.n} is not a draft at {self.head[:8]}: nothing to do"}
-            if advance.codex_decision(pr)[0] != 'clean':
-                return {'ready': False, 'why': f"Codex is not clean on {self.head[:8]}: nothing to do"}
-            if self.held():
-                return {'ready': False, 'why': f"{self.repo} has hold_merge: left as it is"}
+            stop = self.draft_stop(pr, advance)
+            if stop:
+                return stop
+            # tangentswarm #492: resolve the Codex threads the worker addressed, as a done report
+            # does (resolve_addressed); a thread the worker did not address still blocks
+            if self.resolve_addressed(pr):
+                pr, why = self.verify()  # the resolves changed the threads: read it all again
+                stop = self.draft_stop(pr, advance)
+                if stop:
+                    return stop
             if not self.only_waits(pr, why):
                 return {'ready': False, 'why': 'it does not only wait for review: ' + '; '.join(why)}
             return self.hold(pr, why)
+
+    def draft_stop(self, pr, advance):
+        """The ready_draft result when pr (a fresh read) must be left as it is, else None."""
+        if not pr.get('isDraft') or (pr.get('headRefOid') or '') != self.head:
+            return {'ready': False, 'why': f"{self.repo}#{self.n} is not a draft at {self.head[:8]}: nothing to do"}
+        if advance.codex_decision(pr)[0] != 'clean':
+            return {'ready': False, 'why': f"Codex is not clean on {self.head[:8]}: nothing to do"}
+        if self.held():
+            return {'ready': False, 'why': f"{self.repo} has hold_merge: left as it is"}
+        return None
 
     def review_blocker(self):
         """Why the hold must stop now, from a fresh read of the merge blockers (verify(): the

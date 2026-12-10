@@ -424,3 +424,73 @@ def test_a_failed_read_keeps_a_ready_restore_a_ready_restore():
         raise RuntimeError('net')
     draftq.retry_due(boom, lambda r, n: pytest.fail('no draft'), now=lambda: 101.0, out=lambda l: None)
     assert draftq.load()[f'{TS}#480']['action'] == 'ready'
+
+
+# -- tangentswarm #492: the ready step resolves the Codex threads the worker addressed ---------
+
+from test_p6merge import addressed, on_branch  # noqa: E402
+
+# (name, repo, threads, branch oids, resolved ids, made ready)
+THREAD_MATRIX = [
+    ('addressed-ts', TS, [addressed()], (OLD, 'c' * 40, HEAD), ['TA'], True),
+    ('addressed-meth', METH, [addressed()], (OLD, 'c' * 40, HEAD), ['TA'], True),
+    ('three-addressed', TS, [addressed('T1'), addressed('T2'), addressed('T3')], (OLD, 'c' * 40, HEAD),
+     ['T1', 'T2', 'T3'], True),
+    ('not-addressed', TS, [addressed(reply='Will look.')], (OLD, 'c' * 40, HEAD), [], False),
+    ('fix-not-on-branch', TS, [addressed()], (OLD, HEAD), [], False),
+    ('one-addressed-one-not', TS, [addressed('T1'), addressed('T2', reply='Will look.')], (OLD, 'c' * 40, HEAD),
+     ['T1'], False),
+]
+
+
+@pytest.mark.parametrize('name,repo,threads,oids,resolved,made', THREAD_MATRIX, ids=[r[0] for r in THREAD_MATRIX])
+def test_ready_step_thread_matrix(name, repo, threads, oids, resolved, made):
+    """The issue's tests: a Codex-clean draft whose open Codex threads the worker addressed is
+    resolved and made ready; a thread the worker did not address keeps it a draft."""
+    w = World([on_branch(full(draft=True, threads=threads), oids=oids)])
+    asked, parked, kw = tools()
+    r = ready(w, repo=repo, **kw)
+    assert w.resolves == resolved
+    assert bool(r.get('ready')) is made, r
+    assert bool(readies(w)) is made and w.merges() == [] and w.posts == []
+    if not made:
+        assert 'unresolved review thread(s)' in r['why'] and asked == [] and parked == []
+
+
+def test_a_resolve_that_fails_keeps_the_draft():
+    """Class 3: a resolve GitHub refused or did not confirm is no resolve: no ready."""
+    for fails, ok in ((True, True), (False, False)):
+        w = World([on_branch(full(draft=True, threads=[addressed()]))])
+        w.resolve_fails, w.resolve_ok = fails, ok
+        asked, parked, kw = tools()
+        r = ready(w, **kw)
+        assert w.resolves == ['TA'] and r['ready'] is False and readies(w) == [] and parked == []
+        assert '1 unresolved review thread(s)' in r['why']
+
+
+def test_the_draft_is_read_again_after_the_resolve():
+    """Class 1: a push that came while the threads were resolved stops the ready step."""
+    first = on_branch(full(draft=True, threads=[addressed()]))
+    moved = on_branch(full(draft=True, head='c' * 40, threads=[addressed()]), oids=(OLD, 'c' * 40))
+    w = World([first, moved])
+    asked, parked, kw = tools()
+    r = ready(w, **kw)
+    assert w.resolves == ['TA'] and r['ready'] is False and 'not a draft at' in r['why']
+    assert readies(w) == [] and asked == [] and parked == []
+
+
+def test_a_duplicate_codex_event_resolves_once():
+    """Class 5: the second event reads the threads resolved and the PR ready: nothing to do."""
+    w = ReadyWorld([on_branch(full(draft=True, threads=[addressed()]))])
+    asked, parked, kw = tools()
+    assert ready(w, **kw)['ready'] is True
+    r = ready(w, **kw)
+    assert w.resolves == ['TA'] and r['ready'] is False and len(readies(w)) == 1
+
+
+def test_a_hold_merge_repo_resolves_nothing(monkeypatch):
+    w = World([on_branch(full(draft=True, threads=[addressed()]))])
+    monkeypatch.setattr(M.P6Merge, 'held', lambda self: True)
+    asked, parked, kw = tools()
+    r = ready(w, **kw)
+    assert r['ready'] is False and 'hold_merge' in r['why'] and w.resolves == []
