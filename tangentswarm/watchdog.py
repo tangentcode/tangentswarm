@@ -8,6 +8,9 @@ thread of the swarm-promoted daemon):
   - Staging holds PRs with no promote result for PROMOTE_GRACE: one alert (a swarmbot wake)
     with the Staging place's last note for each such PR and a suggested fix (item 4a;
     tangentswarm #443: the clock restarts at each place pass that checked the PR). tangentswarm
+    #477: a PR that the place holds is stalled only when its place record (step or note) did
+    not change for the step's limit plus PROMOTE_GRACE; a test run, a staging deploy or a
+    gate wait is normal work. The alert names what the place waits for. tangentswarm
     #210: Human Review has no target, so an empty Human Review is not a stall by itself
   - hung test or automation processes in worker worktrees are killed, and swarmbot is
     woken to diagnose with the process facts and the pane capture (item 4d)
@@ -158,6 +161,8 @@ FIXES = [
     (r'diff against its base is empty', 'answer the Needs Input question on #{n}: close it as superseded'),
     (r'carries commits of open PR', 'land the PR that #{n} names first (tangentswarm #174)'),
     (r'conflict|merge', 'send #{n} a merge-main relay (swarm-advance --cascade does it)'),
+    (r'tests? (still running|started|did not start|not read)',
+     'check the test runs on the head of #{n} (gh run list): a hung or lost run holds the place'),
     (r'serve|deploy|staging', 'redeploy staging so it serves the head of #{n}'),
     (r'screenshot|template|7a|7b', 'the worker of #{n} adds the screenshots or fills in the PR body template'),
     (r'not open', '#{n} is closed: move its card out of Staging'),
@@ -171,51 +176,84 @@ def fix_for(n, why):
     return 'swarmbot diagnoses'
 
 
-def promote_stall(hr, staging, left, since, now, grace=None, seen=None):
+def promote_stall(hr, staging, left, since, now, grace=None, seen=None, held=None):
     """(text or None, since). hr: Human Review count (not used since tangentswarm #210: a
     Staging PR leaves for Human Review or Ready, by its label, and neither has a target);
     staging: Staging PR numbers; left: {n: why} from the last promote pass; since:
     {n: when this check first saw n in Staging} (Codex on PR #233: a clock per PR, so a PR
     that just arrived after its predecessors moved on is not reported as stalled); seen:
-    {n: when the last promote pass checked n} (tangentswarm #443: the Staging place records
-    it; a PR that the place checks on every pass is not stalled, one with no promote result
-    for grace seconds is). The text names only the stalled PRs, with a diagnosis."""
+    {n: when the last promote pass checked n} (tangentswarm #443); held: {n: (what the place
+    waits for, since when, the step's limit)} of the PRs that the Staging place holds
+    (stagingplace.wait_of, tangentswarm #477: a test run, a staging deploy or a gate wait is
+    normal work, so such a PR is stalled only when its place record did not change for the
+    step's limit plus grace). A PR that the place does not hold is stalled after grace with
+    no promote result. The text names only the stalled PRs, with a diagnosis."""
     since = {n: t for n, t in (since or {}).items() if n in staging} if isinstance(since, dict) else {}
     for n in staging:
         since.setdefault(n, now)
-    seen = seen or {}
-    last = {n: max(since[n], seen.get(n) or 0) for n in staging}
-    g = PROMOTE_GRACE if grace is None else grace
-    stuck = sorted(n for n in staging if now - last[n] >= g)
+    stuck = stalled(staging, since, now, grace, seen, held)
     if not stuck:
         return None, since or None
+    seen, held = seen or {}, held or {}
     rows = []
-    for n in stuck:
+    for n in sorted(stuck):
         why = left.get(n) or 'no promote result (the gate lock was busy, or a GitHub limit)'
-        if seen.get(n):
+        if n in held:
+            what, at, limit = held[n]
+            why = (f"the Staging place waits for {what}, with no change for {int((now - stuck[n]) // 60)} min "
+                   f"(the step's limit is {limit // 60} min): {left.get(n) or 'no note'}")
+        elif seen.get(n):
             why = f"last promote pass {int((now - seen[n]) // 60)} min ago: {why}"
-        rows.append(f"#{n}: {why} -> fix: {fix_for(n, why) if n in left else 'check swarm-promoted (journalctl --user -u swarm-promoted)'}")
-    return (f"Staging holds {len(stuck)} PR(s) that did not move on to Human Review or Ready, with no promote "
-            f"result for {int((now - min(last[n] for n in stuck)) // 60)} min: promote stalled. "
+        fix = fix_for(n, left[n]) if n in left else 'check swarm-promoted (journalctl --user -u swarm-promoted)'
+        rows.append(f"#{n}: {why} -> fix: {fix}")
+    return (f"Staging holds {len(stuck)} PR(s) that did not move on to Human Review or Ready, with no progress "
+            f"for {int((now - min(stuck.values())) // 60)} min: promote stalled. "
             + ' | '.join(rows)), since
 
 
+def stalled(staging, since, now, grace=None, seen=None, held=None):
+    """{n: the time its clock started} of the stalled Staging PRs (promote_stall). The clock
+    of a PR that the place holds starts at the last change of its place record; of another
+    PR, at its last promote pass. A time from the place (place.json) is the clock and the
+    alert key by itself: a watchdog restart does not start it again (Codex on PR #482: the
+    same stall got a new key and a second incident). since (this watchdog's first look) is
+    the clock only when the place has no time. since must hold every PR in staging."""
+    seen, held = seen or {}, held or {}
+    g = PROMOTE_GRACE if grace is None else grace
+    out = {}
+    for n in staging:
+        if n in held:
+            _, at, limit = held[n]
+            last, lim = at or since[n], limit + g
+        else:
+            last, lim = seen.get(n) or since[n], g
+        if now - last >= lim:
+            out[n] = last
+    return out
+
+
 def place_results(staging, result=None):
-    """({n: when the last promote pass checked n}, {n: its note}) of the Staging PRs, from the
-    Staging place record (stagingplace.last_result, tangentswarm #443). Never raises."""
+    """({n: when the last promote pass checked n}, {n: its note}, {n: stagingplace.wait_of})
+    of the Staging PRs that the Staging place holds, from its record (stagingplace.held,
+    tangentswarm #443, #477). Never raises."""
+    from . import stagingplace
     if result is None:
-        from .stagingplace import last_result as result
-    seen, notes = {}, {}
+        result = stagingplace.held
+    seen, notes, held = {}, {}, {}
     for n in staging:
         try:
-            at, note = result(n)
+            rec = result(n)
+            wait = stagingplace.wait_of(rec) if rec else None
         except Exception:
             continue
-        if at:
-            seen[n] = at
-        if note:
-            notes[n] = note
-    return seen, notes
+        if not rec:
+            continue
+        if rec.get('checked'):
+            seen[n] = rec['checked']
+        if rec.get('note'):
+            notes[n] = rec['note']
+        held[n] = wait
+    return seen, notes, held
 
 
 # -- sweeps (item 6) -------------------------------------------------------------------------
@@ -301,7 +339,7 @@ class Watchdog:
         self.autosit = autosit
         self.colsweep = colsweep  # tangentswarm #265: injectable for tests
         self.slot_sweep = slot_sweep  # tangentswarm #405: testslot.sweep; injectable for tests
-        self.place_result = place_result  # tangentswarm #443: stagingplace.last_result, or a fake
+        self.place_result = place_result  # tangentswarm #477: stagingplace.held, or a fake
         self.last_autosit = 0.0
         self.procs = {}
         self.stall_since = None
@@ -387,18 +425,17 @@ class Watchdog:
         for it, c in boardcache.open_prs(snap):
             cols.setdefault(boardcache.col(it), []).append(c['number'])
         staging = cols.get(board.STAGING, [])
-        seen, notes = place_results(staging, self.place_result)
+        seen, notes, held = place_results(staging, self.place_result)
         left = {**notes, **{n: why for n, _, why in (getattr(self.promoter, 'left', None) or [])}}
         text, self.stall_since = promote_stall(len(cols.get(board.HUMAN_REVIEW, [])),
-                                               staging, left, self.stall_since, now, seen=seen)
+                                               staging, left, self.stall_since, now, seen=seen, held=held)
         if not text:
             return []
-        g = PROMOTE_GRACE
-        # one alert per stall: a PR that the place checked again and that stalls again later
-        # gets a new key (its last promote pass is in it)
-        key = 'promote-stall:' + ','.join(f"{n}@{int(seen[n])}" if seen.get(n) else str(n)
-                                          for n in sorted(self.stall_since)
-                                          if now - max(self.stall_since[n], seen.get(n) or 0) >= g)
+        # one alert per stall: a PR whose place record changed (or that a pass checked again)
+        # and that stalls again later gets a new key (the start of its clock is in it)
+        stuck = stalled(staging, self.stall_since, now, seen=seen, held=held)
+        key = 'promote-stall:' + ','.join(f"{n}@{int(stuck[n])}" if (n in held or seen.get(n)) else str(n)
+                                          for n in sorted(stuck))
         if self.dry:
             return [f"would alert swarmbot: {text}"]
         if self.alert(text, key=key, st=self.st):

@@ -272,6 +272,33 @@ def last_result(n):
     return cur.get('checked'), cur.get('note')
 
 
+# tangentswarm #477: what the place waits for in each step (the stall incident names it)
+WAITS = {'tests': 'the test run on the head', 'deploy': 'staging to take the pre-staging push',
+         'served': 'the staging deploy to serve the head', 'gate': 'the gate'}
+
+
+def held(n):
+    """The place record of PR n ({pr, head, step, checked, changed, note, ...}) when the place
+    holds n, else None (tangentswarm #477: the watchdog reads it)."""
+    cur = occupant() or {}
+    return cur if cur.get('pr') == n else None
+
+
+def wait_of(rec):
+    """(what the place waits for, since when, the step's limit in s) of a place record
+    (tangentswarm #477). A running test run, a staging deploy and a gate wait are normal work:
+    a stall is a record that did not change (step or note) for longer than the step's limit.
+    Each step fails on its own after TIMEOUT, so the limit is TIMEOUT. A gate that waits only
+    on worker jobs has its own limit (tangentswarm #475): JOB_TIMEOUT from its last progress
+    (job_since: a PR body change starts it again)."""
+    step = rec.get('step') or 'tests'
+    what = WAITS.get(step, f"step {step}")
+    if step == 'gate' and rec.get('jobs_only'):
+        return ('the gate, which waits on a worker job',
+                rec.get('job_since') or rec.get('changed') or rec.get('checked') or rec.get('started'), JOB_TIMEOUT)
+    return what, rec.get('changed') or rec.get('checked') or rec.get('started'), TIMEOUT
+
+
 def backstop():
     """Why the daemon must run the cascade again soon, or None (Codex on PR #235: the cascade
     never waits, so a test run, a redeploy or a Ready PR that leaves needs a later pass)."""
@@ -543,10 +570,17 @@ class Place:
         """tangentswarm #443: the promote result of this pass. A PR in Staging whose record
         has no recent 'checked' time had no promote pass (the lock was busy, a rate limit hit,
         a queued run was lost): the watchdog wakes the owner bot (watchdog.promote_stall)."""
+        note = self.last_line[:200] if self.last_line else rec.get('note')
+        # tangentswarm #477: the stall clock of the watchdog. A pass with no result (a failed
+        # read) is no progress, even when its note differs (Codex on PR #482): it starts the
+        # clock only when there is none.
+        moved = rec.get('step') != rec.get('changed_step') or note != rec.get('note')
+        if not rec.get('changed') or (moved and not self.no_result):
+            rec['changed'], rec['changed_step'] = int(self.now()), rec.get('step')
         if not self.no_result:
             rec['checked'] = int(self.now())
-        if self.last_line:
-            rec['note'] = self.last_line[:200]
+        if note:
+            rec['note'] = note
 
     def branch(self, p):
         """The head branch of PR p: its card, else GitHub (flow.pr_branch), else ''."""
@@ -742,6 +776,7 @@ class Place:
             self.f.body_alert(n, head, age, body, worker=state())
         if age > TIMEOUT and len(jobs) < len(why):
             return 'fail', f"the gate still waits after {age // 60} min: " + '; '.join(why)[:300]
+        rec['jobs_only'] = bool(why) and len(jobs) == len(why)  # tangentswarm #477: wait_of reads it
         if jobs_now and len(jobs) == len(why):  # tangentswarm #475: worker jobs only
             res = self.job_progress(p, rec, full, jobs_now, why, state)
             if res:
