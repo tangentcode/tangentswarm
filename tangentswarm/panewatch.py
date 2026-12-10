@@ -500,17 +500,21 @@ class PaneWatch:
         the run ends. So: while its own processes run in the worktree, the watcher waits, up to
         BUSY_WAIT s of an unchanged screen. Then one nudge. swarmbot is woken (with an incident)
         only when the worker is still idle in the same state NUDGE_WAIT s after the nudge, and
-        no process of its own runs then; a nudge that works wakes no one."""
+        no process of its own runs then (BUSY_WAIT does not end that wait: the watchdog kills a
+        hung test run); a nudge that works wakes no one."""
         head = p['wt'].get('head')
         key = f"watch-nudge:{p['id']}:{head}:{detail}"
         told = f"watch-stuck:{p['id']}:{head}:{detail}"
         if self.seen(key) and self.seen(told):
             return None
         left = self.procs(p['wt'].get('top') or p.get('path'))
-        if left and (p.get('unchanged_s') or 0) < BUSY_WAIT:
+        nudged = self.seen(key)
+        # BUSY_WAIT bounds only the wait before the nudge; swarmbot is never woken while a
+        # process of the worker's own still runs (Codex on PR #484; the watchdog kills hung runs)
+        if left and (nudged or (p.get('unchanged_s') or 0) < BUSY_WAIT):
             p['note'] = f"idle with {detail}, but {len(left)} process(es) of its own still run in its worktree: waits"
             return None
-        if not self.seen(key):
+        if not nudged:
             self.tell(p['id'], NUDGE.format(n=n or '?', bits=detail))
             self.mark(key)
             self.nudged[key] = now

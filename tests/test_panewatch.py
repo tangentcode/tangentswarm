@@ -468,6 +468,24 @@ def test_the_worker_starts_a_test_run_after_the_nudge_so_no_wake_yet(worker, mon
     assert 'swarmbot told' in r.run(360)[0] and len(r.wakes) == 1 and len(r.told) == 1
 
 
+def test_a_test_run_past_busy_wait_gets_the_nudge_but_never_the_wake(worker, monkeypatch):
+    """Codex on PR #484: BUSY_WAIT bounds only the wait before the nudge. A test run that
+    still runs past BUSY_WAIT + NUDGE_WAIT gets the nudge, but swarmbot is woken only once
+    no process of the worker's own runs."""
+    monkeypatch.setattr(PW, 'BUSY_WAIT', 300)
+    monkeypatch.setattr(PW, 'NUDGE_WAIT', 100)
+    r = Rig(dict(worker, ahead=1), (IDLE, True), pr=dict(AR, col=board.IN_PROGRESS))
+    r.procs = [(4154130, 'python3 /home/memnar/bin/test-slot npx vitest run')]
+    r.run(0)
+    assert r.run(299) == [] and r.told == []
+    assert 'nudged' in r.run(300)[0] and len(r.told) == 1
+    for t in (400, 500, 2000):
+        assert r.run(t) == [] and r.wakes == [] and r.incidents == []
+    assert 'waits' in PW.read_report()['panes']['%1']['note']
+    r.procs = []
+    assert 'swarmbot told' in r.run(2060)[0] and len(r.wakes) == 1 and len(r.told) == 1
+
+
 def test_a_restarted_watcher_waits_a_full_nudge_wait_before_the_wake(worker, monkeypatch):
     """tangentswarm #479: the nudge time is kept in memory; a watcher that starts after the
     nudge was sent (the once-key is on disk) does not nudge again and waits NUDGE_WAIT s."""
