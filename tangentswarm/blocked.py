@@ -552,11 +552,13 @@ def _resume_p4(n, branch, text):
     return f"its worker: {said}"
 
 
-def _resume_p6(repo, n, item, text, manual=False, has_worker=None, revive=None, launch=None, opened=None):
+def _resume_p6(repo, n, item, text, manual=False, has_worker=None, revive=None, launch=None, opened=None,
+               launch_pr=None):
     """A Project 6 PR: a live or parked Claude (slots.revive_p6) gets the line; a refused send
     raises (retried: never a second worker beside one that exists). With no worker at all,
     read right before the start, p6launch starts one on the PR's branch for the issue it
-    closes, with a brief that points at the launch brief."""
+    closes, with a brief that points at the launch brief. A PR that closes no issue of its repo
+    gets a launch keyed by the PR (tangentswarm #474; launch_pr(repo, n): for tests)."""
     from . import blockers, p6launch, slots
     branch = item.get('headRefName') or slots.gh_pr_branch(repo, n)  # a failed read raises: retried
     if not branch:
@@ -572,8 +574,13 @@ def _resume_p6(repo, n, item, text, manual=False, has_worker=None, revive=None, 
               ((item.get('closingIssuesReferences') or {}).get('nodes') or [])
               if i.get('number') and ((i.get('repository') or {}).get('nameWithOwner') or repo) == repo]
     if not issues:
-        raise RuntimeError(f"{repo}#{n} has no worker and closes no issue of {repo}, so p6launch cannot "
-                           "start one: start it by hand")
+        if launch_pr is not None:
+            return launch_pr(repo, n)
+        if (repo, int(n)) in p6launch.spooled():
+            return f"a launch of PR {repo}#{n} is on its way already"
+        path = write_brief(repo, n, branch, item.get('url') or '', issues, text)
+        p6launch.queue_pr(repo, n, f"PR #{n}", str(path), by=p6launch.UNBLOCKED)
+        return f"no worker and no issue of {repo} closed: p6launch of PR {repo}#{n} queued with brief {path}"
     i, title = issues[0]
     # Codex on PR #468: a removal by hand overrides only the blockers open now; the launch-time
     # check still holds the launch for any other (a new one). A lift overrides none (all closed).
@@ -601,12 +608,14 @@ def write_brief(repo, n, branch, url, issues, text):
     original = sweep.original_brief(c)
     first = (f"Read the original brief first: {original}. Its rules still hold." if original
              else "No launch brief was found: the PR body and the issue it closes are the spec.")
+    if not issues:  # tangentswarm #474
+        first += "\n\nThis PR closes no issue in its repo. " + sweep.closing_rule()
     path = Path(brief.BRIEF_DIR) / f"unblocked-{repo.split('/')[-1].lower()}-{int(n)}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"""# {repo} PR #{n}: its hold is lifted (tangentswarm #465)
 
 The swarm started you because the hold on PR #{n} ({url}) on branch {branch} is lifted, and
-no worker had it. You own it now. The issue it closes: {', '.join(f'#{i}' for i, _ in issues)}.
+no worker had it. You own it now. The issue it closes: {', '.join(f'#{i}' for i, _ in issues) or 'none'}.
 
 {first}
 

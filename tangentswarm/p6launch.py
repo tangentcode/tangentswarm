@@ -97,8 +97,11 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
      nodes{number state headRefName repository{nameWithOwner}}}
     projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
-   ...on PullRequest{state labels(first:30){nodes{name}} projectItems(first:20){nodes{id project{id}
+   ...on PullRequest{state headRefName labels(first:30){nodes{name}} projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
+
+
+PR = 'pr'  # tangentswarm #474: the kind of a launch keyed by its open PR, not by an issue
 
 
 class Deferred(Exception):
@@ -153,6 +156,13 @@ def brief_dir():
 SPEC_MAX = 20000  # characters of the issue text kept in the brief
 
 
+# tangentswarm #474 (methodology #350): the swarm merges only a PR that closes an issue, and it
+# starts a worker by the issue that a PR closes. Every worker brief says how to name the issue.
+CLOSING_RULE = ("Keep a closing link in the PR body, for example `Closes #N`, or the swarm cannot merge it. "
+                "When the issue lives in another repo (a docs PR for a code issue), name it with a "
+                "cross-repo closing keyword: `Closes OWNER/REPO#N`.")
+
+
 def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
     """on: (PR, branch) that the PR builds on (tangentswarm #164), or None."""
     from .gatechecks import AFTER_REPORT_RULE
@@ -184,6 +194,7 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
         "post a PR comment whose first line is exactly `MERGE-READY <full head sha>`. Print MERGE-READY "
         "as the last line too, with the PR URL, the check result, and a short summary. Do not merge. "
         "Report done also when you changed nothing (a finding you found already fixed).\n\n"
+        + CLOSING_RULE + "\n\n"
         f"If you find the work is already done on {base} or the PR is irrelevant, say so with evidence "
         "through the swarm MCP needs_input tool and stop.\n\n"
         "Rules: no deploys or restarts, and never kill a process you did not start. Do not edit the live "
@@ -280,6 +291,8 @@ def admit():
 class P6Launcher:
     """One launch of one Project 6 issue. Every side effect is a method or an injected
     callable, so the tests run with no network, no tmux and no real git."""
+
+    kind = None  # tangentswarm #474: PR for a launch keyed by its PR (P6PRLauncher)
 
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
@@ -399,6 +412,10 @@ class P6Launcher:
         return re.search(rf'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:{re.escape(self.repo)})?'
                          rf'#{self.n}(?!\d)', body or '') is not None
 
+    def owns(self, pr, body):
+        """True when the open PR pr (with body) of a candidate branch is this launch's own."""
+        return self.closes(body)
+
     def start_message(self):
         return f'Start work on {self.name} #{self.n}'
 
@@ -428,7 +445,7 @@ class P6Launcher:
             pr, body = self.open_pr(branch)
             self.git('fetch', '-q', 'origin', f'refs/heads/{branch}', check=False)
             if pr:
-                remote = 'ours' if self.closes(body) else 'other'
+                remote = 'ours' if self.owns(pr, body) else 'other'
             else:
                 remote = 'ours' if self.git('log', '-1', '--format=%s', tip, check=False) == self.start_message() \
                     else 'other'
@@ -760,6 +777,8 @@ class P6Launcher:
             kw['by'] = self.by
         if self.allow:
             kw['allow'] = self.allow  # tangentswarm #465: his override, only for those blockers
+        if self.kind:
+            kw['kind'] = self.kind  # tangentswarm #474: a held PR launch starts on the PR again
         (self._hold or hold)(self.repo, self.n, self.title, after=self.after, pr_repo=self.pr_repo
                              if self.pr_repo != self.repo else None, brief=self.brief_file, why=why,
                              at=self.held_at, pick=self.pick, **kw)
@@ -813,12 +832,24 @@ class P6Launcher:
         Read now: a person may have set the hold after the launch was queued or kept."""
         from .sweep import HOLD_COLS, HOLD_LABELS
         node = self.node(pr)
+        # Codex on PR #480 (class 1): a PR closed or merged during the worktree or card steps
+        # gets no worker; this is the read right before each step and the start
+        state = node.get('state')
+        if state != 'OPEN':
+            return f"it is {(state or 'gone').lower()}"
+        moved = self.head_moved(node)
+        if moved:
+            return moved
         _, _, col = self.issue_item(pr, node)
         if col in HOLD_COLS:
             return f"its card is in {col}"
         labels = {(x.get('name') or '').lower() for x in ((node.get('labels') or {}).get('nodes') or [])}
         hit = sorted(labels & HOLD_LABELS)
         return f"it has the label {', '.join(hit)}" if hit else None
+
+    def head_moved(self, node):
+        """Why the PR node's head branch is no longer the one this launch works on, or None."""
+        return None
 
     def stop_if_held(self, pr, step):
         """True (and one note) when PR pr is held on purpose: the launch stops before step, and
@@ -892,6 +923,95 @@ class P6Launcher:
                          f"fail {fails} of {INCOMPLETE_TRIES}: it is launched again after {INCOMPLETE_WAIT} s")
 
 
+class P6PRLauncher(P6Launcher):
+    """tangentswarm #474 (methodology #350): start a worker on open PR repo#n, keyed by the PR.
+    The PR closes no issue in its repo (it was opened by hand, or it names its issue in another
+    repo), so there is no issue to launch: the worker starts on the PR's own head branch, with
+    the given brief (it says what to fix). Nothing new is made on GitHub: no branch, no PR, no
+    card move, no label. The same gates as an issue launch hold the start: admission, the
+    worker cap (a held launch keeps kind PR), a hold column or label on the PR, and a live
+    Claude in the worktree. Each is read right before the start."""
+
+    kind = PR
+
+    def __init__(self, repo, n, title, brief=None, **kw):
+        if not brief:
+            raise ValueError(f"a launch of PR {repo}#{n} needs a brief: the PR has no issue to read the spec from")
+        super().__init__(repo, n, title or f"PR #{n}", brief=brief, **kw)
+
+    def owns(self, pr, body):
+        return int(pr) == self.n  # the branch's open PR is this PR, not another one
+
+    def head_moved(self, node):
+        branch = self.on_branch
+        now = node.get('headRefName')
+        return f"its head branch is {now or 'gone'} now, not {branch}" if now != branch else None
+
+    def launch(self):
+        """The body of run(), under the PR's launch lock: read the PR now, then start."""
+        node = self.node(self.n)
+        self.pick = pick_fields(node)
+        state = node.get('state')
+        if state != 'OPEN':
+            self.note(f"PR {self.repo}#{self.n} is {(state or 'gone').lower()}: no worker start")
+            drop_held(self.repo, self.n)
+            return
+        branch = node.get('headRefName')
+        if not branch:
+            raise RuntimeError(f"{self.repo}#{self.n} is not an open PR with a head branch: no worker start")
+        self.pick_agent(node)
+        ok, why = (self._admit or admit)()
+        if not ok:
+            raise Deferred(f"memory or CPU admission holds the start ({why}); PR {self.repo}#{self.n} "
+                           "stays in In Progress")
+        with (self._slot or p6cap.slot)() as got:
+            full = self.gate() if got else "another worker start holds the cap lock"
+            if full:
+                self.held(full)
+            self.make_on(branch)
+        drop_held(self.repo, self.n)
+
+    def make_on(self, branch):
+        self.pr, self.made_pr = self.n, False
+        self.on_branch = branch
+        o = self.owner(branch)
+        if o == 'conflict':
+            raise self.conflict(branch)
+        if o != 'ours':
+            raise RuntimeError(f"the branch {branch} of {self.repo}#{self.n} is not this PR's head on origin "
+                               "(the PR's branch changed hands or is gone): no worker start")
+        if self.stop_if_held(self.n, 'worktree'):
+            return
+        try:
+            wt = self.worktree(branch)
+            self.made_branch, self.made_wt = branch, wt
+            self.note(f"worktree {wt}")
+            self.note(f"brief {self.brief_file} (given)")
+            why = self.gate()  # read again right before the start (Codex on PR #336)
+            if why:
+                self.held(why)
+            if self.stop_if_held(self.n, 'start'):
+                return
+            self.runner(branch)
+            self.start(self.n, branch, wt, self.brief_file)
+            self.unmark_held(self.n)
+        except (AtCap, Deferred):
+            raise
+        except Exception as e:
+            if not rate_limited(e):
+                self.incomplete(e)
+            raise
+
+    def runner(self, branch):
+        """Runner and Worker on the PR card (tangentswarm #189); the card is not moved."""
+        _, item, _ = self.issue_item(self.n)
+        if not item:
+            return self.note(f"PR #{self.n} has no Project {self.board.number} card")
+        worker = runnerfield.tmux_worker(self.window(self.n, branch))
+        self.note(runnerfield.set_for(self.gql, self.board.id, self.repo, [self.n], runnerfield.TMUX, worker,
+                                      items={self.n: item}))
+
+
 # tangentswarm #465: by of a launch that blocked.resume_worker asks for after a lift. A failed
 # or deferred one is one swarmbot exception, so it is never silent. After a removal of the label
 # by hand, allow names the blockers he overrode (Codex on PR #468: only those; the launch-time
@@ -900,15 +1020,21 @@ UNBLOCKED = 'unblocked'
 
 
 def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, held_at=None, fails=0, by=None,
-          allow=None):
+          allow=None, kind=None):
     """Queue one launch for the swarm-promoted daemon (spool op 'p6launch'). after: the
     {repo, pr, head} of the merge whose pull asked for it. pr_repo: the repo the PR is asked
     for (default: the issue's; another one is refused). brief: the brief file the worker
     starts with, in place of the launch brief (the idle sweep, tangentswarm #250). by: 'pull'
     when the Backlog pull asked for it (tangentswarm #420: a failed one then tells MethBot even
-    with no merge). Returns the request id."""
+    with no merge). kind PR (tangentswarm #474): n is an open PR with no closing issue, and its
+    worker starts on the PR's own branch (P6PRLauncher); brief is then required. Returns the
+    request id."""
     from . import spool
+    if kind == PR and not brief:
+        raise ValueError(f"a launch of PR {repo}#{n} needs a brief: the PR has no issue to read the spec from")
     extra = {'pr_repo': pr_repo} if pr_repo else {}
+    if kind:
+        extra['kind'] = kind
     if brief:
         extra['brief'] = str(brief)
     if held_at:
@@ -924,8 +1050,16 @@ def queue(repo, n, title, after=None, submit=None, pr_repo=None, brief=None, hel
     return res.get('queued')
 
 
+def queue_pr(repo, pr, title, brief, by=None, submit=None):
+    """tangentswarm #474: queue the start of a worker on open PR repo#pr, keyed by the PR (it
+    closes no issue in its repo). In spooled() and in_flight() it is (repo, pr): issue and PR
+    numbers of one repo never collide."""
+    return queue(repo, pr, title, brief=brief, by=by, submit=submit, kind=PR)
+
+
 def spooled(spool_dir=None):
-    """{(repo, issue)} of the p6launch requests in the spool (waiting or running)."""
+    """{(repo, issue)} of the p6launch requests in the spool (waiting or running). For a launch
+    keyed by a PR (kind PR), issue is the PR number."""
     from . import spool
     return {(d.get('repo'), int(d.get('issue') or 0)) for d in spool.in_flight(ops=('p6launch',), spool=spool_dir)}
 
@@ -1021,7 +1155,9 @@ def read_pick(recs, gql=None):
     """{key: pick fields} of the held records [(key, rec)], read now in one GraphQL query, so
     a label set or taken off after the hold counts (a fast-track label added later). Raises on
     a failed read: retry_held then uses the fields kept at hold time."""
-    recs = [(k, r) for k, r in recs if '/' in str(r.get('repo') or '')]
+    # tangentswarm #474: a PR launch is not an issue (issue(number:) of a PR fails the whole
+    # query); it keeps the fields read at its hold
+    recs = [(k, r) for k, r in recs if '/' in str(r.get('repo') or '') and r.get('kind') != PR]
     if not recs:
         return {}
     if gql is None:
@@ -1041,7 +1177,7 @@ def read_pick(recs, gql=None):
 
 
 def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, path=None, now=None, pick=None,
-         fails=0, not_before=None, by=None, allow=None):
+         fails=0, not_before=None, by=None, allow=None, kind=None):
     """Keep one launch that the worker cap held. A launch held again keeps its first place
     (at). Idempotent: one record per repo and issue. pick: the issue's pick fields
     (pick_fields), read at this launch; a launch held again keeps the newest ones.
@@ -1061,6 +1197,8 @@ def hold(repo, n, title, after=None, pr_repo=None, brief=None, why='', at=None, 
             rec['brief'] = str(brief or old.get('brief'))
         if by or old.get('by'):
             rec['by'] = by or old.get('by')
+        if kind or old.get('kind'):
+            rec['kind'] = kind or old.get('kind')  # tangentswarm #474: a PR launch stays one
         if allow or old.get('allow'):
             rec['allow'] = sorted(set(allow or old.get('allow')))
         f = max(int(fails or 0), int(old.get('fails') or 0))
@@ -1313,7 +1451,7 @@ def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=
             try:
                 queue(rec['repo'], rec['issue'], rec.get('title') or '', after=rec.get('after'), submit=submit,
                       pr_repo=rec.get('pr_repo'), brief=rec.get('brief'), held_at=rec.get('at'),
-                      fails=rec.get('fails'), by=rec.get('by'), allow=rec.get('allow'))
+                      fails=rec.get('fails'), by=rec.get('by'), allow=rec.get('allow'), kind=rec.get('kind'))
             except Exception as e:  # kept: the next pass tries again
                 out(f"held launch {k}: not queued ({type(e).__name__}: {str(e)[:160]}); kept")
                 continue
@@ -1416,7 +1554,8 @@ def execute(req, launcher=None, tell=None, alert=None):
             kw['by'] = by  # kept with the launch when the worker cap holds it
         if req.get('allow'):
             kw['allow'] = list(req['allow'])  # tangentswarm #465: his override, kept when held
-        lz = (launcher or P6Launcher)(repo, n, title, **kw)
+        cls = P6PRLauncher if req.get('kind') == PR else P6Launcher  # tangentswarm #474
+        lz = (launcher or cls)(repo, n, title, **kw)
         notes = lz.run()
     except blockers.Blocked as e:  # tangentswarm #189: it stays in Backlog; the pull picks it when unblocked
         eventdb.log_event('p6-launch', source='p6launch', action='blocked', pr=n, repo=repo, notes=[str(e)])

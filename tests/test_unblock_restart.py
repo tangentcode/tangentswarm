@@ -123,10 +123,26 @@ def test_p6_with_no_worker_launches_its_issue_in_the_same_repo():
     assert launched == [(TS, 465, 'Unblock')]  # class 4: never the other repo's #9
 
 
-def test_p6_with_no_worker_and_no_issue_raises():
+def test_p6_with_no_worker_and_no_issue_starts_a_worker_on_the_pr():
+    """tangentswarm #474: no closing issue is no reason to stop: the worker starts on the PR."""
     item = dict(ITEM, closingIssuesReferences={'nodes': []})
-    with pytest.raises(RuntimeError, match='closes no issue'):
-        B._resume_p6(TS, 468, item, 'T', has_worker=lambda *a: False, revive=pytest.fail, launch=pytest.fail)
+    got = []
+    B._resume_p6(TS, 468, item, 'T', has_worker=lambda *a: False, revive=pytest.fail, launch=pytest.fail,
+                 launch_pr=lambda repo, n: got.append((repo, n)) or 'queued')
+    assert got == [(TS, 468)]
+
+
+def test_p6_with_no_worker_and_no_issue_queues_a_pr_launch_once(tmp_path, monkeypatch):
+    from tangentswarm import brief, p6launch
+    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path)
+    item = dict(ITEM, closingIssuesReferences={'nodes': []})
+    note = B._resume_p6(TS, 468, item, 'Coordinator: go on', has_worker=lambda *a: False, revive=pytest.fail)
+    assert 'p6launch of PR' in note and p6launch.in_flight() == {(TS, 468)}
+    text = (tmp_path / 'unblocked-tangentswarm-468.md').read_text()
+    assert 'closes: none' in text and 'Closes OWNER/REPO#N' in text and 'Coordinator: go on' in text
+    # class 5: the same wake again while the launch waits starts no second one
+    assert 'on its way' in B._resume_p6(TS, 468, item, 'x', has_worker=lambda *a: False, revive=pytest.fail)
+    assert len(p6launch.spooled()) == 1
 
 
 def test_the_unblocked_brief_names_the_pr_and_the_issue(tmp_path, monkeypatch):

@@ -207,7 +207,80 @@ def back_to_rework(adv, n, repo, b, card, d, reason=None):
         return why
     board.move_card(adv.g, card['item'], board.IN_PROGRESS, n=n, b=b, repo=repo, frm=board.AUTO_REVIEW)
     _say(adv, f"NEEDS_REWORK {repo}#{n} {why}: Auto Review -> In Progress, draft")
+    start_rework_worker(adv, repo, n, branch, head, kind, text, why, d.get('url') or '')
     return why
+
+
+def has_worker(repo, n, branch):
+    """True when PR repo#n has a live Claude or a parked session (read now)."""
+    from .blocked import _p6_has_worker
+    return _p6_has_worker(repo, n, branch)
+
+
+def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url=''):
+    """tangentswarm #474 (methodology #350): the PR went back to In Progress for rework. When
+    it has no worker at all (no live Claude, no parked session: read now, after the move), no
+    relay can reach one, so a worker is started on the PR itself, keyed by the PR
+    (p6launch.queue_pr), with a brief that holds the relay text: what to fix. Once per repo,
+    PR, head and reason (a state key, set only after the launch was queued); no second launch
+    while one is in flight. Only on a board that runs the swarm flow (a manager board starts
+    its own workers). Never raises: a failed start is one line, and the idle sweep is the
+    backstop (it starts a PR-keyed worker too). Returns the note."""
+    from . import p6launch, tick
+    try:
+        if not board.is_flow_repo(repo):
+            return None
+        if not branch:
+            return _say(adv, f"{repo}#{n}: its head branch is not known: no worker start for the rework")
+        state = tick.State(tick.STATE_DIR / 'state.json')
+        key = f"p6-rework-start:{repo}#{n}@{head}:{kind}"
+        if state.done(key):
+            return None
+        if has_worker(repo, n, branch):  # it gets the relay (kept: parking.retry_held sends it)
+            return None
+        if (repo, int(n)) in p6launch.in_flight():
+            return _say(adv, f"{repo}#{n}: a worker start of the PR is on its way already")
+        path = rework_brief(repo, n, branch, url, text, why)
+        p6launch.queue_pr(repo, n, f"PR #{n}", str(path))
+        state.mark(key)
+        note = f"{repo}#{n}: no worker to resume: p6launch of PR #{n} queued with brief {path}"
+    except Exception as e:
+        note = (f"{repo}#{n}: the worker start for the rework failed ({type(e).__name__}: {str(e)[:160]}); "
+                "the idle sweep starts one later")
+    _say(adv, note)
+    return note
+
+
+def rework_brief(repo, n, branch, url, text, why):
+    """The brief of a worker started on a PR sent back for rework (tangentswarm #474): what to
+    fix (the relay text), the closing-link rule, and the launch brief to read first."""
+    from pathlib import Path
+    from . import brief, sweep
+    from .p6launch import CLOSING_RULE
+    original = sweep.original_brief({'repo': repo, 'n': int(n)})
+    first = (f"Read the original brief first: {original}. Its rules still hold." if original
+             else "No launch brief was found: the PR body and its comments are the spec.")
+    path = Path(brief.BRIEF_DIR) / f"rework-{repo.split('/')[-1].lower()}-{int(n)}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"""# {repo} PR #{n}: sent back for rework (tangentswarm #474)
+
+The MinBot check sent PR #{n} ({url or f'https://github.com/{repo}/pull/{n}'}) on branch {branch}
+back to In Progress ({why}). No worker had it, so the swarm started you. You own it now.
+
+{first}
+
+What to fix:
+
+{text}
+
+{CLOSING_RULE}
+
+The same text can come to you again as a relay: it is the same task.
+Fix it, run the checks, commit and push, mark the PR ready, and report through the swarm MCP
+(handoff), as the original brief says. Do not ask questions in the pane. Ask only through the
+swarm MCP needs_input tool.
+""")
+    return path
 
 
 def board_pass(adv, b):

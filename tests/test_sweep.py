@@ -191,8 +191,11 @@ def test_a_project_6_pick_queues_a_p6launch_with_the_brief(tmp_path):
     c = card(250, repo=TS, issues=[(250, 'Sweep idle drafts')])
     ok, note = sweep.start(c, tmp_path / 'b.md', p6queue=lambda *a, **k: seen.append((a, k)))
     assert ok and seen == [((TS, 250, 'Sweep idle drafts'), {'brief': str(tmp_path / 'b.md')})]
-    ok, note = sweep.start(card(251, repo=TS, issues=[]), tmp_path / 'b.md', p6queue=lambda *a, **k: 1 / 0)
-    assert not ok and 'closes no issue' in note
+    # tangentswarm #474: a PR that closes no issue gets a launch keyed by the PR, never "by hand"
+    prs = []
+    ok, note = sweep.start(card(251, repo=TS, issues=[]), tmp_path / 'b.md', p6queue=lambda *a, **k: 1 / 0,
+                           p6queue_pr=lambda *a, **k: prs.append(a))
+    assert ok and prs == [(TS, 251, 'PR #251', str(tmp_path / 'b.md'))] and 'by hand' not in note
     ok, note = sweep.start(card(1, repo='tangentcode/other'), tmp_path / 'b.md')
     assert not ok and 'no worker start path' in note
 
@@ -657,3 +660,16 @@ def test_read_cards_keeps_the_labels_of_the_issues_a_pr_closes():
     c = sweep.read_cards(G(), board.BOARDS[0])[0]
     assert c['repo'] == PLAT and c['issue_labels'] == {'fast-track'}
     assert sweep.order_key((c, 'draft', ''))[0][0] == 1  # the fast-track tier of another board
+
+
+def test_a_pr_launch_in_flight_counts_as_waiting_for_a_pr_with_no_issue():
+    """tangentswarm #474, class 5: a queued PR-keyed start is not queued again by the next sweep.
+    Class 4: the same number in another repo is not waiting."""
+    waiting = sweep.waiting_test(st={}, p6flying={(TS, 251)})
+    assert waiting(card(251, repo=TS, issues=[]))
+    assert not waiting(card(251, repo='tangentcode/methodology', issues=[]))
+
+
+def test_the_sweep_brief_of_a_pr_with_no_issue_names_the_closing_link(tmp_path):
+    text = sweep.brief_text(card(251, repo=TS, issues=[]), 'in-progress', 'idle')
+    assert 'closes no issue' in text and 'Closes OWNER/REPO#N' in text
