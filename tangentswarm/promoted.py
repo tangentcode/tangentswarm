@@ -28,7 +28,8 @@ SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
   that ended behind origin work is started again (tangentswarm.stagingdeploy).
 
   tangentswarm #282: the Project 6 Backlog pull (p6merge.backlog_pull) also runs here, not only
-  after a merge: when a park or a Needs Input exit asked for it (p6merge.request_pull), when
+  after a merge: when a park, a Needs Input exit or new Backlog work (swarm-webhook's 'fill',
+  tangentswarm #495) asked for it (p6merge.request_pull), when
   the live Project 6 worker count fell (checked every 15 s), and every p6merge.PULL_EVERY s.
 
     swarm-promoted                  run the daemon

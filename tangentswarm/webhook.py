@@ -68,6 +68,10 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            checked for exactly one Active issue (tangentswarm #264, tangentswarm.oneactive)
   draft    a PR card moved into In Progress, Needs Input or Blocked by anyone (tangentswarm #266):
            the PR becomes a draft, after a fresh read shows it ready and still in that column
+  fill     new work to start (tangentswarm #495): an issue card that comes into Backlog by
+           anyone's move, a card added to the board already in Backlog, or a fast-track label
+           added to an open issue on the board. Project 4: the cascade; Project 6: the
+           Backlog pull of swarm-promoted (p6merge.request_pull); a manager board: nothing
   wake     an exception (EXCEPTIONS): one deduped, rate-limited POST to swarmbot's wake URL
 
 `swarm-webhook replay --pr N [--pr M ...] [--dry]` runs the same handlers on a PR from its
@@ -602,6 +606,11 @@ def _classify(event, p):
                            dict(reason=reason))]
         if unblocked_by_hand(action, p):
             return [unblocked_action(i.get('number'), i, 'issue')]
+        name = ((p.get('label') or {}).get('name') or '').strip()
+        if action == 'labeled' and board.is_fast_track([name]) and (i.get('state') or 'open') == 'open':
+            # tangentswarm #495: a fast-track label changes what the fill starts next
+            return [Action('fill', i.get('number'), f"issue #{i.get('number')} got the {name} label",
+                           dict(on_board=True))]
         return [Action('skip', pr=i.get('number'), why=f'issues {action}')]
 
     return [Action('skip', why=f'{event} {action}: no rule for this action')]
@@ -629,9 +638,37 @@ def project_move(p):
     draft ('draft'). A reject or an answer drafts the PR itself, so it gets no second draft."""
     acts = _with_park(p)
     d = _draft_action(p)
-    if d is None or any(a.kind in ('reject', 'answered') for a in acts):
+    if d is not None and not any(a.kind in ('reject', 'answered') for a in acts):
+        acts = [a for a in acts if a.kind != 'skip'] + [d]
+    f = _fill_action(p)
+    # the staging board's 'cascade' action is the same cascade: one is enough
+    if f is None or any(a.kind == 'cascade' and a.args.get('board') == board.DEFAULT.number for a in acts):
         return acts
-    return [a for a in acts if a.kind != 'skip'] + [d]
+    return [a for a in acts if a.kind != 'skip'] + [f]
+
+
+# tangentswarm #495: the columns the fill starts new work from (slots.backlog_issues on
+# Project 4, p6merge.backlog_pull on Project 6)
+START_COLS = (board.BACKLOG,)
+NOT_AN_ISSUE = ('PullRequest', 'DraftIssue')  # projects_v2_item content types the fill never starts
+
+
+def _fill_action(p):
+    """tangentswarm #495: the 'fill' Action of a Status change into a start column
+    (START_COLS), or None. Whoever made the move: Michal, swarmbot or a board workflow. An
+    issue added to the board already in Backlog is such a change too: GitHub sends its Status
+    as an edit from no value. A PR card or a draft issue is never new work to start."""
+    item = p.get('projects_v2_item') or {}
+    ch = ((p.get('changes') or {}).get('field_value') or {})
+    b = board.for_project(item.get('project_node_id'))
+    if p.get('action') != 'edited' or not ch or b is None or \
+            (ch.get('field_node_id') and ch.get('field_node_id') != b.status_field):
+        return None
+    frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
+    to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
+    if frm == to or to not in START_COLS or item.get('content_type') in NOT_AN_ISSUE:
+        return None
+    return Action('fill', 0, f"card moved {frm} -> {to}: new work to start", dict(board=b.number))
 
 
 def _draft_action(p):
@@ -1230,6 +1267,34 @@ class Executor:
         if a.args.get('freed') and self.board_ is board.DEFAULT:
             self.wake_promoted(a.pr, 'a Human Review slot is free')
         self.cascade(a.why)
+
+    request_pull = None  # tangentswarm #495: p6merge.request_pull; tests set a fake
+
+    def do_fill(self, a):
+        """tangentswarm #495: new work came into a start column, or an open issue on the board
+        got a fast-track label. The board's fill runs now, on its usual debounced path: on
+        the staging board (Project 4) the cascade (its fill starts Backlog issues), on a board
+        whose flow the swarm runs (Project 6) the Backlog pull of swarm-promoted. A manager
+        board starts its own workers. No slot is counted here: the fill counts them itself."""
+        b = self.board_
+        if a.args.get('on_board'):  # the label event: read the card now, not from the event
+            item, col = self.card(a.pr)
+            if not item or not col or col in (board.DONE, board.CANCELED):
+                return self.note(f"#{a.pr} has no open card on Project {b.number} "
+                                 f"({col or 'not on the board'}): no fill")
+        if b is board.DEFAULT:
+            return self.cascade(a.why)
+        if not b.swarm_flow:
+            return self.note(f"board {b.number} starts its own workers: no fill ({a.why})")
+        if self.dry:
+            return self.note(f"would ask for the board {b.number} Backlog pull ({a.why})")
+        from . import p6merge
+
+        def ask():
+            return (self.request_pull or p6merge.request_pull)(f"swarm-webhook: {a.why}")
+        # a failed write is not recorded as done: a replay of the delivery asks again
+        asked = self.once('pull', a.pr, ask, done=bool, skipped=True)
+        self.note(f"board {b.number} Backlog pull {'asked for' if asked else 'NOT asked for'} ({a.why})")
 
     def do_minbot(self, a):
         self.minbot(a.pr)
