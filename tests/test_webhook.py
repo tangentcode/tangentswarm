@@ -125,7 +125,9 @@ def test_michal_card_moves():
     assert [a.kind for a in W.classify('projects_v2_item', move(board.HUMAN_REVIEW, board.IN_PROGRESS))] == \
         ['cascade', 'reject']  # tangentswarm #135: the refill first
     assert [a.kind for a in W.classify('projects_v2_item', move(board.NEEDS_INPUT, board.IN_PROGRESS))] == ['answered']
-    assert [a.kind for a in W.classify('projects_v2_item', move(board.INBOX, board.BACKLOG))] == ['skip']
+    # tangentswarm #495: new work in Backlog runs the fill
+    assert [a.kind for a in W.classify('projects_v2_item', move(board.INBOX, board.BACKLOG))] == ['fill']
+    assert [a.kind for a in W.classify('projects_v2_item', move(board.INBOX, board.TRIAGE))] == ['skip']
     # tangentswarm #144: a move into or out of Ready, Staging or Human Review runs the one fill routine
     for frm, to in ((board.READY, board.BACKLOG), (board.STAGING, board.HUMAN_REVIEW)):
         assert [a.kind for a in W.classify('projects_v2_item', move(frm, to))] == ['cascade'], (frm, to)
@@ -1618,7 +1620,9 @@ def test_needs_input_to_active_to_in_progress_revives_exactly_once():
 @pytest.mark.parametrize('to, kind', [(board.ACTIVE, 'answered'), (board.IN_PROGRESS, 'answered'),
                                       (board.BACKLOG, 'answered'), (board.BLOCKED, 'draft')])  # #266: Parked holds drafts
 def test_only_a_move_out_of_needs_input_into_a_working_column_is_an_answer(to, kind):
-    assert [a.kind for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, to))] == [kind]
+    # tangentswarm #495: a move into Backlog also runs the fill, after the answer
+    fill = ['fill'] if to == board.BACKLOG else []
+    assert [a.kind for a in W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, to))] == [kind] + fill
 
 
 def test_a_new_question_lets_the_next_answer_revive_again():
@@ -1846,7 +1850,8 @@ def _backlog_fake(live=board.BACKLOG, worker=True):
 
 def _backlog_answers():
     acts = W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.BACKLOG))
-    assert [(a.kind, a.args.get('backlog')) for a in acts] == [('answered', True)]
+    # tangentswarm #495: the fill follows the answer (an issue with no PR waits in Backlog for it)
+    assert [(a.kind, a.args.get('backlog')) for a in acts] == [('answered', True), ('fill', None)]
     return acts
 
 
@@ -1921,7 +1926,7 @@ def test_needs_input_to_backlog_on_an_issue_with_no_pr_waits_for_the_fill():
 def test_a_swarm_move_from_needs_input_to_backlog_is_not_an_answer():
     acts = W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.BACKLOG,
                                                         who={'login': 'tangentcode-minbot[bot]'}))
-    assert [a.kind for a in acts] == ['skip']
+    assert [a.kind for a in acts] == ['fill']  # tangentswarm #495: no answer, but new Backlog work
 
 
 # -- tangentswarm #249: an answer posted on the linked issue is the answer too ---------------

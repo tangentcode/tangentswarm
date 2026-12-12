@@ -133,7 +133,8 @@ def moved_to(ex, col):
 
 def test_the_move_is_still_classified_as_an_answer_the_executor_decides_the_hold():
     acts = W.classify('projects_v2_item', _move_payload(board.NEEDS_INPUT, board.BACKLOG))
-    assert [(a.kind, a.args.get('backlog')) for a in acts] == [('answered', True)]
+    # tangentswarm #495: the fill follows the answer
+    assert [(a.kind, a.args.get('backlog')) for a in acts] == [('answered', True), ('fill', None)]
 
 
 @pytest.mark.parametrize('hold, why', [
