@@ -1438,7 +1438,10 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             host.type_line(pane, line)
             out(f"#{n}: resuming in {'reused' if reused else 'new'} shell {pane} ({how}) as {unit}")
             ok, why = sp.wait_ready(host, pane, unit)
-            if not ok and sid and 'exited back to the shell' in why and no_conversation(host, pane) \
+            # Codex on PR #499: no match on the text of why. A Claude that exits between two
+            # polls of wait_ready gives "the launch line never left the shell". The evidence is
+            # the screen after this launch line, and a shell that is idle again.
+            if not ok and sid and no_conversation(host, pane, unit) \
                     and not sp.idle_shell_problem(host, dict(existing or {}, pane=pane), wt):
                 # the recorded session has no transcript any more: the same failure, one fresh start
                 out(f"#{n}: session {sid} is not saved ({why}); starting a fresh Claude in {pane}")
@@ -1469,13 +1472,18 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
         return 1
 
 
-def no_conversation(host, pane):
+def no_conversation(host, pane, unit=None):
     """True when the pane shows Claude's "No conversation found" answer: the session that
-    --resume named is not saved (tangentswarm #498). False when the screen cannot be read."""
+    --resume named is not saved (tangentswarm #498). False when the screen cannot be read.
+    unit: the scope unit of the launch line. Only the text after its last mention counts, so
+    the answer to an earlier launch in the same pane is not read as the answer to this one."""
     try:
-        return NO_CONVERSATION in (host.screen(pane)[0] or '')
+        text = host.screen(pane)[0] or ''
     except Exception:
         return False
+    if unit and unit in text:
+        text = text.rsplit(unit, 1)[1]
+    return NO_CONVERSATION in text
 
 
 def is_not_ready(e):

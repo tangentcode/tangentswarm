@@ -364,16 +364,20 @@ def test_revive_with_no_saved_session_starts_a_fresh_claude(wt):
     assert out[-1] == '#7: Claude started fresh in mn-7-b7 (%50) in a rework slot; feedback sent'
 
 
+EXITED = "Claude exited back to the shell in pane %50 before it was ready"
+NEVER_LEFT = "the launch line never left the shell in pane %50"  # it exited between two polls
+
+
 class GoneSessionSP(FakeSP):
     """The first launch (--resume) exits back to the shell; a later one reaches the prompt."""
-    def __init__(self, wt, shell_problem=None, **kw):
+    def __init__(self, wt, shell_problem=None, why=EXITED, **kw):
         super().__init__(wt, **kw)
-        self.waits, self.problem = 0, shell_problem
+        self.waits, self.problem, self.why = 0, shell_problem, why
 
     def wait_ready(self, host, pane, unit):
         self.waits += 1
         if self.waits == 1:
-            return False, f"Claude exited back to the shell in pane {pane} before it was ready"
+            return False, self.why
         return True, ''
 
     def idle_shell_problem(self, host, p, wt):
@@ -389,11 +393,14 @@ class ScreenHost(FakeHost):
         return self.text, False
 
 
-def test_revive_of_a_recorded_session_that_is_not_saved_starts_fresh_once(wt):
+@pytest.mark.parametrize('why', [EXITED, NEVER_LEFT])
+def test_revive_of_a_recorded_session_that_is_not_saved_starts_fresh_once(wt, why):
     """tangentswarm #498, the same class: the recorded session id has no transcript any more
-    ("No conversation found with session ID"). One fresh start in the same shell."""
+    ("No conversation found with session ID"). One fresh start in the same shell. Codex on PR
+    #499: also when Claude exited between two polls of wait_ready (NEVER_LEFT)."""
     slots.save({'parked': {'7': dict(session='sid-7', worktree=wt)}, 'rework': {}})
-    sp, host, out = GoneSessionSP(wt), ScreenHost('No conversation found with session ID: sid-7\n$ '), []
+    screen = f'$ systemd-run --unit=u1 -- claude --resume sid-7\nNo conversation found with session ID: sid-7\n$ '
+    sp, host, out = GoneSessionSP(wt, why=why), ScreenHost(screen), []
     assert slots.revive(7, 'go', out=out.append, sp=sp, host=host, claudes=[]) == 0
     assert host.typed == [('%50', FRESH + ' --resume sid-7'), ('%50', FRESH)]
     assert host.told == [('%50', 'go')] and slots.load()['rework']['7']['session'] == ''
@@ -401,6 +408,9 @@ def test_revive_of_a_recorded_session_that_is_not_saved_starts_fresh_once(wt):
 
 @pytest.mark.parametrize('screen, problem', [
     ('Segmentation fault\n$ ', None),                       # another failure: the session may be saved
+    # the answer to an earlier launch in the pane (unit u0), then another failure of this one (u1)
+    ('$ systemd-run --unit=u0 -- claude --resume old\nNo conversation found with session ID: old\n'
+     '$ systemd-run --unit=u1 -- claude --resume sid-7\nKilled\n$ ', None),
     ('No conversation found with session ID: sid-7', 'busy'),  # the shell is not idle now
 ])
 def test_a_failed_resume_records_no_rework_and_starts_nothing_else(wt, screen, problem):
@@ -778,15 +788,17 @@ def test_a_new_feedback_or_a_closed_pr_ends_the_wait_of_a_refused_revive(monkeyp
     """tangentswarm #498: a new feedback for the PR is tried on the next pass (a new record),
     and a PR that is not open any more is dropped while it waits. Class 1: a feedback that
     came in while the revive ran is not counted as refused."""
+    monkeypatch.setattr(slots, 'QUEUE_RETRY', 600)  # the times below are inside this wait
     slots.queue_revive(7, 'old', now=1)
     refuse = lambda n, text, out=print, **k: out('refused: x') or 1
     for i in range(slots.QUEUE_REFUSALS):
         slots.run_queued(out=lambda l: None, revive_fn=refuse, now=100 + i)
-    assert slots.backing_off(slots.load()['queued']['7'], now=200) > 0
-    slots.queue_revive(7, 'new', now=150)
+    soon = 100 + slots.QUEUE_REFUSALS  # one second after the last refusal
+    assert slots.backing_off(slots.load()['queued']['7'], now=soon) > 0
+    slots.queue_revive(7, 'new', now=soon)
     assert 'refused' not in slots.load()['queued']['7'] and 7 in slots.waiting()
     got = []
-    assert slots.run_queued(out=lambda l: None, now=200,
+    assert slots.run_queued(out=lambda l: None, now=soon,
                             revive_fn=lambda n, text, out=print, **k: got.append(text) or 0) == [7]
     assert got == ['new']
 
