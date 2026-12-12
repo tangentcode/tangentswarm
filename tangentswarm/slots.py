@@ -77,6 +77,10 @@ CONFLICT_AVAIL_MIN = int(float(os.environ.get('SWARM_CONFLICT_AVAIL_MIN_GB', '1.
 TMUX_SESSION = 'agents'
 FEEDBACK_MAX = 4000
 QUEUE_REFUSALS = int(os.environ.get('SWARM_QUEUE_REFUSALS', '3'))  # refusals before a waiting PR is flagged
+# tangentswarm #498: after QUEUE_REFUSALS refusals in a row, a queued revive is tried again only
+# every QUEUE_RETRY seconds, not on every cascade pass (platform #120: 81 refusals in two hours).
+QUEUE_RETRY = int(os.environ.get('SWARM_QUEUE_RETRY', '1800'))
+NO_CONVERSATION = 'No conversation found'  # Claude's answer to --resume/--continue with no session
 
 
 # -- state ------------------------------------------------------------------------
@@ -1208,8 +1212,8 @@ def waiting(path=None, st=None):
     """{PR number} of the PRs that wait for a Claude: a queued revive or an unstarted worker
     (tangentswarm #101), or a PR whose worker is a Cursor cloud agent that has not ended
     (tangentswarm #188). An In Progress card of such a PR is valid with no live Claude. A
-    queued revive refused QUEUE_REFUSALS times in a row does not count: it is still retried,
-    but swarm-tick and the sanity check flag it, so a person looks at it.
+    queued revive refused QUEUE_REFUSALS times in a row does not count: it is still retried
+    (every QUEUE_RETRY seconds, tangentswarm #498), but swarm-tick and the sanity check flag it, so a person looks at it.
     st: the slots state when the caller has it."""
     st = load(path) if st is None else st
     queued = [k for k, r in (st.get('queued') or {}).items() if int(r.get('refused') or 0) < QUEUE_REFUSALS]
@@ -1239,17 +1243,38 @@ def wait_order(recs, prs=None):
     return sorted(recs.items(), key=key)
 
 
-def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None):
+def backing_off(rec, now=None):
+    """Seconds until a queued revive may be tried again, or 0 (tangentswarm #498). A revive
+    refused QUEUE_REFUSALS times in a row waits QUEUE_RETRY seconds after its last refusal. A
+    new feedback for the PR (queue_revive) makes a new record, so it is tried on the next pass."""
+    if int(rec.get('refused') or 0) < QUEUE_REFUSALS:
+        return 0
+    now = time.time() if now is None else now
+    try:
+        since = now - float(rec.get('refused_at') or 0)
+    except (TypeError, ValueError):
+        return 0
+    return 0 if since < 0 else max(0, int(QUEUE_RETRY - since))
+
+
+def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None, now=None):
     """Run the held revives in pick order (wait_order; tangentswarm #102: #539 stayed held
     after swarm-revive exited 3, and nothing retried it; tangentswarm #101: a conflicting PR
     waits for its Claude here in In Progress). The cascade calls this after its park step, so
     a slot that a park freed is used in the same pass. prs: the open board PRs; a queued PR
     that is not open any more is dropped. The first revive that is still held ends the run:
-    the slots are full. Returns the PR numbers that were revived."""
+    the slots are full. Returns the PR numbers that were revived.
+    tangentswarm #498: a revive refused QUEUE_REFUSALS times in a row is not tried on every
+    pass: it waits QUEUE_RETRY seconds between tries (backing_off), with no line per pass."""
     q = load(path)['queued']
     done = []
     for k, rec in wait_order(q, prs):
         n = int(k)
+        wait = backing_off(rec, now)
+        if wait and (prs is None or (prs.get(n) or {}).get('state', 'GONE') == 'OPEN'):
+            if dry:
+                out(f"revive queue: #{n} was refused {rec.get('refused')} times; the next try is in {wait}s")
+            continue
         if prs is not None and (prs.get(n) or {}).get('state', 'GONE') != 'OPEN':
             out(f"revive queue: #{n} is not an open board PR: dropped")
             if not dry:
@@ -1279,8 +1304,10 @@ def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None):
             out(f"revive queue: #{n} has no worktree ({last}); a worker start with its relay is queued")
             continue
         with update(path) as st:
-            if str(n) in st['queued']:
+            # the record that was tried (same text): a newer feedback starts its own count
+            if str(n) in st['queued'] and st['queued'][str(n)].get('text') == rec.get('text'):
                 st['queued'][str(n)]['refused'] = int(st['queued'][str(n)].get('refused') or 0) + 1
+                st['queued'][str(n)]['refused_at'] = time.time() if now is None else now
                 st['queued'][str(n)]['why'] = str(last)[:200]
         if why:
             out(f"STUCK_WORKER #{n}: {why} ({last}); it stays queued and the queue goes on")
@@ -1380,9 +1407,11 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                 if why:
                     raise sp.Refused(f"{window}: window {existing['pane']} is not an idle shell in {wt} ({why})")
             argv, unit = sp.scoped_command(window, resume=False)
-            argv += ['--resume', sid] if sid else ['--continue']
-            line = sp.launch_line(argv)
-            how = f"session {sid}" if sid else "no session id found: claude --continue"
+            # tangentswarm #498: no saved session for the worktree (none recorded, no transcript
+            # under ~/.claude/projects): a fresh Claude. "claude --continue" exits there at once
+            # ("No conversation found to continue"), and every pass failed the same way.
+            line = sp.launch_line(argv + (['--resume', sid] if sid else []))
+            how = f"session {sid}" if sid else "no saved session: a fresh Claude"
             if dry:
                 out(f"would resume #{n} in {window} ({how}) in "
                     f"{'its idle shell ' + existing['pane'] if existing else 'a new shell window'}: {line}")
@@ -1409,6 +1438,14 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             host.type_line(pane, line)
             out(f"#{n}: resuming in {'reused' if reused else 'new'} shell {pane} ({how}) as {unit}")
             ok, why = sp.wait_ready(host, pane, unit)
+            if not ok and sid and 'exited back to the shell' in why and no_conversation(host, pane) \
+                    and not sp.idle_shell_problem(host, dict(existing or {}, pane=pane), wt):
+                # the recorded session has no transcript any more: the same failure, one fresh start
+                out(f"#{n}: session {sid} is not saved ({why}); starting a fresh Claude in {pane}")
+                sid = ''
+                argv, unit = sp.scoped_command(window, resume=False)  # a new scope unit name
+                host.type_line(pane, sp.launch_line(argv))
+                ok, why = sp.wait_ready(host, pane, unit)
             if not ok:
                 out(f"failed: #{n}: {why}")
                 return 1
@@ -1419,7 +1456,8 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             if entry:
                 sp.remove_window(window)
             host.tell(pane, text)
-            out(f"#{n}: Claude resumed in {window} ({pane}) in a rework slot; feedback sent")
+            out(f"#{n}: Claude {'resumed' if sid else 'started fresh'} in {window} ({pane}) in a rework slot; "
+                "feedback sent")
             return 0
     except sp.Refused as e:
         out(f"refused: {e}")
@@ -1429,6 +1467,15 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
             raise
         out(f"not ready: {e}")  # tangentswarm #207: a refusal, so the queue goes on (stuck.check)
         return 1
+
+
+def no_conversation(host, pane):
+    """True when the pane shows Claude's "No conversation found" answer: the session that
+    --resume named is not saved (tangentswarm #498). False when the screen cannot be read."""
+    try:
+        return NO_CONVERSATION in (host.screen(pane)[0] or '')
+    except Exception:
+        return False
 
 
 def is_not_ready(e):

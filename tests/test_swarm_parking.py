@@ -6,6 +6,7 @@ or Claude is touched; one test reads a missing pane from a running tmux server, 
 import json
 import multiprocessing
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -563,6 +564,25 @@ class Resume(Base):
         super().setUp()
         self.wt = Path(self.tmp) / 'platform.a'
         self.wt.mkdir()
+        self.saved_session()
+
+    def saved_session(self):
+        """A Claude transcript for the worktree: "claude --continue" has a session (#498)."""
+        from tangentswarm import slots
+        d = slots.PROJECTS / re.sub(r'[^A-Za-z0-9]', '-', str(self.wt))
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'sid-a.jsonl').write_text('{}')
+        return d
+
+    def test_resume_with_no_saved_session_starts_a_fresh_claude(self):
+        """tangentswarm #498: no transcript for the worktree (a PR older than the swarm):
+        swarm-resume starts Claude without --continue, which would exit at once."""
+        (self.saved_session() / 'sid-a.jsonl').unlink()
+        host = self.parked()
+        self.assertEqual(self.resume(host, '#326'), 0, self.text())
+        (window, cwd, line), = host.launched
+        self.assertRegex(line, r'--unit=swarm-a-[0-9a-f]{10} -- \S+/claude$')
+        self.assertIn('no saved session: a fresh Claude', self.text())
 
     def parked(self, **kw):
         e = dict(window='a', pane='%3', session='agents', worktree=str(self.wt), branch='a', pr='326',
