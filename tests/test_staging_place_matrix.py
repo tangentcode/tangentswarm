@@ -154,6 +154,11 @@ def test_a_body_edit_runs_the_cascade_never_hr_gate(monkeypatch, col, env):
 # pass only, after the move went through, keyed by repo.
 
 # (the PR's label, how it leaves Staging, the receipt route or None)
+def all_green(ok):
+    """A passed run of each configured test workflow (stagingplace.TESTS)."""
+    return {w: ok() for w in stagingplace.TESTS}
+
+
 RECEIPT_MATRIX = [
     (None, 'pass', board.READY),
     ('human-review', 'pass', board.HUMAN_REVIEW),
@@ -173,7 +178,9 @@ def test_the_place_records_the_staged_head_only_after_a_pass(label, outcome, rou
     from tangentswarm import readymerge
     from test_stagingplace import F, G, H, H2, card as pcard, ok
     p = pcard(5, labels=[label] if label else [])
-    runs = {H: {'rs.yml': ok(), 'mna.yml': ok('failure' if outcome == 'red tests' else 'success')}}
+    runs = {H: all_green(ok)}
+    if outcome == 'red tests':
+        runs[H][stagingplace.TESTS[-1]] = ok('failure')
     g, f, out = G(runs=runs), F(), []
     g.setdefault('place_prestage', f.prestage)
     if outcome == 'move fails':
@@ -201,10 +208,85 @@ def test_the_receipt_is_keyed_by_repo():
     """Class 4: the same PR number in another repo has no receipt."""
     from tangentswarm import readymerge
     from test_stagingplace import F, G, H, card as pcard, ok
-    g, f, out = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}), F(), []
+    g, f, out = G(runs={H: all_green(ok)}), F(), []
     g.setdefault('place_prestage', f.prestage)
     stagingplace.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'tests', 'started': 1}})
     pl = stagingplace.Place(g, f, out=out.append, now=lambda: 2000)
     pl.run({ST: [pcard(5)]})
     assert readymerge.staged_head(pl.repo, 5) == H
     assert readymerge.staged_head('tangentcode/tangentswarm', 5) is None
+
+
+# -- the web workflow is a merge gate (tangentswarm #494) ---------------------------------------
+# On Dec 11, 2026 the swarm merged 16 platform PRs while the `web` workflow on main failed: the
+# gate waited for rs.yml and mna.yml only. The web workflow is now in both lists.
+
+GATE = ('rs.yml', 'mna.yml', 'web.yml')
+
+
+def test_the_default_gate_lists_name_the_web_workflow():
+    """The defaults, read in a fresh process with neither knob set (a test run may set them)."""
+    import os
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items() if k not in ('SWARM_STAGING_TESTS', 'SWARM_PREMERGE_TESTS')}
+    code = ('from tangentswarm import flow, stagingplace; '
+            'print(" ".join(stagingplace.TESTS)); print(" ".join(flow.PREMERGE_TESTS))')
+    out = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=True).stdout
+    place_tests, tip_tests = [line.split() for line in out.splitlines()[-2:]]
+    for wf in GATE:
+        assert wf in place_tests and wf in tip_tests
+
+
+# (the PR's label, the web run, where the card goes, the receipt route or None)
+WEB_MATRIX = [
+    (None, 'success', board.READY, board.READY),
+    ('human-review', 'success', board.HUMAN_REVIEW, board.HUMAN_REVIEW),
+    (None, 'failure', board.IN_PROGRESS, None),
+    ('human-review', 'failure', board.IN_PROGRESS, None),
+    (None, 'skipped', board.IN_PROGRESS, None),
+    (None, 'cancelled', board.IN_PROGRESS, None),
+    (None, 'running', None, None),
+    (None, 'no run', None, None),
+]
+
+
+@pytest.mark.parametrize('label,web,to,route', WEB_MATRIX)
+def test_the_place_needs_a_passed_web_run_with_green_rs_and_mna(monkeypatch, label, web, to, route):
+    """Green rs and mna with a web run that did not pass: no Ready, no Human Review, no receipt.
+    A failed web run sends the card to In Progress with the job, as a failed mna run does."""
+    from tangentswarm import readymerge
+    from test_stagingplace import F, G, H, card as pcard, ok
+    monkeypatch.setattr(stagingplace, 'TESTS', GATE)
+    runs = {'rs.yml': ok(), 'mna.yml': ok()}
+    if web == 'running':
+        runs['web.yml'] = {'status': 'in_progress', 'conclusion': None, 'id': 9}
+    elif web != 'no run':
+        runs['web.yml'] = ok(web, job='Linux web tests')
+    g, f, out = G(runs={H: runs}), F(), []
+    g.setdefault('place_prestage', f.prestage)
+    dispatched = {} if web == 'no run' else {w: 1 for w in GATE}
+    stagingplace.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'tests', 'started': 1,
+                                                   'dispatched': dispatched}})
+    pl = stagingplace.Place(g, f, out=out.append, now=lambda: 2000)
+    moved = pl.run({ST: [pcard(5, labels=[label] if label else [])]})
+    assert moved == ([(5, to)] if to else [])
+    assert (readymerge.staged(pl.repo, 5).get('to') if route else readymerge.staged(pl.repo, 5)) == (route or {})
+    if to == board.IN_PROGRESS:
+        assert f.failed[0][0] == 5 and 'web.yml' in f.failed[0][1]
+        assert len(g.comments) == 1 and 'Linux web tests' in g.comments[0][1]
+    else:
+        assert f.failed == []
+    assert g.dispatched == ([('b5', ['web.yml'])] if web == 'no run' else [])
+
+
+def test_the_top_ready_tip_tests_need_the_web_run_too(monkeypatch):
+    """flow.PREMERGE_TESTS: green rs and mna on the tip do not pass it when web failed or is missing."""
+    from types import SimpleNamespace as NS
+    monkeypatch.setattr(flow, 'PREMERGE_TESTS', GATE)
+    done = lambda wf, c='success': dict(name=wf, status='completed', conclusion=c)  # noqa: E731
+    two = [done('rs.yml'), done('mna.yml')]
+    tip_ci = lambda runs: flow.Flow._tip_ci(NS(g={'tip_runs': lambda tip: runs}), 'd' * 40)  # noqa: E731
+    assert 'web.yml' in tip_ci(two + [done('web.yml', 'failure')])
+    assert 'web.yml not reported yet' in tip_ci(two)
+    assert tip_ci(two + [done('web.yml')]) is None

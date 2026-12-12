@@ -55,7 +55,7 @@ def knobs(monkeypatch):
 
 def setup(waits, waited, worker, labels, monkeypatch):
     rows = [r for r in GREEN if not (waits == 'mixed' and r[0].startswith('5 '))] + WAITS[waits]
-    g = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}, rows=rows)
+    g = G(runs={H: {w: ok() for w in S.TESTS}}, rows=rows)
     body = 'edited body' if waited == 'timeout+body edit' else ''
     fetch = g['fetch']
     g['fetch'] = lambda n, refresh=False: dict(fetch(n, refresh), body=body)

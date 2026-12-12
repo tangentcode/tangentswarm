@@ -1343,7 +1343,7 @@ are true on one fresh read:
 1. The head is the reviewed head (the MinBot pass or Staging record). A PR routed to Human
    Review needs a move from Human Review to Ready at that head.
 2. GitHub says MERGEABLE against main.
-3. CI passed on the head. Project 4: real Linux `rs.yml` and `mna.yml` runs concluded
+3. CI passed on the head. Project 4: real Linux `rs.yml`, `mna.yml` and `web.yml` runs concluded
    success (`SWARM_STAGING_TESTS`); a skipped or cancelled run is no pass. A workflow whose
    path filters skip every changed file does not apply, as in the Staging place. An
    applicable workflow with no run on the head is started once per head. Project 6: every

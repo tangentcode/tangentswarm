@@ -23,7 +23,7 @@ with plain=True reads the card and the PR again and checks, on one fresh read:
      place's pass); a PR routed to Human Review needs a move from Human Review to Ready at that head
      (whoever made it, tangentswarm #487);
   2. GitHub says MERGEABLE (UNKNOWN is read again a few times), base main, not a draft;
-  3. CI passed on the head (Project 4: real Linux rs and mna runs; Project 6: the required
+  3. CI passed on the head (Project 4: real Linux rs, mna and web runs; Project 6: the required
      checks; see readymerge.ReadyMerge.ci_problem);
   4. no unresolved review thread;
   5. the PR closes at least one issue;

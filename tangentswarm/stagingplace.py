@@ -58,7 +58,8 @@ from pathlib import Path
 from . import board, boards, gatechecks, proc
 
 LABEL = board.HUMAN_REVIEW_LABEL
-TESTS = tuple(os.environ.get('SWARM_STAGING_TESTS', 'rs.yml mna.yml').split())
+# tangentswarm #494: web.yml (the web unit tests) gates the merge too, as rs and mna do.
+TESTS = tuple(os.environ.get('SWARM_STAGING_TESTS', 'rs.yml mna.yml web.yml').split())
 TIMEOUT = int(os.environ.get('SWARM_PLACE_TIMEOUT', str(90 * 60)))
 START_LATE = int(os.environ.get('SWARM_PLACE_START_LATE', str(20 * 60)))  # a dispatched run never seen
 PATH = Path(os.environ.get('SWARM_PLACE_STATE',

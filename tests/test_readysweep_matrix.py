@@ -156,6 +156,27 @@ def test_project_4_needs_real_passed_linux_runs_on_the_head(runs, why, wait):
     assert res['state'] == 'refused' and why in res['why'] and w.merges() == [] and m.wait is wait
 
 
+@pytest.mark.parametrize('web, why, wait, merged', [
+    ('success', None, False, True),
+    ('failure', 'web.yml=failure', False, False),
+    ('skipped', 'web.yml=skipped', False, False),
+    (None, 'web.yml has no run', True, False),
+])
+def test_green_rs_and_mna_with_a_web_run_that_did_not_pass_is_not_merged(monkeypatch, web, why, wait, merged):
+    """tangentswarm #494: the web workflow is in the gate. A missing web run is started once."""
+    monkeypatch.setattr(stagingplace, 'TESTS', ('rs.yml', 'mna.yml', 'web.yml'))
+    R.note_staged(PTW, 7, S, board.READY)
+    done = lambda wf, c='success': {'name': wf, 'status': 'completed', 'conclusion': c}  # noqa: E731
+    w = World([pr()], runs=[done('rs.yml'), done('mna.yml')] + ([done('web.yml', web)] if web else []))
+    m = w.m(7)
+    res = m.run()
+    if merged:
+        assert res['state'] == 'merged' and len(w.merges()) == 1
+        return
+    assert res['state'] == 'refused' and why in res['why'] and w.merges() == [] and m.wait is wait
+    assert [x[2] for x in w.started] == ([('web.yml',)] if web is None else [])
+
+
 def only(path):
     """A workflow YAML whose pull_request trigger runs only for files under path."""
     return {'on': {'pull_request': {'paths': [path + '/**']}}}

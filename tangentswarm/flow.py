@@ -51,7 +51,9 @@ WORK = 'work'
 # tangentswarm #146 (Michal 2026-11-18 2:16 PM ET): after every merge the top Ready PR is updated
 # onto the new main and its tests run again. The preview tip gets these workflows (workflow_dispatch:
 # a preview branch has no pull request, so no CI starts by itself). Empty: no tip tests.
-PREMERGE_TESTS = tuple(os.environ.get('SWARM_PREMERGE_TESTS', 'rs.yml mna.yml').split())
+# tangentswarm #494: web.yml is in the list. With rs and mna only, 16 platform PRs merged on
+# Dec 11, 2026 while the web workflow on main failed.
+PREMERGE_TESTS = tuple(os.environ.get('SWARM_PREMERGE_TESTS', 'rs.yml mna.yml web.yml').split())
 PRE_MERGING, MERGE_READY = 'pre-merging', 'merge-ready'
 # A wait reason that is a job for the PR's worker, not a timeout (screenshots; status text in
 # the body, tangentswarm #130).

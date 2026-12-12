@@ -39,7 +39,7 @@ thread, and CI passed on the head (plain_problem). An outdated Codex thread does
 Codex's latest receipt on the head reports no major issues and Codex has no finding on the head
 (tangentswarm #445, passed_outdated); right before the merge the sweep resolves such a thread
 and replies with a note that points to the receipt. A thread that is not outdated still blocks. CI on a board with staging (Project 4): a
-real run of each Linux test workflow (stagingplace.TESTS, rs.yml and mna.yml) that applies
+real run of each Linux test workflow (stagingplace.TESTS: rs.yml, mna.yml and web.yml) that applies
 concluded success on the head; a skipped or cancelled run is no pass. A workflow whose
 pull_request path filters skip every changed file does not apply (stagingplace.applies, as
 the Staging place decides it). An applicable workflow with no run on the head is started once
