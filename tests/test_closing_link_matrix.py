@@ -92,7 +92,7 @@ def test_place_entry_matrix(cell, cols, waiting, no_link, moved, fails, entered,
 
 def test_a_pr_in_staging_whose_link_went_away_fails_the_gate_step():
     """The body changed while the PR was in Staging: the gate step reads it again."""
-    g, f, out = G(runs={H: {'rs.yml': ok(), 'mna.yml': ok()}}), F(), []
+    g, f, out = G(runs={H: {w: ok() for w in S.TESTS}}), F(), []
     g['fetch'] = fetcher(no_link=[5])
     S.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'gate', 'started': 1, 'gate_at': 1}})
     g['evaluate'] = lambda *a, **k: pytest.fail('no hr-gate rows for a PR with no closing link')
