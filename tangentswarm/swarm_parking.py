@@ -905,6 +905,37 @@ def wait_shell(host, pane, wt):
     return why
 
 
+def pretrust(wt, agent='claude', log=None, trust_fn=None):
+    """tangentswarm #549: trust worktree wt for agent before its launch line is typed. Every
+    swarm launch path calls this (a start, a resume, a revive): only worktrees.spawn_agent did,
+    and a worker in a repo whose root was never trusted sat at "Do you trust this folder?".
+    Never raises (trust.pretrust): a config that cannot be updated is a warning in the result,
+    and wait_ready then names the trust screen. Returns the trust result."""
+    from . import trust
+    res = (trust_fn or trust.pretrust)(agent, str(wt))
+    if log and res.get('warning'):
+        log(f"trust: {wt}: {res['warning']}")
+    return res
+
+
+TRUST_BLOCK = 'agent is on the trust_prompt screen'  # agents.AgentBlocked's words (stuck.BLOCKED_RE)
+
+
+def trust_block(text, agent='claude'):
+    """The why of a screen that shows the agent's trust prompt, else None. The words are those
+    of agents.AgentBlocked, so stuck.screen_of names the screen and its hint."""
+    from . import agents
+    blocked = agents.blocking_screen(text or '', agent)
+    if not blocked or blocked.get('kind') != 'trust_prompt':
+        return None
+    return f"{TRUST_BLOCK}; nothing sent ({blocked['hint']})"
+
+
+def trust_blocked(why):
+    """True when a not-ready reason (wait_ready, send_brief, a brief_error) names the trust prompt."""
+    return TRUST_BLOCK in str(why or '')
+
+
 def shell_for(host, window, wt, existing=None):
     """Pane of an idle bash shell for window in wt: the existing window's shell if it is idle
     and in wt, else a new shell window. Raises Refused for a busy or wrong-directory window."""
@@ -995,6 +1026,7 @@ def resume_main(argv=None, host=None, log=print):
                 log(f"would type into {where} in {wt}: {line}")
                 return 0
             pane, reused = shell_for(host, window, wt, existing)
+            pretrust(wt, log=log)  # tangentswarm #549: before the launch line
             host.type_line(pane, line)
             log(f"launched {window} in {'reused' if reused else 'new'} shell pane {pane} as {unit}"
                 + ('' if '--continue' in argv_ else ' (no saved session: a fresh Claude)'))
@@ -1044,6 +1076,12 @@ def wait_ready(host, pane, unit):
                                           host.sleep, pane=pane)
                 resumedialog.log(res, pane, 'swarm-resume')
                 text, blank = host.screen(pane)
+            if not blank:
+                # tangentswarm #549: the trust prompt never goes away by itself. It is a failed
+                # launch at once, with its name, not 180 s of waiting and then a blank worker.
+                why = trust_block(text)
+                if why:
+                    return False, f"{pane}: {why}"
             if blank:
                 cg = host.cgroup(apid) or ''
                 if not cg.endswith(f'/{unit}.scope') or f'/{SLICE}/' not in cg:

@@ -335,6 +335,10 @@ class FakeSP:
     def wait_ready(self, host, pane, unit):
         return (True, '') if self.ready else (False, 'no ready prompt')
 
+    def pretrust(self, wt, **kw):  # tangentswarm #549: recorded, so a test can check it came first
+        self.__dict__.setdefault('trusted', []).append(str(wt))
+        return {'status': 'trusted'}
+
 
 class FakeHost:
     def __init__(self, ops, problem=None):
