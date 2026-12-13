@@ -268,3 +268,47 @@ def test_a_failed_alert_for_michal_is_tried_again_on_the_next_pass(wake, posts):
     c.alert = good
     c.run({923: ''})
     assert len(c.alerts) == 1
+
+
+# -- Codex on PR #525, round 2: the start hold also holds a failed wake with no owner bot --------
+
+def _raising_read(n):
+    raise RuntimeError('gh is down')
+
+
+@pytest.mark.parametrize('has_url, held, paged', [
+    (False, True, False),   # no owner bot and the hold is on: no page (tangentswarm #410)
+    (False, False, True),   # no owner bot, no hold: Michal gets it
+    (True, True, True),     # minbot is the owner: the hold does not keep the page back
+    (True, False, True),
+])
+def test_the_start_hold_keeps_back_a_failed_wake_only_with_no_owner_bot(wake, posts, has_url, held, paged):
+    from tangentswarm import sanity
+    assert P in sanity.HOLD_REPOS
+    if not has_url:
+        wake[0].unlink()
+    c = Cards()
+    run = lambda held: NI.route(alerts.state(), {923: ''}, P, _raising_read, escalate=c.alert,  # noqa: E731
+                                now=lambda: c.t, post=alerts.bot_post, owner_of=NI.owner, held=held,
+                                first_run_quiet=False)
+    run(held)
+    c.t += NI.escalate_after()
+    run(held)
+    assert len(c.alerts) == (1 if paged else 0)
+    if not paged:
+        run(False)          # the hold is lifted: the page goes out now, once
+        run(False)
+        assert len(c.alerts) == 1 and 'nobody was woken' in c.alerts[0][0]
+
+
+def test_an_owner_lookup_that_raises_does_not_hold_the_page_back(wake, posts):
+    c = Cards()
+
+    def owner_of(repo):
+        raise RuntimeError('config unreadable')
+    run = lambda: NI.route(alerts.state(), {923: ''}, P, _raising_read, escalate=c.alert,  # noqa: E731
+                           now=lambda: c.t, owner_of=owner_of, held=True, first_run_quiet=False)
+    run()
+    c.t += NI.escalate_after()
+    run()
+    assert len(c.alerts) == 1

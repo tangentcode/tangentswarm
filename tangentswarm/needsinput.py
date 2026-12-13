@@ -376,10 +376,22 @@ def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_q
             if not e.get('woken') and not e.get('escalated') and e.get('failed') is not None \
                     and t - e['failed'] >= escalate_after():
                 try:
+                    if _no_owner(owner_of, repo) and quiet_hold():
+                        continue  # tangentswarm #410, as above: the start hold is on and no owner bot runs
                     out += _escalate(st, e, repo, n, read, escalate or alerts.alert, owner_of, t)
                 except Exception as ex:
                     out.append(f"{k}: needs-input escalation failed: {type(ex).__name__}: {str(ex)[:160]}")
     return out
+
+
+def _no_owner(owner_of, repo):
+    """True when repo has no owner bot now. The entry of a failed wake cannot say: the wake can
+    fail before the owner is read (Codex on PR #525). A lookup that raises is not "no owner":
+    the alert for Michal is then not held back."""
+    try:
+        return owner_of(repo) is None
+    except Exception:
+        return False
 
 
 def _failed(e, t, why):
