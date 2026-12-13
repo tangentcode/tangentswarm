@@ -323,6 +323,7 @@ tangentswarm/
   swarm_state.py   swarm-status deltas         (scialect swarm.mts)
   methlab.py       Meth Lab: fake GitHub, delivery replay, live sandbox guard
   testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
+  scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
@@ -1700,6 +1701,29 @@ each in its own systemd scope with a memory cap (`TEST_SLOT_MEMMAX`, default 2G)
   removed. When tmux cannot be read, no lease with a pane is released.
 - The sanity rule `test-slot` reports a lease held past its max, or held by a job whose owner
   pane is gone.
+
+### Processes of a dead worker (tangentswarm #552)
+
+Every worker process runs in a scope `swarm-*.scope` in `swarm-workers.slice`: the shell of the
+pane, the agent, and each test-slot job. A scope stays up while one process is left in it, so
+a driver or a dev server that outlives its worker holds memory in the slice with no owner.
+Once a minute the watchdog (`tangentswarm.scopereap`) kills what a dead worker left:
+
+- A scope is attached while one of its processes has a parent outside the scope that is not
+  systemd (the shell under the tmux server, Claude under that shell, a test-slot job under
+  its wrapper), or is an agent or a tmux process. A parent in another worker scope counts only
+  when that scope is attached.
+- A scope with no attached process is orphaned: its launcher is gone, and its processes
+  belong to systemd. The watchdog sends TERM to each of its processes, waits
+  `SWARM_REAP_GRACE` seconds (default 5), then sends KILL to what is left.
+- The process table is read again right before the kill, and a scope that is attached by
+  then is left alone. An agent, tmux and the shell of a live pane are never killed.
+- The log line and the `reap` row in the events DB are written only when no process is left
+  in the scope. A scope that still holds a process is tried again on the next pass.
+- `SWARM_REAP=0` turns the pass off. `swarm-watch --once --dry-run` prints what it would reap.
+
+A worker must also limit its own drivers: every brief carries `gatechecks.DRIVER_RULE` (start
+a driver as `timeout -k 10 SECONDS COMMAND`). A test-slot job has its own hard max.
 
 Agents report their own state with `report_status` (below); the pane capture is the
 fallback, and a PR whose agent reported in the last 10 minutes is left to that report.
