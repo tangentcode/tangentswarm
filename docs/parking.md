@@ -99,6 +99,12 @@ the memory parker of swarm-workers.slice:
     bin/swarm-resume TARGET [MESSAGE_FILE]           resume a worker (window, PR, repo#N, slug)
     bin/swarm-resume --list                          the rows of ~/var/swarm-parked.tsv
 
+A new shell window sorts the windows of the agents session (`sort_session_windows`). The sort
+runs also while a client is attached. It then puts each attached client back on the pane it
+showed, with `tmux switch-client -c <client tty> -t <pane id>`, and it logs a restore that
+fails to stderr (#518). An untracked `~/bin/swarm_parking.py` is an old copy: a script that puts
+`~/bin` first on `sys.path` runs that copy, not this module.
+
 A parked row records the PR from the worktree: the PR in the window name code-PR-branch (when
 the code is the worktree's repo code or a legacy product prefix), else gh in the worktree's own
 repo for the branch, then the base of a -vN copy branch. It never asks a fixed repo.

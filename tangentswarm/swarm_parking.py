@@ -240,19 +240,39 @@ def session_client_panes(host, session=SESSION):
     return out
 
 
-def restore_client_panes(host, clients):
-    """Put each client back on the pane it was viewing."""
+def _log_stderr(msg):
+    print(msg, file=sys.stderr)
+
+
+def restore_client_panes(host, clients, log=_log_stderr):
+    """Put each client back on the pane it was viewing. Returns the number of clients restored.
+
+    The target of switch-client is the pane id alone: a pane id is unique on the tmux server, and
+    '<client tty>:<pane id>' is not a tmux target (#518). A failed restore is logged, never hidden,
+    and it does not stop the restore of the other clients."""
+    done = 0
     for tty, pane in clients:
-        host.run('tmux', 'select-window', '-t', f'{tty}:{pane}', check=False)
+        try:
+            r = host.run('tmux', 'switch-client', '-c', tty, '-t', pane, check=False)
+        except Exception as e:
+            log(f'sort windows: could not put client {tty} back on pane {pane}: {e}')
+            continue
+        if r.returncode:
+            why = (getattr(r, 'stderr', '') or '').strip() or f'exit {r.returncode}'
+            log(f'sort windows: could not put client {tty} back on pane {pane}: {why}')
+            continue
+        done += 1
+    return done
 
 
-def sort_session_windows(host, session=SESSION):
-    """Reorder session windows in window_sort_key order without changing the current window."""
+def sort_session_windows(host, session=SESSION, log=_log_stderr):
+    """Reorder session windows in window_sort_key order. The sort runs also while a client is
+    attached: each attached client is put back on the pane it was viewing."""
     clients = session_client_panes(host, session)
     try:
         _sort_session_windows(host, session)
     finally:
-        restore_client_panes(host, clients)
+        restore_client_panes(host, clients, log=log)
 
 
 def _sort_session_windows(host, session):
