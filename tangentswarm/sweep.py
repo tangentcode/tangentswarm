@@ -19,7 +19,22 @@ and for each one only when ALL of these are true:
     Input, Triage; tangentswarm #404), Done or Canceled, and has no blocked or parked label
     (an intentional hold, tangentswarm #245)
 
-Each pick gets a worker with a sweep brief (BRIEF_DIR/sweep-<repo name>-<PR>.md): finish
+tangentswarm #547: a parked worker is not a live worker. Platform #735, #736, #782, #821 and
+#915 sat in In Progress for 5 days: each had a tmux window that ran a plain bash and a parked
+session, so the rule above skipped them and nothing resumed them. So the sweep also picks:
+
+  parked       a draft or In Progress card as above, but with a parked session: no live
+               Claude, no worker on its way, idle for IDLE_HOURS (pick_parked)
+
+Its parked session is resumed with one line that names the sweep brief (resume):
+  platform     slots.queue_revive: the cascade's revive queue resumes it (claude --resume)
+               when a rework slot is free
+  Project 6    slots.revive_p6: the session is resumed under the Project 6 worker cap
+Before the picks, parking.exited_pass records a park (the last screen and the session id,
+tangentswarm #367) for each worker window whose Claude exited by itself, so that such a
+window has a session to resume too.
+
+Each other pick gets a worker with a sweep brief (BRIEF_DIR/sweep-<repo name>-<PR>.md): finish
 the work, or pre-check and mark the PR ready if the work is already done. The worker start
 goes through the paths the swarm already has, so the capacity and memory limits hold:
   platform     slots.start_later: an unstarted record; the cascade's start retry starts it
@@ -65,6 +80,7 @@ MAX_TRIES = int(os.environ.get('SWARM_SWEEP_MAX_TRIES', '3'))  # starts per PR h
 HOLD_COLS = board.HOLD_COLS + (board.DONE, board.CANCELED)  # tangentswarm #404: Deferred, Discuss, Triage too
 HOLD_LABELS = {'blocked', 'parked'}
 PLATFORM = 'tangentcode/platform'
+PARKED = 'parked'  # the rule of pick_parked (tangentswarm #547)
 
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c, query:"is:pr is:open"){pageInfo{hasNextPage endCursor} nodes{id
@@ -166,8 +182,19 @@ def pick(cards, live, parked, waiting, now, idle=None):
         if c['draft'] and not c['reviews'] and now - (c['created'] or now) >= idle:
             out.append((c, 'draft', f"a draft with no pre-check, not marked ready, idle {h} h{conflict}"))
         elif c['col'] == board.IN_PROGRESS:
-            out.append((c, 'in-progress', f"In Progress with no live or parked worker, idle {h} h{conflict}"))
+            out.append((c, 'in-progress', f"In Progress with no live worker, idle {h} h{conflict}"))
     return out
+
+
+def pick_parked(cards, live, parked, waiting, now, idle=None):
+    """[(card, 'parked', why)] (tangentswarm #547): the cards that pick() would give a worker
+    (an idle In Progress card, or an idle draft with no pre-check), but whose worker is
+    parked. A parked session is not a live worker: nobody works on the card. pick() leaves
+    these cards alone, so no second worker starts next to the parked session; resume()
+    resumes that session. The arguments are those of pick. Pure."""
+    mine = [c for c in cards if parked(c)]
+    return [(c, PARKED, f"{why}; its worker is parked and no Claude runs")
+            for c, _, why in pick(mine, live, lambda c: False, waiting, now, idle)]
 
 
 def order_key(pk):
@@ -261,6 +288,82 @@ def start(c, path, start_later=None, p6queue=None, p6queue_pr=None):
     return False, f"{c['repo']} has no worker start path"
 
 
+def resume_text(c, why, path):
+    """The one line a resumed worker gets (tangentswarm #547)."""
+    return (f"Coordinator: the idle sweep resumed you. {c['repo']} PR #{c['n']} is {why}. "
+            f"Read the brief {path} and follow it: finish the work, push, and report through the swarm MCP "
+            "(handoff). Ask only through the swarm MCP needs_input tool.")
+
+
+def resume(c, path, why, queue_revive=None, revive_p6=None, can_resume=None, starter=None):
+    """Resume the parked session of card c with one line that names the brief path
+    (tangentswarm #547). Returns (ok, note).
+      platform   slots.queue_revive: the cascade's revive queue runs claude --resume in the
+                 PR's window when a rework slot is free. The queue is the record: while it
+                 holds the PR, the PR waits (slots.waiting) and the sweep leaves it alone.
+                 With no worktree any more, the queue starts a worker with the brief.
+      Project 6  slots.revive_p6: the parked session is resumed under the Project 6 worker
+                 cap, or the line is kept for the resume. With no session that can be
+                 resumed (can_resume: p6_can_resume), a worker is started with the brief
+                 (starter: start). A refusal is (False, why): the sweep counts the try."""
+    from . import slots
+    text = resume_text(c, why, path)
+    if c['repo'] == PLATFORM:
+        (queue_revive or slots.queue_revive)(c['n'], text, why=f"idle sweep: {why}", branch=c['branch'],
+                                             relay=str(path))
+        return True, f"the resume of its parked session is queued (the cascade's revive queue); brief {path}"
+    if board.is_flow_repo(c['repo']):
+        if not (can_resume or p6_can_resume)(c):
+            ok, note = (starter or start)(c, path)
+            return ok, f"its parked session cannot be resumed (no record, worktree or transcript): {note}"
+        lines = []
+        rc = (revive_p6 or slots.revive_p6)(c['repo'], c['n'], text, out=lines.append,
+                                            branch_of=lambda repo, n: c['branch'])
+        note = '; '.join(str(x) for x in lines[-2:]) or f'rc={rc}'
+        return rc == 0, note
+    return False, f"{c['repo']} has no worker start path"
+
+
+def p6_can_resume(c):
+    """True when Project 6 card c has a parked session that slots.revive_p6 can resume: a park
+    record whose worktree and transcript exist (parking.resumable), or the slots.json record
+    of a worker closed after its report (slots.closed_record)."""
+    from . import parking, slots
+    rec = parking.find_of_pr(repo=c['repo'], branch=c['branch'])
+    return bool(rec and parking.resumable(rec)) or bool(slots.closed_record(c['repo'], c['n'], c['branch']))
+
+
+def busy_now(c, live=None, waiting=None):
+    """Class 1 (tangentswarm #547): why the parked worker of pick c must not be resumed now, or
+    None. Read right before the resume: a relay may have resumed it, or queued its resume,
+    since the picks were made. live: live_set's value; waiting: waiting_test's test."""
+    live = live_set() if live is None else live
+    if (_name(c['repo']), c['branch']) in live or (None, c['branch']) in live:
+        return 'a Claude runs on its branch now'
+    if (waiting or waiting_test())(c):
+        return 'a worker is on its way now'
+    return None
+
+
+def start_or_resume(c, rule, why):
+    """act's default starter: resume the parked session of a 'parked' pick, else start a worker."""
+    path = write_brief(c, rule, why)
+    return resume(c, path, why) if rule == PARKED else start(c, path)
+
+
+def park_exited(dry=False, out=print, exited=None):
+    """tangentswarm #547: before the picks, record a park for each worker window whose Claude
+    exited by itself (parking.exited_pass), so that the parked test sees it and its session
+    can be resumed. Never stops the sweep."""
+    try:
+        if exited is None:
+            from .parking import exited_pass as exited
+        return exited(dry=dry, out=lambda line: out(f"sweep: park: {line}"))
+    except Exception as e:
+        out(f"sweep: the park of exited workers failed: {type(e).__name__}: {str(e)[:160]}")
+        return []
+
+
 # -- the live facts ---------------------------------------------------------------------------
 
 def live_set(claudes=None):
@@ -269,14 +372,17 @@ def live_set(claudes=None):
     return {(_name(c.get('repo')), c.get('branch')) for c in claudes if c.get('branch')}
 
 
-def parked_test(st=None, windows=None):
-    """parked(card): a platform parked record (slots.json), or a swarm-park registry window
-    of the PR (<code>-<PR>-...)."""
+def parked_test(st=None, windows=None, find=None):
+    """parked(card): a platform parked record (slots.json), a swarm-park registry window
+    of the PR (<code>-<PR>-...), or a parked session of the PR's branch in a worktree of its
+    repo (parking.find_of_pr; tangentswarm #547: the fast pass records its parks only there)."""
     from . import slots
     st = slots.load() if st is None else st
     if windows is None:
         from .tick import parked_windows
         windows = parked_windows()
+    if find is None:
+        from .parking import find_of_pr as find
     recs = st.get('parked') or {}
 
     def parked(c):
@@ -284,7 +390,9 @@ def parked_test(st=None, windows=None):
                                       any(r.get('branch') == c['branch'] for r in recs.values())):
             return True
         pre = f"{window_code(c['repo'])}-{int(c['n'])}-"
-        return any(str(w).startswith(pre) for w in windows)
+        if any(str(w).startswith(pre) for w in windows):
+            return True
+        return bool(c.get('branch') and find(repo=c['repo'], branch=c['branch']))
     return parked
 
 
@@ -328,13 +436,15 @@ def held_now(c, fresh):
     return None
 
 
-def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None, fresh=None):
+def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None, fresh=None, busy=None):
     """Start a worker for each pick that is due (once per head; again after idle s, up to
     MAX_TRIES), in the pick order (order_key). A platform pick starts at most MAX_STARTS per
     sweep; a Project 6 pick starts while room() (the free worker slots, read once when the
     first one is due; default p6_room) is not used up. Changes d['prs'] (the caller saves it).
     fresh(c): a fresh read of the PR and its card right before the start (held_now); a pick
-    that is held now is skipped and no try is counted. Returns the started keys."""
+    that is held now is skipped and no try is counted. busy(c) (tangentswarm #547): the same
+    for a 'parked' pick whose worker runs again or is on its way (busy_now). Returns the
+    started keys."""
     idle = IDLE_HOURS * 3600 if idle is None else idle
     started = []
     used = {'platform': 0, 'p6': 0}
@@ -371,11 +481,13 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None,
             used[kind] += 1
             continue
         held = held_now(c, fresh) if fresh else None
+        if not held and busy and rule == PARKED:  # tangentswarm #547: its worker may run again now
+            held = busy(c)
         if held:
             out(f"sweep: {key} ({rule}) changed since the board read: {held}: no start")
             continue
         try:
-            ok, note = (starter or (lambda c, rule, why: start(c, write_brief(c, rule, why))))(c, rule, why)
+            ok, note = (starter or start_or_resume)(c, rule, why)
         except Exception as e:
             ok, note = False, f"{type(e).__name__}: {str(e)[:200]}"
         rec.update(at=now, tries=int(rec.get('tries') or 0) + 1)
@@ -549,11 +661,13 @@ def prune(d, cards, read_repos):
 
 
 def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None, waiting=None,
-        starter=None, force=False, fix=None, room=None, fresh=None):
+        starter=None, force=False, fix=None, room=None, fresh=None, exited=None, busy=None):
     """One sweep of every board (at most once every EVERY s unless force). Returns the started
     keys, or None when it was not due. A board whose read fails is skipped with one line.
     fix: keyword arguments of fix_ready (the tests' fakes). fresh: act's read right before a
-    start (default: board.pr_card on the card's board)."""
+    start (default: board.pr_card on the card's board). exited: parking.exited_pass (the
+    tests' fake), or False for no park of exited workers. busy: act's check of a 'parked' pick
+    right before its resume (default: busy_now)."""
     now = time.time() if now is None else now
     d = load()
     if not force and not due(d, now):
@@ -568,12 +682,18 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
         except Exception as e:
             out(f"sweep: board {b.number} not read: {type(e).__name__}: {str(e)[:160]}")
     fix_ready(cards, gql, dry=dry, out=out, asks=d.setdefault('asks', {}), **(fix or {}))
-    picks = pick(cards, live_set() if live is None else live, parked or parked_test(),
-                 waiting or waiting_test(), now) if cards else []
+    picks = []
+    if cards:
+        if exited is not False:  # tangentswarm #547: first, so that the parked test sees the new records
+            park_exited(dry=dry, out=out, exited=exited)
+        live = live_set() if live is None else live
+        parked, waiting = parked or parked_test(), waiting or waiting_test()
+        picks = pick(cards, live, parked, waiting, now) + pick_parked(cards, live, parked, waiting, now)
     if fresh is None:
         def fresh(c):
             return board.pr_card(gql, c['repo'], c['n'], next((b for b in board.BOARDS if b.number == c['board']), None))
-    started = act(picks, d, now, dry=dry, out=out, starter=starter, room=room, fresh=fresh)
+    started = act(picks, d, now, dry=dry, out=out, starter=starter, room=room, fresh=fresh,
+                  busy=busy_now if busy is None else busy)
     if not dry:
         prune(d, cards, read_repos)
         d['at'] = now

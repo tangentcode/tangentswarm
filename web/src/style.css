@@ -130,6 +130,7 @@ body.modal-open { overflow: hidden; }
 /* parked section */
 .parked-head { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 12px; }
 .badge.parked { background: var(--shell); }
+.badge.dead { background: var(--error); color: #fff; }
 tr.row-parked td { opacity: 0.9; }
 .btn {
   background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px;

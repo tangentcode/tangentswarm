@@ -67,6 +67,10 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   - "All boards" has a Swimlanes toggle (`src/board-lanes.ts`). On: each board is one lane
     across shared status columns. Off: all cards share one set of columns, and each card
     shows the label of its board. The browser keeps the toggle state (`localStorage`).
+- The worker badge of a board card (tangentswarm #547, `server/worker-index.mts`,
+  `src/worker-badge.ts`) says `working`, `idle` or `live` only while Claude runs in the
+  window of the card. A window that runs a plain shell or another program is never live: the
+  badge says `parked` when a parked session is recorded for the card, else `dead`.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
 - The usage strip (`src/usage-strip.ts`, bar math in `src/usage-bars.ts`) is a row of tiny
