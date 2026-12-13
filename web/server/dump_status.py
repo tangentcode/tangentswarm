@@ -22,7 +22,7 @@ import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
 from tangentswarm import livestate, tmux_status  # noqa: E402
 
 SESSION_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
-PARKED_DIR = os.environ.get('STATUS_PARKED_DIR') or webconfig.path('parked_dir') or ''
+PARKED_DIR = os.environ.get('STATUS_PARKED_DIR') or webconfig.parked_dir() or ''
 PARKED_KEY_RE = re.compile(r'^[A-Za-z0-9_.-]{1,200}$')
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 PARKED_MAX = 500

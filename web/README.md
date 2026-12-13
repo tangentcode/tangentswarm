@@ -76,6 +76,8 @@ Each key is optional. Paths that the package already owns come from the package:
 - the board snapshot: `boardcache.PATH`
 - the GraphQL log: `gqlmeter.LOG`
 - the tmux session: `tmux_status.SESSION`
+- the parked screens: `parking.SCREENS` (`$SWARM_PARK_SCREENS`, else `~/srv/parked-screens`).
+  `parked_dir` in `[web]` or `$STATUS_PARKED_DIR` names another directory.
 
 These environment variables override the config. They are useful to run a test copy:
 
