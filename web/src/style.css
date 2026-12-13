@@ -201,6 +201,20 @@ tr.row-parked td { opacity: 0.9; }
 .lbl-slow-track { color: #0b0d10; background: var(--idle); border-color: var(--idle); }
 .lbl-blocked { color: #fff; background: var(--error); border-color: var(--error); }
 
+/* all boards (tangentswarm #512): swimlanes, or one set of columns with a board tag per card */
+.board-tabs { flex-wrap: wrap; }
+.btag { font-size: 10px; font-weight: 600; padding: 0 6px; border-radius: 8px; border: 1px solid var(--muted); color: var(--fg); white-space: nowrap; }
+.bnotes { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+.lanes { display: flex; flex-direction: column; gap: 6px; width: max-content; }
+.lane { display: flex; gap: 8px; align-items: stretch; }
+.lane .lname {
+  flex: 0 0 92px; position: sticky; left: 0; z-index: 1; background: var(--bg);
+  display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 6px 4px 6px 0;
+}
+.lanelabel { font-weight: 700; font-size: 14px; }
+.lane .lcell .kcards { padding: 6px; max-height: 45vh; }
+.lane .lcell.closed .kcards, .lane .lcell.empty .kcards { padding: 4px 8px; min-height: 22px; }
+
 
 /* job 4: board column badge next to the worker state */
 .colrow { margin-top: 3px; }
