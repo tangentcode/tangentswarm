@@ -13,8 +13,10 @@ esbuild bundles it to `dist-server/server.mjs`, because Node 20 does not run `.m
 The status page shows the swarm's tmux windows, parked workers, account limits and the
 project boards. It is read-only: it never sends keys, moves cards or writes to GitHub.
 
-- `server/server.mts` is the Node 20 API. It listens on `127.0.0.1:8781` and serves only
-  `GET`/`HEAD` under `/status/api/`:
+- `server/server.mts` is the Node 20 API. It listens on `127.0.0.1:8781`. It also serves the
+  login of the site (`/site-login`, `/site-logout` and `/site-auth/gate`, see "Login" below);
+  those are the only paths that take a `POST`. Under `/status/api/` it serves only
+  `GET`/`HEAD`:
   - `windows`, `limits`, `uptime`, `health`
   - `pane?id=%NNN`
   - `parked-screen?key=...`
@@ -99,6 +101,62 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
 - `src/` is the page (`main.ts`, `server-clock.ts`, `usage-strip.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 
+### Login
+
+The site has a cookie login (tangentswarm #554). It replaces the HTTP basic auth of nginx,
+which the browser sometimes forgot. `server/site-auth.mts` is the gate; nginx asks it before
+it serves the page, `/status/api/` and the WebSocket upgrade.
+
+- `/site-login` is the login page. It takes the PIN one time and sets the session cookie.
+  `/login` on this host is the swarm-tmux OAuth login, which is why the path is `/site-login`.
+- The cookie is `__Host-swarm-site`: `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/` and no
+  `Domain`, so the browser sends it only to this host. It lasts `site_session_days` (default
+  30 days). When a request comes with a cookie that is more than one day old, the gate sends
+  a new cookie, so the login stays as long as the page is used at least once in that time.
+- `/site-auth/gate` answers 204 with a good cookie and 401 without one. nginx uses it with
+  `auth_request`; it is `internal` in nginx.
+- A page request with no good cookie goes to `/site-login?goal=<the address>` and comes back
+  after the login. `/status/api/` answers a plain 401, and the open page then goes to the
+  login page itself (`src/site-login.ts`).
+- "Log out" in the page header (`POST /site-logout`) deletes the cookie of that browser.
+- The server keeps no session list. The cookie holds its issue time, its end time and an
+  HMAC-SHA256 signature. The key of the signature comes from the secret file and the PIN
+  file. To end every session at once, set a new PIN or delete the secret file.
+- Wrong PINs are counted: 5 from one address or 30 in total in 15 minutes, then the login
+  answers 429 until the window has passed. nginx adds its own `limit_req`.
+- A POST with an `Origin` of another site is refused (403). The WebSocket keeps its own
+  `Origin` check (`server/ws.mts`).
+
+Files (both mode 0600, in `~/.config/tangentswarm/` unless `[web]` names another path):
+
+| File | Use |
+| --- | --- |
+| `site-login-pin` | the scrypt hash of the PIN. The PIN itself is not stored. |
+| `site-session-secret` | the secret of the cookie signature. The server makes it on first use. |
+
+Set or change the PIN (no restart is needed):
+
+```sh
+~/.venvs/swarm-tmux/bin/python web/server/set_site_pin.py      # asks two times, no echo
+```
+
+With no PIN file the gate refuses every request and the login page says that the login is
+not set up.
+
+How to move the live site from basic auth to the cookie. The nginx steps need root.
+`deploy/nginx/swarm-site-login.conf` has the blocks.
+
+1. Run the server of this version (it has the `/site-*` paths) and set the PIN.
+2. Add the "step 1" blocks to the 443 server block of
+   `/etc/nginx/sites-enabled/swarm.tangentcode.com`. Then `nginx -t` and reload. The basic
+   auth is still on.
+3. Open `https://swarm.tangentcode.com/site-login`, type the PIN and check that the browser
+   has the cookie.
+4. Replace the `location ^~ /status/api/` and `location /` blocks with the "step 2" blocks
+   (`auth_request` in place of `auth_basic`). Then `nginx -t` and reload.
+
+Do not change `location = /login`, the `/mcp/*` locations or the OAuth locations.
+
 ### Config
 
 The settings are in the `[web]` table of the tangentswarm config
@@ -121,6 +179,7 @@ These environment variables override the config. They are useful to run a test c
 | `STATUS_PARKED_DIR`, `STATUS_BOARDS_CACHE` | the parked screens and the boards cache file |
 | `TANGENTSWARM_SRC` | the tangentswarm checkout for the Python readers |
 | `STATUS_WEB_ROOT` | the directory that holds the served `version.json` |
+| `STATUS_SITE_PIN_FILE`, `STATUS_SITE_SECRET_FILE` | the PIN file and the secret file of the login |
 | `SWARM_EVENTS_DB` | the events DB of the events panel (else `events_db` in `[web]`, else `eventdb.PATH`) |
 
 ### Build
@@ -168,6 +227,9 @@ any `proxy_set_header` does not inherit the server-level ones:
 
 ```nginx
 location ^~ /status/api/ {
+    auth_request /site-auth/gate;          # the cookie login, see "Login" above
+    auth_request_set $site_cookie $upstream_http_set_cookie;
+    add_header Set-Cookie $site_cookie;
     proxy_pass http://127.0.0.1:8781;
     proxy_http_version 1.1;
     proxy_set_header Host $host;
@@ -190,6 +252,10 @@ location /assets/        { add_header Cache-Control "public, max-age=31536000, i
 ```
 
 If `location /` uses `try_files ... /index.html`, the first block also covers `/`.
+A location with its own `add_header` does not inherit the `add_header Set-Cookie` of the
+login, and a location other than `location /` does not inherit its `auth_request`. So each
+of these three blocks also needs the three login lines of `location /`
+(`deploy/nginx/swarm-site-login.conf`).
 
 The server pings each socket every 25 s, so an idle socket stays well inside the read timeout.
 The server accepts a WebSocket only when its `Origin` host is the same as its `Host`, so nginx
@@ -198,7 +264,8 @@ must pass `Host`.
 ### Tests
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
-`web/server/ws.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
+`web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
 `web/src/swarm-events.test.mts` and `web/src/usage-bars.test.mts` (the bar math and the strip).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
+`pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.

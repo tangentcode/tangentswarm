@@ -26,6 +26,10 @@ from tangentswarm import paths as _paths  # noqa: E402
 
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 8781
+# The cookie login of the site (tangentswarm #554, web/server/site-auth.mts).
+DEFAULT_SITE_SESSION_DAYS = 30
+SITE_PIN_FILE = 'site-login-pin'            # in the config directory, mode 0600
+SITE_SECRET_FILE = 'site-session-secret'    # in the config directory, mode 0600
 
 # The short label of each board on the Boards grid, keyed "owner/number" (a project number is
 # not unique across owners). Michal's labels (tangentswarm #512, 2026-12-13). [web] board_labels
@@ -89,6 +93,24 @@ def web_root():
     return path('web_root', webdeploy.DEFAULT_ROOT)
 
 
+def site_pin_file():
+    """The file with the scrypt hash of the login PIN (set_site_pin.py writes it)."""
+    return path('site_pin_file', str(_paths.config_dir() / SITE_PIN_FILE))
+
+
+def site_secret_file():
+    """The file with the secret that signs the session cookie. The server makes it."""
+    return path('site_secret_file', str(_paths.config_dir() / SITE_SECRET_FILE))
+
+
+def site_session_days():
+    """How many days a session cookie lasts after its last refresh. At least 1."""
+    days = float(get('site_session_days', DEFAULT_SITE_SESSION_DAYS))
+    if not 1 <= days <= 3650:
+        raise ValueError(f'[web] site_session_days must be from 1 to 3650, not {days:g}')
+    return days
+
+
 def settings():
     """What the Node server needs, as plain JSON values."""
     from tangentswarm import boardcache, tmux_status
@@ -101,4 +123,7 @@ def settings():
         'boards_cache': path('boards_cache', str(_paths.state_dir() / 'web' / 'boards-cache.json')),
         'tmux_session': tmux_status.SESSION,
         'web_root': web_root(),
+        'site_pin_file': site_pin_file(),
+        'site_secret_file': site_secret_file(),
+        'site_session_days': site_session_days(),
     }

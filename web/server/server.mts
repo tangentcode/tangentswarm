@@ -2,6 +2,7 @@
 // Settings: config.mts ([web] table of the tangentswarm config). How to run: web/README.md.
 //
 // Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards} (and health).
+// The one exception is the login of the site (below): /site-login and /site-logout take a POST.
 // It runs fixed commands only. The two dumps run under the swarm venv python with no arguments:
 //   dump_status.py  reads the tmux windows the same way `swarm-tmux-status` does
 //   dump_limits.py  reads AI-account and GitHub token limits (see its docstring)
@@ -42,6 +43,10 @@
 //   {"type":"pane","id":"%NNN"|null}   {"type":"boards","on":true|false}
 // The board data keeps its own TTL (BOARDS_TTL_MS), so a push never adds GitHub calls.
 //
+// /site-auth/gate, /site-login, /site-logout: the cookie login of the site (#554,
+// site-auth.mts). nginx asks the gate before it serves the page, /status/api/ and the
+// WebSocket upgrade. These are the only paths that take a POST.
+//
 // The /status prefix is handled here, so nginx can proxy_pass without a rewrite:
 //   location ^~ /status/api/ { proxy_pass http://127.0.0.1:8781; }
 import http from 'node:http';
@@ -57,6 +62,7 @@ import { createFeed } from './feed.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
 import { columnIndex, createProjectLists, mergeBoards, pickBoards, swarmKeysOf } from './board-list.mts';
 import { loadConfig, PYTHON } from './config.mts';
+import { createSiteAuth } from './site-auth.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -1082,7 +1088,20 @@ function send(res, status, body, method) {
   res.end(method === 'HEAD' ? undefined : body);
 }
 
+const siteAuth = createSiteAuth({
+  pinFile: CONFIG.sitePinFile,
+  secretFile: CONFIG.siteSecretFile,
+  sessionSec: CONFIG.siteSessionSec,
+});
+
 const server = http.createServer(async (req, res) => {
+  try {
+    if (await siteAuth.handle(req, res)) return undefined;
+  } catch (e) {
+    console.error(`site-auth: ${e?.message || e}`);
+    if (!res.headersSent) res.writeHead(500, { 'Cache-Control': 'no-store' });
+    return res.end();
+  }
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname.replace(/\/+$/, '') || '/';
   if (req.method !== 'GET' && req.method !== 'HEAD') {

@@ -4,6 +4,7 @@
 //   SWARM_WEB_PYTHON   the python that has tangentswarm's dependencies (default: python3)
 //   STATUS_HOST, STATUS_PORT, STATUS_PARKED_DIR, STATUS_BOARDS_CACHE, SWARM_BOARD_SNAPSHOT
 //   STATUS_WEB_ROOT    the directory that holds the served version.json (#528)
+//   STATUS_SITE_PIN_FILE, STATUS_SITE_SECRET_FILE   the files of the cookie login (#554)
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +21,9 @@ export interface WebConfig {
   boardSnapshot: string;
   boardsCache: string;
   webRoot: string;
+  sitePinFile: string;
+  siteSecretFile: string;
+  siteSessionSec: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spawnSync = spawnSync): WebConfig {
@@ -35,6 +39,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spa
   if (!cfg.ok) throw new Error(`web config: ${cfg.error}`);
   const port = Number(env.STATUS_PORT || cfg.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`bad port: ${env.STATUS_PORT || cfg.port}`);
+  const days = Number(cfg.site_session_days ?? 30);
+  if (!Number.isFinite(days) || days < 1) throw new Error(`bad site_session_days: ${cfg.site_session_days}`);
   return {
     host: env.STATUS_HOST || cfg.host,
     port,
@@ -43,5 +49,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spa
     boardSnapshot: env.SWARM_BOARD_SNAPSHOT || cfg.board_snapshot,
     boardsCache: env.STATUS_BOARDS_CACHE || cfg.boards_cache,
     webRoot: env.STATUS_WEB_ROOT || cfg.web_root || '',
+    sitePinFile: env.STATUS_SITE_PIN_FILE || cfg.site_pin_file || '',
+    siteSecretFile: env.STATUS_SITE_SECRET_FILE || cfg.site_secret_file || '',
+    siteSessionSec: Math.floor(days * 86400),
   };
 }

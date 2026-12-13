@@ -253,6 +253,7 @@ header { position: relative; padding-right: 230px; }
 
 /* ---- events panel (#508): a split view at the bottom, or the whole pop-up window ---- */
 .vtab#events-toggle { margin-left: 8px; }
+.views form.logout { display: inline; margin-left: 8px; }
 .events-dock {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 9;   /* under the pane modal (10) */
   height: var(--events-h, 42vh);
