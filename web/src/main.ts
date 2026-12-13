@@ -5,6 +5,7 @@ import './swarm-events.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch, LOGOUT_PATH } from './site-login.ts';
+import { workerBadge } from './worker-badge.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 
 const REFRESH_MS = 5000;
@@ -779,12 +780,8 @@ function cardHtml(c, tag = null) {
   const title = href
     ? `<a class="tlink" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(c.title || '(no title)')}</a>`
     : esc(c.title || '(no title)');
-  let worker = '';
-  if (c.worker && c.worker.kind === 'live') {
-    worker = `<span class="badge ${esc(c.worker.state)}" title="${esc(c.worker.window)}">${esc(c.worker.state === 'working' || c.worker.state === 'idle' ? c.worker.state : 'live')}</span>`;
-  } else if (c.worker && c.worker.kind === 'parked') {
-    worker = `<span class="badge parked" title="${esc(c.worker.window)}">parked</span>`;
-  }
+  const badge = workerBadge(c.worker);
+  const worker = badge ? `<span class="badge ${esc(badge.cls)}" title="${esc(badge.title)}">${esc(badge.label)}</span>` : '';
   const labels = (c.labels || []).map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
   return `<div class="kcard kind-${esc(c.kind)}">
     <div class="kref">${tag ? `<span class="btag" title="${esc(tag.name)}">${esc(tag.label)}</span> ` : ''}<span class="mono">${esc(ref)}</span> <span class="kkind">${esc(kind)}</span>${closed}${worker ? ` ${worker}` : ''}</div>

@@ -41,6 +41,7 @@ slots.live_claudes counts only running Claude processes.
     swarm-park PANE [--repo R --pr N] [--wait S]   park the Claude of one pane
     swarm-park --idle [--dry-run] [--min-idle MIN]  the backup pass (a 5-minute timer)
     swarm-park --fast [--dry-run]                  the fast worker pass (swarm-promoted, every 5 s)
+    swarm-park --exited [--dry-run]                park the worker windows whose Claude exited (#547)
     swarm-park --wake PANE [TEXT ...]              resume a parked pane, then send TEXT
     swarm-park --list                              the parked worker sessions
 """
@@ -1677,6 +1678,100 @@ def fast_pass(ops=None, dry=False, out=print, now=None, park_fn=None, sample=FAS
                      park_why=f'idle {FAST_IDLE}s at its prompt (fast pass)', menu_alerts=False)
 
 
+# -- tangentswarm #547: a worker window whose Claude exited by itself -------------------------
+
+EXITED_NOTE = 'its Claude exited by itself (tangentswarm #547)'
+# s with no window activity before a bash-only worker window counts as exited: a window that a
+# launch just made, or that a person types in, is left alone
+EXITED_QUIET = int(os.environ.get('SWARM_PARK_EXITED_QUIET', '600'))
+
+
+def exited_worker(ops, p, table=None, pats=(), path=None, legacy=None, slots_state=None):
+    """(rec, None) when pane p (a list_panes row) is a worker pane whose Claude exited with no
+    park record: a shell in the foreground, no agent in the pane, the pane in a worker worktree
+    of a swarm repo (_repo_of), no Claude anywhere in that worktree, no parked record of it
+    (the park record or slots.json), and a saved session to resume. Else (None, why).
+    rec: the park row of the pane (no screen yet)."""
+    from . import sanity, slots
+    pane = p['pane']
+    cmd = ops.show(pane, '#{pane_current_command}')
+    if cmd not in SHELLS:
+        return None, f"its foreground is {cmd or 'unknown'}, not a shell"
+    agent, _ = ops.agent(pane)
+    if agent:
+        return None, f"{agent} runs in it"
+    cwd = ops.show(pane, '#{pane_current_path}')
+    root = sanity.worktree_root(cwd) or cwd
+    repo = _repo_of(root)
+    if not repo:
+        return None, f"{cwd or 'its directory'} is not a worker worktree"
+    why = _never(p, root, table or {}, as_pid(ops.show(pane, '#{pane_pid}')) or 0, pats)
+    if why:
+        return None, why
+    if find(cwd=root, path=path, legacy=legacy):
+        return None, 'it has a parked record'
+    st = slots.load() if slots_state is None else slots_state
+    if any(r.get('worktree') == root and r.get('session') for r in (st.get('parked') or {}).values()):
+        return None, 'it has a parked record (slots.json)'
+    second = ops.second_claude(root)
+    if second:
+        return None, second
+    sid = slots.latest_session(root)
+    if not sid:
+        return None, f"no saved session of {root}"
+    window = p.get('window') or ops.show(pane, '#{window_name}')
+    _, branch = sanity.git_info(root)
+    return dict(session=sid, pane=pane, window=window, cwd=root, branch=branch or '', repo=repo, pr='',
+                note=EXITED_NOTE, ticket=ticket_of(window)), None
+
+
+def exited_pass(ops=None, dry=False, out=print, path=None, legacy=None, excludes=None, lock=None, now=None,
+                quiet=None):
+    """tangentswarm #547: park each worker window whose Claude exited by itself (a crash, a
+    /exit by hand, a session limit). Such a window ran a plain bash for days with no park
+    record, so nothing could resume it. For each one (exited_worker) the last screen is saved
+    and a park row with the session id is written (tangentswarm #367), as for every other
+    park: no screen, no row. The row is written under the pane lock and the window's resume
+    lock, after a second read (a resume that started meanwhile wins). Nothing is sent to the
+    pane. A window with activity in the last quiet s (default EXITED_QUIET) waits: a launch
+    may be starting its Claude there. Returns the parked panes."""
+    ops = ops or Ops()
+    now = time.time() if now is None else now
+    quiet = EXITED_QUIET if quiet is None else quiet
+    pats = _excludes() if excludes is None else excludes
+    table = ops.procs()
+    done = []
+    for p in list_panes(ops):
+        if p['dead'] or p['session'] != SESSION or p['panes'] != 1 or now - p['activity'] < quiet:
+            continue
+        rec, _ = exited_worker(ops, p, table, pats, path, legacy)
+        if not rec:
+            continue
+        pane, window = p['pane'], rec['window']
+        if dry:
+            out(f"would park {pane} {window}: {EXITED_NOTE}; session {rec['session']}")
+            continue
+        with hold(pane, timeout=0) as got, (lock or _resume_lock)(window) as free:
+            if not got or not free:
+                out(f"keep {pane} {window}: a park, a wake or a resume holds it")
+                continue
+            rec, why = exited_worker(ops, p, table, pats, path, legacy)  # read again: it may run now
+            if not rec:
+                out(f"keep {pane} {window}: {why}")
+                continue
+            at = utc_now()
+            rec['screen'], bad = capture_for_park(ops.history, pane, rec, at=at)
+            if bad:  # no screen, no park: the next pass tries again
+                out(f"{pane} ({window}) not parked: {bad}")
+                continue
+            append('park', path=path, at=at, **rec)
+        done.append(pane)
+        out(f"{pane} ({window}) parked: {EXITED_NOTE}; session {rec['session']} recorded")
+        _event('park', repo=rec['repo'] or None, actor=window,
+               notes=[f"session {rec['session']}; screen {rec['screen']}; {EXITED_NOTE}"])
+    return done
+
+
 # -- the CLI ---------------------------------------------------------------------------------
 
 def report(out=print, path=None, legacy=None):
@@ -1698,6 +1793,8 @@ def main(argv=None):
     ap.add_argument('--wait', type=int, default=0, help='s to wait for the Claude to be idle')
     ap.add_argument('--idle', action='store_true', help='the backup pass: park every idle Claude')
     ap.add_argument('--fast', action='store_true', help='the fast pass: park every idle worker Claude now')
+    ap.add_argument('--exited', action='store_true',
+                    help='record a park for each worker window whose Claude exited by itself')
     ap.add_argument('--min-idle', type=float, default=MIN_IDLE / 60, metavar='MIN')
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--wake', action='store_true', help='resume the parked Claude of PANE')
@@ -1710,6 +1807,9 @@ def main(argv=None):
         return 0
     if a.fast:
         fast_pass(dry=a.dry_run, verbose=True)
+        return 0
+    if a.exited:
+        exited_pass(dry=a.dry_run)
         return 0
     if not a.pane:
         ap.print_usage()

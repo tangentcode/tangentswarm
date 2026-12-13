@@ -63,6 +63,7 @@ import { boardKey, createBoardStore } from './board-store.mts';
 import { columnIndex, createProjectLists, mergeBoards, pickBoards, swarmKeysOf } from './board-list.mts';
 import { loadConfig, PYTHON } from './config.mts';
 import { createSiteAuth } from './site-auth.mts';
+import { workerIndex } from './worker-index.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -941,30 +942,6 @@ function boardColumnOf(r, index) {
     if (hit) return { ...hit, repo: t.repo, number: n };
   }
   return null;
-}
-
-// Live worker or parked marker per repo#number, from the windows snapshot.
-function workerIndex(data) {
-  const idx = new Map();
-  const add = (repo, n, v) => {
-    if (!repo || !n) return;
-    const k = `${repo.toLowerCase()}#${n}`;
-    const old = idx.get(k);
-    if (!old || (old.kind === 'parked' && v.kind === 'live')) idx.set(k, v);
-  };
-  for (const w of data.windows || []) {
-    const t = w.ticket_info || {};
-    const v = { kind: 'live', state: w.state, window: w.name, pane: w.pane };
-    add(t.repo, t.number, v);
-    if (t.pr) add(t.repo, t.pr.number, v);
-  }
-  for (const r of data.parked || []) {
-    const t = r.ticket_info || {};
-    const v = { kind: 'parked', window: r.name, key: r.key, parked_at: r.parked_at };
-    add(t.repo, t.number, v);
-    if (t.pr) add(t.repo, t.pr.number, v);
-  }
-  return idx;
 }
 
 async function getBoards(params) {

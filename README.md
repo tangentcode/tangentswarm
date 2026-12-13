@@ -1876,6 +1876,23 @@ it ready. Platform starts go through the cascade's start retry; Project 6 starts
 `p6launch`. A PR is tried once per head, again after 2 idle hours, and at most 3 times; then
 one `GAVE_UP` line names it. At most 2 starts per sweep.
 
+A parked session is not a live worker (tangentswarm #547). A card that the rules above pick
+but for its parked session (an idle draft with no review, or an idle In Progress card) is
+picked by the rule `parked`. It gets no second worker: its parked
+session is resumed with one line that names the same brief. A platform resume goes in the
+revive queue (`slots.queue_revive`; the cascade runs `claude --resume` when a rework slot is
+free). A Project 6 resume goes through `slots.revive_p6` under the Project 6 worker cap; with
+no session that can be resumed, the card gets a worker start instead. The same once per
+head, 2 hours and 3 tries rules hold. Right before a resume the sweep reads the live Claudes
+and the waiting workers again, and skips a worker that runs again.
+
+Before the picks, the sweep records a park for each worker window whose Claude exited by
+itself (`parking.exited_pass`, also `swarm-park --exited [--dry-run]`): a pane of the
+`agents` session that runs a plain shell in a worker worktree, with no Claude in that
+worktree and no parked record. It saves the last screen and the newest session id of the
+worktree, as every park does, so that the session can be resumed. It sends nothing to the
+pane. No screen or no saved session: no park record.
+
 Before it picks, the sweep fixes each PR that is ready for review (not a draft) in In
 Progress, Needs Input or Blocked (tangentswarm #266, the sanity rule `not-draft`). It reads the
 PR and its card again first, and leaves a PR alone when either changed. A ready PR in In
