@@ -503,13 +503,24 @@ def head_check(pr, head, label='head', gql=None):
 
 
 HUMAN = 'tangentstorm'
+# tangentswarm #500: a comment with a swarm marker (<!-- swarm-... -->) is the swarm's own,
+# also when it goes out under the tangentstorm login: the Codex carry-forward note
+# (<!-- swarm-codex-carry {...} -->, #162), the needs-input question (<!-- swarm-needs-input -->)
+# and every later marked note. GitHub does not show an HTML comment, so Michal never types one.
+SWARM_MARK_RE = re.compile(r'<!--\s*swarm-[a-z0-9][a-z0-9-]*\b.*?-->', re.S)
+
+
+def swarm_marked(body):
+    """True when body carries a swarm marker: a closed HTML comment that starts with "swarm-"."""
+    return bool(SWARM_MARK_RE.search(body or ''))
 
 
 def later_requests(pr):
     """Condition 8 (as hr-gate evaluate): [(kind, time)] of each tangentstorm comment, review
     with a body, review comment or review-thread comment newer than the head's commit date,
-    except "@codex review", a MinBot pass and a Ready sweep note (readysweep.is_note,
-    tangentswarm #441). [] when none, or when the read has no commit
+    except "@codex review", a MinBot pass, a Ready sweep note (readysweep.is_note,
+    tangentswarm #441) and any comment with a swarm marker (swarm_marked, tangentswarm #500:
+    the Codex carry-forward note, the needs-input question). [] when none, or when the read has no commit
     date (then hr-gate's own row decides). tangentswarm #136 (Codex on PR #138): Ready does
     not prove it, so the fast Ready -> Staging move checks it from the fresh PR read."""
     from datetime import datetime
@@ -526,7 +537,7 @@ def later_requests(pr):
     def codex_only(body):
         from .readysweep import is_note  # tangentswarm #441: the Ready sweep's own note
         b = (body or '').strip()
-        return b.lower() == '@codex review' or b.startswith('### MinBot pass on ') or is_note(b)
+        return b.lower() == '@codex review' or b.startswith('### MinBot pass on ') or is_note(b) or swarm_marked(b)
     commits = (pr.get('commits') or {}).get('nodes') or []
     head = ts(((commits[-1] if commits else {}).get('commit') or {}).get('committedDate') or '')
     if head is None:

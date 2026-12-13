@@ -1362,7 +1362,9 @@ A PR that fails a check stays in Ready. The sweep writes one events DB row and o
 gate's row 8 ("no later human request") and the relays skip it, and also skip a one-line
 `Ready check: ` note that tangentstorm posted before the marker (tangentswarm #441). The
 Staging place corrects a row 8 that the live hr-gate failed only on such notes
-(`gatechecks.row8`). A reason that needs judgment (not CI
+(`gatechecks.row8`). Row 8 also skips every comment that carries a swarm marker
+(`<!-- swarm-... -->`), for example the Codex carry-forward note and the needs-input
+question, also when it is posted as tangentstorm (tangentswarm #500). A reason that needs judgment (not CI
 still running, GitHub's UNKNOWN, Michal's approval or a `blocked` hold) also goes to the
 board's exception bot as one exception, once per PR, head and reason (tangentswarm #439).
 The exception bot is the board's `exception_bot` key (minbot on Project 4), else its owner
