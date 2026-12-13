@@ -10,8 +10,8 @@ esbuild bundles it to `dist-server/server.mjs`, because Node 20 does not run `.m
 
 ## Status page
 
-The status page shows the swarm's tmux windows, parked workers, account limits and the
-project boards. It is read-only: it never sends keys, moves cards or writes to GitHub.
+The status page shows the swarm's tmux windows, parked workers, account limits (as small bars
+at the top) and the project boards. It is read-only: it never sends keys, moves cards or writes to GitHub.
 
 - `server/server.mts` is the Node 20 API. It listens on `127.0.0.1:8781`. It also serves the
   login of the site (`/site-login`, `/site-logout` and `/site-auth/gate`, see "Login" below);
@@ -78,8 +78,9 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   0-100% bars at the very top, one per account of `/status/api/limits`. GitHub shows its REST
   core and GraphQL limits as two lines in one bar, each normalized to its own limit, the
   smaller one in front. An account with no number is an empty dashed outline marked
-  "unknown". A click on a bar opens its detail; the full account cards stay folded under
-  "All account details".
+  "unknown". A click on a bar opens its detail. The strip is the only place that shows the
+  limits: the page has no limits side panel (tangentswarm #548). When the limits do not load
+  and there are no bars yet, the strip shows the error.
 - Grok and Muse come from the swarm-usage rows (`tangentswarm/usage.py`), read by
   `dump_limits.py` as a file read. Grok has no host source: a MethBot routine POSTs its row to
   swarm-api `POST /api/usage/push` with the key in `~/.config/tangentswarm/usage-push-key`
