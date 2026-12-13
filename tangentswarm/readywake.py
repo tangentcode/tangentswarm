@@ -18,6 +18,10 @@ merges its own PRs, so it is still woken with one plain HTTP call: one POST of
 {"event": "ready", "repo", "pr", "head"} to the bot's URL file, with the key file as a bearer
 key. Both files are read at call time and the key is never printed. It is sent once per
 (board, repo, PR, head).
+
+tangentswarm #539: who gets the alerts and who merges are two keys. A board with an owner_bot
+key and merge = "script" (Board.bot_merges is False) gets no 'ready' POST: its plain Ready
+sweep is queued, and the owner bot still gets every other alert.
 """
 from pathlib import Path
 
@@ -36,7 +40,7 @@ def wake(board_number, repo, pr, head, dry=False):
         return f"no Ready wake for {what}: no head"
     from . import alerts, board, readysweep
     b = board.by_number(board_number)
-    if b is not None and b.owner_bot and repo in b.repos:
+    if b is not None and b.bot_merges and repo in b.repos:
         return post_bot(alerts.owner_bot(repo), board_number, repo, pr, head, dry=dry)
     if not readysweep.sweeps(b):
         return f"no Ready wake for {what}: board {board_number} has no Ready merge"
@@ -117,7 +121,7 @@ def post_bot(bot, board_number, repo, pr, head, dry=False, post=None, st=None, n
 
 def retry_pending(post=None, now=None):
     """Send each kept Ready wake again (swarm-promoted, every p6launch.RETRY_EVERY s). A wake
-    that is delivered, whose board no longer has its own owner bot for the repo, or that is
+    that is delivered, whose board no longer has an owner bot that merges the repo, or that is
     older than PENDING_MAX_AGE (one logged row) leaves the dir. Returns (sent, left)."""
     import json
     import time
@@ -133,7 +137,7 @@ def retry_pending(post=None, now=None):
             path.unlink(missing_ok=True)
             continue
         b = board.by_number(n)
-        if b is None or not b.owner_bot or repo not in b.repos:
+        if b is None or not b.bot_merges or repo not in b.repos:
             path.unlink(missing_ok=True)
             continue
         if now - float(x.get('first') or now) > PENDING_MAX_AGE:

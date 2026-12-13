@@ -103,6 +103,11 @@ hold_merge = ["tangentcode/minbot"]
 # owner bot. On Project 4 ([project]) this is minbot, also with no key (tangentswarm #504:
 # ~/.config/minbot/exception-wake.url and ~/.config/minbot/final-review-webhook.secret).
 # exception_bot = { name = "minbot", url_file = "~/.config/minbot/exception-wake.url", key_file = "~/.config/minbot/final-review-webhook.secret" }
+# merge (tangentswarm #539): who merges the Ready column. "script": the swarm's plain Ready
+# sweep. "bot": the owner bot, woken with one 'ready' POST per PR and head. Default: "bot"
+# with an owner_bot key, else "script". Set owner_bot and merge = "script" to give the board
+# its own bot for every alert while the script still merges.
+# merge = "script"
 
 [boards.options]
 "Inbox" = "opt6-inbox"

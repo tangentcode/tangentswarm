@@ -130,8 +130,9 @@ def minbot_wake_files():
 def exception_bot(repo):
     """tangentswarm #439: the bot that gets the plain Ready sweep's judgment exceptions for
     repo's board, or None (owner_bot's shape). A board's exception_bot key wins (minbot on
-    Project 4: it is told, and the script still merges, because owner_bot turns the sweep
-    off); else the board's owner bot (owner_bot).
+    Project 4: it is told, and the script still merges); else the board's owner bot
+    (owner_bot). tangentswarm #539: a board with an owner_bot key and merge = "script" is
+    swept too, so its owner bot gets these exceptions with every other alert.
     tangentswarm #504 (platform #458: "no board owner bot: no bot is woken"): the platform
     board (Project 4) with neither key has minbot at minbot_wake_files ('builtin': True). With
     no URL in that file the POST fails, and the caller falls back to swarmbot as before."""
