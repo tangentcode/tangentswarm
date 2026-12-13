@@ -921,3 +921,27 @@ class InRepo(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_host_memory_does_not_count_page_cache_and_slab():
+    """tangentswarm #550: the real Host read MemoryCurrent, which has the slice's file cache and
+    slab in it, so the headroom looked short. The use is MemoryCurrent less the reclaimable part
+    of memory.stat; with no memory.stat it is MemoryCurrent."""
+    stat = "anon 600\nfile 99999\nshmem 4\nactive_file 1000\ninactive_file 200\nslab_reclaimable 30\nslab 31\n"
+    cgroup = '/user.slice/user-1.slice/user@1.service/swarm.slice/' + sp.SLICE
+    host = sp.Host.__new__(sp.Host)
+    asked = []
+    host.run = lambda *argv, **kw: SimpleNamespace(
+        returncode=0, stderr='', stdout=f"MemoryCurrent=5000\nMemoryHigh=6000\nControlGroup={cgroup}\n")
+    host.memory_stat = lambda cg: asked.append(cg) or stat
+    assert host.memory() == (6000, 5000 - 1230) and asked == [cgroup]
+    assert sp.headroom(host) == 1000 + 1230
+    host.memory_stat = lambda cg: ''
+    assert host.memory() == (6000, 5000)
+    host.run = lambda *argv, **kw: SimpleNamespace(returncode=0, stderr='', stdout="MemoryCurrent=[not set]\n")
+    try:
+        host.memory()
+    except sp.Refused as e:
+        assert 'cannot read' in str(e)
+    else:
+        raise AssertionError('an unreadable slice must refuse')

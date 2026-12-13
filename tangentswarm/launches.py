@@ -7,8 +7,10 @@ start that memory still holds stays the PR's unstarted record, which the cascade
 when capacity is free.
 
 Memory is read live on every check: the slice's MemoryCurrent, MemoryHigh and
-MemoryMax from systemd, and MemAvailable from /proc/meminfo. Nothing assumes a fixed
-slice size. The admission rule is the same as swarm-start-scoped's.
+MemoryMax from systemd, its memory.stat from the cgroup, and MemAvailable from
+/proc/meminfo. Nothing assumes a fixed slice size. The slice's use is MemoryCurrent less
+its reclaimable memory (the file cache and the reclaimable slab; tangentswarm #550). The
+admission rule is the same as swarm-start-scoped's.
 
     swarm-launch BRANCH [WINDOW] [--pr N] [--brief FILE]   start a worker
     swarm-launch --memory                                  print the worker memory
@@ -36,8 +38,41 @@ LOAD_PER_CPU = float(os.environ.get('SWARM_LOAD_PER_CPU', '1.5'))  # 5-min load 
 
 def _systemctl_show(slice_):
     r = subprocess.run(['systemctl', '--user', 'show', slice_, '-p', 'MemoryCurrent', '-p', 'MemoryHigh',
-                        '-p', 'MemoryMax'], capture_output=True, text=True, timeout=30)
+                        '-p', 'MemoryMax', '-p', 'ControlGroup'], capture_output=True, text=True, timeout=30)
     return r.stdout
+
+
+CGROUP_ROOT = Path('/sys/fs/cgroup')
+RECLAIMABLE = ('active_file', 'inactive_file', 'slab_reclaimable')  # memory.stat keys the kernel can free
+
+
+def _memory_stat(cgroup):
+    """The text of the memory.stat of cgroup (systemd's ControlGroup path); '' when it cannot be read."""
+    if not cgroup or not cgroup.startswith('/'):
+        return ''
+    try:
+        return (CGROUP_ROOT / cgroup.lstrip('/') / 'memory.stat').read_text()
+    except OSError:
+        return ''
+
+
+def reclaimable(stat_text):
+    """The bytes of a memory.stat that the kernel frees under pressure: the file cache on the
+    file LRU lists and the reclaimable slab (tangentswarm #550). shmem is not in it: it is on
+    the anon lists. Bad or missing lines count as 0, so an unreadable memory.stat frees nothing."""
+    total = 0
+    for line in (stat_text or '').splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in RECLAIMABLE and parts[1].isdigit():
+            total += int(parts[1])
+    return total
+
+
+def in_use(current, stat_text):
+    """The memory that a slice cannot give back: MemoryCurrent less reclaimable(memory.stat).
+    This is the number for a hold decision (tangentswarm #550: MemoryCurrent alone counted
+    1.5 GB of file cache and 0.4 GB of slab, and held starts with almost no Claude running)."""
+    return max(0, current - reclaimable(stat_text))
 
 
 def _meminfo():
@@ -49,16 +84,19 @@ def parse_limit(v):
     return int(v) if v and v.isdigit() else None
 
 
-def memory(show=_systemctl_show, meminfo=_meminfo, loadavg=os.getloadavg, cpus=os.cpu_count):
-    """{current, high, max, avail} in bytes (high/max are None when unlimited), and the host
-    {load, cpus} (tangentswarm #44: starts are admitted on CPU load too)."""
+def memory(show=_systemctl_show, meminfo=_meminfo, loadavg=os.getloadavg, cpus=os.cpu_count, stat=_memory_stat):
+    """{current, total, cache, high, max, avail} in bytes (high/max are None when unlimited), and
+    the host {load, cpus} (tangentswarm #44: starts are admitted on CPU load too). current is the
+    slice's memory in use (in_use: no file cache, no reclaimable slab), total is MemoryCurrent and
+    cache is the difference (tangentswarm #550). When memory.stat cannot be read, current is total."""
     vals = dict(line.split('=', 1) for line in show(SLICE).splitlines() if '=' in line)
     info = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in meminfo().splitlines()
             if line.startswith('MemAvailable:')}
     cur = parse_limit(vals.get('MemoryCurrent'))
     if cur is None:
         raise RuntimeError(f"cannot read {SLICE} MemoryCurrent: {vals.get('MemoryCurrent')!r}")
-    return dict(current=cur, high=parse_limit(vals.get('MemoryHigh')), max=parse_limit(vals.get('MemoryMax')),
+    used = in_use(cur, stat(vals.get('ControlGroup', '').strip()))
+    return dict(current=used, total=cur, cache=cur - used, high=parse_limit(vals.get('MemoryHigh')), max=parse_limit(vals.get('MemoryMax')),
                 avail=info.get('MemAvailable', 0), load=list(loadavg()), cpus=cpus() or 1)
 
 
@@ -85,7 +123,8 @@ def admits(m):
 def describe(m):
     def mb(v):
         return 'none' if v is None else f"{v // MB} MB"
-    return (f"{SLICE} uses {mb(m['current'])} of MemoryHigh {mb(m['high'])} (MemoryMax {mb(m['max'])}), "
+    cache = f" (and {mb(m['cache'])} of reclaimable cache)" if m.get('cache') else ''
+    return (f"{SLICE} uses {mb(m['current'])}{cache} of MemoryHigh {mb(m['high'])} (MemoryMax {mb(m['max'])}), "
             f"headroom {mb(headroom(m))}; host MemAvailable {mb(m['avail'])}")
 
 
