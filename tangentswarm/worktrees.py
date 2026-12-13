@@ -562,6 +562,16 @@ def _ensure_locked(repo_path, branch, top):
     real = os.path.realpath(path)
     if real != path or not _inside(real, top):
         raise WorktreeError(f"worktree {path} resolved to {real}, outside {top}")
+    if source != 'existing':
+        # tangentswarm #538: the swarm made this tree, so it records that. A tree that was
+        # there already (made by hand, perhaps) gets no marker here. A tree that cannot be
+        # marked is removed again, so a run again makes and marks it (never 'existing', unmarked)
+        from . import board
+        try:
+            board.mark_tree(path)
+        except OSError as e:
+            git(['worktree', 'remove', '--force', path], repo_path, check=False)
+            raise WorktreeError(f"worktree {path} could not be marked as made by the swarm ({e}); it was removed")
     links = apply_config(repo_path, path)
     return {'repo': name, 'repo_path': repo_path, 'branch': branch, 'path': path,
             'default_branch': default, 'base': base, 'source': source,

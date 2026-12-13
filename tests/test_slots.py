@@ -627,6 +627,7 @@ def test_a_revive_is_one_events_row(wt):
 
 # -- tangentswarm #99: the live Claude of a Project 6 PR ------------------------------------
 
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_project6_repo_names_only_worker_worktrees(tmp_path, monkeypatch):
     ver = tmp_path / 'ver'
     monkeypatch.setattr(slots, 'WORKTREE_PARENT', ver)
@@ -636,6 +637,7 @@ def test_project6_repo_names_only_worker_worktrees(tmp_path, monkeypatch):
     assert slots.project6_repo(tmp_path / 'tangentswarm.a') is None and slots.project6_repo(None) is None
 
 
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_p6_worker_finds_the_one_live_claude_on_the_branch(tmp_path, monkeypatch):
     ver = tmp_path / 'ver'
     monkeypatch.setattr(slots, 'WORKTREE_PARENT', ver)
@@ -947,7 +949,7 @@ def test_revive_main_sends_a_board_repo_pr_to_revive_p6(monkeypatch):
 
 
 @pytest.fixture
-def p6(tmp_path, monkeypatch):
+def p6(tmp_path, monkeypatch, swarm_made_trees):
     """A Project 6 worktree layout: WORKTREE_PARENT, the live Claudes running() sees, and the
     sends. Each repo of board.flow_repos is a Project 6 repo."""
     ver = tmp_path / 'ver'

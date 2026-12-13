@@ -1217,6 +1217,7 @@ def p6_fake(monkeypatch, tmp_path, repo, col=board.AUTO_REVIEW, live=True, branc
 
 
 @pytest.mark.parametrize('repo', P6)
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_codex_findings_on_project_6_reach_the_live_worker(monkeypatch, tmp_path, repo):
     ex, host = p6_fake(monkeypatch, tmp_path, repo)
     ex.run(W.Action('codex', 73, args={'repo': repo}))
@@ -1309,6 +1310,7 @@ def _move(kind, repo):
 
 
 @pytest.mark.parametrize('repo', P6)
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_a_project_6_rejection_reaches_the_live_worker_with_no_wake(monkeypatch, tmp_path, repo):
     ex, host = p6_move_fake(monkeypatch, tmp_path, repo)
     ex.run(_move('reject', repo))
@@ -1320,6 +1322,7 @@ def test_a_project_6_rejection_reaches_the_live_worker_with_no_wake(monkeypatch,
 
 
 @pytest.mark.parametrize('repo', P6)
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_a_project_6_answer_reaches_the_live_worker_with_no_wake(monkeypatch, tmp_path, repo):
     from tangentswarm import stophook
     issue = {'comments': {'nodes': [

@@ -10,6 +10,9 @@ import pytest
 
 from tangentswarm import board, parking, promoted, slots
 
+# tangentswarm #538: the worker trees here are bare paths and scratch repos (conftest)
+pytestmark = pytest.mark.usefixtures('swarm_made_trees')
+
 NOW = 1_800_000_000
 BLANK = 'blank'
 

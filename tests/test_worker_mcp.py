@@ -8,6 +8,9 @@ from tangentswarm import board, worker_mcp as W
 
 from test_stophook import G, run
 
+# tangentswarm #538: the worker trees here are bare paths and scratch repos (conftest)
+pytestmark = pytest.mark.usefixtures('swarm_made_trees')
+
 
 def test_only_the_four_worker_tools_are_exposed():
     names = [t.name for t in anyio.run(W.build_server().list_tools)]

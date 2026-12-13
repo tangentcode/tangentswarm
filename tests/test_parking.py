@@ -8,6 +8,9 @@ import pytest
 from tangentswarm import board, mergecleanup, parking, sanity, slots, spool
 from tangentswarm import webhook as W
 
+# tangentswarm #538: the worker trees here are bare paths and scratch repos (conftest)
+pytestmark = pytest.mark.usefixtures('swarm_made_trees')
+
 SID = '7bd79ab1-f436-4339-aabc-e54143da8653'
 SID2 = 'd6f26f77-3cef-449b-82fe-df09485e7de4'
 TS = 'tangentcode/tangentswarm'

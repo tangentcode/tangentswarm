@@ -1841,6 +1841,14 @@ The merge event starts it (swarm-webhook `cleanup` for platform, p6merge for Pro
   closed, and that no open PR uses, gets the same cleanup. A worktree with no PR is left.
 - Never removed: `tangentswarm.flow-live`, `tangentswarm.swarm-tick`, `tangentswarm.agent-dashboard`
   (`SWARM_CLEANUP_KEEP`), and proofbot's `leannyc` / `lean-nyc` trees.
+- Never removed on a swarm-flow board (tangentswarm #538): a tree that the swarm did not make,
+  such as a tree made by hand with `git worktree add` (`~/ver/implish.rtl-eval`). The swarm
+  marks each tree it makes (`worktrees.ensure_worktree`, and the launch for the tree it starts
+  a worker in) with the file `swarm-worker` in the tree's own git directory
+  (`<clone>/.git/worktrees/<id>/`). `board.worktree_repo` reads the marker: a tree with no
+  marker is no worker tree, so the worker cap does not count a Claude in it, the worker tools
+  do not act on it, and no cleanup removes it. A tree from before the marker counts when the
+  swarm wrote a worker brief for it (`~/var/briefs/<window code>-<PR>-<slug>.md`).
 
 ```sh
 swarm-merge-cleanup              # one full sweep now

@@ -11,7 +11,9 @@ methodology, tangentswarm) uses this module:
     from before this module, or from an event that was lost).
 
 One cleanup (Cleanup.run) of PR n of repo, on its head branch, in this order:
-  1. The never-remove list (KEEP) and a fork's head are left alone. An open PR on the branch
+  1. The never-remove list (KEEP) and a fork's head are left alone. So is a tree of a
+     swarm-flow board that the swarm did not make (tangentswarm #538: no swarm marker, read by
+     board.worktree_repo; a tree made by hand is never removed). An open PR on the branch
      (read now, on every attempt: a reopened PR, or a new PR on a reused branch) owns the tree:
      nothing is touched and the pending cleanup is dropped.
   2. The local branch must have no commit that the PR head does not have; else the
@@ -236,6 +238,9 @@ class Cleanup:
         if path and (os.path.basename(path) in KEEP or os.path.basename(path).startswith(SKIP_PREFIXES)):
             self.note(f"{path} is on the never-remove list: left")
             return DONE, path
+        if path and not self.swarm_tree(path):
+            self.note(f"{path} has no swarm marker (a tree made by hand): tree and branch left")
+            return DONE, path
         # Codex on PR #166: checked now, on every attempt (the merge event, a pending retry, the
         # sweep): a PR reopened after it closed, or a new PR on the same branch, owns the tree again
         try:
@@ -289,6 +294,15 @@ class Cleanup:
                 self.note(f"slots record not dropped: {type(e).__name__}: {str(e)[:120]}")
         self.delete_branch(repo_path)
         return DONE, path
+
+    def swarm_tree(self, path):
+        """False for a tree of a swarm-flow repo that the swarm did not make (tangentswarm #538:
+        board.worktree_repo reads its marker): it is never removed. Read on every attempt. The
+        trees of the other boards (platform, a manager board) keep the rules above."""
+        from . import board
+        if not board.is_flow_repo(self.repo):
+            return True
+        return board.worktree_repo(os.path.basename(path), path) == self.repo
 
     def tip_problem(self, repo_path):
         """Why the local branch must stay, or None: its tip has commits the PR head does not have.

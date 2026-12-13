@@ -20,6 +20,7 @@ B6 = board.for_repo(TS)
 
 # -- the config -------------------------------------------------------------------------------
 
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_minbot_is_a_project_6_swarm_flow_repo_with_its_window_and_checks():
     assert board.for_repo(MINBOT) is B6 and board.is_flow_repo(MINBOT) and MINBOT in board.flow_repos()
     assert B6.window_for(MINBOT) == 'minbot' and 'unittest discover -s tests' in B6.checks_for(MINBOT)

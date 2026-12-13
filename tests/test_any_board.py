@@ -67,6 +67,7 @@ def test_the_example_config_keeps_project_6_on_its_windows_and_checks():
     assert board.DEFAULT.window_for('tangentcode/platform') == 'mn'
 
 
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_flow_repos_and_worker_worktrees_come_from_the_swarm_flow_boards(monkeypatch, b8):
     monkeypatch.setattr(board, 'BOARDS', [board.DEFAULT, B6, b8, manager_board()])
     assert set(board.flow_repos()) == {'tangentcode/tangentswarm', 'tangentcode/methodology', 'tangentcode/minbot',
@@ -500,6 +501,7 @@ def twins(monkeypatch):
     return b
 
 
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_a_worktree_of_a_shared_repo_name_is_told_apart_by_its_origin(twins):
     origins = {'/ver/shared.a': 'two/shared', '/ver/shared.b': 'one/shared', '/ver/shared.c': None}
     o = lambda path: origins[str(path)]  # noqa: E731
