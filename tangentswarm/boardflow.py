@@ -2,7 +2,8 @@
 7:20 PM ET: Project 6 with the tangentswarm and methodology repos, no special flow).
 
   minbot_repo   the MinBot check of one Auto Review PR of such a repo: not a draft, merges
-                cleanly (GitHub mergeable), Codex clean on the exact head, CI green on the
+                cleanly (GitHub mergeable), Codex clean on the exact head (a head with no
+                Codex round gets "@codex review" once, tangentswarm #534), CI green on the
                 head, no open question for Michal (advance.minbot_check, tangentswarm #154),
                 and it closes an issue (tangentswarm #467: else back to its worker).
                 A pass routes the card by its label (tangentswarm #210, board.after_staging):
@@ -33,31 +34,64 @@ def _say(adv, line):
     adv.out(line)
 
 
-def failed_ask(adv, n, repo, card, d, ask=None):
+def failed_ask(adv, n, repo, card, d, ask=None, first=False):
     """tangentswarm #490: the periodic check of a PR that stays in Auto Review. When Codex's
     summary of the card's head says the review failed, ask Codex again through the one guarded
     poster (codexrounds.ask, retry_only: its failure retry limit and backoff, then Needs Input).
+    tangentswarm #534: first is True when the head has no Codex round (needs_first_ask). Then
+    the same poster makes the first ask of the head: one "@codex review" per repo, PR and head,
+    logged as a round. A silent Codex gets no second ask (no_silent_retry).
     A PR whose head moved since the board read gets no ask. Never raises."""
     from . import codexrounds
     head = d.get('headRefOid') or ''
-    if not head or head != card.get('head') or codexrounds.failed_after(d, None) is None:
+    failed = codexrounds.failed_after(d, None) is not None
+    if not head or head != card.get('head') or not (failed or first):
         return None
     try:
-        res = (ask or codexrounds.ask)(n, head, 'swarm-advance', d, repo=repo, dry=adv.dry, retry_only=True,
+        res = (ask or codexrounds.ask)(n, head, 'swarm-advance', d, repo=repo, dry=adv.dry, retry_only=not first,
+                                       no_silent_retry=True,
                                        still=board.still_in(adv.g, card.get('item'), (board.AUTO_REVIEW,)))
     except Exception as e:
-        _say(adv, f"{repo}#{n}: the Codex ask after a failed review did not go out: {type(e).__name__}: "
+        what = 'after a failed review' if failed else f"for {head[:8]}, which has no Codex round,"
+        _say(adv, f"{repo}#{n}: the Codex ask {what} did not go out: {type(e).__name__}: "
                   f"{str(e)[:200]}")
         return None
-    if res.get('posted'):
+    if res.get('posted') and failed:
         _say(adv, f'{repo}#{n}: Codex said the review of {head[:8]} failed: posted "@codex review" ({res["why"]})')
+    elif res.get('posted'):
+        _say(adv, f'{repo}#{n}: no Codex round on {head[:8]}: posted "@codex review" ({res["why"]})')
+    elif adv.dry and res.get('kind') in ('ask', 'retry'):
+        _say(adv, f'{repo}#{n}: would post "@codex review" for {head[:8]} ({res.get("why")})')
     else:
         _say(adv, f"{repo}#{n}: no Codex ask for {head[:8]}: {res.get('why')}")
     return res
 
 
+def needs_first_ask(d, kind):
+    """tangentswarm #534: True when the gate stopped PR d (advance.codex_details) only because
+    Codex is not clean on its head (kind 'codex') and the head has no Codex round: no result
+    for the head, no review of it running and no failed review (the #490 retry has that
+    one). Such a PR (a Dependabot bump, a PR that a person
+    opened ready) never got "@codex review", so nothing would ever make it Codex-clean. A
+    draft, a PR with an open question, a conflict or open threads fails the gate with another
+    kind, so it gets no ask here. Pure."""
+    from . import codexrounds
+    if kind != 'codex' or d.get('isDraft') or (d.get('state') or 'OPEN') != 'OPEN':
+        return False
+    return not codexrounds.answered(d) and not codexrounds.running(d) \
+        and codexrounds.failed_after(d, None) is None
+
+
 def gate_problem(d, head, repo):
-    """Why PR d (advance.codex_details) does not pass the MinBot gate at this head, or None.
+    """Why PR d (advance.codex_details) does not pass the MinBot gate at this head, or None
+    (the why of gate_fail)."""
+    fail = gate_fail(d, head, repo)
+    return fail[1] if fail else None
+
+
+def gate_fail(d, head, repo):
+    """(kind, why) when PR d (advance.codex_details) does not pass the MinBot gate at this
+    head, or None. kind is the advance.minbot_check kind, or 'head', 'base' or 'mergeable'.
     The ONE gate of a board without staging: the MinBot check runs it before the card leaves
     Auto Review (for Ready or Human Review, tangentswarm #210). It is advance.minbot_check
     (tangentswarm #154: the same check as the platform MinBot step and hr-gate condition
@@ -66,16 +100,16 @@ def gate_problem(d, head, repo):
     from . import advance as A
     now = d.get('headRefOid') or ''
     if now != head:
-        return f"head moved to {now[:8]}"
+        return 'head', f"head moved to {now[:8]}"
     b = board.for_repo(repo)
     base = b.base_for(repo) if b else 'main'  # tangentswarm #220: the board's base branch
     if d.get('baseRefName') != base:  # mergeable is against the PR's own base
-        return f"targets {d.get('baseRefName')}, not {base}"
+        return 'base', f"targets {d.get('baseRefName')}, not {base}"
     fail = A.minbot_check(d, head, repo)
     if fail:
-        return 'is a draft' if fail[0] == 'draft' else fail[1]
+        return fail[0], 'is a draft' if fail[0] == 'draft' else fail[1]
     if d.get('mergeable') != 'MERGEABLE':
-        return f"GitHub has not confirmed it merges cleanly yet (mergeable {d.get('mergeable')})"
+        return 'mergeable', f"GitHub has not confirmed it merges cleanly yet (mergeable {d.get('mergeable')})"
     return None
 
 
@@ -104,11 +138,11 @@ def minbot_repo(adv, n, repo, card=None):
         return False
     d = A.codex_details(adv.g['gql'], n, repo)
     head = d.get('headRefOid') or ''
-    why = gate_problem(d, card['head'], repo)
-    if why:
+    fail = gate_fail(d, card['head'], repo)
+    if fail:
         if not back_to_rework(adv, n, repo, b, card, d):  # tangentswarm #408
-            _say(adv, f"{repo}#{n} stays in Auto Review: {why}")
-            failed_ask(adv, n, repo, card, d)
+            _say(adv, f"{repo}#{n} stays in Auto Review: {fail[1]}")
+            failed_ask(adv, n, repo, card, d, first=needs_first_ask(d, fail[0]))  # tangentswarm #534
         return False
     from . import readymerge
     why = readymerge.closing_problem(d)

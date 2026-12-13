@@ -126,6 +126,23 @@ def test_retry_after_the_timeout_only():
     assert not ask(now=t0 + CR.ASK_WAIT + 60)[0]['posted']
 
 
+def test_no_silent_retry_keeps_one_ask_for_a_head_that_codex_never_answers():
+    """tangentswarm #534: the periodic Auto Review check asks a head once."""
+    t0 = time.time()
+    ask(now=t0, no_silent_retry=True)
+    res, calls = ask(now=t0 + CR.ASK_WAIT, no_silent_retry=True)
+    assert not res['posted'] and res['kind'] == 'skip' and calls == [] and 'asked once' in res['why']
+    assert rows(CR.RETRY) == [] and len(CR.rounds(7)) == 1
+
+
+def test_no_silent_retry_still_retries_after_something_went_wrong():
+    t0 = time.time() - 120
+    ask(now=t0, no_silent_retry=True)
+    err = {'author': CODEX, 'body': 'Something went wrong. Try again later.', 'createdAt': iso(t0 + 30)}
+    res, calls = ask(full(comments=[err]), now=t0 + 60, no_silent_retry=True)
+    assert res['posted'] and res['kind'] == 'retry' and calls == [ASK]
+
+
 def test_a_dry_run_decides_but_posts_and_records_nothing():
     res, calls = ask(dry=True)
     assert res['kind'] == 'ask' and not res['posted'] and calls == [] and rows(CR.ROUND) == []
