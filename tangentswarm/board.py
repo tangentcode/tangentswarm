@@ -291,10 +291,17 @@ def is_marked(path):
     return bool(d and (d / MARKER).is_file())
 
 
+SWEEP_BRIEF_RE = re.compile(r'# (\S+) PR #\d+: pick up idle work.*?\bon branch (\S+) is ', re.S)
+
+
 def legacy_brief(repo, name, briefs=None):
-    """True when the swarm wrote a worker brief for the tree named <repo name>.<slug>
-    (p6launch: <window code>-<PR>-<slug>.md). It is the record of a worker tree that the swarm
-    made before it wrote the marker (tangentswarm #538); a tree made by hand has no brief."""
+    """True when the swarm wrote a worker brief for the tree named <repo name>.<slug>. It is the
+    record of a worker tree that the swarm made before it wrote the marker (tangentswarm #538);
+    a tree made by hand has no brief. Two kinds of brief count:
+      - the launch brief <window code>-<PR>-<slug>.md (p6launch);
+      - the idle sweep's brief sweep-<repo name>-<PR>.md (sweep.write_brief; Codex on PR #556:
+        a PR that the sweep adopted has no launch brief). Its name has no slug, so its text is
+        read: its title names the repo (owner/name) and its first line the branch."""
     if briefs is None:
         from . import brief
         briefs = brief.BRIEF_DIR
@@ -304,7 +311,20 @@ def legacy_brief(repo, name, briefs=None):
     except OSError:
         return False
     pat = re.compile(rf'{re.escape(code)}-\d+-{re.escape(slug)}\.md', re.I)
-    return any(pat.fullmatch(f) for f in files)
+    if any(pat.fullmatch(f) for f in files):
+        return True
+    from . import worktrees
+    sweep = re.compile(rf'sweep-{re.escape(_name(repo))}-\d+\.md', re.I)
+    for f in files:
+        if not sweep.fullmatch(f):
+            continue
+        try:
+            m = SWEEP_BRIEF_RE.match((Path(briefs) / f).read_text()[:2000])
+        except (OSError, UnicodeDecodeError):
+            continue
+        if m and m.group(1).lower() == repo.lower() and worktrees.branch_slug(m.group(2)).lower() == slug.lower():
+            return True
+    return False
 
 
 def swarm_made(repo, name, path):

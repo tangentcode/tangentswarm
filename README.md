@@ -1848,7 +1848,8 @@ The merge event starts it (swarm-webhook `cleanup` for platform, p6merge for Pro
   (`<clone>/.git/worktrees/<id>/`). `board.worktree_repo` reads the marker: a tree with no
   marker is no worker tree, so the worker cap does not count a Claude in it, the worker tools
   do not act on it, and no cleanup removes it. A tree from before the marker counts when the
-  swarm wrote a worker brief for it (`~/var/briefs/<window code>-<PR>-<slug>.md`).
+  swarm wrote a worker brief for it (`~/var/briefs/<window code>-<PR>-<slug>.md`, or the idle
+  sweep's `sweep-<repo>-<PR>.md`, which names the repo and the branch in its text).
 
 ```sh
 swarm-merge-cleanup              # one full sweep now

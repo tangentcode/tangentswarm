@@ -110,6 +110,29 @@ def test_a_tree_from_before_the_marker_counts_by_its_worker_brief(w, tmp_path):
     assert board.worktree_repo('tangentswarm.old-worker', w.top / 'nowhere' / 'tangentswarm.old-worker') is None
 
 
+def test_a_tree_from_before_the_marker_counts_by_the_idle_sweeps_brief(w, tmp_path, monkeypatch):
+    """Codex on PR #556: a PR that the idle sweep adopted has only the brief sweep-<repo>-<PR>.md
+    (sweep.write_brief), with no slug in its name. Its text names the repo and the branch. The
+    repo is read as owner/name (class 4), so the brief of another repo's PR says nothing."""
+    from tangentswarm import sweep
+    monkeypatch.setattr(sweep, 'original_brief', lambda c: None)
+    adopted = by_hand(w, 'tangentswarm', 'docs-adopted')
+    other = by_hand(w, 'tangentswarm', 'docs-other')
+    meth = by_hand(w, 'methodology', 'docs-adopted')
+
+    def card(repo, n, branch):
+        return dict(repo=repo, n=n, branch=branch, url=f'https://github.com/{repo}/pull/{n}', issues=[(1, 't')])
+    path = sweep.write_brief(card(TS, 41, 'docs/adopted'), 'rule', 'in Auto Review with no worker')
+    assert path.name == 'sweep-tangentswarm-41.md'
+    assert board.worktree_repo('tangentswarm.docs-adopted', adopted) == TS  # docs/adopted is docs-adopted
+    assert board.worktree_repo('tangentswarm.docs-other', other) is None     # another branch
+    assert board.worktree_repo('methodology.docs-adopted', meth) is None     # another repo
+    # the worker cap counts the adopted worker, as before the marker
+    assert p6merge.live_workers(panes=[(adopted, 'claude'), (other, 'claude')], root=str(w.top)) == 1
+    (tmp_path / 'briefs' / 'sweep-tangentswarm-42.md').write_text('not a sweep brief')  # an unreadable one is skipped
+    assert board.worktree_repo('tangentswarm.docs-other', other) is None
+
+
 # -- the swarm marks the trees it makes ------------------------------------------------------------
 
 def test_ensure_worktree_marks_each_tree_it_makes_and_no_tree_that_was_there(w):
