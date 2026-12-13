@@ -1350,7 +1350,7 @@ def test_the_wake_at_is_eastern_time_whatever_the_host_clock():
     assert sent[0]['at'] == '2026-11-17T03:11:00-05:00'
 
 
-# -- tangentswarm #122: a closed issue leaves Triage and Discuss -------------------------------
+# -- tangentswarm #122, #509: a closed issue leaves every open column -------------------------------
 
 TS = {'full_name': 'tangentcode/tangentswarm'}
 
@@ -1403,12 +1403,96 @@ def test_a_closed_issue_in_triage_or_discuss_goes_to_done_or_canceled(col, reaso
     assert calls[0][calls[0].index('--id') + 1] == 'IT1' and calls[0][-1] == b.option[to]
 
 
-@pytest.mark.parametrize('col', [board.BACKLOG, board.DONE, board.CANCELED, board.BLOCKED])
-def test_a_closed_issue_in_another_column_is_left_alone(col, monkeypatch):
-    ex, calls = closed_ex(col, p6(), monkeypatch)
-    for a in W.classify('issues', issue_closed()):
+# tangentswarm #509: every open column, not only Triage, Discuss and Active. Deferred is a
+# Project 4 column with no option id in the config: the card read gives its name.
+OPEN_COLS = [c for c in board.COLUMNS if c not in (board.DONE, board.CANCELED)] + [board.DEFERRED]
+
+
+@pytest.mark.parametrize('b', [board.DEFAULT, None], ids=['project4', 'project6'])
+@pytest.mark.parametrize('col', OPEN_COLS)
+@pytest.mark.parametrize('reason, to', [('completed', board.DONE), ('not_planned', board.CANCELED),
+                                        ('duplicate', board.CANCELED)])
+def test_a_closed_issue_in_any_open_column_goes_to_done_or_canceled(b, col, reason, to, monkeypatch):
+    b = b or p6()
+    ex, calls = closed_ex(col, b, monkeypatch)
+    for a in W.classify('issues', issue_closed(reason=reason, repo=REPO if b is board.DEFAULT else TS)):
+        ex.run(a)
+    assert ex.errors == []
+    assert len(calls) == 1 and calls[0][:3] == ['gh', 'project', 'item-edit']
+    assert calls[0][calls[0].index('--id') + 1] == 'IT1' and calls[0][-1] == b.option[to]
+
+
+@pytest.mark.parametrize('b', [board.DEFAULT, None], ids=['project4', 'project6'])
+@pytest.mark.parametrize('col', [board.DONE, board.CANCELED])
+@pytest.mark.parametrize('reason', ['completed', 'not_planned'])
+def test_a_closed_issue_in_done_or_canceled_is_left_alone(b, col, reason, monkeypatch):
+    b = b or p6()
+    ex, calls = closed_ex(col, b, monkeypatch)
+    for a in W.classify('issues', issue_closed(reason=reason, repo=REPO if b is board.DEFAULT else TS)):
         ex.run(a)
     assert calls == [] and ex.errors == []
+
+
+def test_a_closed_issue_whose_card_has_no_status_is_left_alone(monkeypatch):
+    ex, calls = closed_ex(None, p6(), monkeypatch)
+    card_read = ex.g['gql']
+
+    def gql(q, **v):
+        d = card_read(q, **v)
+        d['repository']['issueOrPullRequest']['projectItems']['nodes'][0]['fieldValueByName'] = None
+        return d
+    ex.g['gql'] = gql
+    for a in W.classify('issues', issue_closed()):
+        ex.run(a)
+    assert calls == [] and ex.errors == [] and any('no column' in d for d in ex.done)
+
+
+@pytest.mark.parametrize('now', [board.DONE, board.CANCELED, None])
+def test_a_card_that_left_its_open_column_before_the_move_is_not_moved(now, monkeypatch):
+    """AGENTS.md class 1: the first card read finds Backlog. A merge (or Michal) moves the card
+    before the move, or takes it off the board (None): the read right before the move sees
+    that, and the card stays."""
+    b = p6()
+    ex, calls = closed_ex(board.BACKLOG, b, monkeypatch, reason='NOT_PLANNED')
+    card_read, reads = ex.g['gql'], []
+
+    def gql(q, **v):
+        d = card_read(q, **v)
+        if q == W.CARD_QUERY:
+            reads.append(1)
+            if len(reads) > 1:
+                nodes = [] if now is None else [{'id': 'IT1', 'project': {'id': b.id},
+                                                 'fieldValueByName': {'name': now, 'optionId': b.option[now]}}]
+                d = {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': nodes}}}}
+        return d
+    ex.g['gql'] = gql
+    for a in W.classify('issues', issue_closed(reason='not_planned')):
+        ex.run(a)
+    assert len(reads) == 2 and calls == [] and ex.errors == []
+    assert any('now, left alone' in d for d in ex.done)
+
+
+def test_the_move_takes_the_item_of_the_read_right_before_it(monkeypatch):
+    """The card was taken off the board and added again between the two reads (a new item id):
+    the move names the item that is there now."""
+    b = p6()
+    ex, calls = closed_ex(board.BACKLOG, b, monkeypatch)
+    card_read, reads = ex.g['gql'], []
+
+    def gql(q, **v):
+        d = card_read(q, **v)
+        if q == W.CARD_QUERY:
+            reads.append(1)
+            if len(reads) > 1:
+                d = {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': [
+                    {'id': 'IT2', 'project': {'id': b.id},
+                     'fieldValueByName': {'name': board.BLOCKED, 'optionId': b.option[board.BLOCKED]}}]}}}}
+        return d
+    ex.g['gql'] = gql
+    for a in W.classify('issues', issue_closed()):
+        ex.run(a)
+    assert ex.errors == [] and len(calls) == 1
+    assert calls[0][calls[0].index('--id') + 1] == 'IT2' and calls[0][-1] == b.option[board.DONE]
 
 
 @pytest.mark.parametrize('reason, to', [('completed', board.DONE), ('not_planned', board.CANCELED)])
