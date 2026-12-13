@@ -22,8 +22,10 @@ waits in the lock):
   1. tests   The Linux test workflows (TESTS) on the exact head: a manual run (gh workflow
              run on the PR branch), judged by the head SHA of the run. A workflow whose
              pull_request path filters skip every changed file does not apply and does not
-             block. Every workflow that applies must end in success: a skipped run is not a
-             pass. Red: the card goes to In Progress, with one comment that names the failed job.
+             block (a workflow with no pull_request trigger: its push path filters,
+             tangentswarm #531). Every workflow that applies must end in success: a skipped
+             run is not a pass. Red: the card goes to In Progress, with one comment that names
+             the failed job and has the end of the failing log (failed_log).
   2. deploy  Pre-staging: a new staging tree, built from scratch: main, then each Human Review
              and Ready head (pick order), then this head (build_tree). It goes to the
              staging branch (work) as a fast-forward commit with that tree, so a PR that was
@@ -74,6 +76,14 @@ START_LATE = int(os.environ.get('SWARM_PLACE_START_LATE', str(20 * 60)))  # a di
 PATH = Path(os.environ.get('SWARM_PLACE_STATE',
                            str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'place.json')))
 OK = ('success',)
+# tangentswarm #531: a red test run goes back to its worker with the end of the failing log
+RED = ('failure', 'timed_out')  # a run that ran and failed has a failing log; a skipped or cancelled one has none
+LOG_LINES = int(os.environ.get('SWARM_CI_LOG_LINES', '40'))
+LOG_WIDTH = int(os.environ.get('SWARM_CI_LOG_WIDTH', '300'))
+# the worker's relay is one line of at most slots.FEEDBACK_MAX chars: it gets only this many
+# chars of the end of the log; the PR comment has all LOG_LINES lines
+LOG_RELAY = int(os.environ.get('SWARM_CI_LOG_RELAY', '1500'))
+FILES_READ = 100  # hr-gate reads files(first:100): a list this long may be cut
 SKIP = 'skip'  # Place.no_entry: the admitted PR does not enter, and nothing is sent back
 HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
 # the daemon's backstop: a cascade at least this often while the place holds or a PR waits
@@ -174,13 +184,16 @@ def _match(patterns, path):
 
 
 def applies(doc, files):
-    """True if the workflow (doc: the parsed YAML) runs for a PR that changes files. Only its
-    pull_request path filters count: no pull_request trigger, or no filter, applies. A
+    """True if the workflow (doc: the parsed YAML) runs for a PR that changes files. Its
+    pull_request path filters count. tangentswarm #531: a workflow with no pull_request
+    trigger (the swarm starts it by hand, so a push to a PR branch runs nothing) is judged by
+    its push path filters, as hr-gate row 5 does; before, such a workflow always applied, so
+    a docs-only PR ran every test workflow. No trigger of the two, or no filter, applies. A
     `paths` filter applies when a file matches; `paths-ignore` when a file is not ignored."""
     on = (doc or {}).get('on', (doc or {}).get(True)) if isinstance(doc, dict) else None
     if not isinstance(on, dict):
         return True
-    pr = on.get('pull_request')
+    pr = on.get('pull_request') if 'pull_request' in on else on.get('push')
     if not isinstance(pr, dict):
         return True
     files = list(files or ())
@@ -435,6 +448,52 @@ def failed_job(repo, run):
     return (bad[0].get('name') or '') if bad else ''
 
 
+TIMESTAMP = re.compile(r'^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?')
+ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+FENCE = '`' * 3
+
+
+def log_tail(text, lines=None, width=None):
+    """The last lines of a `gh run view --log-failed` text, for a PR comment: the job name,
+    the step name and the time stamp of each line are dropped, so are empty lines and color
+    codes; a long line is cut. A code fence in the log cannot close the comment's fence."""
+    lines, width = LOG_LINES if lines is None else lines, LOG_WIDTH if width is None else width
+    out = []
+    for line in (text or '').splitlines():
+        line = ANSI.sub('', TIMESTAMP.sub('', line.rsplit('\t', 1)[-1])).rstrip().replace(FENCE, "'''")
+        if line.strip():
+            out.append(line[:width])
+    return '\n'.join(out[-lines:]) if lines > 0 else ''
+
+
+def failed_log(repo, run):
+    """tangentswarm #531: the end of the log of the failed steps of workflow run `run` (by
+    its id), or '' when there is none or it cannot be read. A read that fails never stops
+    the send-back: the reason still names the run and its URL."""
+    rid = (run or {}).get('id')
+    if not rid or LOG_LINES <= 0:
+        return ''
+    r = proc.sh('gh', 'run', 'view', str(rid), '-R', repo, '--log-failed', check=False, who='swarm-place')
+    return '' if r.returncode else log_tail(r.stdout or '')
+
+
+def log_block(log):
+    """The failing log as the last part of a send-back comment or relay, or ''."""
+    return f"The end of the failing log:\n{FENCE}text\n{log}\n{FENCE}" if log else ''
+
+
+def log_relay(log, width=None):
+    """The failing log for the worker's relay, or '': one line (a newline in a relay would
+    submit a prompt of its own) with the last LOG_RELAY chars of the log, so the relay stays
+    under slots.FEEDBACK_MAX. It says that the PR comment has the whole text."""
+    width = LOG_RELAY if width is None else width
+    line = ' | '.join(x.strip() for x in (log or '').splitlines() if x.strip())
+    if not line or width <= 0:
+        return ''
+    cut = '... ' if len(line) > width else ''
+    return f"The end of the failing log (the PR comment has more): {cut}{line[-width:].lstrip(' |')}"
+
+
 def dispatch(repo, branch, workflows):
     from .flow import dispatch_tests
     return dispatch_tests(branch, workflows, repo=repo)
@@ -454,7 +513,7 @@ class Place:
     """One pass of the Staging place in the cascade. g: the hr-gate namespace (gql, fetch,
     evaluate, list_hr_prs, ScratchRepo); f: a flow.Flow for the staging merge, the served
     check and the worker relays. g may also carry fakes: place_runs, place_dispatch,
-    place_doc, place_job, place_comment, place_smoke."""
+    place_doc, place_job, place_log, place_comment, place_smoke."""
 
     def __init__(self, g, f, dry_run=False, out=print, now=time.time, repo=None):
         from .advance import REPO
@@ -624,22 +683,27 @@ class Place:
             from . import readywake  # tangentswarm #208: the board owner bot reviews and merges
             self.out(readywake.wake(board.DEFAULT.number, self.repo, p['number'], p['head']))
 
-    def send_back(self, p, reason, frm=board.STAGING, text=None):
+    def send_back(self, p, reason, frm=board.STAGING, text=None, log=None):
         """Red tests, a conflict, a failed smoke test or a failed gate: one PR comment with the
         reason, the card to In Progress, the reason to its worker. The place is free. frm: the
         column the card leaves (tangentswarm #467: Auto Review for a PR refused at entry).
-        text: the worker's relay, when the reason alone is not the job (tangentswarm #475)."""
+        text: the worker's relay, when the reason alone is not the job (tangentswarm #475).
+        log (tangentswarm #531): the end of the failing log of a red test run. The comment
+        has all of it (log_block); the relay has its last part on one line (log_relay); the
+        one-line reason of the move log and the notes has none."""
         n, head = p['number'], p.get('head') or ''
         left = 'left the Staging place' if frm == board.STAGING else 'may not enter the Staging place'
         text = text or (f"Coordinator: #{n} {left}: {reason}. Fix the root cause, push, and "
                         "report the head commit and test counts.")
+        if log:
+            text = f"{text} {log_relay(log)}".rstrip()
         if self.dry:
             self.out(f"place: would send #{n} back to In Progress: {reason[:200]}")
             self.d['current'] = None
             return board.IN_PROGRESS
         err = self.g.get('place_comment', comment)(self.repo, n, head,
-                                                    f"{reason}.\nThe card goes back to In Progress (Staging place, "
-                                                    "mechanical).")
+                                                    f"{reason}.\n" + (f"{log_block(log)}\n" if log else '')
+                                                    + "The card goes back to In Progress (Staging place, mechanical).")
         if err:
             self.out(f"place: #{n} comment not posted: {err}")
         self.f.fail(dict(p, col=frm), reason, relay='staging', text=text)
@@ -671,7 +735,8 @@ class Place:
             if res == 'next':
                 continue
             if isinstance(res, tuple) and res[0] == 'fail':
-                return self.send_back(p, res[1], text=res[2] if len(res) > 2 else None)
+                return self.send_back(p, res[1], text=res[2] if len(res) > 2 else None,
+                                      log=res[3] if len(res) > 3 else None)
             return res  # a column: it left
         self.checked(rec)
         return None
@@ -732,8 +797,14 @@ class Place:
         if verdict == 'red':
             wf, run = x
             job = self.g.get('place_job', failed_job)(self.repo, run)
-            return 'fail', (f"the test run {wf} on {head[:8]} ended {run.get('conclusion') or '?'}"
-                            + (f" (job \"{job}\")" if job else '') + (f": {run['html_url']}" if run.get('html_url') else ''))
+            why = (f"the test run {wf} on {head[:8]} ended {run.get('conclusion') or '?'}"
+                   + (f" (job \"{job}\")" if job else '') + (f": {run['html_url']}" if run.get('html_url') else ''))
+            try:  # tangentswarm #531: the worker gets the end of the failing log with the reason
+                log = self.g.get('place_log', failed_log)(self.repo, run) if run.get('conclusion') in RED else ''
+            except Exception as e:
+                log = ''
+                self.out(f"place: #{n} failing log of {wf} not read: {type(e).__name__}: {str(e)[:120]}")
+            return 'fail', why, None, log
         if verdict == 'wait':
             self.out(f"place: #{n} {x}")
             return 'hold'
@@ -765,20 +836,28 @@ class Place:
         return 'hold'
 
     def applying(self, n, head):
-        """The TESTS workflows whose pull_request path filters do not skip PR n's files. The
-        files come from hr-gate's fetch, or by REST when GraphQL is rate-limited (#520)."""
+        """The TESTS workflows whose path filters do not skip PR n's files (applies). The
+        files come from hr-gate's fetch, or by REST when GraphQL is rate-limited (#520).
+        tangentswarm #531: a file list that is empty or may be cut (the fetch gave FILES_READ
+        files or more, or fewer than its totalCount) skips nothing: every workflow applies, as
+        in hr-gate row 5 and the Ready merge (readymerge.ReadyMerge.applying). A file past
+        the cut can need the tests. The REST read has every page, so it is never cut."""
         from . import gqlmeter
         try:
             full = self.g['fetch'](n)
-            files = [f.get('path') or '' for f in ((full.get('files') or {}).get('nodes') or [])]
+            files = full.get('files') or {}
+            paths = [f.get('path') or '' for f in files.get('nodes') or []]
+            cut = len(paths) >= FILES_READ or (files.get('totalCount') or 0) > len(paths)
         except Exception as e:
             if not gqlmeter.limited(e):
                 raise
             # tangentswarm #520: GraphQL is rate-limited; REST has its own quota
-            files = self.g.get('place_rest_files', rest_files)(self.repo, n)
+            paths, cut = self.g.get('place_rest_files', rest_files)(self.repo, n), False
             self.out(f"place: #{n} files read by REST (GraphQL is rate-limited)")
+        if not paths or cut:
+            return list(TESTS)
         doc = self.g.get('place_doc', workflow_doc)
-        return [w for w in TESTS if applies(doc(self.repo, w, head), files)]
+        return [w for w in TESTS if applies(doc(self.repo, w, head), paths)]
 
     def peers(self, n):
         """[(n, head)] of the Human Review and Ready PRs (pick order): pre-staging holds them."""

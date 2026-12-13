@@ -139,21 +139,22 @@ def test_a_failed_rule_keeps_it_in_ready(repo, kw, why, wait):
     assert w.merges() == [] and w.ex.moves == [] and m.wait is wait
 
 
-@pytest.mark.parametrize('runs, why, wait', [
-    ([dict(r, conclusion='skipped') for r in GREEN], '=skipped', False),
-    ([dict(r, conclusion='cancelled') for r in GREEN], '=cancelled', False),
-    ([dict(r, conclusion='failure') for r in GREEN], '=failure', False),
-    ([dict(r, status='in_progress', conclusion=None) for r in GREEN], 'still runs', True),
-    (GREEN[:-1], 'has no run', True),
-    ([], 'has no run', True),
+@pytest.mark.parametrize('runs, why, wait, state', [
+    ([dict(r, conclusion='skipped') for r in GREEN], '=skipped', False, 'refused'),
+    ([dict(r, conclusion='cancelled') for r in GREEN], '=cancelled', False, 'refused'),
+    # tangentswarm #531: a run that failed is no stay: the PR goes back to In Progress (test_ci_red_matrix)
+    ([dict(r, conclusion='failure') for r in GREEN], '=failure', False, 'sent-back'),
+    ([dict(r, status='in_progress', conclusion=None) for r in GREEN], 'still runs', True, 'refused'),
+    (GREEN[:-1], 'has no run', True, 'refused'),
+    ([], 'has no run', True, 'refused'),
 ])
-def test_project_4_needs_real_passed_linux_runs_on_the_head(runs, why, wait):
+def test_project_4_needs_real_passed_linux_runs_on_the_head(runs, why, wait, state):
     """Rule 3: a skipped or cancelled run does not count (stagingplace.TESTS: rs and mna)."""
     R.note_staged(PTW, 7, S, board.READY)
     w = World([pr()], runs=runs)
     m = w.m(7)
     res = m.run()
-    assert res['state'] == 'refused' and why in res['why'] and w.merges() == [] and m.wait is wait
+    assert res['state'] == state and why in res['why'] and w.merges() == [] and m.wait is wait
 
 
 @pytest.mark.parametrize('web, why, wait, merged', [
@@ -173,7 +174,9 @@ def test_green_rs_and_mna_with_a_web_run_that_did_not_pass_is_not_merged(monkeyp
     if merged:
         assert res['state'] == 'merged' and len(w.merges()) == 1
         return
-    assert res['state'] == 'refused' and why in res['why'] and w.merges() == [] and m.wait is wait
+    # tangentswarm #531: a web run that failed sends the PR back to In Progress; it is never merged
+    assert res['state'] == ('sent-back' if web == 'failure' else 'refused')
+    assert why in res['why'] and w.merges() == [] and m.wait is wait
     assert [x[2] for x in w.started] == ([('web.yml',)] if web is None else [])
 
 
@@ -258,7 +261,9 @@ def test_project_6_needs_the_required_checks_passed(checks, why, wait):
     w = World([pr(repo=TS, checks=checks)], repo=TS)
     m = w.m(7)
     res = m.run()
-    assert res['state'] == 'refused' and why in res['why'] and w.merges() == [] and m.wait is wait
+    # tangentswarm #531: a required check that failed sends the PR back to In Progress
+    assert res['state'] == ('refused' if wait else 'sent-back')
+    assert why in res['why'] and w.merges() == [] and m.wait is wait
 
 
 def test_project_6_a_path_filtered_workflow_that_did_not_run_is_not_applicable():

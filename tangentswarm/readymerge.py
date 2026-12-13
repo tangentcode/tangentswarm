@@ -53,6 +53,12 @@ path filters exclude every changed file makes no check on the head, so it is not
 The send-back (and step 3): one PR comment with the reason, then the card to In Progress (a
 draft). swarm-webhook's sendback action relays that comment to the worker.
 
+tangentswarm #531: in the plain sweep a test run on the head that failed (failure or timed_out;
+on Project 6 a required check that failed: self.red) is a send-back too, with the end of the
+failing log in the comment (red_log). The card and the PR are read again first; a run that a
+rerun turned green meanwhile is no send-back. A cancelled or skipped run is no pass and no
+test failure: that PR stays in Ready with the reason.
+
 tangentswarm #467 (platform #783 held Ready for hours with no closing link): in the plain sweep,
 a refusal that the worker can fix (no closing link, or no state-matrix test: self.fixable) is a
 send-back too, after a fresh read of the card and the PR shows the same head and the same kind
@@ -86,9 +92,16 @@ PLAIN_FIELDS = FIELDS + """ closingIssuesReferences(first:10){nodes{number state
  comments(last:60){nodes{author{login} body url createdAt}}
  reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
  commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
-  ...on CheckRun{name status conclusion isRequired(pullRequestNumber:%d)}
-  ...on StatusContext{context state isRequired(pullRequestNumber:%d)}}}}}}}"""
+  ...on CheckRun{name status conclusion detailsUrl isRequired(pullRequestNumber:%d)}
+  ...on StatusContext{context state targetUrl isRequired(pullRequestNumber:%d)}}}}}}}"""
 LINUX_OK = ('success',)  # tangentswarm #414: a skipped or cancelled Linux run does not count
+# tangentswarm #531: a test run that ran and failed is the worker's job: the plain sweep sends
+# the PR back to In Progress with the failing log. A cancelled or skipped run is no pass, but
+# it is no test failure either: it stays a judgment, as before.
+LINUX_RED = ('failure', 'timed_out')
+# the words of a red-CI send-back comment: swarm-webhook's sendback relay reads them (it tells
+# the worker to fix the tests on this PR, and it never adds the "Codex passed" rule to it)
+CI_RED = 'CI failed at the Ready merge'
 RESOLVE_Q = 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}'
 REPLY_Q = ('mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply('
            'input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}')
@@ -245,7 +258,7 @@ class ReadyMerge:
     the executor (webhook.Executor: card reads, moves and the worker relay), so tests use fakes."""
 
     def __init__(self, repo, n, head=None, send_back=None, gql=None, sh=None, ex=None, p6cleanup=None,
-                 sleep=time.sleep, dry=False, plain=False, runs=None, doc=None, dispatch=None):
+                 sleep=time.sleep, dry=False, plain=False, runs=None, doc=None, dispatch=None, log=None):
         self.repo, self.n, self.head, self.why_back = repo, int(n), head or None, send_back
         self._gql, self._sh, self._ex, self._p6cleanup = gql, sh, ex, p6cleanup
         self.sleep, self.dry = sleep, dry
@@ -260,6 +273,11 @@ class ReadyMerge:
         # tangentswarm #516: a refusal because the check could not finish (the review threads
         # could not all be read): a limit of the tool, not a judgment of the PR
         self.unfinished = False
+        # tangentswarm #531: the test runs on the head that failed ([{name, conclusion, id,
+        # html_url}]). CI red at the merge is rework for the worker, not a question for a bot
+        # or for Michal: the plain sweep sends the PR back to In Progress with the failing log
+        self.red = []
+        self._log = log  # the failing log read (stagingplace.failed_log)
         self.notes = []
 
     # -- tools ------------------------------------------------------------------------------
@@ -349,7 +367,7 @@ class ReadyMerge:
             return self.result('refused', f"{self.repo}#{self.n} went to Human Review after staging, and no move "
                                           f"from Human Review to Ready approved it at {staged_at[:8]}: it stays in Ready")
         why = self.merge_problem(pr)
-        if why and self.plain and self.fixable:
+        if why and self.plain and (self.fixable or self.red):  # red: tangentswarm #531
             return self.send_back_fixable(item, staged_at, why)
         if why:
             return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: {why}: it stays in Ready")
@@ -377,6 +395,7 @@ class ReadyMerge:
         from . import blocked
         for i in range(MERGEABLE_TRIES):
             self.wait = self.fixable = self.unfinished = False
+            self.red = []
             if blocked.is_blocked(x.get('name') for x in (pr.get('labels') or {}).get('nodes') or []):
                 self.wait = True  # a bot holds it on purpose; the hold's lift wakes it
                 return (f"it has the {blocked.LABEL} label (a bot holds the merge; see its "
@@ -525,11 +544,13 @@ class ReadyMerge:
         if not self.b.staging:
             why = p6merge.ci_problem(pr, head)
             self.wait = bool(why) and why.startswith('required CI is still running')
+            if why and not self.wait:  # tangentswarm #531: a required check that failed is rework
+                self.red = p6merge.failed_checks(pr, head)
             return why
         from . import flow, stagingplace
         try:
             want = self.applying(pr, head)
-            runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs)))(
+            runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs, full=True)))(
                 head, self.repo, want) if want else []
         except Exception as e:
             self.wait = True
@@ -540,6 +561,8 @@ class ReadyMerge:
         bad = [f"{w}={by[w].get('conclusion')}" for w in want
                if w in by and by[w].get('status') == 'completed' and by[w].get('conclusion') not in LINUX_OK]
         if bad:
+            self.red = [by[w] for w in want if w in by and by[w].get('status') == 'completed'
+                        and by[w].get('conclusion') in LINUX_RED]
             return f"Linux tests did not pass on {head[:8]}: {', '.join(bad)} (a skipped or cancelled run is no pass)"
         if missing:
             self.dispatch(pr, head, missing)
@@ -561,24 +584,38 @@ class ReadyMerge:
         return (f"gh pr merge ran, but GitHub does not show {self.repo}#{self.n} merged at {head[:8]} "
                 f"(it is {state}; a merge queue?): the merge event finishes it")
 
-    def send_back(self, item, why):
+    def send_back(self, item, why, detail=None, bot=False):
         """The reason as one PR comment, then the card to In Progress (a draft). The comment
         goes first: swarm-webhook's sendback action (tangentswarm #210) relays the comments
-        since the head and before the move to the worker, so this tool sends no relay itself."""
+        since the head and before the move to the worker, so this tool sends no relay itself.
+        detail: more lines of the comment, after the one-line reason (tangentswarm #531: the
+        end of the failing log). bot: the comment goes out as minbot (the swarm's GitHub App),
+        so the sendback action relays it on every board: on the platform repo the comment relay
+        takes a tangentstorm comment for Michal's words and relays it as a request."""
         if self.dry:
             return self.result('dry', f"would send {self.repo}#{self.n} back to In Progress: {why}")
-        self.sh(['gh', 'pr', 'comment', str(self.n), '-R', self.repo, '--body', f"Sent back from Ready: {why}"])
+        body = f"Sent back from Ready: {why}" + (f"\n\n{detail}" if detail else '')
+        if bot:
+            from .advance import MINBOT
+            self.sh([MINBOT, '--apply', 'comment', str(self.n), '--repo', self.repo, '--body', body])
+        else:
+            self.sh(['gh', 'pr', 'comment', str(self.n), '-R', self.repo, '--body', body])
         self.ex.move(self.n, item, board.IN_PROGRESS)
         return self.result('sent-back', why)
 
     def send_back_fixable(self, item, staged_at, why):
         """tangentswarm #467 (platform #783 held Ready for hours with no closing link, and 11 PRs
         waited behind it): a plain-sweep refusal that its worker can fix (self.fixable) sends
-        the PR back to In Progress, so it gives up the place. The card and the PR are read
+        the PR back to In Progress, so it gives up the place. tangentswarm #531: so does a test
+        run on the head that failed (self.red), with the end of its failing log in the
+        comment: red CI at the merge is rework, never a question. The card and the PR are read
         again right before the send-back (AGENTS.md class 1): a card that left Ready, a new
         head or a reason that went away meanwhile is left alone, and the next sweep judges it
         again. The send-back comment goes first; swarm-webhook relays it to the worker and
-        resumes it."""
+        resumes it. The failing log is read first (it takes seconds), so nothing slow runs
+        between those reads and the send-back; it is used only when its run is still red on
+        the new read."""
+        run, log = self.red_log() if self.red and not self.fixable else (None, '')
         item2, col = self.ex.card_direct(self.n)
         if col != board.READY:
             self.wait = self.gone = True
@@ -590,6 +627,11 @@ class ReadyMerge:
                                           f"({(pr.get('state') or '?').lower()} at {(pr.get('headRefOid') or '?')[:8]}): "
                                           "it stays in Ready; the next sweep reads it again")
         now = self.merge_problem(pr)
+        if now and self.red and not self.fixable:
+            return self.send_back(item2 or item, f"{CI_RED}: {now}: the plain Ready merge cannot merge "
+                                                 f"{staged_at[:8]}; {self.red_fix()}, then follow your brief "
+                                                 "for the next review",
+                                  detail=log if run in self.red else '', bot=True)
         if not (now and self.fixable):
             return self.result('refused', f"{self.repo}#{self.n} at {staged_at[:8]}: the reason changed before the "
                                           f"send-back ({now or 'none now'}): it stays in Ready; the next sweep "
@@ -598,6 +640,31 @@ class ReadyMerge:
                if now == NO_CLOSING else "fix it and push")
         return self.send_back(item2 or item, f"{now}: the plain Ready merge cannot merge {staged_at[:8]}; "
                                              f"{fix}, then follow your brief for the next review")
+
+    def red_fix(self):
+        """What the worker does about the failed runs (self.red): where their logs are."""
+        urls = [r['html_url'] for r in self.red if r.get('html_url')]
+        return ("the tests failed on the exact head that would merge: read the failing log"
+                + (f" ({urls[0]})" if urls else '') + ", fix the root cause and push")
+
+    def red_log(self):
+        """(run, text): the end of the failing log of the first failed run that has one, as
+        the last part of the send-back comment ((None, '') when no log can be read: the reason names the run). A
+        read that fails is a note and never stops the send-back. A log with a mark of the
+        swarm's own comments in it (webhook.ours: the sendback relay skips such a comment, so
+        the worker would get nothing) is left out too."""
+        from . import stagingplace, webhook
+        for r in self.red:
+            try:
+                log = (self._log or stagingplace.failed_log)(self.repo, r)
+            except Exception as e:
+                self.note(f"failing log of {r.get('name')} not read: {type(e).__name__}: {str(e)[:120]}")
+                continue
+            if log and webhook.ours(log):
+                self.note(f"failing log of {r.get('name')} left out: it has a mark of the swarm's own comments")
+            elif log:
+                return r, f"{r.get('name')}: " + stagingplace.log_block(log)
+        return None, ''
 
     def after_merge(self, pr, head):
         """Each step on its own: a failed step is a note, and the rest go on."""

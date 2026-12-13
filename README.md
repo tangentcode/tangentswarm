@@ -1176,6 +1176,19 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
 - In Staging: the tests on the head, the pre-staging deploy, the served check and hr-gate's
   rows. A pass moves the card by its label: Human Review or Ready. A new head goes back to
   Auto Review; a red test or a conflict goes to In Progress.
+- CI runs once per head, here (tangentswarm #531). A push to a PR branch starts no test run:
+  the test workflows (`SWARM_STAGING_TESTS`) have no `pull_request` trigger, and the place
+  starts each one by hand (`workflow_dispatch`) on the head branch, once per head. Auto Review
+  and the MinBot check do not wait for them. The place starts only the workflows that the
+  PR's files need: a workflow with no `pull_request` trigger is judged by its `push` path
+  filters, as hr-gate row 5 does. A file list that is empty or may be cut (100 files or more)
+  skips no workflow.
+- A red test run leaves with one PR comment and one relay to the worker. Both name the
+  workflow, the failed job and the run URL. The comment ends with the last
+  `SWARM_CI_LOG_LINES` (40) lines of the failing log (`gh run view --log-failed`; each line
+  cut at `SWARM_CI_LOG_WIDTH`, 300). The relay is one line, so it has only the last
+  `SWARM_CI_LOG_RELAY` (1500) chars of that log. A log that cannot be read never stops the
+  send-back.
 - `swarm-promoted` queues the cascade when main moves, and as a backstop while the place
   holds a PR or a PR waits for it (every `SWARM_PLACE_EVERY` s).
 - A GitHub rate limit does not stop the place until the reset (#520, platform #913). GraphQL
@@ -1382,6 +1395,13 @@ are true on one fresh read:
    path filters skip every changed file does not apply, as in the Staging place. An
    applicable workflow with no run on the head is started once per head. Project 6: every
    required check passed; a path-filtered workflow that made no check is not applicable.
+   A test run that failed (`failure` or `timed_out`; on Project 6 a required check that
+   failed) is rework, not a judgment (tangentswarm #531): the sweep reads the card and the PR
+   again, and when the run is still red on the same head it sends the PR back to In Progress.
+   The send-back comment goes out as minbot. It has the reason, the URL of the failed run
+   and the end of the failing log. swarm-webhook relays its start to the worker and says
+   where the whole comment is; that relay has no "Codex passed" rule. No bot is asked. A cancelled or skipped run is no
+   pass and no test failure: such a PR stays in Ready as before.
 4. No unresolved review thread.
 5. The PR closes at least one issue.
 6. No `blocked` label, and no `hold_merge` on the repo.
