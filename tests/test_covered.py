@@ -132,6 +132,58 @@ def test_the_override_label_starts_the_issue_anyway(tmp_path):
         C.check(PTW, 79, sh=gh, path=p, scan=(PTW,))
 
 
+class FailFor(Gh):
+    """Gh whose read of the repos in bad fails."""
+
+    def __init__(self, bad, why='HTTP 502', **kw):
+        super().__init__(**kw)
+        self.bad, self.why = set(bad), why
+
+    def __call__(self, argv):
+        if argv[:3] == ['gh', 'api', 'graphql'] and any(f"name={r.split('/')[1]}" in argv for r in self.bad):
+            self.calls.append(argv)
+            raise RuntimeError(self.why)
+        return super().__call__(argv)
+
+
+def test_the_label_read_at_launch_starts_the_issue_when_another_repo_cannot_be_read(tmp_path):
+    """Codex on PR #522: the picker has the labels and lets the issue through without a read.
+    The launcher reads the labels; a failed read of another repo must not hold the launch then,
+    or the issue is queued each pass and never starts."""
+    p = tmp_path / 'c.json'
+    gh = FailFor({TS, METH}, prs={PTW: [pr(116, 'Does #78')]}, labels={f'{PTW}#78': [C.LABEL]})
+    assert C.why_covered(PTW, 78, labels=[C.LABEL], sh=gh, path=p, scan=REPOS) == ('', [])  # the picker
+    C.check(PTW, 78, sh=gh, path=p, scan=REPOS)  # the launcher: no raise
+    C.check(PTW, 78, sh=gh, path=p, scan=(TS, METH, PTW))  # also when the scan lists its repo last
+    assert gh.reads(TS) == 0  # the label ends the scan
+    with pytest.raises(C.Covered, match='could not be read'):  # without the label the failure holds
+        C.check(PTW, 79, sh=gh, path=p, scan=REPOS)
+
+
+def test_its_own_pr_starts_the_issue_when_another_repo_cannot_be_read(tmp_path):
+    """The same class: the own-PR rule holds in any scan order, also after a failed read."""
+    gh = FailFor({TS}, prs={PTW: [pr(120, 'Closes #78', [umbrella(78)])]})
+    for scan in (REPOS, (TS, METH, PTW)):
+        assert C.why_covered(PTW, 78, labels=(), sh=gh, path=tmp_path / 'c.json', scan=scan, memo={}) == ('', [])
+        C.check(PTW, 78, sh=gh, path=tmp_path / 'c.json', scan=scan)
+    own_pr_elsewhere = FailFor({PTW}, prs={TS: [pr(522, 'Closes tangentcode/platform#78', [umbrella(78)])]})
+    assert C.why_covered(PTW, 78, labels=(), sh=own_pr_elsewhere, path=tmp_path / 'd.json', scan=REPOS) == ('', [])
+
+
+def test_a_failed_read_of_another_repo_still_holds_an_issue_with_no_such_fact(tmp_path):
+    gh = FailFor({METH}, prs={PTW: []})
+    why, found = C.why_covered(PTW, 78, labels=(), sh=gh, path=tmp_path / 'c.json', scan=REPOS)
+    assert 'could not be read' in why and found == [] and gh.reads(TS) == 1  # the scan went on past PTW
+    unknown = FailFor({PTW}, labels={f'{PTW}#78': [C.LABEL]})
+    with pytest.raises(C.Covered, match='could not be read'):  # the labels were not read: held
+        C.check(PTW, 78, sh=unknown, path=tmp_path / 'c.json', scan=REPOS)
+    assert unknown.reads(TS) == 0
+    limited = FailFor({TS}, why='API rate limit exceeded')
+    with pytest.raises(C.Covered, match='could not be read'):
+        C.check(PTW, 78, sh=limited, path=tmp_path / 'c.json', scan=(PTW, TS, METH))
+    assert limited.reads(METH) == 0  # the quota is out: no read after it
+
+
 def test_a_pr_in_another_swarm_repo_covers_the_issue_by_its_qualified_name(tmp_path):
     gh = Gh({TS: [pr(522, 'Closes #517. Also does platform #78.', [umbrella(517, repo=TS)])]})
     why, _ = C.why_covered(PTW, 78, labels=(), sh=gh, path=tmp_path / 'c.json', scan=REPOS)

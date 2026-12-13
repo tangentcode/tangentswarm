@@ -256,7 +256,8 @@ def is_mention(found):
 def find(repo, n, labels=None, sh=None, max_age=TTL, path=None, now=None, scan=None, memo=None):
     """The links [{pr, how, via}] of the open PRs that cover repo#n. [] when it may start: no
     link, an open PR closes it itself (its own PR), or it has the label LABEL. labels: the
-    issue's labels when the caller has them; None reads them now. Raises when a read fails.
+    issue's labels when the caller has them; None reads them now. Raises when a read fails
+    and nothing that was read lets the issue start.
     memo: {repo: record or error} of one pass, so a repo is read once in it."""
     labels = None if labels is None else list(labels)
     k, found = key(repo, n), []
@@ -266,7 +267,13 @@ def find(repo, n, labels=None, sh=None, max_age=TTL, path=None, now=None, scan=N
         return LABEL.lower() in {str(l).lower() for l in labels or ()}
     if override():  # known without a read
         return []
-    for r in (scan or _scan(repo)):
+    # Codex on PR #522: the issue's own repo is read first (it gives the labels), and a fact that
+    # lets the issue start (the label, its own PR) ends the scan at once. A failed read of
+    # another repo is raised only when no such fact was found, so the picker (which has the
+    # labels) and the launcher (which reads them) give the same answer.
+    from . import gqlmeter
+    failed = None
+    for r in dict.fromkeys((repo,) + tuple(scan or _scan(repo))):
         ask = int(n) if labels is None and r == repo else None
         if r not in memo or ask is not None:
             try:
@@ -276,11 +283,18 @@ def find(repo, n, labels=None, sh=None, max_age=TTL, path=None, now=None, scan=N
             else:
                 labels = got if ask is not None else labels
         if isinstance(memo[r], Exception):
-            raise memo[r]
-        if memo[r]['closes'].get(k):
+            failed = failed or memo[r]
+            if r == repo and labels is None:
+                break  # the labels are not known: no later read can let it start by the label
+            if isinstance(memo[r], gqlmeter.RateLimited) or gqlmeter.is_rate_limit(str(memo[r])):
+                break  # the quota is out: no other read can succeed now
+            continue
+        if override() or memo[r]['closes'].get(k):
             return []
         found += [l for l in memo[r]['links'].get(k) or [] if l not in found]
-    return [] if override() else found
+    if failed is not None:
+        raise failed
+    return found
 
 
 def why_covered(repo, n, labels=None, **kw):
