@@ -43,6 +43,24 @@ def test_unset_keys_use_the_defaults(webconfig):
     assert s['tmux_session'] == tmux_status.SESSION
 
 
+def test_web_root_defaults_to_the_root_of_the_deploy(webconfig, monkeypatch):
+    """tangentswarm #528: the server reads version.json in the directory that the deploy serves."""
+    from tangentswarm import webdeploy
+    monkeypatch.delenv('SWARM_WEB_ROOT', raising=False)
+    wc = webconfig('[project]\nnumber = 4\n')
+    assert wc.settings()['web_root'] == os.path.expanduser(webdeploy.DEFAULT_ROOT)
+
+
+def test_web_root_comes_from_the_config_and_the_deploy_setting_wins(webconfig, monkeypatch, tmp_path):
+    monkeypatch.delenv('SWARM_WEB_ROOT', raising=False)
+    wc = webconfig('[web]\nweb_root = "~/site/root"\n')
+    assert wc.settings()['web_root'] == os.path.expanduser('~/site/root')
+    monkeypatch.setenv('SWARM_WEB_ROOT', str(tmp_path / 'served'))
+    assert wc.settings()['web_root'] == str(tmp_path / 'served')     # the deploy's own setting wins
+    monkeypatch.setenv('SWARM_WEB_ROOT', 'off')                       # only the deploy step is off
+    assert wc.settings()['web_root'] == os.path.expanduser('~/site/root')
+
+
 def test_paths_expand_the_home_directory(webconfig):
     wc = webconfig('[web]\nclaude_projects = "~/cp"\n')
     assert wc.settings()['claude_projects'] == os.path.expanduser('~/cp')

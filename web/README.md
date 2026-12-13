@@ -29,9 +29,29 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   - the open pane's screen
   - the boards, only while the Boards view is open
   - the events or the agents, only while the events panel shows them
+  - version: the sha of the served build (below)
   
   If the socket drops, the page falls back to polling the HTTP endpoints and reconnects with
   a growing delay. The protocol is described at the top of `server/ws.mts`.
+- The page reloads itself when a new build is served (tangentswarm #528,
+  `src/build-watch.ts`, `server/version.mts`).
+  - The deploy writes the served sha to `version.json` in the web root and to
+    `<meta name="swarm-web-sha">` in `index.html`. The server reads `version.json` every 5 s
+    and pushes its sha as the `version` topic.
+  - The page also reads `version.json` itself when the socket opens, when it drops, and
+    every 60 s while it polls.
+  - A sha that is not the sha of the page starts one reload.
+  - The page shows the same things after the reload. The Boards view, the swimlane toggle and
+    the events dock are in the URL and in `localStorage`. The rest is only in memory, so the
+    page saves it to `sessionStorage` right before the reload and restores it one time
+    (`src/page-state.ts`): the picked board, the open pane, parked screen or transcript,
+    "Claude windows only", the opened and closed board columns, and the screen, the "Show
+    skipped" toggle and the height of the events panel. Scroll positions are not kept.
+  - Before the reload, the page writes the sha to `sessionStorage`. If the reload gives the
+    old page again (a cached `index.html`), the page does not reload a second time for that sha.
+  - The web root is `$STATUS_WEB_ROOT`, else `$SWARM_WEB_ROOT`, else `web_root` in `[web]`,
+    else the default root of the deploy (`webdeploy.DEFAULT_ROOT`). With no `version.json`
+    there, nothing reloads.
 - The Boards view (tangentswarm #512) shows every open project of the owners of the swarm's
   boards, not only the boards in `config.toml`. `server/board-list.mts` reads the project list
   of each owner from GitHub (one query per owner, kept for the board cache time), so a new
@@ -100,6 +120,7 @@ These environment variables override the config. They are useful to run a test c
 | `STATUS_PORT`, `STATUS_HOST` | the address to listen on (default `127.0.0.1:8781`) |
 | `STATUS_PARKED_DIR`, `STATUS_BOARDS_CACHE` | the parked screens and the boards cache file |
 | `TANGENTSWARM_SRC` | the tangentswarm checkout for the Python readers |
+| `STATUS_WEB_ROOT` | the directory that holds the served `version.json` |
 | `SWARM_EVENTS_DB` | the events DB of the events panel (else `events_db` in `[web]`, else `eventdb.PATH`) |
 
 ### Build
@@ -157,6 +178,19 @@ location ^~ /status/api/ {
 }
 ```
 
+nginx serves the static build, so the cache headers of the page are set in nginx.
+`index.html` and `version.json` must be checked again on each load (`no-cache`), so that a
+reload always gets the newest page. The files under `assets/` have a hash in their names and
+can stay cached:
+
+```nginx
+location = /index.html   { add_header Cache-Control "no-cache"; }
+location = /version.json { add_header Cache-Control "no-cache"; }
+location /assets/        { add_header Cache-Control "public, max-age=31536000, immutable"; }
+```
+
+If `location /` uses `try_files ... /index.html`, the first block also covers `/`.
+
 The server pings each socket every 25 s, so an idle socket stays well inside the read timeout.
 The server accepts a WebSocket only when its `Origin` host is the same as its `Host`, so nginx
 must pass `Host`.
@@ -164,7 +198,7 @@ must pass `Host`.
 ### Tests
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
-`web/server/ws.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
+`web/server/ws.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
 `web/src/swarm-events.test.mts` and `web/src/usage-bars.test.mts` (the bar math and the strip).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
