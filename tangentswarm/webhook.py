@@ -819,7 +819,7 @@ ISSUE_STATE_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$
 
 
 CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
-  issueOrPullRequest(number:$n){...on PullRequest{projectItems(first:20){nodes{id project{id}
+  issueOrPullRequest(number:$n){...on PullRequest{state projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
   ...on Issue{projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
@@ -996,6 +996,21 @@ class Executor:
         """(item id, column) of issue or PR n from the project's own items (tangentswarm #544)."""
         from . import boards
         return boards.content_item(self.g['gql'], self.board_, repo or self.repo, n)
+
+    def pr_state_card(self, n, repo=None):
+        """tangentswarm #568: (state, column) of PR n from ONE small read (CARD_QUERY: the PR's
+        state and its project items), read now. state None: no such PR (or n is an issue). The card
+        of a repo of another owner is read from the project's own items (tangentswarm #544)."""
+        owner, name = (repo or self.repo).split('/')
+        d = self.g['gql'](CARD_QUERY, owner=owner, name=name, n=n)
+        node = (((d or {}).get('repository') or {}).get('issueOrPullRequest') or {})
+        col = next((board.column(it.get('fieldValueByName')) for it in (node.get('projectItems') or {}).get('nodes') or []
+                    if ((it.get('project') or {}).get('id')) == self.board_.id), None)
+        if col is None and node.get('state'):
+            from . import boards
+            if boards.cross_owner(self.board_, repo or self.repo):  # tangentswarm #544: as card_direct
+                col = self.board_item(n, repo)[1]
+        return node.get('state'), col
 
     def move(self, n, item, col, repo=None, retry=False, expect=None):
         """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
@@ -2759,12 +2774,14 @@ def _arrived(event, payload, received=None):
     """The steps of a delivery at its arrival, never again on a replay. Returns the actions.
     tangentswarm #116: first the board cache follows the event (boardcache.apply_event), so
     the mover that this event wakes decides from a current cache with no board read. The
-    shared snapshot of the event's board is marked old (boards.note_event, tangentswarm #558). A
+    shared snapshot of the event's board is marked old (boards.note_event, tangentswarm #558), and
+    so are the shared reads of the PRs it is about (prcache.note_event, tangentswarm #568). A
     platform merge starts the merge clock (moves.note_merge): the next card move logs the
     time from the event to the move."""
-    from . import boardcache, boards
+    from . import boardcache, boards, prcache
     boardcache.apply_event(event, payload)
     boards.note_event(event, payload)  # tangentswarm #558: the other boards' shared snapshot
+    prcache.note_event(event, payload)  # tangentswarm #568: the shared per-PR reads of the event's PRs
     acts = classify(event, payload)
     for a in acts:
         if a.kind == 'merged' and ((payload.get('repository') or {}).get('full_name') or '') == REPO:

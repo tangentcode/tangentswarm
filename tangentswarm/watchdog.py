@@ -60,6 +60,56 @@ RUNS_EVERY = int(os.environ.get('SWARM_RUNS_EVERY', '900'))  # tangentswarm #322
 PROMOTE_GRACE = int(os.environ.get('SWARM_PROMOTE_GRACE', '600'))
 SNAP_AGE = int(os.environ.get('SWARM_WATCH_SNAP_AGE', '120'))
 CODEX = 'chatgpt-codex-connector'
+# tangentswarm #568: when the slow passes with whole-board reads last ran (the sweep with the
+# column sweep, sitting, auto-review-sitting). swarm-promoted is started again after each
+# deploy (about every 8 minutes on a busy day), and each start ran all three at once: about
+# 80 GraphQL points a start. With this file a new start runs a pass only when it is due.
+SCHEDULE = Path(os.environ.get('SWARM_WATCH_SCHEDULE',
+                               str(HOME / '.local' / 'state' / 'swarm-flow' / 'watch-schedule.json')))
+SLOW_PASSES = ('sweep', 'sitting', 'autosit')
+
+
+def _schedule(path):
+    try:
+        d = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def last_runs(path, now=None):
+    """{pass name: epoch s of its last run that ended with no error} from the schedule file.
+    A time that is not a number, or that is later than now (a clock that went back), is left
+    out: that pass runs at once."""
+    now = time.time() if now is None else now
+    return {k: float(v) for k, v in _schedule(path).items()
+            if k in SLOW_PASSES and isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= now}
+
+
+def note_run(path, name, t):
+    """Record that pass `name` ran with no error at time t. One flock across the read, the
+    change and the write (AGENTS.md class 2: two daemons, or the daemon and swarm-watch); the
+    write is a temp file and a rename. An older t never replaces a newer one (class 5).
+    Returns True when the file holds t or a newer time. Never raises."""
+    import fcntl
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(f'{path}.lock', 'a') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                d = _schedule(path)
+                old = d.get(name)
+                if not isinstance(old, (int, float)) or isinstance(old, bool) or old < t:
+                    d[name] = t
+                    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+                    tmp.write_text(json.dumps(d, sort_keys=True))
+                    os.replace(tmp, path)
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+        return True
+    except OSError:
+        return False
 LIMIT_RE = re.compile(r'usage limits?', re.I)
 ISSUE_SWEEP_COLS = (board.ACTIVE, board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.STAGING,
                     board.HUMAN_REVIEW)
@@ -325,7 +375,7 @@ class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
                  wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=merge_on_main,
                  sitting=None, autosit=None, runs=None, colsweep=None, slot_sweep=None, place_result=None,
-                 scope_sweep=None):
+                 scope_sweep=None, schedule=None, now=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -354,6 +404,22 @@ class Watchdog:
         self.last_sanity = 0.0
         self.sanity_fp = None
         self.sanity_due = None
+        # tangentswarm #568: schedule (a path; the daemon gives SCHEDULE): the slow passes keep
+        # their last run across a start of the daemon. None: every pass runs at the first once().
+        self.schedule = schedule
+        if schedule is not None:
+            kept = last_runs(schedule, now)
+            self.last_sweep = kept.get('sweep', 0.0)
+            self.last_sitting = kept.get('sitting', 0.0)
+            self.last_autosit = kept.get('autosit', 0.0)
+
+    def ran(self, name, now, lines=()):
+        """A slow pass ended with no error: keep its time for the next start (class 3: the
+        outcome, not the attempt; a pass that failed, or that could not read a board (a
+        "Project N not read: ..." line), runs again at the next start). A dry run did not
+        do the work, so it keeps nothing."""
+        if self.schedule is not None and not self.dry and not any(' not read: ' in ln for ln in lines or ()):
+            note_run(self.schedule, name, now)
 
     @property
     def g(self):
@@ -366,11 +432,14 @@ class Watchdog:
         return self._g
 
     def step(self, name, fn, *a):
+        """Run one check and log its lines. Returns True when it ended with no error."""
         try:
             for line in fn(*a) or []:
                 self.out(line)
+            return True
         except Exception as e:  # one check failing never stops the others
             self.out(f"{name}: {type(e).__name__}: {str(e)[:300]}")
+            return False
 
     def once(self, now=None):
         from . import boardcache
@@ -387,8 +456,14 @@ class Watchdog:
             self.step('codex', self.codex_pass, snap, now)
         if now - self.last_sweep >= SWEEP_EVERY:
             self.last_sweep = now
-            self.step('sweep', self.sweep_pass, snap, now)
-            self.step('colsweep', self.colsweep_pass, now)
+            seen = []
+
+            def colsweep(t):
+                seen.extend(self.colsweep_pass(t) or [])
+                return seen
+            ok = self.step('sweep', self.sweep_pass, snap, now)
+            if self.step('colsweep', colsweep, now) and ok:
+                self.ran('sweep', now, seen)
         if now - self.last_runs >= RUNS_EVERY:
             self.last_runs = now
             self.step('runs', self.runs_pass)
@@ -575,8 +650,11 @@ class Watchdog:
             return []
         self.last_sitting = now
         if self.sitting is not None:
-            return self.sitting(now)
-        return [f"sitting: {ln}" for ln in sitting.run(self.g['gql'], now, apply=not self.dry)]
+            lines = self.sitting(now)
+        else:
+            lines = [f"sitting: {ln}" for ln in sitting.run(self.g['gql'], now, apply=not self.dry)]
+        self.ran('sitting', now, lines)
+        return lines
 
     def autosit_tick(self, now):
         """The PRs that sit too long in Auto Review (tangentswarm #200): at startup, then
@@ -586,8 +664,11 @@ class Watchdog:
             return []
         self.last_autosit = now
         if self.autosit is not None:
-            return self.autosit(now)
-        return [f"auto-review-sitting: {ln}" for ln in autosit.run(self.g['gql'], now, apply=not self.dry)]
+            lines = self.autosit(now)
+        else:
+            lines = [f"auto-review-sitting: {ln}" for ln in autosit.run(self.g['gql'], now, apply=not self.dry)]
+        self.ran('autosit', now, lines)
+        return lines
 
     def runs_pass(self):
         """tangentswarm #322: the shared run check on each swarm-flow repo, for a run whose
@@ -675,7 +756,7 @@ def start_thread(promoter, interval=None, stop=None):
     from . import panewatch
     interval = interval or panewatch.INTERVAL
     stop = stop or threading.Event()
-    w = Watchdog(promoter=promoter, dry=promoter.dry)
+    w = Watchdog(promoter=promoter, dry=promoter.dry, schedule=SCHEDULE)  # tangentswarm #568
 
     def loop():
         while not stop.is_set():

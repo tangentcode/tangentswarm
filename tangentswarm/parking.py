@@ -473,8 +473,14 @@ def pr_gate(repo, n, state_fn=None, col_fn=None):
             ex = webhook.Executor(dry=False)
             ex.repo = repo
             ex.board_ = board.for_repo(repo) or ex.board_
-        state = (state_fn or (lambda r, k: advance.codex_details(ex.g['gql'], k, r).get('state')))(repo, int(n))
-        col = (col_fn or (lambda r, k: ex.card_direct(k, r)[1]))(repo, int(n))
+        if state_fn is None and col_fn is None:
+            # tangentswarm #568: one small read (about 1 point) for the state and the column.
+            # Before, the state came from the whole Codex read (2 points) and the column from
+            # a second read, for each kept record, every minute.
+            state, col = ex.pr_state_card(int(n), repo)
+        else:
+            state = (state_fn or (lambda r, k: advance.codex_details(ex.g['gql'], k, r).get('state')))(repo, int(n))
+            col = (col_fn or (lambda r, k: ex.card_direct(k, r)[1]))(repo, int(n))
     except Exception as e:
         return f"wait: the PR or its card could not be read ({type(e).__name__}: {str(e)[:120]})"
     if not state:

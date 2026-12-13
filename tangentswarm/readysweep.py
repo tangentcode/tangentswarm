@@ -272,12 +272,17 @@ class Sweep:
         from . import tick
         return tick.sh(argv, check=True).stdout
 
-    def ready(self):
-        """The board's Ready PR cards, top first: [{number, repo, head, ...}]. Read fresh."""
+    def ready(self, fresh=False):
+        """The board's Ready PR cards, top first: [{number, repo, head, ...}]. tangentswarm #568:
+        the list is the shared snapshot of the board (boards.snapshot: no board read while it
+        is current; a card move or a delivery of the board marks it old). Each merge reads its
+        own PR and card again (ReadyMerge), so an old list never merges a PR that left Ready.
+        fresh (after a merge of this sweep): the board is read now."""
         if self._ready:
             return self._ready()
         from . import boards
-        return [p for p in boards.open_prs(self.gql, self.b).get(board.READY, []) if p.get('repo') in self.b.repos]
+        cols = boards.snapshot(self.gql, self.b, max_age=0) if fresh else boards.snapshot(self.gql, self.b)
+        return [p for p in cols.get(board.READY, []) if p.get('repo') in self.b.repos]
 
     def merge(self, p):
         """One plain ReadyMerge run of card p: its result dict, with 'wait'."""
@@ -314,7 +319,7 @@ class Sweep:
             self.out(f"ready sweep: {p['repo']}#{p['number']}: {res['state']}: {res.get('why') or ''}".rstrip(': '))
             self.hold(p, res)
             if res['state'] == 'merged':
-                cards = self.ready()  # the new main: read the column again
+                cards = self.ready(fresh=True)  # the new main: read the column again
             elif res['state'] == 'refused' and not self.dry and not res.get('gone'):
                 self.record(p, res)
         if not self.dry:

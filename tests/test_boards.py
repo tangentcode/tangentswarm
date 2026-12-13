@@ -279,8 +279,14 @@ class BoardGql:
     board read)."""
     def __init__(self, nodes, later=None):
         self.nodes, self.later, self.pages, self.items, self.prs = nodes, later or {}, 0, [], []
+        self.batches = []  # tangentswarm #568: the item ids of each one-query read of a pass's cards
 
     def __call__(self, q, **v):
+        from boardfake import item_batch_answer
+        got = item_batch_answer(q, v, lambda i: self.later.get(i, next((x for x in self.nodes if x['id'] == i), None)))
+        if got is not None:
+            self.batches.append([v[f'i{k}'] for k in range(len(v))])
+            return got
         if q == boards.ITEM_Q:
             self.items.append(v['id'])
             node = self.later.get(v['id'], next((x for x in self.nodes if x['id'] == v['id']), None))

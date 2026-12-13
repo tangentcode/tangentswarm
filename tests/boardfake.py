@@ -32,3 +32,11 @@ def pr_item_answer(nodes, v, b, more=False):
               'fieldValueByName': x.get('fieldValueByName')} for x in mine]
     return {'repository': {'pullRequest': dict(mine[0]['content'], projectItems={
         'pageInfo': {'hasNextPage': more}, 'nodes': items})}}
+
+
+def item_batch_answer(q, v, lookup):
+    """The boards.item_cards answer (tangentswarm #568: the cards of a board pass in ONE query),
+    or None when q is not that query. lookup(item id): the item node now, or None."""
+    if not q.startswith('query($i0:ID!'):
+        return None
+    return {f'c{k}': lookup(v[f'i{k}']) for k in range(len(v))}

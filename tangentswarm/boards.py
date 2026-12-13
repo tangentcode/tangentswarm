@@ -101,6 +101,32 @@ def item_card(gql, b, item):
     return got or (None, None)
 
 
+def item_cards(gql, b, items):
+    """tangentswarm #568: {item id: (column key, card dict)} of the board items `items`, read
+    now with ONE query (an alias for each item), not one query for each card. An item that is
+    gone or is not an open PR of b's repos is (None, None). When the one query fails (not on a
+    rate limit) or is not answered whole, each card is read alone (item_card)."""
+    items = list(dict.fromkeys(i for i in items if i))
+    if not items:
+        return {}
+    got = None
+    if len(items) > 1:
+        from . import gqlmeter
+        vars_ = ','.join(f'$i{k}:ID!' for k in range(len(items)))
+        parts = ' '.join(f'c{k}: node(id:$i{k}){{...on ProjectV2Item{{{ITEM_FIELDS}}}}}' for k in range(len(items)))
+        try:
+            got = gql(f'query({vars_}){{{parts}}}', **{f'i{k}': item for k, item in enumerate(items)})
+        except Exception as e:
+            if gqlmeter.limited(e):
+                raise
+            got = None
+        if not isinstance(got, dict) or any(f'c{k}' not in got for k in range(len(items))):
+            got = None
+    if got is None:
+        return {item: item_card(gql, b, item) for item in items}
+    return {item: _card(got.get(f'c{k}'), b) or (None, None) for k, item in enumerate(items)}
+
+
 # tangentswarm #558: one PR's card, found from the PR itself (about 1 point). The --minbot N
 # event read the whole board to find one card; with five boards that was most of the quota.
 PR_ITEMS = 20  # project items of one PR in the read: a PR is on one or two boards
