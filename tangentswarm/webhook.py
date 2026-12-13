@@ -2497,7 +2497,10 @@ def post_wake(payload, url_file=None, key_file=None, urlopen=None, sleep=time.sl
     import urllib.request
     url = _read(url_file or WAKE_URL_FILE)
     if not url:
-        log(decision='wake-not-sent', reason='no wake URL configured', **payload)
+        rec = dict(payload)  # tangentswarm #504: an owner bot exception has its own 'reason' key
+        if 'reason' in rec:
+            rec['payload_reason'] = rec.pop('reason')
+        log(decision='wake-not-sent', reason='no wake URL configured', **rec)
         return None if background else False
     headers = {'Content-Type': 'application/json', 'User-Agent': 'swarm-webhook'}
     key = _read(key_file or WAKE_KEY_FILE)

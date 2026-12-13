@@ -37,7 +37,8 @@ the Staging step is no send-back: the PR stays in Ready with the reason. Step 5 
 the same read: the closing link (the PR closes at least one issue), no unresolved review
 thread, and CI passed on the head (plain_problem). An outdated Codex thread does not block when
 Codex's latest receipt on the head reports no major issues and Codex has no finding on the head
-(tangentswarm #445, passed_outdated); right before the merge the sweep resolves such a thread
+(tangentswarm #445, passed_outdated), or when the head has no receipt and its clean result is
+carried from a head with the same patch (tangentswarm #504, codexcarry.carried); right before the merge the sweep resolves such a thread
 and replies with a note that points to the receipt. A thread that is not outdated still blocks. CI on a board with staging (Project 4): a
 real run of each Linux test workflow (stagingplace.TESTS: rs.yml, mna.yml and web.yml) that applies
 concluded success on the head; a skipped or cancelled run is no pass. A workflow whose
@@ -129,13 +130,26 @@ def passed_outdated(pr, head):
     """tangentswarm #445: (thread ids, receipt) of the unresolved, outdated Codex threads that
     do not block the Ready check, because Codex's latest receipt on head reports no major issues
     and Codex has no finding on head (advance.codex_decision with no carry). Else ([], None).
-    A thread that is not outdated, or not Codex's, still blocks."""
-    from . import advance
+    A thread that is not outdated, or not Codex's, still blocks.
+    tangentswarm #504 (platform #458 held Ready 10 hours): a head with no Codex receipt of its
+    own, whose clean result the swarm carried from a head with the same patch
+    (codexcarry.carried), passes on the receipt of that head. The receipt then has the key
+    'carried_from'. A receipt on head itself always decides first."""
+    from . import advance, codexcarry
     rec = latest_receipt(pr, head)
-    if not rec or not advance._receipt(rec.get('body') or '', head):
-        return [], None
-    if advance.codex_decision(pr, carry=False)[0] != 'clean':
-        return [], None
+    if rec:
+        if not advance._receipt(rec.get('body') or '', head):
+            return [], None
+        if advance.codex_decision(pr, carry=False)[0] != 'clean':
+            return [], None
+    else:
+        frm = codexcarry.carried(pr) if head else None
+        rec = latest_receipt(pr, frm) if frm else None
+        if not rec or not advance._receipt(rec.get('body') or '', frm):
+            return [], None
+        if advance.codex_decision(pr, carry=True)[0] != 'clean':
+            return [], None
+        rec = dict(rec, carried_from=frm)
     ids = [t.get('id') for t in (pr.get('reviewThreads') or {}).get('nodes') or []
            if t.get('id') and not t.get('isResolved') and t.get('isOutdated')
            and advance._codex(((t.get('comments') or {}).get('nodes') or [{}])[0])]
@@ -476,8 +490,11 @@ class ReadyMerge:
                 self.note(f"outdated Codex thread {tid} not resolved: {type(e).__name__}: {str(e)[:120]}")
                 continue
             try:
-                self.gql(REPLY_Q, id=tid, body=(f"Outdated. Codex passed the head {head[:8]} with no major "
-                                                f"issues ({url}). The Ready sweep resolved this thread."))
+                frm = (rec or {}).get('carried_from')
+                what = (f"Codex passed {frm[:8]} with no major issues ({url}), and the head {head[:8]} has the "
+                        "same patch (only the base moved)" if frm
+                        else f"Codex passed the head {head[:8]} with no major issues ({url})")
+                self.gql(REPLY_Q, id=tid, body=f"Outdated. {what}. The Ready sweep resolved this thread.")
             except Exception as e:
                 self.note(f"outdated Codex thread {tid} resolved, but the note failed: {type(e).__name__}")
             self.note(f"resolved the outdated Codex thread {tid}: Codex passed {head[:8]}")

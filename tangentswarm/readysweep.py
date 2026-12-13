@@ -39,6 +39,15 @@ no state-matrix test) does not stay: ReadyMerge sends it back to In Progress (a 
 the move; swarm-webhook relays the comment to the worker and resumes it). So it does not hold
 the one-at-a-time place in Ready.
 
+tangentswarm #504 (platform #458 held the place 10 hours over one outdated thread): a PR that
+the sweep refuses does not hold the Staging place. Each sweep writes the refusal of each Ready
+PR to the refusal store (note_refused: repo, PR, head, reason, wait or judgment, first and last
+time), and drops the record of a PR that is merged, sent back or gone. The Staging place
+(stagingplace.admit) reads released(): a Ready PR does not hold the place when its refusal at
+its current head is fresh (a sweep wrote it in the last fresh_for() s) and is a judgment, or is
+a wait that lasted HOLD_WAIT s. So the next PR enters, and the refused PR waits in Ready for
+the bot or for Michal. A sweep that does not run releases nothing: the place holds as before.
+
 A PR that fails any other check stays in Ready. The reason is recorded: one events DB row
 ('ready-sweep'), and one one-line card note (a PR comment "Ready check: ...", posted as minbot with
 the NOTE_MARK marker: tangentswarm #441) once per PR,
@@ -62,9 +71,13 @@ human-review PR with no approval at that head goes to Human Review for its move 
 Any other PR goes back to Auto Review: the MinBot pass queues it for the Staging place, which
 takes one PR at a time.
 """
+import contextlib
+import fcntl
 import hashlib
+import json
 import os
 import time
+from pathlib import Path
 
 from . import board
 
@@ -74,6 +87,107 @@ NOTE_PREFIX = 'Ready check: '
 # request") and the relays skip a comment with it (is_note). The note is one line, so the
 # marker ends that line; GitHub does not show an HTML comment.
 NOTE_MARK = '<!-- swarm-ready-check -->'
+
+
+# tangentswarm #504: a refusal that only waits (CI still runs, GitHub's UNKNOWN, a `blocked`
+# hold, a check that raised) holds the Staging place this long; then the next PR may enter.
+HOLD_WAIT = int(os.environ.get('SWARM_READY_HOLD_WAIT', str(30 * 60)))
+
+
+# -- the refusal store (tangentswarm #504) --------------------------------------------------
+
+def refused_path():
+    """Read at call time (tests move HOME)."""
+    return Path(os.environ.get('SWARM_READY_REFUSED')
+                or Path.home() / '.local' / 'state' / 'swarm-flow' / 'ready-refused.json')
+
+
+def fresh_for():
+    """s a refusal record counts after the sweep wrote it. The periodic sweep writes it again
+    every SWEEP_EVERY s, so an older record means that no sweep ran: it releases nothing."""
+    return max(3 * SWEEP_EVERY, 900)
+
+
+def _key(repo, n):
+    return f"{repo}#{int(n)}"
+
+
+def _read_refused():
+    try:
+        d = json.loads(refused_path().read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+@contextlib.contextmanager
+def _refused_store():
+    """The store dict under one interprocess lock across the read, the change and the write
+    (AGENTS.md class 2); the write is atomic. The sweep and a manual run can overlap."""
+    path = refused_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + '.lock'), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            d = _read_refused()
+            before = json.dumps(d, sort_keys=True)
+            yield d
+            if json.dumps(d, sort_keys=True) != before:
+                tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+                tmp.write_text(json.dumps(d, indent=0, sort_keys=True))
+                os.replace(tmp, path)
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def note_refused(repo, n, head, why, wait, now=None):
+    """The sweep refused repo#n at head now. 'since' is the first refusal of this run of
+    refusals at this head; a record that a newer sweep wrote is kept (AGENTS.md class 5)."""
+    now = time.time() if now is None else now
+    with _refused_store() as d:
+        old = d.get(_key(repo, n)) or {}
+        if float(old.get('at') or 0) > now:
+            return
+        since = old.get('since') if old.get('head') == head else None
+        d[_key(repo, n)] = {'head': head, 'why': (why or '')[:300], 'wait': bool(wait),
+                            'since': float(since) if since else now, 'at': now}
+
+
+def clear_refused(repo, n):
+    """repo#n is not refused in Ready any more (merged, sent back, gone, or it passes)."""
+    with _refused_store() as d:
+        d.pop(_key(repo, n), None)
+
+
+def prune_refused(repos, keep):
+    """Drop the records of repos whose PR is not in keep ({(repo, n)}: the Ready cards of
+    this sweep)."""
+    want = {_key(r, n) for r, n in keep}
+    with _refused_store() as d:
+        for k in [k for k in d if k.rsplit('#', 1)[0] in repos and k not in want]:
+            d.pop(k)
+
+
+def released(repo, n, head, now=None):
+    """tangentswarm #504: why Ready PR repo#n at head does not hold the Staging place, or ''.
+    Its refusal record must name this head (a new head is judged again first) and be fresh
+    (fresh_for); it is a judgment, or a wait that lasted HOLD_WAIT s. Never raises: an
+    unreadable store releases nothing."""
+    now = time.time() if now is None else now
+    try:
+        rec = _read_refused().get(_key(repo, n)) or {}
+        if not head or rec.get('head') != head:
+            return ''
+        at, since = float(rec.get('at') or 0), float(rec.get('since') or 0)
+        if not 0 <= now - at <= fresh_for():
+            return ''
+        if not rec.get('wait'):
+            return f"the Ready sweep refuses it at {head[:8]} (a judgment)"
+        if now - since >= HOLD_WAIT:
+            return f"the Ready sweep refuses it at {head[:8]} (it waits for {int((now - since) // 60)} min)"
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return ''
 
 
 def note_body(why):
@@ -169,16 +283,38 @@ class Sweep:
             try:
                 res = self.merge(p)
             except Exception as e:  # one PR's failure never stops the sweep
-                res = {'state': 'refused', 'repo': p['repo'], 'pr': p['number'], 'wait': False,
+                res = {'state': 'refused', 'repo': p['repo'], 'pr': p['number'], 'wait': False, 'error': True,
                        'why': f"the Ready check failed: {type(e).__name__}: {str(e)[:200]}", 'notes': []}
             res.setdefault('head', p.get('head'))
             self.results.append(res)
             self.out(f"ready sweep: {p['repo']}#{p['number']}: {res['state']}: {res.get('why') or ''}".rstrip(': '))
+            self.hold(p, res)
             if res['state'] == 'merged':
                 cards = self.ready()  # the new main: read the column again
             elif res['state'] == 'refused' and not self.dry and not res.get('gone'):
                 self.record(p, res)
+        if not self.dry:
+            try:  # tangentswarm #504: a PR that left Ready has no refusal any more
+                prune_refused(set(self.b.repos), {(r, n) for r, n, _ in tried})
+            except Exception as e:
+                self.out(f"ready sweep: refusal store not pruned: {type(e).__name__}: {str(e)[:120]}")
         return self.results
+
+    def hold(self, p, res):
+        """tangentswarm #504: the refusal store of card p after its result res. A refusal of a
+        PR still in Ready is written with its head (a check that raised counts as a wait: one
+        failed read must not release the place at once); any other result drops the record.
+        Never raises."""
+        if self.dry:
+            return
+        repo, n, head = p['repo'], int(p['number']), p.get('head') or ''
+        try:
+            if res['state'] == 'refused' and not res.get('gone') and head:
+                note_refused(repo, n, head, res.get('why') or '', bool(res.get('wait') or res.get('error')))
+            else:
+                clear_refused(repo, n)
+        except Exception as e:
+            self.out(f"ready sweep: {repo}#{n}: refusal not recorded: {type(e).__name__}: {str(e)[:120]}")
 
     def record(self, p, res):
         """A PR that stays in Ready: the card note (once per PR, head and reason) and, for a

@@ -11,7 +11,9 @@ waiting PR only when the Staging column is empty:
     whenever the Staging column is empty;
   - a PR without the label (the AI path) enters only when no other PR without the label is
     in Staging or Ready. It leaves Ready by being merged to main or sent back; only then
-    does the next one start. No pooling.
+    does the next one start. No pooling. tangentswarm #504: a Ready PR that the Ready sweep
+    refuses (a judgment, or a wait of readysweep.HOLD_WAIT s; readysweep.released) does not
+    hold the place: the next one starts, and the refused PR waits in Ready for its fix.
 Queue order: the shared pick order (board.pick_key): fast-track, milestone, lowest number.
 A PR with the label does not wait for a PR without it.
 
@@ -92,14 +94,25 @@ def destination(p, gql=None):
     return boards.review_route(gql, p)
 
 
-def admit(cols, waiting, active=None, gql=None):
+def admit(cols, waiting, active=None, gql=None, released=None):
     """(card, why) of the next PR to take into the Staging place, or (None, why not).
     cols: {column: [cards]}. waiting: {str(n): {head}} of the Auto Review PRs that passed the
-    MinBot check on that head. active: the active fast-track ticket (board.pick_key)."""
+    MinBot check on that head. active: the active fast-track ticket (board.pick_key).
+    released (tangentswarm #504): card -> why that Ready PR does not hold the place (the Ready
+    sweep refuses it: readysweep.released), or ''. None: every Ready PR holds. A released
+    that raises holds too."""
     st = cols.get(board.STAGING) or []
     if st:
         return None, 'the Staging place holds ' + ', '.join(f"#{_n(p)}" for p in st)
-    ai = [p for p in (cols.get(board.READY) or []) if isinstance(p, dict) and not tagged(p, gql)]
+    ai, free = [], []
+    for p in cols.get(board.READY) or []:
+        if not isinstance(p, dict) or tagged(p, gql):
+            continue
+        try:
+            why = released(p) if released else ''
+        except Exception:
+            why = ''
+        (free if why else ai).append(p)
     cands = [p for p in cols.get(board.AUTO_REVIEW) or []
              if isinstance(p, dict) and not p.get('draft')
              and (waiting.get(str(p['number'])) or {}).get('head') == p.get('head')]
@@ -109,6 +122,9 @@ def admit(cols, waiting, active=None, gql=None):
     for p in sorted(cands, key=lambda q: board.pick_key(q, active)):
         if tagged(p, gql):
             return p, f"#{p['number']} has the {LABEL} label and the place is empty"
+        if not ai and free:  # tangentswarm #504
+            return p, (f"#{p['number']} takes the AI path: " + ', '.join(f"#{q['number']}" for q in free)
+                       + ' in Ready do(es) not hold the place (the Ready sweep refuses it)')
         if not ai:
             return p, f"#{p['number']} takes the AI path: no other PR without the label is in Staging or Ready"
         held.append(p['number'])
@@ -444,7 +460,7 @@ class Place:
                 cols.setdefault(to, []).append(p)
                 continue
             self.d['current'] = None  # the place is empty
-            p, why = admit(cols, self.d['waiting'], active, self.g.get('gql'))
+            p, why = admit(cols, self.d['waiting'], active, self.g.get('gql'), released=self.released)
             self.out(f"place: {why}")
             if p is None:
                 break
@@ -461,6 +477,16 @@ class Place:
             cols.setdefault(board.STAGING, []).append(dict(p, col=board.STAGING))
         self._save()
         return moved
+
+    def released(self, p):
+        """tangentswarm #504: why Ready card p does not hold the place (the Ready sweep refuses
+        it at this head: readysweep.released), or ''. Read from the refusal store at the time
+        of the admission, by repo and PR. g may carry a fake: place_released."""
+        fake = self.g.get('place_released')
+        if fake:
+            return fake(p)
+        from . import readysweep
+        return readysweep.released(p.get('repo') or self.repo, p['number'], p.get('head') or '', now=self.now())
 
     # -- moves ----------------------------------------------------------------------------
     def _move(self, p, to, frm, note):
