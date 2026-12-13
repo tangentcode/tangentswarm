@@ -17,7 +17,7 @@ from test_boards import B6, TS, gate_cols
 
 AR, HR, RD, IP = board.AUTO_REVIEW, board.HUMAN_REVIEW, board.READY, board.IN_PROGRESS
 METH = 'tangentcode/methodology'
-REAL_OPEN_PRS, REAL_ITEM_CARD = boards.open_prs, boards.item_card
+REAL_OPEN_PRS, REAL_ITEM_CARD, REAL_PR_ITEM = boards.open_prs, boards.item_card, boards.pr_item
 
 
 def node(n, col, labels=(), repo=TS, state='OPEN', draft=False):
@@ -33,9 +33,13 @@ class Gql:
     """A two-page fake board. It counts full-board page reads and one-card reads. later:
     {item id: node or None}, what a one-card read returns (the card changed after the board read)."""
     def __init__(self, nodes, later=None):
-        self.nodes, self.later, self.pages, self.items = nodes, later or {}, 0, []
+        self.nodes, self.later, self.pages, self.items, self.prs = nodes, later or {}, 0, [], []
 
     def __call__(self, q, **v):
+        if q == boards.PR_ITEM_Q:  # tangentswarm #558: the one card of a PR, read from the PR
+            from boardfake import pr_item_answer
+            self.prs.append((f"{v['owner']}/{v['name']}", v['n']))
+            return pr_item_answer(self.nodes, v, B6)
         if q == boards.ITEM_Q:
             self.items.append(v['id'])
             if v['id'] in self.later:
@@ -53,6 +57,7 @@ def run(monkeypatch, nodes, later=None):
     adv, moved = gate_cols(monkeypatch, {})
     monkeypatch.setattr(boards, 'open_prs', REAL_OPEN_PRS)
     monkeypatch.setattr(boards, 'item_card', REAL_ITEM_CARD)
+    monkeypatch.setattr(boards, 'pr_item', REAL_PR_ITEM)
     gql = Gql(nodes, later)
     adv.g = {'gql': gql}
     return adv, moved, gql
@@ -117,4 +122,5 @@ def test_event_check_matrix(monkeypatch, cell, nodes, n, repo, ok, moves):
     adv, moved, gql = run(monkeypatch, nodes)
     assert bool(boardflow.minbot_repo(adv, n, repo)) == ok
     assert [(m[0], m[2]) for m in moved] == moves
-    assert gql.pages == (2 if board.for_repo(repo) else 0) and gql.items == []  # one board read, no card read
+    # tangentswarm #558: no board read; the one card is read from the PR itself
+    assert gql.pages == 0 and gql.items == [] and gql.prs == ([(repo, n)] if board.for_repo(repo) else [])

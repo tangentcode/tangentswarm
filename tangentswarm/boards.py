@@ -4,14 +4,24 @@ The Project 4 readers (boardcache, promoted.read_board) keep their own snapshot;
 reader serves the other boards: one paginated GraphQL read of the board's items, keeping
 the OPEN pull requests of the board's repos.
 """
+import contextlib
+import fcntl
+import json
+import os
+import re
+import time
+from pathlib import Path
+
 from . import board
 
-ITEM_FIELDS = """id
-  fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
-  content{__typename ...on PullRequest{number state isDraft headRefName headRefOid mergeable
+STATUS_FIELD = 'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
+PR_FIELDS = """number state isDraft headRefName headRefOid mergeable
    repository{nameWithOwner} milestone{title dueOn} labels(first:15){pageInfo{hasNextPage} nodes{name}}
    closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number repository{nameWithOwner} milestone{title dueOn}
-    labels(first:10){pageInfo{hasNextPage} nodes{name}}}}}}"""
+    labels(first:10){pageInfo{hasNextPage} nodes{name}}}}"""
+ITEM_FIELDS = """id
+  %s
+  content{__typename ...on PullRequest{%s}}""" % (STATUS_FIELD, PR_FIELDS)
 # tangentswarm #536: the server filters the items. A board holds every card it ever had (Project 6:
 # 894 items, 9 pages) and a reader keeps only the open ones (9 PRs, 27 issues: 1 page). Without
 # the filter one open_prs read cost 9 pages of 7 points; boards.ITEMS_Q was 4410 of the 6234
@@ -50,6 +60,38 @@ def item_card(gql, b, item):
     return got or (None, None)
 
 
+# tangentswarm #558: one PR's card, found from the PR itself (about 1 point). The --minbot N
+# event read the whole board to find one card; with five boards that was most of the quota.
+PR_ITEMS = 20  # project items of one PR in the read: a PR is on one or two boards
+PR_ITEM_Q = ("""query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
+ %s
+ projectItems(first:%d){pageInfo{hasNextPage} nodes{id isArchived project{id} %s}}}}}"""
+             % (PR_FIELDS, PR_ITEMS, STATUS_FIELD))
+
+
+def pr_item(gql, b, repo, n):
+    """(column key, card dict) of PR n of repo on board b, read now from the PR's own project
+    items: no board read. (None, None) when the PR is gone, is not open, or has no card on b
+    (an archived card is no card). When the PR has more project items than one page and b's
+    is not among them, the board is read (a fresh read, kept as the snapshot)."""
+    owner, name = repo.split('/', 1)
+    pr = ((gql(PR_ITEM_Q, owner=owner, name=name, n=int(n)) or {}).get('repository') or {}).get('pullRequest')
+    if not pr:
+        return None, None
+    items = pr.get('projectItems') or {}
+    for it in items.get('nodes') or []:
+        if it and ((it.get('project') or {}).get('id')) == b.id:
+            if it.get('isArchived'):
+                return None, None
+            got = _card({'id': it['id'], 'fieldValueByName': it.get('fieldValueByName'),
+                         'content': dict(pr, __typename='PullRequest')}, b)
+            return got or (None, None)
+    if _cut(items):
+        return next(((col, p) for col, rows in snapshot(gql, b, max_age=0).items() for p in rows
+                     if p['number'] == int(n) and p['repo'] == repo), (None, None))
+    return None, None
+
+
 def open_prs(gql, b, org=None):
     """{column key: [{number, repo, head, branch, item, draft, mergeable, closes, due, milestone}]} of
     the OPEN pull requests of board b's repos."""
@@ -64,6 +106,157 @@ def open_prs(gql, b, org=None):
         if not items['pageInfo']['hasNextPage']:
             return cols
         cursor = items['pageInfo']['endCursor']
+
+
+# -- the shared snapshot of a board (tangentswarm #558) --------------------------------------
+#
+# Each open_prs call was one board read: every --minbot N event, every board pass, every sanity
+# check, in every process. With five boards the reads used the whole GraphQL quota of the
+# minbot App (5000 points an hour; the swarm stopped for 40 minutes on 2026-12-13).
+#
+# snapshot() keeps the answer of open_prs in one file for each board (SNAP_DIR), shared by
+# swarm-advance, swarm-promoted and the webhook. A reader takes the file while it is younger
+# than SNAP_TTL seconds. invalidate() makes the next reader read the board again: the webhook
+# calls it for each projects_v2_item, pull_request and issues delivery of the board
+# (note_event), and board.move_card calls it after each move of the swarm. So the file is
+# current when the events arrive, and SNAP_TTL only bounds the age when one is lost.
+#
+# The snapshot gives the LIST of cards. A mover still reads its own card again right before it
+# acts (item_card, pr_item: about 1 point), so a stale file never moves a card.
+#
+#   AGENTS.md class 2  one flock (a .lock file beside the snapshot) across each read-change-write;
+#                      the write is a temp file and a rename.
+#   AGENTS.md class 4  the file name holds the project owner and number.
+#   AGENTS.md class 5  the file holds a generation. invalidate() adds one. A reader that began
+#                      its board read before an invalidate does not store its (old) answer.
+
+SNAP_DIR = Path(os.environ.get('SWARM_BOARDS_SNAPSHOT_DIR', str(Path.home() / '.cache' / 'swarm-boards')))
+SNAP_TTL = float(os.environ.get('SWARM_BOARDS_TTL', '300'))  # s; 0: no snapshot, every call reads the board
+
+
+def snap_path(b, org=None):
+    """The snapshot file of board b: its name holds the owner and the number, so two owners'
+    projects with one number never share a file."""
+    owner = re.sub(r'[^A-Za-z0-9_.-]', '_', str(org or b.owner))
+    return SNAP_DIR / f'{owner}-{int(b.number)}.json'
+
+
+@contextlib.contextmanager
+def _locked(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(f'{path}.lock', 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _read_snap(path):
+    try:
+        d = json.loads(path.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_snap(path, d):
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(d))
+    os.replace(tmp, path)
+
+
+def _pack(cols):
+    """cols ({column key: [card]}) as a JSON list of [key, cards] pairs. A JSON object would
+    turn the key None (an open PR with no Status) into the string 'null' (Codex on PR #560)."""
+    return [[col, rows] for col, rows in cols.items()]
+
+
+def _unpack(pairs):
+    """The cols dict of a _pack list, with each key as it was (None stays None); None when
+    pairs is not such a list (no kept answer, or a file of another form)."""
+    if not isinstance(pairs, list):
+        return None
+    out = {}
+    for pair in pairs:
+        if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], list)
+                and (pair[0] is None or isinstance(pair[0], str))):
+            return None
+        out[pair[0]] = pair[1]
+    return out
+
+
+def _gen(d):
+    return d.get('gen') if isinstance(d.get('gen'), int) else 0
+
+
+def snapshot(gql, b, org=None, max_age=None, now=time.time):
+    """open_prs(gql, b) from the shared snapshot of board b: the kept answer while it is
+    younger than max_age seconds (default SNAP_TTL) and no invalidate() came after it; else
+    one board read, which is kept for the next reader. max_age=0 always reads the board. Use
+    it for the list of cards; read a card again (item_card) right before a move.
+
+    A failed board read raises and keeps nothing. A snapshot file that cannot be read or
+    written is never an error: the call then reads the board, as before tangentswarm #558."""
+    ttl = SNAP_TTL if max_age is None else max_age
+    read = (lambda: open_prs(gql, b, org)) if org else (lambda: open_prs(gql, b))
+    if SNAP_TTL <= 0:
+        return read()
+    path = snap_path(b, org)
+    d = _read_snap(path)
+    at, kept = d.get('at'), _unpack(d.get('cols'))
+    if ttl > 0 and isinstance(at, (int, float)) and kept is not None and 0 <= now() - at < ttl:
+        return kept
+    gen, t0 = _gen(d), now()
+    packed = json.loads(json.dumps(_pack(read())))
+    cols = _unpack(packed)  # the same keys and types as a kept answer
+    try:
+        with _locked(path):
+            cur = _read_snap(path)
+            newer = isinstance(cur.get('at'), (int, float)) and cur['at'] > t0
+            if _gen(cur) == gen and not newer:  # no event came during the read; no later read is kept
+                _write_snap(path, {'gen': gen, 'at': t0, 'cols': packed})
+    except OSError:
+        pass
+    return cols
+
+
+def invalidate(b, org=None):
+    """The next snapshot() of board b reads the board again: an event or a move changed it. A
+    board read that runs now does not keep its answer (the generation). Returns True when the
+    file was marked; False when it could not be written (the snapshot is then at most SNAP_TTL
+    s old, and the caller's own work goes on)."""
+    if b is None:
+        return False
+    path = snap_path(b, org)
+    try:
+        with _locked(path):
+            _write_snap(path, {'gen': _gen(_read_snap(path)) + 1, 'at': None, 'cols': None})
+        return True
+    except OSError:
+        return False
+
+
+SNAP_EVENTS = ('pull_request', 'issues')  # a head, a label, a draft state, a milestone, a close: card data
+
+
+def event_boards(event, p):
+    """The boards whose snapshot delivery (event, p) makes old: the board of a
+    projects_v2_item (by its project node id), and the board of the repo of a pull_request or
+    issues delivery."""
+    if event == 'projects_v2_item':
+        b = board.for_project((p.get('projects_v2_item') or {}).get('project_node_id'))
+    elif event in SNAP_EVENTS:
+        b = board.for_repo((p.get('repository') or {}).get('full_name') or '')
+    else:
+        b = None
+    return [b] if b is not None else []
+
+
+def note_event(event, p):
+    """The webhook's arrival step: invalidate the snapshot of each board the delivery touches.
+    Returns the boards that were marked. Never raises."""
+    return [b for b in event_boards(event, p) if invalidate(b)]
 
 
 # -- the review route (tangentswarm #242) ----------------------------------------------------

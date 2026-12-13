@@ -1626,6 +1626,20 @@ the cache missed. The merge clock writes one line per platform merge to
 `~/.local/state/swarm-flow/merge-to-move.log`: the seconds from the merge event (and from
 GitHub's merge time) to the card move, or "no move".
 
+**Shared snapshot of the other boards (tangentswarm #558).** The boards without a staging
+site (Project 6 and the boards after it) have one snapshot file each:
+`~/.cache/swarm-boards/<owner>-<number>.json` (`SWARM_BOARDS_SNAPSHOT_DIR`). It holds the
+open PR cards of the board (`boards.snapshot`). The board pass and the sanity check of
+`swarm-advance` and `swarm-promoted` read that file, not the board, while it is younger than
+`SWARM_BOARDS_TTL` seconds (default 300; 0 turns the snapshot off). `swarm-webhook` marks the
+file old on each `projects_v2_item`, `pull_request` and `issues` delivery of the board, and
+each swarm card move marks it too. The next reader then reads the board once and keeps the
+answer. The snapshot gives the list of cards only: each move reads its own card again first
+(about 1 point). The `--minbot N` event reads the one card of its PR from the PR itself
+(`boards.pr_item`), never the board. The Ready sweep still reads the board itself. Check the
+points with `python -m tangentswarm.gqlmeter --since 60`: the `organization.projectV2.items`
+lines are the board reads.
+
 **Priority staging site (tangentswarm #116).** Each PR has one priority staging site. A
 milestone word picks it (`[staging] priority = { PTW = "ptw" }` in the config, the
 default), else `[staging] priority_default` (default `ptw`). hr-gate condition 6 and the
