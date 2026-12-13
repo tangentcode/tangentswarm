@@ -59,6 +59,16 @@ An exception_bot does not turn the sweep off: only owner_bot does. A board with 
 bot POST that fails, sends it to swarmbot (webhook.wake_exception) instead. The bot gets no
 'ready' or 'done' event any more.
 
+tangentswarm #516 (platform #116 held Ready for hours with 105 review threads, and nobody was
+told): the sweep reads every review thread (p6merge.all_threads follows the earlier pages).
+A check that cannot finish (a thread page that cannot be read, a check that raised) is no
+judgment of the PR: the board owner bot still gets it as one exception, and the text says
+"could not finish its check". For the Staging place it counts as a wait. When neither the
+owner bot nor swarmbot can be woken, the sweep writes one line "WAKE FAILED: ... NOBODY WAS
+WOKEN ..." and one 'ready-wake-failed' events DB row, and marks nothing. The next sweep sends
+the owner bot's wake again; the swarmbot wake goes again after webhook.WAKE_DEDUPE s
+(Sweep.escalate, Sweep.undelivered).
+
 The backfill (tangentswarm #439): PRs that reached Ready under the old flow have no staged
 head, so the sweep never merges them. One command fixes them, under the gate lock:
 
@@ -190,6 +200,11 @@ def released(repo, n, head, now=None):
     return ''
 
 
+# tangentswarm #516: the swarmbot wake of a refusal failed, and webhook.wake_exception holds
+# a repeat of the same key for webhook.WAKE_DEDUPE s
+WAKE_HELD = 'the swarmbot wake of it failed before; it is tried again later'
+
+
 def note_body(why):
     """The one-line card note of reason why, with the machine marker."""
     return f"{NOTE_PREFIX}{' '.join((why or '').split())[:600]} {NOTE_MARK}"
@@ -263,7 +278,7 @@ class Sweep:
         from . import readymerge
         m = readymerge.ReadyMerge(p['repo'], p['number'], gql=self.gql, sh=self.sh, dry=self.dry, plain=True)
         res = m.run()
-        res['wait'], res['gone'] = m.wait, m.gone
+        res['wait'], res['gone'], res['unfinished'] = m.wait, m.gone, m.unfinished
         return res
 
     def run(self):
@@ -284,6 +299,7 @@ class Sweep:
                 res = self.merge(p)
             except Exception as e:  # one PR's failure never stops the sweep
                 res = {'state': 'refused', 'repo': p['repo'], 'pr': p['number'], 'wait': False, 'error': True,
+                       'unfinished': True,
                        'why': f"the Ready check failed: {type(e).__name__}: {str(e)[:200]}", 'notes': []}
             res.setdefault('head', p.get('head'))
             self.results.append(res)
@@ -302,15 +318,16 @@ class Sweep:
 
     def hold(self, p, res):
         """tangentswarm #504: the refusal store of card p after its result res. A refusal of a
-        PR still in Ready is written with its head (a check that raised counts as a wait: one
-        failed read must not release the place at once); any other result drops the record.
-        Never raises."""
+        PR still in Ready is written with its head (a check that raised or could not finish
+        counts as a wait: one failed read must not release the place at once); any other result
+        drops the record. Never raises."""
         if self.dry:
             return
         repo, n, head = p['repo'], int(p['number']), p.get('head') or ''
         try:
             if res['state'] == 'refused' and not res.get('gone') and head:
-                note_refused(repo, n, head, res.get('why') or '', bool(res.get('wait') or res.get('error')))
+                note_refused(repo, n, head, res.get('why') or '',
+                             bool(res.get('wait') or res.get('error') or res.get('unfinished')))
             else:
                 clear_refused(repo, n)
         except Exception as e:
@@ -335,40 +352,87 @@ class Sweep:
             self.out(f"ready sweep: {repo}#{n}: card note not posted: {type(e).__name__}: {str(e)[:120]}")
         if res.get('wait'):
             return
-        reason = f"{repo}#{n} stays in Ready at {head[:8]}: the plain Ready merge needs a judgment: {why}"
+        # tangentswarm #516: a check that could not finish (a failed read, a read limit) is no
+        # judgment of the PR; the board owner bot still gets it, and the text says which it is
+        unfinished = bool(res.get('unfinished') or res.get('error'))
+        reason = (f"{repo}#{n} stays in Ready at {head[:8]}: the plain Ready merge could not finish its check "
+                  f"(a limit or a failed read, not a judgment of the PR): {why}" if unfinished else
+                  f"{repo}#{n} stays in Ready at {head[:8]}: the plain Ready merge needs a judgment: {why}")
+        bot = None
         try:
             if self._tell:
                 sent = self._tell('exception', repo, n, head=head, key=f"ready-{_hash(why)}", reason=reason)
             else:  # tangentswarm #439: the board's exception bot (minbot on Project 4), else its owner bot
+                bot = alerts.exception_bot(repo)
                 sent = alerts.tell_owner_bot('exception', repo, n, head=head, key=f"ready-{_hash(why)}",
-                                             reason=reason, bot=alerts.exception_bot(repo))
+                                             reason=reason, bot=bot)
         except Exception as e:
             sent = f"{type(e).__name__}: {str(e)[:120]}"
         if sent is True or sent == 'already sent':
             return
         # Codex on PR #416: Project 4 has no owner bot (and a bot POST can fail): the judgment
         # goes to swarmbot through the exception wake, once per PR, head and reason
-        self.escalate(repo, n, head, why, reason, sent)
+        self.escalate(repo, n, head, why, reason, sent, bot=bot, unfinished=unfinished)
 
-    def escalate(self, repo, n, head, why, reason, sent):
-        """The swarmbot exception wake (webhook.wake_exception, which dedupes and keeps it) of
-        a judgment no owner bot took. Marked only after the wake returned. Never raises."""
+    def escalate(self, repo, n, head, why, reason, sent, bot=None, unfinished=False):
+        """The swarmbot exception wake of a refusal that no owner bot took (sent: why not).
+        tangentswarm #516 (AGENTS.md class 3): the once-key is marked only when the wake was
+        delivered or queued (wake_swarmbot). A wake that could not be sent is one clear failure
+        line and one events DB row (undelivered), and it is tried again. Never raises."""
         from . import alerts
         once = f"ready-judgment:{repo}#{n}@{head}:{_hash(why)}"
+        what = 'unfinished check' if unfinished else 'judgment'
         try:
             st = self.st or alerts.state()
             with alerts.once_lock(once):
                 if alerts.done_now(st, once):
                     return
-                if self._fallback:
-                    self._fallback(n, reason, once)
-                else:
-                    from . import webhook
-                    webhook.wake_exception(n, reason, key=once, source='swarm-ready-sweep')
+                extra = {'repo': repo, 'head': head, 'class': 'unfinished' if unfinished else 'judgment',
+                         'owner_bot': (bot or {}).get('name'), 'owner_bot_result': str(sent)[:300]}
+                got = self._fallback(n, reason, once) if self._fallback else self.wake_swarmbot(n, reason, once, extra)
+                if got is False or (isinstance(got, str) and got):
+                    return self.undelivered(repo, n, head, what, sent, got or 'the wake was not sent', bot)
                 st.mark(once)
-            self.out(f"ready sweep: {repo}#{n}: judgment sent to swarmbot (owner bot: {sent})")
+            self.out(f"ready sweep: {repo}#{n}: {what} sent to swarmbot (owner bot: {sent})")
         except Exception as e:
-            self.out(f"ready sweep: {repo}#{n}: judgment not sent: {type(e).__name__}: {str(e)[:120]}")
+            self.undelivered(repo, n, head, what, sent, f"{type(e).__name__}: {str(e)[:120]}", bot)
+
+    def wake_swarmbot(self, n, reason, once, extra=None):
+        """The swarmbot exception wake (webhook.wake_exception, which dedupes by key and holds
+        to one POST per webhook.WAKE_EVERY s), with the POST made now so its result is known.
+        Returns None when swarmbot took it (a 2xx) or when the wake is queued (swarm-webhook
+        sends its queue), else why it was not sent: no wake URL, every try failed, or the same
+        wake failed a short time ago (the dedupe: it is tried again later)."""
+        from . import webhook
+        posts = []
+
+        def post(payload):
+            posts.append(webhook.post_wake(payload, background=False))
+
+        note = webhook.wake_exception(n, reason, key=once, source='swarm-ready-sweep', post=post, extra=extra)
+        if posts:
+            return None if posts[0] is True else ('the POST to swarmbot failed (no wake URL in '
+                                                 f"{webhook.WAKE_URL_FILE}, or every try failed; see the webhook log)")
+        if (note or '').startswith('exception already sent'):
+            return WAKE_HELD
+        return None  # queued: one POST per WAKE_EVERY s
+
+    def undelivered(self, repo, n, head, what, sent, got, bot=None):
+        """tangentswarm #516: nobody was told that repo#n stays in Ready. One clear line (the
+        sweep's log, cascade.log) and one events DB row ('ready-wake-failed'); the once-key
+        stays unmarked, so the wakes are tried again (the owner bot's on the next sweep, the
+        swarmbot wake after webhook.WAKE_DEDUPE s). Never raises."""
+        from . import alerts
+        where = f" Put the bot's wake URL in {bot['url_file']}." if (bot or {}).get('url_file') else ''
+        line = (f"{repo}#{n} stays in Ready at {head[:8]} and NOBODY WAS WOKEN for its {what}: "
+                f"the board owner bot: {sent}; swarmbot: {got}.{where}")
+        self.out(f"ready sweep: WAKE FAILED: {line}")
+        if got == WAKE_HELD:
+            return  # the failed POST of this wake has its row already
+        try:
+            alerts.record('ready-wake-failed', line, pr=n, key=f"ready-wake-failed:{repo}#{n}@{head}", repo=repo)
+        except Exception:
+            pass
 
 
 # -- the backfill of legacy Ready PRs (tangentswarm #439) -----------------------------------

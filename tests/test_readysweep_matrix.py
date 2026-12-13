@@ -128,7 +128,7 @@ def test_every_rule_passes_merges_with_a_merge_commit_at_the_head(repo):
     (dict(labels=('blocked',)), 'blocked', True),
     (dict(mergeable='CONFLICTING'), 'conflicts with main', False),
     (dict(mergeable='UNKNOWN'), 'mergeable UNKNOWN', True),
-    (dict(reviewThreads={'pageInfo': {'hasPreviousPage': True}, 'nodes': []}), 'more than 100 review threads', False),
+    (dict(reviewThreads={'pageInfo': {'hasPreviousPage': True}, 'nodes': []}), 'the review threads cannot all be read', False),
 ])
 def test_a_failed_rule_keeps_it_in_ready(repo, kw, why, wait):
     R.note_staged(repo, 7, S, board.READY)

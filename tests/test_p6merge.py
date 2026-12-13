@@ -565,7 +565,7 @@ def test_a_delivered_post_leaves_no_pending_file():
 def test_more_than_100_threads_or_checks_is_a_reason():
     pr = full()
     pr['reviewThreads']['pageInfo'] = {'hasPreviousPage': True}
-    assert M.problems(pr, HEAD) == ['more than 100 review threads: they cannot all be read']
+    assert M.problems(pr, HEAD) == [f"{M.THREADS_CUT}: the read has an earlier page that was not read"]
     pr = full()
     pr['commits']['nodes'][0]['commit']['statusCheckRollup']['contexts']['pageInfo'] = {'hasNextPage': True}
     assert M.problems(pr, HEAD) == ['more than 100 CI checks on the head: the required ones cannot all be read']

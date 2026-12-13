@@ -239,7 +239,7 @@ def test_a_findings_receipt_during_the_project_4_ci_read_stops_the_resolve_and_t
     (lambda p: p['reviewThreads']['nodes'][0].update(isOutdated=False), 'unresolved review thread'),
     (lambda p: p.update(headRefOid=NEW), 'the PR changed'),
     (lambda p: p.update(state='CLOSED'), 'the PR changed'),
-    (lambda p: p['reviewThreads'].update(pageInfo={'hasPreviousPage': True}), 'more than 100 review threads'),
+    (lambda p: p['reviewThreads'].update(pageInfo={'hasPreviousPage': True}), 'the review threads cannot all be read'),
 ])
 def test_a_change_after_the_first_read_stops_the_resolve_and_the_merge(repo, change, why):
     """Class 1 neighbors: each change between the check and the resolve, on both boards."""
