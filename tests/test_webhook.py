@@ -2319,6 +2319,101 @@ def test_issue_answers_counts_the_owner_bot_answer_after_the_question():
     assert [c['body'] for c in ex.issue_answers(541)] == [MINBOT_ANSWER]
 
 
+# -- tangentswarm #521: the marker, not the author, tells the swarm's post from the owner bot's ---
+
+BOARD_OWNER_ANSWER = 'Board-owner answer: option 2. Let #919 go ahead without the rs run.'  # platform #919
+
+
+@pytest.mark.parametrize('body', [
+    BOARD_OWNER_ANSWER,
+    '**Board-owner answer:** option 2.',
+    'Board owner answer: A.',
+    "The board owner bot's answer: B.",
+    "MinBot's answer: A. Keep it.",
+    'minbot answer: A.',
+    '\n\n> Board-owner answer: option 2.',
+    MINBOT_ANSWER,
+    '**Answer:** A.',
+])
+@pytest.mark.parametrize('is_pr', [False, True])
+def test_an_answer_line_that_names_the_owner_bot_is_an_answer(body, is_pr):
+    """platform #919 (delivery 7610694e): "Board-owner answer: ..." by tangentcode-minbot[bot]
+    was skipped as "the swarm's own comment" and the card stayed in Needs Input."""
+    acts = _issue_comment(body, user=MINBOT, is_pr=is_pr, n=541 if is_pr else ISSUE)
+    assert [(a.kind, a.args.get('owner_bot')) for a in acts] == [('relay' if is_pr else 'issue_comment', True)]
+    assert W.owner_bot_said({'author': {'__typename': 'Bot', 'login': 'tangentcode-minbot'}, 'body': body}, W.REPO)
+
+
+@pytest.mark.parametrize('body', [
+    '#713 (the TypeScript front door) is merged to main.',   # a status note
+    'I cannot answer this yet: the rs run is still going.',  # the word, but no answer line
+    'No answer from the board owner yet.',
+    'Board-owner note: the rs run is slow today.',
+    'Board-owner answers come on the PR.',
+])
+def test_an_unmarked_owner_bot_comment_with_no_answer_line_is_not_the_swarms_own(body):
+    """It answers no question, and the log does not call it the swarm's own comment."""
+    (a,) = _issue_comment(body, user=MINBOT, is_pr=True, n=541)
+    assert a.kind == 'skip' and 'owner bot tangentcode-minbot comment' in a.why and "swarm's own" not in a.why
+    assert not W.owner_bot_said({'author': {'__typename': 'Bot', 'login': 'tangentcode-minbot'}, 'body': body}, W.REPO)
+
+
+@pytest.mark.parametrize('body', [
+    '<!-- swarm-brief -->\nBoard-owner answer: option 2.',
+    '<!-- swarm-needs-input -->\nBoard-owner answer: A or B?',
+    '### MinBot pass on abc1234\nBoard-owner answer: fine.',
+])
+def test_a_swarm_marked_comment_by_the_minbot_app_stays_the_swarms_own(body):
+    """The swarm marker decides: the same author, the same answer words, but the swarm's post."""
+    (a,) = _issue_comment(body, user=MINBOT, is_pr=True, n=541)
+    assert a.kind == 'skip' and a.why == "the swarm's own comment"
+
+
+def test_a_board_owner_answer_by_a_look_alike_login_is_no_owner_bot_answer():
+    acts = _issue_comment(BOARD_OWNER_ANSWER, user={'login': 'tangentcode-minbot'})
+    assert not any(a.args.get('owner_bot') for a in acts)
+
+
+def test_minbot_on_a_project_6_repo_is_still_skipped_as_the_swarms_own():
+    """Keys by repo (class 4): minbot is the owner bot of the platform board only. On Project 6
+    its comment is no owner bot answer; MethBot's "Board-owner answer" is."""
+    repo = 'tangentcode/tangentswarm'
+    (a,) = W.classify('issue_comment', comment(repo, BOARD_OWNER_ANSWER, user=MINBOT, n=541, is_pr=True))
+    assert a.kind == 'skip' and a.why == "the swarm's own comment"
+    meth = {'login': 'methbot[bot]'}
+    assert W.is_owner_bot(meth, repo) and not W.is_owner_bot(meth, W.REPO)
+    assert W.is_owner_bot(MINBOT, W.REPO) and not W.is_owner_bot(MINBOT, repo)
+    assert W.owner_bot_said({'user': meth, 'body': BOARD_OWNER_ANSWER}, repo)
+    assert not W.owner_bot_said({'user': meth, 'body': BOARD_OWNER_ANSWER}, W.REPO)
+
+
+def test_the_board_owner_answer_on_the_pr_releases_the_needs_input_card():
+    """The #919 case end to end: the card goes Needs Input -> In Progress and the worker gets it."""
+    ex = _issue_fake()
+    _run(ex, _issue_comment(BOARD_OWNER_ANSWER, user=MINBOT, is_pr=True, n=541))
+    assert ex.errors == []
+    (n, text), = ex.relays
+    assert n == 541 and BOARD_OWNER_ANSWER in text
+    assert ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+
+
+def test_the_board_owner_answer_out_of_needs_input_moves_nothing():
+    """Class 1: the column is read at the action; a card that left Needs Input is not moved."""
+    ex = _issue_fake(pr_col=board.AUTO_REVIEW)
+    _run(ex, _issue_comment(BOARD_OWNER_ANSWER, user=MINBOT, is_pr=True, n=541))
+    assert ex.relays == [] and ex.calls == []
+
+
+def test_the_board_owner_answer_delivered_twice_revives_once():
+    """Class 5: the same delivery twice (and the card has left Needs Input by then)."""
+    ex = _issue_fake()
+    acts = _issue_comment(BOARD_OWNER_ANSWER, user=MINBOT, is_pr=True, n=541)
+    _run(ex, acts)
+    ex.col = board.IN_PROGRESS
+    _run(ex, acts)
+    assert ex.errors == [] and len(ex.relays) == 1
+
+
 # -- tangentswarm #450 (Codex on PR #455): an answer older than the newest question -----------
 
 def _asked_at(ex, asked):

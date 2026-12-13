@@ -278,24 +278,35 @@ def michal_said(c):
 
 # tangentswarm #450: the first line of an owner bot's answer: "Answer from minbot: A. ...",
 # "**Answer:** ...". Its other comments (a status note, "#713 is merged to main") are no answer.
-OWNER_BOT_ANSWER_RE = re.compile(r'^[\W_]*answer\b', re.I)
+# tangentswarm #521: the bot may name itself in front of the word: "Board-owner answer: option 2."
+# (platform #919), "MinBot's answer: A.", "The board owner bot's answer: B.".
+OWNER_BOT_ANSWER_RE = re.compile(
+    r"^[\W_]*(?:(?:the|my|our|board|owner|bot|minbot|methbot)(?:['\u2019]s)?[\W_]+){0,5}answer\b", re.I)
 
 
-def owner_bot_said(c, repo):
-    """tangentswarm #450: True for a comment (GraphQL author or REST user) that the owner bot
-    of repo's board posted as its own answer (alerts.owner_bot_logins: minbot on the platform
-    board, MethBot on Project 6, a configured login elsewhere): its first non-blank line starts
-    with "Answer" (OWNER_BOT_ANSWER_RE). Never the swarm's own text, a worker status line or a
-    Needs Input question. An app-only login counts only with the author type Bot or the REST
+def is_owner_bot(user, repo):
+    """True when user (GraphQL author or REST user) is the owner bot of repo's board
+    (alerts.owner_bot_logins: minbot on the platform board, MethBot on Project 6, a configured
+    login elsewhere). An app-only login counts only with the author type Bot or the REST
     "[bot]" suffix, so a look-alike user login is not the bot."""
     from . import alerts
-    from .stophook import QUESTION_MARK
-    user, body = c.get('author') or c.get('user'), c.get('body') or ''
     want = alerts.owner_bot_logins(repo)
     name = bare_login(user)
     if name not in want:
         return False
-    if want[name] and not (login(user).endswith('[bot]') or (user or {}).get('__typename') == 'Bot'):
+    return not want[name] or login(user).endswith('[bot]') or (user or {}).get('__typename') == 'Bot'
+
+
+def owner_bot_said(c, repo):
+    """tangentswarm #450: True for a comment (GraphQL author or REST user) that the owner bot
+    of repo's board (is_owner_bot) posted as its own answer: its first non-blank line starts
+    with "Answer", or with the bot's name for itself and then "answer" (OWNER_BOT_ANSWER_RE).
+    Never the swarm's own text, a worker status line or a Needs Input question: the minbot app
+    is also the swarm's identity, so the swarm marker (ours), not the author, tells the
+    swarm's own post from the owner bot's answer (tangentswarm #521)."""
+    from .stophook import QUESTION_MARK
+    user, body = c.get('author') or c.get('user'), c.get('body') or ''
+    if not is_owner_bot(user, repo):
         return False
     first = next((l.strip() for l in body.splitlines() if l.strip()), '')
     return (bool(OWNER_BOT_ANSWER_RE.match(first)) and not ours(body) and not worker_status(body)
@@ -490,7 +501,14 @@ def _classify(event, p):
                         created=c.get('created_at'))
             return [Action('relay' if is_pr else 'issue_comment', n,
                            f"owner bot {who} comments on {'PR' if is_pr else 'issue'} #{n}", args)]
-        if is_bot_self(c.get('user')) or ours(body):
+        if ours(body):
+            return [Action('skip', pr=n, why='the swarm\'s own comment')]
+        if is_owner_bot(c.get('user'), repo):
+            # tangentswarm #521: no swarm marker, so it is the owner bot's comment, not the
+            # swarm's; with no answer line (owner_bot_said above) it answers no question
+            return [Action('skip', pr=n, why=f"owner bot {bare_login(c.get('user'))} comment with no "
+                                             'answer line (its first line does not say "answer")')]
+        if is_bot_self(c.get('user')):
             return [Action('skip', pr=n, why='the swarm\'s own comment')]
         if login(c.get('user')).endswith('[bot]'):
             return [Action('skip', pr=n, why=f"bot comment by {login(c.get('user'))}")]

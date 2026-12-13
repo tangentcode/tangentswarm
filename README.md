@@ -1986,7 +1986,10 @@ answer to the worker.
 The owner bot's own answer on the PR or on the linked issue counts as Michal's (the MinBot
 check's open question, the answer relay, the Stop hook): a comment by the bot's login (an app
 login only as an app; the entry's `login` key for another board) whose first line starts with
-"Answer" ("Answer from minbot: A. ..."). Its other comments are no answer. A worker that
+"Answer" ("Answer from minbot: A. ..."), or with the bot's name for itself and then "answer"
+("Board-owner answer: option 2.", "MinBot's answer: A."; tangentswarm #521). The minbot app is
+also the swarm's identity: a comment with a swarm marker is the swarm's own, and one with no
+marker is the owner bot's. Its other comments are no answer. A worker that
 reports done on a Needs Input card whose question has such an answer (or Michal's) is not held:
 the Stop hook moves the card to In Progress and runs the handoff.
 
