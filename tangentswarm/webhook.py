@@ -134,6 +134,9 @@ CI_RERUN_KEEP = 7 * 86400  # s a rerun key is kept
 TOOL_RETRY = int(os.environ.get('SWARM_WEBHOOK_TOOL_RETRY', '120'))         # s before the replay
 TOOL_WAKE_AFTER = int(os.environ.get('SWARM_WEBHOOK_TOOL_WAKE_AFTER', '3'))  # tooling errors per wake
 TOOL_WINDOW = int(os.environ.get('SWARM_WEBHOOK_TOOL_WINDOW', '3600'))       # s they are counted in
+# tangentswarm #502: s a new issue's card with no Status waits before the move to Triage. Adding
+# a card and setting its Status are two GitHub calls: the filer's Status must land first.
+NEW_ISSUE_GRACE = float(os.environ.get('SWARM_NEW_ISSUE_GRACE', '15'))
 MAX_BODY = 2 * 1024 * 1024
 PROTECTED_BRANCHES = {'main', 'work', 'deploy', 'pages-site', 'pr-screenshots', 'parked', 'swarm-shots'}
 # Logged in the event DB only: one row each, no action, never queued (Michal 1:55 PM ET).
@@ -911,6 +914,7 @@ class Executor:
         self.done.append(text)
 
     gh_sleep = staticmethod(time.sleep)  # ghretry's backoff; tests set a fake
+    grace_sleep = staticmethod(time.sleep)  # the new-issue grace (tangentswarm #502); tests set a fake
 
     def once(self, step, n, fn, done=lambda r: True, skipped=None):
         """fn() for one side effect of the current action that must not run twice (tangentswarm
@@ -2342,6 +2346,8 @@ class Executor:
 
     def do_card(self, a):
         """A new PR (draft -> In Progress, ready -> Auto Review) or issue (Triage) gets its card.
+        A new issue's card goes to Triage only when it still has no Status after NEW_ISSUE_GRACE s
+        (tangentswarm #502): an issue filed straight into Backlog stays there.
         A reopened PR whose card is in Canceled or Done goes back to that working column."""
         if a.args.get('what') == 'issue':
             col = board.TRIAGE
@@ -2362,6 +2368,17 @@ class Executor:
             # tangentswarm #177: a bot put it on the board already, with a Status
             if cur and not (a.args.get('reopened') and cur in (board.CANCELED, board.DONE)):
                 return self.note(f"#{a.pr} already has a card in {cur}")
+        if a.args.get('what') == 'issue':
+            # tangentswarm #502: the filer adds the card and sets its Status in two calls (gh
+            # project item-add, then the move to Backlog). An event read between them sees no
+            # Status, and its Triage move landed after the filer's. So wait, then read the item
+            # itself again (never the cache): a card that has a Status by now keeps it.
+            if NEW_ISSUE_GRACE > 0:
+                self.grace_sleep(NEW_ISSUE_GRACE)
+            again, cur = self.card_direct(a.pr)
+            if again and cur:
+                return self.note(f"#{a.pr} got a card in {cur} during the grace period: left alone")
+            item = again or item
         self.move(a.pr, item, col)
         if a.args.get('what') == 'pr':
             self.one_active(a.pr)  # tangentswarm #263/#264: a PR with no or two Active issues, at open

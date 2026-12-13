@@ -121,6 +121,94 @@ def test_a_new_card_is_still_added_and_moved(monkeypatch):
     assert ex.errors == [] and gh.moves() == [b.option[board.TRIAGE]]
 
 
+# -- the new-issue grace period (tangentswarm #502) -------------------------------------------
+
+def graced(ex, during=None):
+    """Set the fake grace wait of ex: it records the seconds and runs during(). Returns the list."""
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        if during:
+            during()
+    ex.grace_sleep = sleep
+    return slept
+
+
+def test_an_issue_filed_straight_into_backlog_keeps_backlog(monkeypatch):
+    """Class 1, the incident of #500: the event adds the card, then the filer sets Backlog
+    before the Triage move. The card keeps Backlog."""
+    gh, items = Gh(), []
+    ex, b = executor(monkeypatch, gh, items)
+    slept = graced(ex, lambda: items.append(item(b, board.BACKLOG)))
+    ex.run(card())
+    assert slept == [W.NEW_ISSUE_GRACE]
+    assert ex.errors == [] and ex.woken == [] and gh.moves() == []
+    assert any(f'got a card in {board.BACKLOG} during the grace period' in d for d in ex.done)
+
+
+def test_a_card_the_filer_added_gets_its_status_during_the_grace(monkeypatch):
+    """Class 1: the filer's item-add came first (no Status yet), then its move to Backlog."""
+    gh, items = Gh(add=ALREADY), []
+    ex, b = executor(monkeypatch, gh, items)
+    orig = gh.__call__
+
+    def add_races(argv):
+        if argv[:3] == ['gh', 'project', 'item-add']:
+            items.append(item(b))
+        return orig(argv)
+    ex.sh = add_races
+    graced(ex, lambda: items.__setitem__(0, item(b, board.BACKLOG)))
+    ex.run(card())
+    assert ex.errors == [] and ex.woken == [] and gh.moves() == []
+
+
+def test_an_issue_with_no_status_after_the_grace_goes_to_triage(monkeypatch):
+    gh, items = Gh(), []
+    ex, b = executor(monkeypatch, gh, items)
+    slept = graced(ex, lambda: items.append(item(b)))
+    ex.run(card())
+    assert slept == [W.NEW_ISSUE_GRACE] and ex.errors == []
+    assert gh.moves() == [b.option[board.TRIAGE]]
+    # the item that the second read found is the one moved
+    assert [a[a.index('--id') + 1] for a in gh.calls if a[2] == 'item-edit'] == ['OLD']
+
+
+def test_the_grace_is_not_waited_when_it_is_zero_and_the_status_is_still_read(monkeypatch):
+    monkeypatch.setattr(W, 'NEW_ISSUE_GRACE', 0)
+    gh, items = Gh(), []
+    ex, b = executor(monkeypatch, gh, items)
+    slept = graced(ex)
+    orig = gh.__call__
+
+    def add_then_backlog(argv):  # the Status lands right after the add
+        if argv[:3] == ['gh', 'project', 'item-add']:
+            items.append(item(b, board.BACKLOG))
+        return orig(argv)
+    ex.sh = add_then_backlog
+    ex.run(card())
+    assert slept == [] and gh.moves() == []
+
+
+@pytest.mark.parametrize('draft, col', [(True, board.IN_PROGRESS), (False, board.AUTO_REVIEW)])
+def test_a_new_pr_card_does_not_wait(monkeypatch, draft, col):
+    gh, items = Gh(), []
+    ex, b = executor(monkeypatch, gh, items)
+    monkeypatch.setattr(ex, 'one_active', lambda n: None)
+    slept = graced(ex)
+    ex.run(card('pr', draft))
+    assert slept == [] and b.option[col] in gh.moves()
+
+
+def test_a_dry_run_does_not_wait(monkeypatch):
+    gh, items = Gh(), []
+    ex, b = executor(monkeypatch, gh, items)
+    ex.dry = True
+    slept = graced(ex)
+    ex.run(card())
+    assert slept == [] and gh.calls == []
+
+
 def test_an_incident_already_on_the_board_is_added(monkeypatch):
     sh = FakeGh(400, fail={'add': ['GraphQL: Content already exists in this project (addProjectV2ItemById)']})
     alerts.project_add('https://github.com/tangentcode/methodology/issues/400', sh, project=6)

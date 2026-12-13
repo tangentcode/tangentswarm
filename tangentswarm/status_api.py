@@ -410,7 +410,7 @@ def transitions(b):
     work = (board.AUTO_REVIEW, board.READY) + ((board.STAGING,) if b.staging else ())
     label = f"the PR or an issue it closes has the {board.HUMAN_REVIEW_LABEL} label"
     ts = [
-        _t('new issue', ['(none)'], board.TRIAGE, 'swarm-webhook', 'a new issue gets its card in Triage'),
+        _t('new issue', ['(none)'], board.TRIAGE, 'swarm-webhook', 'a new issue whose card still has no Status after the grace period goes to Triage'),
         _t('issue closed: completed', [board.TRIAGE, board.DISCUSS], board.DONE, 'swarm-webhook',
            'an issue closed as completed leaves Triage and Discuss (off the board if it has no Done)'),
         _t('issue closed: not planned', [board.TRIAGE, board.DISCUSS], board.CANCELED, 'swarm-webhook',
