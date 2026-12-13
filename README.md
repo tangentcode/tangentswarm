@@ -1710,9 +1710,11 @@ A repo in the board's `hold_merge` list (tangentswarm #356: `tangentcode/minbot`
 merged by a tool: a done report or `MERGE-READY` gets the same `exception` POST with the
 reason "hold_merge", and `swarm-ready-merge` refuses it (a send-back still works). Michal
 merges it by hand. His merge event runs p6merge with the `merged` trigger, which does the
-card moves and the worker cleanup with no second merge. A new Project 6 repo needs a plain
-main checkout at `~/ver/<repo name>` for the launch, and the long-running services read the
-config only at start.
+card moves and the worker cleanup with no second merge. A launch needs a plain
+main checkout at `~/ver/<repo name>`. When it is missing, the launch clones it first
+(tangentswarm #535, `worktrees.clone_missing`: `https://github.com/<owner>/<name>.git`, with the
+gh credential helper of the git config) and goes on. A path that exists is never changed. The
+long-running services read the config only at start.
 
 The worker cap (tangentswarm #285, `tangentswarm.p6cap`) holds on every start of a Project 6
 worker, not only on the pull. `SWARM_P6_LIVE_TARGET` (default 10) is its one source.
