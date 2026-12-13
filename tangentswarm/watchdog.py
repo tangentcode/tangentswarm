@@ -16,6 +16,8 @@ thread of the swarm-promoted daemon):
     woken to diagnose with the process facts and the pane capture (item 4d)
   - a test-slot lease older than its max whose owner pane is gone is released: its job is
     killed, swarmbot is woken and one incident is filed (tangentswarm #405, testslot.sweep)
+  - the processes that a dead worker left in its scope in swarm-workers.slice are killed
+    (tangentswarm #552, scopereap.sweep): a scope whose launcher is gone, with no agent in it
 Every CODEX_EVERY s: a PR in Auto Review whose "@codex review" got no Codex answer for
 CODEX_SILENT s, or got a usage-limit answer, is a Codex outage: ONE alert per outage (item 3).
 An alert is alerts.alert(): a swarmbot wake and an events DB row, never a MethBot POST.
@@ -322,7 +324,8 @@ def merge_on_main(commit, n, git=None):
 class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
                  wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=merge_on_main,
-                 sitting=None, autosit=None, runs=None, colsweep=None, slot_sweep=None, place_result=None):
+                 sitting=None, autosit=None, runs=None, colsweep=None, slot_sweep=None, place_result=None,
+                 scope_sweep=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -339,6 +342,7 @@ class Watchdog:
         self.autosit = autosit
         self.colsweep = colsweep  # tangentswarm #265: injectable for tests
         self.slot_sweep = slot_sweep  # tangentswarm #405: testslot.sweep; injectable for tests
+        self.scope_sweep = scope_sweep  # tangentswarm #552: scopereap.sweep; injectable for tests
         self.place_result = place_result  # tangentswarm #477: stagingplace.held, or a fake
         self.last_autosit = 0.0
         self.procs = {}
@@ -377,6 +381,7 @@ class Watchdog:
         self.step('promote', self.promote_pass, snap, now)
         self.step('hung', self.hung_pass, now)
         self.step('test-slot', self.slot_pass, now)
+        self.step('reap', self.reap_pass)
         if now - self.last_codex >= CODEX_EVERY:
             self.last_codex = now
             self.step('codex', self.codex_pass, snap, now)
@@ -486,6 +491,24 @@ class Watchdog:
             out.append(what)
         for lease in failed:
             out.append(f"could not release {testslot.describe(lease, now)}: the slot is still held; next pass tries again")
+        return out
+
+    def reap_pass(self):
+        """tangentswarm #552: kill what a dead worker left in its scope in swarm-workers.slice.
+        A scope is logged as reaped only when no process is left in it."""
+        from . import alerts, scopereap
+        sweep = self.scope_sweep or scopereap.sweep
+        reaped, failed = sweep(dry=self.dry)
+        if self.dry:
+            return [f"would reap {scopereap.describe(r)}: its worker is gone" for r in reaped]
+        out = []
+        for r in reaped:
+            what = f"reaped {scopereap.describe(r)}: its worker is gone"
+            alerts.record('reap', what, key=f"reap:{r['unit']}")
+            out.append(what)
+        for r in failed:
+            out.append(f"could not reap {scopereap.describe(r)}: pids {r['left']} are still in the scope; "
+                       "next pass tries again")
         return out
 
     def codex_pass(self, snap, now):

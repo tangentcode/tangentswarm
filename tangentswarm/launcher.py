@@ -81,7 +81,7 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
     """The brief of a worker. tangentswarm #190: a cloud agent gets this same text, with only
     the runner lines of runners.SWAPS changed (runner='cloud'). on: (PR, branch) that the PR
     builds on (tangentswarm #164), or None."""
-    from .gatechecks import AFTER_REPORT_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    from .gatechecks import AFTER_REPORT_RULE, DRIVER_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     BODY_RULE = prbody.RULE
     base = on[1] if on else 'main'
     cut = (f"cut from origin/{base}, the branch of PR #{on[0]}, which this PR builds on" if on
@@ -105,7 +105,7 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
         "force-push. Keep comments sparse; every new code file starts with a 1-2 line file-purpose "
         "header. Run only the exact test files you add or change, through ~/bin/test-slot, never the "
         "whole suite. Fix the root cause and cover the neighbor cases. A UI change needs screenshots "
-        f"from staging or a local run of the real app, never an isolated component page. {SCRATCH_RULE} {SHOTS_RULE} "
+        f"from staging or a local run of the real app, never an isolated component page. {SCRATCH_RULE} {SHOTS_RULE} {DRIVER_RULE} "
         "Before your final push, stop every dev server, watcher and background test run you started "
         "(kill the pids you started): the handoff does not run while one is left in your worktree. "
         "When you are done, commit and push, then fill in the PR body: write text under each template "

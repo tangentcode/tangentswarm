@@ -79,6 +79,13 @@ AFTER_REPORT_RULE = ("Do NOT start background tasks or polling loops (sleep loop
                      "No background tasks, no polling loops, no watchers. Stop every one you started "
                      "before you report, so you exit with zero background processes. Any runtime after "
                      "the report is forbidden.")
+# tangentswarm #552: five '.mna-tmp/drive.sh avo 5400' runs outlived their 5400 s limit and their
+# worker by 5 hours. Every brief carries this. Keep it one line, with no local-only tool in it
+# (a cloud worker gets it too).
+DRIVER_RULE = ("A script of yours that drives a browser, a dev server or a recording must enforce its "
+               "own time limit: start it as `timeout -k 10 SECONDS COMMAND`, so the run is killed at the "
+               "limit. A limit that the script only takes as an argument is not a limit. The swarm "
+               "kills every process that a worker leaves behind when it is gone.")
 SERVED_RE = re.compile(r'^(web|api|app)/')
 
 _MD = re.compile(r'!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)')
