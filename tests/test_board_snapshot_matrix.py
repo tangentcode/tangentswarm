@@ -209,6 +209,49 @@ def test_the_sanity_check_reads_each_board_from_the_snapshot():
     assert sorted((c['n'], c['col']) for c in first) == [(40, AR), (41, RD)]
 
 
+def statusless(n, repo=TS):
+    """An open PR card with no Status value: board.column gives None."""
+    return dict(node(n, AR, repo=repo), fieldValueByName=None)
+
+
+def test_a_card_with_no_status_keeps_the_none_column_through_the_snapshot():
+    """Codex on PR #560: a JSON object turned the key None into the string 'null'. The first
+    (uncached) answer, the kept answer and boards.open_prs give the same keys."""
+    nodes = [statusless(40), node(41, RD)]
+    plain = boards.open_prs(Gql(nodes), B6)
+    assert None in plain and plain[None][0]['number'] == 40
+    gql = Gql(nodes)
+    first = boards.snapshot(gql, B6)
+    kept = boards.snapshot(down, B6)
+    assert first == plain and kept == plain and gql.pages == 2
+    assert set(first) == set(kept) == {None, RD} and 'null' not in kept
+    assert boards.snapshot(gql, B6, max_age=0) == plain
+
+
+def test_the_sanity_check_sees_a_card_with_no_status_as_such_from_the_snapshot():
+    nodes = [statusless(40), node(41, RD)]
+    want = [dict(board=B6.number, kind='pr', repo=p['repo'], n=p['number'], col=col, draft=bool(p['draft']),
+                 branch=p.get('branch'), labels=set(p.get('labels') or ()), closes=None)
+            for col, rows in boards.open_prs(Gql(nodes), B6).items() for p in rows]
+    first = sanity.cards_from_board(Gql(nodes), B6)
+    kept = sanity.cards_from_board(down, B6)
+    assert first == want and kept == want
+    assert [c['col'] for c in kept if c['n'] == 40] == [None]
+
+
+def test_a_snapshot_file_of_another_form_is_read_again():
+    """A kept answer that is not the list of [column, cards] pairs is never used."""
+    import json
+    gql = Gql([node(40, AR), node(41, RD)])
+    boards.snapshot(gql, B6)
+    path = boards.snap_path(B6)
+    d = json.loads(path.read_text())
+    for bad in ({'null': []}, [['x']], [[5, []]], [[AR, 'rows']]):
+        path.write_text(json.dumps(dict(d, cols=bad)))
+        pages = gql.pages
+        assert boards.snapshot(gql, B6)[AR][0]['number'] == 40 and gql.pages == pages + 2
+
+
 # -- pr_item: one card, read from its PR -----------------------------------------------------
 
 def test_pr_item_gives_the_card_of_the_board_read():

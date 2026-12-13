@@ -166,6 +166,26 @@ def _write_snap(path, d):
     os.replace(tmp, path)
 
 
+def _pack(cols):
+    """cols ({column key: [card]}) as a JSON list of [key, cards] pairs. A JSON object would
+    turn the key None (an open PR with no Status) into the string 'null' (Codex on PR #560)."""
+    return [[col, rows] for col, rows in cols.items()]
+
+
+def _unpack(pairs):
+    """The cols dict of a _pack list, with each key as it was (None stays None); None when
+    pairs is not such a list (no kept answer, or a file of another form)."""
+    if not isinstance(pairs, list):
+        return None
+    out = {}
+    for pair in pairs:
+        if not (isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], list)
+                and (pair[0] is None or isinstance(pair[0], str))):
+            return None
+        out[pair[0]] = pair[1]
+    return out
+
+
 def _gen(d):
     return d.get('gen') if isinstance(d.get('gen'), int) else 0
 
@@ -184,17 +204,18 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
         return read()
     path = snap_path(b, org)
     d = _read_snap(path)
-    at = d.get('at')
-    if ttl > 0 and isinstance(at, (int, float)) and isinstance(d.get('cols'), dict) and 0 <= now() - at < ttl:
-        return d['cols']
+    at, kept = d.get('at'), _unpack(d.get('cols'))
+    if ttl > 0 and isinstance(at, (int, float)) and kept is not None and 0 <= now() - at < ttl:
+        return kept
     gen, t0 = _gen(d), now()
-    cols = json.loads(json.dumps(read()))  # the same types as a kept answer
+    packed = json.loads(json.dumps(_pack(read())))
+    cols = _unpack(packed)  # the same keys and types as a kept answer
     try:
         with _locked(path):
             cur = _read_snap(path)
             newer = isinstance(cur.get('at'), (int, float)) and cur['at'] > t0
             if _gen(cur) == gen and not newer:  # no event came during the read; no later read is kept
-                _write_snap(path, {'gen': gen, 'at': t0, 'cols': cols})
+                _write_snap(path, {'gen': gen, 'at': t0, 'cols': packed})
     except OSError:
         pass
     return cols
