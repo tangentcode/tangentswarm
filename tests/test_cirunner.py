@@ -62,6 +62,59 @@ def test_a_job_that_calls_a_reusable_workflow_has_no_runner():
     assert C.workflow_problems(wf({'call': {'uses': './.github/workflows/rs.yml'}})) == []
 
 
+# -- reusable workflows run with the events of the caller (Codex on PR #541) -----------------
+
+def dump(jobs, on='workflow_dispatch'):
+    return yaml.safe_dump({'on': on, 'jobs': jobs})
+
+
+def call(name):
+    return {'uses': f'./.github/workflows/{name}'}
+
+
+ON_RUNNER = {'build': {'runs-on': WANT}}
+
+
+def test_a_workflow_called_from_pull_request_target_must_not_use_the_runner():
+    files = {'guard.yml': dump({'go': call('build.yml')}, on='pull_request_target'),
+             'build.yml': dump(ON_RUNNER, on='workflow_call')}
+    [(name, job, text)] = C.check_texts(files)
+    assert (name, job) == ('build.yml', 'build') and 'must not use a self-hosted runner' in text
+    # the same called file is fine when no pull_request_target workflow calls it
+    assert C.check_texts({'ci.yml': dump({'go': call('build.yml')}), 'build.yml': files['build.yml']}) == []
+    # a called workflow on a hosted runner stays fine below pull_request_target
+    hosted = dump({'build': {'runs-on': 'ubuntu-latest'}}, on='workflow_call')
+    assert C.check_texts({'guard.yml': files['guard.yml'], 'build.yml': hosted}) == []
+
+
+def test_the_trigger_context_goes_down_a_chain_of_calls_and_a_loop_ends():
+    files = {'guard.yml': dump({'go': call('mid.yaml')}, on=['pull_request_target']),
+             'mid.yaml': dump({'go': call('build.yml'), 'back': call('guard.yml')}, on='workflow_call'),
+             'build.yml': dump(ON_RUNNER, on='workflow_call')}
+    assert [(n, j) for n, j, _ in C.check_texts(files)] == [('build.yml', 'build')]
+
+
+@pytest.mark.parametrize('uses', ['tangentcode/other/.github/workflows/build.yml@main',
+                                  './.github/workflows/gone.yml', '${{ inputs.wf }}', None,
+                                  './.github/workflows/../../evil.yml'])
+def test_a_call_from_pull_request_target_that_cannot_be_followed_is_a_problem(uses):
+    files = {'guard.yml': dump({'go': {'uses': uses}}, on='pull_request_target')}
+    [(name, job, text)] = C.check_texts(files)
+    assert (name, job) == ('guard.yml', 'go') and 'cannot be checked' in text
+    # a workflow that is checked alone can follow no call
+    assert 'cannot be checked' in texts(wf({'go': call('build.yml')}, on='pull_request_target'))[0]
+    # the same call from a workflow with no pull_request_target is not a safety problem
+    assert C.check_texts({'ci.yml': dump({'go': {'uses': uses}})}) == []
+
+
+def test_a_called_workflow_must_move_when_its_caller_moves(monkeypatch):
+    monkeypatch.setattr(C, 'MOVED', {REPO: frozenset({'rs.yml'})})
+    hosted = dump({'build': {'runs-on': 'ubuntu-latest'}}, on='workflow_call')
+    files = {'rs.yml': dump({'go': call('build.yml')}), 'build.yml': hosted}
+    assert [(n, j) for n, j, _ in C.check_texts(files, repo=REPO)] == [('build.yml', 'build')]
+    assert C.check_texts({'other.yml': files['rs.yml'], 'build.yml': hosted}, repo=REPO) == []
+
+
 # -- rule 3: pull_request_target stays off the runner ----------------------------------------
 
 @pytest.mark.parametrize('on', ['pull_request_target', ['push', 'pull_request_target'],
@@ -171,20 +224,26 @@ GOOD = yaml.safe_dump({'on': 'workflow_dispatch', 'jobs': {'test': {'runs-on': W
 BAD = yaml.safe_dump({'on': 'workflow_dispatch', 'jobs': {'test': {'runs-on': 'ubuntu-latest'}}})
 
 
-def fake_gh(repos):
+def fake_gh(repos, refs=('my-branch',)):
     """repos: {owner/repo: {file: text} | None (no workflow directory)}. A repo that is not
-    in the map does not exist (404 on every path)."""
+    in the map does not exist (404 on every path). refs: the refs that exist in each repo."""
     calls = []
 
     def gh(*args):
         calls.append(args)
-        path = [a for a in args if a.startswith('repos/')][0].split('?')[0]
+        full = [a for a in args if a.startswith('repos/')][0]
+        path, _, query = full.partition('?')
         parts = path.split('/')
         repo = '/'.join(parts[1:3])
         if repo not in repos:
             return res(code=1, err='gh: Not Found (HTTP 404)')
         if len(parts) == 3:
             return res(repo)
+        if parts[3] == 'commits':
+            ref = '/'.join(parts[4:])
+            return res('a' * 40) if ref in refs else res(code=1, err=f'gh: No commit found for SHA: {ref} (HTTP 422)')
+        if query.startswith('ref=') and query[4:] not in refs:
+            return res(code=1, err=f'gh: No commit found for the ref {query[4:]} (HTTP 404)')
         files = repos[repo]
         if files is None:
             return res(code=1, err='gh: Not Found (HTTP 404)')
@@ -239,6 +298,21 @@ def test_check_reads_the_ref_and_the_default_repos(monkeypatch):
     monkeypatch.setattr(C, 'REPOS', (REPO,))
     code, lines = run_main(['check'], gh)
     assert code == 0 and lines[0].startswith(f'ok    {REPO}')
+
+
+def test_class_3_a_ref_that_does_not_exist_is_not_a_repo_with_no_workflows():
+    """Codex on PR #541: `check repo --ref typo` got a 404 and said 'no workflows', exit 0."""
+    gh = fake_gh({REPO: {'rs.yml': BAD}, 'tangentcode/minbot': None})
+    code, lines = run_main(['check', REPO, '--ref', 'typo'], gh)
+    assert code == 2 and lines[0].startswith(f'not read  {REPO}')
+    code, lines = run_main(['check', 'tangentcode/minbot', '--ref', 'typo'], gh)
+    assert code == 2 and lines[0].startswith('not read  tangentcode/minbot')
+    # the ref is there and the directory is not: no workflows
+    assert run_main(['check', 'tangentcode/minbot', '--ref', 'my-branch'], gh) == (
+        0, ['ok    tangentcode/minbot: no workflows'])
+    # a repo that is read with an empty answer is not there
+    with pytest.raises(RuntimeError):
+        C.repo_workflows(REPO, gh=lambda *a: res(code=1, err='HTTP 404') if 'contents' in a[-1] else res(''))
 
 
 def test_check_dir_reads_a_checkout(tmp_path, monkeypatch):

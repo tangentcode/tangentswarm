@@ -88,9 +88,13 @@ swarm-ci-runner check --dir . tangentcode/platform   # a checkout, before the pu
 Rules 2 and 3 (Linux on the labels, Windows nightly only) are for the workflows that move:
 rs, mna and web of platform, and every workflow of the other repos (`SWARM_CI_MOVED`). The
 safety rules (every label named, no pull_request_target on the runner, a runs-on that can be
-read) are for every workflow. The nightly rule reads the text of the job `if`
+read) are for every workflow. A reusable workflow of the same repo
+(`uses: ./.github/workflows/x.yml`) is checked with the triggers of every workflow that calls
+it, so a pull_request_target workflow cannot reach the runner through a call. A call from a
+pull_request_target workflow that the check cannot follow (another repo, a missing file) is a
+problem. The nightly rule reads the text of the job `if`
 (`github.event_name == 'schedule'`); it does not evaluate the expression. Exit 0: no
-problem. Exit 1: a rule is broken. Exit 2: a repo was not read.
+problem. Exit 1: a rule is broken. Exit 2: a repo was not read (also a `--ref` that does not exist).
 
 ## Check a run
 

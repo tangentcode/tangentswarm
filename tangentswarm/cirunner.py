@@ -22,6 +22,12 @@ This module has the parts that are code:
                    the job has the text github.event_name == 'schedule'. The check reads
                    the text. It does not evaluate the expression.
                 5. A runs-on that the check cannot read is a problem, not a pass.
+              A job that calls a reusable workflow of the same repo (uses:
+              ./.github/workflows/x.yml) runs x.yml with the events of the caller. So
+              x.yml is checked with the triggers of every workflow that calls it, also
+              through other calls: rule 3 holds for a workflow that a pull_request_target
+              workflow calls. A call from a pull_request_target workflow that the check
+              cannot follow (another repo, a file that is not there) is a problem.
               Rules 1 and 4 are for the workflows that move to tcode: MOVED. The issue
               names rs, mna and web of platform, and every workflow of the other repos.
               Rules 2, 3 and 5 are for every workflow of every repo.
@@ -78,6 +84,7 @@ MATRIX_EXPR = re.compile(r'^\$\{\{\s*matrix\.([A-Za-z_][\w-]*)\s*\}\}$')
 NIGHTLY_IF = re.compile(r"github\.event_name\s*==\s*['\"]schedule['\"]")
 # GitHub-hosted runner labels: ubuntu-latest, ubuntu-24.04-arm, windows-2022, macos-14
 HOSTED = re.compile(r'^(ubuntu|windows|macos)(-|$)')
+LOCAL_CALL = re.compile(r'^\./\.github/workflows/([^/@\s]+\.ya?ml)$')
 
 
 # -- check: the workflow rules ---------------------------------------------------------------
@@ -180,16 +187,33 @@ def moves(repo, name):
     return repo not in MOVED or name in MOVED[repo]
 
 
-def workflow_problems(doc, labels=None, move=True):
+def calls(doc):
+    """The reusable workflow calls of a parsed workflow: [(job, uses text, file name or None)].
+    The file name is set for a call of a workflow file of the same repo."""
+    jobs = doc.get('jobs') if isinstance(doc, dict) else None
+    out = []
+    for name, job in (jobs.items() if isinstance(jobs, dict) else []):
+        if isinstance(job, dict) and 'runs-on' not in job and 'uses' in job:
+            uses = job['uses']
+            m = LOCAL_CALL.match(uses.strip()) if isinstance(uses, str) else None
+            out.append((str(name), uses, m.group(1) if m else None))
+    return out
+
+
+def workflow_problems(doc, labels=None, move=True, inherited=(), known=None):
     """The rule breaks of one parsed workflow: [(job, text)]. [] when it keeps the rules.
-    move False: the workflow does not have to move to tcode (rules 1 and 4 are off)."""
+    move False: the workflow does not have to move to tcode (rules 1 and 4 are off).
+    inherited: the triggers of the workflows that call this one (a reusable workflow runs
+    with the events of its caller). known: the workflow file names that are checked with
+    it; None when the workflow is checked alone, and then no call can be followed."""
     want = tuple(LABELS if labels is None else labels)
     if not isinstance(doc, dict):
         return [('', 'the workflow is not a YAML mapping: it cannot be checked')]
     jobs = doc.get('jobs')
     if not isinstance(jobs, dict):
         return [('', 'the workflow has no jobs mapping: it cannot be checked')]
-    unsafe = UNSAFE_TRIGGER in triggers(doc)
+    unsafe = UNSAFE_TRIGGER in triggers(doc) or UNSAFE_TRIGGER in inherited
+    followed = {name: target for name, _, target in calls(doc)}
     asked = '[' + ', '.join(want) + ']'
     out = []
     for name, job in jobs.items():
@@ -198,6 +222,13 @@ def workflow_problems(doc, labels=None, move=True):
             continue
         sets = job_runners(job)
         if sets is None:
+            # a call of a reusable workflow: the called file is checked with these triggers
+            # (check_texts). In a pull_request_target context a call that cannot be followed
+            # can reach the runner, so it is a problem and not a pass.
+            target = followed.get(str(name))
+            if unsafe and (target is None or known is None or target not in known):
+                out.append((str(name), f'a {UNSAFE_TRIGGER} workflow calls a workflow that cannot be checked '
+                                       f'({job.get("uses")!r}): it can use a self-hosted runner'))
             continue
         seen = set()
         for labels_ in sets:
@@ -247,10 +278,13 @@ def repo_workflows(repo, ref=None, gh=None):
     if r.returncode:
         err = (r.stderr or r.stdout or '').strip()
         # a repo with no workflow directory: the contents API answers 404 for the path. A
-        # repo that does not exist (or that the token cannot read) answers 404 too, so the
-        # repo itself is read to tell the two apart.
+        # repo that does not exist (or that the token cannot read) and a ref that does not
+        # exist answer 404 too. So the thing that was asked for is read itself: the commit
+        # of the ref, or the repo. Only when that is there is the directory missing.
         if '404' in err or 'Not Found' in err:
-            if gh('api', f'repos/{repo}', '--jq', '.full_name').returncode == 0:
+            there = (gh('api', f'repos/{repo}/commits/{ref}', '--jq', '.sha') if ref
+                     else gh('api', f'repos/{repo}', '--jq', '.full_name'))
+            if there.returncode == 0 and (there.stdout or '').strip():
                 return {}
         raise RuntimeError(f'workflows of {repo}: {err[:160]}')
     try:
@@ -280,15 +314,30 @@ def check_texts(texts, labels=None, repo=None):
     """The problems of {file name: YAML text} of repo: [(file, job, text)]. A file that is
     not YAML is a problem."""
     import yaml
-    out = []
+    out, docs = [], {}
     for name in sorted(texts):
         try:
-            doc = yaml.safe_load(texts[name])
+            docs[name] = yaml.safe_load(texts[name])
         except yaml.YAMLError as e:
             out.append((name, '', f'not valid YAML: {str(e).splitlines()[0][:120]}'))
-            continue
-        out += [(name, job, text) for job, text in workflow_problems(doc, labels, moves(repo, name))]
-    return out
+    # a called workflow runs in the context of its callers: their triggers, and the duty to
+    # move. Both go down the calls until nothing changes (a call can call again).
+    events = {name: set(triggers(doc)) for name, doc in docs.items()}
+    move = {name: moves(repo, name) for name in docs}
+    changed = True
+    while changed:
+        changed = False
+        for name, doc in docs.items():
+            for _, _, target in calls(doc):
+                if target in docs and target != name:
+                    if not events[name] <= events[target] or (move[name] and not move[target]):
+                        events[target] |= events[name]
+                        move[target] = move[target] or move[name]
+                        changed = True
+    for name, doc in docs.items():
+        out += [(name, job, text) for job, text in workflow_problems(
+            doc, labels, move[name], inherited=events[name], known=texts)]
+    return sorted(out, key=lambda x: x[0])
 
 
 # -- verify-run: where a run ran and what it cost --------------------------------------------
