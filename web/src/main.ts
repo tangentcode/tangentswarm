@@ -3,6 +3,7 @@ import './server-clock.ts';
 import './usage-strip.ts';
 import './swarm-events.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
+import { saveState, takeState } from './page-state.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 
 const REFRESH_MS = 5000;
@@ -110,6 +111,10 @@ const countsEl = document.querySelector('#counts');
 const updatedEl = document.querySelector('#updated');
 const errorEl = document.querySelector('#error');
 const onlyClaude = document.querySelector('#only-claude');
+// What the page showed before it reloaded itself for a new build (page-state.ts, #528).
+const pageStore = (() => { try { return sessionStorage; } catch { return null; } })();
+const restored = takeState(pageStore) || {};
+if (typeof restored.onlyClaude === 'boolean') onlyClaude.checked = restored.onlyClaude;
 let last = null;
 
 const RANK = { working: 0, idle: 1, program: 2, shell: 3 };
@@ -619,14 +624,29 @@ let wsRetryTimer = null;
 let pollTimers = [];
 let eventsEl = null;   // <swarm-events> while the events panel is open (see below)
 
-// A new served build reloads the page (build-watch.ts, #528). The view, the board picks and
-// the events dock are in the URL and in localStorage, so the new page shows the same things.
+// A new served build reloads the page (build-watch.ts, #528). The Boards view, the swimlane
+// toggle and the events dock are in the URL and in localStorage. The rest of what the page
+// shows is only in memory, so it is saved right before the reload and restored on the new
+// page (page-state.ts): the picked board, the open pane or transcript, the toggles.
+function pageState() {
+  return {
+    boardPick,
+    view,
+    onlyClaude: onlyClaude.checked,
+    cols: Object.fromEntries(colOpen),
+    events: eventsEl ? {
+      screen: eventsEl.getAttribute('screen') === 'agents' ? 'agents' : 'events',
+      skips: eventsEl.hasAttribute('skips'),
+      height: document.documentElement.style.getPropertyValue('--events-h').trim(),
+    } : undefined,
+  };
+}
 const VERSION_URL = new URL('version.json', location.href).pathname;
 const VERSION_POLL_MS = 60000;
 const buildSeen = createBuildWatch({
   own: pageSha(document),
-  reload: () => location.reload(),
-  store: (() => { try { return sessionStorage; } catch { return null; } })(),
+  reload: () => { saveState(pageStore, pageState()); location.reload(); },
+  store: pageStore,
 });
 const checkBuild = () => checkVersionFile(VERSION_URL, buildSeen);
 
@@ -736,12 +756,12 @@ const viewWindowsEl = document.querySelector('#view-windows');
 const windowsMetaEl = document.querySelector('#windows-meta');
 let boardsData = null;
 let boardsLoading = false;
-let boardPick = 'all';
+let boardPick = restored.boardPick || 'all';
 const ALL = 'all';   // the column-state key of the shared columns of "All boards"
 const swimlanesEl = document.querySelector('#swimlanes');
 const swimlanesWrapEl = document.querySelector('#swimlanes-wrap');
 let swimlanes = readSwimlanes((() => { try { return localStorage; } catch { return null; } })());
-const colOpen = new Map();   // `${board}:${column}` -> true/false (user choice)
+const colOpen = new Map(Object.entries(restored.cols || {}));   // `${board}:${column}` -> true/false (user choice)
 
 function isOpen(board, col) {
   const k = `${board}:${col}`;
@@ -946,6 +966,8 @@ function storeEvents(v) {
   try { localStorage.setItem(EVENTS_KEY, v); } catch { /* private mode */ }
 }
 
+let restoredEvents = restored.events || null;
+
 function openEvents() {
   if (eventsEl) return;
   eventsEl = document.createElement('swarm-events');
@@ -953,6 +975,12 @@ function openEvents() {
   eventsEl.link = eventsLink;
   eventsDockEl.append(eventsEl);
   eventsDockEl.hidden = false;
+  if (restoredEvents) {   // the panel as it was before the reload for a new build; one time
+    if (restoredEvents.screen) eventsEl.setAttribute('screen', restoredEvents.screen);
+    if (restoredEvents.skips) eventsEl.setAttribute('skips', '');
+    if (restoredEvents.height) document.documentElement.style.setProperty('--events-h', restoredEvents.height);
+    restoredEvents = null;
+  }
   document.body.classList.add('events-open');
   eventsToggleEl.classList.add('on');
   if (!eventsOnly) storeEvents('open');
@@ -1000,4 +1028,5 @@ if (eventsOnly) {
   document.title = 'Swarm events';
 }
 if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'open'; } catch { return false; } })()) openEvents();
+if (restored.view && !eventsOnly) openView(restored.view);
 connectWs();

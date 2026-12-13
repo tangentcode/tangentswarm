@@ -40,8 +40,13 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
     and pushes its sha as the `version` topic.
   - The page also reads `version.json` itself when the socket opens, when it drops, and
     every 60 s while it polls.
-  - A sha that is not the sha of the page starts one reload. The view, the board picks and
-    the events dock stay, because they are in the URL and in `localStorage`.
+  - A sha that is not the sha of the page starts one reload.
+  - The page shows the same things after the reload. The Boards view, the swimlane toggle and
+    the events dock are in the URL and in `localStorage`. The rest is only in memory, so the
+    page saves it to `sessionStorage` right before the reload and restores it one time
+    (`src/page-state.ts`): the picked board, the open pane, parked screen or transcript,
+    "Claude windows only", the opened and closed board columns, and the screen, the "Show
+    skipped" toggle and the height of the events panel. Scroll positions are not kept.
   - Before the reload, the page writes the sha to `sessionStorage`. If the reload gives the
     old page again (a cached `index.html`), the page does not reload a second time for that sha.
   - The web root is `$STATUS_WEB_ROOT`, else `$SWARM_WEB_ROOT`, else `web_root` in `[web]`,
@@ -193,7 +198,7 @@ must pass `Host`.
 ### Tests
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
-`web/server/ws.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
+`web/server/ws.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
 `web/src/swarm-events.test.mts` and `web/src/usage-bars.test.mts` (the bar math and the strip).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
