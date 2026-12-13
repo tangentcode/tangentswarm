@@ -904,7 +904,8 @@ def shell_for(host, window, wt, existing=None):
 def resume_main(argv=None, host=None, log=print):
     ap = argparse.ArgumentParser(prog='swarm-resume', description=
         'Resume a parked (or surviving) worker of any board repo (platform, tangentswarm, '
-        'methodology, minbot, ...) with claude --continue in its own '
+        'methodology, minbot, ...) with claude --continue (a fresh claude when the worktree '
+        'has no saved session) in its own '
         'swarm-workers.slice scope, typed into the window\'s persistent bash shell in the '
         'agents tmux session (an idle shell is reused; a busy or wrong-directory one is refused).')
     ap.add_argument('target', nargs='?', help='window name, PR number (324 or #324), <repo>#<N> or '
@@ -965,7 +966,9 @@ def resume_main(argv=None, host=None, log=print):
                         "(--force to launch anyway)")
                     return 3
                 log(f"--force: launching with {room // MB} MB headroom")
-            argv_, unit = scoped_command(window, resume=True)
+            # tangentswarm #498: a worktree with no saved Claude session gets a fresh Claude.
+            # "claude --continue" exits there at once ("No conversation found to continue").
+            argv_, unit = scoped_command(window, resume=has_session(wt))
             line = launch_line(argv_)
             if a.dry_run:
                 where = f"its idle shell {existing['pane']}" if existing else 'a new shell window'
@@ -973,7 +976,8 @@ def resume_main(argv=None, host=None, log=print):
                 return 0
             pane, reused = shell_for(host, window, wt, existing)
             host.type_line(pane, line)
-            log(f"launched {window} in {'reused' if reused else 'new'} shell pane {pane} as {unit}")
+            log(f"launched {window} in {'reused' if reused else 'new'} shell pane {pane} as {unit}"
+                + ('' if '--continue' in argv_ else ' (no saved session: a fresh Claude)'))
             ok, why = wait_ready(host, pane, unit)
             if not ok:
                 log(f"failed: {window}: {why}; registry entry kept")
@@ -992,6 +996,13 @@ def resume_main(argv=None, host=None, log=print):
     except Refused as e:
         log(f'refused: {e}')
         return 1
+
+
+def has_session(wt):
+    """True when Claude has a saved session (a transcript under ~/.claude/projects) for
+    worktree wt, so "claude --continue" has a conversation to continue (tangentswarm #498)."""
+    from . import slots
+    return slots.latest_session(wt) is not None
 
 
 def wait_ready(host, pane, unit):

@@ -344,8 +344,85 @@ def test_revive_dry_run_and_empty_feedback(wt):
     assert slots.revive(7, '  ', out=out.append, sp=FakeSP(wt), host=host) == 1
     assert out == ['refused: the feedback is empty']
     assert slots.revive(7, 'go', dry=True, out=out.append, sp=FakeSP(wt), host=host, claudes=[]) == 0
-    assert out[-2].startswith('would resume #7 in mn-7-b7 (no session id found: claude --continue)')
+    assert out[-2].startswith('would resume #7 in mn-7-b7 (no saved session: a fresh Claude)')
+    assert '--continue' not in out[-2] and '--resume' not in out[-2]  # tangentswarm #498
     assert not host.typed and not host.told and not slots.STATE.exists()
+
+
+FRESH = 'XDG_RUNTIME_DIR=/run/user/1 systemd-run --user --scope --unit=u1 -- claude'
+
+
+def test_revive_with_no_saved_session_starts_a_fresh_claude(wt):
+    """tangentswarm #498 (platform #120): no session id and no transcript for the worktree:
+    a fresh Claude gets the rework text. "claude --continue" exited there on every pass."""
+    assert slots.latest_session(wt) is None
+    sp, host, out = FakeSP(wt), FakeHost(), []
+    assert slots.revive(7, 'Rebuild it on main.', out=out.append, sp=sp, host=host, claudes=[]) == 0
+    assert host.typed == [('%50', FRESH)]
+    assert host.told == [('%50', 'Rebuild it on main.')]
+    assert slots.load()['rework']['7']['session'] == ''
+    assert out[-1] == '#7: Claude started fresh in mn-7-b7 (%50) in a rework slot; feedback sent'
+
+
+EXITED = "Claude exited back to the shell in pane %50 before it was ready"
+NEVER_LEFT = "the launch line never left the shell in pane %50"  # it exited between two polls
+
+
+class GoneSessionSP(FakeSP):
+    """The first launch (--resume) exits back to the shell; a later one reaches the prompt."""
+    def __init__(self, wt, shell_problem=None, why=EXITED, **kw):
+        super().__init__(wt, **kw)
+        self.waits, self.problem, self.why = 0, shell_problem, why
+
+    def wait_ready(self, host, pane, unit):
+        self.waits += 1
+        if self.waits == 1:
+            return False, self.why
+        return True, ''
+
+    def idle_shell_problem(self, host, p, wt):
+        return self.problem
+
+
+class ScreenHost(FakeHost):
+    def __init__(self, text):
+        super().__init__()
+        self.text = text
+
+    def screen(self, pane):
+        return self.text, False
+
+
+@pytest.mark.parametrize('why', [EXITED, NEVER_LEFT])
+def test_revive_of_a_recorded_session_that_is_not_saved_starts_fresh_once(wt, why):
+    """tangentswarm #498, the same class: the recorded session id has no transcript any more
+    ("No conversation found with session ID"). One fresh start in the same shell. Codex on PR
+    #499: also when Claude exited between two polls of wait_ready (NEVER_LEFT)."""
+    slots.save({'parked': {'7': dict(session='sid-7', worktree=wt)}, 'rework': {}})
+    screen = f'$ systemd-run --unit=u1 -- claude --resume sid-7\nNo conversation found with session ID: sid-7\n$ '
+    sp, host, out = GoneSessionSP(wt, why=why), ScreenHost(screen), []
+    assert slots.revive(7, 'go', out=out.append, sp=sp, host=host, claudes=[]) == 0
+    assert host.typed == [('%50', FRESH + ' --resume sid-7'), ('%50', FRESH)]
+    assert host.told == [('%50', 'go')] and slots.load()['rework']['7']['session'] == ''
+
+
+@pytest.mark.parametrize('screen, problem', [
+    ('Segmentation fault\n$ ', None),                       # another failure: the session may be saved
+    # the answer to an earlier launch in the pane (unit u0), then another failure of this one (u1)
+    ('$ systemd-run --unit=u0 -- claude --resume old\nNo conversation found with session ID: old\n'
+     '$ systemd-run --unit=u1 -- claude --resume sid-7\nKilled\n$ ', None),
+    ('No conversation found with session ID: sid-7', 'busy'),  # the shell is not idle now
+])
+def test_a_failed_resume_records_no_rework_and_starts_nothing_else(wt, screen, problem):
+    """Class 3: a failed resume is not recorded as a running rework, and the parked record
+    (with its session) stays for the next try. Class 1: no second line in a shell that is not idle."""
+    slots.save({'parked': {'7': dict(session='sid-7', worktree=wt)}, 'rework': {}})
+    sp, host, out = GoneSessionSP(wt, shell_problem=problem), ScreenHost(screen), []
+    assert slots.revive(7, 'go', out=out.append, sp=sp, host=host, claudes=[]) == 1
+    assert host.typed == [('%50', FRESH + ' --resume sid-7')] and not host.told
+    st = slots.load()
+    assert st['rework'] == {} and st['parked']['7']['session'] == 'sid-7'
+    assert out[-1].startswith('failed: #7: Claude exited back to the shell')
 
 
 def test_revive_is_held_without_memory(wt):
@@ -654,7 +731,8 @@ def test_waiting_counts_queued_and_unstarted():
 def test_a_refused_queued_revive_stays_until_delivered_then_is_flagged(monkeypatch):
     """Codex on PR #109: a refusal (a busy resume lock, a shell that is not idle) never drops
     the saved feedback; every pass retries it. After QUEUE_REFUSALS refusals in a row it
-    no longer counts as waiting, so swarm-tick and the sanity check flag the card."""
+    no longer counts as waiting, so swarm-tick and the sanity check flag the card. Then
+    (tangentswarm #498) it is retried every QUEUE_RETRY seconds, not on every pass."""
     slots.queue_revive(7, 'Coordinator: #7 merge main', branch='b7', relay='/r/relay-7.md')
     rcs = [1] * slots.QUEUE_REFUSALS + [0]
 
@@ -664,10 +742,80 @@ def test_a_refused_queued_revive_stays_until_delivered_then_is_flagged(monkeypat
         return rc
     for i in range(slots.QUEUE_REFUSALS):
         assert 7 in slots.waiting()
-        assert slots.run_queued(out=lambda l: None, revive_fn=fake) == []
+        assert slots.run_queued(out=lambda l: None, revive_fn=fake, now=1000 + i) == []
         assert slots.load()['queued']['7']['text'] == 'Coordinator: #7 merge main'
     assert 7 not in slots.waiting() and slots.load()['queued']['7']['refused'] == slots.QUEUE_REFUSALS
-    assert slots.run_queued(out=lambda l: None, revive_fn=fake) == [7] and slots.load()['queued'] == {}
+    last = 1000 + slots.QUEUE_REFUSALS - 1
+    assert slots.run_queued(out=lambda l: None, revive_fn=fake, now=last + slots.QUEUE_RETRY) == [7]
+    assert slots.load()['queued'] == {}
+
+
+def test_a_revive_that_keeps_failing_is_not_retried_on_every_pass(monkeypatch):
+    """tangentswarm #498 (platform #120: 81 refusals in two hours, one per cascade pass). After
+    QUEUE_REFUSALS refusals in a row the revive runs once per QUEUE_RETRY seconds, with no
+    line on the passes between. The feedback stays queued, and the PRs behind it still run."""
+    monkeypatch.setattr(slots, 'QUEUE_RETRY', 600)
+    slots.queue_revive(120, 'rebuild', now=1)
+    slots.queue_revive(121, 'other', now=2)
+    ran, out = [], []
+
+    def fake(n, text, out=print, **k):
+        ran.append(n)
+        out(f'failed: #{n}: Claude exited back to the shell in pane %669 before it was ready')
+        return 1 if n == 120 else 0
+    for i in range(slots.QUEUE_REFUSALS):
+        slots.run_queued(out=out.append, revive_fn=fake, now=5000 + i)
+    t = 5000 + slots.QUEUE_REFUSALS - 1  # the last refusal
+    assert ran.count(120) == slots.QUEUE_REFUSALS and ran.count(121) == 1
+    del ran[:], out[:]
+    slots.queue_revive(122, 'behind', now=3)
+    for now in (t + 1, t + 300, t + 599):
+        assert slots.run_queued(out=out.append, revive_fn=fake, now=now) == ([122] if now == t + 1 else [])
+    assert ran == [122] and not [l for l in out if '#120' in l]  # no try, no NEEDS_WORKER line
+    assert slots.load()['queued']['120']['text'] == 'rebuild'
+    assert slots.backing_off(slots.load()['queued']['120'], now=t + 1) == 599
+    dry = []
+    slots.run_queued(out=dry.append, dry=True, revive_fn=fake, now=t + 1)
+    assert dry == [f'revive queue: #120 was refused {slots.QUEUE_REFUSALS} times; the next try is in 599s']
+    # QUEUE_RETRY later: one more try, and then the wait starts again from that refusal
+    slots.run_queued(out=out.append, revive_fn=fake, now=t + 600)
+    assert ran == [122, 120] and out[-1].startswith('NEEDS_WORKER #120')
+    slots.run_queued(out=out.append, revive_fn=fake, now=t + 601)
+    assert ran == [122, 120]
+
+
+def test_a_new_feedback_or_a_closed_pr_ends_the_wait_of_a_refused_revive(monkeypatch):
+    """tangentswarm #498: a new feedback for the PR is tried on the next pass (a new record),
+    and a PR that is not open any more is dropped while it waits. Class 1: a feedback that
+    came in while the revive ran is not counted as refused."""
+    monkeypatch.setattr(slots, 'QUEUE_RETRY', 600)  # the times below are inside this wait
+    slots.queue_revive(7, 'old', now=1)
+    refuse = lambda n, text, out=print, **k: out('refused: x') or 1
+    for i in range(slots.QUEUE_REFUSALS):
+        slots.run_queued(out=lambda l: None, revive_fn=refuse, now=100 + i)
+    soon = 100 + slots.QUEUE_REFUSALS  # one second after the last refusal
+    assert slots.backing_off(slots.load()['queued']['7'], now=soon) > 0
+    slots.queue_revive(7, 'new', now=soon)
+    assert 'refused' not in slots.load()['queued']['7'] and 7 in slots.waiting()
+    got = []
+    assert slots.run_queued(out=lambda l: None, now=soon,
+                            revive_fn=lambda n, text, out=print, **k: got.append(text) or 0) == [7]
+    assert got == ['new']
+
+    slots.queue_revive(8, 'a', now=1)
+
+    def replaced(n, text, out=print, **k):
+        slots.queue_revive(8, 'b')  # a newer feedback while the revive of 'a' ran
+        out('refused: x')
+        return 1
+    slots.run_queued(out=lambda l: None, revive_fn=replaced, now=300)
+    assert slots.load()['queued']['8'].get('refused') is None and slots.load()['queued']['8']['text'] == 'b'
+
+    with slots.update() as st:
+        st['queued']['8'].update(refused=slots.QUEUE_REFUSALS, refused_at=400)
+    out = []
+    slots.run_queued(out=out.append, prs={8: {'state': 'MERGED'}}, revive_fn=refuse, now=401)
+    assert out == ['revive queue: #8 is not an open board PR: dropped'] and slots.load()['queued'] == {}
 
 
 def test_a_queued_revive_with_no_worktree_becomes_a_worker_start_with_its_relay(monkeypatch):
