@@ -36,8 +36,10 @@ Verify, all on the exact reported head (problems() lists every check that fails)
     Ready merge path, readymerge, runs the same check)
   - the PR is not stacked on unmerged work: not many times more commits against main than its
     own (tangentswarm #164, stacked.problem)
-A read that may be cut off fails closed: more than 100 review threads or CI checks is a
-reason (so are more than 100 changed files with no matrix test among them), and a Codex
+The review threads are read in full: read() follows the earlier pages (all_threads,
+tangentswarm #516), so a PR with more than 100 threads is checked as any other.
+A read that may be cut off fails closed: a thread page that cannot be read or more than 100
+CI checks is a reason (so are more than 100 changed files with no matrix test among them), and a Codex
 summary or worker reply that is not in the read is not clean.
 A PR that is already MERGED at the head into main gets the cleanup with no merge; one
 merged into another base is a reason.
@@ -72,6 +74,7 @@ the PR and head, so the done report and the comment cannot both merge. A MethBot
 the merge (a cleanup exception) that fails stays in a pending file of the PR and
 head; the next done report or MERGE-READY comment of that head sends it, with no new merge.
 """
+import json
 import os
 import re
 import time
@@ -93,14 +96,20 @@ CLEAN_TRIGGER = 'codex-clean'  # tangentswarm #486: Codex clean on a draft's hea
 RESOLVE_TRIGGERS = ('done', 'comment')  # the worker's own done reports (tangentswarm #454)
 RESOLVE_Q = 'mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}'
 
+# tangentswarm #516: one review thread, as the first read and each older page read it
+THREAD_NODES = 'nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid} body}}}'
+THREAD_PAGE = 100       # threads in one page (GitHub's limit for one connection read)
+THREAD_PAGES_MAX = 50   # older pages that one read follows; more is a reason (it fails closed)
+THREADS_CUT = 'the review threads cannot all be read'
+
 FIELDS = """number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable
  %s
  labels(first:50){nodes{name}}
  closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
  comments(last:60){nodes{author{login} body createdAt}}
  reviews(last:30){nodes{author{login} submittedAt commit{oid} comments(first:20){totalCount nodes{body}}}}
- reviewThreads(last:100){pageInfo{hasPreviousPage}
-  nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid} body}}}}
+ reviewThreads(last:100){pageInfo{hasPreviousPage startCursor}
+  """ + THREAD_NODES + """}
  branchCommits: commits(last:100){nodes{commit{oid}}}
  commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
   ...on CheckRun{name status conclusion isRequired(pullRequestNumber:%d)}
@@ -123,7 +132,70 @@ def read(gql, repo, n):
     owner, name = repo.split('/')
     q = f'query{{repository(owner:"{owner}",name:"{name}"){{p: pullRequest(number:{int(n)}){{{FIELDS % (statematrix.FILES_FIELD, int(n), int(n))}}}}}}}'
     d = gql(q)
-    return ((d or {}).get('repository') or {}).get('p') or {}
+    return all_threads(gql, repo, n, ((d or {}).get('repository') or {}).get('p') or {})
+
+
+def threads_query(repo, n, before):
+    """The read of one older page of PR n's review threads: the THREAD_PAGE threads before
+    cursor before. The cursor is in the query text as a JSON string (a gh -F variable would
+    change the type of a cursor that looks like a number). It reads the state and the head
+    too, so a page of another head is never joined."""
+    owner, name = repo.split('/')
+    return (f'query{{repository(owner:"{owner}",name:"{name}"){{p: pullRequest(number:{int(n)}){{'
+            f'state headRefOid reviewThreads(last:{THREAD_PAGE},before:{json.dumps(str(before))}){{'
+            f'pageInfo{{hasPreviousPage startCursor}} {THREAD_NODES}}}}}}}}}')
+
+
+def all_threads(gql, repo, n, pr):
+    """tangentswarm #516 (platform #116: 105 threads held Ready for hours): PR read pr with
+    every review thread. A read of the last THREAD_PAGE threads that says there is an earlier
+    page (pageInfo.hasPreviousPage) is followed back, one page per read (threads_query), until
+    GitHub says there is none. The result then has every thread, oldest first, and
+    hasPreviousPage False.
+    It fails closed: when a page read raises, has no pageInfo or no cursor, repeats a cursor,
+    shows another head than the first read, or THREAD_PAGES_MAX pages are not enough, pr comes
+    back as it was read (hasPreviousPage still set) with the reason in reviewThreads['cut'],
+    and threads_problem names it. Never raises."""
+    rt = pr.get('reviewThreads') if isinstance(pr, dict) else None
+    info = (rt or {}).get('pageInfo') if isinstance(rt, dict) else None
+    if not isinstance(info, dict) or not info.get('hasPreviousPage'):
+        return pr
+    head, nodes, cursor, seen, why = pr.get('headRefOid') or '', list(rt.get('nodes') or []), info.get('startCursor'), set(), ''
+    try:
+        for _ in range(THREAD_PAGES_MAX):
+            if not cursor or cursor in seen:
+                why = 'GitHub gave no new cursor for the older threads'
+                break
+            seen.add(cursor)
+            p = ((gql(threads_query(repo, n, cursor)) or {}).get('repository') or {}).get('p') or {}
+            page = p.get('reviewThreads')
+            pinfo = page.get('pageInfo') if isinstance(page, dict) else None
+            if (p.get('headRefOid') or '') != head:
+                why = f"the head moved during the read ({head[:8] or '?'} -> {(p.get('headRefOid') or '?')[:8]})"
+                break
+            if not isinstance(pinfo, dict) or not isinstance(pinfo.get('hasPreviousPage'), bool):
+                why = 'a page of older threads came with no page info'
+                break
+            nodes = list(page.get('nodes') or []) + nodes
+            if not pinfo['hasPreviousPage']:
+                return dict(pr, reviewThreads=dict(rt, nodes=[t for t in nodes if t], pageInfo={
+                    'hasPreviousPage': False, 'startCursor': pinfo.get('startCursor')}))
+            cursor = pinfo.get('startCursor')
+        else:
+            why = f"more than {(THREAD_PAGES_MAX + 1) * THREAD_PAGE} review threads"
+    except Exception as e:
+        why = f"a page read failed: {type(e).__name__}: {str(e)[:120]}"
+    return dict(pr, reviewThreads=dict(rt, cut=why))
+
+
+def threads_problem(pr):
+    """Why the review threads of PR read pr are not all read, or None (tangentswarm #516). A
+    read that all_threads completed has no earlier page. One that it could not complete names
+    why; one that nothing followed (a reader without all_threads) says so."""
+    rt = pr.get('reviewThreads') or {}
+    if not (rt.get('pageInfo') or {}).get('hasPreviousPage'):
+        return None
+    return f"{THREADS_CUT}: {rt.get('cut') or 'the read has an earlier page that was not read'}"
 
 
 def _login(node):
@@ -306,8 +378,9 @@ def problems(pr, head, base='main', repo=None):
     why = stacked.problem(pr, base=base)  # tangentswarm #164
     if why:
         out.append(f"the PR is {why}")
-    if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
-        out.append('more than 100 review threads: they cannot all be read')  # Codex on PR #90: no part read
+    why = threads_problem(pr)  # Codex on PR #90: no part read; tangentswarm #516: read() follows the pages
+    if why:
+        out.append(why)
     threads = unresolved_threads(pr)
     if threads:
         out.append(f"{len(threads)} unresolved review thread(s)")

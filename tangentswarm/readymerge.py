@@ -35,7 +35,9 @@ The plain sweep (tangentswarm #414, swarm-advance --ready-sweep, readysweep): th
 merges each Ready PR with this class and no AI (plain=True). Then a head that changed after
 the Staging step is no send-back: the PR stays in Ready with the reason. Step 5 also needs, on
 the same read: the closing link (the PR closes at least one issue), no unresolved review
-thread, and CI passed on the head (plain_problem). An outdated Codex thread does not block when
+thread, and CI passed on the head (plain_problem). Every review thread is read (tangentswarm
+#516: read follows the earlier pages of a PR with more than 100, p6merge.all_threads); only a
+page that cannot be read is a refusal (self.unfinished). An outdated Codex thread does not block when
 Codex's latest receipt on the head reports no major issues and Codex has no finding on the head
 (tangentswarm #445, passed_outdated), or when the head has no receipt and its clean result is
 carried from a head with the same patch (tangentswarm #504, codexcarry.carried); right before the merge the sweep resolves such a thread
@@ -79,8 +81,8 @@ FIELDS = ("number state isDraft baseRefName headRefOid headRefName headRepositor
 # tangentswarm #414: the plain sweep reads the closing links, the review threads and the
 # required checks of the head too (the same shapes p6merge reads)
 PLAIN_FIELDS = FIELDS + """ closingIssuesReferences(first:10){nodes{number state repository{nameWithOwner}}}
- reviewThreads(last:100){pageInfo{hasPreviousPage}
-  nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid}}}}}
+ reviewThreads(last:100){pageInfo{hasPreviousPage startCursor}
+  nodes{id isResolved isOutdated comments(first:30){nodes{author{login} originalCommit{oid} body}}}}
  comments(last:60){nodes{author{login} body url createdAt}}
  reviews(last:30){nodes{author{login} commit{oid} comments(first:20){totalCount nodes{body}}}}
  commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
@@ -255,6 +257,9 @@ class ReadyMerge:
         # tangentswarm #467: a refusal its worker can fix (no closing link, no state-matrix
         # test): the plain sweep sends the PR back, so it does not hold the place in Ready
         self.fixable = False
+        # tangentswarm #516: a refusal because the check could not finish (the review threads
+        # could not all be read): a limit of the tool, not a judgment of the PR
+        self.unfinished = False
         self.notes = []
 
     # -- tools ------------------------------------------------------------------------------
@@ -292,11 +297,18 @@ class ReadyMerge:
                           notes=self.notes + ([why] if why else []), detail={'head': self.head})
         return {'state': state, 'repo': self.repo, 'pr': self.n, 'why': why, 'notes': self.notes}
 
-    def read(self):
+    def read(self, threads=True):
+        """One fresh read of the PR. The plain read has the review threads: every one of them
+        (tangentswarm #516: p6merge.all_threads follows the earlier pages of a PR with more
+        than 100). threads=False skips those page reads (a read that only needs the state)."""
         owner, name = self.repo.split('/')
         fields = PLAIN_FIELDS % (self.n, self.n) if self.plain else FIELDS
         d = self.gql(f'query{{repository(owner:"{owner}",name:"{name}"){{p: pullRequest(number:{self.n}){{{fields}}}}}}}')
-        return ((d or {}).get('repository') or {}).get('p') or {}
+        pr = ((d or {}).get('repository') or {}).get('p') or {}
+        if self.plain and threads:
+            from . import p6merge
+            pr = p6merge.all_threads(self.gql, self.repo, self.n, pr)
+        return pr
 
     # -- the steps --------------------------------------------------------------------------
     def run(self):
@@ -364,7 +376,7 @@ class ReadyMerge:
         (tangentswarm #243, #245)."""
         from . import blocked
         for i in range(MERGEABLE_TRIES):
-            self.wait = self.fixable = False
+            self.wait = self.fixable = self.unfinished = False
             if blocked.is_blocked(x.get('name') for x in (pr.get('labels') or {}).get('nodes') or []):
                 self.wait = True  # a bot holds it on purpose; the hold's lift wakes it
                 return (f"it has the {blocked.LABEL} label (a bot holds the merge; see its "
@@ -438,8 +450,10 @@ class ReadyMerge:
         if closing_problem(dict(pr, closingIssuesReferences=pr.get('closingIssuesReferences'))):  # PLAIN_FIELDS has it
             self.fixable = True  # tangentswarm #467: the worker fixes it; it must not hold the place
             return NO_CLOSING
-        if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
-            return 'more than 100 review threads: they cannot all be read'
+        why = p6merge.threads_problem(pr)  # tangentswarm #516: read() followed the pages; a failed page read
+        if why:
+            self.unfinished = True  # no judgment of the PR: the check could not finish
+            return why
         threads = p6merge.unresolved_threads(pr)
         head = pr.get('headRefOid') or ''
         ids, rec = passed_outdated(pr, head)
@@ -463,9 +477,10 @@ class ReadyMerge:
             self.passed = ([], None, '')
             return (f"the PR changed before the outdated Codex threads were resolved "
                     f"({(pr.get('state') or '?').lower()} at {head[:8] or '?'})")
-        if ((pr.get('reviewThreads') or {}).get('pageInfo') or {}).get('hasPreviousPage'):
-            self.passed = ([], None, '')
-            return 'more than 100 review threads: they cannot all be read'
+        why = p6merge.threads_problem(pr)
+        if why:
+            self.passed, self.unfinished = ([], None, ''), True
+            return why
         threads = p6merge.unresolved_threads(pr)
         ids, rec = passed_outdated(pr, head)
         self.passed = ([t for t in threads if t in ids], rec, head)
@@ -537,7 +552,7 @@ class ReadyMerge:
     def confirm_merged(self, head):
         state = '?'
         for i in range(MERGEABLE_TRIES):
-            pr = self.read()
+            pr = self.read(threads=False)
             if pr.get('state') == 'MERGED' and pr.get('headRefOid') == head:
                 return None
             state = f"{(pr.get('state') or '?').lower()} at {(pr.get('headRefOid') or '?')[:8]}"

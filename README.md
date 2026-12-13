@@ -1383,6 +1383,29 @@ config.toml:
 exception_bot = { name = "minbot", url_file = "~/.config/minbot/exception-wake.url", key_file = "~/.config/minbot/final-review-webhook.secret" }
 ```
 
+**Every review thread is read, and a wake that fails is named (tangentswarm #516).** Platform
+#116 had 105 review threads. The sweep read only the last 100, refused the PR on every pass
+and woke nobody. Now the Ready merge and the Project 6 merge read every thread: a read that
+has an earlier page follows the pages back, 100 threads per read (`p6merge.all_threads`). It
+fails closed only when a page cannot be read (the read raises, has no page info or no new
+cursor, shows another head, or needs more than 50 older pages). The reason then starts with
+`the review threads cannot all be read:`.
+
+A check that cannot finish (such a page, or a check that raised) is not a judgment of the
+PR. The board's exception bot still gets it as one exception, and the text says "could not
+finish its check". For the Staging place it counts as a wait. The swarmbot fallback is
+posted at once, so its result is known. When neither the bot nor swarmbot can be woken, the
+sweep writes one line to its log (`cascade.log`):
+
+```
+ready sweep: WAKE FAILED: OWNER/REPO#N stays in Ready at <head> and NOBODY WAS WOKEN for its judgment: the board owner bot: <why>; swarmbot: <why>. Put the bot's wake URL in <file>.
+```
+
+It also writes one `ready-wake-failed` events DB row, and marks nothing as sent. The next
+sweep sends the bot's wake again. The swarmbot wake goes again after 30 minutes
+(`webhook.WAKE_DEDUPE`). On Project 4 the fix for that line is to put the URL of minbot's
+wake hook in `~/.config/minbot/exception-wake.url`.
+
 **A refused PR does not hold the Staging place (tangentswarm #504).** Platform #458 sat in
 Ready for 10 hours over one outdated Codex thread, and two PRs waited in Auto Review behind
 it. Now each sweep writes the refusal of each Ready PR to
