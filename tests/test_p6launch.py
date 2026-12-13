@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tangentswarm import alerts, board, eventdb, p6launch as L, spool
+from tangentswarm import alerts, board, boards, eventdb, p6launch as L, spool
 
 TS = 'tangentcode/tangentswarm'
 METH = 'tangentcode/methodology'
@@ -37,9 +37,12 @@ class World:
         self.prs = dict(prs or {})           # branch -> (number, body)
         self.gh, self.gits, self.worktrees, self.starts, self.agents = [], [], [], [], []
         self._admit, self._refuse, self._start = admit, refuse, start
+        self.project_items = []              # the project's own items (tangentswarm #544)
 
     # -- fakes ---------------------------------------------------------------------------
-    def gql(self, q, owner, name, n):
+    def gql(self, q, owner=None, name=None, n=None, **v):
+        if q == boards.CONTENT_ITEMS_Q:  # tangentswarm #544: the project's own items
+            return {'node': {'items': {'nodes': self.project_items}}}
         assert f'{owner}/{name}' == self.repo
         if n == 98:
             items = [{'id': 'ISSUE98', 'project': {'id': B6.id}, 'fieldValueByName': status(self.issue_col)}] \
@@ -794,6 +797,22 @@ def test_item_add_already_exists_but_no_item_found_fails_and_keeps_the_held_reco
         w.launcher().run()
     assert w.starts == [] and w.moves() == []
     assert f'{TS}#98' in L.held()  # no success recorded: a retry launches it again
+
+
+def test_item_add_already_exists_and_the_item_is_only_in_the_projects_items(tmp_path):
+    """tangentswarm #544: the add says the card is there, the PR's projectItems has none, and
+    the project's own items have it. The launch goes on with that item."""
+    L.hold(TS, 98, TITLE, why='at cap')
+    w = RaceWorld(tmp_path, race_col=None)
+    w.project_items = [
+        {'id': 'ELSE108', 'isArchived': False, 'fieldValueByName': status(board.READY),  # class 4: another repo's #108
+         'content': {'__typename': 'PullRequest', 'number': 108, 'repository': {'nameWithOwner': 'tangentcode/methodology'}}},
+        {'id': 'BOARD108', 'isArchived': False, 'fieldValueByName': status(board.BACKLOG),
+         'content': {'__typename': 'PullRequest', 'number': 108, 'repository': {'nameWithOwner': TS}}}]
+    notes = w.launcher().run()
+    assert w.moves() == [('BOARD108', B6.option[board.IN_PROGRESS]), ('ISSUE98', B6.option[board.ACTIVE])]
+    assert f'PR #108: already on the board (item BOARD108, {board.BACKLOG})' in notes
+    assert len(w.starts) == 1 and L.held() == {}
 
 
 def test_another_item_add_error_still_fails_the_launch(tmp_path):

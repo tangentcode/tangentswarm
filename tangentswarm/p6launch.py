@@ -400,7 +400,17 @@ class P6Launcher:
         for it in (node.get('projectItems') or {}).get('nodes') or []:
             if ((it.get('project') or {}).get('id')) == self.board.id:
                 return node.get('state'), it['id'], board.column(it.get('fieldValueByName'))
+        from . import boards
+        if boards.cross_owner(self.board, self.repo):
+            # tangentswarm #544: GitHub leaves the card of a repo of another owner (tangentstorm/b4
+            # on a tangentcode board) out of projectItems, so the project's own items are read
+            return (node.get('state'), *self.board_item(n))
         return node.get('state'), None, None
+
+    def board_item(self, n):
+        """(item id, column) of issue or PR n from the project's own items (tangentswarm #544)."""
+        from . import boards
+        return boards.content_item(self.gql, self.board, self.repo, n)
 
     def open_pr(self, branch):
         """(number, body) of the open PR of branch, or (None, ''). A failed read raises
@@ -634,6 +644,8 @@ class P6Launcher:
             if not harmless.is_(e, harmless.ALREADY_ON_BOARD):
                 raise
         _, item, col = self.issue_item(pr)
+        if not item:  # tangentswarm #544: GitHub has the card, but not in the PR's projectItems
+            item, col = self.board_item(pr)
         if not item:  # it is on the board but its item is not found: a real error
             raise RuntimeError(f"PR #{pr}: {harmless.ALREADY_ON_BOARD}, but no item of Project "
                                f"{self.board.number} was found")
