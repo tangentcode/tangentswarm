@@ -153,6 +153,53 @@ def plain_repo(repo, top=None):
     return real
 
 
+REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$')
+CLONE_TIMEOUT = 900
+CLONE_LOCK = '.tangentswarm-clone.lock'
+
+
+def clone_url(repo):
+    """The HTTPS url of owner/name on GitHub. The gh credential helper of the user's git
+    config gives the token, as for the other swarm checkouts."""
+    return f'https://github.com/{repo}.git'
+
+
+def clone_missing(repo, top=None):
+    """tangentswarm #535: make the plain checkout <top>/<name> of owner/name when nothing is at
+    that path. Returns the new path, or None when the path exists (plain_repo then judges
+    it; it is never changed here). Two callers cannot both clone: one lock in top is held
+    across the check, the clone and the rename. The clone is made in a hidden temporary
+    directory beside the target and renamed only when git finished, so a failed or killed
+    clone leaves no half checkout at <top>/<name>, and the next call tries again."""
+    top = top_dir(top)
+    if not isinstance(repo, str) or not REPO_RE.match(repo) or '..' in repo:
+        raise WorktreeError(f"repo {repo!r} must be owner/name")
+    name = repo.split('/')[1]
+    if name.endswith('.git') or name.startswith('.'):
+        raise WorktreeError(f"repo {repo!r} must be owner/name")
+    path = os.path.join(top, name)
+    if os.path.lexists(path):
+        return None
+    if not os.path.isdir(top):
+        raise WorktreeError(f"{top} is not an existing directory, so {repo} cannot be cloned there")
+    with open(os.path.join(top, CLONE_LOCK), 'a') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            if os.path.lexists(path):  # read again under the lock: another caller cloned it
+                return None
+            tmp = os.path.join(top, f'.{name}.tangentswarm-clone')
+            shutil.rmtree(tmp, ignore_errors=True)  # of a killed clone: the lock is ours
+            try:
+                git(['clone', '--quiet', clone_url(repo), tmp], top, timeout=CLONE_TIMEOUT)
+                os.rename(tmp, path)
+            except (WorktreeError, OSError) as e:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise WorktreeError(f"{path} is missing, and the clone of {repo} failed: {e}")
+            return path
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
 @contextmanager
 def repo_lock(repo_path):
     common = os.path.realpath(os.path.join(repo_path, _out(['rev-parse', '--git-common-dir'],

@@ -354,8 +354,17 @@ class P6Launcher:
         if self._git:
             return self._git(list(args), check=check)
         from . import worktrees
-        r = worktrees.git(list(args), worktrees.plain_repo(self.name), check=check)
+        r = worktrees.git(list(args), self.plain(), check=check)
         return (r.stdout or '').strip()
+
+    def plain(self):
+        """The plain checkout ~/ver/<repo name>. tangentswarm #535: it is cloned first when it
+        is missing (a board repo that was never cloned on this machine)."""
+        from . import worktrees
+        made = worktrees.clone_missing(self.repo)
+        if made:
+            self.note(f"cloned {self.repo} to {made} (the plain checkout was missing)")
+        return worktrees.plain_repo(self.name)
 
     def note(self, line):
         self.notes.append(line)
@@ -657,6 +666,7 @@ class P6Launcher:
         if self._worktree:
             return Path(self._worktree(self.name, branch))
         from . import worktrees
+        self.plain()  # tangentswarm #535: a missing plain checkout is cloned first
         out = worktrees.ensure_worktree(self.name, branch)
         return Path(out['path'] if isinstance(out, dict) else out)
 
