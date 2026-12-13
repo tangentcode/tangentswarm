@@ -16,6 +16,8 @@
 // It sends the events "panel-close" and "popout"; the page decides what they do. With the
 // no-popout attribute (the pop-up window itself) there is no Pop out button.
 
+import { apiFetch } from './site-login.ts';
+
 export interface EventRow {
   key: string;
   t: number;          // epoch s
@@ -347,7 +349,7 @@ export class SwarmEvents extends HTMLElement {
     const seq = this.pollSeq;
     const s = this.screen;
     try {
-      const r = await fetch(`/status/api/${s}`, { cache: 'no-store' });
+      const r = await apiFetch(`/status/api/${s}`, { cache: 'no-store' });
       const data = await r.json();
       if (seq === this.pollSeq) this.update(s, data);
     } catch (e) {

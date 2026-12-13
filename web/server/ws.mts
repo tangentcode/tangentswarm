@@ -268,8 +268,9 @@ export function createPushHub({
         || Buffer.from(key, 'base64').length !== 16) {
       return reject(sock, 400, 'Bad Request');
     }
-    // A browser always sends Origin. Refuse a page of another site: the browser would send
-    // the basic-auth login of this site with it.
+    // A browser always sends Origin. Refuse a page of another site: the browser could send
+    // the login of this site with it (the session cookie is SameSite=Lax, and a WebSocket
+    // from another site of the same registrable domain still carries it).
     const origin = req.headers.origin;
     if (origin) {
       let host = '';

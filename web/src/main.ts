@@ -4,6 +4,7 @@ import './usage-strip.ts';
 import './swarm-events.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
 import { saveState, takeState } from './page-state.ts';
+import { apiFetch, LOGOUT_PATH } from './site-login.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 
 const REFRESH_MS = 5000;
@@ -21,6 +22,7 @@ app.innerHTML = `
         <button type="button" class="vtab" data-view="windows">Windows</button>
         <button type="button" class="vtab" data-view="boards">Boards</button>
         <button type="button" class="vtab" id="events-toggle" title="the swarm events and agents (split view)">Events</button>
+        <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
       </nav>
     </div>
     <div class="meta" id="windows-meta">
@@ -259,7 +261,7 @@ function showWindows(data) {
 
 async function refresh() {
   try {
-    const res = await fetch(API, { cache: 'no-store' });
+    const res = await apiFetch(API, { cache: 'no-store' });
     const data = await res.json();
     if (!res.ok && data.ok) data.ok = false;
     showWindows(data);
@@ -385,7 +387,7 @@ function showLimits(data) {
 
 async function refreshLimits() {
   try {
-    const res = await fetch(LIMITS_API, { cache: 'no-store' });
+    const res = await apiFetch(LIMITS_API, { cache: 'no-store' });
     const data = await res.json();
     if (!res.ok && data.ok) data.ok = false;
     showLimits(data);
@@ -415,7 +417,7 @@ function showUptime(data) {
 
 async function refreshUptime() {
   try {
-    const res = await fetch(UPTIME_API, { cache: 'no-store' });
+    const res = await apiFetch(UPTIME_API, { cache: 'no-store' });
     showUptime(await res.json());
   } catch { /* keep the last value */ }
 }
@@ -446,7 +448,7 @@ function showError(msg) {
 }
 
 async function getJson(url) {
-  const res = await fetch(url, { cache: 'no-store' });
+  const res = await apiFetch(url, { cache: 'no-store' });
   const data = await res.json();
   if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
@@ -895,7 +897,7 @@ async function loadBoards() {
   boardsLoading = true;
   boardsStatusEl.textContent = 'loading…';
   try {
-    const res = await fetch(BOARDS_API, { cache: 'no-store' });
+    const res = await apiFetch(BOARDS_API, { cache: 'no-store' });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
     showBoardsData(data);
