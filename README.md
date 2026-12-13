@@ -1392,6 +1392,12 @@ there is no bot: the question goes to Michal after the wait as "no owner bot", a
 coordinator tell is told to nobody. minbot is not an owner bot here, so the plain Ready merge
 stays on.
 
+A wake that keeps failing still reaches Michal (Codex on PR #525). The POST to the owner bot
+is tried again on each pass. When no wake went through for `escalate_after` after the first
+failure (the bot's hook is down or refuses the key, or the question cannot be read), swarmbot
+gets the one alert for Michal with the reason ("nobody was woken: the POST to minbot
+failed"), and the tries stop. This holds for every owner bot, not only minbot.
+
 **Every review thread is read, and a wake that fails is named (tangentswarm #516).** Platform
 #116 had 105 review threads. The sweep read only the last 100, refused the PR on every pass
 and woke nobody. Now the Ready merge and the Project 6 merge read every thread: a read that

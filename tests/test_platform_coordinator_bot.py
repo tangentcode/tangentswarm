@@ -186,3 +186,85 @@ def test_with_no_wake_url_tell_coordinator_tells_nobody_and_keeps_nothing(wake, 
 def test_tell_coordinator_still_tells_methbot_on_project_6(wake):
     ok, note = parking.tell_coordinator(TS, 73, 'k', 'why', head_fn=lambda r, n: HEAD, tell=lambda *a, **k: True)
     assert ok and note == 'MethBot was told'
+
+
+# -- Codex on PR #525: a wake that keeps failing still reaches Michal ----------------------------
+
+def test_a_post_that_keeps_failing_escalates_to_michal_after_the_wait(wake, posts):  # class 3
+    c = Cards()
+    c.run({})
+    c.ask(923)
+    posts['ok'] = False
+    assert 'the POST to minbot failed' in c.run({923: ''})[0]
+    c.t += NI.escalate_after() - 1
+    c.run({923: ''})
+    assert c.alerts == [] and len(posts['sent']) == 2    # before the wait: only the next try
+    c.t += 1
+    lines = c.run({923: ''})
+    assert any('escalated to Michal' in x for x in lines)
+    (text, key), = c.alerts
+    assert 'nobody was woken: the POST to minbot failed' in text and 'Blue or red?' in text
+    assert key.startswith(f"needs-input-escalate:{P}#923:C923")
+    n = len(posts['sent'])
+    c.t += NI.escalate_after()
+    c.run({923: ''})                                     # class 5: one alert, and no more POSTs
+    assert len(c.alerts) == 1 and len(posts['sent']) == n
+
+
+def test_a_wake_that_goes_through_after_a_failure_waits_for_the_answer_again(wake, posts):
+    c = Cards()
+    c.run({})
+    c.ask(923)
+    posts['ok'] = False
+    c.run({923: ''})
+    c.t += NI.escalate_after() - 1
+    posts['ok'] = True
+    assert 'woke minbot with priority' in c.run({923: ''})[0]
+    c.t += NI.escalate_after() - 1
+    c.run({923: ''})
+    assert c.alerts == []                                # the clock is the wake, not the old failure
+    c.t += 1
+    c.run({923: ''})
+    assert len(c.alerts) == 1 and 'minbot has not answered' in c.alerts[0][0]
+
+
+def test_a_failed_post_whose_question_got_an_answer_is_not_escalated(wake, posts):
+    c = Cards()
+    c.run({})
+    c.ask(923)
+    posts['ok'] = False
+    c.run({923: ''})
+    c.q[923]['answered'] = True
+    c.t += NI.escalate_after()
+    assert any('has an answer: no escalation' in x for x in c.run({923: ''}))
+    assert c.alerts == []
+
+
+def test_a_question_read_that_keeps_raising_escalates_to_michal_after_the_wait(wake, posts):
+    """The neighbor case: the wake fails before the POST. Michal gets the card with no text."""
+    c = Cards()
+    c.run({})
+
+    def read(n):
+        raise RuntimeError('gh is down')
+    run = lambda: NI.route(alerts.state(), {923: ''}, P, read, escalate=c.alert, now=lambda: c.t,  # noqa: E731
+                           post=alerts.bot_post, owner_of=NI.owner)
+    assert 'needs-input routing failed' in run()[0]
+    c.t += NI.escalate_after()
+    assert any('escalated to Michal' in x for x in run())
+    (text, _), = c.alerts
+    assert 'nobody was woken: the routing failed (RuntimeError)' in text and posts['sent'] == []
+
+
+def test_a_failed_alert_for_michal_is_tried_again_on_the_next_pass(wake, posts):  # class 3
+    c = Cards()
+    c.run({})
+    c.ask(923)
+    posts['ok'] = False
+    c.run({923: ''})
+    c.t += NI.escalate_after()
+    good, c.alert = c.alert, lambda *a, **k: (_ for _ in ()).throw(RuntimeError('no swarmbot'))
+    assert any('needs-input escalation failed' in x for x in c.run({923: ''}))
+    c.alert = good
+    c.run({923: ''})
+    assert len(c.alerts) == 1
