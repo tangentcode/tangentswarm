@@ -98,7 +98,8 @@ hold_merge = ["tangentcode/minbot"]
 # owner_bot = { name = "ImplishBot", url_file = "~/.config/tangentswarm/implish-ready-wake.url", key_file = "~/.config/tangentswarm/implish-ready-wake.secret" }
 # exception_bot (tangentswarm #439): the bot that gets only the plain Ready sweep's judgment
 # exceptions. Unlike owner_bot, it does not turn the swarm's script merge off. Default: the
-# owner bot. On Project 4 ([project]) this is minbot.
+# owner bot. On Project 4 ([project]) this is minbot, also with no key (tangentswarm #504:
+# ~/.config/minbot/exception-wake.url and ~/.config/minbot/final-review-webhook.secret).
 # exception_bot = { name = "minbot", url_file = "~/.config/minbot/exception-wake.url", key_file = "~/.config/minbot/final-review-webhook.secret" }
 
 [boards.options]

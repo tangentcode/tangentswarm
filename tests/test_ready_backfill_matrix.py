@@ -392,14 +392,26 @@ def test_a_new_reason_or_head_is_a_new_exception(posts, monkeypatch):
     assert [(p['head'], 'conflicts with main' in p['reason']) for p, _ in posts] == [(S, False), (S, True), (NEW, True)]
 
 
-def test_no_exception_bot_on_project_4_still_goes_to_swarmbot(posts):
+def test_no_exception_bot_on_project_4_still_goes_to_swarmbot():
+    """tangentswarm #504: Project 4 with no key has the built-in minbot (alerts.exception_bot).
+    With no URL file its POST fails (the real bot_post, no network), so swarmbot still gets it."""
     assert board.DEFAULT.exception_bot is None and board.DEFAULT.owner_bot is None
+    assert not alerts.minbot_wake_files()[0].exists()
     R.note_staged(PTW, 7, S, board.READY)
     w = World([pr(threads=('T1',))])
     woke = []
     readysweep.Sweep(board.DEFAULT, sh=w.sh, merge=w.merge, ready=w.ready, out=lambda x: None,
                      fallback=lambda n, why, key: woke.append(n)).run()
-    assert posts == [] and woke == [7]
+    assert woke == [7]
+
+
+def test_no_exception_bot_key_on_project_4_tells_the_built_in_minbot(posts):
+    R.note_staged(PTW, 7, S, board.READY)
+    w = World([pr(threads=('T1',))])
+    woke = []
+    readysweep.Sweep(board.DEFAULT, sh=w.sh, merge=w.merge, ready=w.ready, out=lambda x: None,
+                     fallback=lambda n, why, key: woke.append(n)).run()
+    assert [b['name'] for _, b in posts] == ['minbot'] and posts[0][1]['builtin'] and woke == []
 
 
 def test_project_6_with_no_exception_bot_still_tells_methbot(posts):

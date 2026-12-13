@@ -1372,12 +1372,32 @@ bot. An `exception_bot` key does not turn the sweep off (an `owner_bot` key does
 script still merges. With no bot, or a failed POST, the exception goes to swarmbot through
 the exception wake. The swarm sends no `ready` or `done` event to MethBot.
 
-To wire minbot on Project 4, add this to `[project]` in config.toml, with the URL of
-minbot's wake hook in the URL file:
+Project 4 has minbot as its exception bot with no config (tangentswarm #504): the URL of
+minbot's wake hook is read from `~/.config/minbot/exception-wake.url` and the bearer key from
+`~/.config/minbot/final-review-webhook.secret` (`SWARM_MINBOT_WAKE_URL_FILE` and
+`SWARM_MINBOT_WAKE_KEY_FILE` name other files). With no URL in the file the POST fails, and
+the exception goes to swarmbot. To use other files or another bot, add this to `[project]` in
+config.toml:
 
 ```toml
 exception_bot = { name = "minbot", url_file = "~/.config/minbot/exception-wake.url", key_file = "~/.config/minbot/final-review-webhook.secret" }
 ```
+
+**A refused PR does not hold the Staging place (tangentswarm #504).** Platform #458 sat in
+Ready for 10 hours over one outdated Codex thread, and two PRs waited in Auto Review behind
+it. Now each sweep writes the refusal of each Ready PR to
+`~/.local/state/swarm-flow/ready-refused.json` (`SWARM_READY_REFUSED`), by repo and PR, with
+the head. The Staging place takes the next PR when the refusal of the Ready PR names its
+current head, the sweep wrote it in the last 3 sweep periods (at least 15 minutes), and it is
+a judgment, or a wait (CI still running, GitHub's UNKNOWN, a `blocked` hold, a check that
+raised) that lasted `SWARM_READY_HOLD_WAIT` s (default 1800). The refused PR stays in Ready
+until it merges or goes back. A PR that the sweep merges, sends back or no longer finds in
+Ready loses its record.
+
+An outdated Codex thread also passes when the head has no Codex receipt of its own and its
+clean result was carried from a head with the same patch (the swarm's carry comment,
+`codexcarry.carried`): the receipt of that head counts, and the sweep resolves the thread
+with a note that names both heads.
 
 **The backfill of legacy Ready PRs (tangentswarm #439).** A PR that reached Ready under the
 old flow has no staged head, so the sweep never merges it. One command fixes the column:

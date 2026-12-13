@@ -119,11 +119,22 @@ def owner_bot(repo):
     return None
 
 
+def minbot_wake_files():
+    """tangentswarm #504: (URL file, key file) of minbot's exception wake hook, read at call
+    time. The defaults are the files the README names for Project 4's exception_bot."""
+    conf = Path.home() / '.config' / 'minbot'
+    return (Path(os.environ.get('SWARM_MINBOT_WAKE_URL_FILE') or conf / 'exception-wake.url'),
+            Path(os.environ.get('SWARM_MINBOT_WAKE_KEY_FILE') or conf / 'final-review-webhook.secret'))
+
+
 def exception_bot(repo):
     """tangentswarm #439: the bot that gets the plain Ready sweep's judgment exceptions for
     repo's board, or None (owner_bot's shape). A board's exception_bot key wins (minbot on
     Project 4: it is told, and the script still merges, because owner_bot turns the sweep
-    off); else the board's owner bot (owner_bot)."""
+    off); else the board's owner bot (owner_bot).
+    tangentswarm #504 (platform #458: "no board owner bot: no bot is woken"): the platform
+    board (Project 4) with neither key has minbot at minbot_wake_files ('builtin': True). With
+    no URL in that file the POST fails, and the caller falls back to swarmbot as before."""
     from . import board
     b = board.for_repo(repo) if repo else None
     if b is not None and b.exception_bot:
@@ -132,7 +143,12 @@ def exception_bot(repo):
                 'url_file': Path(os.path.expanduser(str(bot['url_file']))),
                 'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
                 'default': False}
-    return owner_bot(repo)
+    bot = owner_bot(repo)
+    if bot is None and b is not None and b.number == board.DEFAULT.number and not b.manager:
+        url, key = minbot_wake_files()
+        return {'name': 'minbot', 'board': b.number, 'url_file': url, 'key_file': key, 'default': False,
+                'builtin': True}
+    return bot
 
 
 # tangentswarm #450: the GitHub logins of the default owner bots. Both are GitHub Apps, so
