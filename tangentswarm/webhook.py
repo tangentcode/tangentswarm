@@ -53,9 +53,9 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            worker, active-gate sweeps
   closed   SIGUSR1 to swarm-promoted first, card Canceled; a close in Human Review or
            Staging queues the cascade (tangentswarm #136: its slot refills at once)
-  issue_closed  an issue closed while its card is in Triage, Discuss (tangentswarm #122) or Active
-           (tangentswarm #264): card Done (completed) or Canceled (not planned, duplicate); off
-           the board if the board has no such column
+  issue_closed  an issue closed while its card is in an open column (any column but Done and
+           Canceled; tangentswarm #122, #264, #509): card Done (completed) or Canceled (not
+           planned, duplicate); off the board if the board has no such column
   p6merge  a worker's `MERGE-READY <sha>` comment on a Project 6 PR: verify, merge and clean
            up at that sha with no AI (p6merge, tangentswarm #89)
   p6cleanup  a Project 6 merge event, after 'merged': p6merge at the merged head, never a merge
@@ -792,10 +792,10 @@ def _card_move(p, b, frm, to, node, wake, moved_at):
 ANSWER_COLS = (board.ACTIVE, board.IN_PROGRESS)
 
 
-# tangentswarm #122: the columns a closed issue's card leaves (for Done or Canceled).
-# tangentswarm #264: also Active (a closed issue left in Active is a flow PR's second or wrong
-# Active issue: platform #789, #815)
-ISSUE_CLOSE_FROM = (board.TRIAGE, board.DISCUSS, board.ACTIVE)
+# tangentswarm #122, #264, #509: a closed issue's card leaves every open column (Triage, Discuss,
+# Active, Backlog, Deferred, Needs Input, Blocked, a PR column, ...) for Done or Canceled. Only
+# a card in one of these closed columns stays: a merge moved it there, or Michal did.
+ISSUE_CLOSE_KEEP = (board.DONE, board.CANCELED)
 ISSUE_STATE_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)'
                  '{issue(number:$n){state stateReason}}}')
 
@@ -2298,14 +2298,16 @@ class Executor:
             return False
 
     def do_issue_closed(self, a):
-        """tangentswarm #122 (Michal 2026-11-17 11:52 AM ET): a closed issue must not stay in
-        Triage or Discuss; tangentswarm #264: nor in Active. Closed as completed: card Done; as not planned (or duplicate): card
-        Canceled. A board with no such column: the card goes off the board. A card in any
-        other column is left alone (a merge already moved it, or Michal put it there)."""
+        """tangentswarm #122 (Michal 2026-11-17 11:52 AM ET), #264, #509: a closed issue must not
+        stay in an open column (Triage, Discuss, Active, Backlog, Deferred, Needs Input, Blocked
+        and so on). Closed as completed: card Done; as not planned (or duplicate): card
+        Canceled. A board with no such column: the card goes off the board. A card in Done or
+        Canceled is left alone (a merge already moved it, or Michal put it there), and so is a
+        card with no Status."""
         if self.stale(a.pr, False, 'issue closed'):  # Codex on PR #173: a late close after a reopen
             return
         item, col = self.card(a.pr)
-        if not item or col not in ISSUE_CLOSE_FROM:
+        if not item or not col or col in ISSUE_CLOSE_KEEP:
             return self.note(f"issue #{a.pr} closed: card in {col or 'no column'}, left alone")
         # Codex on PR #306: a late or repeated close event of an issue that was reopened since
         # must not move its card. Read the state and the reason now; the event's are old.
@@ -2317,6 +2319,12 @@ class Executor:
                              "left alone")
         reason = (cur.get('stateReason') or a.args.get('reason') or 'completed').lower()
         to = board.DONE if reason == 'completed' else board.CANCELED
+        # tangentswarm #509 (AGENTS.md class 1): the first card read can be old (the Project 4
+        # cache, or a merge or Michal moved the card since). Read the item itself right before
+        # the move: a card that is gone, has no Status or is in Done or Canceled now stays.
+        item, col = self.card_direct(a.pr)
+        if not item or not col or col in ISSUE_CLOSE_KEEP:
+            return self.note(f"issue #{a.pr} closed: card in {col or 'no column'} now, left alone")
         if self.board_.option.get(to):
             return self.move(a.pr, item, to)
         if self.dry:
