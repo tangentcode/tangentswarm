@@ -112,6 +112,11 @@ def isolated_state(tmp_path, monkeypatch):
     # blocker. A test that needs blockers sets blockers._gh (or passes sh) itself.
     from tangentswarm import blockers
     monkeypatch.setattr(blockers, '_gh', lambda argv: '[[]]')
+    # tangentswarm #517: the open-PR read never runs gh in a test; by default no open PR covers an
+    # issue. A test that needs open PRs sets covered._gh (or passes sh) itself.
+    from tangentswarm import covered
+    monkeypatch.setattr(covered, '_gh', lambda argv: (
+        '{"data": {"repository": {"issue": null, "pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}}'))
     from tangentswarm import board
     monkeypatch.setattr(board, 'FT_STATE', tmp_path / 'swarm-fasttrack.json')
     # tangentswarm #502: the new-issue grace never waits for real in a test. A test that checks

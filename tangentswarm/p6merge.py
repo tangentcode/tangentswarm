@@ -955,8 +955,8 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         n, queued, free, why = free_now()  # again: the Backlog read can take seconds
         # tangentswarm #189: an issue with an open blocker is not picked (cached reads, and no
         # read past the last pick); the launch reads its blockers again before it makes anything
-        from . import blockers
-        skipped = []
+        from . import blockers, covered
+        skipped, has_pr = [], []
         try:
             waiting = backoff()
         except Exception as e:  # fail closed: a backoff that cannot be read pulls nothing
@@ -964,11 +964,17 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
             return res
         backed = [i for i in issues if (i['repo'], int(i['number'])) in waiting
                   and (i['repo'], int(i['number'])) not in queued]
-        picks = blockers.unblocked([i for i in issues if (i['repo'], int(i['number'])) not in queued
-                                    and (i['repo'], int(i['number'])) not in waiting],
-                                   lambda i: i['repo'], limit=max(free, 0), out=skipped.append)
+        # tangentswarm #517: an issue that an open PR may already do (an umbrella issue, a sub-issue
+        # link or a mention in its body) is not picked: one cached read per repo, and only when a
+        # slot is free. The launch reads the open PRs again before it makes anything.
+        free_issues = [i for i in issues if (i['repo'], int(i['number'])) not in queued
+                       and (i['repo'], int(i['number'])) not in waiting]
+        if free > 0:
+            free_issues = covered.uncovered(free_issues, lambda i: i['repo'], out=has_pr.append)
+        picks = blockers.unblocked(free_issues, lambda i: i['repo'], limit=max(free, 0), out=skipped.append)
         res['ran'] = True
         res['blocked'] = skipped
+        res['covered'] = has_pr
         res['backoff'] = [f"{i['repo']}#{i['number']}" for i in backed]
         held_back = (f" ({len(backed)} in launch backoff: {', '.join(res['backoff'])[:200]})" if backed else '')
         if free <= 0:
@@ -977,7 +983,8 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         if not picks:
             res['note'] = f"Backlog pull: {n} live workers, no Project 6 Backlog issue to start" + (
                 f" ({len(skipped)} blocked: {'; '.join(x.split(': ', 1)[-1] for x in skipped)[:300]})" if skipped else ''
-            ) + held_back + fails_note()
+            ) + (f" ({len(has_pr)} may have a PR: {'; '.join(x.split(': ', 1)[-1] for x in has_pr)[:300]})"
+                 if has_pr else '') + held_back + fails_note()
             return res
         for i in picks:
             name = f"{i['repo']}#{i['number']}"
