@@ -81,7 +81,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import blockers, board, gqlmeter, p6cap, runnerfield, stacked, workeragent
+from . import blockers, board, covered, gqlmeter, p6cap, runnerfield, stacked, workeragent
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
 INCOMPLETE_WAIT = int(os.environ.get('SWARM_P6_INCOMPLETE_WAIT', '600'))  # s before a fail is retried
@@ -700,7 +700,7 @@ class P6Launcher:
         with alerts.once_lock(f"p6launch:{self.repo}#{self.n}"):  # never two launches of one issue at once
             try:
                 self.launch()
-            except (AtCap, Deferred, blockers.Blocked):
+            except (AtCap, Deferred, blockers.Blocked, covered.Covered):
                 raise
             except Exception as e:
                 if rate_limited(e):  # tangentswarm #409: kept, and run again after the reset
@@ -725,6 +725,11 @@ class P6Launcher:
             blockers.check(self.repo, self.n, **({'allow': self.allow} if self.allow else {}))
         except blockers.Blocked:
             drop_held(self.repo, self.n)  # the pull picks it again once its blockers close
+            raise
+        try:  # tangentswarm #517: a fresh read of the open PRs right before anything is made
+            covered.check(self.repo, self.n)
+        except covered.Covered:
+            drop_held(self.repo, self.n)  # the pull picks it again when no open PR covers it
             raise
         self.pick_agent(node)
         ok, why = (self._admit or admit)()
@@ -1557,6 +1562,9 @@ def execute(req, launcher=None, tell=None, alert=None):
         cls = P6PRLauncher if req.get('kind') == PR else P6Launcher  # tangentswarm #474
         lz = (launcher or cls)(repo, n, title, **kw)
         notes = lz.run()
+    except covered.Covered as e:  # tangentswarm #517: an open PR may already do it; it stays in Backlog
+        eventdb.log_event('p6-launch', source='p6launch', action='covered', pr=n, repo=repo, notes=[str(e)])
+        return {'ok': True, 'issue': n, 'repo': repo, 'covered': str(e)}
     except blockers.Blocked as e:  # tangentswarm #189: it stays in Backlog; the pull picks it when unblocked
         eventdb.log_event('p6-launch', source='p6launch', action='blocked', pr=n, repo=repo, notes=[str(e)])
         return {'ok': True, 'issue': n, 'repo': repo, 'blocked': str(e)}

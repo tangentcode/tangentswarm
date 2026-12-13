@@ -410,9 +410,10 @@ class Launcher:
         Deferred when there is no live capacity (then nothing is made, and the issue stays in
         Backlog, which is the queue: tangentswarm #40). cloud: the worker is a Cursor cloud
         agent (tangentswarm #188), which needs no tcode capacity."""
-        from . import blockers, slots
+        from . import blockers, covered, slots
         if not self.dry:  # tangentswarm #189: a fresh read right before anything is made
             blockers.check(REPO, n)  # raises blockers.Blocked: nothing made, it stays in Backlog
+            covered.check(REPO, n)  # tangentswarm #517: raises covered.Covered when an open PR may do it
         if not self.dry and not cloud:
             free, why = slots.capacity(mine=1)  # this launch's own spool request is counted
             if free <= 0:
@@ -553,11 +554,17 @@ class Deferred(Exception):
 
 def execute(req):
     """The spool op 'launch' (daemon side): {issue, title, cloud}."""
-    from . import blockers, slots
+    from . import blockers, covered, slots
     n, title = int(req['issue']), req.get('title') or f'Issue #{req["issue"]}'
     from . import eventdb
     try:
         steps = Launcher().launch(n, title, **({'cloud': True} if req.get('cloud') else {}))
+    except covered.Covered as e:  # tangentswarm #517: an open PR may already do it; the owner decides
+        slots.launch_done(n)
+        eventdb.log_event('launch', source='launcher', action='covered', pr=None, actor=title[:80], notes=[str(e)])
+        from .stophook import say
+        say(f"launch #{n}: {e}; it stays in Backlog")
+        return {'ok': True, 'issue': n, 'covered': str(e)}
     except blockers.Blocked as e:  # tangentswarm #189: it launches once its blockers close
         slots.launch_done(n)
         eventdb.log_event('launch', source='launcher', action='blocked', pr=None, actor=title[:80], notes=[str(e)])

@@ -1379,7 +1379,7 @@ class Cascade(Advance):
         unstarted = st['unstarted']
         cap = self.retry_starts(unstarted, cap)  # launched PRs with no Claude first
         busy = len(k['new']) + len(unstarted) + len(flying)
-        blocked, backlog = [], len(issues)
+        blocked, covered_by, backlog = [], [], len(issues)
         room = slots.start_plan(busy, issues, ready, READY_TARGET)[0]
         from . import cursor_workers
         local = min(room, max(cap, 0))  # the issues the tcode slots can take now
@@ -1389,7 +1389,14 @@ class Cascade(Advance):
             # when a slot is free); the launch reads its blockers again before it makes anything.
             # Codex on PR #324: the scan stops once the picks are found: `local` unblocked issues
             # for the tcode slots, then the cloud-eligible ones the cloud picks may take.
-            from . import blockers
+            from . import blockers, covered
+            # tangentswarm #517: an issue that an open PR may already do (through an umbrella
+            # issue, a sub-issue link or a mention in its body) is not picked; one cached read
+            # per repo. The launch reads the open PRs again before it makes anything.
+            issues = covered.uncovered(issues, lambda i: slots.REPO, out=covered_by.append, tell=not self.dry)
+            for line in covered_by:
+                self.out(f"signal: {line}")
+            covered_by = [x for x in covered_by if ' skipped: ' in x]
 
             def enough(kept):
                 return len(kept) >= local and \
@@ -1402,6 +1409,7 @@ class Cascade(Advance):
         facts = (f"new={len(k['new'])}/{target} rework={len(k['rework'])}/{slots.REWORK_SLOTS} "
                  f"ready={ready}/{READY_TARGET} backlog_without_pr={backlog} "
                  + (f"blocked={len(blocked)} " if blocked else '')
+                 + (f"covered={len(covered_by)} " if covered_by else '')
                  + f"claudes={live}/{slots.MAX_CLAUDES} launching={len(flying)} "
                  f"unstarted={len(unstarted)}")
         want, n = n, min(n, cap)

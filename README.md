@@ -1088,6 +1088,26 @@ after the pick still holds the launch. When the blocker closes, the next pick la
 ticket from main as usual. A failed read (not a 404) holds the ticket for that pass.
 `SWARM_BLOCKED_BY=0` turns the hold off.
 
+A Backlog issue that an open PR may already do is not launched (`tangentswarm/covered.py`,
+tangentswarm #517). An open PR covers an issue when one of these is true:
+
+- the PR closes an issue, and the Backlog issue is a sub-issue of that issue;
+- the PR closes an issue, and the body of that issue names the Backlog issue;
+- the body of the PR names the Backlog issue.
+
+A body names an issue as `#N`, `owner/repo#N`, a github.com issue URL, or `name #N` with the
+short name of a swarm repo (`platform #78, #79 and #80`). Text in code, in an HTML comment, or
+on a line with "blocked by", "depends on", "builds on" or "follow-up" is not read. A PR that
+closes the issue itself is the issue's own PR and is no hold from this check.
+
+The card stays in Backlog. When every link is only a mention (the last two cases), the swarm
+posts one comment on the issue that names the PR, once for each set of PRs. The board owner
+then decides: add a closing keyword to the PR body, or put the label `start-anyway`
+(`SWARM_COVERED_OVERRIDE`) on the issue to start a worker on it. Both Backlog pickers read the
+open PRs of each swarm repo through a cache (`SWARM_COVERED_TTL`, default 600 s, keyed by
+`owner/repo`), only when a slot is free. Each launcher reads again right before it makes
+anything. A failed read holds the issue for that pass. `SWARM_COVERED=0` turns the check off.
+
 ### Cloud worker model: model:<name> (tangentswarm #256)
 
 A label on the issue picks the model of its Cursor cloud worker, in the same form as the agent
