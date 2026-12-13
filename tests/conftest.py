@@ -114,6 +114,10 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(blockers, '_gh', lambda argv: '[[]]')
     from tangentswarm import board
     monkeypatch.setattr(board, 'FT_STATE', tmp_path / 'swarm-fasttrack.json')
+    # tangentswarm #502: the new-issue grace never waits for real in a test. A test that checks
+    # the wait sets ex.grace_sleep itself.
+    from tangentswarm import webhook
+    monkeypatch.setattr(webhook.Executor, 'grace_sleep', staticmethod(lambda s: None))
     move_slept = []  # tangentswarm #299: a rate-limited board move waits on this fake, never for real
     monkeypatch.setattr(board, 'MOVE_SLEEP', [move_slept.append])
     monkeypatch.setattr(board, 'MOVE_SLEPT', move_slept, raising=False)

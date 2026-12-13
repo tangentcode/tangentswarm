@@ -66,6 +66,7 @@ class FakeGitHub:
         self.calls = []               # every gh argv and GraphQL query, in order
         self.relays, self.queued, self.wakes, self.merges, self.deploys = [], [], [], [], []
         self.cleanups = []  # (repo, n, branch, head): the merge cleanups (tangentswarm #118)
+        self.graces = []  # s of each new-issue grace wait that the lab skipped (tangentswarm #502)
         self.cascades = 0
         self.history = []             # one row per delivery: event, action, kinds, notes, errors
         self._sha = 0
@@ -223,10 +224,12 @@ class FakeGitHub:
 
     # -- running a delivery -------------------------------------------------------------
     def executor(self):
-        return W.Executor(g=self.g, sh=self.sh, enqueue=self.enqueue, cascade=self.cascade, give=self.give,
-                          wake_post=self.wake_post, signal_promoted=lambda: 'woken (meth lab)',
-                          p6merge=self.p6merge, check_runs=self.check_runs, deploy_start=self.deploy_start,
-                          merge_cleanup=self.merge_cleanup)
+        ex = W.Executor(g=self.g, sh=self.sh, enqueue=self.enqueue, cascade=self.cascade, give=self.give,
+                        wake_post=self.wake_post, signal_promoted=lambda: 'woken (meth lab)',
+                        p6merge=self.p6merge, check_runs=self.check_runs, deploy_start=self.deploy_start,
+                        merge_cleanup=self.merge_cleanup)
+        ex.grace_sleep = self.graces.append  # tangentswarm #502: the lab never waits for real
+        return ex
 
     def merge_cleanup(self, repo, n, branch, head):
         """The fake merge cleanup: recorded, never a real worktree."""
