@@ -33,12 +33,12 @@ def test_web_values_come_from_the_config(webconfig, tmp_path):
 
 
 def test_unset_keys_use_the_defaults(webconfig):
-    from tangentswarm import boardcache, tmux_status
+    from tangentswarm import boardcache, parking, tmux_status
     wc = webconfig('[project]\nnumber = 4\n')
     s = wc.settings()
     assert s['port'] == wc.DEFAULT_PORT
     assert s['host'] == wc.DEFAULT_HOST
-    assert s['parked_dir'] is None                      # no Parked section, no guessed path
+    assert s['parked_dir'] == str(parking.SCREENS)      # where the swarm parks them (#510)
     assert s['board_snapshot'] == str(boardcache.PATH)
     assert s['tmux_session'] == tmux_status.SESSION
 
@@ -58,3 +58,73 @@ def test_dump_config_prints_the_settings(tmp_path):
     out = json.loads(r.stdout)
     assert out['ok'] is True
     assert out['port'] == 9124
+
+
+# ---- tangentswarm #510: the Parked section needs no [web] parked_dir ---------------------
+
+def park(root, key, window):
+    """One parked worker, written the way tangentswarm.parking writes it."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / f'{key}.meta').write_text(f'window={window}\nparked=2026-12-13T10:00:00+00:00\n')
+    (root / f'{key}.ansi').write_text('the last screen\n')
+
+
+@pytest.fixture
+def dump_status(monkeypatch, tmp_path):
+    """dump_status.py loaded with a config text and the given parking environment."""
+    def load(toml, screens=None, status_parked_dir=None):
+        from tangentswarm import parking
+        cfg = tmp_path / 'config.toml'
+        cfg.write_text(toml)
+        monkeypatch.setenv('TANGENTSWARM_CONFIG', str(cfg))
+        monkeypatch.delenv('STATUS_PARKED_DIR', raising=False)
+        if status_parked_dir is not None:
+            monkeypatch.setenv('STATUS_PARKED_DIR', str(status_parked_dir))
+        if screens is not None:
+            monkeypatch.setattr(parking, 'SCREENS', screens)
+        monkeypatch.syspath_prepend(str(WEB_SERVER))
+        import webconfig as wc
+        importlib.reload(wc)
+        import dump_status as ds
+        return importlib.reload(ds)
+    return load
+
+
+def test_no_web_table_lists_the_parked_rows_of_the_parking_directory(dump_status, tmp_path):
+    screens = tmp_path / 'parked-screens'
+    park(screens, 'w1-510', 'status-page')
+    ds = dump_status('[project]\nnumber = 4\n', screens=screens)
+    rows = ds.parked_sessions()
+    assert [(r['key'], r['name'], r['has_screen']) for r in rows] == [('w1-510', 'status-page', True)]
+
+
+def test_web_parked_dir_overrides_the_parking_directory(dump_status, tmp_path):
+    screens, other = tmp_path / 'parked-screens', tmp_path / 'other'
+    park(screens, 'from-parking', 'a')
+    park(other, 'from-config', 'b')
+    ds = dump_status(f'[web]\nparked_dir = "{other}"\n', screens=screens)
+    assert [r['key'] for r in ds.parked_sessions()] == ['from-config']
+
+
+def test_status_parked_dir_overrides_the_config_and_the_parking_directory(dump_status, tmp_path):
+    screens, other, env = tmp_path / 'parked-screens', tmp_path / 'other', tmp_path / 'env'
+    park(screens, 'from-parking', 'a')
+    park(other, 'from-config', 'b')
+    park(env, 'from-env', 'c')
+    ds = dump_status(f'[web]\nparked_dir = "{other}"\n', screens=screens, status_parked_dir=env)
+    assert [r['key'] for r in ds.parked_sessions()] == ['from-env']
+
+
+def test_dump_config_gives_the_node_server_the_parking_directory(tmp_path):
+    """The real process path: no [web] table, $SWARM_PARK_SCREENS names the directory."""
+    cfg = tmp_path / 'config.toml'
+    cfg.write_text('[project]\nnumber = 4\n')
+    screens = tmp_path / 'parked-screens'
+    env = {**os.environ, 'TANGENTSWARM_CONFIG': str(cfg), 'SWARM_PARK_SCREENS': str(screens),
+           'TANGENTSWARM_SRC': str(Path(__file__).resolve().parents[1])}
+    env.pop('STATUS_PARKED_DIR', None)
+    r = subprocess.run([sys.executable, str(WEB_SERVER / 'dump_config.py')], env=env,
+                       capture_output=True, text=True, timeout=60)
+    out = json.loads(r.stdout)
+    assert out['ok'] is True
+    assert out['parked_dir'] == str(screens)

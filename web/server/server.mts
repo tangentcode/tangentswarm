@@ -19,7 +19,7 @@
 // shell: tmux capture-pane -e -p -t <id>, and caps the output at PANE_MAX_BYTES.
 //
 // Parked workers (read-only, no tmux, no GitHub beyond the cached ticket lookup):
-//   /status/api/windows lists them under `parked` (from the configured parked_dir, *.meta).
+//   /status/api/windows lists them under `parked` (from the parked_dir, *.meta; default parking.SCREENS).
 //   /status/api/parked-screen?key=<meta name>  the saved .ansi screen as escaped HTML.
 //   /status/api/transcript?parked=<key> | ?pane=%NNN [&before=N&limit=N]  one page of the
 //   Claude transcript (<claude_projects>/<worktree>/<session>.jsonl). Keys and panes must
@@ -521,7 +521,7 @@ export function ansiToHtml(text) {
 
 // ---- parked workers: saved screens and Claude transcripts (read-only) ------------------
 
-const PARKED_DIR = CONFIG.parkedDir;          // '' when not configured: no parked screens
+const PARKED_DIR = CONFIG.parkedDir;          // [web] parked_dir, else parking.SCREENS (#510)
 const PROJECTS_DIR = CONFIG.claudeProjects;
 const PARKED_KEY_RE = /^[A-Za-z0-9_.-]{1,200}$/;
 const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

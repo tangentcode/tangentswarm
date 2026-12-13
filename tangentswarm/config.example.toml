@@ -133,8 +133,9 @@ hold_merge = ["tangentcode/minbot"]
 # web/ (the swarm status page server, web/server/server.mjs). Every key is optional.
 # host = "127.0.0.1"
 # port = 8781
-# Saved screens of parked workers (<key>.meta and <key>.ansi). Unset: no Parked section.
-parked_dir = "~/srv/parked-screens"
+# Saved screens of parked workers (<key>.meta and <key>.ansi). Unset: the directory the swarm
+# writes them to (parking.SCREENS: $SWARM_PARK_SCREENS, else ~/srv/parked-screens).
+# parked_dir = "~/srv/parked-screens"
 # claude_projects = "~/.claude/projects"            # Claude Code transcripts
 # boards_cache = "~/.local/state/tangentswarm/web/boards-cache.json"
 # events_db = "~/.local/state/swarm-flow/events.sqlite"  # the events panel (default: $SWARM_EVENTS_DB or eventdb.PATH)

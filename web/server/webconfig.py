@@ -6,6 +6,8 @@ tangentswarm.config, like the rest of the swarm. tangentswarm/config.example.tom
   board snapshot  tangentswarm.boardcache.PATH  ($SWARM_BOARD_SNAPSHOT)
   GraphQL log     tangentswarm.gqlmeter.LOG     ($SWARM_GQL_LOG)
   tmux session    tangentswarm.tmux_status.SESSION ($SWARM_TMUX_SESSION)
+  parked screens  tangentswarm.parking.SCREENS  ($SWARM_PARK_SCREENS), unless [web] parked_dir
+                  names another directory (tangentswarm #510)
 
 The tangentswarm package is imported from $TANGENTSWARM_SRC when it is set, else from the
 checkout that holds this file (web/ is in the tangentswarm repo).
@@ -38,13 +40,23 @@ def path(key, default=None):
     return os.path.expanduser(str(v)) if v not in (None, '') else None
 
 
+def parked_dir():
+    """The directory of the saved screens of parked workers.
+
+    [web] parked_dir when it is set, else the directory the swarm writes them to
+    (parking.SCREENS). So the Parked section needs no config key (tangentswarm #510).
+    """
+    from tangentswarm import parking
+    return path('parked_dir', str(parking.SCREENS))
+
+
 def settings():
     """What the Node server needs, as plain JSON values."""
     from tangentswarm import boardcache, tmux_status
     return {
         'host': str(get('host', DEFAULT_HOST)),
         'port': int(get('port', DEFAULT_PORT)),
-        'parked_dir': path('parked_dir'),
+        'parked_dir': parked_dir(),
         'claude_projects': path('claude_projects', '~/.claude/projects'),
         'board_snapshot': str(boardcache.PATH),
         'boards_cache': path('boards_cache', str(_paths.state_dir() / 'web' / 'boards-cache.json')),
