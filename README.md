@@ -1639,7 +1639,23 @@ answer. The snapshot gives the list of cards only: each move reads its own card 
 (about 1 point). The `--minbot N` event reads the one card of its PR from the PR itself
 (`boards.pr_item`), never the board. The Ready sweep still reads the board itself. Check the
 points with `python -m tangentswarm.gqlmeter --since 60`: the `organization.projectV2.items`
-lines are the board reads.
+lines are the board reads. For a past hour, add `--until MINUTES`: `--since 180 --until 120` is
+the hour that ended 2 hours ago.
+
+**One pause after a rate limit (tangentswarm #551).** When a GraphQL read fails on a rate limit
+and the reset time is known, the swarm stops its GraphQL reads until the reset
+(`tangentswarm.ghpause`). The pause is one file, `~/.local/state/swarm-flow/github-pause.json`
+(`SWARM_GH_PAUSE`), keyed by the identity that GitHub names in the error (for example
+`installation ID 170076168`). Every swarm process reads it before each GraphQL read
+(`gqlmeter.call`): during the pause the read fails at once with the reset time, and no call
+goes to GitHub. The process that meets the limit prints one line. `swarm-promoted` prints one
+line too, and its loops that read GitHub (the Backlog pull, the held wakes, the Codex ask
+retries, the draft retries, the blocked sweep, the watchdog pass) do not run until the pause
+ends. The pause ends `SWARM_GH_PAUSE_SLACK` s (default 5) after the reset, and never later than
+`SWARM_GH_PAUSE_MAX` s (default 3900) after its start. It ends earlier when `swarm-promoted`
+sees GraphQL points in `gh api rate_limit` for a skipped promote. REST calls are not paused:
+REST has its own quota. Show the pause with `python -m tangentswarm.ghpause`, and end it by hand
+with `python -m tangentswarm.ghpause --clear`.
 
 **Priority staging site (tangentswarm #116).** Each PR has one priority staging site. A
 milestone word picks it (`[staging] priority = { PTW = "ptw" }` in the config, the

@@ -12,10 +12,13 @@ call() here:
   limit    a rate-limit error raises RateLimited with the reset time: from the answer when
            the last query showed remaining 0, else from `gh api rate_limit` (a REST read,
            free of GraphQL points). There is no retry and no fallback to another token.
+  pause    tangentswarm #551: that error also starts one pause for every swarm process
+           (ghpause). Until the reset, call() makes no GitHub call and raises at once.
 
-    python -m tangentswarm.gqlmeter [--since MINUTES] [--passes] [--merge]   points per program
-                                       (or per cascade pass) and query shape (--merge: one line
-                                       for the same query on different PRs)
+    python -m tangentswarm.gqlmeter [--since MINUTES] [--until MINUTES] [--passes] [--merge]
+                                       points per program (or per cascade pass) and query shape
+                                       (--merge: one line for the same query on different PRs;
+                                       --until: the window ends that many minutes back)
 """
 import json
 import os
@@ -174,7 +177,12 @@ def record(q, rl, prog=None, log=None):
 
 def call(sh, q, variables):
     """Run one GraphQL query through sh (hr-gate's sh: gh api graphql). Returns data, with
-    rateLimit taken out and counted. Raises RateLimited on a quota error."""
+    rateLimit taken out and counted. Raises RateLimited on a quota error.
+
+    tangentswarm #551: a quota error with a reset time starts the shared pause (ghpause.note).
+    During the pause no call is made: ghpause.Paused, a RateLimited with the reset time."""
+    from . import ghpause
+    ghpause.check()  # tangentswarm #551: no call during the pause after a rate limit
     args = ['gh', 'api', 'graphql', '-f', f'query={inject(q)}']
     for k, val in variables.items():
         args += ['-F', f'{k}=null' if val is None else f'{k}={val}']
@@ -183,6 +191,7 @@ def call(sh, q, variables):
         err = (r.stderr or '') + (r.stdout or '')
         if is_rate_limit(err):
             reset = reset_time()
+            ghpause.note(reset, err)  # one pause for every swarm process, one log line
             raise RateLimited(f"GraphQL rate limit: {err.strip()[:160]}; resets at {when(reset)}", reset)
         raise RuntimeError(f"gh api graphql...: {err.strip()[:200]}")
     data = json.loads(r.stdout)['data']
@@ -202,9 +211,10 @@ def merged(k):
     return re.sub(r'(?<![A-Za-z0-9])p\d+(?![A-Za-z0-9])', 'p', k.split('#')[0])
 
 
-def summary(lines, since=None, by_pass=False, merge=False):
-    """{program (or pass id): {shape: [calls, points]}} from log lines newer than since.
-    merge: shapes that differ only in numbers are one (merged())."""
+def summary(lines, since=None, by_pass=False, merge=False, until=None):
+    """{program (or pass id): {shape: [calls, points]}} from log lines newer than since (and,
+    tangentswarm #551, not newer than until: one past hour). merge: shapes that differ only in
+    numbers are one (merged())."""
     out = {}
     for line in lines:
         f = line.split('\t')
@@ -212,6 +222,8 @@ def summary(lines, since=None, by_pass=False, merge=False):
             continue
         t = _epoch(f[0])
         if since and (t or 0) < since:
+            continue
+        if until and (t or 0) > until:
             continue
         key = (f[7] if len(f) > 7 else '') if by_pass else f[1]
         if by_pass and not key:
@@ -228,12 +240,16 @@ def main(argv=None):
     ap.add_argument('--since', type=float, default=60, help='minutes back (default 60)')
     ap.add_argument('--passes', action='store_true', help='per cascade pass (with its hr-gate children)')
     ap.add_argument('--merge', action='store_true', help='one line per query, not per PR (tangentswarm #308)')
+    ap.add_argument('--until', type=float, default=0,
+                    help='minutes back where the window ends (default 0: now; tangentswarm #551)')
     a = ap.parse_args(argv)
     try:
         lines = LOG.read_text().splitlines()
     except OSError:
         lines = []
-    s = summary(lines, time.time() - a.since * 60, by_pass=a.passes, merge=a.merge)
+    now = time.time()
+    s = summary(lines, now - a.since * 60, by_pass=a.passes, merge=a.merge,
+                until=now - a.until * 60 if a.until else None)
     total = 0
     for prog, by in sorted(s.items(), key=lambda kv: -sum(v[1] for v in kv[1].values())):
         pts = sum(v[1] for v in by.values())
@@ -241,7 +257,8 @@ def main(argv=None):
         print(f"{prog}: {pts} points in {sum(v[0] for v in by.values())} queries")
         for k, (n, p) in sorted(by.items(), key=lambda kv: -kv[1][1]):
             print(f"  {p:6} pts {n:5} x {k}")
-    print(f"total: {total} points in the last {a.since:g} min")
+    print(f"total: {total} points in the last {a.since:g} min"
+          + (f" up to {a.until:g} min ago" if a.until else ''))
     return 0
 
 
