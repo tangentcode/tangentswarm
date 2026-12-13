@@ -1516,11 +1516,19 @@ class Cascade(Advance):
         """tangentswarm #211: one pass of the Staging place (stagingplace.Place) in place of the
         promote and the fill. A failure here never stops the cascade, but a rate limit or a busy
         lock does (tangentswarm #443): run_locked keeps the rerun flag and queues the rerun (after
-        the reset), so the promote attempt is not dropped as "skipped"."""
+        the reset), so the promote attempt is not dropped as "skipped". tangentswarm #520: the
+        skipped pass is also kept on disk (limitq: the place keeps the pass of its PR; a board
+        read that the limit stops is kept here as the pass itself), and the daemon runs it
+        again as soon as the limit is over."""
         from . import stagingplace
         from .promoted import read_columns
         self.out("place: reading the board")
-        cols = read_columns(self.g['gql'])
+        try:
+            cols = read_columns(self.g['gql'])
+        except Exception as e:
+            if rate_limited(e) and not self.dry:
+                self.out('place: ' + keep_skipped(e))
+            raise
         try:
             stagingplace.Place(self.g, self.f, dry_run=self.dry, out=self.out).run(cols, board.active_fast_track())
         except Exception as e:
@@ -1667,6 +1675,28 @@ def run_locked(body, flag=None, lock=None, out=print, if_flagged=False, max_pass
     return 0
 
 
+def keep_skipped(e, repo=None):
+    """tangentswarm #520: keep the place pass of repo that rate limit e stopped before the place
+    had a PR (limitq, pr 0). Returns a note; never raises."""
+    from . import limitq
+    try:
+        rec = limitq.note(repo or REPO, 0, '', e)
+        return (f"the board read stopped on a rate limit; the pass is kept in the skipped-promote "
+                f"queue, due at {gqlmeter.when(rec['retry_at'])}")
+    except Exception as err:
+        return f"skipped place pass NOT kept: {type(err).__name__}: {str(err)[:120]}"
+
+
+def place_pass(dry_run=False, out=None, make=None):
+    """swarm-advance --place (tangentswarm #520): one pass of the Staging place and nothing else
+    of the cascade. The daemon queues it while GitHub's GraphQL limit is on: the place works by
+    REST where it can (the entry, the tests), and the rest of the cascade would only meet the
+    limit again. The caller holds the serial lock. Returns 0."""
+    c = (make or Cascade)(dry_run=dry_run, out=out or _say)
+    c.place()
+    return 0
+
+
 EXIT_RATELIMIT = 75  # EX_TEMPFAIL: the rerun is scheduled
 RERUN_UNIT = 'swarm-cascade-after-ratelimit'
 RERUN_SLACK = 60  # seconds after the reset
@@ -1739,6 +1769,7 @@ def self_args(a):
     """The swarm-advance arguments that run the same request again (--cascade has its own
     rerun flag). Codex on PR #47: keep --repo and --board-pass."""
     return (['--minbot', str(a.minbot)] + (['--repo', a.repo] if a.repo else []) if a.minbot else []) + \
+        (['--place'] if getattr(a, 'place', False) else []) + \
         (['--promote-board', str(a.promote_board)] if a.promote_board else []) + \
         (['--board-pass'] if a.board_pass else []) + \
         (['--ready-sweep', str(a.ready_sweep)] if a.ready_sweep else []) + \
@@ -1801,6 +1832,9 @@ def _main(argv=None):
     ap.add_argument('--cascade', action='store_true',
                     help='the whole cascade (the Staging place, START_CLAUDE) under the lock')
     ap.add_argument('--if-flagged', action='store_true', help='--cascade: run only if the rerun flag is set')
+    ap.add_argument('--place', action='store_true',
+                    help='one pass of the Staging place only, under the lock (tangentswarm #520: the '
+                         'daemon queues it while GitHub\'s GraphQL limit is on)')
     ap.add_argument('--minbot', type=int, metavar='N',
                     help='the MinBot check of one Auto Review PR, under the lock (the Stop hook)')
     ap.add_argument('--repo', help='--minbot: the PR\'s repository when it is not the platform repo (#45)')
@@ -1849,6 +1883,12 @@ def _main(argv=None):
                 return Advance(dry_run=True).minbot_one(a.minbot)
             with gatelock.gate_lock(f'swarm-advance --minbot {a.minbot}'):
                 return Advance().minbot_one(a.minbot)
+        if a.place:
+            watchdog()
+            if a.dry_run:
+                return place_pass(dry_run=True)
+            with gatelock.gate_lock('swarm-advance --place'):
+                return place_pass()
         if a.cascade:
             watchdog()
             if a.dry_run:  # no lock, no flag: a dry run changes nothing
@@ -1871,7 +1911,9 @@ def _main(argv=None):
             # tangentswarm #411: the gate queue removed our request before this run, so a run
             # that holds the lock (--minbot, --promote-board, a plain step) queues itself again
             # for after the reset. A dry run changes nothing.
+            # tangentswarm #520: a --place pass is kept in the skipped-promote queue (limitq)
             note = ('no retry (dry run)' if a.dry_run else 'the rerun flag stays' if a.cascade
+                    else 'the skipped promote is kept (limitq); swarm-promoted runs it again' if a.place
                     else requeue_after(self_args(a), reset))
             print(f"swarm-advance: GraphQL rate limit; it resets at {gqlmeter.when(reset)}; {note}",
                   file=sys.stderr)

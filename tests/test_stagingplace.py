@@ -339,6 +339,7 @@ def test_a_dispatch_that_keeps_failing_frees_the_place():
     p = dict(card(5), branch='')
     g, f, out = G(), F(), []
     g['place_branch'] = lambda q: ''
+    g['place_rest_pr'] = lambda repo, n: {}  # tangentswarm #520: the REST read finds no branch either
     assert place(g, f, out, now=100).run({board.STAGING: [p]}) == []
     assert g.dispatched == [] and S.load()['current']['dispatch_failed'] == 100
     assert place(g, f, out, now=100 + S.START_LATE).run({board.STAGING: [p]}) == []

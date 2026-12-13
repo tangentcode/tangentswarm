@@ -125,6 +125,19 @@ def reset_time(run=subprocess.run, now=time.time):
         return None
 
 
+def graphql_left(run=subprocess.run):
+    """(points left, reset epoch) of the GraphQL quota now, from `gh api rate_limit` (REST; the
+    call itself costs no quota), or (None, None) when it cannot be read. tangentswarm #520: the
+    daemon asks this before it runs a promote that a rate limit skipped. It never reads TALLY:
+    that is the past of this process."""
+    try:
+        r = run(['gh', 'api', 'rate_limit'], capture_output=True, text=True, timeout=30)
+        g = json.loads(r.stdout)['resources']['graphql']
+        return int(g['remaining']), (float(g['reset']) if g.get('reset') else None)
+    except Exception:
+        return None, None
+
+
 def retry_at(e=None, now=time.time):
     """Epoch seconds when work that failed on rate limit e may run again: e.reset when it is
     still ahead, else SECONDARY_WAIT s from now (the reset is unknown or past; a call that is

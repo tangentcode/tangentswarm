@@ -32,6 +32,10 @@ Contract (hr-gate and pending-promote implement the same one inline):
                OSError) is not dropped. The drain queues it again with backoff
                (RETRY_BASE s, doubled each try, at most RETRY_MAX s), up to RETRY_TRIES
                tries. A run that queued itself again keeps its own request.
+               tangentswarm #520: while swarm-promoted pauses for a GitHub rate limit it still
+               drains the due swarm-advance requests (a swarm-advance run that meets the limit
+               exits EXIT_BUSY and is queued again); hr-gate and pending-promote requests
+               wait for the end of the pause.
 
   waiting      to wait for the lock, use swarm-lock --wait SECONDS (flock). Never a
                `until ! pgrep -f pending-promote` loop: -f matches the loop's own command
@@ -218,19 +222,23 @@ def queued(qdir=None, now=None):
     return sorted(out, key=lambda pr: pr[1].get('at', 0))
 
 
-def drain(run, say, qdir=None, now=None, max_age=None, clock=None):
+def drain(run, say, qdir=None, now=None, max_age=None, clock=None, only=None):
     """Run every queued request that is due (the caller holds the lock). The file is removed
     before the run, so a request queued again during the run waits for the next drain.
     Returns [(argv, rc)]. A request older than max_age, or not for QUEUE_TOOLS, is dropped.
     A request with a not-before time stays queued until then; its age counts from then.
     clock: the time after a run (default: time.time, or now when now is given); a retry's
-    backoff counts from the end of the failed run (Codex on PR #444)."""
+    backoff counts from the end of the failed run (Codex on PR #444). only(argv): when given,
+    a request it refuses is not touched and stays queued (tangentswarm #520: the drain in a
+    rate-limit pause runs only the tools that keep their own request on a limit)."""
     clock = clock or (time.time if now is None else (lambda: now))
     now = time.time() if now is None else now
     max_age = QUEUE_MAX_AGE if max_age is None else max_age
     done = []
     for path, req in queued(qdir, now=now):
         argv = req.get('argv') or []
+        if only is not None and argv and not only(argv):
+            continue
         try:
             path.unlink()
         except OSError:

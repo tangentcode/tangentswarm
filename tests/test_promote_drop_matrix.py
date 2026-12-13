@@ -239,6 +239,7 @@ def test_a_pass_that_hits_a_rate_limit_records_no_result(two_tests):
         raise gqlmeter.RateLimited('API rate limit exceeded', reset=9999)
     g['place_runs'] = limited
     g['fetch'] = limited
+    g['place_rest_files'] = limited  # tangentswarm #520: the REST read of the files is limited too
     with pytest.raises(gqlmeter.RateLimited):  # up to the cascade: it queues itself for the reset
         place(g, f, out, now=5000).run({board.STAGING: [card(5)]})
     assert S.last_result(5)[0] == 1000

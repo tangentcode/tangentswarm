@@ -1158,6 +1158,20 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   Auto Review; a red test or a conflict goes to In Progress.
 - `swarm-promoted` queues the cascade when main moves, and as a backstop while the place
   holds a PR or a PR waits for it (every `SWARM_PLACE_EVERY` s).
+- A GitHub rate limit does not stop the place until the reset (#520, platform #913). GraphQL
+  and REST have separate quotas, so the place reads the entry (head, branch) and the files of
+  the tests step by REST when GraphQL is limited: the tests of a PR that enters during the
+  limit start at once. The gate step needs GraphQL. A pass that the limit stops saves its
+  progress, and its PR is kept in the skipped-promote queue (`tangentswarm.limitq`,
+  `~/.local/state/swarm-flow/limit-queue.json`, keyed by repo and PR), which survives a
+  restart. `swarm-promoted` looks at the queue every `SWARM_LIMITQ_CHECK` s. It asks
+  `gh api rate_limit` (free of quota) when an entry is due (the reset + `SWARM_LIMITQ_SLACK` s)
+  and, while a long wait is ahead, every `SWARM_LIMITQ_PROBE` s. When GraphQL has points
+  again it queues the cascade at once and ends its own rate-limit pause. While the limit is
+  on, it queues `swarm-advance --place` (one pass of the place and nothing else) every
+  `SWARM_PLACE_EVERY` s, and its pause still drains the gate queue. At its start it queues
+  every kept pass again. A pass that ran to its end clears the queue; an entry is given up
+  after `SWARM_LIMITQ_MAX_AGE` s (the backstop above still runs the pass).
 
 ### swarm-flow: the just-in-time flow
 
