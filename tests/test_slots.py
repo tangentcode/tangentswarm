@@ -519,6 +519,52 @@ def test_idle_non_pr_workers_are_parked_but_never_a_coordinator(tmp_path, monkey
     assert any(l.startswith('parked imp-22-rtl-eval') for l in lines)
 
 
+@pytest.mark.parametrize('window, worker', [
+    ('imp-22-rtl-eval', True),              # a letters-only code: as before
+    ('mn-5-x', True),
+    ('tangentswarm-555-slots-worker', True),
+    ('b4-48-fix-login', True),              # tangentswarm #537: a digit in the code
+    ('b4-gd-7-board', True),                # a repo-name code with a hyphen and a digit
+    ('a1b2-3-x', True),
+    ('claude-swarm-shells', False),         # no number part: not a worker window
+    ('dol-cert-caller', False),
+    ('events', False),
+    ('b4', False),
+    ('b4-gd', False),
+    ('b4-48', False),                       # no branch after the number
+    ('b4-48-', False),
+    ('4b-48-fix', False),                   # a code starts with a letter
+    ('48-fix', False),
+    ('2026-12-13-notes', False),
+    ('b4-4x-fix', False),                   # the part after the code is all digits
+    ('B4-48-fix', False),
+    ('b4_gd-48-fix', False),
+    (' b4-48-fix', False),
+    ('', False)])
+def test_worker_window_allows_digits_in_the_code(window, worker):
+    """tangentswarm #537: b4-48-... is a worker window; windows with no code-nnn-branch form are not."""
+    assert bool(slots.WORKER_WINDOW.match(window)) is worker
+
+
+def test_idle_worker_with_a_digit_code_is_parked_and_unrelated_windows_are_not(tmp_path, monkeypatch):
+    """tangentswarm #537: idle_others finds b4-48-... and b4-gd-7-..., keeps imp-22-rtl-eval as
+    before, and leaves a coordinator and the windows with no code-nnn-branch form alone."""
+    d = tmp_path / 'sessions'
+    d.mkdir()
+    now = 100_000.0
+    idle_at = now - slots.IDLE_PARK - 1
+    windows = {'%1': 'b4-48-fix-login', '%2': 'b4-gd-7-board', '%3': 'imp-22-rtl-eval',
+               '%4': 'claude-swarm-shells', '%5': 'b4', '%6': 'b4-gd', '%7': '4b-48-fix',
+               '%8': slots.NO_PARK_PREFIXES[0] + '26-auto-coordinator-1', '%9': '2026-12-13-notes'}
+    for i, pane in enumerate(sorted(windows), 1):
+        (d / f'{i}.json').write_text(json.dumps({'pid': i, 'cwd': f'/home/u/ver/other.w{i}', 'status': 'idle',
+                                                 'sessionId': f's{i}', 'tmux': f'{slots.TMUX_SESSION}:@1.{pane}',
+                                                 'statusUpdatedAt': idle_at * 1000}))
+    monkeypatch.setattr(slots, 'WORKTREE_PARENT', Path('/home/u/ver'))
+    found = slots.idle_others(sessions=d, alive=lambda pid: True, now=now, windows=windows)
+    assert sorted(c['window'] for c in found) == ['b4-48-fix-login', 'b4-gd-7-board', 'imp-22-rtl-eval']
+
+
 def _writer(path, base, n):
     from tangentswarm import slots as S
     for i in range(n):

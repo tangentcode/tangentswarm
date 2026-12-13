@@ -583,14 +583,17 @@ def _park(c, out):
 
 
 IDLE_PARK = int(os.environ.get('SWARM_IDLE_PARK', '1800'))  # s idle before a non-PR worker is parked
-WORKER_WINDOW = re.compile(r'^[a-z]+-\d+-')                    # code-nnn-branch
+# code-nnn-branch. The code is a window code (board.window_code): one or more parts joined by a
+# hyphen, each a letter and then letters or digits (imp, b4, b4-gd). nnn is the first all-digit
+# part, and a branch part must follow it (tangentswarm #537).
+WORKER_WINDOW = re.compile(r'^[a-z][a-z0-9]*(?:-[a-z][a-z0-9]*)*-\d+-.')
 NO_PARK_PREFIXES = tuple(os.environ.get('SWARM_NO_PARK', 'meth-').split(','))  # coordinator sessions
 
 
 def idle_others(sessions=None, alive=None, now=None, windows=None):
     """Michal 2026-11-15 4:40 AM ET: idle agents are closed with /exit, keeping the window. The
     Claudes that no PR card governs: a live Claude outside the platform worktrees, in a
-    worker window (code-nnn-branch, such as imp-22-rtl-eval) of the agents tmux session,
+    worker window (code-nnn-branch, such as imp-22-rtl-eval or b4-48-fix) of the agents tmux session,
     idle for IDLE_PARK s or more (statusUpdatedAt). Coordinator windows (NO_PARK_PREFIXES)
     are never parked. Returns [{pid, session, cwd, pane, window, idle_s}]."""
     alive = alive or _alive
