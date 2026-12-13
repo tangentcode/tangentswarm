@@ -185,6 +185,43 @@ describe('push hub', () => {
     expect(ofType(c, 'boards').length).toBe(after)
   })
 
+  it('sends events and agents only to the clients that turned them on (#508)', async () => {
+    let n = 0
+    const {port} = await startHub({
+      events: async () => { n += 1; return `{"ok":true,"generated_at":${n},"events":[1]}` },
+      agents: async () => '{"ok":true,"agents":[]}',
+    }, {every: {events: 1, agents: 1}})
+    const a = await connect(port)
+    const b = await connect(port)
+    a.send({type: 'events', on: true})
+    a.send({type: 'events', on: true})                // duplicate: no second push
+    b.send({type: 'agents', on: true})
+    await sleep(150)
+    expect(n).toBeGreaterThan(2)                       // read on each tick ...
+    expect(ofType(a, 'events')).toHaveLength(1)        // ... but sent once: only generated_at changed
+    expect(ofType(a, 'agents')).toHaveLength(0)
+    expect(ofType(b, 'events')).toHaveLength(0)
+    expect(ofType(b, 'agents')).toHaveLength(1)
+    a.send({type: 'events', on: false})
+    a.send({type: 'events', on: true})                 // on again: the client gets the data again
+    await sleep(80)
+    expect(ofType(a, 'events')).toHaveLength(2)
+  })
+
+  it('does not send events to a client that turned them off during the read', async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((ok) => { release = ok })
+    const {port} = await startHub({events: async () => { await gate; return '{"ok":true}' }}, {every: {events: 1000}})
+    const c = await connect(port)
+    c.send({type: 'events', on: true})                 // the read waits on the gate
+    await sleep(50)
+    c.send({type: 'events', on: false})
+    await sleep(50)
+    release()
+    await sleep(50)
+    expect(ofType(c, 'events')).toHaveLength(0)
+  })
+
   it('refuses another site, accepts its own site, and closes on an unmasked frame', async () => {
     const {port} = await startHub({windows: async () => '{"ok":true}'})
     expect((await connect(port, {Origin: 'https://evil.example'})).status).toBe(403)

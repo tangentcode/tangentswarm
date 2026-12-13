@@ -5,9 +5,11 @@
 // each topic on its own period and sends it to each client only when it changed for that
 // client. With no client connected there is no timer.
 //
-// topics: {name: async (arg) => JSON body string}. Two topics are per client:
+// topics: {name: async (arg) => JSON body string}. These topics are per client:
 //   pane    sent only to a client that asked for a pane: {"type":"pane","id":"%NNN"|null}
-//   boards  sent only to a client that asked for boards: {"type":"boards","on":true|false}
+//   boards, events, agents
+//           sent only to a client that turned the topic on: {"type":<topic>,"on":true|false}
+//           (boards: the Boards view; events and agents: the events panel, #508)
 // Every other topic goes to every client. A push is {"type":<topic>,"data":<body>}, plus
 // "id" for a pane. Client frames must be masked and unfragmented, at most maxIn bytes.
 import crypto from 'node:crypto';
@@ -17,13 +19,16 @@ import type { Duplex } from 'node:stream';
 export type TopicReader = (arg?: string) => Promise<string>;
 export type Topics = Partial<Record<'uptime' | 'windows' | 'limits' | 'pane' | 'boards' | string, TopicReader>>;
 
+// The topics that a client turns on and off with {"type":<topic>,"on":true|false}.
+export const SUBSCRIPTIONS = new Set(['boards', 'events', 'agents']);
+
 export interface Frame { fin: boolean; op: number; payload: Buffer }
 
 interface Client {
   sock: Duplex;
   buf: Buffer;
   pane: string | null;
-  boards: boolean;
+  subs: Set<string>;
   sent: Map<string, string>;
   missedPongs: number;
   closed: boolean;
@@ -105,7 +110,7 @@ export function stableKey(body: string, topic: string): string {
   return topic === 'boards' ? k.replace(/"snapshot_at":[0-9.]+/g, '') : k;
 }
 
-export const DEFAULT_EVERY: Record<string, number> = { uptime: 5, windows: 3, limits: 15, pane: 2, boards: 10, ping: 25 };
+export const DEFAULT_EVERY: Record<string, number> = { uptime: 5, windows: 3, limits: 15, pane: 2, boards: 10, events: 1, agents: 3, ping: 25 };
 
 export function createPushHub({
   topics,
@@ -182,7 +187,8 @@ export function createPushHub({
     busy.add(topic);
     try {
       const body = await read();
-      for (const c of who) if (topic !== 'boards' || c.boards) push(c, topic, topic, body);
+      // a client may have turned the topic off while it was read: check again now
+      for (const c of who) if (!SUBSCRIPTIONS.has(topic) || c.subs.has(topic)) push(c, topic, topic, body);
     } catch (e) {
       log(`ws push ${topic}: ${(e as Error).message}`);
     } finally {
@@ -192,7 +198,7 @@ export function createPushHub({
 
   function audience(topic: string, all: Client[]): Client[] {
     if (topic === 'pane') return all.filter((c) => c.pane);
-    if (topic === 'boards') return all.filter((c) => c.boards);
+    if (SUBSCRIPTIONS.has(topic)) return all.filter((c) => c.subs.has(topic));
     return all;
   }
 
@@ -223,12 +229,13 @@ export function createPushHub({
       c.pane = id;
       for (const k of [...c.sent.keys()]) if (k.startsWith('pane:')) c.sent.delete(k);
       if (c.pane) run('pane', [c]);
-    } else if (m.type === 'boards') {
+    } else if (typeof m.type === 'string' && SUBSCRIPTIONS.has(m.type)) {
+      const t: string = m.type;
       const on = m.on === true;
-      if (on === c.boards) return;
-      c.boards = on;
-      c.sent.delete('boards');
-      if (c.boards) run('boards', [c]);
+      if (on === c.subs.has(t)) return;
+      if (on) c.subs.add(t); else c.subs.delete(t);
+      c.sent.delete(t);
+      if (on) run(t, [c]);
     }
   }
 
@@ -275,7 +282,7 @@ export function createPushHub({
     const tcp = sock as Duplex & { setNoDelay?: (v: boolean) => void; setTimeout?: (ms: number) => void };
     tcp.setNoDelay?.(true);
     tcp.setTimeout?.(0);
-    const c: Client = { sock, buf: Buffer.alloc(0), pane: null, boards: false, sent: new Map(), missedPongs: 0, closed: false };
+    const c: Client = { sock, buf: Buffer.alloc(0), pane: null, subs: new Set(), sent: new Map(), missedPongs: 0, closed: false };
     clients.add(c);
     sock.on('data', (d: Buffer) => data(c, d));
     sock.on('close', () => drop(c));
