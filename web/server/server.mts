@@ -25,8 +25,9 @@
 //   Claude transcript (<claude_projects>/<worktree>/<session>.jsonl). Keys and panes must
 //   be in the current snapshot; file paths are built from the snapshot, never the request.
 //
-// /status/api/boards[?board=N|all]: every swarm project board as columns and cards (see the
-// boards section below for its sources and its GitHub budget). Read-only: no card moves.
+// /status/api/boards[?board=N|owner/N|all]: every open project board of the org as columns and
+// cards, each with its short label (see the boards section below for its sources and its
+// GitHub budget). Read-only: no card moves.
 //
 // /status/api/uptime: server time, time zone and load averages (the numbers `uptime` shows),
 // read from the kernel through os.loadavg(); no command runs.
@@ -51,6 +52,7 @@ import readline from 'node:readline';
 import { createPushHub } from './ws.mts';
 import { createFeed } from './feed.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
+import { createProjectLists, mergeBoards, pickBoards } from './board-list.mts';
 import { loadConfig, PYTHON } from './config.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
@@ -695,8 +697,11 @@ async function getTranscript(params) {
   });
 }
 
-// ---- boards: kanban view of every swarm project board (read-only) -------------------------
-// Sources, cheapest first:
+// ---- boards: kanban view of every open project board of the org (read-only) ---------------
+// The boards (tangentswarm #512): the boards of config.toml, plus every other open project of
+// their owners (one projectsV2 query per owner, kept BOARDS_TTL_MS; board-list.mts). Each has a
+// short label ([web] board_labels, webconfig.py) and its GitHub title as the full name.
+// Sources of the cards, cheapest first:
 //   1. Project 4's own snapshot (tangentswarm.boardcache.PATH). The
 //      swarm keeps it current from webhook events, but it holds only OPEN items.
 //   2. One paginated ProjectV2 items query per board (100 items a page), with the gh token.
@@ -772,7 +777,49 @@ function cardOf(it) {
   };
 }
 
-async function gqlPost(token, variables) {
+const PROJECTS_Q = `query($org:String!,$c:String){
+ rateLimit{cost remaining resetAt}
+ organization(login:$org){projectsV2(first:100, after:$c){pageInfo{hasNextPage endCursor}
+  nodes{number title url closed}}}}`;
+const PROJECTS_MAX_PAGES = 5;
+
+async function fetchProjects(owner) {
+  if (Date.now() < gqlPausedUntil) {
+    throw new Error(`GitHub GraphQL rate limit: board queries paused until ${new Date(gqlPausedUntil).toISOString()}`);
+  }
+  const token = await readToken();
+  if (!token) throw new Error('no GitHub token (gh auth token)');
+  const out = [];
+  let cursor = null;
+  for (let page = 0; page < PROJECTS_MAX_PAGES; page += 1) {
+    const d = await gqlPost(token, { org: owner, c: cursor }, PROJECTS_Q);
+    const ps = d.organization && d.organization.projectsV2;
+    if (!ps) throw new Error(`organization ${owner} not found`);
+    for (const p of ps.nodes || []) {
+      if (!p || !Number.isInteger(p.number)) continue;
+      out.push({ owner, number: p.number, title: p.title || '', closed: !!p.closed,
+        url: /^https:\/\/github\.com\//.test(p.url || '') ? p.url : '' });
+    }
+    if (!ps.pageInfo.hasNextPage) break;
+    cursor = ps.pageInfo.endCursor;
+  }
+  return out;
+}
+
+const projectLists = createProjectLists({
+  fetchProjects,
+  ttlMs: BOARDS_TTL_MS,
+  log: (m) => console.error(m),
+});
+
+// Every board to show, from the config dump and the project lists of its owners.
+async function listedBoards(cfg) {
+  const configured = (cfg.boards || []).filter((b) => Number.isInteger(b.number) && OWNER_RE.test(b.owner || ''));
+  const projects = await projectLists.list(configured.map((b) => b.owner));
+  return mergeBoards(configured, projects, cfg.labels || {});
+}
+
+async function gqlPost(token, variables, query = BOARD_Q) {
   const res = await fetch(`${GH_API}/graphql`, {
     method: 'POST',
     headers: {
@@ -780,7 +827,7 @@ async function gqlPost(token, variables) {
       'Content-Type': 'application/json',
       'User-Agent': 'swarm-status-page',
     },
-    body: JSON.stringify({ query: BOARD_Q, variables }),
+    body: JSON.stringify({ query, variables }),
     signal: AbortSignal.timeout(30000),
   });
   const text = await res.text();
@@ -917,9 +964,7 @@ async function getBoards(params) {
   let cfg;
   try { cfg = JSON.parse(list.body); } catch { cfg = {}; }
   if (!cfg.ok) return jsonReply(503, { ok: false, error: cfg.error || 'cannot read the board config' });
-  const boards = (cfg.boards || []).filter((b) => Number.isInteger(b.number) && OWNER_RE.test(b.owner || ''));
-  const want = params.get('board');
-  const pick = want && want !== 'all' ? boards.filter((b) => String(b.number) === want) : boards;
+  const pick = pickBoards(await listedBoards(cfg), params.get('board'));
   if (!pick.length) return jsonReply(404, { ok: false, error: 'unknown board' });
   await Promise.all(pick.map(boardEntry));
   const snap = await getSnapshot();
@@ -953,9 +998,12 @@ async function getBoards(params) {
     return {
       number: b.number,
       owner: b.owner,
-      repos: b.repos,
-      title: (g && g.title) || `Project ${b.number}`,
-      url: (g && g.url) || '',
+      key: b.key,
+      label: b.label,
+      swarm: b.swarm,
+      repos: b.repos.length ? b.repos : [...new Set(cards.map((c) => c.repo).filter(Boolean))].sort(),
+      title: (g && g.title) || b.name || `Project ${b.number}`,
+      url: (g && g.url) || b.url || '',
       columns,
       cards,
       fetched_at: hit.at ? Math.round(hit.at / 1000) : null,

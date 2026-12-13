@@ -27,6 +27,17 @@ from tangentswarm import paths as _paths  # noqa: E402
 DEFAULT_HOST = '127.0.0.1'
 DEFAULT_PORT = 8781
 
+# The short label of each board on the Boards grid, keyed "owner/number" (a project number is
+# not unique across owners). Michal's labels (tangentswarm #512, 2026-12-13). [web] board_labels
+# adds to them or replaces them; a board with no label shows a slug of its GitHub title.
+DEFAULT_BOARD_LABELS = {
+    'tangentcode/4': 'mn',
+    'tangentcode/5': 'imp',
+    'tangentcode/6': 'meth',
+    'tangentcode/8': 'tcode',
+    'tangentcode/9': 'bex',
+}
+
 
 def get(key, default=None):
     """One [web] value, or default when it is not set."""
@@ -48,6 +59,21 @@ def parked_dir():
     """
     from tangentswarm import parking
     return path('parked_dir', str(parking.SCREENS))
+
+
+def board_labels():
+    """{"owner/number": label}: DEFAULT_BOARD_LABELS, then the [web] board_labels table on top.
+
+    Keys are lower case. An empty label in the config removes the default one."""
+    out = dict(DEFAULT_BOARD_LABELS)
+    table = _config.get('web', 'board_labels', default=None)
+    for k, v in (table.items() if isinstance(table, dict) else ()):
+        key, label = str(k).strip().lower(), str(v).strip() if isinstance(v, str) else ''
+        if label:
+            out[key] = label
+        else:
+            out.pop(key, None)
+    return out
 
 
 def settings():

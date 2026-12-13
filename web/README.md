@@ -19,7 +19,7 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   - `pane?id=%NNN`
   - `parked-screen?key=...`
   - `transcript?...`
-  - `boards[?board=N|all]`
+  - `boards[?board=N|owner/N|all]`
   - `events`, `agents` (the events panel, below)
 - `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
   when it changed:
@@ -32,6 +32,19 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   
   If the socket drops, the page falls back to polling the HTTP endpoints and reconnects with
   a growing delay. The protocol is described at the top of `server/ws.mts`.
+- The Boards view (tangentswarm #512) shows every open project of the owners of the swarm's
+  boards, not only the boards in `config.toml`. `server/board-list.mts` reads the project list
+  of each owner from GitHub (one query per owner, kept for the board cache time), so a new
+  project shows up with no code change. When that read fails, the last list stays; with no
+  list, the page shows the configured boards.
+  - Each board has a short label on the grid (`mn`, `meth`, `imp`, `tcode`, `bex`). The full
+    name is the tooltip. The labels of tangentcode are built in
+    (`webconfig.DEFAULT_BOARD_LABELS`); `[web] board_labels` in the config adds or replaces
+    one, keyed `"owner/number"`. A board with no label shows a slug of its GitHub title.
+  - A board that the swarm does not run is marked "read-only". The whole page is read-only.
+  - "All boards" has a Swimlanes toggle (`src/board-lanes.ts`). On: each board is one lane
+    across shared status columns. Off: all cards share one set of columns, and each card
+    shows the label of its board. The browser keeps the toggle state (`localStorage`).
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
 - The usage strip (`src/usage-strip.ts`, bar math in `src/usage-bars.ts`) is a row of tiny

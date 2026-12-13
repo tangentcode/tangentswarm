@@ -128,3 +128,39 @@ def test_dump_config_gives_the_node_server_the_parking_directory(tmp_path):
     out = json.loads(r.stdout)
     assert out['ok'] is True
     assert out['parked_dir'] == str(screens)
+
+
+# ---- tangentswarm #512: the short label of each board on the Boards grid -------------------
+
+def test_board_labels_default_to_the_org_labels(webconfig):
+    wc = webconfig('[project]\nnumber = 4\n')
+    assert wc.board_labels() == wc.DEFAULT_BOARD_LABELS
+    assert wc.board_labels() is not wc.DEFAULT_BOARD_LABELS          # a copy: a caller cannot change the defaults
+
+
+def test_board_labels_from_the_config_add_replace_and_remove(webconfig):
+    wc = webconfig('[web]\nboard_labels = { "TangentCode/4" = "plat", "other-org/4" = "theirs", "tangentcode/9" = "" }\n')
+    labels = wc.board_labels()
+    assert labels['tangentcode/4'] == 'plat'                         # replaced, key in any letter case
+    assert labels['other-org/4'] == 'theirs'                         # the same number of another owner: its own label
+    assert 'tangentcode/9' not in labels                             # an empty label removes the default
+    kept = {k: v for k, v in wc.DEFAULT_BOARD_LABELS.items() if k not in ('tangentcode/4', 'tangentcode/9')}
+    assert kept and all(labels[k] == v for k, v in kept.items())
+
+
+def test_board_labels_ignore_a_value_that_is_no_table(webconfig):
+    wc = webconfig('[web]\nboard_labels = "mn"\n')
+    assert wc.board_labels() == wc.DEFAULT_BOARD_LABELS
+
+
+def test_dump_boards_prints_the_names_and_the_labels(tmp_path):
+    cfg = tmp_path / 'config.toml'
+    cfg.write_text('[web]\nboard_labels = { "tangentcode/77" = "new" }\n')
+    env = {**os.environ, 'TANGENTSWARM_CONFIG': str(cfg),
+           'TANGENTSWARM_SRC': str(Path(__file__).resolve().parents[1])}
+    r = subprocess.run([sys.executable, str(WEB_SERVER / 'dump_boards.py')], env=env,
+                       capture_output=True, text=True, timeout=60)
+    out = json.loads(r.stdout)
+    assert out['ok'] is True
+    assert out['labels']['tangentcode/77'] == 'new'
+    assert all('name' in b and 'owner' in b for b in out['boards'])

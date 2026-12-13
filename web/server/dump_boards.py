@@ -2,14 +2,16 @@
 """The swarm's project boards, for the /status/ Boards view (read-only, no GitHub call).
 
 It prints tangentswarm.board.BOARDS (built from the tangentswarm config.toml) as JSON:
-number, owner, repos and the configured Status column names in config order. Node ids, option
-ids and bot files are left out.
+number, owner, repos, name and the configured Status column names in config order. Node ids,
+option ids and bot files are left out. "labels" is the short label of each board on the grid,
+keyed owner/number (webconfig.board_labels, tangentswarm #512). The Node server adds the other
+open projects of the owners from GitHub (web/server/board-list.mts).
 """
 import json
 import os
 import sys
 
-import webconfig  # noqa: E402,F401  (puts the tangentswarm checkout on sys.path)
+import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
 
 
 def main():
@@ -19,9 +21,10 @@ def main():
             'number': b.number,
             'owner': b.owner,
             'repos': list(b.repos),
+            'name': b.name,
             'columns': [c for c, opt in b.option.items() if opt],
         } for b in board.BOARDS]
-        print(json.dumps({'ok': True, 'boards': boards}))
+        print(json.dumps({'ok': True, 'boards': boards, 'labels': webconfig.board_labels()}))
         return 0
     except Exception as e:
         print(json.dumps({'ok': False, 'error': f'{type(e).__name__}: {e}'}))

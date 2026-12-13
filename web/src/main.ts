@@ -2,6 +2,7 @@ import './style.css';
 import './server-clock.ts';
 import './usage-strip.ts';
 import './swarm-events.ts';
+import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -31,6 +32,7 @@ app.innerHTML = `
   <section id="view-boards" class="boards-view" hidden>
     <div class="boards-bar">
       <div id="board-tabs" class="board-tabs"></div>
+      <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
       <button type="button" id="boards-reload" class="btn">Reload</button>
       <span id="boards-status" class="muted small"></span>
     </div>
@@ -704,7 +706,9 @@ refreshLimits();
 refreshUptime();
 setLinkState();
 
-// ---- Boards view: kanban grid per swarm board (read-only; pushed while open, else loaded on open) ----
+// ---- Boards view: kanban grid per project board (read-only; pushed while open, else loaded on open) ----
+// Every open board of the org, under its short label (tangentswarm #512). "All boards" has two
+// layouts (board-lanes.ts): swimlanes, or one set of columns with a board tag on each card.
 const BOARDS_API = '/status/api/boards';
 const COLLAPSED_BY_DEFAULT = new Set(['Done', 'Canceled']);
 const boardTabsEl = document.querySelector('#board-tabs');
@@ -717,6 +721,10 @@ const windowsMetaEl = document.querySelector('#windows-meta');
 let boardsData = null;
 let boardsLoading = false;
 let boardPick = 'all';
+const ALL = 'all';   // the column-state key of the shared columns of "All boards"
+const swimlanesEl = document.querySelector('#swimlanes');
+const swimlanesWrapEl = document.querySelector('#swimlanes-wrap');
+let swimlanes = readSwimlanes((() => { try { return localStorage; } catch { return null; } })());
 const colOpen = new Map();   // `${board}:${column}` -> true/false (user choice)
 
 function isOpen(board, col) {
@@ -724,7 +732,7 @@ function isOpen(board, col) {
   return colOpen.has(k) ? colOpen.get(k) : !COLLAPSED_BY_DEFAULT.has(col);
 }
 
-function cardHtml(c) {
+function cardHtml(c, tag = null) {
   const repo = (c.repo || '').split('/').pop();
   const ref = c.number ? `${repo}#${c.number}` : 'draft';
   const kind = c.kind === 'pr' ? (c.draft ? 'draft PR' : 'PR') : c.kind === 'issue' ? 'issue' : 'note';
@@ -741,7 +749,7 @@ function cardHtml(c) {
   }
   const labels = (c.labels || []).map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
   return `<div class="kcard kind-${esc(c.kind)}">
-    <div class="kref"><span class="mono">${esc(ref)}</span> <span class="kkind">${esc(kind)}</span>${closed}${worker ? ` ${worker}` : ''}</div>
+    <div class="kref">${tag ? `<span class="btag" title="${esc(tag.name)}">${esc(tag.label)}</span> ` : ''}<span class="mono">${esc(ref)}</span> <span class="kkind">${esc(kind)}</span>${closed}${worker ? ` ${worker}` : ''}</div>
     <div class="ktitle">${title}</div>
     ${labels ? `<div class="klabels">${labels}</div>` : ''}
   </div>`;
@@ -753,36 +761,94 @@ function boardHtml(b) {
   const head = boardHead(b);
   const cols = b.columns.map((col) => {
     const cards = by.get(col) || [];
-    const open = isOpen(b.number, col) && cards.length > 0;
+    const open = isOpen(boardKeyOf(b), col) && cards.length > 0;
     const empty = cards.length === 0;
     return `<div class="kcol${open ? '' : ' closed'}${empty ? ' empty' : ''}">
-      <button type="button" class="khead" data-board="${esc(b.number)}" data-col="${esc(col)}" ${empty ? 'disabled' : ''}
+      <button type="button" class="khead" data-board="${esc(boardKeyOf(b))}" data-col="${esc(col)}" ${empty ? 'disabled' : ''}
         title="${empty ? '' : open ? 'Collapse' : 'Expand'}"><span>${esc(col)}</span> <span class="kcount">${esc(cards.length)}</span></button>
-      ${open ? `<div class="kcards">${cards.map(cardHtml).join('')}</div>` : ''}
+      ${open ? `<div class="kcards">${cards.map((c) => cardHtml(c)).join('')}</div>` : ''}
     </div>`;
   }).join('');
   return `<div class="board">${head}<div class="kanban">${cols}</div></div>`;
+}
+
+// A board the swarm does not run: shown, but the swarm moves no card on it.
+const READ_ONLY = (b) => (b.swarm === false
+  ? '<span class="lbl" title="The swarm does not run this board. It is shown read-only.">read-only</span> ' : '');
+
+// The shared column heads of "All boards": one open/closed state for all lanes.
+function sharedHeads(s) {
+  return s.columns.map((col, i) => {
+    const n = s.counts[i];
+    const open = isOpen(ALL, col) && n > 0;
+    return { col, n, open, cls: `kcol${open ? '' : ' closed'}${n ? '' : ' empty'}` };
+  });
+}
+
+function headButton(h) {
+  return `<button type="button" class="khead" data-board="${ALL}" data-col="${esc(h.col)}" ${h.n ? '' : 'disabled'}
+    title="${h.n ? (h.open ? 'Collapse' : 'Expand') : ''}"><span>${esc(h.col)}</span> <span class="kcount">${esc(h.n)}</span></button>`;
+}
+
+// The boards that could not be read, above the shared grid.
+function boardNotes(boards) {
+  const bad = boards.filter((b) => b.error);
+  return bad.length ? `<div class="bnotes">${bad.map((b) =>
+    `<span class="reason small"><span class="btag" title="${esc(boardName(b))}">${esc(boardLabel(b))}</span> ${esc(b.error)}</span>`).join('')}</div>` : '';
+}
+
+// Swimlanes on: one lane per board across the shared status columns.
+function lanesHtml(boards) {
+  const s = shared(boards);
+  const heads = sharedHeads(s);
+  const top = `<div class="lane lane-top"><div class="lname"></div>${heads.map((h) => `<div class="${h.cls}">${headButton(h)}</div>`).join('')}</div>`;
+  const lanes = s.lanes.map((l) => {
+    const b = l.board;
+    const link = safeUrl(b.url);
+    const name = `<span class="lanelabel" title="${esc(l.tag.name)}">${esc(l.tag.label)}</span>`;
+    const cells = heads.map((h, i) => {
+      const cards = l.cells[i];
+      const body = h.open ? cards.map((c) => cardHtml(c)).join('') : (cards.length ? `<span class="kcount">${esc(cards.length)}</span>` : '');
+      return `<div class="${h.cls} lcell"><div class="kcards">${body}</div></div>`;
+    }).join('');
+    return `<div class="lane" data-lane="${esc(l.tag.key)}"><div class="lname">${link ? `<a class="tlink" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${name}</a>` : name}
+      <span class="muted small">${esc(l.count)} ${l.count === 1 ? 'card' : 'cards'}</span>${READ_ONLY(b)}</div>${cells}</div>`;
+  }).join('');
+  return `<div class="board">${boardNotes(boards)}<div class="lanes">${top}${lanes}</div></div>`;
+}
+
+// Swimlanes off: all cards in one set of columns, each card tagged with its board.
+function mergedHtml(boards) {
+  const s = shared(boards);
+  const cells = merged(s);
+  const cols = sharedHeads(s).map((h, i) => `<div class="${h.cls}">${headButton(h)}
+    ${h.open ? `<div class="kcards">${cells[i].map((c) => cardHtml(c, c.board)).join('')}</div>` : ''}</div>`).join('');
+  return `<div class="board">${boardNotes(boards)}<div class="kanban merged">${cols}</div></div>`;
 }
 
 function boardHead(b) {
   const when = b.fetched_at ? `board read ${clock(b.fetched_at)}` : 'board not read yet';
   const snap = b.snapshot_at ? ` · swarm snapshot ${clock(b.snapshot_at)}` : '';
   const link = safeUrl(b.url);
-  return `<div class="bhead"><h2>${link ? `<a class="tlink" href="${esc(link)}" target="_blank" rel="noopener noreferrer">` : ''}Project ${esc(b.number)}: ${esc(b.title)}${link ? '</a>' : ''}</h2>
-    <span class="muted small">${esc(b.repos.join(', '))} · ${esc(b.cards.length)} cards · ${esc(when + snap)}</span>
+  return `<div class="bhead"><h2>${link ? `<a class="tlink" href="${esc(link)}" target="_blank" rel="noopener noreferrer">` : ''}<span title="${esc(boardName(b))}">${esc(boardLabel(b))}</span>: ${esc(b.title)}${link ? '</a>' : ''}</h2>
+    ${READ_ONLY(b)}<span class="muted small">${esc((b.repos || []).join(', '))} · ${esc(b.cards.length)} cards · ${esc(when + snap)}</span>
     ${b.error ? `<span class="reason small">${esc(b.error)}</span>` : ''}</div>`;
 }
 
 function renderBoards() {
   const d = boardsData;
   if (!d) return;
-  const tabs = [...d.boards.map((b) => [String(b.number), `Project ${b.number}`]), ['all', 'All boards']];
+  const tabs = [...d.boards.map((b) => [boardKeyOf(b), boardLabel(b), boardName(b)]), ['all', 'All boards', 'Every board']];
   if (!tabs.some(([k]) => k === boardPick)) boardPick = 'all';
-  boardTabsEl.innerHTML = tabs.map(([k, label]) =>
-    `<button type="button" class="vtab${k === boardPick ? ' on' : ''}" data-board-tab="${esc(k)}">${esc(label)}</button>`).join('');
-  const shown = boardPick === 'all' ? d.boards : d.boards.filter((b) => String(b.number) === boardPick);
+  boardTabsEl.innerHTML = tabs.map(([k, label, name]) =>
+    `<button type="button" class="vtab${k === boardPick ? ' on' : ''}" data-board-tab="${esc(k)}" title="${esc(name)}">${esc(label)}</button>`).join('');
+  const all = boardPick === 'all';
+  swimlanesWrapEl.hidden = !all;
+  swimlanesEl.checked = swimlanes;
+  const shown = all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick);
   const x = boardsEl.scrollLeft;
-  boardsEl.innerHTML = shown.map(boardHtml).join('') || '<div class="muted pad">No boards.</div>';
+  const html = !shown.length ? '' : !all ? shown.map(boardHtml).join('') : swimlanes ? lanesHtml(shown) : mergedHtml(shown);
+  boardsEl.innerHTML = html || '<div class="muted pad">No boards.</div>';
   boardsEl.scrollLeft = x;
   const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
   boardsStatusEl.textContent = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
@@ -842,6 +908,11 @@ boardsEl.addEventListener('click', (e) => {
   if (!h || h.disabled) return;
   const k = `${h.dataset.board}:${h.dataset.col}`;
   colOpen.set(k, !isOpen(h.dataset.board, h.dataset.col));
+  renderBoards();
+});
+swimlanesEl.addEventListener('change', () => {
+  swimlanes = swimlanesEl.checked;
+  try { writeSwimlanes(localStorage, swimlanes); } catch { /* no storage: the state lasts until the reload */ }
   renderBoards();
 });
 document.querySelector('#boards-reload').addEventListener('click', loadBoards);

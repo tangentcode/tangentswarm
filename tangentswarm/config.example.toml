@@ -138,6 +138,11 @@ hold_merge = ["tangentcode/minbot"]
 # parked_dir = "~/srv/parked-screens"
 # claude_projects = "~/.claude/projects"            # Claude Code transcripts
 # boards_cache = "~/.local/state/tangentswarm/web/boards-cache.json"
+# The Boards view shows every open project of the owners of the [[boards]] above (read from
+# GitHub), each under a short label. The labels of tangentcode are built in
+# (webconfig.DEFAULT_BOARD_LABELS). Add or replace one here, keyed "owner/number". A board
+# with no label shows a slug of its GitHub title.
+# board_labels = { "tangentcode/4" = "mn", "tangentcode/6" = "meth" }
 # events_db = "~/.local/state/swarm-flow/events.sqlite"  # the events panel (default: $SWARM_EVENTS_DB or eventdb.PATH)
 # Account limits panel. Commands without a path are looked up on PATH.
 # gh = "gh"
