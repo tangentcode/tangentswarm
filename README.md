@@ -1673,7 +1673,9 @@ Codex-clean" on every pass. The Auto Review check of a board without staging
 draft, and its head has no Codex result, no running review and no failed review. The ask goes
 through `ask()`, so it is one `@codex review` per repo, PR and head, posted by the same
 account as every other ask, and logged as a round. A Dependabot PR gets the same ask; it is
-not routed to the board owner. This check does not ask again when Codex stays silent
+not routed to the board owner. Right before the post the check reads its card again (`boardflow.card_still`,
+`ask(guard_first=True)`): a card that left Auto Review or has a new head gets no ask and no
+round. This check does not ask again when Codex stays silent
 (`no_silent_retry`): a repo where Codex never answers gets one ask per head, and the
 Auto Review sitting report (`autosit`) names the PR.
 

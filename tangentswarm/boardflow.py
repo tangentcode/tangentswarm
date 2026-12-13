@@ -41,7 +41,8 @@ def failed_ask(adv, n, repo, card, d, ask=None, first=False):
     tangentswarm #534: first is True when the head has no Codex round (needs_first_ask). Then
     the same poster makes the first ask of the head: one "@codex review" per repo, PR and head,
     logged as a round. A silent Codex gets no second ask (no_silent_retry).
-    A PR whose head moved since the board read gets no ask. Never raises."""
+    A PR whose head moved since the board read gets no ask. A card that left Auto Review or
+    got a new head after this check's read gets none either (card_still). Never raises."""
     from . import codexrounds
     head = d.get('headRefOid') or ''
     failed = codexrounds.failed_after(d, None) is not None
@@ -49,8 +50,8 @@ def failed_ask(adv, n, repo, card, d, ask=None, first=False):
         return None
     try:
         res = (ask or codexrounds.ask)(n, head, 'swarm-advance', d, repo=repo, dry=adv.dry, retry_only=not first,
-                                       no_silent_retry=True,
-                                       still=board.still_in(adv.g, card.get('item'), (board.AUTO_REVIEW,)))
+                                       no_silent_retry=True, guard_first=True,
+                                       still=card_still(adv, n, repo, card, head))
     except Exception as e:
         what = 'after a failed review' if failed else f"for {head[:8]}, which has no Codex round,"
         _say(adv, f"{repo}#{n}: the Codex ask {what} did not go out: {type(e).__name__}: "
@@ -65,6 +66,24 @@ def failed_ask(adv, n, repo, card, d, ask=None, first=False):
     else:
         _say(adv, f"{repo}#{n}: no Codex ask for {head[:8]}: {res.get('why')}")
     return res
+
+
+def card_still(adv, n, repo, card, head):
+    """The guard of the Auto Review check's Codex ask (Codex on PR #543, AGENTS.md class 1):
+    a function that reads the card again (one small query) and says True only while it is the
+    card of repo#n in Auto Review with the head the ask is for. codexrounds.ask calls it right
+    before the post and before each retry. A card with no item or a repo with no board: True
+    (nothing to check)."""
+    b = board.for_repo(repo)
+    item = card.get('item')
+
+    def still():
+        if b is None or item is None:
+            return True
+        col, now = boards.item_card(adv.g['gql'], b, item)
+        return now is not None and col == board.AUTO_REVIEW and now.get('number') == n \
+            and now.get('repo') == repo and now.get('head') == head
+    return still
 
 
 def needs_first_ask(d, kind):

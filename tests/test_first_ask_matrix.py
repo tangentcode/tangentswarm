@@ -61,6 +61,7 @@ def test_the_auto_review_check_asks_once_for_a_head_with_no_codex_round(monkeypa
     if want:
         (n, head, by, full), kw = asks[0]
         assert (n, head, kw['repo'], kw['dry'], kw['no_silent_retry']) == (47, H, repo, dry, True)
+        assert kw['guard_first'] is True and callable(kw['still'])
         assert kw['retry_only'] is (not first)
 
 
@@ -196,3 +197,35 @@ def test_a_new_head_gets_its_own_ask(monkeypatch):
     monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: details(None, new))
     boardflow.minbot_repo(adv, 47, TS)
     assert len(calls) == 2 and len(rounds()) == 2
+
+
+@pytest.mark.parametrize('change,posts', [
+    (None, 1),
+    ('In Progress', 0),  # a person or the worker took it back
+    ('Needs Input', 0),
+    ('gone', 0),  # the card was removed
+    ('head', 0),  # a new head was pushed
+])
+def test_a_card_that_changes_between_the_check_and_the_post_gets_no_ask(monkeypatch, change, posts):
+    """Codex on PR #543 (class 1): the card is read again right before the first post."""
+    from tangentswarm import boards
+    adv, calls = real(monkeypatch)
+    card = adv.cols[AR][0]
+    read = boards.item_card
+    n = [0]
+
+    def item_card(gql, b, item):
+        n[0] += 1
+        if n[0] == 2 and change:  # read 1 is the check's own; read 2 is the guard before the post
+            if change == 'gone':
+                adv.cols = {}
+            elif change == 'head':
+                adv.cols = {AR: [dict(card, head='n' * 40)]}
+            else:
+                adv.cols = {change: [card]}
+        return read(gql, b, item)
+    monkeypatch.setattr(boards, 'item_card', item_card)
+    assert not boardflow.minbot_repo(adv, 47, TS, card=card)
+    assert n[0] == 2 and len(calls) == posts and len(rounds()) == posts
+    if not posts:
+        assert any('card changed' in line for line in adv.lines)
