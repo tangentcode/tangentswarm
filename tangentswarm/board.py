@@ -55,6 +55,8 @@ HOLD_COLS = (DEFERRED, BLOCKED, DISCUSS, NEEDS_INPUT, TRIAGE)
 DEFAULT_OWNER = 'tangentcode'  # the GitHub org that owns a board with no owner key
 FLOW_SWARM, FLOW_MANAGER = 'swarm', 'manager'  # tangentswarm #220: who runs a board's flow
 FLOWS = (FLOW_SWARM, FLOW_MANAGER)
+MERGE_SCRIPT, MERGE_BOT = 'script', 'bot'  # tangentswarm #539: who merges a board's Ready column
+MERGES = (MERGE_SCRIPT, MERGE_BOT)
 DEFAULT_CHECKS = "the repo's own checks (see its README); they must pass"
 
 
@@ -84,8 +86,14 @@ class Board:
                    "answer_key_file" (its key for POST /api/swarms/{b}/cards/{n}/bot-answer).
       exception_bot {name, url_file, key_file}: tangentswarm #439: the bot that gets only the
                    judgment exceptions of the plain Ready sweep (readysweep), so the swarm
-                   still merges the board by script (owner_bot turns the sweep off). Default:
-                   the owner bot (alerts.exception_bot).
+                   still merges the board by script (owner_bot alone turns the sweep off).
+                   Default: the owner bot (alerts.exception_bot).
+      merge        tangentswarm #539: who merges the Ready column. "script": the plain Ready
+                   sweep (readysweep). "bot": the owner bot, woken with the 'ready' POST
+                   (readywake.post_bot). Default: "bot" on a board with an owner_bot key, else
+                   "script". So owner_bot with merge = "script" gives the board its own bot
+                   for every alert (exceptions, questions) while the script still merges.
+                   "bot" needs an owner_bot key; "script" needs staging or the "swarm" flow.
       flow         "swarm" (default: the swarm's MinBot pass, MERGE-READY merge, Backlog pull
                    and launch) or "manager" (a manager bot merges from Ready and launches its
                    own workers: no automatic merge, no pull, no no-live-claude incident).
@@ -98,7 +106,7 @@ class Board:
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
                  checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None,
-                 exception_bot=None):
+                 exception_bot=None, merge=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
         self.owner = str(owner or DEFAULT_OWNER)
@@ -113,6 +121,15 @@ class Board:
                                                  or f'Project {number}')
         if self.flow not in FLOWS:
             raise ValueError(f"board {number}: flow must be one of {', '.join(FLOWS)} (got {flow!r})")
+        self.merge = str(merge or (MERGE_BOT if self.owner_bot else MERGE_SCRIPT)).strip().lower()
+        # a typo, or a value that leaves nobody to merge, must not silently stop the merges
+        if self.merge not in MERGES:
+            raise ValueError(f"board {number}: merge must be one of {', '.join(MERGES)} (got {merge!r})")
+        if self.merge == MERGE_BOT and not self.owner_bot:
+            raise ValueError(f"board {number}: merge = \"bot\" needs an owner_bot with a url_file")
+        if merge and self.merge == MERGE_SCRIPT and not (self.staging or self.flow == FLOW_SWARM):
+            raise ValueError(f"board {number}: merge = \"script\" needs staging or flow \"swarm\" "
+                             f"(the plain Ready merge does not run on a manager board)")
         if hold_merge is True:
             self.hold_merge = frozenset(self.repos)
         elif hold_merge in (None, False):
@@ -129,6 +146,13 @@ class Board:
     def manager(self):
         """True when a manager bot runs this board's flow (tangentswarm #220)."""
         return self.flow == FLOW_MANAGER
+
+    @property
+    def bot_merges(self):
+        """tangentswarm #539: True when the board's own owner bot merges its Ready column (it
+        gets the 'ready' POST, and the plain Ready sweep stays off). Who gets the alerts is
+        another question: alerts.owner_bot."""
+        return self.merge == MERGE_BOT and bool(self.owner_bot)
 
     @property
     def swarm_flow(self):
@@ -154,7 +178,8 @@ def _board(d, options, default_staging):
     return Board(int(d['number']), d.get('id'), d.get('status_field'), options, d.get('repos') or [],
                  d.get('staging', default_staging), owner=d.get('owner'), window_code=d.get('window_code'),
                  checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
-                 hold_merge=d.get('hold_merge'), name=d.get('name'), exception_bot=d.get('exception_bot'))
+                 hold_merge=d.get('hold_merge'), name=d.get('name'), exception_bot=d.get('exception_bot'),
+                 merge=d.get('merge'))
 
 
 # Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.

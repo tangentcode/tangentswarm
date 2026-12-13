@@ -7,8 +7,10 @@ with this plain script. Michal 2026-12-08: "automate this and stop burning token
     swarm-advance --ready-sweep N     one sweep of board N's Ready column, under the gate lock
 
 Which boards: the platform board (Project 4, with staging) and each board that runs the swarm
-flow (Project 6). A board with its own owner_bot key (a manager board) keeps its bot's wake
-(readywake.post_bot). sweeps(b) decides it.
+flow (Project 6). A board whose own owner bot merges (Board.bot_merges: an owner_bot key and
+no merge = "script") keeps its bot's wake (readywake.post_bot). sweeps(b) decides it.
+tangentswarm #539: a board with owner_bot and merge = "script" is swept, and its owner bot
+gets every alert (the judgment exceptions of this sweep too).
 
 Triggers (all go through the gate queue, so one sweep runs at a time with the other board
 moves, and a request while one runs waits for the next drain):
@@ -59,7 +61,8 @@ head and reason. A reason that needs judgment (not only a wait: a wait is CI sti
 GitHub's UNKNOWN, Michal's approval, a `blocked` hold) also goes to the board owner bot as one
 exception (alerts.tell_owner_bot, once per PR, head and reason). tangentswarm #439: the bot is
 the board's exception_bot (minbot on Project 4), else its owner bot (alerts.exception_bot).
-An exception_bot does not turn the sweep off: only owner_bot does. A board with neither, or a
+An exception_bot does not turn the sweep off: only an owner bot that merges does
+(Board.bot_merges, tangentswarm #539). A board with neither, or a
 bot POST that fails, sends it to swarmbot (webhook.wake_exception) instead. The bot gets no
 'ready' or 'done' event any more.
 
@@ -231,9 +234,10 @@ def is_note(body):
 
 def sweeps(b):
     """True when board b's Ready column is merged by this sweep: the platform board (with
-    staging) or a board that runs the swarm flow, and no own owner bot (a manager board's bot
-    merges its own PRs)."""
-    return b is not None and not b.owner_bot and (b.staging or b.swarm_flow)
+    staging) or a board that runs the swarm flow, whose own owner bot does not merge it
+    (Board.bot_merges, tangentswarm #539: an owner_bot key alone still means the bot merges;
+    with merge = "script" the bot gets the alerts and this sweep merges)."""
+    return b is not None and not b.bot_merges and (b.staging or b.swarm_flow)
 
 
 def swept_boards():

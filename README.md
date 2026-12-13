@@ -1373,8 +1373,33 @@ The board card shows the label, as it shows every label of the PR.
 ### The plain Ready merge: no AI (tangentswarm #414)
 
 The swarm merges the Ready column of Project 4 and Project 6 with a plain script. No bot
-reviews it and no AI tokens are spent. A board with its own `owner_bot` key (a manager
-board) keeps its bot's Ready wake.
+reviews it and no AI tokens are spent. A board whose own owner bot merges (an `owner_bot`
+key and no `merge = "script"`, for example a manager board) keeps its bot's Ready wake.
+
+**Who gets the alerts and who merges are two keys (tangentswarm #539).** `owner_bot` names
+the bot that gets every alert of the board: the exceptions, a worker's question and the
+Ready sweep's judgment exceptions. `merge` says who merges the Ready column:
+
+| `owner_bot` | `merge` | Who merges Ready | Who gets the alerts |
+|---|---|---|---|
+| not set | not set or `"script"` | the plain script | the default (MethBot on a "swarm" flow board; `exception_bot` for the sweep) |
+| set | not set or `"bot"` | the owner bot (one `ready` POST per PR and head) | the owner bot |
+| set | `"script"` | the plain script (no `ready` POST) | the owner bot |
+
+So a board can have tangentbot, ImplishBot or bexbot as its owner for every alert, and the
+script still merges:
+
+```toml
+[[boards]]
+number = 8
+owner_bot = { name = "tangentbot", url_file = "~/.config/tangentbot/alert.url", key_file = "~/.config/tangentbot/alert.key" }
+merge = "script"
+```
+
+An `exception_bot` key still wins for the sweep's judgment exceptions. The config is refused
+at load for a `merge` value that is not `"script"` or `"bot"`, for `"bot"` with no
+`owner_bot`, and for `"script"` on a "manager" flow board with no staging (the script does
+not run there, so nobody would merge).
 
 ```sh
 swarm-advance --ready-sweep N             # one sweep of board N's Ready column, under the gate lock
@@ -1422,8 +1447,8 @@ question, also when it is posted as tangentstorm (tangentswarm #500). A reason t
 still running, GitHub's UNKNOWN, Michal's approval or a `blocked` hold) also goes to the
 board's exception bot as one exception, once per PR, head and reason (tangentswarm #439).
 The exception bot is the board's `exception_bot` key (minbot on Project 4), else its owner
-bot. An `exception_bot` key does not turn the sweep off (an `owner_bot` key does), so the
-script still merges. With no bot, or a failed POST, the exception goes to swarmbot through
+bot. An `exception_bot` key does not turn the sweep off (an `owner_bot` key without
+`merge = "script"` does), so the script still merges. With no bot, or a failed POST, the exception goes to swarmbot through
 the exception wake. The swarm sends no `ready` or `done` event to MethBot.
 
 Project 4 has minbot as its exception bot with no config (tangentswarm #504): the URL of
