@@ -177,6 +177,8 @@ class Launcher:
     def pick_branch(self, n, title):
         """The short slug, or slug-<N> when another PR's branch already has that name."""
         b = slug(title, n)
+        if b in board.protected_anywhere():  # tangentswarm #563: never a protected name (a title "Work")
+            b = f"{b}-{n}"
         if not self.git('ls-remote', 'origin', f'refs/heads/{b}', check=False).strip():
             return b
         # tangentswarm #373: a failed read raises. As '' it picked <slug>-<N>, and draft_pr then

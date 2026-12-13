@@ -84,6 +84,12 @@ window_code = { "tangentcode/tangentswarm" = "swarm", "tangentcode/methodology" 
 # The test command in the worker brief: one string, or one per repo.
 checks = { "tangentcode/tangentswarm" = "the full suite: ~/.venvs/swarm-tmux/bin/python -m pytest", "tangentcode/methodology" = "the repo's own checks (see its README); they must pass", "tangentcode/minbot" = "python -m unittest discover -s tests (see its README); it must pass" }
 # base = "main"                     # the base branch: one string, or one per repo
+# protected (tangentswarm #563): the branch names that are never a PR head (the handoff refuses
+# them) and never a worker branch: one list for every repo, or one list per repo. Default:
+# ["main"]; tangentcode/platform keeps its own list (main, work, deploy, pages-site,
+# pr-screenshots, parked, swarm-shots). The base branch and the repo's default branch are
+# always added. So a branch named work is an ordinary branch on every repo but platform.
+# protected = { "tangentcode/tangentswarm" = ["main", "release"] }
 # hold_merge (tangentswarm #356): the repos whose PRs no tool merges (p6merge on a done report
 # or MERGE-READY, and swarm-ready-merge): the merge is refused and the owner bot gets the
 # exception. Michal merges by hand; his merge event still runs the cleanup. true holds every

@@ -138,7 +138,7 @@ TOOL_WINDOW = int(os.environ.get('SWARM_WEBHOOK_TOOL_WINDOW', '3600'))       # s
 # a card and setting its Status are two GitHub calls: the filer's Status must land first.
 NEW_ISSUE_GRACE = float(os.environ.get('SWARM_NEW_ISSUE_GRACE', '15'))
 MAX_BODY = 2 * 1024 * 1024
-PROTECTED_BRANCHES = {'main', 'work', 'deploy', 'pages-site', 'pr-screenshots', 'parked', 'swarm-shots'}
+PROTECTED_BRANCHES = board.PLATFORM_PROTECTED  # tangentswarm #563: the platform list (used for REPO only)
 # Logged in the event DB only: one row each, no action, never queued (Michal 1:55 PM ET).
 LOG_ONLY = ('push', 'commit_comment', 'discussion', 'discussion_comment', 'pull_request_review_thread',
             'pull_request_review_comment')

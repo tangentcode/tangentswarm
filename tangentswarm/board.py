@@ -58,6 +58,32 @@ FLOWS = (FLOW_SWARM, FLOW_MANAGER)
 MERGE_SCRIPT, MERGE_BOT = 'script', 'bot'  # tangentswarm #539: who merges a board's Ready column
 MERGES = (MERGE_SCRIPT, MERGE_BOT)
 DEFAULT_CHECKS = "the repo's own checks (see its README); they must pass"
+# tangentswarm #563: the branch names no PR may have as its head are per repo. This list is
+# the platform one (work is its integration branch; the others are its deploy and asset
+# branches). On every other repo the default is main plus the repo's default branch, so a
+# branch named work is an ordinary branch there (tanco PR #9 sat as a draft).
+PLATFORM_REPO = 'tangentcode/platform'
+PLATFORM_PROTECTED = frozenset({'main', 'work', 'deploy', 'pages-site', 'pr-screenshots', 'parked', 'swarm-shots'})
+DEFAULT_PROTECTED = frozenset({'main'})
+
+
+def _default_protected(repo):
+    return PLATFORM_PROTECTED if repo == PLATFORM_REPO else DEFAULT_PROTECTED
+
+
+def _protected(value, repos, number):
+    """{repo: frozenset of names} of a board's protected key: one list for every repo, or a
+    table {repo: list}. A wrong shape raises: a typo must not silently drop the protection."""
+    def names(v):
+        if isinstance(v, str) or not isinstance(v, (list, tuple)) or not all(isinstance(x, str) and x for x in v):
+            raise ValueError(f"board {number}: protected must be a list of branch names, or a table "
+                             f"{{repo: list}} (got {value!r})")
+        return frozenset(v)
+    if value is None:
+        return {}
+    if isinstance(value, dict):
+        return {str(k): names(v) for k, v in value.items()}
+    return {r: names(value) for r in repos}
 
 
 def _per_repo(value, repos):
@@ -102,17 +128,22 @@ class Board:
                    merges them by hand, and the merge event still runs the cleanup. true holds
                    every repo of the board. Default: none.
       name         the board's display name on the swarm page switcher (tangentswarm #216;
-                   default: its repo names, for example "tangentswarm + methodology")."""
+                   default: its repo names, for example "tangentswarm + methodology").
+      protected    tangentswarm #563: the branch names that are never a PR head and never a
+                   worker branch: one list for every repo, or {repo: list}. Default: main
+                   (tangentcode/platform: PLATFORM_PROTECTED). The repo's base branch and its
+                   default branch are always added (protected_for)."""
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
                  checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None,
-                 exception_bot=None, merge=None):
+                 exception_bot=None, merge=None, protected=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
         self.owner = str(owner or DEFAULT_OWNER)
         self.window_code = _per_repo(window_code, self.repos)
         self.checks = _per_repo(checks, self.repos)
         self.base = _per_repo(base, self.repos)
+        self.protected = _protected(protected, self.repos, number)
         self.owner_bot = dict(owner_bot) if isinstance(owner_bot, dict) and owner_bot.get('url_file') else None
         self.exception_bot = (dict(exception_bot) if isinstance(exception_bot, dict) and exception_bot.get('url_file')
                               else None)
@@ -169,6 +200,14 @@ class Board:
     def base_for(self, repo):
         return self.base.get(repo) or 'main'
 
+    def protected_for(self, repo, default_branch=None):
+        """The branch names of repo that are never a PR head (tangentswarm #563): its
+        protected list (default: main; the platform list on tangentcode/platform), plus its
+        base branch and, when the caller knows it, its default branch."""
+        names = self.protected.get(repo)
+        names = _default_protected(repo) if names is None else names
+        return frozenset(names) | {self.base_for(repo)} | ({default_branch} if default_branch else set())
+
     def holds_merge(self, repo):
         """True when the swarm must not merge repo's PRs (tangentswarm #356: Michal merges them)."""
         return repo in self.hold_merge
@@ -179,7 +218,7 @@ def _board(d, options, default_staging):
                  d.get('staging', default_staging), owner=d.get('owner'), window_code=d.get('window_code'),
                  checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
                  hold_merge=d.get('hold_merge'), name=d.get('name'), exception_bot=d.get('exception_bot'),
-                 merge=d.get('merge'))
+                 merge=d.get('merge'), protected=d.get('protected'))
 
 
 # Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.
@@ -207,6 +246,26 @@ def for_project(node_id):
 def by_number(number):
     """The board with this project number, or None."""
     return next((b for b in BOARDS if str(b.number) == str(number)), None)
+
+
+def protected_branches(repo, default_branch=None):
+    """The branch names of repo that are never a PR head (tangentswarm #563), per repo. A repo
+    on no board (or an unknown one, None) has the default: main, plus its default branch."""
+    b = for_repo(repo) if repo else None
+    if b is not None:
+        return b.protected_for(repo, default_branch)
+    return frozenset(_default_protected(repo)) | ({default_branch} if default_branch else set())
+
+
+def protected_anywhere():
+    """Every name that is protected on some repo of some board, plus the platform list
+    (tangentswarm #563). The launch never gives a worker a branch with one of these names,
+    on any repo: such a name is refused at handoff where it is protected. Read at call time."""
+    out = set(PLATFORM_PROTECTED) | set(DEFAULT_PROTECTED)
+    for b in BOARDS:
+        for r in b.repos:
+            out |= b.protected_for(r)
+    return frozenset(out)
 
 
 def owner_of(number):

@@ -1403,6 +1403,22 @@ at load for a `merge` value that is not `"script"` or `"bot"`, for `"bot"` with 
 `owner_bot`, and for `"script"` on a "manager" flow board with no staging (the script does
 not run there, so nobody would merge).
 
+**Protected branch names are per repo (tangentswarm #563).** A protected name is never the
+head of a PR: the handoff (the Stop hook, the MCP `handoff` tool, a done report) refuses a
+worktree on it. On `tangentcode/platform` the list is `main`, `work`, `deploy`, `pages-site`,
+`pr-screenshots`, `parked` and `swarm-shots`. On every other repo the default is `main`, so
+a branch named `work` is an ordinary branch there. A board's `protected` key sets another
+list: one list for every repo, or `{repo: list}`. The repo's base branch and its default
+branch (origin/HEAD of the worktree) are always added. The launch never names a new worker
+branch after a name that is protected on any repo: it takes `<slug>-<N>`. It starts no
+worker for an open PR whose head is a protected branch of its own repo.
+
+```toml
+[[boards]]
+number = 9
+protected = { "tangentcode/tanco" = ["main", "gh-pages"] }
+```
+
 ```sh
 swarm-advance --ready-sweep N             # one sweep of board N's Ready column, under the gate lock
 swarm-advance --ready-sweep N --dry-run   # say what it would do; change nothing
