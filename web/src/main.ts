@@ -3,6 +3,7 @@ import './server-clock.ts';
 import './usage-strip.ts';
 import './swarm-events.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
+import { capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch, LOGOUT_PATH } from './site-login.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
@@ -21,12 +22,13 @@ app.innerHTML = `
       <nav class="views">
         <button type="button" class="vtab" data-view="windows">Windows</button>
         <button type="button" class="vtab" data-view="boards">Boards</button>
-        <button type="button" class="vtab" id="events-toggle" title="the swarm events and agents (split view)">Events</button>
+        <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
         <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
       </nav>
     </div>
     <div class="meta" id="windows-meta">
       <span id="counts"></span>
+      <span id="capacity" class="capacity" title="how many more workers the swarm can start now"></span>
       <span id="updated" class="muted"></span>
       <label class="toggle"><input type="checkbox" id="only-claude" /> Claude windows only</label>
     </div>
@@ -110,6 +112,7 @@ const rowsEl = document.querySelector('#rows');
 const parkedRowsEl = document.querySelector('#parked-rows');
 const parkedCountEl = document.querySelector('#parked-count');
 const countsEl = document.querySelector('#counts');
+const capacityEl = document.querySelector('#capacity');
 const updatedEl = document.querySelector('#updated');
 const errorEl = document.querySelector('#error');
 const onlyClaude = document.querySelector('#only-claude');
@@ -221,6 +224,9 @@ function render(data) {
   countsEl.innerHTML = ['working', 'idle', 'shell', 'program']
     .map((k) => `<span class="count"><span class="dot ${k}"></span>${c[k] ?? 0} ${k}</span>`)
     .join('');
+  const cap = capacityLine(data.capacity);
+  capacityEl.textContent = cap.text;
+  capacityEl.className = `capacity ${cap.cls}`;
   updatedEl.textContent = `tmux session ${data.session} · updated ${new Date(data.generated_at * 1000).toLocaleTimeString()}`;
 
   let windows = [...(data.windows || [])];
@@ -637,7 +643,6 @@ function pageState() {
     onlyClaude: onlyClaude.checked,
     cols: Object.fromEntries(colOpen),
     events: eventsEl ? {
-      screen: eventsEl.getAttribute('screen') === 'agents' ? 'agents' : 'events',
       skips: eventsEl.hasAttribute('skips'),
       height: document.documentElement.style.getPropertyValue('--events-h').trim(),
     } : undefined,
@@ -690,7 +695,7 @@ function stopPolling() {
 
 function onPush(m) {
   if (m.type === 'version') buildSeen(m.data.sha);
-  else if (m.type === 'events' || m.type === 'agents') { if (eventsEl) eventsEl.update(m.type, m.data); }
+  else if (m.type === 'events') { if (eventsEl) eventsEl.update(m.type, m.data); }
   else if (m.type === 'windows') showWindows(m.data);
   else if (m.type === 'limits') showLimits(m.data);
   else if (m.type === 'uptime') showUptime(m.data);
@@ -978,7 +983,6 @@ function openEvents() {
   eventsDockEl.append(eventsEl);
   eventsDockEl.hidden = false;
   if (restoredEvents) {   // the panel as it was before the reload for a new build; one time
-    if (restoredEvents.screen) eventsEl.setAttribute('screen', restoredEvents.screen);
     if (restoredEvents.skips) eventsEl.setAttribute('skips', '');
     if (restoredEvents.height) document.documentElement.style.setProperty('--events-h', restoredEvents.height);
     restoredEvents = null;
@@ -1005,10 +1009,6 @@ eventsDockEl.addEventListener('popout', () => {
   const url = `${location.pathname}?panel=events`;
   const w = window.open(url, 'swarm-events', 'popup,width=1200,height=760');
   if (w) closeEvents();
-});
-eventsDockEl.addEventListener('open-pane', (e) => {
-  const d = e.detail || {};
-  if (d.pane) openView({ mode: 'pane', id: d.pane, label: d.label || d.pane });
 });
 document.querySelector('#events-grip').addEventListener('pointerdown', (e) => {
   e.preventDefault();

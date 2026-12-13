@@ -182,3 +182,47 @@ def test_dump_boards_prints_the_names_and_the_labels(tmp_path):
     assert out['ok'] is True
     assert out['labels']['tangentcode/77'] == 'new'
     assert all('name' in b and 'owner' in b for b in out['boards'])
+
+
+# ---- the start capacity in the windows snapshot (tangentswarm #553) --------------------------
+def _host(ds, claudes, load=0.0):
+    from tangentswarm import slots
+    return dict(load=[load, load, load], cpus=4, mem=None, mem_error='no cgroup', claudes=claudes,
+                max_claudes=slots.MAX_CLAUDES)
+
+
+def test_start_capacity_is_the_capacity_line_of_the_agents_screen(dump_status):
+    from tangentswarm import agents_view, livestate, slots
+    ds = dump_status('[project]\nnumber = 4\n')
+    free = ds.start_capacity(_host(ds, 0))
+    assert free == {'free': slots.MAX_CLAUDES, 'why': ''}
+    full = _host(ds, slots.MAX_CLAUDES)
+    none = ds.start_capacity(full)
+    assert none['free'] == 0 and none['why'] == f'{slots.MAX_CLAUDES} Claudes run (cap {slots.MAX_CLAUDES})'
+    # the same words as the terminal's Agents screen
+    f, why = livestate.capacity(full)
+    assert agents_view.header(dict(host=full, capacity=dict(free=f, why=why)))[1] == f"capacity: none: {none['why']}"
+    json.dumps(none)
+
+
+def test_start_capacity_says_unknown_when_the_host_cannot_be_read(dump_status, monkeypatch):
+    from tangentswarm import livestate
+    ds = dump_status('[project]\nnumber = 4\n')
+
+    def boom():
+        raise OSError('no /proc')
+
+    monkeypatch.setattr(livestate, 'host', boom)
+    assert ds.start_capacity() == {'free': None, 'why': 'OSError: no /proc'}
+
+
+def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatch):
+    from tangentswarm import livestate, tmux_status
+    ds = dump_status('[project]\nnumber = 4\n')
+    monkeypatch.setattr(tmux_status, 'read_windows', lambda session: [])
+    monkeypatch.setattr(ds, 'window_activity', lambda session: {})
+    monkeypatch.setattr(livestate, 'host', lambda: _host(ds, 1))
+    from tangentswarm import slots
+    snap = ds.snapshot('swarm-test')
+    assert snap['ok'] and snap['windows'] == []
+    assert snap['capacity'] == {'free': slots.MAX_CLAUDES - 1, 'why': ''}

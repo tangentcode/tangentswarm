@@ -20,7 +20,7 @@ const FULL: PageState = {
   view: {mode: 'transcript', id: '%12', query: 'pane=%2512', label: 'tangentswarm #528'},
   onlyClaude: true,
   cols: {'tangentcode/6:Done': true, 'tangentcode/4:Backlog': false},
-  events: {screen: 'agents', skips: true, height: '320px'},
+  events: {skips: true, height: '320px'},
 }
 const NOW = 1_800_000_000_000
 

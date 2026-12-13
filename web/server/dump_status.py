@@ -113,6 +113,17 @@ def parked_sessions():
     return rows
 
 
+def start_capacity(host=None):
+    """How many more workers the swarm can start now, for the header of the Windows tab
+    (tangentswarm #553): {free, why}. It is the capacity line of the Agents screen of
+    `swarm-events` (livestate.capacity). free is None when the host state cannot be read."""
+    try:
+        free, why = livestate.capacity(livestate.host() if host is None else host)
+    except Exception as e:  # the windows must still show
+        return {'free': None, 'why': f'{type(e).__name__}: {e}'[:200]}
+    return {'free': int(free), 'why': why or ''}
+
+
 def ms_to_s(v):
     try:
         return int(float(v) / 1000)
@@ -167,6 +178,7 @@ def snapshot(session):
         'source': 'tangentswarm.tmux_status.read_windows (swarm-tmux-status)',
         'counts': counts,
         'claude_windows': sum(counts.get(c, 0) for c in CLAUDE_CLASSES),
+        'capacity': start_capacity(),
         'windows': rows,
         'parked': parked_sessions(),
     }

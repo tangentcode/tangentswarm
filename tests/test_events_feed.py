@@ -99,43 +99,12 @@ def test_run_events_waits_for_the_db_and_starts_over_on_a_new_day(feed, tmp_path
     assert got[2]['since'].startswith('2026-12-14') and got[2]['events'] == []  # yesterday's rows are gone
 
 
-def test_agents_line_formats_the_rows_like_the_terminal(feed):
-    st = dict(at=NOW, host=dict(load=[1.0, 2.0, 3.0], cpus=4, mem=None, mem_error='no cgroup', claudes=2, max_claudes=10),
-              capacity=dict(free=0, why='busy'), agents=[
-                  dict(pane='%1', index=1, window='mn-1-a', claude=42, state='idle', idle_s=180, blocked=None,
-                       screen_s=90, tests=[], other=[(5, 'python3 -m pytest')], mem=200 * 1024 ** 2, cpu=12.5,
-                       pr=99, card='Pending'),
-                  dict(pane='%2', index=2, window='mn-2-b', claude=43, state='blocked', idle_s=None,
-                       blocked='exit_menu', screen_s=None, tests=[(6, 'npx vitest run')], other=[], mem=0, cpu=None,
-                       pr=None, card=None)])
-    body = feed.agents_body(st)
-    assert body['ok'] and body['capacity_free'] == 0 and body['header'][1] == 'capacity: none: busy'
-    a, b = body['agents']
-    assert (a['state_text'], a['screen'], a['mem'], a['card'], a['pr']) == ('idle 3m', '1m', '200M', 'Staging', 99)
-    assert b['state_text'] == 'BLOCKED' and b['procs'].startswith('on exit_menu; tests: vitest') and b['tests']
-    assert body['summary'] == '2 panes; 2 with a Claude (0 active); 1 running tests'
-    json.dumps(body)
-
-
-def test_run_agents_reports_a_bad_sample_and_goes_on(feed):
-    out = io.StringIO()
-    n = []
-
-    def sample():
-        n.append(1)
-        if len(n) == 1:
-            raise OSError('tmux gone')
-        return dict(at=NOW, host=dict(load=[0, 0, 0], cpus=1, mem=None, mem_error='', claudes=0, max_claudes=1),
-                    capacity=dict(free=1, why=''), agents=[])
-
-    feed.run_agents(out=out, sleep=lambda s: None, polls=2, sample=sample)
-    got = lines(out)
-    assert got[0]['ok'] is False and 'tmux gone' in got[0]['error']
-    assert got[1]['ok'] is True and got[1]['agents'] == []
-    # the hub's change key (ws.mts stableKey) drops '"generated_at":<n>,' from the compact line
-    assert out.getvalue().splitlines()[1].startswith('{"ok":true,"generated_at":')
-
-
 def test_main_takes_only_the_fixed_arguments(feed, capsys):
     assert feed.main(['--db', '/etc/passwd']) == 2
     assert feed.main([]) == 2
+    assert feed.main(['agents']) == 2  # tangentswarm #553: the page has no Agents view
+    assert 'agents' not in capsys.readouterr().err
+
+
+def test_the_feed_has_no_agents_reader(feed):
+    assert not hasattr(feed, 'run_agents') and not hasattr(feed, 'agents_body')
