@@ -133,6 +133,23 @@ def test_a_tree_from_before_the_marker_counts_by_the_idle_sweeps_brief(w, tmp_pa
     assert board.worktree_repo('tangentswarm.docs-other', other) is None
 
 
+def test_a_sweep_brief_of_a_branch_that_is_no_worker_branch_name_is_skipped(w, monkeypatch):
+    """Codex on PR #556: the sweep writes its brief before the launch checks the branch name. A
+    brief of a branch such as feature+test must not make the read of any tree of the repo raise
+    (the worker cap reads every tree): it is skipped, and the briefs after it are still read."""
+    from tangentswarm import sweep
+    monkeypatch.setattr(sweep, 'original_brief', lambda c: None)
+    adopted = by_hand(w, 'tangentswarm', 'adopted')
+    hand = by_hand(w, 'tangentswarm', 'rtl-eval')
+    for n, branch in ((40, 'feature+test'), (41, '../x'), (42, 'adopted')):  # the bad ones sort first
+        sweep.write_brief(dict(repo=TS, n=n, branch=branch, url='u', issues=[(1, 't')]), 'rule', 'idle')
+    with pytest.raises(WorktreeError):
+        worktrees.branch_slug('feature+test')
+    assert board.worktree_repo('tangentswarm.rtl-eval', hand) is None
+    assert board.worktree_repo('tangentswarm.adopted', adopted) == TS
+    assert p6merge.live_workers(panes=[(hand, 'claude'), (adopted, 'claude')], root=str(w.top)) == 1
+
+
 # -- the swarm marks the trees it makes ------------------------------------------------------------
 
 def test_ensure_worktree_marks_each_tree_it_makes_and_no_tree_that_was_there(w):

@@ -322,7 +322,13 @@ def legacy_brief(repo, name, briefs=None):
             m = SWEEP_BRIEF_RE.match((Path(briefs) / f).read_text()[:2000])
         except (OSError, UnicodeDecodeError):
             continue
-        if m and m.group(1).lower() == repo.lower() and worktrees.branch_slug(m.group(2)).lower() == slug.lower():
+        if not m or m.group(1).lower() != repo.lower():
+            continue
+        try:  # Codex on PR #556: the sweep writes the brief of any branch, also one that
+            found = worktrees.branch_slug(m.group(2))  # is no worker branch name (feature+test)
+        except worktrees.WorktreeError:
+            continue  # no worker tree has that branch: skipped, like a brief that cannot be read
+        if found.lower() == slug.lower():
             return True
     return False
 
