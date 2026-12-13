@@ -229,3 +229,29 @@ def test_a_card_that_changes_between_the_check_and_the_post_gets_no_ask(monkeypa
     assert n[0] == 2 and len(calls) == posts and len(rounds()) == posts
     if not posts:
         assert any('card changed' in line for line in adv.lines)
+
+
+@pytest.mark.parametrize('change,sent', [(None, 1), ('In Progress', 0), ('head', 0)])
+def test_at_the_round_limit_a_card_that_changed_gets_no_needs_input(monkeypatch, change, sent):
+    """Codex on PR #543 (class 1): the first ask of a new head at the round limit goes to
+    Needs Input only while the card is still in Auto Review with that head."""
+    from tangentswarm import boards
+    for k in range(CR.LIMIT):
+        CR.log_round(47, f'{k:040x}', 'test', repo=TS)
+    ask = CR.ask
+    adv, moved, _ = setup(monkeypatch, 47, TS, None)
+    routed = []
+    monkeypatch.setattr(CR, 'ask', lambda *a, **k: ask(*a, **dict(
+        k, sh=lambda argv: 1 / 0, route=lambda *r, **kw: routed.append(r) or True)))
+    card = adv.cols[AR][0]
+    read = boards.item_card
+    n = [0]
+
+    def item_card(gql, b, item):
+        n[0] += 1
+        if n[0] == 2 and change:
+            adv.cols = {AR: [dict(card, head='n' * 40)]} if change == 'head' else {change: [card]}
+        return read(gql, b, item)
+    monkeypatch.setattr(boards, 'item_card', item_card)
+    assert not boardflow.minbot_repo(adv, 47, TS, card=card)
+    assert n[0] == 2 and len(routed) == sent, adv.lines

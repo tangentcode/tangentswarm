@@ -466,10 +466,11 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
     rate-limited post is tried again after each backoff delay (sleep); the once-key and the
     round row are written only after the post succeeded. Before each retry the PR is read
     again through REST (Codex on PR #329): a PR that is not open any more or has another head
-    gets no post (ghretry.Stale); still() is the caller's own check (the card column). with
-    guard_first, still() is also checked right before the first post (Codex on PR #543): no
-    post when it says no. The handoff callers do not set it: their guard is for a retry, and
-    their card can be on its way to Auto Review at the first post."""
+    gets no post (ghretry.Stale); still() is the caller's own check (the card column). With
+    guard_first, still() is also checked right before every action (Codex on PR #543): the
+    first post, the carry marker and the Needs Input at the round limit. When it says no,
+    nothing is sent and nothing is recorded. The handoff callers do not set it: their guard
+    is for a retry, and their card can be on its way to Auto Review at the first post."""
     from . import ghretry, tick
     if full.get('headRefOid') and full['headRefOid'] != head:
         return {'posted': False, 'kind': 'skip', 'why': f"the PR head is {full['headRefOid'][:8]}, not {head[:8]}",
@@ -523,6 +524,12 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
             if dry:
                 return {'posted': False, 'kind': 'limit', 'why': f"at the limit of {LIMIT} Codex rounds: "
                         'would send it to Needs Input', 'round': None}
+            # Codex on PR #543 (class 1): the Needs Input route is an action too. With
+            # guard_first, read the caller's guard right before it, as the GAVE_UP branch does.
+            if guard_first and still is not None and not still():
+                return {'posted': False, 'kind': 'skip', 'round': None,
+                        'why': f"at the limit of {LIMIT} Codex rounds: no Needs Input: the card changed "
+                               'since the read'}
             return at_limit(n, head, by, full, repo, state, store, route)
         if kind == 'skip' or dry:
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
