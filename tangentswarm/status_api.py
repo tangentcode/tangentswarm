@@ -246,7 +246,7 @@ def _authenticate(headers, cfg):
 # data sources (each one injectable, so tests never touch GitHub, the hub or the live DBs)
 
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
- items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id
+ items(first:100, after:$c, query:"is:open"){pageInfo{hasNextPage endCursor} nodes{id
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   content{__typename ...on PullRequest{number title state isDraft headRefOid repository{nameWithOwner}
    milestone{title dueOn} labels(first:15){nodes{name}}

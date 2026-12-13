@@ -60,7 +60,7 @@ LEVEL = {WAITING: 0, ANSWERED: 1}
 
 _COMMENTS = "comments(last:30){nodes{author{login} body createdAt url}}"
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
- items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id
+ items(first:100, after:$c, query:"is:open"){pageInfo{hasNextPage endCursor} nodes{id
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt}}
   content{__typename
    ...on Issue{number title state url repository{nameWithOwner} labels(first:15){nodes{name}} %(c)s}
