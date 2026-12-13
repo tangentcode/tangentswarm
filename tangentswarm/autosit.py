@@ -56,7 +56,7 @@ EVERY = int(os.environ.get('SWARM_AUTOSIT_EVERY', '1800'))
 KIND = 'auto-review-sitting'
 
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
- items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id
+ items(first:100, after:$c, query:"is:pr is:open"){pageInfo{hasNextPage endCursor} nodes{id
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt}}
   content{__typename ...on PullRequest{number title state url isDraft headRefOid repository{nameWithOwner}
    commits(last:1){nodes{commit{committedDate}}}}}}}}}}"""

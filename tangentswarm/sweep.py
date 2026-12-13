@@ -67,7 +67,7 @@ HOLD_LABELS = {'blocked', 'parked'}
 PLATFORM = 'tangentcode/platform'
 
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
- items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id
+ items(first:100, after:$c, query:"is:pr is:open"){pageInfo{hasNextPage endCursor} nodes{id
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   content{__typename ...on PullRequest{number state isDraft createdAt updatedAt headRefName headRefOid
    mergeable url repository{nameWithOwner} labels(first:15){nodes{name}} reviews(first:1){totalCount}

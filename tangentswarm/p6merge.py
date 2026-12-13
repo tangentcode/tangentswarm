@@ -1124,7 +1124,7 @@ live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one 
 
 
 ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
- items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id
+ items(first:100, after:$c, query:"is:issue is:open"){pageInfo{hasNextPage endCursor} nodes{id
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   content{__typename ...on Issue{number state title repository{nameWithOwner}
    milestone{title dueOn} labels(first:15){nodes{name}}}}}}}}}"""

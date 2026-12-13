@@ -12,8 +12,15 @@ ITEM_FIELDS = """id
    repository{nameWithOwner} milestone{title dueOn} labels(first:15){pageInfo{hasNextPage} nodes{name}}
    closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number repository{nameWithOwner} milestone{title dueOn}
     labels(first:10){pageInfo{hasNextPage} nodes{name}}}}}}"""
-ITEMS_Q = ("""query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
- items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{""" + ITEM_FIELDS + "}}}}}")
+# tangentswarm #536: the server filters the items. A board holds every card it ever had (Project 6:
+# 894 items, 9 pages) and a reader keeps only the open ones (9 PRs, 27 issues: 1 page). Without
+# the filter one open_prs read cost 9 pages of 7 points; boards.ITEMS_Q was 4410 of the 6234
+# points of one hour. Each reader still checks the state itself: the filter only cuts pages.
+OPEN_PRS, OPEN_ISSUES, OPEN_ITEMS = 'is:pr is:open', 'is:issue is:open', 'is:open'
+PAGE = 50  # items a page: the points of a page grow with it (labels and closing issues of each item)
+
+ITEMS_Q = (("""query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
+ items(first:%d, after:$c, query:"%s"){pageInfo{hasNextPage endCursor} nodes{""" % (PAGE, OPEN_PRS)) + ITEM_FIELDS + "}}}}}")
 # tangentswarm #332: one card, read again right before its move (about 1 point, not a board read)
 ITEM_Q = "query($id:ID!){node(id:$id){...on ProjectV2Item{" + ITEM_FIELDS + "}}}"
 
