@@ -136,6 +136,25 @@ describe('push hub', () => {
     expect(ofType(c, 'windows')[1].data.rows).toBe(2)
   })
 
+  it('pushes the served build sha to each client at once, and again only when it changed (#528)', async () => {
+    let sha = 'a'.repeat(40)
+    const {port} = await startHub({version: async () => JSON.stringify({ok: true, sha})},
+      {every: {version: 1}})
+    const a = await connect(port)
+    const b = await connect(port)
+    await sleep(120)
+    expect(ofType(a, 'version').map((m) => m.data.sha)).toEqual([sha])   // unchanged: sent once
+    expect(ofType(b, 'version')).toHaveLength(1)
+    const old = sha
+    sha = 'b'.repeat(40)                                                  // a deploy
+    await sleep(120)
+    expect(ofType(a, 'version').map((m) => m.data.sha)).toEqual([old, sha])
+    expect(ofType(b, 'version').map((m) => m.data.sha)).toEqual([old, sha])
+    const late = await connect(port)                                      // a page that opens later
+    await sleep(60)
+    expect(ofType(late, 'version').map((m) => m.data.sha)).toEqual([sha])
+  })
+
   it('sends a pane only to the client that asked for it, and once for a repeated request', async () => {
     const {port} = await startHub({pane: async (id: string) => JSON.stringify({ok: true, id, html: `screen ${id}`})})
     const a = await connect(port)

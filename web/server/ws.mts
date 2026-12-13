@@ -10,7 +10,7 @@
 //   boards, events, agents
 //           sent only to a client that turned the topic on: {"type":<topic>,"on":true|false}
 //           (boards: the Boards view; events and agents: the events panel, #508)
-// Every other topic goes to every client. A push is {"type":<topic>,"data":<body>}, plus
+// Every other topic goes to every client (version: the served build sha, #528). A push is {"type":<topic>,"data":<body>}, plus
 // "id" for a pane. Client frames must be masked and unfragmented, at most maxIn bytes.
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
@@ -110,7 +110,7 @@ export function stableKey(body: string, topic: string): string {
   return topic === 'boards' ? k.replace(/"snapshot_at":[0-9.]+/g, '') : k;
 }
 
-export const DEFAULT_EVERY: Record<string, number> = { uptime: 5, windows: 3, limits: 15, pane: 2, boards: 10, events: 1, agents: 3, ping: 25 };
+export const DEFAULT_EVERY: Record<string, number> = { uptime: 5, windows: 3, limits: 15, pane: 2, boards: 10, events: 1, agents: 3, version: 5, ping: 25 };
 
 export function createPushHub({
   topics,
@@ -120,7 +120,7 @@ export function createPushHub({
   maxClients = 64,
   maxIn = 4096,
   maxBuffered = 4 << 20,
-  first = ['uptime', 'windows', 'limits'],
+  first = ['version', 'uptime', 'windows', 'limits'],
   log = (msg: string) => console.error(msg),
 }: HubOptions) {
   const clients = new Set<Client>();

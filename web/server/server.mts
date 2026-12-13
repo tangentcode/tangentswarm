@@ -34,7 +34,9 @@
 //
 // /status/api/ws: a WebSocket (RFC 6455, no library) that pushes the same JSON as the HTTP
 // endpoints while the page is open: windows, limits, uptime, the screen of the one pane the
-// client asks for, and boards when the client has the Boards view open. Each topic is sent
+// client asks for, and boards when the client has the Boards view open. It also pushes
+// "version": the sha of the served build (<web root>/version.json), so an open page reloads
+// itself after a deploy (#528). Each topic is sent
 // only when it changed. The push timers run only while at least one client is connected.
 // The HTTP endpoints stay as the fallback. Client messages (text, at most WS_MAX_IN bytes):
 //   {"type":"pane","id":"%NNN"|null}   {"type":"boards","on":true|false}
@@ -50,6 +52,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { createPushHub } from './ws.mts';
+import { readVersion } from './version.mts';
 import { createFeed } from './feed.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
 import { columnIndex, createProjectLists, mergeBoards, pickBoards, swarmKeysOf } from './board-list.mts';
@@ -1051,6 +1054,7 @@ async function feedReply(feed) {
 // ---- WebSocket push (ws.mts) --------------------------------------------------------------
 const hub = createPushHub({
   topics: {
+    version: () => readVersion(CONFIG.webRoot),
     uptime: async () => getUptime().body,
     windows: async () => withTickets(await getSnapshot()),
     limits: async () => (await getLimits()).body,

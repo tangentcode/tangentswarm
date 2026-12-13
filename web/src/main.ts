@@ -2,6 +2,7 @@ import './style.css';
 import './server-clock.ts';
 import './usage-strip.ts';
 import './swarm-events.ts';
+import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 
 const REFRESH_MS = 5000;
@@ -618,6 +619,17 @@ let wsRetryTimer = null;
 let pollTimers = [];
 let eventsEl = null;   // <swarm-events> while the events panel is open (see below)
 
+// A new served build reloads the page (build-watch.ts, #528). The view, the board picks and
+// the events dock are in the URL and in localStorage, so the new page shows the same things.
+const VERSION_URL = new URL('version.json', location.href).pathname;
+const VERSION_POLL_MS = 60000;
+const buildSeen = createBuildWatch({
+  own: pageSha(document),
+  reload: () => location.reload(),
+  store: (() => { try { return sessionStorage; } catch { return null; } })(),
+});
+const checkBuild = () => checkVersionFile(VERSION_URL, buildSeen);
+
 function wsSend(obj) {
   if (ws && wsLive) ws.send(JSON.stringify(obj));
 }
@@ -642,6 +654,7 @@ function startPolling() {
     setInterval(refresh, REFRESH_MS),
     setInterval(refreshLimits, LIMITS_REFRESH_MS),
     setInterval(refreshUptime, REFRESH_MS),
+    setInterval(checkBuild, VERSION_POLL_MS),
   ];
   if (view && view.mode === 'pane' && !paneTimer) paneTimer = setInterval(() => loadScreen(false), PANE_REFRESH_MS);
 }
@@ -654,7 +667,8 @@ function stopPolling() {
 }
 
 function onPush(m) {
-  if (m.type === 'events' || m.type === 'agents') { if (eventsEl) eventsEl.update(m.type, m.data); }
+  if (m.type === 'version') buildSeen(m.data.sha);
+  else if (m.type === 'events' || m.type === 'agents') { if (eventsEl) eventsEl.update(m.type, m.data); }
   else if (m.type === 'windows') showWindows(m.data);
   else if (m.type === 'limits') showLimits(m.data);
   else if (m.type === 'uptime') showUptime(m.data);
@@ -676,6 +690,7 @@ function connectWs() {
     setLinkState();
     wsSendPane();
     wsSendBoards();
+    checkBuild();   // also when the server is an older one that does not push the version
   };
   s.onmessage = (ev) => {
     if (ws !== s) return;
@@ -690,6 +705,7 @@ function connectWs() {
     setLinkState();
     startPolling();
     scheduleWs();
+    checkBuild();   // the socket drops when a deploy restarts the server
   };
 }
 

@@ -76,6 +76,19 @@ def board_labels():
     return out
 
 
+def web_root():
+    """The directory that nginx serves the page from. It holds the version.json of the served
+    build (tangentswarm #528).
+
+    $SWARM_WEB_ROOT (the setting of the deploy), else [web] web_root, else the deploy's default
+    (webdeploy.DEFAULT_ROOT). 'off' in $SWARM_WEB_ROOT turns only the deploy step off."""
+    from tangentswarm import webdeploy
+    env = os.environ.get('SWARM_WEB_ROOT', '').strip()
+    if env and env.lower() != 'off':
+        return os.path.expanduser(env)
+    return path('web_root', webdeploy.DEFAULT_ROOT)
+
+
 def settings():
     """What the Node server needs, as plain JSON values."""
     from tangentswarm import boardcache, tmux_status
@@ -87,4 +100,5 @@ def settings():
         'board_snapshot': str(boardcache.PATH),
         'boards_cache': path('boards_cache', str(_paths.state_dir() / 'web' / 'boards-cache.json')),
         'tmux_session': tmux_status.SESSION,
+        'web_root': web_root(),
     }

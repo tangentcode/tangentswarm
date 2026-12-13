@@ -3,6 +3,7 @@
 // run on another port for a test:
 //   SWARM_WEB_PYTHON   the python that has tangentswarm's dependencies (default: python3)
 //   STATUS_HOST, STATUS_PORT, STATUS_PARKED_DIR, STATUS_BOARDS_CACHE, SWARM_BOARD_SNAPSHOT
+//   STATUS_WEB_ROOT    the directory that holds the served version.json (#528)
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +19,7 @@ export interface WebConfig {
   claudeProjects: string;
   boardSnapshot: string;
   boardsCache: string;
+  webRoot: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spawnSync = spawnSync): WebConfig {
@@ -40,5 +42,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spa
     claudeProjects: cfg.claude_projects,
     boardSnapshot: env.SWARM_BOARD_SNAPSHOT || cfg.board_snapshot,
     boardsCache: env.STATUS_BOARDS_CACHE || cfg.boards_cache,
+    webRoot: env.STATUS_WEB_ROOT || cfg.web_root || '',
   };
 }
