@@ -1,0 +1,28 @@
+# gh-runner@: one self-hosted GitHub Actions runner of the tangentcode org on tcode
+# (tangentswarm #532). The instance name is the runner directory: gh-runner@1 runs
+# ~/actions-runner/1. One runner runs one job at a time, so the number of enabled instances
+# is the CI concurrency cap (start with 2: gh-runner@1 and gh-runner@2).
+# All instances run in gh-runner.slice, which caps their CPU and memory together.
+# The two hooks empty the job workspace before and after each job (bin/gh-runner-clean.sh).
+# Install: see docs/ci-runner.md (needs Michal's OK and an org admin registration token).
+[Unit]
+Description=GitHub Actions runner %i on tcode (tangentswarm #532)
+After=network-online.target
+
+[Service]
+Slice=gh-runner.slice
+WorkingDirectory=%h/actions-runner/%i
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SWARM_CI_RUNNER_WORK=%h/actions-runner/%i/_work
+Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=%h/ver/tangentswarm.flow-live/bin/gh-runner-clean.sh
+Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=%h/ver/tangentswarm.flow-live/bin/gh-runner-clean.sh
+ExecStart=%h/actions-runner/%i/run.sh
+Restart=always
+RestartSec=15
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

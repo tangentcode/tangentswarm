@@ -323,6 +323,7 @@ tangentswarm/
   swarm_state.py   swarm-status deltas         (scialect swarm.mts)
   methlab.py       Meth Lab: fake GitHub, delivery replay, live sandbox guard
   testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
+  cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
 
@@ -1888,6 +1889,29 @@ Where it runs:
 
   The host script (`~/bin/swarm-flow-live-deploy`) is host config outside this repo,
   so this line is added there by hand.
+
+### swarm-ci-runner: CI on the self-hosted runner on tcode (tangentswarm #532)
+
+The CI runs use a self-hosted GitHub Actions runner on tcode, so they cost no Actions minutes.
+The runners are org-level runners of tangentcode. They run under the memnar user as systemd
+user units: `deploy/gh-runner@.service` (one instance for each runner) in `deploy/gh-runner.slice`
+(the CPU and memory cap of all runners together). One runner runs one job at a time, so the
+number of instances (`SWARM_CI_RUNNERS`, default 2) is the concurrency cap. The job hook
+`bin/gh-runner-clean.sh` empties the workspace before and after each job. See
+[docs/ci-runner.md](docs/ci-runner.md) for the rules and the host setup.
+
+```bash
+swarm-ci-runner check                        # name each workflow job that breaks a runner rule
+swarm-ci-runner check --dir . owner/repo     # the workflows of a checkout
+swarm-ci-runner verify-run owner/repo RUN    # did the run use tcode, with no billed minutes?
+swarm-ci-runner plan                         # the setup commands
+```
+
+`check` exits 1 when a Linux job of a moved workflow is GitHub-hosted, when a self-hosted job
+does not name every label (`SWARM_CI_RUNNER_LABELS`, default `self-hosted linux tcode`), when a
+`pull_request_target` workflow uses a self-hosted runner, when a Windows job is not nightly
+only, or when a `runs-on` cannot be read. `verify-run` exits 0 only when every job is read
+and finished: a run that is not finished, or a read that fails, is exit 2.
 
 ### The web/ step of the deploy: the swarm status page (tangentswarm #401)
 

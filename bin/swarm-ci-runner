@@ -1,0 +1,6 @@
+#!/bin/sh
+# swarm-ci-runner: check the workflow runner rules, verify a run, print the runner setup
+# (tangentswarm #532; tangentswarm.cirunner). Runs this checkout's tangentswarm with the
+# Python in $TANGENTSWARM_PYTHON (default: python3).
+here=$(dirname "$(readlink -f "$0")")
+PYTHONPATH="$here/..${PYTHONPATH:+:$PYTHONPATH}" exec "${TANGENTSWARM_PYTHON:-python3}" -m tangentswarm.cirunner "$@"
