@@ -23,7 +23,7 @@ from test_webhook import codex_pr
 AR, HR, RD, IP = board.AUTO_REVIEW, board.HUMAN_REVIEW, board.READY, board.IN_PROGRESS
 METH = 'tangentcode/methodology'
 H = 'h' * 40
-REAL_OPEN_PRS, REAL_ITEM_CARD = boards.open_prs, boards.item_card
+REAL_OPEN_PRS, REAL_ITEM_CARD, boards_pr_item = boards.open_prs, boards.item_card, boards.pr_item
 
 
 def det(n, **kw):
@@ -45,6 +45,7 @@ class World:
         self.adv, _ = gate_cols(monkeypatch, {})
         monkeypatch.setattr(boards, 'open_prs', REAL_OPEN_PRS)
         monkeypatch.setattr(boards, 'item_card', REAL_ITEM_CARD)
+        monkeypatch.setattr(boards, 'pr_item', boards_pr_item)
         self.gql = Gql(nodes, later)
         self.adv.g = {'gql': self.gql}
         self.reads = reads or {}

@@ -2746,11 +2746,13 @@ def _add(*a, **kw):
 def _arrived(event, payload, received=None):
     """The steps of a delivery at its arrival, never again on a replay. Returns the actions.
     tangentswarm #116: first the board cache follows the event (boardcache.apply_event), so
-    the mover that this event wakes decides from a current cache with no board read. A
+    the mover that this event wakes decides from a current cache with no board read. The
+    shared snapshot of the event's board is marked old (boards.note_event, tangentswarm #558). A
     platform merge starts the merge clock (moves.note_merge): the next card move logs the
     time from the event to the move."""
-    from . import boardcache
+    from . import boardcache, boards
     boardcache.apply_event(event, payload)
+    boards.note_event(event, payload)  # tangentswarm #558: the other boards' shared snapshot
     acts = classify(event, payload)
     for a in acts:
         if a.kind == 'merged' and ((payload.get('repository') or {}).get('full_name') or '') == REPO:

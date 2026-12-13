@@ -856,11 +856,17 @@ def _move(g, item, col, sh=None, b=None):
     if b is not None and b is not DEFAULT:
         argv = ['gh', 'project', 'item-edit', '--id', item, '--project-id', b.id,
                 '--field-id', b.status_field, '--single-select-option-id', b.option[col]]
-        if sh:
-            _sh_checked(sh, argv)
-        else:
-            from . import tick
-            tick.sh(argv, check=True)
+        try:
+            if sh:
+                _sh_checked(sh, argv)
+            else:
+                from . import tick
+                tick.sh(argv, check=True)
+        finally:
+            # tangentswarm #558: the shared snapshot of this board is old now. Also after a
+            # failed call: the move may have reached GitHub (a timeout after the write).
+            from . import boards
+            boards.invalidate(b)
         return
     from . import boardcache
     if 'move' in g and col in (g.get('OPT') or HR_GATE_COLS):

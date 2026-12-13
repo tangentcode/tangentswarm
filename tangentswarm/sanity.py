@@ -166,11 +166,12 @@ def cards_from_snap(snap, board_no=None):
 
 
 def cards_from_board(gql, b):
-    """Open PR cards of another board (boards.open_prs: PRs only, no issue cards)."""
+    """Open PR cards of another board (boards.snapshot: the shared snapshot of boards.open_prs,
+    tangentswarm #558; PRs only, no issue cards)."""
     from . import boards
     return [dict(board=b.number, kind='pr', repo=p['repo'], n=p['number'], col=col, draft=bool(p['draft']),
                  branch=p.get('branch'), labels=set(p.get('labels') or ()), closes=None)
-            for col, rows in boards.open_prs(gql, b).items() for p in rows]
+            for col, rows in boards.snapshot(gql, b).items() for p in rows]
 
 
 # -- live Claudes -----------------------------------------------------------------------------

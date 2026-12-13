@@ -86,19 +86,19 @@ def minbot_repo(adv, n, repo, card=None):
     tangentswarm #332: card is the PR's card from the board pass's one board read. Then this
     check does not read the whole board again: it re-reads only that card (one small query),
     so the column, head and labels it acts on are current. With no card (the --minbot event
-    path) it reads the board to find the card."""
+    path) it reads the card from the PR itself (boards.pr_item, tangentswarm #558): one small
+    query, never the whole board."""
     from . import advance as A
     b = board.for_repo(repo)
     if b is None:
         _say(adv, f"{repo} is not on a swarm board: no MinBot check")
         return False
     if card is None:
-        card = next((p for p in boards.open_prs(adv.g['gql'], b).get(board.AUTO_REVIEW, []) if p['number'] == n
-                     and p['repo'] == repo), None)
+        col, card = boards.pr_item(adv.g['gql'], b, repo, n)
     else:
         col, card = boards.item_card(adv.g['gql'], b, card['item'])
-        if card is None or col != board.AUTO_REVIEW or card['number'] != n or card['repo'] != repo:
-            card = None  # it left Auto Review (or closed) after the board read
+    if card is None or col != board.AUTO_REVIEW or card['number'] != n or card['repo'] != repo:
+        card = None  # not in Auto Review (or closed); or it left after the board read
     if card is None:
         _say(adv, f"{repo}#{n} is not in Auto Review: no MinBot check")
         return False
@@ -316,8 +316,9 @@ def board_pass(adv, b):
     if b.staging:
         _say(adv, f"board {b.number} has a staging site: its flow is the cascade's")
         return []
-    # tangentswarm #332: one board read per pass; each check re-reads only its own card
-    return [p['number'] for p in boards.open_prs(adv.g['gql'], b).get(board.AUTO_REVIEW, [])
+    # tangentswarm #332: one board read per pass; each check re-reads only its own card.
+    # tangentswarm #558: the list is the shared snapshot (no board read while it is current).
+    return [p['number'] for p in boards.snapshot(adv.g['gql'], b).get(board.AUTO_REVIEW, [])
             if not p['draft'] and minbot_repo(adv, p['number'], p['repo'], card=p)]
 
 

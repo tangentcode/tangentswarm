@@ -79,6 +79,13 @@ class Adv:
         self.minbots.append(a)
 
 
+def cols_pr_item(cols, repo, n):
+    """boards.pr_item over a {column: [card]} dict (tangentswarm #558: the --minbot event reads
+    the one card of its PR, not the board)."""
+    return next(((c, p) for c, ps in cols.items() for p in ps if p['number'] == n and p['repo'] == repo),
+                (None, None))
+
+
 def pr(n, **kw):
     kw.setdefault('mergeable', 'MERGEABLE')
     return dict(number=n, repo=TS, head='h' * 40, item=f'I{n}', draft=False, closes=[], **kw)
@@ -89,6 +96,7 @@ def test_minbot_repo_passes_a_clean_pr_without_the_label_to_ready(monkeypatch):
     cols = {board.AUTO_REVIEW: [pr(47)]}
     adv = Adv(cols)
     monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
+    monkeypatch.setattr(boards, 'pr_item', lambda gql, b, repo, n: cols_pr_item(adv.cols, repo, n))
     head = 'h' * 40
     d = dict(codex_pr(head, clean=True), isDraft=False, mergeable='MERGEABLE', body='', baseRefName='main')
     monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: d)
@@ -179,6 +187,7 @@ def gate_cols(monkeypatch, cols, det=None, runs='success'):
     from tangentswarm import advance as A
     adv = Adv(cols)
     monkeypatch.setattr(boards, 'open_prs', lambda gql, b: adv.cols)
+    monkeypatch.setattr(boards, 'pr_item', lambda gql, b, repo, n: cols_pr_item(adv.cols, repo, n))
     monkeypatch.setattr(boards, 'item_card', lambda gql, b, item: next(
         ((c, p) for c, ps in adv.cols.items() for p in ps if p['item'] == item), (None, None)))
     monkeypatch.setattr(A, 'codex_details', lambda gql, n, repo=None: (det or {}).get(n) or dict(
@@ -269,13 +278,17 @@ class BoardGql:
     later: {item id: node} that a one-card read returns instead (the card changed after the
     board read)."""
     def __init__(self, nodes, later=None):
-        self.nodes, self.later, self.pages, self.items = nodes, later or {}, 0, []
+        self.nodes, self.later, self.pages, self.items, self.prs = nodes, later or {}, 0, [], []
 
     def __call__(self, q, **v):
         if q == boards.ITEM_Q:
             self.items.append(v['id'])
             node = self.later.get(v['id'], next((x for x in self.nodes if x['id'] == v['id']), None))
             return {'node': node}
+        if q == boards.PR_ITEM_Q:  # tangentswarm #558: the one card of a PR, read from the PR
+            from boardfake import pr_item_answer
+            self.prs.append((f"{v['owner']}/{v['name']}", v['n']))
+            return pr_item_answer(self.nodes, v, B6)
         assert q == boards.ITEMS_Q
         self.pages += 1
         half = len(self.nodes) // 2
@@ -290,11 +303,12 @@ def real_board(monkeypatch, gql):
     adv, moved = gate_cols(monkeypatch, {})
     monkeypatch.setattr(boards, 'open_prs', REAL_OPEN_PRS)
     monkeypatch.setattr(boards, 'item_card', REAL_ITEM_CARD)
+    monkeypatch.setattr(boards, 'pr_item', REAL_PR_ITEM)
     adv.g = {'gql': gql}
     return adv, moved
 
 
-REAL_OPEN_PRS, REAL_ITEM_CARD = boards.open_prs, boards.item_card
+REAL_OPEN_PRS, REAL_ITEM_CARD, REAL_PR_ITEM = boards.open_prs, boards.item_card, boards.pr_item
 
 
 def test_a_board_pass_reads_the_board_once(monkeypatch):
@@ -308,11 +322,14 @@ def test_a_board_pass_reads_the_board_once(monkeypatch):
     assert [m[0] for m in moved] == ['I40', 'I41', 'I42', 'I43']
 
 
-def test_the_event_check_still_finds_its_card_with_one_board_read(monkeypatch):
+def test_the_event_check_finds_its_card_with_no_board_read(monkeypatch):
+    """tangentswarm #558: the --minbot N event read the whole board to find one card. Now it
+    reads the card from the PR itself: one small query."""
     gql = BoardGql([_node(40, board.AUTO_REVIEW), _node(41, board.AUTO_REVIEW)])
     adv, moved = real_board(monkeypatch, gql)
     assert boardflow.minbot_repo(adv, 41, TS)
-    assert gql.pages == 2 and gql.items == [] and moved == [('I41', board.AUTO_REVIEW, board.READY)]
+    assert gql.pages == 0 and gql.prs == [(TS, 41)] and gql.items == []
+    assert moved == [('I41', board.AUTO_REVIEW, board.READY)]
 
 
 def test_a_card_that_changed_after_the_board_read_is_checked_as_it_is_now(monkeypatch):
