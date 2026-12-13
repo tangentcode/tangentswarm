@@ -170,6 +170,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(boardcache, 'SYNC_LOG', tmp_path / 'board-sync.log')
     from tangentswarm import gqlmeter
     monkeypatch.setattr(gqlmeter, 'LOG', tmp_path / 'gql.log')
+    from tangentswarm import ghpause  # tangentswarm #551: never the real pause file
+    monkeypatch.setattr(ghpause, 'PATH', tmp_path / 'github-pause.json')
     from tangentswarm import advance, gatelock
     monkeypatch.setattr(advance, 'RERUN', tmp_path / 'swarm-serial.rerun')
     monkeypatch.setattr(advance, 'CASCADE_LOG', tmp_path / 'cascade.log')

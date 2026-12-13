@@ -653,6 +653,23 @@ def worker_root(cwd):
     return None
 
 
+def watch_pass(w, paused=None):
+    """One pass of the watchdog thread. tangentswarm #551: no pass during the shared pause after
+    a GitHub rate limit (ghpause): the pass starts with a board read, which would fail, so it
+    would only write an error line each minute. Returns True when the pass ran. Never raises."""
+    try:
+        if paused is None:
+            from . import ghpause
+            paused = ghpause.paused
+        if paused():
+            return False
+        w.once()
+        return True
+    except Exception as e:
+        say(f"error: {type(e).__name__}: {e}")
+        return False
+
+
 def start_thread(promoter, interval=None, stop=None):
     """The watchdog in its own thread of swarm-promoted: one pass a minute."""
     from . import panewatch
@@ -662,10 +679,7 @@ def start_thread(promoter, interval=None, stop=None):
 
     def loop():
         while not stop.is_set():
-            try:
-                w.once()
-            except Exception as e:
-                say(f"error: {type(e).__name__}: {e}")
+            watch_pass(w)
             stop.wait(interval)
     t = threading.Thread(target=loop, name='watchdog', daemon=True)
     t.start()

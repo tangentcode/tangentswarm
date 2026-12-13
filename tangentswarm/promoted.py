@@ -32,6 +32,11 @@ SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
   tangentswarm #495) asked for it (p6merge.request_pull), when
   the live Project 6 worker count fell (checked every 15 s), and every p6merge.PULL_EVERY s.
 
+  tangentswarm #551: a rate-limit error with a reset time starts one pause for every swarm
+  process (tangentswarm.ghpause). During it no GraphQL read goes to GitHub, and the loops of
+  each_second that read GitHub (the Backlog pull, the held wakes, the Codex ask retries, the
+  draft retries, the blocked sweep) do not run, so nothing is tried again every few seconds.
+
   tangentswarm #520 (platform #913): a GitHub rate limit does not stop the Staging place. A
   promote pass that the limit skipped is kept on disk (tangentswarm.limitq). Every
   limitq.CHECK_EVERY s (limit_work) the daemon looks at it: when the limit is over (the reset
@@ -420,16 +425,26 @@ class Promoter:
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
         self.limit_work()
-        self.retry_drafts()
-        self.retry_ready_asks()
-        self.retry_failed_asks()
+        # tangentswarm #551: the loops that read GitHub do not run during the rate-limit pause.
+        # Each keeps its own "last run" time, so each runs at once when the pause is over.
+        go = not self.gh_paused(time.time())
+        if go:
+            self.retry_drafts()
+        if go:
+            self.retry_ready_asks()
+        if go:
+            self.retry_failed_asks()
         self.retry_p6launch()
         self.retry_ready_wakes()
-        self.retry_blocked()
-        self.retry_p6held()
-        self.p6_pull()
+        if go:
+            self.retry_blocked()
+        if go:
+            self.retry_p6held()
+        if go:
+            self.p6_pull()
         self.retry_prestaging()
-        self.retry_wakes()
+        if go:
+            self.retry_wakes()
         self.park_idle_workers()
         self.poll_cursor()
         self.cleanup_pass()
@@ -442,6 +457,25 @@ class Promoter:
                     say(f"event: {line}")
         except Exception as e:
             say(f"events: {type(e).__name__}: {e}")
+
+    def gh_paused(self, now=None):
+        """tangentswarm #551: True during the shared pause after a GitHub rate limit
+        (ghpause): the caller makes no GitHub read and writes no line. The pause file is read
+        again at each call. One line for each new pause end says what waits. Never raises."""
+        from . import ghpause, gqlmeter
+        now = time.time() if now is None else now
+        try:
+            end = ghpause.until(now)
+        except Exception as e:
+            say(f"rate-limit pause: {type(e).__name__}: {str(e)[:160]}")
+            return False
+        if end <= now:
+            return False
+        if end != getattr(self, 'gh_pause_said', None):
+            self.gh_pause_said = end
+            say(f"GitHub rate-limit pause until {gqlmeter.when(end)}: the Backlog pull, the held wakes, "
+                "the Codex ask retries, the draft retries and the blocked sweep wait until then")
+        return True
 
     def cleanup_pass(self, now=None):
         """tangentswarm #118: the merge cleanup (mergecleanup.Sweeper) in its own thread: the
@@ -498,7 +532,11 @@ class Promoter:
             asked = bool(due) or (bool(far) and now - self.limit_probed >= limitq.PROBE_EVERY)
             if asked:
                 self.limit_probed = now
+                read_at = time.time()
                 left, reset = (probe or gqlmeter.graphql_left)()
+                if left:  # tangentswarm #551: points again: end the pause that is older than this read
+                    from . import ghpause
+                    ghpause.clear(f"GraphQL points left: {left}", out=say, noted_before=read_at)
             if asked and (left or (due and left is None)):
                 names = ', '.join(limitq.name(e) for e in pend)
                 early = '' if due else ' (before the reset time)'
