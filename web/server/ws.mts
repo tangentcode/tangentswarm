@@ -7,9 +7,9 @@
 //
 // topics: {name: async (arg) => JSON body string}. These topics are per client:
 //   pane    sent only to a client that asked for a pane: {"type":"pane","id":"%NNN"|null}
-//   boards, events, agents
+//   boards, events
 //           sent only to a client that turned the topic on: {"type":<topic>,"on":true|false}
-//           (boards: the Boards view; events and agents: the events panel, #508)
+//           (boards: the Boards view; events: the events panel, #508)
 // Every other topic goes to every client (version: the served build sha, #528). A push is {"type":<topic>,"data":<body>}, plus
 // "id" for a pane. Client frames must be masked and unfragmented, at most maxIn bytes.
 import crypto from 'node:crypto';
@@ -20,7 +20,7 @@ export type TopicReader = (arg?: string) => Promise<string>;
 export type Topics = Partial<Record<'uptime' | 'windows' | 'limits' | 'pane' | 'boards' | string, TopicReader>>;
 
 // The topics that a client turns on and off with {"type":<topic>,"on":true|false}.
-export const SUBSCRIPTIONS = new Set(['boards', 'events', 'agents']);
+export const SUBSCRIPTIONS = new Set(['boards', 'events']);
 
 export interface Frame { fin: boolean; op: number; payload: Buffer }
 
@@ -110,7 +110,7 @@ export function stableKey(body: string, topic: string): string {
   return topic === 'boards' ? k.replace(/"snapshot_at":[0-9.]+/g, '') : k;
 }
 
-export const DEFAULT_EVERY: Record<string, number> = { uptime: 5, windows: 3, limits: 15, pane: 2, boards: 10, events: 1, agents: 3, version: 5, ping: 25 };
+export const DEFAULT_EVERY: Record<string, number> = { uptime: 5, windows: 3, limits: 15, pane: 2, boards: 10, events: 1, version: 5, ping: 25 };
 
 export function createPushHub({
   topics,

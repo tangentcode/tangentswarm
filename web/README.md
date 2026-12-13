@@ -22,7 +22,7 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   - `parked-screen?key=...`
   - `transcript?...`
   - `boards[?board=N|owner/N|all]`
-  - `events`, `agents` (the events panel, below)
+  - `events` (the events panel, below)
 - `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
   when it changed:
   - windows
@@ -30,7 +30,7 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   - uptime
   - the open pane's screen
   - the boards, only while the Boards view is open
-  - the events or the agents, only while the events panel shows them
+  - the events, only while the events panel is open
   - version: the sha of the served build (below)
   
   If the socket drops, the page falls back to polling the HTTP endpoints and reconnects with
@@ -44,11 +44,12 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
     every 60 s while it polls.
   - A sha that is not the sha of the page starts one reload.
   - The page shows the same things after the reload. The Boards view, the swimlane toggle and
-    the events dock are in the URL and in `localStorage`. The rest is only in memory, so the
+    the events dock are in the URL and in `localStorage`, and so is the Auto-scroll choice of
+    the events panel. The rest is only in memory, so the
     page saves it to `sessionStorage` right before the reload and restores it one time
     (`src/page-state.ts`): the picked board, the open pane, parked screen or transcript,
-    "Claude windows only", the opened and closed board columns, and the screen, the "Show
-    skipped" toggle and the height of the events panel. Scroll positions are not kept.
+    "Claude windows only", the opened and closed board columns, and the "Show skipped"
+    toggle and the height of the events panel. Scroll positions are not kept.
   - Before the reload, the page writes the sha to `sessionStorage`. If the reload gives the
     old page again (a cached `index.html`), the page does not reload a second time for that sha.
   - The web root is `$STATUS_WEB_ROOT`, else `$SWARM_WEB_ROOT`, else `web_root` in `[web]`,
@@ -88,21 +89,32 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   component, a port of the `swarm-events` terminal view (`tangentswarm/events_view.py`, window 1
   of the tmux session). The Events button in the header opens it as a split view at the bottom
   of the page (drag its top edge to resize). Its Pop out button opens it alone in a pop-up
-  window (`?panel=events`). It has the two screens of the terminal view:
-  - Events: one row per swarm event of today (ET), newest at the bottom, with the same merged
-    rows and plain-word outcomes. Failed events are red, a signature failure is white on red.
+  window (`?panel=events`). It has one screen, the Events screen of the terminal view:
+  - One row per swarm event of today (ET), newest at the bottom, with the same merged rows
+    and plain-word outcomes. Failed events are red, a signature failure is white on red.
     Rows of the last 2 minutes are bright, and each older minute is a darker gray. "Show
     skipped" (key `s`) shows the skipped events dim, or hides them again.
-  - Agents: one row per tmux pane, under the host load and the start capacity. A click on a
-    row opens its pane screen.
+  - "Auto-scroll" (tangentswarm #553, on by default) keeps the list at the newest event while
+    new events come in. A scroll up pauses it and clears the box, so the list keeps its place.
+    A scroll back to the bottom starts it again. A click on the box is the choice of the
+    user: the browser keeps it (`localStorage`, key `swarm-events-autoscroll`), and with the
+    box cleared by a click the list does not follow until the user sets the box again.
+  - There is no Agents view (#553). It showed one row per tmux pane, which the Windows tab
+    shows already. The host load is at the top of the page. The start capacity is in the
+    header of the Windows tab (below).
 
-  Keys while the panel has focus: `e` events, `a` agents, `s` skipped events. The panel uses
-  the page's WebSocket and polls `/status/api/events` or `/status/api/agents` while the socket
-  is down. The server gets the data from `server/events_feed.py events|agents`, a read-only
-  Python feed that reuses `events_view` and `livestate`. The server starts the feed when a
-  page asks for its data, and stops it 60 s after the last page stopped asking. The events
-  line holds the newest 200 shown events and the newest 200 skipped ones.
-- `src/` is the page (`main.ts`, `server-clock.ts`, `usage-strip.ts`, `style.css`). It fetches
+  Key while the panel has focus: `s` skipped events. The panel uses the page's WebSocket and
+  polls `/status/api/events` while the socket is down. The server gets the data from
+  `server/events_feed.py events`, a read-only Python feed that reuses `events_view`. The
+  server starts the feed when a page asks for its data, and stops it 60 s after the last page
+  stopped asking. The events line holds the newest 200 shown events and the newest 200
+  skipped ones.
+- The header of the Windows tab shows the start capacity (`src/capacity.ts`): how many more
+  workers the swarm can start now, or why it can start none (the CPU load, the worker memory
+  or the cap on running Claudes). `dump_status.py` reads it with `livestate.capacity` and puts
+  it in `/status/api/windows` as `capacity: {free, why}`. When the host state cannot be read,
+  the line says "unknown".
+- `src/` is the page (`main.ts`, `server-clock.ts`, `usage-strip.ts`, `capacity.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 
 ### Login
@@ -269,7 +281,7 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
-`web/src/swarm-events.test.mts` and `web/src/usage-bars.test.mts` (the bar math and the strip).
-`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_usage_push.py` tests the Grok push and the
+`web/src/swarm-events.test.mts`, `web/src/capacity.test.mts` and `web/src/usage-bars.test.mts` (the bar math and the strip).
+`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.

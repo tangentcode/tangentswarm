@@ -7,8 +7,8 @@ It is read-only and it takes one fixed argument:
   events_feed.py events   the swarm events of today (ET) from the events DB, through
                           tangentswarm.events_view: the same merged rows and plain words as
                           `swarm-events`. A new line only when the list changed.
-  events_feed.py agents   the Agents screen of `swarm-events` (livestate.collect), every
-                          AGENTS_EVERY s.
+
+The page has no Agents screen (tangentswarm #553), so this feed has no `agents` argument.
 
 Each line is {"ok": true, "generated_at": <epoch s>, ...} or {"ok": false, "error": ...}.
 """
@@ -20,11 +20,10 @@ import time
 from datetime import datetime
 
 import webconfig  # noqa: F401  (puts the tangentswarm package on sys.path)
-from tangentswarm import agents_view, eventdb, events_view, livestate
+from tangentswarm import eventdb, events_view
 
 LIMIT = 200          # at most this many shown events, and this many skipped ones, per line
 POLL_S = 1.0         # how often the DB is read for new rows
-AGENTS_EVERY = 3.0   # seconds between two Agents samples
 DROP = ('body', 'headers')  # large columns that events() never reads
 
 
@@ -90,53 +89,14 @@ def run_events(path, out=sys.stdout, sleep=time.sleep, polls=None, now=None):
         sleep(POLL_S)
 
 
-def agents_body(st):
-    """The Agents screen as JSON: agents_view's header lines and, per pane, its row fields."""
-    rows = []
-    for r in st['agents']:
-        state = r['state']
-        if state == 'idle' and r.get('idle_s') is not None:
-            state = f"idle {agents_view.ago(r['idle_s'])}"
-        procs = agents_view.procs_text(r)
-        if r['state'] == 'blocked':
-            state = 'BLOCKED'
-            procs = '; '.join(x for x in (f"on {r.get('blocked') or 'a blocking screen'}", procs) if x)
-        rows.append(dict(pane=r['pane'], index=r['index'], window=r['window'], claude=r['claude'],
-                         state=r['state'], state_text=state, screen=agents_view.ago(r.get('screen_s')),
-                         mem=agents_view.mb(r['mem']), cpu=r.get('cpu'), pr=r.get('pr'),
-                         card=agents_view.CARD_NAMES.get(r.get('card'), r.get('card') or ''),
-                         procs=procs, tests=bool(r['tests'])))
-    n = sum(1 for r in st['agents'] if r['claude'])
-    act = sum(1 for r in st['agents'] if r['state'] == 'active')
-    tests = sum(1 for r in st['agents'] if r['tests'])
-    return dict(ok=True, header=agents_view.header(st), capacity_free=st['capacity']['free'], agents=rows,
-                summary=f"{len(st['agents'])} panes; {n} with a Claude ({act} active); {tests} running tests")
-
-
-def run_agents(out=sys.stdout, sleep=time.sleep, polls=None, sample=None):
-    if sample is None:
-        watch = livestate.PaneWatch()
-        sample = lambda: livestate.collect(watch)  # noqa: E731
-    n = 0
-    while polls is None or n < polls:
-        n += 1
-        try:
-            emit(agents_body(sample()), out)
-        except Exception as e:  # one bad sample must not end the feed
-            emit(dict(ok=False, error=f'agents: {type(e).__name__}: {e}'), out)
-        sleep(AGENTS_EVERY)
-
-
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     try:
         if argv == ['events']:
             return run_events(os.environ.get('SWARM_EVENTS_DB') or webconfig.path('events_db', eventdb.PATH))
-        if argv == ['agents']:
-            return run_agents()
     except (KeyboardInterrupt, BrokenPipeError):
         return 0
-    print('usage: events_feed.py events|agents', file=sys.stderr)
+    print('usage: events_feed.py events', file=sys.stderr)
     return 2
 
 

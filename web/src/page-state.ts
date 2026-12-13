@@ -1,9 +1,9 @@
 // What the page shows that is only in memory, kept across the reload for a new build
 // (tangentswarm #528): the picked board, the open pane, parked screen or transcript, the
-// "Claude windows only" toggle, the opened and closed board columns, and the screen, the
-// "Show skipped" toggle and the height of the events panel.
-// The Boards view (URL hash), the swimlane toggle and the events dock (localStorage) keep
-// themselves.
+// "Claude windows only" toggle, the opened and closed board columns, and the "Show skipped"
+// toggle and the height of the events panel.
+// The Boards view (URL hash), the swimlane toggle, the events dock and the Auto-scroll choice
+// of the events panel (localStorage) keep themselves.
 //
 // saveState(store, state, now) writes the state before the reload. takeState(store, now)
 // reads it one time on the new page and removes it, so a later reload by hand starts clean.
@@ -26,7 +26,7 @@ export interface PageState {
   view?: OpenView | null;
   onlyClaude?: boolean;
   cols?: Record<string, boolean>;
-  events?: { screen?: 'events' | 'agents'; skips?: boolean; height?: string };
+  events?: { skips?: boolean; height?: string };
 }
 
 export interface StateStore {
@@ -61,7 +61,6 @@ export function cleanState(s: any): PageState {
   }
   if (s.events && typeof s.events === 'object') {
     const e: NonNullable<PageState['events']> = {};
-    if (s.events.screen === 'events' || s.events.screen === 'agents') e.screen = s.events.screen;
     if (typeof s.events.skips === 'boolean') e.skips = s.events.skips;
     if (typeof s.events.height === 'string' && /^\d{2,5}px$/.test(s.events.height)) e.height = s.events.height;
     out.events = e;

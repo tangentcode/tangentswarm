@@ -5,7 +5,7 @@ import {afterEach, describe, expect, it} from 'vitest'
 import http from 'node:http'
 import crypto from 'node:crypto'
 import type {AddressInfo} from 'node:net'
-import {acceptKey, createPushHub, parseFrames, stableKey, wsFrame} from './ws.mts'
+import {acceptKey, createPushHub, DEFAULT_EVERY, parseFrames, stableKey, SUBSCRIPTIONS, wsFrame} from './ws.mts'
 
 function clientFrame(text: string, {op = 0x1, fin = true, mask = true} = {}): Buffer {
   const p = Buffer.from(text)
@@ -204,23 +204,24 @@ describe('push hub', () => {
     expect(ofType(c, 'boards').length).toBe(after)
   })
 
-  it('sends events and agents only to the clients that turned them on (#508)', async () => {
+  it('sends events only to the clients that turned them on (#508), and has no agents topic (#553)', async () => {
     let n = 0
     const {port} = await startHub({
       events: async () => { n += 1; return `{"ok":true,"generated_at":${n},"events":[1]}` },
-      agents: async () => '{"ok":true,"agents":[]}',
-    }, {every: {events: 1, agents: 1}})
+    }, {every: {events: 1}})
     const a = await connect(port)
     const b = await connect(port)
     a.send({type: 'events', on: true})
     a.send({type: 'events', on: true})                // duplicate: no second push
-    b.send({type: 'agents', on: true})
+    b.send({type: 'agents', on: true})                // an older page: ignored
     await sleep(150)
     expect(n).toBeGreaterThan(2)                       // read on each tick ...
     expect(ofType(a, 'events')).toHaveLength(1)        // ... but sent once: only generated_at changed
     expect(ofType(a, 'agents')).toHaveLength(0)
     expect(ofType(b, 'events')).toHaveLength(0)
-    expect(ofType(b, 'agents')).toHaveLength(1)
+    expect(ofType(b, 'agents')).toHaveLength(0)
+    expect(SUBSCRIPTIONS.has('agents')).toBe(false)
+    expect(DEFAULT_EVERY.agents).toBeUndefined()
     a.send({type: 'events', on: false})
     a.send({type: 'events', on: true})                 // on again: the client gets the data again
     await sleep(80)
