@@ -239,6 +239,37 @@ describe('the gate', () => {
     expect((await s.req('GET', GATE_PATH, {cookie: c})).status).toBe(401)
   })
 
+  // Codex P2 on PR #559: the PIN or the secret changes right after the gate checked the old
+  // cookie. The refreshed cookie must not be good under the new PIN or the new secret.
+  for (const what of ['PIN', 'secret'] as const) {
+    it(`a ${what} that changes during a refresh still ends the session`, async () => {
+      const s = await site()
+      const old = s.cookieOf((await s.login()).setCookie)
+      s.clock.ms += REFRESH * 1000
+      const file = what === 'PIN' ? s.pinFile : s.secretFile
+      const read = fs.readFileSync
+      let changed = false
+      fs.readFileSync = ((f: fs.PathOrFileDescriptor, ...rest: any[]) => {
+        const out = (read as any)(f, ...rest)
+        if (f === file && !changed) {          // right after the first read of the gate
+          changed = true
+          fs.writeFileSync(file, what === 'PIN' ? `${pinLine('9999')}\n` : 'a-new-secret-of-the-admin\n')
+        }
+        return out
+      }) as typeof fs.readFileSync
+      let r
+      try {
+        r = await s.req('GET', GATE_PATH, {cookie: old})
+      } finally {
+        fs.readFileSync = read
+      }
+      expect(changed).toBe(true)
+      expect(r.status).toBe(204)               // the old cookie was good when it was checked
+      expect((await s.req('GET', GATE_PATH, {cookie: old})).status).toBe(401)
+      if (r.setCookie) expect((await s.req('GET', GATE_PATH, {cookie: s.cookieOf(r.setCookie)})).status).toBe(401)
+    })
+  }
+
   it('a cookie of another server (another secret) is refused', async () => {
     const a = await site()
     const b = await site()

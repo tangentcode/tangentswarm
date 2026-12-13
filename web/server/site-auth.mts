@@ -230,7 +230,10 @@ export function createSiteAuth(opts: SiteAuthOptions) {
     return crypto.createHmac('sha256', loadSecret(opts.secretFile)).update(line).digest();
   }
 
-  function session(cookieHeader: string | undefined): Session | null {
+  // The session of the request, with the key that its cookie was checked with. A refresh must
+  // sign with this same key and never read the files again: when the PIN or the secret
+  // changes after the check, the new cookie then ends with the old sessions (Codex P2, #559).
+  function session(cookieHeader: string | undefined): (Session & { key: Buffer }) | null {
     const line = pinLine();
     if (!line) return null;
     let key: Buffer;
@@ -241,12 +244,12 @@ export function createSiteAuth(opts: SiteAuthOptions) {
       const s = readToken(key, v, nowSec);
       if (s && (!best || s.expires > best.expires)) best = s;
     }
-    return best;
+    return best ? { ...best, key } : null;
   }
 
-  function newCookie(line: string): string {
+  function newCookie(key: Buffer): string {
     const nowSec = Math.floor(now() / 1000);
-    return setCookie(makeToken(keyFor(line), nowSec, nowSec + sessionSec), sessionSec);
+    return setCookie(makeToken(key, nowSec, nowSec + sessionSec), sessionSec);
   }
 
   function recent(list: number[]): number[] {
@@ -323,7 +326,7 @@ export function createSiteAuth(opts: SiteAuthOptions) {
     dropFail(addr, mark);
     let cookie: string;
     try {
-      cookie = newCookie(line);
+      cookie = newCookie(keyFor(line));
     } catch {
       return page(res, 503, goal, 'The login is not set up on the server.');
     }
@@ -343,10 +346,7 @@ export function createSiteAuth(opts: SiteAuthOptions) {
       const s = session(req.headers.cookie);
       if (!s) { reply(res, 401, {}); return true; }
       const headers: Record<string, string> = {};
-      if (Math.floor(now() / 1000) - s.issued >= refreshSec) {
-        const line = pinLine();
-        try { if (line) headers['Set-Cookie'] = newCookie(line); } catch { /* keep the old cookie */ }
-      }
+      if (Math.floor(now() / 1000) - s.issued >= refreshSec) headers['Set-Cookie'] = newCookie(s.key);
       reply(res, 204, headers);
       return true;
     }
