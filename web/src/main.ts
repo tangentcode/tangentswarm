@@ -1,6 +1,7 @@
 import './style.css';
 import './server-clock.ts';
 import './usage-strip.ts';
+import './swarm-events.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -16,6 +17,7 @@ app.innerHTML = `
       <nav class="views">
         <button type="button" class="vtab" data-view="windows">Windows</button>
         <button type="button" class="vtab" data-view="boards">Boards</button>
+        <button type="button" class="vtab" id="events-toggle" title="the swarm events and agents (split view)">Events</button>
       </nav>
     </div>
     <div class="meta" id="windows-meta">
@@ -79,6 +81,9 @@ app.innerHTML = `
     </details>
     <div id="waiting"></div>
   </aside>
+  </div>
+  <div id="events-dock" class="events-dock" hidden>
+    <div class="events-grip" id="events-grip" title="drag to resize"></div>
   </div>
   <div id="pane-modal" class="modal" hidden>
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="pane-title">
@@ -609,6 +614,7 @@ let wsLive = false;
 let wsRetry = 0;
 let wsRetryTimer = null;
 let pollTimers = [];
+let eventsEl = null;   // <swarm-events> while the events panel is open (see below)
 
 function wsSend(obj) {
   if (ws && wsLive) ws.send(JSON.stringify(obj));
@@ -625,6 +631,7 @@ function wsSendBoards() {
 function setLinkState() {
   document.body.classList.toggle('live', wsLive);
   uptimeEl.link = wsLive ? 'live' : 'polling';
+  if (eventsEl) eventsEl.live = wsLive;   // it subscribes again on a new socket, or polls
 }
 
 function startPolling() {
@@ -645,7 +652,8 @@ function stopPolling() {
 }
 
 function onPush(m) {
-  if (m.type === 'windows') showWindows(m.data);
+  if (m.type === 'events' || m.type === 'agents') { if (eventsEl) eventsEl.update(m.type, m.data); }
+  else if (m.type === 'windows') showWindows(m.data);
   else if (m.type === 'limits') showLimits(m.data);
   else if (m.type === 'uptime') showUptime(m.data);
   else if (m.type === 'pane') {
@@ -838,4 +846,71 @@ boardsEl.addEventListener('click', (e) => {
 });
 document.querySelector('#boards-reload').addEventListener('click', loadBoards);
 showView(location.hash === '#boards' ? 'boards' : 'windows');
+
+// ---- events panel (#508): <swarm-events> in a split view at the bottom, or in its own window ----
+// It shares this page's socket (the link below). ?panel=events is the pop-up: only the panel.
+const EVENTS_KEY = 'swarm-events-dock';
+const eventsDockEl = document.querySelector('#events-dock');
+const eventsToggleEl = document.querySelector('#events-toggle');
+const eventsOnly = new URLSearchParams(location.search).get('panel') === 'events';
+const eventsLink = { get live() { return wsLive; }, send: wsSend };
+
+function storeEvents(v) {
+  try { localStorage.setItem(EVENTS_KEY, v); } catch { /* private mode */ }
+}
+
+function openEvents() {
+  if (eventsEl) return;
+  eventsEl = document.createElement('swarm-events');
+  if (eventsOnly) eventsEl.setAttribute('no-popout', '');
+  eventsEl.link = eventsLink;
+  eventsDockEl.append(eventsEl);
+  eventsDockEl.hidden = false;
+  document.body.classList.add('events-open');
+  eventsToggleEl.classList.add('on');
+  if (!eventsOnly) storeEvents('open');
+}
+
+function closeEvents() {
+  if (eventsOnly) { window.close(); return; }
+  if (!eventsEl) return;
+  eventsEl.remove();   // it unsubscribes when it leaves the page
+  eventsEl = null;
+  eventsDockEl.hidden = true;
+  document.body.classList.remove('events-open');
+  eventsToggleEl.classList.remove('on');
+  storeEvents('');
+}
+
+eventsToggleEl.addEventListener('click', () => (eventsEl ? closeEvents() : openEvents()));
+eventsDockEl.addEventListener('panel-close', closeEvents);
+eventsDockEl.addEventListener('popout', () => {
+  const url = `${location.pathname}?panel=events`;
+  const w = window.open(url, 'swarm-events', 'popup,width=1200,height=760');
+  if (w) closeEvents();
+});
+eventsDockEl.addEventListener('open-pane', (e) => {
+  const d = e.detail || {};
+  if (d.pane) openView({ mode: 'pane', id: d.pane, label: d.label || d.pane });
+});
+document.querySelector('#events-grip').addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  const grip = e.target;
+  grip.setPointerCapture(e.pointerId);
+  const move = (ev) => {
+    const h = Math.max(120, Math.min(window.innerHeight - 80, window.innerHeight - ev.clientY));
+    document.documentElement.style.setProperty('--events-h', `${h}px`);
+  };
+  const up = () => {
+    grip.removeEventListener('pointermove', move);
+    grip.removeEventListener('pointerup', up);
+  };
+  grip.addEventListener('pointermove', move);
+  grip.addEventListener('pointerup', up);
+});
+if (eventsOnly) {
+  document.body.classList.add('events-only');
+  document.title = 'Swarm events';
+}
+if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'open'; } catch { return false; } })()) openEvents();
 connectWs();

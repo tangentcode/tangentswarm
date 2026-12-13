@@ -236,3 +236,22 @@ header { position: relative; padding-right: 230px; }
 .udetail { margin: 4px 0 2px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--head); font-size: 12px; max-width: 760px; }
 .udw { display: grid; grid-template-columns: minmax(8em, 1fr) minmax(8em, 1fr) minmax(12em, 1.5fr); gap: 2px 10px; }
 .limits-all > summary { cursor: pointer; }
+
+/* ---- events panel (#508): a split view at the bottom, or the whole pop-up window ---- */
+.vtab#events-toggle { margin-left: 8px; }
+.events-dock {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 9;   /* under the pane modal (10) */
+  height: var(--events-h, 42vh);
+  display: flex; flex-direction: column;
+  background: var(--bg); border-top: 1px solid var(--line);
+  box-shadow: 0 -4px 14px rgba(0, 0, 0, 0.35);
+}
+.events-dock[hidden] { display: none; }
+.events-dock swarm-events { flex: 1; min-height: 0; }
+.events-grip { height: 6px; cursor: ns-resize; background: var(--head); flex: none; }
+.events-grip:hover { background: var(--line); }
+body.events-open { padding-bottom: var(--events-h, 42vh); }
+body.events-only { padding-bottom: 0; }
+body.events-only #app > :not(.events-dock):not(.modal) { display: none; }
+body.events-only .events-dock { top: 0; height: auto; box-shadow: none; border-top: 0; }
+body.events-only .events-grip { display: none; }

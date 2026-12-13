@@ -20,6 +20,7 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   - `parked-screen?key=...`
   - `transcript?...`
   - `boards[?board=N|all]`
+  - `events`, `agents` (the events panel, below)
 - `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
   when it changed:
   - windows
@@ -27,6 +28,7 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   - uptime
   - the open pane's screen
   - the boards, only while the Boards view is open
+  - the events or the agents, only while the events panel shows them
   
   If the socket drops, the page falls back to polling the HTTP endpoints and reconnects with
   a growing delay. The protocol is described at the top of `server/ws.mts`.
@@ -43,6 +45,24 @@ project boards. It is read-only: it never sends keys, moves cards or writes to G
   swarm-api `POST /api/usage/push` with the key in `~/.config/tangentswarm/usage-push-key`
   (chmod 600, 32+ characters). With no key file the push answers 503 and Grok stays "unknown".
   This page itself still serves only `GET`/`HEAD`.
+- The events panel (`src/swarm-events.ts`, tangentswarm #508) is the `<swarm-events>` web
+  component, a port of the `swarm-events` terminal view (`tangentswarm/events_view.py`, window 1
+  of the tmux session). The Events button in the header opens it as a split view at the bottom
+  of the page (drag its top edge to resize). Its Pop out button opens it alone in a pop-up
+  window (`?panel=events`). It has the two screens of the terminal view:
+  - Events: one row per swarm event of today (ET), newest at the bottom, with the same merged
+    rows and plain-word outcomes. Failed events are red, a signature failure is white on red.
+    Rows of the last 2 minutes are bright, and each older minute is a darker gray. "Show
+    skipped" (key `s`) shows the skipped events dim, or hides them again.
+  - Agents: one row per tmux pane, under the host load and the start capacity. A click on a
+    row opens its pane screen.
+
+  Keys while the panel has focus: `e` events, `a` agents, `s` skipped events. The panel uses
+  the page's WebSocket and polls `/status/api/events` or `/status/api/agents` while the socket
+  is down. The server gets the data from `server/events_feed.py events|agents`, a read-only
+  Python feed that reuses `events_view` and `livestate`. The server starts the feed when a
+  page asks for its data, and stops it 60 s after the last page stopped asking. The events
+  line holds the newest 200 shown events and the newest 200 skipped ones.
 - `src/` is the page (`main.ts`, `server-clock.ts`, `usage-strip.ts`, `style.css`). It fetches
   `/status/api/*` by absolute path, so it works at `/` and at `/status/`.
 
@@ -65,6 +85,7 @@ These environment variables override the config. They are useful to run a test c
 | `STATUS_PORT`, `STATUS_HOST` | the address to listen on (default `127.0.0.1:8781`) |
 | `STATUS_PARKED_DIR`, `STATUS_BOARDS_CACHE` | the parked screens and the boards cache file |
 | `TANGENTSWARM_SRC` | the tangentswarm checkout for the Python readers |
+| `SWARM_EVENTS_DB` | the events DB of the events panel (else `events_db` in `[web]`, else `eventdb.PATH`) |
 
 ### Build
 
@@ -128,6 +149,7 @@ must pass `Host`.
 ### Tests
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
-`web/server/ws.test.mts`, `web/src/server-clock.test.mts` and `web/src/usage-bars.test.mts`
-(the bar math and the strip). `pytest tests/test_usage_push.py` tests the Grok push and the
+`web/server/ws.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
+`web/src/swarm-events.test.mts` and `web/src/usage-bars.test.mts` (the bar math and the strip).
+`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.

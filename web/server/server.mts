@@ -49,6 +49,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { createPushHub } from './ws.mts';
+import { createFeed } from './feed.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
 import { loadConfig, PYTHON } from './config.mts';
 
@@ -70,6 +71,7 @@ const LIMITS_TIMEOUT_MS = 75000;
 const ROUTES = new Set([
   '/status/api/windows', '/status/api/limits', '/status/api/health', '/status/api/pane',
   '/status/api/parked-screen', '/status/api/transcript', '/status/api/boards', '/status/api/uptime',
+  '/status/api/events', '/status/api/agents',
 ]);
 
 function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS) {
@@ -987,6 +989,18 @@ function getUptime() {
   };
 }
 
+// ---- events panel (#508): events_feed.py runs only while a page reads it (feed.mts) ----------
+const FEED = path.join(HERE, 'events_feed.py');
+const eventsFeed = createFeed({ command: PYTHON, args: [FEED, 'events'] });
+const agentsFeed = createFeed({ command: PYTHON, args: [FEED, 'agents'] });
+
+async function feedReply(feed) {
+  const body = await feed.read();
+  let ok = false;
+  try { ok = JSON.parse(body).ok === true; } catch { /* not JSON */ }
+  return { status: ok ? 200 : 503, body };
+}
+
 // ---- WebSocket push (ws.mts) --------------------------------------------------------------
 const hub = createPushHub({
   topics: {
@@ -995,8 +1009,18 @@ const hub = createPushHub({
     limits: async () => (await getLimits()).body,
     pane: async (id) => (await getPane(id)).body,
     boards: async () => (await getBoards(new URLSearchParams())).body,
+    events: () => eventsFeed.read(),
+    agents: () => agentsFeed.read(),
   },
 });
+
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    eventsFeed.stop();
+    agentsFeed.stop();
+    process.exit(0);
+  });
+}
 
 function send(res, status, body, method) {
   res.writeHead(status, {
@@ -1038,6 +1062,10 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/status/api/uptime') {
     const r = getUptime();
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/events' || p === '/status/api/agents') {
+    const r = await feedReply(p.endsWith('events') ? eventsFeed : agentsFeed);
     return send(res, r.status, r.body, req.method);
   }
   if (p === '/status/api/limits') {
