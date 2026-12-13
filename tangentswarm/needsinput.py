@@ -198,10 +198,13 @@ def closed(repo, n, at=None, path=None, rpath=None, now=time.time):
 # A card that enters Needs Input (by any path: report_status, the Stop hook, the pane watcher,
 # swarm-advance or a hand move) wakes the repo's owner bot with priority, once per question,
 # with the PR, its issues and the full question text. The owner map is per repo: the
-# [needs_input.owners] table of config.toml, then the repo's board owner_bot (alerts.owner_bot).
+# [needs_input.owners] table of config.toml, then the repo's board owner_bot, then minbot for
+# Project 4 (alerts.coordinator_bot, tangentswarm #519).
 # If nobody answers within ESCALATE_AFTER seconds (no comment after the question that the
 # swarm did not post) and the card is still in Needs Input, swarmbot gets one alert for
 # Michal. The once-keys are marked only after the POST or alert went through.
+# A wake that keeps failing (a failed POST, or routing that raises) escalates the same way,
+# ESCALATE_AFTER seconds after the first failure (Codex on PR #525).
 
 ESCALATE_AFTER = 15 * 60  # s; config: [needs_input] escalate_after
 TEXT_WAIT = 120           # s to wait for the question comment after the card is seen
@@ -216,7 +219,9 @@ QUESTION_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$own
 
 def owner(repo):
     """The bot that answers repo's Needs Input questions (alerts.owner_bot shape), or None.
-    [needs_input.owners."<repo>"] = {name, url_file, key_file} wins over the board's owner_bot."""
+    [needs_input.owners."<repo>"] = {name, url_file, key_file} wins over the board's owner_bot.
+    tangentswarm #519: a platform repo (Project 4) with neither has the built-in minbot
+    (alerts.coordinator_bot), while minbot's wake URL file holds a URL."""
     import os
     from pathlib import Path
     from . import alerts, config
@@ -226,7 +231,7 @@ def owner(repo):
                 'url_file': Path(os.path.expanduser(str(bot['url_file']))),
                 'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
                 'default': False}
-    return alerts.owner_bot(repo)
+    return alerts.coordinator_bot(repo)
 
 
 def escalate_after():
@@ -363,7 +368,38 @@ def route(st, cards, repo, read, post=None, escalate=None, now=None, first_run_q
                     out += _escalate(st, e, repo, n, read, escalate or alerts.alert, owner_of, t)
             except Exception as ex:  # one card never stops the rest; it is tried again next pass
                 out.append(f"{k}: needs-input routing failed: {type(ex).__name__}: {str(ex)[:160]}")
+                if not e.get('woken'):
+                    _failed(e, t, f"the routing failed ({type(ex).__name__})")
+            # Codex on PR #525: a wake that keeps failing (the bot's hook is down or refuses the
+            # key, or the routing raises) must still reach Michal. The wake is tried on each
+            # pass; escalate_after after the first failure Michal gets the one alert.
+            if not e.get('woken') and not e.get('escalated') and e.get('failed') is not None \
+                    and t - e['failed'] >= escalate_after():
+                try:
+                    if _no_owner(owner_of, repo) and quiet_hold():
+                        continue  # tangentswarm #410, as above: the start hold is on and no owner bot runs
+                    out += _escalate(st, e, repo, n, read, escalate or alerts.alert, owner_of, t)
+                except Exception as ex:
+                    out.append(f"{k}: needs-input escalation failed: {type(ex).__name__}: {str(ex)[:160]}")
     return out
+
+
+def _no_owner(owner_of, repo):
+    """True when repo has no owner bot now. The entry of a failed wake cannot say: the wake can
+    fail before the owner is read (Codex on PR #525). A lookup that raises is not "no owner":
+    the alert for Michal is then not held back."""
+    try:
+        return owner_of(repo) is None
+    except Exception:
+        return False
+
+
+def _failed(e, t, why):
+    """Note in entry e that its wake failed at t: the time of the first failure in a row is
+    kept (the clock of the escalation), with the newest reason."""
+    if e.get('failed') is None:
+        e['failed'] = t
+    e['failed_why'] = why
 
 
 def _qid(q):
@@ -405,10 +441,14 @@ def _wake(st, e, repo, n, title, read, post, owner_of, t):
             if post(payload, bot) is False:
                 alerts.record('needs-input-owner-failed', f"{repo}#{n}: the POST to {bot['name']} failed",
                               pr=n, key=once, now=t, repo=repo)
+                _failed(e, t, f"the POST to {bot['name']} failed")
+                e['qid'] = qid
                 return [f"{repo}#{n}: the POST to {bot['name']} failed; tried again next pass"]
             st.mark(once)
             alerts.record('needs-input-owner', f"{repo}#{n} woke {bot['name']}", pr=n, key=once, now=t, repo=repo)
     e.update(woken=t, qid=qid, owner=bot['name'])
+    e.pop('failed', None)
+    e.pop('failed_why', None)
     if not sent:
         return [f"{repo}#{n} is in Needs Input: {bot['name']} was woken for this question before"]
     return [f"woke {bot['name']} with priority: {repo}#{n} is in Needs Input"
@@ -416,14 +456,21 @@ def _wake(st, e, repo, n, title, read, post, owner_of, t):
 
 
 def _escalate(st, e, repo, n, read, escalate, owner_of, t):
-    q = read(n)
+    failed = not e.get('woken')  # Codex on PR #525: no wake went through since e['failed']
+    try:
+        q = read(n)
+    except Exception:
+        if not failed:
+            raise
+        q = None  # the read is what fails: Michal still gets the card, without the question text
     if q and q.get('answered'):
         e['escalated'] = 'answered'
         return [f"{repo}#{n}: the Needs Input question has an answer: no escalation"]
-    mins = int((t - e['woken']) // 60)
+    mins = int((t - (e['failed'] if failed else e['woken'])) // 60)
     who = e.get('owner')
     text = (f"For Michal: {repo}#{n} has been in Needs Input {mins} min"
-            + (f" and {who} has not answered" if who else f" ({repo} has no owner bot)")
+            + (f" and nobody was woken: {e.get('failed_why') or 'the wake failed'}" if failed
+               else f" and {who} has not answered" if who else f" ({repo} has no owner bot)")
             + f": {_url(repo, n)}" + (f"\n{q['text'][:1500]}" if q and q.get('text') else ''))
     escalate(text, key=f"needs-input-escalate:{repo}#{n}:{e.get('qid')}", pr=n, st=st)
     e['escalated'] = t  # alert() marks its own once-key; a repeat is a no-op there

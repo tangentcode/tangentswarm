@@ -54,7 +54,9 @@ window_hours = 24
 [needs_input]
 # tangentswarm #187: a card that enters Needs Input wakes its repo's owner bot with priority,
 # with the PR, its issues and the full question. The owner map is per repo; a repo with no
-# entry uses its board's owner_bot. With no answer after escalate_after seconds, swarmbot
+# entry uses its board's owner_bot. A Project 4 repo with neither has minbot (tangentswarm
+# #519), while ~/.config/minbot/exception-wake.url holds a URL; with no URL it has no owner
+# bot. With no answer after escalate_after seconds, swarmbot
 # gets one alert for Michal. The files are read at call time; the key is never printed.
 escalate_after = 900
 # [needs_input.owners]
