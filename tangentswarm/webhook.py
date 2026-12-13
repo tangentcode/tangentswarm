@@ -1866,7 +1866,11 @@ class Executor:
         """tangentswarm #210: the board owner bot sent the PR back from Ready (it comments
         first, then moves). Relay its comments since the head and before the move to the
         worker. A comment the comment relay already sent (comment_relayed) is not sent again.
-        No such comment: the move is the swarm's own (it relayed its own reason)."""
+        No such comment: the move is the swarm's own (it relayed its own reason).
+        tangentswarm #531: the plain Ready merge sends a PR back when a test run on its head
+        failed (readymerge.CI_RED). That relay says that CI failed and where the whole comment
+        with the failing log is (the relay keeps only the start of a comment). It never has
+        the "Codex passed" rule: red CI is a fix on this PR, never a feature request."""
         n = self.pr_of(a.args['node'])
         if not n:
             return self.note('sendback: not a PR')
@@ -1878,8 +1882,16 @@ class Executor:
                              "move, or the comment relay already sent it; no relay")
         self.draft(n)
         said = ' | '.join(f"{login(c.get('author'))}: " + ' '.join((c.get('body') or '').split())[:400] for c in cs)
-        ok, note = self.to_worker(n, f"Coordinator: #{n}: the board owner bot sent it back from Ready: {said} "
-                                     f"{self.root_cause()}{self.codex_passed(n)}")
+        from .readymerge import CI_RED
+        if any(CI_RED in (c.get('body') or '') for c in cs):
+            text = (f"Coordinator: #{n}: the tests failed on the head at the Ready merge, so it is back in In "
+                    f"Progress. Fix them on this PR: {said} [the relay keeps only the start: the whole comment, "
+                    f"with the end of the failing log, is on the PR: gh pr view {n} -R {self.repo} --comments] "
+                    f"{self.root_cause()}")
+        else:
+            text = (f"Coordinator: #{n}: the board owner bot sent it back from Ready: {said} "
+                    f"{self.root_cause()}{self.codex_passed(n)}")
+        ok, note = self.to_worker(n, text)
         if not ok:
             return self.wake(n, f"#{n} sent back from Ready; no worker could take it ({note})", key=f'sendback:{n}')
         self.note(f"#{n}: the owner bot's send-back relayed ({note})")

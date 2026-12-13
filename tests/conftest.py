@@ -196,6 +196,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(flow, 'REAL_TIP_RUNS', flow.tip_runs, raising=False)
     monkeypatch.setattr(flow, 'dispatch_tests', no_gh)
     monkeypatch.setattr(flow, 'tip_runs', no_gh)
+    from tangentswarm import stagingplace  # tangentswarm #531: never a real failing-log read (gh run view)
+    monkeypatch.setattr(stagingplace, 'REAL_FAILED_LOG', stagingplace.failed_log, raising=False)
+    monkeypatch.setattr(stagingplace, 'failed_log', lambda repo, run: '')
     from tangentswarm import runalerts  # tangentswarm #322: never a real run read or the real record
     monkeypatch.setattr(runalerts, 'RECORD', tmp_path / 'run-alerts.json')
 

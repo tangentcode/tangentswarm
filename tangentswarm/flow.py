@@ -308,9 +308,10 @@ def _runs_json(path, tip):
     return json.loads(r.stdout or '{}').get('workflow_runs') or []
 
 
-def tip_runs(tip, repo=REPO, workflows=None):
+def tip_runs(tip, repo=REPO, workflows=None, full=False):
     """The latest workflow run of each workflow on commit tip: [{name (the workflow file, as
-    rs.yml), status, conclusion}] (REST, newest first). Codex on PR #147: workflow runs, not
+    rs.yml), status, conclusion}] (REST, newest first). full (tangentswarm #531): each also
+    has the run's id and html_url, so a red run's failing log can be read. Codex on PR #147: workflow runs, not
     check runs, so a workflow that has not reported yet is seen as missing.
     tangentswarm #186: the head_sha filter of the repo run list lags (platform #665 and #673:
     0 runs for finished workflow_dispatch runs, so the pre-merge stalled). So each workflow's
@@ -329,7 +330,10 @@ def tip_runs(tip, repo=REPO, workflows=None):
         name = os.path.basename(w.get('path') or '') or w.get('name') or ''
         if name not in seen:
             seen.add(name)
-            out.append(dict(name=name, status=w.get('status'), conclusion=w.get('conclusion')))
+            run = dict(name=name, status=w.get('status'), conclusion=w.get('conclusion'))
+            if full:
+                run.update(id=w.get('id'), html_url=w.get('html_url'))
+            out.append(run)
     return out
 
 

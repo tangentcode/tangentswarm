@@ -318,6 +318,33 @@ def ci_problem(pr, head):
     return None
 
 
+CI_RED = ('FAILURE', 'TIMED_OUT', 'ERROR')  # a required check that ran and failed (tangentswarm #531)
+RUN_URL = re.compile(r'/actions/runs/(\d+)')
+
+
+def failed_checks(pr, head):
+    """tangentswarm #531: the required checks on head that ran and failed (CI_RED; a cancelled
+    or skipped one is not a test failure): [{name, conclusion, html_url, id}]. html_url is the
+    check's page (detailsUrl or targetUrl, when the read has it) and id the workflow run in
+    it, so the failing log can be read. [] when the CI read is not for head."""
+    commit = (((pr.get('commits') or {}).get('nodes') or [{}])[-1].get('commit') or {})
+    if commit.get('oid') and commit['oid'] != head:
+        return []
+    out = []
+    for c in ((commit.get('statusCheckRollup') or {}).get('contexts') or {}).get('nodes') or []:
+        if not c.get('isRequired'):
+            continue
+        status = c.get('__typename') == 'StatusContext'
+        state = (c.get('state') if status else c.get('conclusion')) or ''
+        if state.upper() not in CI_RED or (not status and (c.get('status') or '').upper() != 'COMPLETED'):
+            continue
+        url = (c.get('targetUrl') if status else c.get('detailsUrl')) or ''
+        m = RUN_URL.search(url)
+        out.append({'name': c.get('context') if status else c.get('name'), 'conclusion': state.lower(),
+                    'html_url': url, 'id': int(m.group(1)) if m else None})
+    return out
+
+
 def waits(pr, head, repo=None):
     """The reasons of problems(pr, head, repo=repo) that are only a wait for review (tangentswarm
     #270): the PR is a draft, Codex has no result on the head yet (no review, or a running or
