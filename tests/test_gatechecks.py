@@ -501,3 +501,58 @@ def test_row8_never_changes_a_passing_row():
     rows = [('8 no later human request', True, 'no later tangentstorm request')]
     pr = _pr8(('tangentstorm', 'Please rename it.', '2026-12-08T11:00:00Z'))
     assert G.row8(rows, pr) == rows
+
+
+# -- tangentswarm #500: row 8 skips every comment with a swarm marker ---------------------
+
+def _carry_note():
+    from tangentswarm import codexcarry
+    return f'Codex result carried forward.\n{codexcarry.MARK} {{"from": "aaa", "to": "bbb"}} -->'
+
+
+def _question():
+    from tangentswarm import stophook
+    return f'{stophook.QUESTION_MARK}\n**Needs input**: why did the gate fail?'
+
+
+@pytest.mark.parametrize('body, marked', [
+    ('<!-- swarm-needs-input -->', True),
+    ('note\n<!-- swarm-codex-carry {"a":\n 1} -->\nmore', True),
+    ('<!--swarm-new-thing-->', True),
+    ('<!-- swarm-blocked-label --> text', True),
+    ('Please rename it.', False),
+    ('Why does swarm-codex-carry fail the gate?', False),  # the words, no HTML comment
+    ('<!-- swarm-needs-input', False),                      # not closed
+    ('<!-- a note about swarm-things -->', False),          # not a swarm marker
+    ('<!-- swarm -->', False), ('', False), (None, False),
+])
+def test_swarm_marked(body, marked):
+    assert G.swarm_marked(body) is marked
+
+
+def test_the_carry_note_and_the_question_carry_a_swarm_marker():
+    assert G.swarm_marked(_carry_note()) and G.swarm_marked(_question())
+
+
+def test_later_requests_skips_swarm_marked_comments_in_every_place():
+    carry, question = _carry_note(), _question()
+    pr = _pr8(('tangentstorm', carry, '2026-12-08T11:00:00Z'), ('tangentstorm', question, '2026-12-08T11:05:00Z'))
+    node = {'author': {'login': 'tangentstorm'}, 'body': question, 'createdAt': '2026-12-08T11:10:00Z'}
+    pr['reviews'] = {'nodes': [dict(node, submittedAt=node['createdAt'], comments={'nodes': [node]})]}
+    pr['reviewThreads'] = {'nodes': [{'comments': {'nodes': [node]}}]}
+    assert G.later_requests(pr) == []
+    pr['comments']['nodes'].append({'author': {'login': 'tangentstorm'}, 'body': 'Please rename it.',
+                                    'createdAt': '2026-12-08T12:00:00Z'})
+    assert [k for k, _ in G.later_requests(pr)] == ['comment']
+
+
+@pytest.mark.parametrize('bodies, ok', [
+    (['carry'], True), (['question'], True), (['carry', 'question'], True),
+    (['carry', 'Please rename it.'], False), (['question', 'Please rename it.'], False),
+    (['Why does swarm-codex-carry fail the gate?'], False),
+])
+def test_row8_passes_when_only_swarm_marked_comments_are_later(bodies, ok):
+    named = {'carry': _carry_note(), 'question': _question()}
+    comments = [('tangentstorm', named.get(b, b), f'2026-12-08T11:0{i}:00Z') for i, b in enumerate(bodies)]
+    out = G.row8([ROW8_FAIL], _pr8(*comments))
+    assert out[0][1] is ok and (out[0] == ROW8_FAIL or 'swarm notes skipped' in out[0][2])

@@ -10,8 +10,10 @@ later tangentstorm comments are sweep notes.
 Axes:
   - the Staging PR: unlabeled (goes to Ready) or human-review (goes to Human Review);
   - the comments after its head: none, a legacy sweep note (tangentstorm, no marker), a marked
-    note (minbot), a marked note that tangentstorm posted, Michal's own request, and a legacy
-    note with Michal's request after it;
+    note (minbot), a marked note that tangentstorm posted, Michal's own request, a legacy
+    note with Michal's request after it, and (tangentswarm #500) the Codex carry-forward note
+    and the needs-input question that tangentstorm posted, each alone, both together, and
+    with Michal's request after them;
   - the head of Ready: empty, unlabeled, human-review (the place's gate step does not read it);
   - Human Review: empty, partly full, full (no cap since #210: the gate step does not read it).
 Project 4 only: the Staging place runs on the platform board. Project 6 has no staging site,
@@ -21,7 +23,7 @@ import itertools
 
 import pytest
 
-from tangentswarm import board, readysweep
+from tangentswarm import board, codexcarry, readysweep, stophook
 from tangentswarm import stagingplace as S
 from test_stagingplace import F, G, H, card, ok, place
 
@@ -30,6 +32,9 @@ LEGACY = ('tangentstorm', 'Ready check: tangentcode/platform#733 has no staged h
 MARKED = ('tangentcode-minbot', readysweep.note_body('has no staged head'), AFTER)
 MARKED_BY_STORM = ('tangentstorm', readysweep.note_body('has no staged head'), AFTER)
 ASKS = ('tangentstorm', 'Please rename the button first.', LATER)
+# tangentswarm #500: the swarm's own marked comments under the tangentstorm login
+CARRY = ('tangentstorm', f'Codex result carried forward.\n{codexcarry.MARK} {{"from": "a", "to": "b"}} -->', AFTER)
+QUESTION = ('tangentstorm', f'{stophook.QUESTION_MARK}\nWhy did the gate fail?', AFTER)
 
 COMMENTS = {  # name: (comments after the head, a real request is left)
     'none': ((), False),
@@ -38,6 +43,10 @@ COMMENTS = {  # name: (comments after the head, a real request is left)
     'marked note (tangentstorm)': ((MARKED_BY_STORM,), False),
     'Michal asks': ((ASKS,), True),
     'legacy note then Michal asks': ((LEGACY, ASKS), True),
+    'carry note (tangentstorm)': ((CARRY,), False),
+    'needs-input question (tangentstorm)': ((QUESTION,), False),
+    'carry note and question': ((CARRY, QUESTION), False),
+    'carry note and question then Michal asks': ((CARRY, QUESTION, ASKS), True),
 }
 LABELS = {'unlabeled': (), 'human-review': ('human-review',)}
 READY_HEAD = {'empty': [], 'unlabeled': [card(3, head='d' * 40)],
