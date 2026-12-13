@@ -1383,6 +1383,15 @@ config.toml:
 exception_bot = { name = "minbot", url_file = "~/.config/minbot/exception-wake.url", key_file = "~/.config/minbot/final-review-webhook.secret" }
 ```
 
+Project 4 also has minbot for its Needs Input questions and its coordinator tells
+(tangentswarm #519, `alerts.coordinator_bot`): a platform card that enters Needs Input wakes
+minbot through the same two files, and Michal gets the question only when minbot has not
+answered after `escalate_after`. A `[needs_input.owners."<repo>"]` entry or the board's
+`owner_bot` key wins. This applies only while the wake URL file holds a URL. With no URL
+there is no bot: the question goes to Michal after the wait as "no owner bot", and a
+coordinator tell is told to nobody. minbot is not an owner bot here, so the plain Ready merge
+stays on.
+
 **Every review thread is read, and a wake that fails is named (tangentswarm #516).** Platform
 #116 had 105 review threads. The sweep read only the last 100, refused the PR on every pass
 and woke nobody. Now the Ready merge and the Project 6 merge read every thread: a read that

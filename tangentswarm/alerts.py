@@ -143,12 +143,41 @@ def exception_bot(repo):
                 'url_file': Path(os.path.expanduser(str(bot['url_file']))),
                 'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
                 'default': False}
+    return owner_bot(repo) or _builtin_minbot(b)
+
+
+def _builtin_minbot(b):
+    """minbot at minbot_wake_files ('builtin': True) for the platform board (Project 4) that no
+    manager bot runs, else None. The caller checks first that the board has no owner bot."""
+    from . import board
+    if b is None or b.number != board.DEFAULT.number or b.manager:
+        return None
+    url, key = minbot_wake_files()
+    return {'name': 'minbot', 'board': b.number, 'url_file': url, 'key_file': key, 'default': False,
+            'builtin': True}
+
+
+def _has_url(path):
+    try:
+        return bool(Path(path).read_text().strip())
+    except (OSError, ValueError):
+        return False
+
+
+def coordinator_bot(repo):
+    """tangentswarm #519: the bot that gets repo's Needs Input questions and coordinator tells
+    (owner_bot's shape), or None. The board's owner bot (owner_bot) wins. Else the platform
+    board (Project 4) has the built-in minbot of exception_bot, but only while its wake URL
+    file holds a URL (read at call time). With no URL there is no bot, as before: the question
+    goes to Michal after the wait and a tell is not kept for a POST that cannot work.
+    This is not owner_bot: an owner bot turns the plain Ready merge off and changes where a
+    Codex round limit and a merge cleanup report go."""
+    from . import board
     bot = owner_bot(repo)
-    if bot is None and b is not None and b.number == board.DEFAULT.number and not b.manager:
-        url, key = minbot_wake_files()
-        return {'name': 'minbot', 'board': b.number, 'url_file': url, 'key_file': key, 'default': False,
-                'builtin': True}
-    return bot
+    if bot is not None:
+        return bot
+    bot = _builtin_minbot(board.for_repo(repo) if repo else None)
+    return bot if bot is not None and _has_url(bot['url_file']) else None
 
 
 # tangentswarm #450: the GitHub logins of the default owner bots. Both are GitHub Apps, so
@@ -237,10 +266,11 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
     after a delivered POST, so a report repeated after a failed POST tries again (Codex on
     PR #71). post answers False for a failed POST (anything else is delivered). bot: the bot
     to wake (owner_bot's shape; tangentswarm #439: readysweep passes exception_bot(repo));
-    default the board's owner bot."""
+    default the board's coordinator bot (coordinator_bot, tangentswarm #519: the owner bot,
+    else minbot on Project 4 with a wake URL)."""
     if kind not in METHBOT_KINDS:
         return f"not a MethBot event: {kind!r}"
-    bot = bot or owner_bot(repo)
+    bot = bot or coordinator_bot(repo)
     if bot is None:
         return f"{repo or 'no repo'} has no board owner bot: no bot is woken"
     pr = int(pr)

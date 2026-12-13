@@ -198,7 +198,8 @@ def closed(repo, n, at=None, path=None, rpath=None, now=time.time):
 # A card that enters Needs Input (by any path: report_status, the Stop hook, the pane watcher,
 # swarm-advance or a hand move) wakes the repo's owner bot with priority, once per question,
 # with the PR, its issues and the full question text. The owner map is per repo: the
-# [needs_input.owners] table of config.toml, then the repo's board owner_bot (alerts.owner_bot).
+# [needs_input.owners] table of config.toml, then the repo's board owner_bot, then minbot for
+# Project 4 (alerts.coordinator_bot, tangentswarm #519).
 # If nobody answers within ESCALATE_AFTER seconds (no comment after the question that the
 # swarm did not post) and the card is still in Needs Input, swarmbot gets one alert for
 # Michal. The once-keys are marked only after the POST or alert went through.
@@ -216,7 +217,9 @@ QUESTION_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$own
 
 def owner(repo):
     """The bot that answers repo's Needs Input questions (alerts.owner_bot shape), or None.
-    [needs_input.owners."<repo>"] = {name, url_file, key_file} wins over the board's owner_bot."""
+    [needs_input.owners."<repo>"] = {name, url_file, key_file} wins over the board's owner_bot.
+    tangentswarm #519: a platform repo (Project 4) with neither has the built-in minbot
+    (alerts.coordinator_bot), while minbot's wake URL file holds a URL."""
     import os
     from pathlib import Path
     from . import alerts, config
@@ -226,7 +229,7 @@ def owner(repo):
                 'url_file': Path(os.path.expanduser(str(bot['url_file']))),
                 'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
                 'default': False}
-    return alerts.owner_bot(repo)
+    return alerts.coordinator_bot(repo)
 
 
 def escalate_after():
