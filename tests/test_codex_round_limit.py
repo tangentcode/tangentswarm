@@ -218,3 +218,28 @@ def test_sent_says_whether_the_needs_input_went_through():
     assert ask(state=st)[0]['sent'] is True
     assert ask(state=st)[0]['sent'] is True  # already sent
     assert 'sent' not in ask(state=st, dry=True)[0]
+
+
+def test_guard_first_at_the_limit_sends_no_needs_input_for_a_card_that_changed():
+    """Codex on PR #543 (class 1): the round-limit route reads the caller's guard first. A
+    refused route records nothing, so the next pass with the card in place sends it."""
+    ten_rounds()
+    seen = []
+    res, calls, sent = ask(guard_first=True, still=lambda: seen.append(1) or False)
+    assert seen == [1] and res['kind'] == 'skip' and not res['posted'] and calls == [] and sent == []
+    assert 'card changed' in res['why'] and CR.round_count(7) == CR.LIMIT
+    res, calls, sent = ask(guard_first=True, still=lambda: True)
+    assert res['kind'] == 'limit' and res['sent'] and len(sent) == 1 and calls == []
+
+
+def test_without_guard_first_the_limit_route_is_as_before():
+    ten_rounds()
+    res, calls, sent = ask(still=lambda: False)
+    assert res['kind'] == 'limit' and len(sent) == 1
+
+
+def test_a_dry_run_at_the_limit_reads_no_guard():
+    ten_rounds()
+    seen = []
+    res, calls, sent = ask(dry=True, guard_first=True, still=lambda: seen.append(1) or False)
+    assert res['kind'] == 'limit' and seen == [] and sent == []

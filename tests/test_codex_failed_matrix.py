@@ -9,7 +9,8 @@ tangentswarm and methodology; Project 4 has staging, so its board pass makes no 
 Auto Review column (one PR, partly full, full over the board read), the label of the PR
 (none, human-review), the summary of the head (failed, running, completed, none), the head
 (same as the card, or moved since the board read) and the dry-run switch. The check reads no
-feature flag, so there is no flag axis. Ready is not read by this check, so the PRs at the
+feature flag, so there is no flag axis. A head with no summary and no Codex round gets a first
+ask (tangentswarm #534): tests/test_first_ask_matrix.py has that cell. Ready is not read by this check, so the PRs at the
 head of Ready are not an axis either.
 """
 import json
@@ -75,7 +76,6 @@ ROWS = [
     (TS, 'running', False, 0, (), False, 0),
     (METH, 'running', False, 0, (), False, 0),
     (TS, 'completed-findings', False, 0, (), False, 0),
-    (TS, None, False, 0, (), False, 0),
 ]
 
 

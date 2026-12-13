@@ -126,6 +126,57 @@ def test_retry_after_the_timeout_only():
     assert not ask(now=t0 + CR.ASK_WAIT + 60)[0]['posted']
 
 
+def test_no_silent_retry_keeps_one_ask_for_a_head_that_codex_never_answers():
+    """tangentswarm #534: the periodic Auto Review check asks a head once."""
+    t0 = time.time()
+    ask(now=t0, no_silent_retry=True)
+    res, calls = ask(now=t0 + CR.ASK_WAIT, no_silent_retry=True)
+    assert not res['posted'] and res['kind'] == 'skip' and calls == [] and 'asked once' in res['why']
+    assert rows(CR.RETRY) == [] and len(CR.rounds(7)) == 1
+
+
+def test_no_silent_retry_still_retries_after_something_went_wrong():
+    t0 = time.time() - 120
+    ask(now=t0, no_silent_retry=True)
+    err = {'author': CODEX, 'body': 'Something went wrong. Try again later.', 'createdAt': iso(t0 + 30)}
+    res, calls = ask(full(comments=[err]), now=t0 + 60, no_silent_retry=True)
+    assert res['posted'] and res['kind'] == 'retry' and calls == [ASK]
+
+
+def test_the_callers_guard_is_checked_before_the_first_post():
+    """Codex on PR #543 (class 1): a card that left its column gets no ask and no round."""
+    seen = []
+    res, calls = ask(still=lambda: seen.append(1) or False, guard_first=True)
+    assert seen == [1] and not res['posted'] and res['kind'] == 'skip' and calls == []
+    assert 'card changed' in res['why'] and rows(CR.ROUND) == []
+    assert not tick.State(tick.STATE_DIR / 'state.json').done(CR.once_key(7, H))
+    res, calls = ask(still=lambda: True, guard_first=True)  # nothing was recorded, so the next try asks
+    assert res['posted'] and res['kind'] == 'ask' and calls == [ASK]
+
+
+def test_the_callers_guard_is_checked_before_a_retry_post():
+    t0 = time.time()
+    ask(now=t0)
+    res, calls = ask(now=t0 + CR.ASK_WAIT, still=lambda: False, guard_first=True)
+    assert not res['posted'] and calls == [] and rows(CR.RETRY) == []
+
+
+def test_without_guard_first_the_guard_is_for_a_retry_only():
+    """The handoff callers: the card can be on its way to Auto Review at the first post."""
+    seen = []
+    res, calls = ask(still=lambda: seen.append(1) or False)
+    assert res['posted'] and seen == [] and calls == [ASK]
+
+
+def test_a_skip_does_not_read_the_callers_guard():
+    """A pending ask costs no card read on each pass."""
+    t0 = time.time()
+    ask(now=t0)
+    seen = []
+    res, calls = ask(now=t0 + 60, still=lambda: seen.append(1) or True, guard_first=True)
+    assert not res['posted'] and seen == [] and calls == []
+
+
 def test_a_dry_run_decides_but_posts_and_records_nothing():
     res, calls = ask(dry=True)
     assert res['kind'] == 'ask' and not res['posted'] and calls == [] and rows(CR.ROUND) == []

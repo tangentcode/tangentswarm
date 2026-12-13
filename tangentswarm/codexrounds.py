@@ -55,6 +55,7 @@ LIMIT = int(os.environ.get('SWARM_CODEX_ROUND_LIMIT', '10'))  # tangentswarm #18
 FAIL_RETRIES = int(os.environ.get('SWARM_CODEX_FAIL_RETRIES', '3'))  # tangentswarm #490
 FAIL_BACKOFF = int(os.environ.get('SWARM_CODEX_FAIL_BACKOFF', '120'))  # s; doubled after each retry
 FAILED_WHY = 'Codex said the review failed'  # the why of a failure retry (counted by fail_retries)
+SILENT_WHY = 'no Codex answer'  # the why of a retry after ASK_WAIT s of silence (decide)
 GAVE_UP = 'gave-up'  # decide(): the failure retries are used up
 
 
@@ -394,7 +395,7 @@ def decide(full, last, now, wait=ASK_WAIT, again=False, fails=0):
         return 'retry', 'Codex replied "Something went wrong"'
     age = now - last
     if age >= wait:
-        return 'retry', f"no Codex answer for {int(age // 60)} min"
+        return 'retry', f"{SILENT_WHY} for {int(age // 60)} min"
     return 'skip', f"an ask for this head is {int(age // 60)} min old and still pending"
 
 
@@ -442,11 +443,15 @@ class _lock:
 
 
 def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None, dry=False, wait=ASK_WAIT,
-        retry_only=False, again=False, patch_of=None, route=None, sleep=time.sleep, still=None):
+        retry_only=False, again=False, patch_of=None, route=None, sleep=time.sleep, still=None,
+        no_silent_retry=False, guard_first=False):
     """The one way to post "@codex review" (tangentswarm #63). full is the PR read (head,
     commits, comments, reviews). Under the lock: read the earlier asks, decide(), and on
     'ask' or 'retry' post, mark the once-key and log the row with the head. A dry run
     decides only. retry_only: never a first ask (a Codex reply can only lead to a retry).
+    no_silent_retry (tangentswarm #534): never a new ask only because the last ask got no
+    answer for `wait` s. The periodic Auto Review check uses it, so a PR that Codex never
+    answers (a repo without Codex) gets one ask per head, not one each `wait` s.
     again: the worker says this head is done although Codex already answered it (a finding
     it found already fixed, tangentswarm #120): ask once more. A first ask for a head with
     the same patch as the last reviewed, Codex-clean head is a carry instead (tangentswarm
@@ -461,7 +466,11 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
     rate-limited post is tried again after each backoff delay (sleep); the once-key and the
     round row are written only after the post succeeded. Before each retry the PR is read
     again through REST (Codex on PR #329): a PR that is not open any more or has another head
-    gets no post (ghretry.Stale); still() is the caller's own check (the card column)."""
+    gets no post (ghretry.Stale); still() is the caller's own check (the card column). With
+    guard_first, still() is also checked right before every action (Codex on PR #543): the
+    first post, the carry marker and the Needs Input at the round limit. When it says no,
+    nothing is sent and nothing is recorded. The handoff callers do not set it: their guard
+    is for a retry, and their card can be on its way to Auto Review at the first post."""
     from . import ghretry, tick
     if full.get('headRefOid') and full['headRefOid'] != head:
         return {'posted': False, 'kind': 'skip', 'why': f"the PR head is {full['headRefOid'][:8]}, not {head[:8]}",
@@ -503,6 +512,8 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
             return res
         if retry_only and kind == 'ask':
             kind, why = 'skip', 'no earlier ask for this head to retry'
+        if no_silent_retry and kind == 'retry' and why.startswith(SILENT_WHY):
+            kind, why = 'skip', f"{why}: this head was asked once, so no new ask"
         if kind == 'ask':
             from . import codexcarry
             frm, pid, cwhy = codexcarry.find(n, head, full, repo, store or _store(), patch_of)
@@ -513,6 +524,12 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
             if dry:
                 return {'posted': False, 'kind': 'limit', 'why': f"at the limit of {LIMIT} Codex rounds: "
                         'would send it to Needs Input', 'round': None}
+            # Codex on PR #543 (class 1): the Needs Input route is an action too. With
+            # guard_first, read the caller's guard right before it, as the GAVE_UP branch does.
+            if guard_first and still is not None and not still():
+                return {'posted': False, 'kind': 'skip', 'round': None,
+                        'why': f"at the limit of {LIMIT} Codex rounds: no Needs Input: the card changed "
+                               'since the read'}
             return at_limit(n, head, by, full, repo, state, store, route)
         if kind == 'skip' or dry:
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
@@ -522,6 +539,13 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
             if ghretry.pr_head(sh, repo, n) != ('open', head):
                 return False
             return still is None or still()
+        # Codex on PR #543 (AGENTS.md class 1): ghretry runs its guard only before a retry, so
+        # the caller's guard (the card column) is also checked here, right before the first
+        # post of the ask or the carry marker, for a caller that asks for it (guard_first: the
+        # periodic Auto Review check). A card that left its column gets no post.
+        if guard_first and still is not None and not still():
+            return {'posted': False, 'kind': 'skip', 'round': None,
+                    'why': f"{why}: no post: the card changed since the read"}
         if kind == 'carry':
             ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid), sleep=sleep, still=unchanged)
             state.mark(key)
