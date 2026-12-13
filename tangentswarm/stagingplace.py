@@ -47,6 +47,13 @@ waiting PR may enter in the same pass.
 A new head in Staging sends the card back to Auto Review (Codex and the MinBot check must see
 the new head). When the PR leaves, the next waiting PR starts in the same pass.
 
+A GitHub rate limit (tangentswarm #520, platform #913). The GraphQL quota and the REST quota are
+not the same. So the reads of the entry and of the tests step fall back to REST when GraphQL is
+limited (rest_pr, rest_files): a PR that enters during the limit gets its tests started at once.
+The gate step needs GraphQL (hr-gate's rows). A pass that a rate limit stops saves its progress,
+and its PR is kept in the skipped-promote queue (tangentswarm.limitq), on disk: the daemon runs
+the pass again as soon as the limit is over. A pass that ran to its end clears the queue.
+
 The place is the only Staging behavior (tangentswarm #381, Michal 2026-12-07: "I don't even
 want it to be a flag. I want this to be the behavior."). There is no switch and no old fill.
 """
@@ -385,6 +392,38 @@ def head_runs(repo, head, workflows):
     return out
 
 
+def _rest(path, *args):
+    """The text of one REST read (gh api). A rate limit raises gqlmeter.RateLimited; any other
+    failure raises RuntimeError."""
+    from . import gqlmeter
+    r = proc.sh('gh', 'api', path, *args, check=False, who='swarm-place')
+    if r.returncode:
+        err = (r.stderr or r.stdout or '').strip()
+        if gqlmeter.is_rate_limit(err):
+            raise gqlmeter.RateLimited(f"REST rate limit: {err[:160]}", gqlmeter.reset_time())
+        raise RuntimeError(f"gh api {path}: {err[:160] or f'rc={r.returncode}'}")
+    return r.stdout or ''
+
+
+def rest_pr(repo, n):
+    """tangentswarm #520: PR repo#n by REST, in the field names of hr-gate's fetch: number,
+    state, headRefOid, headRefName, isDraft, body. It has no closingIssuesReferences (REST does
+    not give them), so readymerge.closing_problem cannot tell and the gate step decides."""
+    d = json.loads(_rest(f'repos/{repo}/pulls/{int(n)}') or '{}')
+    head = d.get('head') or {}
+    return dict(number=d.get('number'), state='MERGED' if d.get('merged') else str(d.get('state') or '').upper(),
+                headRefOid=head.get('sha') or '', headRefName=head.get('ref') or '',
+                isDraft=bool(d.get('draft')), body=d.get('body') or '')
+
+
+def rest_files(repo, n):
+    """tangentswarm #520: the paths of the files that PR repo#n changes, by REST (every page).
+    A renamed file counts under both names, as a path filter sees both."""
+    text = _rest(f'repos/{repo}/pulls/{int(n)}/files?per_page=100', '--paginate', '--jq',
+                 '.[] | .filename, (.previous_filename // empty)')
+    return [line for line in text.splitlines() if line]
+
+
 def failed_job(repo, run):
     """The name of the first job of run that did not succeed, or ''."""
     r = proc.sh('gh', 'api', f"repos/{repo}/actions/runs/{run.get('id')}/jobs?per_page=100",
@@ -435,7 +474,41 @@ class Place:
 
     def run(self, cols, active=None):
         """Advance the PR in Staging; when it leaves, take the next one in. Returns the moves
-        [(n, to)] of this pass."""
+        [(n, to)] of this pass. tangentswarm #520: a pass that a rate limit stops saves its
+        progress and is kept in the skipped-promote queue (limitq.note) before the error goes
+        up; a pass that ran to its end drops the entries of this repo (limitq.done)."""
+        from . import gqlmeter, limitq
+        self.on = None  # the PR that this pass works on now
+        try:
+            moved = self._pass(cols, active)
+        except Exception as e:
+            if gqlmeter.limited(e) and not self.dry:
+                self.skipped(e)
+            raise
+        if not self.dry:
+            try:
+                for rec in limitq.done(self.repo, now=self.now()):
+                    self.out(f"place: {limitq.name(rec)} got the pass that a rate limit skipped "
+                             f"{int(self.now() - (rec.get('at') or self.now()))}s ago")
+            except OSError as e:
+                self.out(f"place: skipped-promote queue not cleared: {e}")
+        return moved
+
+    def skipped(self, e):
+        """tangentswarm #520: rate limit e stopped this pass. Save the progress so far (a test
+        run that started, a step that passed), and keep the pass in the skipped-promote queue.
+        Never raises: the rate limit error itself must reach the cascade."""
+        from . import gqlmeter, limitq
+        p = self.on or {}
+        try:
+            self._save()
+            rec = limitq.note(self.repo, p.get('number') or 0, p.get('head') or '', e, now=self.now())
+            self.out(f"place: {limitq.name(rec)}: the pass stopped on a rate limit; kept in the "
+                     f"skipped-promote queue, due at {gqlmeter.when(rec['retry_at'])}")
+        except Exception as err:
+            self.out(f"place: skipped promote NOT kept: {type(err).__name__}: {str(err)[:120]}")
+
+    def _pass(self, cols, active=None):
         cols = {k: list(v or []) for k, v in cols.items()}
         self.cols, self.active = cols, active
         moved = []
@@ -451,7 +524,7 @@ class Place:
                          + ', '.join(f"#{p['number']}" for p in st) + "); no new PR enters until one leaves")
                 st = sorted(st, key=lambda q: board.pick_key(q, active))[:1]
             if st:
-                p = st[0]
+                p = self.on = st[0]
                 to = self.work(p)
                 if to is None:
                     break
@@ -464,6 +537,7 @@ class Place:
             self.out(f"place: {why}")
             if p is None:
                 break
+            self.on = p
             why = self.no_entry(p)
             if why:  # tangentswarm #467: it never takes the place; the next waiting PR may
                 self.d['waiting'].pop(str(p['number']), None)
@@ -505,13 +579,22 @@ class Place:
         fresh read of the PR, or None. No closing link: the swarm cannot merge it, so it goes
         back to its worker (a reason). A head that moved since the board read: SKIP (it waits
         no more; the MinBot check sees the new head). A failed read: None (the gate step reads
-        the PR again and checks the closing link there)."""
-        from . import readymerge
+        the PR again and checks the closing link there). tangentswarm #520: when GraphQL is
+        rate-limited the PR is read by REST (rest_pr): the head check runs, and the closing
+        link waits for the gate step."""
+        from . import gqlmeter, readymerge
         try:
             full = self.g['fetch'](p['number'], refresh=True) or {}
         except Exception as e:
             self.out(f"place: #{p['number']} not read before entry: {type(e).__name__}: {str(e)[:120]}")
-            return None
+            if not gqlmeter.limited(e):
+                return None
+            try:  # tangentswarm #520: the head by REST; the closing link waits for the gate step
+                full = self.g.get('place_rest_pr', rest_pr)(self.repo, p['number']) or {}
+                self.out(f"place: #{p['number']} read by REST before entry (GraphQL is rate-limited)")
+            except Exception as err:
+                self.out(f"place: #{p['number']} not read by REST: {type(err).__name__}: {str(err)[:120]}")
+                return None
         now = full.get('headRefOid') or p.get('head')
         if now != p.get('head'):
             self.out(f"place: #{p['number']} head moved ({(p.get('head') or '')[:8]} -> {now[:8]}): "
@@ -610,12 +693,19 @@ class Place:
             rec['note'] = note
 
     def branch(self, p):
-        """The head branch of PR p: its card, else GitHub (flow.pr_branch), else ''."""
+        """The head branch of PR p: its card, else GitHub (flow.pr_branch), else REST (rest_pr,
+        only while the tests step may need it), else ''."""
         if p.get('branch'):
             return p['branch']
         from .flow import pr_branch
         try:
-            return self.g.get('place_branch', pr_branch)(p) or ''
+            name = self.g.get('place_branch', pr_branch)(p) or ''
+        except Exception:
+            name = ''
+        if name or (self.d.get('current') or {}).get('step', 'tests') != 'tests':
+            return name
+        try:  # tangentswarm #520: gh pr view is GraphQL; the tests step needs the branch
+            return (self.g.get('place_rest_pr', rest_pr)(self.repo, p['number']) or {}).get('headRefName') or ''
         except Exception:
             return ''
 
@@ -675,9 +765,18 @@ class Place:
         return 'hold'
 
     def applying(self, n, head):
-        """The TESTS workflows whose pull_request path filters do not skip PR n's files."""
-        full = self.g['fetch'](n)
-        files = [f.get('path') or '' for f in ((full.get('files') or {}).get('nodes') or [])]
+        """The TESTS workflows whose pull_request path filters do not skip PR n's files. The
+        files come from hr-gate's fetch, or by REST when GraphQL is rate-limited (#520)."""
+        from . import gqlmeter
+        try:
+            full = self.g['fetch'](n)
+            files = [f.get('path') or '' for f in ((full.get('files') or {}).get('nodes') or [])]
+        except Exception as e:
+            if not gqlmeter.limited(e):
+                raise
+            # tangentswarm #520: GraphQL is rate-limited; REST has its own quota
+            files = self.g.get('place_rest_files', rest_files)(self.repo, n)
+            self.out(f"place: #{n} files read by REST (GraphQL is rate-limited)")
         doc = self.g.get('place_doc', workflow_doc)
         return [w for w in TESTS if applies(doc(self.repo, w, head), files)]
 

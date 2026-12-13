@@ -32,6 +32,15 @@ SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
   tangentswarm #495) asked for it (p6merge.request_pull), when
   the live Project 6 worker count fell (checked every 15 s), and every p6merge.PULL_EVERY s.
 
+  tangentswarm #520 (platform #913): a GitHub rate limit does not stop the Staging place. A
+  promote pass that the limit skipped is kept on disk (tangentswarm.limitq). Every
+  limitq.CHECK_EVERY s (limit_work) the daemon looks at it: when the limit is over (the reset
+  time came and `gh api rate_limit` shows GraphQL points, or it shows them early) it queues the
+  cascade at once and ends its own pause. While the limit is on it queues `swarm-advance
+  --place` every stagingplace.EVERY s (the place works by REST where it can), and its pause
+  drains the gate queue (drain_due). At its start it queues every kept pass again
+  (requeue_skipped), so a restart loses none.
+
     swarm-promoted                  run the daemon
     swarm-promoted --once [--dry-run]   one check (and promotion) and exit
 """
@@ -253,6 +262,12 @@ class Promoter:
         self.poke = None         # wakes the main loop at once (run() sets it; the SIGUSR1 path)
         self.deploy_seen = None  # the ptw .deploy-sha deploy_watch saw last (tangentswarm #136)
         self.redeployed = None   # the origin work SHA deploy_watch last started the deploy for
+        self.paused_until = 0.0  # tangentswarm #520: the end of the rate-limit pause of run()
+        self.end_pause = None    # ends that pause now (run() sets it)
+        self.limit_checked = 0.0  # the last look of limit_work
+        self.limit_probed = 0.0  # its last early quota read
+        self.place_pass_at = 0.0  # when it last queued a place-only pass
+        self.drain_tried = 0.0   # the last drain_due
 
     def main_sha(self):
         """origin main's SHA via git ls-remote (no API quota), or None on an error."""
@@ -404,6 +419,7 @@ class Promoter:
                 say(f"spool: serving {rid}")
         except Exception as e:
             say(f"spool: {type(e).__name__}: {e}")
+        self.limit_work()
         self.retry_drafts()
         self.retry_ready_asks()
         self.retry_failed_asks()
@@ -442,6 +458,125 @@ class Promoter:
         except Exception as e:
             say(f"merge cleanup: {type(e).__name__}: {e}")
             return None
+
+    def cascade_now(self, why):
+        """Queue the whole cascade, due now, and set its rerun flag. `swarm-advance --cascade`
+        without --if-flagged is its own request in the gate queue: a `--cascade --if-flagged`
+        that waits there for a later time (advance.requeue_after: the reset + 60 s) does not
+        hold it back, and no queue file is rewritten."""
+        from . import advance
+        advance.flag_rerun(by=f"swarm-promoted: {why}")
+        gatelock.enqueue([str(BIN / 'swarm-advance'), '--cascade'], by=f"swarm-promoted: {why}"[:160])
+
+    def limit_work(self, now=None, probe=None):
+        """tangentswarm #520: every limitq.CHECK_EVERY s, the promotes that a rate limit skipped
+        (limitq) and the Staging place during a limit. Returns 'retry' (the limit is over: the
+        cascade is queued, the pause ends), 'place' (the limit is on: a place-only pass is
+        queued), or None.
+
+        The limit is over when an entry is due and GitHub shows GraphQL points now (probe:
+        gqlmeter.graphql_left, a REST read that costs no quota; read just before the action).
+        A probe that cannot be read counts as over for a due entry: the retry itself finds
+        out. While a long wait is ahead (more than gqlmeter.SECONDARY_WAIT + limitq.SLACK s) the probe also
+        runs every limitq.PROBE_EVERY s, so a limit that ends early is seen early. The entries
+        stay until a place pass ran to its end (limitq.done): after a queued retry they wait
+        gqlmeter.SECONDARY_WAIT s for the next one. Never raises."""
+        from . import gqlmeter, limitq, stagingplace
+        now = time.time() if now is None else now
+        if self.dry or now - self.limit_checked < limitq.CHECK_EVERY:
+            return None
+        self.limit_checked = now
+        try:
+            pend = limitq.pending(now)
+            paused = now < self.paused_until
+            if not pend and not paused:
+                return None
+            due = [e for e in pend if float(e.get('retry_at') or 0) <= now]
+            far = [e for e in pend
+                   if float(e.get('retry_at') or 0) - now > gqlmeter.SECONDARY_WAIT + limitq.SLACK]
+            left = reset = None
+            asked = bool(due) or (bool(far) and now - self.limit_probed >= limitq.PROBE_EVERY)
+            if asked:
+                self.limit_probed = now
+                left, reset = (probe or gqlmeter.graphql_left)()
+            if asked and (left or (due and left is None)):
+                names = ', '.join(limitq.name(e) for e in pend)
+                early = '' if due else ' (before the reset time)'
+                self.cascade_now(f"the rate limit is over{early}: {len(pend)} skipped promote(s)")
+                # after the queue write: a failed write leaves the entries due for the next look
+                limitq.defer(now + gqlmeter.SECONDARY_WAIT, now=now)
+                say(f"rate limit over{early} (GraphQL points left: {'unknown' if left is None else left}): "
+                    f"queued the cascade for {names}")
+                if self.end_pause:
+                    self.end_pause()
+                if self.poke:
+                    self.poke()
+                return 'retry'
+            if due:  # still no points: wait for the reset that GitHub names now
+                until = (reset if reset and reset > now else now + gqlmeter.SECONDARY_WAIT) + limitq.SLACK
+                limitq.defer(until, now=now)
+                say(f"rate limit still on (GraphQL points left: 0): {len(due)} skipped promote(s) wait "
+                    f"until {gqlmeter.when(until)}")
+            if now - self.place_pass_at >= stagingplace.EVERY and stagingplace.backstop():
+                gatelock.enqueue([str(BIN / 'swarm-advance'), '--place'], by='swarm-promoted: rate limit')
+                self.place_pass_at = now  # after the queue write
+                say(f"rate limit on: queued a place-only pass ({stagingplace.backstop()})")
+                if self.poke:
+                    self.poke()
+                return 'place'
+        except Exception as e:
+            say(f"limit work: {type(e).__name__}: {str(e)[:160]}")
+        return None
+
+    def requeue_skipped(self, now=None):
+        """tangentswarm #520: at the daemon's start, queue again every promote that a rate limit
+        skipped before the restart (limitq, on disk). The rerun flag is set, and the cascade
+        waits in the gate queue for the earliest retry time; limit_work runs it earlier when
+        GitHub shows points. Returns the entries. Never raises."""
+        from . import advance, gqlmeter, limitq
+        now = time.time() if now is None else now
+        try:
+            pend = limitq.pending(now)
+            if not pend or self.dry:
+                return pend
+            first = min(float(e.get('retry_at') or 0) for e in pend)
+            advance.flag_rerun(by='swarm-promoted: skipped promotes kept over a restart')
+            gatelock.enqueue([str(BIN / 'swarm-advance'), '--cascade', '--if-flagged'],
+                             by='swarm-promoted: skipped promotes kept over a restart',
+                             after=first if first > now else None)
+            for e in pend:
+                say(f"{limitq.name(e)}: its promote pass was skipped by a rate limit "
+                    f"{int(now - (e.get('at') or now))}s ago; queued again, due "
+                    + (f"at {gqlmeter.when(e.get('retry_at'))}" if float(e.get('retry_at') or 0) > now else 'now'))
+            return pend
+        except Exception as e:
+            say(f"skipped promotes not queued again: {type(e).__name__}: {str(e)[:160]}")
+            return []
+
+    def drain_due(self, now=None, every=None):
+        """tangentswarm #520: run the swarm-advance requests that are due, under the lock, with
+        no board read. run() calls it each second of a rate-limit pause (at most every `every`
+        s, RETRY), so the gate queue is drained during the limit too. A swarm-advance run that
+        meets the limit exits EXIT_BUSY and is queued again for later (advance.requeue_after,
+        gatelock.requeue), so no request is lost and there is no busy loop. The other tools
+        (hr-gate, pending-promote) give no such exit code: their requests wait for the end of
+        the pause, as before. Returns [(argv, rc)]. Never raises."""
+        now = time.time() if now is None else now
+        if self.dry or now - self.drain_tried < (RETRY if every is None else every):
+            return []
+        self.drain_tried = now
+        def ours(argv):
+            return os.path.basename(argv[0]) == 'swarm-advance'
+        try:
+            if not [1 for _, r in gatelock.queued(now=now) if r.get('argv') and ours(r['argv'])]:
+                return []
+            with gatelock.gate_lock('swarm-promoted'):
+                return gatelock.drain(gatelock.run_held, say, only=ours)
+        except gatelock.Busy as e:
+            say(f"busy: {e}; the queued gate requests wait")
+        except Exception as e:
+            say(f"drain during the rate-limit pause: {type(e).__name__}: {str(e)[:160]}")
+        return []
 
     def retry_p6launch(self, now=None, retry=None):
         """Every p6launch.RETRY_EVERY s: send again the MethBot exceptions of Project 6
@@ -936,13 +1071,16 @@ class _null:
 
 
 def limit_pause(e, now=time.time):
-    """Seconds to sleep after a GitHub rate-limit error (until the reset + 30 s), or None for
-    any other error. No busy retries: each would fail again and the quota stays at 0."""
+    """Seconds to pause after a GitHub rate-limit error (until the reset + 30 s), or None for
+    any other error. No busy retries: each would fail again and the quota stays at 0.
+    tangentswarm #520: run() still drains the gate queue in the pause, and limit_work ends the
+    pause as soon as GitHub shows points for a skipped promote."""
     from . import gqlmeter
     if not gqlmeter.limited(e):
         return None
     reset = getattr(e, 'reset', None)
-    say(f"GitHub rate limit; it resets at {gqlmeter.when(reset)}; sleeping until then (SIGUSR1 ignored)")
+    say(f"GitHub rate limit; it resets at {gqlmeter.when(reset)}; no board pass until then (SIGUSR1 "
+        "ignored); the gate queue is still drained, and a skipped promote runs when the limit is over")
     return int(max(60, (reset or now() + 600) - now() + 30))
 
 
@@ -970,7 +1108,10 @@ def run(p, poll=POLL, retry=RETRY, sleep=time.sleep):
     wake = {'now': False}
     signal.signal(signal.SIGUSR1, lambda *a: wake.update(now=True))
     p.poke = lambda: wake.update(now=True)  # tangentswarm #136: a deploy end wakes the loop too
+    p.end_pause = lambda: wake.update(over=True)  # tangentswarm #520: limit_work ends a rate-limit pause
     say(f"swarm-promoted: polling every {poll}s (SIGUSR1 wakes it)")
+    if hasattr(p, 'requeue_skipped'):
+        p.requeue_skipped()  # before the spool thread: limit_work finds the queue request there
     start_spool_thread(p)
     if WATCH:
         from . import watchdog
@@ -987,11 +1128,23 @@ def run(p, poll=POLL, retry=RETRY, sleep=time.sleep):
         if not getattr(p, 'dry', False):
             tell_stalls()  # after the pass, outside the lock, in its own thread (tangentswarm #201)
         pause = limited or (retry if what == 'busy' else poll)
+        if not limited:
+            wake['over'] = False  # a "limit over" from before is not for a later pause
+        p.paused_until = time.time() + pause if limited else 0.0
         for _ in range(pause):
             if wake['now'] and not limited:
                 wake['now'] = False  # an event: the webhook has patched the cache (tangentswarm #116)
                 break
+            if limited and wake.get('over'):  # tangentswarm #520: the limit is over; run the skipped promote
+                say('the rate-limit pause ends now: the limit is over')
+                break
+            if limited and time.time() >= p.paused_until:
+                break  # a long drain in the pause does not make the pause longer
+            if limited and hasattr(p, 'drain_due'):
+                p.drain_due()  # tangentswarm #520: the gate queue is drained during the limit too
             sleep(1)
+        p.paused_until = 0.0
+        wake['over'] = False
         wake['now'] = wake['now'] and not limited
 
 
