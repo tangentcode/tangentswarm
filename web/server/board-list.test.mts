@@ -2,7 +2,7 @@
 // tangentswarm #512: the Boards view lists every open project of the org under a short label.
 // No GitHub here: fetchProjects is a fake.
 import {describe, expect, it} from 'vitest'
-import {createProjectLists, defaultLabel, mergeBoards, pickBoards, type Project} from './board-list.mts'
+import {columnIndex, createProjectLists, defaultLabel, mergeBoards, pickBoards, swarmKeysOf, type Project} from './board-list.mts'
 
 const CONFIGURED = [
   {number: 4, owner: 'tangentcode', repos: ['tangentcode/platform'], columns: ['Backlog', 'Done'], name: 'platform'},
@@ -152,5 +152,59 @@ describe('createProjectLists', () => {
     const {l} = lists(async (o) => [{owner: o, number: 6, title: `six of ${o}`}])
     const out = await l.list(['org-one', 'org-two'])
     expect(out.map((p) => `${p.owner}/${p.number}`)).toEqual(['org-one/6', 'org-two/6'])
+  })
+})
+
+// Codex on PR #515: the Boards view puts read-only boards in the cache that the worker column
+// badge reads. A card on a swarm board and on a read-only board must keep the swarm column.
+describe('columnIndex', () => {
+  const c = (repo: string, number: number, status: string) => ({repo, number, status})
+  const cacheOf = (boards: [string, number, unknown[]][]) =>
+    new Map(boards.map(([key, number, cards]) => [key, {board: {number, cards}}]))
+  const KEYS = swarmKeysOf(CONFIGURED)
+
+  it('takes the column of the swarm board, whatever the cache order of a read-only board', () => {
+    const swarm: [string, number, unknown[]] = ['tangentcode/6', 6, [c('tangentcode/tangentswarm', 512, 'In Progress')]]
+    const readOnly: [string, number, unknown[]] = ['tangentcode/9', 9, [c('tangentcode/tangentswarm', 512, 'Backlog'), c('tangentcode/bex', 1, 'Todo')]]
+    for (const order of [[swarm, readOnly], [readOnly, swarm]]) {
+      const index = columnIndex(cacheOf(order), KEYS)
+      expect(index.get('tangentcode/tangentswarm#512')).toEqual({status: 'In Progress', board: 6})
+      expect(index.has('tangentcode/bex#1')).toBe(false)     // a card only on a read-only board: no worker column
+    }
+  })
+
+  it('ignores a cached board that is no longer in the config', () => {
+    const index = columnIndex(cacheOf([['tangentcode/3', 3, [c('tangentcode/platform', 7, 'Done')]]]), KEYS)
+    expect(index.size).toBe(0)
+  })
+
+  it('gives the first configured board that has the card, in config order', () => {
+    const cache = cacheOf([
+      ['tangentcode/6', 6, [c('tangentcode/platform', 7, 'Ready')]],
+      ['tangentcode/4', 4, [c('tangentcode/platform', 7, 'Staging')]],
+    ])
+    expect(columnIndex(cache, KEYS).get('tangentcode/platform#7')).toEqual({status: 'Staging', board: 4})
+  })
+
+  it('keeps the same number of two repos, and of two owners\' boards, apart', () => {
+    const cache = cacheOf([
+      ['tangentcode/4', 4, [c('tangentcode/platform', 7, 'Staging')]],
+      ['tangentcode/6', 6, [c('tangentcode/tangentswarm', 7, 'Backlog')]],
+      ['other-org/4', 4, [c('tangentcode/platform', 7, 'Done')]],
+    ])
+    const index = columnIndex(cache, KEYS)
+    expect(index.get('tangentcode/platform#7')!.status).toBe('Staging')
+    expect(index.get('tangentcode/tangentswarm#7')!.status).toBe('Backlog')
+  })
+
+  it('has no column before the config is read, and skips a card with no status', () => {
+    expect(columnIndex(cacheOf([['tangentcode/4', 4, [c('tangentcode/platform', 7, 'Staging')]]]), []).size).toBe(0)
+    expect(columnIndex(cacheOf([['tangentcode/4', 4, [c('tangentcode/platform', 7, '')]]]), KEYS).size).toBe(0)
+  })
+})
+
+describe('swarmKeysOf', () => {
+  it('is the owner/number keys of the configured boards, in config order, each once', () => {
+    expect(swarmKeysOf([...CONFIGURED, {number: 4, owner: 'TangentCode'}, {number: 1.5, owner: 'x'}])).toEqual(['tangentcode/4', 'tangentcode/6'])
   })
 })

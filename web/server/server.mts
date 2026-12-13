@@ -52,7 +52,7 @@ import readline from 'node:readline';
 import { createPushHub } from './ws.mts';
 import { createFeed } from './feed.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
-import { createProjectLists, mergeBoards, pickBoards } from './board-list.mts';
+import { columnIndex, createProjectLists, mergeBoards, pickBoards, swarmKeysOf } from './board-list.mts';
 import { loadConfig, PYTHON } from './config.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
@@ -815,6 +815,7 @@ const projectLists = createProjectLists({
 // Every board to show, from the config dump and the project lists of its owners.
 async function listedBoards(cfg) {
   const configured = (cfg.boards || []).filter((b) => Number.isInteger(b.number) && OWNER_RE.test(b.owner || ''));
+  swarmKeys = swarmKeysOf(configured);
   const projects = await projectLists.list(configured.map((b) => b.owner));
   return mergeBoards(configured, projects, cfg.labels || {});
 }
@@ -898,24 +899,22 @@ function readP4Snapshot() {
 // Boards view (boardCache, plus the Project 4 snapshot, which wins for the open items it
 // holds). A stale board is read again in the background under the same TTL and single
 // flight as the Boards view; there is never a GitHub call per worker.
+// Only the boards the swarm runs give a worker its column: the cache also holds the read-only
+// boards of the Boards view (board-list.mts columnIndex). Empty until the config is read.
 let colMemo = null;  // {key, index}
+let swarmKeys = [];  // owner/number of the configured boards, in config order
 function boardColumnIndex() {
   getBoardList().then((list) => {
     let cfg = {};
     try { cfg = JSON.parse(list.body); } catch { /* no config: no refresh */ }
-    for (const b of cfg.boards || []) {
-      if (Number.isInteger(b.number) && OWNER_RE.test(b.owner || '')) boardEntry(b);
-    }
+    const configured = (cfg.boards || []).filter((b) => Number.isInteger(b.number) && OWNER_RE.test(b.owner || ''));
+    if (cfg.ok) swarmKeys = swarmKeysOf(configured);
+    for (const b of configured) boardEntry(b);
   }).catch(() => {});
   const p4 = readP4Snapshot();
-  const key = `${[...boardCache.entries()].map(([n, v]) => `${n}:${v.at}`).join(',')}|${p4Memo ? p4Memo.mtimeMs : 0}`;
+  const key = `${swarmKeys.map((n) => `${n}:${(boardCache.get(n) || {}).at}`).join(',')}|${p4Memo ? p4Memo.mtimeMs : 0}`;
   if (colMemo && colMemo.key === key) return colMemo.index;
-  const index = new Map();   // 'owner/repo#n' (lower case) -> {status, board}
-  for (const [, v] of boardCache) {
-    for (const c of (v.board && v.board.cards) || []) {
-      if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: c.status, board: v.board.number });
-    }
-  }
+  const index = columnIndex(boardCache, swarmKeys);   // 'owner/repo#n' (lower case) -> {status, board}
   for (const c of (p4 && p4.cards) || []) {
     if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: c.status, board: 4 });
   }

@@ -120,3 +120,29 @@ export function createProjectLists(opts: {
 
   return {list, refresh, cache}
 }
+
+// The board column of each worker card: 'owner/repo#n' (lower case) -> {status, board}. Only
+// the boards the swarm runs count (swarmKeys, in config order; the first board that has the
+// card wins). A read-only board that the Boards view put in the same cache never gives a
+// worker its column, and neither does a cached board that left the config (Codex on PR #515).
+export function columnIndex(
+  cache: Map<string, {board?: {number: number; cards?: unknown}}>,
+  swarmKeys: string[],
+): Map<string, {status: string; board: number}> {
+  const index = new Map<string, {status: string; board: number}>()
+  for (const key of swarmKeys) {
+    const board = (cache.get(key) || {}).board
+    const cards = (board && Array.isArray(board.cards) ? board.cards : []) as {repo?: string; number?: number; status?: string}[]
+    for (const c of cards) {
+      if (!c || !c.repo || !c.number || !c.status) continue
+      const k = `${c.repo.toLowerCase()}#${c.number}`
+      if (!index.has(k)) index.set(k, {status: c.status, board: board!.number})
+    }
+  }
+  return index
+}
+
+// The cache keys of the configured boards, in config order, each once.
+export function swarmKeysOf(configured: Configured[]): string[] {
+  return [...new Set((configured || []).filter((b) => b && validRef(b)).map((b) => boardKey(b.owner, b.number)))]
+}
