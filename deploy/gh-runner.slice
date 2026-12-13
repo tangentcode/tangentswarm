@@ -1,0 +1,14 @@
+# gh-runner.slice: the resource cap of all self-hosted GitHub Actions runners on tcode
+# (tangentswarm #532). tcode has 4 cores and 7G of memory, and the swarm Claudes need most of
+# it. The limits are for all gh-runner@ instances together. They are start values.
+[Unit]
+Description=Resource cap of the GitHub Actions runners on tcode (tangentswarm #532)
+
+[Slice]
+CPUWeight=20
+CPUQuota=200%
+IOWeight=20
+MemoryHigh=2500M
+MemoryMax=3G
+MemorySwapMax=1G
+TasksMax=2048
