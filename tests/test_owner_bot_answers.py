@@ -75,6 +75,23 @@ def test_other_comments_leave_the_question_open(answer, who, repo):
     assert advance.open_question(pr_with(answer, who, repo)) == 'issue #680 has an unanswered question for Michal'
 
 
+@pytest.mark.parametrize('answer', [
+    'Board-owner answer: option 2. Let #919 go ahead without the rs run.',
+    "**MinBot's answer:** A.",
+])
+def test_a_board_owner_answer_clears_the_open_question(answer):
+    """tangentswarm #521 (platform #919): the answer line may name the bot before "answer"."""
+    assert advance.open_question(pr_with(answer)) is None
+    q = {'author': {'login': 'tangentstorm'}, 'body': f'{QUESTION_MARK} x?', 'createdAt': '1'}
+    a = {'author': MINBOT, 'body': answer, 'createdAt': '2'}
+    assert advance.question_answered({'body': '', 'comments': {'nodes': [q, a]},
+                                      'closingIssuesReferences': {'nodes': []}}, PLATFORM)[0] is True
+
+
+def test_a_swarm_marked_board_owner_answer_leaves_the_question_open():
+    assert advance.open_question(pr_with('<!-- swarm-brief -->\nBoard-owner answer: A.'))
+
+
 def test_methbot_answers_on_project_6():
     assert advance.open_question(pr_with('Answer: option 2.', METHBOT, SWARM)) is None
 
