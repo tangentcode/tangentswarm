@@ -186,7 +186,7 @@ def test_a_launch_marks_the_tree_it_starts_its_worker_in(w, monkeypatch):
     """A launch that reuses a tree (a run again of a held launch, or a tree from before the
     marker that owner() found to be the issue's) starts a worker there: it is a worker tree."""
     path = by_hand(w, 'tangentswarm', 'feat')
-    monkeypatch.setattr(worktrees, 'ensure_worktree', lambda name, branch: {'path': path, 'source': 'existing'})
+    monkeypatch.setattr(worktrees, 'ensure_worktree', lambda name, branch, adopt=False: {'path': path, 'source': 'existing'})
     run = p6launch.P6Launcher(TS, 538, 'title')
     assert str(run.worktree('feat')) == path and board.is_marked(path)
     assert str(run.worktree('feat')) == path and board.is_marked(path)  # safe to run again

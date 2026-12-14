@@ -67,6 +67,16 @@ class PlainOffMain(WorktreeError):
         self.path, self.where = path, where
 
 
+class CheckedOutElsewhere(WorktreeError):
+    """tangentswarm #606: the branch is checked out in another worktree (one made by hand), so
+    git cannot make the swarm's own worktree for it. path: that worktree; branch: the branch;
+    reason: why it is not taken as the worker's worktree ('' when no take was asked for)."""
+
+    def __init__(self, text, path='', branch='', reason=''):
+        super().__init__(text)
+        self.path, self.branch, self.reason = path, branch, reason
+
+
 # ---------------------------------------------------------------------------
 # git
 
@@ -383,8 +393,13 @@ def sync_default(repo_path):
 def worktree_entries(repo_path):
     """Parse `git worktree list --porcelain` into dicts: path, head, branch, detached,
     prunable, main (the first entry is the main worktree)."""
+    return parse_entries(git(['worktree', 'list', '--porcelain'], repo_path).stdout)
+
+
+def parse_entries(text):
+    """The entries of `git worktree list --porcelain` output text (worktree_entries)."""
     entries, cur = [], None
-    for line in git(['worktree', 'list', '--porcelain'], repo_path).stdout.splitlines() + ['']:
+    for line in (text or '').splitlines() + ['']:
         if not line:
             if cur:
                 entries.append(cur)
@@ -612,7 +627,59 @@ def apply_config(repo_path, wt_path, config=None):
 # ---------------------------------------------------------------------------
 # creating, spawning and removing
 
-def _ensure_locked(repo_path, branch, top):
+def adopt_refusal(repo_path, entry, branch, top):
+    """tangentswarm #606: why the worktree entry (worktree_entries, on branch) cannot be taken
+    as the worker's worktree, or None. It must be a linked worktree of repo_path under top (not
+    the plain checkout), on the branch, clean (also its submodules), with no tmux pane and no
+    process in it, and its HEAD must be origin/<branch> or an ancestor of it. Read under the
+    repo lock, right before the take."""
+    path = entry['path']
+    if entry.get('main') or path == repo_path:
+        return "it is the plain checkout"
+    if entry.get('prunable') or not os.path.isdir(path):
+        return "its directory is missing"
+    if not _inside(os.path.realpath(path), top):
+        return f"it is outside {top}"
+    if entry.get('branch') != branch:
+        return f"it is on {entry.get('branch') or 'a detached HEAD'}, not {branch}"
+    panes, procs = panes_in(path), processes_in(path)
+    if panes or procs:
+        who = [f"{p['pane_id']} ({p.get('window_name')}: {p.get('current_command')})" for p in panes] \
+            + [f"pid {pid} ({comm})" for pid, comm in procs]
+        return "a live process is in it: " + ', '.join(who)
+    dirty = _dirty_lines(path)
+    if dirty:
+        return f"it has uncommitted or untracked changes ({len(dirty)} paths, first: {dirty[0].strip()})"
+    if submodule_work(path):
+        return "its submodules hold uncommitted or unpushed work"
+    tip = git(['rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{branch}'], repo_path, check=False)
+    tip = tip.stdout.strip() if tip.returncode == 0 else ''
+    if not tip:
+        return f"origin has no branch {branch}"
+    here = _out(['rev-parse', 'HEAD'], path)
+    if here != tip and not _ok(['merge-base', '--is-ancestor', here, tip], repo_path):
+        return f"its HEAD {here[:8]} is ahead of the PR head {tip[:8]} or off it"
+    return None
+
+
+def _adopt(repo_path, entry, branch, default, base, name):
+    """Take the clean worktree at entry['path'] as the worker's worktree (tangentswarm #606):
+    fast-forward it to origin/<branch> when it is behind, mark it as a worker tree, and link
+    the configured paths. Call it under the repo lock, after adopt_refusal said yes."""
+    path = entry['path']
+    git(['merge', '--ff-only', '--quiet', f'origin/{branch}'], path)
+    from . import board
+    try:
+        board.mark_tree(path)
+    except OSError as e:
+        raise WorktreeError(f"worktree {path} could not be marked as a worker tree ({e})")
+    links = apply_config(repo_path, path)
+    return {'repo': name, 'repo_path': repo_path, 'branch': branch, 'path': path,
+            'default_branch': default, 'base': base, 'source': 'adopted',
+            'head': _out(['rev-parse', 'HEAD'], path), **links}
+
+
+def _ensure_locked(repo_path, branch, top, adopt=False):
     name = os.path.basename(repo_path)
     default, base = sync_default(repo_path)
     validate_branch(branch, repo_path)
@@ -630,7 +697,14 @@ def _ensure_locked(repo_path, branch, top):
                 f"{branch!r} maps to the same directory ('/' becomes '-'). Pick another name.")
         source = 'existing'
     elif on_branch:
-        raise WorktreeError(f"branch {branch!r} is already checked out at {on_branch['path']}")
+        text = f"branch {branch!r} is already checked out at {on_branch['path']}"
+        if not adopt:
+            raise CheckedOutElsewhere(text, path=on_branch['path'], branch=branch)
+        why = adopt_refusal(repo_path, on_branch, branch, top)
+        if why:
+            raise CheckedOutElsewhere(f"{text}, and it cannot be the worker's worktree: {why}",
+                                      path=on_branch['path'], branch=branch, reason=why)
+        return _adopt(repo_path, on_branch, branch, default, base, name)
     elif os.path.lexists(path):
         raise WorktreeError(f"{path} exists but is not a worktree of {repo_path}")
     elif _ok(['show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], repo_path):
@@ -662,13 +736,16 @@ def _ensure_locked(repo_path, branch, top):
             'head': _out(['rev-parse', 'HEAD'], path), **links}
 
 
-def ensure_worktree(repo, branch, top=None):
-    """Sync the plain checkout, then create or reuse <top>/<repo>.<slug> for branch."""
+def ensure_worktree(repo, branch, top=None, adopt=False):
+    """Sync the plain checkout, then create or reuse <top>/<repo>.<slug> for branch.
+    tangentswarm #606: when branch is checked out in another worktree of the repo, this raises
+    CheckedOutElsewhere; with adopt, a clean one at the PR head (adopt_refusal) is used
+    instead (its result has source 'adopted' and its own path)."""
     top = top_dir(top)
     repo_path = plain_repo(repo, top)
     validate_branch(branch)
     with repo_lock(repo_path):
-        return _ensure_locked(repo_path, branch, top)
+        return _ensure_locked(repo_path, branch, top, adopt=adopt)
 
 
 def _default_window(agent, branch):
