@@ -742,3 +742,27 @@ def test_waiting_prs_reads_the_saved_state_and_prune_forgets_closed_prs():
     sweep.prune(d, [card(1, repo=TS)], {TS})
     sweep.save(d)
     assert sweep.waiting_prs(NOW, flying=set()) == {(TS, 1)}
+
+
+def test_a_wait_after_a_launch_that_ran_is_a_new_wait():
+    """Codex on PR #613: the launch ran (its worker came and went), and the PR waits again much
+    later. The new wait starts now; the old since would put it past the limit at once."""
+    late = NOW + sweep.WAIT_MAX_HOURS * H + 1
+    for launch in (None, [TS, 800]):  # a slot wait, or a second start
+        d = {'prs': {}}
+        sweep.note_wait(d, card(1, repo=TS), NOW, 'started', launch=[TS, 800])
+        sweep.note_wait(d, card(1, repo=TS), late, 'again', launch=launch, flying=set)
+        assert d['waits'][f'{TS}#1']['since'] == late
+        assert sweep.waiting_prs(late, d=d, flying={(TS, 800)}) == {(TS, 1)}
+
+
+def test_a_slot_wait_while_the_launch_is_still_queued_keeps_its_since():
+    """The neighbor case: the launch still waits in the spool, so the wait has no break; a new
+    head breaks it anyway."""
+    d = {'prs': {}}
+    sweep.note_wait(d, card(1, repo=TS), NOW, 'started', launch=[TS, 800])
+    sweep.note_wait(d, card(1, repo=TS), NOW + 5 * H, 'slot wait', flying=lambda: {(TS, 800)})
+    assert d['waits'][f'{TS}#1']['since'] == NOW
+    sweep.note_wait(d, card(1, repo=TS), NOW, 'started', launch=[TS, 800])
+    sweep.note_wait(d, card(1, repo=TS, head='b' * 40), NOW + 60, 'slot wait', flying=lambda: {(TS, 800)})
+    assert d['waits'][f'{TS}#1']['since'] == NOW + 60
