@@ -67,6 +67,7 @@ def test_the_union_of_every_repo_has_the_platform_list_and_each_boards_names(mon
 # -- the handoff (stophook.pushed_head: the Stop hook, the MCP tools, the done report) --------
 
 def tree(tmp_path, monkeypatch, name, branch, default='main'):
+    monkeypatch.setattr(board, 'swarm_made', lambda repo, name, path: True)  # #556 x #570: as conftest's swarm_made_trees
     """A worker worktree <tmp>/<name> on a pushed branch, cloned from a bare origin."""
     monkeypatch.setattr(slots, 'WORKTREE_PARENT', tmp_path)
     origin = tmp_path / f'{name}-origin.git'
