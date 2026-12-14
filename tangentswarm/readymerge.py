@@ -427,25 +427,10 @@ class ReadyMerge:
         (tangentswarm #243, #245). tangentswarm #586: on a board without staging a head that
         conflicts with the base is read before the plain checks (self.conflict): it cannot
         merge whatever they say, and it must not wait in Ready for one of them."""
-        from . import blocked
         for i in range(MERGEABLE_TRIES):
-            self.wait = self.fixable = self.unfinished = self.conflict = False
-            self.red = []
-            if blocked.is_blocked(x.get('name') for x in (pr.get('labels') or {}).get('nodes') or []):
-                self.wait = True  # a bot holds it on purpose; the hold's lift wakes it
-                return (f"it has the {blocked.LABEL} label (a bot holds the merge; see its "
-                        "\"Blocked by:\" comment)")  # tangentswarm #245, on each fresh read
-            why = statematrix.pr_problem(pr, self.repo)
+            why = self.first_problem(pr)
             if why:
-                self.fixable = True  # tangentswarm #467: the worker adds the matrix test
                 return why
-            if pr.get('isDraft'):
-                return 'it is a draft'
-            if pr.get('baseRefName') != self.base():
-                return f"it targets {pr.get('baseRefName')}, not {self.base()}"
-            if pr.get('mergeable') == 'CONFLICTING' and not self.b.staging:
-                self.conflict = True
-                return f"it conflicts with {self.base()} (mergeable CONFLICTING)"
             why = self.plain_problem(pr) if self.plain else None
             if why:
                 return why
@@ -459,6 +444,33 @@ class ReadyMerge:
         if pr.get('mergeable') == 'CONFLICTING':
             return f"it conflicts with {self.base()} (mergeable CONFLICTING)"
         return f"GitHub does not confirm that it merges cleanly (mergeable {pr.get('mergeable')})"
+
+    def first_problem(self, pr):
+        """The checks of read pr that come before the plain checks, in order, or None: the
+        `blocked` label (tangentswarm #245), the state-matrix rule (#243), a draft, the base,
+        and on a board without staging a conflict with the base (#586: self.conflict). It
+        sets the flags of this read. It makes no read and never waits, so the conflict
+        send-back runs it again on each fresh read (Codex on PR #588: a hold that appears
+        after the first check must stop the relay and the move too)."""
+        from . import blocked
+        self.wait = self.fixable = self.unfinished = self.conflict = False
+        self.red = []
+        if blocked.is_blocked(x.get('name') for x in (pr.get('labels') or {}).get('nodes') or []):
+            self.wait = True  # a bot holds it on purpose; the hold's lift wakes it
+            return (f"it has the {blocked.LABEL} label (a bot holds the merge; see its "
+                    "\"Blocked by:\" comment)")  # tangentswarm #245, on each fresh read
+        why = statematrix.pr_problem(pr, self.repo)
+        if why:
+            self.fixable = True  # tangentswarm #467: the worker adds the matrix test
+            return why
+        if pr.get('isDraft'):
+            return 'it is a draft'
+        if pr.get('baseRefName') != self.base():
+            return f"it targets {pr.get('baseRefName')}, not {self.base()}"
+        if pr.get('mergeable') == 'CONFLICTING' and not self.b.staging:
+            self.conflict = True
+            return f"it conflicts with {self.base()} (mergeable CONFLICTING)"
+        return None
 
     def applying(self, pr, head):
         """The Linux test workflows (stagingplace.TESTS) that apply to this PR: those whose
@@ -638,8 +650,23 @@ class ReadyMerge:
             self.sh([MINBOT, '--apply', 'comment', str(self.n), '--repo', self.repo, '--body', body])
         else:
             self.sh(['gh', 'pr', 'comment', str(self.n), '-R', self.repo, '--body', body])
-        self.ex.move(self.n, item, board.IN_PROGRESS)
+        if not self.moved(item):
+            return self.result('refused', f"{self.repo}#{self.n}: the card was not moved to In Progress (the move "
+                                          f"was skipped: see the notes): no send-back ({why})")
         return self.result('sent-back', why)
+
+    def moved(self, item):
+        """Move the card to In Progress: True when it moved. Codex on PR #588 (AGENTS.md class
+        3): webhook.Executor.move returns False, and does not raise, when the move was skipped
+        (an archived card, tangentswarm #177). Then nothing was sent back: no 'sent-back'
+        result and no worker start. The card is not in Ready any more (self.gone). A move that
+        fails raises, as before."""
+        if self.ex.move(self.n, item, board.IN_PROGRESS) is False:
+            self.wait = self.gone = True
+            self.notes.extend(x for x in getattr(self.ex, 'done', None) or [] if 'not moved' in str(x)
+                              and x not in self.notes)
+            return False
+        return True
 
     def send_back_fixable(self, item, staged_at, why):
         """tangentswarm #467 (platform #783 held Ready for hours with no closing link, and 11 PRs
@@ -713,14 +740,18 @@ class ReadyMerge:
         item, pr, why = self.conflict_now(item, staged_at, 'during the relay')
         if pr is None:
             return self.result('refused', why)
-        self.ex.move(self.n, item, board.IN_PROGRESS)
+        if not self.moved(item):
+            return self.result('refused', f"{self.repo}#{self.n}: the card was not moved to In Progress (the move "
+                                          "was skipped: see the notes): no send-back, no worker start")
         why = f"it conflicts with {base} at {staged_at[:8]} (mergeable CONFLICTING): its worker has the relay"
         self.start_worker(pr, branch, staged_at, text, why)
         return self.result('sent-back', why)
 
     def conflict_now(self, item, staged_at, when):
         """(item, PR read, None) when, on a fresh read of the card and the PR, the card is in
-        Ready and the open PR still conflicts at staged_at; else (item, None, why not)."""
+        Ready and the open PR at staged_at still has the conflict as its first problem
+        (first_problem: a `blocked` label, a missing state-matrix test, a draft or another
+        base that appeared meanwhile decides first); else (item, None, why not)."""
         item2, col = self.ex.card_direct(self.n)
         if col != board.READY:
             self.wait = self.gone = True
@@ -730,10 +761,11 @@ class ReadyMerge:
         if pr.get('state') != 'OPEN' or (pr.get('headRefOid') or '') != staged_at:
             return item, None, (f"{self.repo}#{self.n} changed {when} ({(pr.get('state') or '?').lower()} at "
                                 f"{(pr.get('headRefOid') or '?')[:8]}): it stays in Ready; the next sweep reads it again")
-        if pr.get('mergeable') != 'CONFLICTING' or pr.get('baseRefName') != self.base():
-            self.wait = pr.get('mergeable') == 'UNKNOWN'
+        why = self.first_problem(pr)  # the hold, the matrix rule, a draft and the base come first, as in run()
+        if not self.conflict:
+            self.wait = self.wait or pr.get('mergeable') == 'UNKNOWN'
             return item, None, (f"{self.repo}#{self.n} at {staged_at[:8]}: the conflict is not confirmed {when} "
-                                f"(mergeable {pr.get('mergeable')}, base {pr.get('baseRefName')}): it stays in Ready; "
+                                f"({why or 'mergeable ' + str(pr.get('mergeable'))}): it stays in Ready; "
                                 "the next sweep reads it again")
         return item2 or item, pr, None
 

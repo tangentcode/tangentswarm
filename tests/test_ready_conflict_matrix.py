@@ -386,3 +386,109 @@ def test_the_auto_review_brief_still_names_the_minbot_check():
     """boardflow.rework_brief: the default sender is the MinBot check, as before."""
     text = boardflow.rework_brief(TS, 82, 'b82', '', 'fix the conflict', 'a conflict').read_text()
     assert 'The MinBot check sent PR #82' in text
+
+
+# -- Codex on PR #588: a hold that appears after the first check, and a move that is skipped ----------
+
+def _blocked(w):
+    w.prs[7] = pr(repo=TS, labels=('blocked',), **CONFLICT)
+
+
+def _draft(w):
+    w.prs[7] = pr(repo=TS, isDraft=True, **CONFLICT)
+
+
+def _other_base(w):
+    w.prs[7] = pr(repo=TS, baseRefName='other', **CONFLICT)
+
+
+def _flow_file(w):  # a board-flow file with no state-matrix test: its own send-back decides (tangentswarm #467)
+    w.prs[7] = pr(repo=TS, files={'nodes': [{'path': 'tangentswarm/fill.py'}], 'totalCount': 1}, **CONFLICT)
+
+
+LATE = [(_blocked, 'blocked'), (_draft, 'it is a draft'), (_other_base, 'it targets other'), (_flow_file, 'matrix')]
+
+
+@pytest.mark.parametrize('after, why', LATE)
+def test_a_first_problem_that_appears_before_the_relay_sends_no_relay_and_moves_no_card(after, why):
+    """Every check that run() reads before the conflict is read again on the fresh read."""
+    staged(TS)
+    w = W([pr(repo=TS, **CONFLICT)], repo=TS)
+    asked, direct = [], w.ex.card_direct
+
+    def card_direct(n, repo=None):
+        asked.append(n)
+        if len(asked) == 2:
+            after(w)
+        return direct(n, repo)
+    w.ex.card_direct = card_direct
+    m = w.m(7)
+    res = m.run()
+    assert res['state'] == 'refused' and why in res['why'] and 'before the send-back' in res['why']
+    assert w.relays == [] and w.ex.moves == [] and w.started_workers == []
+    assert m.wait is (after is _blocked)  # a hold is a wait: its lift wakes it
+
+
+@pytest.mark.parametrize('after, why', LATE)
+def test_a_first_problem_that_appears_during_the_relay_moves_no_card(after, why):
+    """A bot adds `blocked` while a parked worker resumes: the hold stops the move."""
+    staged(TS)
+    w = W([pr(repo=TS, **CONFLICT)], repo=TS)
+
+    def relay(repo, n, branch, text):
+        after(w)
+        return True, 'sent'
+    res = w.m(7, relay=relay).run()
+    assert res['state'] == 'refused' and why in res['why'] and 'during the relay' in res['why']
+    assert w.ex.moves == [] and w.ex.cols.get(7, RD) == RD and w.started_workers == []
+
+
+def _skips(w):
+    """The card is archived: webhook.Executor.move notes the skip and returns False (tangentswarm #177)."""
+    w.ex.done = []
+
+    def move(n, item, col, repo=None):
+        w.ex.done.append(f"#{n} not moved to {col}: skipped (card archived)")
+        return False
+    w.ex.move = move
+
+
+def test_a_skipped_move_of_a_conflict_is_no_send_back_and_starts_no_worker():
+    staged(TS)
+    w = W([pr(repo=TS, **CONFLICT)], repo=TS)
+    _skips(w)
+    m = w.m(7)
+    res = m.run()
+    assert res['state'] == 'refused' and 'was not moved' in res['why'] and w.started_workers == []
+    assert m.gone and any('card archived' in x for x in res['notes'])
+    assert w.ex.cols.get(7, RD) == RD
+
+
+def test_the_real_executor_move_returns_false_for_an_archived_card(monkeypatch):
+    """The contract the check relies on: a skip is False, a move is True."""
+    from tangentswarm import harmless, webhook
+
+    def archived(*a, **k):
+        raise harmless.Skip(harmless.CARD_ARCHIVED, 'The item is archived and cannot be updated')
+    ex = webhook.Executor(g={})
+    ex.repo, ex.board_ = TS, board.for_repo(TS)
+    monkeypatch.setattr(board, 'move_card', archived)
+    assert ex.move(7, 'I7', IP) is False
+    monkeypatch.setattr(board, 'move_card', lambda *a, **k: None)
+    assert ex.move(7, 'I7', IP) is True
+
+
+@pytest.mark.parametrize('repo, kw, bot_call', [
+    (TS, dict(closes=False), False),  # the no-closing-link send-back (tangentswarm #467)
+    (PTW, dict(closes=False), False),
+    (TS, {}, True),  # a bot's --send-back
+])
+def test_a_skipped_move_of_any_other_send_back_is_no_send_back_either(repo, kw, bot_call):
+    """The same class in send_back: the comment went out, the card did not move."""
+    staged(repo)
+    w = W([pr(repo=repo, **kw)], repo=repo)
+    _skips(w)
+    m = w.m(7, send_back='please fix') if bot_call else w.m(7)
+    res = m.run()
+    assert res['state'] == 'refused' and 'was not moved' in res['why'] and m.gone
+    assert [c for c in w.calls if 'comment' in c]  # the reason is on the PR
