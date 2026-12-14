@@ -63,8 +63,10 @@ the same PR, then takes the mark off.
 A branch checked out by hand (tangentswarm #606, minbot#5): when the branch is checked out in
 another worktree of the plain checkout (one made by hand), git cannot make ~/ver/<name>.<slug>.
 A clean tree under the agent root, with no pane or process in it, whose HEAD is the PR head or
-behind it, is the worker's worktree (worktrees.ensure_worktree adopt=True, read under the repo
-lock; a tree behind is fast-forwarded). Any other one (dirty, ahead, a live process) is not
+behind it, is moved to ~/ver/<name>.<slug> and is the worker's worktree there
+(worktrees.ensure_worktree adopt=True, read under the repo lock; a tree behind is
+fast-forwarded). The move makes it a normal worker tree: the cap, the worker discovery and a
+later launch (the existing worktree) find it by its name. Any other one (dirty, ahead, a live process) is not
 retried: the card (the PR's, else the issue's) goes to Needs Input with a one-line comment that
 names the path, and MethBot gets one exception (key launch:<repo>#<n>). The launch raises
 Parked, which execute reports as no fail.
@@ -452,7 +454,6 @@ class P6Launcher:
         self.pr = None  # the issue's open PR, once known (existing_branch or draft_pr)
         self.made_pr = False  # draft_pr opened the PR in this run (no person had it yet)
         self.made_branch = self.made_wt = None  # the branch and worktree of this run (#409: a rate hold)
-        self.adopted = None  # (branch, path) of a worktree made by hand that the worker uses (#606)
         self._park_tell = None  # tests: the MethBot exception of a parked launch (tell_kept's tell)
 
     # -- tools ------------------------------------------------------------------------------
@@ -800,8 +801,6 @@ class P6Launcher:
         return f"{board.window_code(self.repo)}-{pr}-{worktrees.branch_slug(branch)}"
 
     def worktree_path(self, branch):
-        if self.adopted and self.adopted[0] == branch:  # tangentswarm #606: a tree made by hand
-            return Path(self.adopted[1])
         from . import registry, worktrees
         return Path(self.agent_root or registry.agent_root()) / f"{self.name}.{worktrees.branch_slug(branch)}"
 
@@ -829,9 +828,8 @@ class P6Launcher:
         out = worktrees.ensure_worktree(self.name, branch, adopt=True)
         path = Path(out['path'] if isinstance(out, dict) else out)
         if isinstance(out, dict) and out.get('source') == 'adopted':
-            self.adopted = (branch, str(path))
-            self.note(f"worktree {path} was made by hand on {branch}; it is clean and at the PR head: "
-                      "the worker uses it")
+            self.note(f"worktree {out.get('moved_from')} was made by hand on {branch}; it is clean and at the "
+                      f"PR head: it was moved to {path}, and the worker uses it")
         # tangentswarm #538: the launch starts a worker in this tree, so it is a worker tree
         # from now on, also when the tree was there already (owner() found it ours: a run
         # again of a held launch, or a tree from before the marker). Safe to run again.

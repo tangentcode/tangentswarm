@@ -841,10 +841,10 @@ def test_a_clean_hand_tree_at_the_pr_head_is_adopted(w):
     from tangentswarm import board
     hand = _hand_tree(w)
     out = worktrees.ensure_worktree('proj', 'feat', adopt=True)
-    assert out['source'] == 'adopted' and out['path'] == hand
+    want = os.path.join(w.top, 'proj.feat')
+    assert out['source'] == 'adopted' and out['path'] == want and out['moved_from'] == hand
     assert out['head'] == head(w.origin, 'feat')
-    assert board.is_marked(hand)  # a worker tree from now on (the cap counts it)
-    assert not os.path.exists(os.path.join(w.top, 'proj.feat'))
+    assert board.is_marked(want) and not os.path.exists(hand)  # moved: a worker tree by its name
 
 
 def test_a_hand_tree_behind_the_pr_head_is_fast_forwarded_and_adopted(w):
@@ -852,7 +852,7 @@ def test_a_hand_tree_behind_the_pr_head_is_fast_forwarded_and_adopted(w):
     commit(w.other, 'more.txt')
     sh('git', 'push', '-q', 'origin', 'feat', cwd=w.other)
     out = worktrees.ensure_worktree('proj', 'feat', adopt=True)
-    assert out['source'] == 'adopted' and head(hand) == head(w.origin, 'feat')
+    assert out['source'] == 'adopted' and head(out['path']) == head(w.origin, 'feat')
 
 
 def test_without_adopt_the_hand_tree_is_still_refused(w):

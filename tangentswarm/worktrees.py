@@ -652,6 +652,8 @@ def adopt_refusal(repo_path, entry, branch, top):
         return f"it has uncommitted or untracked changes ({len(dirty)} paths, first: {dirty[0].strip()})"
     if submodule_work(path):
         return "its submodules hold uncommitted or unpushed work"
+    if has_submodules(path):
+        return "it has submodules, so git cannot move it to the worker path"
     tip = git(['rev-parse', '--verify', '--quiet', f'refs/remotes/origin/{branch}'], repo_path, check=False)
     tip = tip.stdout.strip() if tip.returncode == 0 else ''
     if not tip:
@@ -662,11 +664,18 @@ def adopt_refusal(repo_path, entry, branch, top):
     return None
 
 
-def _adopt(repo_path, entry, branch, default, base, name):
+def _adopt(repo_path, entry, branch, default, base, name, path):
     """Take the clean worktree at entry['path'] as the worker's worktree (tangentswarm #606):
-    fast-forward it to origin/<branch> when it is behind, mark it as a worker tree, and link
-    the configured paths. Call it under the repo lock, after adopt_refusal said yes."""
-    path = entry['path']
+    move it to the worker path (Codex on PR #608: every worker lookup - the cap, the worker
+    discovery, a later launch, the cleanup - finds a worker tree by its <repo>.<slug> name, so
+    a tree left at its own path would be missed or adopted again), fast-forward it to
+    origin/<branch> when it is behind, mark it as a worker tree, and link the configured
+    paths. Call it under the repo lock, after adopt_refusal said yes."""
+    hand = entry['path']
+    git(['worktree', 'move', hand, path], repo_path)
+    real = os.path.realpath(path)
+    if real != path:
+        raise WorktreeError(f"worktree {hand} was moved to {path}, but that resolves to {real}")
     git(['merge', '--ff-only', '--quiet', f'origin/{branch}'], path)
     from . import board
     try:
@@ -675,7 +684,7 @@ def _adopt(repo_path, entry, branch, default, base, name):
         raise WorktreeError(f"worktree {path} could not be marked as a worker tree ({e})")
     links = apply_config(repo_path, path)
     return {'repo': name, 'repo_path': repo_path, 'branch': branch, 'path': path,
-            'default_branch': default, 'base': base, 'source': 'adopted',
+            'default_branch': default, 'base': base, 'source': 'adopted', 'moved_from': hand,
             'head': _out(['rev-parse', 'HEAD'], path), **links}
 
 
@@ -701,10 +710,12 @@ def _ensure_locked(repo_path, branch, top, adopt=False):
         if not adopt:
             raise CheckedOutElsewhere(text, path=on_branch['path'], branch=branch)
         why = adopt_refusal(repo_path, on_branch, branch, top)
+        if not why and os.path.lexists(path):
+            why = f"the worker path {path} exists"
         if why:
             raise CheckedOutElsewhere(f"{text}, and it cannot be the worker's worktree: {why}",
                                       path=on_branch['path'], branch=branch, reason=why)
-        return _adopt(repo_path, on_branch, branch, default, base, name)
+        return _adopt(repo_path, on_branch, branch, default, base, name, path)
     elif os.path.lexists(path):
         raise WorktreeError(f"{path} exists but is not a worktree of {repo_path}")
     elif _ok(['show-ref', '--verify', '--quiet', f'refs/heads/{branch}'], repo_path):
@@ -739,8 +750,8 @@ def _ensure_locked(repo_path, branch, top, adopt=False):
 def ensure_worktree(repo, branch, top=None, adopt=False):
     """Sync the plain checkout, then create or reuse <top>/<repo>.<slug> for branch.
     tangentswarm #606: when branch is checked out in another worktree of the repo, this raises
-    CheckedOutElsewhere; with adopt, a clean one at the PR head (adopt_refusal) is used
-    instead (its result has source 'adopted' and its own path)."""
+    CheckedOutElsewhere; with adopt, a clean one at the PR head (adopt_refusal) is moved to
+    <top>/<repo>.<slug> and used (its result has source 'adopted' and moved_from)."""
     top = top_dir(top)
     repo_path = plain_repo(repo, top)
     validate_branch(branch)

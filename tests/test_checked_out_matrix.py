@@ -138,7 +138,7 @@ def test_execute_reports_a_park_as_no_fail(tmp_path):
     assert L.failed_records() == {}
 
 
-def test_the_adopted_tree_is_the_worker_tree_and_the_brief_names_it(tmp_path, monkeypatch):
+def test_the_adopted_tree_is_moved_to_the_worker_path_and_the_brief_names_it(tmp_path, monkeypatch):
     w = World(tmp_path)
     lz = w.launcher()
     lz._worktree = None
@@ -148,13 +148,13 @@ def test_the_adopted_tree_is_the_worker_tree_and_the_brief_names_it(tmp_path, mo
 
     def ensure(name, branch, adopt=False):
         asked.append((name, branch, adopt))
-        return {'path': HAND, 'source': 'adopted'}
+        return {'path': f'/ver/tangentswarm.{SLUG}', 'source': 'adopted', 'moved_from': HAND}
     monkeypatch.setattr(worktrees, 'ensure_worktree', ensure)
     notes = lz.run()
     assert asked == [('tangentswarm', SLUG, True)]
-    assert any('made by hand' in x and HAND in x for x in notes)
-    assert w.starts[0][1] == HAND
-    assert HAND in (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').read_text()
+    assert any('made by hand' in x and HAND in x and f'moved to /ver/tangentswarm.{SLUG}' in x for x in notes)
+    assert w.starts[0][1] == f'/ver/tangentswarm.{SLUG}'
+    assert f'/ver/tangentswarm.{SLUG}' in (tmp_path / 'briefs' / f'swarm-108-{SLUG}.md').read_text()
 
 
 class Elsewhere(World):
