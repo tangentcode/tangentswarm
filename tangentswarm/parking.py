@@ -72,6 +72,11 @@ IDLE_STATE = Path(os.environ.get('SWARM_PARK_IDLE_STATE', str(STATE_DIR / 'park-
 EXCLUDE = Path(os.environ.get('SWARM_PARK_EXCLUDE', str(HOME / '.config' / 'swarm-park-idle' / 'exclude')))
 PENDING = Path(os.environ.get('SWARM_PARK_PENDING', str(STATE_DIR / 'park-pending.json')))
 RETRY_EVERY = int(os.environ.get('SWARM_PARK_RETRY', '60'))     # s between two passes of the held wakes
+# tangentswarm #568 (Michal 2026-12-13 7:50 PM ET): a held wake whose PR has no parked session
+# and no live Claude has nothing to wake or send to, so its PR and card are not read every pass (15
+# held Dependabot and cross-owner records cost about 25 points a minute, 1,500 an hour). Such a
+# record is read only this often, so a merged or closed PR is still dropped.
+IDLE_GATE_EVERY = int(os.environ.get('SWARM_PARK_IDLE_GATE', '1800'))
 PENDING_TEXTS = 5                                               # relays kept per PR while its wake is held
 LOCKS = Path(os.environ.get('SWARM_PARK_LOCKS', str(STATE_DIR / 'park-locks')))  # one lock per pane
 # tangentswarm #367: the last screens, where the status page (#368) reads them
@@ -577,8 +582,21 @@ def ack(key, ids=(), path=None, only_if_empty=False):
     return _pending_rw(path, take)
 
 
+def has_worker(repo, branch):
+    """True when PR branch has a parked session or a live (or stuck) Claude on this host: a local
+    look (the parked record, the process table), no GitHub read."""
+    if find_of_pr(repo=repo, branch=branch):
+        return True
+    from . import slots
+    try:
+        c, _ = slots.p6_worker(repo, branch, recover=True)
+    except Exception:
+        return True  # unknown: read and try, as before
+    return c is not None
+
+
 def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=None, now=None,
-               coord=None, gate=None):
+               coord=None, gate=None, live_fn=None):
     """Run the held wakes, oldest first (swarm-promoted, every RETRY_EVERY s). A wake that is
     still held ends the pass (no capacity). After a resume, the kept relays are sent. A wake
     whose card left In Progress again (intent 'park') with no relay kept is dropped, and so is
@@ -588,6 +606,10 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
     send, the PR and its card are read again (pr_gate; gate: for tests): a merged or closed PR
     or a card in Done, Canceled or Blocked drops the record. Returns (done, left)."""
     from . import slots
+    # tangentswarm #568: the local worker look runs in real use (default wake and send) or when
+    # a test passes live_fn; a test that passes its own wake or send has its worker already
+    live = live_fn if live_fn is not None else (has_worker if wake_fn is None and tell_fn is None else None)
+    t_now = time.time() if now is None else now
     tell_fn = tell_fn or (lambda repo, n, branch, text: slots.tell_p6(repo, n, branch, text))
     done = []
     for key, rec in sorted(pending(path).items(), key=lambda kv: kv[1].get('at') or 0):
@@ -596,6 +618,13 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
             if ack(key, path=path, only_if_empty=True):
                 out(f"held wake {key}: its card left In Progress again: dropped")
             continue
+        if live is not None and texts and branch and not live(repo, branch):
+            # tangentswarm #568: no parked session and no live Claude: nothing is woken or sent, so
+            # the PR is not read, except every IDLE_GATE_EVERY s (a merged or closed PR is dropped)
+            last = rec.get('idle_gate_at')
+            if last is not None and t_now - last < IDLE_GATE_EVERY:
+                continue
+            _pending_rw(path, lambda d: d.get(key) is not None and d[key].update(idle_gate_at=t_now))
         stop = (gate or still_wanted)(repo, n)  # Codex on PR #392: read again just before the wake
         if stop and stop.startswith('drop:'):
             _pending_rw(path, lambda d: d.pop(key, None))
