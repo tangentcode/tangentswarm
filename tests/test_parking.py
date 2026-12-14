@@ -1345,7 +1345,8 @@ def test_the_strict_park_saves_the_screen_and_refuses_without_it(tmp_path, monke
 
 # -- tangentswarm #568: a held wake with no worker is not read from GitHub every pass ---------------
 
-def test_retry_held_reads_no_pr_while_the_pr_has_no_worker(tmp_path):
+def test_retry_held_reads_no_pr_while_the_pr_has_no_worker(tmp_path, monkeypatch):
+    monkeypatch.setattr(parking, 'IDLE_GATE_EVERY', 1800)  # Codex on PR #575: not the configured knob
     parking.hold_wake(TS, 73, 'fix-x', text='a')
     reads = []
     gate = lambda r, n: reads.append(n) or None
@@ -1364,7 +1365,8 @@ def test_retry_held_still_drops_a_merged_pr_with_no_worker(tmp_path):
     assert left == 0
 
 
-def test_retry_held_reads_the_pr_right_before_a_send_once_a_worker_is_live(tmp_path):
+def test_retry_held_reads_the_pr_right_before_a_send_once_a_worker_is_live(tmp_path, monkeypatch):
+    monkeypatch.setattr(parking, 'IDLE_GATE_EVERY', 1800)  # Codex on PR #575: not the configured knob
     parking.hold_wake(TS, 73, 'fix-x', text='a')
     reads, sent = [], []
     live = {'on': False}
