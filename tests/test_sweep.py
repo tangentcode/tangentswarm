@@ -673,3 +673,72 @@ def test_a_pr_launch_in_flight_counts_as_waiting_for_a_pr_with_no_issue():
 def test_the_sweep_brief_of_a_pr_with_no_issue_names_the_closing_link(tmp_path):
     text = sweep.brief_text(card(251, repo=TS, issues=[]), 'in-progress', 'idle')
     assert 'closes no issue' in text and 'Closes OWNER/REPO#N' in text
+
+
+# -- tangentswarm #610: the waits that the sanity check reads ----------------------------------
+
+def test_a_pick_that_waits_for_a_slot_is_recorded_and_its_since_is_kept(monkeypatch):
+    """b4#60 waited for a Project 6 slot pass after pass: one wait, its first sweep kept."""
+    monkeypatch.setattr(sweep, 'EVERY', 600)
+    d, log = {'prs': {}}, []
+    p = sweep.pick([card(1, repo=TS)], set(), no, no, NOW)
+    sweep.act(p, d, NOW, out=lambda l: None, starter=starter(log), room=lambda: 0)
+    sweep.act(p, d, NOW + sweep.EVERY, out=lambda l: None, starter=starter(log), room=lambda: 0)  # a second sweep
+    rec = d['waits'][f'{TS}#1']
+    assert log == [] and rec['since'] == NOW and rec['at'] == NOW + sweep.EVERY and 'no free' in rec['why']
+    late = NOW + sweep.EVERY + sweep.wait_fresh() + 1  # the sweeps did not see it wait meanwhile: a new wait
+    sweep.act(p, d, late, out=lambda l: None, starter=starter(log), room=lambda: 0)
+    assert d['waits'][f'{TS}#1']['since'] == late
+
+
+def test_a_new_head_starts_a_new_wait():
+    d = {'prs': {}}
+    sweep.note_wait(d, card(1, repo=TS), NOW, 'w')
+    sweep.note_wait(d, card(1, repo=TS, head='b' * 40), NOW + 60, 'w')
+    assert d['waits'][f'{TS}#1']['since'] == NOW + 60
+
+
+def test_a_started_pick_records_its_launch_and_a_failed_one_records_nothing():
+    """Class 3: only a start that queued its launch is recorded; a failed start leaves no wait."""
+    log = []
+
+    def go(c, rule, why):
+        return (False, 'spool full') if c['n'] == 2 else starter(log)(c, rule, why)
+    d = {'prs': {}, 'waits': {f'{TS}#2': {'head': 'a' * 40, 'since': NOW - 60, 'at': NOW - 60, 'why': 'w'}}}
+    p = sweep.pick([card(1, repo=TS, issues=((7, 'x'),)), card(2, repo=TS), card(3, repo=TS, issues=())],
+                   set(), no, no, NOW)
+    sweep.act(p, d, NOW, out=lambda l: None, starter=go, room=lambda: 5)
+    assert d['waits'][f'{TS}#1']['launch'] == [TS, 7]  # the launch is keyed by its issue
+    assert d['waits'][f'{TS}#3']['launch'] == [TS, 3]  # tangentswarm #474: keyed by the PR
+    assert f'{TS}#2' not in d['waits']
+
+
+def test_a_dry_sweep_records_no_wait():
+    d = {'prs': {}}
+    p = sweep.pick([card(1, repo=TS)], set(), no, no, NOW)
+    sweep.act(p, d, NOW, dry=True, out=lambda l: None, room=lambda: 0)
+    assert not d.get('waits')
+
+
+def test_waiting_prs_counts_a_fresh_slot_wait_and_a_launch_in_flight_only(monkeypatch):
+    monkeypatch.setattr(sweep, 'EVERY', 600)
+    monkeypatch.setattr(sweep, 'WAIT_MAX_HOURS', 5)
+    fresh = NOW - sweep.wait_fresh()
+    d = {'waits': {
+        f'{TS}#1': dict(head='h', since=fresh, at=fresh, why='w'),                    # seen by the last sweeps
+        f'{TS}#2': dict(head='h', since=fresh - 1, at=fresh - 1, why='w'),            # not seen any more
+        f'{TS}#3': dict(head='h', since=NOW - 7200, at=NOW - 7200, why='s', launch=[TS, 9]),  # in flight
+        f'{TS}#4': dict(head='h', since=NOW - 7200, at=NOW - 7200, why='s', launch=[TS, 4]),  # ran already
+        f'{PLAT}#5': dict(head='h', since=NOW - 5 * H, at=NOW, why='w'),              # past the limit
+        'junk': {}, f'{TS}#x': {}}}
+    got = sweep.waiting_prs(NOW, d=d, flying={(TS, 9), ('tangentcode/methodology', 4)})
+    assert got == {(TS, 1), (TS, 3)}  # #4's launch is in flight in another repo only (class 4)
+
+
+def test_waiting_prs_reads_the_saved_state_and_prune_forgets_closed_prs():
+    d = sweep.load()
+    sweep.note_wait(d, card(1, repo=TS), NOW, 'w')
+    sweep.note_wait(d, card(2, repo=TS), NOW, 'w')
+    sweep.prune(d, [card(1, repo=TS)], {TS})
+    sweep.save(d)
+    assert sweep.waiting_prs(NOW, flying=set()) == {(TS, 1)}

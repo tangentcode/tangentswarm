@@ -2093,6 +2093,13 @@ no session that can be resumed, the card gets a worker start instead. The same o
 head, 2 hours and 3 tries rules hold. Right before a resume the sweep reads the live Claudes
 and the waiting workers again, and skips a worker that runs again.
 
+The sweep records its waits in `sweep.json` (tangentswarm #610): a pick that waits for a free
+worker slot (the `waits:` line in the cascade log), and a pick whose worker start it queued.
+The sanity check reads them: such a PR is a queue, not a fault, so it gets no `no-live-claude`
+incident. A slot wait counts while the last sweeps saw it; a queued start counts while its
+`p6launch` request is in flight. A wait older than `SWARM_SWEEP_WAIT_MAX_HOURS` (24) counts no
+more, and the sanity check reports the PR again. The `waits:` lines stay in the cascade log.
+
 Before the picks, the sweep records a park for each worker window whose Claude exited by
 itself (`parking.exited_pass`, also `swarm-park --exited [--dry-run]`): a pane of the
 `agents` session that runs a plain shell in a worker worktree, with no Claude in that

@@ -63,7 +63,16 @@ its card again first and skips the PR when either changed. Then:
            picked as usual and gets one.
 
 State: <alerts state dir>/sweep.json {'at': last sweep, 'prs': {'repo#n': {head, at, tries}},
-'asks': {'repo#n': head of a Codex ask that failed after the move to Auto Review}}
+'asks': {'repo#n': head of a Codex ask that failed after the move to Auto Review},
+'waits': {'repo#n': {head, since, at, why, launch}}}
+
+The waits (tangentswarm #610): a pick that waits for a free worker slot gets a record (why: the
+"waits" line; at: this sweep; since: the first sweep of this unbroken wait), and so does a pick
+whose start the sweep queued (launch: the [repo, n] key of its p6launch request). The sanity
+check reads them (waiting_prs): such a PR is a queue, not a fault, so it gets no no-live-claude
+incident. A slot wait counts while the last sweep saw it (WAIT_FRESH), a queued launch while its
+request is still in flight; neither counts once the wait is older than WAIT_MAX_HOURS: then the
+sanity check reports the PR again. The "waits" line stays in the cascade log.
 """
 import json
 import os
@@ -77,6 +86,7 @@ IDLE_HOURS = float(os.environ.get('SWARM_SWEEP_IDLE_HOURS', '2'))
 EVERY = int(os.environ.get('SWARM_SWEEP_EVERY', '1800'))  # s between sweeps
 MAX_STARTS = int(os.environ.get('SWARM_SWEEP_MAX_STARTS', '2'))  # platform worker starts per sweep
 MAX_TRIES = int(os.environ.get('SWARM_SWEEP_MAX_TRIES', '3'))  # starts per PR head
+WAIT_MAX_HOURS = float(os.environ.get('SWARM_SWEEP_WAIT_MAX_HOURS', '24'))  # tangentswarm #610: a wait past it is a fault
 HOLD_COLS = board.HOLD_COLS + (board.DONE, board.CANCELED)  # tangentswarm #404: Deferred, Discuss, Triage too
 HOLD_LABELS = {'blocked', 'parked'}
 PLATFORM = 'tangentcode/platform'
@@ -484,6 +494,8 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None,
         cap, what = budget(kind)
         if used[kind] >= cap:
             out(f"sweep: {key} ({rule}) waits: {what}")
+            if not dry:
+                note_wait(d, c, now, what)
             continue
         if dry:
             out(f"sweep: would start a worker for {key} ({rule}): {why}")
@@ -506,9 +518,72 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None,
             started.append(key)
             used[kind] += 1
             out(f"sweep: START {key} ({rule}): {why}; {note}")
+            note_wait(d, c, now, f"started: {note}", launch=launch_key(c))
         else:
             out(f"sweep: NEEDS_WORKER {key} ({rule}): {why}; not started: {note}")
+            # class 3: a failed start queued nothing, so no wait is recorded for it
+            (d.get('waits') or {}).pop(key, None)
     return started
+
+
+# -- tangentswarm #610: the waits that the sanity check reads ---------------------------------
+
+def wait_fresh(every=None):
+    """s a slot wait counts after the sweep that saw it: two sweeps, so one late sweep does not
+    end the wait."""
+    return 2 * (EVERY if every is None else every)
+
+
+def launch_key(c):
+    """The [repo, n] key of the p6launch request that start() queues for card c (p6launch.in_flight
+    holds it while the request waits or runs): its first closing issue, else the PR itself
+    (tangentswarm #474)."""
+    issues = c.get('issues') or ()
+    return [c['repo'], int(issues[0][0]) if issues else int(c['n'])]
+
+
+def note_wait(d, c, now, why, launch=None):
+    """Record in d['waits'] that pick c waits for a worker (the caller saves d). since is kept
+    while the wait goes on at the same head: a record that the last sweeps did not renew, or of
+    another head, starts a new wait."""
+    waits = d.setdefault('waits', {})
+    key = f"{c['repo']}#{c['n']}"
+    old = waits.get(key) or {}
+    go_on = old.get('head') == c['head'] and now - float(old.get('at') or 0) <= wait_fresh()
+    if old.get('launch') and not launch:  # its queued launch went on; a slot wait follows it
+        go_on = old.get('head') == c['head']
+    rec = dict(head=c['head'], since=float(old['since']) if go_on and old.get('since') else now, at=now,
+               why=str(why)[:200])
+    if launch:
+        rec['launch'] = list(launch)
+    waits[key] = rec
+
+
+def waiting_prs(now, d=None, flying=None, every=None, wait_max=None):
+    """{(repo, n)} of the PRs that the sweep recorded as waiting for a worker slot, or whose
+    worker start it queued, and that are not past WAIT_MAX_HOURS (tangentswarm #610). A slot wait
+    counts while the last sweep saw it (wait_fresh); a queued launch while its request is in
+    flight (flying: p6launch.in_flight(), read only when a queued launch is recorded)."""
+    d = load() if d is None else d
+    wait_max = WAIT_MAX_HOURS * 3600 if wait_max is None else wait_max
+    out = set()
+    for key, rec in (d.get('waits') or {}).items():
+        repo, _, n = str(key).rpartition('#')
+        if not repo or not n.isdigit() or not isinstance(rec, dict):
+            continue
+        if now - float(rec.get('since') or rec.get('at') or 0) >= wait_max:
+            continue  # it waits longer than the sweep's limit: a fault again
+        launch = rec.get('launch')
+        if launch:
+            if flying is None:
+                from . import p6launch
+                flying = p6launch.in_flight()
+            if (launch[0], int(launch[1])) not in flying:
+                continue  # the launch ran or failed: the worker is there, or it is a fault
+        elif now - float(rec.get('at') or 0) > wait_fresh(every):
+            continue  # the sweep does not see it wait any more
+        out.add((repo, int(n)))
+    return out
 
 
 # -- tangentswarm #266: a ready PR in a draft column -----------------------------------------
@@ -668,6 +743,9 @@ def prune(d, cards, read_repos):
     asks = d.get('asks') or {}
     for k in [k for k in asks if k not in keep and k.rsplit('#', 1)[0] in read_repos]:
         asks.pop(k)
+    waits = d.get('waits') or {}  # tangentswarm #610
+    for k in [k for k in waits if k not in keep and k.rsplit('#', 1)[0] in read_repos]:
+        waits.pop(k)
 
 
 def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None, waiting=None,

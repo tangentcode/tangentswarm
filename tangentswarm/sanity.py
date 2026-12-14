@@ -28,7 +28,9 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
                          does a parked session that can be resumed, #219; never on a board with
                          flow = "manager": its bot runs its own workers, #220; not a PR that this
                          check saw in Needs Input in the last SANITY_NI_GRACE s, and not a
-                         platform PR while the platform start hold is on, #286)
+                         platform PR while the platform start hold is on, #286; not a PR
+                         that the idle sweep records as waiting for a worker slot or whose
+                         launch it queued, until the wait passes SWARM_SWEEP_WAIT_MAX_HOURS, #610)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -758,6 +760,19 @@ def unit_findings(results):
             for r in results if not r['ok']]
 
 
+def sweep_waits(now, failed=None):
+    """sweep.waiting_prs(now), or an empty set when it cannot be read (the PRs are then checked
+    as usual; the error goes in failed['sweep'])."""
+    from . import sweep
+    try:
+        return sweep.waiting_prs(now)
+    except Exception as e:
+        if failed is None:
+            raise
+        failed['sweep'] = f"{type(e).__name__}: {str(e)[:200]}"
+        return set()
+
+
 def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False, menus=None,
            testslots=None, labels=None):
     """Every card (Project 4 from the snapshot, the other boards read now), the live Claudes,
@@ -788,6 +803,9 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     # tangentswarm #388: a Project 6 PR whose first start the worker gate held waits for its start
     from . import p6launch
     hold_prs |= p6launch.held_prs()
+    # tangentswarm #610: a PR that the sweep queues for a free worker slot, or whose launch it
+    # queued, is a queue, not a fault (sweep.waiting_prs; a wait past the sweep's limit counts again)
+    hold_prs |= sweep_waits(now, failed)
     if units is None:
         from . import unitcheck
         try:
