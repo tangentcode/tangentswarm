@@ -259,7 +259,9 @@ def gather(gql, failed=None):
             if failed is None:
                 raise
             failed[b.number] = f"{type(e).__name__}: {str(e)[:200]}"
-    return cards, read
+    # tangentswarm #594: a project with two parts is read only when both reads worked: the keys
+    # go by the project number, and a part that was not read must keep its keys
+    return cards, read - set(failed)
 
 
 def run(gql, now, apply=False, send=None, hours=None):

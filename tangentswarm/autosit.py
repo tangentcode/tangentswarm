@@ -210,6 +210,7 @@ def run(gql, now, apply=False, send=None, queue=None, why=None, hours=None, path
             read.add(b.number)
         except Exception as e:
             failed[b.number] = f"{type(e).__name__}: {str(e)[:200]}"
+    read -= set(failed)  # tangentswarm #594: a project with two parts counts as read when both were
     lines = [f"Project {b} not read: {err}" for b, err in sorted(failed.items())]
     path = path or state_path()
     with sitting._locked(path) as d:

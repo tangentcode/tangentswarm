@@ -1187,6 +1187,38 @@ A Ready PR that already passed Staging at its head is on staging and waits for i
 (`fill.staged`); a merge to main rechecks it against the new main. The live `~/bin/hr-gate`
 and `~/bin/pending-promote` are not in this repo; the swarm runs neither for a card move.
 
+### More repos on Project 4 (tangentswarm #594)
+
+The `[project]` entry can list more than one repo. The staging cascade serves
+`tangentcode/platform` only. Every other repo of the entry runs the flow of a board without
+staging, on the same project:
+
+```toml
+[project]
+number = 4
+repos = ["tangentcode/platform", "tangentcode/minavo.app"]
+staging = true          # or the list of the staged repos: ["tangentcode/platform"]
+window_code = { "tangentcode/platform" = "mn", "tangentcode/minavo.app" = "mnv" }
+```
+
+- `staging = true` stages `tangentcode/platform` when the entry has it next to other repos.
+  A list names the staged repos. A repo in the list that is not in `repos` is refused at load.
+- With no `repos` key the entry has `tangentcode/platform` only, as before.
+- The swarm makes two boards from the entry: the staging board (the staged repos) and its
+  flow part (the other repos). They have the same project number, ids, columns and bots.
+  `board.for_repo` gives the part of a repo. A command that takes a board number
+  (`--promote-board 4`, `--ready-sweep 4`) runs on each part that it serves.
+- A repo of the flow part gets what a `[[boards]]` repo gets: the Backlog pull and the no-AI
+  launch (`p6launch`), the MinBot pass from Auto Review, the CI gate and the plain Ready merge
+  (`swarm-ready-merge`). Its coordinator and exception bot is minbot, as for platform.
+- The layout is per repo: the plain checkout is `~/ver/<repo name>` and each worker tree is
+  `~/ver/<repo name>.<slug>` (`~/ver/minavo.app.<slug>`). The first launch clones a missing
+  checkout (tangentswarm #535) and trusts the new worktree before the agent starts (#549).
+- A window code has no dot. The default code of `minavo.app` is `minavoapp`; one `window_code`
+  string in `[project]` (the default `mn`) names the staged repos only.
+- A card move on the project names no repo. The webhook reads the card's repo, then takes the
+  part. The platform readers (the board cache, `active-gate`) keep platform cards only.
+
 ### Dependabot PRs need no closing link (tangentswarm #576)
 
 The closing-link rule: a PR must close at least one issue, or the swarm does not merge it. The

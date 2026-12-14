@@ -10,6 +10,14 @@ id = "PVT_example"
 status_field = "PVTSSF_example"
 repos = ["tangentcode/platform"]
 staging = true
+# tangentswarm #594: more repos on this project. The staging cascade serves tangentcode/platform
+# only; every other repo here runs the flow of a board without staging (the no-AI launch into
+# ~/ver/<repo name>.<slug>, the MinBot pass, the plain Ready merge) on the same project.
+# staging = true stages tangentcode/platform; a list names the staged repos. One window_code
+# string (default "mn") is the staged repos' code; give the other repos a code with no dot.
+# repos = ["tangentcode/platform", "tangentcode/minavo.app"]
+# window_code = { "tangentcode/platform" = "mn", "tangentcode/minavo.app" = "mnv" }
+# checks = { "tangentcode/minavo.app" = "the repo's own checks (see its README); they must pass" }
 
 [project.options]
 # Status column (internal key) -> single-select option id. Columns are matched by id only.

@@ -133,8 +133,8 @@ query($c:String){
           content{
             __typename
             ...on DraftIssue{title}
-            ...on Issue{number title state id}
-            ...on PullRequest{number title state isDraft id}
+            ...on Issue{number title state id repository{nameWithOwner}}
+            ...on PullRequest{number title state isDraft id repository{nameWithOwner}}
           }
         }
       }
@@ -442,12 +442,21 @@ def show(n, title, typ, col, rows, parked=False, kind=None):
     return allok
 
 
+def ours(item):
+    """tangentswarm #594: Project 4 holds cards of other repos too (tangentcode/minavo.app).
+    This gate reads every issue by its number in REPO, so a card of another repo is never its
+    card: issue 1 of another repo is not platform issue 1. An item with no repository (a draft
+    issue, or a reply from before the query asked for it) is kept, as before."""
+    repo = (((item or {}).get("content") or {}).get("repository") or {}).get("nameWithOwner")
+    return repo is None or repo == REPO
+
+
 def project_items():
     items, cursor = [], None
     while True:
         data = gql(ITEM_Q, c=cursor)
         page = data["organization"]["projectV2"]["items"]
-        items.extend(page["nodes"])
+        items.extend(n for n in page["nodes"] if ours(n))
         if not page["pageInfo"]["hasNextPage"]:
             break
         cursor = page["pageInfo"]["endCursor"]

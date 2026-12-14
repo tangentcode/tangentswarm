@@ -608,18 +608,30 @@ def _route_view(c):
     return (sorted(c.get('labels') or []), sorted(c.get('review_labels') or []), c.get('route_complete', True))
 
 
-def backfill(board_number, **kw):
+def _parts(board_number, serves):
+    """The boards a command for project board_number runs on (tangentswarm #594): the parts of
+    the project that serves() holds for (Project 4: the staging board and its flow part, each
+    with its own repos and flow); the first part when none does, so the command still says why
+    it does nothing."""
     b = board.by_number(board_number)
     if b is None:
         raise ValueError(f"no board {board_number}")
-    return Backfill(b, **kw).run()
+    found = board.parts(b)
+    return [x for x in found if serves(x)] or found[:1]
+
+
+def backfill(board_number, **kw):
+    out = []
+    for b in _parts(board_number, lambda x: x.staging):
+        out += Backfill(b, **kw).run()
+    return out
 
 
 def run(board_number, **kw):
-    b = board.by_number(board_number)
-    if b is None:
-        raise ValueError(f"no board {board_number}")
-    return Sweep(b, **kw).run()
+    out = []
+    for b in _parts(board_number, sweeps):
+        out += Sweep(b, **kw).run()
+    return out
 
 
 # -- the queue: the triggers ------------------------------------------------------------------
@@ -645,7 +657,7 @@ def periodic(now=None, last=None, enqueue=None):
     if now - (last or 0.0) < SWEEP_EVERY:
         return []
     out = []
-    for b in swept_boards():
-        (enqueue or queue)(b.number, by='swarm-promoted')
-        out.append(b.number)
+    for n in dict.fromkeys(b.number for b in swept_boards()):  # one request a project (#594: two parts)
+        (enqueue or queue)(n, by='swarm-promoted')
+        out.append(n)
     return out

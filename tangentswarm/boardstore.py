@@ -86,7 +86,7 @@ class Store:
         if path != ':memory:':
             os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         self.path = path
-        self.boards = list(board.BOARDS if boards is None else boards)
+        self.boards = list(board.projects() if boards is None else boards)
         self.db = sqlite3.connect(path, timeout=60, isolation_level=None, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         if path != ':memory:':
@@ -515,11 +515,13 @@ def say(res):
 
 def _boards(arg):
     if not arg:
-        return list(board.BOARDS)
+        return board.projects()
+    # tangentswarm #594: the store holds a project's cards of every repo, so a project with two
+    # parts (Project 4) is one board here
     want = {int(x) for x in arg.split(',') if x.strip()}
-    out = [b for b in board.BOARDS if b.number in want]
+    out = [b for b in board.projects() if b.number in want]
     if len(out) != len(want):
-        raise SystemExit(f"unknown board in {arg!r}; known: {', '.join(str(b.number) for b in board.BOARDS)}")
+        raise SystemExit(f"unknown board in {arg!r}; known: {', '.join(str(b.number) for b in board.projects())}")
     return out
 
 

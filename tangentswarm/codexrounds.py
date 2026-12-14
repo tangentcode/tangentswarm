@@ -130,8 +130,11 @@ def route_limit(n, repo, question, branch=None):
       - A platform PR with no local window (a Cursor cloud worker, tangentswarm #188, or a
         worker whose window is gone; Codex on PR #193): the GitHub-only Needs Input of
         stophook.needs_input, as cursor_workers.finish() uses for a cloud worker's question."""
-    from . import alerts
-    if alerts.owner_bot(repo):  # tangentswarm #220: the board's owner bot (MethBot for Project 6)
+    from . import alerts, board
+    # tangentswarm #220: the board's owner bot (MethBot for Project 6). tangentswarm #594: also
+    # every repo that runs the flow of a board without staging (minavo.app on Project 4 has no
+    # owner bot; its coordinator bot is minbot). The steps below know platform PR numbers only.
+    if alerts.owner_bot(repo) or board.is_flow_repo(repo):
         return alerts.tell_owner_bot('needs-input', repo, n, question=question)
     from . import agent_report, cursor_workers
     rec = cursor_workers.record(n)

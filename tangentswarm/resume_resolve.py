@@ -37,13 +37,16 @@ class Worktree:
 
 def managed_repos(top):
     """The main checkouts directly under top: <top>/<name> with a .git directory.
-    A linked worktree <repo>.<slug> has a .git file and a dotted name, so it is not one."""
+    A linked worktree <repo>.<slug> has a .git file and a dotted name, so it is not one.
+    tangentswarm #594: the checkout of a configured repo whose name has a dot (minavo.app) is
+    one (board.checkout_name)."""
+    from . import board
     top = Path(top)
     try:
         kids = sorted(top.iterdir())
     except OSError:
         return []
-    return [d for d in kids if '.' not in d.name and (d / '.git').is_dir()]
+    return [d for d in kids if ('.' not in d.name or board.checkout_name(d.name) == d.name) and (d / '.git').is_dir()]
 
 
 def parse_porcelain(repo, text):
@@ -80,7 +83,8 @@ def repo_name(path, top):
         rel = Path(os.path.realpath(path)).relative_to(os.path.realpath(top))
     except (ValueError, OSError):
         return None
-    return rel.parts[0].split('.', 1)[0] if rel.parts else None
+    from . import board
+    return board.checkout_name(rel.parts[0]) if rel.parts else None  # #594: a repo name can have a dot
 
 
 def split_repo_key(k):

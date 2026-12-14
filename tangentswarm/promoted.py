@@ -990,7 +990,7 @@ class Promoter:
         self.boards_at = now
         out = []
         for b in board.BOARDS:
-            if not b.staging:
+            if not b.staging and b.number not in out:  # tangentswarm #594: one request a project
                 gatelock.enqueue([str(BIN / 'swarm-advance'), '--promote-board', str(b.number), '--board-pass'],
                                  by='swarm-promoted')
                 out.append(b.number)

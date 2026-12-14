@@ -17,13 +17,15 @@ import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
 def main():
     try:
         from tangentswarm import board
+        # tangentswarm #594: one row for each GitHub project. Project 4 can have two parts (the
+        # staging board and its flow part): its row has the repos and the names of both.
         boards = [{
             'number': b.number,
             'owner': b.owner,
-            'repos': list(b.repos),
-            'name': b.name,
+            'repos': list(board.project_repos(b)),
+            'name': ' + '.join(dict.fromkeys(x.name for x in board.parts(b))),
             'columns': [c for c, opt in b.option.items() if opt],
-        } for b in board.BOARDS]
+        } for b in board.projects()]
         print(json.dumps({'ok': True, 'boards': boards, 'labels': webconfig.board_labels()}))
         return 0
     except Exception as e:
