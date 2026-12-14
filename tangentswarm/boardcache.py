@@ -56,7 +56,7 @@ SYNC_LOG = Path(os.environ.get('SWARM_BOARD_SYNC_LOG',
 REPO = 'tangentcode/platform'
 
 STATUS = '{...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
-PR_FIELDS = """number state title isDraft headRefName headRefOid updatedAt body repository{nameWithOwner}
+PR_FIELDS = """number state title isDraft author{__typename login} headRefName headRefOid updatedAt body repository{nameWithOwner}
  milestone{title dueOn} labels(first:15){pageInfo{hasNextPage} nodes{name}}
  closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number updatedAt repository{nameWithOwner} milestone{title dueOn}
   labels(first:10){pageInfo{hasNextPage} nodes{name}}}}

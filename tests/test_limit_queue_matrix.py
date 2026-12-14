@@ -153,10 +153,11 @@ def sh_fake(monkeypatch, rc, stdout='', stderr=''):
 
 
 def test_rest_pr_gives_the_fields_of_the_graphql_read(monkeypatch):
-    calls = sh_fake(monkeypatch, 0, json.dumps({'number': 913, 'state': 'open', 'draft': False, 'body': 'Closes #1',
+    calls = sh_fake(monkeypatch, 0, json.dumps({'number': 913, 'state': 'open', 'draft': False, 'body': 'Closes #1', 'user': {'login': 'dependabot[bot]'},
                                                 'head': {'sha': H, 'ref': 'fix-it'}}))
     pr = S.rest_pr(P4, 913)
-    assert pr == dict(number=913, state='OPEN', headRefOid=H, headRefName='fix-it', isDraft=False, body='Closes #1')
+    assert pr == dict(number=913, state='OPEN', headRefOid=H, headRefName='fix-it', isDraft=False, body='Closes #1',
+                      author={'login': 'dependabot[bot]'})  # tangentswarm #576: the author too
     assert calls[0][:3] == ('gh', 'api', f'repos/{P4}/pulls/913')
     from tangentswarm import readymerge
     assert readymerge.closing_problem(pr) is None  # REST cannot tell: the gate step decides

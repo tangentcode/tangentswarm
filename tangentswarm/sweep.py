@@ -85,7 +85,7 @@ PARKED = 'parked'  # the rule of pick_parked (tangentswarm #547)
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c, query:"is:pr is:open"){pageInfo{hasNextPage endCursor} nodes{id
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
-  content{__typename ...on PullRequest{number state isDraft createdAt updatedAt headRefName headRefOid
+  content{__typename ...on PullRequest{number state isDraft author{__typename login} createdAt updatedAt headRefName headRefOid
    mergeable url repository{nameWithOwner} labels(first:15){nodes{name}} reviews(first:1){totalCount}
    closingIssuesReferences(first:5){nodes{number title repository{nameWithOwner} labels(first:15){nodes{name}}}}}}}}}}}"""
 
@@ -124,7 +124,9 @@ def _ts(s):
 def read_cards(gql, b, org=None):
     """The open PR cards of board b's repos: [{board, repo, n, col, draft, branch, head, url,
     created, updated, reviews, mergeable, labels, issues: [(number, title)], issue_labels}].
-    issue_labels: the labels of the issues it closes (a fast-track label there counts)."""
+    issue_labels: the labels of the issues it closes (a fast-track label there counts).
+    no_issue (tangentswarm #576): a Dependabot PR, which needs no closing issue."""
+    from . import noissue
     out, cursor = [], None
     while True:
         items = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)['organization']['projectV2']['items']  # #220
@@ -144,7 +146,8 @@ def read_cards(gql, b, org=None):
                             reviews=int((c.get('reviews') or {}).get('totalCount') or 0),
                             mergeable=c.get('mergeable'),
                             labels={l['name'].lower() for l in (c.get('labels') or {}).get('nodes') or []},
-                            issues=issues, issue_labels=issue_labels))
+                            issues=issues, issue_labels=issue_labels,
+                            no_issue=noissue.exempt(c)))  # tangentswarm #576
         if not items['pageInfo']['hasNextPage']:
             return out
         cursor = items['pageInfo']['endCursor']
@@ -234,7 +237,10 @@ def brief_text(c, rule, why, original=None):
     issue = ', '.join(f"#{i}" for i, _ in c['issues']) or 'none linked'
     first = (f"Read the original brief first: {original}. Its rules still hold."
              if original else "No launch brief was found: the PR body and the issue it closes are the spec.")
-    if not c['issues']:  # tangentswarm #474: the swarm cannot merge it until it closes an issue
+    if not c['issues'] and c.get('no_issue'):  # tangentswarm #576: a Dependabot PR needs none
+        from . import noissue
+        first += "\n\n" + noissue.BRIEF_RULE
+    elif not c['issues']:  # tangentswarm #474: the swarm cannot merge it until it closes an issue
         first += "\n\nThis PR closes no issue in its repo. " + closing_rule()
     return f"""# {c['repo']} PR #{c['n']}: pick up idle work (tangentswarm #250)
 

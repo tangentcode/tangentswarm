@@ -152,13 +152,14 @@ def _labels(node):
 def cards_from_snap(snap, board_no=None):
     """Project 4 cards from the boardcache snapshot: [{kind, repo, n, col, draft, branch,
     labels, closes: [(n, labels)]}] for the open PRs and issues."""
-    from . import boardcache
+    from . import boardcache, noissue
     board_no = board.DEFAULT.number if board_no is None else board_no
     out = []
     for it, c in boardcache.open_prs(snap):
         out.append(dict(board=board_no, kind='pr', repo=boardcache.REPO, n=c['number'], col=boardcache.col(it),
                         draft=bool(c.get('isDraft')), branch=c.get('headRefName'), labels=_labels(c),
-                        closes=[(i['number'], _labels(i)) for i in boardcache.closes(c)]))
+                        closes=[(i['number'], _labels(i)) for i in boardcache.closes(c)],
+                        no_issue=noissue.exempt(c)))  # tangentswarm #576: a Dependabot PR
     for it, c in boardcache.open_issues(snap):
         out.append(dict(board=board_no, kind='issue', repo=boardcache.REPO, n=c['number'], col=boardcache.col(it),
                         draft=False, branch=None, labels=_labels(c), closes=[]))
@@ -494,6 +495,8 @@ def _active_rules(cards, hold_issues):
         mine = [i for i, labels in p['closes'] if WORK2 not in labels]
         if p['closes'] and not mine:
             continue  # the PR of a work2 issue: no Active card
+        if not p['closes'] and p.get('no_issue'):
+            continue  # tangentswarm #576: a Dependabot PR needs no closing issue
         n_active = sum((p['board'], p['repo'], i) in owners for i in mine)
         if n_active == 0 and any((p['board'], p['repo'], i) in issues for i in mine):
             continue  # its open issue card is in the wrong column: that card's finding says so

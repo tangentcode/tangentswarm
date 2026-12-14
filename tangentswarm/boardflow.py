@@ -327,7 +327,9 @@ def back_to_rework(adv, n, repo, b, card, d, reason=None):
         return why
     board.move_card(adv.g, card['item'], board.IN_PROGRESS, n=n, b=b, repo=repo, frm=board.AUTO_REVIEW)
     _say(adv, f"NEEDS_REWORK {repo}#{n} {why}: Auto Review -> In Progress, draft")
-    start_rework_worker(adv, repo, n, branch, head, kind, text, why, d.get('url') or '')
+    from . import noissue
+    start_rework_worker(adv, repo, n, branch, head, kind, text, why, d.get('url') or '',
+                        no_issue=noissue.exempt(d))
     return why
 
 
@@ -337,7 +339,7 @@ def has_worker(repo, n, branch):
     return _p6_has_worker(repo, n, branch)
 
 
-def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url=''):
+def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url='', no_issue=False):
     """tangentswarm #474 (methodology #350): the PR went back to In Progress for rework. When
     it has no worker at all (no live Claude, no parked session: read now, after the move), no
     relay can reach one, so a worker is started on the PR itself, keyed by the PR
@@ -360,7 +362,7 @@ def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url=''):
             return None
         if (repo, int(n)) in p6launch.in_flight():
             return _say(adv, f"{repo}#{n}: a worker start of the PR is on its way already")
-        path = rework_brief(repo, n, branch, url, text, why)
+        path = rework_brief(repo, n, branch, url, text, why, no_issue=no_issue)
         p6launch.queue_pr(repo, n, f"PR #{n}", str(path))
         state.mark(key)
         note = f"{repo}#{n}: no worker to resume: p6launch of PR #{n} queued with brief {path}"
@@ -371,12 +373,15 @@ def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url=''):
     return note
 
 
-def rework_brief(repo, n, branch, url, text, why):
+def rework_brief(repo, n, branch, url, text, why, no_issue=False):
     """The brief of a worker started on a PR sent back for rework (tangentswarm #474): what to
-    fix (the relay text), the closing-link rule, and the launch brief to read first."""
+    fix (the relay text), the closing-link rule, and the launch brief to read first.
+    no_issue (tangentswarm #576): a Dependabot PR, which needs no closing link."""
     from pathlib import Path
-    from . import brief, sweep
+    from . import brief, noissue, sweep
     from .p6launch import CLOSING_RULE
+    if no_issue:
+        CLOSING_RULE = noissue.BRIEF_RULE
     original = sweep.original_brief({'repo': repo, 'n': int(n)})
     first = (f"Read the original brief first: {original}. Its rules still hold." if original
              else "No launch brief was found: the PR body and its comments are the spec.")

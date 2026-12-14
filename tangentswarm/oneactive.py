@@ -27,7 +27,8 @@ reports a PR that does not (flow-pr-active-count). This module fixes it:
                (from the branch name only when it is in Active already: the number may be a
                version). When none is open, the first closed one is reopened. The PR gets a
                "Closes #N" line ("Fixes #N" from the launch record or the branch name) and
-               the issue's card moves to Active.
+               the issue's card moves to Active. A Dependabot PR is skipped (tangentswarm
+               #576, noissue.exempt): it needs no issue, and Dependabot writes its body again.
   zero, filed  no issue was named at all: one is filed from the PR title, added to the board,
                moved to Active and linked with "Closes #N". The filed number is kept in a state
                file (SWARM_ONE_ACTIVE_FILED) keyed by repo and PR, so a retry never files two.
@@ -63,7 +64,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import board
+from . import board, noissue
 
 DEFERRED = 'Deferred'  # tangentswarm #82: an issue in Deferred still owns its PR
 OWNER_COLS = (board.ACTIVE, DEFERRED)
@@ -89,7 +90,7 @@ TIMELINE = ('timelineItems(last:40,itemTypes:[MARKED_AS_DUPLICATE_EVENT,ISSUE_CO
             '...on MarkedAsDuplicateEvent{canonical{__typename ...on Issue{number repository{nameWithOwner}}}} '
             '...on IssueComment{body}}}')
 PR_Q = f"""query($owner:String!,$name:String!,$n:Int!){{repository(owner:$owner,name:$name){{pullRequest(number:$n){{
- number state isDraft headRefName title body {CARDS}
+ number state isDraft author{{__typename login}} headRefName title body {CARDS}
  comments(last:60){{nodes{{body}}}}
  closingIssuesReferences(first:20){{nodes{{number state stateReason repository{{nameWithOwner}}
   labels(first:20){{nodes{{name}}}} {CARDS}
@@ -243,6 +244,10 @@ def judge(pr, b, repo, launched=None, issue_reader=None):
     mine = [i for i in closes if WORK2 not in _labels(i)]
     if closes and not mine:
         return dict(kind='skip', why='closes only work2 issues')
+    if not closes and noissue.exempt(pr):
+        # tangentswarm #576: no issue is filed for it and its body is not edited (Dependabot
+        # writes the body again on a rebase)
+        return dict(kind='skip', why='a Dependabot PR needs no issue')
     owners = [(i, card(i, b)[1]) for i in mine if i.get('state') == 'OPEN' and card(i, b)[1] in OWNER_COLS]
     if len(owners) == 1:
         return dict(kind='ok', why=f"one Active issue #{owners[0][0]['number']}")
@@ -688,6 +693,8 @@ def suspects(snap):
         if boardcache.col(it) not in FLOW_COLS:
             continue
         mine = [i for i in boardcache.closes(c) if WORK2 not in _labels(i)]
+        if not boardcache.closes(c) and noissue.exempt(c):
+            continue  # tangentswarm #576: a Dependabot PR needs no issue
         if sum(i['number'] in owners for i in mine) != 1:
             out.append(c['number'])
     return sorted(out)
