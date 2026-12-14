@@ -277,7 +277,9 @@ def test_the_watchdog_runs_it_at_startup_and_then_every_half_hour():
     assert w.autosit_tick(T0) == ['x']
     assert w.autosit_tick(T0 + autosit.EVERY - 1) == []
     assert w.autosit_tick(T0 + autosit.EVERY) == ['x']
-    assert calls == [T0, T0 + autosit.EVERY] and autosit.EVERY == 1800
+    assert calls == [T0, T0 + autosit.EVERY]
+    import testknobs  # Codex on PR #571: the period is a knob; the default holds only when no knob sets it
+    assert autosit.EVERY == int(testknobs.ACTIVE.get('SWARM_AUTOSIT_EVERY', 1800))
 
 
 def test_a_pr_that_waits_for_the_staging_place_is_not_stuck(monkeypatch):

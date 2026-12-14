@@ -427,19 +427,23 @@ def slow(w, now):
 
 
 ALL = ['sweep', 'colsweep', 'sitting', 'autosit']
-# (cell, the first daemon (schedule, dry, fail, unread), seconds to the next start, what the next start runs)
+# (cell, the first daemon (schedule, dry, fail, unread), the time to the next start, what the next start runs)
+# The time is a word, never a number of seconds: the test takes it from the configured periods
+# (Codex on PR #571: a fixed 480 s failed with SWARM_AUTOSIT_EVERY=300). 'soon': half of the
+# shortest period; 'autosit': autosit is made the shortest, and the start comes when it is due;
+# 'all': the longest period.
 START_ROWS = [
-    ('no schedule file (the first start): every pass runs', None, 5, ALL),
-    ('a start soon after a full pass: no slow pass', ('file', False, None, None), 480, []),
+    ('no schedule file (the first start): every pass runs', None, 'soon', ALL),
+    ('a start soon after a full pass: no slow pass', ('file', False, None, None), 'soon', []),
     ('a start after the shortest period: only the passes that are due', ('file', False, None, None), 'autosit',
      ['autosit']),
     ('a start after the longest period: every pass', ('file', False, None, None), 'all', ALL),
-    ('a pass that failed runs again at the next start', ('file', False, 'sitting', None), 480, ['sitting']),
-    ('a pass that could not read a board runs again', ('file', False, None, 'autosit'), 480, ['autosit']),
-    ('a column sweep that could not read a board: the sweep runs again', ('file', False, None, 'colsweep'), 480,
+    ('a pass that failed runs again at the next start', ('file', False, 'sitting', None), 'soon', ['sitting']),
+    ('a pass that could not read a board runs again', ('file', False, None, 'autosit'), 'soon', ['autosit']),
+    ('a column sweep that could not read a board: the sweep runs again', ('file', False, None, 'colsweep'), 'soon',
      ['sweep', 'colsweep']),
-    ('a dry run keeps nothing: every pass runs', ('file', True, None, None), 480, ALL),
-    ('swarm-watch --once (no schedule) keeps nothing', (None, False, None, None), 480, ALL),
+    ('a dry run keeps nothing: every pass runs', ('file', True, None, None), 'soon', ALL),
+    ('swarm-watch --once (no schedule) keeps nothing', (None, False, None, None), 'soon', ALL),
 ]
 
 
@@ -453,7 +457,8 @@ def test_watchdog_start_matrix(tmp_path, monkeypatch, cell, first, later, want):
     elif later == 'all':
         later = max(periods.values())
     else:
-        assert later < min(periods.values())
+        assert later == 'soon'
+        later = min(periods.values()) / 2  # before any pass is due, whatever the knobs are
     t0 = 2_000_000.0
     if first:
         schedule, dry, fail, unread = first
@@ -484,7 +489,9 @@ def test_the_real_once_keeps_the_sweep_time(tmp_path, monkeypatch):
     assert calls == ALL
     assert watchdog.last_runs(tmp_path / 'watch-schedule.json', t0) == {'sweep': t0, 'sitting': t0, 'autosit': t0}
     calls.clear()
-    mute(dog(tmp_path, calls, t0 + 60)).once(t0 + 60)
+    from tangentswarm import autosit, sitting
+    soon = t0 + min(watchdog.SWEEP_EVERY, sitting.EVERY, autosit.EVERY) / 2  # before any pass is due
+    mute(dog(tmp_path, calls, soon)).once(soon)
     assert calls == []
 
 
