@@ -1341,3 +1341,45 @@ def test_the_strict_park_saves_the_screen_and_refuses_without_it(tmp_path, monke
     assert slots._park(dict(pane='%5', session=SID, cwd='/w'), print) is None and parked == ['%5']
     meta = parking.read_meta(next(parking.SCREENS.glob('*.meta')))
     assert meta['window'] == 'mn-12-feat' and meta['session'] == SID
+
+
+# -- tangentswarm #568: a held wake with no worker is not read from GitHub every pass ---------------
+
+def test_retry_held_reads_no_pr_while_the_pr_has_no_worker(tmp_path):
+    parking.hold_wake(TS, 73, 'fix-x', text='a')
+    reads = []
+    gate = lambda r, n: reads.append(n) or None
+    for t in (1000, 1060, 1120):
+        done, left = parking.retry_held(gate=gate, live_fn=lambda r, b: False, now=t, out=lambda s: None)
+        assert done == [] and left == 1
+    assert reads == [73]                           # once, not once a pass
+    parking.retry_held(gate=gate, live_fn=lambda r, b: False, now=1000 + parking.IDLE_GATE_EVERY, out=lambda s: None)
+    assert reads == [73, 73]                       # read again after IDLE_GATE_EVERY s
+
+
+def test_retry_held_still_drops_a_merged_pr_with_no_worker(tmp_path):
+    parking.hold_wake(TS, 73, 'fix-x', text='a')
+    done, left = parking.retry_held(gate=lambda r, n: 'drop: the PR is merged', live_fn=lambda r, b: False,
+                                    now=1000, out=lambda s: None)
+    assert left == 0
+
+
+def test_retry_held_reads_the_pr_right_before_a_send_once_a_worker_is_live(tmp_path):
+    parking.hold_wake(TS, 73, 'fix-x', text='a')
+    reads, sent = [], []
+    live = {'on': False}
+    kw = dict(gate=lambda r, n: reads.append(n) or None, live_fn=lambda r, b: live['on'], out=lambda s: None)
+    parking.retry_held(now=1000, **kw)
+    parking.retry_held(now=1060, **kw)
+    assert reads == [73]
+    live['on'] = True
+    done, left = parking.retry_held(now=1120, tell_fn=lambda r, n, b, t: sent.append(t) or (True, 'sent'), **kw)
+    assert reads == [73, 73] and sent == ['a'] and left == 0
+
+
+def test_has_worker_is_true_for_a_parked_session_without_reading_github(tmp_path, monkeypatch):
+    park_row(worktree(tmp_path))
+    monkeypatch.setattr(slots, 'p6_worker', lambda *a, **k: 1 / 0)
+    assert parking.has_worker(TS, 'fix-x') is True
+    monkeypatch.setattr(slots, 'p6_worker', lambda *a, **k: (None, 'no live Claude'))
+    assert parking.has_worker(TS, 'other-branch') is False
