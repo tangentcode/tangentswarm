@@ -618,3 +618,22 @@ def test_the_meter_measures_points_an_hour_and_checks_the_budget(monkeypatch, tm
     assert gqlmeter.main(['--since', '60', '--budget']) == 1 and 'OVER' in capsys.readouterr().out
     assert gqlmeter.main(['--since', '60', '--budget', '700']) == 0 and 'ok' in capsys.readouterr().out
     assert gqlmeter.main(['--since', '15', '--budget']) == 0
+
+
+def test_the_parking_gate_reads_a_cross_owner_card_from_the_project(monkeypatch):
+    """tangentswarm #544 with the one-query gate: GitHub leaves the card of a repo of another
+    owner out of the PR's projectItems. The gate then reads the project's own items (as
+    card_direct does), so a card in Done still drops the kept relay."""
+    from tangentswarm import parking, webhook
+    REAL_EXECUTOR = webhook.Executor
+    other = 'otherowner/' + TS.split('/')[1]
+    asked = []
+
+    def gql(q, **v):
+        return {'repository': {'issueOrPullRequest': {'state': 'OPEN', 'projectItems': {'nodes': []}}}}
+    monkeypatch.setattr(webhook, 'Executor', lambda dry=False: REAL_EXECUTOR(g={'gql': gql}, dry=dry))
+    monkeypatch.setattr(board, 'for_repo', lambda repo: B6)
+    monkeypatch.setattr(boards, 'content_item', lambda g, b, repo, n: asked.append((repo, n)) or ('I73', board.DONE))
+    assert parking.pr_gate(other, 73).startswith('drop:') and asked == [(other, 73)]
+    asked.clear()
+    assert parking.pr_gate(TS, 73) is None and asked == []  # the board's own owner: no second read
