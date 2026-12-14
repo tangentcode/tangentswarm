@@ -132,7 +132,26 @@ def gate_fail(d, head, repo):
     return None
 
 
-def minbot_repo(adv, n, repo, card=None):
+def quiet(n, repo, b, card, d):
+    """tangentswarm #568: why Auto Review PR repo#n stays where it is with NO action of the
+    MinBot check on the read d (advance.codex_details), or None. None means the check may act:
+    the PR passes the gate, a rework reason holds (a relay and a move), Codex said its review
+    failed (a new ask), or the head has no Codex round (the first ask, tangentswarm #534). A
+    kept (cached) read may give this answer; every action reads the PR and its card again
+    first (minbot_repo)."""
+    from . import codexrounds
+    fail = gate_fail(d, card['head'], repo)
+    if not fail or rework_reason(n, repo, b, card, d) or codexrounds.failed_after(d, None) is not None \
+            or needs_first_ask(d, fail[0]):
+        return None
+    return fail[1]
+
+
+def _in_auto_review(col, card, n, repo):
+    return card is not None and col == board.AUTO_REVIEW and card['number'] == n and card['repo'] == repo
+
+
+def minbot_repo(adv, n, repo, card=None, seen=None, details=None):
     """The MinBot check of PR n in repo. Returns True when it passed: the card went to Ready,
     or to Human Review when it has the human-review label (tangentswarm #210).
 
@@ -140,22 +159,45 @@ def minbot_repo(adv, n, repo, card=None):
     check does not read the whole board again: it re-reads only that card (one small query),
     so the column, head and labels it acts on are current. With no card (the --minbot event
     path) it reads the card from the PR itself (boards.pr_item, tangentswarm #558): one small
-    query, never the whole board."""
+    query, never the whole board.
+
+    tangentswarm #568: the PR's details may come from the shared short-lived cache
+    (advance.codex_cached; the webhook marks a PR old at each delivery about it), and the board
+    pass gives what its two batched reads saw: seen, the (column, card) of this card, and
+    details, the (read, cached) of this PR. Those answers only end the check when nothing is to
+    do (quiet). Before any move, relay or ask, the card and the PR are read again, alone and
+    now (AGENTS.md class 1)."""
     from . import advance as A
     b = board.for_repo(repo)
     if b is None:
         _say(adv, f"{repo} is not on a swarm board: no MinBot check")
         return False
-    if card is None:
+    if seen is not None:
+        col, card = seen
+    elif card is None:
         col, card = boards.pr_item(adv.g['gql'], b, repo, n)
     else:
         col, card = boards.item_card(adv.g['gql'], b, card['item'])
-    if card is None or col != board.AUTO_REVIEW or card['number'] != n or card['repo'] != repo:
-        card = None  # not in Auto Review (or closed); or it left after the board read
-    if card is None:
+    if not _in_auto_review(col, card, n, repo):  # not in Auto Review (or closed); or it left after the board read
         _say(adv, f"{repo}#{n} is not in Auto Review: no MinBot check")
         return False
-    d = A.codex_details(adv.g['gql'], n, repo)
+    if details is None:
+        got, hits = A.codex_cached(adv.g['gql'], repo, [n])
+        details = (got.get(n) or {}, n in hits)
+    d, cached = details
+    if cached and (d.get('headRefOid') or '') != card['head']:  # the kept read is of another head: old
+        d, cached = A.codex_details(adv.g['gql'], n, repo), False
+    stays = quiet(n, repo, b, card, d)
+    if stays:
+        _say(adv, f"{repo}#{n} stays in Auto Review: {stays}")
+        return False
+    if seen is not None:  # the check may act: this card again, read alone and now
+        col, card = boards.item_card(adv.g['gql'], b, card['item'])
+        if not _in_auto_review(col, card, n, repo):
+            _say(adv, f"{repo}#{n} is not in Auto Review: no MinBot check")
+            return False
+    if cached or seen is not None:  # and the PR, read now
+        d = A.codex_details(adv.g['gql'], n, repo)
     head = d.get('headRefOid') or ''
     fail = gate_fail(d, card['head'], repo)
     if fail:
@@ -371,8 +413,23 @@ def board_pass(adv, b):
         return []
     # tangentswarm #332: one board read per pass; each check re-reads only its own card.
     # tangentswarm #558: the list is the shared snapshot (no board read while it is current).
-    return [p['number'] for p in boards.snapshot(adv.g['gql'], b).get(board.AUTO_REVIEW, [])
-            if not p['draft'] and minbot_repo(adv, p['number'], p['repo'], card=p)]
+    # tangentswarm #568: the cards of the pass are read with ONE query, and the PRs of each
+    # repo with ONE query (less what the shared cache still holds). A check that may act
+    # reads its own card and PR again (minbot_repo).
+    from . import advance as A
+    gql = adv.g['gql']
+    rows = [p for p in boards.snapshot(gql, b).get(board.AUTO_REVIEW, []) if not p['draft']]
+    if len(rows) < 2:  # one card: its check reads it alone, as before (nothing to batch)
+        return [p['number'] for p in rows if minbot_repo(adv, p['number'], p['repo'], card=p)]
+    seen = boards.item_cards(gql, b, [p['item'] for p in rows])
+    live = [p for p in rows if _in_auto_review(*seen.get(p['item'], (None, None)), p['number'], p['repo'])]
+    details = {}
+    for repo in dict.fromkeys(p['repo'] for p in live):
+        got, hits = A.codex_cached(gql, repo, [p['number'] for p in live if p['repo'] == repo])
+        details.update({(repo, n): (d, n in hits) for n, d in got.items()})
+    return [p['number'] for p in rows
+            if minbot_repo(adv, p['number'], p['repo'], card=p, seen=seen.get(p['item'], (None, None)),
+                           details=details.get((p['repo'], p['number'])))]
 
 
 def main(a, adv):

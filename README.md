@@ -1649,9 +1649,10 @@ file old on each `projects_v2_item`, `pull_request` and `issues` delivery of the
 each swarm card move marks it too. The next reader then reads the board once and keeps the
 answer. The snapshot gives the list of cards only: each move reads its own card again first
 (about 1 point). The `--minbot N` event reads the one card of its PR from the PR itself
-(`boards.pr_item`), never the board. The Ready sweep still reads the board itself. Check the
-points with `python -m tangentswarm.gqlmeter --since 60`: the `organization.projectV2.items`
-lines are the board reads. For a past hour, add `--until MINUTES`: `--since 180 --until 120` is
+(`boards.pr_item`), never the board. The Ready sweep takes its list from the same snapshot
+(tangentswarm #568); each merge reads its own PR and card again, and after a merge the sweep
+reads the board. Check the points with `python -m tangentswarm.gqlmeter --since 60`: the
+`organization.projectV2.items` lines are the board reads. For a past hour, add `--until MINUTES`: `--since 180 --until 120` is
 the hour that ended 2 hours ago.
 
 **One pause after a rate limit (tangentswarm #551).** When a GraphQL read fails on a rate limit
@@ -1668,6 +1669,29 @@ ends. The pause ends `SWARM_GH_PAUSE_SLACK` s (default 5) after the reset, and n
 sees GraphQL points in `gh api rate_limit` for a skipped promote. REST calls are not paused:
 REST has its own quota. Show the pause with `python -m tangentswarm.ghpause`, and end it by hand
 with `python -m tangentswarm.ghpause --clear`.
+
+**Batched and shared per-PR reads (tangentswarm #568).** `tangentswarm/prcache.py` keeps the
+answer of a per-PR GraphQL read in one file for each repo:
+`~/.cache/swarm-prs/<owner>--<repo>.json` (`SWARM_PR_CACHE_DIR`), shared by `swarm-advance`,
+`swarm-promoted` and `swarm-webhook`. A reader that allows a kept answer (the MinBot check of
+a board without staging: `advance.codex_cached`) takes it while it is younger than
+`SWARM_PR_CACHE_TTL` seconds (default 60; 0 turns the cache off). The PRs it still needs are
+read with one aliased query for each repo, not one query for each PR, and a board pass reads
+its cards with one query (`boards.item_cards`). `swarm-webhook` marks a PR old at the arrival
+of each delivery about it; a push or an issue delivery marks the whole repo. A check or
+status delivery marks only reads that hold check state, and the Codex read holds none. A
+kept answer can only say "nothing to do": before a move, a relay or a Codex ask the check
+reads its card and its PR again. An answer with `mergeable` UNKNOWN is never kept.
+
+The watchdog's slow passes (the sweep with the column sweep, `sitting`, `autosit`) keep the
+time of their last good run in `~/.local/state/swarm-flow/watch-schedule.json`
+(`SWARM_WATCH_SCHEDULE`). A start of `swarm-promoted` (each deploy) runs a slow pass only when
+it is due, not all of them at once. The parking gate of a kept relay reads the PR state and
+the card column with one small query.
+
+`python -m tangentswarm.gqlmeter --since 60 --budget` prints the GraphQL points an hour of
+the window and exits 1 when the rate is over `SWARM_GQL_BUDGET` (default 1500, the
+steady-state target; `--budget N` sets another limit).
 
 **Priority staging site (tangentswarm #116).** Each PR has one priority staging site. A
 milestone word picks it (`[staging] priority = { PTW = "ptw" }` in the config, the

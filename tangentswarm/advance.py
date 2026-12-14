@@ -222,10 +222,20 @@ def codex_clean(pr):
 
 
 def codex_details(gql, n, repo=REPO):
-    """The CODEX_FIELDS of PR n (one GraphQL read), or {}."""
-    owner, name = repo.split('/')
-    d = gql(f'query{{repository(owner:"{owner}",name:"{name}"){{p: pullRequest(number:{int(n)}){{{CODEX_FIELDS}}}}}}}')
-    return ((d or {}).get('repository') or {}).get('p') or {}
+    """The CODEX_FIELDS of PR n, read now (one GraphQL read), or {}. tangentswarm #568: the
+    answer is kept for the readers that may use a short-lived one (codex_cached)."""
+    from . import prcache
+    return prcache.read(gql, repo, n, CODEX_FIELDS)[0]
+
+
+def codex_cached(gql, repo, numbers, max_age=None):
+    """tangentswarm #568: ({number: CODEX_FIELDS}, the numbers answered from the cache) of the
+    PRs numbers of repo. A kept answer younger than max_age s (default prcache.TTL) is used;
+    the other PRs are read with ONE aliased query. Only to find that there is nothing to do:
+    read the PR again (codex_details) before any move, relay or comment (AGENTS.md class 1)."""
+    from . import prcache
+    return prcache.read_many(gql, repo, numbers, CODEX_FIELDS, max_age=prcache.TTL if max_age is None else max_age,
+                             one=lambda n: codex_details(gql, n, repo))
 
 
 def addressed_threads(pr):

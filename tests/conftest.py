@@ -137,6 +137,10 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(board, 'DRAFTED', drafted, raising=False)
     from tangentswarm import boards  # tangentswarm #558: never the real shared board snapshots
     monkeypatch.setattr(boards, 'SNAP_DIR', tmp_path / 'swarm-boards')
+    from tangentswarm import prcache  # tangentswarm #568: never the real shared PR reads
+    monkeypatch.setattr(prcache, 'DIR', tmp_path / 'swarm-prs')
+    from tangentswarm import watchdog as _wd  # tangentswarm #568: never the real pass schedule
+    monkeypatch.setattr(_wd, 'SCHEDULE', tmp_path / 'watch-schedule.json')
     from tangentswarm import mergecleanup  # tangentswarm #118: never the real pending store
     monkeypatch.setattr(mergecleanup, 'STORE', tmp_path / 'merge-cleanup.json')
     from tangentswarm import parking  # tangentswarm #219: never the real parked record or intents

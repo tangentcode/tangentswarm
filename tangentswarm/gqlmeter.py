@@ -19,6 +19,9 @@ call() here:
                                        points per program (or per cascade pass) and query shape
                                        (--merge: one line for the same query on different PRs;
                                        --until: the window ends that many minutes back)
+    python -m tangentswarm.gqlmeter --budget [POINTS]   the points an hour of the window
+                                       (tangentswarm #568). Exit 1 when the rate is over
+                                       POINTS (default BUDGET: 1500, the steady-state target).
 """
 import json
 import os
@@ -36,6 +39,8 @@ RATE_RE = re.compile(r'(?:API )?rate limit (?:already )?exceeded|secondary rate 
 # tangentswarm #452: a secondary (burst) limit shows while `gh api rate_limit` still has points; it
 # clears in about a minute, not at the hourly reset. Wait this long, then try again.
 SECONDARY_WAIT = int(os.environ.get('SWARM_SECONDARY_WAIT', '120'))
+# tangentswarm #568: the steady-state target, in points an hour, with 5 boards and 10 workers
+BUDGET = int(os.environ.get('SWARM_GQL_BUDGET', '1500'))
 TALLY = {'calls': 0, 'points': 0, 'remaining': None, 'reset': None, 'by': {}}
 
 
@@ -234,6 +239,34 @@ def summary(lines, since=None, by_pass=False, merge=False, until=None):
     return out
 
 
+def rate(lines, since, now):
+    """tangentswarm #568: (points, points an hour) of the log lines from the epoch time since
+    up to now. The rate is the points of that window for one hour. A window of no length
+    has rate 0."""
+    points = 0
+    for line in lines:
+        f = line.split('\t')
+        if len(f) < 4:
+            continue
+        t = _epoch(f[0])
+        if t is None or t < since or t > now:
+            continue
+        try:
+            points += int(f[3] or 0)
+        except ValueError:
+            continue
+    span = now - since
+    return points, (points * 3600.0 / span if span > 0 else 0.0)
+
+
+def over_budget(lines, since, now, budget=None):
+    """(over, points an hour, budget): over is True when the rate of the window is more than
+    budget (default BUDGET)."""
+    budget = BUDGET if budget is None else budget
+    per_hour = rate(lines, since, now)[1]
+    return per_hour > budget, per_hour, budget
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(prog='python -m tangentswarm.gqlmeter', description=__doc__.split('\n')[0])
@@ -242,14 +275,21 @@ def main(argv=None):
     ap.add_argument('--merge', action='store_true', help='one line per query, not per PR (tangentswarm #308)')
     ap.add_argument('--until', type=float, default=0,
                     help='minutes back where the window ends (default 0: now; tangentswarm #551)')
+    ap.add_argument('--budget', type=int, nargs='?', const=-1, default=None, metavar='POINTS',
+                    help=f'check the points an hour against POINTS (default {BUDGET}); exit 1 when over')
     a = ap.parse_args(argv)
     try:
         lines = LOG.read_text().splitlines()
     except OSError:
         lines = []
     now = time.time()
-    s = summary(lines, now - a.since * 60, by_pass=a.passes, merge=a.merge,
-                until=now - a.until * 60 if a.until else None)
+    since, until = now - a.since * 60, now - a.until * 60
+    if a.budget is not None:
+        over, per_hour, budget = over_budget(lines, since, until, None if a.budget < 0 else a.budget)
+        print(f"{per_hour:.0f} points an hour from {a.since:g} to {a.until:g} min back; the budget is {budget}: "
+              + ('OVER' if over else 'ok'))
+        return 1 if over else 0
+    s = summary(lines, since, by_pass=a.passes, merge=a.merge, until=until if a.until else None)
     total = 0
     for prog, by in sorted(s.items(), key=lambda kv: -sum(v[1] for v in kv[1].values())):
         pts = sum(v[1] for v in by.values())

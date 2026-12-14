@@ -34,8 +34,17 @@ class Gql:
     {item id: node or None}, what a one-card read returns (the card changed after the board read)."""
     def __init__(self, nodes, later=None):
         self.nodes, self.later, self.pages, self.items, self.prs = nodes, later or {}, 0, [], []
+        self.batches = []  # tangentswarm #568: the item ids of each one-query read of a pass's cards
+
+    def now(self, item):
+        return self.later[item] if item in self.later else next((x for x in self.nodes if x['id'] == item), None)
 
     def __call__(self, q, **v):
+        from boardfake import item_batch_answer
+        got = item_batch_answer(q, v, self.now)
+        if got is not None:
+            self.batches.append([v[f'i{k}'] for k in range(len(v))])
+            return got
         if q == boards.PR_ITEM_Q:  # tangentswarm #558: the one card of a PR, read from the PR
             from boardfake import pr_item_answer
             self.prs.append((f"{v['owner']}/{v['name']}", v['n']))
@@ -80,7 +89,7 @@ PASS_ROWS = [
     ('p6 draft in auto review: skipped, no card read', B6, [node(40, AR, draft=True), node(41, AR)], {},
      [41], [('I41', RD)], ['I41']),
     ('p6 card moved to human review after the board read', B6, [node(40, AR), node(41, AR)],
-     {'I40': node(40, HR)}, [41], [('I41', RD)], ['I40', 'I41']),
+     {'I40': node(40, HR)}, [41], [('I41', RD)], ['I41']),  # #568: I40 left in the pass's one card read
     ('p6 card moved to ready after the board read', B6, [node(40, AR)], {'I40': node(40, RD)}, [], [], ['I40']),
     ('p6 card moved to in progress after the board read', B6, [node(40, AR)], {'I40': node(40, IP)},
      [], [], ['I40']),
@@ -103,7 +112,10 @@ def test_board_pass_matrix(monkeypatch, cell, b, nodes, later, passed, moves, it
     assert boardflow.board_pass(adv, b) == passed
     assert [(m[0], m[2]) for m in moved] == moves and all(m[1] == AR for m in moved)
     assert gql.pages == (0 if b.staging else 2)  # at most one full board read per pass
-    assert gql.items == items  # one small read per checked card, none for a draft
+    assert gql.items == items  # one small read per card that is checked alone or may move, none for a draft
+    live = [x['id'] for x in nodes if not b.staging and x['fieldValueByName']['optionId'] == B6.option[AR]
+            and not x['content']['isDraft']]
+    assert gql.batches == ([live] if len(live) > 1 else [])  # tangentswarm #568: two or more cards: ONE query
 
 
 # (cell, board nodes, PR number, repo, passed, moves): the --minbot event path (no card given)
