@@ -56,6 +56,7 @@ class World:
         self.docs, self.started = docs or {}, []  # {workflow: parsed YAML}; the workflow starts
         self.repo, self.runs, self.fail = repo, runs if runs is not None else GREEN, fail
         self.calls, self.reads, self.ex = [], [], Ex(cols or {})
+        self.relays, self.started_workers = [], []  # tangentswarm #586: the conflict relay and the worker start
 
     def gql(self, q, **v):
         n = int(q.split('pullRequest(number:')[1].split(')')[0])
@@ -75,6 +76,8 @@ class World:
         return ''
 
     def m(self, n, **kw):
+        kw.setdefault('relay', lambda repo, n, branch, text: self.relays.append((repo, n, branch, text)) or (True, 'sent'))
+        kw.setdefault('start', lambda repo, n, branch, head, text, why: self.started_workers.append((repo, n, branch, head)))
         m = R.ReadyMerge(self.repo, n, gql=self.gql, sh=self.sh, ex=self.ex, sleep=lambda s: None, plain=True,
                          runs=lambda h, repo, wfs: self.runs, p6cleanup=lambda *a, **k: {'notes': ['p6 cleanup']},
                          doc=lambda repo, w, head: self.docs.get(w),
@@ -126,7 +129,8 @@ def test_every_rule_passes_merges_with_a_merge_commit_at_the_head(repo):
     # tangentswarm #467: no closing link is a send-back now, not a stay (test_closing_link_matrix)
     (dict(threads=('T1',)), '1 unresolved review thread', False),
     (dict(labels=('blocked',)), 'blocked', True),
-    (dict(mergeable='CONFLICTING'), 'conflicts with main', False),
+    # tangentswarm #586: a conflict with main on a board without staging is a send-back now, not a
+    # stay (test_ready_conflict_matrix); the platform row is the test below
     (dict(mergeable='UNKNOWN'), 'mergeable UNKNOWN', True),
     (dict(reviewThreads={'pageInfo': {'hasPreviousPage': True}, 'nodes': []}), 'the review threads cannot all be read', False),
 ])
@@ -137,6 +141,16 @@ def test_a_failed_rule_keeps_it_in_ready(repo, kw, why, wait):
     res = m.run()
     assert res['state'] == 'refused' and why in res['why'] and 'stays in Ready' in res['why']
     assert w.merges() == [] and w.ex.moves == [] and m.wait is wait
+
+
+def test_project_4_a_conflict_with_main_keeps_it_in_ready():
+    """The platform board: the merge-to-main pass (promoted.main_pass) sends it back, not this tool."""
+    R.note_staged(PTW, 7, S, board.READY)
+    w = World([pr(mergeable='CONFLICTING')])
+    m = w.m(7)
+    res = m.run()
+    assert res['state'] == 'refused' and 'conflicts with main' in res['why'] and 'stays in Ready' in res['why']
+    assert w.merges() == [] and w.ex.moves == [] and w.relays == [] and m.wait is False
 
 
 @pytest.mark.parametrize('runs, why, wait, state', [
@@ -328,9 +342,11 @@ def test_several_ready_prs_merge_one_at_a_time_and_the_rest_are_rechecked_on_the
     # 8 conflicts with main once 7 is in; 9 still merges
     w = World([pr(7, repo=repo), pr(8, repo=repo, after_merge='CONFLICTING'), pr(9, repo=repo)], repo=repo)
     res, told = sweep(w)
-    assert [r['state'] for r in res] == ['merged', 'refused', 'merged']
+    # tangentswarm #586: on a board without staging the conflicting PR goes back to its worker
+    assert [r['state'] for r in res] == ['merged', 'refused' if repo == PTW else 'sent-back', 'merged']
     assert w.merges() == [merge_argv(7, repo), merge_argv(9, repo)]
     assert 'conflicts with main' in res[1]['why']
+    assert w.ex.moves == ([] if repo == PTW else [(8, 'I8', board.IN_PROGRESS)])
     assert w.reads.count(8) >= 1 and w.reads.index(8) > w.reads.index(7)  # 8 is read after 7 merged
 
 
@@ -372,10 +388,10 @@ def test_a_judgment_no_owner_bot_took_goes_to_swarmbot_once(answer):
 
 def test_a_judgment_the_owner_bot_took_wakes_no_swarmbot():
     R.note_staged(TS, 7, S, board.READY)
-    w = World([pr(repo=TS, mergeable='CONFLICTING')], repo=TS)
+    w = World([pr(repo=TS, threads=('T1',))], repo=TS)
     woke = []
-    sweep(w, woke=woke)
-    assert woke == []
+    res, told = sweep(w, woke=woke)
+    assert woke == [] and len(told) == 1 and res[0]['state'] == 'refused'
 
 
 def test_a_failed_swarmbot_wake_is_not_marked_and_the_next_sweep_sends_it():
@@ -452,7 +468,7 @@ def test_the_same_pr_number_in_two_repos_does_not_collide():
     """Class 4: the notes' once-keys and the sweep's tried set are keyed by repo."""
     R.note_staged(TS, 7, S, board.READY)
     R.note_staged(METH, 7, S, board.READY)
-    a, b = World([pr(repo=TS, mergeable='CONFLICTING')], repo=TS), World([pr(repo=METH, mergeable='CONFLICTING')], repo=METH)
+    a, b = World([pr(repo=TS, threads=('T1',))], repo=TS), World([pr(repo=METH, threads=('T1',))], repo=METH)
     sweep(a)
     sweep(b)
     assert len(a.notes()) == 1 and len(b.notes()) == 1

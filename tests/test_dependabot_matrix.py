@@ -284,8 +284,6 @@ READY = [
      [ready_pr(7, closes=False, **BOT)], {7: 'unapproved'}, [], []),
     ('p4 a person at the head, Dependabot behind, no link on either: back, then the bump merges', PTW,
      [ready_pr(7, closes=False, author=PERSON), ready_pr(8, closes=False, **BOT)], {7: RD, 8: RD}, [8], [7]),
-    ('p6 a Dependabot PR with a conflict: stays in ready, the normal flow', TS,
-     [ready_pr(7, repo=TS, closes=False, mergeable='CONFLICTING', **BOT)], {7: RD}, [], []),
     ('p6 a Dependabot PR with an open review thread: not merged', TS,
      [ready_pr(7, repo=TS, closes=False, threads=['T1'], **BOT)], {7: RD}, [], []),
 ]
@@ -302,6 +300,16 @@ def test_ready_sweep_matrix(cell, repo, prs, routes, merged, back):
     assert [int(c[3]) for c in w.merges()] == merged
     assert sent_back(w) == [(n, IP) for n in back]
     assert [int(c[3]) for c in comments(w)] == back
+
+
+def test_p6_a_dependabot_pr_with_a_conflict_in_ready_takes_the_normal_flow():
+    """tangentswarm #586: the normal flow of a conflict in Ready on a board without staging: the
+    relay to its worker and the card to In Progress, with no comment. No closing link is asked."""
+    R.note_staged(TS, 7, SN, RD)
+    w = ReadyWorld([ready_pr(7, repo=TS, closes=False, mergeable='CONFLICTING', **BOT)], repo=TS)
+    ready_sweep(w)
+    assert w.merges() == [] and sent_back(w) == [(7, IP)] and comments(w) == []
+    assert [r[:2] for r in w.relays] == [(TS, 7)] and 'closing' not in w.relays[0][3]
 
 
 # -- the readers of the closing issues: nothing to block, nothing to unblock ---------------------

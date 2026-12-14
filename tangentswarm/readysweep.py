@@ -45,6 +45,12 @@ tangentswarm #531: a PR whose test run on the head failed (a failed Linux workfl
 Project 4, a failed required check on Project 6) goes back to In Progress the same way, with
 the end of the failing log in the comment. Red CI at the merge is rework: no bot is asked.
 
+tangentswarm #586 (tangentstorm/b4 #80 sat in Ready all night with a conflict): on a board
+without staging, a PR whose head conflicts with main goes back to In Progress too. Its worker
+gets the relay (rebase on main and push), or a worker is started; no PR comment is needed. So
+the sweep does not refuse the same conflicting head again. On the platform board the
+merge-to-main pass (promoted.main_pass) sends such a PR back.
+
 tangentswarm #504 (platform #458 held the place 10 hours over one outdated thread): a PR that
 the sweep refuses does not hold the Staging place. Each sweep writes the refusal of each Ready
 PR to the refusal store (note_refused: repo, PR, head, reason, wait or judgment, first and last

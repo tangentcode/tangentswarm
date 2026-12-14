@@ -252,8 +252,10 @@ READY = [
      [ready_pr(7, closes=False)], {7: 'unapproved'}, [], []),
     ('p6 no state-matrix test: sent back', TS,
      [ready_pr(7, repo=TS, files={'nodes': [{'path': 'tangentswarm/fill.py'}], 'totalCount': 1})], {7: RD}, [], [7]),
-    ('p6 a judgment reason (a conflict): stays in ready, not sent back', TS,
-     [ready_pr(7, repo=TS, mergeable='CONFLICTING')], {7: RD}, [], []),
+    # tangentswarm #586: a conflict on Project 6 is a send-back with a relay and no comment now
+    # (test_ready_conflict_matrix), so the judgment cell is an open review thread
+    ('p6 a judgment reason (an open review thread): stays in ready, not sent back', TS,
+     [ready_pr(7, repo=TS, threads=['T1'])], {7: RD}, [], []),
     ('p4 ready empty: nothing', PTW, [], {}, [], []),
 ]
 
