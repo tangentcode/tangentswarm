@@ -10,7 +10,7 @@ import path from 'node:path'
 import {fileURLToPath} from 'node:url'
 import type {AddressInfo} from 'node:net'
 import {
-  COOKIE, GATE_PATH, LOGIN_PATH, LOGOUT_PATH, cookieValues, createSiteAuth, hashPin, loadSecret,
+  COOKIE, GATE_PATH, LOGIN_PATH, LOGOUT_PATH, REFERRER_POLICY, cookieValues, createSiteAuth, hashPin, loadSecret,
   loginPage, makeToken, readToken, safeGoal, verifyPin,
 } from './site-auth.mts'
 import type {SiteAuthOptions} from './site-auth.mts'
@@ -23,6 +23,18 @@ const MAX_FAILS = 3
 const WINDOW = 60
 // Cheap scrypt costs keep the tests fast. The server reads the costs from the PIN line.
 const pinLine = (pin: string) => hashPin(pin, undefined, 16, 1, 1)
+
+const HOST = 'swarm.example'
+const ORIGIN = `https://${HOST}`
+
+// The headers that Chrome and Firefox send with a form POST to the same site, from a page that
+// was served with this Referrer-Policy (the Fetch spec, "serializing a request origin"). With
+// "no-referrer" the Origin is "null" (#596). No header means the default policy.
+function browserPost(policy: string | undefined, page: string): Record<string, string> {
+  const p = (policy || 'strict-origin-when-cross-origin').split(',').map((x) => x.trim()).pop()
+  if (p === 'no-referrer') return {Host: HOST, Origin: 'null'}
+  return {Host: HOST, Origin: ORIGIN, Referer: `${ORIGIN}${page}`}
+}
 
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const c of cleanups.splice(0)) c() })
@@ -341,6 +353,36 @@ describe('the login', () => {
     expect(good.status).toBe(303)
   })
 
+  it('the login page makes a browser send the real Origin with its POST (#596)', async () => {
+    const s = await site()
+    const pageUrl = `${LOGIN_PATH}?goal=%2Fx`
+    const got = await s.req('GET', pageUrl, {headers: {Host: HOST}})
+    expect(got.status).toBe(200)
+    expect(got.headers['referrer-policy']).toBe(REFERRER_POLICY)
+    const headers = browserPost(got.headers['referrer-policy'] as string, pageUrl)
+    expect(headers.Origin).toBe(ORIGIN)
+    const r = await s.login(PIN, {goal: '/x', headers})
+    expect(r.status).toBe(303)
+    expect(r.headers.location).toBe('/x')
+    expect(r.setCookie).toContain(`${COOKIE}=`)
+  })
+
+  it('each login page (wrong PIN, lockout, not set up) keeps the policy', async () => {
+    const s = await site()
+    for (const r of [await s.login('0000'), await s.req('HEAD', LOGIN_PATH), await s.req('GET', GATE_PATH)]) {
+      expect(r.headers['referrer-policy']).toBe(REFERRER_POLICY)
+    }
+    const off = await site({}, {pin: null})
+    expect((await off.req('GET', LOGIN_PATH)).headers['referrer-policy']).toBe(REFERRER_POLICY)
+  })
+
+  it('still refuses "Origin: null", which a no-referrer page would send', async () => {
+    const s = await site()
+    const r = await s.login(PIN, {headers: browserPost('no-referrer', LOGIN_PATH)})
+    expect(r.status).toBe(403)
+    expect(r.setCookie).toBe('')
+  })
+
   it('refuses a body that is too large', async () => {
     const s = await site()
     const r = await s.req('POST', LOGIN_PATH, {body: `pin=${'1'.repeat(5000)}`})
@@ -401,5 +443,16 @@ describe('the logout', () => {
     const r = await s.req('POST', LOGOUT_PATH, {body: '', headers: {Origin: 'https://evil.example', Host: 'swarm.example'}})
     expect(r.status).toBe(403)
     expect(r.setCookie).toBe('')
+  })
+
+  // The status page sends no Referrer-Policy, so the browser uses its default (#596).
+  it('takes the POST that a browser sends from the status page, and refuses "Origin: null"', async () => {
+    const s = await site()
+    const ok = await s.req('POST', LOGOUT_PATH, {body: '', headers: browserPost(undefined, '/')})
+    expect(ok.status).toBe(303)
+    expect(ok.setCookie).toContain('Max-Age=0')
+    const bad = await s.req('POST', LOGOUT_PATH, {body: '', headers: browserPost('no-referrer', '/')})
+    expect(bad.status).toBe(403)
+    expect(bad.setCookie).toBe('')
   })
 })

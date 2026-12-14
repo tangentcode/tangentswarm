@@ -33,6 +33,11 @@ export const LOGIN_PATH = '/site-login';
 export const LOGOUT_PATH = '/site-logout';
 export const PATHS = new Set([GATE_PATH, LOGIN_PATH, LOGOUT_PATH]);
 
+// With "no-referrer" Chrome and Firefox send "Origin: null" on the form POST, and sameOrigin()
+// refuses that (#596). "same-origin" sends the real origin to this site and no referrer to
+// any other site.
+export const REFERRER_POLICY = 'same-origin';
+
 export const DEFAULT_SESSION_DAYS = 30;
 const DAY = 86400;
 const MAX_BODY = 2048;
@@ -203,6 +208,8 @@ function readBody(req: IncomingMessage): Promise<string | null> {
 }
 
 // A form POST from a page of another site is refused. A browser sends Origin with a POST.
+// "Origin: null" is refused too: the login pages send "Referrer-Policy: same-origin" (see
+// REFERRER_POLICY), so a browser sends the real origin with a POST from them (#596).
 function sameOrigin(req: IncomingMessage): boolean {
   const origin = req.headers.origin;
   if (!origin) return true;
@@ -291,7 +298,7 @@ export function createSiteAuth(opts: SiteAuthOptions) {
     res.writeHead(status, {
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
+      'Referrer-Policy': REFERRER_POLICY,
       ...headers,
     });
     res.end(head ? undefined : body);
