@@ -277,6 +277,7 @@ class Launcher:
         """tangentswarm #299: a rate-limited move is tried again (cardmove.retry), like every
         board.move_card, and the card's column is read again before the retry."""
         from . import cardmove
+        board.need_item(item, col, repo=REPO)  # tangentswarm #573: never item-edit with no item id
         cardmove.retry(lambda: self.sh('gh', 'project', 'item-edit', '--id', item, '--project-id', self.g['project_id'](),
                                        '--field-id', self.g['STATUS_FIELD'], '--single-select-option-id',
                                        board.OPTION[col]),
