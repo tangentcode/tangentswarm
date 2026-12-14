@@ -243,26 +243,80 @@ def has_submodules(path):
     return any(x.startswith('160000 ') for x in staged)
 
 
+def _retained_git_dirs(modules):
+    """Every git dir under a `modules` directory, nested ones too. A submodule's repository
+    stays there when its checkout is gone (`git submodule deinit`)."""
+    found = []
+    for root, dirs, files in os.walk(modules):
+        if 'HEAD' in files and 'objects' in dirs:
+            found.append(root)
+            dirs[:] = [d for d in dirs if d == 'modules']  # only its own submodules are below
+    return found
+
+
+def _bare(git_dir):
+    """The git options that read the repository git_dir with no checkout. --work-tree: the
+    core.worktree of a retained submodule repository can name a checkout that is gone, and
+    git then fails before it reads anything."""
+    return ['--git-dir', git_dir, '--work-tree', git_dir]
+
+
+def _remote_has(git_dir):
+    """The object names of the local tags of git_dir that a remote of it has too, at the same
+    object. Asked from the remotes (git ls-remote): a local tag alone proves nothing, a person
+    can make one on a commit that was never pushed. A remote that does not answer adds none."""
+    local = {}
+    for line in git([*_bare(git_dir), 'for-each-ref', '--format=%(refname) %(objectname) %(*objectname)',
+                     'refs/tags'], git_dir).stdout.splitlines():
+        ref, *names = line.split()
+        local[ref] = names
+    if not local:
+        return []
+    there = set()
+    for remote in git([*_bare(git_dir), 'remote'], git_dir).stdout.split():
+        r = git([*_bare(git_dir), 'ls-remote', '--tags', remote], git_dir, check=False)
+        if r.returncode == 0:
+            there |= {tuple(x.split('\t', 1)) for x in r.stdout.splitlines() if '\t' in x}
+    return sorted({n for ref, names in local.items() if (names[0], ref) in there for n in names})
+
+
+def _unpushed(git_dir):
+    """Up to 5 commits of the repository git_dir that no remote has: reachable from HEAD or any
+    local ref (a branch, a tag, the stash) and from no remote-tracking ref. --glob=refs/stash
+    would read refs/stash/*, so --all it is. Codex on PR #582: a local tag is not proof of a
+    push, so a commit that only tags hold counts until a remote shows the same tag."""
+    def ahead(known=()):
+        return git([*_bare(git_dir), 'rev-list', '--max-count=5', '--abbrev-commit', 'HEAD', '--all',
+                    '--not', '--remotes', *known], git_dir).stdout.split()
+    found = ahead()
+    return ahead(_remote_has(git_dir)) if found else []
+
+
 def submodule_work(path):
-    """tangentswarm #581: the work that only the checked-out submodules of the tree at path
-    hold, as lines for a person; [] when there is none. A forced `git worktree remove`
-    deletes each submodule with its own repository, so both kinds count:
-      - uncommitted or untracked changes in a submodule (the tree's own status can hide
-        them: `submodule.<name>.ignore`);
-      - a commit that no remote ref of the submodule has: on a local branch, at a detached
-        HEAD or in a stash.
+    """tangentswarm #581: the work that only the submodules of the tree at path hold, as lines
+    for a person; [] when there is none. A forced `git worktree remove` deletes each submodule
+    with its own repository, so both kinds count:
+      - uncommitted or untracked changes in a checked-out submodule (the tree's own status
+        can hide them: `submodule.<name>.ignore`);
+      - a commit that no remote of the submodule has: on a local branch or tag, at a detached
+        HEAD or in a stash. Read in every submodule repository of the tree, also one whose
+        checkout is gone (Codex on PR #582: `git submodule deinit` keeps the repository, and
+        `submodule foreach` skips it).
     Nested submodules are read too. A read that fails raises: the caller keeps the tree."""
     subs = git(['--no-optional-locks', 'submodule', '--quiet', 'foreach', '--recursive', 'pwd'],
                path).stdout.splitlines()
-    lines = []
+    lines, seen = [], set()
     for sub in subs:
         rel = os.path.relpath(sub, path)
         lines += [f"{rel}: {x}" for x in _dirty_lines(sub)]
-        # every ref but the tags (--glob=refs/stash would read refs/stash/*, not the stash);
-        # a commit that a fetched tag has is on the remote
-        ahead = git(['rev-list', '--max-count=5', '--abbrev-commit', 'HEAD', '--exclude=refs/tags/*',
-                     '--all', '--not', '--remotes', '--tags'], sub).stdout.split()
-        lines += [f"{rel}: commit {x} is on no remote" for x in ahead]
+        git_dir = _out(['rev-parse', '--absolute-git-dir'], sub)
+        seen.add(os.path.realpath(git_dir))
+        lines += [f"{rel}: commit {x} is on no remote" for x in _unpushed(git_dir)]
+    modules = os.path.join(_out(['rev-parse', '--absolute-git-dir'], path), 'modules')
+    for git_dir in _retained_git_dirs(modules):
+        if os.path.realpath(git_dir) not in seen:
+            rel = os.path.relpath(git_dir, modules)
+            lines += [f"{rel} (not checked out): commit {x} is on no remote" for x in _unpushed(git_dir)]
     return lines
 
 

@@ -401,7 +401,9 @@ through `tangentswarm/worktrees.py`, so they behave the same.
 - **Removal.** `remove_worktree` refuses if a tmux pane or any process has its cwd in the
   worktree, or if the worktree has uncommitted or untracked changes. There is no force
   option. A worktree with submodules is removed too (git needs `--force` for it), but only
-  when no submodule has uncommitted changes or a commit that is on no remote. `delete_branch` deletes the branch only if it is merged into `origin/<default>`.
+  when no submodule has uncommitted changes or a commit that is on no remote. That is read
+  in every submodule repository of the worktree, also one whose checkout is gone
+  (`git submodule deinit`). A local tag counts as pushed only when a remote has the same tag. `delete_branch` deletes the branch only if it is merged into `origin/<default>`.
   The plain checkout is never removed.
 
 - **Pre-trusted, then watched.** Before the agent starts, its worktree is marked trusted

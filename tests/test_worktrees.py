@@ -421,6 +421,114 @@ def test_remove_refuses_a_submodule_stash_and_a_local_branch_commit(w):
     assert os.path.isdir(tree)
 
 
+def test_remove_refuses_a_submodule_commit_that_only_a_local_tag_has(w):
+    """Codex on PR #582: a local tag is not proof of a push."""
+    tree, lib = tree_with_submodule(w)
+    start = head(lib)
+    sha = commit(lib, 'tagged.txt')
+    sh('git', 'tag', 'mine', cwd=lib)
+    sh('git', 'tag', '-a', '-m', 'x', 'mine-annotated', cwd=lib)
+    sh('git', 'checkout', '-q', '--detach', start, cwd=lib)  # HEAD is back at the recorded commit
+    assert worktrees._dirty_lines(tree) == [] and worktrees._dirty_lines(lib) == []
+    with pytest.raises(WorktreeError, match=f'lib: commit {sha[:7]} is on no remote'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isdir(lib)
+    # the same tags on the remote: the commit is there, though no remote branch has it
+    sh('git', 'push', '-q', 'origin', 'mine', 'mine-annotated', cwd=lib)
+    assert worktrees.submodule_work(tree) == []
+    sh('git', 'tag', '-f', 'mine', commit(lib, 'later.txt'), cwd=lib)  # moved here, not there
+    sh('git', 'checkout', '-q', '--detach', start, cwd=lib)
+    with pytest.raises(WorktreeError, match='is on no remote'):
+        worktrees.remove_worktree('proj', 'feat')
+    sh('git', 'push', '-q', '-f', 'origin', 'mine', cwd=lib)
+    assert worktrees.remove_worktree('proj', 'feat')['removed'] and not os.path.exists(tree)
+
+
+def test_a_tag_counts_as_pushed_only_while_the_remote_answers(w):
+    tree, lib = tree_with_submodule(w)
+    start = head(lib)
+    commit(lib, 'tagged.txt')
+    sh('git', 'tag', 'mine', cwd=lib)
+    sh('git', 'push', '-q', 'origin', 'mine', cwd=lib)
+    sh('git', 'checkout', '-q', '--detach', start, cwd=lib)
+    assert worktrees.submodule_work(tree) == []
+    os.rename(lib_origin(w), lib_origin(w) + '.gone')  # the remote cannot be asked
+    with pytest.raises(WorktreeError, match='is on no remote'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isdir(lib)
+
+
+@pytest.mark.parametrize('kind', ['branch', 'tag', 'stash'])
+def test_remove_refuses_unpushed_work_in_a_deinitialized_submodule(w, kind):
+    """Codex on PR #582: `git submodule deinit` drops the checkout and keeps the repository,
+    and `git submodule foreach` skips it."""
+    tree, lib = tree_with_submodule(w)
+    start = head(lib)
+    if kind == 'stash':
+        with open(os.path.join(lib, 'lib.txt'), 'a') as f:
+            f.write('more')
+        sh('git', 'stash', '-q', cwd=lib)
+    else:
+        sh('git', 'checkout', '-q', '-b', 'side', cwd=lib)
+        commit(lib, 'side.txt')
+        if kind == 'tag':
+            sh('git', 'tag', 'mine', cwd=lib)
+            sh('git', 'checkout', '-q', '--detach', start, cwd=lib)
+            sh('git', 'branch', '-q', '-D', 'side', cwd=lib)
+        else:
+            sh('git', 'checkout', '-q', '--detach', start, cwd=lib)
+    sh('git', 'submodule', '--quiet', 'deinit', 'lib', cwd=tree)
+    assert os.listdir(lib) == [] and worktrees._dirty_lines(tree) == []
+    assert sh('git', 'submodule', '--quiet', 'foreach', 'pwd', cwd=tree) == ''
+    with pytest.raises(WorktreeError, match=r'(?s)REFUSING.*lib \(not checked out\): commit \w+ is on no remote'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isdir(tree)
+
+
+def test_remove_takes_a_tree_with_a_clean_deinitialized_submodule(w):
+    tree, lib = tree_with_submodule(w)
+    sh('git', 'submodule', '--quiet', 'deinit', 'lib', cwd=tree)
+    assert worktrees.submodule_work(tree) == []
+    assert worktrees.remove_worktree('proj', 'feat')['removed'] and not os.path.exists(tree)
+
+
+def test_remove_refuses_a_retained_submodule_repository_that_cannot_be_read(w):
+    tree, lib = tree_with_submodule(w)
+    sh('git', 'submodule', '--quiet', 'deinit', 'lib', cwd=tree)
+    git_dir = os.path.join(sh('git', 'rev-parse', '--absolute-git-dir', cwd=tree), 'modules', 'lib')
+    with open(os.path.join(git_dir, 'HEAD'), 'w') as f:
+        f.write('not a ref\n')
+    with pytest.raises(WorktreeError):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isdir(tree) and os.path.isdir(git_dir)
+
+
+def test_remove_reads_nested_submodules_checked_out_and_retained(w):
+    inner = w.tmp / 'inner.git'
+    seed = w.tmp / 'innerseed'
+    seed.mkdir()
+    sh('git', 'init', '-q', '-b', 'main', cwd=seed)
+    commit(str(seed), 'inner.txt')
+    sh('git', 'clone', '-q', '--bare', str(seed), str(inner), cwd=w.tmp)
+    tree, lib = tree_with_submodule(w)
+    sh('git', *FILE_OK, 'submodule', '--quiet', 'add', str(inner), 'inner', cwd=lib)
+    sh('git', 'commit', '-q', '-m', 'add inner', cwd=lib)
+    sh('git', 'push', '-q', 'origin', 'HEAD:main', cwd=lib)
+    sh('git', 'commit', '-q', '-am', 'lib moves', cwd=tree)
+    assert worktrees.submodule_work(tree) == []
+    sha = commit(os.path.join(lib, 'inner'), 'deep.txt')
+    sh('git', 'commit', '-q', '-am', 'inner moves', cwd=lib)
+    sh('git', 'push', '-q', 'origin', 'HEAD:main', cwd=lib)
+    sh('git', 'commit', '-q', '-am', 'lib moves again', cwd=tree)
+    assert worktrees._dirty_lines(tree) == []
+    assert worktrees.submodule_work(tree) == [f'lib/inner: commit {sha[:7]} is on no remote']
+    sh('git', 'submodule', '--quiet', 'deinit', '-f', 'lib', cwd=tree)  # both checkouts are gone
+    assert worktrees.submodule_work(tree) == [f'lib/modules/inner (not checked out): commit {sha[:7]} is on no remote']
+    with pytest.raises(WorktreeError, match='is on no remote'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isdir(tree)
+
+
 def test_remove_checks_again_right_before_the_forced_remove(w, monkeypatch):
     """Class 1: a file that shows up after the first check, while git refuses the plain remove,
     is seen by the check before --force."""
