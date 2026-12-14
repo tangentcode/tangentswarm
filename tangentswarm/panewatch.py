@@ -8,8 +8,9 @@ capture of every pane is kept (REPORT) so it can be read at any moment (`swarm-w
 
 Classes: shell (no Claude), new (first capture), working (changed since the last
 capture), frozen (the busy line is on screen but nothing moved for FROZEN_S), dialog (the
-trust-folder dialog), resume (Claude's resume dialog, tangentswarm #476), menu (a choice or permission menu), asking (the last message asks
-Michal something), input (unsent text in the prompt), idle (an empty prompt).
+trust-folder dialog), resume (Claude's resume dialog, tangentswarm #476), limit (Claude's
+usage-limit screen, tangentswarm #611), menu (a choice or permission menu), asking (the last
+message asks Michal something), input (unsent text in the prompt), idle (an empty prompt).
 
 Agents report their own state (report_status, tangentswarm #53), so the pane capture is
 the fallback: a PR whose agent reported in the last REPORT_QUIET s is left to that report.
@@ -40,6 +41,11 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             starts on 'No, exit', so never a bare Enter); a prompt that stays goes to swarmbot
   resume    answer Claude's resume dialog (resumedialog: the full session, or the summary when
             the session is large); a dialog that stays goes to swarmbot like a menu
+  limit     nothing, until the reset time on the screen plus LIMIT_GRACE (or LIMIT_WAIT after
+            the screen came, when it names no time): Claude continues by itself at the reset.
+            No keys are sent and no incident is filed (tangentswarm #611: its "esc to cancel"
+            footer filed seven "menu" incidents, methodology #387 to #393). The report notes
+            the reset time. A screen still there after that is a stall: like a menu, once
   menu, frozen   swarmbot diagnoses (a wake with the capture), and an incident ticket
 
 Incident tickets (tangentswarm #180): the findings of one pass go into ONE combined incident
@@ -56,7 +62,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import board, resumedialog, trustprompt
+from . import board, resumedialog, trustprompt, usagelimit
 
 HOME = Path.home()
 SESSION = os.environ.get('SWARM_TICK_SESSION', 'agents')
@@ -72,6 +78,8 @@ HANDOFF_WAIT = int(os.environ.get('SWARM_HANDOFF_WAIT', '900'))  # s a missed ha
 NUDGE_WAIT = int(os.environ.get('SWARM_NUDGE_WAIT', '600'))  # s after a nudge before an idle dirty worker goes to swarmbot
 BUSY_WAIT = int(os.environ.get('SWARM_BUSY_WAIT', '1800'))  # s an idle dirty worker with its own processes running is left alone
 REPORT_QUIET = int(os.environ.get('SWARM_REPORT_QUIET', '600'))  # s an agent's own report holds the watcher off
+LIMIT_GRACE = int(os.environ.get('SWARM_LIMIT_GRACE', '900'))  # s past the reset before a usage-limit screen is a stall
+LIMIT_WAIT = int(os.environ.get('SWARM_LIMIT_WAIT', '18000'))  # s a usage-limit screen that names no reset time waits
 INCIDENT_RETRY = int(os.environ.get('SWARM_PANE_INCIDENT_RETRY', '300'))  # s before a failed combined incident is tried again
 INCIDENT_BODY_MAX = 60000  # GitHub takes at most 65536 characters in an issue body
 INCIDENT_MAX_FINDINGS = 20  # findings in one incident; the rest wait in the queue for the next one
@@ -124,6 +132,8 @@ def classify(screen, blank, claude, unchanged_s, frozen_s=FROZEN_S):
         return 'working'
     if tick.BUSY_RE.search(tail):
         return 'frozen' if unchanged_s >= frozen_s else 'working'
+    if usagelimit.on_screen(tail):  # tangentswarm #611: before 'menu': its "esc to cancel" matches MENU_RE
+        return 'limit'
     if resumedialog.on_dialog(tail):  # tangentswarm #476: before 'menu', which it also looks like
         return 'resume'
     if TRUST_RE.search(tail):
@@ -155,6 +165,8 @@ def decide(p, pr):
     cls, wt = p.get('cls'), p.get('wt') or {}
     if not is_worker(p) or cls in ('shell', 'new', 'working'):
         return []
+    if cls == 'limit':  # tangentswarm #611: never keys; act waits for the reset on the screen
+        return [('limit', '')]
     if cls == 'input':
         return [('submit', '')]
     if cls == 'dialog':
@@ -460,6 +472,8 @@ class PaneWatch:
         n = pr['number'] if pr else None
         where = f"{p['id']} {p['window']}"
         tag = f"#{n} " if n else ''
+        if action == 'limit':
+            return self.limit(p, n, tag, where, now)
         if self.dry:
             return f"would {action} {tag}{where}: {detail}".rstrip(': ')
         if action == 'submit':
@@ -517,6 +531,31 @@ class PaneWatch:
         if action == 'nudge':
             return self.nudge(p, n, tag, where, detail, now)
         return None
+
+    def limit(self, p, n, tag, where, now):
+        """Claude's usage-limit screen (tangentswarm #611). It is a wait, not a menu: Claude
+        continues by itself at the reset time on the screen. Before that time plus LIMIT_GRACE
+        (LIMIT_WAIT after the screen came, when it names no time) nothing is done: no keys and
+        no incident; the report notes the reset. After it, the screen is a stall: swarmbot and
+        one incident (diagnose: once per screen), only when a new capture still shows the same
+        screen (the worker may have gone on since the capture)."""
+        info = usagelimit.on_screen('\n'.join((p.get('screen') or '').rstrip('\n').split('\n')[-40:])) or {}
+        anchor = p.get('changed_at') or now
+        at = usagelimit.reset_at(info, anchor)
+        reset = info.get('reset') or 'no reset time on the screen'
+        due = (at if at is not None else anchor + LIMIT_WAIT) + LIMIT_GRACE
+        p.update(limit_reset=reset, limit_reset_at=at, limit_due_at=due)
+        if now < due:
+            p['note'] = f"waits for its usage limit to reset ({reset})"
+            return None
+        what = (f"the usage-limit screen is still there {int((now - (at if at is not None else anchor)) // 60)} min "
+                f"after its reset ({reset}): Claude did not continue")
+        if self.dry:
+            return f"would diagnose {tag}{where}: {what}"
+        screen2, _ = self.cap(p['id'])  # the worker may have gone on since the capture
+        if screen_hash(screen2) != p['hash']:
+            return None
+        return self.diagnose('limit', p, n, what)
 
     def nudge(self, p, n, tag, where, detail, now):
         """A worker idle with uncommitted or unpushed work (tangentswarm #479). In methodology

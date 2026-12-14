@@ -6,6 +6,8 @@ Each window in the swarm session (default `agents`) gets one class, from tmux st
   blocked   Claude runs but sits on a screen that needs attention: its /exit menu
             ('Background work is running', tangentswarm #366), a login, trust or update
             screen (agents.blocking_screen). It is not idle: nothing reaches it.
+  limit     Claude runs and waits for its usage limit to reset: it continues by itself at
+            the time on its screen (tangentswarm #611). The row shows that time.
   idle      Claude runs but does no work
   shell     no Claude, only a shell prompt
   program   no Claude, another program runs in the foreground (shown with its name)
@@ -28,7 +30,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 
-from . import boardcache, livestate, tmux
+from . import boardcache, livestate, tmux, usagelimit
 
 SESSION = os.environ.get('SWARM_TMUX_SESSION', 'agents')
 SHELLS = {'bash', 'sh', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh'}
@@ -37,7 +39,7 @@ BUSY_RE = re.compile(r'esc to interrupt|ctrl\+c to interrupt', re.I)
 SPINNER_RE = re.compile(r'^[^\w\s●⎿]\s+\S.*…')   # '✻ Thinking… (12s · esc to interrupt)'
 TICKET_RE = re.compile(r'^([A-Za-z]+)-(\d+)(?:-(.*))?$')
 ESC_RE = re.compile(r'\x1b(?:\[[0-9;:?]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|.)', re.S)
-CLASSES = ('working', 'blocked', 'idle', 'shell', 'program')
+CLASSES = ('working', 'blocked', 'limit', 'idle', 'shell', 'program')
 ZOOM_HISTORY = 200
 
 
@@ -88,6 +90,8 @@ def classify(command, screen):
     if is_claude(command, screen):
         if is_busy(screen):
             return 'working'
+        if usagelimit.on_screen(screen):  # tangentswarm #611
+            return 'limit'
         return 'blocked' if blocked(screen) else 'idle'
     if command in SHELLS:
         return 'shell'
@@ -104,6 +108,9 @@ def last_activity(screen, cls):
     if cls == 'blocked':
         b = blocked(screen)
         return f"{b['kind']}: {b['hint']}" if b else ''
+    if cls == 'limit':
+        u = usagelimit.on_screen(screen) or {}
+        return f"waits for its usage limit to reset ({u.get('reset') or 'no reset time on the screen'})"
     lines = [line.strip() for line in screen.rstrip('\n').split('\n')]
     if cls in ('working', 'idle'):
         box = claude_box(lines)
@@ -148,13 +155,14 @@ class Window:
         return ticket(self.name)
 
 
-RANK = {'working': 0, 'blocked': 1, 'idle': 2, 'program': 3, 'shell': 4}
+RANK = {'working': 0, 'blocked': 1, 'limit': 2, 'idle': 3, 'program': 4, 'shell': 5}
 
 
 def window_rows(panes, screens):
     """One Window per tmux window. `panes` are tmux.list_panes() dicts; `screens` maps a
     pane id to its plain screen text. A window with several panes reports its busiest
-    pane: working Claude, then blocked Claude, then idle Claude, then a program, then a shell;
+    pane: working Claude, then blocked Claude, then a Claude at its usage limit, then idle
+    Claude, then a program, then a shell;
     ties go to the active pane, then the lowest pane index."""
     by_window = {}
     for p in panes:
@@ -254,8 +262,8 @@ def read_zoom(pane, history=ZOOM_HISTORY):
 
 # -- view state (no curses) -------------------------------------------------------------------
 
-LABEL = {'working': 'WORKING', 'blocked': 'BLOCKED', 'idle': 'IDLE', 'shell': 'shell', 'program': 'program'}
-CLAUDE_CLASSES = ('working', 'blocked', 'idle')
+LABEL = {'working': 'WORKING', 'blocked': 'BLOCKED', 'limit': 'LIMIT', 'idle': 'IDLE', 'shell': 'shell', 'program': 'program'}
+CLAUDE_CLASSES = ('working', 'blocked', 'limit', 'idle')
 CARD_NAMES = {'Pending': 'Staging'}   # board.STAGING keeps the internal key "Pending"
 
 
@@ -381,6 +389,7 @@ class View:
         n = self.counts()
         mode = 'all windows' if self.show_all else 'Claude windows'
         stuck = f"{n['blocked']} BLOCKED, " if n['blocked'] else ''   # tangentswarm #366
+        stuck += f"{n['limit']} at their usage limit, " if n['limit'] else ''   # tangentswarm #611
         return (f"swarm tmux: {self.session} - {n['working']} working, {stuck}{n['idle']} idle, "
                 f"{n['shell']} shell, {n['program']} program - {mode}")
 

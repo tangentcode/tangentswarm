@@ -3,7 +3,7 @@
 // A tmux window is not a worker. Platform #735, #736, #782, #821 and #915 showed "live" on
 // the board for 5 days while their windows ran a plain bash: the index called every window
 // live. A worker is live only while Claude runs in its pane. The windows snapshot
-// (dump_status.py) gives the class of each window: working, blocked and idle are a Claude;
+// (dump_status.py) gives the class of each window: working, blocked, limit and idle are a Claude;
 // shell and program are not.
 //
 //   live    Claude runs in the window of the card
@@ -15,7 +15,7 @@
 //   dead    no Claude runs in the window, no parked session is recorded, and the worktree
 //           has no transcript: nothing can be resumed
 
-export const CLAUDE_STATES = ['working', 'blocked', 'idle'];
+export const CLAUDE_STATES = ['working', 'blocked', 'limit', 'idle'];  // limit: waits for its usage limit (#611)
 
 export type Worker =
   | { kind: 'live' | 'dead'; state: string; window: string; pane: string }

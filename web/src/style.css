@@ -39,6 +39,7 @@ h1 { font-size: 18px; margin: 0; }
 .dot.shell, .badge.shell { background: var(--shell); }
 .dot.program, .badge.program { background: var(--program); }
 .badge.blocked { background: var(--error); color: #fff; }   /* a window state: Claude waits for an answer */
+.badge.limit { background: var(--idle); outline: 1px dashed var(--muted); }   /* waits for its usage limit to reset (#611) */
 .toggle { color: var(--muted); user-select: none; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
