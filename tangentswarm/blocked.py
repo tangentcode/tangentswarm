@@ -14,6 +14,8 @@ as it does a parked PR.
 This module is plain code, no AI step:
 
     swarm-blocked hold OWNER/REPO N --by owner/repo#M [--by ...] --reason "WHY"
+                                              the issue gets the native link and the label first
+                                              (tangentswarm #590: never a comment-only hold)
     swarm-blocked check OWNER/REPO N          lift the hold of one item if its blockers closed
     swarm-blocked sweep [--blocker owner/repo#M]   the same for every open `blocked` item
     swarm-blocked recheck owner/repo#M        check only what owner/repo#M blocks (native)
@@ -35,7 +37,8 @@ removal the lift makes itself is recorded first (own_unlabel), so that event is 
 lift.
 swarm-webhook pokes swarm-promoted with each close or merge in a swarm repo; it reads at once
 what the closed item blocks (the reverse relationship, issues/N/dependencies/blocking, also
-for the issues a merged PR closes) and checks only those (recheck). The full sweep runs every
+for the issues a merged PR closes) and checks only those, and the open PRs that close them
+(recheck; tangentswarm #590: the PRs of an unblocked issue lose the label in the same pass). The full sweep runs every
 SWEEP_EVERY s as the backstop, so a missed event or a blocker in another repo is caught too.
 The pickers (blockers.py) skip an issue with an open native blocker, label or not.
 
@@ -67,9 +70,26 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
   ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
    closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner}}} %s}}}}""" % (_CARD, _CARD)
 
-SEARCH_Q = """query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{
+SEARCH_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
+ pageInfo{hasNextPage endCursor} nodes{
  ...on Issue{number repository{nameWithOwner} comments(last:100){nodes{body}}}
  ...on PullRequest{number repository{nameWithOwner} comments(last:100){nodes{body}}}}}}"""
+SEARCH_PAGES = 10  # GitHub search gives at most 1000 results: 10 pages of 100
+
+
+# tangentswarm #590: the open PRs that close an issue (recheck: its PRs lose the label with it)
+PRS_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){issue(number:$n){
+ closedByPullRequestsReferences(first:20){nodes{number state repository{nameWithOwner}}}}}}"""
+
+# tangentswarm #590: every open `blocked` item, with the labels of the issues a PR closes (the sanity rules)
+LABELED_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
+ pageInfo{hasNextPage endCursor} nodes{__typename
+ ...on Issue{number repository{nameWithOwner}}
+ ...on PullRequest{number repository{nameWithOwner}
+  closingIssuesReferences(first:20){nodes{number repository{nameWithOwner} labels(first:50){nodes{name}}}}}}}}"""
+
+RULE_PR = 'blocked-pr-issue'  # sanity rule ids (tangentswarm #590)
+RULE_ISSUE = 'blocked-no-link'
 
 
 class HoldError(ValueError):
@@ -179,6 +199,23 @@ def _sh(argv):
     return tick.sh(argv, check=True).stdout
 
 
+def search_all(gql, query, q, pages=None):
+    """Every node of a search (SEARCH_Q, LABELED_Q), all pages (Codex on PR #591: the first 100
+    are not all of them). More than `pages` pages raises: a short list must never read as the
+    whole list (the caller's read failed, it did not find nothing)."""
+    pages = SEARCH_PAGES if pages is None else pages
+    out, after = [], None
+    for _ in range(pages):
+        d = gql(query, q=q, **({'after': after} if after else {}))
+        s = (d or {}).get('search') or {}
+        out += [x for x in s.get('nodes') or [] if x]
+        info = s.get('pageInfo') or {}
+        after = info.get('endCursor') if info.get('hasNextPage') else None
+        if not after:
+            return out
+    raise RuntimeError(f"the search has more than {pages} pages ({len(out)} items read): not all items are read")
+
+
 def read_item(gql, repo, n):
     owner, name = repo.split('/')
     d = gql(ITEM_Q, owner=owner, name=name, n=int(n))
@@ -192,9 +229,15 @@ def ensure_label(repo, sh=None):
 
 
 def hold(repo, n, blockers, reason, gql=None, sh=None, dry=False):
-    """Put the hold on repo#n: the label exists, the comment with the blockers goes first (so
-    the label never stands without its reason), then the label. A fresh read confirms it.
-    Returns a note line; raises HoldError when the input is wrong or the label did not stick."""
+    """Put the hold on repo#n (tangentswarm #590: never a comment-only hold). The hold is on the
+    issue: repo#n itself, or each issue that the PR repo#n closes. In this order:
+      - each of those issues gets a native "Blocked by" link to each blocker (a blocker that is
+        a PR counts as the issues it closes: a link names an issue), read back to confirm;
+      - each of those issues gets the label;
+      - the comment with the blockers and the reason goes on repo#n, then its label.
+    A fresh read confirms the labels. A failed step raises, and the item's label is never on
+    without the link and the issue label. Returns a note line; raises HoldError when the input
+    is wrong, a PR closes no issue, or a link or label did not stick."""
     gql, sh = gql or _gql(), sh or _sh
     blockers = [parse_ref(b) if isinstance(b, str) else (b[0], int(b[1])) for b in blockers or ()]
     if not blockers:
@@ -203,27 +246,127 @@ def hold(repo, n, blockers, reason, gql=None, sh=None, dry=False):
         raise HoldError('give the reason in one or two sentences')
     if (repo, int(n)) in blockers:
         raise HoldError(f"{repo}#{n} cannot block itself")
+    body = hold_body(blockers, reason)
+    if dry:
+        issues, by = hold_plan(gql, repo, n, blockers)
+        return (f"would hold {repo}#{n}: blocked by {', '.join(ref(b) for b in blockers)} "
+                f"(label and links on {', '.join(ref(i) for i in issues)})")
+    from . import alerts
+    with alerts.once_lock(_lock_key(repo, n)):  # never between a check's reads and its lift (Codex on PR #302)
+        # Codex on PR #591: the issues come from a read under the lock, right before the links.
+        # A closing link that changed while the lock was awaited is read as it is now.
+        issues, by = hold_plan(gql, repo, n, blockers)
+        return _hold(repo, n, blockers, reason, body, gql, sh, issues, by)
+
+
+def hold_plan(gql, repo, n, blockers):
+    """(issues, by) of a hold of repo#n, read now: the issues that carry it (hold_issues) and the
+    issues that the links name (blocker_issues). The blockers are read first and the item last,
+    so the item's closing links are as fresh as they can be. Raises HoldError when the item is
+    not open or not readable, or when an issue would block itself."""
+    by = blocker_issues(gql, blockers)
     item = read_item(gql, repo, n)
     if not item:
         raise HoldError(f"{repo}#{n} could not be read")
     if item.get('state') != 'OPEN':
         raise HoldError(f"{repo}#{n} is {(item.get('state') or '?').lower()}: no hold")
-    body = hold_body(blockers, reason)
-    if dry:
-        return f"would hold {repo}#{n}: blocked by {', '.join(ref(b) for b in blockers)}"
-    from . import alerts
-    with alerts.once_lock(_lock_key(repo, n)):  # never between a check's reads and its lift (Codex on PR #302)
-        return _hold(repo, n, blockers, reason, body, gql, sh)
+    issues = hold_issues(item, repo, n)
+    both = [ref(i) for i in issues if i in by]
+    if both:
+        raise HoldError(f"{', '.join(both)} cannot block itself")
+    return issues, by
 
 
 def _lock_key(repo, n):
     return f"blocked-check:{repo}#{int(n)}"
 
 
-def _hold(repo, n, blockers, reason, body, gql, sh):
-    ensure_label(repo, sh)
-    sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/comments', '-f', f'body={body}'])
+def hold_issues(item, repo, n):
+    """tangentswarm #590, rule 1: [(repo, n)] of the issues that carry the hold of the item: the
+    issue itself, or the issues that the PR closes. A PR that closes no issue: HoldError."""
+    if (item or {}).get('__typename') != 'PullRequest':
+        return [(repo, int(n))]
+    got = _closes(item, repo)
+    if not got:
+        raise HoldError(f"{repo}#{n} is a PR that closes no issue: the hold goes on its issue "
+                        "(tangentswarm #590). Add a closing link first, or hold the issue")
+    return got
+
+
+def blocker_issues(gql, blockers):
+    """[(repo, n)] of the issues that the native links name: each blocker that is an issue, and
+    for a blocker that is a PR the issues it closes. A blocker that cannot be read, or a PR that
+    closes no issue, is a HoldError: nothing could clear that hold."""
+    out = []
+    for b in blockers:
+        it = read_item(gql, b[0], b[1])
+        if not it:
+            raise HoldError(f"the blocker {ref(b)} could not be read")
+        got = [b]
+        if it.get('__typename') == 'PullRequest':
+            got = _closes(it, b[0])
+            if not got:
+                raise HoldError(f"the blocker {ref(b)} is a PR that closes no issue: a \"Blocked by\" "
+                                "link names an issue. Name the issue instead")
+        out += [g for g in got if g not in out]
+    return out
+
+
+def issue_id(sh, r):
+    """The REST id of the issue r (the dependencies API takes it, not the number)."""
+    out = (sh(['gh', 'api', '-X', 'GET', f'repos/{r[0]}/issues/{int(r[1])}', '--jq', '.id']) or '').strip()
+    if not out.isdigit():
+        raise HoldError(f"the id of {ref(r)} could not be read")
+    return int(out)
+
+
+def link(sh, issue, by):
+    """Give the issue a native "Blocked by" link to each issue of by that it does not have, and
+    confirm on a fresh read. An existing link is not made twice. A missing link is a HoldError."""
+    from . import blockers as N
+    have = N.fetch_states(issue[0], issue[1], sh=sh)
+    made = [b for b in by if b not in have]
+    for b in made:
+        sh(['gh', 'api', '-X', 'POST', f'repos/{issue[0]}/issues/{int(issue[1])}/dependencies/blocked_by',
+            '-F', f'issue_id={issue_id(sh, b)}'])
+    if made:
+        have = N.fetch_states(issue[0], issue[1], sh=sh)
+        N.forget(issue[0], issue[1])  # the pickers read its blockers again
+    missing = [ref(b) for b in by if b not in have]
+    if missing:
+        raise HoldError(f"{ref(issue)}: the \"Blocked by\" link to {', '.join(missing)} is not on it")
+    return made
+
+
+def _label(sh, repo, n):
     sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/labels', '-f', f'labels[]={LABEL}'])
+
+
+def _hold(repo, n, blockers, reason, body, gql, sh, issues=None, by=()):
+    me = (repo, int(n))
+    issues = [me] if issues is None else issues
+    for r in sorted({i[0] for i in issues} | {repo}):
+        ensure_label(r, sh)
+    for i in issues:
+        link(sh, i, by)
+    for i in issues:
+        if i != me and not is_blocked(_names(read_item(gql, i[0], i[1]))):
+            _label(sh, i[0], i[1])
+            if not is_blocked(_names(read_item(gql, i[0], i[1]))):
+                raise HoldError(f"{ref(i)}: the {LABEL} label is not on it; {repo}#{n} is not held")
+    # Codex on PR #591: the closing links (or the blockers' own) may have changed while the links
+    # and labels were made. Read again right before the item's comment and label: when the plan
+    # is not the same, the item is not held and no success is said. Run the hold again.
+    try:
+        now = hold_plan(gql, repo, n, blockers)
+    except HoldError as e:
+        raise HoldError(f"{e}; {repo}#{n} is not held")
+    if (sorted(now[0]), sorted(now[1])) != (sorted(issues), sorted(by)):
+        raise HoldError(f"{repo}#{n}: its closing links or its blockers changed during the hold "
+                        f"(the hold is now on {', '.join(ref(i) for i in now[0])}, not "
+                        f"{', '.join(ref(i) for i in issues)}); it is not held. Run the hold again")
+    sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/comments', '-f', f'body={body}'])
+    _label(sh, repo, n)
     if not is_blocked(_names(read_item(gql, repo, n))):
         raise HoldError(f"{repo}#{n}: the hold comment is posted, but the label is not on it")
     _log('hold', repo, n, [f"blocked by {', '.join(ref(b) for b in blockers)}: {reason.strip()[:200]}"])
@@ -678,8 +821,7 @@ def sweep(gql=None, sh=None, repos=None, blocker=None, wake=None, dry=False, out
     if not repos:
         return results
     q = f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos)
-    d = gql(SEARCH_Q, q=q)
-    for node in ((d or {}).get('search') or {}).get('nodes') or []:
+    for node in search_all(gql, SEARCH_Q, q):
         repo, n = (node.get('repository') or {}).get('nameWithOwner'), node.get('number')
         if not repo or not n or repo not in repos:
             continue
@@ -756,10 +898,70 @@ def take_pokes():
     return _queue(lambda q: [])
 
 
+def prs_of(gql, repo, n):
+    """tangentswarm #590: [(repo, n)] of the open PRs that close the issue repo#n, read now. An
+    item that is not an issue has none. A failed read raises."""
+    owner, name = repo.split('/')
+    d = gql(PRS_Q, owner=owner, name=name, n=int(n))
+    nodes = ((((d or {}).get('repository') or {}).get('issue') or {})
+             .get('closedByPullRequestsReferences') or {}).get('nodes') or []
+    out = []
+    for p in nodes:
+        if not p or p.get('number') is None or (p.get('state') or 'OPEN') != 'OPEN':
+            continue
+        r = ((p.get('repository') or {}).get('nameWithOwner') or repo, int(p['number']))
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def label_findings(gql=None, repos=None, open_of=None):
+    """tangentswarm #590: the open items whose `blocked` label does not follow the rules, for
+    the sanity check: [{'rule', 'repo', 'n', 'text'}], in a fixed order.
+      RULE_PR     a PR with the label, but no issue it closes has the label (rule 1);
+      RULE_ISSUE  an issue with the label, but no open native "Blocked by" link (rule 2).
+    open_of(repo, n) -> the open blockers of an issue (default: blockers.open_blockers, through
+    its cache). An issue whose blockers cannot be read is left out of this pass: unknown is not
+    a finding. A failed search raises."""
+    from . import blockers as N, board, gqlmeter
+    gql = gql or _gql()
+    repos = list(repos if repos is not None else board.all_repos())
+    if not repos:
+        return []
+    open_of = open_of or N.open_blockers
+    out = []
+    for node in search_all(gql, LABELED_Q, f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos)):
+        repo, n = ((node or {}).get('repository') or {}).get('nameWithOwner'), (node or {}).get('number')
+        if not repo or not n or repo not in repos:
+            continue
+        if node.get('__typename') == 'PullRequest':
+            closes = ((node.get('closingIssuesReferences') or {}).get('nodes') or [])
+            closes = [i for i in closes if i and i.get('number') is not None]
+            if any(is_blocked(_names(i)) for i in closes):
+                continue
+            which = ', '.join(ref(((i.get('repository') or {}).get('nameWithOwner') or repo, i['number']))
+                              for i in closes)
+            why = f"the issue it closes ({which}) does not" if closes else 'it closes no issue'
+            out.append(dict(rule=RULE_PR, repo=repo, n=int(n),
+                            text=f"PR {repo}#{n} has the {LABEL} label, but {why}: nothing clears this hold"))
+            continue
+        try:
+            got = open_of(repo, n)
+        except gqlmeter.RateLimited:
+            raise
+        except Exception:
+            continue
+        if not got:
+            out.append(dict(rule=RULE_ISSUE, repo=repo, n=int(n),
+                            text=f"issue {repo}#{n} has the {LABEL} label, but no open \"Blocked by\" link: "
+                                 "nothing clears this hold"))
+    return sorted(out, key=lambda f: (f['rule'], f['repo'], f['n']))
+
+
 def recheck(items, gql=None, sh=None, wake=None, dry=False, out=None):
     """tangentswarm #431: for each closed or merged item ('owner/repo#N'), look up what it
     blocks through the reverse native relationship (and, for a PR, what each issue it closes
-    blocks), and check() only those. A reverse read that fails queues a full sweep (poke()),
+    blocks), and check() only those, and (tangentswarm #590) the open PRs that close them. A reverse read that fails queues a full sweep (poke()),
     so nothing is lost. Returns [{'repo', 'n', 'state', 'why'}]."""
     from . import blockers as N
     gql, sh = gql or _gql(), sh or _sh
@@ -777,6 +979,17 @@ def recheck(items, gql=None, sh=None, wake=None, dry=False, out=None):
                 poke()
             if out:
                 out(f"error: what {it} blocks could not be read ({type(e).__name__}: {str(e)[:120]}); "
+                    "a full sweep is queued")
+    for t in list(targets):  # tangentswarm #590, rule 3: the PRs of an unblocked issue lose the label too
+        try:
+            for p in prs_of(gql, t[0], t[1]):
+                if p not in targets:
+                    targets.append(p)
+        except Exception as e:
+            if not dry:
+                poke()
+            if out:
+                out(f"error: the PRs of {ref(t)} could not be read ({type(e).__name__}: {str(e)[:120]}); "
                     "a full sweep is queued")
     for repo, n in targets:
         if not dry:
@@ -917,7 +1130,7 @@ def _log(action, repo, n, notes):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-blocked', description=__doc__.split('\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
-    h = sub.add_parser('hold', help='add the label and the "Blocked by:" comment')
+    h = sub.add_parser('hold', help='add the native link, the label and the "Blocked by:" comment')
     h.add_argument('repo')
     h.add_argument('n', type=int)
     h.add_argument('--by', action='append', required=True, metavar='OWNER/REPO#N')

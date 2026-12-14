@@ -2016,6 +2016,7 @@ class Executor:
         fails: nothing is relayed and nothing is moved, and a replay decides again."""
         from . import blockers
         owner, name = self.repo.split('/')
+        self.blocked_issue = None
         d = self.g['gql'](BLOCKED_HOLD_Q, owner=owner, name=name, n=n)
         node = ((d or {}).get('repository') or {}).get('issueOrPullRequest') or {}
         items = [(self.repo, n, node)] + [
@@ -2030,8 +2031,12 @@ class Executor:
         for repo, x, _ in items:
             got = read(repo, x)
             if got:
+                # tangentswarm #590: the issue with the open link gets the label too (hold_blocked)
+                self.blocked_issue = (repo, int(x))
                 return f"{repo}#{x} is blocked by {', '.join(got)} (still open)"
         return ''
+
+    blocked_issue = None  # tangentswarm #590: the (repo, n) whose open native blocker blocked_why found
 
     def hold_blocked(self, n, why):
         """tangentswarm #432: Michal moved card n from Needs Input to Backlog, but it waits only
@@ -2051,10 +2056,14 @@ class Executor:
         if not self.board_.option.get(board.BLOCKED):
             return self.note(f"{self.repo}#{n}: board {self.board_.number} has no {board.BLOCKED} column: "
                              f"the card stays in {board.BACKLOG}")
-        if self.dry:
-            self.note(f"would add the {BLOCKED_LABEL} label to {self.repo}#{n}")
-        else:
-            self._sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{n}/labels', '-f', f'labels[]={BLOCKED_LABEL}'])
+        # tangentswarm #590, rule 1: a PR has the label only when its issue has it. The issue with
+        # the open "Blocked by" link (blocked_why) gets the label first, then the item.
+        first, self.blocked_issue = self.blocked_issue, None
+        for repo, x in ([first] if first and first != (self.repo, int(n)) else []) + [(self.repo, int(n))]:
+            if self.dry:
+                self.note(f"would add the {BLOCKED_LABEL} label to {repo}#{x}")
+            else:
+                self._sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{x}/labels', '-f', f'labels[]={BLOCKED_LABEL}'])
         self.move(n, item, board.BLOCKED)
 
     def backlog_to_work(self, n):

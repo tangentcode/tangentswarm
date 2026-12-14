@@ -951,3 +951,52 @@ def test_a_board_change_runs_the_check_at_most_once_per_change_gap_and_is_not_lo
     assert w.sanity_tick(moved, T0 + 300)[0].startswith('sanity (board change)')  # not lost
     assert w.sanity_tick(moved, T0 + 360) == []
     assert runs == [T0, T0 + 300]
+
+
+# -- tangentswarm #590: the blocked label follows the native links ---------------------------------
+
+def _label_rows():
+    from tangentswarm import blocked
+    return [dict(rule=blocked.RULE_PR, repo=P, n=920, text=f"PR {P}#920 has the blocked label, but ..."),
+            dict(rule=blocked.RULE_ISSUE, repo=P, n=7, text=f"issue {P}#7 has the blocked label, but ..."),
+            dict(rule=blocked.RULE_ISSUE, repo=TS, n=7, text=f"issue {TS}#7 has the blocked label, but ...")]
+
+
+def test_the_blocked_label_rows_are_findings_keyed_by_repo():
+    found = sanity.label_findings(_label_rows())
+    assert [f['key'] for f in found] == [f'blocked-pr-issue:{P}#920', f'blocked-no-link:{P}#7',
+                                         f'blocked-no-link:{TS}#7']  # class 4: #7 of two repos, two keys
+    assert all(f['rule'] in sanity.RULES and f['board'] == sanity.LABELS for f in found)
+    assert sanity.label_findings([]) == [] and sanity.label_findings(None) == []
+
+
+def test_gather_reads_the_blocked_label_rows(monkeypatch):
+    monkeypatch.setattr(sanity, 'read_labels', lambda g: _label_rows()[:1])
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    snap = {'prs': [], 'issues': []}
+    found = sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[], menus=[], testslots=[])
+    assert rules(found) == [('blocked-pr-issue', 920)]
+    assert sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[], menus=[], testslots=[],
+                         labels=[]) == []
+
+
+# class 3: a failed read is "not read", not "no finding": the kept findings stay and the pass runs again
+def test_a_failed_read_of_the_blocked_items_keeps_its_findings(tmp_path, monkeypatch):
+    def boom(g):
+        raise RuntimeError('search boom')
+    snap = {'prs': [], 'issues': []}
+    path = tmp_path / 'sanity.json'
+    first = sanity.label_findings(_label_rows()[:1])
+    sanity.report(first, T0, apply=True, alert=lambda *a, **k: None, incident=lambda *a, **k: None, path=path, grace=0)
+    monkeypatch.setattr(sanity, 'read_labels', boom)
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [])
+    failed = {}
+    found = sanity.gather({'gql': None}, snap, T0 + 10, claudes=[], units=[], parked=[], menus=[], testslots=[],
+                          failed=failed)
+    assert found == [] and 'search boom' in failed[sanity.LABELS]
+    lines, due = sanity.report(found, T0 + 10, apply=True, alert=lambda *a, **k: None,
+                               incident=lambda *a, **k: None, path=path, grace=0, unread=set(failed))
+    assert not any(line.startswith(('resolved', 'gone')) for line in lines) and due is not None
+    import pytest
+    with pytest.raises(RuntimeError):
+        sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[], menus=[], testslots=[])
