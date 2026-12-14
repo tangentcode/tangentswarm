@@ -50,6 +50,47 @@ def test_the_words_high_up_in_the_transcript_are_not_the_screen():
     assert tick.classify_screen(old, True) != 'limit'
 
 
+# Codex on PR #614: a limit line followed by newer content is old transcript text, not the
+# live screen. Neighbors: a newer message, a permission menu, typed input under a newer
+# message, an echoed user prompt, an "Enter to confirm" menu, and the limit line as tool output.
+OLD = 'Usage limit reached - set to continue automatically at 6pm'
+STALE_CASES = [
+    (screen([OLD, '● Done: pushed abc1234.']), True, 'idle', 'idle'),
+    (screen(['● Bash(cat log)', '  ⎿  ' + OLD, 'Do you want to proceed?', '❯ 1. Yes', '  2. No']), True,
+     'menu', 'menu'),
+    (screen([OLD, '● Done.'], typed='relay text'), False, 'input', 'input'),
+    (screen([OLD, '> go on with the tests', '● Done: pushed abc1234.']), True, 'idle', 'idle'),
+    (screen([OLD, 'Select a model', '1. Opus', 'Enter to confirm']), True, 'menu', 'menu'),
+]
+
+
+@pytest.mark.parametrize('scr,blank,tick_cls,pw_cls', STALE_CASES)
+def test_a_limit_line_with_newer_content_after_it_is_not_the_live_screen(scr, blank, tick_cls, pw_cls):
+    assert UL.on_screen(scr) is None
+    assert tick.classify_screen(scr, blank) == tick_cls
+    assert PW.classify(scr, blank, True, 60, frozen_s=600) == pw_cls
+    assert tmux_status.classify('claude', scr) != 'limit'
+
+
+def test_the_live_screen_with_a_limit_line_as_tool_output_is_still_a_limit():
+    live = screen(['● Bash(npm test)', '  ⎿  ' + OLD])
+    assert UL.on_screen(live) and tick.classify_screen(live, True) == 'limit'
+
+
+def test_a_finished_worker_after_an_old_limit_line_gets_its_normal_action(worker):
+    r = Rig(worker, (STALE_CASES[0][0], True), pr=AR)
+    r.run(T0)
+    out = r.run(T0 + 60)
+    assert r.told == [('%1', '/exit')] and 'the window stays' in out[0]
+
+
+def test_a_menu_after_an_old_limit_line_is_diagnosed_at_once(worker):
+    r = Rig(worker, (STALE_CASES[1][0], True), pr=AR)
+    r.run(T0)
+    r.run(T0 + 60)
+    assert len(r.wakes) == 1 and r.incidents[0][1] == 'menu in mn-7-feat'
+
+
 @pytest.mark.parametrize('line,reset', [
     ('Usage limit reached - set to continue automatically at 6pm', '6pm'),
     ('Claude usage limit reached. Your limit will reset at 6:30pm (America/New_York).', '6:30pm (America/New_York)'),

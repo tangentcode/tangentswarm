@@ -26,6 +26,12 @@ _TIME = (r"(?:(?P<mon>[A-Z][a-z]{2})[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?
          r"(?:\s*\((?P<tz>[A-Za-z_]+(?:/[A-Za-z0-9_+-]+)+|UTC)\))?")
 RESET_RE = re.compile(r"(?:\bresets?|\breset at|\bautomatically at|\bavailable at)\s+(?:at\s+)?(?:on\s+)?" + _TIME,
                       re.I)
+# Newer content: a line after the limit line that shows Claude went on, so the limit line
+# is old transcript text (Codex on PR #614): a transcript entry ('●'), an echoed user prompt,
+# or a menu (a numbered choice, "Do you want to ...", "Enter to confirm"). The input box line
+# ('❯ ' plus typed text), the bars and the footer ("Continuing automatically ... esc to
+# cancel") are not newer content: they belong to the live limit screen.
+NEWER_RE = re.compile(r'^(?:●|>\s*\S|[❯>›]?\s*\d+\.\s)|^do you want to\b|enter to confirm', re.I)
 MONTHS = {m: i for i, m in enumerate(('jan', 'feb', 'mar', 'apr', 'may', 'jun',
                                       'jul', 'aug', 'sep', 'oct', 'nov', 'dec'), 1)}
 
@@ -35,15 +41,18 @@ def _bottom(screen):
 
 
 def on_screen(screen):
-    """{'line', 'reset', 'parts'} when the bottom of the screen is Claude's usage-limit
-    screen, else None. reset is the reset time as the screen gives it ('6pm', '' if none);
-    parts is the parsed time (a dict) or None."""
+    """{'line', 'reset', 'parts'} when the bottom of the screen is Claude's live usage-limit
+    screen, else None. The newest limit line counts only when nothing newer follows it
+    (NEWER_RE): a limit line followed by a message or a menu is old transcript text. reset
+    is the reset time as the screen gives it ('6pm', '' if none); parts is the parsed time
+    (a dict) or None."""
     lines = _bottom(screen)
-    hit = next((l for l in lines if LIMIT_RE.search(l)), None)
-    if hit is None:
-        return None
+    at = next((i for i in range(len(lines) - 1, -1, -1) if LIMIT_RE.search(lines[i])), None)
+    if at is None or any(NEWER_RE.search(l) for l in lines[at + 1:]):
+        return None  # no limit line, or Claude went on after it: old transcript text
+    hit = lines[at]
     m = None
-    for l in lines[lines.index(hit):]:
+    for l in lines[at:]:
         m = RESET_RE.search(l)
         if m:
             break
