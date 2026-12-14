@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from tangentswarm import board as tsboard
+
 SCRIPT = Path(__file__).resolve().parent.parent / 'bin' / 'active-gate'
 
 
@@ -54,6 +56,11 @@ def issue(num, col='Active', prs=(), subs=(), labels=(), state='OPEN'):
 @pytest.fixture
 def gate(tmp_path, monkeypatch):
     """bin/active-gate loaded as a module, with a fake board and a record of card moves."""
+    return load_gate(tmp_path, monkeypatch)
+
+
+def load_gate(tmp_path, monkeypatch):
+    """The body of the gate fixture, a plain function so other test modules can use it."""
     loader = importlib.machinery.SourceFileLoader('active_gate_under_test', str(SCRIPT))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     g = importlib.util.module_from_spec(spec)
@@ -69,6 +76,7 @@ def gate(tmp_path, monkeypatch):
     g.gql = no_network
     g.sh = no_network
     g._labels = lambda: Labels()
+    g._board = lambda: tsboard   # this checkout's board.py, not SWARM_HOOK_SRC
     g.project_items = lambda: list(g.items)
     g.fetch_issue = lambda n: g.issues[n]
     g.move = lambda item, status: g.moves.append((item, status))
