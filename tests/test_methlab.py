@@ -33,6 +33,7 @@ def test_a_project_6_pr_walks_the_whole_flow_from_open_to_done():
     f = lab()
     assert step(f, f.open_issue(115)) == ['card']
     assert f.col(115) == board.TRIAGE
+    assert f.triage_wakes == [(P6, 115, 'MethBot')]  # tangentswarm #616: the board manager triages it
     assert step(f, f.open_pr(125, closes=[115])) == ['card']
     assert f.col(125) == board.IN_PROGRESS
     assert step(f, f.push(125)) == ['skip']                       # a draft in work: the Stop hook's

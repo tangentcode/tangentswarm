@@ -781,6 +781,10 @@ def _project_move(p):
                 Action('sendback', 0, f"{login(p.get('sender'))} sent the PR back from Ready",
                        dict(node=node, board=b.number, at=moved_at))]
     acts = _card_move(p, b, frm, to, node, wake, moved_at)
+    if to == board.TRIAGE and frm is None and node and item.get('content_type') not in NOT_AN_ISSUE:
+        # tangentswarm #616: an issue added to the board in Triage wakes the board's manager bot
+        triage = Action('triage', 0, f"card added to the board in {to}", dict(node=node, board=b.number))
+        return [a for a in acts if a.kind != 'skip'] + [triage]
     if to == board.NEEDS_INPUT and frm != board.NEEDS_INPUT:
         # tangentswarm #176: a new question (by anyone's move): the next answer revives again
         asked = Action('asked', 0, f"card moved {frm} -> {to}: a new question", dict(node=node, board=b.number))
@@ -836,6 +840,10 @@ CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}
   ...on Issue{projectItems(first:20){nodes{id project{id}
     fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}}"""
+
+
+TRIAGE_ISSUE_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  issue(number:$n){state labels(first:50){nodes{name}}}}}"""  # tangentswarm #616
 
 
 STATUS_SLACK = 5  # s: the item's updated_at and its Status updatedAt of one move may differ a little
@@ -2482,7 +2490,8 @@ class Executor:
             return
         item, cur = self.card(a.pr)
         if item and cur and not (a.args.get('reopened') and cur in (board.CANCELED, board.DONE)):
-            return self.note(f"#{a.pr} already has a card in {cur}")
+            self.note(f"#{a.pr} already has a card in {cur}")
+            return self.triage_wake(a.pr, 'opened') if a.args.get('what') == 'issue' and cur == board.TRIAGE else None
         # Codex on PR #26: a reopened PR left its card in Canceled, where nothing works on it
         if self.dry:
             return self.note(f"would put #{a.pr} on Project {self.board_.number} in {col}")
@@ -2490,7 +2499,8 @@ class Executor:
             item, cur = self.add_card(a.pr, url)
             # tangentswarm #177: a bot put it on the board already, with a Status
             if cur and not (a.args.get('reopened') and cur in (board.CANCELED, board.DONE)):
-                return self.note(f"#{a.pr} already has a card in {cur}")
+                self.note(f"#{a.pr} already has a card in {cur}")
+                return self.triage_wake(a.pr, 'opened') if a.args.get('what') == 'issue' and cur == board.TRIAGE else None
         if a.args.get('what') == 'issue':
             # tangentswarm #502: the filer adds the card and sets its Status in two calls (gh
             # project item-add, then the move to Backlog). An event read between them sees no
@@ -2500,9 +2510,12 @@ class Executor:
                 self.grace_sleep(NEW_ISSUE_GRACE)
             again, cur = self.card_direct(a.pr)
             if again and cur:
-                return self.note(f"#{a.pr} got a card in {cur} during the grace period: left alone")
+                self.note(f"#{a.pr} got a card in {cur} during the grace period: left alone")
+                return self.triage_wake(a.pr, 'opened') if cur == board.TRIAGE else None
             item = again or item
         self.move(a.pr, item, col)
+        if a.args.get('what') == 'issue':
+            self.triage_wake(a.pr, 'opened')
         if a.args.get('what') == 'pr':
             self.one_active(a.pr)  # tangentswarm #263/#264: a PR with no or two Active issues, at open
             from .promoted import BIN
@@ -2510,6 +2523,52 @@ class Executor:
                 self._sh([str(BIN / 'swarm-label-sync'), str(a.pr), '--repo', self.repo, '--apply'])
             except Exception as e:
                 self.note(f"label sync: {str(e)[:120]}")
+
+    def do_triage(self, a):
+        """tangentswarm #616: an issue was added to the board in Triage (a Status edit from no
+        value): wake the board's manager bot to triage it (triage_wake)."""
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'Issue':
+            return self.note('triage: not an issue of this board')
+        self.triage_wake(n, 'added to the board')
+
+    triage_tell = None  # tangentswarm #616: alerts.tell_methbot; tests set a fake
+
+    def triage_wake(self, n, how):
+        """tangentswarm #616 (platform #930, #903): a new issue in Triage without the
+        human-review label is the board manager's to approve into Backlog (board.triage_hold),
+        but no event woke the manager: it sat until the 24-hour sitting scan. Wake the board's
+        manager bot (alerts.exception_bot: minbot on Project 4, the board's exception or owner
+        bot elsewhere) once per repo and issue. The issue and its card are read again first:
+        a closed issue, a human-review label (Michal's to move) or a card that left Triage
+        wakes nobody. No bot, or a failed POST: swarmbot gets a TRIAGE handoff instead."""
+        if self.dry:
+            return self.note(f"would wake the board {self.board_.number} manager to triage {self.repo}#{n}")
+        owner, name = self.repo.split('/')
+        issue = (((self.g['gql'](TRIAGE_ISSUE_Q, owner=owner, name=name, n=int(n)) or {})
+                  .get('repository') or {}).get('issue'))
+        if not issue:
+            return self.note(f"{self.repo}#{n}: the issue cannot be read: no triage wake")
+        if (issue.get('state') or '').upper() != 'OPEN':
+            return self.note(f"{self.repo}#{n}: not open: no triage wake")
+        from . import boards
+        if boards.issue_tagged(issue):
+            return self.note(f"{self.repo}#{n}: {board.HUMAN_REVIEW_LABEL} issue: Michal triages it, no manager wake")
+        _, col = self.card_direct(n)
+        if col != board.TRIAGE:
+            return self.note(f"{self.repo}#{n}: the card is in {col or 'no column'} now: no triage wake")
+        url = f'https://github.com/{self.repo}/issues/{n}'
+        why = (f"new issue {self.repo}#{n} ({how}) is in Triage on Project {self.board_.number} without "
+               f"{board.HUMAN_REVIEW_LABEL}: triage it (approve it into Backlog, or not): {url}")
+        from . import alerts
+        bot = alerts.exception_bot(self.repo)
+        res = (self.triage_tell or alerts.tell_methbot)('triage', self.repo, n, reason=why, bot=bot) \
+            if bot is not None else f"{self.repo} has no board manager bot"
+        if res is True or res == 'already sent':
+            return self.note(f"{self.repo}#{n}: {bot['name']} woken to triage it" if res is True
+                             else f"{self.repo}#{n}: the triage wake was sent already")
+        self.note(f"{self.repo}#{n}: no manager woken ({res}): swarmbot gets it")
+        self.wake(n, f"TRIAGE handoff: {why} (no manager bot woken: {res})", key=f"triage-new:{n}")
 
     def add_card(self, n, url):
         """(item id, column) of n after it is added to the board. tangentswarm #177: GitHub's

@@ -2419,6 +2419,17 @@ signed-in identity may call it (also in read-only mode), from the same origin.
 `swarm-webhook` (`tangentswarm/webhook.py`) is the GitHub org webhook receiver. It runs the
 board rules with no LLM.
 
+**A new issue in Triage wakes the board manager (tangentswarm #616).** A new issue without
+the `human-review` label is the board manager's to approve into Backlog. Before, only a
+comment on an issue woke anyone, so platform #930 and #903 sat in Triage for one or two days.
+Now an issue that is opened into Triage (`issues` `opened`), or added to the board in Triage
+(a Status edit from no value), wakes the board's manager bot once per repo and issue
+(`Executor.triage_wake`, payload kind `triage`). The bot is `alerts.exception_bot`: minbot on
+Project 4, else the board's `exception_bot` or `owner_bot` (MethBot by default on a "swarm"
+flow board). The issue and its card are read again first: a closed issue, a `human-review`
+issue (Michal's to move) or a card that left Triage wakes nobody. With no bot, or a failed
+POST, swarmbot gets a `TRIAGE handoff` wake, and nothing is marked sent.
+
 Everything the swarm does is one row in one append-only SQLite table,
 `~/.local/state/swarm-flow/events.sqlite` (`tangentswarm/eventdb.py`, `$SWARM_EVENTS_DB`).
 The old `webhook-events.sqlite` is renamed to it once. Each row has a `source` and an
