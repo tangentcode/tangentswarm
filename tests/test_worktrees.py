@@ -819,3 +819,80 @@ def test_start_agent_holds_the_cap_lock_until_the_new_agent_shows(w, claude_bin,
     monkeypatch.setattr(worktrees, '_watch_startup', watch)
     worktrees.spawn_agent('claude', 'tangentswarm', 'feat', run=Recorder(), refuse=lambda p: None, cap=lambda: None)
     assert seen == [False]
+
+
+# ---------------------------------------------------------------------------
+# tangentswarm #606: a branch checked out in a worktree made by hand
+
+def _hand_tree(w, branch='feat', ahead=0):
+    """Push branch to origin, then check it out by hand at <top>/proj-hand."""
+    sh('git', 'switch', '-q', '-c', branch, cwd=w.other)
+    commit(w.other, 'feat.txt', 'one')
+    sh('git', 'push', '-q', 'origin', branch, cwd=w.other)
+    sh('git', 'fetch', '-q', 'origin', cwd=w.repo)
+    hand = os.path.join(w.top, 'proj-hand')
+    sh('git', 'worktree', 'add', '-q', '--track', '-b', branch, hand, f'origin/{branch}', cwd=w.repo)
+    for i in range(ahead):
+        commit(hand, f'local{i}.txt')
+    return os.path.realpath(hand)
+
+
+def test_a_clean_hand_tree_at_the_pr_head_is_adopted(w):
+    from tangentswarm import board
+    hand = _hand_tree(w)
+    out = worktrees.ensure_worktree('proj', 'feat', adopt=True)
+    want = os.path.join(w.top, 'proj.feat')
+    assert out['source'] == 'adopted' and out['path'] == want and out['moved_from'] == hand
+    assert out['head'] == head(w.origin, 'feat')
+    assert board.is_marked(want) and not os.path.exists(hand)  # moved: a worker tree by its name
+
+
+def test_a_hand_tree_behind_the_pr_head_is_fast_forwarded_and_adopted(w):
+    hand = _hand_tree(w)
+    commit(w.other, 'more.txt')
+    sh('git', 'push', '-q', 'origin', 'feat', cwd=w.other)
+    out = worktrees.ensure_worktree('proj', 'feat', adopt=True)
+    assert out['source'] == 'adopted' and head(out['path']) == head(w.origin, 'feat')
+
+
+def test_without_adopt_the_hand_tree_is_still_refused(w):
+    hand = _hand_tree(w)
+    with pytest.raises(worktrees.CheckedOutElsewhere, match='already checked out at') as e:
+        worktrees.ensure_worktree('proj', 'feat')
+    assert e.value.path == hand and e.value.branch == 'feat' and e.value.reason == ''
+
+
+@pytest.mark.parametrize('case, why', [
+    ('dirty', 'uncommitted or untracked'),
+    ('untracked', 'uncommitted or untracked'),
+    ('ahead', 'ahead of the PR head'),
+    ('process', 'a live process'),
+    ('pane', 'a live process'),
+])
+def test_a_hand_tree_that_cannot_be_used_is_refused_with_its_reason(w, monkeypatch, case, why):
+    from tangentswarm import board
+    hand = _hand_tree(w, ahead=1 if case == 'ahead' else 0)
+    before = head(hand)
+    if case == 'dirty':
+        with open(os.path.join(hand, 'feat.txt'), 'w') as f:
+            f.write('changed')
+    if case == 'untracked':
+        open(os.path.join(hand, 'new.txt'), 'w').close()
+    if case == 'process':
+        monkeypatch.setattr(worktrees, 'processes_in', lambda p: [(4242, 'claude')] if p == hand else [])
+    if case == 'pane':
+        monkeypatch.setattr(worktrees, '_all_panes', lambda: [{
+            'pane_id': '%7', 'current_path': hand, 'window_name': 'hand', 'current_command': 'bash',
+            'session': 's', 'window_index': '1'}])
+    with pytest.raises(worktrees.CheckedOutElsewhere, match=why) as e:
+        worktrees.ensure_worktree('proj', 'feat', adopt=True)
+    assert e.value.path == hand and why in e.value.reason
+    assert head(hand) == before and not board.is_marked(hand)  # nothing changed in the tree
+
+
+def test_a_hand_tree_outside_the_agent_root_is_refused(w):
+    _hand_tree(w)
+    out = os.path.join(str(w.tmp), 'elsewhere')
+    sh('git', 'worktree', 'move', os.path.join(w.top, 'proj-hand'), out, cwd=w.repo)
+    with pytest.raises(worktrees.CheckedOutElsewhere, match='outside'):
+        worktrees.ensure_worktree('proj', 'feat', adopt=True)

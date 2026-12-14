@@ -60,6 +60,17 @@ wake of the PR's parked session) read the record: the PR waits for its start, it
 and there is no session to wake. The run again (retry_held) starts in the same worktree with
 the same PR, then takes the mark off.
 
+A branch checked out by hand (tangentswarm #606, minbot#5): when the branch is checked out in
+another worktree of the plain checkout (one made by hand), git cannot make ~/ver/<name>.<slug>.
+A clean tree under the agent root, with no pane or process in it, whose HEAD is the PR head or
+behind it, is moved to ~/ver/<name>.<slug> and is the worker's worktree there
+(worktrees.ensure_worktree adopt=True, read under the repo lock; a tree behind is
+fast-forwarded). The move makes it a normal worker tree: the cap, the worker discovery and a
+later launch (the existing worktree) find it by its name. Any other one (dirty, ahead, a live process) is not
+retried: the card (the PR's, else the issue's) goes to Needs Input with a one-line comment that
+names the path, and MethBot gets one exception (key launch:<repo>#<n>). The launch raises
+Parked, which execute reports as no fail.
+
 A launch incomplete (tangentswarm #372): when a step fails after the issue has its open PR
 (the worktree on a run again, the labels, the cards, the brief or the start), the launch is
 kept in the held queue too, with its fail count (fails) and a wait (not_before, now +
@@ -82,6 +93,7 @@ import subprocess
 from pathlib import Path
 
 from . import blockers, board, covered, gqlmeter, p6cap, runnerfield, stacked, workeragent
+from .worktrees import CheckedOutElsewhere
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
 INCOMPLETE_WAIT = int(os.environ.get('SWARM_P6_INCOMPLETE_WAIT', '600'))  # s before a fail is retried
@@ -102,6 +114,11 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
 
 
 PR = 'pr'  # tangentswarm #474: the kind of a launch keyed by its open PR, not by an issue
+
+
+class Parked(Exception):
+    """tangentswarm #606: the branch is checked out in a worktree made by hand that the worker
+    cannot use. The card is in Needs Input and MethBot has one exception: not a fail to retry."""
 
 
 class Deferred(Exception):
@@ -437,6 +454,7 @@ class P6Launcher:
         self.pr = None  # the issue's open PR, once known (existing_branch or draft_pr)
         self.made_pr = False  # draft_pr opened the PR in this run (no person had it yet)
         self.made_branch = self.made_wt = None  # the branch and worktree of this run (#409: a rate hold)
+        self._park_tell = None  # tests: the MethBot exception of a parked launch (tell_kept's tell)
 
     # -- tools ------------------------------------------------------------------------------
     def gql(self, q, /, **v):
@@ -573,6 +591,11 @@ class P6Launcher:
             if remote == 'other':
                 return 'other'
         local = self.git('rev-parse', '--verify', '--quiet', f'refs/heads/{branch}', check=False).strip()
+        if local and local != tip and tip and self.elsewhere(branch):
+            # tangentswarm #606: the local branch is checked out in a worktree made by hand,
+            # so its tip is that tree's HEAD. The worktree step decides under the repo lock:
+            # it takes a clean tree at or behind the PR head, else it parks the card
+            return 'ours'
         if local and local != tip:
             # on this issue's own branch: an earlier worker's unpushed work, or a local branch
             # behind its PR (the worker would start on stale code). Never a new name, never a
@@ -588,6 +611,17 @@ class P6Launcher:
                 return 'conflict'
             return 'other'  # a worktree at this path on another branch
         return 'ours' if tip else 'free'
+
+    def elsewhere(self, branch):
+        """tangentswarm #606: the path of a worktree of the plain checkout, other than this
+        launch's own ~/ver/<name>.<slug>, that has branch checked out; or None."""
+        from . import worktrees
+        own = os.path.realpath(str(self.worktree_path(branch)))
+        out = self.git('worktree', 'list', '--porcelain', check=False)
+        for e in worktrees.parse_entries(out):
+            if e['branch'] == branch and e['path'] != own:
+                return e['path']
+        return None
 
     def pick_branch(self):
         """The first of <slug>, <slug>-<N>, <slug>-<N>-2 ... that is free or this issue's own.
@@ -789,8 +823,13 @@ class P6Launcher:
             return Path(self._worktree(self.name, branch))
         from . import worktrees
         self.plain()  # tangentswarm #535: a missing plain checkout is cloned first
-        out = worktrees.ensure_worktree(self.name, branch)
+        # tangentswarm #606: a clean worktree made by hand on the branch, at or behind the PR
+        # head, is the worker's worktree; any other one raises CheckedOutElsewhere (a park)
+        out = worktrees.ensure_worktree(self.name, branch, adopt=True)
         path = Path(out['path'] if isinstance(out, dict) else out)
+        if isinstance(out, dict) and out.get('source') == 'adopted':
+            self.note(f"worktree {out.get('moved_from')} was made by hand on {branch}; it is clean and at the "
+                      f"PR head: it was moved to {path}, and the worker uses it")
         # tangentswarm #538: the launch starts a worker in this tree, so it is a worker tree
         # from now on, also when the tree was there already (owner() found it ours: a run
         # again of a held launch, or a tree from before the marker). Safe to run again.
@@ -906,7 +945,7 @@ class P6Launcher:
         with alerts.once_lock(f"p6launch:{self.repo}#{self.n}"):  # never two launches of one issue at once
             try:
                 self.launch()
-            except (AtCap, Deferred, blockers.Blocked, covered.Covered):
+            except (AtCap, Deferred, Parked, blockers.Blocked, covered.Covered):
                 raise
             except Exception as e:
                 if rate_limited(e):  # tangentswarm #409: kept, and run again after the reset
@@ -1112,10 +1151,54 @@ class P6Launcher:
             self.unmark_held(pr)
         except (AtCap, Deferred):
             raise
+        except CheckedOutElsewhere as e:  # tangentswarm #606: one park, never a retry
+            self.park_elsewhere(e)
         except Exception as e:
             if self.pr and not rate_limited(e):  # #409: a rate limit is not a fail (run() keeps it)
                 self.incomplete(e)
             raise
+
+    def park_elsewhere(self, err):
+        """tangentswarm #606: the branch is checked out in a worktree made by hand that the worker
+        cannot use (dirty, ahead of the PR head, a live process in it). A retry every few minutes
+        changes nothing, so: the card (the PR's, else the issue's) goes to Needs Input with a
+        one-line comment that names the path, then one MethBot exception (key
+        launch:<repo>#<n>), and the launch raises Parked. A failed card move or comment raises
+        the error itself: nothing is recorded as parked, and the normal fail path runs."""
+        path, why = err.path or '?', err.reason or 'it is checked out there'
+        n, kind = (int(self.pr), 'pr') if self.pr else (self.n, 'issue')
+        _, item, col = self.issue_item(n)
+        if not item:
+            e = RuntimeError(f"{err}; #{n} has no Project {self.board.number} card to park in {board.NEEDS_INPUT}")
+            if self.pr:
+                self.incomplete(e)
+            raise e from err
+        from .stophook import QUESTION_MARK
+        line = (f"The swarm cannot start a worker: branch `{err.branch}` is checked out by hand at "
+                f"`{path}` ({why}). Clean it up or remove that worktree, then move this card back.")
+        if col != board.NEEDS_INPUT:
+            try:  # the comment first: the Needs Input router reads it as the card's question
+                self.sh(['gh', 'api', '-X', 'POST', f'repos/{self.repo}/issues/{n}/comments', '-f',
+                         f'body={QUESTION_MARK}\n{line}'])
+                self.move(item, board.NEEDS_INPUT, n, kind)
+            except Exception as e:  # not parked: the launch is kept for a run again (#372)
+                if self.pr and not rate_limited(e):
+                    self.incomplete(e)
+                raise
+            self.note(f"#{n} card in {board.NEEDS_INPUT}: {line}")
+        else:
+            self.note(f"#{n} card is in {board.NEEDS_INPUT} already: no second comment")
+        drop_held(self.repo, self.n)  # parked: no held run again
+        reason = (f"{self.repo}#{self.n}: no worker start. The branch {err.branch} is checked out by hand at "
+                  f"{path}, and the worker cannot use it: {why}. #{n} is parked in {board.NEEDS_INPUT}.")
+        x = {'repo': self.repo, 'pr': n, 'key': f"launch:{self.repo}#{self.n}", 'reason': reason,
+             'head': fingerprint(f"{path}\n{why}")}
+        try:
+            sent = tell_kept(x, tell=self._park_tell)
+        except Exception as e:  # the park is done; tell_kept keeps it for retry_pending
+            sent = f"{type(e).__name__}: {str(e)[:160]}"
+        self.note(f"MethBot exception launch:{self.repo}#{self.n}: {sent}")
+        raise Parked(reason) from err
 
     def incomplete(self, err):
         """tangentswarm #372: a step failed after the issue has its open PR (self.pr). Keep the
@@ -1208,6 +1291,8 @@ class P6PRLauncher(P6Launcher):
             self.unmark_held(self.n)
         except (AtCap, Deferred):
             raise
+        except CheckedOutElsewhere as e:  # tangentswarm #606: one park, never a retry
+            self.park_elsewhere(e)
         except Exception as e:
             if not rate_limited(e):
                 self.incomplete(e)
@@ -1774,6 +1859,9 @@ def execute(req, launcher=None, tell=None, alert=None):
     except blockers.Blocked as e:  # tangentswarm #189: it stays in Backlog; the pull picks it when unblocked
         eventdb.log_event('p6-launch', source='p6launch', action='blocked', pr=n, repo=repo, notes=[str(e)])
         return {'ok': True, 'issue': n, 'repo': repo, 'blocked': str(e)}
+    except Parked as e:  # tangentswarm #606: parked in Needs Input, MethBot told once: no retry
+        eventdb.log_event('p6-launch', source='p6launch', action='parked', pr=n, repo=repo, notes=[str(e)])
+        return {'ok': True, 'issue': n, 'repo': repo, 'parked': str(e)}
     except AtCap as e:  # tangentswarm #285: kept in the held queue; no MethBot exception
         eventdb.log_event('p6-launch', source='p6launch', action='held', pr=n, repo=repo, notes=[str(e)])
         return {'ok': True, 'issue': n, 'repo': repo, 'held': str(e)}

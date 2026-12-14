@@ -186,7 +186,7 @@ def test_a_launch_marks_the_tree_it_starts_its_worker_in(w, monkeypatch):
     """A launch that reuses a tree (a run again of a held launch, or a tree from before the
     marker that owner() found to be the issue's) starts a worker there: it is a worker tree."""
     path = by_hand(w, 'tangentswarm', 'feat')
-    monkeypatch.setattr(worktrees, 'ensure_worktree', lambda name, branch: {'path': path, 'source': 'existing'})
+    monkeypatch.setattr(worktrees, 'ensure_worktree', lambda name, branch, adopt=False: {'path': path, 'source': 'existing'})
     run = p6launch.P6Launcher(TS, 538, 'title')
     assert str(run.worktree('feat')) == path and board.is_marked(path)
     assert str(run.worktree('feat')) == path and board.is_marked(path)  # safe to run again
@@ -243,3 +243,56 @@ def test_the_trees_of_a_board_outside_the_swarm_flow_keep_their_cleanup(w):
     path, head = w.worktree('platform', 'ptw-quiz', made=False)
     assert C.after_merge('tangentcode/platform', 501, 'ptw-quiz', head, **w.kw())['state'] == C.DONE
     assert gone(path) and 'ptw-quiz' not in w.branches('platform')
+
+
+# -- tangentswarm #606, Codex on PR #608: an adopted hand tree is a normal worker tree ------------
+
+def _hand_on_pushed_branch(w, branch='issue-deps'):
+    """A tree made by hand at ~/ver/tangentswarm-hand on a branch that origin has."""
+    plain = w.repo('tangentswarm')
+    hand = w.top / 'tangentswarm-hand'
+    git(plain, 'worktree', 'add', '-q', '-b', branch, str(hand), 'main')
+    git(hand, 'commit', '-q', '--allow-empty', '-m', 'work')
+    git(hand, 'push', '-q', 'origin', branch)
+    return hand
+
+
+def test_an_adopted_tree_is_moved_to_the_worker_path_and_counts_for_the_cap(w):
+    """Codex P1 (1): the cap and the worker discovery find a worker tree by its <repo>.<slug>
+    name, so the adopted tree is moved there. A Claude in it counts, like in any worker tree."""
+    hand = _hand_on_pushed_branch(w)
+    out = worktrees.ensure_worktree('tangentswarm', 'issue-deps', adopt=True)
+    want = str((w.top / 'tangentswarm.issue-deps').resolve())
+    assert out['source'] == 'adopted' and out['path'] == want and out['moved_from'] == str(hand.resolve())
+    assert not hand.exists() and board.is_marked(want)
+    assert board.worktree_repo('tangentswarm.issue-deps', want) == TS
+    assert p6merge.live_workers(panes=[(want, 'claude')], root=str(w.top)) == 1
+
+
+def test_a_later_launch_reuses_the_adopted_tree_with_its_worker_in_it(w, monkeypatch):
+    """Codex P1 (2): the next launch (a run again, a resend of the brief) finds the tree at the
+    worker path: 'existing', never a second adoption, even with the worker's pane in it."""
+    _hand_on_pushed_branch(w)
+    first = worktrees.ensure_worktree('tangentswarm', 'issue-deps', adopt=True)
+    monkeypatch.setattr(worktrees, '_all_panes', lambda: [{
+        'pane_id': '%3', 'current_path': first['path'], 'window_name': 'swarm-5-issue-deps',
+        'current_command': 'claude', 'session': 'agents', 'window_index': '1'}])
+    again = worktrees.ensure_worktree('tangentswarm', 'issue-deps', adopt=True)
+    assert again['source'] == 'existing' and again['path'] == first['path']
+
+
+def test_a_hand_tree_is_not_adopted_when_the_worker_path_is_taken(w):
+    hand = _hand_on_pushed_branch(w)
+    (w.top / 'tangentswarm.issue-deps').mkdir()
+    with pytest.raises(worktrees.CheckedOutElsewhere, match='worker path .* exists'):
+        worktrees.ensure_worktree('tangentswarm', 'issue-deps', adopt=True)
+    assert hand.exists() and not board.is_marked(hand)
+
+
+def test_a_hand_tree_with_submodules_is_not_adopted(w, monkeypatch):
+    """git worktree move refuses a tree with submodules: it is parked, never half moved."""
+    hand = _hand_on_pushed_branch(w)
+    monkeypatch.setattr(worktrees, 'has_submodules', lambda p: True)
+    with pytest.raises(worktrees.CheckedOutElsewhere, match='submodules'):
+        worktrees.ensure_worktree('tangentswarm', 'issue-deps', adopt=True)
+    assert hand.exists()
