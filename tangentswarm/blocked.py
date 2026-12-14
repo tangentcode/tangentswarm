@@ -64,7 +64,7 @@ _CARD = ('projectItems(first:20){nodes{id project{id} '
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){__typename
   ...on Issue{state labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}} %s}
-  ...on PullRequest{state headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
+  ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
    closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner}}} %s}}}}""" % (_CARD, _CARD)
 
 SEARCH_Q = """query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{
@@ -578,7 +578,8 @@ def _resume_p6(repo, n, item, text, manual=False, has_worker=None, revive=None, 
             return launch_pr(repo, n)
         if (repo, int(n)) in p6launch.spooled():
             return f"a launch of PR {repo}#{n} is on its way already"
-        path = write_brief(repo, n, branch, item.get('url') or '', issues, text)
+        from . import noissue
+        path = write_brief(repo, n, branch, item.get('url') or '', issues, text, no_issue=noissue.exempt(item))
         p6launch.queue_pr(repo, n, f"PR #{n}", str(path), by=p6launch.UNBLOCKED)
         return f"no worker and no issue of {repo} closed: p6launch of PR {repo}#{n} queued with brief {path}"
     i, title = issues[0]
@@ -602,13 +603,15 @@ def _p6_has_worker(repo, n, branch):
     return bool(parking.find_of_pr(repo=repo, branch=branch) or slots.closed_record(repo, n, branch))
 
 
-def write_brief(repo, n, branch, url, issues, text):
-    from . import brief, sweep
+def write_brief(repo, n, branch, url, issues, text, no_issue=False):
+    from . import brief, noissue, sweep
     c = {'repo': repo, 'n': int(n)}
     original = sweep.original_brief(c)
     first = (f"Read the original brief first: {original}. Its rules still hold." if original
              else "No launch brief was found: the PR body and the issue it closes are the spec.")
-    if not issues:  # tangentswarm #474
+    if not issues and no_issue:  # tangentswarm #576: a Dependabot PR needs none
+        first += "\n\n" + noissue.BRIEF_RULE
+    elif not issues:  # tangentswarm #474
         first += "\n\nThis PR closes no issue in its repo. " + sweep.closing_rule()
     path = Path(brief.BRIEF_DIR) / f"unblocked-{repo.split('/')[-1].lower()}-{int(n)}.md"
     path.parent.mkdir(parents=True, exist_ok=True)

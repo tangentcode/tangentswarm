@@ -45,7 +45,8 @@ waits in the lock):
 tangentswarm #467 (platform #783): a PR that closes no issue never takes the place. The
 MinBot check sends it back to its worker before it waits; the place reads the PR again at
 entry (no_entry) and in the gate step, and sends such a PR back to In Progress. The next
-waiting PR may enter in the same pass.
+waiting PR may enter in the same pass. tangentswarm #576: a Dependabot PR needs no closing
+issue (Place.closing_problem reads the author by REST, because hr-gate's fetch has none).
 A new head in Staging sends the card back to Auto Review (Codex and the MinBot check must see
 the new head). When the PR leaves, the next waiting PR starts in the same pass.
 
@@ -420,13 +421,15 @@ def _rest(path, *args):
 
 def rest_pr(repo, n):
     """tangentswarm #520: PR repo#n by REST, in the field names of hr-gate's fetch: number,
-    state, headRefOid, headRefName, isDraft, body. It has no closingIssuesReferences (REST does
+    state, headRefOid, headRefName, isDraft, body, and author (tangentswarm #576: the login as
+    REST names it, for example dependabot[bot]). It has no closingIssuesReferences (REST does
     not give them), so readymerge.closing_problem cannot tell and the gate step decides."""
     d = json.loads(_rest(f'repos/{repo}/pulls/{int(n)}') or '{}')
     head = d.get('head') or {}
     return dict(number=d.get('number'), state='MERGED' if d.get('merged') else str(d.get('state') or '').upper(),
                 headRefOid=head.get('sha') or '', headRefName=head.get('ref') or '',
-                isDraft=bool(d.get('draft')), body=d.get('body') or '')
+                isDraft=bool(d.get('draft')), body=d.get('body') or '',
+                author={'login': (d.get('user') or {}).get('login') or ''})
 
 
 def rest_files(repo, n):
@@ -659,8 +662,24 @@ class Place:
             self.out(f"place: #{p['number']} head moved ({(p.get('head') or '')[:8]} -> {now[:8]}): "
                      "it waits no more; the MinBot check sees the new head")
             return SKIP
-        why = readymerge.closing_problem(full)
+        try:
+            why = self.closing_problem(full, p['number'])
+        except Exception as e:  # the author was not read: the gate step reads the PR again
+            self.out(f"place: #{p['number']} author not read before entry: {type(e).__name__}: {str(e)[:120]}")
+            return None
         return f"{why}; add a closing line (for example \"Closes #N\") to the PR body" if why else None
+
+    def closing_problem(self, full, n):
+        """readymerge.closing_problem of PR read full, with the Dependabot exemption
+        (tangentswarm #576). hr-gate's fetch has the closing links but not the author of the
+        PR, so a PR with no closing link gets one REST read of its author before it is
+        refused. A failed author read raises: no PR is refused on a read that cannot tell."""
+        from . import noissue, readymerge
+        why = readymerge.closing_problem(full)
+        if not why or 'author' in full:
+            return why
+        who = (self.g.get('place_rest_pr', rest_pr)(self.repo, n) or {}).get('author')
+        return None if noissue.exempt_author(who) else why
 
     def enter(self, p):
         n = p['number']
@@ -941,8 +960,7 @@ class Place:
                        f"head moved in Staging ({rec['head'][:8]} -> {now[:8]}): Codex and the "
                        "MinBot check must see the new head")
             return board.AUTO_REVIEW
-        from . import readymerge
-        why = readymerge.closing_problem(full)
+        why = self.closing_problem(full, n)  # tangentswarm #576: a failed author read raises
         if why:  # tangentswarm #467: no PR that the swarm cannot merge passes the place
             return 'fail', f"{why}; add a closing line (for example \"Closes #N\") to the PR body"
         with self.g['ScratchRepo']() as scratch:

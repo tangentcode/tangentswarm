@@ -63,6 +63,8 @@ tangentswarm #467 (platform #783 held Ready for hours with no closing link): in 
 a refusal that the worker can fix (no closing link, or no state-matrix test: self.fixable) is a
 send-back too, after a fresh read of the card and the PR shows the same head and the same kind
 of reason. So the PR gives up the place, and the next one can enter Staging.
+tangentswarm #576: a Dependabot PR needs no closing link (noissue.exempt): closing_problem
+passes it, and every other check here is the same as for any PR.
 
 Every swarm move out of Staging calls note_staged: the Staging place's pass on Project 4
 (stagingplace.Place.leave, tangentswarm #381; the old promoted fast path is gone); on a board without a staging site (Project 6), the MinBot pass that
@@ -82,7 +84,7 @@ from . import board, statematrix
 MERGEABLE_TRIES = 3
 MERGEABLE_WAIT = 3.0
 
-FIELDS = ("number state isDraft baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable "
+FIELDS = ("number state isDraft author{__typename login} baseRefName headRefOid headRefName headRepository{nameWithOwner} mergeable "
           "labels(first:50){nodes{name}} " + statematrix.FILES_FIELD)
 # tangentswarm #414: the plain sweep reads the closing links, the review threads and the
 # required checks of the head too (the same shapes p6merge reads)
@@ -113,8 +115,12 @@ NO_CLOSING = 'the PR body lists no issue that it closes (no closing link)'
 def closing_problem(pr):
     """tangentswarm #467 (platform #783): NO_CLOSING when PR read pr closes no issue, else None.
     A read without the closingIssuesReferences field cannot tell: None (the next read that
-    has it decides)."""
+    has it decides). tangentswarm #576: a Dependabot PR needs no closing issue (noissue.exempt
+    reads the author of the same read): None."""
+    from . import noissue
     if not isinstance(pr, dict) or 'closingIssuesReferences' not in pr:
+        return None
+    if noissue.exempt(pr):
         return None
     if [i for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or [] if i]:
         return None

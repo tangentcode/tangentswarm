@@ -1173,6 +1173,35 @@ A Ready PR that already passed Staging at its head is on staging and waits for i
 (`fill.staged`); a merge to main rechecks it against the new main. The live `~/bin/hr-gate`
 and `~/bin/pending-promote` are not in this repo; the swarm runs neither for a card move.
 
+### Dependabot PRs need no closing link (tangentswarm #576)
+
+The closing-link rule: a PR must close at least one issue, or the swarm does not merge it. The
+MinBot check sends such a PR back to its worker, the Staging place does not let it in, and the
+plain Ready merge sends it back (tangentswarm #467).
+
+A Dependabot bump is the one exemption (`tangentswarm/noissue.py`). It has no issue, and
+Dependabot writes the PR body again on each rebase, so a closing line that somebody adds does
+not stay. tangentstorm/b4#81 and nine older bumps were held for ever.
+
+- The author decides: `dependabot[bot]` (REST), `app/dependabot` (the gh CLI), or the login
+  `dependabot` with the type Bot (GraphQL). The title, the branch name and the labels do not
+  count: anybody can set those. A PR by a person, or by another bot, with no closing link
+  is still held.
+- Only the closing-link check is passed. Every other step is the normal flow: CI, the Codex
+  round, the MinBot review, the Staging place, the route by the `human-review` label and the
+  merge script. A Dependabot PR with a conflict, red CI or an open review thread is handled
+  as any other PR.
+- The readers of the closing issues take "no closing issue" as "nothing to block and nothing
+  to unblock" for it: the blocked-by check reads only the PR itself, the merge closes and
+  moves no issue, and the Backlog pick counts no issue as taken.
+- The one-Active-issue check (`tangentswarm.oneactive`) files no issue for it and does not
+  edit its body. The sanity check has no `flow-pr-active-count` finding for it.
+- A worker brief for such a PR (the idle sweep, a lifted hold, a rework start) does not ask
+  for a closing line. It says that the PR needs none.
+- The Staging place reads the PR with hr-gate, and that read has no author. So for a PR with
+  no closing link the place reads the author with one REST call before it refuses the PR.
+  When that read fails, no PR is refused: the next read decides.
+
 ### The Staging place: one PR at a time (tangentswarm #211, #381)
 
 The Staging place (`tangentswarm/stagingplace.py`) is the only Staging behavior. There is no
@@ -1458,7 +1487,8 @@ are true on one fresh read:
    where the whole comment is; that relay has no "Codex passed" rule. No bot is asked. A cancelled or skipped run is no
    pass and no test failure: such a PR stays in Ready as before.
 4. No unresolved review thread.
-5. The PR closes at least one issue.
+5. The PR closes at least one issue. A Dependabot PR needs none (see "Dependabot PRs need
+   no closing link" below).
 6. No `blocked` label, and no `hold_merge` on the repo.
 
 The merge is `gh pr merge --merge --match-head-commit <head>`. After it the column is read

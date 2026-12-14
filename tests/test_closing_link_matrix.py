@@ -46,6 +46,11 @@ def fetcher(no_link=(), moved=(), fails=()):
     return fetch
 
 
+def by_a_person(repo, n):
+    """tangentswarm #576: the place reads the author of a PR with no closing link by REST."""
+    return {'author': {'login': 'tangentstorm'}}
+
+
 # (cell, cols, waiting, no_link, moved, fails, entered, sent back)
 PLACE = [
     ('staging empty, ready empty, one unlabeled PR with no link: sent back, nothing enters',
@@ -73,7 +78,7 @@ PLACE = [
 @pytest.mark.parametrize('cell,cols,waiting,no_link,moved,fails,entered,back', PLACE, ids=[r[0] for r in PLACE])
 def test_place_entry_matrix(cell, cols, waiting, no_link, moved, fails, entered, back):
     g, f, out = G(), F(), []
-    g['fetch'] = fetcher(no_link, moved, fails)
+    g['fetch'], g['place_rest_pr'] = fetcher(no_link, moved, fails), by_a_person
     for n in waiting:
         S.note_waiting(n, H)
     if ST in cols:  # the PR in Staging holds at the tests step
@@ -93,7 +98,7 @@ def test_place_entry_matrix(cell, cols, waiting, no_link, moved, fails, entered,
 def test_a_pr_in_staging_whose_link_went_away_fails_the_gate_step():
     """The body changed while the PR was in Staging: the gate step reads it again."""
     g, f, out = G(runs={H: {w: ok() for w in S.TESTS}}), F(), []
-    g['fetch'] = fetcher(no_link=[5])
+    g['fetch'], g['place_rest_pr'] = fetcher(no_link=[5]), by_a_person
     S.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'gate', 'started': 1, 'gate_at': 1}})
     g['evaluate'] = lambda *a, **k: pytest.fail('no hr-gate rows for a PR with no closing link')
     moved = place(g, f, out).run({ST: [card(5)]})
@@ -103,7 +108,7 @@ def test_a_pr_in_staging_whose_link_went_away_fails_the_gate_step():
 
 def test_a_dry_run_sends_nothing_back_at_entry():
     g, f, out = G(), F(), []
-    g['fetch'] = fetcher(no_link=[5])
+    g['fetch'], g['place_rest_pr'] = fetcher(no_link=[5]), by_a_person
     S.note_waiting(5, H)
     S.Place(dict(g, place_prestage=f.prestage), f, dry_run=True, out=out.append, now=lambda: 1000).run({AR: [card(5)]})
     assert f.failed == [] and g.comments == [] and any('would send #5 back' in x for x in out)
