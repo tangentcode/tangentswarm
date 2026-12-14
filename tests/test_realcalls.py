@@ -3,13 +3,18 @@ running. The #459 deploy test made 76 real `minbot api` calls per run (the each-
 a real blocked sweep), and leftover hub threads made every later fork a fork of a threaded
 process."""
 import os
+import shutil
 import subprocess
+import sys
+import threading
 
 import pytest
 
-import innerpytest
 import realcalls
+import threadguard
 from tangentswarm import promoted as P
+
+CHILD_WAIT = 600  # s for a tiny child: generous, so a loaded box never fails it (#604)
 
 
 def fake_real(tmp_path, monkeypatch, name='gh'):
@@ -67,31 +72,68 @@ def test_the_shim_fails_and_logs_the_test(tmp_path, monkeypatch):
     assert args == 'api --paginate x'
 
 
-def test_a_child_process_that_calls_gh_fails_its_test(tmp_path):
-    """A python child does not get the conftest monkeypatches: the PATH shim stops it."""
-    f = innerpytest.write(tmp_path, (
-        "import subprocess, sys\n"
-        "def test_child_calls_gh():\n"
-        "    subprocess.run([sys.executable, '-c', 'import os; os.execvp(\"gh\", [\"gh\", \"api\", \"user\"])'])\n"))
-    r = subprocess.run(innerpytest.argv(f), cwd=f.parent, env=innerpytest.env(), capture_output=True, text=True,
-                       timeout=120)
-    assert r.returncode != 0, r.stdout
-    assert 'a test called the real gh/minbot/sudo' in r.stdout and 'test_child_calls_gh' in r.stdout
+def test_a_child_process_that_calls_gh_fails_its_test(tmp_path, monkeypatch):
+    """A python child does not get the conftest monkeypatches: the PATH shim stops it, and the
+    no_real_calls check fails the test. tangentswarm #604: in-process, with no nested pytest (a
+    nested pytest under the load of the deploy's full run did not finish in time)."""
+    log = tmp_path / 'refused.log'
+    shims = tmp_path / 'shims'
+    shims.mkdir()
+    shim = shims / 'gh'
+    shim.write_text(realcalls.SHIM.format(name='gh', log=log, rc=realcalls.RC))
+    shim.chmod(0o755)
+    monkeypatch.setenv('PATH', f"{shims}{os.pathsep}{os.environ['PATH']}")
+    r = subprocess.run([sys.executable, '-c', 'import os; os.execvp("gh", ["gh", "api", "user"])'],
+                       capture_output=True, text=True, timeout=CHILD_WAIT)
+    assert r.returncode == realcalls.RC and 'a test called the real gh' in r.stderr
+    seen = [0]
+    why = realcalls.new_calls_failure(log, seen)
+    assert why.startswith('a test called the real gh/minbot/sudo')
+    assert 'tests/test_realcalls.py::test_a_child_process_that_calls_gh_fails_its_test' in why
+    assert '\tgh\tapi user' in why
+    assert seen == [1] and realcalls.new_calls_failure(log, seen) == ''  # one call fails one test
 
 
-def test_a_test_that_leaves_a_thread_running_fails(tmp_path):
-    f = innerpytest.write(tmp_path, (
-        "import threading\n"
-        "STOP = threading.Event()\n"
-        "def test_leaves_a_thread():\n"
-        "    threading.Thread(target=STOP.wait, name='left-behind', daemon=True).start()\n"
-        "def test_ends_its_thread():\n"
-        "    t = threading.Thread(target=lambda: None, name='ends')\n"
-        "    t.start()\n"))
-    r = subprocess.run(innerpytest.argv(f), cwd=f.parent, env=innerpytest.env(), capture_output=True, text=True,
-                       timeout=120)
-    assert 'the test left threads running' in r.stdout and 'left-behind' in r.stdout
-    assert '2 passed, 1 error' in r.stdout  # the error is test_leaves_a_thread's teardown
+def test_the_installed_shims_are_what_a_child_finds_first():
+    """The shims of this run come first on the PATH that a child process inherits."""
+    for name in realcalls.NAMES:
+        assert shutil.which(name) == str(realcalls.DIR / name)
+
+
+def test_no_new_call_is_no_failure(tmp_path):
+    log = tmp_path / 'refused.log'
+    assert realcalls.new_calls_failure(log, [0]) == ''  # no log yet
+    log.write_text('t1\tgh\tapi x\n')
+    seen = [1]
+    assert realcalls.new_calls_failure(log, seen) == '' and seen == [1]
+
+
+def test_a_test_that_leaves_a_thread_running_fails():
+    """tangentswarm #604: the thread check in-process, with no nested pytest."""
+    stop = threading.Event()
+    before = threadguard.snapshot()
+    left_behind = threading.Thread(target=stop.wait, name='left-behind', daemon=True)
+    left_behind.start()
+    ends = threading.Thread(target=lambda: None, name='ends')
+    ends.start()
+    try:
+        assert threadguard.left_threads(before, 0.2) == [left_behind]
+        why = threadguard.left_failure(before, 0.2)
+        assert why.startswith('the test left threads running') and 'left-behind' in why and 'ends' not in why
+    finally:
+        stop.set()
+        left_behind.join()
+    assert threadguard.left_failure(before, 0.2) == ''
+
+
+def test_a_thread_that_ends_within_the_grace_passes():
+    stop = threading.Event()
+    before = threadguard.snapshot()
+    t = threading.Thread(target=stop.wait, name='slow-end')
+    t.start()
+    threading.Timer(0.1, stop.set).start()
+    assert threadguard.left_threads(before, 30) == []
+    assert not t.is_alive()
 
 
 def test_the_each_second_test_fakes_every_pass_that_each_second_calls():

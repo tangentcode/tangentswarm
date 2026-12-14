@@ -40,7 +40,9 @@ it passes TEST_TIMEOUT s, or when one test (tests/testwatch.py writes the runnin
 runs past PER_TEST_TIMEOUT s. Its stacks are dumped first, then every process of the run is
 killed, also a forked child that left the group. The row is not-deployed with tests 'timeout'
 and the test's name, and MethBot is woken. A timeout is a flaky hang, not a result: the next
-pass tries the sha again, until TIMEOUT_TRIES of its runs timed out.
+pass tries the sha again, until TIMEOUT_TRIES of its runs timed out. tangentswarm #604: a run
+whose one failure is a child process past its own timeout (subprocess.TimeoutExpired, a nested
+pytest on a loaded box) counts as a timeout too (child_timeout), not as a final failure.
 
 GitHub events during the restart: swarm-webhook writes each delivery to its inbox before it
 answers 200, and its worker handles the inbox at start, so a delivery that was received is
@@ -64,6 +66,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from xml.etree import ElementTree
 
 REPO = 'tangentcode/tangentswarm'
 UNITS = ('swarm-mcp-apikey', 'swarm-mcp-oauth', 'swarm-promoted', 'swarm-webhook')
@@ -214,6 +217,44 @@ def tagged(tag, proc=Path('/proc')):
     return out
 
 
+def child_timeout(report, tree=None):
+    """tangentswarm #604: the node id of the one failed test when its only failure is a child
+    process that ran past its own timeout (subprocess.TimeoutExpired), else None. Such a run is
+    a hang of a loaded box, like a run past the per-test timeout: the deploy tries the sha again
+    (TIMEOUT_TRIES), it is not a final failure. A run with another failure or an error stays
+    final. It reads pytest's JUnit XML report (report), never the output tail: long captured
+    output or a long warnings summary can push the traceback out of the tail (Codex on PR #605).
+    No report, or one that does not parse, is None."""
+    try:
+        root = ElementTree.parse(report).getroot()
+    except (OSError, ElementTree.ParseError):
+        return None
+    failed, errors = [], 0
+    for case in root.iter('testcase'):
+        errors += len(case.findall('error'))
+        failed += [(case, f) for f in case.findall('failure')]
+    if errors or len(failed) != 1:
+        return None
+    case, failure = failed[0]
+    if not (failure.get('message') or '').startswith(('subprocess.TimeoutExpired:', 'TimeoutExpired:')):
+        return None
+    return node_id(case.get('classname') or '', case.get('name') or '', tree)
+
+
+def node_id(classname, name, tree=None):
+    """The pytest node id of a JUnit test case: tests.test_x.TestC + test_y is
+    tests/test_x.py::TestC::test_y. The module is the longest prefix that is a file in tree."""
+    parts = classname.split('.')
+    for i in range(len(parts), 0, -1):
+        path = '/'.join(parts[:i]) + '.py'
+        if tree is not None and Path(tree, path).is_file():
+            return '::'.join([path, *parts[i:], name])
+    i = len(parts)  # no tree to look in: the classes are the parts that start upper case
+    while i > 1 and parts[i - 1][:1].isupper():
+        i -= 1
+    return '::'.join(['/'.join(parts[:i]) + '.py', *parts[i:], name])
+
+
 def current_test(path):
     """(node id, seconds since it started) of the running test, from tests/testwatch.py's file;
     (None, None) when there is none."""
@@ -358,29 +399,36 @@ class Deploy:
 
     # -- the steps --------------------------------------------------------------------------
     def tests(self, target):
-        """(passed, output, hung) of the full suite on target, in a scratch worktree. hung is
-        None, or the node id of the test that ran when the run timed out ('' when unknown)."""
+        """(passed, output, hung, child) of the full suite on target, in a scratch worktree. hung
+        is None, or the node id of the test that ran when the run timed out ('' when unknown).
+        child: hung is the one failed test, failed by a child process past its own timeout
+        (child_timeout, tangentswarm #604)."""
         tree = self.scratch / target[:12]
         current = self.scratch / f"{target[:12]}.current"
+        report = self.scratch / f"{target[:12]}.junit.xml"
         self.drop_tree(tree)
         tree.parent.mkdir(parents=True, exist_ok=True)
         rc, out = self.git('worktree', 'add', '--detach', str(tree), target)
         if rc:
-            return False, f"git worktree add failed: {out[-300:]}", None
+            return False, f"git worktree add failed: {out[-300:]}", None, False
         try:
             current.unlink(missing_ok=True)
+            report.unlink(missing_ok=True)
             env = dict(test_env(), PYTHONPATH=str(tree), PYTHONDONTWRITEBYTECODE='1')
-            rc, out = self._run([self.python, '-m', 'pytest', '-q', '-x', '-p', 'no:cacheprovider'],
+            rc, out = self._run([self.python, '-m', 'pytest', '-q', '-x', '-p', 'no:cacheprovider',
+                                 f"--junitxml={report}"],
                                 cwd=str(tree), env=env, timeout=TEST_TIMEOUT,
                                 watch=dict(per_test=PER_TEST_TIMEOUT, current=str(current)))
             hung = (current_test(current)[0] or '') if rc == 124 else None
-            return rc == 0, out, hung
+            child = None if rc in (0, 124) else child_timeout(report, tree)
+            return rc == 0, out, hung if child is None else child, child is not None
         finally:
             self.drop_tree(tree)
-            try:
-                current.unlink(missing_ok=True)
-            except OSError:
-                pass
+            for path in (current, report):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def drop_tree(self, tree):
         self.git('worktree', 'remove', '--force', str(tree))
@@ -461,17 +509,21 @@ class Deploy:
             row['detail'] = f"the live checkout {self.live} has local changes: not touched"
             self.report(f"tangentswarm deploy of {target[:8]} not done: {row['detail']}")
             return
-        ok, out, hung = self.tests(target)
+        ok, out, hung, child = self.tests(target)
         row['tests'] = 'pass' if ok else 'timeout' if hung is not None else 'fail'
         if hung is not None:
             # tangentswarm #470: a hang is not a test failure: name the test, and let the next
             # pass try the sha again until TIMEOUT_TRIES of its runs timed out
             row['result'] = 'not-deployed'
             row['hung'] = hung or None
-            row['detail'] = f"tests timed out in {hung or 'an unknown test'}: " + out[-800:]
+            # tangentswarm #604: or the one failure was a child process of hung past its own timeout
+            if child:
+                row['child_timeout'] = True
+            where = f"a child process of {hung}" if child else (hung or 'an unknown test')
+            row['detail'] = f"tests timed out in {where}: " + out[-800:]
             n = timeouts(target, self.log) + 1  # this run is not in the log yet
             again = n < TIMEOUT_TRIES
-            self.report(f"tangentswarm main {target[:8]}: the test run timed out in {hung or 'an unknown test'}: "
+            self.report(f"tangentswarm main {target[:8]}: the test run timed out in {where}: "
                         f"not deployed, the services stay on {prev[:8]}. "
                         + ('The next deploy pass tries it once more. ' if again else
                            f"{n} runs timed out: no more automatic tries. ") + out[-400:],

@@ -366,6 +366,7 @@ import realtmux  # noqa: E402
 # owns (a leftover child) fails the session.
 import realcalls  # noqa: E402
 import testwatch  # noqa: E402
+import threadguard  # noqa: E402
 REAL_CALLS_SEEN = [0]
 
 
@@ -387,11 +388,9 @@ def no_real_calls():
     """tangentswarm #470: fail the test that ran the real gh, minbot or sudo (or its child did)."""
     log = realcalls.SESSION_LOG  # also when the test points realcalls.LOG elsewhere
     yield
-    calls = realcalls.lines(log)
-    new, REAL_CALLS_SEEN[0] = calls[REAL_CALLS_SEEN[0]:], len(calls)
-    if new:
-        pytest.fail('a test called the real gh/minbot/sudo; fake it (tests/realcalls.py):\n' + '\n'.join(new[:20]),
-                    pytrace=False)
+    why = realcalls.new_calls_failure(log, REAL_CALLS_SEEN)
+    if why:
+        pytest.fail(why, pytrace=False)
 
 
 THREAD_GRACE = 3.0  # s a test's threads get to end after it, in all
@@ -402,21 +401,11 @@ def no_thread_left():
     """tangentswarm #470: fail a test that leaves a thread running. A leftover thread (a hub
     server that was never stopped) makes every later os.fork() in the suite a fork of a threaded
     process, which can deadlock the child: the Dec 9 deploy test run hung for 3 hours."""
-    import threading
-    import time
-    before = set(threading.enumerate())
+    before = threadguard.snapshot()
     yield
-    end = time.monotonic() + THREAD_GRACE
-    left = []
-    for t in threading.enumerate():
-        if t in before or t is threading.current_thread():
-            continue
-        t.join(max(0.0, end - time.monotonic()))
-        if t.is_alive():
-            left.append(t)
-    if left:
-        pytest.fail('the test left threads running (stop them in its teardown): '
-                    + ', '.join(f"{t.name} ({getattr(t, '_target', None)})" for t in left), pytrace=False)
+    why = threadguard.left_failure(before, THREAD_GRACE)
+    if why:
+        pytest.fail(why, pytrace=False)
 
 
 def pytest_sessionfinish(session, exitstatus):
