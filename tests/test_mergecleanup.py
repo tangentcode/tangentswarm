@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from tangentswarm import board, mergecleanup as C, webhook as W
+from tangentswarm import board, mergecleanup as C, webhook as W, worktrees as worktrees_mod
 
 PLATFORM = 'tangentcode/platform'
 TS = 'tangentcode/tangentswarm'
@@ -165,6 +165,47 @@ def test_a_dirty_worktree_is_kept_with_its_worker_and_reported_once(w):
     (w.top / 'methodology.docs-x' / 'notes.md').unlink()  # someone cleaned it: the next pass removes it
     assert [x['state'] for x in C.sweep(full=False, out=lambda line: None, **w.kw())] == [C.DONE]
     assert gone(path) and len(w.reports) == 1
+
+
+def submodule_tree(w, branch):
+    """tangentswarm #581: a merged worker tree with a checked-out submodule: (path, head, lib)."""
+    path, _ = w.worktree('b4', branch)
+    lib = w.tmp / 'lib.git'
+    subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(lib)], check=True)
+    seed = w.tmp / 'libseed'
+    subprocess.run(['git', 'clone', '-q', str(lib), str(seed)], check=True, capture_output=True)
+    git(seed, 'commit', '-q', '--allow-empty', '-m', 'lib root')
+    git(seed, 'push', '-q', 'origin', 'HEAD:main')
+    git(path, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', str(lib), 'lib')
+    git(path, 'commit', '-q', '-m', 'add lib')
+    git(path, 'push', '-q', 'origin', branch)
+    return path, git(path, 'rev-parse', 'HEAD'), w.top / f'b4.{branch}' / 'lib'
+
+
+def test_a_clean_worktree_with_a_submodule_is_removed(w):
+    path, head, lib = submodule_tree(w, 'sub-x')
+    w.worker(path, '@5')
+    r = C.after_merge('tangentstorm/b4', 73, 'sub-x', head, **w.kw())
+    assert r['state'] == C.DONE, r['notes']
+    assert w.exited == [11] and gone(path) and 'sub-x' not in w.branches('b4')
+    assert w.dropped == [(73, path)] and w.reports == []
+
+
+def test_a_worktree_with_unpushed_submodule_work_is_kept_with_its_worker(w):
+    path, head, lib = submodule_tree(w, 'sub-y')
+    w.worker(path, '@6')
+    git(lib, 'commit', '-q', '--allow-empty', '-m', 'only here')
+    git(path, 'commit', '-q', '-am', 'lib moves')
+    git(path, 'push', '-q', 'origin', 'sub-y')
+    head = git(path, 'rev-parse', 'HEAD')
+    assert worktrees_mod._dirty_lines(path) == []  # the tree's own status shows nothing
+    r = C.after_merge('tangentstorm/b4', 74, 'sub-y', head, **w.kw())
+    assert r['state'] == C.DIRTY and any('unpushed work in its submodules' in n for n in r['notes'])
+    assert w.exited == [] and w.killed == [] and not gone(path)  # the worker was not ended
+    assert [x[2] for x in w.reports] == ['dirty']
+    git(lib, 'push', '-q', 'origin', 'HEAD:main')  # made safe: a later pass removes it
+    res = C.sweep(full=False, out=lambda line: None, **w.kw())
+    assert [x['state'] for x in res] == [C.DONE] and gone(path)
 
 
 def test_a_local_branch_with_commits_beyond_the_pr_head_is_kept_and_reported_once(w):

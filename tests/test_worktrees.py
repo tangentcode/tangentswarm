@@ -319,6 +319,137 @@ def test_remove_refuses_worktrees_in_use(w, monkeypatch):
     assert not os.path.exists(wt['path'])
 
 
+# -- tangentswarm #581: a tree with submodules. git removes it only with --force --------------
+
+FILE_OK = ('-c', 'protocol.file.allow=always')  # the submodule's origin is a local path here
+
+
+def lib_origin(w):
+    """A bare repo with one commit: the origin of the submodule `lib`."""
+    seed, origin = w.tmp / 'libseed', w.tmp / 'lib.git'
+    if not origin.exists():
+        seed.mkdir()
+        sh('git', 'init', '-q', '-b', 'main', cwd=seed)
+        commit(str(seed), 'lib.txt')
+        sh('git', 'clone', '-q', '--bare', str(seed), str(origin), cwd=w.tmp)
+    return str(origin)
+
+
+def tree_with_submodule(w, branch='feat'):
+    """A worktree of proj with the submodule `lib` checked out and committed: (tree, lib)."""
+    wt = worktrees.ensure_worktree('proj', branch)
+    sh('git', *FILE_OK, 'submodule', '--quiet', 'add', lib_origin(w), 'lib', cwd=wt['path'])
+    sh('git', 'commit', '-q', '-m', 'add lib', cwd=wt['path'])
+    return wt['path'], os.path.join(wt['path'], 'lib')
+
+
+def test_remove_takes_a_clean_tree_with_a_checked_out_submodule(w):
+    tree, lib = tree_with_submodule(w)
+    assert os.path.isfile(os.path.join(lib, 'lib.txt'))
+    plain = subprocess.run(['git', 'worktree', 'remove', tree], cwd=w.repo, capture_output=True, text=True)
+    assert plain.returncode != 0 and os.path.isdir(tree)  # git alone refuses it: the bug
+    assert worktrees.submodule_work(tree) == []
+    assert worktrees.remove_worktree('proj', 'feat')['removed']
+    assert not os.path.exists(tree)
+    assert all(e['branch'] != 'feat' for e in worktrees.worktree_entries(w.repo))
+    assert sh('git', 'branch', '--list', 'feat', cwd=w.repo)  # the branch has the commit still
+
+
+def test_remove_takes_a_tree_whose_submodule_is_not_checked_out(w):
+    sh('git', *FILE_OK, 'submodule', '--quiet', 'add', lib_origin(w), 'lib', cwd=w.other)
+    sh('git', 'commit', '-q', '-m', 'add lib', cwd=w.other)
+    sh('git', 'push', '-q', 'origin', 'main', cwd=w.other)
+    wt = worktrees.ensure_worktree('proj', 'feat')
+    assert worktrees.has_submodules(wt['path']) and os.listdir(os.path.join(wt['path'], 'lib')) == []
+    assert worktrees.remove_worktree('proj', 'feat')['removed']
+    assert not os.path.exists(wt['path'])
+
+
+@pytest.mark.parametrize('hidden', [False, True])
+def test_remove_refuses_a_dirty_submodule(w, hidden):
+    """hidden: `submodule.<name>.ignore` keeps the change out of the tree's own status."""
+    tree, lib = tree_with_submodule(w)
+    if hidden:
+        sh('git', 'config', 'submodule.lib.ignore', 'all', cwd=tree)
+    open(os.path.join(lib, 'wip.txt'), 'w').close()
+    assert bool(worktrees._dirty_lines(tree)) is not hidden
+    assert worktrees.submodule_work(tree) == ['lib: ?? wip.txt']
+    # the tree's own status names only the submodule; the submodule check names the file
+    shown = 'lib: [?][?] wip.txt' if hidden else ' M lib'
+    with pytest.raises(WorktreeError, match=f'(?s)REFUSING.*uncommitted.*{shown}'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isfile(os.path.join(lib, 'wip.txt'))
+    with open(os.path.join(lib, 'lib.txt'), 'a') as f:  # a tracked change is refused too
+        f.write('more')
+    os.remove(os.path.join(lib, 'wip.txt'))
+    assert worktrees.submodule_work(tree) == ['lib:  M lib.txt']
+    with pytest.raises(WorktreeError, match='(?s)REFUSING.*uncommitted'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert open(os.path.join(lib, 'lib.txt')).read().endswith('more')
+    sh('git', 'checkout', '-q', '--', 'lib.txt', cwd=lib)
+    assert worktrees.remove_worktree('proj', 'feat')['removed'] and not os.path.exists(tree)
+
+
+def test_remove_refuses_a_submodule_commit_that_is_on_no_remote(w):
+    tree, lib = tree_with_submodule(w)
+    sha = commit(lib, 'new.txt')
+    sh('git', 'commit', '-q', '-am', 'lib moves', cwd=tree)  # the tree itself is clean
+    assert worktrees._dirty_lines(tree) == []
+    with pytest.raises(WorktreeError, match=f'(?s)REFUSING.*unpushed work in its submodules.*lib: commit {sha[:7]}'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isfile(os.path.join(lib, 'new.txt'))
+    sh('git', 'push', '-q', 'origin', 'HEAD:main', cwd=lib)
+    assert worktrees.remove_worktree('proj', 'feat')['removed'] and not os.path.exists(tree)
+
+
+def test_remove_refuses_a_submodule_stash_and_a_local_branch_commit(w):
+    tree, lib = tree_with_submodule(w)
+    with open(os.path.join(lib, 'lib.txt'), 'a') as f:
+        f.write('more')
+    sh('git', 'stash', '-q', cwd=lib)
+    assert worktrees._dirty_lines(tree) == [] and worktrees._dirty_lines(lib) == []
+    with pytest.raises(WorktreeError, match='is on no remote'):
+        worktrees.remove_worktree('proj', 'feat')
+    sh('git', 'stash', 'drop', '-q', cwd=lib)
+    start = head(lib)
+    sh('git', 'checkout', '-q', '-b', 'side', cwd=lib)
+    commit(lib, 'side.txt')
+    sh('git', 'checkout', '-q', '--detach', start, cwd=lib)  # HEAD is back at the recorded commit
+    assert worktrees._dirty_lines(tree) == []
+    with pytest.raises(WorktreeError, match='is on no remote'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isdir(tree)
+
+
+def test_remove_checks_again_right_before_the_forced_remove(w, monkeypatch):
+    """Class 1: a file that shows up after the first check, while git refuses the plain remove,
+    is seen by the check before --force."""
+    tree, lib = tree_with_submodule(w)
+    real, calls = worktrees.git, []
+
+    def git(args, cwd, **kw):
+        r = real(args, cwd, **kw)
+        if args[:2] == ['worktree', 'remove']:
+            calls.append(args)
+            open(os.path.join(lib, 'late.txt'), 'w').close()
+        return r
+    monkeypatch.setattr(worktrees, 'git', git)
+    with pytest.raises(WorktreeError, match='(?s)REFUSING.*uncommitted'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert calls == [['worktree', 'remove', tree]]  # --force was never run
+    assert os.path.isfile(os.path.join(lib, 'late.txt'))
+
+
+def test_remove_never_forces_a_tree_without_submodules(w):
+    wt = worktrees.ensure_worktree('proj', 'feat')
+    sh('git', 'worktree', 'lock', wt['path'], cwd=w.repo)
+    with pytest.raises(WorktreeError, match='git worktree remove .* failed'):
+        worktrees.remove_worktree('proj', 'feat')
+    assert os.path.isdir(wt['path'])
+    sh('git', 'worktree', 'unlock', wt['path'], cwd=w.repo)
+    assert worktrees.remove_worktree('proj', 'feat')['removed']
+
+
 def test_remove_never_touches_the_plain_checkout(w):
     with pytest.raises(WorktreeError, match='plain checkout'):
         worktrees.remove_worktree('proj', 'main')
