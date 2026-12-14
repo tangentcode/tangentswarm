@@ -176,16 +176,21 @@ class Launcher:
     # -- the steps --------------------------------------------------------------------
     def pick_branch(self, n, title):
         """The short slug, or slug-<N> when another PR's branch already has that name."""
-        b = slug(title, n)
-        if b in board.protected_anywhere():  # tangentswarm #563: never a protected name (a title "Work")
-            b = f"{b}-{n}"
+        # tangentswarm #563: never a name that is protected on any repo (a title "Work"). Codex
+        # on PR #570: every candidate is checked, also the -<N> fallback (a list may have both).
+        protected = board.protected_anywhere()
+        base = slug(title, n)
+        free = [c for c in [base, f"{base}-{n}"] + [f"{base}-{n}-{k}" for k in range(2, 6)] if c not in protected]
+        if len(free) < 2:
+            raise RuntimeError(f"no branch name for #{n}: {base}, {base}-{n} and {base}-{n}-2..5 are protected names")
+        b = free[0]
         if not self.git('ls-remote', 'origin', f'refs/heads/{b}', check=False).strip():
             return b
         # tangentswarm #373: a failed read raises. As '' it picked <slug>-<N>, and draft_pr then
         # opened a second PR next to the issue's own PR on <slug>.
         body = self.sh('gh', 'pr', 'list', '-R', REPO, '--head', b, '--state', 'open', '--json', 'body',
                        '--jq', '.[0].body', check=True)
-        return b if closes(body, n) else f"{b}-{n}"
+        return b if closes(body, n) else free[1]
 
     def builds_on(self, n):
         """(PR, branch) when issue n's body says "Builds on #X" and #X is an open PR of REPO,

@@ -173,3 +173,33 @@ def test_an_open_pr_on_work_of_another_repo_keeps_its_worker(tmp_path):
     w = World(tmp_path, remote={'work'}, prs={'work': (50, 'Fixes #98')}, linked=[(50, 'work', 'OPEN', TS)])
     w.launcher().run()
     assert w.worktrees == [('tangentswarm', 'work')]
+
+
+def test_a_platform_launch_checks_the_numbered_fallback_too(monkeypatch):
+    """Codex on PR #570: a list with both the slug and <slug>-<N> gave the protected <slug>-<N>."""
+    monkeypatch.setattr(board, 'BOARDS', [P4, B6, make_board([TANCO], protected=['live', 'live-412'])])
+    lz = launcher.Launcher(g=gate(), run=Run(), git_dir='/nowhere')
+    assert lz.pick_branch(412, 'Live') == 'live-412-2'
+    # the name is taken by another PR: the next name is never a protected one either
+    monkeypatch.setattr(board, 'BOARDS', [P4, B6, make_board([TANCO], protected=['save-icon-412'])])
+    taken = launcher.Launcher(g=gate(), run=Run(branch_exists=True, pr_exists='Fixes #7'), git_dir='/nowhere')
+    assert taken.pick_branch(412, 'Save icon') == 'save-icon-412-2'
+    own = launcher.Launcher(g=gate(), run=Run(branch_exists=True, pr_exists='Fixes #412'), git_dir='/nowhere')
+    assert own.pick_branch(412, 'Save icon') == 'save-icon'
+
+
+def test_a_platform_launch_with_no_name_left_makes_nothing(monkeypatch):
+    names = ['live', 'live-412'] + [f'live-412-{k}' for k in range(2, 6)]
+    monkeypatch.setattr(board, 'BOARDS', [P4, B6, make_board([TANCO], protected=names[:-1])])
+    lz = launcher.Launcher(g=gate(), run=Run(), git_dir='/nowhere')
+    with pytest.raises(RuntimeError, match='are protected names'):
+        lz.pick_branch(412, 'Live')
+
+
+def test_a_project6_launch_with_every_name_protected_makes_nothing(tmp_path, monkeypatch):
+    names = ['live', 'live-98'] + [f'live-98-{k}' for k in range(2, 6)]
+    monkeypatch.setattr(board, 'BOARDS', [P4, B6, make_board([TANCO], protected=names)])
+    w = World(tmp_path)
+    with pytest.raises(RuntimeError, match='no free branch name'):
+        w.launcher(title='Live').run()
+    assert w.worktrees == [] and w.starts == []
