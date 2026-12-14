@@ -333,3 +333,76 @@ def test_a_second_hold_after_a_lift_gets_its_own_comment_and_lift(mover):
     h.items[(TS, 928)]['labels'] = []
     B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
     assert len(w.calls) == 2 and w.calls[0][3] != w.calls[1][3] and h.items[(TS, 120)]['labels'] == []
+
+
+# -- Codex on PR #609: the hold can come back while the lift runs (class 1 and 5) -----------------
+
+def _on(h, match, change):
+    """An sh that makes change() once, right before the first call that match(argv) names."""
+    real, left = h.sh, [1]
+
+    def sh(argv):
+        if left[0] and match(argv):
+            left[0] -= 1
+            change()
+        return real(argv)
+    return sh
+
+
+def _lift_comment(argv):
+    return argv[3:4] == ['POST'] and argv[4].endswith('/comments') and B.FOLLOW_LIFT_MARK in argv[-1]
+
+
+def _delete(argv):
+    return argv[3:4] == ['DELETE']
+
+
+def _relabel(h):
+    return lambda: h.items[(TS, 928)].update(labels=['blocked'])
+
+
+def _own_hold(h):
+    return lambda: h.comment(TS, 120, B.hold_body([(TS, 203)], 'CI gate'))
+
+
+def _own_native(h):
+    return lambda: h.block((TS, 120), (TS, 203))
+
+
+@pytest.mark.parametrize('when', [_lift_comment, _delete])
+@pytest.mark.parametrize('change', [_relabel, _own_hold, _own_native])
+def test_a_hold_that_comes_back_during_the_lift_keeps_the_label_and_wakes_nothing(when, change, mover):
+    h = held_world(mover)
+    h.add(TS, 203)
+    h.items[(TS, 928)]['labels'] = []
+    w = Waker()
+    rs = B.follow(gql=h.gql, sh=_on(h, when, change(h)), repos=[TS], wake=w)
+    assert w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels'] and rs == []
+    assert not list(B.wake_dir().glob('*.json'))
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)  # the next pass: still held, still no wake
+    assert w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels']
+
+
+def test_the_lift_goes_on_when_nothing_changed_after_a_retry(mover):
+    """The same lift, tried again after a hold that came and went, still lifts once."""
+    h = held_world(mover)
+    h.items[(TS, 928)]['labels'] = []
+    w = Waker()
+    B.follow(gql=h.gql, sh=_on(h, _delete, _relabel(h)), repos=[TS], wake=w)
+    assert w.calls == []
+    h.items[(TS, 928)]['labels'] = []
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert len(w.calls) == 1 and h.items[(TS, 120)]['labels'] == []
+    assert sum(B.FOLLOW_LIFT_MARK in b for b in h.bodies(TS, 120)) == 1
+
+
+# the neighbor in the follow: the issue loses the label while the PR is being labeled
+def test_an_issue_unheld_during_the_follow_gets_no_move_and_the_next_pass_lifts_the_label(mover):
+    h = world()
+    m = mover(h)
+    label = lambda argv: argv[3:4] == ['POST'] and argv[4].endswith('/labels')  # noqa: E731
+    B.follow(gql=h.gql, sh=_on(h, label, lambda: h.items[(TS, 928)].update(labels=[])), repos=[TS], wake=Waker())
+    assert m.calls == [] and h.items[(TS, 120)]['col'] == board.IN_PROGRESS
+    w = Waker()
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert h.items[(TS, 120)]['labels'] == [] and len(w.calls) == 1

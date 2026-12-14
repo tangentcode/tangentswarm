@@ -990,6 +990,8 @@ def _follow_pr(repo, n, gql, sh, move):
         card, col = card_of(item, repo)
         if col not in FOLLOW_COLS:
             return _res('skip', f"{what} has the {LABEL} label and left the flow for {col or 'no column'}")
+        if not _held_issues(item, repo):  # Codex on PR #609: the issue hold ended meanwhile; unfollow lifts it
+            return _res('skip', f"{what}: its issue lost the {LABEL} label during the hold; no move")
     (move or _move)(repo, n, 'pr', card, board.BLOCKED, col)
     now = read_item(gql, repo, n)
     if card_of(now, repo)[1] != board.BLOCKED or not is_blocked(_names(now)):
@@ -1029,11 +1031,29 @@ def _unfollow_pr(repo, n, gql, sh, wake):
     if any(st != 'CLOSED' for b, st in own.items() if b != (repo, n)):
         return _res('skip', f"{what} has an open native blocker of its own: it stays held")
     fid = _hold_id(at)
+    changed = f"{what}: the follow hold changed during the lift; the next pass checks it again"
+
+    # Codex on PR #609: the issue can get the label again (or the PR a hold of its own) while
+    # the blockers are read and the lift comment is posted. Each step below reads the PR again
+    # and goes on only for the same follow hold with no held issue.
+    def stale(now):
+        if not now or now.get('state') != 'OPEN' or _hold_id(follow_state(_comments(now))[0]) != fid:
+            return True
+        if _held_issues(now, repo):
+            return True
+        try:
+            return any(st != 'CLOSED' for b, st in N.fetch_states(repo, n, sh=sh).items() if b != (repo, n))
+        except Exception:
+            return True
+
     if not lifted:
         sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={follow_lift_body(fid)}'])
+    now = read_item(gql, repo, n)
+    if stale(now):
+        return _res('held', changed)
     # the key ends with the current hold comment id, as retry_wakes() compares it
-    key = f"blocked-follow-lift:{what}:{fid}:{_current(item)[0]}"
-    keep_wake(repo, n, [], item.get('headRefOid'), key)
+    key = f"blocked-follow-lift:{what}:{fid}:{_current(now)[0]}"
+    keep_wake(repo, n, [], now.get('headRefOid'), key)
     own_unlabel(repo, n)  # its `unlabeled` event is this lift, not a person's (tangentswarm #465)
     try:
         sh(['gh', 'api', '-X', 'DELETE', f'repos/{repo}/issues/{n}/labels/{LABEL}'])
@@ -1042,7 +1062,14 @@ def _unfollow_pr(repo, n, gql, sh, wake):
             drop_own_unlabel(repo, n)
             return _res('error', f"{what}: the label removal failed ({type(e).__name__}: {str(e)[:120]}); "
                                  "the next pass tries again")
-    if is_blocked(_names(read_item(gql, repo, n))):
+    now = read_item(gql, repo, n)
+    if stale(now):  # held again just before the removal: the label goes back on, and no wake
+        drop_wake(key)
+        if now and now.get('state') == 'OPEN' and not is_blocked(_names(now)):
+            _label(sh, repo, n)
+        drop_own_unlabel(repo, n)
+        return _res('held', changed)
+    if is_blocked(_names(now)):
         drop_own_unlabel(repo, n)
         return _res('error', f"{what}: the {LABEL} label is still on it; the next pass tries again")
     note = send_wake(key, wake, gql)
