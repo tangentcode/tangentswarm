@@ -38,6 +38,7 @@ h1 { font-size: 18px; margin: 0; }
 .dot.idle, .badge.idle { background: var(--idle); }
 .dot.shell, .badge.shell { background: var(--shell); }
 .dot.program, .badge.program { background: var(--program); }
+.badge.blocked { background: var(--error); color: #fff; }   /* a window state: Claude waits for an answer */
 .toggle { color: var(--muted); user-select: none; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
@@ -65,37 +66,13 @@ th { position: sticky; top: 0; background: var(--head); font-weight: 600; color:
 }
 tr.row-shell td { opacity: 0.75; }
 
-.layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 0; align-items: start; }
 .panel { min-width: 0; }
-.panel.limits { border-left: 1px solid var(--line); }
 .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 10px 12px 6px; }
 h2 { font-size: 15px; margin: 0; }
-h3 { font-size: 13px; margin: 0; color: var(--muted); }
-.acct { min-width: 12em; }
-.api { min-width: 9em; color: var(--muted); }
-tr.acct-cont td { border-bottom-color: transparent; }
-tr.acct-first td { border-top: 1px solid var(--line); }
-.badge.ok { background: var(--working); }
-.badge.blocked { background: var(--error); color: #fff; }
-.badge.stale { background: var(--idle); }
-.queue { padding: 6px 12px 14px; border-top: 1px solid var(--line); }
-.queue > div { margin-top: 3px; }
-@media (max-width: 1100px) {
-  .layout { grid-template-columns: 1fr; }
-  .panel.limits { border-left: 0; border-top: 1px solid var(--line); }
-}
 
 
 .pad { padding: 8px 12px; }
-.lcard { padding: 8px 12px 10px; border-top: 1px solid var(--line); }
-.lcard-name { font-weight: 600; }
-.lw { display: grid; grid-template-columns: minmax(7em, 1.3fr) minmax(6em, 1fr) minmax(9em, 1.4fr) 5.5em; gap: 4px 10px; padding: 3px 0; align-items: baseline; }
-.lw-head { border-bottom: 1px solid var(--line); margin-top: 4px; }
-.lw-reset { white-space: nowrap; }
 .reason { color: var(--idle); margin-top: 2px; }
-.src { margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.badge.unknown { background: var(--shell); }
-.panel.limits { overflow-x: hidden; }
 
 /* ticket column */
 .tlink { color: var(--fg); text-decoration: none; }
@@ -251,9 +228,9 @@ header { position: relative; padding-right: 230px; }
 .ubar.unknown .utrack { border-style: dashed; }
 .upct { color: var(--muted); font-variant-numeric: tabular-nums; }
 .ubar.unknown .upct { font-style: italic; }
+.error-text { color: var(--error); }
 .udetail { margin: 4px 0 2px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--head); font-size: 12px; max-width: 760px; }
 .udw { display: grid; grid-template-columns: minmax(8em, 1fr) minmax(8em, 1fr) minmax(12em, 1.5fr); gap: 2px 10px; }
-.limits-all > summary { cursor: pointer; }
 
 /* ---- events panel (#508): a split view at the bottom, or the whole pop-up window ---- */
 .vtab#events-toggle { margin-left: 8px; }

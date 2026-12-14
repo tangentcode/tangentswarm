@@ -5,6 +5,8 @@
 // An account with no number is an empty outline marked "unknown".
 // A click on a bar opens its detail (plan, windows, reset times, source) under the strip;
 // a second click, or Escape anywhere on the page, closes it.
+// The strip is the only place that shows the limits (tangentswarm #548), so it also shows a
+// failed load: fail(why) writes the error while there are no bars. Bars on screen stay.
 import { barOf, type Bar, type LimitAccount } from './usage-bars.ts';
 
 export interface LimitsAnswer {
@@ -78,6 +80,11 @@ export class UsageStrip extends HTMLElement {
     }
     this.accounts = data.accounts;
     this.draw();
+  }
+
+  fail(why: unknown): void {
+    if (this.accounts.length) return;
+    this.innerHTML = `<div class="ubars"><span class="error-text small">limits: ${esc(why)}</span></div>`;
   }
 
   get openAccount(): string | null {

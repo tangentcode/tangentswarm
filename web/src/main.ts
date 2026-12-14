@@ -2,10 +2,11 @@ import './style.css';
 import './server-clock.ts';
 import './usage-strip.ts';
 import './swarm-events.ts';
+import { SHELL_HTML } from './shell.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
 import { capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
-import { apiFetch, LOGOUT_PATH } from './site-login.ts';
+import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 
@@ -15,99 +16,7 @@ const LIMITS_API = "/status/api/limits";
 const LIMITS_REFRESH_MS = 60000; // the server caches limits for 60 s
 
 const app = document.querySelector('#app');
-app.innerHTML = `
-  <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
-  <header>
-    <div class="title-row">
-      <h1>Swarm status</h1>
-      <nav class="views">
-        <button type="button" class="vtab" data-view="windows">Windows</button>
-        <button type="button" class="vtab" data-view="boards">Boards</button>
-        <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
-        <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
-      </nav>
-    </div>
-    <div class="meta" id="windows-meta">
-      <span id="counts"></span>
-      <span id="capacity" class="capacity" title="how many more workers the swarm can start now"></span>
-      <span id="updated" class="muted"></span>
-      <label class="toggle"><input type="checkbox" id="only-claude" /> Claude windows only</label>
-    </div>
-    <server-clock id="uptime" class="uptime small"></server-clock>
-  </header>
-  <p id="error" class="error" hidden></p>
-  <section id="view-boards" class="boards-view" hidden>
-    <div class="boards-bar">
-      <div id="board-tabs" class="board-tabs"></div>
-      <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
-      <button type="button" id="boards-reload" class="btn">Reload</button>
-      <span id="boards-status" class="muted small"></span>
-    </div>
-    <p id="boards-error" class="error" hidden></p>
-    <div id="boards"><div class="muted pad">Loading…</div></div>
-  </section>
-  <div class="layout" id="view-windows">
-  <section class="panel">
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th class="num">#</th>
-          <th>Ticket</th>
-          <th>State</th>
-          <th>Last activity</th>
-        </tr>
-      </thead>
-      <tbody id="rows"><tr><td colspan="4" class="muted">Loading…</td></tr></tbody>
-    </table>
-  </div>
-  <div class="panel-head parked-head">
-    <h2>Parked</h2>
-    <span id="parked-count" class="muted small"></span>
-  </div>
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Ticket</th>
-          <th>Parked</th>
-          <th></th>
-        </tr>
-      </thead>
-      <tbody id="parked-rows"><tr><td colspan="3" class="muted">Loading…</td></tr></tbody>
-    </table>
-  </div>
-  </section>
-  <aside class="panel limits">
-    <div class="panel-head">
-      <h2>Account limits</h2>
-      <span id="limits-updated" class="muted small"></span>
-    </div>
-    <p id="limits-error" class="error" hidden></p>
-    <details class="limits-all">
-      <summary class="muted small pad">All account details (or click a bar at the top)</summary>
-      <div id="limit-rows" class="limit-cards"><div class="muted pad">Loading…</div></div>
-    </details>
-    <div id="waiting"></div>
-  </aside>
-  </div>
-  <div id="events-dock" class="events-dock" hidden>
-    <div class="events-grip" id="events-grip" title="drag to resize"></div>
-  </div>
-  <div id="pane-modal" class="modal" hidden>
-    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="pane-title">
-      <div class="modal-head">
-        <div id="pane-title" class="modal-title"></div>
-        <span id="pane-updated" class="muted small"></span>
-        <button id="pane-reload" type="button" class="btn" hidden>Reload</button>
-        <button id="pane-close" type="button" class="modal-close" aria-label="Close">×</button>
-      </div>
-      <p id="pane-error" class="error" hidden></p>
-      <pre id="pane-screen" class="term"></pre>
-      <div id="transcript" class="transcript" hidden></div>
-    </div>
-  </div>
-`;
+app.innerHTML = SHELL_HTML;
 
 const rowsEl = document.querySelector('#rows');
 const parkedRowsEl = document.querySelector('#parked-rows');
@@ -278,118 +187,16 @@ async function refresh() {
 }
 
 
-// ---- account limits panel -------------------------------------------------
-const limitRowsEl = document.querySelector('#limit-rows');
-const limitsUpdatedEl = document.querySelector('#limits-updated');
-const limitsErrorEl = document.querySelector('#limits-error');
-const waitingEl = document.querySelector('#waiting');
+// ---- account limits: the usage strip at the top (tangentswarm #548: no side panel) --------
 const usageStripEl = document.querySelector('#usage-strip');
-
-const ET = 'America/New_York';
-
-function etTime(epochS) {
-  if (!epochS) return '';
-  return new Date(epochS * 1000).toLocaleString('en-US', {
-    timeZone: ET, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
-  }) + ' ET';
-}
-
-function until(epochS, nowS) {
-  if (!epochS) return '';
-  let s = Math.round(epochS - nowS);
-  if (s <= 0) return 'now';
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  if (d > 0) return `in ${d}d ${h}h`;
-  if (h > 0) return `in ${h}h ${m}m`;
-  return `in ${m}m`;
-}
-
-function fmtNum(n) {
-  if (n === null || n === undefined) return null;
-  return Number.isInteger(n) ? n.toLocaleString('en-US') : String(n);
-}
-
-function remainingText(w) {
-  const r = fmtNum(w.remaining);
-  const l = fmtNum(w.limit);
-  if (r === null) return '<span class="muted">—</span>';
-  if (w.unit === '%') return `${r}% left`;
-  if (l === null) return `${r} left`;
-  return `${r} / ${l}`;
-}
-
-function blockedBadge(b) {
-  if (b === true) return '<span class="badge blocked">blocked</span>';
-  if (b === false) return '<span class="badge ok">ok</span>';
-  return '<span class="badge unknown">unknown</span>';
-}
-
-function renderLimits(data) {
-  const nowS = Date.now() / 1000;
-  limitsUpdatedEl.textContent = `updated ${new Date(data.generated_at * 1000).toLocaleTimeString('en-US', { timeZone: ET })} ET`;
-  const out = [];
-  for (const a of data.accounts || []) {
-    const statusNote = a.status === 'stale' ? ' <span class="badge stale">stale</span>' : '';
-    const asOf = a.as_of ? ` <span class="muted small">as of ${esc(etTime(a.as_of))}</span>` : '';
-    const wins = (a.windows || []).map((w) => {
-      const reset = w.reset_at
-        ? `${esc(etTime(w.reset_at))} <span class="muted">${esc(until(w.reset_at, nowS))}</span>`
-        : '<span class="muted">—</span>';
-      return `<div class="lw">
-        <div class="lw-label">${esc(w.label)}</div>
-        <div class="lw-rem">${remainingText(w)}${w.note ? `<div class="muted small">${esc(w.note)}</div>` : ''}</div>
-        <div class="lw-reset">${reset}</div>
-        <div class="lw-blocked">${blockedBadge(w.blocked)}</div>
-      </div>`;
-    }).join('');
-    const unknownRow = wins ? '' : `<div class="lw">
-        <div class="lw-label muted">limit</div><div class="lw-rem muted">unknown</div>
-        <div class="lw-reset muted">unknown</div><div class="lw-blocked">${blockedBadge(null)}</div></div>`;
-    out.push(`<div class="lcard">
-      <div class="lcard-head">
-        <div><span class="lcard-name">${esc(a.name)}</span>${statusNote}${asOf}</div>
-        <div class="muted small">${esc(a.api)}</div>
-      </div>
-      ${a.reason ? `<div class="reason small">${esc(a.reason)}</div>` : ''}
-      <div class="lw lw-head muted small"><div>Window</div><div>Remaining / limit</div><div>Resets (ET)</div><div>Blocked</div></div>
-      ${wins}${unknownRow}
-      <div class="muted small src" title="${esc(a.source)}">source: ${esc(a.source)}</div>
-    </div>`);
-  }
-  limitRowsEl.innerHTML = out.join('') || '<div class="muted pad">No accounts.</div>';
-
-  waitingEl.innerHTML = (data.waiting || []).map((q) => {
-    const cols = {};
-    for (const it of q.items || []) cols[it.column || '?'] = (cols[it.column || '?'] || 0) + 1;
-    const colTxt = Object.entries(cols).map(([k, v]) => `${v} in ${k}`).join(', ');
-    const nums = (q.items || []).map((it) => `#${it.number}`).join(', ');
-    const pickup = q.pickup_on === true ? 'on' : q.pickup_on === false ? 'off' : 'unknown';
-    return `<div class="queue">
-      <div class="panel-head queue-head"><h3>Waiting for a token reset</h3></div>
-      ${q.count === null || q.count === undefined
-        ? `<div><strong>unknown</strong> ${esc(q.label)} tickets <span class="reason small">${esc(q.snapshot_error || q.error || 'no board snapshot')}</span></div>`
-        : `<div><strong>${esc(q.count)}</strong> ${esc(q.label)} ticket${q.count === 1 ? '' : 's'}${colTxt ? ` <span class="muted small">(${esc(colTxt)})</span>` : ''}</div>`}
-      <div class="small">Pickup: <span class="badge ${pickup === 'on' ? 'ok' : 'idle'}">${esc(pickup)}</span> <span class="muted">${esc(q.pickup_why || '')}</span></div>
-      ${q.reset_at ? `<div class="small">Weekly reset (${esc(q.reset_rule || '')}): ${esc(etTime(q.reset_at))} <span class="muted">${esc(until(q.reset_at, nowS))}</span></div>` : ''}
-      ${q.window_opens_at && !q.pickup_on ? `<div class="small muted">Pickup window opens ${esc(etTime(q.window_opens_at))}</div>` : ''}
-      ${nums ? `<details class="small"><summary class="muted">tickets</summary><div class="mono">${esc(nums)}</div></details>` : ''}
-      ${q.snapshot_at ? `<div class="muted small">board snapshot ${esc(etTime(q.snapshot_at))}</div>` : ''}
-    </div>`;
-  }).join('');
-}
 
 function showLimits(data) {
   if (data && data.ok && !isNewer('limits', data)) return;
   if (!data || !data.ok) {
-    limitsErrorEl.hidden = false;
-    limitsErrorEl.textContent = `Could not load account limits: ${(data && data.error) || 'no answer'}`;
+    usageStripEl.fail((data && data.error) || 'no answer');
     return;
   }
-  limitsErrorEl.hidden = true;
   usageStripEl.update(data);
-  renderLimits(data);
 }
 
 async function refreshLimits() {
