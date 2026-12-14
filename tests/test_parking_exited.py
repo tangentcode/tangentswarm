@@ -7,6 +7,9 @@ import pytest
 
 from tangentswarm import parking, slots
 
+# tangentswarm #538/#556: the worker trees here are bare scratch paths with no swarm marker (conftest)
+pytestmark = pytest.mark.usefixtures('swarm_made_trees')
+
 EXITED_PASS = parking.exited_pass  # conftest replaces the module's name with a no-op
 SID = '9ef2d77c-8079-4b66-9267-c677ec95a5be'
 TS = 'tangentcode/tangentswarm'
