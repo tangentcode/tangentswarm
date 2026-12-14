@@ -508,6 +508,7 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None,
         if held:
             out(f"sweep: {key} ({rule}) changed since the board read: {held}: no start")
             continue
+        go_on = wait_goes_on(d, c, now)  # read before the start: its request has the old key
         try:
             ok, note = (starter or start_or_resume)(c, rule, why)
         except Exception as e:
@@ -518,7 +519,7 @@ def act(picks, d, now, dry=False, out=print, idle=None, starter=None, room=None,
             started.append(key)
             used[kind] += 1
             out(f"sweep: START {key} ({rule}): {why}; {note}")
-            note_wait(d, c, now, f"started: {note}", launch=launch_key(c))
+            note_wait(d, c, now, f"started: {note}", launch=launch_key(c), go_on=go_on)
         else:
             out(f"sweep: NEEDS_WORKER {key} ({rule}): {why}; not started: {note}")
             # class 3: a failed start queued nothing, so no wait is recorded for it
@@ -542,22 +543,31 @@ def launch_key(c):
     return [c['repo'], int(issues[0][0]) if issues else int(c['n'])]
 
 
-def note_wait(d, c, now, why, launch=None, flying=None):
-    """Record in d['waits'] that pick c waits for a worker (the caller saves d). since is kept
-    only while the wait goes on with no break, at the same head: after a slot wait that the last
-    sweeps renewed, or after a queued launch that is still in flight (flying(): p6launch.in_flight,
-    read only then). A launch that ran gave the PR a worker, so the next wait is a new one
-    (Codex on PR #613); so is a record that the sweeps did not renew, or one of another head."""
-    waits = d.setdefault('waits', {})
-    key = f"{c['repo']}#{c['n']}"
-    old = waits.get(key) or {}
+def wait_goes_on(d, c, now, flying=None):
+    """True when a wait of pick c now goes on with no break from its record in d['waits'], at
+    the same head: after a slot wait that the last sweeps renewed, or after a queued launch
+    that is still in flight (flying(): p6launch.in_flight, read only then). A launch that ran
+    gave the PR a worker, so the next wait is a new one (Codex on PR #613). Read it before a
+    start: the new request has the same key as the old one (Codex on PR #613)."""
+    old = (d.get('waits') or {}).get(f"{c['repo']}#{c['n']}") or {}
+    if old.get('head') != c['head']:
+        return False
     if old.get('launch'):
         if flying is None:
             from . import p6launch
             flying = p6launch.in_flight
-        go_on = old.get('head') == c['head'] and (old['launch'][0], int(old['launch'][1])) in flying()
-    else:
-        go_on = old.get('head') == c['head'] and now - float(old.get('at') or 0) <= wait_fresh()
+        return (old['launch'][0], int(old['launch'][1])) in flying()
+    return now - float(old.get('at') or 0) <= wait_fresh()
+
+
+def note_wait(d, c, now, why, launch=None, flying=None, go_on=None):
+    """Record in d['waits'] that pick c waits for a worker (the caller saves d). since is kept
+    while the wait goes on (go_on; None: wait_goes_on now), else this wait starts now."""
+    waits = d.setdefault('waits', {})
+    key = f"{c['repo']}#{c['n']}"
+    old = waits.get(key) or {}
+    if go_on is None:
+        go_on = wait_goes_on(d, c, now, flying)
     rec = dict(head=c['head'], since=float(old['since']) if go_on and old.get('since') else now, at=now,
                why=str(why)[:200])
     if launch:

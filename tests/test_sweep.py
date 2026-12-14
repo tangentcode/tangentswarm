@@ -766,3 +766,31 @@ def test_a_slot_wait_while_the_launch_is_still_queued_keeps_its_since():
     sweep.note_wait(d, card(1, repo=TS), NOW, 'started', launch=[TS, 800])
     sweep.note_wait(d, card(1, repo=TS, head='b' * 40), NOW + 60, 'slot wait', flying=lambda: {(TS, 800)})
     assert d['waits'][f'{TS}#1']['since'] == NOW + 60
+
+
+def test_a_relaunch_after_a_launch_that_ran_starts_a_new_wait(monkeypatch):
+    """Codex on PR #613: the new request has the same (repo, issue) key as the old one. Read
+    after the start, it looked like the old launch was still in flight, so the old since was
+    kept and the new launch was past the limit at once. Continuity is read before the start."""
+    from tangentswarm import p6launch
+    flying = set()
+    monkeypatch.setattr(p6launch, 'in_flight', lambda *a, **k: set(flying))
+
+    def go(c, rule, why):
+        flying.add((TS, 800))  # the start queues the new request under the old key
+        return True, 'queued'
+    later = NOW + sweep.WAIT_MAX_HOURS * H + 1
+    d = {'prs': {}, 'waits': {f'{TS}#1': dict(head='a' * 40, since=NOW, at=NOW, why='s', launch=[TS, 800])}}
+    p = sweep.pick([card(1, repo=TS, issues=((800, 'x'),))], set(), no, no, later)
+    assert sweep.act(p, d, later, out=lambda l: None, starter=go, room=lambda: 1) == [f'{TS}#1']
+    assert d['waits'][f'{TS}#1']['since'] == later
+    assert sweep.waiting_prs(later, d=d, flying=flying) == {(TS, 1)}
+
+
+def test_a_start_after_a_renewed_slot_wait_keeps_its_since(monkeypatch):
+    """The neighbor case: the PR waited for a slot in the last sweep, and now starts: one wait."""
+    monkeypatch.setattr(sweep, 'EVERY', 600)
+    d = {'prs': {}, 'waits': {f'{TS}#1': dict(head='a' * 40, since=NOW - 7200, at=NOW - 600, why='w')}}
+    p = sweep.pick([card(1, repo=TS)], set(), no, no, NOW)
+    sweep.act(p, d, NOW, out=lambda l: None, starter=starter([]), room=lambda: 1)
+    assert d['waits'][f'{TS}#1']['since'] == NOW - 7200 and d['waits'][f'{TS}#1']['launch'] == [TS, 800]
