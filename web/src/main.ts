@@ -32,7 +32,7 @@ const restored = takeState(pageStore) || {};
 if (typeof restored.onlyClaude === 'boolean') onlyClaude.checked = restored.onlyClaude;
 let last = null;
 
-const RANK = { working: 0, idle: 1, program: 2, shell: 3 };
+const RANK = { working: 0, limit: 1, idle: 2, program: 3, shell: 4 };
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -140,7 +140,7 @@ function render(data) {
   updatedEl.textContent = `tmux session ${data.session} · updated ${new Date(data.generated_at * 1000).toLocaleTimeString()}`;
 
   let windows = [...(data.windows || [])];
-  if (onlyClaude.checked) windows = windows.filter((w) => w.state === 'working' || w.state === 'idle');
+  if (onlyClaude.checked) windows = windows.filter((w) => w.state === 'working' || w.state === 'idle' || w.state === 'limit');
   windows.sort((a, b) => (RANK[a.state] ?? 9) - (RANK[b.state] ?? 9) || a.index - b.index);
 
   renderParked(data.parked || [], nowS);

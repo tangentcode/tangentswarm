@@ -13,7 +13,9 @@ export function workerBadge(w: WorkerMark | null | undefined): Badge | null {
   const window = w.window || '';
   if (w.kind === 'live') {
     const state = w.state || '';
-    return { cls: state, label: state === 'working' || state === 'idle' ? state : 'live', title: window };
+    // tangentswarm #611: a Claude at its usage limit continues by itself at the reset
+    const label = state === 'working' || state === 'idle' ? state : state === 'limit' ? 'usage limit' : 'live';
+    return { cls: state, label, title: window };
   }
   if (w.kind === 'parked') return { cls: 'parked', label: 'parked', title: window };
   if (w.kind === 'found') {

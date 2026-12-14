@@ -13,6 +13,8 @@ bot holding it together by hand. Each pass:
        asking      Claude is idle and its last lines end in a question
        input       Claude is idle with text typed in its prompt that was not sent (this pass submits it)
        menu        Claude shows a numbered choice menu (a permission prompt and so on)
+       limit       Claude shows its usage-limit screen and continues by itself at the
+                   reset (tangentswarm #611: its "esc to cancel" footer is not a menu)
        exited      a shell where Claude ran, while the PR is still open
   1b. For each open PR in In Progress or Auto Review whose body has no brief section,
      writes the coordinator's brief file into the body (tangentswarm.brief). A PR with
@@ -66,7 +68,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import board, brief, codexcarry, codexsummary, flow, gatelock, gitahead
+from . import board, brief, codexcarry, codexsummary, flow, gatelock, gitahead, usagelimit
 
 ET = ZoneInfo('America/New_York')
 HOME = Path.home()
@@ -152,11 +154,13 @@ def typed_prompt(screen):
 
 
 def classify_screen(screen, prompt_blank):
-    """Class of a live Claude screen: working, menu, input, asking or idle.
+    """Class of a live Claude screen: working, limit, menu, input, asking or idle.
     A blank prompt wins over 'input' only after the ghost suggestion is masked (input_view)."""
     tail = '\n'.join(screen.rstrip('\n').split('\n')[-40:])
     if BUSY_RE.search(tail):
         return 'working'
+    if usagelimit.on_screen(tail):  # tangentswarm #611: before 'menu', which it also looks like
+        return 'limit'
     if MENU_RE.search(tail):
         return 'menu'
     if question_line(screen):
@@ -692,6 +696,8 @@ class Tick:
                     self.note(n, c, f"working but the screen has not changed for {c['stuck_min']} min (stuck?)")
             elif c['cls'] == 'menu':
                 self.note(n, c, f"at a menu: {menu_line(c['screen'])}")
+            elif c['cls'] == 'limit':  # tangentswarm #611: it continues by itself; the pane watcher files a stall
+                pass
             elif c['cls'] == 'input':
                 typed = typed_prompt(c.get('screen') or '')
                 preview = (typed.replace('\n', ' ')[:110] or '(empty capture)')

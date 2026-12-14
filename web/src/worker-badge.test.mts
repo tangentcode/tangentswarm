@@ -7,6 +7,8 @@ describe('workerBadge', () => {
     expect(workerBadge({kind: 'live', state: 'working', window: 'mn-1-x'})).toEqual({cls: 'working', label: 'working', title: 'mn-1-x'})
     expect(workerBadge({kind: 'live', state: 'idle', window: 'mn-1-x'})!.label).toBe('idle')
     expect(workerBadge({kind: 'live', state: 'blocked', window: 'mn-1-x'})).toMatchObject({cls: 'blocked', label: 'live'})
+    // tangentswarm #611: a Claude that waits for its usage limit is live, and says so
+    expect(workerBadge({kind: 'live', state: 'limit', window: 'mn-1-x'})).toMatchObject({cls: 'limit', label: 'usage limit'})
   })
 
   it('shows a parked session as parked', () => {
