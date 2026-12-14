@@ -42,6 +42,10 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   test-slot              a test-slot lease held longer than its max (TEST_SLOT_MAX_SECONDS), or
                          held by a job whose owner tmux pane is gone (tangentswarm #405;
                          tangentswarm.testslot.findings)
+  blocked-pr-issue       an open PR with the `blocked` label when no issue it closes has the label
+                         (tangentswarm #590; tangentswarm.blocked.label_findings)
+  blocked-no-link        an open issue with the `blocked` label and no open native "Blocked by"
+                         link (tangentswarm #590)
 
 Deferred (#82) is a valid column on Project 4: a holding column for tickets from older
 workflow versions. A card in Deferred is never a finding. A PR in Deferred still counts as
@@ -134,10 +138,15 @@ RULES = {
                    '(methodology #84; swarm-unit-check).',
     'test-slot': 'A test-slot job ends when its command ends, and no lease outlives its max or its '
                  'worker (tangentswarm #405).',
+    'blocked-pr-issue': 'A pull request may have the blocked label only when the issue it closes has it '
+                        '(tangentswarm #590).',
+    'blocked-no-link': 'An issue may have the blocked label only when it has an open "Blocked by" link to '
+                       'another issue (tangentswarm #590).',
 }
 UNITS = 'units'  # the failed/unread key of the unit read (the boards use their project number)
 MENUS = 'exit-menu'  # the failed/unread key of the tmux read of the /exit menus (#366)
 SLOTS = 'test-slot'  # the failed/unread key of the test-slot lease read (#405)
+LABELS = 'blocked-label'  # the failed/unread key of the read of the `blocked` items (#590)
 
 
 def finding(rule, text, repo=None, n=None, scope=None, board_no=None):
@@ -369,6 +378,19 @@ def slot_findings(rows, now):
                                  "it when it is past its max and its owner pane is gone",
                     scope=f"slot-{lease['slot']}:{lease.get('unit')}", board_no=SLOTS)
             for lease, why in rows or ()]
+
+
+def label_findings(rows):
+    """blocked-pr-issue and blocked-no-link findings (tangentswarm #590) from
+    blocked.label_findings rows: one per item, keyed by owner/repo#n."""
+    return [finding(r['rule'], r['text'], r['repo'], r['n'], board_no=LABELS) for r in rows or ()]
+
+
+def read_labels(g):
+    """The blocked.label_findings rows, read now (GitHub: one search, and the blockers of each
+    `blocked` issue through the blockers cache)."""
+    from . import blocked
+    return blocked.label_findings((g or {}).get('gql'))
 
 
 def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), held=False):
@@ -737,7 +759,7 @@ def unit_findings(results):
 
 
 def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False, menus=None,
-           testslots=None):
+           testslots=None, labels=None):
     """Every card (Project 4 from the snapshot, the other boards read now), the live Claudes,
     and the holds; then the findings. A board whose read fails is skipped, and its number and
     error go in failed ({board: error}), so the other checks still run (Codex on PR #79).
@@ -746,7 +768,9 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     menus: exitmenu.on_menu_panes rows (#366); None reads tmux now (a failed read goes in
     failed[MENUS]).
     testslots: testslot.findings rows (#405); None reads the leases now (a failed read, or a
-    failed tmux read of their owner panes, goes in failed[SLOTS])."""
+    failed tmux read of their owner panes, goes in failed[SLOTS]).
+    labels: blocked.label_findings rows (#590); None reads the `blocked` items of the swarm repos
+    now (a failed read goes in failed[LABELS])."""
     from . import boardcache, slots, watchdog
     cards = cards_from_snap(snap)
     for b in board.BOARDS[1:]:
@@ -805,7 +829,16 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
                 raise
             failed[SLOTS] = f"{type(e).__name__}: {str(e)[:200]}"
             testslots = []
-    return found + unit_findings(units) + menu_findings(menus) + slot_findings(testslots, now)
+    if labels is None:  # tangentswarm #590: a `blocked` label that nothing can clear
+        try:
+            labels = read_labels(g)
+        except Exception as e:
+            if failed is None:
+                raise
+            failed[LABELS] = f"{type(e).__name__}: {str(e)[:200]}"
+            labels = []
+    return (found + unit_findings(units) + menu_findings(menus) + slot_findings(testslots, now)
+            + label_findings(labels))
 
 
 def main(argv=None):

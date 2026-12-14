@@ -1374,7 +1374,16 @@ The GitHub hook runs `swarm-flow event` on `projects_v2_item` and merge events.
 A bot that holds the merge of a PR (or an issue) until another item lands puts the `blocked`
 label on it. The blockers are GitHub's native "Blocked by" relationships (the source of truth
 since 2026-12-07) of the item and, for a PR, of each issue it closes. A comment that names the
-blocker and the reason is the fallback. `swarm-blocked hold` posts the comment, then the label:
+blocker and the reason is the fallback.
+
+The label follows the links (tangentswarm #590). A PR may have the label only when the issue
+it closes has it. An issue may have the label only when it has an open "Blocked by" link to
+another issue. So `swarm-blocked hold` never makes a comment-only hold: it gives the issue
+(the item, or each issue that the PR closes) a "Blocked by" link to each blocker and the
+label, then it posts the comment and puts the label on the item. A blocker that is a PR
+counts as the issues it closes, because a link names an issue. The hold is refused when the
+PR closes no issue, or when a blocker PR closes none. The sanity check reports a label that
+breaks these rules (`blocked-pr-issue`, `blocked-no-link`; docs/sanity-check.md).
 
 ```sh
 swarm-blocked hold tangentcode/platform 748 --by tangentcode/tangentswarm#203 \
@@ -1410,7 +1419,8 @@ The board card shows the label, as it shows every label of the PR.
 - swarm-webhook queues each close or merge in a swarm repo. swarm-promoted then reads at
   once what the closed item blocks (the reverse relationship
   `issues/N/dependencies/blocking`, also for the issues a merged PR closes) and checks only
-  those. The full sweep of every `blocked` item runs every 5 minutes as the backstop. A failed
+  those, and the open PRs that close them (tangentswarm #590): an issue with no other open
+  blocker loses the label, and so do its PRs, in the same pass. The full sweep of every `blocked` item runs every 5 minutes as the backstop. A failed
   step leaves the hold or keeps the next step on disk, and the next pass finishes it without
   a second comment.
 - The pickers (Project 4 signal, Project 6 pull) and the launchers skip an issue with an open

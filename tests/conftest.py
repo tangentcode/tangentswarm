@@ -285,6 +285,8 @@ def isolated_state(tmp_path, monkeypatch):
     def _no_gql(q, **v):
         raise RuntimeError('no real GitHub read in a test')
     monkeypatch.setattr(_gc, '_gql', _no_gql)
+    from tangentswarm import sanity as _sanity  # tangentswarm #590: no real read of the blocked items
+    monkeypatch.setattr(_sanity, 'read_labels', lambda g: [])
     from tangentswarm import tick as _tick
     monkeypatch.setattr(_tick, 'STATE_DIR', tmp_path / 'tick-state')
     monkeypatch.setattr(stophook, 'LOG', tmp_path / 'stop-hook.log')

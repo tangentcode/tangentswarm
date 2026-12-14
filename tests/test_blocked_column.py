@@ -150,7 +150,9 @@ def test_a_blocked_pr_is_not_resumed_and_goes_to_blocked(hold, why):
         ex.run(a)
     assert ex.errors == [] and ex.relays == [] and ex.wakes == []
     assert not moved_to(ex, board.IN_PROGRESS) and len(moved_to(ex, board.BLOCKED)) == 1
-    assert len(labeled(ex)) == 1 and labeled(ex)[0][4] == f'repos/{W.REPO}/issues/541/labels'
+    # tangentswarm #590, rule 1: the issue with the open "Blocked by" link gets the label first
+    want = [327, 541] if hold.get('blockers', {}).get((W.REPO, 327)) else [541]
+    assert [c[4] for c in labeled(ex)] == [f'repos/{W.REPO}/issues/{x}/labels' for x in want]
     assert any('is a hold, not an answer' in d and why in d for d in ex.done)
     assert not any('Michal answered' in d for d in ex.done)
 
@@ -285,3 +287,29 @@ def test_sanity_allows_an_issue_with_the_label_in_blocked_and_flags_one_without(
     found = sanity.check([sanity_issue(431, board.BLOCKED, {'blocked'}), sanity_issue(161, board.BLOCKED)], [])
     rules = [(f['rule'], f['n']) for f in found if f['rule'] == 'issue-in-pr-column']
     assert rules == [('issue-in-pr-column', 161)]
+
+
+# tangentswarm #590, class 3: the issue label failed, so the PR gets no label and the card does not move
+def test_a_failed_issue_label_leaves_the_pr_unlabeled_and_the_card_in_place():
+    ex = hold_fake(Hold(blockers={(W.REPO, 327): ['tangentcode/platform#901']}))
+    real = ex._sh
+
+    def sh(argv, *a, **k):
+        if '/issues/327/labels' in argv[4]:
+            raise RuntimeError('label boom')
+        return real(argv, *a, **k)
+    ex._sh = sh
+    assert ex.blocked_why(541)
+    with pytest.raises(RuntimeError):
+        ex.hold_blocked(541, 'test')
+    assert labeled(ex) == [] and not moved_to(ex, board.BLOCKED)
+
+
+# tangentswarm #590, class 1: the issue to label comes from the read of this hold, never an older one
+def test_the_issue_of_an_older_hold_read_is_not_labeled():
+    ex = hold_fake(Hold(blockers={(W.REPO, 327): ['tangentcode/platform#901']}))
+    assert ex.blocked_why(541) and ex.blocked_issue == (W.REPO, 327)
+    ex.open_blockers = lambda repo, n: []  # the blocker closed before the next read
+    assert ex.blocked_why(541) == '' and ex.blocked_issue is None
+    ex.hold_blocked(541, 'test')
+    assert [c[4] for c in labeled(ex)] == [f'repos/{W.REPO}/issues/541/labels']

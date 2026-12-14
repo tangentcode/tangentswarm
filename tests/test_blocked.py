@@ -17,6 +17,7 @@ class Hub:
     def __init__(self):
         self.items, self.calls, self.fail, self.before = {}, [], set(), {}
         self.cid, self.deps, self.reads, self.dep_fail = 0, {}, [], set()
+        self.prs_fail, self.link_drop = set(), False
 
     def add(self, repo, n, state='OPEN', labels=(), comments=(), kind='PullRequest', col=None, closes=()):
         self.items[(repo, n)] = {'state': state, 'labels': list(labels), 'comments': [], 'kind': kind,
@@ -60,12 +61,24 @@ class Hub:
         return {'__typename': it['kind'], 'state': it['state'], 'headRefOid': 'h' * 40,
                 'labels': {'nodes': [{'name': x} for x in it['labels']]},
                 'comments': {'nodes': list(it['comments'])},
-                'closingIssuesReferences': {'nodes': [{'number': cn, 'repository': {'nameWithOwner': cr}}
-                                                      for cr, cn in it['closes']]},
+                'closingIssuesReferences': {'nodes': [
+                    {'number': cn, 'repository': {'nameWithOwner': cr},
+                     'labels': {'nodes': [{'name': x} for x in self.items.get((cr, cn), {}).get('labels', ())]}}
+                    for cr, cn in it['closes']]},
                 'projectItems': {'nodes': cards}}
 
     def gql(self, query, **v):
         q = query
+        if 'closedByPullRequestsReferences(' in q:  # tangentswarm #590: the PRs that close an issue
+            repo = f"{v['owner']}/{v['name']}"
+            if (repo, v['n']) in self.prs_fail:
+                raise RuntimeError('prs boom')
+            it = self.items.get((repo, v['n']))
+            if it is None or it['kind'] != 'Issue':
+                return {'repository': {'issue': None}}
+            return {'repository': {'issue': {'closedByPullRequestsReferences': {'nodes': [
+                {'number': pn, 'state': p['state'], 'repository': {'nameWithOwner': pr}}
+                for (pr, pn), p in self.items.items() if (repo, v['n']) in p['closes']]}}}}
         if 'search(' in q:
             self.search = v['q']
             nodes = [dict(self.node(r, n), number=n, repository={'nameWithOwner': r})
@@ -81,6 +94,9 @@ class Hub:
     def sh(self, argv):
         if argv[2] == '--paginate' and '/dependencies/' in argv[-1]:
             return self.deps_read(argv)  # a read: not a side effect
+        if argv[3] == 'GET':  # the REST id of an issue: a read
+            parts = argv[4].split('/')
+            return str(self.rest_id(f"{parts[1]}/{parts[2]}", int(parts[4])))
         self.calls.append(argv)
         key = tuple(argv[:4])
         if key in self.fail:
@@ -91,13 +107,21 @@ class Hub:
         parts = path.split('/')
         repo, n = f"{parts[1]}/{parts[2]}", int(parts[4])
         it = self.items[(repo, n)]
-        if argv[3] == 'POST' and parts[5] == 'comments':
+        if argv[3] == 'POST' and parts[5] == 'dependencies':  # a native "Blocked by" link
+            assert argv[5] == '-F' and parts[6] == 'blocked_by'
+            by = next(k for k in self.items if self.rest_id(*k) == int(argv[6].split('=', 1)[1]))
+            if not self.link_drop:
+                self.block((repo, n), by)
+        elif argv[3] == 'POST' and parts[5] == 'comments':
             self.comment(repo, n, argv[6][len('body='):])
         elif argv[3] == 'POST' and parts[5] == 'labels':
             it['labels'].append(argv[6].split('=', 1)[1])
         elif argv[3] == 'DELETE':
             it['labels'].remove(parts[6])
         return ''
+
+    def rest_id(self, repo, n):
+        return 100000 + list(self.items).index((repo, n))
 
     def bodies(self, repo, n):
         return [c['body'] for c in self.items[(repo, n)]['comments']]
@@ -144,30 +168,111 @@ def test_the_label_description_points_to_the_comment_and_fits_github():
 
 # -- hold --------------------------------------------------------------------------------------
 
-def test_hold_posts_the_comment_before_the_label_and_confirms_the_label():
-    h = Hub().add(PTW, 748)
+def _hub748():
+    """PR platform#748 closes issue platform#700; tangentswarm#203 is an open issue."""
+    return Hub().add(PTW, 748, closes=[(PTW, 700)]).add(PTW, 700, kind='Issue').add(TS, 203, kind='Issue')
+
+
+def _kinds(h):
+    return [c[2] if c[1] == 'label' else f"{c[4].split('/')[4]}:{c[4].rsplit('/', 1)[-1]}" for c in h.calls]
+
+
+def test_hold_links_and_labels_the_issue_then_posts_the_comment_then_the_label():
+    """tangentswarm #590: the link and the issue label come before the PR's comment and label."""
+    h = _hub748()
     note = B.hold(PTW, 748, [f'{TS}#203'], 'Merging first leaves PRs with manual-dispatch CI only.', gql=h.gql, sh=h.sh)
     assert 'held' in note
-    kinds = [c[2] if c[1] == 'label' else c[4].rsplit('/', 1)[-1] for c in h.calls]
-    assert kinds == ['create', 'comments', 'labels']
-    assert h.items[(PTW, 748)]['labels'] == ['blocked']
+    assert _kinds(h) == ['create', '700:blocked_by', '700:labels', '748:comments', '748:labels']
+    assert h.items[(PTW, 748)]['labels'] == ['blocked'] and h.items[(PTW, 700)]['labels'] == ['blocked']
+    assert h.deps == {(PTW, 700): [(TS, 203)]}
     assert B.blockers_in(h.bodies(PTW, 748)[0]) == [(TS, 203)]
+    assert B.label_findings(h.gql, repos=[PTW, TS], open_of=lambda r, n: B_open(h, r, n)) == []
+
+
+def B_open(h, repo, n):
+    from tangentswarm import blockers
+    return blockers.fetch(repo, n, sh=h.sh)
+
+
+def test_a_hold_on_an_issue_links_and_labels_that_issue():
+    h = Hub().add(TS, 431, kind='Issue').add(TS, 203, kind='Issue')
+    B.hold(TS, 431, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+    assert _kinds(h) == ['create', '431:blocked_by', '431:comments', '431:labels']
+    assert h.deps == {(TS, 431): [(TS, 203)]} and h.items[(TS, 431)]['labels'] == ['blocked']
+
+
+def test_a_blocker_that_is_a_pr_links_the_issue_it_closes():
+    """The platform #920 case: the blocker was PR #932. The link names the issue that PR closes."""
+    h = _hub748().add(PTW, 932, closes=[(PTW, 930)]).add(PTW, 930, kind='Issue')
+    B.hold(PTW, 748, [f'{PTW}#932'], 'r', gql=h.gql, sh=h.sh)
+    assert h.deps == {(PTW, 700): [(PTW, 930)]}
+    assert B.blockers_in(h.bodies(PTW, 748)[0]) == [(PTW, 932)]
+
+
+def test_an_existing_link_and_issue_label_are_not_made_twice():
+    h = _hub748().block((PTW, 700), (TS, 203))
+    h.items[(PTW, 700)]['labels'].append('blocked')
+    B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+    assert _kinds(h) == ['create', '748:comments', '748:labels'] and h.deps == {(PTW, 700): [(TS, 203)]}
+
+
+@pytest.mark.parametrize('case', ['pr closes no issue', 'blocker pr closes no issue', 'blocker not readable',
+                                  'blocker is the issue of the pr'])
+def test_hold_refuses_a_hold_that_no_link_can_carry(case):
+    h = _hub748().add(PTW, 932)
+    if case == 'pr closes no issue':
+        h.items[(PTW, 748)]['closes'] = []
+    by = {'blocker pr closes no issue': f'{PTW}#932', 'blocker not readable': f'{TS}#999',
+          'blocker is the issue of the pr': f'{PTW}#700'}.get(case, f'{TS}#203')
+    with pytest.raises(B.HoldError):
+        B.hold(PTW, 748, [by], 'r', gql=h.gql, sh=h.sh)
+    assert h.calls == [] and h.deps == {}
+
+
+# class 3: a link that did not stick, or a failed link call, records no hold: no label, no comment
+@pytest.mark.parametrize('how', ['dropped', 'fails'])
+def test_a_link_that_is_not_made_is_an_error_and_nothing_is_labeled(how):
+    h = _hub748()
+    if how == 'dropped':
+        h.link_drop = True
+    else:
+        h.fail.add(('gh', 'api', '-X', 'POST'))
+    with pytest.raises(B.HoldError if how == 'dropped' else RuntimeError):
+        B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+    assert h.items[(PTW, 748)]['labels'] == [] and h.items[(PTW, 700)]['labels'] == []
+    assert h.bodies(PTW, 748) == []
+
+
+# class 4: the same issue number in another repo gets no link and no label
+def test_the_hold_links_the_issue_of_its_own_repo_only():
+    h = _hub748().add(TS, 700, kind='Issue')
+    B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+    assert (TS, 700) not in h.deps and h.items[(TS, 700)]['labels'] == []
 
 
 @pytest.mark.parametrize('by,reason', [([], 'x'), ([f'{TS}#1'], ' '), (['tangentswarm#1'], 'x'), ([f'{PTW}#748'], 'x')])
 def test_hold_refuses_a_wrong_input_with_no_side_effect(by, reason):
-    h = Hub().add(PTW, 748)
+    h = _hub748()
     with pytest.raises(B.HoldError):
         B.hold(PTW, 748, by, reason, gql=h.gql, sh=h.sh)
     assert h.calls == []
 
 
 def test_a_label_that_did_not_stick_is_an_error_not_a_hold():
-    h = Hub().add(PTW, 748)
+    h = _hub748()
     h.sh_real = h.sh
-    h.sh = lambda argv: '' if argv[-1] == 'labels[]=blocked' else h.sh_real(argv)
+    h.sh = lambda argv: '' if argv[-1] == 'labels[]=blocked' and '/748/' in argv[4] else h.sh_real(argv)
     with pytest.raises(B.HoldError, match='label is not on it'):
         B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+
+
+def test_an_issue_label_that_did_not_stick_leaves_the_pr_without_the_label():
+    h = _hub748()
+    h.sh_real = h.sh
+    h.sh = lambda argv: '' if argv[-1] == 'labels[]=blocked' and '/700/' in argv[4] else h.sh_real(argv)
+    with pytest.raises(B.HoldError, match='is not held'):
+        B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+    assert h.items[(PTW, 748)]['labels'] == [] and h.bodies(PTW, 748) == []
 
 
 # -- check and lift ------------------------------------------------------------------------------
@@ -414,7 +519,7 @@ def test_hold_takes_the_same_lock_as_check(monkeypatch):
         with real(key):
             yield
     monkeypatch.setattr(alerts, 'once_lock', lock)
-    h = Hub().add(TS, 203, state='MERGED').add(PTW, 748)
+    h = Hub().add(TS, 203, kind='Issue', state='CLOSED').add(PTW, 748, closes=[(PTW, 700)]).add(PTW, 700, kind='Issue')
     B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
     B.check(PTW, 748, gql=h.gql, sh=h.sh, wake=Waker())
     assert keys[0] == f'blocked-check:{PTW}#748' and keys.count(keys[0]) == 2
@@ -772,3 +877,144 @@ def test_a_later_native_hold_by_another_blocker_gets_its_own_lift():
     h.items[(TS, 9)]['state'] = 'CLOSED'
     assert B.check(TS, 431, gql=h.gql, sh=h.sh, wake=w)['state'] == 'lifted'
     assert sum(B.LIFT_MARK in b for b in h.bodies(TS, 431)) == 2 and len({c[3] for c in w.calls}) == 2
+
+
+# -- tangentswarm #590: the label follows the native links -----------------------------------------
+
+def _opens(h):
+    return lambda repo, n: B_open(h, repo, n)
+
+
+def test_a_closed_blocker_clears_the_label_of_the_issue_and_of_its_pr():
+    """Rule 3: issue #203 closes; issue #700 has no other open link, so it and its PR #748 lose
+    the label in the same recheck (no wait for the sweep)."""
+    h = (Hub().add(PTW, 203, kind='Issue', state='CLOSED')
+         .add(PTW, 700, kind='Issue', labels=['blocked'], col=board.ACTIVE)
+         .add(PTW, 748, labels=['blocked'], closes=[(PTW, 700)], col=board.READY))
+    h.block((PTW, 700), (PTW, 203))
+    w = Waker()
+    rs = B.recheck([f'{PTW}#203'], gql=h.gql, sh=h.sh, wake=w)
+    assert [(r['n'], r['state']) for r in rs] == [(700, 'lifted'), (748, 'lifted')]
+    assert h.items[(PTW, 700)]['labels'] == [] and h.items[(PTW, 748)]['labels'] == []
+    assert [c[1] for c in w.calls] == [700, 748]
+
+
+def test_another_open_blocker_keeps_the_label_on_the_issue_and_on_its_pr():
+    h = (Hub().add(PTW, 203, kind='Issue', state='CLOSED').add(PTW, 204, kind='Issue')
+         .add(PTW, 700, kind='Issue', labels=['blocked']).add(PTW, 748, labels=['blocked'], closes=[(PTW, 700)]))
+    h.block((PTW, 700), (PTW, 203), (PTW, 204))
+    w = Waker()
+    rs = B.recheck([f'{PTW}#203'], gql=h.gql, sh=h.sh, wake=w)
+    assert [(r['n'], r['state']) for r in rs] == [(700, 'held'), (748, 'held')]
+    assert h.items[(PTW, 700)]['labels'] == ['blocked'] and h.items[(PTW, 748)]['labels'] == ['blocked']
+    assert w.calls == [] and not any(c[3] == 'DELETE' for c in h.calls)
+    h.items[(PTW, 204)]['state'] = 'CLOSED'  # the last blocker closes: now both are cleared
+    rs = B.recheck([f'{PTW}#204'], gql=h.gql, sh=h.sh, wake=w)
+    assert [(r['n'], r['state']) for r in rs] == [(700, 'lifted'), (748, 'lifted')]
+
+
+# class 5: the close event delivered twice clears once: one lift comment, one wake per item
+def test_a_second_delivery_of_the_close_does_nothing_more():
+    h = (Hub().add(PTW, 203, kind='Issue', state='CLOSED').add(PTW, 700, kind='Issue', labels=['blocked'])
+         .add(PTW, 748, labels=['blocked'], closes=[(PTW, 700)]))
+    h.block((PTW, 700), (PTW, 203))
+    w = Waker()
+    B.recheck([f'{PTW}#203'], gql=h.gql, sh=h.sh, wake=w)
+    calls, wakes = len(h.calls), len(w.calls)
+    rs = B.recheck([f'{PTW}#203'], gql=h.gql, sh=h.sh, wake=w)
+    assert [(r['n'], r['state']) for r in rs] == [(700, 'no-hold'), (748, 'no-hold')]
+    assert len(h.calls) == calls and len(w.calls) == wakes  # no second comment, removal or wake
+    assert [B.check(PTW, n, gql=h.gql, sh=h.sh, wake=w)['state'] for n in (700, 748)] == ['no-hold', 'no-hold']
+    assert len(h.calls) == calls and len(w.calls) == wakes
+
+
+# class 1: a blocker linked between the recheck's reads holds the issue and its PR
+def test_a_blocker_added_during_the_recheck_keeps_the_pr_label():
+    h = (Hub().add(PTW, 203, kind='Issue', state='CLOSED').add(PTW, 204, kind='Issue')
+         .add(PTW, 700, kind='Issue', labels=['blocked']).add(PTW, 748, labels=['blocked'], closes=[(PTW, 700)]))
+    h.block((PTW, 700), (PTW, 203))
+    h.before[(PTW, 748)] = lambda: h.block((PTW, 700), (PTW, 204))
+    h.items[(PTW, 700)]['labels'] = []  # the issue was cleared a moment ago; the PR check comes next
+    rs = B.recheck([f'{PTW}#203'], gql=h.gql, sh=h.sh, wake=Waker())
+    assert (748, 'held') in [(r['n'], r['state']) for r in rs]
+    assert h.items[(PTW, 748)]['labels'] == ['blocked']
+
+
+# class 4: a PR with the same number as the issue's PR, in another repo, keeps its label
+def test_the_pr_of_the_same_number_in_another_repo_is_not_cleared():
+    h = (Hub().add(PTW, 203, kind='Issue', state='CLOSED').add(PTW, 700, kind='Issue', labels=['blocked'])
+         .add(PTW, 748, labels=['blocked'], closes=[(PTW, 700)])
+         .add(TS, 700, kind='Issue', labels=['blocked']).add(TS, 748, labels=['blocked'], closes=[(TS, 700)])
+         .add(TS, 9, kind='Issue'))
+    h.block((PTW, 700), (PTW, 203)).block((TS, 700), (TS, 9))
+    rs = B.recheck([f'{PTW}#203'], gql=h.gql, sh=h.sh, wake=Waker())
+    assert [(r['repo'], r['n']) for r in rs] == [(PTW, 700), (PTW, 748)]
+    assert h.items[(TS, 700)]['labels'] == ['blocked'] and h.items[(TS, 748)]['labels'] == ['blocked']
+
+
+# class 3: the PRs of the issue could not be read: the issue is checked, and a full sweep is queued
+def test_a_failed_read_of_the_prs_queues_a_full_sweep():
+    h = (Hub().add(PTW, 203, kind='Issue', state='CLOSED').add(PTW, 700, kind='Issue', labels=['blocked'])
+         .add(PTW, 748, labels=['blocked'], closes=[(PTW, 700)]))
+    h.block((PTW, 700), (PTW, 203))
+    h.prs_fail.add((PTW, 700))
+    out = []
+    rs = B.recheck([f'{PTW}#203'], gql=h.gql, sh=h.sh, wake=Waker(), out=out.append)
+    assert [(r['n'], r['state']) for r in rs] == [(700, 'lifted')]
+    assert h.items[(PTW, 748)]['labels'] == ['blocked']  # not cleared yet, and not recorded as cleared
+    assert B.take_pokes() == [B.ALL] and 'full sweep' in out[0]
+    assert [r['state'] for r in B.sweep(gql=h.gql, sh=h.sh, repos=[PTW], wake=Waker())] == ['lifted']
+    assert h.items[(PTW, 748)]['labels'] == []
+
+
+def test_a_dry_recheck_reads_the_prs_but_changes_nothing():
+    h = (Hub().add(PTW, 203, kind='Issue', state='CLOSED').add(PTW, 700, kind='Issue', labels=['blocked'])
+         .add(PTW, 748, labels=['blocked'], closes=[(PTW, 700)]))
+    h.block((PTW, 700), (PTW, 203))
+    rs = B.recheck([f'{PTW}#203'], gql=h.gql, sh=h.sh, wake=Waker(), dry=True)
+    assert [(r['n'], r['state']) for r in rs] == [(700, 'lifted'), (748, 'lifted')] and h.calls == []
+
+
+def test_the_sanity_rows_name_a_blocked_pr_whose_issue_is_not_blocked():
+    """Rule 1, the platform #920 case: the PR had the label, its issue #198 did not."""
+    h = (Hub().add(PTW, 198, kind='Issue').add(PTW, 920, labels=['blocked'], closes=[(PTW, 198)])
+         .add(PTW, 921, labels=['blocked'])                                      # closes no issue
+         .add(PTW, 700, kind='Issue', labels=['blocked']).add(PTW, 9, kind='Issue')
+         .add(PTW, 748, labels=['blocked'], closes=[(PTW, 700)]))                # its issue has the label: fine
+    h.block((PTW, 700), (PTW, 9))
+    rows = B.label_findings(h.gql, repos=[PTW], open_of=_opens(h))
+    assert [(r['rule'], r['repo'], r['n']) for r in rows] == [(B.RULE_PR, PTW, 920), (B.RULE_PR, PTW, 921)]
+    assert f'{PTW}#198' in rows[0]['text'] and 'closes no issue' in rows[1]['text']
+
+
+def test_the_sanity_rows_name_a_blocked_issue_with_no_open_link():
+    """Rule 2: no link at all, or only a link to a closed issue, is a finding; an open link is not."""
+    h = (Hub().add(PTW, 1, kind='Issue', labels=['blocked'])                     # no link
+         .add(PTW, 2, kind='Issue', labels=['blocked']).add(PTW, 3, kind='Issue', state='CLOSED')
+         .add(PTW, 4, kind='Issue', labels=['blocked']).add(PTW, 5, kind='Issue')
+         .add(PTW, 6, kind='Issue', labels=['blocked'], state='CLOSED'))        # closed: not searched
+    h.block((PTW, 2), (PTW, 3)).block((PTW, 4), (PTW, 5))
+    rows = B.label_findings(h.gql, repos=[PTW], open_of=_opens(h))
+    assert [(r['rule'], r['n']) for r in rows] == [(B.RULE_ISSUE, 1), (B.RULE_ISSUE, 2)]
+
+
+# class 4: the same number in two repos gives two rows; a repo that is not asked for gives none
+def test_the_sanity_rows_are_keyed_by_repo():
+    h = (Hub().add(PTW, 1, kind='Issue', labels=['blocked']).add(TS, 1, kind='Issue', labels=['blocked'])
+         .add(TS, 2, kind='Issue'))
+    h.block((TS, 1), (TS, 2))
+    assert [(r['repo'], r['n']) for r in B.label_findings(h.gql, repos=[PTW, TS], open_of=_opens(h))] == [(PTW, 1)]
+    assert B.label_findings(h.gql, repos=[TS], open_of=_opens(h)) == []
+    assert B.label_findings(h.gql, repos=[], open_of=_opens(h)) == []
+
+
+# class 3: a blocker read that fails is unknown, never a finding; a failed search raises
+def test_an_unreadable_blocker_list_is_not_a_finding():
+    h = Hub().add(PTW, 1, kind='Issue', labels=['blocked'])
+    h.dep_fail.add((PTW, 1))
+    assert B.label_findings(h.gql, repos=[PTW], open_of=_opens(h)) == []
+
+    def boom(query, **v):
+        raise RuntimeError('search boom')
+    with pytest.raises(RuntimeError):
+        B.label_findings(boom, repos=[PTW], open_of=_opens(h))
