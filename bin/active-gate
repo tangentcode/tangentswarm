@@ -25,10 +25,12 @@
   active-gate --promote-missing
                              put each open, swarm-assigned issue that has an
                              open linked PR in a flow column, or open sub-issues,
-                             into Active. Also promote a Backlog issue that has
-                             an open linked PR in a flow column. An issue
-                             whose linked PRs are all in Deferred is never
-                             promoted.
+                             into Active. Also promote an issue in Inbox,
+                             Triage, Discuss or Backlog that has an open
+                             linked PR in a flow column (tangentswarm #612).
+                             An issue whose linked PRs are all in Deferred is
+                             never promoted, and a human-review issue in
+                             Triage stays there (board.triage_hold, #220).
   After a sweep, label sync (tangentswarm.labels) copies the human labels and
   the milestone of each linked issue onto its open PRs (writes only with
   --demote or --promote-missing; else a dry run).
@@ -115,6 +117,9 @@ FLOW_COLS = {
     "In Progress", "Auto Review", "Needs Input", "Pending", "Human Review",
 }
 DEFERRED = "Deferred"
+# tangentswarm #612: columns before Active that --promote-missing takes an issue from when it
+# has an open linked PR in a flow column (oneactive.py leaves such a PR to this gate).
+PRE_ACTIVE_COLS = ("Inbox", "Triage", "Discuss", "Backlog")
 PENDING_LABELS = {"needs-input", "needs-decision"}
 LOCK = os.path.expanduser("~/.cache/active-gate.lock")
 LOG = os.path.expanduser("~/.local/state/active-gate.log")
@@ -327,6 +332,22 @@ def truncated_lists(issue):
     return cut
 
 
+def linked_pr_nums(issue):
+    """Numbers of the issue's open linked PRs: closing references, then development links."""
+    closing = [p for p in issue["closedByPullRequestsReferences"]["nodes"] if p["state"] == "OPEN"]
+    connected = development_prs(issue)
+    # connected may overlap closing; unique numbers
+    pr_nums = []
+    seen = set()
+    for p in closing:
+        if p["number"] not in seen:
+            pr_nums.append(p["number"]); seen.add(p["number"])
+    for num, _state in connected:
+        if num not in seen:
+            pr_nums.append(num); seen.add(num)
+    return pr_nums
+
+
 def eval_issue(issue, pr_board=None):
     """Return (rows, ok, kind) for an issue object from ISSUE_Q.
 
@@ -369,17 +390,7 @@ def eval_issue(issue, pr_board=None):
     else:
         why_sub = "no sub-issues"
 
-    closing = [p for p in issue["closedByPullRequestsReferences"]["nodes"] if p["state"] == "OPEN"]
-    connected = development_prs(issue)
-    # connected may overlap closing; unique numbers
-    pr_nums = []
-    seen = set()
-    for p in closing:
-        if p["number"] not in seen:
-            pr_nums.append(p["number"]); seen.add(p["number"])
-    for num, _state in connected:
-        if num not in seen:
-            pr_nums.append(num); seen.add(num)
+    pr_nums = linked_pr_nums(issue)
     all_linked = list(pr_nums)
     cut = truncated_lists(issue)
     pr_nums = flow_pr_nums(pr_nums, pr_board)
@@ -528,6 +539,29 @@ def evaluate_item(item, pr_board=None):
                 rows=rows, ok=False, kind="draft", parked=parked, issue=None)
 
 
+def _board():
+    """tangentswarm.board from the repo (the Triage hold), or None."""
+    _labels()  # puts SWARM_HOOK_SRC on sys.path, as for the assigned rule
+    try:
+        return _ts("board")
+    except Exception as e:
+        print(f"active-gate: tangentswarm.board not loaded: {e}", file=sys.stderr)
+        return None
+
+
+def triage_held(n, col, labels):
+    """Why the Triage hold keeps issue n in its column col, or None. A human-review issue in
+    Triage waits for Michal (board.triage_hold for a move by the swarm, tangentswarm #220).
+    Only a Triage card can be held; when board.py cannot load, a Triage card stays (fail
+    closed: the hold may apply)."""
+    if col != "Triage":
+        return None
+    b = _board()
+    if b is None:
+        return "tangentswarm.board not loaded; a Triage issue stays in Triage"
+    return b.triage_hold(dict(kind="issue", col=col, labels=sorted(labels), number=n), b.ACTIVE)
+
+
 def demote_status(kind):
     if kind == "closed":
         return "Done"
@@ -582,7 +616,7 @@ def main(argv):
 
     if promote:
         print(f"promote-missing {datetime.now(ET):%-I:%M %p} ET: open swarm-assigned issues with a link")
-        # Swarm-assigned = the card is in Active or a later column; plus Backlog issues (below).
+        # Swarm-assigned = the card is in Active or a later column; plus Inbox, Triage, Discuss and Backlog issues (below).
         assigned_cols = {"Active", "In Progress", "Auto Review", "Needs Input", "Ready", "Pending", "Human Review"}
         want = set()
         on_board = {}
@@ -591,8 +625,9 @@ def main(argv):
             typ, num, title, state, nid, item_id, col = classify_item(it)
             if typ == "Issue" and num:
                 on_board[num] = (item_id, col, state, title)
-                # Backlog issues with a linked flow PR must be promotable too.
-                if state == "OPEN" and (col == "Backlog" or col in assigned_cols):
+                # Inbox, Triage, Discuss and Backlog issues with a linked flow PR must be
+                # promotable too (tangentswarm #612).
+                if state == "OPEN" and (col in PRE_ACTIVE_COLS or col in assigned_cols):
                     want.add(num)
         for n in sorted(want):
             if n in PARKED:
@@ -606,9 +641,16 @@ def main(argv):
             if WORK2 in labels:
                 print(f"  #{n:<4} work2  card={col or 'Inbox'}  (side lane stays in Inbox)")
                 continue
-            has_link = any(name.startswith("open sub-issues") and rok for name, rok, _ in rows)
-            # Promote a linked Backlog issue (its card is not yet in Active).
-            promote_ok = (kind == "ok") or (kind == "unassigned" and has_link and col == "Backlog")
+            held = triage_held(n, col, labels)
+            if held:
+                print(f"  #{n:<4} held  card={col}  ({held})")
+                continue
+            # Promote an issue whose card is not yet in Active only for an open linked PR in a
+            # flow column (tangentswarm #612). Open sub-issues alone do not take an issue out
+            # of Inbox, Triage, Discuss or Backlog (Codex on PR #615); they count only for an
+            # issue the swarm already has (kind 'ok').
+            has_flow_pr = bool(flow_pr_nums(linked_pr_nums(issue), pr_board))
+            promote_ok = (kind == "ok") or (kind == "unassigned" and has_flow_pr and col in PRE_ACTIVE_COLS)
             if not promote_ok:
                 print(f"  #{n:<4} skip  card={col or '-'}  (does not yet pass the Active rule)")
                 for name, rok, why in rows:
