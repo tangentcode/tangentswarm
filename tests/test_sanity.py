@@ -1000,3 +1000,70 @@ def test_a_failed_read_of_the_blocked_items_keeps_its_findings(tmp_path, monkeyp
     import pytest
     with pytest.raises(RuntimeError):
         sanity.gather({'gql': None}, snap, T0, claudes=[], units=[], parked=[], menus=[], testslots=[])
+
+
+# -- tangentswarm #610: a PR that the sweep queues for a worker slot is a queue, not a fault ----
+
+def sweep_snap():
+    return {'prs': [node(n, board.IN_PROGRESS, draft=True, closes=[(40 + n, ())]) for n in (1, 2, 3)],
+            'issues': [node(40 + n, board.ACTIVE, kind='Issue') for n in (1, 2, 3)], 'at': T0}
+
+
+def sweep_gather(monkeypatch, flying=()):
+    from tangentswarm import p6launch, slots
+    monkeypatch.setattr(slots, 'load', lambda: {'unstarted': {}, 'queued': {}})
+    monkeypatch.setattr(sanity, 'cards_from_board', lambda gql_, b: [pr(1, board.IN_PROGRESS, repo=TS, b=6, closes=None)])
+    monkeypatch.setattr(p6launch, 'in_flight', lambda *a, **k: set(flying))
+
+    def run(now):
+        return rules(sanity.gather({'gql': None}, sweep_snap(), now, claudes=[], units=[], parked=[], menus=[],
+                                   testslots=[], labels=[]))
+    return run
+
+
+def save_waits(waits):
+    from tangentswarm import sweep
+    d = sweep.load()
+    d['waits'] = waits
+    sweep.save(d)
+
+
+def test_a_pr_that_waits_for_a_slot_or_has_a_queued_launch_gets_no_no_live_claude(monkeypatch):
+    """b4#59 to #67: In Progress with no worker, but the sweep queued each one for a free
+    Project 6 worker slot. #1 waits for a slot, #2's launch is queued, #3 is not queued: only #3
+    is a fault. The same number in another repo is not held (TS #1 has no wait)."""
+    from tangentswarm import sweep
+    save_waits({f'{P}#1': dict(head='h', since=T0 - 60, at=T0 - 60, why='no free slot'),
+                f'{P}#2': dict(head='h', since=T0 - 60, at=T0 - 60, why='started', launch=[P, 42])})
+    run = sweep_gather(monkeypatch, flying={(P, 42)})
+    assert run(T0) == [('no-live-claude', 1), ('no-live-claude', 3)]
+    found = sanity.gather({'gql': None}, sweep_snap(), T0, claudes=[], units=[], parked=[], menus=[],
+                          testslots=[], labels=[])
+    assert {(f['repo'], f['n']) for f in found if f['rule'] == 'no-live-claude'} == {(TS, 1), (P, 3)}
+    assert sweep.waiting_prs(T0) == {(P, 1), (P, 2)}
+
+
+def test_a_wait_past_the_sweep_limit_or_a_launch_no_longer_queued_is_reported_again(monkeypatch):
+    from tangentswarm import sweep
+    monkeypatch.setattr(sweep, 'WAIT_MAX_HOURS', 3)
+    limit = sweep.WAIT_MAX_HOURS * 3600
+    now = T0 + limit
+    save_waits({f'{P}#1': dict(head='h', since=T0, at=now, why='no free slot'),        # waits too long
+                f'{P}#2': dict(head='h', since=now - 60, at=now - 60, why='s', launch=[P, 42]),  # launch gone
+                f'{P}#3': dict(head='h', since=now - 60, at=now - 60 - sweep.wait_fresh(), why='w')})  # stale
+    run = sweep_gather(monkeypatch, flying=set())
+    assert run(now) == [('no-live-claude', 1), ('no-live-claude', 1), ('no-live-claude', 2), ('no-live-claude', 3)]
+    assert run(now - 1).count(('no-live-claude', 1)) == 1  # TS #1 only: P #1 is still within the limit
+
+
+def test_an_unreadable_sweep_state_checks_the_prs_as_usual(monkeypatch):
+    from tangentswarm import sweep
+
+    def broken(now):
+        raise ValueError('bad sweep.json')
+    monkeypatch.setattr(sweep, 'waiting_prs', broken)
+    sweep_gather(monkeypatch)
+    failed = {}
+    found = sanity.gather({'gql': None}, sweep_snap(), T0, claudes=[], units=[], parked=[], menus=[],
+                          testslots=[], labels=[], failed=failed)
+    assert rules(found).count(('no-live-claude', 1)) == 2 and 'bad sweep.json' in failed['sweep']
