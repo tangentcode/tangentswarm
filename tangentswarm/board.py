@@ -314,10 +314,100 @@ def origin_repo(path):
     return f"{m.group(1)}/{m.group(2)}" if r.returncode == 0 and m else None
 
 
-def worktree_repo(name, path=None, origin=None):
+# tangentswarm #538: a worker tree is one the swarm made, never a tree made by hand with the
+# same name pattern (~/ver/implish.rtl-eval). The record is a marker file in the tree's own git
+# directory (<plain clone>/.git/worktrees/<id>/swarm-worker): it is not in the work tree, so it
+# never makes the tree dirty, and git removes it together with the tree.
+MARKER = 'swarm-worker'
+
+
+def tree_gitdir(path):
+    """The git directory of the linked worktree at path (the "gitdir:" line of its .git file),
+    or None: no tree there, or a plain clone (its .git is a directory)."""
+    try:
+        text = (Path(path) / '.git').read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    m = re.match(r'gitdir:\s*(.+?)\s*$', text)
+    if not m:
+        return None
+    d = Path(m.group(1))
+    return d if d.is_absolute() else (Path(path) / d).resolve()
+
+
+def mark_tree(path):
+    """Record that the swarm made the worktree at path. Raises OSError when it is not a linked
+    worktree or the marker cannot be written; safe to run again."""
+    d = tree_gitdir(path)
+    if d is None or not d.is_dir():
+        raise OSError(f"{path} is not a linked git worktree: no swarm marker written")
+    (d / MARKER).write_text(f"made by tangentswarm {time.strftime('%Y-%m-%dT%H:%M:%S%z')}\n")
+    return d / MARKER
+
+
+def is_marked(path):
+    d = tree_gitdir(path)
+    return bool(d and (d / MARKER).is_file())
+
+
+SWEEP_BRIEF_RE = re.compile(r'# (\S+) PR #\d+: pick up idle work.*?\bon branch (\S+) is ', re.S)
+
+
+def legacy_brief(repo, name, briefs=None):
+    """True when the swarm wrote a worker brief for the tree named <repo name>.<slug>. It is the
+    record of a worker tree that the swarm made before it wrote the marker (tangentswarm #538);
+    a tree made by hand has no brief. Two kinds of brief count:
+      - the launch brief <window code>-<PR>-<slug>.md (p6launch);
+      - the idle sweep's brief sweep-<repo name>-<PR>.md (sweep.write_brief; Codex on PR #556:
+        a PR that the sweep adopted has no launch brief). Its name has no slug, so its text is
+        read: its title names the repo (owner/name) and its first line the branch."""
+    if briefs is None:
+        from . import brief
+        briefs = brief.BRIEF_DIR
+    code, slug = window_code(repo), name[len(_name(repo)) + 1:]
+    try:
+        files = os.listdir(briefs)
+    except OSError:
+        return False
+    pat = re.compile(rf'{re.escape(code)}-\d+-{re.escape(slug)}\.md', re.I)
+    if any(pat.fullmatch(f) for f in files):
+        return True
+    from . import worktrees
+    sweep = re.compile(rf'sweep-{re.escape(_name(repo))}-\d+\.md', re.I)
+    for f in files:
+        if not sweep.fullmatch(f):
+            continue
+        try:
+            m = SWEEP_BRIEF_RE.match((Path(briefs) / f).read_text()[:2000])
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not m or m.group(1).lower() != repo.lower():
+            continue
+        try:  # Codex on PR #556: the sweep writes the brief of any branch, also one that
+            found = worktrees.branch_slug(m.group(2))  # is no worker branch name (feature+test)
+        except worktrees.WorktreeError:
+            continue  # no worker tree has that branch: skipped, like a brief that cannot be read
+        if found.lower() == slug.lower():
+            return True
+    return False
+
+
+def swarm_made(repo, name, path):
+    """True when the swarm made the tree at path, named <repo name>.<slug>: it has the marker
+    (mark_tree), or the swarm wrote a worker brief for it before there was a marker."""
+    return is_marked(path) or (tree_gitdir(path) is not None and legacy_brief(repo, name))
+
+
+def worktree_repo(name, path=None, origin=None, made=None):
     """The repo of a worker worktree named <repo name>.<slug> (tangentswarm #19, #220), on a
     board that runs the swarm flow, or None. A manager board launches its own workers, so its
-    trees (such as hand-made ~/ver/implish.* trees) are never swarm worker trees.
+    trees are never swarm worker trees.
+
+    tangentswarm #538: the name alone does not make a worker tree. With a path, the tree there
+    must be one the swarm made (made(repo, name, path), default swarm_made): a tree made by
+    hand (~/ver/implish.rtl-eval) is None, so no cap counts it and no cleanup removes it.
+    With no path there is no tree to check: the answer is what the name says, for a caller
+    that only reads a name. Every caller that acts on a tree gives its path.
 
     Codex on PR #276: two configured repos may share a name under two owners. Then the name
     alone says nothing: the tree's origin remote (origin(path), default origin_repo) decides,
@@ -326,11 +416,15 @@ def worktree_repo(name, path=None, origin=None):
     if not found:
         return None
     if len(found) == 1 and not same_name(found[0]):
-        return found[0]
-    if path is None:
+        repo = found[0]
+    elif path is None:
         return None
-    o = (origin or origin_repo)(path)
-    return next((r for r in found if o and r.lower() == o.lower()), None)
+    else:
+        o = (origin or origin_repo)(path)
+        repo = next((r for r in found if o and r.lower() == o.lower()), None)
+    if repo is None or path is None:
+        return repo
+    return repo if (made or swarm_made)(repo, name, path) else None
 
 
 def window_code(repo):

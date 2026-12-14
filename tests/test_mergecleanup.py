@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from tangentswarm import mergecleanup as C, webhook as W
+from tangentswarm import board, mergecleanup as C, webhook as W
 
 PLATFORM = 'tangentcode/platform'
 TS = 'tangentcode/tangentswarm'
@@ -39,11 +39,14 @@ class World:
             git(plain, 'remote', 'set-head', 'origin', '--auto')
         return plain
 
-    def worktree(self, name, branch, commit=True):
-        """A worker worktree <name>.<branch> with one pushed commit. Returns (path, head)."""
+    def worktree(self, name, branch, commit=True, made=True):
+        """A worker worktree <name>.<branch> with one pushed commit. Returns (path, head).
+        made: the swarm made it (its marker, tangentswarm #538); False is a tree made by hand."""
         plain = self.repo(name)
         path = self.top / f'{name}.{branch}'
         git(plain, 'worktree', 'add', '-q', '-b', branch, str(path), 'main')
+        if made:
+            board.mark_tree(path)
         if commit:
             (path / 'f.txt').write_text(branch)
             git(path, 'add', 'f.txt')

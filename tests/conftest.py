@@ -61,6 +61,16 @@ def wt(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def swarm_made_trees(monkeypatch):
+    """tangentswarm #538: board.worktree_repo counts only a tree that the swarm made (its marker,
+    board.mark_tree). With this fixture every tree with a worker tree name counts as made by the
+    swarm: for a test of another rule whose worker trees are bare paths or plain scratch repos.
+    tests/test_worker_tree_marker.py tests the marker itself, with real worktrees."""
+    from tangentswarm import board
+    monkeypatch.setattr(board, 'swarm_made', lambda repo, name, path: True)
+
+
+@pytest.fixture
 def codex_reads(monkeypatch):
     """tangentswarm #154: the MinBot check reads advance.codex_details. With this fixture each
     PR is Codex clean on its head with green CI; a test sets reads[n] to change that. A module

@@ -758,7 +758,12 @@ class P6Launcher:
         from . import worktrees
         self.plain()  # tangentswarm #535: a missing plain checkout is cloned first
         out = worktrees.ensure_worktree(self.name, branch)
-        return Path(out['path'] if isinstance(out, dict) else out)
+        path = Path(out['path'] if isinstance(out, dict) else out)
+        # tangentswarm #538: the launch starts a worker in this tree, so it is a worker tree
+        # from now on, also when the tree was there already (owner() found it ours: a run
+        # again of a held launch, or a tree from before the marker). Safe to run again.
+        board.mark_tree(path)
+        return path
 
     def start(self, pr, branch, wt, path):
         window = self.window(pr, branch)

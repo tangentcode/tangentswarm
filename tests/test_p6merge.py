@@ -450,6 +450,7 @@ def test_backlog_issues_are_in_the_strict_order_and_triage_stays():
     assert calls == [None, 'C1']
 
 
+@pytest.mark.usefixtures('swarm_made_trees')
 def test_live_workers_counts_project_6_worktrees_with_a_claude(tmp_path):
     root = tmp_path
     panes = [(str(root / 'tangentswarm.a'), 'claude'), (str(root / 'tangentswarm.a' / 'tests'), 'node'),
