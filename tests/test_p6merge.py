@@ -1084,3 +1084,49 @@ def test_an_outdated_thread_with_no_named_fix_still_merges_and_stays_open():
 def test_an_outdated_addressed_thread_is_not_resolved_when_codex_is_not_clean():
     w = World([on_branch(full(threads=[outdated(addressed())], comments=[]))])
     assert w.run()['merged'] is False and w.resolves == []
+
+
+# -- tangentswarm #568: the Backlog read is kept for BACKLOG_TTL s until an event ------------------
+
+def _backlog_gql(calls, n=30):
+    def gql(q, **v):
+        calls.append(v.get('n'))
+        return {'organization': {'projectV2': {'items': {'nodes': [item(n, board.BACKLOG)],
+                                                         'pageInfo': {'hasNextPage': False}}}}}
+    return gql
+
+
+def test_the_backlog_is_read_once_per_ttl_while_no_event_came(monkeypatch):
+    monkeypatch.setattr(M, 'BACKLOG_TTL', 60)
+    calls = []
+    gql = _backlog_gql(calls)
+    t = {'now': 1000.0}
+    clock = lambda: t['now']
+    assert [i['number'] for i in M.cached_backlog(gql, B6, now=clock)] == [30]
+    t['now'] = 1030
+    assert [i['number'] for i in M.cached_backlog(gql, B6, now=clock)] == [30]
+    assert len(calls) == 1                                  # the second pull read nothing
+    t['now'] = 1061
+    M.cached_backlog(gql, B6, now=clock)
+    assert len(calls) == 2                                  # read again after BACKLOG_TTL s
+
+
+def test_an_event_of_the_board_makes_the_next_pull_read_the_backlog(monkeypatch):
+    from tangentswarm import boards
+    monkeypatch.setattr(M, 'BACKLOG_TTL', 60)
+    calls = []
+    gql = _backlog_gql(calls)
+    clock = lambda: 1000.0
+    M.cached_backlog(gql, B6, now=clock)
+    boards.note_event('issues', {'repository': {'full_name': TS}})   # a new issue (webhook)
+    M.cached_backlog(gql, B6, now=clock)
+    assert len(calls) == 2
+
+
+def test_cross_board_backlog_uses_the_kept_backlog(monkeypatch):
+    monkeypatch.setattr(M, 'BACKLOG_TTL', 60)
+    calls = []
+    gql = _backlog_gql(calls)
+    M.cross_board_backlog(gql, [B6], out=lambda l: None)
+    M.cross_board_backlog(gql, [B6], out=lambda l: None)
+    assert len(calls) == 1

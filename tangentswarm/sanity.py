@@ -85,6 +85,8 @@ GRACE = int(os.environ.get('SANITY_GRACE', '600'))
 # tangentswarm #286: a PR that left Needs Input waits for its resume; this long it is not stuck
 NI_GRACE = int(os.environ.get('SANITY_NI_GRACE', '3600'))
 EVERY = int(os.environ.get('SANITY_EVERY', '3600'))
+# tangentswarm #568: s between two runs for a board change (findings have a 600 s grace anyway)
+CHANGE_GAP = int(os.environ.get('SANITY_CHANGE_GAP', '300'))
 RETRY = int(os.environ.get('SANITY_RETRY', '600'))
 # tangentswarm #399: a told or filed finding that goes away is kept this long. A short or
 # failed board read can drop every finding for one pass; when they come back, they are the

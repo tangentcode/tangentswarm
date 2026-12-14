@@ -618,9 +618,13 @@ class Watchdog:
         sanity.EVERY s, or when a finding's grace (or a ticket retry) ends."""
         from . import sanity
         fp = sanity.fingerprint(snap)
+        # tangentswarm #568: a board change runs the check at most once each CHANGE_GAP s (it read
+        # every board again, #c030a and #3fba7, about once a minute); the change is not lost: the
+        # kept fingerprint stays old, so the next tick after the gap runs it
         why = ('startup' if not self.last_sanity else
                'hourly' if now - self.last_sanity >= sanity.EVERY else
-               'board change' if fp != self.sanity_fp or sanity.poked_at() > self.last_sanity else
+               'board change' if (fp != self.sanity_fp or sanity.poked_at() > self.last_sanity)
+               and now - self.last_sanity >= sanity.CHANGE_GAP else
                'recheck' if self.sanity_due and now >= self.sanity_due else None)
         if not why:
             return []

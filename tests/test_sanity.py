@@ -627,6 +627,7 @@ def test_the_watchdog_runs_the_check_at_startup_on_a_board_change_hourly_and_on_
     runs = []
     monkeypatch.setattr(sanity, 'gather', lambda g, snap, now, failed=None, **kw: runs.append(now) or [F1])
     monkeypatch.setattr(sanity, 'GRACE', 600)
+    monkeypatch.setattr(sanity, 'CHANGE_GAP', 0)  # tangentswarm #568: the gap has its own test
     w = WD.Watchdog(g={'gql': gql([])}, panes=type('P', (), {'latest': {}})(), out=lambda line: None,
                     alert=lambda text, key, pr=None, st=None: True,
                     incident=lambda key, title, what, **kw: 'https://x/1')
@@ -931,3 +932,22 @@ def test_a_live_watchdog_records_needs_input_and_a_dry_one_does_not(monkeypatch)
     assert not sanity.state_path().exists()
     WD.Watchdog(**kw).sanity_pass(ni_snap(board.NEEDS_INPUT), T0)
     assert json.loads(sanity.state_path().read_text())['needs_input'] == {f'{P}#705': T0}
+
+
+def test_a_board_change_runs_the_check_at_most_once_per_change_gap_and_is_not_lost(monkeypatch):
+    """tangentswarm #568: each run read every board again (about once a minute)."""
+    from boardfake import gql
+    runs = []
+    monkeypatch.setattr(sanity, 'gather', lambda g, snap, now, failed=None, **kw: runs.append(now) or [])
+    monkeypatch.setattr(sanity, 'CHANGE_GAP', 300)
+    w = WD.Watchdog(g={'gql': gql([])}, panes=type('P', (), {'latest': {}})(), out=lambda line: None,
+                    alert=lambda text, key, pr=None, st=None: True,
+                    incident=lambda key, title, what, **kw: 'https://x/1')
+    snap = {'prs': [node(7, board.IN_PROGRESS)], 'issues': []}
+    w.sanity_tick(snap, T0)
+    moved = {'prs': [node(7, board.AUTO_REVIEW)], 'issues': []}
+    assert w.sanity_tick(moved, T0 + 60) == []                    # changed, but inside the gap
+    assert w.sanity_tick(moved, T0 + 200) == []
+    assert w.sanity_tick(moved, T0 + 300)[0].startswith('sanity (board change)')  # not lost
+    assert w.sanity_tick(moved, T0 + 360) == []
+    assert runs == [T0, T0 + 300]
