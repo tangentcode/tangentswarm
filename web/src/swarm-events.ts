@@ -1,18 +1,25 @@
 // <swarm-events>: the swarm events panel (tangentswarm #508), a port of the `swarm-events`
 // terminal view (tangentswarm/events_view.py, window 1 of the tmux session) to the page.
 //
-// It has one screen, the Events screen of the terminal view: one row per swarm event of today
-// (ET): time, status, event, PR, actor, outcome. The newest event is at the bottom.
+// It has one screen: one row per swarm event of today (ET). The newest event is at the bottom.
+// Every event is in the list (tangentswarm #584). A row has three parts: the time, what
+// happened, and what the swarm did about it.
+//   - A GitHub event is in plain words, with a link: who did what to which issue or PR, then a
+//     short excerpt of the comment or the title ("tangentstorm commented on tangentswarm #583").
+//     The second part is the swarm's answer, or "no action".
+//   - A swarm action (move, launch, park, merge, deploy, alert) shows its event, PR and actor.
 //   - A failed event is red, a signature failure is white on red. Rows of the last 2 minutes
 //     are bright; each older minute is a darker gray (redrawn every 10 s).
-//   - "Show skipped" (key s) shows the skipped events dim, or hides them again.
+//   - Bot noise (check and workflow progress, redeliveries, passes that did nothing) is not
+//     dropped: a run of such rows is one dim row with their count. "Show bot noise" (key s)
+//     shows each of them, or collapses them again.
 //   - "Auto-scroll" (tangentswarm #553, default on) keeps the list at the newest event while
 //     new ones come in. A scroll up pauses it and clears the box; a scroll back to the bottom
 //     starts it again. A click on the box is the user's choice: it is kept in localStorage
 //     (AUTOSCROLL_KEY), and a box that the user cleared stays clear until the user sets it.
 // The terminal view also has an Agents screen. The page does not: the Windows tab shows one
 // row per window, and its header shows the start capacity (#553).
-// Key while the panel has focus: s show or hide the skipped events.
+// Key while the panel has focus: s show or collapse the bot noise.
 //
 // The data comes from the Node server: /status/api/events, pushed over the page's WebSocket
 // while the panel is shown. The page gives the panel its socket as `link` and passes the
@@ -34,6 +41,13 @@ export interface EventRow {
   outcome: string;
   sig_bad: boolean;
   error: string;
+  // tangentswarm #584 (absent in an answer of an older server: the row falls back to the columns)
+  kind?: string;      // github (a delivery) or swarm (an action of the swarm)
+  what?: string;      // what happened, in plain words
+  text?: string;      // a comment excerpt or a title
+  url?: string;       // the link to the comment, issue, PR or run
+  noise?: boolean;    // bot noise: collapsed unless the toggle is on
+  response?: string;  // what the swarm did about it, or "no action"
 }
 
 export interface EventsAnswer {
@@ -43,7 +57,7 @@ export interface EventsAnswer {
   note?: string;
   since?: string;
   n_events?: number;
-  n_skipped?: number;
+  n_noise?: number;
   limit?: number;
   events?: EventRow[];
 }
@@ -96,36 +110,92 @@ export function gray256(n: number): string {
   return `rgb(${v}, ${v}, ${v})`;
 }
 
-export function visibleEvents(ans: EventsAnswer | null, skips: boolean): EventRow[] {
-  const evs = (ans && ans.events) || [];
-  return skips ? evs : evs.filter((e) => e.status !== 'skipped');
+// One line of the list: an event, or a run of collapsed bot noise.
+export type Item = { row: EventRow } | { group: EventRow[] };
+
+// The lines of the list, in order. With `expand` every event is its own line. Without it, each
+// run of two or more noise events in a row is one group line: nothing is dropped.
+export function listItems(ans: EventsAnswer | null, expand: boolean): Item[] {
+  const out: Item[] = [];
+  let run: EventRow[] = [];
+  const flush = () => {
+    if (run.length === 1) out.push({ row: run[0] });
+    else if (run.length) out.push({ group: run });
+    run = [];
+  };
+  for (const e of (ans && ans.events) || []) {
+    if (e.noise && !expand) { run.push(e); continue; }
+    flush();
+    out.push({ row: e });
+  }
+  flush();
+  return out;
 }
 
-// The line under the events (as events_view.footer).
-export function footerText(ans: EventsAnswer | null, skips: boolean): string {
+// The line under the events.
+export function footerText(ans: EventsAnswer | null, expand: boolean): string {
   const n = (ans && ans.n_events) || 0;
-  const k = (ans && ans.n_skipped) || 0;
-  const shown = skips ? n + k : n;
-  const lim = ans && ans.limit && (n > ans.limit || (skips && k > ans.limit)) ? ` (the newest ${ans.limit} of each listed)` : '';
-  return `${shown} events, ${k} skipped ${skips ? 'shown' : 'hidden'}${lim}`;
+  const k = (ans && ans.n_noise) || 0;
+  const lim = ans && ans.limit && (n > ans.limit || k > ans.limit) ? ` (the newest ${ans.limit} of each listed)` : '';
+  return `${n + k} events, ${k} of them bot noise (${expand ? 'shown' : 'collapsed'})${lim}`;
 }
 
 function esc(s: unknown): string {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
 }
 
+// Only a GitHub https link becomes a link: the URL is from a webhook payload.
+export function safeUrl(url: unknown): string {
+  return typeof url === 'string' && /^https:\/\/github\.com\/[^\s"'<>]*$/.test(url) ? url : '';
+}
+
+// The "what happened" cell: [its HTML, its plain text for the tooltip].
+function whatCell(e: EventRow): [string, string] {
+  if (e.what === undefined) {   // an older server: the columns of before
+    const plain = [e.event, e.where, e.actor].filter(Boolean).join(' ');
+    return [esc(plain), plain];
+  }
+  const url = safeUrl(e.url);
+  const what = url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(e.what)}</a>` : esc(e.what);
+  if (e.kind === 'swarm') {
+    return [what + (e.actor ? ` <span class="by">${esc(e.actor)}</span>` : ''), [e.what, e.actor].filter(Boolean).join(' ')];
+  }
+  return [what + (e.text ? `: <span class="txt">${esc(e.text)}</span>` : ''), e.what + (e.text ? `: ${e.text}` : '')];
+}
+
 export function eventRowHtml(e: EventRow): string {
   const cls = ['ev'];
   if (e.sig_bad) cls.push('sigbad');
   else if (e.status === 'failed') cls.push('failed');
-  else if (e.status === 'skipped') cls.push('skipped');
-  let tail = esc(e.outcome);
-  let full = e.outcome || '';
+  else if (e.noise) cls.push('noise');
+  const [what, whatPlain] = whatCell(e);
+  const resp = e.response !== undefined ? e.response : [e.status, e.outcome].filter(Boolean).join(': ');
+  let tail = esc(resp);
+  let full = resp;
   if (e.sig_bad) { tail += ' <span class="sig">SIGNATURE FAILED</span>'; full += ' SIGNATURE FAILED'; }
   else if (e.error) { tail += ` <span class="err">ERROR: ${esc(e.error)}</span>`; full += `  ERROR: ${e.error}`; }
   return `<tr class="${cls.join(' ')}" data-t="${Number(e.t) || 0}" data-key="${esc(e.key)}">`
-    + `<td class="tm">${esc(e.time)}</td><td>${esc(e.status)}</td><td>${esc(e.event)}</td>`
-    + `<td>${esc(e.where)}</td><td>${esc(e.actor)}</td><td class="out" title="${esc(full.trim())}">${tail}</td></tr>`;
+    + `<td class="tm">${esc(e.time)}</td><td class="what" title="${esc(whatPlain)}">${what}</td>`
+    + `<td class="out" title="${esc(full.trim())}">${tail}</td></tr>`;
+}
+
+// One line for a run of collapsed noise: how many, and of which events.
+export function groupRowHtml(g: EventRow[]): string {
+  const counts = new Map<string, number>();
+  for (const e of g) {
+    const name = e.outcome === 'redelivery' ? 'redelivery' : (e.event || '-').split('/')[0];
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  const kinds = [...counts].map(([k, n]) => `${n} ${k}`).join(', ');
+  const last = g[g.length - 1];
+  const what = `${g.length} bot noise events: ${kinds}`;
+  return `<tr class="ev noise group" data-t="${Number(last.t) || 0}" data-key="${esc(g[0].key)}+${g.length}">`
+    + `<td class="tm">${esc(last.time)}</td><td class="what" title="${esc(what)}">${esc(what)}</td>`
+    + `<td class="out">no action (key s shows each)</td></tr>`;
+}
+
+export function itemHtml(it: Item): string {
+  return 'group' in it ? groupRowHtml(it.group) : eventRowHtml(it.row);
 }
 
 const STYLE = `
@@ -152,13 +222,15 @@ td.out { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; }
 table.evt { table-layout: fixed; }   /* the terminal's column widths; the outcome takes the rest */
 table.evt td { overflow: hidden; text-overflow: ellipsis; }
 table.evt td.out { max-width: none; }
-col.c7 { width: calc(8ch + 18px); } col.c8 { width: calc(9ch + 18px); } col.c14 { width: calc(15ch + 18px); }
-col.c20 { width: calc(21ch + 18px); } col.c28 { width: calc(29ch + 18px); }
+col.c8 { width: calc(9ch + 18px); } col.cwhat { width: 62%; }
+td.what a { color: inherit; text-decoration: underline; text-decoration-color: var(--muted, #8a8f98); }
+td.what a:hover { text-decoration-color: currentColor; }
+td.what .txt, td.what .by { opacity: 0.75; font-weight: 400; }
 th { position: sticky; top: 0; background: var(--head, #161922); color: var(--muted, #8a8f98); font-weight: 600; }
 tr.ev.fresh { font-weight: 700; color: var(--fg, #e6e6e6); }
 tr.failed { color: var(--error, #f85149) !important; }
 tr.sigbad .sig { background: #c62828; color: #fff; font-weight: 700; padding: 0 4px; }
-tr.skipped { color: ${gray256(GRAY_END)} !important; font-weight: 400 !important; }
+tr.noise { color: ${gray256(GRAY_END)} !important; font-weight: 400 !important; }
 .err { font-weight: inherit; }
 .foot { white-space: pre; overflow: hidden; text-overflow: ellipsis; padding: 4px 10px; border-top: 1px solid var(--line, #262a33); color: var(--muted, #8a8f98); font-family: system-ui, sans-serif; font-size: 12px; }
 .empty { padding: 10px; color: var(--muted, #8a8f98); font-family: system-ui, sans-serif; }
@@ -184,7 +256,7 @@ export class SwarmEvents extends HTMLElement {
     this.root.innerHTML = `<style>${STYLE}</style>
       <div class="bar">
         <h2>Swarm events</h2>
-        <label class="toggle" title="key s"><input type="checkbox" id="skips"> Show skipped</label>
+        <label class="toggle" title="key s: show each check, workflow and redelivery row, or collapse them"><input type="checkbox" id="skips"> Show bot noise</label>
         <label class="toggle" title="keep the newest event in view; a scroll up pauses it"><input type="checkbox" id="autoscroll" checked> Auto-scroll</label>
         <span class="spacer"></span>
         <span id="status" class="muted"></span>
@@ -401,13 +473,13 @@ export class SwarmEvents extends HTMLElement {
       if (!a) body.innerHTML = '<div class="empty">Loading&hellip;</div>';
       return;
     }
-    const rows = visibleEvents(a, this.skips);
-    body.innerHTML = rows.length
-      ? '<table class="evt"><colgroup><col class="c8"><col class="c7"><col class="c28"><col class="c14"><col class="c20"><col></colgroup>'
-        + `<thead><tr><th>time</th><th>status</th><th>event</th><th>PR</th><th>actor</th><th>outcome</th></tr></thead>`
-        + `<tbody>${rows.map(eventRowHtml).join('')}</tbody></table>`
+    const items = listItems(a, this.skips);
+    body.innerHTML = items.length
+      ? '<table class="evt"><colgroup><col class="c8"><col class="cwhat"><col></colgroup>'
+        + `<thead><tr><th>time</th><th>what happened</th><th>swarm</th></tr></thead>`
+        + `<tbody>${items.map(itemHtml).join('')}</tbody></table>`
       : `<div class="empty">${esc(a.note || 'No events today yet.')}</div>`;
-    foot.textContent = `${footerText(a, this.skips)}    key: s ${this.skips ? 'hide' : 'show'} skips`;
+    foot.textContent = `${footerText(a, this.skips)}    key: s ${this.skips ? 'collapse' : 'show'} bot noise`;
     this.reshade();
     // Follow the newest row at the bottom, like the terminal. The decision is the state as it
     // is now, after the new rows are in: a scroll up before this answer keeps its place.
@@ -417,7 +489,7 @@ export class SwarmEvents extends HTMLElement {
   // The age shading: computed again every REDRAW_MS, without a new answer.
   reshade(now = Date.now() / 1000): void {
     for (const tr of this.root.querySelectorAll<HTMLElement>('tr.ev')) {
-      if (tr.classList.contains('failed') || tr.classList.contains('sigbad') || tr.classList.contains('skipped')) continue;
+      if (tr.classList.contains('failed') || tr.classList.contains('sigbad') || tr.classList.contains('noise')) continue;
       const g = shade(now - Number(tr.dataset.t || 0));
       tr.classList.toggle('fresh', g === null);
       tr.style.color = g === null ? '' : gray256(g);

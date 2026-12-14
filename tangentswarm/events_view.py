@@ -113,6 +113,134 @@ def outcome(notes):
     return '; '.join(out)
 
 
+# -- what happened, in plain words (tangentswarm #584) ----------------------------------------
+
+NOISE = {'check_suite', 'check_run', 'workflow_run', 'workflow_job', 'status', 'ping', 'deployment',
+         'deployment_status'}  # bot progress, not an event on the work: a list may collapse these
+EXCERPT = 140                  # the most characters of a comment or a title in a row
+WEBHOOK_STAGES = ('received', 'handled', 'replay')
+_REPO_RX = re.compile(r'^[\w.-]+/[\w.-]+$')
+_PR_VERBS = {
+    'opened': 'opened PR {t}', 'closed': 'closed PR {t}', 'merged': 'merged PR {t}', 'reopened': 'reopened PR {t}',
+    'synchronize': 'pushed to PR {t}', 'ready_for_review': 'marked PR {t} ready for review',
+    'converted_to_draft': 'made PR {t} a draft', 'review_requested': 'asked for a review of PR {t}',
+}
+_COMMENT_VERBS = {'created': 'commented on', 'edited': 'edited a comment on', 'deleted': 'deleted a comment on'}
+
+
+def excerpt(text, n=EXCERPT):
+    """One line of at most n characters from a comment or a title."""
+    s = ' '.join(str(text or '').split())
+    return s if len(s) <= n else s[:n - 3].rstrip() + '...'
+
+
+def _payload(r):
+    """The GitHub payload of a webhook row, or {}. A row with a bad signature has none: its
+    body is not from GitHub."""
+    if not r.get('sig_ok') or r.get('stage') not in WEBHOOK_STAGES:
+        return {}
+    try:
+        v = json.loads(r.get('body') or 'null')
+    except (TypeError, ValueError):
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def _d(p, key):
+    v = p.get(key)
+    return v if isinstance(v, dict) else {}
+
+
+def _link(*urls):
+    """The first https URL of urls, or ''."""
+    return next((u for u in urls if isinstance(u, str) and u.startswith('https://')), '')
+
+
+def describe(r):
+    """What happened in a webhook row, in plain words: {what, text, url, noise}.
+
+    what   who did what to which issue or PR ("tangentstorm commented on tangentswarm #583")
+    text   a short excerpt of the comment, or the title of the issue or PR
+    url    the link to the comment, issue, PR or run ('' when there is none)
+    noise  True for bot progress that is not an event on the work (NOISE)
+
+    The row's body gives the title, the excerpt and the link. A row with no body (a handled row,
+    a bad signature) is described from its columns alone."""
+    ev, act = str(r.get('event') or ''), str(r.get('action') or '')
+    p = _payload(r)
+    who = str(r.get('sender') or _d(p, 'sender').get('login') or '')
+    repo = str(r.get('repo') or _d(p, 'repository').get('full_name') or '')
+    short = repo.split('/')[-1]
+    issue, pull = _d(p, 'issue'), _d(p, 'pull_request')
+    comment, review = _d(p, 'comment'), _d(p, 'review')
+    num = pull.get('number') or issue.get('number') or r.get('pr')
+    t = f"{short} #{num}" if num else short
+    home = f"https://github.com/{repo}" if _REPO_RX.match(repo) else ''
+    url = _link(pull.get('html_url'), issue.get('html_url'), f"{home}/issues/{num}" if home and num else '', home)
+    label = _d(p, 'label').get('name') or ''
+    title = pull.get('title') or issue.get('title') or ''
+    text, did = '', None
+    # a row with no action (a bad signature, a bad body) has no verb: it gets the plain event name
+    kind = ev if act or ev in ('push', 'create', 'delete', 'ping', 'status') else ''
+    if kind == 'issues':
+        did = f"{'opened' if act == 'opened' else act.replace('_', ' ')} issue {t}"
+        text = label if act in ('labeled', 'unlabeled') else title
+    elif kind == 'issue_comment':
+        did = f"{_COMMENT_VERBS.get(act, act + ' a comment on')} {t}"
+        text, url = comment.get('body'), _link(comment.get('html_url'), url)
+    elif kind == 'pull_request':
+        verb = 'merged' if act == 'closed' and pull.get('merged') else act
+        did = _PR_VERBS.get(verb, verb.replace('_', ' ') + ' PR {t}').replace('{t}', t)
+        text = label if act in ('labeled', 'unlabeled') else title
+    elif kind == 'pull_request_review':
+        state = str(review.get('state') or '').lower()
+        if act == 'submitted':
+            did = {'approved': f'approved PR {t}', 'changes_requested': f'requested changes on PR {t}'}.get(
+                state, f'reviewed PR {t}')
+        else:
+            did = f"{act} a review of PR {t}"
+        text, url = review.get('body'), _link(review.get('html_url'), url)
+    elif kind == 'pull_request_review_comment':
+        did = f"{_COMMENT_VERBS.get(act, act + ' a comment on')} the code of PR {t}"
+        text, url = comment.get('body'), _link(comment.get('html_url'), url)
+    elif kind == 'pull_request_review_thread':
+        did = f"{act} a review thread on PR {t}"
+    elif kind == 'push':
+        ref = str(p.get('ref') or '').replace('refs/heads/', '', 1)
+        n = len(p.get('commits') or []) if isinstance(p.get('commits'), list) else 0
+        where = ' '.join(x for x in (short, ref) if x)
+        if p.get('deleted'):
+            did = f"deleted branch {where}"
+        else:
+            did = f"pushed {n} commit{'' if n == 1 else 's'} to {where}" if n else f"pushed to {where}"
+        text = str(_d(p, 'head_commit').get('message') or '').split('\n', 1)[0]
+        url = _link(p.get('compare'), url)
+    elif kind in ('create', 'delete'):
+        did = f"{ev}d {p.get('ref_type') or 'ref'} {p.get('ref') or ''} in {short}".replace('  ', ' ')
+    elif kind == 'projects_v2_item':
+        ch = _d(_d(p, 'changes'), 'field_value')
+        to = _d(ch, 'to').get('name')
+        if ch.get('field_name') == 'Status' and to:
+            did = f"moved a board card to {to}"
+        else:
+            did = f"{act} a board card" + (f" ({ch['field_name']})" if ch.get('field_name') else '')
+    elif kind in ('workflow_run', 'workflow_job', 'check_run', 'check_suite', 'status'):
+        run = _d(p, ev) if ev != 'status' else p
+        name = {'workflow_run': 'workflow', 'workflow_job': 'job', 'check_run': 'check', 'check_suite': 'check suite',
+                'status': 'status'}[ev]
+        state = run.get('conclusion') or (run.get('state') if ev == 'status' else None) or act or run.get('status')
+        parts = [name, run.get('name') or run.get('context'), str(state or '').replace('_', ' '), 'for' if t else '', t]
+        did, who = ' '.join(str(x) for x in parts if x), ''
+        url = _link(run.get('html_url'), run.get('target_url'), url)
+    elif kind == 'ping':
+        did, who = 'GitHub ping', ''
+    if did is None:
+        did = ' '.join(x for x in (ev + ('/' + act if act else ''), t) if x) or '-'
+        who = who and who + ':'
+    what = ' '.join(x for x in (who, did) if x)
+    return dict(what=excerpt(what, 200), text=excerpt(text), url=url, noise=ev in NOISE)
+
+
 # -- events from rows (pure) ----------------------------------------------------------------
 
 def events(rows, skips=False):

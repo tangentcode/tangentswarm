@@ -294,3 +294,102 @@ def test_the_skips_flag(tmp_path):
     r = subprocess.run([wrapper, '--once', '--no-color', '--since', 'all', '--skips', '--db', path], capture_output=True,
                        text=True, timeout=30, env=dict(os.environ, TANGENTSWARM_PYTHON=sys.executable))
     assert r.returncode == 0 and r.stdout.count('\n') == 5 and 'skipped' in r.stdout, r.stderr
+
+
+# -- tangentswarm #584: what happened, in plain words -----------------------------------------
+
+SWARM = {'full_name': 'tangentcode/tangentswarm'}
+PULL = {'number': 587, 'title': 'events: list every event', 'html_url': 'https://github.com/tangentcode/tangentswarm/pull/587'}
+
+
+def told(event, payload, sig_ok=1, **cols):
+    """describe() of a received row as the webhook writes it."""
+    action, repo, pr, sender, _lane = eventdb.meta(event, payload)
+    row = dict(stage='received', event=event, action=action, repo=repo, pr=pr, sender=sender, sig_ok=sig_ok,
+               body=json.dumps(payload).encode())
+    return V.describe(dict(row, **cols))
+
+
+def gh(action, who='tangentstorm', **more):
+    return dict({'action': action, 'repository': SWARM, 'sender': {'login': who}}, **more)
+
+
+def test_each_kind_of_github_event_reads_as_who_did_what_to_which():
+    cases = [
+        ('issues', gh('opened', issue={'number': 583, 'title': 'A title'}), 'tangentstorm opened issue tangentswarm #583', 'A title'),
+        ('issues', gh('closed', issue={'number': 583, 'title': 'A title'}), 'tangentstorm closed issue tangentswarm #583', 'A title'),
+        ('issues', gh('labeled', issue={'number': 583, 'title': 'A title'}, label={'name': 'human-review'}),
+         'tangentstorm labeled issue tangentswarm #583', 'human-review'),
+        ('issue_comment', gh('created', issue={'number': 583}, comment={'body': 'one\n two'}),
+         'tangentstorm commented on tangentswarm #583', 'one two'),
+        ('issue_comment', gh('edited', issue={'number': 583}, comment={'body': 'x'}),
+         'tangentstorm edited a comment on tangentswarm #583', 'x'),
+        ('pull_request', gh('opened', pull_request=PULL), 'tangentstorm opened PR tangentswarm #587', PULL['title']),
+        ('pull_request', gh('closed', pull_request=dict(PULL, merged=True)), 'tangentstorm merged PR tangentswarm #587', PULL['title']),
+        ('pull_request', gh('closed', pull_request=dict(PULL, merged=False)), 'tangentstorm closed PR tangentswarm #587', PULL['title']),
+        ('pull_request', gh('synchronize', pull_request=PULL), 'tangentstorm pushed to PR tangentswarm #587', PULL['title']),
+        ('pull_request', gh('ready_for_review', pull_request=PULL),
+         'tangentstorm marked PR tangentswarm #587 ready for review', PULL['title']),
+        ('pull_request_review', gh('submitted', 'codex[bot]', pull_request=PULL, review={'state': 'commented', 'body': 'P1: a bug'}),
+         'codex[bot] reviewed PR tangentswarm #587', 'P1: a bug'),
+        ('pull_request_review', gh('submitted', pull_request=PULL, review={'state': 'APPROVED', 'body': None}),
+         'tangentstorm approved PR tangentswarm #587', ''),
+        ('pull_request_review_comment', gh('created', pull_request=PULL, comment={'body': 'here'}),
+         'tangentstorm commented on the code of PR tangentswarm #587', 'here'),
+        ('pull_request_review_thread', gh('resolved', pull_request=PULL), 'tangentstorm resolved a review thread on PR tangentswarm #587', ''),
+        ('push', {'repository': SWARM, 'sender': {'login': 'tangentstorm'}, 'ref': 'refs/heads/main',
+                  'commits': [{}, {}], 'head_commit': {'message': 'fix it\n\nlong'}},
+         'tangentstorm pushed 2 commits to tangentswarm main', 'fix it'),
+        ('projects_v2_item', {'action': 'edited', 'sender': {'login': 'tangentstorm'}, 'projects_v2_item': {},
+                              'changes': {'field_value': {'field_name': 'Status', 'to': {'name': 'Ready'}}}},
+         'tangentstorm moved a board card to Ready', ''),
+        ('projects_v2_item', {'action': 'reordered', 'sender': {'login': 'tangentstorm'}, 'projects_v2_item': {}},
+         'tangentstorm reordered a board card', ''),
+        ('workflow_run', gh('completed', 'bot', workflow_run={'name': 'tests', 'conclusion': 'failure'}),
+         'workflow tests failure for tangentswarm', ''),
+        ('check_suite', gh('requested', 'bot', check_suite={}), 'check suite requested for tangentswarm', ''),
+        ('ping', {'zen': 'x'}, 'GitHub ping', ''),
+        ('star', gh('created'), 'tangentstorm: star/created tangentswarm', ''),   # an event with no words of its own
+    ]
+    for event, payload, what, text in cases:
+        d = told(event, payload)
+        assert (d['what'], d['text']) == (what, text), event
+        assert d['noise'] is (event in V.NOISE), event
+
+
+def test_the_link_is_the_one_of_the_comment_else_of_the_issue_else_built():
+    issue = {'number': 583, 'html_url': 'https://github.com/tangentcode/tangentswarm/issues/583'}
+    with_link = gh('created', issue=issue, comment={'body': 'x', 'html_url': issue['html_url'] + '#issuecomment-4'})
+    assert told('issue_comment', with_link)['url'] == issue['html_url'] + '#issuecomment-4'
+    assert told('issue_comment', gh('created', issue=issue, comment={'body': 'x'}))['url'] == issue['html_url']
+    assert told('issues', gh('opened', issue={'number': 583}))['url'] == issue['html_url']
+    # only an https link is passed on
+    bad = gh('created', issue=issue, comment={'body': 'x', 'html_url': 'javascript:alert(1)'})
+    assert told('issue_comment', bad)['url'] == issue['html_url']
+    assert told('ping', {'zen': 'x'})['url'] == ''
+    assert told('issues', gh('opened', issue={'number': 5}), repo='not a repo')['url'] == ''
+
+
+def test_a_row_with_no_usable_body_is_described_from_its_columns():
+    row = dict(stage='handled', event='issue_comment', action='created', repo='tangentcode/tangentswarm', pr=583,
+               sender='tangentstorm', sig_ok=None, body=None)
+    assert V.describe(row) == dict(what='tangentstorm commented on tangentswarm #583', text='',
+                                   url='https://github.com/tangentcode/tangentswarm/issues/583', noise=False)
+    # a bad signature: the body is not from GitHub, so none of it is read
+    forged = told('issues', gh('opened', 'evil', issue={'number': 1, 'title': 'click me'}), sig_ok=0,
+                  action=None, repo=None, pr=None, sender=None)
+    assert forged == dict(what='issues', text='', url='', noise=False)
+    for body in (b'not json', b'[1, 2]', b'"text"', None):
+        assert V.describe(dict(row, stage='received', sig_ok=1, body=body))['what'] == 'tangentstorm commented on tangentswarm #583'
+    odd = dict(row, stage='received', sig_ok=1, body=json.dumps({'issue': 'x', 'comment': [1], 'sender': 7}).encode())
+    assert V.describe(odd)['text'] == ''
+    # an action with braces is text, never a format string
+    braces = told('pull_request', gh('{0}{x}', pull_request=PULL))
+    assert braces['what'] == 'tangentstorm {0}{x} PR tangentswarm #587'
+
+
+def test_an_excerpt_is_one_short_line():
+    assert V.excerpt('  a\n\n b\tc ') == 'a b c' and V.excerpt(None) == ''
+    long = V.excerpt('x' * (V.EXCERPT + 50))
+    assert len(long) == V.EXCERPT and long.endswith('...')
+    assert V.excerpt('x' * V.EXCERPT) == 'x' * V.EXCERPT
