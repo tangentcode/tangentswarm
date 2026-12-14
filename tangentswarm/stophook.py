@@ -159,13 +159,34 @@ def _mark_seen(key, path=None, keep=400):
         os.replace(tmp, path)
 
 
+def repo_of(cwd):
+    """owner/name of the repo of worktree cwd, or None: a swarm-flow worker tree by its folder
+    name (slots.project6_repo), a platform worker tree, else the origin remote (a tree of a
+    manager board, or a plain checkout)."""
+    from . import slots
+    return slots.project6_repo(cwd) or (REPO if slots.is_platform_worktree(cwd) else board.origin_repo(cwd))
+
+
+def default_branch(cwd):
+    """The branch origin/HEAD of cwd points at, or None when it is not set. No network."""
+    rc, ref = git(cwd, 'symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD')
+    return ref.split('/', 1)[1] if not rc and '/' in ref else None
+
+
+def protected_branches(cwd):
+    """The branch names that are never a PR head in worktree cwd (tangentswarm #563): per
+    repo (board.protected_branches), plus the default branch of the tree's origin. So work is
+    refused in a platform tree only, and it is an ordinary branch in a tanco tree."""
+    return board.protected_branches(repo_of(cwd), default_branch(cwd))
+
+
 def pushed_head(cwd):
     """(branch, head) when the worktree is clean (tracked files) and HEAD is the pushed
     branch head; else (branch or None, why it is not finished)."""
     rc, branch = git(cwd, 'symbolic-ref', '--short', '-q', 'HEAD')
     if rc or not branch:
         return None, 'detached HEAD'
-    if branch in ('main', 'work'):
+    if branch in protected_branches(cwd):
         return None, f'on {branch}'
     rc, dirty = git(cwd, 'status', '--porcelain', '--untracked-files=no')
     if rc or dirty:

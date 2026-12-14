@@ -169,7 +169,7 @@ def set_premerge(n, rec, only_if=None):
 # force-pushes that same name (future main + the head, or future main for its worker). The
 # old <branch>-v1, -v2, ... names (one per rebuild, never deleted) are only read and deleted.
 PREVIEW_SUFFIX = '-premerge'
-PROTECTED_BRANCHES = frozenset({'main', 'work', 'deploy', 'pages-site', 'pr-screenshots', 'parked', 'swarm-shots'})
+PROTECTED_BRANCHES = board.PLATFORM_PROTECTED  # tangentswarm #563: the platform list (this module is platform-only)
 PRUNED_STATE = STATE.with_name('preview-pruned.json')  # {PR: the preview branch kept at Human Review}
 
 

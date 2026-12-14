@@ -564,7 +564,10 @@ class P6Launcher:
         not have) refuses the launch: another name would start a second worker for the issue."""
         from .launcher import slug
         b = slug(self.title, self.n)
+        protected = board.protected_anywhere()
         for name in [b, f"{b}-{self.n}"] + [f"{b}-{self.n}-{k}" for k in range(2, 6)]:
+            if name in protected:  # tangentswarm #563: never a name that is protected on any repo
+                continue
             o = self.owner(name)
             if o == 'conflict':
                 raise self.conflict(name)
@@ -586,6 +589,11 @@ class P6Launcher:
         if not linked:
             return None
         pr, branch = linked[0]
+        if branch and branch in board.protected_branches(self.repo):
+            # tangentswarm #563: the handoff refuses this head on this repo, so a worker on it
+            # can never report done. A name that is protected only on another repo is fine here.
+            raise RuntimeError(f"{self.repo}#{self.n} already has open PR #{pr} on {branch}, which is a protected "
+                               f"branch of {self.repo}: no worker is started on it")
         o = self.owner(branch) if branch else 'other'
         if o == 'ours':
             self.note(f"{self.repo}#{self.n} already has open PR #{pr} on {branch}")
