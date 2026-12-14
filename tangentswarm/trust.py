@@ -9,6 +9,12 @@ or any directory from the cwd up to the worktree root. It never looks above the 
 root, so trusting ~/ver does not cover ~/ver/<repo>.<branch>. We trust the worktree's
 real path only, which does not widen trust to the plain checkout.
 
+Checked again against 2.1.346 (tangentswarm #585): an entry for the worktree's path alone still
+stops the prompt, though this version keeps its own project state under the main repo's root
+and its prompt says that Yes trusts the whole repository. When the prompt shows anyway (a
+launch by a swarm from before the pre-trust, a config that could not be written), the swarm
+answers it: see trustprompt.py.
+
 Claude rewrites that file itself, under a proper-lockfile lock: a directory named
 <config>.lock, refreshed every 5s while held and treated as stale after 10s. We take the
 same lock and refresh it the same way, re-read, set only our key, write a temp file in the

@@ -1040,7 +1040,7 @@ def resume_main(argv=None, host=None, log=print):
             host.type_line(pane, line)
             log(f"launched {window} in {'reused' if reused else 'new'} shell pane {pane} as {unit}"
                 + ('' if '--continue' in argv_ else ' (no saved session: a fresh Claude)'))
-            ok, why = wait_ready(host, pane, unit)
+            ok, why = wait_ready(host, pane, unit, wt=wt)
             if not ok:
                 log(f"failed: {window}: {why}; registry entry kept")
                 return 1
@@ -1067,12 +1067,39 @@ def has_session(wt):
     return slots.latest_session(wt) is not None
 
 
-def wait_ready(host, pane, unit):
+def pane_folder(host, pane):
+    """The folder that the foreground process of pane runs in, or None."""
+    try:
+        st = host.shell_state(pane)
+    except Exception:
+        return None
+    return st[1] if st and len(st) > 1 and st[1] else None
+
+
+def answer_trust(host, pane, wt=None):
+    """tangentswarm #585: answer the trust prompt of pane with Yes (trustprompt: only for a
+    swarm worker tree, one answer at a time per pane), logged. wt: the worktree of the launch;
+    without it, the folder of the pane. Returns trustprompt.answer's result. Never raises: an
+    answer that could not be tried is a result that is not answered."""
+    from . import trustprompt
+    try:
+        res = trustprompt.answer(lambda: host.screen(pane)[0], lambda k: host.send_key(pane, k), host.sleep,
+                                 pane=pane, wt=wt or pane_folder(host, pane))
+    except Exception as e:
+        res = dict(answered=False, refused=False, keys=[], why=f"{type(e).__name__}: {str(e)[:160]}")
+    trustprompt.log(res, pane, 'launch')
+    return res
+
+
+def wait_ready(host, pane, unit, wt=None):
     """Wait for Claude, launched from the pane's shell, to reach an empty prompt in its scope.
-    Claude exiting back to the shell (or never leaving it) fails fast; the shell is left open."""
+    Claude exiting back to the shell (or never leaving it) fails fast; the shell is left open.
+    wt: the worktree of the launch, for the answer of a trust prompt (tangentswarm #585)."""
+    from . import trustprompt
     deadline = host.now() + READY_WAIT
     started, quiet_until = False, host.now() + SHELL_WAIT
     answered = False  # the resume dialog is answered once per wait (a failure is logged once)
+    trust_answered = False  # the trust prompt is answered once per wait
     while host.now() < deadline:
         if not host.pane_alive(pane):
             return False, f"pane {pane} closed before Claude was ready"
@@ -1087,11 +1114,21 @@ def wait_ready(host, pane, unit):
                 resumedialog.log(res, pane, 'swarm-resume')
                 text, blank = host.screen(pane)
             if not blank:
-                # tangentswarm #549: the trust prompt never goes away by itself. It is a failed
-                # launch at once, with its name, not 180 s of waiting and then a blank worker.
+                # tangentswarm #549: the trust prompt never goes away by itself. tangentswarm
+                # #585: the swarm answers it once (Yes, for a swarm worker tree) and waits on for
+                # the prompt. A prompt that it may not answer, that stays, or that comes back is
+                # a failed launch at once, with its name, not 180 s of waiting and a blank worker.
                 why = trust_block(text)
                 if why:
-                    return False, f"{pane}: {why}"
+                    said = 'it came back after the answer'
+                    if not trust_answered:
+                        trust_answered = True
+                        res = answer_trust(host, pane, wt)
+                        if res is None or res['answered']:
+                            host.sleep(2)
+                            continue
+                        said = trustprompt.note(res)
+                    return False, f"{pane}: {why}; {said}"
             if blank:
                 cg = host.cgroup(apid) or ''
                 if not cg.endswith(f'/{unit}.scope') or f'/{SLICE}/' not in cg:

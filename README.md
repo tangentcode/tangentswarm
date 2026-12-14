@@ -437,7 +437,7 @@ project hooks, and keys trust by the main repo root. It ignores an entry for the
 worktree path, so there is no way to trust just the worktree; `--trust` trusts the
 repo, its plain checkout and all its worktrees.
 
-Claude Code (checked against 2.1.302) has no flag or env var that trusts a folder for an
+Claude Code (checked against 2.1.302 and 2.1.346) has no flag or env var that trusts a folder for an
 interactive session. For a linked worktree it accepts trust recorded for the main repo
 root (the key it writes when you accept the dialog there) or for any directory from the
 cwd up to the worktree root. It never looks above the git root, so trusting `~/ver` does
@@ -450,6 +450,17 @@ For Codex, an existing entry for the path (for example an explicit `"untrusted"`
 alone. The config written is the one for swarm's own `HOME` (or `CLAUDE_CONFIG_DIR` /
 `CODEX_HOME`), while the agent inherits the tmux server's environment. If those differ,
 the agent still asks, and `trust.warning` says so.
+
+**A trust prompt that shows anyway is answered** (tangentswarm #585, `tangentswarm/trustprompt.py`).
+The swarm says Yes only for a swarm worker tree: a linked git worktree `~/ver/<repo>.<slug>`,
+when the folder and the repository that the prompt names are that tree and a folder in `~/ver`.
+The cursor of Claude's prompt starts on `No, exit`, so the answer is Down, a new read of the
+screen, then Enter only with the cursor on the Yes line. One answer at a time per pane. Three
+places answer it: the launch while it waits for the prompt (`swarm_parking.wait_ready`; the
+brief line follows), the run again of a Project 6 launch that finds the live worker on the
+prompt, and the pane watcher. An answer that fails is a failed launch: the board's coordinator
+bot is told through its needs-input hook (`launches.trust_needs_input`), and the next run of
+the launch tries again. Each answer is a `trust-prompt` row in the events DB.
 
 The swarm's own launch paths do the same (#549): `swarm_parking.pretrust(worktree)` runs
 before the launch line is typed by `swarm-launch` (`launches.start_scoped`), the Project 6

@@ -36,7 +36,8 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             worker still idle in the same state NUDGE_WAIT s after the nudge goes once to
             swarmbot (the board's bot) with an incident ticket (tangentswarm #479: a nudge that
             works wakes no one)
-  dialog    press Enter (trust the worktree)
+  dialog    answer Claude's trust prompt with Yes (trustprompt, tangentswarm #585: its cursor
+            starts on 'No, exit', so never a bare Enter); a prompt that stays goes to swarmbot
   resume    answer Claude's resume dialog (resumedialog: the full session, or the summary when
             the session is large); a dialog that stays goes to swarmbot like a menu
   menu, frozen   swarmbot diagnoses (a wake with the capture), and an incident ticket
@@ -55,7 +56,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import board, resumedialog
+from . import board, resumedialog, trustprompt
 
 HOME = Path.home()
 SESSION = os.environ.get('SWARM_TICK_SESSION', 'agents')
@@ -257,7 +258,7 @@ class PaneWatch:
 
     def __init__(self, dry=False, sh=_sh, panes=None, cap=None, facts=worktree, is_claude=None, tell=None,
                  handoff=None, route=None, reported=None, wake=None, incident=None, st=None, shell_root=root_is_shell,
-                 report=None, transcript=None, spawn=None, park=None, held=None, procs=None, resume=None):
+                 report=None, transcript=None, spawn=None, park=None, held=None, procs=None, resume=None, trust=None):
         from . import alerts
         self.dry, self.sh = dry, sh
         self.panes_fn = panes or (lambda: list_panes(self.sh))
@@ -270,6 +271,7 @@ class PaneWatch:
         self.held = held or self._held
         self.said_held = {}  # pane id -> the hold reason last logged for it
         self.resume = resume or self._resume
+        self.trust = trust or self._trust
         self.transcript = transcript or transcript_of
         self.procs = procs or self._procs
         self.nudged = {}  # nudge once-key -> the time the nudge was sent (or first seen sent, after a restart)
@@ -467,7 +469,16 @@ class PaneWatch:
             self.keys(['tmux', 'send-keys', '-t', p['id'], 'Enter'])
             self.mark(key)
             return f"{tag}{where}: submitted the unsent prompt"
-        if action == 'trust':
+        if action == 'trust' and trustprompt.on_prompt(p.get('screen')):
+            # tangentswarm #585: Claude's own prompt. Its cursor starts on 'No, exit': a bare
+            # Enter closed the worker. Yes is chosen and checked; a failure goes to swarmbot.
+            res = self.trust(p['id'], n, (p.get('wt') or {}).get('top') or p.get('path'))
+            if res is None:
+                return None  # it left the prompt since the capture
+            if res['answered']:
+                return f"{tag}{where}: {trustprompt.note(res)}"
+            return self.diagnose('dialog', p, n, trustprompt.note(res))
+        if action == 'trust':  # a trust dialog of another form (its cursor is on Yes)
             key = f"watch-trust:{p['id']}:{p['hash']}"
             if self.seen(key):
                 return self.diagnose('dialog', p, n, 'the trust dialog stayed after Enter')
@@ -619,6 +630,11 @@ class PaneWatch:
     def _resume(pane, n):
         """Answer Claude's resume dialog on pane (resumedialog.answer_pane, logged)."""
         return resumedialog.answer_pane(pane, 'pane-watch', pr=n)
+
+    @staticmethod
+    def _trust(pane, n, wt):
+        """Answer Claude's trust prompt on pane with Yes (trustprompt.answer_pane, logged)."""
+        return trustprompt.answer_pane(pane, 'pane-watch', wt, pr=n)
 
     @staticmethod
     def _park(pane, n, why):
