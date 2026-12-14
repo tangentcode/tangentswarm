@@ -18,25 +18,28 @@ NESTED_WAIT = 900  # s for a nested pytest run: generous, so a loaded box never 
 
 
 CHILD = 'tests/test_realcalls.py::test_a_child_process_that_calls_gh_fails_its_test'
-CHILD_TAIL = f"""\
->               raise TimeoutExpired(
-                        process.args, timeout, output=stdout, stderr=stderr,
-                    )
-E               subprocess.TimeoutExpired: Command '['/home/u/.venvs/v/bin/python', '-m', 'pytest', '-q']' timed out after 120 seconds
+TIMEOUT_MSG = ("subprocess.TimeoutExpired: Command '['/home/u/.venvs/v/bin/python', '-m', 'pytest']' "
+               "timed out after 120 seconds")
 
-/usr/lib/python3.12/subprocess.py:1253: TimeoutExpired
-=========================== short test summary info ============================
-FAILED {CHILD}
-!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
-1 failed, 5637 passed in 301.88s (0:05:01)"""
-CHILD_RUNS = {
-    'child': CHILD_TAIL,  # the #604 deploy run: its one failure was a nested pytest past its timeout
-    'child+fail': CHILD_TAIL.replace(f"FAILED {CHILD}", f"FAILED {CHILD}\nFAILED tests/test_x.py::test_y")
-                            .replace('1 failed,', '2 failed,'),
-    'child+error': CHILD_TAIL.replace(f"FAILED {CHILD}", f"FAILED {CHILD}\nERROR tests/test_x.py::test_y")
-                             .replace('1 failed,', '1 failed, 1 error,'),
-    'fail': CHILD_TAIL.replace('E               subprocess.TimeoutExpired', 'E               AssertionError')
-                      .replace(': TimeoutExpired', ': AssertionError'),
+
+def junit(*cases):
+    """A pytest JUnit XML report: cases are (classname, name, kind, message), kind is
+    'failure', 'error' or None (passed)."""
+    from xml.sax.saxutils import quoteattr
+    body = ''.join(f"<testcase classname={quoteattr(c)} name={quoteattr(n)}>"
+                   + (f"<{k} message={quoteattr(m)}>trace</{k}>" if k else '') + '</testcase>'
+                   for c, n, k, m in cases)
+    return f'<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest">{body}</testsuite></testsuites>'
+
+
+CHILD_CASE = ('tests.test_realcalls', 'test_a_child_process_that_calls_gh_fails_its_test', 'failure', TIMEOUT_MSG)
+PASSED_CASE = ('tests.test_x', 'test_ok', None, '')
+CHILD_RUNS = {  # the JUnit report of a run that failed (rc 1)
+    'child': junit(PASSED_CASE, CHILD_CASE),  # the #604 deploy run: one nested pytest past its timeout
+    'child+fail': junit(CHILD_CASE, ('tests.test_x', 'test_y', 'failure', 'AssertionError: no')),
+    'child+error': junit(CHILD_CASE, ('tests.test_x', 'test_y', 'error', 'failed on setup')),
+    'fail': junit(('tests.test_realcalls', CHILD_CASE[1], 'failure', 'AssertionError: TimeoutExpired in text')),
+    'noreport': None,  # pytest died before it wrote the report
 }
 
 
@@ -45,7 +48,7 @@ class HangFake(Fake):
 
     def __init__(self, runs=('timeout',), **kw):
         super().__init__(**kw)
-        self.runs, self.watches = list(runs), []
+        self.runs, self.watches, self.reports = list(runs), [], []
 
     def __call__(self, argv, cwd=None, env=None, timeout=None, watch=None):
         if [str(a) for a in argv][1:3] == ['-m', 'pytest']:
@@ -55,7 +58,13 @@ class HangFake(Fake):
                 Path(watch['current']).write_text(HUNG + '\n')
                 return 124, f"....\ntimed out: {HUNG} ran past the per-test timeout of {watch['per_test']}s"
             if what in CHILD_RUNS:
-                return 1, CHILD_RUNS[what]
+                (report,) = [a[len('--junitxml='):] for a in map(str, argv) if a.startswith('--junitxml=')]
+                if CHILD_RUNS[what] is not None:
+                    Path(report).write_text(CHILD_RUNS[what])
+                self.reports.append(report)
+                return 1, 'x' * 3000 + '\nFAILED tests/test_realcalls.py::test_a_child_process_th...\n1 failed'
+            if what == 'fail':
+                self.reports.append(None)
             return (0, '5 passed') if what == 'pass' else (1, 'FAILED tests/test_x.py::test_y')
         return super().__call__(argv, cwd=cwd, env=env, timeout=timeout, watch=watch)
 
@@ -147,21 +156,68 @@ def test_a_child_timeout_uses_the_same_tries_as_a_hang(tmp_path, monkeypatch):
     assert D.tried(NEW)
 
 
-@pytest.mark.parametrize('what', ['child+fail', 'child+error', 'fail'])
+@pytest.mark.parametrize('what', ['child+fail', 'child+error', 'fail', 'noreport'])
 def test_a_child_timeout_with_another_failure_or_none_is_final(tmp_path, monkeypatch, what):
     monkeypatch.setattr(D, 'TIMEOUT_TRIES', 5)
     row, _ = deploy(HangFake(runs=(what,)), tmp_path=tmp_path)
     assert row['tests'] == 'fail' and 'child_timeout' not in row and D.tried(NEW)
 
 
-def test_child_timeout_reads_the_pytest_tail():
-    assert D.child_timeout(CHILD_TAIL) == CHILD
-    assert D.child_timeout(CHILD_TAIL.replace('E               subprocess.TimeoutExpired:', 'E   x:')) == CHILD
-    assert D.child_timeout(CHILD_TAIL.replace('/usr/lib/python3.12/subprocess.py:1253: TimeoutExpired', '')) == CHILD
+def test_the_report_of_a_run_is_its_own_and_goes_after_it(tmp_path, monkeypatch):
+    """A report left from an earlier run of the same target is never read: it is removed first.
+    The report of a run is removed after it."""
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 5)
+    f = HangFake(runs=('child',))
+    row, _ = deploy(f, tmp_path=tmp_path)
+    assert row['tests'] == 'timeout' and f.reports and not Path(f.reports[0]).exists()
+    Path(f.reports[0]).write_text(CHILD_RUNS['child'])  # a stale report of the same target
+    row, _ = deploy(HangFake(runs=('noreport',)), tmp_path=tmp_path)
+    assert row['tests'] == 'fail' and 'child_timeout' not in row
+
+
+def test_child_timeout_reads_the_junit_report(tmp_path):
+    def read(text, tree=None):
+        p = tmp_path / 'r.xml'
+        p.write_text(text)
+        return D.child_timeout(p, tree)
+    assert read(CHILD_RUNS['child']) == CHILD
     for what in ('child+fail', 'child+error', 'fail'):
-        assert D.child_timeout(CHILD_RUNS[what]) is None, what
-    assert D.child_timeout(CHILD_TAIL.replace('1 failed, 5637 passed in 301.88s (0:05:01)', '')) is None  # no summary
-    assert D.child_timeout('') is None and D.child_timeout(None) is None
+        assert read(CHILD_RUNS[what]) is None, what
+    assert read(junit(('tests.test_x', 'test_t', 'failure', 'TimeoutExpired: x'))) == 'tests/test_x.py::test_t'
+    assert read(junit(('tests.test_x.TestC', 'test_t', 'failure', TIMEOUT_MSG))) == 'tests/test_x.py::TestC::test_t'
+    assert read('not xml') is None and D.child_timeout(tmp_path / 'none.xml') is None
+    tree = tmp_path / 'tree'
+    (tree / 'tests').mkdir(parents=True)
+    (tree / 'tests' / 'test_x.py').write_text('')
+    assert read(junit(('tests.test_x.TestC', 'test_t[a.b]', 'failure', TIMEOUT_MSG)), tree) == \
+        'tests/test_x.py::TestC::test_t[a.b]'
+
+
+LOUD_CHILD = """
+import subprocess, sys, warnings
+def test_ok():
+    pass
+def test_loud_child_times_out():
+    print('x' * 4400)
+    for i in range(25):
+        warnings.warn(f"warning {i} " * 20)
+    subprocess.run([sys.executable, '-c', 'import time; time.sleep(30)'], timeout=0.5)
+"""
+
+
+def test_a_real_child_timeout_is_found_past_long_output_and_warnings(tmp_path):
+    """Codex on PR #605: long captured output and a long warnings summary push the traceback out
+    of the output tail. The JUnit report of a real pytest run still names the child timeout."""
+    d = tmp_path / 'tree'
+    (d / 'tests').mkdir(parents=True)
+    (d / 'tests' / 'test_loud.py').write_text(LOUD_CHILD)
+    report = tmp_path / 'r.xml'
+    rc, out = D.run_watched([sys.executable, '-m', 'pytest', '-q', '-x', '-p', 'no:cacheprovider',
+                             '--rootdir', str(d), f"--junitxml={report}", 'tests'],
+                            cwd=str(d), env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+                            timeout=NESTED_WAIT, per_test=0, current=None)
+    assert rc == 1, out
+    assert D.child_timeout(report, d) == 'tests/test_loud.py::test_loud_child_times_out'
 
 
 # -- run_watched, with real processes ---------------------------------------------------------
