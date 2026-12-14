@@ -1443,6 +1443,11 @@ The board card shows the label, as it shows every label of the PR.
 
 - `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
 - The flow leaves a `blocked` PR out of its columns, as it does a parked one.
+- The PR of a held issue waits with it (tangentswarm #607). Each sweep gives an open PR in a
+  flow column (not Needs Input) whose issue has the label a follow comment and the label, and
+  moves it to Blocked, on a board with a Blocked column. When no issue that PR closes has the
+  label any more, the PR loses it and goes back to In Progress with its worker resumed. The
+  sanity rule `issue-not-active` skips an issue with the label.
 - A card that waits only on unlanded tickets goes to Blocked, with native blocked-by links and
   the `blocked` label. The sanity check and swarm-colsweep leave an open `blocked` issue in
   Blocked (tangentswarm #432).

@@ -1,0 +1,335 @@
+"""tangentswarm #607: the PR of a held issue waits with it in Blocked, and the sanity check does
+not tell a held issue to move to Active. Every GitHub call is a fake: no network."""
+import pytest
+
+from tangentswarm import blocked as B, board, sanity
+from test_blocked import Hub, Waker
+
+PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
+
+
+class Mover:
+    """The card move: records it and puts the card in the target column of the fake."""
+
+    def __init__(self, h, fail=0):
+        self.h, self.calls, self.fail = h, [], fail
+
+    def __call__(self, repo, n, kind, card, to, frm):
+        if self.fail:
+            self.fail -= 1
+            raise RuntimeError('move boom')
+        self.calls.append((repo, n, kind, to, frm))
+        self.h.items[(repo, n)]['col'] = to
+
+
+def world(repo=TS, col=board.IN_PROGRESS, issue_labels=('blocked',), pr_labels=(), comments=()):
+    """platform #928 / #120 as it was: the issue held in Backlog, its PR in a flow column."""
+    h = Hub().add(repo, 928, kind='Issue', labels=issue_labels, col=board.BACKLOG)
+    h.add(repo, 120, kind='PullRequest', labels=pr_labels, col=col, closes=[(repo, 928)], comments=comments)
+    return h
+
+
+def follows(h, bodies_of=(TS, 120)):
+    return [b for b in h.bodies(*bodies_of) if B.FOLLOW_MARK in b]
+
+
+@pytest.fixture
+def mover(monkeypatch):
+    holder = {}
+
+    def make(h, fail=0):
+        m = Mover(h, fail)
+        monkeypatch.setattr(B, '_move', m)
+        holder['m'] = m
+        return m
+    return make
+
+
+# -- the follow: each flow column, both boards ----------------------------------------------------
+
+# (repo, PR column, moved to Blocked?)
+STATE_MATRIX = [(repo, col, col != board.NEEDS_INPUT)
+                for repo in (PTW, TS)
+                for col in (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT, board.READY,
+                            board.STAGING, board.HUMAN_REVIEW)]
+
+
+@pytest.mark.parametrize('repo,col,moves', STATE_MATRIX)
+def test_a_held_issue_holds_its_flow_pr_in_blocked(repo, col, moves, mover):
+    h = world(repo, col)
+    m = mover(h)
+    rs = B.sweep(gql=h.gql, sh=h.sh, repos=[repo], wake=Waker())
+    it = h.items[(repo, 120)]
+    if moves:
+        assert m.calls == [(repo, 120, 'pr', board.BLOCKED, col)]
+        assert it['col'] == board.BLOCKED and 'blocked' in it['labels']
+        assert len(follows(h, (repo, 120))) == 1 and f'{repo}#928' in follows(h, (repo, 120))[0]
+        assert [(r['repo'], r['n'], r['state']) for r in rs if r['state'] == 'followed'] == [(repo, 120, 'followed')]
+    else:  # Needs Input: the PR waits for an answer to its worker's question
+        assert m.calls == [] and it['col'] == col and it['labels'] == [] and not follows(h, (repo, 120))
+
+
+@pytest.mark.parametrize('col', [board.BLOCKED, board.DONE, board.CANCELED, None])
+def test_a_pr_outside_the_flow_columns_is_left_alone(col, mover):
+    h = world(col=col)
+    m = mover(h)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert m.calls == [] and h.items[(TS, 120)]['labels'] == [] and not follows(h)
+
+
+def test_on_a_board_without_a_blocked_column_the_pr_stays_where_it_is(monkeypatch, mover):
+    b = board.for_repo(TS)
+    monkeypatch.setattr(b, 'option', {k: v for k, v in b.option.items() if k != board.BLOCKED})
+    h = world()
+    m = mover(h)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert m.calls == [] and h.items[(TS, 120)]['labels'] == [] and not follows(h)
+
+
+def test_a_second_sweep_does_nothing_more(mover):
+    h = world()
+    m = mover(h)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    n_calls = len(h.calls)
+    rs = B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert len(m.calls) == 1 and len(h.calls) == n_calls and len(follows(h)) == 1
+    assert not [r for r in rs if r['state'] in ('followed', 'unfollowed', 'error')]
+
+
+def test_an_unheld_issue_moves_no_pr(mover):
+    h = world(issue_labels=())
+    m = mover(h)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert m.calls == [] and h.items[(TS, 120)]['labels'] == []
+
+
+# class 4: the same issue number in another repo is not the held issue
+def test_a_held_issue_of_the_same_number_in_another_repo_holds_no_pr(mover):
+    h = world()
+    h.items[(TS, 928)]['labels'] = []
+    h.add(PTW, 928, kind='Issue', labels=['blocked'], col=board.BACKLOG)
+    m = mover(h)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[PTW, TS], wake=Waker())
+    assert m.calls == [] and h.items[(TS, 120)]['labels'] == []
+
+
+# class 1: the issue label comes off between the search and the PR's fresh read
+def test_a_label_taken_off_the_issue_before_the_pr_read_moves_nothing(mover):
+    h = world()
+    h.before[(TS, 120)] = lambda: h.items[(TS, 928)].update(labels=[])
+    m = mover(h)
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert m.calls == [] and h.items[(TS, 120)]['labels'] == [] and not follows(h)
+
+
+# class 1: the PR left the flow (a person moved it) before the fresh read
+def test_a_pr_moved_out_of_the_flow_before_the_read_is_left_alone(mover):
+    h = world()
+    h.before[(TS, 120)] = lambda: h.items[(TS, 120)].update(col=board.CANCELED)
+    m = mover(h)
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert m.calls == [] and h.items[(TS, 120)]['labels'] == []
+
+
+# class 3: a failed move is an error, and the next pass moves the card without a second comment
+def test_a_failed_move_is_an_error_and_the_next_pass_moves_it_once(mover):
+    h = world()
+    m = mover(h, fail=1)
+    rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert [r['state'] for r in rs] == ['error'] and h.items[(TS, 120)]['col'] == board.IN_PROGRESS
+    rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert [r['state'] for r in rs] == ['followed'] and h.items[(TS, 120)]['col'] == board.BLOCKED
+    assert len(m.calls) == 1 and len(follows(h)) == 1
+
+
+# class 3: a label that does not stick is an error, and no move is made
+def test_a_label_that_does_not_stick_is_an_error_and_no_move(mover):
+    h = world()
+    real = h.sh
+
+    def sh(argv):
+        if argv[3:4] == ['POST'] and argv[4].endswith('/labels'):
+            h.calls.append(argv)
+            return ''  # the call returns, but the label is not on it
+        return real(argv)
+    m = mover(h)
+    rs = B.follow(gql=h.gql, sh=sh, repos=[TS], wake=Waker())
+    assert [r['state'] for r in rs] == ['error'] and m.calls == []
+
+
+def test_a_failed_search_is_one_error_row():
+    def gql(query, **v):
+        raise RuntimeError('search boom')
+    rs = B.follow(gql=gql, sh=lambda a: '', repos=[TS])
+    assert [r['state'] for r in rs] == ['error']
+
+
+# -- the lift: the issue label comes off ----------------------------------------------------------
+
+def held_world(mover, **kw):
+    h = world(**kw)
+    mover(h)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert h.items[(TS, 120)]['col'] == board.BLOCKED
+    return h
+
+
+def test_removing_the_issue_label_returns_the_pr_to_the_normal_flow(mover):
+    h = held_world(mover)
+    h.items[(TS, 928)]['labels'] = []
+    m = mover(h)
+    resumed = []
+
+    def wake(repo, n, blockers, head, key):
+        return B.next_step(repo, n, blockers, head, key, gql=h.gql, move=m,
+                           resume=lambda *a: resumed.append(a[:2]) or 'resumed')
+    rs = B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=wake)
+    it = h.items[(TS, 120)]
+    assert it['labels'] == [] and it['col'] == board.IN_PROGRESS and resumed == [(TS, 120)]
+    assert m.calls == [(TS, 120, 'pr', board.IN_PROGRESS, board.BLOCKED)]
+    assert [(r['n'], r['state']) for r in rs if r['state'] == 'unfollowed'] == [(120, 'unfollowed')]
+    assert sum(B.FOLLOW_LIFT_MARK in b for b in h.bodies(TS, 120)) == 1
+    assert not list(B.wake_dir().glob('*.json'))
+    # the issue stays in Backlog for the pull; the sanity check sees no finding on it now that
+    # the PR is in the flow again (the issue goes to Active by the normal flow)
+    assert h.items[(TS, 928)]['col'] == board.BACKLOG
+
+
+# class 5: a second pass after the lift (or a duplicate) wakes nothing more
+def test_the_lift_runs_once(mover):
+    h = held_world(mover)
+    h.items[(TS, 928)]['labels'] = []
+    w = Waker()
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert len(w.calls) == 1 and sum(B.FOLLOW_LIFT_MARK in b for b in h.bodies(TS, 120)) == 1
+
+
+# class 1: the label goes back on the issue between the search and the PR's fresh read
+def test_a_label_put_back_on_the_issue_before_the_read_keeps_the_hold(mover):
+    h = held_world(mover)
+    h.items[(TS, 928)]['labels'] = []
+    h.before[(TS, 120)] = lambda: h.items[(TS, 928)].update(labels=['blocked'])
+    w = Waker()
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels']
+
+
+# the follow lift never lifts a hold that is not its own
+def test_a_pr_with_its_own_hold_comment_is_not_lifted_by_the_follow(mover):
+    h = Hub().add(TS, 203).add(TS, 928, kind='Issue', col=board.BACKLOG)
+    h.add(TS, 120, labels=['blocked'], col=board.BLOCKED, closes=[(TS, 928)],
+          comments=[B.follow_body([(TS, 928)]), B.hold_body([(TS, 203)], 'CI gate')])
+    w = Waker()
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels']
+
+
+def test_a_pr_with_an_open_native_blocker_of_its_own_stays_held(mover):
+    h = held_world(mover)
+    h.add(TS, 203)
+    h.block((TS, 120), (TS, 203))
+    h.items[(TS, 928)]['labels'] = []
+    w = Waker()
+    rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels'] and rs == []
+
+
+def test_a_labeled_pr_gets_no_follow_comment_but_is_moved(mover):
+    """A PR with its own hold keeps its own lift: the follow only moves it to Blocked."""
+    h = world(pr_labels=('blocked',), comments=[B.hold_body([(TS, 203)], 'CI gate')])
+    h.add(TS, 203)
+    m = mover(h)
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert m.calls == [(TS, 120, 'pr', board.BLOCKED, board.IN_PROGRESS)] and not follows(h)
+
+
+# class 3: a failed label removal keeps the wake for the next pass, which lifts it once
+def test_a_failed_label_removal_is_no_lift_and_the_next_pass_finishes_it(mover):
+    h = held_world(mover)
+    h.items[(TS, 928)]['labels'] = []
+    real, left = h.sh, [1]
+
+    def sh(argv):
+        if argv[3:4] == ['DELETE'] and left[0]:
+            left[0] -= 1
+            raise RuntimeError('502')
+        return real(argv)
+    w = Waker()
+    rs = B.follow(gql=h.gql, sh=sh, repos=[TS], wake=w)
+    assert [r['state'] for r in rs] == ['error'] and w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels']
+    B.sweep(gql=h.gql, sh=sh, repos=[TS], wake=w)
+    assert len(w.calls) == 1 and h.items[(TS, 120)]['labels'] == []
+    assert sum(B.FOLLOW_LIFT_MARK in b for b in h.bodies(TS, 120)) == 1
+
+
+def test_a_hand_removal_from_an_issue_pokes_a_full_sweep():
+    h = Hub().add(TS, 928, kind='Issue', col=board.BACKLOG)
+    B.take_pokes()
+    B.unlabeled(TS, 928, 'st1', gql=h.gql, wake=Waker())
+    assert B.ALL in B.take_pokes()
+
+
+def test_the_follow_comment_is_no_blocked_by_hold():
+    body = B.follow_body([(TS, 928)])
+    assert B.blockers_in(body) == [] and B.hold_state([{'body': body}])[1] is None
+    assert B.follow_state([{'id': 'C1', 'body': body}]) == ({'id': 'C1', 'body': body}, False)
+
+
+# -- the sanity check (tangentswarm #607) -----------------------------------------------------------
+
+def _pr(n, col, closes, repo, b, labels=()):
+    return dict(board=b, kind='pr', repo=repo, n=n, col=col, draft=col in sanity.DRAFT_COLS,
+                branch=f'b{n}', labels=set(labels), closes=[(i, set(lab)) for i, lab in closes])
+
+
+def _issue(n, col, labels, repo, b):
+    return dict(board=b, kind='issue', repo=repo, n=n, col=col, draft=False, branch=None,
+                labels=set(labels), closes=[])
+
+
+def _claude(n, repo):
+    return dict(pid=n, cwd=f'/w/{n}', root=f'/w/{n}', repo=repo, branch=f'b{n}')
+
+
+# (issue column, issue labels, PR column, PR labels, expected rules)
+SANITY_MATRIX = [
+    (board.BACKLOG, ('blocked',), board.IN_PROGRESS, (), []),
+    (board.BACKLOG, ('blocked',), board.READY, (), []),
+    (board.TRIAGE, ('blocked',), board.AUTO_REVIEW, (), []),
+    (board.BACKLOG, ('blocked',), board.BLOCKED, ('blocked',), []),
+    (board.BACKLOG, (), board.IN_PROGRESS, (), [('issue-not-active', 928)]),
+    (board.BACKLOG, (), board.READY, (), [('issue-not-active', 928)]),
+    (board.ACTIVE, (), board.IN_PROGRESS, (), []),
+]
+
+
+@pytest.mark.parametrize('b,repo', [(4, PTW), (6, TS)])
+@pytest.mark.parametrize('icol,ilabels,pcol,plabels,want', SANITY_MATRIX)
+def test_the_sanity_check_knows_the_hold(b, repo, icol, ilabels, pcol, plabels, want):
+    cards = [_issue(928, icol, ilabels, repo, b), _pr(120, pcol, [(928, ilabels)], repo, b, plabels)]
+    got = sanity.check(cards, [_claude(120, repo)])
+    assert sorted((f['rule'], f['n']) for f in got) == want
+
+
+def test_a_held_issue_with_two_flow_prs_has_no_flow_pr_finding():
+    cards = [_issue(928, board.BACKLOG, ['blocked'], PTW, 4),
+             _pr(120, board.IN_PROGRESS, [(928, ['blocked'])], PTW, 4),
+             _pr(121, board.READY, [(928, ['blocked'])], PTW, 4)]
+    got = sanity.check(cards, [_claude(120, PTW)])
+    assert got == []
+
+
+# class 5: a second hold of the same PR gets its own follow comment, so its lift has its own key
+def test_a_second_hold_after_a_lift_gets_its_own_comment_and_lift(mover):
+    h = held_world(mover)
+    h.items[(TS, 928)]['labels'] = []
+    w = Waker()
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    h.items[(TS, 120)]['col'] = board.IN_PROGRESS
+    h.items[(TS, 928)]['labels'] = ['blocked']
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert len(follows(h)) == 2 and h.items[(TS, 120)]['col'] == board.BLOCKED
+    h.items[(TS, 928)]['labels'] = []
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert len(w.calls) == 2 and w.calls[0][3] != w.calls[1][3] and h.items[(TS, 120)]['labels'] == []

@@ -42,6 +42,13 @@ for the issues a merged PR closes) and checks only those, and the open PRs that 
 SWEEP_EVERY s as the backstop, so a missed event or a blocker in another repo is caught too.
 The pickers (blockers.py) skip an issue with an open native blocker, label or not.
 
+tangentswarm #607: the PR of a held issue waits with it (follow, at the end of each sweep). An
+issue with the label and an open PR in a flow column (not Needs Input): the PR gets a follow
+comment and the label, and goes to Blocked, on a board with a Blocked column. When no issue
+that PR closes has the label any more (a lift, or a person took it off), the PR loses the label
+and gets the lift's next step (Blocked -> In Progress, its worker resumed). A hand removal from
+an issue pokes a full sweep, so this comes at the next swarm-promoted pass.
+
 The latest comment with a `Blocked by:` line names the current comment blockers. The lift is safe to
 run again: a lift comment already posted after the latest hold comment is not posted twice,
 and the label removal and the wake are tried again on the next pass until they are done.
@@ -68,7 +75,7 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
  issueOrPullRequest(number:$n){__typename
   ...on Issue{state labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}} %s}
   ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
-   closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner}}} %s}}}}""" % (_CARD, _CARD)
+   closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD)
 
 SEARCH_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
  pageInfo{hasNextPage endCursor} nodes{
@@ -835,7 +842,212 @@ def sweep(gql=None, sh=None, repos=None, blocker=None, wake=None, dry=False, out
         results.append(r)
         if out:
             out(f"{r['state']}: {r['why']}")
+    if not dry:  # tangentswarm #607: the PRs of a held issue follow its hold
+        results += follow(gql=gql, sh=sh, repos=repos, wake=wake, out=out)
     return results
+
+
+# -- tangentswarm #607: the PR of a held issue waits with it ------------------------------------
+
+FOLLOW_MARK = '<!-- swarm-blocked-follow -->'
+FOLLOW_LIFT_MARK = '<!-- swarm-blocked-follow-lifted -->'
+# the flow columns a held issue's PR leaves for Blocked. Not Needs Input: there the PR waits for
+# an answer to its worker's question, and an answer must still reach it.
+FOLLOW_COLS = ('In Progress', 'Auto Review', 'Ready', 'Pending', 'Human Review')
+
+
+def follow_body(issues):
+    which = ', '.join(ref(i) for i in issues)
+    return (f"{FOLLOW_MARK}\nHeld with its issue: {which} has the `{LABEL}` label, so this PR waits in "
+            f"Blocked with the `{LABEL}` label too (tangentswarm #607). When the label comes off the issue, "
+            "the swarm takes it off this PR and the PR goes back to the normal flow.")
+
+
+def follow_lift_body(follow_id):
+    return (f"{FOLLOW_LIFT_MARK}<!-- {follow_id} -->\nHold lifted: the issue this PR closes no longer has the "
+            f"`{LABEL}` label. The `{LABEL}` label is removed, and the PR goes back to the normal flow.")
+
+
+def follow_state(comments):
+    """(follow comment, lifted) of the current follow hold: the latest FOLLOW_MARK comment, or
+    None when a later `Blocked by:` hold comment ends it (that hold has its own lift: check()).
+    lifted: its follow lift comment is posted (the label removal may still be due: a failed
+    removal is tried again by the next pass, under the same hold)."""
+    at, lifted = None, False
+    for c in comments or ():
+        body = c.get('body') or ''
+        if FOLLOW_MARK in body:
+            at, lifted = c, False
+        elif blockers_in(body) and LIFT_MARK not in body:
+            at, lifted = None, False
+        elif FOLLOW_LIFT_MARK in body and at is not None and f"<!-- {_hold_id(at)} -->" in body:
+            lifted = True
+    return at, lifted
+
+
+def _held_issues(item, repo):
+    """[(repo, n)] of the issues the PR item closes that carry the label (as read in item)."""
+    out = []
+    for i in ((item or {}).get('closingIssuesReferences') or {}).get('nodes') or []:
+        if i and i.get('number') is not None and is_blocked(_names(i)):
+            r = ((i.get('repository') or {}).get('nameWithOwner') or repo, int(i['number']))
+            if r not in out:
+                out.append(r)
+    return out
+
+
+def follow(gql=None, sh=None, repos=None, wake=None, out=None):
+    """tangentswarm #607: one pass over the open `blocked` items of the swarm repos.
+      - an issue with the label: each open PR that closes it and sits in a flow column
+        (FOLLOW_COLS) gets the label and goes to Blocked (follow_pr), on a board with a
+        Blocked column; on a board without one it is left as it is;
+      - a PR held only this way (follow_state) whose issues no longer have the label: the label
+        comes off and the PR goes back to the normal flow (unfollow_pr: Blocked -> In Progress
+        and its worker resumed, through the lift's next step).
+    Each item is read again under its lock right before each change. Returns
+    [{'repo', 'n', 'state', 'why'}] of the items it acted on or failed on. One failed item
+    never stops the rest; a failed search is one error row."""
+    from . import board
+    gql, sh = gql or _gql(), sh or _sh
+    repos = list(repos if repos is not None else board.all_repos())
+    if not repos:
+        return []
+    try:
+        nodes = search_all(gql, LABELED_Q, f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos))
+    except Exception as e:
+        return [dict(_res('error', f"the follow search failed: {type(e).__name__}: {str(e)[:120]}"),
+                     repo=None, n=None)]
+    todo = []  # (action, repo, n), each once
+    for node in nodes:
+        repo, n = ((node or {}).get('repository') or {}).get('nameWithOwner'), (node or {}).get('number')
+        if not repo or not n or repo not in repos:
+            continue
+        if node.get('__typename') == 'PullRequest':
+            if not _held_issues(node, repo):
+                todo.append(('unfollow', repo, int(n)))
+            continue
+        try:
+            prs = prs_of(gql, repo, n)
+        except Exception as e:
+            todo.append(('error', repo, int(n), f"{repo}#{n}: its PRs could not be read ({type(e).__name__}: "
+                                                  f"{str(e)[:120]})"))
+            continue
+        todo += [('follow', r, p) for r, p in prs if r in repos]
+    results, seen = [], set()
+    for t in todo:
+        if t[:3] in seen:
+            continue
+        seen.add(t[:3])
+        action, repo, n = t[:3]
+        if action == 'error':
+            r = _res('error', t[3])
+        else:
+            try:
+                r = (follow_pr if action == 'follow' else unfollow_pr)(repo, n, gql=gql, sh=sh, wake=wake)
+            except Exception as e:
+                r = _res('error', f"{repo}#{n}: {type(e).__name__}: {str(e)[:160]}")
+        if r['state'] in ('followed', 'unfollowed', 'error'):
+            r.update(repo=repo, n=n)
+            results.append(r)
+            if out:
+                out(f"{r['state']}: {r['why']}")
+    return results
+
+
+def follow_pr(repo, n, gql=None, sh=None, wake=None, move=None):
+    """Hold the PR repo#n with its held issue (tangentswarm #607), under the item's lock and on
+    a fresh read: the follow comment (when the PR has no label yet: an own hold keeps its own
+    lift), then the label, then the move to Blocked. The outcome is read back. A step that fails
+    leaves the rest for the next pass. Returns {'state', 'why'}: followed, skip or error."""
+    from . import alerts
+    with alerts.once_lock(_lock_key(repo, n)):
+        return _follow_pr(repo, int(n), gql or _gql(), sh or _sh, move)
+
+
+def _follow_pr(repo, n, gql, sh, move):
+    from . import board
+    what = f"{repo}#{n}"
+    item = read_item(gql, repo, n)
+    if not item or item.get('__typename') != 'PullRequest' or item.get('state') != 'OPEN':
+        return _res('skip', f"{what} is not an open PR")
+    issues = _held_issues(item, repo)
+    if not issues:
+        return _res('skip', f"{what}: no issue it closes has the {LABEL} label now")
+    card, col = card_of(item, repo)
+    if col not in FOLLOW_COLS:
+        return _res('skip', f"{what} is in {col or 'no column'}, not a flow column it leaves for Blocked")
+    b = board.for_repo(repo)
+    if b is None or board.BLOCKED not in b.option:
+        return _res('skip', f"{what}: its board has no Blocked column; it stays in {col}")
+    if not is_blocked(_names(item)):
+        at, lifted = follow_state(_comments(item))
+        if at is None or lifted:  # a new hold: its own comment, so its lift gets its own key
+            sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={follow_body(issues)}'])
+        _label(sh, repo, n)
+        item = read_item(gql, repo, n)
+        if not is_blocked(_names(item)):
+            return _res('error', f"{what}: the {LABEL} label is not on it; the next pass tries again")
+        card, col = card_of(item, repo)
+        if col not in FOLLOW_COLS:
+            return _res('skip', f"{what} has the {LABEL} label and left the flow for {col or 'no column'}")
+    (move or _move)(repo, n, 'pr', card, board.BLOCKED, col)
+    now = read_item(gql, repo, n)
+    if card_of(now, repo)[1] != board.BLOCKED or not is_blocked(_names(now)):
+        return _res('error', f"{what}: not in Blocked with the {LABEL} label after the move; the next pass "
+                             "tries again")
+    _log('follow', repo, n, [f"held with {', '.join(ref(i) for i in issues)}: {col} -> Blocked"])
+    return _res('followed', f"{what}: held with {', '.join(ref(i) for i in issues)}; moved {col} -> Blocked")
+
+
+def unfollow_pr(repo, n, gql=None, sh=None, wake=None):
+    """Lift the follow hold of the PR repo#n when no issue it closes has the label (tangentswarm
+    #607), under the item's lock (the same as check()) and on a fresh read. Only a PR whose
+    current hold is the follow comment, and with no open own native blocker. The wake (the
+    lift's next step: Blocked -> In Progress and its worker resumed) is kept on disk before the
+    label removal, like check(). Returns {'state', 'why'}: unfollowed, skip or error."""
+    from . import alerts
+    with alerts.once_lock(_lock_key(repo, n)):
+        return _unfollow_pr(repo, int(n), gql or _gql(), sh or _sh, wake)
+
+
+def _unfollow_pr(repo, n, gql, sh, wake):
+    from . import blockers as N
+    what = f"{repo}#{n}"
+    item = read_item(gql, repo, n)
+    if not item or item.get('__typename') != 'PullRequest' or item.get('state') != 'OPEN':
+        return _res('skip', f"{what} is not an open PR")
+    at, lifted = follow_state(_comments(item))
+    if not is_blocked(_names(item)) or at is None:
+        return _res('skip', f"{what} has no follow hold")
+    if _held_issues(item, repo):
+        return _res('skip', f"{what}: an issue it closes still has the {LABEL} label")
+    try:
+        own = N.fetch_states(repo, n, sh=sh)
+    except Exception as e:
+        return _res('error', f"{what}: its native blockers could not be read ({type(e).__name__}); the next "
+                             "pass tries again")
+    if any(st != 'CLOSED' for b, st in own.items() if b != (repo, n)):
+        return _res('skip', f"{what} has an open native blocker of its own: it stays held")
+    fid = _hold_id(at)
+    if not lifted:
+        sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={follow_lift_body(fid)}'])
+    # the key ends with the current hold comment id, as retry_wakes() compares it
+    key = f"blocked-follow-lift:{what}:{fid}:{_current(item)[0]}"
+    keep_wake(repo, n, [], item.get('headRefOid'), key)
+    own_unlabel(repo, n)  # its `unlabeled` event is this lift, not a person's (tangentswarm #465)
+    try:
+        sh(['gh', 'api', '-X', 'DELETE', f'repos/{repo}/issues/{n}/labels/{LABEL}'])
+    except Exception as e:
+        if is_blocked(_names(read_item(gql, repo, n))):
+            drop_own_unlabel(repo, n)
+            return _res('error', f"{what}: the label removal failed ({type(e).__name__}: {str(e)[:120]}); "
+                                 "the next pass tries again")
+    if is_blocked(_names(read_item(gql, repo, n))):
+        drop_own_unlabel(repo, n)
+        return _res('error', f"{what}: the {LABEL} label is still on it; the next pass tries again")
+    note = send_wake(key, wake, gql)
+    _log('unfollow', repo, n, ['no issue it closes has the label', note])
+    return _res('unfollowed', f"{what}: no issue it closes has the {LABEL} label; hold lifted; {note}")
 
 
 def poke_path():
@@ -1085,6 +1297,8 @@ def unlabeled(repo, n, stamp, gql=None, wake=None, now=None):
             return f"{what} is {((item or {}).get('state') or 'gone').lower()}: nothing to do"
         if is_blocked(_names(item)):
             return f"{what} has the {LABEL} label again: it stays held"
+        if item.get('__typename') == 'Issue':
+            poke()  # tangentswarm #607: its PRs that wait with it leave Blocked at the next sweep
         key = f"blocked-unlabel:{what}:{stamp}:{_current(item)[0]}"
         keep_wake(repo, int(n), [], item.get('headRefOid'), key)
         note = send_wake(key, wake, gql)
