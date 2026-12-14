@@ -31,22 +31,29 @@ RUNS = {
     'first failed': dict(head_sha=WORK, status='completed', conclusion='failure', run_attempt=1),
     'first timed out': dict(head_sha=WORK, status='completed', conclusion='timed_out', run_attempt=1),
     'rerun sent': dict(head_sha=WORK, status='completed', conclusion='failure', run_attempt=1),
+    'rerun sent, past the wait': dict(head_sha=WORK, status='completed', conclusion='failure', run_attempt=1),
     'rerun runs': dict(head_sha=WORK, status='in_progress', conclusion=None, run_attempt=2),
+    'another run runs': dict(head_sha=WORK, status='in_progress', conclusion=None, run_attempt=1),
     'rerun failed': dict(head_sha=WORK, status='completed', conclusion='failure', run_attempt=2),
     'rerun failed, other sha': dict(head_sha=OTHER, status='completed', conclusion='failure', run_attempt=2),
     'passed since': dict(head_sha=WORK, status='completed', conclusion='success', run_attempt=1),
 }
 POST = ('starts', 'fails')
 LABELS = ((), ('human-review',))
-STATE_MATRIX = list(itertools.product(RUNS, POST, LABELS))
+GATE_TIMEOUT, RERUN_WAIT = 5000, 900
+AGE = {'fresh': 30, 'past the gate timeout': GATE_TIMEOUT + 10}  # how long the gate waited
+STATE_MATRIX = list(itertools.product(RUNS, POST, LABELS, AGE))
+# the place's own rerun record (it started the rerun): 20 s ago, or past REDEPLOY_WAIT
+RECORD = {'rerun sent': 20, 'rerun runs': 20, 'rerun sent, past the wait': RERUN_WAIT + 1}
 
 
 @pytest.fixture(autouse=True)
 def knobs(monkeypatch):
-    monkeypatch.setattr(S, 'TIMEOUT', 10 ** 9)  # the old gate timeout never decides here
+    monkeypatch.setattr(S, 'TIMEOUT', GATE_TIMEOUT)
+    monkeypatch.setattr(S, 'REDEPLOY_WAIT', RERUN_WAIT)
 
 
-def setup(state, post, repo='tangentcode/platform'):
+def setup(state, post, repo='tangentcode/platform', age='fresh'):
     g = G(rows=GREEN + [ROW6])
     g['repo'] = repo
     run = dict(RUNS[state], id=77, html_url='https://github.com/x/runs/77', job='redeploy-site')
@@ -54,10 +61,10 @@ def setup(state, post, repo='tangentcode/platform'):
     g.reruns = []
     g['place_rerun'] = lambda r, rid: g.reruns.append((r, rid)) or (None if post == 'starts' else 'HTTP 500')
     g['place_log'] = lambda r, run: 'smoke fail: GET / expected 302 got 500'
-    d = {'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'gate', 'started': T - 60, 'gate_at': T - 30,
+    d = {'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'gate', 'started': T - 60, 'gate_at': T - AGE[age],
                                     'work': WORK}}
-    if state == 'rerun sent':
-        d['redeploy_rerun'] = {f"{repo}:{WORK}": {'run': 77, 'pr': 5, 'at': T - 20}}
+    if state in RECORD:
+        d['redeploy_rerun'] = {f"{repo}:{WORK}": {'run': 77, 'pr': 5, 'at': T - RECORD[state]}}
     S.save(d)
     return g
 
@@ -69,25 +76,31 @@ def run_place(g, f, now=T, labels=()):
     return pl.run({board.STAGING: [card(5, labels=labels)]}), out
 
 
-@pytest.mark.parametrize('state,post,labels', STATE_MATRIX)
-def test_a_failed_redeploy_is_rerun_once_then_sent_back(state, post, labels):
-    g = setup(state, post)
+@pytest.mark.parametrize('state,post,labels,age', STATE_MATRIX)
+def test_a_failed_redeploy_is_rerun_once_then_sent_back(state, post, labels, age):
+    g = setup(state, post, age=age)
     f = F()
     moved, out = run_place(g, f, labels=labels)
     d = S.load()
     key = f"{g['repo']}:{WORK}"
-    if state in ('first failed', 'first timed out'):
-        assert g.reruns == [(g['repo'], 77)] and moved == []
+    first = state in ('first failed', 'first timed out')
+    if first:
+        assert g.reruns == [(g['repo'], 77)]
         assert (key in d.get('redeploy_rerun', {})) == (post == 'starts')  # class 3: the outcome only
-        return
-    assert g.reruns == []
+    else:
+        assert g.reruns == []
     if state == 'rerun failed':
         assert moved == [(5, board.IN_PROGRESS)] and d['current'] is None
         reason = f.failed[0][1]
         assert 'failed again after one rerun' in reason and 'redeploy-site' in reason
         assert any('smoke fail: GET / expected 302 got 500' in body for _, body in g.comments)
         return
-    assert moved == [] and d['current']['pr'] == 5  # it holds: the gate decides
+    # Codex on PR #603: the place's own rerun holds the card past the gate timeout (bounded)
+    rerunning = (first and post == 'starts') or state in ('rerun sent', 'rerun runs')
+    if age == 'fresh' or rerunning:
+        assert moved == [] and d['current']['pr'] == 5  # it holds
+        return
+    assert moved == [(5, board.IN_PROGRESS)] and 'the gate still waits' in f.failed[0][1]
 
 
 def test_a_duplicate_pass_reruns_once_and_the_second_failure_sends_back_with_no_wait():
