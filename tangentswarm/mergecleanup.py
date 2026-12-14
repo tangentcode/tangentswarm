@@ -20,7 +20,8 @@ One cleanup (Cleanup.run) of PR n of repo, on its head branch, in this order:
      worktree and the branch stay and that is reported once.
   3. A Claude in the worktree that is not idle is busy: nothing is killed. The cleanup stays
      pending and the next pass (or the next event of the PR) tries again.
-  4. A worktree with uncommitted or untracked changes stays (and its worker too), and that
+  4. A worktree with uncommitted or untracked changes, or with uncommitted or unpushed work
+     in a submodule, stays (and its worker too), and that
      is reported once. Later passes look again; a tree made clean is then removed.
   5. Each idle Claude in the worktree is ended with /exit (agent_report.exit_idle: the
      swarm's own tmux send, the same as the swarm MCP tell). A refusal is busy: retry.
@@ -28,7 +29,7 @@ One cleanup (Cleanup.run) of PR n of repo, on its head branch, in this order:
      worktree are closed, but only when each of their panes runs a shell (a test run or
      another program is busy: retry). Then the processes in the tree get EXIT_WAIT s to end.
   7. `git worktree remove` (worktrees.remove_worktree: it refuses a tree still in use, which
-     is busy) and `git branch -D` of the local branch. A slots parked/rework record of the PR
+     is busy; a clean tree with submodules needs --force and gets it, tangentswarm #581) and `git branch -D` of the local branch. A slots parked/rework record of the PR
      in that worktree, and its parked record (parking, tangentswarm #219), are dropped, so
      nothing resumes a removed tree.
 
@@ -266,6 +267,13 @@ class Cleanup:
             if dirty:
                 self.note(f"{path} has uncommitted or untracked changes ({len(dirty)}: "
                           f"{', '.join(x[3:] for x in dirty[:5])}): worktree and worker left")
+                return DIRTY, path
+            # tangentswarm #581: before the worker is ended, like the check above. The tree's
+            # own status can hide it, and the forced remove would delete it
+            sub = worktrees.submodule_work(path)
+            if sub:
+                self.note(f"{path} has uncommitted or unpushed work in its submodules ({len(sub)}: "
+                          f"{'; '.join(sub[:5])}): worktree and worker left")
                 return DIRTY, path
             for c in claudes:
                 why = self._exit(c, self.note)

@@ -236,6 +236,90 @@ def _dirty_lines(path):
                path).stdout.splitlines()
 
 
+def has_submodules(path):
+    """True when the tree at path records a submodule (a gitlink in its index), checked out or
+    not. git refuses a plain `worktree remove` of such a tree (tangentswarm #581)."""
+    staged = git(['--no-optional-locks', 'ls-files', '--stage'], path).stdout.splitlines()
+    return any(x.startswith('160000 ') for x in staged)
+
+
+def _retained_git_dirs(modules):
+    """Every git dir under a `modules` directory, nested ones too. A submodule's repository
+    stays there when its checkout is gone (`git submodule deinit`)."""
+    found = []
+    for root, dirs, files in os.walk(modules):
+        if 'HEAD' in files and 'objects' in dirs:
+            found.append(root)
+            dirs[:] = [d for d in dirs if d == 'modules']  # only its own submodules are below
+    return found
+
+
+def _bare(git_dir):
+    """The git options that read the repository git_dir with no checkout. --work-tree: the
+    core.worktree of a retained submodule repository can name a checkout that is gone, and
+    git then fails before it reads anything."""
+    return ['--git-dir', git_dir, '--work-tree', git_dir]
+
+
+def _remote_has(git_dir):
+    """The object names of the local tags of git_dir that a remote of it has too, at the same
+    object. Asked from the remotes (git ls-remote): a local tag alone proves nothing, a person
+    can make one on a commit that was never pushed. A remote that does not answer adds none."""
+    local = {}
+    for line in git([*_bare(git_dir), 'for-each-ref', '--format=%(refname) %(objectname) %(*objectname)',
+                     'refs/tags'], git_dir).stdout.splitlines():
+        ref, *names = line.split()
+        local[ref] = names
+    if not local:
+        return []
+    there = set()
+    for remote in git([*_bare(git_dir), 'remote'], git_dir).stdout.split():
+        r = git([*_bare(git_dir), 'ls-remote', '--tags', remote], git_dir, check=False)
+        if r.returncode == 0:
+            there |= {tuple(x.split('\t', 1)) for x in r.stdout.splitlines() if '\t' in x}
+    return sorted({n for ref, names in local.items() if (names[0], ref) in there for n in names})
+
+
+def _unpushed(git_dir):
+    """Up to 5 commits of the repository git_dir that no remote has: reachable from HEAD or any
+    local ref (a branch, a tag, the stash) and from no remote-tracking ref. --glob=refs/stash
+    would read refs/stash/*, so --all it is. Codex on PR #582: a local tag is not proof of a
+    push, so a commit that only tags hold counts until a remote shows the same tag."""
+    def ahead(known=()):
+        return git([*_bare(git_dir), 'rev-list', '--max-count=5', '--abbrev-commit', 'HEAD', '--all',
+                    '--not', '--remotes', *known], git_dir).stdout.split()
+    found = ahead()
+    return ahead(_remote_has(git_dir)) if found else []
+
+
+def submodule_work(path):
+    """tangentswarm #581: the work that only the submodules of the tree at path hold, as lines
+    for a person; [] when there is none. A forced `git worktree remove` deletes each submodule
+    with its own repository, so both kinds count:
+      - uncommitted or untracked changes in a checked-out submodule (the tree's own status
+        can hide them: `submodule.<name>.ignore`);
+      - a commit that no remote of the submodule has: on a local branch or tag, at a detached
+        HEAD or in a stash. Read in every submodule repository of the tree, also one whose
+        checkout is gone (Codex on PR #582: `git submodule deinit` keeps the repository, and
+        `submodule foreach` skips it).
+    Nested submodules are read too. A read that fails raises: the caller keeps the tree."""
+    subs = git(['--no-optional-locks', 'submodule', '--quiet', 'foreach', '--recursive', 'pwd'],
+               path).stdout.splitlines()
+    lines, seen = [], set()
+    for sub in subs:
+        rel = os.path.relpath(sub, path)
+        lines += [f"{rel}: {x}" for x in _dirty_lines(sub)]
+        git_dir = _out(['rev-parse', '--absolute-git-dir'], sub)
+        seen.add(os.path.realpath(git_dir))
+        lines += [f"{rel}: commit {x} is on no remote" for x in _unpushed(git_dir)]
+    modules = os.path.join(_out(['rev-parse', '--absolute-git-dir'], path), 'modules')
+    for git_dir in _retained_git_dirs(modules):
+        if os.path.realpath(git_dir) not in seen:
+            rel = os.path.relpath(git_dir, modules)
+            lines += [f"{rel} (not checked out): commit {x} is on no remote" for x in _unpushed(git_dir)]
+    return lines
+
+
 def switch_back(repo_path, default):
     """tangentswarm #420: put a plain checkout on a detached HEAD back on its default branch,
     only when nothing can be lost: the tree is clean, HEAD is an ancestor of origin/<default>
@@ -710,10 +794,31 @@ def _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refus
         return out, wt
 
 
+def _refuse_unsafe(path):
+    """Raise unless the tree at path can be removed with nothing lost: no pane or process in
+    it, no uncommitted or untracked change, and no work that only a submodule holds."""
+    panes = panes_in(path)
+    procs = processes_in(path)
+    if panes or procs:
+        who = [f"{p['pane_id']} ({p['window_name']}: {p['current_command']})" for p in panes] \
+            + [f"pid {pid} ({comm})" for pid, comm in procs]
+        raise WorktreeError(f"REFUSING: {path} is in use by " + ', '.join(who))
+    dirty = _dirty_lines(path)
+    if dirty:
+        shown = '\n  '.join(dirty[:10]) + ('\n  ...' if len(dirty) > 10 else '')
+        raise WorktreeError(f"REFUSING: {path} has uncommitted or untracked changes:\n  {shown}")
+    sub = submodule_work(path)
+    if sub:
+        shown = '\n  '.join(sub[:10]) + ('\n  ...' if len(sub) > 10 else '')
+        raise WorktreeError(f"REFUSING: {path} has uncommitted or unpushed work in its submodules:\n  {shown}")
+
+
 def remove_worktree(repo, branch, delete_branch=False, top=None):
-    """Remove <repo>.<slug> for branch. Refuses if any tmux pane or process is in it, or if
-    it has uncommitted or untracked changes. With delete_branch, the branch is deleted
-    only if it is merged into origin/<default>; otherwise it is kept and reported."""
+    """Remove <repo>.<slug> for branch. Refuses if any tmux pane or process is in it, if it
+    has uncommitted or untracked changes, or if a submodule of it holds uncommitted or
+    unpushed work. A clean tree with submodules is removed with --force (tangentswarm #581:
+    git refuses it otherwise). With delete_branch, the branch is deleted only if it is merged
+    into origin/<default>; otherwise it is kept and reported."""
     top = top_dir(top)
     repo_path = plain_repo(repo, top)
     validate_branch(branch)
@@ -725,18 +830,18 @@ def remove_worktree(repo, branch, delete_branch=False, top=None):
         path = entry['path']
         if entry['main']:
             raise WorktreeError(f"{path} is the plain checkout; it is never removed")
-        panes = panes_in(path)
-        procs = processes_in(path)
-        if panes or procs:
-            who = [f"{p['pane_id']} ({p['window_name']}: {p['current_command']})" for p in panes] \
-                + [f"pid {pid} ({comm})" for pid, comm in procs]
-            raise WorktreeError(f"REFUSING: {path} is in use by " + ', '.join(who))
-        dirty = _dirty_lines(path)
-        if dirty:
-            shown = '\n  '.join(dirty[:10]) + ('\n  ...' if len(dirty) > 10 else '')
-            raise WorktreeError(f"REFUSING: {path} has uncommitted or untracked changes:\n  {shown}")
+        _refuse_unsafe(path)
         head = entry['head']
-        git(['worktree', 'remove', path], repo_path)
+        r = git(['worktree', 'remove', path], repo_path, check=False)
+        if r.returncode != 0:
+            # tangentswarm #581: git never removes a tree with a submodule without --force.
+            # Only such a tree is forced, and only after every check passed again right before
+            # it: --force also turns off git's own check for changes.
+            if not (os.path.isdir(path) and has_submodules(path)):
+                raise WorktreeError(f"git worktree remove {path} failed in {repo_path}: "
+                                    f"{(r.stderr or r.stdout).strip()}")
+            _refuse_unsafe(path)
+            git(['worktree', 'remove', '--force', path], repo_path)
         git(['worktree', 'prune'], repo_path)
         out = {'repo': os.path.basename(repo_path), 'branch': branch, 'path': path,
                'head': head, 'removed': True, 'branch_deleted': False}
