@@ -1178,7 +1178,10 @@ def _board_gen(b):
 def cached_backlog(gql, b, slow=None, now=time.time):
     """backlog_issues(gql, b), kept for BACKLOG_TTL s while no event or move invalidated board
     b (its snapshot generation). A failed read raises and keeps nothing."""
-    key = (gql, b.owner, b.number, slow)
+    if slow is None:  # Codex on PR #579: the effective setting is part of the key
+        from . import slowtrack
+        slow = slowtrack.enabled()
+    key = (gql, b.owner, b.number, bool(slow))
     gen, t = _board_gen(b), now()
     hit = _BACKLOG.get(key)
     if BACKLOG_TTL > 0 and hit and gen is not None and hit[1] == gen and 0 <= t - hit[0] < BACKLOG_TTL:
