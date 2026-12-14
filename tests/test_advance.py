@@ -127,6 +127,10 @@ class Gate(dict):
         self.details = details or {}
 
     def gql(self, q, **v):
+        import re
+        one = re.search(r'\bp: pullRequest\(number:(\d+)\)', q)  # prcache's one-PR read (alias p)
+        if one:
+            return {'repository': {'p': self.details.get(int(one.group(1)))}}
         return {'repository': {f'p{n}': d for n, d in self.details.items()}}
 
 
@@ -1070,6 +1074,8 @@ def test_a_failed_minbot_check_is_retried_by_the_next_cascade_when_the_pr_change
 
     later = dict(receipt(H), createdAt='2026-12-02T12:00:00Z')  # a new Codex receipt
     d['comments']['nodes'].append(later)
+    from tangentswarm import prcache  # tangentswarm #568: its webhook delivery makes the kept read old
+    prcache.note_event('issue_comment', {'repository': {'full_name': A.REPO}, 'issue': {'number': 7, 'pull_request': {}}})
     c.auto_review(ar7)
     assert g.moves == [] and waits() and A.RERUN.exists()
     assert out[0] == '#7 changed since its failed MinBot check: retry'
@@ -1442,3 +1448,35 @@ def test_the_835_deadlock_passes_the_minbot_step(board_read):
     assert g.mutations == ['OPEN', 'OPEN'] and g.moves == [] and waits()  # resolve, then the note
     assert d['reviewThreads']['nodes'][0]['isResolved']
     assert A.load_failed() == {}
+
+
+
+# -- tangentswarm #568: the cascade's Auto Review read uses the kept per-PR read -------------------
+
+def test_the_cascade_does_not_read_an_unchanged_auto_review_pr_again(ar7):
+    from tangentswarm import prcache
+    reads = []
+    g = Gate(ar7, details={7: codex_pr()})
+    real = g['gql']
+    g['gql'] = lambda q, **v: reads.append(q) or real(q, **v)
+    c, out = cascade_ar(ar7, g)
+    c.auto_review(ar7)
+    c.auto_review(ar7)
+    first = len(reads)
+    assert first >= 1
+    c.auto_review(ar7)
+    assert len(reads) == first                  # nothing changed: no new read
+    prcache.note_event('pull_request', {'repository': {'full_name': A.REPO}, 'number': 7, 'pull_request': {'number': 7}})
+    c.auto_review(ar7)
+    assert len(reads) == first + 1              # a delivery of the PR: read again
+
+
+def test_a_kept_read_with_another_head_is_read_again(ar7):
+    reads = []
+    g = Gate(ar7, details={7: codex_pr()})
+    c, out = cascade_ar(ar7, g)
+    c.auto_review(ar7)
+    ar7[board.AUTO_REVIEW][0]['head'] = 'c' * 40   # the card shows a new head; no delivery came
+    g.details[7] = codex_pr(head='c' * 40)
+    details, cached = c.ar_details(ar7[board.AUTO_REVIEW])
+    assert 7 not in cached and details[7]['headRefOid'] == 'c' * 40

@@ -191,9 +191,16 @@ def make_world(monkeypatch):
     test_carried_matrix: a plain function, since a fixture is never imported)."""
     w = {'cols': {}, 'details': {}, 'prs': [], 'moves': [], 'posts': [], 'evidence': [], 'out': [], 'queued': []}
 
+    def _gql(q, **v):
+        import re
+        one = re.search(r'\bp: pullRequest\(number:(\d+)\)', q)  # prcache's one-PR read (alias p)
+        if one:
+            return {'repository': {'p': w['details'].get(int(one.group(1)))}}
+        return {'repository': {f'p{n}': d for n, d in w['details'].items()}}
+
     class G2(dict):
         def __init__(self):
-            super().__init__(gql=lambda q, **v: {'repository': {f'p{n}': d for n, d in w['details'].items()}},
+            super().__init__(gql=_gql,
                              fetch=lambda n, refresh=False: {'number': n},
                              list_hr_prs=lambda refresh=False: [],
                              evaluate=lambda pr, hr_peers=None, scratch=None: ([

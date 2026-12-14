@@ -453,6 +453,8 @@ OPEN_PRS_Q = """query($owner:String!,$name:String!,$after:String){repository(own
  pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
  pageInfo{hasNextPage endCursor} nodes{number headRefOid baseRefName changedFiles
  commits(last:100){totalCount nodes{commit{oid}}}}}}}"""
+# tangentswarm #568: the age of a kept Auto Review read the cascade may use (prcache; events make it old)
+AR_MAX_AGE = float(os.environ.get('SWARM_AR_CACHE_AGE', '900'))
 OPEN_PRS_PAGES = 50  # 5000 open PRs: a read past this fails instead of returning a part (Codex on PR #175)
 
 
@@ -989,6 +991,32 @@ class Advance:
             self.out(f"#{n}: the open PR read failed: {type(e).__name__}: {str(e)[:120]}; retry next cascade")
             return [n]
 
+    def ar_details(self, ar):
+        """tangentswarm #568: ({n: codex_details}, the numbers answered from the cache) of the Auto
+        Review PRs ar. Each cascade pass read every Auto Review PR again (14-16 points each) when
+        nothing had changed. The shared per-PR cache (prcache) is used while it is younger than
+        AR_MAX_AGE s and no webhook delivery of the PR (a push, a review, a comment, a label,
+        a thread) or of the repo came since; a kept answer whose head is not the card's head is
+        read again. The others are read with ONE aliased query, as before."""
+        details, cached = codex_cached(self.g['gql'], REPO, [p['number'] for p in ar], max_age=AR_MAX_AGE)
+        moved = [p['number'] for p in ar if p['number'] in cached
+                 and (details.get(p['number']) or {}).get('headRefOid') != p.get('head')]
+        if moved:
+            details.update(self.details([p for p in ar if p['number'] in moved]))
+            cached = cached - set(moved)
+        return details, cached
+
+    def ar_acts(self, p, d, was, prs):
+        """True when the auto_review step would act on PR p with read d: a rework reason, or a
+        failed MinBot check whose facts changed (retry_minbot). Pure but for the open PR read
+        of a carries record (prs: open_prs_once)."""
+        if self.rework_kind(p, d):
+            return True
+        if was is None:
+            return False
+        waits = self.waits_of(p['number'], prs) if 'waits' in was else None
+        return was != minbot_state(d, waits=waits)
+
     def retry_minbot(self, p, d, was, prs=None):
         """tangentswarm #185 (platform #665 sat in Auto Review for 8 hours after a failed
         MinBot check): retry the MinBot check of an Auto Review PR whose last check failed,
@@ -1309,14 +1337,14 @@ class Cascade(Advance):
         if not ar:
             return
         try:
-            owner, name = REPO.split('/')
-            parts = ' '.join(f'p{p["number"]}: pullRequest(number:{int(p["number"])}){{{CODEX_FIELDS}}}' for p in ar)
-            data = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{{parts}}}}}')['repository']
-            details = {int(k[1:]): v for k, v in data.items() if v}
+            details, cached = self.ar_details(ar)
             failed = load_failed()
             prs = self.open_prs_once()  # tangentswarm #174: one read per cascade, only if a PR waits
             for p in ar:
                 d = details.get(p['number']) or {}
+                if p['number'] in cached and self.ar_acts(p, d, failed.get(str(p['number'])), prs):
+                    # AGENTS.md class 1: a kept answer only says "nothing to do"; read it now to act
+                    d = self.details([p]).get(p['number']) or {}
                 if d.get('state', 'OPEN') != 'OPEN' or d.get('headRefOid') != p.get('head') \
                         or d.get('isDraft') or open_question(d):
                     continue
