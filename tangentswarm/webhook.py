@@ -1606,6 +1606,16 @@ class Executor:
         item, col = self.card(a.pr)
         if col is None and a.args.get('push'):
             return self.note(f"#{a.pr}: a push with no card: not moved")
+        if not item:
+            # tangentswarm #573: the PR is not on its repo's board (b4-gd #14 and #15 on Project 8,
+            # 2026-12-13: the move got item id None). It is added first, then the status is set.
+            # The add reads the card again when GitHub says it is there, so its column counts.
+            if self.dry:
+                self.note(f"would add #{a.pr} to Project {self.board_.number}: it has no card")
+            else:
+                item, col = self.add_card(a.pr, f'https://github.com/{self.repo}/pull/{a.pr}')
+                self.note(f"#{a.pr} had no card: added to Project {self.board_.number} (item {item}, "
+                          f"{col or 'no Status'})")
         if col in (board.NEEDS_INPUT, board.DONE, board.CANCELED, board.BLOCKED):
             return self.note(f"#{a.pr}: card in {col}: not moved")
         full = ghretry.retry(lambda: self.pr_full(a.pr), self.gh_sleep)

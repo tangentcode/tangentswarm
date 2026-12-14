@@ -757,6 +757,24 @@ class HumanApprovalOnly(RuntimeError):
     """A tool tried the Human Review -> Ready move, which only Michal makes (#210)."""
 
 
+class NotOnBoard(RuntimeError):
+    """A status move of a card that has no board item (tangentswarm #573): the PR or issue is
+    not on the project, so there is nothing to move. The caller adds it to the board first."""
+
+
+def need_item(item, col, *, n=None, b=None, repo=None):
+    """item, or NotOnBoard when it is no item id (None, '', or the text 'None'). tangentswarm
+    #573: `gh project item-edit --id None` reached GitHub for tangentstorm/b4-gd #14 and #15
+    (2026-12-13) and failed with "Could not resolve to a node with the global id of 'None'".
+    No status move calls GitHub without an item id."""
+    if isinstance(item, str) and item.strip() and item.strip() != 'None':
+        return item
+    b = b or DEFAULT
+    name = f"{repo or _only_repo(b) or ''}#{n}" if n is not None else 'the card'
+    raise NotOnBoard(f"{name} is not on project {b.number}: it has no board item, so its card "
+                     f"is not moved to {col}")
+
+
 def triage_hold(card, to, actor=None):
     """tangentswarm #220 (Michal 2026-12-05 7:53 PM ET), on every board: a human-review ISSUE
     stays in Triage until Michal himself moves it to Backlog. Why the move of card (a dict:
@@ -864,6 +882,7 @@ def move_card(g, item, col, sh=None, *, n, b=None, repo=None, kind='pr', frm=Non
     # tangentswarm PR from a methodology PR with the same number)
     row_repo = repo or _only_repo(b)
     try:
+        need_item(item, col, n=n, b=b, repo=row_repo)  # tangentswarm #573: before any GitHub call
         if sleep is None:
             cardmove.retry(lambda: _move(g, item, col, sh, b), cardmove.DAEMON_WAIT, MOVE_SLEEP[0],
                            read=lambda: item_column(g, item, sh, b), target=col,
@@ -1006,6 +1025,7 @@ def _sh_checked(sh, argv):
 
 
 def _move(g, item, col, sh=None, b=None):
+    need_item(item, col, b=b)  # tangentswarm #573: never item-edit with no item id
     if b is not None and b is not DEFAULT:
         argv = ['gh', 'project', 'item-edit', '--id', item, '--project-id', b.id,
                 '--field-id', b.status_field, '--single-select-option-id', b.option[col]]
