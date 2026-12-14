@@ -35,6 +35,47 @@ ITEMS_Q = (("""query($org:String!,$n:Int!,$c:String){organization(login:$org){pr
 ITEM_Q = "query($id:ID!){node(id:$id){...on ProjectV2Item{" + ITEM_FIELDS + "}}}"
 
 
+# tangentswarm #544: one issue or PR's card, found from the project. GitHub leaves a card out of
+# the content's own projectItems when the repo's owner is not the board's (tangentstorm/b4 on
+# the tangentcode Project 8: the PR is on the board, its projectItems is empty). The server
+# filters the items by repo (about 1 point a page); the reader checks repo and number itself.
+CONTENT_PAGE = 100
+CONTENT_ITEMS_Q = ("""query($id:ID!,$search:String!,$c:String){node(id:$id){...on ProjectV2{
+ items(first:%d, after:$c, query:$search){pageInfo{hasNextPage endCursor} nodes{id isArchived
+  %s
+  content{__typename ...on Issue{number repository{nameWithOwner}}
+   ...on PullRequest{number repository{nameWithOwner}}}}}}}}""" % (CONTENT_PAGE, STATUS_FIELD))
+
+
+def cross_owner(b, repo):
+    """True when repo's owner is not board b's owner: the content's projectItems can leave
+    b's card out then (tangentswarm #544)."""
+    return bool(b and b.owner) and str(repo).split('/', 1)[0].lower() != str(b.owner).lower()
+
+
+def content_item(gql, b, repo, n):
+    """(item id, column) of issue or PR n of repo on board b, read now from the project's own
+    items, every page. (None, None) when b has no card of it (an archived card is no card).
+    The column is None for a card with no Status."""
+    if not (b and b.id):
+        return None, None
+    cursor = None
+    while True:
+        d = gql(CONTENT_ITEMS_Q, id=b.id, search=f"repo:{repo}", c=cursor)
+        items = (((d or {}).get('node') or {}).get('items') or {})
+        for it in items.get('nodes') or []:
+            c = (it or {}).get('content') or {}
+            if c.get('number') == int(n) and \
+                    ((c.get('repository') or {}).get('nameWithOwner') or '').lower() == repo.lower():
+                if it.get('isArchived'):
+                    return None, None
+                return it['id'], board.column(it.get('fieldValueByName'))
+        page = items.get('pageInfo') or {}
+        if not page.get('hasNextPage') or not page.get('endCursor'):
+            return None, None
+        cursor = page['endCursor']
+
+
 def _card(it, b):
     """(column key, card dict) of board item it, or None when it is not an open PR of b's repos."""
     c = (it or {}).get('content') or {}

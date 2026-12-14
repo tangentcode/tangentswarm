@@ -119,7 +119,9 @@ class LaunchWorld:
     def __init__(self, tmp_path, b, repo=B4):
         self.tmp, self.b, self.repo, self.gh, self.gits, self.starts = tmp_path, b, repo, [], [], []
 
-    def gql(self, q, owner, name, n):
+    def gql(self, q, owner=None, name=None, n=None, **v):
+        if q == boards.CONTENT_ITEMS_Q:  # tangentswarm #544: the project's own items; no card there
+            return {'node': {'items': {'nodes': []}}}
         assert f'{owner}/{name}' == self.repo
         items = [{'id': f'IT{n}', 'project': {'id': self.b.id},
                   'fieldValueByName': {'name': board.BACKLOG, 'optionId': self.b.option[board.BACKLOG]}}] \

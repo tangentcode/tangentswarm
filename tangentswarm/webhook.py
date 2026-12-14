@@ -985,7 +985,17 @@ class Executor:
         for it in (node.get('projectItems') or {}).get('nodes') or []:
             if ((it.get('project') or {}).get('id')) == self.board_.id:
                 return it['id'], board.column(it.get('fieldValueByName'))
+        from . import boards
+        if boards.cross_owner(self.board_, repo or self.repo):
+            # tangentswarm #544: GitHub leaves the card of a repo of another owner (tangentstorm/b4
+            # on a tangentcode board) out of projectItems, so the project's own items are read
+            return self.board_item(n, repo)
         return None, None
+
+    def board_item(self, n, repo=None):
+        """(item id, column) of issue or PR n from the project's own items (tangentswarm #544)."""
+        from . import boards
+        return boards.content_item(self.g['gql'], self.board_, repo or self.repo, n)
 
     def move(self, n, item, col, repo=None, retry=False, expect=None):
         """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
@@ -2439,6 +2449,8 @@ class Executor:
             if not harmless.is_(e, harmless.ALREADY_ON_BOARD):
                 raise
         item, cur = self.card_direct(n)
+        if not item:  # tangentswarm #544: GitHub has the card, but not in the item's projectItems
+            item, cur = self.board_item(n)
         if not item:  # it is on the board but its item is not found: a real error
             raise RuntimeError(f"#{n}: {harmless.ALREADY_ON_BOARD}, but no item of Project "
                                f"{self.board_.number} was found")
