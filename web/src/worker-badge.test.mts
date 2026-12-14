@@ -13,6 +13,16 @@ describe('workerBadge', () => {
     expect(workerBadge({kind: 'parked', window: 'mn-735-x'})).toEqual({cls: 'parked', label: 'parked', title: 'mn-735-x'})
   })
 
+  it('shows a window with a transcript but no parked row as resumable, with the session id in the tooltip', () => {
+    // tangentswarm #592 (mn-125): claude --resume works there, so the card is not dead
+    const sid = '66562ecc-0e5d-4312-9910-f0e7d92805a6'
+    const b = workerBadge({kind: 'found', state: 'shell', window: 'mn-125-x', session: sid})!
+    expect(b.label).toBe('parked (found)')
+    expect(b.cls).toBe('parked')
+    expect(b.title).toContain('mn-125-x')
+    expect(b.title).toContain(`claude --resume ${sid}`)
+  })
+
   it('shows a window with no Claude and no parked session as dead, and says why', () => {
     const b = workerBadge({kind: 'dead', state: 'shell', window: 'mn-735-x'})!
     expect(b.label).toBe('dead')

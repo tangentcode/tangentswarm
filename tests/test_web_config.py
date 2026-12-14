@@ -226,3 +226,58 @@ def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatc
     snap = ds.snapshot('swarm-test')
     assert snap['ok'] and snap['windows'] == []
     assert snap['capacity'] == {'free': slots.MAX_CLAUDES - 1, 'why': ''}
+
+
+# -- tangentswarm #592: the session found from the transcripts of a worktree -------------------------
+
+SID_OLD = '11111111-1111-4111-8111-111111111111'
+SID_NEW = '22222222-2222-4222-8222-222222222222'
+
+
+def transcripts(projects, worktree, *sids):
+    import re
+    d = projects / re.sub(r'[^A-Za-z0-9]', '-', str(worktree))
+    d.mkdir(parents=True, exist_ok=True)
+    for i, sid in enumerate(sids):
+        (d / f'{sid}.jsonl').write_text('{}\n')
+        os.utime(d / f'{sid}.jsonl', (1_800_000_000 + i, 1_800_000_000 + i))
+    return d
+
+
+def test_found_session_is_the_newest_transcript_of_the_worktree(dump_status, tmp_path):
+    projects, wt = tmp_path / 'projects', tmp_path / 'ver' / 'platform.min48-storage_plans'
+    (wt / '.git').mkdir(parents=True)
+    (wt / 'src').mkdir()
+    ds = dump_status(f'[web]\nclaude_projects = "{projects}"\n')
+    assert ds.found_session(str(wt)) == ''                       # neither a row nor a transcript
+    d = transcripts(projects, wt, SID_OLD, SID_NEW)
+    assert ds.found_session(str(wt)) == SID_NEW
+    assert ds.found_session(str(wt / 'src')) == SID_NEW          # the shell is in a sub-directory
+    (d / 'agent-1.jsonl').write_text('{}\n')                     # not a session id: never offered
+    (d / 'notes.txt').write_text('x')
+    assert ds.found_session(str(wt)) == SID_NEW
+    assert ds.found_session(str(tmp_path / 'ver' / 'platform.other')) == ''   # another worktree
+    assert ds.found_session('') == '' and ds.found_session(None) == ''
+
+
+def test_the_snapshot_gives_found_session_only_for_a_window_with_no_claude(dump_status, tmp_path, monkeypatch):
+    from types import SimpleNamespace as W
+    projects = tmp_path / 'projects'
+    ds = dump_status(f'[web]\nclaude_projects = "{projects}"\n', screens=tmp_path / 'screens')
+    wts = {}
+    for name in ('shell', 'idle', 'none'):
+        wts[name] = tmp_path / 'ver' / f'platform.{name}'
+        (wts[name] / '.git').mkdir(parents=True)
+    transcripts(projects, wts['shell'], SID_NEW)
+    transcripts(projects, wts['idle'], SID_OLD)
+
+    def win(i, name, cls):
+        return W(index=i, name=f'mn-{i}-{name}', ticket='', cls=cls, command='bash', branch='b', path=str(wts[name]),
+                 activity='', idle_s=None, pr=None, draft=False, card='', panes=1, pane=f'%{i}', pid=0)
+    monkeypatch.setattr(ds.tmux_status, 'read_windows', lambda session: [
+        win(1, 'shell', 'shell'), win(2, 'idle', 'idle'), win(3, 'none', 'shell')])
+    monkeypatch.setattr(ds, 'window_activity', lambda session: {})
+    monkeypatch.setattr(ds, 'claude_records', lambda windows: {})
+    monkeypatch.setattr(ds, 'start_capacity', lambda host=None: {'free': 0, 'why': ''})
+    rows = {r['index']: r['found_session'] for r in ds.snapshot('agents')['windows']}
+    assert rows == {1: SID_NEW, 2: '', 3: ''}   # a transcript only; Claude runs; neither

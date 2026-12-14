@@ -68,6 +68,26 @@ The wake clears the typed resume line (C-u, only when the line is exactly a resu
 starts `claude --resume <session>` in its own scope in swarm-workers.slice (the swarm_parking
 launch), and waits for the empty prompt.
 
+### A session with no park row (tangentswarm #592)
+
+`claude --resume` works in a worktree where Claude ran, also when the swarm recorded no session.
+So a park row is the first source of a session, and the transcripts of the worktree are the
+second: `~/.claude/projects/<worktree path, each non-alphanumeric character as "-">/*.jsonl`.
+
+- The Project 6 relay (`slots.tell_p6`), `swarm-revive <repo>#<N>`, the wake of a card that
+  goes back to In Progress, and the idle sweep look for the worker window of the PR when no
+  park row names it (`parking.adopt_of_pr`): a window of the agents session that runs a plain
+  shell in the worktree of the PR, with no Claude, quiet for `SWARM_PARK_EXITED_QUIET` seconds.
+  The newest transcript gives the session. The park row is written with the last screen, the
+  same as a planned park, and the wake resumes that session. No fresh worker starts.
+- A parked record in slots.json comes first too: such a worktree is not looked up this way.
+- A platform PR: `swarm-revive <N>` takes the newest transcript when slots.json has no
+  session (`slots.latest_session`). `swarm-resume` starts `claude --continue` in the worktree,
+  which resumes the newest session there.
+- The board (web/): a card whose window has no Claude and no park row shows `parked (found)`
+  when the worktree has a transcript, with the session id in the tooltip. It shows `dead` only
+  when there is no transcript.
+
 ## The record
 
 `~/.local/state/swarm-flow/parked.tsv` (`SWARM_PARKED_RECORD`). Tab separated, append only,

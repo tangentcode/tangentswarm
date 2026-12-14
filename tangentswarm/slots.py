@@ -997,6 +997,11 @@ def _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, cl
         parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
     c, why = p6_worker(repo, branch, claudes, recover=True)
     rec = (find_parked or parked.find_of_pr)(repo=repo, branch=branch) if c is None and branch else None
+    if c is None and branch and not rec:
+        # tangentswarm #592: no park row. The newest transcript of its worktree gives the session
+        # (never when slots.json has a parked record of the worktree: that record comes first).
+        # The park row is written now, and the wake below reads it.
+        rec = parked.adopt_safe(repo, branch)
     pane = c['pane'] if c else (rec or {}).get('pane')
     if not pane:
         return False, why
@@ -1630,6 +1635,8 @@ def revive_p6(repo, n, text, dry=False, out=print, path=None, branch_of=None, cl
     c, why = p6_worker(repo, branch, claudes, recover=True)
     rec = None if c else find(repo=repo, branch=branch)
     closed = None if (c or rec) else closed_record(repo, n, branch, path)
+    if dry and not (c or rec or closed):  # tangentswarm #592: the session found from the transcript
+        rec = parked.adopt_safe(repo, branch, dry=True)
     if dry:
         if c:
             out(f"would send the feedback to the live Claude of {where} in {c['pane']}")
