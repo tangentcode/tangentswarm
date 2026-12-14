@@ -135,14 +135,16 @@ def gate_fail(d, head, repo):
 def quiet(n, repo, b, card, d):
     """tangentswarm #568: why Auto Review PR repo#n stays where it is with NO action of the
     MinBot check on the read d (advance.codex_details), or None. None means the check may act:
-    the PR passes the gate, a rework reason holds (a relay and a move), or Codex said its
-    review failed (a new ask). A kept (cached) read may give this answer; every action reads
-    the PR and its card again first (minbot_repo)."""
+    the PR passes the gate, a rework reason holds (a relay and a move), Codex said its review
+    failed (a new ask), or the head has no Codex round (the first ask, tangentswarm #534). A
+    kept (cached) read may give this answer; every action reads the PR and its card again
+    first (minbot_repo)."""
     from . import codexrounds
-    why = gate_problem(d, card['head'], repo)
-    if not why or rework_reason(n, repo, b, card, d) or codexrounds.failed_after(d, None) is not None:
+    fail = gate_fail(d, card['head'], repo)
+    if not fail or rework_reason(n, repo, b, card, d) or codexrounds.failed_after(d, None) is not None \
+            or needs_first_ask(d, fail[0]):
         return None
-    return why
+    return fail[1]
 
 
 def _in_auto_review(col, card, n, repo):

@@ -93,9 +93,26 @@ class Hub:
         return {'repository': {alias: self.pr(repo, int(n)) for alias, n in pairs}}
 
 
+RUNNING = {'author': {'login': 'chatgpt-codex-connector[bot]'}, 'createdAt': '2026-12-13T20:00:00Z',
+           'body': '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"%s","has_any_findings":false,'
+                   '"has_unresolved_findings":false,"status":"running"}} -->' % H}
+
+
 def waits(n):
-    """The Codex read of a PR that Codex has not reviewed: it stays in Auto Review, no action."""
-    return det(n, comments={'nodes': []})
+    """The Codex read of a PR whose Codex review runs: it stays in Auto Review, no action."""
+    return det(n, comments={'nodes': [RUNNING]})
+
+
+def test_the_waiting_read_is_quiet_and_the_other_reads_are_not():
+    """What a kept answer may decide: only "it waits, nothing to do". A pass, a rework reason,
+    a failed review and a head with no Codex round (the first ask, #534) may act: not quiet."""
+    card = {'head': H, 'number': 40, 'repo': TS}
+    assert 'Codex' in boardflow.quiet(40, TS, B6, card, waits(40))
+    assert boardflow.quiet(40, TS, B6, card, det(40)) is None  # it passes
+    assert boardflow.quiet(40, TS, B6, card, det(40, mergeable='CONFLICTING')) is None  # a rework reason
+    assert boardflow.quiet(40, TS, B6, card, det(40, comments={'nodes': []})) is None  # no Codex round: an ask
+    assert boardflow.quiet(40, TS, B6, card, det(40, mergeable='UNKNOWN')) is not None  # GitHub still computes
+    assert boardflow.quiet(40, TS, B6, dict(card, head='g' * 40), det(40)) is not None  # the head moved
 
 
 @pytest.fixture
@@ -282,6 +299,21 @@ def test_a_rework_reason_in_a_kept_read_is_checked_on_a_fresh_read(world, monkey
     prime(hub, clock, 'warm')
     hub.reads[(TS, 40)] = det(40)
     assert boardflow.board_pass(adv, B6) == [40] and relays == [] and [(m[0], m[2]) for m in moved] == [('I40', RD)]
+
+
+def test_a_first_codex_ask_is_made_from_a_fresh_read(world, monkeypatch):
+    """tangentswarm #534 with the cache: the kept read shows a head with no Codex round, so the
+    check may post "@codex review". It reads the PR again first; Codex started meanwhile (the
+    delivery was lost), so no ask goes out."""
+    from tangentswarm import codexrounds
+    asks = []
+    monkeypatch.setattr(codexrounds, 'ask', lambda n, head, *a, **k: asks.append(n) or {'posted': True, 'why': 'x'})
+    make, clock = world
+    adv, moved, hub = make(ar([40, 41]), {(TS, 40): det(40, comments={'nodes': []}), (TS, 41): det(41, comments={'nodes': []})})
+    prime(hub, clock, 'warm')
+    hub.reads[(TS, 40)] = waits(40)  # Codex runs now
+    assert boardflow.board_pass(adv, B6) == [] and moved == []
+    assert asks == [41] and ('pr', [40]) in hub.calls and ('pr', [41]) in hub.calls
 
 
 # (cell, nodes, PR reads now, cache, passed, moves, the reads of the run)
