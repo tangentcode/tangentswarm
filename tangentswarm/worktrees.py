@@ -661,6 +661,20 @@ def spawn_agent(agent, repo, branch, session='agents', window_name=None, top=Non
     return {**out, 'reused': False, 'worktree': wt, 'startup': startup}
 
 
+def _mark_worker(path, agent):
+    """Codex on PR #556 (tangentswarm #538): a start gives the tree its swarm marker, also a
+    tree that was there with no marker (ensure_worktree marks only a tree it makes). An agent
+    that the swarm starts or hands back in a tree is a worker there: the cap must count it,
+    and the worker tools must act on it. Safe to run again: a failed mark is written by the
+    next start_agent call, which finds the agent and marks the tree."""
+    from . import board
+    try:
+        board.mark_tree(path)
+    except OSError as e:
+        raise WorktreeError(f"{agent} runs in {path}, but the tree could not be marked as a worker tree ({e}): "
+                            "the worker cap does not count it. Run the start again to mark it")
+
+
 def _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refuse, p6, got, cap):
     """spawn_agent's part under the repo lock: (result, worktree). A reused agent's result has
     reused=True."""
@@ -670,6 +684,7 @@ def _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refus
         live = _live_agents(wt['path'])
         same = [a for a in live if a['agent'] == agent]
         if same:
+            _mark_worker(wt['path'], agent)  # the caller's agent runs there: its worker tree
             return {'agent': agent, 'argv': argv, 'cwd': wt['path'], 'session': same[0]['target'].split(':')[0],
                     'window_name': same[0]['window_name'], 'pane': same[0], 'reused': True,
                     'worktree': wt, 'trust': trust.trust_state(agent, wt['path']),
@@ -690,7 +705,9 @@ def _spawn_locked(agent, argv, repo_path, branch, top, session, name, run, refus
                                     "when a worker ends, or put the issue in Backlog for the pull")
         # launch_agent finds an existing window by session and name, wherever its shell is and
         # whatever it runs, and refuses it unless it is an idle shell here: never a duplicate
-        return registry.launch_agent(agent, wt['path'], session=session, window_name=name, run=run), wt
+        out = registry.launch_agent(agent, wt['path'], session=session, window_name=name, run=run)
+        _mark_worker(wt['path'], agent)  # after the start: a start that failed marks nothing
+        return out, wt
 
 
 def remove_worktree(repo, branch, delete_branch=False, top=None):

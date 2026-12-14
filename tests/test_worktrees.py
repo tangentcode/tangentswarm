@@ -408,6 +408,63 @@ def test_spawn_retry_returns_the_live_agent(w, claude_bin, monkeypatch):
     assert rec.calls == []
 
 
+# Codex on PR #556 (tangentswarm #538): a start in a tree that was there with no swarm marker
+def by_hand(w, branch):
+    path = os.path.join(w.top, f'proj.{branch}')
+    sh('git', 'worktree', 'add', '-q', '-b', branch, path, 'main', cwd=w.repo)
+    return path
+
+
+def test_spawn_marks_a_tree_made_by_hand_once_its_agent_is_started(w, claude_bin):
+    from tangentswarm import board
+    path = by_hand(w, 'feat')
+    assert not board.is_marked(path)
+    out = worktrees.spawn_agent('claude', 'proj', 'feat', run=Recorder())
+    assert out['reused'] is False and out['worktree']['source'] == 'existing' and board.is_marked(path)
+
+
+def test_a_spawn_that_starts_nothing_leaves_a_tree_made_by_hand_unmarked(w, claude_bin):
+    """Class 3: the tree becomes a worker tree only when the start worked. A refused start (the
+    window is busy, or another agent works there) marks nothing, so no cleanup takes the tree."""
+    from tangentswarm import board
+    path = by_hand(w, 'feat')
+    rec = Recorder(cwd=path, pane='%42', windows=[('@4', 'claude-feat', '%42')], fg='sleep')
+    with pytest.raises(registry.AgentError, match='busy'):
+        worktrees.spawn_agent('claude', 'proj', 'feat', run=rec)
+    assert not board.is_marked(path)
+
+
+def test_a_spawn_that_finds_its_agent_or_another_one_in_a_tree_made_by_hand(w, claude_bin, monkeypatch):
+    from tangentswarm import board
+    path = by_hand(w, 'feat')
+    live = [{'pane_id': '%5', 'target': 'agents:2', 'window_name': 'claude-feat', 'command': 'muse', 'agent': 'muse'}]
+    monkeypatch.setattr(worktrees, '_live_agents', lambda path: live)
+    with pytest.raises(WorktreeError, match='muse is already working'):
+        worktrees.spawn_agent('claude', 'proj', 'feat', run=Recorder())
+    assert not board.is_marked(path)  # another agent's tree: nothing started, nothing marked
+    live[0]['agent'] = 'claude'
+    assert worktrees.spawn_agent('claude', 'proj', 'feat', run=Recorder())['reused'] is True
+    assert board.is_marked(path)  # the caller's agent runs there: the cap counts it
+
+
+def test_a_mark_that_fails_after_the_start_is_reported_and_the_next_spawn_marks_the_tree(w, claude_bin, monkeypatch):
+    from tangentswarm import board
+    path = by_hand(w, 'feat')
+    real = board.mark_tree
+
+    def fail(p):
+        raise OSError('disk full')
+    monkeypatch.setattr(board, 'mark_tree', fail)
+    rec = Recorder()
+    with pytest.raises(WorktreeError, match='could not be marked as a worker tree'):
+        worktrees.spawn_agent('claude', 'proj', 'feat', run=rec)
+    assert rec.new_windows() and os.path.isdir(path) and not board.is_marked(path)  # the agent runs; the tree stays
+    monkeypatch.setattr(board, 'mark_tree', real)
+    monkeypatch.setattr(worktrees, '_live_agents', lambda p: [
+        {'pane_id': '%5', 'target': 'agents:2', 'window_name': 'claude-feat', 'command': 'claude', 'agent': 'claude'}])
+    assert worktrees.spawn_agent('claude', 'proj', 'feat', run=Recorder())['reused'] is True and board.is_marked(path)
+
+
 def test_spawn_checks_the_agent_before_touching_git(w, claude_bin):
     with pytest.raises(registry.AgentError, match='not installed'):
         worktrees.spawn_agent('muse', 'proj', 'feat', run=Recorder())
