@@ -1476,7 +1476,13 @@ are true on one fresh read:
 
 1. The head is the reviewed head (the MinBot pass or Staging record). A PR routed to Human
    Review needs a move from Human Review to Ready at that head.
-2. GitHub says MERGEABLE against main.
+2. GitHub says MERGEABLE against main. On a board without staging (Project 6 and the other
+   swarm boards), a head that GitHub says CONFLICTING is rework, not a judgment (tangentswarm
+   #586): the card and the PR are read again, the PR's worker gets one relay per head (rebase
+   on main, resolve the conflicts, push), and the card goes back to In Progress. A parked
+   worker is resumed; a relay that no Claude takes now is kept; a PR with no worker gets one.
+   No PR comment is posted and no bot is asked. The conflict is read before rules 3 to 5. On
+   the platform board the merge-to-main pass sends such a PR back.
 3. CI passed on the head. Project 4: real Linux `rs.yml`, `mna.yml` and `web.yml` runs concluded
    success (`SWARM_STAGING_TESTS`); a skipped or cancelled run is no pass. A workflow whose
    path filters skip every changed file does not apply, as in the Staging place. An

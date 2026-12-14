@@ -339,7 +339,8 @@ def has_worker(repo, n, branch):
     return _p6_has_worker(repo, n, branch)
 
 
-def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url='', no_issue=False):
+def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url='', no_issue=False,
+                        by='The MinBot check'):
     """tangentswarm #474 (methodology #350): the PR went back to In Progress for rework. When
     it has no worker at all (no live Claude, no parked session: read now, after the move), no
     relay can reach one, so a worker is started on the PR itself, keyed by the PR
@@ -347,7 +348,8 @@ def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url='', no_
     PR, head and reason (a state key, set only after the launch was queued); no second launch
     while one is in flight. Only on a board that runs the swarm flow (a manager board starts
     its own workers). Never raises: a failed start is one line, and the idle sweep is the
-    backstop (it starts a PR-keyed worker too). Returns the note."""
+    backstop (it starts a PR-keyed worker too). Returns the note. by: who sent the PR back, for
+    the brief (tangentswarm #586: the Ready merge, for a conflict with the base)."""
     from . import p6launch, tick
     try:
         if not board.is_flow_repo(repo):
@@ -362,7 +364,7 @@ def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url='', no_
             return None
         if (repo, int(n)) in p6launch.in_flight():
             return _say(adv, f"{repo}#{n}: a worker start of the PR is on its way already")
-        path = rework_brief(repo, n, branch, url, text, why, no_issue=no_issue)
+        path = rework_brief(repo, n, branch, url, text, why, no_issue=no_issue, by=by)
         p6launch.queue_pr(repo, n, f"PR #{n}", str(path))
         state.mark(key)
         note = f"{repo}#{n}: no worker to resume: p6launch of PR #{n} queued with brief {path}"
@@ -373,7 +375,7 @@ def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url='', no_
     return note
 
 
-def rework_brief(repo, n, branch, url, text, why, no_issue=False):
+def rework_brief(repo, n, branch, url, text, why, no_issue=False, by='The MinBot check'):
     """The brief of a worker started on a PR sent back for rework (tangentswarm #474): what to
     fix (the relay text), the closing-link rule, and the launch brief to read first.
     no_issue (tangentswarm #576): a Dependabot PR, which needs no closing link."""
@@ -389,7 +391,7 @@ def rework_brief(repo, n, branch, url, text, why, no_issue=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f"""# {repo} PR #{n}: sent back for rework (tangentswarm #474)
 
-The MinBot check sent PR #{n} ({url or f'https://github.com/{repo}/pull/{n}'}) on branch {branch}
+{by} sent PR #{n} ({url or f'https://github.com/{repo}/pull/{n}'}) on branch {branch}
 back to In Progress ({why}). No worker had it, so the swarm started you. You own it now.
 
 {first}

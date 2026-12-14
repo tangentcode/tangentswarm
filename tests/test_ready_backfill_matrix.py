@@ -416,7 +416,7 @@ def test_no_exception_bot_key_on_project_4_tells_the_built_in_minbot(posts):
 
 def test_project_6_with_no_exception_bot_still_tells_methbot(posts):
     R.note_staged(TS, 7, S, board.READY)
-    w = World([pr(repo=TS, mergeable='CONFLICTING')], repo=TS)
+    w = World([pr(repo=TS, threads=('T1',))], repo=TS)  # a judgment (a conflict is a send-back: tangentswarm #586)
     readysweep.Sweep(board.for_repo(TS), sh=w.sh, merge=w.merge, ready=w.ready, out=lambda x: None,
                      fallback=lambda *a: pytest.fail('no swarmbot')).run()
     assert len(posts) == 1 and posts[0][1]['name'] == 'MethBot'
