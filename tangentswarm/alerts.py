@@ -113,7 +113,10 @@ def owner_bot(repo):
                 'url_file': Path(os.path.expanduser(str(bot['url_file']))),
                 'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
                 'default': False}
-    if b.swarm_flow:
+    # tangentswarm #594: the flow part of the platform project (minavo.app on Project 4) has the
+    # bots of the platform board, never MethBot: no owner bot here, and minbot as its
+    # coordinator and exception bot (_builtin_minbot goes by the project number)
+    if b.swarm_flow and not (b is not board.DEFAULT and board.same_project(b, board.DEFAULT)):
         return {'name': 'MethBot', 'board': b.number, 'url_file': ALERT_URL_FILE, 'key_file': ALERT_KEY_FILE,
                 'default': True}
     return None

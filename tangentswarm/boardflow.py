@@ -445,7 +445,12 @@ def main(a, adv):
         if b is None:
             _say(adv, f"board {a.promote_board} is not configured")
             return 2
-        board_pass(adv, b)  # tangentswarm #210: there is no Ready -> Human Review promote now
+        # tangentswarm #594: a project can have two parts (Project 4: the staging board and its
+        # flow part). The pass runs on each part without staging; with none, the first part
+        # says why there is no pass.
+        found = board.parts(b)
+        for part in [x for x in found if not x.staging] or found[:1]:
+            board_pass(adv, part)  # tangentswarm #210: there is no Ready -> Human Review promote now
         return 0
     minbot_repo(adv, a.minbot, a.repo)
     return 0

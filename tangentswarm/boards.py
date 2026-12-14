@@ -266,14 +266,19 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
     A failed board read raises and keeps nothing. A snapshot file that cannot be read or
     written is never an error: the call then reads the board, as before tangentswarm #558."""
     ttl = SNAP_TTL if max_age is None else max_age
-    read = (lambda: open_prs(gql, b, org)) if org else (lambda: open_prs(gql, b))
+    # tangentswarm #594: the file is one per project (owner and number), and a project can have
+    # two parts with two repo lists (Project 4: the staging board and its flow part). The file
+    # holds the cards of every part's repos; each reader gets the cards of its own part.
+    whole = _whole(b)
+    read = (lambda: open_prs(gql, whole, org)) if org else (lambda: open_prs(gql, whole))
     if SNAP_TTL <= 0:
-        return read()
+        return _own(read(), b)
     path = snap_path(b, org)
     d = _read_snap(path)
     at, kept = d.get('at'), _unpack(d.get('cols'))
-    if ttl > 0 and isinstance(at, (int, float)) and kept is not None and 0 <= now() - at < ttl:
-        return kept
+    if ttl > 0 and isinstance(at, (int, float)) and kept is not None and 0 <= now() - at < ttl \
+            and (d.get('repos') == sorted(whole.repos) or (whole is b and d.get('repos') is None)):
+        return _own(kept, b)
     gen, t0 = _gen(d), now()
     packed = json.loads(json.dumps(_pack(read())))
     cols = _unpack(packed)  # the same keys and types as a kept answer
@@ -282,10 +287,35 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
             cur = _read_snap(path)
             newer = isinstance(cur.get('at'), (int, float)) and cur['at'] > t0
             if _gen(cur) == gen and not newer:  # no event came during the read; no later read is kept
-                _write_snap(path, {'gen': gen, 'at': t0, 'cols': packed})
+                _write_snap(path, {'gen': gen, 'at': t0, 'cols': packed, 'repos': sorted(whole.repos)})
     except OSError:
         pass
-    return cols
+    return _own(cols, b)
+
+
+class _Whole:
+    """Board b with the repos of every part of its project (tangentswarm #594), for the read."""
+
+    def __init__(self, b, repos):
+        self.owner, self.number, self.repos = b.owner, b.number, tuple(repos)
+
+
+def _whole(b):
+    repos = board.project_repos(b)
+    return b if set(repos) == set(b.repos) else _Whole(b, repos)
+
+
+def _own(cols, b):
+    """The cards of board b's own repos in cols. The file's repo list is checked by the reader
+    (a config that got a repo since the file was written reads the board again)."""
+    if all(p.get('repo') in b.repos for rows in cols.values() for p in rows):
+        return cols
+    out = {}
+    for col, rows in cols.items():
+        mine = [p for p in rows if p.get('repo') in b.repos]
+        if mine:
+            out[col] = mine
+    return out
 
 
 def invalidate(b, org=None):
@@ -311,7 +341,7 @@ def event_boards(event, p):
     """The boards whose snapshot delivery (event, p) makes old: the board of a
     projects_v2_item (by its project node id), and the board of the repo of a pull_request or
     issues delivery."""
-    if event == 'projects_v2_item':
+    if event == 'projects_v2_item':  # one file a project: its first part names it (tangentswarm #594)
         b = board.for_project((p.get('projects_v2_item') or {}).get('project_node_id'))
     elif event in SNAP_EVENTS:
         b = board.for_repo((p.get('repository') or {}).get('full_name') or '')

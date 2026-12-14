@@ -39,7 +39,8 @@ def wake(board_number, repo, pr, head, dry=False):
     if not head:
         return f"no Ready wake for {what}: no head"
     from . import alerts, board, readysweep
-    b = board.by_number(board_number)
+    # tangentswarm #594: the part of the project with repo (a repo on no part: the board itself, as before)
+    b = board.by_number(board_number, repo) or board.by_number(board_number)
     if b is not None and b.bot_merges and repo in b.repos:
         return post_bot(alerts.owner_bot(repo), board_number, repo, pr, head, dry=dry)
     if not readysweep.sweeps(b):
@@ -136,7 +137,7 @@ def retry_pending(post=None, now=None):
         except (OSError, ValueError, KeyError, TypeError):
             path.unlink(missing_ok=True)
             continue
-        b = board.by_number(n)
+        b = board.by_number(n, repo)
         if b is None or not b.bot_merges or repo not in b.repos:
             path.unlink(missing_ok=True)
             continue

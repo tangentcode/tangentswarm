@@ -328,16 +328,25 @@ class Sources:
     def cards(self, b, fresh=False):
         """[card] of the open PRs and issues on board b (its repos only). Project 4 comes from
         the shared boardcache snapshot; another board from one paged read, kept CARDS_MAX_AGE
-        seconds for reads. fresh (every human action) always reads the board now."""
+        seconds for reads. fresh (every human action) always reads the board now.
+        tangentswarm #594: a project with two parts (Project 4: the staging board and its flow
+        part) is one board on the page: the cards of every part, each read its own way."""
+        out = []
+        for part in board.parts(b):
+            out += self._part_cards(part, fresh)
+        return out
+
+    def _part_cards(self, b, fresh):
         if b is board.DEFAULT:
             from . import boardcache
             snap = boardcache.snapshot(self.gql, 0 if fresh else None)
             return [_card(it, c) for it, c in boardcache.open_prs(snap) + boardcache.open_issues(snap)]
-        hit = self._cards.get(b.number)
+        key = (b.number, b.repos)
+        hit = self._cards.get(key)
         if not fresh and hit and self.clock() - hit[0] < CARDS_MAX_AGE:
             return hit[1]
         out = self._read_cards(b)
-        self._cards[b.number] = (self.clock(), out)
+        self._cards[key] = (self.clock(), out)
         return out
 
     def _read_cards(self, b):
@@ -355,14 +364,16 @@ class Sources:
 
     def move(self, b, card, col):
         """The swarm's one card mover (board.move_card): Project 4 through hr-gate's
-        namespace, another board by its own project and option ids."""
+        namespace, another board by its own project and option ids. tangentswarm #594: the
+        card's repo picks the part of the project."""
+        b = board.part_for(b, card.get('repo')) or b
         if b is board.DEFAULT:
             board.move_card(self.gate(), card['item'], col, sh=self.sh, n=card['number'], repo=card.get('repo'),
                             kind=card.get('kind') or 'pr')
         else:
             board.move_card({}, card['item'], col, sh=self.sh, n=card['number'], b=b, repo=card.get('repo'),
                             kind=card.get('kind') or 'pr')
-            self._cards.pop(b.number, None)
+            self._cards.pop((b.number, b.repos), None)
 
 
 # ---------------------------------------------------------------------------
@@ -378,8 +389,14 @@ def swarm(b_number):
 def swarms():
     """Every board the swarm runs, in config order, with the display name the page switcher
     shows (tangentswarm #216)."""
-    return [{'board': b.number, 'name': b.name, 'owner': b.owner, 'repos': list(b.repos),
-             'staging': b.staging, 'flow': b.flow, 'path': f'/api/swarms/{b.number}'} for b in board.BOARDS]
+    return [{'board': b.number, 'name': _project_name(b), 'owner': b.owner, 'repos': list(board.project_repos(b)),
+             'staging': b.staging, 'flow': b.flow, 'path': f'/api/swarms/{b.number}'} for b in board.projects()]
+
+
+def _project_name(b):
+    """The display name of b's project: its parts' names (tangentswarm #594: one row for a
+    project with two parts, "platform + minavo.app"; a name key of the entry is the name)."""
+    return ' + '.join(dict.fromkeys(x.name for x in board.parts(b)))  # as web/server/dump_boards.py
 
 
 def places(b, cards, active=None):

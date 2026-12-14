@@ -662,9 +662,13 @@ def project_move(p):
     if d is not None and not any(a.kind in ('reject', 'answered') for a in acts):
         acts = [a for a in acts if a.kind != 'skip'] + [d]
     f = _fill_action(p)
-    # the staging board's 'cascade' action is the same cascade: one is enough
-    if f is None or any(a.kind == 'cascade' and a.args.get('board') == board.DEFAULT.number for a in acts):
+    # the staging board's 'cascade' action is the same cascade: one is enough. tangentswarm #594:
+    # not when the project has a flow part too: its Backlog pull is the fill's own step (do_fill)
+    dup = any(a.kind == 'cascade' and a.args.get('board') == board.DEFAULT.number for a in acts)
+    if f is None or (dup and not _flow_parts(board.DEFAULT)):
         return acts
+    if dup:
+        f.args['pull_only'] = True
     return [a for a in acts if a.kind != 'skip'] + [f]
 
 
@@ -672,6 +676,15 @@ def project_move(p):
 # Project 4, p6merge.backlog_pull on Project 6)
 START_COLS = (board.BACKLOG,)
 NOT_AN_ISSUE = ('PullRequest', 'DraftIssue')  # projects_v2_item content types the fill never starts
+
+
+def _flow_parts(b):
+    """tangentswarm #594: the parts of b's project that are not the staging board (Project 4's
+    flow part: the repos of the [project] entry that run the flow of a board without staging).
+    [] for the staging board alone; [b] for any other board. A projects_v2_item delivery names
+    the project, not the card's repo, so its action is made for every part that may own the
+    card; the handler reads the card's repo and takes the part (Executor.pr_of)."""
+    return [x for x in board.parts(b) if x is not board.DEFAULT] if b is not None else []
 
 
 def _fill_action(p):
@@ -717,7 +730,7 @@ def _with_park(p):
     item = p.get('projects_v2_item') or {}
     ch = ((p.get('changes') or {}).get('field_value') or {})
     b = board.for_project(item.get('project_node_id'))
-    if p.get('action') != 'edited' or not ch or b is None or b is board.DEFAULT or \
+    if p.get('action') != 'edited' or not ch or b is None or not _flow_parts(b) or \
             (ch.get('field_node_id') and ch.get('field_node_id') != b.status_field):
         return acts
     frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
@@ -1314,6 +1327,16 @@ class Executor:
         if a.args.get('freed') and self.board_ is board.DEFAULT:
             self.wake_promoted(a.pr, 'a Human Review slot is free')
         self.cascade(a.why)
+        if self.board_ is board.DEFAULT and not a.args.get('repo'):
+            # tangentswarm #594: a card move names the project, not the repo: the moved card may
+            # be one of the flow part, so that part's promote step is queued too
+            mine = self.board_
+            for part in _flow_parts(mine):
+                self.board_ = part
+                try:
+                    self.cascade(a.why)
+                finally:
+                    self.board_ = mine
 
     request_pull = None  # tangentswarm #495: p6merge.request_pull; tests set a fake
 
@@ -1330,7 +1353,14 @@ class Executor:
                 return self.note(f"#{a.pr} has no open card on Project {b.number} "
                                  f"({col or 'not on the board'}): no fill")
         if b is board.DEFAULT:
-            return self.cascade(a.why)
+            if not a.args.get('pull_only'):  # the delivery's own 'cascade' action queued it already
+                self.cascade(a.why)
+            # tangentswarm #594: a card move names the project only. The new work may be an issue
+            # of the flow part (minavo.app on Project 4): its fill is the Backlog pull.
+            flow = [x for x in _flow_parts(b) if x.swarm_flow] if not a.args.get('repo') else []
+            if not flow:
+                return
+            b = flow[0]
         if not b.swarm_flow:
             return self.note(f"board {b.number} starts its own workers: no fill ({a.why})")
         if self.dry:
@@ -1721,8 +1751,13 @@ class Executor:
                           '...on Issue{number repository{nameWithOwner}}}}', id=node)
         nd = (d or {}).get('node') or {}
         repo = (nd.get('repository') or {}).get('nameWithOwner')
-        if repo not in self.board_.repos:
+        # tangentswarm #594: the action has the project's number only. The card's repo picks the
+        # part of the project (Project 4: the staging board, or its flow part), so every step
+        # after this one runs that part's flow.
+        part = board.part_for(self.board_, repo)
+        if part is None:
             return None
+        self.board_ = part
         self.repo, self.node_kind = repo, nd.get('__typename')
         return nd.get('number')
 
@@ -1786,8 +1821,10 @@ class Executor:
                           'repository{nameWithOwner}}}}', id=a.args['node'])
         nd = (d or {}).get('node') or {}
         repo = (nd.get('repository') or {}).get('nameWithOwner')
-        if nd.get('__typename') != 'PullRequest' or repo not in self.board_.repos:
+        part = board.part_for(self.board_, repo)  # tangentswarm #594: as pr_of
+        if nd.get('__typename') != 'PullRequest' or part is None:
             return self.note('ready: not a PR of this board: no wake')
+        self.board_ = part
         self.repo = repo
         if a.args.get('approved') and not self.dry:  # tangentswarm #212: the merge needs this record
             from . import readymerge
@@ -1937,6 +1974,8 @@ class Executor:
         n = self.pr_of(a.args['node'])
         if not n or getattr(self, 'node_kind', None) != 'PullRequest':
             return self.note('park: not a PR of this board')
+        if self.board_ is board.DEFAULT:  # tangentswarm #594: the action was made for the flow part
+            return self.note(f"park: {self.repo}#{n} is on the staging board: the cascade parks its worker")
         self.queue_park(n, 'park', f"its card moved to {a.args.get('to')}")
 
     def do_unpark(self, a):
@@ -1945,6 +1984,8 @@ class Executor:
         n = self.pr_of(a.args['node'])
         if not n or getattr(self, 'node_kind', None) != 'PullRequest':
             return self.note('unpark: not a PR of this board')
+        if self.board_ is board.DEFAULT:  # tangentswarm #594: the action was made for the flow part
+            return self.note(f"unpark: {self.repo}#{n} is on the staging board: the cascade resumes its worker")
         self.queue_park(n, 'wake', 'its card is back in In Progress')
 
     def queue_park(self, n, mode, why):
@@ -2217,7 +2258,7 @@ class Executor:
             # number. tangentswarm #114: an issue of another repo on this same board is closed
             # and moved in its own repo, the same as a same-repo closing link (a closing link
             # across repos left tangentswarm #107 open in Active after methodology #111 merged)
-            if repo != self.repo and repo not in self.board_.repos:
+            if repo != self.repo and repo not in board.project_repos(self.board_):
                 self.note(f"#{a.pr} closes {repo}#{num}: not an issue of this board, left to GitHub")
                 continue
             if not num or self.dry:

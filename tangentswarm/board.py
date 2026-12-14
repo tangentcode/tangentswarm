@@ -192,7 +192,9 @@ class Board:
         return not self.staging and self.flow == FLOW_SWARM
 
     def window_for(self, repo):
-        return self.window_code.get(repo) or repo.split('/')[-1]
+        # tangentswarm #594: a window code has no dot (tmux reads "window.pane"): minavo.app
+        # gives minavoapp
+        return self.window_code.get(repo) or re.sub(r'[^A-Za-z0-9_-]+', '', repo.split('/')[-1])
 
     def checks_for(self, repo):
         return self.checks.get(repo) or DEFAULT_CHECKS
@@ -221,14 +223,72 @@ def _board(d, options, default_staging):
                  merge=d.get('merge'), protected=d.get('protected'))
 
 
+def _staged(value, repos, number):
+    """The repos of a board entry that go through the staging site (tangentswarm #594).
+    value is the entry's staging key: false (none), a list of repos (those), or true. The
+    staging cascade serves tangentcode/platform only, so true means that repo when the entry
+    has it next to other repos, else every repo of the entry (one repo, or a placeholder
+    config). A wrong shape or a repo that is not in the entry raises: a typo must not
+    silently change which flow a repo gets."""
+    repos = tuple(repos)
+    if value is True:
+        return (PLATFORM_REPO,) if PLATFORM_REPO in repos and len(repos) > 1 else repos
+    if value in (None, False):
+        return ()
+    if isinstance(value, (list, tuple)) and all(isinstance(r, str) for r in value):
+        unknown = [r for r in value if r not in repos]
+        if unknown:
+            raise ValueError(f"board {number}: staging names {', '.join(unknown)}, which is not in its repos")
+        return tuple(r for r in repos if r in value)
+    raise ValueError(f"board {number}: staging must be true, false or a list of repos (got {value!r})")
+
+
+def _per_part(value, repos, every=True):
+    """A per-repo config value for one part of a split entry: a table keeps the rows of the
+    part's repos; one value for every repo stays (every) or is dropped."""
+    if isinstance(value, dict):
+        return {k: v for k, v in value.items() if k in repos}
+    return value if every else None
+
+
+def _project_boards(d, options):
+    """The boards of the [project] entry (tangentswarm #594): [the staging board] or, when the
+    entry has repos that do not go through the staging site, [the staging board, the flow
+    part]. The flow part is a Board of the same project (number, ids, options, owner, bots)
+    with staging off and the other repos: they run the flow of a board without staging (the
+    no-AI launch into ~/ver/<repo name>.<slug>, the MinBot pass, the Ready merge), and every
+    reader that asks for a repo's board (for_repo) gets that part. The window code of the
+    entry as ONE string (the default mn) is the staged repos' only: mn-<PR>-<slug> names a
+    platform PR, so another repo gets its own code (window_code table, else its name)."""
+    repos = tuple(d.get('repos') or [])
+    staged = _staged(d.get('staging', True), repos, int(d['number']))
+    rest = tuple(r for r in repos if r not in staged)
+    if not staged or not rest:
+        return [_board(d, options, True)]
+    hold = d.get('hold_merge')
+    code = d.get('window_code')
+    main = _board(dict(d, repos=list(staged), staging=True, protected=_per_part(d.get('protected'), staged),
+                       window_code=_per_part(code, staged), checks=_per_part(d.get('checks'), staged),
+                       base=_per_part(d.get('base'), staged),
+                       hold_merge=hold if hold in (None, False, True) else [r for r in hold if r in staged]),
+                  options, True)
+    part = _board(dict(d, repos=list(rest), staging=False, name=None, window_code=_per_part(code, rest, every=False),
+                       protected=_per_part(d.get('protected'), rest), checks=_per_part(d.get('checks'), rest),
+                       base=_per_part(d.get('base'), rest),
+                       hold_merge=hold if hold in (None, False, True) else [r for r in hold if r in rest]),
+                  options, False)
+    return [main, part]
+
+
 # Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.
 _P4 = dict(_config.get('project', default={}) or {})
 _P4.setdefault('number', 4)
 _P4.setdefault('repos', ['tangentcode/platform'])
 _P4.setdefault('window_code', 'mn')
-DEFAULT = _board(_P4, OPTION, True)
-BOARDS = [DEFAULT] + [_board(b, _options(b.get('options')), False)
-                      for b in _config.get('boards', default=[]) or []]
+_P4_BOARDS = _project_boards(_P4, OPTION)
+DEFAULT = _P4_BOARDS[0]
+BOARDS = _P4_BOARDS + [_board(b, _options(b.get('options')), False)
+                       for b in _config.get('boards', default=[]) or []]
 REPOS = tuple(r for b in BOARDS for r in b.repos)
 BY_ID = {v: k for b in BOARDS for k, v in b.option.items() if v}  # option ids are unique per board
 
@@ -238,14 +298,56 @@ def for_repo(repo):
     return next((b for b in BOARDS if repo in b.repos), None)
 
 
-def for_project(node_id):
-    """The board with this project node id, or None."""
-    return next((b for b in BOARDS if node_id and b.id == node_id), None)
+def same_project(a, b):
+    """True when boards a and b are parts of one GitHub project (tangentswarm #594)."""
+    return a is b or (a is not None and b is not None and str(a.number) == str(b.number)
+                      and str(a.owner).lower() == str(b.owner).lower() and a.id == b.id)
 
 
-def by_number(number):
-    """The board with this project number, or None."""
-    return next((b for b in BOARDS if str(b.number) == str(number)), None)
+def parts(b):
+    """Every board of b's project, in config order (tangentswarm #594): [b] for most boards;
+    the staging board and its flow part for a [project] entry with both kinds of repo. A board
+    that is not in BOARDS (a test's own Board) is its only part. Read at call time."""
+    found = [x for x in BOARDS if same_project(x, b)]
+    return found if any(x is b for x in found) else [b]
+
+
+def projects():
+    """The first part of each project, in config order: one board for each GitHub project
+    (tangentswarm #594), for a reader that takes a project's cards of every repo."""
+    out = []
+    for b in BOARDS:
+        if not any(same_project(b, x) for x in out):
+            out.append(b)
+    return out
+
+
+def part_for(b, repo):
+    """The part of b's project whose repos include repo, or None (tangentswarm #594). A caller
+    that has a board by its number or project id, and then learns the card's repo, takes the
+    part with this: the two parts of Project 4 run two flows."""
+    if b is None:
+        return None
+    return next((x for x in parts(b) if repo in x.repos), None)
+
+
+def project_repos(b):
+    """The repos of every part of b's project."""
+    return tuple(dict.fromkeys(r for x in parts(b) for r in x.repos))
+
+
+def for_project(node_id, repo=None):
+    """The board with this project node id, or None. A project with two parts (tangentswarm
+    #594) gives its first part (the staging board); with repo, the part that has the repo."""
+    b = next((b for b in BOARDS if node_id and b.id == node_id), None)
+    return b if repo is None or b is None else part_for(b, repo)
+
+
+def by_number(number, repo=None):
+    """The board with this project number, or None. A project with two parts (tangentswarm
+    #594) gives its first part (the staging board); with repo, the part that has the repo."""
+    b = next((b for b in BOARDS if str(b.number) == str(number)), None)
+    return b if repo is None or b is None else part_for(b, repo)
 
 
 def protected_branches(repo, default_branch=None):
@@ -300,6 +402,21 @@ def same_name(repo, repos=None):
 def all_repos():
     """Every board's repos, read at call time (tests replace BOARDS)."""
     return tuple(dict.fromkeys(r for b in BOARDS for r in b.repos))
+
+
+def checkout_name(folder, repos=None):
+    """The plain checkout name of a folder under the agent root: <name> itself or the <name>
+    of a worker tree <name>.<slug>. tangentswarm #594: a repo name can have a dot (minavo.app:
+    its checkout is ~/ver/minavo.app and its worker trees are ~/ver/minavo.app.<slug>), so the
+    text before the first dot is not always the name. The longest configured repo name that
+    is the folder or its prefix wins; with none, the text before the first dot, as before."""
+    folder = str(folder or '')
+    low, best = folder.lower(), ''
+    for r in (all_repos() if repos is None else repos):
+        n = _name(r)
+        if (low == n or low.startswith(n + '.')) and len(n) > len(best):
+            best = n
+    return folder[:len(best)] if best else folder.split('.', 1)[0]
 
 
 def origin_repo(path):

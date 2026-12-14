@@ -98,6 +98,10 @@ def repo_code(repo):
         return None
     if repo in REPO_CODES:
         return REPO_CODES[repo]
+    from . import board
+    code = board.window_code(repo)  # tangentswarm #594: the launch's own code for a board repo
+    if code:
+        return code
     name = re.sub(r'[^a-z0-9]+', '', repo.split('/', 1)[-1].lower())
     return name[:8] or None
 
@@ -123,7 +127,8 @@ def window_branch_slug(name):
 
 def code_for_path(path, host=None):
     """Window code for a worktree path, from the path stem or the origin URL."""
-    stem = Path(path).name.split('.', 1)[0] if path else ''
+    from . import board
+    stem = board.checkout_name(Path(path).name) if path else ''  # tangentswarm #594: minavo.app.<slug>
     if stem in PATH_STEM_CODES:
         return PATH_STEM_CODES[stem]
     if host is not None and path:
