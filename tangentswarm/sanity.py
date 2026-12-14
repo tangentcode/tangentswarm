@@ -17,7 +17,8 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   issue-in-needs-input   an open issue in Needs Input (#82: with no PR it goes in Triage or
                          Discuss; with a PR, the PR goes in Needs Input and the issue in Active)
   issue-not-active       an issue in Inbox, Discuss, Triage or Backlog that an open flow-column
-                         PR closes (#82: an issue moves to Active as soon as its PR is made)
+                         PR closes (#82: an issue moves to Active as soon as its PR is made;
+                         not an issue with the work2 or the `blocked` label: #607)
   open-pr-in-done        an open PR in Done (Done holds merged PRs)
   open-pr-in-canceled    an open PR in Canceled (Canceled holds closed PRs)
   not-draft              a ready PR in In Progress, Needs Input or Blocked (draft PRs only)
@@ -523,7 +524,10 @@ def _active_rules(cards, hold_issues):
             continue  # tangentswarm #576: a Dependabot PR needs no closing issue
         n_active = sum((p['board'], p['repo'], i) in owners for i in mine)
         if n_active == 0 and any((p['board'], p['repo'], i) in issues for i in mine):
-            continue  # its open issue card is in the wrong column: that card's finding says so
+            # its open issue card is in the wrong column: that card's finding says so; or the issue
+            # has the blocked label (tangentswarm #607): its PR follows the hold to Blocked
+            # (blocked.follow), and on a board without Blocked it waits where it is
+            continue
         if n_active != 1:
             which = ', '.join(f"#{i}" for i in mine) or 'no issue (no closing link)'
             out.append(finding('flow-pr-active-count', f"PR {p['repo']}#{p['n']} in {p['col']} closes {which}; "
@@ -536,7 +540,8 @@ def _active_rules(cards, hold_issues):
                    else 'with no PR it goes in Triage (a simple question for Michal) or Discuss')
             out.append(finding('issue-in-needs-input', f"issue {c['repo']}#{c['n']} is in Needs Input; {fix}",
                                c['repo'], c['n'], board_no=c['board']))
-        elif c['col'] in ISSUE_COLS and c['col'] != board.ACTIVE and WORK2 not in c['labels']:
+        elif (c['col'] in ISSUE_COLS and c['col'] != board.ACTIVE and WORK2 not in c['labels']
+              and BLOCKED_LABEL not in c['labels']):  # tangentswarm #607: a held issue starts no worker
             got = sorted(flow_by_issue.get(k, []))
             if got:
                 out.append(finding('issue-not-active', f"issue {c['repo']}#{c['n']} is in {c['col']} but has an open "
