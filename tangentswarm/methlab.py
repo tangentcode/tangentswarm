@@ -65,6 +65,7 @@ class FakeGitHub:
         self.ci_runs = {}             # head sha -> [check run]
         self.calls = []               # every gh argv and GraphQL query, in order
         self.relays, self.queued, self.wakes, self.merges, self.deploys = [], [], [], [], []
+        self.triage_wakes = []  # tangentswarm #616: (repo, issue, bot name) of each manager wake
         self.cleanups = []  # (repo, n, branch, head): the merge cleanups (tangentswarm #118)
         self.graces = []  # s of each new-issue grace wait that the lab skipped (tangentswarm #502)
         self.cascades = 0
@@ -229,6 +230,7 @@ class FakeGitHub:
                         p6merge=self.p6merge, check_runs=self.check_runs, deploy_start=self.deploy_start,
                         merge_cleanup=self.merge_cleanup)
         ex.grace_sleep = self.graces.append  # tangentswarm #502: the lab never waits for real
+        ex.triage_tell = self.triage_tell  # tangentswarm #616: the lab never wakes a real bot
         return ex
 
     def merge_cleanup(self, repo, n, branch, head):
@@ -270,6 +272,11 @@ class FakeGitHub:
 
     def wake_post(self, payload):
         self.wakes.append(payload)
+
+    def triage_tell(self, kind, repo, n, reason=None, bot=None):
+        """The fake manager bot wake of a new Triage issue (tangentswarm #616): recorded."""
+        self.triage_wakes.append((repo, n, (bot or {}).get('name')))
+        return True
 
     def deploy_start(self, sha, pr=None):
         self.deploys.append((sha, pr))
@@ -320,6 +327,10 @@ class FakeGitHub:
             key = (repo, int(live.group(1)))
             item = self.prs.get(key) or self.issues.get(key)
             return {'repository': {'s': {'state': item['state']} if item else None}}
+        if 'issue(number:$n){state labels' in q:  # webhook.TRIAGE_ISSUE_Q (tangentswarm #616)
+            i = self.issues.get((repo, v['n']))
+            return {'repository': {'issue': {'state': i['state'], 'labels': {'nodes': [
+                {'name': x} for x in i.get('labels') or ()]}} if i else None}}
         if 'issueOrPullRequest' in q:
             return {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': self._card_nodes(repo, v['n'])}}}}
         if 'node(id:$id)' in q:

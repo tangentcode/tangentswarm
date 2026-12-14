@@ -13,6 +13,8 @@ tangentswarm #220: each board's own bot; MethBot is the default of a "swarm" flo
   pull         kept for pending POSTs of older runs; the pull now queues the launches itself
                (p6launch, tangentswarm #98), and a launch that fails is an exception
   done         kept for callers of #19; the worker MCP no longer sends it (p6merge merges)
+  triage       tangentswarm #616: a new issue in Triage without human-review, for the board's
+               manager bot to approve (or not) into Backlog; once per repo and issue
 Everything else the watchdog finds (a Codex outage, a stalled promote, a new Needs Input
 card on any board) is an alert(): it wakes swarmbot and never POSTs to the MethBot URL.
 Every alert, wake, MethBot POST and incident is also a row in the events DB (source 'watch').
@@ -33,7 +35,7 @@ STATE = Path(os.environ.get('SWARM_WATCH_STATE', str(HOME / '.local' / 'state' /
 INCIDENT_REPO = 'tangentcode/methodology'
 INCIDENT_PROJECT = '6'
 INCIDENTS_PER_HOUR = int(os.environ.get('SWARM_INCIDENTS_PER_HOUR', '6'))
-METHBOT_KINDS = ('done', 'needs-input', 'exception', 'pull')
+METHBOT_KINDS = ('done', 'needs-input', 'exception', 'pull', 'triage')
 
 
 def state():
@@ -265,7 +267,9 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
     kind 'done' needs the full head sha and is sent once per repo, PR and head; kind
     'needs-input' needs the question and is sent once per repo, PR and question; kinds
     'exception' and 'pull' need the full head sha and the reason text, and are sent once per
-    repo, PR, head and key (key '' for the merge exception and the pull). Returns
+    repo, PR, head and key (key '' for the merge exception and the pull); kind 'triage'
+    (tangentswarm #616) needs the reason text, pr is the issue number, and it is sent once per
+    repo and issue. Returns
     True when MethBot took it, else the reason it was not sent. The once-key is marked only
     after a delivered POST, so a report repeated after a failed POST tries again (Codex on
     PR #71). post answers False for a failed POST (anything else is delivered). bot: the bot
@@ -294,6 +298,13 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
         once = f"methbot:{kind}:{repo}#{pr}@{head}" + (f":{key}" if key else '')
         payload.update(head=head, reason=reason[:4000])
         text = f"{repo}#{pr} {kind} at {head[:8]}: {reason}"[:2000]
+    elif kind == 'triage':  # tangentswarm #616: pr is the issue number; there is no head
+        reason = (reason or '').strip()
+        if not reason:
+            return 'triage needs the reason'
+        once = f"methbot:triage:{repo}#{pr}"
+        payload.update(issue=pr, reason=reason[:4000])
+        text = f"{repo}#{pr} triage: {reason}"[:2000]
     else:
         question = (question or '').strip()
         if not question:
