@@ -2,7 +2,7 @@
 import {afterEach, describe, expect, it, vi} from 'vitest'
 import {
   atBottom, AUTOSCROLL_KEY, BOTTOM_SLACK_PX, type EventRow, eventRowHtml, footerText, gray256, GRAY_END, GRAY_START,
-  readAutoScroll, shade, visibleEvents, writeAutoScroll,
+  groupRowHtml, listItems, readAutoScroll, safeUrl, shade, writeAutoScroll,
 } from './swarm-events.ts'
 
 function ev(over: Partial<EventRow>): EventRow {
@@ -57,14 +57,63 @@ describe('pure parts', () => {
     expect(gray256(255)).toBe('rgb(238, 238, 238)')
   })
 
-  it('hides the skipped events unless the toggle is on, and counts them in the footer', () => {
-    const ans = {ok: true, n_events: 1, n_skipped: 1, limit: 200,
-      events: [ev({key: 'a'}), ev({key: 'b', status: 'skipped'})]}
-    expect(visibleEvents(ans, false).map((e) => e.key)).toEqual(['a'])
-    expect(visibleEvents(ans, true).map((e) => e.key)).toEqual(['a', 'b'])
-    expect(footerText(ans, false)).toBe('1 events, 1 skipped hidden')
-    expect(footerText(ans, true)).toBe('2 events, 1 skipped shown')
+  // tangentswarm #584: every event is in the list; only runs of bot noise are collapsed
+  const keysOf = (ans: any, expand: boolean) => listItems(ans, expand).map(
+    (it) => ('group' in it ? it.group.map((e) => e.key) : it.row.key))
+
+  it('lists an event with no action by default, and collapses only runs of bot noise', () => {
+    const ans = {ok: true, n_events: 2, n_noise: 3, limit: 200, events: [
+      ev({key: 'a'}), ev({key: 'c', status: 'skipped'}),              // a comment with no action: shown
+      ev({key: 'n1', status: 'skipped', noise: true, event: 'workflow_run/completed'}),
+      ev({key: 'n2', status: 'skipped', noise: true, event: 'check_suite/completed'}),
+      ev({key: 'b'}),
+      ev({key: 'n3', status: 'skipped', noise: true})]}                // one alone: its own row
+    expect(keysOf(ans, false)).toEqual(['a', 'c', ['n1', 'n2'], 'b', 'n3'])
+    expect(keysOf(ans, true)).toEqual(['a', 'c', 'n1', 'n2', 'b', 'n3'])   // nothing is dropped
+    expect(footerText(ans, false)).toBe('5 events, 3 of them bot noise (collapsed)')
+    expect(footerText(ans, true)).toBe('5 events, 3 of them bot noise (shown)')
     expect(footerText({...ans, n_events: 900}, false)).toContain('the newest 200')
+  })
+
+  it('names the count and the events of a collapsed run', () => {
+    const html = groupRowHtml([
+      ev({key: 'n1', noise: true, event: 'workflow_run/completed', time: '12:00:01'}),
+      ev({key: 'n2', noise: true, event: 'workflow_run/requested', time: '12:00:02'}),
+      ev({key: 'n3', noise: true, event: 'issue_comment/created', outcome: 'redelivery', time: '12:00:03'})])
+    expect(html).toContain('3 bot noise events: 2 workflow_run, 1 redelivery')
+    expect(html).toContain('class="ev noise group"')
+    expect(html).toContain('>12:00:03<')
+    expect(html).toContain('no action')
+  })
+
+  it('shows what happened with its link and excerpt, then what the swarm did', () => {
+    const html = eventRowHtml(ev({kind: 'github', status: 'skipped', what: 'tangentstorm commented on tangentswarm #583',
+      text: 'please <b>look</b>', url: 'https://github.com/tangentcode/tangentswarm/issues/583#issuecomment-1',
+      response: 'no action'}))
+    expect(html).toContain('<a href="https://github.com/tangentcode/tangentswarm/issues/583#issuecomment-1" target="_blank"')
+    expect(html).toContain('>tangentstorm commented on tangentswarm #583</a>: <span class="txt">please &lt;b&gt;look&lt;/b&gt;</span>')
+    expect(html).toContain('<td class="out" title="no action">no action</td>')
+    expect(html).toContain('class="ev"')            // no action is not dim: it is an event on the work
+    const act = eventRowHtml(ev({kind: 'swarm', status: '', what: 'webhook board move tangentswarm#7', actor: 'mn-7',
+      url: '', response: 'moved #7 to Done'}))
+    expect(act).toContain('webhook board move tangentswarm#7 <span class="by">mn-7</span>')
+    expect(act).toContain('>moved #7 to Done</td>')
+    expect(act).not.toContain('<a ')
+  })
+
+  it('links only to GitHub over https', () => {
+    expect(safeUrl('https://github.com/o/r/pull/1')).toBe('https://github.com/o/r/pull/1')
+    for (const bad of ['javascript:alert(1)', 'http://github.com/o/r', 'https://github.com.evil.example/x',
+      'https://evil.example/', 'https://github.com/o/r" onclick="x', undefined, 7]) expect(safeUrl(bad)).toBe('')
+    const html = eventRowHtml(ev({kind: 'github', what: 'x opened issue r #1', url: 'javascript:alert(1)', response: ''}))
+    expect(html).not.toContain('<a ')
+    expect(html).not.toContain('javascript:')
+  })
+
+  it('draws an answer of an older server from its columns', () => {
+    const html = eventRowHtml(ev({}))
+    expect(html).toContain('>pull_request/closed #1 x</td>')
+    expect(html).toContain('>handled: moved #1 to Done</td>')
   })
 
   it('escapes the event text and marks failures', () => {
@@ -114,20 +163,24 @@ describe('<swarm-events>', () => {
     expect(sent).toContainEqual({type: 'events', on: true})
   })
 
-  it('shows the events, toggles the skipped ones with s, and keeps the newest answer only', () => {
+  it('shows every event, expands the bot noise with s, and keeps the newest answer only', () => {
     const el = make({live: true, send: () => {}})
     const now = Date.now() / 1000
-    el.update('events', {ok: true, generated_at: 20, n_events: 2, n_skipped: 1, limit: 200, events: [
-      ev({key: 'old', t: now - 600}), ev({key: 'skip', status: 'skipped', t: now}), ev({key: 'new', t: now - 5})]})
-    expect(rows(el).map((r) => r.dataset.key)).toEqual(['old', 'new'])
+    el.update('events', {ok: true, generated_at: 20, n_events: 3, n_noise: 2, limit: 200, events: [
+      ev({key: 'old', t: now - 600}), ev({key: 'skip', status: 'skipped', t: now - 9}),
+      ev({key: 'n1', status: 'skipped', noise: true, t: now - 8}), ev({key: 'n2', status: 'skipped', noise: true, t: now - 7}),
+      ev({key: 'new', t: now - 5})]})
+    expect(rows(el).map((r) => r.dataset.key)).toEqual(['old', 'skip', 'n1+2', 'new'])   // #584: no action still shows
     expect(rows(el)[0].classList.contains('fresh')).toBe(false)
     expect(rows(el)[0].style.color).toBe(gray256(shade(600)!))
     expect(rows(el)[1].classList.contains('fresh')).toBe(true)
+    expect(rows(el)[2].classList.contains('noise')).toBe(true)
+    expect(rows(el)[3].classList.contains('fresh')).toBe(true)
     el.dispatchEvent(new KeyboardEvent('keydown', {key: 's'}))
-    expect(rows(el).map((r) => r.dataset.key)).toEqual(['old', 'skip', 'new'])
-    expect(el.shadowRoot.querySelector('#foot').textContent).toContain('1 skipped shown')
+    expect(rows(el).map((r) => r.dataset.key)).toEqual(['old', 'skip', 'n1', 'n2', 'new'])
+    expect(el.shadowRoot.querySelector('#foot').textContent).toContain('2 of them bot noise (shown)')
     el.update('events', {ok: true, generated_at: 10, events: [ev({key: 'stale'})]})   // a late HTTP answer
-    expect(rows(el).map((r) => r.dataset.key)).toEqual(['old', 'skip', 'new'])
+    expect(rows(el).map((r) => r.dataset.key)).toEqual(['old', 'skip', 'n1', 'n2', 'new'])
     el.update('events', {ok: false, generated_at: 30, error: 'events DB: locked'})
     expect(el.shadowRoot.querySelector('#error').textContent).toContain('locked')
   })

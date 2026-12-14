@@ -1,6 +1,6 @@
 // What the page shows that is only in memory, kept across the reload for a new build
 // (tangentswarm #528): the picked board, the open pane, parked screen or transcript, the
-// "Claude windows only" toggle, the opened and closed board columns, and the "Show skipped"
+// "Claude windows only" toggle, the opened and closed board columns, and the "Show bot noise"
 // toggle and the height of the events panel.
 // The Boards view (URL hash), the swimlane toggle, the events dock and the Auto-scroll choice
 // of the events panel (localStorage) keep themselves.

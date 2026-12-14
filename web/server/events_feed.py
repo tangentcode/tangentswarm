@@ -5,8 +5,10 @@ The Node server runs this while a page shows the panel, and stops it when no pag
 It is read-only and it takes one fixed argument:
 
   events_feed.py events   the swarm events of today (ET) from the events DB, through
-                          tangentswarm.events_view: the same merged rows and plain words as
-                          `swarm-events`. A new line only when the list changed.
+                          tangentswarm.events_view: the same merged rows as `swarm-events`.
+                          Every event is in the line (tangentswarm #584): a GitHub delivery as
+                          what happened in plain words, with its link and a text excerpt, then
+                          what the swarm did about it. A new line only when the list changed.
 
 The page has no Agents screen (tangentswarm #553), so this feed has no `agents` argument.
 
@@ -22,7 +24,7 @@ from datetime import datetime
 import webconfig  # noqa: F401  (puts the tangentswarm package on sys.path)
 from tangentswarm import eventdb, events_view
 
-LIMIT = 200          # at most this many shown events, and this many skipped ones, per line
+LIMIT = 200          # at most this many events, and this many noise ones, per line
 POLL_S = 1.0         # how often the DB is read for new rows
 DROP = ('body', 'headers')  # large columns that events() never reads
 
@@ -35,23 +37,61 @@ def where(e):
     return w
 
 
+def described(r):
+    """The row with what happened in plain words under `desc` (#584), for a webhook row. The
+    feed drops the large body after this, so the words are made once, when the row is read."""
+    if 'desc' not in r and r.get('stage') in events_view.WEBHOOK_STAGES:
+        try:
+            desc = events_view.describe(r)
+        except Exception:  # an odd payload must never stop the feed: the row keeps its event name
+            ev = '/'.join(str(x) for x in (r.get('event'), r.get('action')) if x) or '-'
+            desc = dict(what=ev, text='', url='', noise=r.get('event') in events_view.NOISE)
+        r = dict(r, desc=desc)
+    return r
+
+
+def said(e):
+    """(what, text, url, noise, kind) of an event (#584): a GitHub delivery in plain words with
+    its link, or a swarm action as before. Noise is what the page may collapse: bot progress and
+    redeliveries that the swarm took no action on, and a swarm pass that did nothing."""
+    rows = [described(r) for r in e.get('rows') or []]
+    first = next((r for r in rows if r.get('stage') == 'received' and r.get('sig_ok')), None) or next(
+        (r for r in rows if r.get('desc')), None)
+    skipped = e.get('status') == 'skipped'
+    if first is None:
+        return ' '.join(x for x in (e.get('event') or '', where(e)) if x), '', '', skipped, 'swarm'
+    d = first['desc']
+    return d['what'], d['text'], d['url'], skipped and (d['noise'] or e.get('outcome') == 'redelivery'), 'github'
+
+
+def response(e):
+    """What the swarm did about the event: the second part of the row (#584)."""
+    status, out = e.get('status') or '', e.get('outcome') or ''
+    if status == 'skipped':
+        return 'no action' + (f' ({out})' if out and out not in events_view.HIDDEN else '')
+    return ': '.join(x for x in (status, out) if x)
+
+
 def event_json(e):
     k = e['key']
+    what, text, url, noise, kind = said(e)
     return dict(key=f"{k[0]}:{k[1]}", t=e.get('t') or 0, at=e.get('at') or '', time=(e.get('at') or '')[11:19],
                 status=e.get('status') or '', event=e.get('event') or '', where=where(e),
                 actor=e.get('actor') or '', outcome=e.get('outcome') or '', sig_bad=bool(e.get('sig_bad')),
-                error=e.get('error') or '')
+                error=e.get('error') or '', kind=kind, what=what, text=text, url=url, noise=noise,
+                response=response(e))
 
 
 def events_body(rows, since, db_path, limit=LIMIT):
-    """The events line from the rows of the day: the newest `limit` shown events and the newest
-    `limit` skipped ones, in order (the page's toggle shows or hides the skipped ones)."""
-    evs = events_view.events(rows, True)
-    shown = [i for i, e in enumerate(evs) if e['status'] != 'skipped']
-    skipped = [i for i, e in enumerate(evs) if e['status'] == 'skipped']
-    keep = sorted(shown[-limit:] + skipped[-limit:])
-    return dict(ok=True, since=since, db=db_path, n_events=len(shown), n_skipped=len(skipped),
-                limit=limit, events=[event_json(evs[i]) for i in keep])
+    """The events line from the rows of the day (#584): every event, none hidden. The line holds
+    the newest `limit` events and the newest `limit` noise ones, in order, so that bot noise
+    never pushes an event on the work out of the list. The page collapses the noise."""
+    evs = [event_json(e) for e in events_view.events(rows, True)]
+    main = [i for i, e in enumerate(evs) if not e['noise']]
+    noise = [i for i, e in enumerate(evs) if e['noise']]
+    keep = sorted(main[-limit:] + noise[-limit:])
+    return dict(ok=True, since=since, db=db_path, n_events=len(main), n_noise=len(noise),
+                limit=limit, events=[evs[i] for i in keep])
 
 
 def emit(obj, out=sys.stdout):
@@ -76,9 +116,9 @@ def run_events(path, out=sys.stdout, sleep=time.sleep, polls=None, now=None):
                 got = events_view.rows_after(db, last, since)
                 if got:
                     last = got[-1]['id']
-                    rows += [{k: v for k, v in r.items() if k not in DROP} for r in got]
+                    rows += [{k: v for k, v in described(r).items() if k not in DROP} for r in got]
             body = events_body(rows, since, path) if db is not None else dict(
-                ok=True, since=since, db=path, n_events=0, n_skipped=0, limit=LIMIT, events=[],
+                ok=True, since=since, db=path, n_events=0, n_noise=0, limit=LIMIT, events=[],
                 note=f'no event DB at {path} yet')
         except sqlite3.Error as e:  # e.g. a busy WAL checkpoint: say so, try again
             body = dict(ok=False, error=f'events DB: {e}')

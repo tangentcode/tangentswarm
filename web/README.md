@@ -48,7 +48,7 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     the events panel. The rest is only in memory, so the
     page saves it to `sessionStorage` right before the reload and restores it one time
     (`src/page-state.ts`): the picked board, the open pane, parked screen or transcript,
-    "Claude windows only", the opened and closed board columns, and the "Show skipped"
+    "Claude windows only", the opened and closed board columns, and the "Show bot noise"
     toggle and the height of the events panel. Scroll positions are not kept.
   - Before the reload, the page writes the sha to `sessionStorage`. If the reload gives the
     old page again (a cached `index.html`), the page does not reload a second time for that sha.
@@ -90,11 +90,25 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   component, a port of the `swarm-events` terminal view (`tangentswarm/events_view.py`, window 1
   of the tmux session). The Events button in the header opens it as a split view at the bottom
   of the page (drag its top edge to resize). Its Pop out button opens it alone in a pop-up
-  window (`?panel=events`). It has one screen, the Events screen of the terminal view:
+  window (`?panel=events`). It has one screen:
   - One row per swarm event of today (ET), newest at the bottom, with the same merged rows
-    and plain-word outcomes. Failed events are red, a signature failure is white on red.
-    Rows of the last 2 minutes are bright, and each older minute is a darker gray. "Show
-    skipped" (key `s`) shows the skipped events dim, or hides them again.
+    as the terminal view. Every event is in the list (tangentswarm #584), also an event that
+    the swarm took no action on: a new issue, a new comment, a review, a push.
+  - A row has three parts: the time, what happened, and what the swarm did about it.
+    A GitHub event is in plain words with a link: who did what to which issue or PR, then a
+    short excerpt of the comment, or the title of the issue or PR. For example
+    "tangentstorm commented on tangentswarm #583: ..." or "tangentstorm opened issue
+    tangentswarm #583: the title". The words are from `events_view.describe`. The last part
+    is the answer of the swarm ("handled: relayed to #583 worker", "queued"), or "no action".
+    An action of the swarm (a move, a launch, a park, a merge, a deploy, an alert) shows its
+    event, PR, actor and outcome, as before.
+  - Bot noise is not dropped, but it is collapsed: check and workflow progress
+    (`events_view.NOISE`) and redeliveries that the swarm took no action on, and a cascade
+    pass that did nothing. A run of such rows is one dim row with their count ("5 bot noise
+    events: 3 workflow_run, 2 check_suite"). "Show bot noise" (key `s`) shows each of them,
+    or collapses them again.
+  - Failed events are red, a signature failure is white on red. Rows of the last 2 minutes
+    are bright, and each older minute is a darker gray.
   - "Auto-scroll" (tangentswarm #553, on by default) keeps the list at the newest event while
     new events come in. A scroll up pauses it and clears the box, so the list keeps its place.
     A scroll back to the bottom starts it again. A click on the box is the choice of the
@@ -104,12 +118,12 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     shows already. The host load is at the top of the page. The start capacity is in the
     header of the Windows tab (below).
 
-  Key while the panel has focus: `s` skipped events. The panel uses the page's WebSocket and
+  Key while the panel has focus: `s` bot noise. The panel uses the page's WebSocket and
   polls `/status/api/events` while the socket is down. The server gets the data from
   `server/events_feed.py events`, a read-only Python feed that reuses `events_view`. The
   server starts the feed when a page asks for its data, and stops it 60 s after the last page
-  stopped asking. The events line holds the newest 200 shown events and the newest 200
-  skipped ones.
+  stopped asking. The events line holds the newest 200 events and the newest 200
+  noise ones, so bot noise never pushes an event on the work out of the list.
 - The header of the Windows tab shows the start capacity (`src/capacity.ts`): how many more
   workers the swarm can start now, or why it can start none (the CPU load, the worker memory
   or the cap on running Claudes). `dump_status.py` reads it with `livestate.capacity` and puts
