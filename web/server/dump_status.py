@@ -113,6 +113,43 @@ def parked_sessions():
     return rows
 
 
+def projects_dir():
+    """The directory of the Claude transcripts: [web] claude_projects (webconfig.settings)."""
+    return webconfig.path('claude_projects', '~/.claude/projects') or ''
+
+
+def found_session(path, projects=None):
+    """The newest Claude session of the worktree of path, from its transcripts, or ''
+    (tangentswarm #592). `claude --resume <id>` works in a worktree where Claude ran, also
+    when the swarm recorded no session: <projects>/<worktree, each non-alphanumeric character
+    as "-">/<session id>.jsonl. Read-only. Never raises."""
+    projects = projects_dir() if projects is None else projects
+    if not path or not projects:
+        return ''
+    try:
+        from tangentswarm import sanity
+        root = sanity.worktree_root(str(path)) or str(path)
+    except Exception:
+        root = str(path)
+    d = os.path.join(str(projects), re.sub(r'[^A-Za-z0-9]', '-', root))
+    best, best_at = '', None
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return ''
+    for n in names:
+        sid = n[:-len('.jsonl')]
+        if not n.endswith('.jsonl') or not UUID_RE.match(sid):
+            continue
+        try:
+            at = os.stat(os.path.join(d, n)).st_mtime
+        except OSError:
+            continue
+        if best_at is None or at > best_at:
+            best, best_at = sid, at
+    return best
+
+
 def start_capacity(host=None):
     """How many more workers the swarm can start now, for the header of the Windows tab
     (tangentswarm #553): {free, why}. It is the capacity line of the Agents screen of
@@ -169,6 +206,8 @@ def snapshot(session):
             'panes': w.panes,
             'pane': w.pane or '',                # tmux pane id (%NNN) the row reports on
             'repo': repo or '',                  # origin owner/name of the worktree
+            # tangentswarm #592: no Claude runs here, but the worktree has a transcript: resumable
+            'found_session': '' if w.cls in tmux_status.CLAUDE_CLASSES else found_session(w.path),
         })
     counts = {c: sum(1 for r in rows if r['state'] == c) for c in tmux_status.CLASSES}
     return {

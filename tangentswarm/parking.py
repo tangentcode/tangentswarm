@@ -1456,6 +1456,8 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
             with hold(c['pane']):
                 pass
         rec = find_of_pr(repo=repo, branch=branch, path=path)  # #168: a -vN copy too
+        if not rec:  # tangentswarm #592: no park row; the transcript of its worktree gives the session
+            rec = adopt_safe(repo, branch, path=path)
         if not rec:
             from . import p6launch
             h = p6launch.held_pr(repo, n) if repo and str(n or '').isdigit() else None
@@ -1787,25 +1789,88 @@ def exited_pass(ops=None, dry=False, out=print, path=None, legacy=None, excludes
         if dry:
             out(f"would park {pane} {window}: {EXITED_NOTE}; session {rec['session']}")
             continue
-        with hold(pane, timeout=0) as got, (lock or _resume_lock)(window) as free:
-            if not got or not free:
-                out(f"keep {pane} {window}: a park, a wake or a resume holds it")
-                continue
-            rec, why = exited_worker(ops, p, table, pats, path, legacy)  # read again: it may run now
-            if not rec:
-                out(f"keep {pane} {window}: {why}")
-                continue
-            at = utc_now()
-            rec['screen'], bad = capture_for_park(ops.history, pane, rec, at=at)
-            if bad:  # no screen, no park: the next pass tries again
-                out(f"{pane} ({window}) not parked: {bad}")
-                continue
-            append('park', path=path, at=at, **rec)
-        done.append(pane)
-        out(f"{pane} ({window}) parked: {EXITED_NOTE}; session {rec['session']} recorded")
-        _event('park', repo=rec['repo'] or None, actor=window,
-               notes=[f"session {rec['session']}; screen {rec['screen']}; {EXITED_NOTE}"])
+        if _record_exited(ops, p, table, pats, path, legacy, lock, out):
+            done.append(pane)
     return done
+
+
+def _record_exited(ops, p, table, pats, path, legacy, lock, out, want=None):
+    """Write the park row of exited worker pane p (a list_panes row), with its last screen. Under
+    the pane lock and the window's resume lock, after a second read of the pane (class 1). The
+    row, or None when the pane is held, runs again, or its screen cannot be saved (class 3).
+    want(rec): the caller's test of the worker it asked for (adopt_of_pr: the repo and branch
+    of its PR). It runs on the second read too: a shell that went to another worktree between
+    the look and the locks is another worker, and gets no row from this call."""
+    pane, window = p['pane'], p.get('window') or ops.show(p['pane'], '#{window_name}')
+    with hold(pane, timeout=0) as got, (lock or _resume_lock)(window) as free:
+        if not got or not free:
+            out(f"keep {pane} {window}: a park, a wake or a resume holds it")
+            return None
+        rec, why = exited_worker(ops, p, table, pats, path, legacy)  # read again: it may run now
+        if not rec:
+            out(f"keep {pane} {window}: {why}")
+            return None
+        if want and not want(rec):
+            out(f"keep {pane} {window}: it is now in {rec['cwd']} ({rec['repo']}, branch {rec['branch']}), "
+                "not the worker that was asked for")
+            return None
+        window = rec['window']
+        at = utc_now()
+        rec['screen'], bad = capture_for_park(ops.history, pane, rec, at=at)
+        if bad:  # no screen, no park: the next pass tries again
+            out(f"{pane} ({window}) not parked: {bad}")
+            return None
+        row = append('park', path=path, at=at, **rec)
+    out(f"{pane} ({window}) parked: {EXITED_NOTE}; session {rec['session']} recorded")
+    _event('park', repo=rec['repo'] or None, actor=window,
+           notes=[f"session {rec['session']}; screen {rec['screen']}; {EXITED_NOTE}"])
+    return row
+
+
+def adopt_of_pr(repo, branch, dry=False, ops=None, out=None, path=None, legacy=None, excludes=None, lock=None,
+                now=None, quiet=None):
+    """tangentswarm #592: the park row of the PR whose head branch is branch, made from the
+    transcript of its worktree. `claude --resume` works in a worktree where Claude ran, also
+    when the swarm recorded no session. So when no park row names the PR (find_of_pr gave
+    None), its worker window is looked for: a window of the agents session that runs a plain
+    shell in a worktree of repo on that branch (or in the folder named after it, #168), with no
+    Claude and with a saved session (exited_worker: the newest transcript). The park row is
+    then written with the last screen, as exited_pass does, and the resume goes on from it.
+    A park row stays the first source: this is called only when there is none.
+    dry: the row that would be written (no screen), and nothing is written. None when no
+    such window exists, when it is busy or held, or when its screen cannot be saved."""
+    from .stophook import branch_slug, folder_slug
+    if not repo or not branch:
+        return None
+    ops = ops or Ops()
+    out = out or (lambda line: None)
+    now = time.time() if now is None else now
+    quiet = EXITED_QUIET if quiet is None else quiet
+    pats = _excludes() if excludes is None else excludes
+    table = ops.procs()
+
+    def mine(rec):  # the worker of this PR: its repo, and its branch or the folder named after it
+        return rec['repo'] == repo and (rec['branch'] == branch or folder_slug(rec['cwd']) == branch_slug(branch))
+    for p in list_panes(ops):
+        if p['dead'] or p['session'] != SESSION or p['panes'] != 1 or now - p['activity'] < quiet:
+            continue
+        rec, _ = exited_worker(ops, p, table, pats, path, legacy)
+        if not rec or not mine(rec):
+            continue
+        if dry:
+            return rec
+        row = _record_exited(ops, p, table, pats, path, legacy, lock, out, want=mine)
+        if row:
+            return row
+    return None
+
+
+def adopt_safe(repo, branch, **kw):
+    """adopt_of_pr that never raises (a tmux or /proc read that fails is "nothing found")."""
+    try:
+        return adopt_of_pr(repo, branch, **kw)
+    except Exception:
+        return None
 
 
 # -- the CLI ---------------------------------------------------------------------------------

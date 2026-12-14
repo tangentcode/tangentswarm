@@ -71,7 +71,11 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
 - The worker badge of a board card (tangentswarm #547, `server/worker-index.mts`,
   `src/worker-badge.ts`) says `working`, `idle` or `live` only while Claude runs in the
   window of the card. A window that runs a plain shell or another program is never live: the
-  badge says `parked` when a parked session is recorded for the card, else `dead`.
+  badge says `parked` when a parked session is recorded for the card. With no parked session,
+  the badge says `parked (found)` when the worktree of the window has a Claude transcript
+  (tangentswarm #592): `claude --resume` works there, and the tooltip gives the session id
+  (the newest `*.jsonl` of the worktree under `[web] claude_projects`). The badge says `dead`
+  only when there is no Claude, no parked session and no transcript.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
 - The usage strip (`src/usage-strip.ts`, bar math in `src/usage-bars.ts`) is a row of tiny

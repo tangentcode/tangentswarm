@@ -332,11 +332,15 @@ def resume(c, path, why, queue_revive=None, revive_p6=None, can_resume=None, sta
 
 def p6_can_resume(c):
     """True when Project 6 card c has a parked session that slots.revive_p6 can resume: a park
-    record whose worktree and transcript exist (parking.resumable), or the slots.json record
-    of a worker closed after its report (slots.closed_record)."""
+    record whose worktree and transcript exist (parking.resumable), the slots.json record of a
+    worker closed after its report (slots.closed_record), or, with no record at all, a worker
+    window with a transcript (parking.adopt_of_pr, tangentswarm #592)."""
     from . import parking, slots
     rec = parking.find_of_pr(repo=c['repo'], branch=c['branch'])
-    return bool(rec and parking.resumable(rec)) or bool(slots.closed_record(c['repo'], c['n'], c['branch']))
+    if (rec and parking.resumable(rec)) or slots.closed_record(c['repo'], c['n'], c['branch']):
+        return True
+    # tangentswarm #592: no record, but the worktree has a transcript and its window runs a shell
+    return not rec and bool(parking.adopt_safe(c['repo'], c['branch'], dry=True))
 
 
 def busy_now(c, live=None, waiting=None):
