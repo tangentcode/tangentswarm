@@ -146,3 +146,26 @@ def test_no_board_module_keeps_a_triage_issue(gate, capsys, col, moved):
     assert gate.moves == ([(f'ITEM{ISSUE}', 'Active')] if moved else [])
     if not moved:
         assert 'board not loaded' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('col', ['Inbox', 'Triage', 'Discuss', 'Backlog'])
+@pytest.mark.parametrize('pr_col,moved', [(None, False), ('Ready', False), ('Deferred', False),
+                                          ('In Progress', True)])
+def test_open_sub_issue_alone_does_not_promote(gate, col, pr_col, moved):
+    """Codex on PR #615: an open sub-issue is not a flow PR. An issue before Active with an open
+    sub-issue moves only when it also has an open linked PR in a flow column."""
+    gate._labels = lambda: ColLabels()
+    prs = [PR] if pr_col else []
+    board(gate, {ISSUE: (col, issue(ISSUE, col=col, prs=prs, subs=[(500, 'OPEN')]))},
+          {PR: pr_col} if pr_col else {})
+    gate.main(['--promote-missing'])
+    assert gate.moves == ([(f'ITEM{ISSUE}', 'Active')] if moved else [])
+
+
+def test_open_sub_issue_still_counts_for_an_assigned_issue(gate):
+    """An issue the swarm already has (card in In Progress) with only an open sub-issue still
+    goes to Active, as before."""
+    gate._labels = lambda: ColLabels()
+    board(gate, {ISSUE: ('In Progress', issue(ISSUE, col='In Progress', subs=[(500, 'OPEN')]))}, {})
+    gate.main(['--promote-missing'])
+    assert gate.moves == [(f'ITEM{ISSUE}', 'Active')]

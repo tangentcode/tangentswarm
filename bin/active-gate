@@ -332,6 +332,22 @@ def truncated_lists(issue):
     return cut
 
 
+def linked_pr_nums(issue):
+    """Numbers of the issue's open linked PRs: closing references, then development links."""
+    closing = [p for p in issue["closedByPullRequestsReferences"]["nodes"] if p["state"] == "OPEN"]
+    connected = development_prs(issue)
+    # connected may overlap closing; unique numbers
+    pr_nums = []
+    seen = set()
+    for p in closing:
+        if p["number"] not in seen:
+            pr_nums.append(p["number"]); seen.add(p["number"])
+    for num, _state in connected:
+        if num not in seen:
+            pr_nums.append(num); seen.add(num)
+    return pr_nums
+
+
 def eval_issue(issue, pr_board=None):
     """Return (rows, ok, kind) for an issue object from ISSUE_Q.
 
@@ -374,17 +390,7 @@ def eval_issue(issue, pr_board=None):
     else:
         why_sub = "no sub-issues"
 
-    closing = [p for p in issue["closedByPullRequestsReferences"]["nodes"] if p["state"] == "OPEN"]
-    connected = development_prs(issue)
-    # connected may overlap closing; unique numbers
-    pr_nums = []
-    seen = set()
-    for p in closing:
-        if p["number"] not in seen:
-            pr_nums.append(p["number"]); seen.add(p["number"])
-    for num, _state in connected:
-        if num not in seen:
-            pr_nums.append(num); seen.add(num)
+    pr_nums = linked_pr_nums(issue)
     all_linked = list(pr_nums)
     cut = truncated_lists(issue)
     pr_nums = flow_pr_nums(pr_nums, pr_board)
@@ -639,9 +645,12 @@ def main(argv):
             if held:
                 print(f"  #{n:<4} held  card={col}  ({held})")
                 continue
-            has_link = any(name.startswith("open sub-issues") and rok for name, rok, _ in rows)
-            # Promote a linked issue whose card is not yet in Active (tangentswarm #612).
-            promote_ok = (kind == "ok") or (kind == "unassigned" and has_link and col in PRE_ACTIVE_COLS)
+            # Promote an issue whose card is not yet in Active only for an open linked PR in a
+            # flow column (tangentswarm #612). Open sub-issues alone do not take an issue out
+            # of Inbox, Triage, Discuss or Backlog (Codex on PR #615); they count only for an
+            # issue the swarm already has (kind 'ok').
+            has_flow_pr = bool(flow_pr_nums(linked_pr_nums(issue), pr_board))
+            promote_ok = (kind == "ok") or (kind == "unassigned" and has_flow_pr and col in PRE_ACTIVE_COLS)
             if not promote_ok:
                 print(f"  #{n:<4} skip  card={col or '-'}  (does not yet pass the Active rule)")
                 for name, rok, why in rows:
