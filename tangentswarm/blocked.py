@@ -70,9 +70,11 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
   ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
    closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner}}} %s}}}}""" % (_CARD, _CARD)
 
-SEARCH_Q = """query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{
+SEARCH_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
+ pageInfo{hasNextPage endCursor} nodes{
  ...on Issue{number repository{nameWithOwner} comments(last:100){nodes{body}}}
  ...on PullRequest{number repository{nameWithOwner} comments(last:100){nodes{body}}}}}}"""
+SEARCH_PAGES = 10  # GitHub search gives at most 1000 results: 10 pages of 100
 
 
 # tangentswarm #590: the open PRs that close an issue (recheck: its PRs lose the label with it)
@@ -80,7 +82,8 @@ PRS_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,n
  closedByPullRequestsReferences(first:20){nodes{number state repository{nameWithOwner}}}}}}"""
 
 # tangentswarm #590: every open `blocked` item, with the labels of the issues a PR closes (the sanity rules)
-LABELED_Q = """query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{__typename
+LABELED_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
+ pageInfo{hasNextPage endCursor} nodes{__typename
  ...on Issue{number repository{nameWithOwner}}
  ...on PullRequest{number repository{nameWithOwner}
   closingIssuesReferences(first:20){nodes{number repository{nameWithOwner} labels(first:50){nodes{name}}}}}}}}"""
@@ -196,6 +199,23 @@ def _sh(argv):
     return tick.sh(argv, check=True).stdout
 
 
+def search_all(gql, query, q, pages=None):
+    """Every node of a search (SEARCH_Q, LABELED_Q), all pages (Codex on PR #591: the first 100
+    are not all of them). More than `pages` pages raises: a short list must never read as the
+    whole list (the caller's read failed, it did not find nothing)."""
+    pages = SEARCH_PAGES if pages is None else pages
+    out, after = [], None
+    for _ in range(pages):
+        d = gql(query, q=q, **({'after': after} if after else {}))
+        s = (d or {}).get('search') or {}
+        out += [x for x in s.get('nodes') or [] if x]
+        info = s.get('pageInfo') or {}
+        after = info.get('endCursor') if info.get('hasNextPage') else None
+        if not after:
+            return out
+    raise RuntimeError(f"the search has more than {pages} pages ({len(out)} items read): not all items are read")
+
+
 def read_item(gql, repo, n):
     owner, name = repo.split('/')
     d = gql(ITEM_Q, owner=owner, name=name, n=int(n))
@@ -226,23 +246,35 @@ def hold(repo, n, blockers, reason, gql=None, sh=None, dry=False):
         raise HoldError('give the reason in one or two sentences')
     if (repo, int(n)) in blockers:
         raise HoldError(f"{repo}#{n} cannot block itself")
+    body = hold_body(blockers, reason)
+    if dry:
+        issues, by = hold_plan(gql, repo, n, blockers)
+        return (f"would hold {repo}#{n}: blocked by {', '.join(ref(b) for b in blockers)} "
+                f"(label and links on {', '.join(ref(i) for i in issues)})")
+    from . import alerts
+    with alerts.once_lock(_lock_key(repo, n)):  # never between a check's reads and its lift (Codex on PR #302)
+        # Codex on PR #591: the issues come from a read under the lock, right before the links.
+        # A closing link that changed while the lock was awaited is read as it is now.
+        issues, by = hold_plan(gql, repo, n, blockers)
+        return _hold(repo, n, blockers, reason, body, gql, sh, issues, by)
+
+
+def hold_plan(gql, repo, n, blockers):
+    """(issues, by) of a hold of repo#n, read now: the issues that carry it (hold_issues) and the
+    issues that the links name (blocker_issues). The blockers are read first and the item last,
+    so the item's closing links are as fresh as they can be. Raises HoldError when the item is
+    not open or not readable, or when an issue would block itself."""
+    by = blocker_issues(gql, blockers)
     item = read_item(gql, repo, n)
     if not item:
         raise HoldError(f"{repo}#{n} could not be read")
     if item.get('state') != 'OPEN':
         raise HoldError(f"{repo}#{n} is {(item.get('state') or '?').lower()}: no hold")
     issues = hold_issues(item, repo, n)
-    by = blocker_issues(gql, blockers)
     both = [ref(i) for i in issues if i in by]
     if both:
         raise HoldError(f"{', '.join(both)} cannot block itself")
-    body = hold_body(blockers, reason)
-    if dry:
-        return (f"would hold {repo}#{n}: blocked by {', '.join(ref(b) for b in blockers)} "
-                f"(label and links on {', '.join(ref(i) for i in issues)})")
-    from . import alerts
-    with alerts.once_lock(_lock_key(repo, n)):  # never between a check's reads and its lift (Codex on PR #302)
-        return _hold(repo, n, blockers, reason, body, gql, sh, issues, by)
+    return issues, by
 
 
 def _lock_key(repo, n):
@@ -322,6 +354,17 @@ def _hold(repo, n, blockers, reason, body, gql, sh, issues=None, by=()):
             _label(sh, i[0], i[1])
             if not is_blocked(_names(read_item(gql, i[0], i[1]))):
                 raise HoldError(f"{ref(i)}: the {LABEL} label is not on it; {repo}#{n} is not held")
+    # Codex on PR #591: the closing links (or the blockers' own) may have changed while the links
+    # and labels were made. Read again right before the item's comment and label: when the plan
+    # is not the same, the item is not held and no success is said. Run the hold again.
+    try:
+        now = hold_plan(gql, repo, n, blockers)
+    except HoldError as e:
+        raise HoldError(f"{e}; {repo}#{n} is not held")
+    if (sorted(now[0]), sorted(now[1])) != (sorted(issues), sorted(by)):
+        raise HoldError(f"{repo}#{n}: its closing links or its blockers changed during the hold "
+                        f"(the hold is now on {', '.join(ref(i) for i in now[0])}, not "
+                        f"{', '.join(ref(i) for i in issues)}); it is not held. Run the hold again")
     sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{int(n)}/comments', '-f', f'body={body}'])
     _label(sh, repo, n)
     if not is_blocked(_names(read_item(gql, repo, n))):
@@ -778,8 +821,7 @@ def sweep(gql=None, sh=None, repos=None, blocker=None, wake=None, dry=False, out
     if not repos:
         return results
     q = f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos)
-    d = gql(SEARCH_Q, q=q)
-    for node in ((d or {}).get('search') or {}).get('nodes') or []:
+    for node in search_all(gql, SEARCH_Q, q):
         repo, n = (node.get('repository') or {}).get('nameWithOwner'), node.get('number')
         if not repo or not n or repo not in repos:
             continue
@@ -887,9 +929,8 @@ def label_findings(gql=None, repos=None, open_of=None):
     if not repos:
         return []
     open_of = open_of or N.open_blockers
-    d = gql(LABELED_Q, q=f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos))
     out = []
-    for node in ((d or {}).get('search') or {}).get('nodes') or []:
+    for node in search_all(gql, LABELED_Q, f"is:open label:{LABEL} " + ' '.join(f"repo:{r}" for r in repos)):
         repo, n = ((node or {}).get('repository') or {}).get('nameWithOwner'), (node or {}).get('number')
         if not repo or not n or repo not in repos:
             continue

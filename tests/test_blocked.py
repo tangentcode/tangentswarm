@@ -18,6 +18,7 @@ class Hub:
         self.items, self.calls, self.fail, self.before = {}, [], set(), {}
         self.cid, self.deps, self.reads, self.dep_fail = 0, {}, [], set()
         self.prs_fail, self.link_drop = set(), False
+        self.page, self.pages = 0, []
 
     def add(self, repo, n, state='OPEN', labels=(), comments=(), kind='PullRequest', col=None, closes=()):
         self.items[(repo, n)] = {'state': state, 'labels': list(labels), 'comments': [], 'kind': kind,
@@ -84,7 +85,13 @@ class Hub:
             nodes = [dict(self.node(r, n), number=n, repository={'nameWithOwner': r})
                      for (r, n), it in self.items.items()
                      if it['state'] == 'OPEN' and B.LABEL in it['labels'] and f"repo:{r}" in v['q']]
-            return {'search': {'nodes': nodes}}
+            if not self.page:
+                return {'search': {'nodes': nodes}}
+            at = int(v.get('after') or 0)  # pages of self.page items; the cursor is the offset
+            self.pages.append(at)
+            more = at + self.page < len(nodes)
+            return {'search': {'nodes': nodes[at:at + self.page],
+                               'pageInfo': {'hasNextPage': more, 'endCursor': str(at + self.page) if more else None}}}
         repo = f"{v['owner']}/{v['name']}"
         hook = self.before.pop((repo, v['n']), None)
         if hook:  # a change between two reads (interleaving tests)
@@ -1018,3 +1025,82 @@ def test_an_unreadable_blocker_list_is_not_a_finding():
         raise RuntimeError('search boom')
     with pytest.raises(RuntimeError):
         B.label_findings(boom, repos=[PTW], open_of=_opens(h))
+
+
+# -- Codex on PR #591 ------------------------------------------------------------------------------
+
+def _relink(h, to):
+    def change():
+        h.items[(PTW, 748)]['closes'] = [(PTW, to)]
+    return change
+
+
+# class 1: the closing link of the PR changed while the blockers were read (or the lock was awaited)
+def test_a_closing_link_changed_before_the_hold_is_read_fresh():
+    h = _hub748().add(PTW, 701, kind='Issue')
+    h.before[(TS, 203)] = _relink(h, 701)
+    B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+    assert h.deps == {(PTW, 701): [(TS, 203)]} and h.items[(PTW, 701)]['labels'] == ['blocked']
+    assert h.items[(PTW, 700)]['labels'] == [] and h.items[(PTW, 748)]['labels'] == ['blocked']
+
+
+# classes 1 and 3: it changed while the links and labels were made: no success, the PR is not held
+def test_a_closing_link_changed_during_the_hold_is_an_error_and_the_pr_is_not_held():
+    h = _hub748().add(PTW, 701, kind='Issue')
+    h.before[(PTW, 748)] = lambda: h.before.__setitem__((PTW, 748), _relink(h, 701))  # at its second read
+    with pytest.raises(B.HoldError, match='changed during the hold'):
+        B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)
+    assert h.items[(PTW, 748)]['labels'] == [] and h.bodies(PTW, 748) == []
+    B.hold(PTW, 748, [f'{TS}#203'], 'r', gql=h.gql, sh=h.sh)  # the next run holds the issue of now
+    assert h.deps[(PTW, 701)] == [(TS, 203)] and h.items[(PTW, 701)]['labels'] == ['blocked']
+    assert h.items[(PTW, 748)]['labels'] == ['blocked']
+
+
+# neighbors of the same class: the item closed, or the blocker PR got another issue, during the hold
+@pytest.mark.parametrize('case', ['item closed', 'blocker relinked'])
+def test_other_changes_during_the_hold_are_an_error_too(case):
+    h = _hub748().add(PTW, 932, closes=[(PTW, 930)]).add(PTW, 930, kind='Issue').add(PTW, 931, kind='Issue')
+
+    def change():
+        if case == 'item closed':
+            h.items[(PTW, 748)]['state'] = 'CLOSED'
+        else:
+            h.items[(PTW, 932)]['closes'] = [(PTW, 931)]
+    at = (PTW, 748) if case == 'item closed' else (PTW, 932)  # the change comes at the second read of it
+    h.before[at] = lambda: h.before.__setitem__(at, change)
+    with pytest.raises(B.HoldError, match='not held'):
+        B.hold(PTW, 748, [f'{PTW}#932'], 'r', gql=h.gql, sh=h.sh)
+    assert h.items[(PTW, 748)]['labels'] == [] and h.bodies(PTW, 748) == []
+
+
+def _many(h, count):
+    for n in range(1, count + 1):
+        h.add(PTW, n, kind='Issue', labels=['blocked'])
+    return h
+
+
+def test_the_sanity_rows_come_from_every_page_of_the_search():
+    h = _many(Hub(), 5)
+    h.page = 2
+    rows = B.label_findings(h.gql, repos=[PTW], open_of=_opens(h))
+    assert [r['n'] for r in rows] == [1, 2, 3, 4, 5] and h.pages == [0, 2, 4]
+
+
+# class 3: a list that is cut short is a failed read, never "these are all"
+def test_a_search_with_too_many_pages_raises(monkeypatch):
+    h = _many(Hub(), 5)
+    h.page = 2
+    monkeypatch.setattr(B, 'SEARCH_PAGES', 2)
+    with pytest.raises(RuntimeError, match='not all items'):
+        B.label_findings(h.gql, repos=[PTW], open_of=_opens(h))
+    monkeypatch.setattr(B, 'SEARCH_PAGES', 3)
+    assert len(B.label_findings(h.gql, repos=[PTW], open_of=_opens(h))) == 5
+
+
+def test_the_sweep_checks_the_items_of_every_page():
+    h = _many(Hub(), 5).add(PTW, 99, kind='Issue', state='CLOSED')
+    for n in range(1, 6):
+        h.block((PTW, n), (PTW, 99))
+    h.page = 2
+    rs = B.sweep(gql=h.gql, sh=h.sh, repos=[PTW], wake=Waker())
+    assert [(r['n'], r['state']) for r in rs] == [(n, 'lifted') for n in range(1, 6)]
