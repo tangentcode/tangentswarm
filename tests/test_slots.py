@@ -269,6 +269,10 @@ class FakeSP:
     def shell_for(self, host, window, wt, existing=None):
         return (existing or {}).get('pane', '%50'), bool(existing)
 
+    def pretrust(self, wt, **kw):  # tangentswarm #549: recorded, so a test can check it came first
+        self.__dict__.setdefault('trusted', []).append(str(wt))
+        return {'status': 'trusted'}
+
     def wait_ready(self, host, pane, unit):
         return True, ''
 

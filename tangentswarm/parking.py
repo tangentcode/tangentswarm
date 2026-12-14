@@ -1350,6 +1350,7 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
                 if why:
                     return False, f"{pane}: not an idle shell in {rec['cwd']} ({why})"
             argv, unit = sp.scoped_command(window, resume=False)
+            sp.pretrust(rec['cwd'])  # tangentswarm #549: before the launch line
             host.type_line(at, sp.launch_line(argv + ['--resume', rec['session']]))
             ok, why = sp.wait_ready(host, at, unit)
             if not ok:

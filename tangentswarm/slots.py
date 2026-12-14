@@ -1438,6 +1438,7 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                 out(f"held: {window} needs {sp.RESUME_MIN_MB} MB under {sp.SLICE} MemoryHigh, have {room // sp.MB} MB")
                 return 3
             pane, reused = sp.shell_for(host, window, wt, existing)
+            sp.pretrust(wt, log=out)  # tangentswarm #549: before the launch line
             host.type_line(pane, line)
             out(f"#{n}: resuming in {'reused' if reused else 'new'} shell {pane} ({how}) as {unit}")
             ok, why = sp.wait_ready(host, pane, unit)

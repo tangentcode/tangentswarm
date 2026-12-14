@@ -243,20 +243,84 @@ def start_claude(window, wt, brief_path, agent='claude'):
         if existing and existing.get('agent'):
             return dict(window=window, pane=existing['pane'], already=existing['agent'])
         pane, _ = sp.shell_for(host, window, str(wt), existing)
+        # tangentswarm #549: the worktree is trusted before the launch line is typed. Without it
+        # a worker in a repo whose root was never trusted (bvm, tanco) sat at the trust prompt.
+        trusted = sp.pretrust(wt, agent=agent)
         if agent == workeragent.DEFAULT:
             argv, unit = sp.scoped_command(window, resume=False)
         else:
             argv, unit = workeragent.scoped_argv(agent, window, uuid.uuid4().hex[:10])
         host.type_line(pane, sp.launch_line(argv))
     out = dict(window=window, pane=pane, unit=unit)
+    if trusted.get('warning'):
+        out['trust_warning'] = trusted['warning']
     try:
-        if agent == workeragent.DEFAULT:
-            launches.send_brief(pane, unit, str(brief_path))
-        else:
-            send_brief_to(agent, pane, str(brief_path))
+        send_first_brief(agent, pane, unit, brief_path)
     except Exception as e:  # the agent may run; only the first message failed
         out['brief_error'] = str(e)
     return out
+
+
+def send_first_brief(agent, pane, unit, brief_path):
+    """The brief line to the worker that runs in pane (Claude: in its scope unit). Raises when it
+    was not sent."""
+    from . import launches, workeragent
+    if agent == workeragent.DEFAULT:
+        launches.send_brief(pane, unit, str(brief_path))
+    else:
+        send_brief_to(agent, pane, str(brief_path))
+
+
+# -- tangentswarm #549: a brief that was not sent is sent again ------------------------------
+# start_claude gives up on the brief line when the prompt never came (a trust prompt, a slow
+# start). The agent runs, so every later start was refused ("a Claude already runs") and the
+# worker stayed blank. The record below names the pane and scope of that agent: the next run of
+# the launch sends only the brief line there.
+
+def brief_pending_file():
+    from . import alerts
+    return Path(alerts.STATE).parent / 'p6launch-brief-pending.json'  # read at call time: tests move STATE
+
+
+def _pending_key(repo, pr):
+    return f"{repo}#{int(pr)}"  # qualified by repo: PR numbers repeat across the Project 6 repos
+
+
+def note_brief_pending(repo, pr, window, pane, unit, agent, path=None, now=None):
+    """Keep the pane and scope of the worker of repo#pr that has no brief yet."""
+    import time
+    rec = dict(window=window, pane=pane, unit=unit, agent=agent, at=int(now if now is not None else time.time()))
+    _held_rw(path or brief_pending_file(), lambda d: d.__setitem__(_pending_key(repo, pr), rec))
+    return rec
+
+
+def brief_pending(repo, pr, path=None):
+    """The record of repo#pr's worker with no brief, or None."""
+    rec = held(path or brief_pending_file()).get(_pending_key(repo, pr))
+    return rec if isinstance(rec, dict) else None
+
+
+def drop_brief_pending(repo, pr, pane=None, path=None):
+    """Drop repo#pr's record. With pane, only the record of that pane (a newer start wrote
+    another one meanwhile: it stays). Returns True when one was dropped."""
+    def drop(d):
+        rec = d.get(_pending_key(repo, pr))
+        if rec is None or (pane and isinstance(rec, dict) and rec.get('pane') != pane):
+            return False
+        del d[_pending_key(repo, pr)]
+        return True
+    return _held_rw(path or brief_pending_file(), drop)
+
+
+def pending_agent(rec, host=None):
+    """The agent that runs now in the record's pane, when that pane is still the live pane of
+    the record's window, else None (the pane is gone, or the window has another pane). Read
+    right before the brief line is sent."""
+    from . import swarm_parking as sp
+    live = sp.live_pane(host or sp.Host(), rec.get('window')) if rec.get('window') else None
+    if not live or live.get('pane') != rec.get('pane'):
+        return None
+    return running_agent(rec.get('pane'))
 
 
 def running_agent(pane):
@@ -270,12 +334,15 @@ def running_agent(pane):
         return None
 
 
-def send_brief_to(agent, pane, path, watch=None, tell=None):
+def send_brief_to(agent, pane, path, watch=None, tell=None, alert=None):
     """The brief line to a non-Claude agent once its prompt is blank (agents.watch_startup;
     swarm_parking.wait_ready knows Claude only)."""
     from . import agents, launches
     st = (watch or agents.watch_startup)(pane, agent, wait=120)
     if st['state'] != 'ready':
+        blocked = st.get('blocked')
+        if isinstance(blocked, dict) and blocked.get('kind') == 'trust_prompt':  # tangentswarm #549
+            launches.trust_alert(pane, f"{agent} is on the trust_prompt screen", f"{agent}:{pane}", alert)
         raise RuntimeError(f"{agent} in {pane} is {st['state']}"
                            + (f" ({st['blocked']})" if st.get('blocked') else '') + ": no brief line sent")
     (tell or agents.tell_agent)(pane, launches.brief_line(path), agent=agent)
@@ -297,7 +364,7 @@ class P6Launcher:
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
                  check_agent=None, running=None, brief=None, after=None, cap=None, slot=None, held_at=None,
-                 hold=None, fails=0, by=None, allow=None):
+                 hold=None, fails=0, by=None, allow=None, pending=None, pending_agent=None, send=None):
         if not board.is_flow_repo(repo):
             raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
         twins = board.same_name(repo)
@@ -319,6 +386,9 @@ class P6Launcher:
         self.labelled = False  # the issue has an agent label (it is copied to the PR)
         self._check_agent = check_agent
         self._running = running  # pane -> the registered agent in its foreground, or None
+        # tangentswarm #549: the record of a worker with no brief (its file, the read of its
+        # pane, the send of the brief line)
+        self.pending_path, self._pending_agent, self._send = pending, pending_agent, send
         self.notes = []
         self.brief_file = Path(brief) if brief else None  # tangentswarm #250: the sweep's brief
         self.after = after or {}  # the merge whose pull asked for this launch (kept when it is held)
@@ -673,11 +743,15 @@ class P6Launcher:
     def start(self, pr, branch, wt, path):
         window = self.window(pr, branch)
         from . import workerprocs
+        if self.resend_brief(pr, path):  # tangentswarm #549: the worker runs and has no brief
+            return
         why = (self._refuse or workerprocs.refuse_second_claude)(str(wt))
         if why:
             return self.note(f"no start: {why}")
         out = (self._start or start_claude)(window, wt, path, agent=self.agent)
         window = out.get('window') or window  # tangentswarm #404: the worktree's own window
+        if out.get('trust_warning'):
+            self.note(f"trust: {str(out['trust_warning'])[:200]}")
         if out.get('already'):
             return self.note(f"{window} already runs {out['already']} in {out.get('pane')}: no start")
         ran = (self._running or running_agent)(out.get('pane'))
@@ -688,8 +762,37 @@ class P6Launcher:
         workeragent.log_start(pr, self.repo, self.agent, source='p6launch')  # the worker runs from now
         line = f"started {self.agent.capitalize()} in {window} ({out.get('pane')}, scope {out.get('unit')})"
         if out.get('brief_error'):
+            # tangentswarm #549: kept, so the run again of this launch (incomplete, the idle
+            # sweep) sends the brief line to this agent and does not stop at "already runs"
+            note_brief_pending(self.repo, pr, window, out.get('pane'), out.get('unit'), self.agent,
+                               path=self.pending_path)
             raise RuntimeError(f"{line}, but the brief line was not sent: {out['brief_error'][:200]}")
         return self.note(line + "; brief line sent")
+
+    def resend_brief(self, pr, path):
+        """tangentswarm #549: True when the PR's worker runs with no brief (a start gave up on
+        the brief line) and the brief line is now sent to it. Raises when it is still not
+        sent: the record stays and the launch is run again. False (the normal start goes on)
+        with no record, or when that agent is gone: its record is dropped."""
+        rec = brief_pending(self.repo, pr, path=self.pending_path)
+        if not rec:
+            return False
+        pane, agent = rec.get('pane'), rec.get('agent') or self.agent
+        ran = (self._pending_agent or pending_agent)(rec)  # read now, right before the send
+        if not pane or ran != agent or agent != self.agent:
+            drop_brief_pending(self.repo, pr, pane=pane, path=self.pending_path)
+            self.note(f"the {agent} that had no brief is gone from {pane or 'its pane'}"
+                      f" (it runs {ran or 'nothing'}): a normal start")
+            return False
+        try:
+            (self._send or send_first_brief)(agent, pane, rec.get('unit'), path)
+        except Exception as e:
+            raise RuntimeError(f"{agent.capitalize()} runs in {rec.get('window')} ({pane}), but the brief line "
+                               f"was not sent again: {str(e)[:200]}") from e
+        drop_brief_pending(self.repo, pr, pane=pane, path=self.pending_path)  # only after the send
+        self.note(f"brief line sent to the running {agent.capitalize()} in {rec.get('window')} ({pane}): "
+                  "an earlier start did not send it")
+        return True
 
     def pick_agent(self, node):
         """The worker agent of the issue (raises workeragent.UnsupportedAgent: nothing is made)."""

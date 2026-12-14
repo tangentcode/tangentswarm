@@ -180,18 +180,24 @@ def claude_live(branch, refuse=None):
     return (refuse or workerprocs.refuse_second_claude)(worktree_of(branch))
 
 
-def start_scoped(branch, window=None, refuse=None):
+def start_scoped(branch, window=None, refuse=None, trust=None):
     """Run swarm-start-scoped. Returns (rc, json dict or {'refused': text}). A worktree that
     already has a live Claude is refused before anything runs (tangentswarm #40 item 8)."""
     why = claude_live(branch, refuse)
     if why:
         return 1, {'refused': why}
+    # tangentswarm #549: swarm-start-scoped types the launch line and never trusted the worktree.
+    # The trust entry is keyed by the path, so it is written before the worktree is made.
+    from . import swarm_parking as sp
+    trusted = (trust or sp.pretrust)(worktree_of(branch))
     r = subprocess.run([str(BIN / 'swarm-start-scoped'), branch, *([window] if window else [])],
                        capture_output=True, text=True, timeout=300, env=clean_env())
     try:
         out = json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         out = {'refused': (r.stderr or r.stdout).strip()[-300:] or f'rc={r.returncode}'}
+    if isinstance(out, dict) and (trusted or {}).get('warning'):
+        out['trust_warning'] = trusted['warning']
     return r.returncode, out
 
 
@@ -202,12 +208,32 @@ def brief_line(path):
             + " " + STATUS_RULE + " " + DRIVER_RULE + " " + AFTER_REPORT_RULE)
 
 
-def send_brief(pane, unit, path):
-    """Wait for the new Claude's empty prompt in its scope, then send one line that points to the brief."""
+def trust_alert(pane, why, key, alert=None):
+    """tangentswarm #549: one alert (once per key) for a worker that stopped on the trust prompt.
+    The launch failed: the worker has no brief, and the prompt needs an answer by hand. Never
+    raises: the caller reports the failed launch itself."""
+    try:
+        from . import alerts
+        return (alert or alerts.alert)(
+            f"A new worker stopped on the 'trust this folder' prompt in tmux pane {pane} ({key}): {why}. "
+            "It has no brief. The swarm pre-trusts the worktree, so check why that did not hold "
+            "(the trust warning, the Claude config). Answer the prompt by hand: the start retry "
+            "then sends the brief line.", key=f"trust-prompt:{key}")
+    except Exception as e:
+        print(f"trust-prompt alert for {key} not sent: {type(e).__name__}: {e}", file=sys.stderr)
+        return False
+
+
+def send_brief(pane, unit, path, host=None, alert=None):
+    """Wait for the new Claude's empty prompt in its scope, then send one line that points to
+    the brief. Raises when the prompt never came, so the caller keeps the brief for a retry.
+    tangentswarm #549: a Claude on the trust prompt is one alert, too."""
     from . import swarm_parking as sp
-    host = sp.Host()
+    host = host or sp.Host()
     ok, why = sp.wait_ready(host, pane, unit)
     if not ok:
+        if sp.trust_blocked(why):
+            trust_alert(pane, why, unit or pane, alert)
         raise RuntimeError(why)
     host.tell(pane, brief_line(path))
 

@@ -448,6 +448,16 @@ alone. The config written is the one for swarm's own `HOME` (or `CLAUDE_CONFIG_D
 `CODEX_HOME`), while the agent inherits the tmux server's environment. If those differ,
 the agent still asks, and `trust.warning` says so.
 
+The swarm's own launch paths do the same (#549): `swarm_parking.pretrust(worktree)` runs
+before the launch line is typed by `swarm-launch` (`launches.start_scoped`), the Project 6
+launch (`p6launch.start_claude`), `swarm-resume`, `swarm-revive` and a wake of a parked
+worker. A worker that still stops on the trust prompt is a failed launch:
+`swarm_parking.wait_ready` fails at once with "agent is on the trust_prompt screen", and
+`launches.send_brief` sends one alert for that launch. The brief is kept for a retry. The
+platform launcher keeps it in the unstarted record (`slots.brief_pending`). The Project 6
+launch keeps the worker's pane and scope in `p6launch-brief-pending.json` (keyed by
+`owner/repo#PR`), and the next run of that launch sends only the brief line to that worker.
+
 Any remaining first-run or blocking screen is reported by name as `blocked: {kind, lines,
 hint}` in `start_agent` (under `startup`), `agent_status`, `pane_ready` and
 `wait_for_idle`. `tell_agent` refuses with "agent is on the <kind> screen" before typing
