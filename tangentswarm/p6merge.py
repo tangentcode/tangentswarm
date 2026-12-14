@@ -1109,7 +1109,7 @@ def cross_board_backlog(gql, boards, out=print, read=None, slow=None):
     methodology board raises: its issues come first, so nothing may be pulled ahead of them.
     A failed read of another board skips that board with one line; the rest still fill."""
     from . import slowtrack
-    read = read or (lambda g, b: backlog_issues(g, b, slow=slow))
+    read = read or (lambda g, b: cached_backlog(g, b, slow=slow))
     issues = []
     for b in boards:
         try:
@@ -1155,6 +1155,38 @@ ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){pro
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   content{__typename ...on Issue{number state title repository{nameWithOwner}
    milestone{title dueOn} labels(first:15){nodes{name}}}}}}}}}"""
+
+
+# tangentswarm #568 (Michal 2026-12-13 7:50 PM ET): the Backlog pull runs at each park, worker
+# exit and fall in the live count, so swarm-promoted read every board's Backlog (#b81e9, one
+# point a board) every 15 s or so. One board's Backlog is kept for BACKLOG_TTL s, while the board
+# snapshot's generation (boards.invalidate: the webhook's issues, pull_request and
+# projects_v2_item deliveries of the board, and each move of the swarm) is the same, so a new
+# issue, a card moved to Backlog or a merge is seen at the next pull.
+BACKLOG_TTL = float(os.environ.get('SWARM_P6_BACKLOG_TTL', '60'))
+_BACKLOG = {}  # (gql, owner, number, slow) -> (at, generation, issues)
+
+
+def _board_gen(b):
+    from . import boards
+    try:
+        return boards._gen(boards._read_snap(boards.snap_path(b)))
+    except Exception:
+        return None
+
+
+def cached_backlog(gql, b, slow=None, now=time.time):
+    """backlog_issues(gql, b), kept for BACKLOG_TTL s while no event or move invalidated board
+    b (its snapshot generation). A failed read raises and keeps nothing."""
+    key = (gql, b.owner, b.number, slow)
+    gen, t = _board_gen(b), now()
+    hit = _BACKLOG.get(key)
+    if BACKLOG_TTL > 0 and hit and gen is not None and hit[1] == gen and 0 <= t - hit[0] < BACKLOG_TTL:
+        return [dict(i) for i in hit[2]]
+    got = backlog_issues(gql, b, slow=slow)
+    if gen is not None and _board_gen(b) == gen:  # no event during the read
+        _BACKLOG[key] = (t, gen, [dict(i) for i in got])
+    return got
 
 
 def backlog_issues(gql, b, org=None, slow=None):
