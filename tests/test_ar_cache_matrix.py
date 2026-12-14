@@ -7,7 +7,18 @@ read again first (AGENTS.md class 1)."""
 import pytest
 
 from tangentswarm import advance as A, board, prcache
-from test_advance import Gate, H, ar7, board_read, cascade_ar, codex_pr, head_thread  # noqa: F401
+from tangentswarm import flow, promoted
+from test_advance import Gate, H, cascade_ar, codex_pr, head_thread
+
+
+@pytest.fixture
+def ar7(monkeypatch):
+    """One Auto Review PR (#7 at H), read with promoted.read_columns (as test_advance's ar7)."""
+    cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
+            board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
+    monkeypatch.setattr(promoted, 'read_columns', lambda gql, ft_state=None: cols)
+    monkeypatch.setattr(flow, 'load_pull', lambda: None)
+    return cols
 
 PR_EVENT = ('pull_request', {'repository': {'full_name': A.REPO}, 'number': 7, 'pull_request': {'number': 7}})
 PUSH = ('push', {'repository': {'full_name': A.REPO}})
