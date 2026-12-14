@@ -255,12 +255,31 @@ def trust_alert(pane, why, key, alert=None):
         from . import alerts
         return (alert or alerts.alert)(
             f"A new worker stopped on the 'trust this folder' prompt in tmux pane {pane} ({key}): {why}. "
-            "It has no brief. The swarm pre-trusts the worktree, so check why that did not hold "
-            "(the trust warning, the Claude config). Answer the prompt by hand: the start retry "
+            "It has no brief. The swarm pre-trusts the worktree and answers the prompt for a swarm "
+            "worker tree, so check why neither held (the trust warning, the Claude config, the "
+            "'trust-prompt' event). Answer the prompt by hand: the start retry "
             "then sends the brief line.", key=f"trust-prompt:{key}")
     except Exception as e:
         print(f"trust-prompt alert for {key} not sent: {type(e).__name__}: {e}", file=sys.stderr)
         return False
+
+
+def trust_needs_input(repo, pr, pane, why, tell=None):
+    """tangentswarm #585: the worker of repo#pr is on the trust prompt and the swarm did not
+    answer it, so the coordinator bot of repo's board (MethBot on Project 6) is told through
+    its needs-input hook (alerts.tell_methbot: once per repo, PR and question, marked only after
+    a delivered POST, so a failed POST is tried again by the next run of the launch). Returns
+    True when the bot took it, else why it was not sent. Never raises: the caller reports the
+    failed launch itself."""
+    question = (f"The worker of {repo}#{int(pr)} stopped on Claude's 'trust this folder' prompt in tmux pane "
+                f"{pane} and has no brief. The swarm did not answer the prompt: {str(why)[:600]}. "
+                "Answer the prompt with Yes, or close that Claude. The swarm runs the launch again "
+                "and then sends the brief line.")
+    try:
+        from . import alerts
+        return (tell or alerts.tell_methbot)('needs-input', repo, int(pr), question=question)
+    except Exception as e:
+        return f"{type(e).__name__}: {str(e)[:200]}"
 
 
 def send_brief(pane, unit, path, host=None, alert=None):
@@ -301,10 +320,15 @@ def start_window(branch, pr, host=None):
         return want
 
 
-def launch(branch, window=None, pr=None, brief=None, start=start_scoped, send=send_brief, window_of=start_window):
+PLATFORM = 'tangentcode/platform'  # the repo of swarm-launch's workers (worktree_of, start_window)
+
+
+def launch(branch, window=None, pr=None, brief=None, start=start_scoped, send=send_brief, window_of=start_window,
+           needs_input=trust_needs_input):
     """Start a worker. Returns (what, detail): what is 'launched', 'held' or 'refused'. With pr
     and no window, the window is window_of(branch, pr) (tangentswarm #404: the worktree's own
-    window, never a second one)."""
+    window, never a second one). tangentswarm #585: a brief that was not sent because of a trust
+    prompt that the swarm did not answer goes to the board's coordinator bot (needs_input)."""
     if window is None and pr:
         window = window_of(branch, pr)
     rc, out = start(branch, window)
@@ -316,7 +340,11 @@ def launch(branch, window=None, pr=None, brief=None, start=start_scoped, send=se
         try:
             send(out['pane'], out['unit'], brief)
         except Exception as e:  # Claude runs; only the first message failed
-            return 'launched', dict(out, brief_error=str(e))
+            out = dict(out, brief_error=str(e))
+            from . import swarm_parking as sp
+            if pr and sp.trust_blocked(e):
+                out['trust_told'] = needs_input(PLATFORM, pr, out.get('pane'), str(e))
+            return 'launched', out
     return 'launched', out
 
 

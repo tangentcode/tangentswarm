@@ -334,6 +334,35 @@ def running_agent(pane):
         return None
 
 
+def trust_stuck(window, wt, agent, host=None):
+    """tangentswarm #585: {window, pane, unit} when the worker of worktree wt is a Claude that
+    shows the trust prompt now (so it has no brief), else None. The run again of a launch finds
+    it this way when no record of it was kept (minbot #7, 2026-12-13: started by a swarm from
+    before #549, 14 hours on the prompt). Reads only: the window of the worktree, its pane, the
+    agent there, its screen and the scope unit of its cgroup. Never raises."""
+    import re
+    from . import swarm_parking as sp, workeragent
+    if agent != workeragent.DEFAULT:
+        return None
+    try:
+        host = host or sp.Host()
+        window = sp.worktree_window(host, wt, window)
+        live = sp.live_pane(host, window)
+        if not live or live.get('agent') != agent or not sp._in_tree(live.get('path'), wt):
+            return None
+        pane = live['pane']
+        text, _ = host.screen(pane)
+        if not sp.trust_block(text):
+            return None
+        _, pid = host.agent(pane)
+        m = re.search(r'/([^/]+)\.scope$', (host.cgroup(pid) or '') if pid else '')
+        if not m:
+            return None
+        return dict(window=window, pane=pane, unit=m.group(1))
+    except Exception:
+        return None
+
+
 def send_brief_to(agent, pane, path, watch=None, tell=None, alert=None):
     """The brief line to a non-Claude agent once its prompt is blank (agents.watch_startup;
     swarm_parking.wait_ready knows Claude only)."""
@@ -364,7 +393,8 @@ class P6Launcher:
     def __init__(self, repo, n, title, gql=None, sh=None, git=None, worktree=None, start=None,
                  admit=None, refuse=None, briefs=None, agent_root=None, wt_branch=None, pr_repo=None,
                  check_agent=None, running=None, brief=None, after=None, cap=None, slot=None, held_at=None,
-                 hold=None, fails=0, by=None, allow=None, pending=None, pending_agent=None, send=None):
+                 hold=None, fails=0, by=None, allow=None, pending=None, pending_agent=None, send=None,
+                 stuck=None, trust_tell=None):
         if not board.is_flow_repo(repo):
             raise ValueError(f"{repo} is not a repo of a board that runs the swarm flow (no-AI launch)")
         twins = board.same_name(repo)
@@ -389,6 +419,8 @@ class P6Launcher:
         # tangentswarm #549: the record of a worker with no brief (its file, the read of its
         # pane, the send of the brief line)
         self.pending_path, self._pending_agent, self._send = pending, pending_agent, send
+        # tangentswarm #585: the read of a worker on the trust prompt, and the needs-input tell
+        self._stuck, self._trust_tell = stuck, trust_tell
         self.notes = []
         self.brief_file = Path(brief) if brief else None  # tangentswarm #250: the sweep's brief
         self.after = after or {}  # the merge whose pull asked for this launch (kept when it is held)
@@ -772,6 +804,10 @@ class P6Launcher:
             return
         why = (self._refuse or workerprocs.refuse_second_claude)(str(wt))
         if why:
+            # tangentswarm #585: the Claude that runs there may sit on the trust prompt with no
+            # record (minbot #7). It has no brief: the record is made now, and the brief follows.
+            if self.adopt_trust_stuck(pr, window, wt) and self.resend_brief(pr, path):
+                return
             return self.note(f"no start: {why}")
         out = (self._start or start_claude)(window, wt, path, agent=self.agent)
         window = out.get('window') or window  # tangentswarm #404: the worktree's own window
@@ -791,8 +827,39 @@ class P6Launcher:
             # sweep) sends the brief line to this agent and does not stop at "already runs"
             note_brief_pending(self.repo, pr, window, out.get('pane'), out.get('unit'), self.agent,
                                path=self.pending_path)
+            self.trust_told(pr, out.get('pane'), out['brief_error'])
             raise RuntimeError(f"{line}, but the brief line was not sent: {out['brief_error'][:200]}")
         return self.note(line + "; brief line sent")
+
+    def adopt_trust_stuck(self, pr, window, wt):
+        """tangentswarm #585: True when the worker that runs in wt shows the trust prompt now and
+        its record (a worker with no brief) was written, so resend_brief answers the prompt and
+        sends the brief line. A record that is there already is not replaced."""
+        if brief_pending(self.repo, pr, path=self.pending_path):
+            return False  # resend_brief read it just before: its worker is gone, a normal start
+        rec = (self._stuck or trust_stuck)(window, wt, self.agent)
+        if not rec:
+            return False
+        note_brief_pending(self.repo, pr, rec['window'], rec['pane'], rec['unit'], self.agent,
+                           path=self.pending_path)
+        self.note(f"the {self.agent.capitalize()} in {rec['window']} ({rec['pane']}) is on the trust prompt "
+                  "and has no brief: the swarm answers it and sends the brief line")
+        return True
+
+    def trust_told(self, pr, pane, why):
+        """tangentswarm #585: a brief that was not sent because of a trust prompt that the swarm
+        did not answer goes to the board's coordinator bot through its needs-input hook. Any
+        other reason: nothing. Never raises; the result is a note."""
+        from . import launches, swarm_parking as sp
+        if not sp.trust_blocked(why):
+            return None
+        try:
+            told = (self._trust_tell or launches.trust_needs_input)(self.repo, pr, pane, why)
+        except Exception as e:
+            told = f"{type(e).__name__}: {str(e)[:200]}"
+        self.note(f"trust prompt of PR #{pr} ({pane}): " + ("the coordinator bot was told (needs-input)"
+                  if told is True else f"needs-input not sent: {str(told)[:200]}"))
+        return told
 
     def resend_brief(self, pr, path):
         """tangentswarm #549: True when the PR's worker runs with no brief (a start gave up on
@@ -812,6 +879,7 @@ class P6Launcher:
         try:
             (self._send or send_first_brief)(agent, pane, rec.get('unit'), path)
         except Exception as e:
+            self.trust_told(pr, pane, str(e))
             raise RuntimeError(f"{agent.capitalize()} runs in {rec.get('window')} ({pane}), but the brief line "
                                f"was not sent again: {str(e)[:200]}") from e
         drop_brief_pending(self.repo, pr, pane=pane, path=self.pending_path)  # only after the send
