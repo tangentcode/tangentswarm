@@ -1040,7 +1040,9 @@ swarm-launch --memory                              # print the live worker memor
 ```
 
 Memory is read live each time: the slice's MemoryCurrent, MemoryHigh and MemoryMax,
-and the host's MemAvailable. A launch needs 700 MB under MemoryHigh and more than
+its `memory.stat`, and the host's MemAvailable. The slice's use is MemoryCurrent less the
+memory that the kernel can free: the file cache (`active_file` and `inactive_file`) and
+`slab_reclaimable` (#550). The parking headroom uses the same number. A launch needs 700 MB under MemoryHigh and more than
 1.5 GB available, the same rule as `swarm-start-scoped`.
 
 ### Worker agents: agent:muse, agent:gemini, agent:claude (tangentswarm #231)

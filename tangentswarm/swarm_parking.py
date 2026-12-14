@@ -441,12 +441,22 @@ class Host:
         return self.run('git', '-C', str(wt), *args, check=False)
 
     def memory(self):
-        r = self.run('systemctl', '--user', 'show', SLICE, '-p', 'MemoryCurrent', '-p', 'MemoryHigh', check=False)
+        """(MemoryHigh, the slice's memory in use). The use is MemoryCurrent less the reclaimable
+        file cache and slab of its memory.stat (launches.in_use; tangentswarm #550: MemoryCurrent
+        alone made the headroom look short, so idle Claudes were parked and resumes were held)."""
+        from . import launches
+        r = self.run('systemctl', '--user', 'show', SLICE, '-p', 'MemoryCurrent', '-p', 'MemoryHigh',
+                     '-p', 'ControlGroup', check=False)
         vals = dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l)
         try:
-            return int(vals['MemoryHigh']), int(vals['MemoryCurrent'])
+            high, cur = int(vals['MemoryHigh']), int(vals['MemoryCurrent'])
         except (KeyError, ValueError):
             raise Refused(f"cannot read {SLICE} MemoryHigh/MemoryCurrent: {r.stdout.strip() or r.stderr.strip()}")
+        return high, launches.in_use(cur, self.memory_stat(vals.get('ControlGroup', '').strip()))
+
+    def memory_stat(self, cgroup):
+        from . import launches
+        return launches._memory_stat(cgroup)
 
     def cgroup(self, pid):
         try:

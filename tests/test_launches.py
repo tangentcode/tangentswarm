@@ -22,8 +22,8 @@ def mem(current, high=4608 * MB, mx=5120 * MB, avail=4 * GB):
 
 def test_memory_reads_the_live_limits_not_a_fixed_size():
     m = L.memory(show=show(3347681280), meminfo=meminfo(4000000), loadavg=lambda: (0.5, 0.4, 0.3), cpus=lambda: 4)
-    assert m == dict(current=3347681280, high=4831838208, max=5368709120, avail=4000000 * 1024,
-                     load=[0.5, 0.4, 0.3], cpus=4)
+    assert m == dict(current=3347681280, total=3347681280, cache=0, high=4831838208, max=5368709120,
+                     avail=4000000 * 1024, load=[0.5, 0.4, 0.3], cpus=4)
     assert L.headroom(m) == 4831838208 - 3347681280
 
 
@@ -52,6 +52,93 @@ def test_admits_needs_slice_headroom_and_host_memory():
     assert not L.admits(mem(4000 * MB))                       # 608 MB under MemoryHigh
     assert not L.admits(mem(1000 * MB, avail=int(1.4 * GB)))  # host short
     assert L.admits(mem(3000 * MB, high=None))                # falls back to MemoryMax
+
+
+# tangentswarm #550: a memory.stat of swarm-workers.slice with almost no Claude running
+# (Dec 13 2026): 0.6 GB anon, 1.6 GB file cache, 0.37 GB reclaimable slab.
+MEMORY_STAT = """\
+anon 640655360
+file 1710465024
+kernel 402808832
+kernel_stack 819200
+pagetables 6168576
+percpu 908640
+sock 4096
+shmem 4096
+file_mapped 177369088
+file_dirty 46952448
+inactive_anon 163840
+active_anon 640565248
+inactive_file 209403904
+active_file 1501057024
+unevictable 0
+slab_reclaimable 391307064
+slab_unreclaimable 1657344
+slab 392964408
+workingset_refault_file 565045634
+"""
+STAT_CACHE = 209403904 + 1501057024 + 391307064
+CGROUP = '/user.slice/user-1002.slice/user@1002.service/swarm.slice/swarm-workers.slice'
+
+
+def show_cg(current, high, cgroup=CGROUP):
+    return lambda s: f"MemoryCurrent={current}\nMemoryHigh={high}\nMemoryMax=infinity\nControlGroup={cgroup}\n"
+
+
+def test_reclaimable_is_the_file_cache_and_the_reclaimable_slab():
+    """#550: only the file LRU lists and slab_reclaimable; not anon, shmem or the other kernel memory."""
+    assert L.reclaimable(MEMORY_STAT) == STAT_CACHE
+    assert L.reclaimable('') == 0 and L.reclaimable(None) == 0
+    assert L.reclaimable('active_file x\ninactive_file\nslab_reclaimable 5 6\nfile 99\nanon 7\n') == 0
+    assert L.in_use(STAT_CACHE + 5, MEMORY_STAT) == 5 and L.in_use(10, MEMORY_STAT) == 0  # never negative
+
+
+def test_the_gauge_does_not_count_page_cache_and_slab(monkeypatch):
+    """#550: MemoryCurrent near MemoryHigh held starts with almost no Claude running; the
+    file cache and the reclaimable slab of memory.stat are not memory in use."""
+    monkeypatch.setattr(L, 'FLOOR', 700 * MB)
+    monkeypatch.setattr(L, 'AVAIL_MIN', 1 * GB)
+    high = 6144 * MB
+    total = high - L.FLOOR + 1 * MB  # MemoryCurrent alone leaves less than FLOOR
+    asked = []
+
+    def stat(cgroup):
+        asked.append(cgroup)
+        return MEMORY_STAT
+    m = L.memory(show=show_cg(total, high), meminfo=meminfo(4000000), loadavg=lambda: (0, 0, 0), stat=stat)
+    assert asked == [CGROUP]
+    assert m['total'] == total and m['cache'] == STAT_CACHE and m['current'] == total - STAT_CACHE
+    assert L.headroom(m) == high - total + STAT_CACHE and L.admits(m)
+    assert not L.admits(dict(m, current=m['total']))  # the old reading held this start
+    said = L.describe(m)
+    assert f"uses {m['current'] // MB} MB (and {STAT_CACHE // MB} MB of reclaimable cache)" in said
+
+
+def test_real_use_near_the_limit_still_holds(monkeypatch):
+    """#550: only reclaimable memory is taken off; anon memory near MemoryHigh holds as before."""
+    monkeypatch.setattr(L, 'FLOOR', 700 * MB)
+    monkeypatch.setattr(L, 'AVAIL_MIN', 1 * GB)
+    high = 6144 * MB
+    total = high - L.FLOOR + 1 * MB + STAT_CACHE
+    m = L.memory(show=show_cg(total, high), meminfo=meminfo(4000000), loadavg=lambda: (0, 0, 0),
+                 stat=lambda cg: MEMORY_STAT)
+    assert L.headroom(m) == L.FLOOR - 1 * MB and not L.admits(m)
+
+
+def test_an_unreadable_memory_stat_falls_back_to_memory_current(tmp_path, monkeypatch):
+    """No memory.stat (no ControlGroup, a missing file): the gauge is MemoryCurrent, which can
+    only hold more, never admit more."""
+    m = L.memory(show=show_cg(3000 * MB, 4000 * MB), meminfo=meminfo(4000000), stat=lambda cg: '')
+    assert m['current'] == m['total'] == 3000 * MB and m['cache'] == 0
+    assert 'reclaimable' not in L.describe(m)
+    monkeypatch.setattr(L, 'CGROUP_ROOT', tmp_path)
+    assert L._memory_stat(CGROUP) == '' and L._memory_stat('') == '' and L._memory_stat('relative/x') == ''
+    d = tmp_path / CGROUP.lstrip('/')
+    d.mkdir(parents=True)
+    (d / 'memory.stat').write_text(MEMORY_STAT)
+    assert L._memory_stat(CGROUP) == MEMORY_STAT
+    m = L.memory(show=show_cg(3000 * MB, 4000 * MB), meminfo=meminfo(4000000))  # the real reader
+    assert m['current'] == 3000 * MB - STAT_CACHE
 
 
 class Starter:
