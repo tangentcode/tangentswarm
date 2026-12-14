@@ -305,6 +305,11 @@ def check_images(body, repo, exists):
 MARKER_GREP = ['grep', '-l', '--all-match', '-e', '^<<<<<<< ', '-e', '^>>>>>>> ']  # git grep args
 
 
+# tangentswarm #602: the Staging place reads this text in a gate wait to rerun the failed Redeploy once
+REDEPLOY_FAILED = 'the latest work Redeploy run failed'
+REDEPLOY_RED = ('failure', 'timed_out', 'startup_failure')
+
+
 def work_problem(marker_files, redeploy=None):
     """Why origin/work is broken, or None. marker_files: files with both <<<<<<< and >>>>>>>
     lines (git <MARKER_GREP> origin/work). redeploy: the latest work Redeploy run
@@ -312,8 +317,8 @@ def work_problem(marker_files, redeploy=None):
     if marker_files:
         more = f" and {len(marker_files) - 3} more" if len(marker_files) > 3 else ''
         return f"origin/work has conflict markers in {', '.join(marker_files[:3])}{more}"
-    if redeploy and (redeploy.get('conclusion') or '').lower() in ('failure', 'timed_out', 'startup_failure'):
-        return f"the latest work Redeploy run failed (work {(redeploy.get('sha') or '')[:8]})"
+    if redeploy and (redeploy.get('conclusion') or '').lower() in REDEPLOY_RED:
+        return f"{REDEPLOY_FAILED} (work {(redeploy.get('sha') or '')[:8]})"
     return None
 
 

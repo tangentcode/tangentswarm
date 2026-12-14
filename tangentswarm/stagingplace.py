@@ -42,6 +42,10 @@ waits in the lock):
              #475): the worker keeps running (parking.hold_reason), and with no new head and no
              body change it is resumed with its jobs (JOB_RECHECK, JOB_WAIT); after JOB_TIMEOUT
              the PR goes to In Progress with its jobs, and Michal gets one stall notice.
+             A failed work Redeploy (tangentswarm #602): when the gate waits because the
+             latest work Redeploy run failed, the place reruns its failed jobs once (gh run
+             rerun --failed) and holds. When the rerun fails too, the card goes to In Progress
+             at once with the failed job and the end of its log, not after TIMEOUT.
 tangentswarm #467 (platform #783): a PR that closes no issue never takes the place. The
 MinBot check sends it back to its worker before it waits; the place reads the PR again at
 entry (no_entry) and in the gate step, and sends such a PR back to In Progress. The next
@@ -84,6 +88,10 @@ LOG_WIDTH = int(os.environ.get('SWARM_CI_LOG_WIDTH', '300'))
 # the worker's relay is one line of at most slots.FEEDBACK_MAX chars: it gets only this many
 # chars of the end of the log; the PR comment has all LOG_LINES lines
 LOG_RELAY = int(os.environ.get('SWARM_CI_LOG_RELAY', '1500'))
+# tangentswarm #602: the work Redeploy run (hr-gate row 6 reads the same one)
+REDEPLOY_WF = os.environ.get('SWARM_REDEPLOY_WORKFLOW', 'redeploy.yml')
+REDEPLOY_BRANCH = os.environ.get('SWARM_REDEPLOY_BRANCH', 'work')
+REDEPLOY_KEEP = int(os.environ.get('SWARM_REDEPLOY_KEEP', str(7 * 86400)))  # how long a rerun record is kept
 FILES_READ = 100  # hr-gate reads files(first:100): a list this long may be cut
 SKIP = 'skip'  # Place.no_entry: the admitted PR does not enter, and nothing is sent back
 HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
@@ -495,6 +503,21 @@ def log_relay(log, width=None):
         return ''
     cut = '... ' if len(line) > width else ''
     return f"The end of the failing log (the PR comment has more): {cut}{line[-width:].lstrip(' |')}"
+
+
+def latest_redeploy(repo):
+    """tangentswarm #602: the latest Redeploy run on the work branch ({id, head_sha, status,
+    conclusion, run_attempt, html_url}), or None. A failed read raises (_rest)."""
+    d = json.loads(_rest(f'repos/{repo}/actions/workflows/{REDEPLOY_WF}/runs?branch={REDEPLOY_BRANCH}&per_page=1')
+                   or '{}')
+    runs = d.get('workflow_runs') or []
+    return runs[0] if runs else None
+
+
+def rerun_failed(repo, rid):
+    """tangentswarm #602: rerun the failed jobs of workflow run rid. None, or why it failed."""
+    r = proc.sh('gh', 'run', 'rerun', str(rid), '--failed', '-R', repo, check=False, who='swarm-place')
+    return None if r.returncode == 0 else ((r.stderr or r.stdout or '').strip()[:200] or f'rc={r.returncode}')
 
 
 def dispatch(repo, branch, workflows):
@@ -979,6 +1002,10 @@ class Place:
             return to
         if verdict == 'fail':
             return 'fail', 'the gate failed: ' + '; '.join(why)[:300]
+        if any(gatechecks.REDEPLOY_FAILED in w for w in why):  # tangentswarm #602
+            res = self.redeploy(p, rec)
+            if res:
+                return res
         jobs_now = worker_job_list(n, why, status_job)  # every worker job row (Codex on PR #235)
         if jobs_now:  # every open job in one relay (Flow.worker_jobs)
             self.f.worker_jobs(n, head, jobs_now, p)
@@ -1009,6 +1036,67 @@ class Place:
                 rec.pop(k, None)
         self.out(f"place: #{n} gate waits: " + '; '.join(w[:120] for w in why))
         return 'hold'
+
+    def redeploy(self, p, rec):
+        """tangentswarm #602: the gate waits because the latest work Redeploy run failed. The run
+        is read again here (AGENTS.md class 1). Its first attempt failed and the place did not
+        rerun it on that work sha yet: rerun its failed jobs once and hold. The record
+        (place.json 'redeploy_rerun', keyed by repo and work sha: class 4) is written only after
+        the rerun started (class 3), and a second pass (or a duplicate) does not rerun again
+        (class 5). A failed rerun (a later attempt) of the PR's own work sha sends the card back
+        at once with the failed job and the end of its log. Returns None (the gate goes on) or
+        ('fail', reason, None, log)."""
+        n = p['number']
+        try:
+            run = self.g.get('place_redeploy', latest_redeploy)(self.repo)
+        except Exception as e:
+            from . import gqlmeter
+            if gqlmeter.limited(e):
+                raise
+            self.out(f"place: #{n} the work Redeploy run not read: {type(e).__name__}: {str(e)[:120]}")
+            return None
+        if not run or run.get('status') != 'completed' or \
+                (run.get('conclusion') or '').lower() not in gatechecks.REDEPLOY_RED:
+            return None  # a rerun runs, or it passed since the gate read: the gate decides
+        sha, rid, attempt = run.get('head_sha') or '', run.get('id'), int(run.get('run_attempt') or 1)
+        now = int(self.now())
+        done = self.d.setdefault('redeploy_rerun', {})
+        for k in [k for k, v in done.items() if now - int(v.get('at') or 0) >= REDEPLOY_KEEP]:
+            del done[k]
+        key = f"{self.repo}:{sha}"
+        if attempt <= 1:
+            if key in done:  # the rerun started; GitHub may still show the first attempt
+                self.out(f"place: #{n} waits for the rerun of the work Redeploy run {rid} on {sha[:8]}")
+                return None
+            if self.dry:
+                self.out(f"place: #{n} would rerun the failed work Redeploy run {rid} on {sha[:8]}")
+                return None
+            err = self.g.get('place_rerun', rerun_failed)(self.repo, rid)
+            if err:  # nothing recorded: the next pass tries again
+                self.out(f"place: #{n} the rerun of the work Redeploy run {rid} did not start: {err}")
+                return None
+            done[key] = {'run': rid, 'pr': n, 'at': now}
+            self.out(f"place: #{n} reran the failed jobs of the work Redeploy run {rid} on {sha[:8]} (once)")
+            return None
+        work = rec.get('work')
+        if work and work != sha:  # not this PR's work commit: no send-back for it
+            self.out(f"place: #{n} the work Redeploy run {rid} on {sha[:8]} failed again, but the place "
+                     f"pushed {work[:8]}: the gate waits")
+            return None
+        job = ''
+        try:
+            job = self.g.get('place_job', failed_job)(self.repo, run)
+        except Exception as e:
+            self.out(f"place: #{n} failed job of the work Redeploy run not read: {type(e).__name__}")
+        try:
+            log = self.g.get('place_log', failed_log)(self.repo, run)
+        except Exception as e:
+            log = ''
+            self.out(f"place: #{n} failing log of the work Redeploy run not read: {type(e).__name__}: {str(e)[:120]}")
+        why = (f"the work Redeploy run on {sha[:8]} failed again after one rerun (attempt {attempt}"
+               + (f", job \"{job}\"" if job else '') + ')'
+               + (f": {run['html_url']}" if run.get('html_url') else ''))
+        return 'fail', why, None, log
 
     def job_progress(self, p, rec, full, jobs_now, why, state):
         """tangentswarm #475: the progress limit of a gate that waits on worker jobs only.
