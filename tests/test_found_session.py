@@ -149,6 +149,40 @@ def test_a_claude_started_between_the_look_and_the_lock_is_not_adopted(parent):
     assert 'its foreground is claude' in said[-1]
 
 
+@pytest.mark.parametrize('name, branch, why', [
+    ('platform.fix-x', 'fix-x', 'the same branch in another repo (class 4)'),
+    ('tangentswarm.other', 'other', 'another branch of the same repo'),
+])
+def test_a_shell_that_went_to_another_worktree_before_the_lock_is_not_adopted(parent, name, branch, why):
+    """Class 1 (Codex on PR #593): the pane is read again under its locks, and the second read
+    must still be the worker of the PR. Else the row, and the wake after it, names another PR."""
+    _, ops = p6_window(parent)
+    other = worktree(parent, name, branch, sid=OTHER)
+
+    @contextlib.contextmanager
+    def lock(window):
+        ops.rows['%7']['cwd'] = other                 # `cd` to another worker worktree
+        yield True
+    said = []
+    assert adopt(ops, lock=lock, out=said.append) is None and parking.read_rows() == [], why
+    assert 'not the worker that was asked for' in said[-1]
+
+
+def test_the_wake_of_a_card_never_wakes_a_pane_that_went_to_another_worktree(parent, wired, monkeypatch):
+    """The same race through parking.execute: no wake of the wrong worker, and no "resumed"."""
+    _, ops = p6_window(parent)
+    other = worktree(parent, 'platform.fix-x', 'fix-x', sid=OTHER)
+
+    @contextlib.contextmanager
+    def lock(window):
+        ops.rows['%7']['cwd'] = other
+        yield True
+    monkeypatch.setattr(parking, 'adopt_of_pr', lambda repo, branch, **kw: adopt(ops, repo, branch, lock=lock, **kw))
+    monkeypatch.setattr(slots, 'p6_worker', lambda repo, branch, *a, **kw: (None, 'no live Claude'))
+    out = parking.execute(dict(op='park', mode='wake', repo=TS, pr=592, branch='fix-x'), wake_fn=lambda p: 1 / 0)
+    assert out['ok'] and 'nothing parked' in out['note'] and parking.read_rows() == []
+
+
 def test_a_window_whose_resume_lock_is_held_is_not_adopted(parent):
     _, ops = p6_window(parent)
     assert adopt(ops, lock=lambda window: contextlib.nullcontext(False)) is None and parking.read_rows() == []

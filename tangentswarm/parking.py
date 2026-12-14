@@ -1794,10 +1794,13 @@ def exited_pass(ops=None, dry=False, out=print, path=None, legacy=None, excludes
     return done
 
 
-def _record_exited(ops, p, table, pats, path, legacy, lock, out):
+def _record_exited(ops, p, table, pats, path, legacy, lock, out, want=None):
     """Write the park row of exited worker pane p (a list_panes row), with its last screen. Under
     the pane lock and the window's resume lock, after a second read of the pane (class 1). The
-    row, or None when the pane is held, runs again, or its screen cannot be saved (class 3)."""
+    row, or None when the pane is held, runs again, or its screen cannot be saved (class 3).
+    want(rec): the caller's test of the worker it asked for (adopt_of_pr: the repo and branch
+    of its PR). It runs on the second read too: a shell that went to another worktree between
+    the look and the locks is another worker, and gets no row from this call."""
     pane, window = p['pane'], p.get('window') or ops.show(p['pane'], '#{window_name}')
     with hold(pane, timeout=0) as got, (lock or _resume_lock)(window) as free:
         if not got or not free:
@@ -1806,6 +1809,10 @@ def _record_exited(ops, p, table, pats, path, legacy, lock, out):
         rec, why = exited_worker(ops, p, table, pats, path, legacy)  # read again: it may run now
         if not rec:
             out(f"keep {pane} {window}: {why}")
+            return None
+        if want and not want(rec):
+            out(f"keep {pane} {window}: it is now in {rec['cwd']} ({rec['repo']}, branch {rec['branch']}), "
+                "not the worker that was asked for")
             return None
         window = rec['window']
         at = utc_now()
@@ -1841,17 +1848,18 @@ def adopt_of_pr(repo, branch, dry=False, ops=None, out=None, path=None, legacy=N
     quiet = EXITED_QUIET if quiet is None else quiet
     pats = _excludes() if excludes is None else excludes
     table = ops.procs()
+
+    def mine(rec):  # the worker of this PR: its repo, and its branch or the folder named after it
+        return rec['repo'] == repo and (rec['branch'] == branch or folder_slug(rec['cwd']) == branch_slug(branch))
     for p in list_panes(ops):
         if p['dead'] or p['session'] != SESSION or p['panes'] != 1 or now - p['activity'] < quiet:
             continue
         rec, _ = exited_worker(ops, p, table, pats, path, legacy)
-        if not rec or rec['repo'] != repo:
-            continue
-        if rec['branch'] != branch and folder_slug(rec['cwd']) != branch_slug(branch):
+        if not rec or not mine(rec):
             continue
         if dry:
             return rec
-        row = _record_exited(ops, p, table, pats, path, legacy, lock, out)
+        row = _record_exited(ops, p, table, pats, path, legacy, lock, out, want=mine)
         if row:
             return row
     return None
