@@ -498,6 +498,69 @@ def pr_gate(repo, n, state_fn=None, col_fn=None):
 still_wanted = pr_gate  # what retry_held calls (looked up at call time; tests replace it)
 
 
+def closing_relay(text):
+    """True when kept relay text is a closing-link relay (readymerge.closing_text, or the plain
+    Ready merge's send-back): it names readymerge.NO_CLOSING."""
+    from . import readymerge
+    return readymerge.NO_CLOSING in str(text or '')
+
+
+def _closing_read(repo, n):
+    """The PR read that readymerge.closing_problem judges (advance.CODEX_FIELDS: it has the
+    author and the closing issues), read now."""
+    from . import advance, webhook
+    ex = webhook.Executor(dry=False)
+    ex.repo = repo
+    return advance.codex_details(ex.g['gql'], int(n), repo)
+
+
+def relay_wanted(repo, n, text, read=None):
+    """tangentswarm #599: why kept relay text of PR repo#n must not go in now, or None (send it).
+    A relay can be kept for hours (no Claude took it), and its reason can go away meanwhile:
+    tangentstorm/b4#63 got a closing-link relay that was kept at 00:10 UTC, before #576 exempted
+    Dependabot PRs, and sent 17 hours later to the worker that the sweep started. So a
+    closing-link relay is judged again on a PR read now (AGENTS.md class 1): no closing problem
+    (a Dependabot PR, or a closing link was added) is 'drop: ...'; a read that fails or has no
+    closing issues field cannot tell and keeps it ('wait: ...', AGENTS.md class 3). Any other
+    relay: None. read(repo, n): the PR read (default _closing_read; tests replace it)."""
+    if not closing_relay(text):
+        return None
+    from . import noissue, readymerge
+    try:
+        pr = (read or _closing_read)(repo, int(n))
+    except Exception as e:
+        return f"wait: the PR could not be read ({type(e).__name__}: {str(e)[:120]})"
+    if not isinstance(pr, dict) or 'closingIssuesReferences' not in pr:
+        return "wait: the PR read has no closing issues"
+    if readymerge.closing_problem(pr):
+        return None
+    if noissue.exempt(pr):
+        return "drop: a Dependabot PR needs no closing link (tangentswarm #576)"
+    return "drop: the PR closes an issue now"
+
+
+def _relays_now(repo, n, texts, relay_gate=None):
+    """(the kept relays to send now, the ids to drop, why one waits or None) of held wake
+    texts of PR repo#n (relay_wanted on each; the PR is read at most once for them)."""
+    memo = {}
+
+    def read(r, k):
+        if 'pr' not in memo:
+            memo['pr'] = _closing_read(r, k)
+        return memo['pr']
+    gate = relay_gate or (lambda r, k, x: relay_wanted(r, k, x, read=read))
+    keep, drop = [], []
+    for t in texts:
+        why = gate(repo, n, t.get('text'))
+        if why and why.startswith('drop:'):
+            drop.append((t['id'], why[6:]))
+        elif why:
+            return keep, drop, why[6:] if why.startswith('wait:') else why
+        else:
+            keep.append(t)
+    return keep, drop, None
+
+
 def _spell(key, t, path=None, end=False):
     """The not-ready spell of held wake key: start it at t if none runs, or end it (end=True).
     Returns (since, told) of the spell, or (None, None)."""
@@ -596,7 +659,7 @@ def has_worker(repo, branch):
 
 
 def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=None, now=None,
-               coord=None, gate=None, live_fn=None):
+               coord=None, gate=None, live_fn=None, relay_gate=None):
     """Run the held wakes, oldest first (swarm-promoted, every RETRY_EVERY s). A wake that is
     still held ends the pass (no capacity). After a resume, the kept relays are sent. A wake
     whose card left In Progress again (intent 'park') with no relay kept is dropped, and so is
@@ -604,7 +667,10 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
     the worker's prompt is not empty is kept, and the coordinator is told once when that lasts
     (check_not_ready; coord: its tell, for tests). Codex on PR #392: before the wake and the
     send, the PR and its card are read again (pr_gate; gate: for tests): a merged or closed PR
-    or a card in Done, Canceled or Blocked drops the record. Returns (done, left)."""
+    or a card in Done, Canceled or Blocked drops the record. tangentswarm #599: then each kept
+    relay is judged again (relay_wanted; relay_gate: for tests): a relay whose reason went away
+    is dropped, and one that cannot be judged now keeps the record for the next pass. A record
+    whose relays were all dropped wakes nothing. Returns (done, left)."""
     from . import slots
     # tangentswarm #568: the local worker look runs in real use (default wake and send) or when
     # a test passes live_fn; a test that passes its own wake or send has its worker already
@@ -633,6 +699,20 @@ def retry_held(path=None, wake_fn=None, tell_fn=None, out=print, intent_path=Non
         if stop:
             out(f"held wake {key}: {stop[6:]}; kept")
             continue
+        if texts:  # tangentswarm #599: a kept relay whose reason went away is not sent
+            keep, drop, wait = _relays_now(repo, n, texts, relay_gate)
+            for i, why in drop:
+                ack(key, [i], path)  # each at once, as a send is (a crash keeps no dropped relay)
+                out(f"held wake {key}: a kept relay is dropped: {why}")
+            if wait:
+                out(f"held wake {key}: a kept relay cannot be judged now ({wait}); kept")
+                continue
+            if not keep:
+                if ack(key, [], path):  # gone, unless a relay was kept while this pass ran
+                    done.append(key)
+                out(f"held wake {key}: {len(drop)} kept relay(s) dropped; nothing to send, no wake")
+                continue
+            texts = keep
         parked = find_of_pr(repo=repo, branch=branch)  # #168: a -vN copy too
         if parked:
             ok, note = (wake_fn or wake)(parked['pane'])
