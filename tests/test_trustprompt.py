@@ -176,6 +176,48 @@ def test_the_older_prompt_with_no_repository_line_is_answered_for_its_folder(ver
     assert T.paths(old)[0] == str(ver / 'minbot.wt') and T.refusal(ver / 'minbot.wt', old) is None
 
 
+def _swap(p, key, **kw):
+    """After key, the pane shows another trust prompt (the pane was started again elsewhere)."""
+    def after(k):
+        if k == key:
+            p.kw, p.cursor = kw, kw.pop('cursor', p.cursor)
+    p.after_key = after
+
+
+@pytest.mark.parametrize('kw, why', [
+    (dict(workspace='/home/someone/project', cursor='yes'), 'the prompt is for /home/someone/project'),
+    (dict(repo='/home/someone/repo', cursor='yes'), 'which is not a folder in'),
+    (dict(workspace='/home/someone/project', cursor='no'), 'the prompt is for /home/someone/project'),
+])
+def test_a_prompt_that_is_replaced_by_one_for_another_folder_gets_no_more_keys(ver, kw, why):
+    """Codex on PR #589, the interleaving: the first screen is allowed; after the Down the pane
+    shows a trust prompt for another folder or repository (with the cursor on Yes, or not). The
+    check of the first screen does not cover it: no Enter and no second cursor key go in."""
+    p = Pane(ver)
+    _swap(p, 'Down', **dict(kw))
+    res = answer(p, ver / 'minbot.wt')
+    assert p.keys == ['Down'] and p.state == 'prompt'
+    assert res['answered'] is False and res['refused'] is True and why in res['why']
+    assert T.note(res).startswith("did not answer Claude's trust prompt") and 'keys: Down' in T.note(res)
+
+
+def test_a_worktree_that_is_gone_after_the_cursor_key_gets_no_enter(ver):
+    """The same class: the folder itself stops being a worker tree between the two reads."""
+    p = Pane(ver)
+    p.after_key = lambda k: (ver / 'minbot.wt' / '.git').unlink() if k == 'Down' else None
+    res = answer(p, ver / 'minbot.wt')
+    assert p.keys == ['Down'] and res['refused'] is True and 'not a linked git worktree' in res['why']
+
+
+def test_a_replaced_prompt_fails_the_launch_and_sends_no_brief(ver):
+    p = Pane(ver)
+    _swap(p, 'Down', workspace='/home/someone/project', cursor='yes')
+    host = Host(p, ver / 'minbot.wt')
+    with pytest.raises(RuntimeError, match='trust_prompt screen'):
+        launches.send_brief('%7', UNIT, '/b.md', host=host, alert=lambda *a, **k: True)
+    assert p.keys == ['Down'] and host.told == []
+
+
 # -- rule 5: one answer at a time per pane ------------------------------------------------------
 
 def test_two_answers_of_one_pane_send_the_keys_once(ver):

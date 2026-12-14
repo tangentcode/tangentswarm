@@ -30,7 +30,8 @@ The rules:
      names are that tree and a folder in ~/ver. Any other prompt is left for a person.
   4. The cursor starts on 'No, exit', so a bare Enter closes Claude. The answer moves the
      cursor with Down or Up, reads the screen again, and sends Enter only when the cursor is
-     on the Yes line and the prompt is still up.
+     on the Yes line and the prompt is still up. Each screen that is read is checked in full
+     before the next key: it is the prompt, and rule 3 still allows it.
   5. One answer at a time per pane (resumedialog.pane_lock: the same lock as the resume
      dialog, so two answers of any dialog never type into one pane together). The screen is
      read only after the lock is held.
@@ -163,11 +164,18 @@ def _answer(read, send, sleep, wt, parent):
     if not on_prompt(screen):
         return None
     out = dict(answered=False, refused=False, why='', keys=[])
-    why = refusal(wt, screen, parent)
-    if why:
-        out.update(refused=True, why=why)
-        return out
     while True:
+        # Every key goes to a screen that was checked as a whole: it is the prompt, rule 3
+        # allows it, and the cursor is where the key needs it. Codex on PR #589: a pane that
+        # was started again in another folder during KEY_WAIT shows another trust prompt, and
+        # the check of the first screen says nothing about that one.
+        if not on_prompt(screen):
+            out['why'] = 'the prompt went away after a cursor key and before Enter'
+            return out
+        why = refusal(wt, screen, parent)
+        if why:
+            out.update(refused=True, why=why)
+            return out
         opts = options(screen)
         if YES not in opts:
             out['why'] = "no 'Yes' line on the prompt"
@@ -186,10 +194,7 @@ def _answer(read, send, sleep, wt, parent):
         send(key)
         out['keys'].append(key)
         sleep(KEY_WAIT)
-        screen = read()  # rule 4: read again before the next key
-        if not on_prompt(screen):
-            out['why'] = 'the prompt went away after a cursor key and before Enter'
-            return out
+        screen = read()  # rule 4: read again, and check all of it again, before the next key
     send('Enter')
     out['keys'].append('Enter')
     sleep(KEY_WAIT)
@@ -208,7 +213,7 @@ def note(res):
     if res['answered']:
         return f"answered Claude's trust prompt with Yes: {res['why']}; keys: {keys}"
     if res.get('refused'):
-        return f"did not answer Claude's trust prompt: {res['why']}"
+        return f"did not answer Claude's trust prompt: {res['why']}" + (f"; keys: {keys}" if res['keys'] else '')
     return f"tried to answer Claude's trust prompt with Yes: {res['why']}; keys: {keys}"
 
 
