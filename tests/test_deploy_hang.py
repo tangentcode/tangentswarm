@@ -14,6 +14,30 @@ from tangentswarm import deploy as D
 from test_deploy import MERGED, NEW, OLD, Fake, deploy
 
 HUNG = 'tests/test_x.py::test_hangs'
+NESTED_WAIT = 900  # s for a nested pytest run: generous, so a loaded box never fails it (#604)
+
+
+CHILD = 'tests/test_realcalls.py::test_a_child_process_that_calls_gh_fails_its_test'
+CHILD_TAIL = f"""\
+>               raise TimeoutExpired(
+                        process.args, timeout, output=stdout, stderr=stderr,
+                    )
+E               subprocess.TimeoutExpired: Command '['/home/u/.venvs/v/bin/python', '-m', 'pytest', '-q']' timed out after 120 seconds
+
+/usr/lib/python3.12/subprocess.py:1253: TimeoutExpired
+=========================== short test summary info ============================
+FAILED {CHILD}
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 5637 passed in 301.88s (0:05:01)"""
+CHILD_RUNS = {
+    'child': CHILD_TAIL,  # the #604 deploy run: its one failure was a nested pytest past its timeout
+    'child+fail': CHILD_TAIL.replace(f"FAILED {CHILD}", f"FAILED {CHILD}\nFAILED tests/test_x.py::test_y")
+                            .replace('1 failed,', '2 failed,'),
+    'child+error': CHILD_TAIL.replace(f"FAILED {CHILD}", f"FAILED {CHILD}\nERROR tests/test_x.py::test_y")
+                             .replace('1 failed,', '1 failed, 1 error,'),
+    'fail': CHILD_TAIL.replace('E               subprocess.TimeoutExpired', 'E               AssertionError')
+                      .replace(': TimeoutExpired', ': AssertionError'),
+}
 
 
 class HangFake(Fake):
@@ -30,6 +54,8 @@ class HangFake(Fake):
             if what == 'timeout':
                 Path(watch['current']).write_text(HUNG + '\n')
                 return 124, f"....\ntimed out: {HUNG} ran past the per-test timeout of {watch['per_test']}s"
+            if what in CHILD_RUNS:
+                return 1, CHILD_RUNS[what]
             return (0, '5 passed') if what == 'pass' else (1, 'FAILED tests/test_x.py::test_y')
         return super().__call__(argv, cwd=cwd, env=env, timeout=timeout, watch=watch)
 
@@ -94,6 +120,48 @@ def test_a_timeout_after_a_real_failure_does_not_reopen_the_sha(tmp_path, monkey
     D.write_log({'sha': MERGED, 'target': NEW, 'result': 'not-deployed', 'tests': 'fail'})
     D.write_log({'sha': MERGED, 'target': NEW, 'result': 'not-deployed', 'tests': 'timeout'})
     assert D.tried(NEW)
+
+
+def test_a_child_process_past_its_timeout_is_a_timeout_not_a_final_failure(tmp_path, monkeypatch):
+    """tangentswarm #604: the deploy of 03228ae1 failed one test only: its nested pytest ran past
+    the test's own subprocess timeout on the loaded box. That is a hang, tried again."""
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 2)
+    row, reports = deploy(HangFake(runs=('child',)), tmp_path=tmp_path)
+    assert row['result'] == 'not-deployed' and row['tests'] == 'timeout'
+    assert row['hung'] == CHILD and row['child_timeout'] is True
+    assert f"a child process of {CHILD}" in row['detail']
+    (why, key, pr), = reports
+    assert f"timed out in a child process of {CHILD}" in why and 'tries it once more' in why
+    assert key == f"deploy:{MERGED}:timeout:1"
+    assert not D.tried(NEW) and not D.tried(MERGED)  # the next pass tries it again
+    f = HangFake(runs=('pass',))
+    row, _ = deploy(f, tmp_path=tmp_path)
+    assert row['result'] == 'deployed' and f.head == NEW
+
+
+def test_a_child_timeout_uses_the_same_tries_as_a_hang(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 2)
+    deploy(HangFake(runs=('child',)), tmp_path=tmp_path)
+    row, reports = deploy(HangFake(runs=('timeout',)), tmp_path=tmp_path)
+    assert row['tests'] == 'timeout' and 'no more automatic tries' in reports[0][0]
+    assert D.tried(NEW)
+
+
+@pytest.mark.parametrize('what', ['child+fail', 'child+error', 'fail'])
+def test_a_child_timeout_with_another_failure_or_none_is_final(tmp_path, monkeypatch, what):
+    monkeypatch.setattr(D, 'TIMEOUT_TRIES', 5)
+    row, _ = deploy(HangFake(runs=(what,)), tmp_path=tmp_path)
+    assert row['tests'] == 'fail' and 'child_timeout' not in row and D.tried(NEW)
+
+
+def test_child_timeout_reads_the_pytest_tail():
+    assert D.child_timeout(CHILD_TAIL) == CHILD
+    assert D.child_timeout(CHILD_TAIL.replace('E               subprocess.TimeoutExpired:', 'E   x:')) == CHILD
+    assert D.child_timeout(CHILD_TAIL.replace('/usr/lib/python3.12/subprocess.py:1253: TimeoutExpired', '')) == CHILD
+    for what in ('child+fail', 'child+error', 'fail'):
+        assert D.child_timeout(CHILD_RUNS[what]) is None, what
+    assert D.child_timeout(CHILD_TAIL.replace('1 failed, 5637 passed in 301.88s (0:05:01)', '')) is None  # no summary
+    assert D.child_timeout('') is None and D.child_timeout(None) is None
 
 
 # -- run_watched, with real processes ---------------------------------------------------------
@@ -195,7 +263,7 @@ def test_a_hang_in_a_real_suite_is_named_with_its_stack(tmp_path):
         "def test_hangs_here():\n"
         "    time.sleep(120)\n"))
     cur = tmp_path / 'current'
-    rc, out = D.run_watched(innerpytest.argv(f), cwd=str(f.parent), env=innerpytest.env(), timeout=120,
+    rc, out = D.run_watched(innerpytest.argv(f), cwd=str(f.parent), env=innerpytest.env(), timeout=NESTED_WAIT,
                             per_test=2, current=str(cur), poll=0.3)
     assert rc == 124, out
     assert out.splitlines()[-1] == 'timed out: test_inner.py::test_hangs_here ran past the per-test timeout of 2s'

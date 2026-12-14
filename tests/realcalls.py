@@ -136,3 +136,13 @@ def lines(log=None):
         return Path(log).read_text().splitlines() if log else []
     except OSError:
         return []
+
+
+def new_calls_failure(log, seen):
+    """The failure text for the refused calls in log past seen[0], or ''. seen[0] moves to the
+    end of log, so each call fails one test only (the conftest's no_real_calls)."""
+    calls = lines(log)
+    new, seen[0] = calls[seen[0]:], len(calls)
+    if not new:
+        return ''
+    return 'a test called the real gh/minbot/sudo; fake it (tests/realcalls.py):\n' + '\n'.join(new[:20])

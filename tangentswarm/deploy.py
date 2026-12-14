@@ -40,7 +40,9 @@ it passes TEST_TIMEOUT s, or when one test (tests/testwatch.py writes the runnin
 runs past PER_TEST_TIMEOUT s. Its stacks are dumped first, then every process of the run is
 killed, also a forked child that left the group. The row is not-deployed with tests 'timeout'
 and the test's name, and MethBot is woken. A timeout is a flaky hang, not a result: the next
-pass tries the sha again, until TIMEOUT_TRIES of its runs timed out.
+pass tries the sha again, until TIMEOUT_TRIES of its runs timed out. tangentswarm #604: a run
+whose one failure is a child process past its own timeout (subprocess.TimeoutExpired, a nested
+pytest on a loaded box) counts as a timeout too (child_timeout), not as a final failure.
 
 GitHub events during the restart: swarm-webhook writes each delivery to its inbox before it
 answers 200, and its worker handles the inbox at start, so a delivery that was received is
@@ -57,6 +59,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -212,6 +215,31 @@ def tagged(tag, proc=Path('/proc')):
         except OSError:
             continue
     return out
+
+
+FAILED_LINE = re.compile(r'^FAILED (\S+)')
+ERROR_LINE = re.compile(r'^ERROR (\S+)')
+SUMMARY_LINE = re.compile(r'\b\d+ (?:failed|passed)\b.* in [\d.]+s\b')
+CHILD_TIMEOUT = re.compile(r'^(?:E\s+subprocess\.TimeoutExpired\b|\S+:\d+: TimeoutExpired$)')
+
+
+def child_timeout(out):
+    """tangentswarm #604: the node id of the one failed test when its only failure is a child
+    process that ran past its own timeout (subprocess.TimeoutExpired), else None. Such a run is
+    a hang of a loaded box, like a run past the per-test timeout: the deploy tries the sha again
+    (TIMEOUT_TRIES), it is not a final failure. A run with another failure or an error stays
+    final."""
+    lines = [line.rstrip() for line in (out or '').splitlines()]
+    failed = [m.group(1) for m in map(FAILED_LINE.match, lines) if m]
+    summary = [line for line in lines if SUMMARY_LINE.search(line)]
+    if len(set(failed)) != 1 or any(map(ERROR_LINE.match, lines)) or not summary:
+        return None
+    counts = dict((w, int(n)) for n, w in re.findall(r'(\d+) (\w+)', summary[-1]))
+    if counts.get('failed') != 1 or counts.get('error') or counts.get('errors'):
+        return None
+    if not any(map(CHILD_TIMEOUT.match, lines)):
+        return None
+    return failed[0]
 
 
 def current_test(path):
@@ -374,6 +402,8 @@ class Deploy:
                                 cwd=str(tree), env=env, timeout=TEST_TIMEOUT,
                                 watch=dict(per_test=PER_TEST_TIMEOUT, current=str(current)))
             hung = (current_test(current)[0] or '') if rc == 124 else None
+            if hung is None and rc != 0:
+                hung = child_timeout(out)
             return rc == 0, out, hung
         finally:
             self.drop_tree(tree)
@@ -468,10 +498,15 @@ class Deploy:
             # pass try the sha again until TIMEOUT_TRIES of its runs timed out
             row['result'] = 'not-deployed'
             row['hung'] = hung or None
-            row['detail'] = f"tests timed out in {hung or 'an unknown test'}: " + out[-800:]
+            # tangentswarm #604: or the one failure was a child process of hung past its own timeout
+            child = bool(hung) and hung == child_timeout(out)
+            if child:
+                row['child_timeout'] = True
+            where = f"a child process of {hung}" if child else (hung or 'an unknown test')
+            row['detail'] = f"tests timed out in {where}: " + out[-800:]
             n = timeouts(target, self.log) + 1  # this run is not in the log yet
             again = n < TIMEOUT_TRIES
-            self.report(f"tangentswarm main {target[:8]}: the test run timed out in {hung or 'an unknown test'}: "
+            self.report(f"tangentswarm main {target[:8]}: the test run timed out in {where}: "
                         f"not deployed, the services stay on {prev[:8]}. "
                         + ('The next deploy pass tries it once more. ' if again else
                            f"{n} runs timed out: no more automatic tries. ") + out[-400:],
