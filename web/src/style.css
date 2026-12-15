@@ -153,7 +153,9 @@ tr.row-parked td { opacity: 0.9; }
 
 /* boards (kanban) */
 .boards-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 18px; border-bottom: 1px solid var(--line); }
-#boards { overflow-x: auto; }
+/* #627: #boards scrolls on its own; boards-fit.ts sets its max-height to the visible area, so its
+   horizontal scrollbar is at the bottom of the window or just above the events panel. */
+#boards { overflow: auto; max-height: calc(100vh - 120px); overscroll-behavior-x: contain; }
 .board { padding: 10px 18px 18px; border-bottom: 1px solid var(--line); }
 .bhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 8px; }
 .kanban { display: flex; gap: 8px; align-items: flex-start; }
