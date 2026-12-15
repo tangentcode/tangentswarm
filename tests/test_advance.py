@@ -1365,7 +1365,7 @@ def test_codex_fields_read_the_page_info_that_stale_summary_needs():
     stale_summary could never establish a complete read."""
     for conn in ('reviews(last:', 'reviewThreads(last:'):
         rest = A.CODEX_FIELDS.split(conn, 1)[1]
-        assert rest.split('nodes{', 1)[0].count('pageInfo{hasPreviousPage}') == 1, conn
+        assert rest.split('nodes{', 1)[0].count('pageInfo{hasPreviousPage startCursor}') == 1, conn
 
 
 def test_a_cut_off_review_of_the_head_with_findings_keeps_the_summary_findings():
