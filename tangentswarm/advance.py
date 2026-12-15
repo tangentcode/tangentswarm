@@ -69,6 +69,12 @@ REVIEW_NODES = 'nodes{author{login} submittedAt commit{oid} comments(first:20){t
 THREAD_NODES = 'nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}'
 PAGE = 100       # nodes in one older page (GitHub's limit for one connection read)
 PAGES_MAX = 20   # older pages that one read follows; more fails closed (hasPreviousPage stays)
+READ_TRIES = 3   # whole reads when a page shows another head; then the read is {} (no head)
+
+
+class HeadMoved(Exception):
+    """tangentswarm #621 (Codex on PR #622): a page read showed another head than the first
+    read. The whole snapshot is of an old head: it is thrown away, never joined or kept."""
 
 CODEX_FIELDS = """number state isDraft author{__typename login} headRefOid headRefName baseRefName mergeable body changedFiles
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
@@ -241,9 +247,11 @@ def fill_pages(gql, repo, n, pr):
     one page per read (page_query), until GitHub says there is none. It then has every node,
     oldest first, and hasPreviousPage False, so _read_whole is True.
     It fails closed: when a page read raises, has no page info or no cursor, repeats a cursor,
-    shows another head, or PAGES_MAX pages are not enough, that connection stays as it was
-    read (hasPreviousPage still True) with the reason in its 'cut'. A GraphQL rate limit is
-    raised (the caller queues the run). Other errors are never raised."""
+    or PAGES_MAX pages are not enough, that connection stays as it was read (hasPreviousPage
+    still True) with the reason in its 'cut'. A page that shows another head raises HeadMoved:
+    the whole snapshot is old (its receipt, reviews and comments are of the old head), so the
+    caller reads the PR again (read_whole). A GraphQL rate limit is raised (the caller queues
+    the run). Other errors are never raised."""
     if not isinstance(pr, dict) or not pr:
         return pr
     for key in ('reviews', 'reviewThreads'):
@@ -266,8 +274,7 @@ def _fill(gql, repo, n, pr, key):
             seen.add(cursor)
             p = ((gql(page_query(repo, n, key, cursor)) or {}).get('repository') or {}).get('p') or {}
             if not head or (p.get('headRefOid') or '') != head:
-                why = f"the head moved during the read ({head[:8] or '?'} -> {(p.get('headRefOid') or '?')[:8]})"
-                break
+                raise HeadMoved(f"the head moved during the read ({head[:8] or '?'} -> {(p.get('headRefOid') or '?')[:8]})")
             page = p.get(key)
             pinfo = page.get('pageInfo') if isinstance(page, dict) else None
             if not isinstance(pinfo, dict) or not isinstance(pinfo.get('hasPreviousPage'), bool):
@@ -281,7 +288,7 @@ def _fill(gql, repo, n, pr, key):
         else:
             why = f'more than {PAGES_MAX} older pages of {key}'
     except Exception as e:
-        if gqlmeter.limited(e):
+        if isinstance(e, HeadMoved) or gqlmeter.limited(e):
             raise
         why = f'a page read failed: {type(e).__name__}: {str(e)[:120]}'
     return dict(pr, **{key: dict(conn, cut=why)})
@@ -296,7 +303,21 @@ def codex_details(gql, n, repo=REPO):
     """The CODEX_FIELDS of PR n, read now (one GraphQL read), or {}. tangentswarm #568: the
     answer is kept for the readers that may use a short-lived one (codex_cached)."""
     from . import prcache
-    return prcache.read(gql, repo, n, CODEX_FIELDS, complete=lambda k, node: fill_pages(gql, repo, k, node))[0]
+    for _ in range(READ_TRIES):
+        try:
+            return prcache.read(gql, repo, n, CODEX_FIELDS, complete=lambda k, node: fill_pages(gql, repo, k, node))[0]
+        except HeadMoved:
+            continue  # nothing was kept: read the whole PR again
+    return {}  # the head kept moving: no read (codex_decision: pending, no head)
+
+
+def _completed(gql, repo, n, node):
+    """fill_pages of a read of PR n that another query made; when a page shows another head,
+    a fresh whole read (codex_details) in its place (Codex on PR #622)."""
+    try:
+        return fill_pages(gql, repo, n, node)
+    except HeadMoved:
+        return codex_details(gql, n, repo)
 
 
 def codex_cached(gql, repo, numbers, max_age=None):
@@ -307,7 +328,7 @@ def codex_cached(gql, repo, numbers, max_age=None):
     from . import prcache
     return prcache.read_many(gql, repo, numbers, CODEX_FIELDS, max_age=prcache.TTL if max_age is None else max_age,
                              one=lambda n: codex_details(gql, n, repo),
-                             complete=lambda k, node: fill_pages(gql, repo, k, node))
+                             complete=lambda k, node: _completed(gql, repo, k, node))
 
 
 def addressed_threads(pr):
@@ -967,7 +988,7 @@ class Advance:
         owner, name = REPO.split('/')
         parts = ' '.join(f'p{p["number"]}: pullRequest(number:{int(p["number"])}){{{CODEX_FIELDS}}}' for p in prs)
         data = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{{parts}}}}}')['repository']
-        return {int(k[1:]): fill_pages(self.g['gql'], REPO, int(k[1:]), v) for k, v in data.items() if v}
+        return {int(k[1:]): _completed(self.g['gql'], REPO, int(k[1:]), v) for k, v in data.items() if v}
 
     def minbot_one(self, n):
         """swarm-advance --minbot N (the Stop hook, tangentswarm #28; the webhook on a clean

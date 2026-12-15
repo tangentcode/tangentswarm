@@ -158,7 +158,6 @@ def test_an_older_page_with_an_open_thread_on_the_head_keeps_findings():
 
 @pytest.mark.parametrize('why, setup', [
     ('a page read fails', lambda gh: setattr(gh, 'fail', RuntimeError('HTTP 502'))),
-    ('the head moved during the read', lambda gh: setattr(gh, 'page_head', 'c' * 40)),
     ('a page repeats the cursor', lambda gh: setattr(gh, 'cursor', f'c{A.PAGE + 1}')),
 ])
 def test_a_read_that_cannot_be_completed_stays_fail_closed(why, setup):
@@ -228,3 +227,86 @@ def test_the_page_query_reads_the_same_node_fields_and_the_head():
         q = A.page_query(REPO, 125, key, 'Y3Vyc29yOjE=')
         assert nodes in q and 'headRefOid' in q and 'before:"Y3Vyc29yOjE="' in q
         assert f'{key}(last:{A.PAGE},' in q and nodes in A.CODEX_FIELDS
+
+
+# --- Codex on PR #622: a page that shows another head throws the whole snapshot away ---
+
+NEW = 'c' * 40
+
+
+def moving(gh, moves):
+    """Make the next `moves` page reads show NEW, and each first read after a move show NEW too
+    (a push between the reads), so a fresh read is of NEW."""
+    real = gh.__call__
+    left = [moves]
+
+    def gql(q, **v):
+        if 'before:' in q and left[0] > 0:
+            left[0] -= 1
+            gh.head = NEW  # the push: every read from now on shows NEW
+            gh.comments = [stale_flags(NEW)]  # no Codex result on NEW yet
+            return {'repository': {'p': {'headRefOid': NEW, 'reviews': {'pageInfo': {'hasPreviousPage': False}, 'nodes': []}}}}
+        return real(q, **v)
+    return gql
+
+
+def test_a_head_move_during_the_pages_rereads_the_whole_pr():
+    """The first read is of H with a clean receipt; a page shows NEW. The snapshot of H is not
+    used: the read is done again, of NEW, which has no clean result."""
+    gh = pr125()
+    d = A.codex_details(moving(gh, 1), 125, REPO)
+    assert d['headRefOid'] == NEW
+    assert A.codex_decision(d)[0] != 'clean'
+
+
+def test_the_snapshot_of_an_old_head_is_never_kept():
+    gh = pr125()
+    gql = moving(gh, 1)
+    A.codex_details(gql, 125, REPO)
+    got, hits = A.codex_cached(gql, REPO, [125])
+    assert hits == {125} and got[125]['headRefOid'] == NEW
+
+
+def test_a_head_that_keeps_moving_gives_no_read():
+    """READ_TRIES whole reads all see a move: no read ({}), so nothing is clean."""
+    gh = pr125()
+    real = gh.__call__
+
+    def gql(q, **v):
+        if 'before:' in q:
+            return {'repository': {'p': {'headRefOid': NEW}}}
+        return real(q, **v)
+    assert A.codex_details(gql, 125, REPO) == {}
+    assert A.codex_decision({})[0] == 'pending'
+    assert sum('before:' not in q for q in gh.queries) == A.READ_TRIES
+
+
+def test_a_head_move_in_a_batch_read_rereads_that_pr():
+    """codex_cached's batch read: the PR whose page shows another head is read again alone."""
+    gh = pr125()
+    inner = moving(gh, 1)
+
+    def gql(q, **v):
+        if 'before:' in q:
+            return inner(q, **v)
+        one = inner(q, **v)['repository']['p']
+        if 'p125:' not in q:
+            return {'repository': {'p': one}}
+        return {'repository': {'p125': one, 'p126': dict(one, number=126)}}
+    got, _ = A.codex_cached(gql, REPO, [125, 126], max_age=0)
+    assert got[125]['headRefOid'] == NEW and A.codex_decision(got[125])[0] != 'clean'
+
+
+def test_a_head_move_in_the_cascade_read_rereads_that_pr():
+    gh = pr125()
+    inner = moving(gh, 1)
+
+    def gql(q, **v):
+        if 'before:' in q:
+            return inner(q, **v)
+        one = inner(q, **v)['repository']['p']
+        return {'repository': {'p125': one}} if 'p125:' in q else {'repository': {'p': one}}
+    adv = A.Advance.__new__(A.Advance)
+    adv.g = {'gql': gql}
+    d = adv.details([{'number': 125}])[125]
+    assert d['headRefOid'] == NEW and A.codex_decision(d)[0] != 'clean'
