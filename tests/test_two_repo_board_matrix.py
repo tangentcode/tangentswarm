@@ -408,7 +408,8 @@ def no_flag(monkeypatch):
 
 def test_project_4_alone_keeps_its_own_park_step():
     acts = W.classify('projects_v2_item', move(board.IN_PROGRESS, board.AUTO_REVIEW, who='x[bot]'), poke=False)
-    assert [a.kind for a in acts] == ['skip']
+    # tangentswarm #625: the move into Auto Review gets its MinBot check of an answered head; no park
+    assert [a.kind for a in acts] == ['entered_review']
 
 
 @pytest.mark.parametrize('to', [board.AUTO_REVIEW, board.NEEDS_INPUT, board.READY])
