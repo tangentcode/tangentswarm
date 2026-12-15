@@ -134,11 +134,14 @@ def _limited(e):
     return gqlmeter.limited(e)
 
 
-def fetch(gql, repo, numbers, fields, one=None):
+def fetch(gql, repo, numbers, fields, one=None, complete=None):
     """{number: node} of the PRs numbers of repo, read now: one aliased query for each BATCH
     of them. A PR that GitHub does not have is {}. When a batch fails (not on a rate limit),
     each of its PRs is read alone, so one bad PR never hides the others; that read raises
-    what it meets. one(n): the caller's own read of one PR (default: the query with alias p)."""
+    what it meets. one(n): the caller's own read of one PR (default: the query with alias p).
+    complete(n, node): the caller's own completion of a node read here (tangentswarm #621:
+    advance.fill_pages reads the older pages), before the answer is kept. A node that one(n)
+    gave is the caller's already."""
     out = {}
     numbers = [int(n) for n in numbers]
     for i in range(0, len(numbers), BATCH):
@@ -154,15 +157,19 @@ def fetch(gql, repo, numbers, fields, one=None):
             if got is not None and any(f'p{n}' not in got for n in chunk):
                 got = None  # not the answer of this query
         if got is not None:
-            out.update({n: got.get(f'p{n}') or {} for n in chunk})
+            out.update({n: _complete(complete, n, got.get(f'p{n}') or {}) for n in chunk})
             continue
         for n in chunk:
             if one is not None:
                 out[n] = one(n) or {}
                 continue
             d = gql(query(repo, [n], fields))
-            out[n] = ((d or {}).get('repository') or {}).get('p') or {}
+            out[n] = _complete(complete, n, ((d or {}).get('repository') or {}).get('p') or {})
     return out
+
+
+def _complete(complete, n, node):
+    return complete(n, node) or {} if complete is not None and node else node
 
 
 def _settled(node):
@@ -171,12 +178,12 @@ def _settled(node):
     return bool(node) and node.get('mergeable') != 'UNKNOWN'
 
 
-def read_many(gql, repo, numbers, fields, max_age=0, now=None, one=None, ci=False):
+def read_many(gql, repo, numbers, fields, max_age=0, now=None, one=None, ci=False, complete=None):
     """({number: node}, the set of numbers answered from the cache) for the PRs numbers of
     repo with the GraphQL fields `fields`. max_age > 0: a kept answer younger than max_age s
     is used; the others are read with ONE aliased query and kept. max_age 0: every PR is read
     now (and kept). A PR that GitHub does not have is {}. A failed read raises and keeps
-    nothing. A cache file that cannot be read or written is never an error. one: see fetch.
+    nothing. A cache file that cannot be read or written is never an error. one, complete: see fetch.
     ci: True when fields hold check or status state of the head (statusCheckRollup, check
     suites): then a check delivery of the head makes the answer old too."""
     now = now or _time
@@ -184,7 +191,7 @@ def read_many(gql, repo, numbers, fields, max_age=0, now=None, one=None, ci=Fals
     if not numbers:
         return {}, set()
     if TTL <= 0:
-        return fetch(gql, repo, numbers, fields, one), set()
+        return fetch(gql, repo, numbers, fields, one, complete), set()
     p, fk = path(repo), fkey(fields)
     d = _load(p)
     t0 = now()
@@ -200,7 +207,7 @@ def read_many(gql, repo, numbers, fields, max_age=0, now=None, one=None, ci=Fals
         return out, hits
     gens = {n: _entry(d, n)['gen'] for n in miss}
     # each node through JSON: the same types as a kept answer
-    fresh = {n: json.loads(json.dumps(node)) for n, node in fetch(gql, repo, miss, fields, one).items()}
+    fresh = {n: json.loads(json.dumps(node)) for n, node in fetch(gql, repo, miss, fields, one, complete).items()}
     out.update(fresh)
     try:
         with _locked(p):
@@ -220,9 +227,9 @@ def read_many(gql, repo, numbers, fields, max_age=0, now=None, one=None, ci=Fals
     return {n: out.get(n) or {} for n in numbers}, hits
 
 
-def read(gql, repo, n, fields, max_age=0, now=None, ci=False):
+def read(gql, repo, n, fields, max_age=0, now=None, ci=False, complete=None):
     """(node, cached) of PR n of repo: read_many for one PR."""
-    out, hits = read_many(gql, repo, [n], fields, max_age=max_age, now=now, ci=ci)
+    out, hits = read_many(gql, repo, [n], fields, max_age=max_age, now=now, ci=ci, complete=complete)
     return out.get(int(n)) or {}, int(n) in hits
 
 

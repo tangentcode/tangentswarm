@@ -63,13 +63,20 @@ MAX_PASSES = int(os.environ.get('SWARM_CASCADE_MAX_PASSES', '10'))  # cascade pa
 RERUN = Path(os.environ.get('SWARM_CASCADE_RERUN', str(gatelock.LOCK.with_name('swarm-serial.rerun'))))
 DEPLOY_FALLBACK = int(os.environ.get('SWARM_DEPLOY_FALLBACK', '180'))  # then accept a .deploy-sha that contains the head
 
+# tangentswarm #621: the node fields of the two connections that stale_summary needs in full.
+# fill_pages reads their older pages with the same fields.
+REVIEW_NODES = 'nodes{author{login} submittedAt commit{oid} comments(first:20){totalCount nodes{body}}}'
+THREAD_NODES = 'nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}'
+PAGE = 100       # nodes in one older page (GitHub's limit for one connection read)
+PAGES_MAX = 20   # older pages that one read follows; more fails closed (hasPreviousPage stays)
+
 CODEX_FIELDS = """number state isDraft author{__typename login} headRefOid headRefName baseRefName mergeable body changedFiles
  closingIssuesReferences(first:3){nodes{number comments(last:1){nodes{body createdAt}}}}
  comments(last:40){nodes{author{__typename login} body createdAt updatedAt}}
  repository{nameWithOwner}
  commits(last:1){nodes{commit{committedDate}}}
- reviews(last:30){pageInfo{hasPreviousPage} nodes{author{login} submittedAt commit{oid} comments(first:20){totalCount nodes{body}}}}
- reviewThreads(last:60){pageInfo{hasPreviousPage} nodes{id isResolved isOutdated comments(first:1){nodes{author{login} originalCommit{oid} path body}}}}
+ reviews(last:30){pageInfo{hasPreviousPage startCursor} """ + REVIEW_NODES + """}
+ reviewThreads(last:60){pageInfo{hasPreviousPage startCursor} """ + THREAD_NODES + """}
  """ + stacked.FIELDS
 
 
@@ -216,6 +223,70 @@ def _read_whole(pr, key):
     return isinstance(info, dict) and info.get('hasPreviousPage') is False
 
 
+def page_query(repo, n, key, before):
+    """tangentswarm #621: the read of one older page of connection key ('reviews' or
+    'reviewThreads') of PR n: the PAGE nodes before cursor before. The cursor is in the query
+    text as a JSON string. It reads the head too, so a page of another head is never joined."""
+    owner, name = repo.split('/', 1)
+    nodes = REVIEW_NODES if key == 'reviews' else THREAD_NODES
+    return (f'query{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)}){{p: pullRequest(number:{int(n)}){{'
+            f'headRefOid {key}(last:{PAGE},before:{json.dumps(str(before))}){{'
+            f'pageInfo{{hasPreviousPage startCursor}} {nodes}}}}}}}}}')
+
+
+def fill_pages(gql, repo, n, pr):
+    """tangentswarm #621 (platform #125: 46 reviews, the reviews(last:30) read had an earlier
+    page, so stale_summary failed closed for ever): PR read pr with every review and every
+    review thread. A connection whose pageInfo says there is an earlier page is followed back,
+    one page per read (page_query), until GitHub says there is none. It then has every node,
+    oldest first, and hasPreviousPage False, so _read_whole is True.
+    It fails closed: when a page read raises, has no page info or no cursor, repeats a cursor,
+    shows another head, or PAGES_MAX pages are not enough, that connection stays as it was
+    read (hasPreviousPage still True) with the reason in its 'cut'. A GraphQL rate limit is
+    raised (the caller queues the run). Other errors are never raised."""
+    if not isinstance(pr, dict) or not pr:
+        return pr
+    for key in ('reviews', 'reviewThreads'):
+        pr = _fill(gql, repo, n, pr, key)
+    return pr
+
+
+def _fill(gql, repo, n, pr, key):
+    conn = pr.get(key)
+    info = conn.get('pageInfo') if isinstance(conn, dict) else None
+    if not isinstance(info, dict) or info.get('hasPreviousPage') is not True:
+        return pr
+    head = pr.get('headRefOid') or ''
+    nodes, cursor, seen, why = list(conn.get('nodes') or []), info.get('startCursor'), set(), ''
+    try:
+        for _ in range(PAGES_MAX):
+            if not cursor or cursor in seen:
+                why = f'GitHub gave no new cursor for the older {key}'
+                break
+            seen.add(cursor)
+            p = ((gql(page_query(repo, n, key, cursor)) or {}).get('repository') or {}).get('p') or {}
+            if not head or (p.get('headRefOid') or '') != head:
+                why = f"the head moved during the read ({head[:8] or '?'} -> {(p.get('headRefOid') or '?')[:8]})"
+                break
+            page = p.get(key)
+            pinfo = page.get('pageInfo') if isinstance(page, dict) else None
+            if not isinstance(pinfo, dict) or not isinstance(pinfo.get('hasPreviousPage'), bool):
+                why = f'a page of older {key} came with no page info'
+                break
+            nodes = list(page.get('nodes') or []) + nodes
+            if not pinfo['hasPreviousPage']:
+                return dict(pr, **{key: dict(conn, nodes=[x for x in nodes if x], pageInfo={
+                    'hasPreviousPage': False, 'startCursor': pinfo.get('startCursor')})})
+            cursor = pinfo.get('startCursor')
+        else:
+            why = f'more than {PAGES_MAX} older pages of {key}'
+    except Exception as e:
+        if gqlmeter.limited(e):
+            raise
+        why = f'a page read failed: {type(e).__name__}: {str(e)[:120]}'
+    return dict(pr, **{key: dict(conn, cut=why)})
+
+
 def codex_clean(pr):
     """hr-gate condition 3 on the exact head: codex_decision() is clean."""
     return codex_decision(pr)[0] == 'clean'
@@ -225,7 +296,7 @@ def codex_details(gql, n, repo=REPO):
     """The CODEX_FIELDS of PR n, read now (one GraphQL read), or {}. tangentswarm #568: the
     answer is kept for the readers that may use a short-lived one (codex_cached)."""
     from . import prcache
-    return prcache.read(gql, repo, n, CODEX_FIELDS)[0]
+    return prcache.read(gql, repo, n, CODEX_FIELDS, complete=lambda k, node: fill_pages(gql, repo, k, node))[0]
 
 
 def codex_cached(gql, repo, numbers, max_age=None):
@@ -235,7 +306,8 @@ def codex_cached(gql, repo, numbers, max_age=None):
     read the PR again (codex_details) before any move, relay or comment (AGENTS.md class 1)."""
     from . import prcache
     return prcache.read_many(gql, repo, numbers, CODEX_FIELDS, max_age=prcache.TTL if max_age is None else max_age,
-                             one=lambda n: codex_details(gql, n, repo))
+                             one=lambda n: codex_details(gql, n, repo),
+                             complete=lambda k, node: fill_pages(gql, repo, k, node))
 
 
 def addressed_threads(pr):
@@ -895,7 +967,7 @@ class Advance:
         owner, name = REPO.split('/')
         parts = ' '.join(f'p{p["number"]}: pullRequest(number:{int(p["number"])}){{{CODEX_FIELDS}}}' for p in prs)
         data = self.g['gql'](f'query{{repository(owner:"{owner}",name:"{name}"){{{parts}}}}}')['repository']
-        return {int(k[1:]): v for k, v in data.items() if v}
+        return {int(k[1:]): fill_pages(self.g['gql'], REPO, int(k[1:]), v) for k, v in data.items() if v}
 
     def minbot_one(self, n):
         """swarm-advance --minbot N (the Stop hook, tangentswarm #28; the webhook on a clean
