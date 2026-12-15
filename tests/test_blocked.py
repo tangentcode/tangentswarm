@@ -843,6 +843,27 @@ def test_the_lift_of_an_issue_with_a_flow_pr_moves_it_to_active(monkeypatch, rep
     assert f'{repo}#125' in r['why']
 
 
+# Codex on PR #624: a work2 issue stays in its side lane after the lift, even with a flow PR
+def test_the_lift_of_a_work2_issue_with_a_flow_pr_does_not_make_it_active(monkeypatch):
+    h = (Hub().add(TS, 621, state='CLOSED')
+         .add(PTW, 974, kind='Issue', labels=['blocked', 'work2'], col=board.BLOCKED)
+         .add(PTW, 125, col=board.AUTO_REVIEW, closes=[(PTW, 974)]).block((PTW, 974), (TS, 621)))
+    m = Mover()
+    monkeypatch.setattr(B, '_move', m)
+    assert B.check(PTW, 974, gql=h.gql, sh=h.sh)['state'] == 'lifted'
+    assert m.calls == [(PTW, 974, 'issue', board.BACKLOG, board.BLOCKED)]
+
+
+# class 1: a new hold (the label back on) between the lift and the step: no move to Active
+def test_a_new_hold_before_the_next_step_keeps_the_issue_out_of_active():
+    h = (Hub().add(PTW, 974, kind='Issue', col=board.BACKLOG)
+         .add(PTW, 125, col=board.AUTO_REVIEW, closes=[(PTW, 974)]))
+    h.before[(PTW, 974)] = lambda: h.items[(PTW, 974)]['labels'].append('blocked')
+    m, o = Mover(), Waker()
+    note = _step(h, PTW, 974, m, o)
+    assert m.calls == [] and 'stays in Backlog' in note
+
+
 # class 1: the PR column is read fresh at the next step, not from the read of the lift
 def test_a_pr_that_left_the_flow_before_the_next_step_sends_the_issue_to_backlog(monkeypatch):
     h = (Hub().add(TS, 621, state='CLOSED').add(PTW, 974, kind='Issue', labels=['blocked'], col=board.BLOCKED)

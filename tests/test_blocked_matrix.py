@@ -175,11 +175,24 @@ LIFT_TO_ACTIVE_MATRIX = (
     + [(icol, board.AUTO_REVIEW, 'OPEN', True, 'stay') for icol in (board.TRIAGE, board.INBOX, board.DISCUSS,
                                                                      board.ACTIVE, None)]
 )
+# Codex on PR #624: the issue's labels; a work2 or blocked issue never goes to Active
+# (issue column, issue labels, expected)
+LIFT_LABEL_MATRIX = [
+    (board.BLOCKED, (), board.ACTIVE),
+    (board.BLOCKED, ('fast-track',), board.ACTIVE),
+    (board.BLOCKED, ('work2',), board.BACKLOG),
+    (board.BLOCKED, ('Work2',), board.BACKLOG),
+    (board.BLOCKED, ('blocked',), board.BACKLOG),
+    (board.BLOCKED, ('Blocked', 'work2'), board.BACKLOG),
+    (board.BACKLOG, (), board.ACTIVE),
+    (board.BACKLOG, ('work2',), 'stay'),
+    (board.BACKLOG, ('blocked',), 'stay'),
+]
 
 
 @pytest.mark.parametrize('repo', [PTW, TS])
 @pytest.mark.parametrize('icol,pcol,pstate,same_board,want', LIFT_TO_ACTIVE_MATRIX)
-def test_lifted_issue_with_a_pr_matrix(repo, icol, pcol, pstate, same_board, want):
+def test_lifted_issue_with_a_pr_matrix(repo, icol, pcol, pstate, same_board, want, labels=()):
     from tangentswarm import blocked as B
     b = board.for_repo(repo)
     other = board.for_repo(TS if repo == PTW else PTW)
@@ -187,7 +200,7 @@ def test_lifted_issue_with_a_pr_matrix(repo, icol, pcol, pstate, same_board, wan
     pid = b.id if same_board else other.id
     cards = [{'id': 'I1', 'project': {'id': b.id}, 'fieldValueByName': {'name': icol}}] if icol else []
     pr_cards = [{'id': 'P9', 'project': {'id': pid}, 'fieldValueByName': {'name': pcol}}] if pcol else []
-    node = {'__typename': 'Issue', 'state': 'OPEN', 'labels': _labels(), 'comments': {'nodes': []},
+    node = {'__typename': 'Issue', 'state': 'OPEN', 'labels': _labels(*labels), 'comments': {'nodes': []},
             'projectItems': {'nodes': cards},
             'closedByPullRequestsReferences': {'nodes': [
                 {'number': 9, 'state': pstate, 'repository': {'nameWithOwner': repo},
@@ -202,3 +215,9 @@ def test_lifted_issue_with_a_pr_matrix(repo, icol, pcol, pstate, same_board, wan
         assert moves == [(repo, 7, 'issue', 'I1', want, board.column({'name': icol}))], note
     if want == board.ACTIVE:
         assert f'{repo}#9' in note
+
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+@pytest.mark.parametrize('icol,labels,want', LIFT_LABEL_MATRIX)
+def test_lifted_issue_labels_matrix(repo, icol, labels, want):
+    test_lifted_issue_with_a_pr_matrix(repo, icol, board.AUTO_REVIEW, 'OPEN', True, want, labels=labels)

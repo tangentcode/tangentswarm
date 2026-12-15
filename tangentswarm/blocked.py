@@ -214,6 +214,17 @@ def work_prs(node, repo):
     return out
 
 
+WORK2 = 'work2'  # the side lane: never in Active (bin/active-gate, sanity rule active-work2)
+
+
+def may_be_active(node):
+    """tangentswarm #623 (Codex on PR #624): the issue node may go to Active after a lift. Not
+    with the work2 label (it stays in its side lane), and not with the `blocked` label (a new hold
+    came in after the lift read it). Labels are matched without case, as active-gate does."""
+    names = {(x or '').lower() for x in _names(node)}
+    return WORK2 not in names and not is_blocked(_names(node))
+
+
 def card_of(node, repo):
     """(project item id, column) of the item's card on its repo's board, or (None, None)."""
     from . import board
@@ -654,7 +665,8 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
         the pull picks it like any other unblocked Backlog card (its cached blocker read is
         dropped, so the next pick reads it again);
       - tangentswarm #623: an issue in Blocked or Backlog with an open PR on its board that
-        closes it (work_prs: the PR in a flow column or in Blocked) goes to Active, as the
+        closes it (work_prs: the PR in a flow column or in Blocked) and no work2 or `blocked`
+        label (may_be_active) goes to Active, as the
         workflow rule issue-not-active says. The pull must not start a second worker for it,
         and active-gate --promote-missing runs only after a Project 4 merge;
       - a PR in Blocked goes to In Progress, the normal flow, and a PR in In Progress stays: its
@@ -673,7 +685,7 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
     card, col = card_of(item, repo)
     if kind == 'issue':
         N.forget(repo, n)
-        prs = work_prs(item, repo) if col in (board.BLOCKED, board.BACKLOG) else []
+        prs = work_prs(item, repo) if col in (board.BLOCKED, board.BACKLOG) and may_be_active(item) else []
         if prs:
             (move or _move)(repo, n, kind, card, board.ACTIVE, col)
             return (f"moved {repo}#{n} {col} -> Active: open PR "
