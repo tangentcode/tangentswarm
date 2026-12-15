@@ -67,6 +67,24 @@ body.events-open .events-dock{display:flex}body.events-open{padding-bottom:34vh}
 .events-grip{height:6px;background:var(--head)}
 .ev{padding:4px 18px;font-size:12px;border-bottom:1px solid var(--line);display:flex;gap:12px}
 .ev .tm{color:var(--muted);width:70px}
+
+header{padding:7px 230px 7px 14px;gap:4px 18px}.uptime{top:9px;right:14px}
+.usage-strip{padding:2px 14px}.mock-banner{padding:2px 14px;font-size:11px}
+.boards-bar{padding:5px 14px;gap:6px 12px}.legend{padding:4px 14px;gap:4px 16px}
+.tv-table thead th{height:92px}
+th.col,td.cell{width:22px;min-width:22px;max-width:22px}
+th.col .rot{left:9px;bottom:3px;font-size:11.5px}
+.tv-table td.t{padding:3px 8px;white-space:nowrap}
+.tv-table td.ttl{white-space:normal;width:100%;line-height:1.3}
+.tv-table th.t{padding:0 8px 4px}.tv-table th.ttl{width:100%}
+td.num{width:44px}
+.tv-table td.bd{padding-right:4px}.tv-table td.bd .btag{margin-right:5px;font-size:10px}
+.type{margin-right:7px;font-size:10px;padding:0 5px}
+.sq{width:12px;height:12px}
+tr.lane td{padding:2px 8px;font-size:13px}
+.desc{color:var(--muted);font-size:12.5px}
+.tv{padding:0 0 8px 20px}
+.ev{padding:2px 14px}
 </style></head><body>
 <div class="usage-strip"><span class="ubar"><span class="muted">minbot</span><span class="utrack"><span class="ufill" style="width:41%"></span></span><span class="muted">41%</span></span><span class="ubar"><span class="muted">swarm</span><span class="utrack"><span class="ufill" style="width:23%"></span></span><span class="muted">23%</span></span></div>
 <div class="mock-banner">MOCKUP - example layout only, not live. Rows marked P6 are real open Project 6 items as of Dec 15; Project 4 / 8 / 9 rows are made-up examples.</div>
@@ -78,7 +96,7 @@ body.events-open .events-dock{display:flex}body.events-open{padding-bottom:34vh}
 <div class="boards-bar">
  <div class="board-tabs"><button class="vtab on">All boards</button><button class="vtab">P4 platform</button><button class="vtab">P5 implish</button><button class="vtab">P6 methodology</button><button class="vtab">P8 tangent</button><button class="vtab">P9 bex</button></div>
  <label class="toggle"><input type="checkbox" id="lanes" checked> Swimlanes</label>
- <button class="btn">Reload</button><span class="muted small">12 columns &middot; 22 open issues &middot; 11 linked PRs &middot; updated 11:52 AM ET</span>
+ <button class="btn">Reload</button><span class="muted small">12 columns &middot; 21 open issues &middot; 14 linked PRs &middot; updated 11:52 AM ET</span>
 </div>
 <div class="legend">
  <span class="k"><span class="sq issue"></span> issue: its column</span>
@@ -88,7 +106,7 @@ body.events-open .events-dock{display:flex}body.events-open{padding-bottom:34vh}
 </div>
 <div class="tv"><table class="tv-table" id="tv"></table></div>
 <div class="events-dock"><div class="events-grip"></div>
- <div style="padding:6px 18px" class="small muted">Events &mdash; same split view as today; the table keeps scrolling above it (the matrix scrolls with the table, no hidden scroll bar)</div>
+ <div style="padding:6px 18px" class="small muted">Events &mdash; same split view as today; the table keeps scrolling above it (the matrix stays on the left of each row, so the title column never needs a side scroll bar)</div>
  <div class="ev"><span class="tm mono">11:51:07</span><span>merge</span><span class="muted">tangentswarm #628 -&gt; main (script, head 1b2c3d4 reviewed, CI green)</span></div>
  <div class="ev"><span class="tm mono">11:49:40</span><span>staging</span><span class="muted">#546 waits on #545 (blocked-by), Staging place empty</span></div>
  <div class="ev"><span class="tm mono">11:46:12</span><span>board</span><span class="muted">tangentswarm #627 -&gt; Active</span></div>
@@ -102,13 +120,14 @@ const BOARDS=[
  {name:"P4 platform",cols:P4,rows:[
   [930,"Backlog items from the platform epic: retry policy for deploy gate",["fast-track"],"Backlog",[]],
   [903,"Deploy gate: show the reason a deploy is held",[],"Backlog",[]],
-  [881,"Editor: autosave conflict dialog loses the draft",["bug"],"In Progress",[{n:883,col:"Human Review"},{n:828,col:"In Progress",draft:1}]],
+  [881,"Editor: autosave conflict dialog loses the draft",["bug"],"In Progress",[{n:883,col:"Human Review"},{n:828,col:"In Progress",draft:1}],"when two tabs save the same page the conflict dialog replaces the unsaved text with the server copy"],
   [872,"TypeScript front door: move the health route",[],"Staging",[{n:876,col:"Staging"}]],
   [866,"Settings page: split profile and billing",[],"Auto Review",[{n:869,col:"Auto Review"},{n:870,col:"In Progress",draft:1},{n:871,col:"Backlog",draft:1}]],
   [858,"Webhook retries need a dead-letter list",[],"Discuss",[]],
  ]},
  {name:"P6 methodology",cols:P6.concat(["Discuss","Deferred"]),real:1,rows:[
-  [627,"Status page: boards horizontal scrollbar off-screen",["bug","fast-track"],"Active",[{n:628,col:"In Progress"}]],
+  [629,"Status page: table view with narrow Kanban column grid (mockup)",[],"Triage",[],"one row per open issue, the matrix of narrow columns on the left, the title and description get the whole rest of the line, so a long title wraps instead of being cut off at the edge of the page"],
+  [627,"Status page: boards horizontal scrollbar off-screen",["bug","fast-track"],"Active",[{n:628,col:"In Progress"}],"the scroll bar sits below the fold; show one above the events list or arrow buttons on hover"],
   [545,"Register the self-hosted CI runners on tcode and bex",["fast-track"],"Active",[{n:619,col:"Needs Input",draft:1}]],
   [546,"Switch platform and methodology Linux CI jobs to the new runners",["fast-track","blocked"],"Blocked",[]],
   [530,"Test fixtures leak into the live swarm web board",["fast-track"],"Triage",[]],
@@ -131,15 +150,15 @@ const BOARDS=[
 const Q=new URLSearchParams(location.search);window.FORCE=+Q.get('force')||0;if(Q.get('events'))document.body.classList.add('events-open');const tv=document.getElementById('tv');
 function sq(kind,n,col,title,draft,force){const t=(kind==='issue'?'issue #':'PR #')+n+' - '+col;return '<span class="sq '+kind+(draft?' draft':'')+(force?' force':'')+'" data-tip="'+t+(draft?' (draft)':'')+'"></span>'}
 function render(){
- let h='<thead><tr><th class="t num">#</th><th class="t">Ticket</th>';
- COLS.forEach((c,i)=>{h+='<th class="col'+(i%2?' odd':'')+(i>=10?' only':'')+'"><div class="rot">'+c+'<span class="n">'+(i<10?'':'')+'</span></div></th>'});
- h+='<th style="width:100%"></th></tr></thead><tbody>';
+ let h='<thead><tr>';
+ COLS.forEach((c,i)=>{h+='<th class="col'+(i%2?' odd':'')+(i>=10?' only':'')+'"><div class="rot">'+c+'</div></th>'});
+ h+='<th class="t num">#</th><th class="t bd">Board</th><th class="t ttl">Ticket</th></tr></thead><tbody>';
  const lanes=document.getElementById('lanes').checked;
  BOARDS.forEach(b=>{
   if(lanes)h+='<tr class="lane"><td colspan="'+(COLS.length+3)+'"><span class="btag" style="font-size:12px">'+b.name+'</span><span class="cnt">'+b.rows.length+' open issues'+(b.real?' &middot; real data':'')+'</span></td></tr>';
   b.rows.forEach(r=>{
-   const [n,title,labels,col,prs]=r;
-   h+='<tr class="row"><td class="t num mono"><a class="tnum" href="#">#'+n+'</a></td><td class="t"><div class="title">'+(lanes?'':'<span class="btag">'+b.name+'</span> ')+'<span class="type i">issue</span>'+title+labels.map(l=>'<span class="lbl lbl-'+l+'">'+l+'</span>').join('')+(prs.length?'<span class="lbl">'+prs.length+' PR'+(prs.length>1?'s':'')+'</span>':'')+'</div></td>';
+   const [n,title,labels,col,prs,desc]=r;
+   h+='<tr class="row">';
    COLS.forEach((c,i)=>{
     let cell='';
     if(c===col)cell+=sq('issue',n,col,title);
@@ -147,7 +166,9 @@ function render(){
     const missing=b.cols.indexOf(c)<0;
     h+='<td class="cell'+(i%2?' odd':'')+(missing?' dimcell':'')+'">'+cell+'</td>';
    });
-   h+='<td></td></tr>';
+   h+='<td class="t num mono"><a class="tnum" href="#">#'+n+'</a></td>';
+   h+='<td class="t bd"><span class="btag">'+b.name.split(' ')[0]+'</span><span class="type i">issue</span></td>';
+   h+='<td class="t ttl">'+title+labels.map(l=>'<span class="lbl lbl-'+l+'">'+l+'</span>').join('')+(prs.length?'<span class="lbl">'+prs.length+' PR'+(prs.length>1?'s':'')+'</span>':'')+(desc?'<span class="desc"> &mdash; '+desc+'</span>':'')+'</td></tr>';
   });
  });
  tv.innerHTML=h+'</tbody>';
