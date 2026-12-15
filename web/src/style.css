@@ -280,7 +280,21 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
   white-space: nowrap; font-size: 11.5px; color: var(--fg); font-weight: 600;
 }
 .tv-table th.col.only .rot { color: var(--muted); font-weight: 500; }
-.tv-table th.col.odd, .tv-table td.cell.odd { background-color: rgba(255, 255, 255, 0.025); }
+.tv-table td.cell.odd { background-color: rgba(255, 255, 255, 0.025); }
+/* The sticky head is opaque (#631): the odd band is --head with the same 2.5% white, as a solid
+   color, so the rows do not show through while they scroll under it. */
+.tv-table thead th.col.odd { background-color: #1c1f27; }
+.tv-table th.col { cursor: pointer; }
+.tv-table th.col.off .rot { color: var(--muted); font-weight: 400; text-decoration: line-through; opacity: 0.6; }
+.tv-table th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+.tv-table th.sortable.on { color: var(--fg); }
+.tv-table th.sortable.on::after { content: " \25BE"; }
+.tv-table th.sortable.on.rev::after { content: " \25B4"; }
+.tv-table tr.tv-hidden td { padding: 6px 8px; font-size: 12px; color: var(--muted); border-bottom: none; }
+.tv-table tr.done td.t { opacity: 0.7; }
+.boards-bar .tv-controls { margin-left: auto; display: inline-flex; gap: 14px; align-items: center; }
+.boards-bar .tv-controls[hidden] { display: none; }
+.boards-bar .tv-controls select { background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
 .tv-table td.cell { text-align: center; border-left: 1px solid rgba(38, 42, 51, 0.55); line-height: 0; padding: 3px 0; }
 .tv-table td.cell.dimcell { background-image: repeating-linear-gradient(135deg, transparent 0 3px, rgba(255, 255, 255, 0.05) 3px 4px); }
 .tv-table tr.tv-lane td { background: var(--head); padding: 2px 8px; font-size: 13px; font-weight: 700; border-top: 1px solid var(--line); }
@@ -291,6 +305,7 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .sq.issue { background: var(--working); border-radius: 2px; }
 .sq.pr { background: var(--program); transform: rotate(45deg) scale(0.78); border-radius: 2px; }
 .sq.pr.draft { background: transparent; border: 2px solid var(--program); }
+.sq.pr.offboard { background: transparent; border: 2px dashed var(--program); }
 .type { font-size: 10px; font-weight: 600; padding: 0 5px; border-radius: 3px; color: #0b0d10; }
 .type.i { background: var(--working); }
 .type.p { background: var(--program); }

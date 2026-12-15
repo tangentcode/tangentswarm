@@ -79,7 +79,11 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
 - The Table view (tangentswarm #629, `src/table-view.ts`, URL `#table`) shows the board data
   of the Boards view as a table, with the same board tabs, All boards button, Swimlanes toggle
   and Reload button. It uses the same data and the same WebSocket push as the Boards view.
-  - One row per open issue. Done and Canceled items, and closed or merged items, are left out.
+  - One row per open issue. Canceled items and PRs closed without a merge are left out. Done,
+    closed and merged items are left out too, except the ones closed or merged in the Done
+    window (the "Done in last" menu, 7 days by default; tangentswarm #631). Those show in a
+    Done column at the right end. The time is the close or merge time, else the last move of
+    the card.
   - On the left of each row is a matrix of narrow columns, one per board column, with the
     labels at an angle. The columns are the shared columns of the loaded boards
     (`board-lanes.ts`), kept to the ones the shown boards have or a square uses. A column that
@@ -87,8 +91,21 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - The issue has a green square in its column. Each PR that closes the issue has a blue
     diamond in the PR's own column (a hollow diamond for a draft). The link comes from the
     `closes` list of a PR card (`closingIssuesReferences`, `server/card-closes.mts`), by
-    `owner/repo#n`, on any loaded board. A PR that closes no shown issue has its own row.
-  - Swimlanes on: one group per board. Off: one list, sorted by the column of the row.
+    `owner/repo#n`, on any loaded board. The issue side links too (#631): each issue card has
+    the open PRs that close it (`closedByPullRequestsReferences`, the `closedBy` list). A PR
+    of that list that is on no loaded board is a dashed diamond in the issue's own column.
+    A PR that closes no shown issue has its own row.
+  - Sort (#631): the "Sort by" menu at the right end of the bar. Created (newest first) is
+    the default, a fixed order, so a row does not jump on an update. Furthest along puts the
+    rightmost mark first (a tie: the most recently moved). Recently moved or updated uses the
+    item and content times of the row card and its linked PRs. A click on the `#` or Board
+    head sorts by it, and a second click reverses the order. Swimlanes on: one group per
+    board, each sorted on its own.
+  - A click on a column label hides the rows whose marks are all in that column, and a second
+    click shows them. A hidden column has a struck-out label, and a line under the rows says
+    how many are hidden. Deferred and Discuss are hidden by default.
+  - The sort, the hidden columns and the Done window are kept in localStorage
+    (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
   - A click on a row opens the ticket. The table fits the page width: the title wraps.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.

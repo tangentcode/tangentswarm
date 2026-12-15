@@ -64,7 +64,7 @@ import { columnIndex, createProjectLists, mergeBoards, pickBoards, swarmKeysOf }
 import { loadConfig, PYTHON } from './config.mts';
 import { createSiteAuth } from './site-auth.mts';
 import { workerIndex } from './worker-index.mts';
-import { closesOf } from './card-closes.mts';
+import { closedByOf, closesOf } from './card-closes.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -733,11 +733,12 @@ const BOARD_Q = `query($org:String!,$n:Int!,$c:String){
  rateLimit{cost remaining resetAt}
  organization(login:$org){projectV2(number:$n){title url
   field(name:"Status"){...on ProjectV2SingleSelectField{options{name}}}
-  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id
+  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id updatedAt
    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name}}
    content{__typename
-    ...on Issue{number title url state repository{nameWithOwner} labels(first:10){nodes{name}}}
-    ...on PullRequest{number title url state isDraft repository{nameWithOwner} labels(first:10){nodes{name}}
+    ...on Issue{number title url state createdAt updatedAt closedAt repository{nameWithOwner} labels(first:10){nodes{name}}
+     closedByPullRequestsReferences(first:5, includeClosedPrs:false){nodes{number title url isDraft repository{nameWithOwner}}}}
+    ...on PullRequest{number title url state isDraft createdAt updatedAt closedAt mergedAt repository{nameWithOwner} labels(first:10){nodes{name}}
      closingIssuesReferences(first:5){nodes{number repository{nameWithOwner}}}}
     ...on DraftIssue{title}}}}}}}`;
 
@@ -770,6 +771,8 @@ function saveBoardsCache(list) {
   }
 }
 
+const str = (v) => (typeof v === 'string' ? v : '');
+
 function cardOf(it) {
   const c = it.content || {};
   const status = (it.fieldValueByName && it.fieldValueByName.name) || '';
@@ -787,6 +790,13 @@ function cardOf(it) {
     draft: !!c.isDraft,
     labels,
     closes: closesOf(c),   // the issues a PR closes, "owner/repo#n" (the Table view, #629)
+    closedBy: closedByOf(c),   // the open PRs that close an issue (the Table view, #631)
+    // ISO times for the sorts and the Done window of the Table view (#631). "moved" is the
+    // last change of the board item (a move between columns changes it).
+    created: str(c.createdAt),
+    updated: str(c.updatedAt),
+    moved: str(it.updatedAt),
+    closed: str(c.mergedAt) || str(c.closedAt),
   };
 }
 
@@ -970,7 +980,10 @@ async function getBoards(params) {
       const byId = new Map(cards.map((c) => [c.id, c]));
       for (const s of p4.cards) {
         const c = byId.get(s.id);
-        if (c) Object.assign(c, { status: s.status, title: s.title || c.title, state: s.state || c.state, draft: s.draft, labels: s.labels, closes: s.closes });
+        if (c) {
+          Object.assign(c, { status: s.status, title: s.title || c.title, state: s.state || c.state, draft: s.draft, labels: s.labels, closes: s.closes });
+          if (s.updated > (c.updated || '')) c.updated = s.updated;   // ISO times: a string compare
+        }
         else cards.push({ ...s, url: s.url || (s.repo && s.number ? `https://github.com/${s.repo}/${s.kind === 'pr' ? 'pull' : 'issues'}/${s.number}` : '') });
       }
       snapshotAt = p4.at;

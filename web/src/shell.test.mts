@@ -79,6 +79,20 @@ describe('the status page shell', () => {
     expect(src('./main.ts')).toContain(`location.hash === '#table' ? 'table'`)
   })
 
+  // tangentswarm #631: the Sort by menu and the Done window, in the boards bar, for the Table view.
+  it('has a Sort by menu and a Done window in the boards bar, hidden until the Table view', () => {
+    const bar = mount().querySelector('#view-boards .boards-bar')!
+    const ctl = bar.querySelector('#table-controls') as HTMLElement
+    expect(ctl.hidden).toBe(true)
+    const sorts = [...ctl.querySelectorAll('#table-sort option')].map((o) => o.textContent)
+    expect(sorts).toEqual(['Created (newest first)', 'Furthest along', 'Recently moved or updated', 'Number', 'Board'])
+    expect([...ctl.querySelectorAll('#table-done option')].map((o) => (o as HTMLOptionElement).value)).toContain('7')
+    expect(bar.lastElementChild).toBe(ctl)   // the right end of the bar
+    const main = src('./main.ts')
+    expect(main).toContain(`tableControlsEl.hidden = v !== 'table'`)
+    expect(main).toContain('writeTableOpts(tableStore, o)')
+  })
+
   it('main.ts still reads /status/api/limits and feeds only the strip', () => {
     const main = src('./main.ts')
     expect(main).toContain('"/status/api/limits"')

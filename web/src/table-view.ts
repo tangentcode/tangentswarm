@@ -1,8 +1,8 @@
 // The Table view of the status page (tangentswarm #629): one row per open issue, with a matrix
 // of narrow columns on the left that works like a Kanban board. The issue has a green square in
 // its column, and each PR that closes it has a blue diamond in the PR's own column. A PR that
-// closes no shown issue has its own row with only its diamond. Done and Canceled items are
-// left out. main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
+// closes no shown issue has its own row with only its diamond. Canceled items are left out, and
+// Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
 import { boardKeyOf, boardTag, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 
 export type Mark = {
@@ -12,6 +12,7 @@ export type Mark = {
   number: number | null;
   title: string;
   draft: boolean;
+  offboard?: true;            // a PR that is on no loaded board: drawn in the column of its issue
 };
 export type Row = {
   key: string;                // board key + repo#number (or card id): unique in the table
@@ -26,32 +27,125 @@ export type Row = {
   column: string;             // the column of the row's own card
   marks: Mark[];
   prs: number;                // the number of linked PRs
+  done: boolean;              // the row's own card was closed or merged in the Done window
+  created: number;            // ms: the creation time of the row's card (0: not known)
+  moved: number;              // ms: the last move of the row's card or of a linked PR card
+  recent: number;             // ms: the last move or update of the row's card or a linked PR
 };
 export type Group = { tag: Tag | null; rows: Row[] };
-export type Table = { columns: string[]; only: string[]; groups: Group[]; issues: number; prs: number };
+export type Table = {
+  columns: string[]; only: string[]; groups: Group[]; issues: number; prs: number;
+  done: number;               // the shown rows of recently closed or merged items
+  hidden: string[];           // the columns whose rows are hidden (their labels show it)
+  hiddenRows: number;         // the rows that are hidden because all their marks are in them
+  sort: SortKey; rev: boolean;
+};
 
-const DONE = new Set(['done', 'canceled', 'cancelled']);
+// ---- options (tangentswarm #631): sort, hidden columns and the Done window -------------------
+// Kept in localStorage, so a reload keeps them.
+export type SortKey = 'created' | 'furthest' | 'recent' | 'number' | 'board';
+export const SORTS: [SortKey, string][] = [
+  ['created', 'Created (newest first)'],
+  ['furthest', 'Furthest along'],
+  ['recent', 'Recently moved or updated'],
+  ['number', 'Number'],
+  ['board', 'Board'],
+];
+export const DONE_DAYS = [1, 3, 7, 14, 30];
+export type TableOpts = {
+  sort: SortKey;
+  rev: boolean;               // the reverse of the sort's own order
+  hidden: string[];           // lower-case column names
+  doneDays: number;           // the Done column shows items closed or merged in this many days
+  now?: number;               // ms, for tests; else Date.now()
+};
+export const TABLE_KEY = 'swarm-status:table-view';
+export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7 };
+const DAY_MS = 86400000;
+
+type Store = Pick<Storage, 'getItem' | 'setItem'>;
+
+export function cleanOpts(v: unknown): TableOpts {
+  const o = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
+  const sort = SORTS.some(([k]) => k === o.sort) ? (o.sort as SortKey) : DEFAULT_OPTS.sort;
+  const hidden = Array.isArray(o.hidden)
+    ? [...new Set(o.hidden.filter((x) => typeof x === 'string' && x && x.length <= 100).map((x) => (x as string).toLowerCase()))].slice(0, 100)
+    : DEFAULT_OPTS.hidden.slice();
+  const doneDays = DONE_DAYS.includes(o.doneDays as number) ? (o.doneDays as number) : DEFAULT_OPTS.doneDays;
+  return { sort, rev: o.rev === true, hidden, doneDays };
+}
+
+// Nothing stored, no storage or a bad value: the defaults.
+export function readTableOpts(store: Store | null | undefined): TableOpts {
+  try {
+    const v = store ? store.getItem(TABLE_KEY) : null;
+    return cleanOpts(v ? JSON.parse(v) : null);
+  } catch {
+    return cleanOpts(null);
+  }
+}
+
+export function writeTableOpts(store: Store | null | undefined, o: TableOpts): void {
+  try {
+    if (store) store.setItem(TABLE_KEY, JSON.stringify(cleanOpts(o)));
+  } catch { /* private mode: the state lasts until the reload */ }
+}
+
+// A click on a column label: hide its rows, or show them again.
+export function toggleHidden(o: TableOpts, column: string): TableOpts {
+  const k = column.toLowerCase();
+  const hidden = o.hidden.includes(k) ? o.hidden.filter((x) => x !== k) : [...o.hidden, k];
+  return { ...o, hidden };
+}
+
+// A click on the # or Board head: sort by it, or reverse the order when it is the sort already.
+export function clickSort(o: TableOpts, sort: SortKey): TableOpts {
+  return o.sort === sort ? { ...o, rev: !o.rev } : { ...o, sort, rev: false };
+}
+
+const CANCELED = new Set(['canceled', 'cancelled']);
+const DONE = new Set(['done', ...CANCELED]);
 const NO_STATUS = 'No status';
 
+type LinkedPr = { ref?: string; title?: string; url?: string; draft?: boolean };
 type TCard = Card & {
   kind?: string; repo?: string; number?: number | null; title?: string; url?: string;
   state?: string; draft?: boolean; labels?: string[]; closes?: string[]; id?: string;
+  created?: string; updated?: string; moved?: string; closed?: string; closedBy?: LinkedPr[];
 };
 
 const colOf = (c: TCard): string => c.status || NO_STATUS;
+const ms = (s: unknown): number => {
+  const t = Date.parse(String(s || ''));
+  return Number.isFinite(t) ? t : 0;
+};
 // An open card: not in a Done or Canceled column, and not closed or merged.
 export const isOpenCard = (c: TCard): boolean =>
   !DONE.has(colOf(c).toLowerCase()) && (!c.state || c.state === 'OPEN');
+// What the table does with a card: 'open', 'done' (closed or merged within the window: the Done
+// column) or null (left out: canceled, a PR closed without a merge, or done before the window).
+// The time of a done card is its close or merge time, else the last move of its card.
+export function cardState(c: TCard, doneDays: number, now: number): 'open' | 'done' | null {
+  if (CANCELED.has(colOf(c).toLowerCase())) return null;
+  if (isOpenCard(c)) return 'open';
+  if (c.kind === 'pr' && c.state === 'CLOSED') return null;
+  const t = ms(c.closed) || ms(c.moved);
+  return t && now - t <= doneDays * DAY_MS ? 'done' : null;
+}
 const refOf = (repo: string | undefined, n: number | null | undefined): string =>
   (repo && n ? `${repo}#${n}`.toLowerCase() : '');
 const kindOf = (c: TCard): 'issue' | 'pr' | 'note' => (c.kind === 'pr' ? 'pr' : c.kind === 'issue' ? 'issue' : 'note');
-const markOf = (c: TCard): Mark => ({
-  kind: kindOf(c), column: colOf(c), repo: c.repo || '', number: c.number ?? null,
+// A done card shows in the Done column of its board, also when its card was not moved there.
+const doneColOf = (b: Board): string => (b.columns || []).find((x) => x.toLowerCase() === 'done') || 'Done';
+const markOf = (c: TCard, column: string): Mark => ({
+  kind: kindOf(c), column, repo: c.repo || '', number: c.number ?? null,
   title: c.title || '', draft: !!c.draft,
 });
 
-function rowOf(b: Board, c: TCard, i: number): Row {
+function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
   const ref = refOf(c.repo, c.number);
+  const column = done && colOf(c).toLowerCase() !== 'done' ? doneColOf(b) : colOf(c);
+  const moved = ms(c.moved);
   return {
     key: `${boardKeyOf(b)}:${ref || c.id || `item-${i}`}`,
     board: boardTag(b),
@@ -62,9 +156,13 @@ function rowOf(b: Board, c: TCard, i: number): Row {
     title: c.title || '',
     url: typeof c.url === 'string' ? c.url : '',
     labels: Array.isArray(c.labels) ? c.labels.slice() : [],
-    column: colOf(c),
-    marks: [markOf(c)],
+    column,
+    marks: [markOf(c, column)],
     prs: 0,
+    done,
+    created: ms(c.created) || ms(c.updated),
+    moved,
+    recent: Math.max(moved, ms(c.updated)),
   };
 }
 
@@ -72,72 +170,145 @@ function rowOf(b: Board, c: TCard, i: number): Row {
 // board still shows a PR that lives on another board. "shown" names the boards on screen: a PR
 // links only to an issue row of a shown board, so a PR whose issues are all on hidden boards
 // keeps its own row (#630, Codex) and is not lost in a row that the pick drops.
-export function tableRows(boards: Board[], shown: (boardKey: string) => boolean = () => true): Row[] {
+// A PR links to an issue by the PR's closing references ("closes") and by the issue's own list
+// of the open PRs that close it ("closedBy", #631): either side alone is enough. A PR of that
+// list that is on no loaded board is a mark in the issue's own column (offboard).
+export function tableRows(boards: Board[], shown: (boardKey: string) => boolean = () => true,
+  doneDays: number = DEFAULT_OPTS.doneDays, now: number = Date.now()): Row[] {
   const rows: Row[] = [];
   const byIssue = new Map<string, Row[]>();
-  const prs: { b: Board; c: TCard; i: number }[] = [];
+  const byPr = new Map<string, Row[]>();         // PR ref -> the issue rows whose closedBy has it
+  const prInfo = new Map<string, LinkedPr>();    // PR ref -> its title and draft flag
+  const onBoards = new Set<string>();            // the refs of every PR card on a loaded board
+  const prs: { b: Board; c: TCard; i: number; done: boolean }[] = [];
+  const add = (m: Map<string, Row[]>, k: string, r: Row) => {
+    const l = m.get(k) || m.set(k, []).get(k)!;
+    if (!l.includes(r)) l.push(r);
+  };
   for (const b of boards) {
     (b.cards || []).forEach((raw, i) => {
       const c = raw as TCard;
-      if (!isOpenCard(c)) return;
-      if (c.kind === 'pr') { prs.push({ b, c, i }); return; }
-      const r = rowOf(b, c, i);
+      if (c.kind === 'pr') { const k = refOf(c.repo, c.number); if (k) onBoards.add(k); }
+      const st = cardState(c, doneDays, now);
+      if (!st) return;
+      if (c.kind === 'pr') { prs.push({ b, c, i, done: st === 'done' }); return; }
+      const r = rowOf(b, c, i, st === 'done');
       rows.push(r);
       const ref = refOf(c.repo, c.number);
-      if (c.kind === 'issue' && ref && shown(r.board.key)) (byIssue.get(ref) || byIssue.set(ref, []).get(ref)!).push(r);
+      if (c.kind !== 'issue' || !ref || !shown(r.board.key)) return;
+      add(byIssue, ref, r);
+      for (const p of Array.isArray(c.closedBy) ? c.closedBy : []) {
+        if (!p || typeof p.ref !== 'string' || !/^[^#\s]+\/[^#\s]+#\d+$/.test(p.ref)) continue;
+        const k = p.ref.toLowerCase();
+        add(byPr, k, r);
+        if (!prInfo.has(k)) prInfo.set(k, p);
+      }
     });
   }
   const linked = new Map<Row, Set<string>>();   // the PRs counted on each row
-  for (const { b, c, i } of prs) {
+  const link = (r: Row, m: Mark, pr: string) => {
+    const seen = linked.get(r) || linked.set(r, new Set()).get(r)!;
+    // The same PR on two boards: one count, and one mark for each column it is in.
+    if (!r.marks.some((x) => x.kind === 'pr' && refOf(x.repo, x.number) === refOf(m.repo, m.number) && x.column === m.column)) r.marks.push(m);
+    seen.add(pr);
+    r.prs = seen.size;
+  };
+  for (const { b, c, i, done } of prs) {
+    const pr = refOf(c.repo, c.number);
     const targets = new Set<Row>();
     for (const k of c.closes || []) for (const r of byIssue.get(String(k).toLowerCase()) || []) targets.add(r);
+    for (const r of (pr && byPr.get(pr)) || []) targets.add(r);
     if (!targets.size) {
-      const own = rowOf(b, c, i);
+      const own = rowOf(b, c, i, done);
       own.prs = 1;
       rows.push(own);
       continue;
     }
-    const m = markOf(c);
-    const pr = refOf(c.repo, c.number) || String(c.id || '');
+    const m = markOf(c, done && colOf(c).toLowerCase() !== 'done' ? doneColOf(b) : colOf(c));
+    const moved = ms(c.moved);
     for (const r of targets) {
-      const seen = linked.get(r) || linked.set(r, new Set()).get(r)!;
-      // The same PR on two boards: one count, and one mark for each column it is in.
-      if (!r.marks.some((x) => x.kind === 'pr' && refOf(x.repo, x.number) === refOf(m.repo, m.number) && x.column === m.column)) r.marks.push(m);
-      seen.add(pr);
-      r.prs = seen.size;
+      link(r, m, pr || String(c.id || ''));
+      r.moved = Math.max(r.moved, moved);
+      r.recent = Math.max(r.recent, moved, ms(c.updated));
+    }
+  }
+  // The open PRs that close an issue but are on no loaded board: a hollow mark in its column.
+  for (const [pr, targets] of byPr) {
+    if (onBoards.has(pr)) continue;
+    const at = pr.lastIndexOf('#');
+    const info = prInfo.get(pr) || {};
+    const ref = String(info.ref || pr);
+    for (const r of targets) {
+      link(r, { kind: 'pr', column: r.column, repo: ref.slice(0, at), number: Number(ref.slice(at + 1)) || null,
+        title: info.title || '', draft: !!info.draft, offboard: true }, pr);
     }
   }
   return rows;
 }
+// The order of the rows (#631). Each sort has its own direction; rev turns it around.
+//   created:  the newest created first: a fixed order, so a row does not jump on an update
+//   furthest: the rightmost mark first, then the most recently moved
+//   recent:   the most recently moved or updated first
+//   number:   the highest number first
+//   board:    by board label, then the newest created first
+const byNumber = (a: Row, b: Row): number =>
+  ((b.number ?? -1) - (a.number ?? -1)) || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
+export function sortRows(rows: Row[], columns: string[], sort: SortKey, rev = false): Row[] {
+  const at = new Map(columns.map((c, i) => [c, i]));
+  const far = (r: Row): number => Math.max(...r.marks.map((m) => at.get(m.column) ?? -1));
+  const cmp: Record<SortKey, (a: Row, b: Row) => number> = {
+    created: (a, b) => (b.created - a.created) || byNumber(a, b),
+    furthest: (a, b) => (far(b) - far(a)) || (b.moved - a.moved) || (b.created - a.created) || byNumber(a, b),
+    recent: (a, b) => (b.recent - a.recent) || byNumber(a, b),
+    number: byNumber,
+    board: (a, b) => a.board.label.localeCompare(b.board.label) || (b.created - a.created) || byNumber(a, b),
+  };
+  const f = cmp[sort] || cmp.created;
+  return rows.slice().sort((a, b) => (rev ? -f(a, b) : f(a, b)));
+}
 
 // The table for a pick: "all" or one board key. The columns are the shared columns of all loaded
-// boards (board-lanes.ts) without Done and Canceled, kept to the columns of the shown boards
-// and the columns that a mark on a shown row uses. "only": a column that a shown board lacks.
-// Swimlanes on: one group per board. Off: one group, sorted by the column of the row's card.
-export function buildTable(boards: Board[], pick: string, lanes: boolean): Table {
+// boards (board-lanes.ts) without Canceled, and with Done last (it holds only the items closed
+// or merged in the Done window), kept to the columns of the shown boards and the columns that a
+// mark on a shown row uses. "only": a column that a shown board lacks.
+// A row whose marks are all in hidden columns is left out (#631). Swimlanes on: one group per
+// board. The rows are sorted by opts.sort in each group.
+export function buildTable(boards: Board[], pick: string, lanes: boolean, opts: Partial<TableOpts> = {}): Table {
+  const o = { ...DEFAULT_OPTS, ...opts };
   const all = pick === 'all';
   const shownBoards = all ? boards : boards.filter((b) => boardKeyOf(b) === pick);
   const onScreen = (k: string): boolean => all || k === pick;
-  const rows = tableRows(boards, onScreen).filter((r) => onScreen(r.board.key));
+  const rows = tableRows(boards, onScreen, o.doneDays, o.now ?? Date.now()).filter((r) => onScreen(r.board.key));
   const used = new Set<string>();
   for (const b of shownBoards) for (const c of b.columns || []) used.add(c);
   for (const r of rows) for (const m of r.marks) used.add(m.column);
-  const columns = sharedColumns(boards).filter((c) => !DONE.has(c.toLowerCase()) && used.has(c));
+  const isDone = (c: string): boolean => c.toLowerCase() === 'done';
+  const shared = sharedColumns(boards).filter((c) => !CANCELED.has(c.toLowerCase()) && used.has(c));
+  const columns = shared.filter((c) => !isDone(c));
   // A mark in a column that no board lists (a card status the server did not add) still shows.
+  for (const r of rows) for (const m of r.marks) if (!columns.includes(m.column) && !isDone(m.column)) columns.push(m.column);
+  for (const c of shared) if (isDone(c)) columns.push(c);
   for (const r of rows) for (const m of r.marks) if (!columns.includes(m.column)) columns.push(m.column);
   const only = columns.filter((c) => shownBoards.some((b) => !(b.columns || []).includes(c)));
-  const at = new Map(columns.map((c, i) => [c, i]));
-  let groups: Group[];
-  if (lanes && all) {
-    groups = shownBoards.map((b) => ({ tag: boardTag(b), rows: rows.filter((r) => r.board.key === boardKeyOf(b)) }));
-  } else {
-    const sorted = lanes ? rows : rows.map((r, i) => ({ r, i }))
-      .sort((x, y) => (at.get(x.r.column)! - at.get(y.r.column)!) || x.i - y.i).map((x) => x.r);
-    groups = [{ tag: null, rows: sorted }];
-  }
+  const hiddenSet = new Set(o.hidden.map((x) => x.toLowerCase()));
+  const hidden = columns.filter((c) => hiddenSet.has(c.toLowerCase()));
+  const visible = rows.filter((r) => !r.marks.every((m) => hiddenSet.has(m.column.toLowerCase())));
+  const sorted = (rs: Row[]): Row[] => sortRows(rs, columns, o.sort, o.rev);
+  const groups: Group[] = lanes && all
+    ? shownBoards.map((b) => ({ tag: boardTag(b), rows: sorted(visible.filter((r) => r.board.key === boardKeyOf(b))) }))
+    : [{ tag: null, rows: sorted(visible) }];
   const prKeys = new Set<string>();
-  for (const r of rows) for (const m of r.marks) if (m.kind === 'pr') prKeys.add(refOf(m.repo, m.number) || `${r.key}:pr`);
-  return { columns, only, groups, issues: rows.filter((r) => r.kind !== 'pr').length, prs: prKeys.size };
+  for (const r of visible) for (const m of r.marks) if (m.kind === 'pr') prKeys.add(refOf(m.repo, m.number) || `${r.key}:pr`);
+  return {
+    columns, only, groups,
+    issues: visible.filter((r) => r.kind !== 'pr' && !r.done).length,
+    prs: prKeys.size,
+    done: visible.filter((r) => r.done).length,
+    hidden,
+    hiddenRows: rows.length - visible.length,
+    sort: o.sort,
+    rev: o.rev,
+  };
 }
 
 // ---- HTML ----------------------------------------------------------------------------------
@@ -150,11 +321,12 @@ const shortRef = (m: { repo: string; number: number | null }): string =>
 
 export function markTip(m: Mark): string {
   const what = m.kind === 'pr' ? 'PR' : m.kind === 'issue' ? 'issue' : 'note';
-  return `${what} ${shortRef(m)} - ${m.column}${m.kind === 'pr' && m.draft ? ' (draft)' : ''}${m.title ? `: ${m.title}` : ''}`;
+  const where = m.offboard ? 'on no loaded board' : m.column;
+  return `${what} ${shortRef(m)} - ${where}${m.kind === 'pr' && m.draft ? ' (draft)' : ''}${m.title ? `: ${m.title}` : ''}`;
 }
 
 function markHtml(m: Mark): string {
-  const cls = m.kind === 'pr' ? `pr${m.draft ? ' draft' : ''}` : 'issue';
+  const cls = m.kind === 'pr' ? `pr${m.draft ? ' draft' : ''}${m.offboard ? ' offboard' : ''}` : 'issue';
   return `<span class="sq ${cls}" title="${esc(markTip(m))}"></span>`;
 }
 
@@ -172,30 +344,44 @@ function rowHtml(r: Row, t: Table): string {
   const type = r.kind === 'pr' ? '<span class="type p">PR</span>' : r.kind === 'issue' ? '<span class="type i">issue</span>' : '<span class="type n">note</span>';
   const labels = r.labels.map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
   const prs = r.kind !== 'pr' && r.prs ? `<span class="lbl">${r.prs} PR${r.prs > 1 ? 's' : ''}</span>` : '';
-  return `<tr class="row${href ? ' clickable' : ''}"${href ? ` data-url="${esc(href)}"` : ''}>${cells}`
+  return `<tr class="row${href ? ' clickable' : ''}${r.done ? ' done' : ''}"${href ? ` data-url="${esc(href)}"` : ''}>${cells}`
     + `<td class="t num mono">${num}</td>`
     + `<td class="t bd"><span class="btag" title="${esc(r.board.name)}">${esc(r.board.label)}</span>${type}</td>`
     + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${prs}</td></tr>`;
 }
 
+// The head of a sortable text column: a click sorts by it, a second click reverses the order.
+function sortHead(t: Table, cls: string, key: SortKey, text: string): string {
+  const on = t.sort === key;
+  return `<th class="t ${cls} sortable${on ? ` on${t.rev ? ' rev' : ''}` : ''}" data-sort="${key}" title="sort by ${esc(text === '#' ? 'number' : text.toLowerCase())}; click again to reverse">${esc(text)}</th>`;
+}
+
 export function tableHtml(t: Table): string {
-  if (!t.groups.some((g) => g.rows.length)) return '<div class="muted pad">No open items.</div>';
+  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return '<div class="muted pad">No open items.</div>';
   const n = t.columns.length + 3;
   // An earlier head is above a later one: its label leans right, over the next heads.
-  const heads = t.columns.map((c, i) =>
-    `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}" style="z-index:${3 + t.columns.length - i}" title="${esc(c)}"><div class="rot">${esc(c)}</div></th>`).join('');
+  // A click on a head hides the rows whose marks are all in its column, or shows them again.
+  const heads = t.columns.map((c, i) => {
+    const off = t.hidden.includes(c);
+    const tip = `${c}: click to ${off ? 'show' : 'hide'} the rows that are only in this column`;
+    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}" style="z-index:${3 + t.columns.length - i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(c)}</div></th>`;
+  }).join('');
   const body = t.groups.map((g) => {
     const head = g.tag
-      ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.rows.filter((r) => r.kind !== 'pr').length} open issues</span></td></tr>`
+      ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.rows.filter((r) => r.kind !== 'pr' && !r.done).length} open issues</span></td></tr>`
       : '';
     return head + g.rows.map((r) => rowHtml(r, t)).join('');
   }).join('');
-  return `<table class="tv-table"><thead><tr>${heads}<th class="t num">#</th><th class="t bd">Board</th><th class="t ttl">Ticket</th></tr></thead><tbody>${body}</tbody></table>`;
+  const note = t.hiddenRows
+    ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
+    : '';
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'num', 'number', '#')}${sortHead(t, 'bd', 'board', 'Board')}<th class="t ttl">Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq issue"></span> issue: its column</span>
   <span class="k"><span class="sq pr"></span> pull request (one per linked PR)</span>
   <span class="k"><span class="sq pr draft"></span> draft PR</span>
-  <span class="k">hover a square for its number and column · click a row to open the ticket · a column the board does not have is hatched</span>
+  <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
+  <span class="k">hover a square for its number and column · click a row to open the ticket · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Done shows only recent items</span>
 </div>`;
