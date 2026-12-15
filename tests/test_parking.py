@@ -534,7 +534,8 @@ def test_a_project_6_card_back_in_in_progress_resumes_first_and_other_moves_do_n
 
 def test_project_4_keeps_its_own_park_step():
     acts = W.classify('projects_v2_item', p6_move(board.IN_PROGRESS, board.AUTO_REVIEW, b=board.DEFAULT), poke=False)
-    assert [a.kind for a in acts] == ['skip']
+    # tangentswarm #625: the move into Auto Review gets its MinBot check of an answered head; no park
+    assert [a.kind for a in acts] == ['entered_review']
 
 
 class Ex(W.Executor):

@@ -781,6 +781,11 @@ def _project_move(p):
                 Action('sendback', 0, f"{login(p.get('sender'))} sent the PR back from Ready",
                        dict(node=node, board=b.number, at=moved_at))]
     acts = _card_move(p, b, frm, to, node, wake, moved_at)
+    if to == board.AUTO_REVIEW and frm != board.AUTO_REVIEW and node:
+        # tangentswarm #625: whoever moved it, a PR back in Auto Review on a head Codex already
+        # answered gets its MinBot check (no new Codex receipt queues it)
+        acts = [a for a in acts if a.kind != 'skip'] + \
+            [Action('entered_review', 0, f"card moved {frm} -> {to}", dict(node=node, board=b.number))]
     if to == board.TRIAGE and frm is None and node and item.get('content_type') not in NOT_AN_ISSUE:
         # tangentswarm #616: an issue added to the board in Triage wakes the board's manager bot
         triage = Action('triage', 0, f"card added to the board in {to}", dict(node=node, board=b.number))
@@ -1426,7 +1431,10 @@ class Executor:
                                 retry_only=retry_only, sleep=self.gh_sleep,
                                 still=board.still_in(self.g, item, (col, board.AUTO_REVIEW)) if item else None)
         if res['kind'] in ('skip', 'limit'):  # 'limit': tangentswarm #183, sent to Needs Input instead
-            return self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
+            self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
+            if res['kind'] == 'skip':
+                self.minbot_answered(n, head, full)
+            return
         if res['kind'] == 'carry':
             self.note(f"#{n}: no Codex ask for {(head or '')[:8]}: {res['why']}")
             self.ready_draft(n, full)
@@ -1434,6 +1442,39 @@ class Executor:
             return self.cascade(f'Codex clean carried to #{n}')
         retry = f" ({res['why']}: retry)" if res['kind'] == 'retry' else ''
         self.note(f'#{n}: posted "@codex review" for {head[:8]}{retry}')
+
+    def minbot_answered(self, n, head, full):
+        """tangentswarm #625 (platform #125, 2026-12-14): a PR that comes back to Auto Review on a
+        head Codex already answered gets no new Codex receipt, and the receipt is what queues
+        its MinBot check. Without that check it never waits for the Staging place. So the
+        check of that head is queued here, the same as for a receipt. Nothing is queued when
+        the read is of another head or a Codex review of the head is still running."""
+        from . import codexrounds
+        if not head or full.get('headRefOid') != head:
+            return False
+        if not codexrounds.answered(full) or codexrounds.running(full):
+            return False
+        self.minbot(n)
+        return True
+
+    def do_entered_review(self, a):
+        """tangentswarm #625: a card moved into Auto Review (by anyone). Codex sends no new
+        receipt for a head it already answered, so the MinBot check of that head is queued
+        here. A head with no Codex answer is left to the Codex ask and its receipt. The card
+        is read again right before the queue: a card that left Auto Review gets nothing."""
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'PullRequest':
+            return self.note('entered_review: not a PR of this board')
+        _, col = self.card_direct(n)  # a fresh read: the board cache can lag this move
+        if col != board.AUTO_REVIEW:
+            return self.note(f"{self.repo}#{n}: card is in {col}, not {board.AUTO_REVIEW}: no MinBot check")
+        full = self.pr_full(n)
+        head = full.get('headRefOid') or ''
+        if full.get('state') not in (None, 'OPEN'):
+            return self.note(f"{self.repo}#{n}: the PR is {str(full.get('state')).lower()}: no MinBot check")
+        if not self.minbot_answered(n, head, full):
+            self.note(f"{self.repo}#{n}: entered {board.AUTO_REVIEW} at {head[:8]} with no Codex answer "
+                      "on it: the Codex receipt queues the MinBot check")
 
     def ready_draft(self, n, full):
         """tangentswarm #486: Codex is clean on the head of PR n (full: its codex_details read).
