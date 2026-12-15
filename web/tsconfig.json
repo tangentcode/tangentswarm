@@ -10,5 +10,5 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["node"]
   },
-  "include": ["server/ws.mts", "server/board-store.mts", "server/board-list.mts", "src/board-lanes.ts", "server/config.mts", "server/feed.mts", "server/version.mts", "server/site-auth.mts", "src/site-login.ts", "src/build-watch.ts", "src/page-state.ts", "src/swarm-events.ts", "src/server-clock.ts", "src/usage-bars.ts", "src/usage-strip.ts"]
+  "include": ["server/ws.mts", "server/board-store.mts", "server/board-list.mts", "src/board-lanes.ts", "server/config.mts", "server/feed.mts", "server/version.mts", "server/site-auth.mts", "src/site-login.ts", "src/build-watch.ts", "src/page-state.ts", "src/swarm-events.ts", "src/server-clock.ts", "src/usage-bars.ts", "src/usage-strip.ts", "src/table-view.ts", "server/card-closes.mts"]
 }

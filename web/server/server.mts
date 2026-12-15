@@ -64,6 +64,7 @@ import { columnIndex, createProjectLists, mergeBoards, pickBoards, swarmKeysOf }
 import { loadConfig, PYTHON } from './config.mts';
 import { createSiteAuth } from './site-auth.mts';
 import { workerIndex } from './worker-index.mts';
+import { closesOf } from './card-closes.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -736,7 +737,8 @@ const BOARD_Q = `query($org:String!,$n:Int!,$c:String){
    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name}}
    content{__typename
     ...on Issue{number title url state repository{nameWithOwner} labels(first:10){nodes{name}}}
-    ...on PullRequest{number title url state isDraft repository{nameWithOwner} labels(first:10){nodes{name}}}
+    ...on PullRequest{number title url state isDraft repository{nameWithOwner} labels(first:10){nodes{name}}
+     closingIssuesReferences(first:5){nodes{number repository{nameWithOwner}}}}
     ...on DraftIssue{title}}}}}}}`;
 
 let gqlPausedUntil = 0;
@@ -784,6 +786,7 @@ function cardOf(it) {
     state: c.state || '',
     draft: !!c.isDraft,
     labels,
+    closes: closesOf(c),   // the issues a PR closes, "owner/repo#n" (the Table view, #629)
   };
 }
 
@@ -967,7 +970,7 @@ async function getBoards(params) {
       const byId = new Map(cards.map((c) => [c.id, c]));
       for (const s of p4.cards) {
         const c = byId.get(s.id);
-        if (c) Object.assign(c, { status: s.status, title: s.title || c.title, state: s.state || c.state, draft: s.draft, labels: s.labels });
+        if (c) Object.assign(c, { status: s.status, title: s.title || c.title, state: s.state || c.state, draft: s.draft, labels: s.labels, closes: s.closes });
         else cards.push({ ...s, url: s.url || (s.repo && s.number ? `https://github.com/${s.repo}/${s.kind === 'pr' ? 'pull' : 'issues'}/${s.number}` : '') });
       }
       snapshotAt = p4.at;

@@ -10,6 +10,7 @@ import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
+import { LEGEND_HTML, buildTable, tableHtml } from './table-view.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -569,6 +570,8 @@ const boardsStatusEl = document.querySelector('#boards-status');
 const boardsErrorEl = document.querySelector('#boards-error');
 const viewBoardsEl = document.querySelector('#view-boards');
 const viewWindowsEl = document.querySelector('#view-windows');
+const tableEl = document.querySelector('#table-view');   // the Table view (#629): the same data and bar
+let boardsMode = 'boards';   // 'boards' or 'table': the two views of the board data
 const windowsMetaEl = document.querySelector('#windows-meta');
 let boardsData = null;
 let boardsLoading = false;
@@ -693,13 +696,20 @@ function renderBoards() {
   const all = boardPick === 'all';
   swimlanesWrapEl.hidden = !all;
   swimlanesEl.checked = swimlanes;
+  const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
+  const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
+  if (boardsMode === 'table') {
+    const t = buildTable(d.boards, boardPick, swimlanes);
+    tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t);
+    boardsStatusEl.textContent = `${t.columns.length} columns · ${t.issues} open issues · ${t.prs} linked PRs · ${loaded}`;
+    return;
+  }
   const shown = all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick);
   const x = boardsEl.scrollLeft;
   const html = !shown.length ? '' : !all ? shown.map(boardHtml).join('') : swimlanes ? lanesHtml(shown) : mergedHtml(shown);
   boardsEl.innerHTML = html || '<div class="muted pad">No boards.</div>';
   boardsEl.scrollLeft = x;
-  const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
-  boardsStatusEl.textContent = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
+  boardsStatusEl.textContent = loaded;
 }
 
 async function loadBoards() {
@@ -732,13 +742,20 @@ function showBoardsData(data) {
   renderBoards();
 }
 
+// Boards and Table show the same board data in the same section: the board tabs, All boards,
+// Swimlanes and Reload are shared, and the data is pushed while either is open.
 function showView(v) {
-  const boards = v === 'boards';
+  const boards = v === 'boards' || v === 'table';
+  if (boards) boardsMode = v;
   viewBoardsEl.hidden = !boards;
   viewWindowsEl.hidden = boards;
   windowsMetaEl.hidden = boards;
+  boardsEl.hidden = v !== 'boards';
+  tableEl.hidden = v !== 'table';
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
-  if (location.hash !== (boards ? '#boards' : '')) history.replaceState(null, '', boards ? '#boards' : location.pathname + location.search);
+  const hash = boards ? `#${v}` : '';
+  if (location.hash !== hash) history.replaceState(null, '', hash || location.pathname + location.search);
+  if (boards && boardsData) renderBoards();
   if (boards) fitBoards(boardsEl, document.querySelector('#events-dock'));
   if (boards && !boardsData && !wsLive) loadBoards();
   wsSendBoards();
@@ -759,13 +776,20 @@ boardsEl.addEventListener('click', (e) => {
   colOpen.set(k, !isOpen(h.dataset.board, h.dataset.col));
   renderBoards();
 });
+// A row of the Table view opens its ticket, as a card link does on Boards. A link in the row
+// (the number) opens on its own.
+tableEl.addEventListener('click', (e) => {
+  if (e.target.closest('a')) return;
+  const tr = e.target.closest('tr[data-url]');
+  if (tr) window.open(tr.dataset.url, '_blank', 'noopener,noreferrer');
+});
 swimlanesEl.addEventListener('change', () => {
   swimlanes = swimlanesEl.checked;
   try { writeSwimlanes(localStorage, swimlanes); } catch { /* no storage: the state lasts until the reload */ }
   renderBoards();
 });
 document.querySelector('#boards-reload').addEventListener('click', loadBoards);
-showView(location.hash === '#boards' ? 'boards' : 'windows');
+showView(location.hash === '#boards' ? 'boards' : location.hash === '#table' ? 'table' : 'windows');
 
 // ---- events panel (#508): <swarm-events> in a split view at the bottom, or in its own window ----
 // It shares this page's socket (the link below). ?panel=events is the pop-up: only the panel.

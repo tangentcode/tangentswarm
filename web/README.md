@@ -76,6 +76,20 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   (tangentswarm #592): `claude --resume` works there, and the tooltip gives the session id
   (the newest `*.jsonl` of the worktree under `[web] claude_projects`). The badge says `dead`
   only when there is no Claude, no parked session and no transcript.
+- The Table view (tangentswarm #629, `src/table-view.ts`, URL `#table`) shows the board data
+  of the Boards view as a table, with the same board tabs, All boards button, Swimlanes toggle
+  and Reload button. It uses the same data and the same WebSocket push as the Boards view.
+  - One row per open issue. Done and Canceled items, and closed or merged items, are left out.
+  - On the left of each row is a matrix of narrow columns, one per board column, with the
+    labels at an angle. The columns are the shared columns of the loaded boards
+    (`board-lanes.ts`), kept to the ones the shown boards have or a square uses. A column that
+    the board of a row does not have is hatched on that row.
+  - The issue has a green square in its column. Each PR that closes the issue has a blue
+    diamond in the PR's own column (a hollow diamond for a draft). The link comes from the
+    `closes` list of a PR card (`closingIssuesReferences`, `server/card-closes.mts`), by
+    `owner/repo#n`, on any loaded board. A PR that closes no shown issue has its own row.
+  - Swimlanes on: one group per board. Off: one list, sorted by the column of the row.
+  - A click on a row opens the ticket. The table fits the page width: the title wraps.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
 - The usage strip (`src/usage-strip.ts`, bar math in `src/usage-bars.ts`) is a row of tiny
@@ -300,7 +314,7 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
-`web/src/swarm-events.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
+`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 and `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.

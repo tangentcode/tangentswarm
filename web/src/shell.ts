@@ -11,6 +11,7 @@ export const SHELL_HTML = `
       <nav class="views">
         <button type="button" class="vtab" data-view="windows">Windows</button>
         <button type="button" class="vtab" data-view="boards">Boards</button>
+        <button type="button" class="vtab" data-view="table" title="one row per open issue, with a narrow Kanban column grid">Table</button>
         <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
         <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
       </nav>
@@ -33,6 +34,7 @@ export const SHELL_HTML = `
     </div>
     <p id="boards-error" class="error" hidden></p>
     <div id="boards"><div class="muted pad">Loading…</div></div>
+    <div id="table-view" class="tv" hidden><div class="muted pad">Loading…</div></div>
   </section>
   <div class="layout" id="view-windows">
   <section class="panel">
