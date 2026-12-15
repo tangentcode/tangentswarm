@@ -8,6 +8,7 @@ import { capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
+import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 
 const REFRESH_MS = 5000;
@@ -738,6 +739,7 @@ function showView(v) {
   windowsMetaEl.hidden = boards;
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
   if (location.hash !== (boards ? '#boards' : '')) history.replaceState(null, '', boards ? '#boards' : location.pathname + location.search);
+  if (boards) fitBoards(boardsEl, document.querySelector('#events-dock'));
   if (boards && !boardsData && !wsLive) loadBoards();
   wsSendBoards();
 }
@@ -792,6 +794,7 @@ function openEvents() {
     restoredEvents = null;
   }
   document.body.classList.add('events-open');
+  fitBoards(boardsEl, eventsDockEl);
   eventsToggleEl.classList.add('on');
   if (!eventsOnly) storeEvents('open');
 }
@@ -803,6 +806,7 @@ function closeEvents() {
   eventsEl = null;
   eventsDockEl.hidden = true;
   document.body.classList.remove('events-open');
+  fitBoards(boardsEl, eventsDockEl);
   eventsToggleEl.classList.remove('on');
   storeEvents('');
 }
@@ -821,6 +825,7 @@ document.querySelector('#events-grip').addEventListener('pointerdown', (e) => {
   const move = (ev) => {
     const h = Math.max(120, Math.min(window.innerHeight - 80, window.innerHeight - ev.clientY));
     document.documentElement.style.setProperty('--events-h', `${h}px`);
+    fitBoards(boardsEl, eventsDockEl);
   };
   const up = () => {
     grip.removeEventListener('pointermove', move);
@@ -835,4 +840,6 @@ if (eventsOnly) {
 }
 if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'open'; } catch { return false; } })()) openEvents();
 if (restored.view && !eventsOnly) openView(restored.view);
+// #627: the boards fill the visible area, so their horizontal scrollbar stays on screen.
+watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', 'header', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
 connectWs();
