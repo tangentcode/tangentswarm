@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Swarm status - Table view (MOCKUP)</title>
+<style>
+:root{--bg:#0f1115;--fg:#e6e6e6;--muted:#8a8f98;--line:#262a33;--head:#161922;--working:#3fb950;--idle:#d29922;--shell:#6e7681;--program:#58a6ff;--error:#f85149}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.muted{color:var(--muted)}.small{font-size:12px}
+.usage-strip{padding:3px 18px;border-bottom:1px solid var(--line);font-size:11px;display:flex;gap:14px;align-items:center}
+.ubar{display:inline-flex;align-items:center;gap:5px}.utrack{position:relative;width:64px;height:8px;border:1px solid var(--muted);border-radius:2px;display:inline-block;overflow:hidden}.ufill{position:absolute;left:0;top:0;bottom:0;background:var(--working)}
+header{position:relative;display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 24px;padding:14px 230px 14px 18px;border-bottom:1px solid var(--line)}
+h1{font-size:18px;margin:0}.title-row{display:flex;align-items:baseline;gap:18px}
+.uptime{position:absolute;top:18px;right:18px;color:var(--muted);font-size:12px}
+.views,.board-tabs{display:flex;gap:4px;flex-wrap:wrap}
+.vtab{background:none;border:1px solid var(--line);border-radius:4px;color:var(--muted);padding:2px 10px;font-size:13px;cursor:pointer;font-family:inherit}
+.vtab:hover{color:var(--fg)}.vtab.on{color:var(--fg);background:var(--head);border-color:var(--muted)}
+.vtab.new::after{content:"new";margin-left:6px;font-size:9px;color:#0b0d10;background:var(--working);border-radius:6px;padding:0 5px;vertical-align:1px}
+#events-toggle{margin-left:8px}
+.boards-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 18px;border-bottom:1px solid var(--line)}
+.toggle{color:var(--muted);user-select:none}
+.btn{background:var(--head);color:var(--fg);border:1px solid var(--line);border-radius:4px;padding:1px 8px;font-size:12px;cursor:pointer}
+.mock-banner{background:#3b2f06;color:#f2cc60;border-bottom:1px solid #6b5410;padding:3px 18px;font-size:12px}
+.btag{font-size:10px;font-weight:600;padding:0 6px;border-radius:8px;border:1px solid var(--muted);color:var(--fg);white-space:nowrap}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;color:#0b0d10;font-weight:600;font-size:12px}
+.lbl{font-size:10px;padding:0 6px;border-radius:8px;border:1px solid var(--line);color:var(--muted);margin-left:4px;white-space:nowrap}
+.lbl-fast-track{color:#0b0d10;background:var(--working);border-color:var(--working)}
+.lbl-human-review{color:#0b0d10;background:var(--program);border-color:var(--program)}
+.lbl-blocked{color:#fff;background:var(--error);border-color:var(--error)}
+.lbl-bug{color:#fff;background:#8b3a3a;border-color:#8b3a3a}
+/* table view */
+.tv{padding:0 0 18px;overflow-x:auto;overflow-y:hidden}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;padding:8px 18px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+.legend .k{display:inline-flex;align-items:center;gap:6px}
+table.tv-table{border-collapse:separate;border-spacing:0;min-width:100%}
+.tv-table th,.tv-table td{padding:0;border-bottom:1px solid var(--line);vertical-align:middle}
+.tv-table thead th{position:sticky;top:0;z-index:2;height:118px;vertical-align:bottom;font-weight:600;color:var(--muted);text-align:left}
+.tv-table thead th.t{padding:0 10px 8px;font-size:13px}
+.tv-table td.t{padding:6px 10px;white-space:nowrap}
+td.num{text-align:right;width:56px}th.num{text-align:right}
+.tnum{color:var(--program);font-weight:600;text-decoration:none}
+.title{max-width:none}
+thead tr{background:var(--head)}th.col{overflow:visible;width:26px;min-width:26px;position:relative;padding:0}
+th.col .rot{position:absolute;left:11px;bottom:6px;transform-origin:0 100%;transform:rotate(-50deg);white-space:nowrap;font-size:12px;color:var(--fg);font-weight:600;display:flex;gap:5px;align-items:baseline}
+th.col .rot .n{font-weight:400;color:var(--muted);font-size:10px}
+th.col.odd,td.cell.odd{background:rgba(255,255,255,.025)}
+th.col.only .rot{color:var(--muted);font-weight:500}
+td.cell{width:26px;min-width:26px;text-align:center;position:relative;border-left:1px solid rgba(38,42,51,.55)}
+td.cell:last-child{border-right:1px solid rgba(38,42,51,.55)}
+tr.lane td{background:var(--head);padding:5px 10px;font-weight:700;border-top:1px solid var(--line)}
+tr.lane td .cnt{color:var(--muted);font-weight:400;margin-left:8px;font-size:12px}
+tr.row:hover td{background:#171b24}
+tr.row:hover td.cell.odd{background:#1a1f2a}
+.sq{display:inline-block;width:14px;height:14px;vertical-align:middle;position:relative}
+.sq.issue{background:var(--working);border-radius:2px}
+.sq.pr{background:var(--program);transform:rotate(45deg) scale(.78);border-radius:2px}
+.sq.pr.draft{background:transparent;border:2px solid var(--program)}
+.sq.pr.merged{background:#a371f7}
+.sq[data-tip]:hover::after,.sq.force::after{content:attr(data-tip);position:absolute;left:50%;top:-30px;transform:translateX(-50%) rotate(0);background:#0b0d10;border:1px solid var(--muted);color:var(--fg);font-size:11px;padding:2px 7px;border-radius:4px;white-space:nowrap;z-index:5}
+.sq.pr[data-tip]:hover::after,.sq.pr.force::after{transform:translateX(-50%) rotate(-45deg) scale(1.28);top:-44px}
+.sq.pr.force::after,.sq.issue.force::after{display:block}
+.link{position:absolute;top:50%;height:2px;background:var(--muted);opacity:.55;z-index:0}
+.type{font-size:11px;font-weight:600;padding:0 6px;border-radius:3px;margin-right:6px;color:#0b0d10}
+.type.i{background:var(--working)}.type.p{background:var(--program)}
+.dimcell{background:repeating-linear-gradient(135deg,transparent 0 3px,rgba(255,255,255,.035) 3px 4px)}
+/* events dock */
+.events-dock{position:fixed;left:0;right:0;bottom:0;z-index:9;height:34vh;display:none;flex-direction:column;background:var(--bg);border-top:1px solid var(--line);box-shadow:0 -4px 14px rgba(0,0,0,.35)}
+body.events-open .events-dock{display:flex}body.events-open{padding-bottom:34vh}
+.events-grip{height:6px;background:var(--head)}
+.ev{padding:4px 18px;font-size:12px;border-bottom:1px solid var(--line);display:flex;gap:12px}
+.ev .tm{color:var(--muted);width:70px}
+</style></head><body>
+<div class="usage-strip"><span class="ubar"><span class="muted">minbot</span><span class="utrack"><span class="ufill" style="width:41%"></span></span><span class="muted">41%</span></span><span class="ubar"><span class="muted">swarm</span><span class="utrack"><span class="ufill" style="width:23%"></span></span><span class="muted">23%</span></span></div>
+<div class="mock-banner">MOCKUP - example layout only, not live. Rows marked P6 are real open Project 6 items as of Dec 15; Project 4 / 8 / 9 rows are made-up examples.</div>
+<header>
+ <div class="title-row"><h1>Swarm status</h1>
+  <nav class="views"><button class="vtab">Windows</button><button class="vtab">Boards</button><button class="vtab on new" data-view="table">Table</button><button class="vtab" id="events-toggle" onclick="document.body.classList.toggle('events-open')">Events</button><button class="vtab">Log out</button></nav></div>
+ <div class="uptime">up 3d 4h &middot; load 1.2 0.9 0.8</div>
+</header>
+<div class="boards-bar">
+ <div class="board-tabs"><button class="vtab on">All boards</button><button class="vtab">P4 platform</button><button class="vtab">P5 implish</button><button class="vtab">P6 methodology</button><button class="vtab">P8 tangent</button><button class="vtab">P9 bex</button></div>
+ <label class="toggle"><input type="checkbox" id="lanes" checked> Swimlanes</label>
+ <button class="btn">Reload</button><span class="muted small">12 columns &middot; 22 open issues &middot; 11 linked PRs &middot; updated 11:52 AM ET</span>
+</div>
+<div class="legend">
+ <span class="k"><span class="sq issue"></span> issue: its column</span>
+ <span class="k"><span class="sq pr"></span> pull request (one per linked PR)</span>
+ <span class="k"><span class="sq pr draft"></span> draft PR</span>
+ <span class="k">hover a square for its #number, title and column &middot; click a row to open the ticket &middot; a column the board does not have is hatched</span>
+</div>
+<div class="tv"><table class="tv-table" id="tv"></table></div>
+<div class="events-dock"><div class="events-grip"></div>
+ <div style="padding:6px 18px" class="small muted">Events &mdash; same split view as today; the table keeps scrolling above it (the matrix scrolls with the table, no hidden scroll bar)</div>
+ <div class="ev"><span class="tm mono">11:51:07</span><span>merge</span><span class="muted">tangentswarm #628 -&gt; main (script, head 1b2c3d4 reviewed, CI green)</span></div>
+ <div class="ev"><span class="tm mono">11:49:40</span><span>staging</span><span class="muted">#546 waits on #545 (blocked-by), Staging place empty</span></div>
+ <div class="ev"><span class="tm mono">11:46:12</span><span>board</span><span class="muted">tangentswarm #627 -&gt; Active</span></div>
+ <div class="ev"><span class="tm mono">11:44:03</span><span>triage</span><span class="muted">tangentswarm #630 new issue in Triage</span></div>
+</div>
+<script>
+const COLS=["Triage","Backlog","Blocked","Active","In Progress","Auto Review","Needs Input","Staging","Human Review","Ready","Discuss","Deferred"];
+const P6=COLS.slice(0,10), P4=[...COLS.slice(0,10),"Discuss","Deferred"], P9=["Triage","Backlog","Active","In Progress","Auto Review","Human Review","Ready","Deferred"];
+// board, number, title, type labels, column, prs [{n,col,draft}]
+const BOARDS=[
+ {name:"P4 platform",cols:P4,rows:[
+  [930,"Backlog items from the platform epic: retry policy for deploy gate",["fast-track"],"Backlog",[]],
+  [903,"Deploy gate: show the reason a deploy is held",[],"Backlog",[]],
+  [881,"Editor: autosave conflict dialog loses the draft",["bug"],"In Progress",[{n:883,col:"Human Review"},{n:828,col:"In Progress",draft:1}]],
+  [872,"TypeScript front door: move the health route",[],"Staging",[{n:876,col:"Staging"}]],
+  [866,"Settings page: split profile and billing",[],"Auto Review",[{n:869,col:"Auto Review"},{n:870,col:"In Progress",draft:1},{n:871,col:"Backlog",draft:1}]],
+  [858,"Webhook retries need a dead-letter list",[],"Discuss",[]],
+ ]},
+ {name:"P6 methodology",cols:P6.concat(["Discuss","Deferred"]),real:1,rows:[
+  [627,"Status page: boards horizontal scrollbar off-screen",["bug","fast-track"],"Active",[{n:628,col:"In Progress"}]],
+  [545,"Register the self-hosted CI runners on tcode and bex",["fast-track"],"Active",[{n:619,col:"Needs Input",draft:1}]],
+  [546,"Switch platform and methodology Linux CI jobs to the new runners",["fast-track","blocked"],"Blocked",[]],
+  [530,"Test fixtures leak into the live swarm web board",["fast-track"],"Triage",[]],
+  [583,"Cut Codex review rounds: add edge-case checklist to worker prompt",[],"Triage",[]],
+  [385,"Document Dependabot exemption from the closing-link check",[],"Triage",[]],
+  [326,"Each AI-enforced methodology rule should get a plain script",[],"Active",[]],
+  [435,"MCP gaps: list of everything MethBot does by hand",[],"Discuss",[]],
+  [12,"Add low-cost worker readiness classification",[],"Deferred",[{n:73,col:"Blocked",draft:1}]],
+ ]},
+ {name:"P8 tangent",cols:P4,rows:[
+  [64,"Proof browser: keyboard navigation between goals",[],"Backlog",[]],
+  [61,"Lean export drops universe annotations",["bug"],"Active",[{n:63,col:"Auto Review"}]],
+ ]},
+ {name:"P9 bex",cols:P9,rows:[
+  [212,"SAT solver: cache unit-propagation watches between restarts",["fast-track"],"In Progress",[{n:214,col:"In Progress",draft:1},{n:215,col:"Auto Review"},{n:216,col:"Human Review"}]],
+  [209,"Turyn search: resume from checkpoint file",[],"Backlog",[]],
+  [204,"ANF printer: stable variable order",[],"Human Review",[{n:206,col:"Human Review"}]],
+ ]},
+];
+const Q=new URLSearchParams(location.search);window.FORCE=+Q.get('force')||0;if(Q.get('events'))document.body.classList.add('events-open');const tv=document.getElementById('tv');
+function sq(kind,n,col,title,draft,force){const t=(kind==='issue'?'issue #':'PR #')+n+' - '+col;return '<span class="sq '+kind+(draft?' draft':'')+(force?' force':'')+'" data-tip="'+t+(draft?' (draft)':'')+'"></span>'}
+function render(){
+ let h='<thead><tr><th class="t num">#</th><th class="t">Ticket</th>';
+ COLS.forEach((c,i)=>{h+='<th class="col'+(i%2?' odd':'')+(i>=10?' only':'')+'"><div class="rot">'+c+'<span class="n">'+(i<10?'':'')+'</span></div></th>'});
+ h+='<th style="width:100%"></th></tr></thead><tbody>';
+ const lanes=document.getElementById('lanes').checked;
+ BOARDS.forEach(b=>{
+  if(lanes)h+='<tr class="lane"><td colspan="'+(COLS.length+3)+'"><span class="btag" style="font-size:12px">'+b.name+'</span><span class="cnt">'+b.rows.length+' open issues'+(b.real?' &middot; real data':'')+'</span></td></tr>';
+  b.rows.forEach(r=>{
+   const [n,title,labels,col,prs]=r;
+   h+='<tr class="row"><td class="t num mono"><a class="tnum" href="#">#'+n+'</a></td><td class="t"><div class="title">'+(lanes?'':'<span class="btag">'+b.name+'</span> ')+'<span class="type i">issue</span>'+title+labels.map(l=>'<span class="lbl lbl-'+l+'">'+l+'</span>').join('')+(prs.length?'<span class="lbl">'+prs.length+' PR'+(prs.length>1?'s':'')+'</span>':'')+'</div></td>';
+   COLS.forEach((c,i)=>{
+    let cell='';
+    if(c===col)cell+=sq('issue',n,col,title);
+    prs.forEach(p=>{if(p.col===c)cell+=sq('pr',p.n,p.col,'',p.draft,window.FORCE&&window.FORCE===p.n)});
+    const missing=b.cols.indexOf(c)<0;
+    h+='<td class="cell'+(i%2?' odd':'')+(missing?' dimcell':'')+'">'+cell+'</td>';
+   });
+   h+='<td></td></tr>';
+  });
+ });
+ tv.innerHTML=h+'</tbody>';
+}
+document.getElementById('lanes').onchange=render;render();
+</script></body></html>
