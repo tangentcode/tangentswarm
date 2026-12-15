@@ -105,6 +105,32 @@ describe('the table', () => {
     expect(t.groups[0].rows.map((r) => r.number)).toEqual([629, 627, 881, 640])
   })
 
+  // #630 Codex: a PR on the picked board whose issue is only on another board keeps its own row.
+  describe('a pick of one board, with an issue and its PR on different boards', () => {
+    const ISSUE = 'tangentcode/tangentswarm#629'
+    const prBoard: Board = {...P4, cards: [pr('tangentcode/tangentswarm', 650, 'Staging', [ISSUE])]}
+    const issueBoard: Board = {...P6, cards: [issue('tangentcode/tangentswarm', 629, 'Triage')]}
+    const both: Board = {...P6, key: 'tangentcode/7', number: 7, label: 'imp', cards: [issue('tangentcode/tangentswarm', 629, 'Backlog')]}
+    const rowsOf = (t: ReturnType<typeof buildTable>) => t.groups.flatMap((g) => g.rows)
+    const CASES: [string, Board[], string, [string, number | null, string[]][], number][] = [
+      // name, boards, pick, rows as [kind, number, the columns of its marks], linked PR count
+      ['the PR board picked: the PR has its own row', [prBoard, issueBoard], 'tangentcode/4',
+        [['pr', 650, ['Staging']]], 1],
+      ['the issue board picked: the PR is a mark on the issue row', [prBoard, issueBoard], 'tangentcode/6',
+        [['issue', 629, ['Triage', 'Staging']]], 1],
+      ['all boards: one issue row with the PR mark, no own PR row', [prBoard, issueBoard], 'all',
+        [['issue', 629, ['Triage', 'Staging']]], 1],
+      ['the issue on two boards, one picked: the mark is on the shown row only', [prBoard, issueBoard, both], 'tangentcode/7',
+        [['issue', 629, ['Backlog', 'Staging']]], 1],
+      ['a board with neither picked: no rows', [prBoard, issueBoard, {...both, cards: []}], 'tangentcode/7', [], 0],
+    ]
+    it.each(CASES)('%s', (_name, boards, pick, want, prs) => {
+      const t = buildTable(boards, pick, true)
+      expect(rowsOf(t).map((r) => [r.kind, r.number, r.marks.map((m) => m.column)])).toEqual(want)
+      expect(t.prs).toBe(prs)
+    })
+  })
+
   it('shows only the picked board, with its columns and the columns its PR squares use', () => {
     const other: Board = {...P4, cards: [pr('tangentcode/tangentswarm', 650, 'Staging', ['tangentcode/tangentswarm#629'])]}
     const t = buildTable([other, P6], 'tangentcode/6', true)

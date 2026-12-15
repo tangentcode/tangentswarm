@@ -69,8 +69,10 @@ function rowOf(b: Board, c: TCard, i: number): Row {
 }
 
 // The rows of every loaded board. A PR finds its issues on any loaded board, so a pick of one
-// board still shows a PR that lives on another board.
-export function tableRows(boards: Board[]): Row[] {
+// board still shows a PR that lives on another board. "shown" names the boards on screen: a PR
+// links only to an issue row of a shown board, so a PR whose issues are all on hidden boards
+// keeps its own row (#630, Codex) and is not lost in a row that the pick drops.
+export function tableRows(boards: Board[], shown: (boardKey: string) => boolean = () => true): Row[] {
   const rows: Row[] = [];
   const byIssue = new Map<string, Row[]>();
   const prs: { b: Board; c: TCard; i: number }[] = [];
@@ -82,7 +84,7 @@ export function tableRows(boards: Board[]): Row[] {
       const r = rowOf(b, c, i);
       rows.push(r);
       const ref = refOf(c.repo, c.number);
-      if (c.kind === 'issue' && ref) (byIssue.get(ref) || byIssue.set(ref, []).get(ref)!).push(r);
+      if (c.kind === 'issue' && ref && shown(r.board.key)) (byIssue.get(ref) || byIssue.set(ref, []).get(ref)!).push(r);
     });
   }
   const linked = new Map<Row, Set<string>>();   // the PRs counted on each row
@@ -115,7 +117,8 @@ export function tableRows(boards: Board[]): Row[] {
 export function buildTable(boards: Board[], pick: string, lanes: boolean): Table {
   const all = pick === 'all';
   const shownBoards = all ? boards : boards.filter((b) => boardKeyOf(b) === pick);
-  const rows = tableRows(boards).filter((r) => all || r.board.key === pick);
+  const onScreen = (k: string): boolean => all || k === pick;
+  const rows = tableRows(boards, onScreen).filter((r) => onScreen(r.board.key));
   const used = new Set<string>();
   for (const b of shownBoards) for (const c of b.columns || []) used.add(c);
   for (const r of rows) for (const m of r.marks) used.add(m.column);
