@@ -2,6 +2,14 @@
 // The account limits show only as the usage strip at the top (tangentswarm #548): there is no
 // limits side panel, so the windows table has the full width.
 import { LOGOUT_PATH } from './site-login.ts';
+import { DONE_DAYS, SORTS } from './table-view.ts';
+
+// The Table view's own controls (tangentswarm #631), at the right end of the boards bar.
+const TABLE_CONTROLS = `<span id="table-controls" class="tv-controls" hidden>
+        <label class="toggle" title="the Done column shows the issues and PRs closed or merged in this time">Done in last <select id="table-done">${
+  DONE_DAYS.map((d) => `<option value="${d}">${d} ${d === 1 ? 'day' : 'days'}</option>`).join('')}</select></label>
+        <label class="toggle">Sort by <select id="table-sort">${SORTS.map(([k, t]) => `<option value="${k}">${t}</option>`).join('')}</select></label>
+      </span>`;
 
 export const SHELL_HTML = `
   <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
@@ -31,6 +39,7 @@ export const SHELL_HTML = `
       <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
       <button type="button" id="boards-reload" class="btn">Reload</button>
       <span id="boards-status" class="muted small"></span>
+      ${TABLE_CONTROLS}
     </div>
     <p id="boards-error" class="error" hidden></p>
     <div id="boards"><div class="muted pad">Loading…</div></div>

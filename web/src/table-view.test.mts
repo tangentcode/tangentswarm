@@ -1,7 +1,8 @@
 // @vitest-environment node
 // tangentswarm #629: the Table view: one row per open issue, a narrow Kanban grid on the left.
+import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {buildTable, markTip, tableHtml, tableRows, type Row} from './table-view.ts'
+import {DEFAULT_OPTS, TABLE_KEY, buildTable, clickSort, markTip, readTableOpts, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const issue = (repo: string, number: number, status: string, extra: Record<string, unknown> = {}) =>
@@ -86,23 +87,26 @@ describe('table rows', () => {
 })
 
 describe('the table', () => {
-  it('uses the union of the loaded board columns, without Done and Canceled, and marks the ones a board lacks', () => {
+  // #631: Done is the last column (it holds only recent items); Canceled is left out.
+  it('uses the union of the loaded board columns, without Canceled and with Done last, and marks the ones a board lacks', () => {
     const t = buildTable([P4, P6], 'all', true)
-    expect(t.columns).toEqual(['Triage', 'Backlog', 'Active', 'In Progress', 'Auto Review', 'Staging'])
+    expect(t.columns).toEqual(['Triage', 'Backlog', 'Active', 'In Progress', 'Auto Review', 'Staging', 'Done'])
     expect(t.only).toEqual(['Active', 'Auto Review', 'Staging'])
   })
 
   it('makes one group per board with swimlanes on', () => {
     const t = buildTable([P4, P6], 'all', true)
-    expect(t.groups.map((g) => [g.tag!.label, g.rows.map((r) => r.number)])).toEqual([['mn', [881]], ['meth', [629, 627, 640]]])
+    // no creation times in the fixture: the newest created sort falls back to the highest number
+    expect(t.groups.map((g) => [g.tag!.label, g.rows.map((r) => r.number)])).toEqual([['mn', [881]], ['meth', [640, 629, 627]]])
     expect([t.issues, t.prs]).toEqual([3, 5])
   })
 
-  it('makes one group sorted by column with swimlanes off', () => {
+  // #631: the default order is the newest created first, also with swimlanes off.
+  it('makes one group sorted newest created first with swimlanes off', () => {
     const t = buildTable([P4, P6], 'all', false)
     expect(t.groups).toHaveLength(1)
     expect(t.groups[0].tag).toBeNull()
-    expect(t.groups[0].rows.map((r) => r.number)).toEqual([629, 627, 881, 640])
+    expect(t.groups[0].rows.map((r) => r.number)).toEqual([881, 640, 629, 627])
   })
 
   // #630 Codex: a PR on the picked board whose issue is only on another board keeps its own row.
@@ -136,8 +140,8 @@ describe('the table', () => {
     const t = buildTable([other, P6], 'tangentcode/6', true)
     expect(t.groups).toHaveLength(1)
     expect(t.groups[0].tag).toBeNull()
-    expect(t.groups[0].rows.map((r) => r.number)).toEqual([629, 627, 640])
-    expect(t.columns).toEqual(['Triage', 'Backlog', 'Active', 'In Progress', 'Auto Review', 'Staging'])
+    expect(t.groups[0].rows.map((r) => r.number)).toEqual([640, 629, 627])
+    expect(t.columns).toEqual(['Triage', 'Backlog', 'Active', 'In Progress', 'Auto Review', 'Staging', 'Done'])
     expect(t.only).toEqual(['Staging'])
   })
 })
@@ -196,5 +200,264 @@ describe('the table HTML', () => {
   it('names the number and column in the tooltip of a square', () => {
     expect(markTip({kind: 'pr', column: 'In Progress', repo: 'tangentcode/tangentswarm', number: 628, title: '', draft: false})).toBe('PR tangentswarm#628 - In Progress')
     expect(markTip({kind: 'pr', column: 'Auto Review', repo: 'o/r', number: 2, title: 't', draft: true})).toBe('PR r#2 - Auto Review (draft): t')
+  })
+})
+
+
+// ---- tangentswarm #631: sort, hidden columns, recent Done, PR links, solid head ------------
+const NOW = Date.parse('2026-12-15T20:00:00Z')
+const ago = (days: number) => new Date(NOW - days * 86400000).toISOString()
+const rowsOf = (t: ReturnType<typeof buildTable>) => t.groups.flatMap((g) => g.rows)
+const nums = (t: ReturnType<typeof buildTable>) => rowsOf(t).map((r) => r.number)
+const BOARD: Board = {number: 4, key: 'tangentcode/4', owner: 'tangentcode', label: 'mn', title: 'Platform',
+  columns: ['Deferred', 'Discuss', 'Triage', 'Active', 'In Progress', 'Auto Review', 'Done', 'Canceled'], cards: []}
+const R = 'tangentcode/platform'
+
+describe('the sort of the rows (#631)', () => {
+  const cards = [
+    issue(R, 10, 'Triage', {created: ago(1), moved: ago(9), updated: ago(9)}),
+    issue(R, 11, 'Active', {created: ago(2), moved: ago(4), updated: ago(4)}),
+    issue(R, 12, 'Active', {created: ago(3), moved: ago(2), updated: ago(2)}),
+    issue(R, 13, 'Triage', {created: ago(8), moved: ago(7), updated: ago(0.5)}),
+    pr(R, 20, 'Auto Review', [`${R}#13`], {created: ago(6), moved: ago(6), updated: ago(6)}),
+  ]
+  const b: Board = {...BOARD, cards}
+  const other: Board = {...BOARD, key: 'tangentcode/6', number: 6, label: 'meth', cards: [issue('tangentcode/tangentswarm', 1, 'Triage', {created: ago(0.1)})]}
+  const sorted = (opts: Partial<TableOpts>, boards = [b]) => nums(buildTable(boards, 'all', false, {now: NOW, ...opts}))
+
+  it('puts the newest created first by default, so an update does not move a row', () => {
+    expect(DEFAULT_OPTS.sort).toBe('created')
+    expect(sorted({})).toEqual([10, 11, 12, 13])
+  })
+
+  it('furthest along: the rightmost mark first, a tie broken by the most recent move', () => {
+    // 13 has its PR in Auto Review; 11 and 12 are both Active: 12 moved later, 11 is newer
+    expect(sorted({sort: 'furthest'})).toEqual([13, 12, 11, 10])
+  })
+
+  it('recently moved or updated: the latest move or update of the card or a linked PR first', () => {
+    expect(sorted({sort: 'recent'})).toEqual([13, 12, 11, 10])
+    // the PR moves now: 13 is first also when its issue did not change
+    const moved = cards.map((c) => (c.number === 13 ? {...c, updated: ago(9)} : c.number === 20 ? {...c, moved: ago(0.01)} : c))
+    expect(sorted({sort: 'recent'}, [{...b, cards: moved}])).toEqual([13, 12, 11, 10])
+  })
+
+  it('number: the highest number first; board: by label, then newest created', () => {
+    expect(sorted({sort: 'number'})).toEqual([13, 12, 11, 10])
+    expect(sorted({sort: 'board'}, [b, other])).toEqual([1, 10, 11, 12, 13])
+  })
+
+  it('reverses each sort with rev', () => {
+    for (const sort of ['created', 'furthest', 'recent', 'number'] as const) {
+      expect(sorted({sort, rev: true}), sort).toEqual(sorted({sort}).reverse())
+    }
+  })
+
+  it('sorts each lane on its own with swimlanes on', () => {
+    const t = buildTable([b, other], 'all', true, {now: NOW, sort: 'number'})
+    expect(t.groups.map((g) => g.rows.map((r) => r.number))).toEqual([[13, 12, 11, 10], [1]])
+  })
+
+  it('sortRows does not change its input', () => {
+    const rows = tableRows([b], () => true, 7, NOW)
+    const before = rows.map((r) => r.number)
+    sortRows(rows, ['Triage', 'Active'], 'number', true)
+    expect(rows.map((r) => r.number)).toEqual(before)
+  })
+
+  it('a click on # or Board sorts by it, and a second click reverses it', () => {
+    let o = {...DEFAULT_OPTS}
+    o = clickSort(o, 'number')
+    expect([o.sort, o.rev]).toEqual(['number', false])
+    o = clickSort(o, 'number')
+    expect([o.sort, o.rev]).toEqual(['number', true])
+    o = clickSort(o, 'board')
+    expect([o.sort, o.rev]).toEqual(['board', false])
+  })
+
+  it('marks the sorted head in the HTML, and the reversed order', () => {
+    const h = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'number', rev: true}))
+    expect(h).toMatch(/<th class="t num sortable on rev" data-sort="number"/)
+    expect(h).toMatch(/<th class="t bd sortable" data-sort="board"/)
+  })
+})
+
+describe('hidden columns (#631)', () => {
+  const b: Board = {...BOARD, cards: [
+    issue(R, 1, 'Deferred'),
+    issue(R, 2, 'Discuss'),
+    issue(R, 3, 'Deferred'),
+    pr(R, 4, 'In Progress', [`${R}#3`]),    // 3 has a mark outside Deferred: it stays
+    issue(R, 5, 'Triage'),
+  ]}
+
+  it('hides Deferred and Discuss by default: only rows whose marks are all in them', () => {
+    expect(DEFAULT_OPTS.hidden).toEqual(['deferred', 'discuss'])
+    const t = buildTable([b], 'all', false, {now: NOW})
+    expect(nums(t)).toEqual([5, 3])
+    expect([t.hiddenRows, t.hidden]).toEqual([2, ['Deferred', 'Discuss']])
+    expect(t.columns).toContain('Deferred')   // the label stays, so a click can show the rows again
+  })
+
+  it('a click on a label shows its rows again, and a second click hides them', () => {
+    let o = toggleHidden({...DEFAULT_OPTS}, 'Discuss')
+    expect(nums(buildTable([b], 'all', false, {now: NOW, ...o}))).toEqual([5, 3, 2])
+    o = toggleHidden(o, 'Triage')
+    expect(nums(buildTable([b], 'all', false, {now: NOW, ...o}))).toEqual([3, 2])
+    o = toggleHidden(toggleHidden(o, 'Triage'), 'Discuss')
+    expect(o.hidden).toEqual(['deferred', 'discuss'])
+  })
+
+  it('shows the hidden state on the label and says how many rows are hidden', () => {
+    const h = tableHtml(buildTable([b], 'all', false, {now: NOW}))
+    const heads = [...h.matchAll(/<th class="col([^"]*)"[^>]*data-col="([^"]*)"/g)].map((m) => [m[2], m[1].includes(' off')])
+    expect(heads.filter(([, off]) => off).map(([c]) => c)).toEqual(['Deferred', 'Discuss'])
+    expect(h).toContain('2 rows are hidden: only in Deferred, Discuss.')
+  })
+
+  it('still draws the head when every row is hidden, so a click can show them', () => {
+    const h = tableHtml(buildTable([{...b, cards: [issue(R, 1, 'Deferred')]}], 'all', false, {now: NOW}))
+    expect(h).toContain('data-col="Deferred"')
+    expect(h).not.toContain('No open items.')
+  })
+})
+
+describe('recent Done (#631)', () => {
+  const b: Board = {...BOARD, cards: [
+    issue(R, 1, 'Done', {state: 'CLOSED', closed: ago(2)}),
+    issue(R, 2, 'Done', {state: 'CLOSED', closed: ago(10)}),
+    issue(R, 3, 'Active', {state: 'CLOSED', closed: ago(1)}),     // closed, but its card did not move
+    issue(R, 4, 'Canceled', {state: 'CLOSED', closed: ago(1)}),
+    pr(R, 5, 'Done', [], {state: 'CLOSED', closed: ago(1)}),      // closed without a merge
+    pr(R, 6, 'Done', [], {state: 'MERGED', closed: ago(3)}),
+    issue(R, 7, 'Done', {state: 'OPEN', moved: ago(1)}),          // moved to Done, not closed yet
+    issue(R, 8, 'Done', {state: 'CLOSED'}),                       // no time: not known to be recent
+    issue(R, 9, 'In Progress'),
+    pr(R, 10, 'Done', [`${R}#9`], {state: 'MERGED', closed: ago(1)}),
+  ]}
+
+  it('shows only the items closed or merged in the window, in the Done column', () => {
+    const t = buildTable([b], 'all', false, {now: NOW})
+    const done = rowsOf(t).filter((r) => r.done)
+    expect(done.map((r) => [r.number, r.column]).sort()).toEqual([[1, 'Done'], [3, 'Done'], [6, 'Done'], [7, 'Done']])
+    expect(t.done).toBe(4)
+    expect(t.columns[t.columns.length - 1]).toBe('Done')
+  })
+
+  it('takes the window from the setting', () => {
+    expect(rowsOf(buildTable([b], 'all', false, {now: NOW, doneDays: 14})).filter((r) => r.done).map((r) => r.number)).toContain(2)
+    expect(rowsOf(buildTable([b], 'all', false, {now: NOW, doneDays: 1})).filter((r) => r.done).map((r) => r.number).sort()).toEqual([3, 7])
+  })
+
+  it('puts a recently merged PR of an open issue on the issue row, in Done', () => {
+    const r = rowsOf(buildTable([b], 'all', false, {now: NOW})).find((x) => x.number === 9)!
+    expect(r.marks.map((m) => [m.kind, m.number, m.column])).toEqual([['issue', 9, 'In Progress'], ['pr', 10, 'Done']])
+  })
+
+  it('does not count done rows as open issues', () => {
+    const t = buildTable([b], 'all', false, {now: NOW})
+    expect(t.issues).toBe(1)
+  })
+
+  it('hides the Done rows when Done is hidden', () => {
+    const t = buildTable([b], 'all', false, {now: NOW, hidden: ['done']})
+    expect(rowsOf(t).some((r) => r.done)).toBe(false)
+  })
+})
+
+describe('PR links from the issue side (#631)', () => {
+  const by = (ref: string, extra: Record<string, unknown> = {}) => ({ref, title: `pr ${ref}`, url: '', draft: false, ...extra})
+
+  it('links a PR card that has no closing references through the issue closedBy list', () => {
+    const b: Board = {...BOARD, cards: [issue(R, 1, 'Active', {closedBy: [by(`${R}#2`)]}), pr(R, 2, 'Auto Review', [])]}
+    const rows = tableRows([b], () => true, 7, NOW)
+    expect(rows.map((r) => [r.number, r.prs, r.marks.map((m) => m.column)])).toEqual([[1, 1, ['Active', 'Auto Review']]])
+  })
+
+  it('draws a PR that is on no loaded board as a dashed mark in the issue column', () => {
+    const b: Board = {...BOARD, cards: [issue(R, 1, 'In Progress', {closedBy: [by('tangentcode/Other#7', {draft: true})]})]}
+    const t = buildTable([b], 'all', false, {now: NOW})
+    const r = rowsOf(t)[0]
+    expect(r.prs).toBe(1)
+    expect(r.marks[1]).toEqual({kind: 'pr', column: 'In Progress', repo: 'tangentcode/Other', number: 7, title: 'pr tangentcode/Other#7', draft: true, offboard: true})
+    expect(t.prs).toBe(1)
+    const h = tableHtml(t)
+    expect(h).toContain('class="sq pr draft offboard"')
+    expect(markTip(r.marks[1])).toBe('PR Other#7 - on no loaded board (draft): pr tangentcode/Other#7')
+  })
+
+  it('adds no dashed mark for a PR that is a card on a loaded board, also a card that is left out', () => {
+    const b: Board = {...BOARD, cards: [issue(R, 1, 'Active', {closedBy: [by(`${R}#2`), by(`${R}#3`)]}),
+      pr(R, 2, 'In Progress', [`${R}#1`]), pr(R, 3, 'Canceled', [])]}
+    const r = tableRows([b], () => true, 7, NOW)[0]
+    expect(r.prs).toBe(1)
+    expect(r.marks.filter((m) => m.offboard)).toEqual([])
+  })
+
+  it('counts a PR once when both sides name it', () => {
+    const b: Board = {...BOARD, cards: [issue(R, 1, 'Active', {closedBy: [by(`${R}#2`)]}), pr(R, 2, 'In Progress', [`${R}#1`])]}
+    const r = tableRows([b], () => true, 7, NOW)[0]
+    expect([r.prs, r.marks.length]).toEqual([1, 2])
+  })
+
+  it('ignores a closedBy entry that is not owner/repo#n', () => {
+    const b: Board = {...BOARD, cards: [issue(R, 1, 'Active', {closedBy: [by('#2'), by('x'), null, {ref: 5}]})]}
+    expect(tableRows([b], () => true, 7, NOW)[0].prs).toBe(0)
+  })
+
+  it('keeps the closedBy link to an issue on a hidden board out of the shown rows (#630)', () => {
+    const issueBoard: Board = {...BOARD, cards: [issue(R, 1, 'Active', {closedBy: [by(`${R}#2`)]})]}
+    const prBoard: Board = {...BOARD, key: 'tangentcode/6', number: 6, label: 'meth', cards: [pr(R, 2, 'In Progress', [])]}
+    const t = buildTable([issueBoard, prBoard], 'tangentcode/6', true, {now: NOW})
+    expect(rowsOf(t).map((r) => [r.kind, r.number])).toEqual([['pr', 2]])
+  })
+})
+
+describe('the stored table options (#631)', () => {
+  const store = () => {
+    const m = new Map<string, string>()
+    return {getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => { m.set(k, v) }}
+  }
+
+  it('gives the defaults with nothing stored, no storage or a bad value', () => {
+    expect(readTableOpts(null)).toEqual(DEFAULT_OPTS)
+    expect(readTableOpts(store())).toEqual(DEFAULT_OPTS)
+    const s = store()
+    s.setItem(TABLE_KEY, '{bad json')
+    expect(readTableOpts(s)).toEqual(DEFAULT_OPTS)
+    s.setItem(TABLE_KEY, JSON.stringify({sort: 'nope', rev: 'yes', hidden: 'x', doneDays: 5}))
+    expect(readTableOpts(s)).toEqual(DEFAULT_OPTS)
+  })
+
+  it('keeps the sort, the reverse, the hidden columns and the Done window across a reload', () => {
+    const s = store()
+    const o: TableOpts = {sort: 'furthest', rev: true, hidden: ['Triage'], doneDays: 14}
+    writeTableOpts(s, o)
+    expect(readTableOpts(s)).toEqual({sort: 'furthest', rev: true, hidden: ['triage'], doneDays: 14})
+    writeTableOpts(s, {...o, hidden: []})
+    expect(readTableOpts(s).hidden).toEqual([])   // all shown stays all shown
+  })
+
+  it('does not throw when the storage throws', () => {
+    const bad = {getItem: () => { throw new Error('private') }, setItem: () => { throw new Error('private') }}
+    expect(readTableOpts(bad)).toEqual(DEFAULT_OPTS)
+    expect(() => writeTableOpts(bad, DEFAULT_OPTS)).not.toThrow()
+  })
+})
+
+describe('the sticky head (#631)', () => {
+  // A see-through head lets the squares show through while the rows scroll under it.
+  it('gives every head cell of the table an opaque background', () => {
+    const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8')
+    const rules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => [m[1].trim(), m[2]])
+    const headRules = rules.filter(([sel]) => sel.split(',').some((x) => /\.tv-table\b.*\bth\b/.test(x) && !/\btd\b/.test(x)))
+    expect(headRules.length).toBeGreaterThan(0)
+    for (const [sel, body] of headRules) {
+      const bg = body.match(/background(?:-color)?\s*:\s*([^;]+)/)
+      if (!bg) continue
+      expect(bg[1], sel).not.toMatch(/rgba|transparent|hsla|#[0-9a-f]{8}\b/i)
+    }
+    // the odd band of the head has its own solid color, not the see-through one of the cells
+    expect(headRules.some(([sel, body]) => /th\.col\.odd/.test(sel) && /background-color:\s*#[0-9a-f]{6}\b/i.test(body))).toBe(true)
   })
 })

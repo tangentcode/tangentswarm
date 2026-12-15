@@ -10,7 +10,7 @@ import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
-import { LEGEND_HTML, buildTable, tableHtml } from './table-view.ts';
+import { LEGEND_HTML, buildTable, clickSort, readTableOpts, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -572,6 +572,16 @@ const viewBoardsEl = document.querySelector('#view-boards');
 const viewWindowsEl = document.querySelector('#view-windows');
 const tableEl = document.querySelector('#table-view');   // the Table view (#629): the same data and bar
 let boardsMode = 'boards';   // 'boards' or 'table': the two views of the board data
+const tableControlsEl = document.querySelector('#table-controls');
+const tableSortEl = document.querySelector('#table-sort');
+const tableDoneEl = document.querySelector('#table-done');
+const tableStore = (() => { try { return localStorage; } catch { return null; } })();
+let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631)
+function setTableOpts(o) {
+  tableOpts = o;
+  writeTableOpts(tableStore, o);
+  renderBoards();
+}
 const windowsMetaEl = document.querySelector('#windows-meta');
 let boardsData = null;
 let boardsLoading = false;
@@ -699,9 +709,12 @@ function renderBoards() {
   const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
-    const t = buildTable(d.boards, boardPick, swimlanes);
+    const t = buildTable(d.boards, boardPick, swimlanes, tableOpts);
+    tableSortEl.value = tableOpts.sort;
+    tableDoneEl.value = String(tableOpts.doneDays);
     tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t);
-    boardsStatusEl.textContent = `${t.columns.length} columns · ${t.issues} open issues · ${t.prs} linked PRs · ${loaded}`;
+    const hid = t.hiddenRows ? ` · ${t.hiddenRows} hidden` : '';
+    boardsStatusEl.textContent = `${t.columns.length} columns · ${t.issues} open issues · ${t.done} done · ${t.prs} linked PRs${hid} · ${loaded}`;
     return;
   }
   const shown = all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick);
@@ -752,6 +765,7 @@ function showView(v) {
   windowsMetaEl.hidden = boards;
   boardsEl.hidden = v !== 'boards';
   tableEl.hidden = v !== 'table';
+  tableControlsEl.hidden = v !== 'table';
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
   const hash = boards ? `#${v}` : '';
   if (location.hash !== hash) history.replaceState(null, '', hash || location.pathname + location.search);
@@ -778,11 +792,19 @@ boardsEl.addEventListener('click', (e) => {
 });
 // A row of the Table view opens its ticket, as a card link does on Boards. A link in the row
 // (the number) opens on its own.
+// A click on a column label hides the rows only in that column, or shows them again; a click
+// on the # or Board head sorts by it (#631).
 tableEl.addEventListener('click', (e) => {
+  const col = e.target.closest('th[data-col]');
+  if (col) { setTableOpts(toggleHidden(tableOpts, col.dataset.col)); return; }
+  const head = e.target.closest('th[data-sort]');
+  if (head) { setTableOpts(clickSort(tableOpts, head.dataset.sort)); return; }
   if (e.target.closest('a')) return;
   const tr = e.target.closest('tr[data-url]');
   if (tr) window.open(tr.dataset.url, '_blank', 'noopener,noreferrer');
 });
+tableSortEl.addEventListener('change', () => setTableOpts({ ...tableOpts, sort: tableSortEl.value, rev: false }));
+tableDoneEl.addEventListener('change', () => setTableOpts({ ...tableOpts, doneDays: Number(tableDoneEl.value) }));
 swimlanesEl.addEventListener('change', () => {
   swimlanes = swimlanesEl.checked;
   try { writeSwimlanes(localStorage, swimlanes); } catch { /* no storage: the state lasts until the reload */ }
