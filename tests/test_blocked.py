@@ -66,11 +66,19 @@ class Hub:
                     {'number': cn, 'repository': {'nameWithOwner': cr},
                      'labels': {'nodes': [{'name': x} for x in self.items.get((cr, cn), {}).get('labels', ())]}}
                     for cr, cn in it['closes']]},
+                'closedByPullRequestsReferences': {'nodes': [
+                    {'number': pn, 'state': p['state'], 'repository': {'nameWithOwner': pr},
+                     'projectItems': {'nodes': self._cards(pr, pn, p['col'])}}
+                    for (pr, pn), p in self.items.items() if (repo, n) in p['closes']]},
                 'projectItems': {'nodes': cards}}
+
+    def _cards(self, repo, n, col):
+        b = board.for_repo(repo)
+        return [{'id': f'I{n}', 'project': {'id': b.id}, 'fieldValueByName': {'name': col}}] if col and b else []
 
     def gql(self, query, **v):
         q = query
-        if 'closedByPullRequestsReferences(' in q:  # tangentswarm #590: the PRs that close an issue
+        if 'closedByPullRequestsReferences(' in q and 'issueOrPullRequest(' not in q:  # tangentswarm #590: PRS_Q
             repo = f"{v['owner']}/{v['name']}"
             if (repo, v['n']) in self.prs_fail:
                 raise RuntimeError('prs boom')
@@ -816,6 +824,90 @@ def test_a_failed_move_after_the_lift_is_kept_and_the_next_sweep_moves_it(monkey
     B.sweep(gql=h.gql, sh=h.sh, repos=[TS])
     assert m.calls == [(TS, 431, 'issue', board.BACKLOG, board.BLOCKED)]
     assert not list(B.wake_dir().glob('*.json'))
+
+
+# -- tangentswarm #623: a lifted issue that an open PR already closes goes to Active ------------
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+def test_the_lift_of_an_issue_with_a_flow_pr_moves_it_to_active(monkeypatch, repo):
+    """platform #974: held in Blocked by tangentswarm #621, its PR #125 in Auto Review. The lift
+    moved it to Backlog, and it sat there. It must go to Active."""
+    h = (Hub().add(TS, 621, state='CLOSED').add(repo, 974, kind='Issue', labels=['blocked'], col=board.BLOCKED)
+         .add(repo, 125, col=board.AUTO_REVIEW, closes=[(repo, 974)]).block((repo, 974), (TS, 621)))
+    m = Mover()
+    monkeypatch.setattr(B, '_move', m)
+    monkeypatch.setattr(B, 'wake_owner', lambda *a, **k: pytest.fail('a PR step for an issue'))
+    r = B.check(repo, 974, gql=h.gql, sh=h.sh)
+    assert r['state'] == 'lifted', r
+    assert m.calls == [(repo, 974, 'issue', board.ACTIVE, board.BLOCKED)]
+    assert f'{repo}#125' in r['why']
+
+
+# Codex on PR #624: a work2 issue stays in its side lane after the lift, even with a flow PR
+def test_the_lift_of_a_work2_issue_with_a_flow_pr_does_not_make_it_active(monkeypatch):
+    h = (Hub().add(TS, 621, state='CLOSED')
+         .add(PTW, 974, kind='Issue', labels=['blocked', 'work2'], col=board.BLOCKED)
+         .add(PTW, 125, col=board.AUTO_REVIEW, closes=[(PTW, 974)]).block((PTW, 974), (TS, 621)))
+    m = Mover()
+    monkeypatch.setattr(B, '_move', m)
+    assert B.check(PTW, 974, gql=h.gql, sh=h.sh)['state'] == 'lifted'
+    assert m.calls == [(PTW, 974, 'issue', board.BACKLOG, board.BLOCKED)]
+
+
+# class 1: a new hold (the label back on) between the lift and the step: no move to Active
+def test_a_new_hold_before_the_next_step_keeps_the_issue_out_of_active():
+    h = (Hub().add(PTW, 974, kind='Issue', col=board.BACKLOG)
+         .add(PTW, 125, col=board.AUTO_REVIEW, closes=[(PTW, 974)]))
+    h.before[(PTW, 974)] = lambda: h.items[(PTW, 974)]['labels'].append('blocked')
+    m, o = Mover(), Waker()
+    note = _step(h, PTW, 974, m, o)
+    assert m.calls == [] and 'stays in Backlog' in note
+
+
+# class 1: the PR column is read fresh at the next step, not from the read of the lift
+def test_a_pr_that_left_the_flow_before_the_next_step_sends_the_issue_to_backlog(monkeypatch):
+    h = (Hub().add(TS, 621, state='CLOSED').add(PTW, 974, kind='Issue', labels=['blocked'], col=board.BLOCKED)
+         .add(PTW, 125, col=board.AUTO_REVIEW, closes=[(PTW, 974)]).block((PTW, 974), (TS, 621)))
+    m = Mover()
+    monkeypatch.setattr(B, '_move', m)
+    real = B.send_wake
+
+    def wake(*a, **k):  # after the label is off, before next_step reads the item: the PR is closed
+        h.items[(PTW, 125)]['state'] = 'CLOSED'
+        return real(*a, **k)
+    monkeypatch.setattr(B, 'send_wake', wake)
+    B.check(PTW, 974, gql=h.gql, sh=h.sh)
+    assert m.calls == [(PTW, 974, 'issue', board.BACKLOG, board.BLOCKED)]
+
+
+# class 3: a failed move to Active keeps the wake, and the next sweep moves the card once
+def test_a_failed_move_to_active_is_tried_again_once(monkeypatch):
+    h = (Hub().add(TS, 621, state='CLOSED').add(PTW, 974, kind='Issue', labels=['blocked'], col=board.BLOCKED)
+         .add(PTW, 125, col=board.AUTO_REVIEW, closes=[(PTW, 974)]).block((PTW, 974), (TS, 621)))
+    m = Mover(fail=1)
+
+    def move(*a):
+        m(*a)
+        h.items[(PTW, 974)]['col'] = board.ACTIVE
+    monkeypatch.setattr(B, '_move', move)
+    with pytest.raises(RuntimeError):
+        B.check(PTW, 974, gql=h.gql, sh=h.sh)
+    assert h.items[(PTW, 974)]['col'] == board.BLOCKED and list(B.wake_dir().glob('*.json'))
+    B.sweep(gql=h.gql, sh=h.sh, repos=[PTW])
+    B.sweep(gql=h.gql, sh=h.sh, repos=[PTW])
+    assert m.calls == [(PTW, 974, 'issue', board.ACTIVE, board.BLOCKED)]
+    assert not list(B.wake_dir().glob('*.json'))
+
+
+# class 4: a PR that closes the same number in another repo does not make this issue Active
+def test_a_pr_that_closes_the_same_number_in_another_repo_does_not_count(monkeypatch):
+    h = (Hub().add(TS, 621, state='CLOSED').add(PTW, 431, kind='Issue', labels=['blocked'], col=board.BLOCKED)
+         .add(TS, 431, kind='Issue', col=board.ACTIVE)
+         .add(TS, 432, col=board.AUTO_REVIEW, closes=[(TS, 431)]).block((PTW, 431), (TS, 621)))
+    m = Mover()
+    monkeypatch.setattr(B, '_move', m)
+    B.check(PTW, 431, gql=h.gql, sh=h.sh)
+    assert m.calls == [(PTW, 431, 'issue', board.BACKLOG, board.BLOCKED)]
 
 
 # -- Codex on PR #436: the native blockers are part of the hold at every lift step ----------------

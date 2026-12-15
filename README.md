@@ -1454,7 +1454,9 @@ The board card shows the label, as it shows every label of the PR.
 - When every blocker (native and named) is closed or merged, the check posts one comment
   that the hold is lifted and takes the label off. Then, from a fresh read of the card: an
   issue in Blocked goes to Backlog, and an issue in Backlog stays there, so the pull picks it
-  like any other unblocked Backlog card; a PR in Blocked goes to In Progress, and a PR in In
+  like any other unblocked Backlog card. An issue in Blocked or Backlog that an open PR on its
+  board already closes (the PR in a flow column or in Blocked) goes to Active instead
+  (tangentswarm #623); a PR in Blocked goes to In Progress, and a PR in In
   Progress stays there, and either way its worker gets the work back at once (tangentswarm
   #465): its live or parked Claude gets one line, and a PR with no worker gets a new one
   (platform: the relay start; Project 6: a p6launch of the issue it closes). This runs once

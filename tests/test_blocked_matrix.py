@@ -157,3 +157,67 @@ def test_next_step_of_a_closed_item_does_nothing(state):
     note = B.next_step(TS, 7, [], None, 'k', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
                        move=lambda *a: pytest.fail('moved'), owner=lambda *a: pytest.fail('woke'))
     assert 'no next step' in note
+
+
+# tangentswarm #623: a lifted issue that an open PR already closes goes to Active, not Backlog
+# (platform #974 went Blocked -> Backlog while its PR #125 sat in Auto Review).
+# (issue column, PR column (None: no card), PR state, the PR is on the issue's board, expected)
+ACTIVE_COLS_OF_PR = (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT, board.READY, board.STAGING,
+                     'Staging', board.HUMAN_REVIEW, board.BLOCKED, 'Parked')
+LIFT_TO_ACTIVE_MATRIX = (
+    [(icol, pcol, 'OPEN', True, board.ACTIVE) for icol in (board.BLOCKED, board.BACKLOG) for pcol in ACTIVE_COLS_OF_PR]
+    + [(board.BLOCKED, pcol, 'OPEN', True, board.BACKLOG) for pcol in ('Deferred', board.DONE, board.CANCELED, None)]
+    + [(board.BACKLOG, pcol, 'OPEN', True, 'stay') for pcol in ('Deferred', board.DONE, None)]
+    + [(board.BLOCKED, board.AUTO_REVIEW, st, True, board.BACKLOG) for st in ('CLOSED', 'MERGED')]
+    + [(board.BLOCKED, board.AUTO_REVIEW, 'OPEN', False, board.BACKLOG),  # its card is on another board
+       (board.BACKLOG, board.AUTO_REVIEW, 'OPEN', False, 'stay')]
+    # only Blocked and Backlog: the Triage hold and Michal's columns are not this step's
+    + [(icol, board.AUTO_REVIEW, 'OPEN', True, 'stay') for icol in (board.TRIAGE, board.INBOX, board.DISCUSS,
+                                                                     board.ACTIVE, None)]
+)
+# Codex on PR #624: the issue's labels; a work2 or blocked issue never goes to Active
+# (issue column, issue labels, expected)
+LIFT_LABEL_MATRIX = [
+    (board.BLOCKED, (), board.ACTIVE),
+    (board.BLOCKED, ('fast-track',), board.ACTIVE),
+    (board.BLOCKED, ('work2',), board.BACKLOG),
+    (board.BLOCKED, ('Work2',), board.BACKLOG),
+    (board.BLOCKED, ('blocked',), board.BACKLOG),
+    (board.BLOCKED, ('Blocked', 'work2'), board.BACKLOG),
+    (board.BACKLOG, (), board.ACTIVE),
+    (board.BACKLOG, ('work2',), 'stay'),
+    (board.BACKLOG, ('blocked',), 'stay'),
+]
+
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+@pytest.mark.parametrize('icol,pcol,pstate,same_board,want', LIFT_TO_ACTIVE_MATRIX)
+def test_lifted_issue_with_a_pr_matrix(repo, icol, pcol, pstate, same_board, want, labels=()):
+    from tangentswarm import blocked as B
+    b = board.for_repo(repo)
+    other = board.for_repo(TS if repo == PTW else PTW)
+    assert other.id != b.id
+    pid = b.id if same_board else other.id
+    cards = [{'id': 'I1', 'project': {'id': b.id}, 'fieldValueByName': {'name': icol}}] if icol else []
+    pr_cards = [{'id': 'P9', 'project': {'id': pid}, 'fieldValueByName': {'name': pcol}}] if pcol else []
+    node = {'__typename': 'Issue', 'state': 'OPEN', 'labels': _labels(*labels), 'comments': {'nodes': []},
+            'projectItems': {'nodes': cards},
+            'closedByPullRequestsReferences': {'nodes': [
+                {'number': 9, 'state': pstate, 'repository': {'nameWithOwner': repo},
+                 'projectItems': {'nodes': pr_cards}}]}}
+    moves = []
+    note = B.next_step(repo, 7, [(TS, 203)], None, 'k', gql=lambda q, **v: {'repository': {'issueOrPullRequest': node}},
+                       move=lambda *a: moves.append(a), owner=lambda *a: pytest.fail('woke'),
+                       resume=lambda *a: pytest.fail('resumed'))
+    if want == 'stay':
+        assert moves == [], note
+    else:
+        assert moves == [(repo, 7, 'issue', 'I1', want, board.column({'name': icol}))], note
+    if want == board.ACTIVE:
+        assert f'{repo}#9' in note
+
+
+@pytest.mark.parametrize('repo', [PTW, TS])
+@pytest.mark.parametrize('icol,labels,want', LIFT_LABEL_MATRIX)
+def test_lifted_issue_labels_matrix(repo, icol, labels, want):
+    test_lifted_issue_with_a_pr_matrix(repo, icol, board.AUTO_REVIEW, 'OPEN', True, want, labels=labels)

@@ -24,7 +24,9 @@ This module is plain code, no AI step:
 The lift, when every blocker (native and named) is closed or merged: one comment that the
 hold is lifted, then the label comes off, then the next step (next_step, a fresh card read):
   - an issue in Blocked goes to Backlog; an issue in Backlog stays there, and the pull picks it
-    like any other unblocked Backlog card;
+    like any other unblocked Backlog card. An issue in Blocked or Backlog that an open PR on its
+    board already closes (the PR in a flow column or in Blocked) goes to Active instead
+    (tangentswarm #623: platform #974 went to Backlog while its PR #125 was in Auto Review);
   - a PR in Blocked goes to In Progress, and a PR in In Progress stays there; either way its
     worker is resumed, or started when it has none (resume_worker, tangentswarm #465: platform
     #748 sat as a draft in In Progress with no worker after its hold was lifted);
@@ -73,9 +75,10 @@ _CARD = ('projectItems(first:20){nodes{id project{id} '
          'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}')
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){__typename
-  ...on Issue{state labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}} %s}
+  ...on Issue{state labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}} %s
+   closedByPullRequestsReferences(first:20){nodes{number state repository{nameWithOwner} %s}}}
   ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
-   closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD)
+   closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD, _CARD)
 
 SEARCH_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
  pageInfo{hasNextPage endCursor} nodes{
@@ -145,7 +148,7 @@ def lift_body(blockers, states):
     said = ', '.join(f"{ref(b)} is {states[b].lower()}" for b in blockers)
     return (f"{LIFT_MARK}{_tag_mark(_tag(blockers))}\nHold lifted: {said}. The `{LABEL}` label is removed, and the card goes back into "
             "the normal flow: an issue in Blocked goes to Backlog and an issue in Backlog stays there for the "
-            "pull; a PR in Blocked goes to In Progress; a PR in a merge column gets the board owner bot's "
+            "pull (an issue that an open PR already closes goes to Active); a PR in Blocked goes to In Progress; a PR in a merge column gets the board owner bot's "
             "final check and merge.")
 
 
@@ -182,6 +185,44 @@ def _closes(node, repo):
         if r not in out:
             out.append(r)
     return out
+
+
+# tangentswarm #623: the PR columns that make a lifted issue Active. Blocked too: a PR that
+# follows its issue's hold (tangentswarm #607) is still in Blocked when the issue is lifted.
+# The keys are board's (Pending is the Staging column); work_prs also takes their other names.
+WORK_PR_COLS = ('In Progress', 'Auto Review', 'Needs Input', 'Ready', 'Pending', 'Human Review', 'Blocked')
+
+
+def work_prs(node, repo):
+    """tangentswarm #623: [(repo, n)] of the open PRs that close the issue node (an ITEM_Q read)
+    and whose card is on the issue's board in WORK_PR_COLS. A PR of another board, with no card,
+    or in Deferred, Done or Canceled does not count."""
+    from . import board
+    b = board.for_repo(repo)
+    if b is None:
+        return []
+    out = []
+    for p in ((node or {}).get('closedByPullRequestsReferences') or {}).get('nodes') or []:
+        if not p or p.get('number') is None or (p.get('state') or '') != 'OPEN':
+            continue
+        r = ((p.get('repository') or {}).get('nameWithOwner') or repo, int(p['number']))
+        cols = [board.column(it.get('fieldValueByName'))
+                for it in ((p.get('projectItems') or {}).get('nodes') or [])
+                if (it.get('project') or {}).get('id') == b.id]
+        if any(c in board.event_names(*WORK_PR_COLS) for c in cols) and r not in out:
+            out.append(r)
+    return out
+
+
+WORK2 = 'work2'  # the side lane: never in Active (bin/active-gate, sanity rule active-work2)
+
+
+def may_be_active(node):
+    """tangentswarm #623 (Codex on PR #624): the issue node may go to Active after a lift. Not
+    with the work2 label (it stays in its side lane), and not with the `blocked` label (a new hold
+    came in after the lift read it). Labels are matched without case, as active-gate does."""
+    names = {(x or '').lower() for x in _names(node)}
+    return WORK2 not in names and not is_blocked(_names(node))
 
 
 def card_of(node, repo):
@@ -623,6 +664,11 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
       - an issue in Blocked goes to Backlog; an issue in Backlog (or any other column) stays, and
         the pull picks it like any other unblocked Backlog card (its cached blocker read is
         dropped, so the next pick reads it again);
+      - tangentswarm #623: an issue in Blocked or Backlog with an open PR on its board that
+        closes it (work_prs: the PR in a flow column or in Blocked) and no work2 or `blocked`
+        label (may_be_active) goes to Active, as the
+        workflow rule issue-not-active says. The pull must not start a second worker for it,
+        and active-gate --promote-missing runs only after a Project 4 merge;
       - a PR in Blocked goes to In Progress, the normal flow, and a PR in In Progress stays: its
         worker is resumed, or started when it has none (resume_worker, tangentswarm #465);
       - a PR in Needs Input is left to its worker (it waits for an answer);
@@ -639,6 +685,11 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
     card, col = card_of(item, repo)
     if kind == 'issue':
         N.forget(repo, n)
+        prs = work_prs(item, repo) if col in (board.BLOCKED, board.BACKLOG) and may_be_active(item) else []
+        if prs:
+            (move or _move)(repo, n, kind, card, board.ACTIVE, col)
+            return (f"moved {repo}#{n} {col} -> Active: open PR "
+                    + ', '.join(ref(p) for p in prs) + " closes it")
         if col == board.BLOCKED:
             (move or _move)(repo, n, kind, card, board.BACKLOG, col)
             return f"moved {repo}#{n} Blocked -> Backlog for the pull"
