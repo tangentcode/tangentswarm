@@ -18,7 +18,8 @@ and on a second port (#121, 1:59 PM ET).
      Progress with the failure (Flow.fail), and pre-staging is built again without it.
   3. Fast redeploy (publish). Only a tree that passed the smoke test reaches origin work
      (a fast-forward commit with that tree; Flow.push_work refuses any other tree while
-     pre-staging is on). The push starts ptw-staging-deploy; it builds in its own checkout
+     pre-staging is on). The push starts the staging deploy (deploy-hook-reconcile.service,
+     tangentswarm #618); it builds in its own checkout
      while staging keeps serving, then swaps the docroot. After it, the served .deploy-sha
      must be the pushed commit (confirm).
   4. Next-version branch. A PR that does not merge cleanly onto the PRs before it gets
