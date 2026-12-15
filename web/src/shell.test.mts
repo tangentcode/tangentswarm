@@ -68,6 +68,17 @@ describe('the status page shell', () => {
     for (const id of ids) expect(app.querySelector(`#${id}`), id).not.toBeNull()
   })
 
+  // tangentswarm #629: the Table tab sits between Boards and Events, and its table is in the
+  // section of the Boards view, so it shares the board tabs, All boards, Swimlanes and Reload.
+  it('has a Table tab between Boards and Events, inside the boards section', () => {
+    const app = mount()
+    const tabs = [...app.querySelectorAll('.views > .vtab')].map((b) => b.textContent)
+    expect(tabs.slice(0, 4)).toEqual(['Windows', 'Boards', 'Table', 'Events'])
+    const section = app.querySelector('#view-boards')!
+    for (const id of ['table-view', 'board-tabs', 'swimlanes', 'boards-reload']) expect(section.querySelector(`#${id}`), id).not.toBeNull()
+    expect(src('./main.ts')).toContain(`location.hash === '#table' ? 'table'`)
+  })
+
   it('main.ts still reads /status/api/limits and feeds only the strip', () => {
     const main = src('./main.ts')
     expect(main).toContain('"/status/api/limits"')
