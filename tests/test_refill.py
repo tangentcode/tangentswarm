@@ -421,8 +421,10 @@ def make(g, dry=False):
 def test_the_start_is_exactly_the_allowed_sudo_line():
     seen = []
     ok = stagingdeploy.REAL_START('work abc', sh=lambda *a, **k: seen.append(a) or subprocess.CompletedProcess(a, 0, '', ''))
-    assert seen == [('sudo', '-n', '/usr/bin/systemctl', 'start', '--no-block', 'ptw-staging-deploy.service')]
-    assert ok == 'started ptw-staging-deploy (work abc)'
+    # tangentswarm #618: the tcode receiver's reconcile unit, never ptw-staging-deploy
+    assert seen == [('sudo', '-n', '/usr/bin/systemctl', 'start', '--no-block', 'deploy-hook-reconcile.service')]
+    assert ok == 'started deploy-hook-reconcile (work abc)'
+    assert stagingdeploy.SITE == 'ptw'  # the Staging place still waits on PTW's .deploy-sha
 
 
 def test_a_failed_start_never_raises_and_says_the_timer_deploys(monkeypatch):

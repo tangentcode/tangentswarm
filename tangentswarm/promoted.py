@@ -25,7 +25,8 @@ SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
   cache that is only stale as is (boardcache: stale is not dirty); resync() reads the board
   after the move. Every second the daemon also reads the staging .deploy-sha files
   (deploy_watch): a change with pulls in flight queues the cascade at once, and a ptw deploy
-  that ended behind origin work is started again (tangentswarm.stagingdeploy).
+  that ended behind origin work starts the staging deploy again (tangentswarm.stagingdeploy:
+  deploy-hook-reconcile.service since tangentswarm #618).
 
   tangentswarm #282: the Project 6 Backlog pull (p6merge.backlog_pull) also runs here, not only
   after a merge: when a park, a Needs Input exit or new Backlog work (swarm-webhook's 'fill',
@@ -381,7 +382,7 @@ class Promoter:
         """tangentswarm #136: every second (file reads only), when a staging .deploy-sha changes
         (a deploy ended): (1) with pulls in flight, queue the cascade now and wake the main loop
         (before, the next poll found it up to 30 s later: 25 s lost on 2026-11-17); (2) when
-        origin work moved past what the ptw deploy built, start ptw-staging-deploy again (a
+        origin work moved past what the ptw deploy built, start the staging deploy again (a
         start during a running deploy is a no-op; tangentswarm.stagingdeploy). Returns the
         lines it logged."""
         from . import stagingdeploy
