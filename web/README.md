@@ -94,19 +94,28 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     `owner/repo#n`, on any loaded board. The issue side links too (#631): each issue card has
     the open PRs that close it (`closedByPullRequestsReferences`, the `closedBy` list). A PR
     of that list that is on no loaded board is a dashed diamond in the issue's own column.
-    A PR that closes no shown issue has its own row.
+    A PR that closes no shown issue has its own row. It says "no linked issue" when it closes
+    no issue, and "issue not shown" when its issues are not in the table.
+  - The ID column (tangentswarm #638) names each row by the short tag of its board and its
+    number, for example `meth-634`, `imp-2` or `mn-913`. The tooltip names the board and the
+    repository. The row has no issue or PR badge; the "N PRs" count is at the end.
   - Sort (#631): the "Sort by" menu at the right end of the bar. Created (newest first) is
     the default, a fixed order, so a row does not jump on an update. Furthest along puts the
     rightmost mark first (a tie: the most recently moved). Recently moved or updated uses the
-    item and content times of the row card and its linked PRs. A click on the `#` or Board
-    head sorts by it, and a second click reverses the order. Swimlanes on: one group per
+    item and content times of the row card and its linked PRs. ID is a natural sort: by board
+    tag, then by number as a number, so `imp-2` comes before `imp-10`. A click on the ID head
+    sorts by it, and a second click reverses the order. A stored Number or Board sort reads as
+    ID. Swimlanes on: one group per
     board, each sorted on its own.
   - A click on a column label hides the rows whose marks are all in that column, and a second
     click shows them. A hidden column has a struck-out label, and a line under the rows says
     how many are hidden. Deferred and Discuss are hidden by default.
   - The sort, the hidden columns and the Done window are kept in localStorage
     (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
-  - A click on a row opens the ticket. The table fits the page width: the title wraps.
+  - A click on a row opens a small popover (tangentswarm #638). It lists the issue and each of
+    its PRs, with the column, the draft state, the ID and the title, each a link to GitHub. A
+    second click on the row, Escape, or a click outside closes it. A click on the ID opens the
+    ticket at once. The table fits the page width: the title wraps.
   - Search (#634): the search box in the top nav line (shown with the Table view) filters the
     rows on each key. It matches the ID (board label and number, as `imp-2`), the number
     (`#2`, `repo#2`), the title, the labels, and the number and title of each linked PR. Every

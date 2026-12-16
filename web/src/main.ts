@@ -10,7 +10,7 @@ import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
-import { LEGEND_HTML, buildTable, clickSort, readTableOpts, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { LEGEND_HTML, buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -576,6 +576,27 @@ const tableStore = (() => { try { return localStorage; } catch { return null; } 
 let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631)
 const tableSearchEl = document.querySelector('#table-search');
 let tableQuery = '';   // the search box (#634): only in memory, so a clear gives the prior view
+// The row popover (#638): the key of the open row and the page x of the click. It is drawn again
+// from the new table on each draw, so a push keeps it current, under its row also after a new
+// sort; it closes when its row is gone.
+let lastTable = null;
+let tablePop = null;
+const popHost = document.createElement('div');
+popHost.id = 'tv-pop-host';
+document.body.append(popHost);
+function drawPop() {
+  const r = tablePop && lastTable && boardsMode === 'table' && !tableEl.hidden ? rowByKey(lastTable, tablePop.key) : null;
+  if (!r) { tablePop = null; popHost.innerHTML = ''; return; }
+  popHost.innerHTML = popoverHtml(r);
+  const el = popHost.firstElementChild;
+  const tr = tableEl.querySelector(`tr[data-key="${CSS.escape(tablePop.key)}"]`);
+  if (!tr) { closePop(); return; }
+  // Under the row, at the click, moved left when it would go past the right edge of the page.
+  const maxX = window.scrollX + document.documentElement.clientWidth - el.offsetWidth - 8;
+  el.style.left = `${Math.max(window.scrollX + 8, Math.min(tablePop.x, maxX))}px`;
+  el.style.top = `${tr.getBoundingClientRect().bottom + window.scrollY + 2}px`;
+}
+function closePop() { tablePop = null; drawPop(); }
 function setTableOpts(o) {
   tableOpts = o;
   writeTableOpts(tableStore, o);
@@ -710,6 +731,8 @@ function renderBoards() {
   if (boardsMode === 'table') {
     const t = buildTable(d.boards, boardPick, swimlanes, { ...tableOpts, query: tableQuery });
     tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t);
+    lastTable = t;
+    drawPop();
     // Only the number of issues shown (#633), so the bar does not wrap. The load time is the tip.
     boardsStatusEl.textContent = `${t.shown} ${t.shown === 1 ? 'issue' : 'issues'}${paused}`;
     boardsStatusEl.title = loaded;
@@ -765,6 +788,7 @@ function showView(v) {
   boardsEl.hidden = v !== 'boards';
   tableEl.hidden = v !== 'table';
   tableSearchEl.hidden = v !== 'table';
+  if (v !== 'table') closePop();
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
   const hash = boards ? `#${v}` : '';
   if (location.hash !== hash) history.replaceState(null, '', hash || location.pathname + location.search);
@@ -789,19 +813,29 @@ boardsEl.addEventListener('click', (e) => {
   colOpen.set(k, !isOpen(h.dataset.board, h.dataset.col));
   renderBoards();
 });
-// A row of the Table view opens its ticket, as a card link does on Boards. A link in the row
-// (the number) opens on its own.
+// A row of the Table view opens its popover (#638): the issue and its PRs, each a link. A second
+// click on the same row closes it. A link in the row (the ID) opens on its own.
 // A click on a column label hides the rows only in that column, or shows them again; a click
-// on the # or Board head sorts by it (#631).
+// on the ID head sorts by it (#631, #638).
 tableEl.addEventListener('click', (e) => {
   const col = e.target.closest('th[data-col]');
   if (col) { setTableOpts(toggleHidden(tableOpts, col.dataset.col)); return; }
   const head = e.target.closest('th[data-sort]');
   if (head) { setTableOpts(clickSort(tableOpts, head.dataset.sort)); return; }
   if (e.target.closest('a')) return;
-  const tr = e.target.closest('tr[data-url]');
-  if (tr) window.open(tr.dataset.url, '_blank', 'noopener,noreferrer');
+  const tr = e.target.closest('tr[data-key]');
+  if (!tr) return;
+  tablePop = tablePop && tablePop.key === tr.dataset.key ? null : { key: tr.dataset.key, x: e.pageX };
+  drawPop();
 });
+popHost.addEventListener('click', (e) => { if (e.target.closest('.pclose')) closePop(); });
+// A click outside the popover and the table, or Escape, closes it. The path of the event, not
+// contains(): a click on a head draws the table again, so its target is no longer in the page.
+document.addEventListener('click', (e) => {
+  const path = e.composedPath();
+  if (tablePop && !path.includes(popHost) && !path.includes(tableEl)) closePop();
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && tablePop) closePop(); });
 // The Done window and Sort by menus are in the table head (#633): the table is drawn again on
 // each change, so the listener is on the table.
 tableEl.addEventListener('change', (e) => {
