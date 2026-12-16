@@ -2614,14 +2614,16 @@ class Executor:
             # itself again (never the cache): a card that has a Status by now keeps it.
             if NEW_ISSUE_GRACE > 0:
                 self.grace_sleep(NEW_ISSUE_GRACE)
+            # tangentswarm #649: the intake verdict is read first, so the card read below is the
+            # last read before the move (Codex on PR #650: a Status set during the issue read
+            # was overwritten with Backlog)
+            if self.intake_verdict(a.pr).rule == 1:
+                col = board.BACKLOG  # a well-formed Claude Code ticket of Michal's skips Triage
             again, cur = self.card_direct(a.pr)
             if again and cur:
                 self.note(f"#{a.pr} got a card in {cur} during the grace period: left alone")
                 return self.triage_wake(a.pr, 'opened') if cur == board.TRIAGE else None
             item = again or item
-        if a.args.get('what') == 'issue' and self.intake_verdict(a.pr).rule == 1:
-            # tangentswarm #649: a well-formed Claude Code ticket of Michal's skips Triage
-            col = board.BACKLOG
         self.move(a.pr, item, col)
         if a.args.get('what') == 'issue' and col == board.TRIAGE:
             self.triage_wake(a.pr, 'opened')

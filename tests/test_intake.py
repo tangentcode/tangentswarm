@@ -289,3 +289,29 @@ def test_transitions_name_the_auto_approve_on_the_platform_board_only():
     names = lambda b: [t['name'] for t in status_api.transitions(b)['transitions']]  # noqa: E731
     assert 'intake: auto-approve' in names(board.DEFAULT)
     assert 'intake: auto-approve' not in names(board.for_repo(P6))
+
+
+@pytest.mark.parametrize('data', [issue(kind='Task'),                                  # rule 1: Backlog
+                                  issue(author='someone-else', kind='Task')])           # rule 2: Triage
+@pytest.mark.parametrize('to', [board.DISCUSS, board.TRIAGE])
+def test_class1_a_status_set_during_the_issue_read_is_kept(data, to):
+    """Codex on PR #650: Michal moves the new card while the intake reads the issue. The card
+    read after the verdict sees his Status, and the card is not moved over it. Neighbor
+    cases: rule 1 (the Backlog move) and rule 2 (the Triage move), with a move to Discuss and
+    to Triage."""
+    gh, posts = Gh(), []
+    gh.add(P4, 1109, data)
+    read = gh.gql
+
+    def gql(q, **v):
+        gh.cards[(P4, 1109)] = ('ITEM', to)  # the move lands during the issue read
+        return read(q, **v)
+    gh.gql = gql
+    ex = Ex(gh, P4, posts)
+    ex.g['gql'] = gql
+    ex.run(opened(1109))
+    if to == board.TRIAGE and data['author']['login'] == intake.MICHAL:
+        # a Triage card of rule 1 is approved by triage_wake, from a fresh card read
+        assert gh.moves == [(P4, 1109, board.BACKLOG)] and ex.errors == []
+    else:
+        assert gh.moves == [] and gh.cards[(P4, 1109)] == ('ITEM', to) and ex.errors == []
