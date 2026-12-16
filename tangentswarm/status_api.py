@@ -112,7 +112,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import auth as A
-from . import board, eventdb, paths
+from . import board, eventdb, intake, paths
 from . import usage as U
 
 DEFAULT_PORT = int(os.environ.get('SWARM_API_PORT', '8779'))
@@ -432,6 +432,11 @@ def transitions(b):
            'an issue closed as completed leaves Triage and Discuss (off the board if it has no Done)'),
         _t('issue closed: not planned', [board.TRIAGE, board.DISCUSS], board.CANCELED, 'swarm-webhook',
            'an issue closed as not planned leaves Triage and Discuss (off the board if it has no Canceled)'),
+        *([_t('intake: auto-approve', ['(none)', board.TRIAGE], board.BACKLOG, 'swarm-webhook',
+              f'tangentswarm #649: a ticket that Claude Code filed under Michal\'s name and that matches the '
+              f'platform issue template (and has a mockup, if it is a feature) skips Triage; '
+              f'a {board.HUMAN_REVIEW_LABEL} issue stays for Michal')]
+          if intake.applies(b) else []),
         _t('new PR', ['(none)'], board.IN_PROGRESS, 'swarm-webhook',
            'a new draft PR gets its card in In Progress (a ready PR: Auto Review)'),
     ]

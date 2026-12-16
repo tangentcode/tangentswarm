@@ -877,7 +877,8 @@ CARD_QUERY = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
 
 
 TRIAGE_ISSUE_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
-  issue(number:$n){state labels(first:50){nodes{name}}}}}"""  # tangentswarm #616
+  issue(number:$n){state title body author{login} issueType{name} labels(first:50){nodes{name}}}}}"""
+# tangentswarm #616; #649: title, body, author and issue type for the intake rules (intake.classify)
 
 
 STATUS_SLACK = 5  # s: the item's updated_at and its Status updatedAt of one move may differ a little
@@ -2618,8 +2619,11 @@ class Executor:
                 self.note(f"#{a.pr} got a card in {cur} during the grace period: left alone")
                 return self.triage_wake(a.pr, 'opened') if cur == board.TRIAGE else None
             item = again or item
+        if a.args.get('what') == 'issue' and self.intake_verdict(a.pr).rule == 1:
+            # tangentswarm #649: a well-formed Claude Code ticket of Michal's skips Triage
+            col = board.BACKLOG
         self.move(a.pr, item, col)
-        if a.args.get('what') == 'issue':
+        if a.args.get('what') == 'issue' and col == board.TRIAGE:
             self.triage_wake(a.pr, 'opened')
         if a.args.get('what') == 'pr':
             self.one_active(a.pr)  # tangentswarm #263/#264: a PR with no or two Active issues, at open
@@ -2649,9 +2653,7 @@ class Executor:
         wakes nobody. No bot, or a failed POST: swarmbot gets a TRIAGE handoff instead."""
         if self.dry:
             return self.note(f"would wake the board {self.board_.number} manager to triage {self.repo}#{n}")
-        owner, name = self.repo.split('/')
-        issue = (((self.g['gql'](TRIAGE_ISSUE_Q, owner=owner, name=name, n=int(n)) or {})
-                  .get('repository') or {}).get('issue'))
+        issue = self.triage_issue(n)
         if not issue:
             return self.note(f"{self.repo}#{n}: the issue cannot be read: no triage wake")
         if (issue.get('state') or '').upper() != 'OPEN':
@@ -2659,12 +2661,19 @@ class Executor:
         from . import boards
         if boards.issue_tagged(issue):
             return self.note(f"{self.repo}#{n}: {board.HUMAN_REVIEW_LABEL} issue: Michal triages it, no manager wake")
-        _, col = self.card_direct(n)
+        item, col = self.card_direct(n)
         if col != board.TRIAGE:
             return self.note(f"{self.repo}#{n}: the card is in {col or 'no column'} now: no triage wake")
+        from . import intake
+        verdict = intake.classify(issue) if intake.applies(self.board_) else None
+        if verdict and verdict.rule == 1:  # tangentswarm #649: auto-approved, nobody to wake
+            if self.move(n, item, board.BACKLOG):
+                self.note(f"{self.repo}#{n}: intake rule 1: {verdict.why}: approved into {board.BACKLOG}")
+            return
         url = f'https://github.com/{self.repo}/issues/{n}'
         why = (f"new issue {self.repo}#{n} ({how}) is in Triage on Project {self.board_.number} without "
-               f"{board.HUMAN_REVIEW_LABEL}: triage it (approve it into Backlog, or not): {url}")
+               f"{board.HUMAN_REVIEW_LABEL}: triage it (approve it into Backlog, or not): {url}"
+               + (f". {intake.tell(verdict)}" if verdict else ''))
         from . import alerts
         bot = alerts.exception_bot(self.repo)
         res = (self.triage_tell or alerts.tell_methbot)('triage', self.repo, n, reason=why, bot=bot) \
@@ -2674,6 +2683,25 @@ class Executor:
                              else f"{self.repo}#{n}: the triage wake was sent already")
         self.note(f"{self.repo}#{n}: no manager woken ({res}): swarmbot gets it")
         self.wake(n, f"TRIAGE handoff: {why} (no manager bot woken: {res})", key=f"triage-new:{n}")
+
+    def triage_issue(self, n):
+        """The issue n of this repo read fresh (TRIAGE_ISSUE_Q), or None."""
+        owner, name = self.repo.split('/')
+        return (((self.g['gql'](TRIAGE_ISSUE_Q, owner=owner, name=name, n=int(n)) or {})
+                 .get('repository') or {}).get('issue'))
+
+    def intake_verdict(self, n):
+        """tangentswarm #649: the intake verdict (intake.classify) of new issue n, or a Verdict
+        with rule None when the intake does not apply: another board, an issue that cannot be
+        read or is not open, or a human-review issue (Michal's, board.triage_hold)."""
+        from . import boards, intake
+        none = intake.Verdict(None, '')
+        if not intake.applies(self.board_):
+            return none
+        issue = self.triage_issue(n)
+        if not issue or (issue.get('state') or '').upper() != 'OPEN' or boards.issue_tagged(issue):
+            return none
+        return intake.classify(issue)
 
     def add_card(self, n, url):
         """(item id, column) of n after it is added to the board. tangentswarm #177: GitHub's
