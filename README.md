@@ -2154,6 +2154,14 @@ An issue with a launch in flight is left alone. Each card is read again just bef
 action, and the action runs only when the card has not changed. There is no state file: a
 failed action is tried again on the next pass.
 
+The pull-request column rule also runs at once, without the hourly wait (tangentswarm #647).
+When anyone moves an issue card into a pull-request column, swarm-webhook reads that card
+again and moves it to Active or Backlog in the delivery of the move. So the sanity check
+(`issue-in-pr-column`) never sees it past its grace. On platform #996, MinBot answered a
+Needs Input question on the closing issue and moved the issue card to In Progress. The wake
+that the owner bot gets for a question now says which card to move (`answer_how`): only the
+PR card, never the issue that the PR closes.
+
 ```sh
 swarm-colsweep           # dry run: what the sweep would move or close now
 swarm-colsweep --apply   # move the cards and close the issues now

@@ -213,7 +213,7 @@ OLD_QUESTION = 15 * 60    # s: a question this much older than the card's entry 
 _C = '{nodes{id author{login} body createdAt}}'
 QUESTION_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){'
               'issueOrPullRequest(number:$n){__typename ... on PullRequest{title comments(last:40)' + _C
-              + ' closingIssuesReferences(first:5){nodes{number comments(last:40)' + _C + '}}}'
+              + ' closingIssuesReferences(first:5){nodes{number repository{nameWithOwner} comments(last:40)' + _C + '}}}'
               ' ... on Issue{title comments(last:40)' + _C + '}}}}')
 
 
@@ -258,20 +258,23 @@ def read_question(gql, repo, n):
     from .webhook import ours, worker_status
     owner_, name = repo.split('/')
     node = ((gql(QUESTION_Q, owner=owner_, name=name, n=int(n)) or {}).get('repository') or {}).get('issueOrPullRequest') or {}
-    issues = (node.get('closingIssuesReferences') or {}).get('nodes') or []
-    threads = [(node.get('comments') or {}).get('nodes') or []] + [(i.get('comments') or {}).get('nodes') or []
-                                                                   for i in issues]
-    cs = [c for t in threads for c in t]
-    asked = [c for c in cs if QUESTION_MARK in (c.get('body') or '')]
+    issues = [i for i in (node.get('closingIssuesReferences') or {}).get('nodes') or [] if i.get('number')]
+    # tangentswarm #647 (Codex on PR #648): each thread with its repo-qualified name; a closing
+    # issue may live in another repo of the board, so its number alone names the wrong issue
+    refs = [f"{(i.get('repository') or {}).get('nameWithOwner') or repo}#{i['number']}" for i in issues]
+    threads = [(f"{repo}#{int(n)}", (node.get('comments') or {}).get('nodes') or [])] + \
+        [(ref, (i.get('comments') or {}).get('nodes') or []) for ref, i in zip(refs, issues)]
+    cs = [c for _, t in threads for c in t]
+    asked = [(c, ref) for ref, t in threads for c in t if QUESTION_MARK in (c.get('body') or '')]
     if not asked:
         return None
-    q = max(asked, key=lambda c: c.get('createdAt') or '')
+    q, on = max(asked, key=lambda x: x[0].get('createdAt') or '')
     at = q.get('createdAt') or ''
     answered = any((c.get('createdAt') or '') > at and not ours(c.get('body')) and not worker_status(c.get('body'))
                    for c in cs)
     text = (q.get('body') or '').replace(QUESTION_MARK, '').strip()
-    return {'id': q.get('id') or '', 'at': _epoch(at), 'text': text, 'issues': [i.get('number') for i in issues if i.get('number')],
-            'answered': answered, 'kind': node.get('__typename') or ''}
+    return {'id': q.get('id') or '', 'at': _epoch(at), 'text': text, 'issues': [i['number'] for i in issues],
+            'issue_refs': refs, 'on': on, 'answered': answered, 'kind': node.get('__typename') or ''}
 
 
 clock = time.time  # tests replace this
@@ -410,6 +413,23 @@ def _url(repo, n):
     return f"https://github.com/{repo}/issues/{n}"
 
 
+def answer_how(repo, n, kind, refs, on=None):
+    """tangentswarm #647 (platform #996): how the owner bot answers card repo#n, a line in its
+    wake payload. MinBot answered a PR's question on the closing issue and moved the issue
+    card to In Progress, a pull-request column. Only the card in Needs Input moves; the
+    issue a PR closes stays in Active. refs: the closing issues, each as owner/repo#number
+    (Codex on PR #648: one may live in another repo); on: the thread with the question."""
+    if kind != 'pr':
+        return (f"Answer on {on or f'{repo}#{n}'}, then move its card from Needs Input to Backlog or "
+                "Active. Or use the swarm API answer route, which posts and moves for you.")
+    where = on or (', '.join(refs) if refs else f"{repo}#{n}")
+    keep = (f" Never move the card of {', '.join(refs)}: an issue a PR closes stays in Active."
+            if refs else '')
+    return (f"Answer on {where}, where the question is. Then move only the PR card {repo}#{n} from "
+            f"Needs Input to In Progress.{keep} Or use the swarm API answer route, which posts "
+            "the answer and moves only the PR card.")
+
+
 def _wake(st, e, repo, n, title, read, post, owner_of, t):
     from . import alerts
     q = raw = read(n)
@@ -438,6 +458,10 @@ def _wake(st, e, repo, n, title, read, post, owner_of, t):
                        'at': alerts.et_stamp(t)}
             if payload['type'] == 'pr':
                 payload['pr'] = int(n)
+            payload['issue_refs'] = (q or {}).get('issue_refs') or []
+            if (q or {}).get('on'):
+                payload['question_on'] = q['on']
+            payload['answer_how'] = answer_how(repo, n, payload['type'], payload['issue_refs'], payload.get('question_on'))
             if post(payload, bot) is False:
                 alerts.record('needs-input-owner-failed', f"{repo}#{n}: the POST to {bot['name']} failed",
                               pr=n, key=once, now=t, repo=repo)
