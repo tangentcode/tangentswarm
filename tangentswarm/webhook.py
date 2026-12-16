@@ -68,7 +68,10 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            checked for exactly one Active issue (tangentswarm #264, tangentswarm.oneactive)
   draft    a PR card moved into In Progress, Needs Input or Blocked by anyone (tangentswarm #266):
            the PR becomes a draft, after a fresh read shows it ready and still in that column
-  fill     new work to start (tangentswarm #495): an issue card that comes into Backlog by
+  issue_col  an issue card moved into a pull-request column by anyone (tangentswarm #647): the
+           column sweep's rule open-issue-pr-col runs on that card at once, after a fresh read
+           (Active when an open PR closes it, else Backlog), not at the next hourly sweep
+  fill    new work to start (tangentswarm #495): an issue card that comes into Backlog by
            anyone's move, a card added to the board already in Backlog, or a fast-track label
            added to an open issue on the board. Project 4: the cascade; Project 6: the
            Backlog pull of swarm-promoted (p6merge.request_pull); a manager board: nothing
@@ -661,6 +664,9 @@ def project_move(p):
     d = _draft_action(p)
     if d is not None and not any(a.kind in ('reject', 'answered') for a in acts):
         acts = [a for a in acts if a.kind != 'skip'] + [d]
+    i = _issue_col_action(p)
+    if i is not None:
+        acts = [a for a in acts if a.kind != 'skip'] + [i]
     f = _fill_action(p)
     # the staging board's 'cascade' action is the same cascade: one is enough. tangentswarm #594:
     # not when the project has a flow part too: its Backlog pull is the fill's own step (do_fill)
@@ -719,6 +725,29 @@ def _draft_action(p):
     if frm == to or not node or to not in board.DRAFT_COLS:
         return None
     return Action('draft', 0, f"card moved {frm} -> {to}: {to} holds drafts", dict(node=node, board=b.number, to=to))
+
+
+def _issue_col_action(p):
+    """tangentswarm #647 (platform #996): the 'issue_col' Action of a Status move of an issue
+    card into a pull-request column (colsweep.PR_FLOW_COLS), by anyone, or None. MinBot answered
+    a Needs Input question on the closing issue and moved the issue card to In Progress; the
+    hourly column sweep found it only after the sanity grace. This action repairs it at once."""
+    from . import colsweep
+    item = p.get('projects_v2_item') or {}
+    ch = ((p.get('changes') or {}).get('field_value') or {})
+    b = board.for_project(item.get('project_node_id'))
+    if p.get('action') != 'edited' or not ch or b is None or \
+            (ch.get('field_node_id') and ch.get('field_node_id') != b.status_field):
+        return None
+    frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
+    to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
+    node, it = item.get('content_node_id'), item.get('node_id')
+    # GitHub names the content type in every projects_v2_item delivery; with no type, the move
+    # is left to the hourly sweep (a PR card move costs no read here)
+    if frm == to or not node or not it or to not in colsweep.PR_FLOW_COLS or item.get('content_type') != 'Issue':
+        return None
+    return Action('issue_col', 0, f"card moved {frm} -> {to}: an issue card in a pull-request column",
+                  dict(node=node, item=it, board=b.number, to=to))
 
 
 def _with_park(p):
@@ -1084,6 +1113,41 @@ class Executor:
         if now['col'] not in board.DRAFT_COLS:
             return self.note(f"{self.repo}#{n}: the card is in {now['col']} now: no draft")
         self.draft(n)
+
+    held_launch = None  # tangentswarm #647: colsweep.hold_test() when None; tests set a fake
+
+    def do_issue_col(self, a):
+        """tangentswarm #647: an issue card came into a pull-request column (MinBot moved the
+        closing issue to In Progress with its answer, platform #996). The column sweep's rule
+        open-issue-pr-col runs now on this one card: Active when an open PR closes the issue,
+        else Backlog. The card is read again right before the move (a late or repeated event,
+        or a card that moved on, changes nothing), and a failed move raises: a rate limit holds
+        the delivery for replay, and the hourly sweep still looks. The board's manager bot runs
+        its own flow, and an issue with a launch in flight is left alone, as in the sweep."""
+        from . import colsweep
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'Issue':
+            return self.note('issue_col: not an issue of this board')
+        name = f"{self.repo}#{n}"
+        if self.board_.manager:
+            return self.note(f"{name}: Project {self.board_.number} has a manager bot: left to it")
+        c = colsweep.read_card(self.g['gql'], a.args['item'], self.board_)
+        d = colsweep.decide(c) if c else None
+        if not d or d[0] != 'open-issue-pr-col':
+            now = f"in {c['col']} ({str(c['state']).lower()})" if c else 'gone'
+            return self.note(f"{name}: the card is {now}: not an open issue in a PR column: not moved")
+        rule, action, to, why = d
+        if action != 'move':
+            return self.note(f"{name} ({rule}): {why}")
+        if (self.held_launch or colsweep.hold_test())(c):
+            return self.note(f"{name} ({rule}): {why}; a launch is in flight: left alone")
+        if not self.board_.option.get(to):
+            return self.note(f"{name} ({rule}): Project {self.board_.number} has no {to} column: left alone")
+        if self.dry:
+            return self.note(f"would move {name} {c['col']} -> {to} ({rule}): {why}")
+        board.move_card(self.g, c['item'], to, self._sh, n=n, b=self.board_, repo=c['repo'], kind='issue',
+                        frm=c['col'], expect=(c['col'],))
+        self.note(f"moved {name} {c['col']} -> {to} ({rule}): {why}")
 
     def minbot(self, n):
         from . import gatelock

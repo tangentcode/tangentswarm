@@ -410,6 +410,22 @@ def _url(repo, n):
     return f"https://github.com/{repo}/issues/{n}"
 
 
+def answer_how(repo, n, kind, issues):
+    """tangentswarm #647 (platform #996): how the owner bot answers card repo#n, a line in its
+    wake payload. MinBot answered a PR's question on the closing issue and moved the issue
+    card to In Progress, a pull-request column. Only the card in Needs Input moves; the
+    issue a PR closes stays in Active."""
+    if kind != 'pr':
+        return (f"Answer on {repo}#{n}, then move its card from Needs Input to Backlog or Active. "
+                "Or use the swarm API answer route, which posts and moves for you.")
+    on = ', '.join(f"{repo}#{i}" for i in issues) or f"{repo}#{n}"
+    keep = (f" Never move the card of {', '.join(f'{repo}#{i}' for i in issues)}: an issue a PR "
+            "closes stays in Active." if issues else '')
+    return (f"Answer on {on}, where the question is. Then move only the PR card {repo}#{n} from "
+            f"Needs Input to In Progress.{keep} Or use the swarm API answer route, which posts "
+            "the answer and moves only the PR card.")
+
+
 def _wake(st, e, repo, n, title, read, post, owner_of, t):
     from . import alerts
     q = raw = read(n)
@@ -438,6 +454,7 @@ def _wake(st, e, repo, n, title, read, post, owner_of, t):
                        'at': alerts.et_stamp(t)}
             if payload['type'] == 'pr':
                 payload['pr'] = int(n)
+            payload['answer_how'] = answer_how(repo, n, payload['type'], payload['issues'])
             if post(payload, bot) is False:
                 alerts.record('needs-input-owner-failed', f"{repo}#{n}: the POST to {bot['name']} failed",
                               pr=n, key=once, now=t, repo=repo)

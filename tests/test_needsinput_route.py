@@ -54,6 +54,22 @@ def test_a_platform_card_in_needs_input_wakes_minbot_with_the_question_at_once(w
     assert payload['repo'] == P and payload['pr'] == 7 and payload['issues'] == [40] and payload['title'] == 'Logo'
 
 
+
+def test_the_wake_says_to_move_only_the_pr_card_never_the_closing_issue(w):
+    """tangentswarm #647 (platform #996): MinBot answered on the closing issue and moved the
+    issue card to In Progress. The wake now says which card moves."""
+    w.run({})
+    w.ask(7)
+    w.run({7: 'Logo'})
+    how = w.posts[0][0]['answer_how']
+    assert f'Answer on {P}#40' in how and f'move only the PR card {P}#7' in how
+    assert f'Never move the card of {P}#40' in how and 'stays in Active' in how
+
+
+def test_the_wake_of_an_issue_card_never_sends_it_to_a_pr_column():
+    how = NI.answer_how(P, 9, 'issue', [])
+    assert f'Answer on {P}#9' in how and 'In Progress' not in how and 'Backlog or Active' in how
+
 def test_duplicate_passes_wake_the_owner_once(w):  # class 5
     w.run({})
     w.ask(7)
