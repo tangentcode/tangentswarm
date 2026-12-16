@@ -153,6 +153,21 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     item, at any age). A hidden PR has its own row there, also when the issue it closes is
     shown. Those rows are dimmed, and their tooltip says why they are normally
     hidden. Escape or an empty box gives back the prior view. The search text is not stored.
+  - The worker icon (tangentswarm #639, `src/worker-icon.ts`): each row that is not done has
+    a small round icon after its ID. It shows the state of the swarm worker of the ticket: working
+    (green), idle (yellow), waits for its usage limit (yellow, dashed), blocked on a menu or in
+    Needs Input (red), parked (gray), a window with no Claude (red ring), or no worker yet (gray
+    ring). The worker of a row is the best one of the issue and its linked PRs, from the windows
+    snapshot, through the same index as the worker badge of the board cards
+    (`server/worker-index.mts`). The icons are painted again on each windows push. Done rows and
+    the canceled or closed rows that only the search shows have no icon. Each open board card has
+    the same icon.
+  - A click on the icon opens the worker popup of the Windows view: the same modal, the same
+    `pane` and `parked-screen` endpoints and the same WebSocket pane push. It shows the live tmux
+    screen of a running worker, or the saved screen of a parked one. A ticket with no worker shows
+    "No worker yet". The popup changes to the live screen as soon as a worker starts, and to the
+    saved screen when the worker parks. Like the whole page, the popup is read-only: it sends no
+    keys. The popup stays open across a reload for a new build.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
 - The usage strip (`src/usage-strip.ts`, bar math in `src/usage-bars.ts`) is a row of tiny
@@ -377,7 +392,7 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
-`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
+`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/worker-icon.test.mts` (the worker icon, #639), `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 and `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.

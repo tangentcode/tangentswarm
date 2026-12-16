@@ -12,7 +12,9 @@
 export const STATE_KEY = 'swarm-status-page-state';
 export const STATE_MAX_AGE_MS = 120000;
 
-export const VIEW_MODES = ['pane', 'parked', 'transcript'] as const;
+// worker (#639): the worker popup of a ticket; its id is the refs of the ticket and its PRs.
+// It finds its worker again after the reload.
+export const VIEW_MODES = ['pane', 'parked', 'transcript', 'worker'] as const;
 
 export interface OpenView {
   mode: (typeof VIEW_MODES)[number];

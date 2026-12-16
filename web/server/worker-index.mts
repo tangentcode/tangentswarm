@@ -23,7 +23,8 @@ export type Worker =
   | { kind: 'parked'; window: string; key: string; parked_at: number | null };
 
 // A parked row stays the first source: it wins over a session found from a transcript.
-const RANK = { live: 4, parked: 3, found: 2, dead: 1 };
+// The Table view's worker icon (#639, src/worker-icon.ts) uses the same order.
+export const RANK: Record<Worker['kind'], number> = { live: 4, parked: 3, found: 2, dead: 1 };
 const SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 // 'owner/repo#number' (lower case) -> the worker marker, from the windows snapshot with its

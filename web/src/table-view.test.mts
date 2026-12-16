@@ -154,10 +154,11 @@ describe('the table HTML', () => {
     return {t, html: tableHtml(t)}
   }
 
-  it('puts the matrix columns first, with rotated labels, then the ID and title', () => {
+  it('puts the matrix columns first, with rotated labels, then the ID, the worker icon and title', () => {
     const {t, html: h} = html([P4, P6])
     const heads = [...h.matchAll(/<th class="([^"]*)"[^>]*>(?:<div class="rot">([^<]*)<\/div>|([^<]*))<\/th>/g)].map((m) => m[2] ?? m[3])
-    expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), 'ID'])
+    expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), 'ID', ''])   // '': the worker icon column (#639)
+    expect(h).toMatch(/<th class="t wk" [^>]*><\/th><th class="t ttl">/)
     expect(h).toMatch(/<th class="t ttl"><div class="tv-controls">.*<\/div>Ticket<\/th><\/tr><\/thead>/)
     // each matrix head is above the next one, so a leaning label is not hidden under it
     const z = [...h.matchAll(/z-index:(\d+)/g)].map((m) => Number(m[1]))
