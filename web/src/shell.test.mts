@@ -79,18 +79,21 @@ describe('the status page shell', () => {
     expect(src('./main.ts')).toContain(`location.hash === '#table' ? 'table'`)
   })
 
-  // tangentswarm #631: the Sort by menu and the Done window, in the boards bar, for the Table view.
-  it('has a Sort by menu and a Done window in the boards bar, hidden until the Table view', () => {
-    const bar = mount().querySelector('#view-boards .boards-bar')!
-    const ctl = bar.querySelector('#table-controls') as HTMLElement
-    expect(ctl.hidden).toBe(true)
-    const sorts = [...ctl.querySelectorAll('#table-sort option')].map((o) => o.textContent)
-    expect(sorts).toEqual(['Created (newest first)', 'Furthest along', 'Recently moved or updated', 'Number', 'Board'])
-    expect([...ctl.querySelectorAll('#table-done option')].map((o) => (o as HTMLOptionElement).value)).toContain('7')
-    expect(bar.lastElementChild).toBe(ctl)   // the right end of the bar
+  // tangentswarm #631 put the Sort by menu and the Done window in the boards bar; #633 moved them
+  // into the table head, so they take no line of their own.
+  it('has no Sort by menu or Done window in the boards bar: they are in the table head', () => {
+    const app = mount()
+    for (const id of ['table-controls', 'table-sort', 'table-done']) expect(app.querySelector(`#${id}`), id).toBeNull()
     const main = src('./main.ts')
-    expect(main).toContain(`tableControlsEl.hidden = v !== 'table'`)
+    expect(main).toContain(`tableEl.addEventListener('change'`)
     expect(main).toContain('writeTableOpts(tableStore, o)')
+  })
+
+  // #633: the summary of the Table view is only the number of issues shown, so the bar never wraps.
+  it('keeps the Table summary to the number of issues', () => {
+    const main = src('./main.ts')
+    expect(main).toContain("boardsStatusEl.textContent = `${t.shown} ${t.shown === 1 ? 'issue' : 'issues'}${paused}`")
+    for (const gone of ['linked PRs', ' hidden`', 'columns ·', 'open issues ·']) expect(main, gone).not.toContain(gone)
   })
 
   it('main.ts still reads /status/api/limits and feeds only the strip', () => {

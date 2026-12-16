@@ -38,7 +38,9 @@ export type Table = {
   done: number;               // the shown rows of recently closed or merged items
   hidden: string[];           // the columns whose rows are hidden (their labels show it)
   hiddenRows: number;         // the rows that are hidden because all their marks are in them
-  sort: SortKey; rev: boolean;
+  shown: number;              // the issues (and draft notes) the table shows: the one number of the summary (#633)
+  counts: Record<string, number>; // column -> its distinct items, also those of hidden rows (#633)
+  sort: SortKey; rev: boolean; doneDays: number;
 };
 
 // ---- options (tangentswarm #631): sort, hidden columns and the Done window -------------------
@@ -297,6 +299,15 @@ export function buildTable(boards: Board[], pick: string, lanes: boolean, opts: 
   const groups: Group[] = lanes && all
     ? shownBoards.map((b) => ({ tag: boardTag(b), rows: sorted(visible.filter((r) => r.board.key === boardKeyOf(b))) }))
     : [{ tag: null, rows: sorted(visible) }];
+  // The count of a column label (#633): its distinct items. A PR that closes two issues is one
+  // item. The rows hidden by the column count too, so a struck-out label says what it hides.
+  const seen = new Map<string, Set<string>>();
+  for (const r of rows) for (const m of r.marks) {
+    const k = `${m.kind}:${refOf(m.repo, m.number) || r.key}`;
+    (seen.get(m.column) || seen.set(m.column, new Set()).get(m.column)!).add(k);
+  }
+  const counts: Record<string, number> = {};
+  for (const c of columns) counts[c] = seen.get(c)?.size || 0;
   const prKeys = new Set<string>();
   for (const r of visible) for (const m of r.marks) if (m.kind === 'pr') prKeys.add(refOf(m.repo, m.number) || `${r.key}:pr`);
   return {
@@ -306,8 +317,11 @@ export function buildTable(boards: Board[], pick: string, lanes: boolean, opts: 
     done: visible.filter((r) => r.done).length,
     hidden,
     hiddenRows: rows.length - visible.length,
+    shown: visible.filter((r) => r.kind !== 'pr').length,
+    counts,
     sort: o.sort,
     rev: o.rev,
+    doneDays: o.doneDays,
   };
 }
 
@@ -356,15 +370,28 @@ function sortHead(t: Table, cls: string, key: SortKey, text: string): string {
   return `<th class="t ${cls} sortable${on ? ` on${t.rev ? ' rev' : ''}` : ''}" data-sort="${key}" title="sort by ${esc(text === '#' ? 'number' : text.toLowerCase())}; click again to reverse">${esc(text)}</th>`;
 }
 
+// The label of a column head: the name, and the count in parentheses when the column has items (#633).
+export const colLabel = (t: Table, c: string): string => (t.counts[c] ? `${c} (${t.counts[c]})` : c);
+
+// The Table view's own controls (#631), in the empty top-right corner of the head (#633), so they
+// take no line of their own. The table is drawn again on each change: main.ts listens on the table.
+export function controlsHtml(t: Table): string {
+  const days = DONE_DAYS.map((d) => `<option value="${d}"${d === t.doneDays ? ' selected' : ''}>${d} ${d === 1 ? 'day' : 'days'}</option>`).join('');
+  const sorts = SORTS.map(([k, x]) => `<option value="${k}"${k === t.sort ? ' selected' : ''}>${esc(x)}</option>`).join('');
+  return `<div class="tv-controls">`
+    + `<label class="toggle" title="the Done column shows the issues and PRs closed or merged in this time">Done: <select id="table-done">${days}</select></label>`
+    + `<label class="toggle">Sort by <select id="table-sort">${sorts}</select></label></div>`;
+}
+
 export function tableHtml(t: Table): string {
-  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return '<div class="muted pad">No open items.</div>';
+  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No open items.</div></div>`;
   const n = t.columns.length + 3;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
   const heads = t.columns.map((c, i) => {
     const off = t.hidden.includes(c);
     const tip = `${c}: click to ${off ? 'show' : 'hide'} the rows that are only in this column`;
-    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}" style="z-index:${3 + t.columns.length - i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(c)}</div></th>`;
+    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}" style="z-index:${3 + t.columns.length - i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
   }).join('');
   const body = t.groups.map((g) => {
     const head = g.tag
@@ -375,7 +402,7 @@ export function tableHtml(t: Table): string {
   const note = t.hiddenRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'num', 'number', '#')}${sortHead(t, 'bd', 'board', 'Board')}<th class="t ttl">Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'num', 'number', '#')}${sortHead(t, 'bd', 'board', 'Board')}<th class="t ttl">${controlsHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const LEGEND_HTML = `<div class="legend">
