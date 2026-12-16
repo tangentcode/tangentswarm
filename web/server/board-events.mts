@@ -26,14 +26,14 @@ import type { ItemRead } from './board-store.mts';
 
 export type BoardEvent =
   | {id: number; kind: 'move'; item: string; col: string; board?: number | null; repo?: string; at?: number}
-  | {id: number; kind: 'item'; action: string; item: string; owner?: string; project?: number | null; field?: string; to?: string | null; at?: number}
+  | {id: number; kind: 'item'; action: string; item: string; owner?: string; project?: number | null; field?: string; to?: string | null; updated?: string | null; at?: number}
   | {id: number; kind: 'content'; event: string; action: string; repo: string; number: number; at?: number};
 
 export type Line = {ok: boolean; last?: number | null; reset?: boolean; events?: BoardEvent[]; error?: string};
 
 export interface Store {
   cursor: number | null;
-  applyMove(id: string, col: string, atIso: string): 'moved' | 'same' | 'unknown';
+  applyMove(id: string, col: string, atIso: string): 'moved' | 'same' | 'unknown' | 'stale';
   applyItems(items: ItemRead[], askedAt: number): number;
   removeItem(id: string): boolean;
   itemsOf(repo: string, number: number): {id: string; key: string}[];
@@ -182,11 +182,15 @@ export function createBoardEvents({
     for (const e of line.events || []) {
       const at = isoOf(e.at, now())
       if (e.kind === 'move') {
-        if (store.applyMove(e.item, e.col, at) === 'unknown') ask(e.item, undefined, e.id)
+        const r = store.applyMove(e.item, e.col, at)
+        if (r === 'unknown' || r === 'stale') ask(e.item, undefined, e.id)
       } else if (e.kind === 'item') {
         if (e.action === 'deleted' || e.action === 'archived') store.removeItem(e.item)
         else if (e.action === 'edited' && e.to && (e.field || '').toLowerCase() === 'status') {
-          if (store.applyMove(e.item, e.to, at) === 'unknown') ask(e.item, undefined, e.id)
+          // the order of a webhook is its item's updated_at, not when it came (Codex on PR #643);
+          // a stale one asks for the item, so the cache ends at GitHub's state
+          const r = store.applyMove(e.item, e.to, e.updated || at)
+          if (r === 'unknown' || r === 'stale') ask(e.item, undefined, e.id)
         } else if (e.action === 'edited' && e.field && e.field.toLowerCase() !== 'status') {
           // another field (Worker, a date): the board shows none of them
         } else ask(e.item, undefined, e.id)

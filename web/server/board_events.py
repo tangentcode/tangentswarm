@@ -17,8 +17,9 @@ then reads its boards again, and this feed starts at the newest row.
 An event is one of:
   {"id", "kind": "move", "item", "col", "board", "repo", "pr", "at"}
       a card move of the swarm (stage 'event', event 'move', no error, not skipped)
-  {"id", "kind": "item", "action", "item", "owner", "project", "field", "to", "at"}
-      a projects_v2_item webhook ("to": the new Status, when the Status field changed)
+  {"id", "kind": "item", "action", "item", "owner", "project", "field", "to", "updated", "at"}
+      a projects_v2_item webhook ("to": the new Status, when the Status field changed;
+      "updated": the item's updated_at on GitHub, the time of the change, for its order)
   {"id", "kind": "content", "event", "action", "repo", "number", "at"}
       an issues or pull_request webhook (the server refetches the cards of that issue or PR)
 
@@ -43,7 +44,7 @@ CONTENT_ACTIONS = {'opened', 'closed', 'reopened', 'edited', 'labeled', 'unlabel
 ITEM_ACTIONS = {'created', 'edited', 'deleted', 'archived', 'restored', 'converted'}
 
 QUERY = ("SELECT id, stage, event, action, repo, pr, body, error, decisions, received, sig_ok, reason "
-         "FROM events WHERE id > ? AND ((stage = 'event' AND event = 'move') OR "
+         "FROM events WHERE id > ? AND id <= ? AND ((stage = 'event' AND event = 'move') OR "
          "(stage = 'received' AND sig_ok = 1 AND reason IS NULL AND event IN "
          "('projects_v2_item', 'issues', 'pull_request'))) ORDER BY id LIMIT ?")
 
@@ -90,9 +91,10 @@ def event_of(r):
         to = fv.get('to')
         to = to.get('name') if isinstance(to, dict) else None
         owner = ((p.get('organization') or {}).get('login') or '')
+        upd = it.get('updated_at')
         return dict(id=r['id'], kind='item', action=action, item=item, owner=owner,
                     project=fv.get('project_number'), field=fv.get('field_name') or '',
-                    to=to if isinstance(to, str) else None, at=at)
+                    to=to if isinstance(to, str) else None, updated=upd if isinstance(upd, str) else None, at=at)
     if action not in CONTENT_ACTIONS:
         return None
     thing = p.get('issue') if r['event'] == 'issues' else p.get('pull_request')
@@ -131,20 +133,19 @@ def run(path, after=None, out=sys.stdout, sleep=time.sleep, polls=None, now=time
                 last, reset = start_at(db, after)
             evs = []
             if db is not None:
-                while True:
-                    rows = db.execute(QUERY, (last, BATCH)).fetchall()
+                # the bound first (Codex on PR #643): a row that comes in during the reads has an id
+                # over it and is read on the next poll, never skipped by moving `last` past it
+                top = max_id(db)
+                while last < top:
+                    rows = db.execute(QUERY, (last, top, BATCH)).fetchall()
                     for r in rows:
                         e = event_of(r)
                         if e:
                             evs.append(e)
-                    if rows:
-                        last = rows[-1]['id']
                     if len(rows) < BATCH:
+                        last = top   # every row up to top is read; the others are not board events
                         break
-                # rows that are not board events move the place on too
-                top = max_id(db)
-                if top > last:
-                    last = top
+                    last = rows[-1]['id']
             if first or evs or reset or (last != said_last and now() - said_at >= KEEPALIVE_S):
                 emit(dict(ok=True, last=last if last is not None else after, reset=reset, events=evs,
                           db=path if db is not None else None), out)

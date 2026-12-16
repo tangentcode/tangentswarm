@@ -117,6 +117,27 @@ describe('board events (#642)', () => {
     expect(x.fetchItems).not.toHaveBeenCalled()
   })
 
+  it('a late Status webhook (older updated_at) does not undo a newer move; it reads the item (Codex on PR #643)', async () => {
+    const x = setup()
+    x.fetchItems.mockImplementationOnce(async (ids: string[]) => ({cost: 1,
+      items: ids.map((id) => ({id, board: {owner: 'org-one', number: 6}, card: {...card(id, 'Done'), moved: '2026-12-16T01:00:05Z'}}))}))
+    x.ev.apply(line([{id: 1, kind: 'move', item: 'I1', col: 'Active', at: Date.parse('2026-12-16T01:00:01Z') / 1000},
+      {id: 2, kind: 'move', item: 'I1', col: 'Done', at: Date.parse('2026-12-16T01:00:06Z') / 1000}], 2))
+    x.ev.apply(line([{id: 3, kind: 'item', action: 'edited', item: 'I1', field: 'Status', to: 'Active', updated: '2026-12-16T01:00:00Z', at: Date.parse('2026-12-16T01:00:09Z') / 1000}], 3))
+    expect(statusOf(x.store, 'org-one', 'I1')).toBe('Done')
+    await vi.advanceTimersByTimeAsync(DEBOUNCE + 1)
+    expect(x.fetchItems.mock.calls.map((c) => c[0])).toEqual([['I1']])
+    expect(statusOf(x.store, 'org-one', 'I1')).toBe('Done')
+  })
+
+  it('the webhook echo of the newest move reads nothing', async () => {
+    const x = setup()
+    x.ev.apply(line([{id: 1, kind: 'move', item: 'I1', col: 'Done', at: Date.parse('2026-12-16T01:00:06Z') / 1000},
+      {id: 2, kind: 'item', action: 'edited', item: 'I1', field: 'Status', to: 'Done', updated: '2026-12-16T01:00:05Z'}], 2))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(x.fetchItems).not.toHaveBeenCalled()
+  })
+
   it('a deleted or archived item leaves its board', () => {
     const x = setup()
     x.ev.apply(line([{id: 1, kind: 'item', action: 'archived', item: 'I1'}], 1))

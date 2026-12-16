@@ -74,7 +74,11 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - `board_events.py` follows the swarm events DB, the same DB as the events list. It runs
     while a page reads the boards, and stops 5 minutes after the last read.
   - A swarm card move (a `move` row) sets the column of the cached card at once, with no
-    GitHub call. A `projects_v2_item` webhook that changes Status does the same.
+    GitHub call. A `projects_v2_item` webhook that changes Status does the same. The order of
+    a change is its source time (the item's `updated_at`, or the time of the move row), not
+    when it came: an older change than the card has changes nothing, and when its column
+    differs the server reads the item. A card removed after an item read was asked for
+    stays removed when that read comes back.
   - Other webhooks ask for the changed items only: a new or restored project item, and an
     issue or PR that was closed, reopened, edited, labeled or made a draft. The server reads
     them with one GraphQL `nodes(ids:)` query per batch (about 1 point), 1.5 s after the last

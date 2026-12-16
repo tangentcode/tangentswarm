@@ -35,6 +35,10 @@ export function createBoardStore(opts: {
   const inflight = new Map<string, Promise<void>>()
   const touched = new Map<string, number>()   // card id -> when a patch last changed it (now())
   const moves = new Map<string, number>()     // card id -> when a move set its column (now())
+  const gone = new Map<string, number>()      // card id -> when it was removed (now()): a tombstone
+  // card id -> the source time (ms) of the newest move applied: GitHub's updated_at of a Status
+  // webhook, or the time of a swarm move row (Codex on PR #643: delivery order is not change order)
+  const ver = new Map<string, number>()
   let cursor: number | null = null            // the last events DB row applied (board-events.mts)
   let rev = 0
 
@@ -140,23 +144,31 @@ export function createBoardStore(opts: {
   }
 
   // A move (a swarm move or a Status webhook): set the column of the item's card. atIso is the
-  // time of the event. Returns 'moved', 'same' (already there) or 'unknown' (no such card).
-  function applyMove(id: string, col: string, atIso: string): 'moved' | 'same' | 'unknown' {
+  // source time of the change. Returns 'moved', 'same' (already there), 'unknown' (no such
+  // card) or 'stale': the card already has a newer change (a late or out-of-order webhook,
+  // Codex on PR #643). A stale move changes nothing; the caller reads the item when it can.
+  function applyMove(id: string, col: string, atIso: string): 'moved' | 'same' | 'unknown' | 'stale' {
     const hits = find(id)
     if (!hits.length) return 'unknown'
+    const at = msOf(atIso)
+    if (hits.every((h) => h.board.cards![h.i].status === col)) {
+      if (at > (ver.get(id) ?? -Infinity)) ver.set(id, at)
+      return 'same'
+    }
+    const newest = Math.max(ver.get(id) ?? -Infinity, ...hits.map((h) => msOf(h.board.cards![h.i].moved)))
+    if (at < newest) return 'stale'
     const t = now()
     moves.set(id, t)
-    let any = false
+    ver.set(id, at)
     for (const h of hits) {
       const cards = h.board.cards!
       const c = cards[h.i]
       if (c.status === col) continue
-      cards[h.i] = {...c, status: col, moved: atIso > String(c.moved || '') ? atIso : c.moved}
+      cards[h.i] = {...c, status: col, moved: new Date(at).toISOString()}
       touched.set(id, t)
-      any = true
     }
-    if (any) changed()
-    return any ? 'moved' : 'same'
+    changed()
+    return 'moved'
   }
 
   // Remove the card of an item (deleted or archived) from every board.
@@ -166,7 +178,9 @@ export function createBoardStore(opts: {
       h.board.cards = h.board.cards!.filter((c) => c.id !== id)
       any = true
     }
-    if (any) { touched.set(id, now()); changed() }
+    const t = now()
+    gone.set(id, t)   // also with no card: an item read asked for before this must not add it back
+    if (any) { touched.set(id, t); changed() }
     return any
   }
 
@@ -179,8 +193,12 @@ export function createBoardStore(opts: {
       if (!it.card) {
         for (const h of find(it.id)) { h.board.cards = h.board.cards!.filter((c) => c.id !== it.id); n += 1 }
         touched.set(it.id, t)
+        gone.set(it.id, t)
         continue
       }
+      // a removal after the read was asked for is newer than the read: the card stays gone
+      const rm = gone.get(it.id)
+      if (rm !== undefined && rm >= askedAt) continue
       const key = it.board ? boardKey(it.board.owner, it.board.number) : ''
       const e = key ? cache.get(key) : undefined
       if (!e || !e.board) continue
@@ -200,6 +218,11 @@ export function createBoardStore(opts: {
     }
     if (n) changed()
     return n
+  }
+
+  function msOf(iso: unknown): number {
+    const v = Date.parse(String(iso || ''))
+    return Number.isFinite(v) ? v : -Infinity
   }
 
   function setCursor(id: number): void {

@@ -131,6 +131,45 @@ describe('board store patches (#642)', () => {
     expect(x.s.cache.has('org-two/6')).toBe(false)
   })
 
+  it('an item read asked for before a removal does not add the card back (Codex on PR #643)', () => {
+    const x = live()
+    const askedAt = x.t
+    x.tick(10)
+    x.s.removeItem('I1')                                  // archived while the read runs
+    x.tick(10)
+    expect(x.s.applyItems([{id: 'I1', board: {owner: 'org-one', number: 6}, card: card('I1', 'Backlog')}], askedAt)).toBe(0)
+    expect(cardsOf(x.s)).toEqual([])
+    // neighbor: a removal by an item read (null) is a tombstone too
+    x.s.applyItems([{id: 'I2', board: {owner: 'org-one', number: 6}, card: card('I2', 'Triage', 'org-one/app', 2)}], x.t)
+    const asked2 = x.t
+    x.tick(5)
+    x.s.applyItems([{id: 'I2', card: null}], x.t)
+    x.s.applyItems([{id: 'I2', board: {owner: 'org-one', number: 6}, card: card('I2', 'Triage', 'org-one/app', 2)}], asked2)
+    expect(cardsOf(x.s)).toEqual([])
+    // a read asked for after the removal (a restored item) adds it again
+    x.tick(5)
+    x.s.applyItems([{id: 'I1', board: {owner: 'org-one', number: 6}, card: card('I1', 'Backlog')}], x.t)
+    expect(cardsOf(x.s).map((c: any) => c.id)).toEqual(['I1'])
+  })
+
+  it('a move older than the card\'s newest change is stale and changes nothing (Codex on PR #643)', () => {
+    const x = live()
+    expect(x.s.applyMove('I1', 'Active', '2026-12-16T01:00:00Z')).toBe('moved')
+    expect(x.s.applyMove('I1', 'Done', '2026-12-16T01:00:05Z')).toBe('moved')
+    const rev = x.s.rev
+    // the Active webhook comes after the Done move
+    expect(x.s.applyMove('I1', 'Active', '2026-12-16T01:00:00Z')).toBe('stale')
+    expect(cardsOf(x.s)[0].status).toBe('Done')
+    expect(x.s.rev).toBe(rev)
+    // the echo of the newest move is no change; a later move still applies
+    expect(x.s.applyMove('I1', 'Done', '2026-12-16T01:00:04Z')).toBe('same')
+    expect(x.s.applyMove('I1', 'Staging', '2026-12-16T01:00:09Z')).toBe('moved')
+    // neighbor: older than the read item time of the card (a refetch) is stale too
+    x.s.applyItems([{id: 'I1', board: {owner: 'org-one', number: 6}, card: {...card('I1', 'Review'), moved: '2026-12-16T02:00:00Z'}}], x.t + 1)
+    expect(x.s.applyMove('I1', 'Active', '2026-12-16T01:30:00Z')).toBe('stale')
+    expect(cardsOf(x.s)[0].status).toBe('Review')
+  })
+
   it('a full board read that started before a patch keeps the patched card (interleaving)', async () => {
     const x = live([card('I1', 'Backlog'), card('I2', 'Backlog', 'org-one/app', 2)])
     x.tick(120000)                                         // stale: the next entry reads the board
