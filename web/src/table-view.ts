@@ -12,6 +12,8 @@ export type Mark = {
   number: number | null;
   title: string;
   draft: boolean;
+  url: string;                // its GitHub link ('' when not known)
+  tag: string;                // the short tag of its card's board ('' for a PR on no loaded board)
   offboard?: true;            // a PR that is on no loaded board: drawn in the column of its issue
 };
 export type Row = {
@@ -27,6 +29,7 @@ export type Row = {
   column: string;             // the column of the row's own card
   marks: Mark[];
   prs: number;                // the number of linked PRs
+  noIssue?: 'none' | 'hidden'; // a PR row: it closes no issue, or only issues the table does not show (#638)
   done: boolean;              // the row's own card was closed or merged in the Done window
   created: number;            // ms: the creation time of the row's card (0: not known)
   moved: number;              // ms: the last move of the row's card or of a linked PR card
@@ -50,14 +53,15 @@ export type Table = {
 
 // ---- options (tangentswarm #631): sort, hidden columns and the Done window -------------------
 // Kept in localStorage, so a reload keeps them.
-export type SortKey = 'created' | 'furthest' | 'recent' | 'number' | 'board';
+// The ID sort (#638) took the place of the Number and Board sorts: a stored one of them reads as ID.
+export type SortKey = 'created' | 'furthest' | 'recent' | 'id';
 export const SORTS: [SortKey, string][] = [
   ['created', 'Created (newest first)'],
   ['furthest', 'Furthest along'],
   ['recent', 'Recently moved or updated'],
-  ['number', 'Number'],
-  ['board', 'Board'],
+  ['id', 'ID'],
 ];
+const OLD_SORTS: Record<string, SortKey> = { number: 'id', board: 'id' };
 export const DONE_DAYS = [1, 3, 7, 14, 30];
 export type TableOpts = {
   sort: SortKey;
@@ -75,7 +79,8 @@ type Store = Pick<Storage, 'getItem' | 'setItem'>;
 
 export function cleanOpts(v: unknown): TableOpts {
   const o = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
-  const sort = SORTS.some(([k]) => k === o.sort) ? (o.sort as SortKey) : DEFAULT_OPTS.sort;
+  const sort = SORTS.some(([k]) => k === o.sort) ? (o.sort as SortKey)
+    : typeof o.sort === 'string' && Object.hasOwn(OLD_SORTS, o.sort) ? OLD_SORTS[o.sort] : DEFAULT_OPTS.sort;
   const hidden = Array.isArray(o.hidden)
     ? [...new Set(o.hidden.filter((x) => typeof x === 'string' && x && x.length <= 100).map((x) => (x as string).toLowerCase()))].slice(0, 100)
     : DEFAULT_OPTS.hidden.slice();
@@ -106,7 +111,7 @@ export function toggleHidden(o: TableOpts, column: string): TableOpts {
   return { ...o, hidden };
 }
 
-// A click on the # or Board head: sort by it, or reverse the order when it is the sort already.
+// A click on the ID head: sort by it, or reverse the order when it is the sort already.
 export function clickSort(o: TableOpts, sort: SortKey): TableOpts {
   return o.sort === sort ? { ...o, rev: !o.rev } : { ...o, sort, rev: false };
 }
@@ -150,9 +155,9 @@ const refOf = (repo: string | undefined, n: number | null | undefined): string =
 const kindOf = (c: TCard): 'issue' | 'pr' | 'note' => (c.kind === 'pr' ? 'pr' : c.kind === 'issue' ? 'issue' : 'note');
 // A done card shows in the Done column of its board, also when its card was not moved there.
 const doneColOf = (b: Board): string => (b.columns || []).find((x) => x.toLowerCase() === 'done') || 'Done';
-const markOf = (c: TCard, column: string): Mark => ({
+const markOf = (b: Board, c: TCard, column: string): Mark => ({
   kind: kindOf(c), column, repo: c.repo || '', number: c.number ?? null,
-  title: c.title || '', draft: !!c.draft,
+  title: c.title || '', draft: !!c.draft, url: typeof c.url === 'string' ? c.url : '', tag: boardTag(b).label,
 });
 
 function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
@@ -170,7 +175,7 @@ function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
     url: typeof c.url === 'string' ? c.url : '',
     labels: Array.isArray(c.labels) ? c.labels.slice() : [],
     column,
-    marks: [markOf(c, column)],
+    marks: [markOf(b, c, column)],
     prs: 0,
     done,
     created: ms(c.created) || ms(c.updated),
@@ -197,6 +202,7 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
   const byPr = new Map<string, Row[]>();         // PR ref -> the issue rows whose closedBy has it
   const prInfo = new Map<string, LinkedPr>();    // PR ref -> its title and draft flag
   const onBoards = new Set<string>();            // the refs of every PR card on a loaded board
+  const anyClosedBy = new Set<string>();         // PR refs in the closedBy of any issue card, shown or not
   const prs: { b: Board; c: TCard; i: number; done: boolean; gone: string }[] = [];
   const add = (m: Map<string, Row[]>, k: string, r: Row) => {
     const l = m.get(k) || m.set(k, []).get(k)!;
@@ -206,6 +212,9 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
     (b.cards || []).forEach((raw, i) => {
       const c = raw as TCard;
       if (c.kind === 'pr') { const k = refOf(c.repo, c.number); if (k) onBoards.add(k); }
+      if (c.kind === 'issue' && Array.isArray(c.closedBy)) {
+        for (const p of c.closedBy) if (p && typeof p.ref === 'string') anyClosedBy.add(p.ref.toLowerCase());
+      }
       const st = cardState(c, doneDays, now) || (wide ? goneWhy(c) : null);
       if (!st) return;
       if (c.kind === 'pr') { prs.push({ b, c, i, done: st === 'done', gone: st === 'open' || st === 'done' ? '' : st }); return; }
@@ -240,10 +249,13 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
       const own = rowOf(b, c, i, done);
       if (gone) own.gone = gone;
       own.prs = 1;
+      // "no linked issue" only when the PR closes none; else its issues are not shown here. A
+      // search row of a left-out PR (gone) has no such label: its dim tooltip says why it shows.
+      if (!gone) own.noIssue = (Array.isArray(c.closes) && c.closes.length) || (pr && anyClosedBy.has(pr)) ? 'hidden' : 'none';
       rows.push(own);
       continue;
     }
-    const m = markOf(c, done && colOf(c).toLowerCase() !== 'done' ? doneColOf(b) : colOf(c));
+    const m = markOf(b, c, done && colOf(c).toLowerCase() !== 'done' ? doneColOf(b) : colOf(c));
     const moved = ms(c.moved);
     for (const r of targets) {
       link(r, m, pr || String(c.id || ''));
@@ -259,7 +271,7 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
     const ref = String(info.ref || pr);
     for (const r of targets) {
       link(r, { kind: 'pr', column: r.column, repo: ref.slice(0, at), number: Number(ref.slice(at + 1)) || null,
-        title: info.title || '', draft: !!info.draft, offboard: true }, pr);
+        title: info.title || '', draft: !!info.draft, url: typeof info.url === 'string' ? info.url : '', tag: '', offboard: true }, pr);
     }
   }
   return rows;
@@ -268,10 +280,17 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
 //   created:  the newest created first: a fixed order, so a row does not jump on an update
 //   furthest: the rightmost mark first, then the most recently moved
 //   recent:   the most recently moved or updated first
-//   number:   the highest number first
-//   board:    by board label, then the newest created first
+//   id:       the natural order of the ID (#638): by board tag, then by number as a number, so
+//             imp-2 comes before imp-10. Never a plain string sort. A row with no number is last.
 const byNumber = (a: Row, b: Row): number =>
   ((b.number ?? -1) - (a.number ?? -1)) || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
+const natural = (x: string, y: string): number => x.localeCompare(y, 'en', { numeric: true, sensitivity: 'base' }) || (x < y ? -1 : x > y ? 1 : 0);
+export const byId = (a: Row, b: Row): number =>
+  natural(a.board.label, b.board.label)
+  || ((a.number ?? Infinity) - (b.number ?? Infinity) || 0)
+  || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
+// The ID of a row (#638): the short tag of its board and its number, for example meth-634.
+export const rowId = (r: { board: Tag; number: number | null }): string => `${r.board.label}-${r.number ?? 'draft'}`;
 export function sortRows(rows: Row[], columns: string[], sort: SortKey, rev = false): Row[] {
   const at = new Map(columns.map((c, i) => [c, i]));
   const far = (r: Row): number => Math.max(...r.marks.map((m) => at.get(m.column) ?? -1));
@@ -279,8 +298,7 @@ export function sortRows(rows: Row[], columns: string[], sort: SortKey, rev = fa
     created: (a, b) => (b.created - a.created) || byNumber(a, b),
     furthest: (a, b) => (far(b) - far(a)) || (b.moved - a.moved) || (b.created - a.created) || byNumber(a, b),
     recent: (a, b) => (b.recent - a.recent) || byNumber(a, b),
-    number: byNumber,
-    board: (a, b) => a.board.label.localeCompare(b.board.label) || (b.created - a.created) || byNumber(a, b),
+    id: byId,
   };
   const f = cmp[sort] || cmp.created;
   return rows.slice().sort((a, b) => (rev ? -f(a, b) : f(a, b)));
@@ -420,24 +438,59 @@ function rowHtml(r: Row, t: Table): string {
     return `<td class="cell${i % 2 ? ' odd' : ''}${hatched ? ' dimcell' : ''}">${marks}</td>`;
   }).join('');
   const href = safeUrl(r.url);
-  const ref = r.number ? `#${r.number}` : 'draft';
-  const num = href
-    ? `<a class="tnum" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(`${r.repo}#${r.number}`)}">${esc(ref)}</a>`
-    : `<span class="tnum">${esc(ref)}</span>`;
-  const type = r.kind === 'pr' ? '<span class="type p">PR</span>' : r.kind === 'issue' ? '<span class="type i">issue</span>' : '<span class="type n">note</span>';
+  // One ID cell (#638): the board tag and the number. The tooltip names the board and repo.
+  const tip = `${r.board.name} - ${r.number ? `${r.repo}#${r.number}` : 'draft'}`;
+  const id = href
+    ? `<a class="tnum" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(tip)}">${esc(rowId(r))}</a>`
+    : `<span class="tnum" title="${esc(tip)}">${esc(rowId(r))}</span>`;
   const labels = r.labels.map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
   const prs = r.kind !== 'pr' && r.prs ? `<span class="lbl">${r.prs} PR${r.prs > 1 ? 's' : ''}</span>` : '';
-  const dim = r.dim ? ` title="${esc(`normally filtered out: ${r.dim}`)}"` : '';
-  return `<tr class="row${href ? ' clickable' : ''}${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}"${href ? ` data-url="${esc(href)}"` : ''}${dim}>${cells}`
-    + `<td class="t num mono">${num}</td>`
-    + `<td class="t bd"><span class="btag" title="${esc(r.board.name)}">${esc(r.board.label)}</span>${type}</td>`
-    + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${prs}</td></tr>`;
+    const dim = r.dim ? ` title="${esc(`normally filtered out: ${r.dim}`)}"` : '';
+  const lone = r.noIssue === 'none' ? '<span class="lbl lone">no linked issue</span>'
+    : r.noIssue === 'hidden' ? '<span class="lbl lone" title="the issues this PR closes are not shown here">issue not shown</span>' : '';
+  // A row click opens its popover (#638): main.ts finds the row by data-key.
+  return `<tr class="row clickable${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}" data-key="${esc(r.key)}"${dim}>${cells}`
+    + `<td class="t id mono">${id}</td>`
+    + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${lone}${prs}</td></tr>`;
 }
 
+// The popover of a row (#638): the issue (or the row's own card) and each of its PRs, one item
+// each, with its column, draft state, ID and title, each a link to GitHub. A PR in two columns
+// (on two boards) is one item with both columns.
+export function popoverHtml(r: Row): string {
+  type Item = { m: Mark; columns: string[] };
+  const items: Item[] = [];
+  for (const m of r.marks) {
+    const k = m.kind === 'pr' ? refOf(m.repo, m.number) : '';
+    const same = k ? items.find((x) => x.m.kind === 'pr' && refOf(x.m.repo, x.m.number) === k) : undefined;
+    if (same) { if (!same.columns.includes(m.column)) same.columns.push(m.column); continue; }
+    items.push({ m, columns: [m.column] });
+  }
+  const li = ({ m, columns }: Item): string => {
+    const what = m.kind === 'pr' ? 'PR' : m.kind === 'issue' ? 'issue' : 'note';
+    const id = m.number ? (m.tag ? `${m.tag}-${m.number}` : shortRef(m)) : `${m.tag || ''}${m.tag ? '-' : ''}draft`;
+    const where = m.offboard ? 'on no loaded board' : columns.join(', ');
+    const draft = m.kind === 'pr' && m.draft ? ' <span class="pdraft">draft</span>' : '';
+    const href = safeUrl(m.url);
+    const text = `<span class="pid mono" title="${esc(m.number ? `${m.repo}#${m.number}` : 'draft')}">${esc(id)}</span> ${esc(m.title || '(no title)')}`;
+    const body = href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
+    return `<li class="pitem ${m.kind}"><span class="pkind">${what}</span><span class="pcol">${esc(where)}</span>${draft}${body}</li>`;
+  };
+  const head = r.noIssue === 'none' ? '<div class="phead muted">no linked issue</div>'
+    : r.noIssue === 'hidden' ? '<div class="phead muted">its issues are not shown here</div>' : '';
+  return `<div class="tv-pop" role="dialog" data-key="${esc(r.key)}"><button type="button" class="pclose" title="close" aria-label="close">\u00d7</button>${head}<ul>${items.map(li).join('')}</ul></div>`;
+}
+
+// The row of a key in a table, for the popover.
+export const rowByKey = (t: Table, key: string): Row | undefined => {
+  for (const g of t.groups) for (const r of g.rows) if (r.key === key) return r;
+  return undefined;
+};
+
 // The head of a sortable text column: a click sorts by it, a second click reverses the order.
-function sortHead(t: Table, cls: string, key: SortKey, text: string): string {
+function sortHead(t: Table, cls: string, key: SortKey, text: string, what: string): string {
   const on = t.sort === key;
-  return `<th class="t ${cls} sortable${on ? ` on${t.rev ? ' rev' : ''}` : ''}" data-sort="${key}" title="sort by ${esc(text === '#' ? 'number' : text.toLowerCase())}; click again to reverse">${esc(text)}</th>`;
+  return `<th class="t ${cls} sortable${on ? ` on${t.rev ? ' rev' : ''}` : ''}" data-sort="${key}" title="sort by ${esc(what)}; click again to reverse">${esc(text)}</th>`;
 }
 
 // The label of a column head: the name, and the count in parentheses when the column has items (#633).
@@ -456,7 +509,7 @@ export function controlsHtml(t: Table): string {
 export function tableHtml(t: Table): string {
   if (t.query && !t.matches) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
   if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No open items.</div></div>`;
-  const n = t.columns.length + 3;
+  const n = t.columns.length + 2;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
   const heads = t.columns.map((c, i) => {
@@ -475,7 +528,7 @@ export function tableHtml(t: Table): string {
     : t.hiddenRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'num', 'number', '#')}${sortHead(t, 'bd', 'board', 'Board')}<th class="t ttl">${controlsHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}<th class="t ttl">${controlsHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const LEGEND_HTML = `<div class="legend">
@@ -483,5 +536,5 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr"></span> pull request (one per linked PR)</span>
   <span class="k"><span class="sq pr draft"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
-  <span class="k">hover a square for its number and column · click a row to open the ticket · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Done shows only recent items</span>
+  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Done shows only recent items</span>
 </div>`;

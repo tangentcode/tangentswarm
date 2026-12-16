@@ -2,7 +2,7 @@
 // tangentswarm #629: the Table view: one row per open issue, a narrow Kanban grid on the left.
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, colLabel, controlsHtml, clickSort, markTip, matchRow, readTableOpts, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
+import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, colLabel, controlsHtml, clickSort, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const issue = (repo: string, number: number, status: string, extra: Record<string, unknown> = {}) =>
@@ -50,7 +50,9 @@ describe('table rows', () => {
   it('gives a PR with no closing issue its own row with only a PR square', () => {
     const r = byNum(tableRows([P6]), 640)[0]
     expect(r.kind).toBe('pr')
-    expect(r.marks).toEqual([{kind: 'pr', column: 'Auto Review', repo: 'tangentcode/tangentswarm', number: 640, title: 'pr 640', draft: false}])
+    expect(r.marks).toEqual([{kind: 'pr', column: 'Auto Review', repo: 'tangentcode/tangentswarm', number: 640, title: 'pr 640', draft: false,
+      url: 'https://github.com/tangentcode/tangentswarm/pull/640', tag: 'meth'}])
+    expect(r.noIssue).toBe('none')
   })
 
   it('gives a PR whose issue is closed or not on a loaded board its own row', () => {
@@ -152,10 +154,10 @@ describe('the table HTML', () => {
     return {t, html: tableHtml(t)}
   }
 
-  it('puts the matrix columns first, with rotated labels, then the number, board and title', () => {
+  it('puts the matrix columns first, with rotated labels, then the ID and title', () => {
     const {t, html: h} = html([P4, P6])
     const heads = [...h.matchAll(/<th class="([^"]*)"[^>]*>(?:<div class="rot">([^<]*)<\/div>|([^<]*))<\/th>/g)].map((m) => m[2] ?? m[3])
-    expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), '#', 'Board'])
+    expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), 'ID'])
     expect(h).toMatch(/<th class="t ttl"><div class="tv-controls">.*<\/div>Ticket<\/th><\/tr><\/thead>/)
     // each matrix head is above the next one, so a leaning label is not hidden under it
     const z = [...h.matchAll(/z-index:(\d+)/g)].map((m) => Number(m[1]))
@@ -171,7 +173,8 @@ describe('the table HTML', () => {
     expect(row.match(/class="sq pr( draft)?"/g)).toHaveLength(3)
     expect(row.match(/class="sq pr draft"/g)).toHaveLength(1)
     expect(row).toContain('3 PRs')
-    expect(row).toContain('data-url="https://github.com/tangentcode/tangentswarm/issues/627"')
+    expect(row).toContain('href="https://github.com/tangentcode/tangentswarm/issues/627"')
+    expect(row).toContain('data-key="tangentcode/6:tangentcode/tangentswarm#627"')
   })
 
   it('hatches the cells of a column that the row board does not have', () => {
@@ -191,7 +194,7 @@ describe('the table HTML', () => {
     const h = html([b]).html
     expect(h).toContain('&lt;b&gt;x&lt;/b&gt;')
     expect(h).not.toContain('javascript:')
-    expect(h).not.toContain('data-url')
+    expect(h).not.toContain('href=')
   })
 
   it('says so when there is no open item', () => {
@@ -243,43 +246,44 @@ describe('the sort of the rows (#631)', () => {
     expect(sorted({sort: 'recent'}, [{...b, cards: moved}])).toEqual([13, 12, 11, 10])
   })
 
-  it('number: the highest number first; board: by label, then newest created', () => {
-    expect(sorted({sort: 'number'})).toEqual([13, 12, 11, 10])
-    expect(sorted({sort: 'board'}, [b, other])).toEqual([1, 10, 11, 12, 13])
+  it('id: by board tag, then by number as a number (#638)', () => {
+    expect(sorted({sort: 'id'})).toEqual([10, 11, 12, 13])
+    // meth before mn
+    expect(sorted({sort: 'id'}, [b, other])).toEqual([1, 10, 11, 12, 13])
   })
 
   it('reverses each sort with rev', () => {
-    for (const sort of ['created', 'furthest', 'recent', 'number'] as const) {
+    for (const sort of ['created', 'furthest', 'recent', 'id'] as const) {
       expect(sorted({sort, rev: true}), sort).toEqual(sorted({sort}).reverse())
     }
   })
 
   it('sorts each lane on its own with swimlanes on', () => {
-    const t = buildTable([b, other], 'all', true, {now: NOW, sort: 'number'})
+    const t = buildTable([b, other], 'all', true, {now: NOW, sort: 'id', rev: true})
     expect(t.groups.map((g) => g.rows.map((r) => r.number))).toEqual([[13, 12, 11, 10], [1]])
   })
 
   it('sortRows does not change its input', () => {
     const rows = tableRows([b], () => true, 7, NOW)
     const before = rows.map((r) => r.number)
-    sortRows(rows, ['Triage', 'Active'], 'number', true)
+    sortRows(rows, ['Triage', 'Active'], 'id', true)
     expect(rows.map((r) => r.number)).toEqual(before)
   })
 
-  it('a click on # or Board sorts by it, and a second click reverses it', () => {
+  it('a click on ID sorts by it, and a second click reverses it', () => {
     let o = {...DEFAULT_OPTS}
-    o = clickSort(o, 'number')
-    expect([o.sort, o.rev]).toEqual(['number', false])
-    o = clickSort(o, 'number')
-    expect([o.sort, o.rev]).toEqual(['number', true])
-    o = clickSort(o, 'board')
-    expect([o.sort, o.rev]).toEqual(['board', false])
+    o = clickSort(o, 'id')
+    expect([o.sort, o.rev]).toEqual(['id', false])
+    o = clickSort(o, 'id')
+    expect([o.sort, o.rev]).toEqual(['id', true])
+    o = clickSort(o, 'recent')
+    expect([o.sort, o.rev]).toEqual(['recent', false])
   })
 
   it('marks the sorted head in the HTML, and the reversed order', () => {
-    const h = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'number', rev: true}))
-    expect(h).toMatch(/<th class="t num sortable on rev" data-sort="number"/)
-    expect(h).toMatch(/<th class="t bd sortable" data-sort="board"/)
+    const h = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'id', rev: true}))
+    expect(h).toMatch(/<th class="t id sortable on rev" data-sort="id"/)
+    expect(tableHtml(buildTable([b], 'all', false, {now: NOW}))).toMatch(/<th class="t id sortable" data-sort="id"/)
   })
 })
 
@@ -380,7 +384,7 @@ describe('PR links from the issue side (#631)', () => {
     const t = buildTable([b], 'all', false, {now: NOW})
     const r = rowsOf(t)[0]
     expect(r.prs).toBe(1)
-    expect(r.marks[1]).toEqual({kind: 'pr', column: 'In Progress', repo: 'tangentcode/Other', number: 7, title: 'pr tangentcode/Other#7', draft: true, offboard: true})
+    expect(r.marks[1]).toEqual({kind: 'pr', column: 'In Progress', repo: 'tangentcode/Other', number: 7, title: 'pr tangentcode/Other#7', draft: true, url: '', tag: '', offboard: true})
     expect(t.prs).toBe(1)
     const h = tableHtml(t)
     expect(h).toContain('class="sq pr draft offboard"')
@@ -568,7 +572,7 @@ describe('the search box (#634)', () => {
 
   it('finds a ticket of a hidden column by its ID and draws it dimmed', () => {
     const h = tableHtml(buildTable([b], 'all', false, {...opts, query: 'mn-4'}))
-    expect(h).toMatch(/<tr class="row clickable dim" data-url="[^"]+issues\/4" title="normally filtered out: only in hidden columns: Deferred">/)
+    expect(h).toMatch(/<tr class="row clickable dim" data-key="[^"]+#4" title="normally filtered out: only in hidden columns: Deferred">/)
     expect(h).toContain('1 row matches "mn-4"; 1 dimmed')
     expect(h).not.toContain('issues/1"')
   })
@@ -614,7 +618,7 @@ describe('the search box (#634)', () => {
   })
 
   it('gives back exactly the prior view when the search is cleared', () => {
-    for (const [pick, lanes, o] of [['all', true, {}], ['tangentcode/4', false, {hidden: ['triage'], sort: 'number' as const}]] as const) {
+    for (const [pick, lanes, o] of [['all', true, {}], ['tangentcode/4', false, {hidden: ['triage'], sort: 'id' as const}]] as const) {
       const before = buildTable([b, other], pick, lanes, {...opts, ...o})
       buildTable([b, other], pick, lanes, {...opts, ...o, query: 'search'})
       for (const q of ['', '   ', undefined]) {
@@ -632,5 +636,167 @@ describe('the search box (#634)', () => {
     writeTableOpts(s, {...DEFAULT_OPTS, query: 'imp-2'})
     expect(m.get(TABLE_KEY)).not.toContain('imp-2')
     expect(readTableOpts(s).query).toBeUndefined()
+  })
+})
+
+// ---- tangentswarm #638: one ID column with a natural sort, no type badge, the row popover ----
+describe('the ID column (#638)', () => {
+  const tagged = (label: string, key: string, cards: unknown[]): Board =>
+    ({...BOARD, key, number: Number(key.split('/')[1]), label, cards: cards as Board['cards']})
+  const imp = tagged('imp', 'tangentcode/7', [issue(R, 10, 'Triage'), issue(R, 2, 'Triage'), issue(R, 1, 'Active'), {kind: 'draft', title: 'idea', id: 'PVTI_1', status: 'Triage'}])
+  const meth = tagged('meth', 'tangentcode/6', [issue('tangentcode/tangentswarm', 634, 'Active')])
+  const mn = tagged('mn', 'tangentcode/4', [issue('tangentcode/minnow', 913, 'Triage'), issue('tangentcode/minnow', 99, 'Triage')])
+  const ids = (opts: Partial<TableOpts>, lanes = false) =>
+    buildTable([mn, meth, imp], 'all', lanes, {now: NOW, ...opts}).groups.flatMap((g) => g.rows.map(rowId))
+
+  it('names a row by its board tag and number', () => {
+    expect(ids({sort: 'id'})).toContain('meth-634')
+    expect(ids({sort: 'id'})).toContain('imp-draft')
+  })
+
+  it('sorts by tag, then by number as a number, never as a string', () => {
+    expect(ids({sort: 'id'})).toEqual(['imp-1', 'imp-2', 'imp-10', 'imp-draft', 'meth-634', 'mn-99', 'mn-913'])
+    // a plain string sort would put imp-10 before imp-2 and mn-913 before mn-99
+    expect(ids({sort: 'id', rev: true})).toEqual(['mn-913', 'mn-99', 'meth-634', 'imp-draft', 'imp-10', 'imp-2', 'imp-1'])
+  })
+
+  it('has one ID head, a click on it sorts by ID, a second click reverses it', () => {
+    const h = tableHtml(buildTable([imp], 'all', false, {now: NOW}))
+    expect(h.match(/data-sort="/g)).toHaveLength(1)
+    expect(h).toContain('data-sort="id"')
+    expect(h).not.toMatch(/>#<\/th>|>Board<\/th>/)
+    let o = clickSort({...DEFAULT_OPTS}, 'id')
+    expect([o.sort, o.rev]).toEqual(['id', false])
+    o = clickSort(o, 'id')
+    expect([o.sort, o.rev]).toEqual(['id', true])
+  })
+
+  it('has ID in the Sort by menu in place of Number and Board, and reads a stored old sort as ID', () => {
+    expect(SORTS.map(([k]) => k)).toEqual(['created', 'furthest', 'recent', 'id'])
+    const menu = controlsHtml(buildTable([imp], 'all', false, {now: NOW, sort: 'id'}))
+    expect(menu).toContain('<option value="id" selected>ID</option>')
+    expect(menu).not.toMatch(/>Number<|>Board</)
+    expect(cleanOpts({sort: 'number'}).sort).toBe('id')
+    expect(cleanOpts({sort: 'board'}).sort).toBe('id')
+    expect(cleanOpts({sort: 'toString'}).sort).toBe(DEFAULT_OPTS.sort)
+  })
+
+  it('draws the ID as a link to the ticket, with the board and repo in the tooltip', () => {
+    const h = tableHtml(buildTable([meth], 'all', false, {now: NOW}))
+    expect(h).toMatch(/<td class="t id mono"><a class="tnum" href="https:\/\/github.com\/tangentcode\/tangentswarm\/issues\/634"[^>]*title="[^"]*tangentcode\/tangentswarm#634">meth-634<\/a><\/td>/)
+  })
+
+  it('has no issue, PR or note badge, and keeps the N PRs count at the end of the row', () => {
+    const b: Board = {...P6, cards: [...P6.cards!, {kind: 'draft', title: 'idea', id: 'PVTI_1', status: 'Triage'}]}
+    const h = tableHtml(buildTable([b], 'all', false, {now: NOW}))
+    expect(h).not.toContain('class="type')
+    const row = h.split('<tr').find((x) => x.includes('meth-627'))!
+    expect(row).toMatch(/<span class="lbl">3 PRs<\/span><\/td><\/tr>$/)
+  })
+})
+
+describe('the row popover (#638)', () => {
+  const R6 = 'tangentcode/tangentswarm'
+  const other: Board = {...P4, cards: [pr(R6, 628, 'Staging', [`${R6}#627`])]}
+  const by = (ref: string, extra: Record<string, unknown> = {}) => ({ref, title: `pr ${ref}`, url: `https://github.com/${ref.replace('#', '/pull/')}`, draft: false, ...extra})
+  const b: Board = {...P6, cards: [
+    issue(R6, 627, 'Active', {closedBy: [by('tangentcode/Other#7', {draft: true})]}),
+    pr(R6, 628, 'In Progress', [`${R6}#627`]),
+    pr(R6, 631, 'Auto Review', [`${R6}#627`], {draft: true, title: '<i>x</i>'}),
+  ]}
+  const t = buildTable([b, other], 'all', false, {now: NOW})
+  const row = rowByKey(t, 'tangentcode/6:tangentcode/tangentswarm#627')!
+  const pop = popoverHtml(row)
+  const items = pop.split('<li').slice(1)
+
+  it('finds the row by its key', () => {
+    expect(row.number).toBe(627)
+    expect(rowByKey(t, 'nope')).toBeUndefined()
+  })
+
+  it('lists the issue and each PR once, with column, draft state, ID and title, each a link', () => {
+    expect(items).toHaveLength(4)
+    expect(items[0]).toContain('class="pitem issue"')
+    expect(items[0]).toContain('<span class="pcol">Active</span>')
+    expect(items[0]).toContain('href="https://github.com/tangentcode/tangentswarm/issues/627"')
+    expect(items[0]).toContain('>meth-627</span> issue 627')
+    // 628 is on two boards: one item with both columns, the ID of the first board that has it
+    expect(items[1]).toContain('<span class="pcol">In Progress, Staging</span>')
+    expect(items[1]).toContain('>meth-628<')
+    expect(items[1]).not.toContain('pdraft')
+    expect(items[1]).toContain('href="https://github.com/tangentcode/tangentswarm/pull/628"')
+    expect(items[2]).toContain('<span class="pdraft">draft</span>')
+    expect(items[2]).toContain('&lt;i&gt;x&lt;/i&gt;')
+    // a PR on no loaded board: its repo ref, its own link from closedBy
+    expect(items[3]).toContain('on no loaded board')
+    expect(items[3]).toContain('>Other#7<')
+    expect(items[3]).toContain('href="https://github.com/tangentcode/Other/pull/7"')
+  })
+
+  it('links only to github.com', () => {
+    const bad: Board = {...P6, cards: [issue(R6, 1, 'Triage', {url: 'javascript:alert(1)'})]}
+    const r = rowsOf(buildTable([bad], 'all', false, {now: NOW}))[0]
+    expect(popoverHtml(r)).not.toContain('href=')
+  })
+
+  it('makes every row a popover target, also a row with no link', () => {
+    const bad: Board = {...P6, cards: [issue(R6, 1, 'Triage', {url: ''})]}
+    expect(tableHtml(buildTable([bad], 'all', false, {now: NOW}))).toContain('<tr class="row clickable" data-key="tangentcode/6:tangentcode/tangentswarm#1">')
+  })
+})
+
+describe('one row per issue, whatever the card order (#631 item 7, #638)', () => {
+  const R6 = 'tangentcode/tangentswarm'
+  // PRs before and after their issue, on the same board and on another board
+  const CARDS = [
+    pr(R6, 701, 'In Progress', [`${R6}#700`]),
+    pr(R6, 705, 'Auto Review', []),
+    issue(R6, 700, 'Active'),
+    pr(R6, 702, 'Auto Review', [`${R6}#700`]),
+    pr(R6, 711, 'Active', [`${R6}#710`]),
+    issue(R6, 710, 'Triage', {closedBy: [{ref: `${R6}#712`}]}),
+    pr(R6, 712, 'Active', []),
+  ]
+  const later: Board = {...P4, cards: [pr(R6, 703, 'Staging', [`${R6}#700`])]}
+  const earlier: Board = {...P4, key: 'tangentcode/9', number: 9, label: 'imp', cards: [pr(R6, 704, 'Staging', [`${R6}#710`])]}
+  const orders: [string, Board['cards']][] = [
+    ['as listed', CARDS],
+    ['reversed', CARDS.slice().reverse()],
+    ['issues last', [...CARDS.filter((c) => c.kind === 'pr'), ...CARDS.filter((c) => c.kind === 'issue')]],
+    ['issues first', [...CARDS.filter((c) => c.kind === 'issue'), ...CARDS.filter((c) => c.kind === 'pr')]],
+  ]
+  for (const [name, cards] of orders) {
+    it(`gives one row per issue and a PR row only for a PR with no issue: ${name}`, () => {
+      const t = buildTable([earlier, {...P6, cards}, later], 'all', false, {now: NOW, sort: 'id'})
+      const rows = rowsOf(t)
+      expect(rows.map((r) => [rowId(r), r.kind, r.prs])).toEqual([
+        ['meth-700', 'issue', 3], ['meth-705', 'pr', 1], ['meth-710', 'issue', 3]])
+      expect(rows.find((r) => r.number === 705)!.noIssue).toBe('none')
+      const h = tableHtml(t)
+      expect(h.match(/no linked issue/g)).toHaveLength(1)
+      expect(h.split('<tr').find((x) => x.includes('meth-705'))).toContain('no linked issue')
+    })
+  }
+
+  it('says "issue not shown", not "no linked issue", for a PR whose issue is on another board', () => {
+    const issueBoard: Board = {...P6, cards: [issue(R6, 700, 'Active', {closedBy: [{ref: `${R6}#702`}]})]}
+    const prBoard: Board = {...P4, cards: [pr(R6, 701, 'Staging', [`${R6}#700`]), pr(R6, 702, 'Staging', [])]}
+    const t = buildTable([issueBoard, prBoard], 'tangentcode/4', false, {now: NOW})
+    expect(rowsOf(t).map((r) => [r.number, r.noIssue])).toEqual([[702, 'hidden'], [701, 'hidden']])
+    const h = tableHtml(t)
+    expect(h).not.toContain('no linked issue')
+    expect(h.match(/issue not shown/g)).toHaveLength(2)
+  })
+
+  it('gives a search row of a closed PR no linked-issue label: its dim tooltip says why', () => {
+    const b: Board = {...P6, cards: [issue(R6, 700, 'Active'),
+      pr(R6, 701, 'Auto Review', [`${R6}#700`], {state: 'CLOSED', title: 'abandoned'}),
+      pr(R6, 702, 'Auto Review', [], {state: 'CLOSED', title: 'abandoned too'})]}
+    const t = buildTable([b], 'all', false, {now: NOW, query: 'abandoned'})
+    expect(rowsOf(t).map((r) => [r.number, r.noIssue, r.dim])).toEqual([
+      [702, undefined, 'closed without a merge'], [701, undefined, 'closed without a merge']])
+    const h = tableHtml(t)
+    expect(h).not.toContain('no linked issue')
+    expect(h).not.toContain('issue not shown')
   })
 })
