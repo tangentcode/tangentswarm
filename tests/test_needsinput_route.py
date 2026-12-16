@@ -8,6 +8,7 @@ import pytest
 from tangentswarm import alerts, config, needsinput as NI, stophook
 
 P, OTHER = 'tangentcode/platform', 'tangentcode/other'
+TS, METH = 'tangentcode/tangentswarm', 'tangentcode/methodology'
 BOT = {'name': 'MinBot', 'board': None, 'url_file': Path('/u'), 'key_file': None, 'default': False}
 
 
@@ -55,20 +56,43 @@ def test_a_platform_card_in_needs_input_wakes_minbot_with_the_question_at_once(w
 
 
 
-def test_the_wake_says_to_move_only_the_pr_card_never_the_closing_issue(w):
+def _cross_repo_pr(on_issue=True):
+    """A methodology PR #7 that closes tangentswarm #107 and methodology #40; the question is
+    on the tangentswarm issue (or on the PR itself)."""
+    mark = stophook.QUESTION_MARK
+    asked = [_c(mark + '\nBlue or red?', '2026-12-02T00:00:00Z')]
+    return {'__typename': 'PullRequest', 'comments': {'nodes': [] if on_issue else asked},
+            'closingIssuesReferences': {'nodes': [
+                {'number': 107, 'repository': {'nameWithOwner': TS}, 'comments': {'nodes': asked if on_issue else []}},
+                {'number': 40, 'repository': {'nameWithOwner': METH}, 'comments': {'nodes': []}}]}}
+
+
+@pytest.mark.parametrize('on_issue', [True, False], ids=['question on the issue', 'question on the PR'])
+def test_the_wake_names_the_question_thread_with_its_own_repo_and_moves_only_the_pr_card(w, on_issue):
     """tangentswarm #647 (platform #996): MinBot answered on the closing issue and moved the
-    issue card to In Progress. The wake now says which card moves."""
-    w.run({})
-    w.ask(7)
-    w.run({7: 'Logo'})
-    how = w.posts[0][0]['answer_how']
-    assert f'Answer on {P}#40' in how and f'move only the PR card {P}#7' in how
-    assert f'Never move the card of {P}#40' in how and 'stays in Active' in how
+    issue card to In Progress. The wake says which card moves. Codex on PR #648: a closing
+    issue of another repo keeps its own repo (tangentswarm#107, never methodology#107)."""
+    pr = _cross_repo_pr(on_issue)
+    gql = lambda q, **v: {'repository': {'issueOrPullRequest': pr}}  # noqa: E731
+    w.bots[METH] = BOT
+    w.t = NI._epoch('2026-12-02T00:00:05Z')
+    route = lambda cards: NI.route(alerts.state(), cards, METH, lambda n: NI.read_question(gql, METH, n),  # noqa: E731
+                                   post=w.post, escalate=w.alert, now=lambda: w.t, owner_of=lambda r: w.bots.get(r))
+    route({})
+    route({7: 'Docs'})
+    payload = w.posts[0][0]
+    on = f'{TS}#107' if on_issue else f'{METH}#7'
+    assert payload['issue_refs'] == [f'{TS}#107', f'{METH}#40'] and payload['question_on'] == on
+    how = payload['answer_how']
+    assert f'Answer on {on}, where the question is' in how and f'{METH}#107' not in how
+    assert f'move only the PR card {METH}#7' in how
+    assert f'Never move the card of {TS}#107, {METH}#40' in how and 'stays in Active' in how
 
 
 def test_the_wake_of_an_issue_card_never_sends_it_to_a_pr_column():
     how = NI.answer_how(P, 9, 'issue', [])
     assert f'Answer on {P}#9' in how and 'In Progress' not in how and 'Backlog or Active' in how
+
 
 def test_duplicate_passes_wake_the_owner_once(w):  # class 5
     w.run({})
