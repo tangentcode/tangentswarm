@@ -14,6 +14,7 @@ export const SHELL_HTML = `
         <button type="button" class="vtab" data-view="windows">Windows</button>
         <button type="button" class="vtab" data-view="boards">Boards</button>
         <button type="button" class="vtab" data-view="table" title="one row per open issue, with a narrow Kanban column grid">Table</button>
+        <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
         <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
         <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
       </nav>

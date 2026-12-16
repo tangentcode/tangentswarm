@@ -297,6 +297,11 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table th.ttl .tv-controls { position: absolute; top: 6px; right: 8px; }
 .tv-empty .tv-controls { padding: 8px 18px 0; }
 .tv-controls select { background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
+/* #634: a search match that the filters normally hide */
+.tv-table tr.dim td { opacity: 0.4; filter: grayscale(1); }
+.tv-table tr.dim:hover td { opacity: 0.65; }
+.views .tv-search { margin-left: 8px; width: 16em; background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 8px; font-size: 13px; }
+.views .tv-search:focus { outline: none; border-color: var(--muted); }
 .tv-table td.cell { text-align: center; border-left: 1px solid rgba(38, 42, 51, 0.55); line-height: 0; padding: 3px 0; }
 .tv-table td.cell.dimcell { background-image: repeating-linear-gradient(135deg, transparent 0 3px, rgba(255, 255, 255, 0.05) 3px 4px); }
 .tv-table tr.tv-lane td { background: var(--head); padding: 2px 8px; font-size: 13px; font-weight: 700; border-top: 1px solid var(--line); }

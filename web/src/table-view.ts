@@ -31,6 +31,8 @@ export type Row = {
   created: number;            // ms: the creation time of the row's card (0: not known)
   moved: number;              // ms: the last move of the row's card or of a linked PR card
   recent: number;             // ms: the last move or update of the row's card or a linked PR
+  gone?: string;              // why the normal view leaves the card out (a search row only, #634)
+  dim?: string;               // a search match that the filters hide: why (#634)
 };
 export type Group = { tag: Tag | null; rows: Row[] };
 export type Table = {
@@ -41,6 +43,9 @@ export type Table = {
   shown: number;              // the issues (and draft notes) the table shows: the one number of the summary (#633)
   counts: Record<string, number>; // column -> its distinct items, also those of hidden rows (#633)
   sort: SortKey; rev: boolean; doneDays: number;
+  query: string;              // the search text (#634); '' when there is no search
+  matches: number;            // the rows that match the search
+  dimmed: number;             // the matches that the filters hide: they show dimmed
 };
 
 // ---- options (tangentswarm #631): sort, hidden columns and the Done window -------------------
@@ -60,6 +65,7 @@ export type TableOpts = {
   hidden: string[];           // lower-case column names
   doneDays: number;           // the Done column shows items closed or merged in this many days
   now?: number;               // ms, for tests; else Date.now()
+  query?: string;             // the search box (#634): never stored
 };
 export const TABLE_KEY = 'swarm-status:table-view';
 export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7 };
@@ -134,6 +140,11 @@ export function cardState(c: TCard, doneDays: number, now: number): 'open' | 'do
   const t = ms(c.closed) || ms(c.moved);
   return t && now - t <= doneDays * DAY_MS ? 'done' : null;
 }
+// Why the normal view leaves out a card that cardState drops (the search shows it dimmed, #634).
+const goneWhy = (c: TCard): string =>
+  CANCELED.has(colOf(c).toLowerCase()) ? 'canceled'
+    : c.kind === 'pr' && c.state === 'CLOSED' ? 'closed without a merge'
+      : 'closed before the Done window';
 const refOf = (repo: string | undefined, n: number | null | undefined): string =>
   (repo && n ? `${repo}#${n}`.toLowerCase() : '');
 const kindOf = (c: TCard): 'issue' | 'pr' | 'note' => (c.kind === 'pr' ? 'pr' : c.kind === 'issue' ? 'issue' : 'note');
@@ -175,14 +186,18 @@ function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
 // A PR links to an issue by the PR's closing references ("closes") and by the issue's own list
 // of the open PRs that close it ("closedBy", #631): either side alone is enough. A PR of that
 // list that is on no loaded board is a mark in the issue's own column (offboard).
+// wide (the search, #634): also every card that the normal view leaves out (canceled, closed
+// before the Done window, closed without a merge). Its row has "gone": the reason. Such a PR
+// never joins an issue row: it has its own row, so the search finds it by its own number and
+// title also when its issue is a row of the normal view (#636, Codex).
 export function tableRows(boards: Board[], shown: (boardKey: string) => boolean = () => true,
-  doneDays: number = DEFAULT_OPTS.doneDays, now: number = Date.now()): Row[] {
+  doneDays: number = DEFAULT_OPTS.doneDays, now: number = Date.now(), wide = false): Row[] {
   const rows: Row[] = [];
   const byIssue = new Map<string, Row[]>();
   const byPr = new Map<string, Row[]>();         // PR ref -> the issue rows whose closedBy has it
   const prInfo = new Map<string, LinkedPr>();    // PR ref -> its title and draft flag
   const onBoards = new Set<string>();            // the refs of every PR card on a loaded board
-  const prs: { b: Board; c: TCard; i: number; done: boolean }[] = [];
+  const prs: { b: Board; c: TCard; i: number; done: boolean; gone: string }[] = [];
   const add = (m: Map<string, Row[]>, k: string, r: Row) => {
     const l = m.get(k) || m.set(k, []).get(k)!;
     if (!l.includes(r)) l.push(r);
@@ -191,10 +206,11 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
     (b.cards || []).forEach((raw, i) => {
       const c = raw as TCard;
       if (c.kind === 'pr') { const k = refOf(c.repo, c.number); if (k) onBoards.add(k); }
-      const st = cardState(c, doneDays, now);
+      const st = cardState(c, doneDays, now) || (wide ? goneWhy(c) : null);
       if (!st) return;
-      if (c.kind === 'pr') { prs.push({ b, c, i, done: st === 'done' }); return; }
+      if (c.kind === 'pr') { prs.push({ b, c, i, done: st === 'done', gone: st === 'open' || st === 'done' ? '' : st }); return; }
       const r = rowOf(b, c, i, st === 'done');
+      if (st !== 'open' && st !== 'done') r.gone = st;
       rows.push(r);
       const ref = refOf(c.repo, c.number);
       if (c.kind !== 'issue' || !ref || !shown(r.board.key)) return;
@@ -215,13 +231,14 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
     seen.add(pr);
     r.prs = seen.size;
   };
-  for (const { b, c, i, done } of prs) {
+  for (const { b, c, i, done, gone } of prs) {
     const pr = refOf(c.repo, c.number);
     const targets = new Set<Row>();
     for (const k of c.closes || []) for (const r of byIssue.get(String(k).toLowerCase()) || []) targets.add(r);
     for (const r of (pr && byPr.get(pr)) || []) targets.add(r);
-    if (!targets.size) {
+    if (gone || !targets.size) {
       const own = rowOf(b, c, i, done);
+      if (gone) own.gone = gone;
       own.prs = 1;
       rows.push(own);
       continue;
@@ -269,36 +286,85 @@ export function sortRows(rows: Row[], columns: string[], sort: SortKey, rev = fa
   return rows.slice().sort((a, b) => (rev ? -f(a, b) : f(a, b)));
 }
 
+// ---- search (tangentswarm #634) ------------------------------------------------------------
+// The text that the search box matches: the ID (board label and number, as "imp-2"), the
+// number ("#2", "repo#2", "owner/repo#2"), the title and the labels, and the number and title
+// of each linked PR. Lower case.
+const refTexts = (label: string, repo: string, n: number | null): string[] =>
+  (n ? [`${label}-${n}`, `#${n}`, `${repo.split('/').pop() || ''}#${n}`, `${repo}#${n}`] : []);
+export function searchText(r: Row): string {
+  const parts = [...refTexts(r.board.label, r.repo, r.number), r.title, ...r.labels];
+  for (const m of r.marks) if (m.kind === 'pr') parts.push(...refTexts(r.board.label, m.repo, m.number), m.title);
+  return parts.join('\n').toLowerCase();
+}
+// Every word of the query must be in the text of the row. An empty query matches every row.
+export function matchRow(r: Row, query: string): boolean {
+  const text = searchText(r);
+  return query.toLowerCase().split(/\s+/).filter(Boolean).every((w) => text.includes(w));
+}
+
 // The table for a pick: "all" or one board key. The columns are the shared columns of all loaded
 // boards (board-lanes.ts) without Canceled, and with Done last (it holds only the items closed
 // or merged in the Done window), kept to the columns of the shown boards and the columns that a
 // mark on a shown row uses. "only": a column that a shown board lacks.
 // A row whose marks are all in hidden columns is left out (#631). Swimlanes on: one group per
 // board. The rows are sorted by opts.sort in each group.
+// A search (opts.query, #634) keeps only the matching rows. It also finds the rows that the
+// filters hide: rows only in hidden columns, rows of the boards not picked, and canceled or
+// closed cards (all Done items, at any age). Those show dimmed ("dim" says why). With no
+// query the table is the same as with no search.
 export function buildTable(boards: Board[], pick: string, lanes: boolean, opts: Partial<TableOpts> = {}): Table {
   const o = { ...DEFAULT_OPTS, ...opts };
   const all = pick === 'all';
   const shownBoards = all ? boards : boards.filter((b) => boardKeyOf(b) === pick);
   const onScreen = (k: string): boolean => all || k === pick;
-  const rows = tableRows(boards, onScreen, o.doneDays, o.now ?? Date.now()).filter((r) => onScreen(r.board.key));
+  const now = o.now ?? Date.now();
+  const rows = tableRows(boards, onScreen, o.doneDays, now).filter((r) => onScreen(r.board.key));
+  const query = (o.query || '').trim();
+  const hiddenSet = new Set(o.hidden.map((x) => x.toLowerCase()));
+  // The search finds the rows that the filters hide: the rows of all boards and all cards
+  // (wide), minus the rows of the normal view. A row of the normal view keeps its own form.
+  const extra: Row[] = [];
+  if (query) {
+    const have = new Set(rows.map((r) => r.key));
+    for (const r of tableRows(boards, () => true, o.doneDays, now, true)) {
+      if (have.has(r.key) || !matchRow(r, query)) continue;
+      have.add(r.key);
+      r.dim = r.gone || (!onScreen(r.board.key) ? `on board ${r.board.label}, which is not picked` : 'filtered out');
+      extra.push(r);
+    }
+  }
+  // The columns: of the shown rows, the search's extra rows included.
+  const all2 = rows.concat(extra);
   const used = new Set<string>();
   for (const b of shownBoards) for (const c of b.columns || []) used.add(c);
-  for (const r of rows) for (const m of r.marks) used.add(m.column);
+  for (const r of all2) for (const m of r.marks) used.add(m.column);
   const isDone = (c: string): boolean => c.toLowerCase() === 'done';
   const shared = sharedColumns(boards).filter((c) => !CANCELED.has(c.toLowerCase()) && used.has(c));
   const columns = shared.filter((c) => !isDone(c));
   // A mark in a column that no board lists (a card status the server did not add) still shows.
-  for (const r of rows) for (const m of r.marks) if (!columns.includes(m.column) && !isDone(m.column)) columns.push(m.column);
+  for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column) && !isDone(m.column)) columns.push(m.column);
   for (const c of shared) if (isDone(c)) columns.push(c);
-  for (const r of rows) for (const m of r.marks) if (!columns.includes(m.column)) columns.push(m.column);
+  for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column)) columns.push(m.column);
   const only = columns.filter((c) => shownBoards.some((b) => !(b.columns || []).includes(c)));
-  const hiddenSet = new Set(o.hidden.map((x) => x.toLowerCase()));
   const hidden = columns.filter((c) => hiddenSet.has(c.toLowerCase()));
-  const visible = rows.filter((r) => !r.marks.every((m) => hiddenSet.has(m.column.toLowerCase())));
+  const isHid = (r: Row): boolean => r.marks.every((m) => hiddenSet.has(m.column.toLowerCase()));
+  const visible = rows.filter((r) => !isHid(r));
+  let shown = visible;
+  if (query) {
+    shown = [];
+    for (const r of rows) {
+      if (!matchRow(r, query)) continue;
+      if (isHid(r)) r.dim = `only in hidden columns: ${[...new Set(r.marks.map((m) => m.column))].join(', ')}`;
+      shown.push(r);
+    }
+    shown.push(...extra);
+  }
+  const lit = shown.filter((r) => !r.dim);
   const sorted = (rs: Row[]): Row[] => sortRows(rs, columns, o.sort, o.rev);
   const groups: Group[] = lanes && all
-    ? shownBoards.map((b) => ({ tag: boardTag(b), rows: sorted(visible.filter((r) => r.board.key === boardKeyOf(b))) }))
-    : [{ tag: null, rows: sorted(visible) }];
+    ? shownBoards.map((b) => ({ tag: boardTag(b), rows: sorted(shown.filter((r) => r.board.key === boardKeyOf(b))) }))
+    : [{ tag: null, rows: sorted(shown) }];
   // The count of a column label (#633): its distinct items. A PR that closes two issues is one
   // item. The rows hidden by the column count too, so a struck-out label says what it hides.
   const seen = new Map<string, Set<string>>();
@@ -309,19 +375,22 @@ export function buildTable(boards: Board[], pick: string, lanes: boolean, opts: 
   const counts: Record<string, number> = {};
   for (const c of columns) counts[c] = seen.get(c)?.size || 0;
   const prKeys = new Set<string>();
-  for (const r of visible) for (const m of r.marks) if (m.kind === 'pr') prKeys.add(refOf(m.repo, m.number) || `${r.key}:pr`);
+  for (const r of lit) for (const m of r.marks) if (m.kind === 'pr') prKeys.add(refOf(m.repo, m.number) || `${r.key}:pr`);
   return {
     columns, only, groups,
-    issues: visible.filter((r) => r.kind !== 'pr' && !r.done).length,
+    issues: lit.filter((r) => r.kind !== 'pr' && !r.done).length,
     prs: prKeys.size,
-    done: visible.filter((r) => r.done).length,
+    done: lit.filter((r) => r.done).length,
     hidden,
     hiddenRows: rows.length - visible.length,
-    shown: visible.filter((r) => r.kind !== 'pr').length,
+    shown: lit.filter((r) => r.kind !== 'pr').length,
     counts,
     sort: o.sort,
     rev: o.rev,
     doneDays: o.doneDays,
+    query,
+    matches: query ? shown.length : 0,
+    dimmed: shown.length - lit.length,
   };
 }
 
@@ -358,7 +427,8 @@ function rowHtml(r: Row, t: Table): string {
   const type = r.kind === 'pr' ? '<span class="type p">PR</span>' : r.kind === 'issue' ? '<span class="type i">issue</span>' : '<span class="type n">note</span>';
   const labels = r.labels.map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
   const prs = r.kind !== 'pr' && r.prs ? `<span class="lbl">${r.prs} PR${r.prs > 1 ? 's' : ''}</span>` : '';
-  return `<tr class="row${href ? ' clickable' : ''}${r.done ? ' done' : ''}"${href ? ` data-url="${esc(href)}"` : ''}>${cells}`
+  const dim = r.dim ? ` title="${esc(`normally filtered out: ${r.dim}`)}"` : '';
+  return `<tr class="row${href ? ' clickable' : ''}${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}"${href ? ` data-url="${esc(href)}"` : ''}${dim}>${cells}`
     + `<td class="t num mono">${num}</td>`
     + `<td class="t bd"><span class="btag" title="${esc(r.board.name)}">${esc(r.board.label)}</span>${type}</td>`
     + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${prs}</td></tr>`;
@@ -384,6 +454,7 @@ export function controlsHtml(t: Table): string {
 }
 
 export function tableHtml(t: Table): string {
+  if (t.query && !t.matches) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
   if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No open items.</div></div>`;
   const n = t.columns.length + 3;
   // An earlier head is above a later one: its label leans right, over the next heads.
@@ -399,7 +470,9 @@ export function tableHtml(t: Table): string {
       : '';
     return head + g.rows.map((r) => rowHtml(r, t)).join('');
   }).join('');
-  const note = t.hiddenRows
+  const note = t.query
+    ? `<tr class="tv-hidden"><td colspan="${n}">${t.matches} ${t.matches === 1 ? 'row matches' : 'rows match'} "${esc(t.query)}"${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. Clear the search to see the normal view.</td></tr>`
+    : t.hiddenRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
     : '';
   return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'num', 'number', '#')}${sortHead(t, 'bd', 'board', 'Board')}<th class="t ttl">${controlsHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;

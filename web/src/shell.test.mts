@@ -79,6 +79,18 @@ describe('the status page shell', () => {
     expect(src('./main.ts')).toContain(`location.hash === '#table' ? 'table'`)
   })
 
+  // tangentswarm #634: the search box is in the top nav line, hidden until the Table view.
+  it('has a search box in the nav line, hidden until the Table view', () => {
+    const nav = mount().querySelector('.views')!
+    const box = nav.querySelector('input#table-search') as HTMLInputElement
+    expect(box.type).toBe('search')
+    expect(box.hidden).toBe(true)
+    const main = src('./main.ts')
+    expect(main).toContain(`tableSearchEl.hidden = v !== 'table'`)
+    expect(main).toContain('{ ...tableOpts, query: tableQuery }')
+    expect(main).not.toMatch(/writeTableOpts\([^)]*tableQuery/)
+  })
+
   // tangentswarm #631 put the Sort by menu and the Done window in the boards bar; #633 moved them
   // into the table head, so they take no line of their own.
   it('has no Sort by menu or Done window in the boards bar: they are in the table head', () => {
