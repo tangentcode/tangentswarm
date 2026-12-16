@@ -468,6 +468,37 @@ describe('the sticky head (#631)', () => {
   })
 })
 
+// tangentswarm #645: the angled labels drew over the worker popup. The heads take z-index 3 + N - i,
+// so many columns go past the modal; the table must be its own stacking context to hold them in.
+describe('the head stays under the popups (#645)', () => {
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8')
+  const rules = [...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^}]*)\}/g)].map((m) => [m[1].trim(), m[2]] as const)
+  const zOf = (sel: string) => {
+    const r = rules.find(([s]) => s.split(',').map((x) => x.trim()).includes(sel))
+    const m = r?.[1].match(/z-index\s*:\s*(\d+)/)
+    return m ? Number(m[1]) : null
+  }
+
+  it('isolates the table, so no head z-index is compared with the popups', () => {
+    const r = rules.find(([s]) => s === 'table.tv-table')
+    expect(r?.[1]).toMatch(/isolation\s*:\s*isolate/)
+    // the table itself and its wrapper stay at z-index auto: they put no layer above the popups
+    for (const [sel, body] of rules) {
+      if (/^(table\.tv-table|\.tv|#table-view)$/.test(sel)) expect(body, sel).not.toMatch(/z-index/)
+    }
+  })
+
+  it('has heads above the modal z-index with many columns, so the isolation is what keeps them under it', () => {
+    const cols = Array.from({length: 20}, (_, i) => `C${i}`)
+    const {html: h} = {html: tableHtml(buildTable([{...P6, columns: cols, cards: [issue('tangentcode/tangentswarm', 1, 'C0')]}], 'all', true))}
+    const z = [...h.matchAll(/z-index:(\d+)/g)].map((m) => Number(m[1]))
+    const modal = zOf('.modal'), pop = zOf('.tv-pop'), dock = zOf('.events-dock')
+    expect(modal).not.toBeNull(); expect(pop).not.toBeNull(); expect(dock).not.toBeNull()
+    expect(Math.max(...z)).toBeGreaterThan(modal!)
+    for (const v of [modal!, pop!, dock!]) expect(v).toBeGreaterThan(0)
+  })
+})
+
 // tangentswarm #633: a short summary, the controls in the head, and a count on each column label.
 describe('compact head (#633)', () => {
   const R = 'tangentcode/tangentswarm'
