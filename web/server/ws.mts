@@ -10,7 +10,9 @@
 //   boards, events
 //           sent only to a client that turned the topic on: {"type":<topic>,"on":true|false}
 //           (boards: the Boards view; events: the events panel, #508)
-// Every other topic goes to every client (version: the served build sha, #528). A push is {"type":<topic>,"data":<body>}, plus
+// Every other topic goes to every client (version: the served build sha, #528).
+// hub.nudge(topic) reads and pushes a topic at once (the boards after a board event, #642).
+// A push is {"type":<topic>,"data":<body>}, plus
 // "id" for a pane. Client frames must be masked and unfragmented, at most maxIn bytes.
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
@@ -125,6 +127,7 @@ export function createPushHub({
 }: HubOptions) {
   const clients = new Set<Client>();
   const busy = new Set<string>();   // `${topic}` or `pane:${id}` being read now
+  const again = new Set<string>();  // topics nudged while they were read: read again after
   let timer: ReturnType<typeof setInterval> | null = null;
   let ticks = 0;
 
@@ -193,7 +196,16 @@ export function createPushHub({
       log(`ws push ${topic}: ${(e as Error).message}`);
     } finally {
       busy.delete(topic);
+      if (again.delete(topic)) run(topic, audience(topic, [...clients]));
     }
+  }
+
+  // Push a topic now, not at its next period (tangentswarm #642: a board change). A nudge
+  // while the topic is read reads it once more after, so the change is never lost.
+  function nudge(topic: string): void {
+    if (!clients.size || topic === 'pane' || !topics[topic]) return;
+    if (busy.has(topic)) { again.add(topic); return; }
+    run(topic, audience(topic, [...clients]));
   }
 
   function audience(topic: string, all: Client[]): Client[] {
@@ -298,5 +310,5 @@ export function createPushHub({
     for (const c of [...clients]) { c.sock.destroy(); drop(c); }
   }
 
-  return { handleUpgrade, shutdown, clients, get running() { return timer !== null; } };
+  return { handleUpgrade, shutdown, nudge, clients, get running() { return timer !== null; } };
 }

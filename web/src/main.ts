@@ -10,6 +10,7 @@ import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
+import { createCues, cueKey, cueTip } from './move-cue.ts';
 import { LEGEND_HTML, buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 
 const REFRESH_MS = 5000;
@@ -617,6 +618,10 @@ function isOpen(board, col) {
   return colOpen.has(k) ? colOpen.get(k) : !COLLAPSED_BY_DEFAULT.has(col);
 }
 
+// The move cue (#642, move-cue.ts): a card that the last push moved or added flashes.
+const cues = createCues();
+const markCue = (m) => { const c = cues.get(cueKey(m)); return c ? { tip: cueTip(c) } : null; };
+
 function cardHtml(c, tag = null) {
   const repo = (c.repo || '').split('/').pop();
   const ref = c.number ? `${repo}#${c.number}` : 'draft';
@@ -629,7 +634,8 @@ function cardHtml(c, tag = null) {
   const badge = workerBadge(c.worker);
   const worker = badge ? `<span class="badge ${esc(badge.cls)}" title="${esc(badge.title)}">${esc(badge.label)}</span>` : '';
   const labels = (c.labels || []).map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
-  return `<div class="kcard kind-${esc(c.kind)}">
+  const cue = cues.get(cueKey(c));
+  return `<div class="kcard kind-${esc(c.kind)}${cue ? ' moved' : ''}"${cue ? ` title="${esc(cueTip(cue))}"` : ''}>
     <div class="kref">${tag ? `<span class="btag" title="${esc(tag.name)}">${esc(tag.label)}</span> ` : ''}<span class="mono">${esc(ref)}</span> <span class="kkind">${esc(kind)}</span>${closed}${worker ? ` ${worker}` : ''}</div>
     <div class="ktitle">${title}</div>
     ${labels ? `<div class="klabels">${labels}</div>` : ''}
@@ -730,7 +736,7 @@ function renderBoards() {
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
     const t = buildTable(d.boards, boardPick, swimlanes, { ...tableOpts, query: tableQuery });
-    tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t);
+    tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t, markCue);
     lastTable = t;
     drawPop();
     // Only the number of issues shown (#633), so the bar does not wrap. The load time is the tip.
@@ -773,6 +779,7 @@ function showBoardsData(data) {
     return;
   }
   boardsErrorEl.hidden = true;
+  cues.update(boardsData, data);
   boardsData = data;
   renderBoards();
 }

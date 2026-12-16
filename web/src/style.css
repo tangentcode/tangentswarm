@@ -329,3 +329,16 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-pop .pclose { position: absolute; top: 2px; right: 4px; background: none; border: none; color: var(--muted); font-size: 16px; cursor: pointer; }
 /* the "All boards" .lane rule above is a flex box: the lane head row of the table is tv-lane */
 .tv-table a.tnum { text-decoration: none; }
+/* the move cue (#642, move-cue.ts): a card or mark that the last push moved or added flashes */
+@keyframes kcard-moved {
+  0% { transform: translateX(-14px); background: rgba(245, 197, 66, 0.35); box-shadow: 0 0 0 2px #f5c542; }
+  25% { transform: translateX(0); }
+  100% { background: var(--bg); box-shadow: 0 0 0 0 transparent; }
+}
+.kcard.moved { animation: kcard-moved 2.4s ease-out 1; }
+@keyframes sq-moved {
+  0%, 40% { box-shadow: 0 0 0 4px rgba(245, 197, 66, 0.9); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+.sq.moved { animation: sq-moved 2.4s ease-out 1; }
+@media (prefers-reduced-motion: reduce) { .kcard.moved { animation: sq-moved 2.4s ease-out 1; } }
