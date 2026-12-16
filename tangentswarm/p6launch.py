@@ -974,7 +974,7 @@ class P6Launcher:
         try:  # tangentswarm #517: a fresh read of the open PRs right before anything is made
             covered.check(self.repo, self.n)
         except covered.Covered:
-            drop_held(self.repo, self.n)  # the pull picks it again when no open PR covers it
+            drop_held(self.repo, self.n)  # #651: its card is in Needs Input; the answer releases it
             raise
         self.pick_agent(node)
         ok, why = (self._admit or admit)()
@@ -1853,7 +1853,7 @@ def execute(req, launcher=None, tell=None, alert=None):
         cls = P6PRLauncher if req.get('kind') == PR else P6Launcher  # tangentswarm #474
         lz = (launcher or cls)(repo, n, title, **kw)
         notes = lz.run()
-    except covered.Covered as e:  # tangentswarm #517: an open PR may already do it; it stays in Backlog
+    except covered.Covered as e:  # tangentswarm #517, #651: an open PR may already do it; Needs Input
         eventdb.log_event('p6-launch', source='p6launch', action='covered', pr=n, repo=repo, notes=[str(e)])
         return {'ok': True, 'issue': n, 'repo': repo, 'covered': str(e)}
     except blockers.Blocked as e:  # tangentswarm #189: it stays in Backlog; the pull picks it when unblocked

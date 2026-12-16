@@ -1521,9 +1521,9 @@ class Cascade(Advance):
             # Codex on PR #324: the scan stops once the picks are found: `local` unblocked issues
             # for the tcode slots, then the cloud-eligible ones the cloud picks may take.
             from . import blockers, covered
-            # tangentswarm #517: an issue that an open PR may already do (through an umbrella
-            # issue, a sub-issue link or a mention in its body) is not picked; one cached read
-            # per repo. The launch reads the open PRs again before it makes anything.
+            # tangentswarm #517, #651: an issue that an open PR in another repo closes is not
+            # picked; its card goes to Needs Input with a question for the board owner. One
+            # cached read per repo. The launch reads the open PRs again before it makes anything.
             issues = covered.uncovered(issues, lambda i: slots.REPO, out=covered_by.append, tell=not self.dry)
             for line in covered_by:
                 self.out(f"signal: {line}")

@@ -1117,24 +1117,26 @@ ticket from main as usual. A failed read (not a 404) holds the ticket for that p
 `SWARM_BLOCKED_BY=0` turns the hold off.
 
 A Backlog issue that an open PR may already do is not launched (`tangentswarm/covered.py`,
-tangentswarm #517). An open PR covers an issue when one of these is true:
+tangentswarm #517, #651). Only a closing link counts: an open PR in another swarm repo whose
+closing references (`Fixes`/`Closes owner/repo#N`) name the issue. A mention in a PR body or in
+another issue's body is no link. A PR in the issue's own repo that closes it is the issue's own
+PR and is no doubt from this check.
 
-- the PR closes an issue, and the Backlog issue is a sub-issue of that issue;
-- the PR closes an issue, and the body of that issue names the Backlog issue;
-- the body of the PR names the Backlog issue.
+When the swarm has such a doubt, it does not hold the card in Backlog. It posts one question on
+the issue (a Needs Input question, `<!-- swarm-needs-input -->`) that names the PRs, and moves
+the card from Backlog to Needs Input. The board owner answers like any other Needs Input
+question: leave the card there (or move it to Blocked) when the PR does the issue, or move it to
+Backlog to start a worker. A card that the owner moved out of Needs Input starts, unless a new
+open PR closes the issue since the question; then the swarm asks again. There is no override
+label.
 
-A body names an issue as `#N`, `owner/repo#N`, a github.com issue URL, or `name #N` with the
-short name of a swarm repo (`platform #78, #79 and #80`). Text in code, in an HTML comment, or
-on a line with "blocked by", "depends on", "builds on" or "follow-up" is not read. A PR that
-closes the issue itself is the issue's own PR and is no hold from this check.
+Both Backlog pickers read the open PRs of each swarm repo through a cache (`SWARM_COVERED_TTL`,
+default 600 s, keyed by `owner/repo`), only when a slot is free. Each launcher reads again right
+before it makes anything. A failed read holds the issue for that pass. `SWARM_COVERED=0` turns
+the check off.
 
-The card stays in Backlog. When every link is only a mention (the last two cases), the swarm
-posts one comment on the issue that names the PR, once for each set of PRs. The board owner
-then decides: add a closing keyword to the PR body, or put the label `start-anyway`
-(`SWARM_COVERED_OVERRIDE`) on the issue to start a worker on it. Both Backlog pickers read the
-open PRs of each swarm repo through a cache (`SWARM_COVERED_TTL`, default 600 s, keyed by
-`owner/repo`), only when a slot is free. Each launcher reads again right before it makes
-anything. A failed read holds the issue for that pass. `SWARM_COVERED=0` turns the check off.
+Every comment that the swarm posts carries a `<!-- swarm-...` marker. The webhook reads such a
+comment as the swarm's own: never as a Michal comment, an answer or a triage wake.
 
 ### Cloud worker model: model:<name> (tangentswarm #256)
 

@@ -421,7 +421,7 @@ class Launcher:
         from . import blockers, covered, slots
         if not self.dry:  # tangentswarm #189: a fresh read right before anything is made
             blockers.check(REPO, n)  # raises blockers.Blocked: nothing made, it stays in Backlog
-            covered.check(REPO, n)  # tangentswarm #517: raises covered.Covered when an open PR may do it
+            covered.check(REPO, n)  # tangentswarm #517, #651: raises covered.Covered; the card goes to Needs Input
         if not self.dry and not cloud:
             free, why = slots.capacity(mine=1)  # this launch's own spool request is counted
             if free <= 0:
@@ -567,11 +567,11 @@ def execute(req):
     from . import eventdb
     try:
         steps = Launcher().launch(n, title, **({'cloud': True} if req.get('cloud') else {}))
-    except covered.Covered as e:  # tangentswarm #517: an open PR may already do it; the owner decides
+    except covered.Covered as e:  # tangentswarm #517, #651: an open PR may already do it; the owner decides
         slots.launch_done(n)
         eventdb.log_event('launch', source='launcher', action='covered', pr=None, actor=title[:80], notes=[str(e)])
         from .stophook import say
-        say(f"launch #{n}: {e}; it stays in Backlog")
+        say(f"launch #{n}: {e}")
         return {'ok': True, 'issue': n, 'covered': str(e)}
     except blockers.Blocked as e:  # tangentswarm #189: it launches once its blockers close
         slots.launch_done(n)
