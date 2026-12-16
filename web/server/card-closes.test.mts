@@ -48,11 +48,17 @@ describe('closedByOf', () => {
     expect(closedByOf(null)).toEqual([])
   })
 
-  it('is asked for in the board query, with the dates of the Table view', () => {
+  it('is asked for in the board query and the item query, with the dates of the Table view', () => {
     const src = readFileSync(new URL('./server.mts', import.meta.url), 'utf8')
-    const q = src.slice(src.indexOf('const BOARD_Q'), src.indexOf('`;', src.indexOf('const BOARD_Q')))
-    expect(q).toMatch(/closedByPullRequestsReferences\(first:5, includeClosedPrs:false\)/)
-    for (const f of ['createdAt', 'updatedAt', 'closedAt', 'mergedAt']) expect(q, f).toContain(f)
-    expect(q).toMatch(/nodes\{id updatedAt/)   // the item time: its last move
+    const block = (name: string) => src.slice(src.indexOf(`const ${name} = \``), src.indexOf('`;', src.indexOf(`const ${name} = \``)))
+    const fields = block('ITEM_FIELDS')
+    expect(fields).toMatch(/closedByPullRequestsReferences\(first:5, includeClosedPrs:false\)/)
+    for (const f of ['createdAt', 'updatedAt', 'closedAt', 'mergedAt']) expect(fields, f).toContain(f)
+    expect(fields).toMatch(/^const ITEM_FIELDS = `id updatedAt/)   // the item time: its last move
+    // the board read and the item read of the board events (#642) ask for the same fields
+    expect(block('BOARD_Q')).toMatch(/nodes\{\$\{ITEM_FIELDS\}\}/)
+    const items = block('ITEMS_Q')
+    expect(items).toContain('nodes(ids:$ids){...on ProjectV2Item{isArchived project{number owner{')
+    expect(items).toContain('${ITEM_FIELDS}')
   })
 })

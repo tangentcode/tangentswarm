@@ -41,7 +41,8 @@
 // only when it changed. The push timers run only while at least one client is connected.
 // The HTTP endpoints stay as the fallback. Client messages (text, at most WS_MAX_IN bytes):
 //   {"type":"pane","id":"%NNN"|null}   {"type":"boards","on":true|false}
-// The board data keeps its own TTL (BOARDS_TTL_MS), so a push never adds GitHub calls.
+// The board data keeps its own TTL (BOARDS_TTL_MS), so a push never adds GitHub calls. A board
+// change from the events DB (board-events.mts, #642) pushes the boards at once (hub.nudge).
 //
 // /site-auth/gate, /site-login, /site-logout: the cookie login of the site (#554,
 // site-auth.mts). nginx asks the gate before it serves the page, /status/api/ and the
@@ -60,6 +61,7 @@ import { createPushHub } from './ws.mts';
 import { readVersion } from './version.mts';
 import { createFeed } from './feed.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
+import { createBoardEvents } from './board-events.mts';
 import { columnIndex, createProjectLists, mergeBoards, pickBoards, swarmKeysOf } from './board-list.mts';
 import { loadConfig, PYTHON } from './config.mts';
 import { createSiteAuth } from './site-auth.mts';
@@ -719,6 +721,9 @@ async function getTranscript(params) {
 //      The answer is cached in memory and on disk (BOARDS_CACHE) for BOARDS_TTL_MS, so a
 //      restart does not read the boards again. The query also reads rateLimit{cost}.
 //      A rate-limit answer pauses all board queries until the reset; the old cache is kept.
+//   3. The board events (#642, board-events.mts): a swarm move or a Status webhook patches the
+//      cached card at once; other webhooks read only the changed items. The TTL read is the
+//      fallback for missed events.
 // The browser reads /status/api/boards only when the Boards view is opened or its Reload
 // button is pressed: no polling. There is no mutation anywhere: no card moves.
 const BOARDS_SCRIPT = path.join(HERE, 'dump_boards.py');
@@ -729,27 +734,38 @@ const BOARD_MAX_PAGES = 30;
 const BOARD_LABELS = new Set(['fast-track', 'human-review', 'slow-track', 'blocked']);
 const OWNER_RE = /^[A-Za-z0-9-]{1,39}$/;
 
-const BOARD_Q = `query($org:String!,$n:Int!,$c:String){
- rateLimit{cost remaining resetAt}
- organization(login:$org){projectV2(number:$n){title url
-  field(name:"Status"){...on ProjectV2SingleSelectField{options{name}}}
-  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id updatedAt
+// The fields of one project item: the same for a board read and an item read (#642).
+const ITEM_FIELDS = `id updatedAt
    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name}}
    content{__typename
     ...on Issue{number title url state createdAt updatedAt closedAt repository{nameWithOwner} labels(first:10){nodes{name}}
      closedByPullRequestsReferences(first:5, includeClosedPrs:false){nodes{number title url isDraft repository{nameWithOwner}}}}
     ...on PullRequest{number title url state isDraft createdAt updatedAt closedAt mergedAt repository{nameWithOwner} labels(first:10){nodes{name}}
      closingIssuesReferences(first:5){nodes{number repository{nameWithOwner}}}}
-    ...on DraftIssue{title}}}}}}}`;
+    ...on DraftIssue{title}}`;
+
+const BOARD_Q = `query($org:String!,$n:Int!,$c:String){
+ rateLimit{cost remaining resetAt}
+ organization(login:$org){projectV2(number:$n){title url
+  field(name:"Status"){...on ProjectV2SingleSelectField{options{name}}}
+  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{${ITEM_FIELDS}}}}}}`;
+
+// The items that the board events ask for (#642): one query for a batch of item ids, about 1 point.
+const ITEMS_Q = `query($ids:[ID!]!){
+ rateLimit{cost remaining resetAt}
+ nodes(ids:$ids){...on ProjectV2Item{isArchived project{number owner{...on Organization{login} ...on User{login}}} ${ITEM_FIELDS}}}}`;
 
 let gqlPausedUntil = 0;
 const getBoardList = makeCache(BOARDS_SCRIPT, 60000);
+// The push of the boards to the open pages: set when the WebSocket hub is made (below).
+let pushBoards = () => {};
 // One entry per owner/number (board-store.mts): two owners can both have a project 6.
 const boards = createBoardStore({
   fetchBoard: (b) => fetchBoard(b),
   ttlMs: BOARDS_TTL_MS,
   save: saveBoardsCache,
   log: (m) => console.error(m),
+  onChange: () => pushBoards(),   // a board change goes to the open pages now (#642)
 });
 const boardCache = boards.cache;
 const boardEntry = boards.entry;
@@ -760,11 +776,11 @@ const boardEntry = boards.entry;
   } catch { /* no cache yet */ }
 }());
 
-function saveBoardsCache(list) {
+function saveBoardsCache(list, cursor) {
   try {
     fs.mkdirSync(path.dirname(BOARDS_CACHE), { recursive: true });
     const tmp = `${BOARDS_CACHE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ boards: list }));
+    fs.writeFileSync(tmp, JSON.stringify({ boards: list, events_after: cursor }));
     fs.renameSync(tmp, BOARDS_CACHE);   // atomic: a reader sees the old or the new file
   } catch (e) {
     console.error(`boards cache write: ${e.message}`);
@@ -903,6 +919,45 @@ async function fetchBoard(b) {
   return { number: b.number, owner: b.owner, repos: b.repos, title, url, options, cards, cost };
 }
 
+// Read a batch of project items (#642). A null node, or an archived item, is gone from its board.
+async function fetchItems(ids) {
+  if (Date.now() < gqlPausedUntil) {
+    throw new Error(`GitHub GraphQL rate limit: board queries paused until ${new Date(gqlPausedUntil).toISOString()}`);
+  }
+  const token = await readToken();
+  if (!token) throw new Error('no GitHub token (gh auth token)');
+  const d = await gqlPost(token, { ids }, ITEMS_Q);
+  const nodes = (d && d.nodes) || [];
+  const items = ids.map((id, i) => {
+    const it = nodes[i];
+    if (!it || it.isArchived || !it.project) return { id, card: null };
+    const owner = it.project.owner && it.project.owner.login;
+    if (!owner) return { id, card: null };
+    return { id, board: { owner, number: it.project.number }, card: cardOf(it) };
+  });
+  const cost = (d && d.rateLimit && d.rateLimit.cost) || 1;
+  console.log(`board items: ${ids.length} read, GraphQL cost ${cost}`);
+  return { items, cost };
+}
+
+// ---- live board changes (#642): board_events.py follows the events DB (board-events.mts) ----
+// A swarm move sets the card's column at once; a webhook asks for the changed items only. The
+// board cache then pushes the boards to the open pages (hub.nudge). It runs while a page reads
+// the boards (getBoards touches it), and stops BOARD_EVENTS_IDLE_MS after the last read.
+const BOARD_EVENTS = path.join(HERE, 'board_events.py');
+const envMs = (name, dflt, min) => Math.max(min, Number(process.env[name]) || dflt);
+const boardEvents = createBoardEvents({
+  store: boards,
+  fetchItems,
+  command: PYTHON,
+  args: (after) => (Number.isInteger(after) ? [BOARD_EVENTS, '--after', String(after)] : [BOARD_EVENTS]),
+  debounceMs: envMs('STATUS_BOARD_EVENTS_DEBOUNCE_MS', 1500, 200),
+  minGapMs: envMs('STATUS_BOARD_EVENTS_GAP_MS', 4000, 1000),
+  budget: envMs('STATUS_BOARD_ITEMS_BUDGET', 600, 10),   // GraphQL points per hour for item reads
+  idleMs: envMs('STATUS_BOARD_EVENTS_IDLE_MS', 300000, 30000),
+});
+const BOARD_SETTLE_MS = 8000;   // a boards read waits at most this long for the events to be in
+
 let p4Memo = null;   // {mtimeMs, size, value}: the snapshot is parsed again only when it changes
 function readP4Snapshot() {
   try {
@@ -935,7 +990,7 @@ function boardColumnIndex() {
     for (const b of configured) boardEntry(b);
   }).catch(() => {});
   const p4 = readP4Snapshot();
-  const key = `${swarmKeys.map((n) => `${n}:${(boardCache.get(n) || {}).at}`).join(',')}|${p4Memo ? p4Memo.mtimeMs : 0}`;
+  const key = `${swarmKeys.map((n) => `${n}:${(boardCache.get(n) || {}).at}`).join(',')}|${boards.rev}|${p4Memo ? p4Memo.mtimeMs : 0}`;
   if (colMemo && colMemo.key === key) return colMemo.index;
   const index = columnIndex(boardCache, swarmKeys);   // 'owner/repo#n' (lower case) -> {status, board}
   for (const c of (p4 && p4.cards) || []) {
@@ -964,6 +1019,9 @@ async function getBoards(params) {
   if (!cfg.ok) return jsonReply(503, { ok: false, error: cfg.error || 'cannot read the board config' });
   const pick = pickBoards(await listedBoards(cfg), params.get('board'));
   if (!pick.length) return jsonReply(404, { ok: false, error: 'unknown board' });
+  // the newest events first (#642): a reload shows the cards that the events changed
+  boardEvents.touch();
+  await boardEvents.settled(BOARD_SETTLE_MS);
   await Promise.all(pick.map(boardEntry));
   const snap = await getSnapshot();
   let windows = {};
@@ -1062,9 +1120,12 @@ const hub = createPushHub({
   },
 });
 
+pushBoards = () => hub.nudge('boards');
+
 for (const sig of ['SIGTERM', 'SIGINT']) {
   process.on(sig, () => {
     eventsFeed.stop();
+    boardEvents.stop();
     process.exit(0);
   });
 }

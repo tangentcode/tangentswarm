@@ -29,7 +29,8 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - limits
   - uptime
   - the open pane's screen
-  - the boards, only while the Boards view is open
+  - the boards, only while the Boards or Table view is open, and at once after a board change
+    (below)
   - the events, only while the events panel is open
   - version: the sha of the served build (below)
   
@@ -68,6 +69,29 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - "All boards" has a Swimlanes toggle (`src/board-lanes.ts`). On: each board is one lane
     across shared status columns. Off: all cards share one set of columns, and each card
     shows the label of its board. The browser keeps the toggle state (`localStorage`).
+- Live board changes (tangentswarm #642, `server/board-events.mts`, `server/board_events.py`).
+  The board cache does not wait for its TTL to show a change:
+  - `board_events.py` follows the swarm events DB, the same DB as the events list. It runs
+    while a page reads the boards, and stops 5 minutes after the last read.
+  - A swarm card move (a `move` row) sets the column of the cached card at once, with no
+    GitHub call. A `projects_v2_item` webhook that changes Status does the same.
+  - Other webhooks ask for the changed items only: a new or restored project item, and an
+    issue or PR that was closed, reopened, edited, labeled or made a draft. The server reads
+    them with one GraphQL `nodes(ids:)` query per batch (about 1 point), 1.5 s after the last
+    ask (at most 5 s), at least 4 s apart, and at most 600 points an hour. It never reads a
+    whole board for an event. A deleted or archived item leaves its board.
+  - After each change the server pushes the boards over the WebSocket at once.
+  - A boards read (also a reload) waits for the events that came in, at most 8 s, so it shows
+    the newest cache. The server saves its place in the events DB with the board cache. After
+    a restart it applies the events of the time it did not run. When it cannot (no place, or
+    more than 20000 rows), it reads every board again, and the next boards read waits for it.
+  - The TTL read (`STATUS_BOARDS_TTL_MS`, 15 min) stays as the fallback for missed events. A
+    failed item read makes its board old, so the next boards read refreshes it.
+  - A card that the last push moved or added flashes for a short time: the card slides in
+    on the Boards view, and its square or diamond glows on the Table view (`src/move-cue.ts`).
+    The tooltip says the move ("moved Backlog -> Active").
+  - Settings: `STATUS_BOARD_EVENTS_DEBOUNCE_MS`, `STATUS_BOARD_EVENTS_GAP_MS`,
+    `STATUS_BOARD_ITEMS_BUDGET` (points an hour) and `STATUS_BOARD_EVENTS_IDLE_MS`.
 - The worker badge of a board card (tangentswarm #547, `server/worker-index.mts`,
   `src/worker-badge.ts`) says `working`, `idle` or `live` only while Claude runs in the
   window of the card. A window that runs a plain shell or another program is never live: the
@@ -348,9 +372,9 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
-`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
+`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 and `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627).
-`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
+`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.

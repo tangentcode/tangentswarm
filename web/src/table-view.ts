@@ -426,15 +426,19 @@ export function markTip(m: Mark): string {
   return `${what} ${shortRef(m)} - ${where}${m.kind === 'pr' && m.draft ? ' (draft)' : ''}${m.title ? `: ${m.title}` : ''}`;
 }
 
-function markHtml(m: Mark): string {
+// The move cue of a mark (#642, move-cue.ts): a mark that just moved or is new flashes.
+export type MarkCue = (m: Mark) => { tip: string } | null;
+
+function markHtml(m: Mark, cue?: MarkCue): string {
   const cls = m.kind === 'pr' ? `pr${m.draft ? ' draft' : ''}${m.offboard ? ' offboard' : ''}` : 'issue';
-  return `<span class="sq ${cls}" title="${esc(markTip(m))}"></span>`;
+  const c = cue && !m.offboard ? cue(m) : null;
+  return `<span class="sq ${cls}${c ? ' moved' : ''}" title="${esc(markTip(m) + (c ? ` (${c.tip})` : ''))}"></span>`;
 }
 
-function rowHtml(r: Row, t: Table): string {
+function rowHtml(r: Row, t: Table, cue?: MarkCue): string {
   const cells = t.columns.map((col, i) => {
     const hatched = !r.boardColumns.includes(col);
-    const marks = r.marks.filter((m) => m.column === col).map(markHtml).join('');
+    const marks = r.marks.filter((m) => m.column === col).map((m) => markHtml(m, cue)).join('');
     return `<td class="cell${i % 2 ? ' odd' : ''}${hatched ? ' dimcell' : ''}">${marks}</td>`;
   }).join('');
   const href = safeUrl(r.url);
@@ -506,7 +510,7 @@ export function controlsHtml(t: Table): string {
     + `<label class="toggle">Sort by <select id="table-sort">${sorts}</select></label></div>`;
 }
 
-export function tableHtml(t: Table): string {
+export function tableHtml(t: Table, cue?: MarkCue): string {
   if (t.query && !t.matches) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
   if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No open items.</div></div>`;
   const n = t.columns.length + 2;
@@ -521,7 +525,7 @@ export function tableHtml(t: Table): string {
     const head = g.tag
       ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.rows.filter((r) => r.kind !== 'pr' && !r.done).length} open issues</span></td></tr>`
       : '';
-    return head + g.rows.map((r) => rowHtml(r, t)).join('');
+    return head + g.rows.map((r) => rowHtml(r, t, cue)).join('');
   }).join('');
   const note = t.query
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.matches} ${t.matches === 1 ? 'row matches' : 'rows match'} "${esc(t.query)}"${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. Clear the search to see the normal view.</td></tr>`

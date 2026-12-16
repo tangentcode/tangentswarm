@@ -65,3 +65,149 @@ describe('createBoardStore', () => {
     expect(e.error).toBe('rate limited')
   })
 })
+
+// ---- live board changes (tangentswarm #642) ----------------------------------------------------
+const card = (id: string, status: string, repo = 'org-one/app', number = 1) => ({id, status, repo, number, moved: '2026-12-15T00:00:00Z'})
+
+function live(cards: any[] = [card('I1', 'Backlog')], extra: any = {}) {
+  let t = 1000
+  const saves: {list: any[]; cursor: number | null}[] = []
+  let changes = 0
+  const fetches: {b: any; resolve: (x: Board) => void}[] = []
+  const s = createBoardStore({
+    ttlMs: 60000, now: () => t,
+    fetchBoard: (b) => new Promise<Board>((resolve) => fetches.push({b, resolve})),
+    save: (list, cursor) => saves.push({list, cursor}),
+    onChange: () => { changes += 1 },
+    ...extra,
+  })
+  s.load({boards: [{owner: 'org-one', number: 6, at: t, board: {owner: 'org-one', number: 6, cards: cards.map((c) => ({...c}))}}]})
+  return {s, saves, fetches, tick: (ms: number) => { t += ms }, get t() { return t }, get changes() { return changes }}
+}
+const cardsOf = (s: any) => s.get({owner: 'org-one', number: 6})!.board!.cards
+
+describe('board store patches (#642)', () => {
+  it('moves a card without a board read, and reports the change once', () => {
+    const x = live()
+    expect(x.s.applyMove('I1', 'Active', '2026-12-16T01:00:00.000Z')).toBe('moved')
+    expect(cardsOf(x.s)[0]).toMatchObject({status: 'Active', moved: '2026-12-16T01:00:00.000Z'})
+    expect(x.fetches.length).toBe(0)
+    expect(x.changes).toBe(1)
+    const rev = x.s.rev
+    // the same move again (a duplicate event): no change, no push
+    expect(x.s.applyMove('I1', 'Active', '2026-12-16T01:00:00.000Z')).toBe('same')
+    expect(x.changes).toBe(1)
+    expect(x.s.rev).toBe(rev)
+    expect(x.s.applyMove('NOPE', 'Active', '2026-12-16T01:00:00.000Z')).toBe('unknown')
+  })
+
+  it('keeps the read time of the board: the TTL read stays the fallback', () => {
+    const x = live()
+    const at = x.s.get({owner: 'org-one', number: 6})!.at
+    x.s.applyMove('I1', 'Active', '2026-12-16T01:00:00.000Z')
+    expect(x.s.get({owner: 'org-one', number: 6})!.at).toBe(at)
+  })
+
+  it('an item read asked for before a later move does not put the card back (out of order)', () => {
+    const x = live()
+    const askedAt = x.t
+    x.tick(10)
+    x.s.applyMove('I1', 'Active', '2026-12-16T01:00:00.000Z')   // the move comes while the read runs
+    x.tick(10)
+    x.s.applyItems([{id: 'I1', board: {owner: 'org-one', number: 6}, card: {...card('I1', 'Backlog'), title: 'new title'}}], askedAt)
+    expect(cardsOf(x.s)[0]).toMatchObject({status: 'Active', title: 'new title'})
+    // a read asked for after the move wins
+    x.s.applyItems([{id: 'I1', board: {owner: 'org-one', number: 6}, card: {...card('I1', 'Done'), title: 'new title'}}], x.t + 1)
+    expect(cardsOf(x.s)[0].status).toBe('Done')
+  })
+
+  it('adds a new item, removes a gone one, and skips a board it does not hold', () => {
+    const x = live()
+    x.s.applyItems([{id: 'I2', board: {owner: 'org-one', number: 6}, card: card('I2', 'Triage', 'org-one/app', 2)}], x.t)
+    expect(cardsOf(x.s).map((c: any) => c.id)).toEqual(['I1', 'I2'])
+    x.s.applyItems([{id: 'I1', card: null}], x.t)
+    expect(cardsOf(x.s).map((c: any) => c.id)).toEqual(['I2'])
+    expect(x.s.applyItems([{id: 'I9', board: {owner: 'org-two', number: 6}, card: card('I9', 'Triage')}], x.t)).toBe(0)
+    expect(x.s.cache.has('org-two/6')).toBe(false)
+  })
+
+  it('a full board read that started before a patch keeps the patched card (interleaving)', async () => {
+    const x = live([card('I1', 'Backlog'), card('I2', 'Backlog', 'org-one/app', 2)])
+    x.tick(120000)                                         // stale: the next entry reads the board
+    const p = x.s.entry({owner: 'org-one', number: 6})
+    expect(x.fetches.length).toBe(1)
+    x.tick(5)
+    x.s.applyMove('I1', 'Active', '2026-12-16T01:00:00.000Z')   // after the read started
+    x.s.removeItem('I2')
+    x.s.applyItems([{id: 'I3', board: {owner: 'org-one', number: 6}, card: card('I3', 'Triage', 'org-one/app', 3)}], x.t)
+    x.fetches[0].resolve({owner: 'org-one', number: 6, cards: [card('I1', 'Backlog'), card('I2', 'Backlog', 'org-one/app', 2)]})
+    await p
+    await new Promise((r) => setTimeout(r, 0))
+    const got = cardsOf(x.s)
+    expect(got.map((c: any) => `${c.id}:${c.status}`)).toEqual(['I1:Active', 'I3:Triage'])
+  })
+
+  it('an invalidated board is read again and the read is waited for (no stale serve)', async () => {
+    const x = live()
+    x.s.invalidate()
+    let done = false
+    const p = x.s.entry({owner: 'org-one', number: 6}).then(() => { done = true })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(x.fetches.length).toBe(1)
+    expect(done).toBe(false)
+    x.tick(1)
+    x.fetches[0].resolve({owner: 'org-one', number: 6, cards: [card('I1', 'Done')]})
+    await p
+    expect(cardsOf(x.s)[0].status).toBe('Done')
+    // clean again: the next entry serves the cache with no read
+    await x.s.entry({owner: 'org-one', number: 6})
+    expect(x.fetches.length).toBe(1)
+  })
+
+  it('a board marked out of date during its read stays out of date', async () => {
+    const x = live()
+    x.s.invalidate()
+    const p = x.s.entry({owner: 'org-one', number: 6})
+    x.tick(5)
+    x.s.invalidate()                     // a newer event while the read runs
+    x.fetches[0].resolve({owner: 'org-one', number: 6, cards: [card('I1', 'Done')]})
+    await p
+    x.s.entry({owner: 'org-one', number: 6})
+    expect(x.fetches.length).toBe(2)
+  })
+
+  it('a failed read of an invalidated board does not hold later reads up', async () => {
+    let t = 0
+    const s = createBoardStore({ttlMs: 60000, now: () => t, fetchBoard: async () => { throw new Error('rate limited') }})
+    s.load({boards: [{owner: 'org-one', number: 6, at: 0, board: board('org-one', 6, 'old')}]})
+    s.invalidate()
+    await s.entry({owner: 'org-one', number: 6})
+    const e = s.get({owner: 'org-one', number: 6})!
+    expect(e.error).toBe('rate limited')
+    expect(e.dirty).toBeUndefined()
+    expect(e.board!.title).toBe('old')
+  })
+
+  it('expire() refreshes in the background, not with a wait', async () => {
+    const x = live()
+    x.s.expire('org-one/6')
+    await x.s.entry({owner: 'org-one', number: 6})   // resolves at once: the cache is served
+    expect(x.fetches.length).toBe(1)
+  })
+
+  it('finds the cards of an issue by repo and number, not by number alone (class 4)', () => {
+    const x = live([card('I1', 'Backlog', 'org-one/app', 7), card('I2', 'Backlog', 'org-one/lib', 7)])
+    expect(x.s.itemsOf('Org-One/App', 7)).toEqual([{id: 'I1', key: 'org-one/6'}])
+    expect(x.s.itemsOf('org-one/lib', 7)).toEqual([{id: 'I2', key: 'org-one/6'}])
+  })
+
+  it('saves the events cursor with the boards, and loads it back', () => {
+    const x = live()
+    x.s.setCursor(42)
+    const last = x.saves[x.saves.length - 1]
+    expect(last.cursor).toBe(42)
+    const again = store(async () => board('org-one', 6, 't'))
+    again.load({boards: last.list, events_after: 42})
+    expect(again.cursor).toBe(42)
+  })
+})

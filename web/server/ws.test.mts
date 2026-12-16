@@ -204,6 +204,49 @@ describe('push hub', () => {
     expect(ofType(c, 'boards').length).toBe(after)
   })
 
+  it('nudge pushes the boards at once, not at their period, and only to clients that have them on (#642)', async () => {
+    let v = 1
+    const {hub, port} = await startHub({boards: async () => `{"ok":true,"v":${v}}`}, {every: {boards: 100000}})
+    const on = await connect(port)
+    const off = await connect(port)
+    on.send({type: 'boards', on: true})
+    await sleep(60)
+    expect(ofType(on, 'boards').map((m) => m.data.v)).toEqual([1])
+    v = 2
+    hub.nudge('boards')
+    await sleep(40)
+    expect(ofType(on, 'boards').map((m) => m.data.v)).toEqual([1, 2])
+    expect(ofType(off, 'boards')).toHaveLength(0)
+    hub.nudge('boards')                                   // no change: nothing sent
+    await sleep(40)
+    expect(ofType(on, 'boards')).toHaveLength(2)
+  })
+
+  it('a nudge during a read reads the topic once more after it, so no change is lost (#642)', async () => {
+    let v = 1
+    let reads = 0
+    let release: () => void = () => {}
+    const {hub, port} = await startHub({boards: async () => {
+      reads += 1
+      const mine = v
+      if (reads === 2) await new Promise<void>((ok) => { release = ok })
+      return `{"ok":true,"v":${mine}}`
+    }}, {every: {boards: 100000}})
+    const c = await connect(port)
+    c.send({type: 'boards', on: true})
+    await sleep(40)
+    v = 2
+    hub.nudge('boards')                                   // read 2 starts and waits
+    await sleep(20)
+    v = 3
+    hub.nudge('boards')                                   // during read 2: one more read after it
+    hub.nudge('boards')
+    release()
+    await sleep(60)
+    expect(reads).toBe(3)
+    expect(ofType(c, 'boards').map((m) => m.data.v)).toEqual([1, 2, 3])
+  })
+
   it('sends events only to the clients that turned them on (#508), and has no agents topic (#553)', async () => {
     let n = 0
     const {port} = await startHub({
