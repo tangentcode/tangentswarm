@@ -357,11 +357,17 @@ SENDBACK_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$ow
   comments(last:40){nodes{author{__typename login} body createdAt}}}}}"""
 
 
+SWARM_MARK = '<!-- swarm-'  # tangentswarm #651: every marker the swarm puts in its own comments
+
+
 def ours(body):
-    """A comment the swarm itself posted (as tangentstorm through gh): never relayed back."""
+    """A comment the swarm itself posted (as tangentstorm through gh): never relayed back,
+    never a Michal comment. tangentswarm #651: any `<!-- swarm-...` marker counts (the
+    swarm-covered comment had no entry in OUR_MARKS and woke a false TRIAGE handoff)."""
     from .readysweep import is_note  # tangentswarm #441: the Ready sweep's card note
     b = body or ''
-    return b.strip().lower() == '@codex review' or any(m in b for m in OUR_MARKS) or is_note(b)
+    return (b.strip().lower() == '@codex review' or SWARM_MARK in b or any(m in b for m in OUR_MARKS)
+            or is_note(b))
 
 
 def worker_status(body):

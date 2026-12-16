@@ -1064,9 +1064,10 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
             return res
         backed = [i for i in issues if (i['repo'], int(i['number'])) in waiting
                   and (i['repo'], int(i['number'])) not in queued]
-        # tangentswarm #517: an issue that an open PR may already do (an umbrella issue, a sub-issue
-        # link or a mention in its body) is not picked: one cached read per repo, and only when a
-        # slot is free. The launch reads the open PRs again before it makes anything.
+        # tangentswarm #517, #651: an issue that an open PR in another repo closes is not picked;
+        # its card goes to Needs Input with a question for the board owner. One cached read per
+        # repo, and only when a slot is free. The launch reads the open PRs again before it makes
+        # anything.
         free_issues = [i for i in issues if (i['repo'], int(i['number'])) not in queued
                        and (i['repo'], int(i['number'])) not in waiting]
         if free > 0:
@@ -1074,7 +1075,8 @@ def backlog_pull(b, gql, live=None, inflight=None, backlog=None, launch=None, lo
         picks = blockers.unblocked(free_issues, lambda i: i['repo'], limit=max(free, 0), out=skipped.append)
         res['ran'] = True
         res['blocked'] = skipped
-        res['covered'] = has_pr
+        res['covered'] = [x for x in has_pr if ' skipped: ' in x]  # #651: not the answered ones
+        has_pr = res['covered']
         res['backoff'] = [f"{i['repo']}#{i['number']}" for i in backed]
         held_back = (f" ({len(backed)} in launch backoff: {', '.join(res['backoff'])[:200]})" if backed else '')
         if free <= 0:
