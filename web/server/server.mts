@@ -1012,7 +1012,9 @@ function boardColumnOf(r, index) {
   return null;
 }
 
-async function getBoards(params) {
+// wait: a page read (also a reload) waits for the events that came in (#642). The WebSocket
+// push does not wait: each change nudges it again, so a fast move is not held up by an item read.
+async function getBoards(params, wait = true) {
   const list = await getBoardList();
   let cfg;
   try { cfg = JSON.parse(list.body); } catch { cfg = {}; }
@@ -1021,7 +1023,7 @@ async function getBoards(params) {
   if (!pick.length) return jsonReply(404, { ok: false, error: 'unknown board' });
   // the newest events first (#642): a reload shows the cards that the events changed
   boardEvents.touch();
-  await boardEvents.settled(BOARD_SETTLE_MS);
+  if (wait) await boardEvents.settled(BOARD_SETTLE_MS);
   await Promise.all(pick.map(boardEntry));
   const snap = await getSnapshot();
   let windows = {};
@@ -1115,7 +1117,7 @@ const hub = createPushHub({
     windows: async () => withTickets(await getSnapshot()),
     limits: async () => (await getLimits()).body,
     pane: async (id) => (await getPane(id)).body,
-    boards: async () => (await getBoards(new URLSearchParams())).body,
+    boards: async () => (await getBoards(new URLSearchParams(), false)).body,
     events: () => eventsFeed.read(),
   },
 });

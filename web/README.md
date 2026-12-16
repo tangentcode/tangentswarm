@@ -81,8 +81,8 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     ask (at most 5 s), at least 4 s apart, and at most 600 points an hour. It never reads a
     whole board for an event. A deleted or archived item leaves its board.
   - After each change the server pushes the boards over the WebSocket at once.
-  - A boards read (also a reload) waits for the events that came in, at most 8 s, so it shows
-    the newest cache. The server saves its place in the events DB with the board cache. After
+  - A boards read over HTTP (also a reload) waits for the events that came in, at most 8 s, so
+    it shows the newest cache. The WebSocket push does not wait: each change pushes again. The server saves its place in the events DB with the board cache. After
     a restart it applies the events of the time it did not run. When it cannot (no place, or
     more than 20000 rows), it reads every board again, and the next boards read waits for it.
   - The TTL read (`STATUS_BOARDS_TTL_MS`, 15 min) stays as the fallback for missed events. A
