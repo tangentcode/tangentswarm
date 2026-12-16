@@ -107,6 +107,13 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - The sort, the hidden columns and the Done window are kept in localStorage
     (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
   - A click on a row opens the ticket. The table fits the page width: the title wraps.
+  - Search (#634): the search box in the top nav line (shown with the Table view) filters the
+    rows on each key. It matches the ID (board label and number, as `imp-2`), the number
+    (`#2`, `repo#2`), the title, the labels, and the number and title of each linked PR. Every
+    word must match. It also finds the rows that the filters hide: rows only in hidden
+    columns, rows of the boards that are not picked, and canceled or closed cards (every Done
+    item, at any age). Those rows are dimmed, and their tooltip says why they are normally
+    hidden. Escape or an empty box gives back the prior view. The search text is not stored.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
 - The usage strip (`src/usage-strip.ts`, bar math in `src/usage-bars.ts`) is a row of tiny

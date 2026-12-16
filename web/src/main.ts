@@ -574,6 +574,8 @@ const tableEl = document.querySelector('#table-view');   // the Table view (#629
 let boardsMode = 'boards';   // 'boards' or 'table': the two views of the board data
 const tableStore = (() => { try { return localStorage; } catch { return null; } })();
 let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631)
+const tableSearchEl = document.querySelector('#table-search');
+let tableQuery = '';   // the search box (#634): only in memory, so a clear gives the prior view
 function setTableOpts(o) {
   tableOpts = o;
   writeTableOpts(tableStore, o);
@@ -706,7 +708,7 @@ function renderBoards() {
   const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
-    const t = buildTable(d.boards, boardPick, swimlanes, tableOpts);
+    const t = buildTable(d.boards, boardPick, swimlanes, { ...tableOpts, query: tableQuery });
     tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t);
     // Only the number of issues shown (#633), so the bar does not wrap. The load time is the tip.
     boardsStatusEl.textContent = `${t.shown} ${t.shown === 1 ? 'issue' : 'issues'}${paused}`;
@@ -762,6 +764,7 @@ function showView(v) {
   windowsMetaEl.hidden = boards;
   boardsEl.hidden = v !== 'boards';
   tableEl.hidden = v !== 'table';
+  tableSearchEl.hidden = v !== 'table';
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
   const hash = boards ? `#${v}` : '';
   if (location.hash !== hash) history.replaceState(null, '', hash || location.pathname + location.search);
@@ -805,6 +808,14 @@ tableEl.addEventListener('change', (e) => {
   const el = e.target;
   if (el.id === 'table-sort') setTableOpts({ ...tableOpts, sort: el.value, rev: false });
   else if (el.id === 'table-done') setTableOpts({ ...tableOpts, doneDays: Number(el.value) });
+});
+// The search box (#634): each key filters the rows again. Escape clears it.
+tableSearchEl.addEventListener('input', () => { tableQuery = tableSearchEl.value; renderBoards(); });
+tableSearchEl.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !tableSearchEl.value) return;
+  tableSearchEl.value = '';
+  tableQuery = '';
+  renderBoards();
 });
 swimlanesEl.addEventListener('change', () => {
   swimlanes = swimlanesEl.checked;

@@ -2,7 +2,7 @@
 // tangentswarm #629: the Table view: one row per open issue, a narrow Kanban grid on the left.
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, colLabel, controlsHtml, clickSort, markTip, readTableOpts, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
+import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, colLabel, controlsHtml, clickSort, markTip, matchRow, readTableOpts, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const issue = (repo: string, number: number, status: string, extra: Record<string, unknown> = {}) =>
@@ -511,5 +511,96 @@ describe('compact head (#633)', () => {
     const h = tableHtml(t)
     expect(h).toContain('No open items.')
     expect(h).toContain(controlsHtml(t))
+  })
+})
+
+describe('the search box (#634)', () => {
+  const b: Board = {...BOARD, cards: [
+    issue(R, 1, 'Triage', {title: 'Fix the login page', created: ago(1)}),
+    issue(R, 2, 'Active', {title: 'Status page search', created: ago(2)}),
+    pr(R, 3, 'Auto Review', [`${R}#2`], {title: 'Add a live search box', created: ago(2)}),
+    issue(R, 4, 'Deferred', {title: 'Old search idea', created: ago(3)}),          // hidden column
+    issue(R, 5, 'Done', {state: 'CLOSED', closed: ago(30), title: 'Search v1'}),     // before the Done window
+    issue(R, 6, 'Canceled', {title: 'Search v0'}),
+    pr(R, 7, 'Auto Review', [], {state: 'CLOSED', title: 'Search spike'}),          // closed without a merge
+  ]}
+  const other: Board = {...BOARD, key: 'tangentcode/6', number: 6, label: 'imp', title: 'Implish',
+    cards: [issue('tangentcode/implish', 2, 'Triage', {title: 'Parser search'})]}
+  const opts = {now: NOW}
+  const dimOf = (t: ReturnType<typeof buildTable>) => Object.fromEntries(rowsOf(t).map((r) => [`${r.board.label}-${r.number}`, r.dim || '']))
+
+  it('matches the ID, the number, the title, the labels and the linked PRs', () => {
+    const rows = rowsOf(buildTable([b, other], 'all', false, opts))
+    const row = (label: string, n: number) => rows.find((r) => r.board.label === label && r.number === n)!
+    expect(matchRow(row('imp', 2), 'imp-2')).toBe(true)
+    expect(matchRow(row('imp', 2), 'IMP-2')).toBe(true)
+    expect(matchRow(row('mn', 2), 'imp-2')).toBe(false)
+    expect(matchRow(row('mn', 2), 'platform#2')).toBe(true)
+    expect(matchRow(row('mn', 2), '#3')).toBe(true)            // the number of a linked PR
+    expect(matchRow(row('mn', 2), 'live box')).toBe(true)      // the title of a linked PR, every word
+    expect(matchRow(row('mn', 2), 'live login')).toBe(false)
+    expect(matchRow(row('mn', 1), 'LOGIN')).toBe(true)
+    expect(matchRow({...row('mn', 1), labels: ['fast-track']}, 'fast-track')).toBe(true)
+    expect(matchRow(row('mn', 1), '   ')).toBe(true)           // an empty query matches all
+  })
+
+  it('keeps only the matching rows while it searches', () => {
+    const t = buildTable([b], 'all', false, {...opts, query: 'login'})
+    expect(nums(t)).toEqual([1])
+    expect(t.matches).toBe(1)
+    expect(t.dimmed).toBe(0)
+  })
+
+  it('shows dimmed the matches that the filters hide, with the reason', () => {
+    const t = buildTable([b, other], 'tangentcode/4', false, {...opts, query: 'search'})
+    const dim = dimOf(t)
+    expect(Object.keys(dim).sort()).toEqual(['imp-2', 'mn-2', 'mn-4', 'mn-5', 'mn-6', 'mn-7'])
+    expect(dim['mn-2']).toBe('')                                // shown normally: not dimmed
+    expect(dim['mn-4']).toMatch(/hidden columns: Deferred/)
+    expect(dim['mn-5']).toBe('closed before the Done window')
+    expect(dim['mn-6']).toBe('canceled')
+    expect(dim['mn-7']).toBe('closed without a merge')
+    expect(dim['imp-2']).toMatch(/board imp/)
+    expect(t.matches).toBe(6)
+    expect(t.dimmed).toBe(5)
+    expect(t.issues).toBe(1)                                    // the counts are of the lit rows
+  })
+
+  it('finds a ticket of a hidden column by its ID and draws it dimmed', () => {
+    const h = tableHtml(buildTable([b], 'all', false, {...opts, query: 'mn-4'}))
+    expect(h).toMatch(/<tr class="row clickable dim" data-url="[^"]+issues\/4" title="normally filtered out: only in hidden columns: Deferred">/)
+    expect(h).toContain('1 row matches "mn-4"; 1 dimmed')
+    expect(h).not.toContain('issues/1"')
+  })
+
+  it('gives a dimmed row of a board lane its lane', () => {
+    const t = buildTable([b, other], 'all', true, {...opts, query: 'imp-2'})
+    expect(t.groups.map((g) => [g.tag!.label, g.rows.map((r) => r.number)])).toEqual([['mn', []], ['imp', [2]]])
+    expect(t.dimmed).toBe(0)                                     // on a shown board, in a shown column
+  })
+
+  it('says so when nothing matches', () => {
+    expect(tableHtml(buildTable([b], 'all', false, {...opts, query: 'zzz'}))).toContain('No ticket matches "zzz"')
+  })
+
+  it('gives back exactly the prior view when the search is cleared', () => {
+    for (const [pick, lanes, o] of [['all', true, {}], ['tangentcode/4', false, {hidden: ['triage'], sort: 'number' as const}]] as const) {
+      const before = buildTable([b, other], pick, lanes, {...opts, ...o})
+      buildTable([b, other], pick, lanes, {...opts, ...o, query: 'search'})
+      for (const q of ['', '   ', undefined]) {
+        const after = buildTable([b, other], pick, lanes, {...opts, ...o, query: q})
+        expect(after).toEqual(before)
+        expect(tableHtml(after)).toBe(tableHtml(before))
+        expect(rowsOf(after).some((r) => r.dim)).toBe(false)
+      }
+    }
+  })
+
+  it('never stores the search text', () => {
+    const m = new Map<string, string>()
+    const s = {getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => { m.set(k, v) }}
+    writeTableOpts(s, {...DEFAULT_OPTS, query: 'imp-2'})
+    expect(m.get(TABLE_KEY)).not.toContain('imp-2')
+    expect(readTableOpts(s).query).toBeUndefined()
   })
 })
