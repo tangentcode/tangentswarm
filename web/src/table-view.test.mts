@@ -2,7 +2,7 @@
 // tangentswarm #629: the Table view: one row per open issue, a narrow Kanban grid on the left.
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {DEFAULT_OPTS, TABLE_KEY, buildTable, clickSort, markTip, readTableOpts, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
+import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, colLabel, controlsHtml, clickSort, markTip, readTableOpts, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const issue = (repo: string, number: number, status: string, extra: Record<string, unknown> = {}) =>
@@ -155,7 +155,8 @@ describe('the table HTML', () => {
   it('puts the matrix columns first, with rotated labels, then the number, board and title', () => {
     const {t, html: h} = html([P4, P6])
     const heads = [...h.matchAll(/<th class="([^"]*)"[^>]*>(?:<div class="rot">([^<]*)<\/div>|([^<]*))<\/th>/g)].map((m) => m[2] ?? m[3])
-    expect(heads).toEqual([...t.columns, '#', 'Board', 'Ticket'])
+    expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), '#', 'Board'])
+    expect(h).toMatch(/<th class="t ttl"><div class="tv-controls">.*<\/div>Ticket<\/th><\/tr><\/thead>/)
     // each matrix head is above the next one, so a leaning label is not hidden under it
     const z = [...h.matchAll(/z-index:(\d+)/g)].map((m) => Number(m[1]))
     expect(z).toHaveLength(t.columns.length)
@@ -459,5 +460,56 @@ describe('the sticky head (#631)', () => {
     }
     // the odd band of the head has its own solid color, not the see-through one of the cells
     expect(headRules.some(([sel, body]) => /th\.col\.odd/.test(sel) && /background-color:\s*#[0-9a-f]{6}\b/i.test(body))).toBe(true)
+  })
+})
+
+// tangentswarm #633: a short summary, the controls in the head, and a count on each column label.
+describe('compact head (#633)', () => {
+  const R = 'tangentcode/tangentswarm'
+  const B: Board = {...P6, columns: ['Triage', 'Deferred', 'Active', 'Auto Review', 'Done'], cards: [
+    issue(R, 1, 'Triage'), issue(R, 2, 'Triage'), issue(R, 3, 'Deferred'), issue(R, 4, 'Active'),
+    issue(R, 5, 'Active'),
+    // one PR that closes two issues: one item in its column, not two
+    pr(R, 10, 'Auto Review', [`${R}#4`, `${R}#5`]),
+    pr(R, 11, 'Auto Review', []),
+  ]}
+  const labels = (h: string) => [...h.matchAll(/data-col="([^"]*)"[^>]*><div class="rot">([^<]*)<\/div>/g)].map((m) => [m[1], m[2]])
+
+  it('puts the count of items in parentheses after a column label, and only the name on an empty column', () => {
+    const h = tableHtml(buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: []}))
+    expect(labels(h)).toEqual([['Triage', 'Triage (2)'], ['Deferred', 'Deferred (1)'], ['Active', 'Active (2)'], ['Auto Review', 'Auto Review (2)'], ['Done', 'Done']])
+  })
+
+  it('counts the items of a hidden column too, so its struck-out label says what it hides', () => {
+    const t = buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: ['deferred', 'triage']})
+    expect(t.hiddenRows).toBe(3)
+    expect(t.counts).toMatchObject({Triage: 2, Deferred: 1})
+    expect(labels(tableHtml(t)).slice(0, 2)).toEqual([['Triage', 'Triage (2)'], ['Deferred', 'Deferred (1)']])
+  })
+
+  it('counts the shown issues only: no PR rows and no hidden rows', () => {
+    expect(buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: []}).shown).toBe(5)
+    expect(buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: ['deferred']}).shown).toBe(4)
+    expect(buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: ['deferred', 'triage', 'active']}).shown).toBe(2)   // 4 and 5 have a PR in Auto Review
+    expect(buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: ['deferred', 'triage', 'active', 'auto review']}).shown).toBe(0)
+  })
+
+  it('draws the Done window and Sort by menus in the Ticket head, with the current choices selected', () => {
+    for (const doneDays of DONE_DAYS) for (const [sort] of SORTS) {
+      const t = buildTable([B], 'all', false, {...DEFAULT_OPTS, doneDays, sort})
+      const h = tableHtml(t)
+      const head = h.slice(h.indexOf('<th class="t ttl">'), h.indexOf('</thead>'))
+      expect(head).toContain(controlsHtml(t))
+      expect(h.split('id="table-done"')).toHaveLength(2)
+      expect(h.split('id="table-sort"')).toHaveLength(2)
+      expect(head.match(/<option value="([^"]*)" selected>/g)).toEqual([`<option value="${doneDays}" selected>`, `<option value="${sort}" selected>`])
+    }
+  })
+
+  it('keeps the menus when the table has no items, so the Done window can still change', () => {
+    const t = buildTable([{...B, cards: []}], 'all', false, DEFAULT_OPTS)
+    const h = tableHtml(t)
+    expect(h).toContain('No open items.')
+    expect(h).toContain(controlsHtml(t))
   })
 })

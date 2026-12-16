@@ -264,7 +264,7 @@ body.events-only .events-grip { display: none; }
 .legend .k { display: inline-flex; align-items: center; gap: 6px; }
 table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; table-layout: auto; }
 .tv-table th, .tv-table td { padding: 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
-.tv-table thead th { position: sticky; top: 0; z-index: 2; height: 92px; vertical-align: bottom; background: var(--head); text-align: left; }
+.tv-table thead th { position: sticky; top: 0; z-index: 2; height: 100px; vertical-align: bottom; background: var(--head); text-align: left; }
 .tv-table th.t { padding: 0 8px 4px; font-size: 13px; }
 .tv-table td.t { padding: 3px 8px; white-space: nowrap; }
 .tv-table td.num, .tv-table th.num { width: 44px; text-align: right; }
@@ -292,9 +292,11 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table th.sortable.on.rev::after { content: " \25B4"; }
 .tv-table tr.tv-hidden td { padding: 6px 8px; font-size: 12px; color: var(--muted); border-bottom: none; }
 .tv-table tr.done td.t { opacity: 0.7; }
-.boards-bar .tv-controls { margin-left: auto; display: inline-flex; gap: 14px; align-items: center; }
-.boards-bar .tv-controls[hidden] { display: none; }
-.boards-bar .tv-controls select { background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
+/* the Done window and Sort by menus: in the empty top-right corner of the head, above "Ticket" (#633) */
+.tv-controls { display: inline-flex; gap: 14px; align-items: center; white-space: nowrap; font-weight: 400; font-size: 12px; }
+.tv-table th.ttl .tv-controls { position: absolute; top: 6px; right: 8px; }
+.tv-empty .tv-controls { padding: 8px 18px 0; }
+.tv-controls select { background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
 .tv-table td.cell { text-align: center; border-left: 1px solid rgba(38, 42, 51, 0.55); line-height: 0; padding: 3px 0; }
 .tv-table td.cell.dimcell { background-image: repeating-linear-gradient(135deg, transparent 0 3px, rgba(255, 255, 255, 0.05) 3px 4px); }
 .tv-table tr.tv-lane td { background: var(--head); padding: 2px 8px; font-size: 13px; font-weight: 700; border-top: 1px solid var(--line); }

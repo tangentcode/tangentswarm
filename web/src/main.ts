@@ -572,9 +572,6 @@ const viewBoardsEl = document.querySelector('#view-boards');
 const viewWindowsEl = document.querySelector('#view-windows');
 const tableEl = document.querySelector('#table-view');   // the Table view (#629): the same data and bar
 let boardsMode = 'boards';   // 'boards' or 'table': the two views of the board data
-const tableControlsEl = document.querySelector('#table-controls');
-const tableSortEl = document.querySelector('#table-sort');
-const tableDoneEl = document.querySelector('#table-done');
 const tableStore = (() => { try { return localStorage; } catch { return null; } })();
 let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631)
 function setTableOpts(o) {
@@ -710,11 +707,10 @@ function renderBoards() {
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
     const t = buildTable(d.boards, boardPick, swimlanes, tableOpts);
-    tableSortEl.value = tableOpts.sort;
-    tableDoneEl.value = String(tableOpts.doneDays);
     tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t);
-    const hid = t.hiddenRows ? ` · ${t.hiddenRows} hidden` : '';
-    boardsStatusEl.textContent = `${t.columns.length} columns · ${t.issues} open issues · ${t.done} done · ${t.prs} linked PRs${hid} · ${loaded}`;
+    // Only the number of issues shown (#633), so the bar does not wrap. The load time is the tip.
+    boardsStatusEl.textContent = `${t.shown} ${t.shown === 1 ? 'issue' : 'issues'}${paused}`;
+    boardsStatusEl.title = loaded;
     return;
   }
   const shown = all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick);
@@ -723,6 +719,7 @@ function renderBoards() {
   boardsEl.innerHTML = html || '<div class="muted pad">No boards.</div>';
   boardsEl.scrollLeft = x;
   boardsStatusEl.textContent = loaded;
+  boardsStatusEl.title = '';
 }
 
 async function loadBoards() {
@@ -765,7 +762,6 @@ function showView(v) {
   windowsMetaEl.hidden = boards;
   boardsEl.hidden = v !== 'boards';
   tableEl.hidden = v !== 'table';
-  tableControlsEl.hidden = v !== 'table';
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
   const hash = boards ? `#${v}` : '';
   if (location.hash !== hash) history.replaceState(null, '', hash || location.pathname + location.search);
@@ -803,8 +799,13 @@ tableEl.addEventListener('click', (e) => {
   const tr = e.target.closest('tr[data-url]');
   if (tr) window.open(tr.dataset.url, '_blank', 'noopener,noreferrer');
 });
-tableSortEl.addEventListener('change', () => setTableOpts({ ...tableOpts, sort: tableSortEl.value, rev: false }));
-tableDoneEl.addEventListener('change', () => setTableOpts({ ...tableOpts, doneDays: Number(tableDoneEl.value) }));
+// The Done window and Sort by menus are in the table head (#633): the table is drawn again on
+// each change, so the listener is on the table.
+tableEl.addEventListener('change', (e) => {
+  const el = e.target;
+  if (el.id === 'table-sort') setTableOpts({ ...tableOpts, sort: el.value, rev: false });
+  else if (el.id === 'table-done') setTableOpts({ ...tableOpts, doneDays: Number(el.value) });
+});
 swimlanesEl.addEventListener('change', () => {
   swimlanes = swimlanesEl.checked;
   try { writeSwimlanes(localStorage, swimlanes); } catch { /* no storage: the state lasts until the reload */ }
