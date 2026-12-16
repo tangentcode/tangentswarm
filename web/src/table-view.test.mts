@@ -111,6 +111,33 @@ describe('the table', () => {
     expect(t.groups[0].rows.map((r) => r.number)).toEqual([881, 640, 629, 627])
   })
 
+  // #637: a Ctrl-click pick of many boards, and a pick of none.
+  describe('a pick of many boards', () => {
+    const P9: Board = {number: 9, key: 'tangentcode/9', owner: 'tangentcode', label: 'bex', title: 'BEX',
+      columns: ['Todo', 'Review', 'Done'], cards: [issue('tangentcode/bex', 70, 'Review')]}
+    it('shows the rows of the picked boards together, one group each with swimlanes on', () => {
+      const t = buildTable([P4, P6, P9], ['tangentcode/9', 'tangentcode/4'], true)
+      expect(t.groups.map((g) => [g.tag!.label, g.rows.map((r) => r.number)])).toEqual([['mn', [881]], ['bex', [70]]])
+      expect(t.columns).not.toContain('Active')
+    })
+    it('shows them in one group with swimlanes off', () => {
+      const t = buildTable([P4, P6, P9], ['tangentcode/4', 'tangentcode/6'], false)
+      expect(t.groups).toHaveLength(1)
+      expect(t.groups[0].rows.map((r) => r.number)).toEqual([881, 640, 629, 627])
+    })
+    it('a list of one board is the same as the single key', () => {
+      expect(buildTable([P4, P6], ['tangentcode/6'], true)).toEqual(buildTable([P4, P6], 'tangentcode/6', true))
+    })
+    it('a pick of no board: an empty table, and its HTML builds', () => {
+      for (const lanes of [true, false]) {
+        const t = buildTable([P4, P6, P9], [], lanes)
+        expect(t.groups.flatMap((g) => g.rows)).toEqual([])
+        expect([t.shown, t.issues, t.prs]).toEqual([0, 0, 0])
+        expect(() => tableHtml(t)).not.toThrow()
+      }
+    })
+  })
+
   // #630 Codex: a PR on the picked board whose issue is only on another board keeps its own row.
   describe('a pick of one board, with an issue and its PR on different boards', () => {
     const ISSUE = 'tangentcode/tangentswarm#629'

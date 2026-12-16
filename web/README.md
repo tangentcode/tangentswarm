@@ -66,7 +66,14 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     (`webconfig.DEFAULT_BOARD_LABELS`); `[web] board_labels` in the config adds or replaces
     one, keyed `"owner/number"`. A board with no label shows a slug of its GitHub title.
   - A board that the swarm does not run is marked "read-only". The whole page is read-only.
-  - "All boards" has a Swimlanes toggle (`src/board-lanes.ts`). On: each board is one lane
+  - The board tabs (tangentswarm #637, `src/board-pick.ts`). A plain click shows only that
+    board, or All boards. A Ctrl-click (Cmd-click on macOS) adds the board to the selection
+    or removes it. Any set of boards can be on, also none (an empty view). The lit tabs show
+    the selection; when every board is on, only All boards is lit. Ctrl-click on All boards
+    turns every board on, or off when all are on. The Boards and Table views share the
+    selection. The URL keeps it (`?boards=owner/number,...`; no parameter is all boards,
+    `?boards=` is none), so a reload keeps it.
+  - "All boards", and a selection of more than one board, has a Swimlanes toggle (`src/board-lanes.ts`). On: each board is one lane
     across shared status columns. Off: all cards share one set of columns, and each card
     shows the label of its board. The browser keeps the toggle state (`localStorage`).
 - Live board changes (tangentswarm #642, `server/board-events.mts`, `server/board_events.py`).
@@ -392,7 +399,7 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
-`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/worker-icon.test.mts` (the worker icon, #639), `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
+`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639), `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 and `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
