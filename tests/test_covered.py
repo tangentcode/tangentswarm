@@ -141,7 +141,7 @@ def test_a_doubt_moves_the_card_to_needs_input_with_one_question(tmp_path):
     assert f'pick: {PTW}#78 skipped' in out[0] and 'the card is in Needs Input' in out[0]
     assert json.loads(p.read_text())['asked'][f'{PTW}#78']['prs'] == [f'{TS}#522']
     gh.cards[f'{PTW}#78'] = board.NEEDS_INPUT
-    with pytest.raises(C.Covered, match='the question waits in Needs Input'):  # a launch while it waits
+    with pytest.raises(C.Covered, match='its card is in Needs Input, not in Backlog or Active'):  # a launch while it waits
         C.check(PTW, 78, sh=gh, path=p, scan=REPOS)
     assert len(gh.comments) == 1 and len(gh.moves) == 1
 
@@ -189,6 +189,45 @@ def test_a_card_that_left_backlog_is_not_moved(tmp_path):
     assert pick(gh, p, 78, out=out.append) == []
     assert gh.comments == [] and gh.moves == [] and 'its card is in Triage now' in out[0]
     assert json.loads(p.read_text())['asked'] == {}
+
+
+@pytest.mark.parametrize('to', [board.TRIAGE, board.BLOCKED, None])
+def test_a_card_moved_while_the_question_is_posted_is_not_moved(tmp_path, to):
+    """Class 1 (Codex on PR #652): the card is read again after the post, right before the
+    move; the owner's move during the post stands, and no ask is recorded."""
+    p, k = tmp_path / 'c.json', f'{PTW}#78'
+
+    class MoveDuringPost(Gh):
+        def __call__(self, argv):
+            if argv[:4] == ['gh', 'api', '-X', 'POST']:
+                self.cards[k] = to
+            return super().__call__(argv)
+    gh, out = MoveDuringPost(cross().prs), []
+    assert pick(gh, p, 78, out=out.append) == []
+    assert len(gh.comments) == 1 and gh.moves == [] and gh.cards[k] == to
+    assert 'moved while it was posted' in out[0]
+    d = json.loads(p.read_text())
+    assert d['asked'] == {} and k in d['noted']  # no second comment on the next pass
+    gh.cards[k] = board.BACKLOG
+    pick(gh, p, 78)
+    assert len(gh.comments) == 1 and gh.moves == [(k, board.NEEDS_INPUT)]
+
+
+@pytest.mark.parametrize('col,starts', [
+    (board.BACKLOG, True), (board.ACTIVE, True),
+    (board.BLOCKED, False), (board.TRIAGE, False), (board.NEEDS_INPUT, False), (None, False),
+])
+def test_a_launch_starts_an_asked_issue_only_from_backlog_or_active(tmp_path, col, starts):
+    """Codex on PR #652: Blocked is the owner's "the PR does it"; no card is no answer."""
+    gh, p = cross(), tmp_path / 'c.json'
+    pick(gh, p, 78)
+    gh.cards[f'{PTW}#78'] = col
+    if starts:
+        C.check(PTW, 78, sh=gh, path=p, scan=REPOS)
+    else:
+        with pytest.raises(C.Covered, match='not in Backlog or Active: no start'):
+            C.check(PTW, 78, sh=gh, path=p, scan=REPOS)
+    assert len(gh.comments) == 1 and len(gh.moves) == 1  # never asked again
 
 
 def test_a_card_in_needs_input_gets_the_question_and_no_move(tmp_path):

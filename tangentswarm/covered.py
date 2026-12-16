@@ -17,8 +17,9 @@ The rule now:
     posts one question on the issue (stophook.QUESTION_MARK, so the Needs Input router reads
     it as the card's question) and moves the card Backlog -> Needs Input. The board owner
     answers like any other Needs Input question.
-  - The answer releases it: a card that leaves Needs Input for Backlog (or Active) starts,
-    as long as no new covering PR came since the question. A new PR asks again.
+  - The answer releases it: a card that the owner moves from Needs Input to Backlog (or
+    Active) starts, as long as no new covering PR came since the question. A new PR asks
+    again. Any other column (Blocked, Triage, no card) is no start.
 
 There is no override label and no silent hold in Backlog.
 
@@ -30,8 +31,8 @@ Two checks, as in blockers.py:
                only when a slot is free.
   launch time  launcher.Launcher.launch and p6launch.P6Launcher.launch read again (max_age 0)
                right before anything is made, and raise Covered (nothing made). An issue that
-               was asked about and answered starts, after a fresh read of its card shows that
-               it is no longer in Needs Input.
+               was asked about and answered starts only when a fresh read of its card shows
+               it in Backlog or Active.
 
 A read that fails holds the issue for that pass and is not cached: the outcome is unknown.
 
@@ -231,6 +232,14 @@ def why_covered(repo, n, **kw):
 
 # -- the question for the board owner ---------------------------------------------------------------
 
+def _release_cols():
+    from . import board
+    return (board.BACKLOG, board.ACTIVE)
+
+
+RELEASE_COLS = _release_cols()  # the answer that starts it: the owner moved the card here
+
+
 def released(repo, n, found, path=None):
     """True when the board owner was asked about every PR in found (the card went to Needs
     Input with the question). The owner's answer is the card that leaves Needs Input."""
@@ -324,7 +333,14 @@ def ask(repo, n, found, sh=None, path=None, now=None):
             d['noted'][k] = {'prs': prs, 'at': now}
             _write(path, d)
         if col != board.NEEDS_INPUT:
-            _move(repo, n, item, sh)
+            # Codex on PR #652: the post takes time, and a person may move the card meanwhile;
+            # move_card checks the source column only before a retry, so read it again here
+            state, item, col = card(repo, n, sh)
+            if (state and state != 'OPEN') or not item or col not in (board.BACKLOG, board.NEEDS_INPUT):
+                return (f"the question is posted, but the card is in {col or 'no column'} now "
+                        "(moved while it was posted): not moved")
+            if col != board.NEEDS_INPUT:
+                _move(repo, n, item, sh)
         d = _read(path)
         d['asked'][k] = {'prs': prs, 'at': now}
         _write(path, d)
@@ -349,9 +365,10 @@ def check(repo, n, sh=None, path=None, scan=None):
         except Exception as e:
             raise Covered(f"{key(repo, n)}: {why}; its card could not be read "
                           f"({type(e).__name__}: {str(e)[:120]})") from e
-        if col != board.NEEDS_INPUT:
+        if col in RELEASE_COLS:  # Codex on PR #652: an answer that says start, never Blocked or no card
             return
-        raise Covered(f"{key(repo, n)}: {why}; the question waits in {board.NEEDS_INPUT}")
+        raise Covered(f"{key(repo, n)}: {why}; its card is in {col or 'no column'}, not in "
+                      f"{' or '.join(RELEASE_COLS)}: no start")
     said = ''
     if found:
         try:

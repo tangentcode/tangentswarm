@@ -1126,9 +1126,11 @@ When the swarm has such a doubt, it does not hold the card in Backlog. It posts 
 the issue (a Needs Input question, `<!-- swarm-needs-input -->`) that names the PRs, and moves
 the card from Backlog to Needs Input. The board owner answers like any other Needs Input
 question: leave the card there (or move it to Blocked) when the PR does the issue, or move it to
-Backlog to start a worker. A card that the owner moved out of Needs Input starts, unless a new
-open PR closes the issue since the question; then the swarm asks again. There is no override
-label.
+Backlog to start a worker. A card that the owner moved from Needs Input to Backlog or Active
+starts, unless a new open PR closes the issue since the question; then the swarm asks again.
+Any other column (Blocked, Triage, no card) is no start. The card is read again right before
+the move to Needs Input: a card that a person moved meanwhile is not moved. There is no
+override label.
 
 Both Backlog pickers read the open PRs of each swarm repo through a cache (`SWARM_COVERED_TTL`,
 default 600 s, keyed by `owner/repo`), only when a slot is free. Each launcher reads again right
