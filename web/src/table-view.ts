@@ -187,7 +187,9 @@ function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
 // of the open PRs that close it ("closedBy", #631): either side alone is enough. A PR of that
 // list that is on no loaded board is a mark in the issue's own column (offboard).
 // wide (the search, #634): also every card that the normal view leaves out (canceled, closed
-// before the Done window, closed without a merge). Its row has "gone": the reason.
+// before the Done window, closed without a merge). Its row has "gone": the reason. Such a PR
+// never joins an issue row: it has its own row, so the search finds it by its own number and
+// title also when its issue is a row of the normal view (#636, Codex).
 export function tableRows(boards: Board[], shown: (boardKey: string) => boolean = () => true,
   doneDays: number = DEFAULT_OPTS.doneDays, now: number = Date.now(), wide = false): Row[] {
   const rows: Row[] = [];
@@ -234,7 +236,7 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
     const targets = new Set<Row>();
     for (const k of c.closes || []) for (const r of byIssue.get(String(k).toLowerCase()) || []) targets.add(r);
     for (const r of (pr && byPr.get(pr)) || []) targets.add(r);
-    if (!targets.size) {
+    if (gone || !targets.size) {
       const own = rowOf(b, c, i, done);
       if (gone) own.gone = gone;
       own.prs = 1;
@@ -325,12 +327,10 @@ export function buildTable(boards: Board[], pick: string, lanes: boolean, opts: 
   const extra: Row[] = [];
   if (query) {
     const have = new Set(rows.map((r) => r.key));
-    for (const r of tableRows(boards, () => true, Infinity, now, true)) {
+    for (const r of tableRows(boards, () => true, o.doneDays, now, true)) {
       if (have.has(r.key) || !matchRow(r, query)) continue;
       have.add(r.key);
-      // A done row that the normal view lacks on a picked board is older than the Done window.
-      r.dim = r.gone || (!onScreen(r.board.key) ? `on board ${r.board.label}, which is not picked`
-        : r.done ? 'closed before the Done window' : 'filtered out');
+      r.dim = r.gone || (!onScreen(r.board.key) ? `on board ${r.board.label}, which is not picked` : 'filtered out');
       extra.push(r);
     }
   }

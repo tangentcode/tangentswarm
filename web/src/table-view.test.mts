@@ -579,6 +579,36 @@ describe('the search box (#634)', () => {
     expect(t.dimmed).toBe(0)                                     // on a shown board, in a shown column
   })
 
+  // #636, Codex: a PR that the normal view leaves out is found by its own number and title, also
+  // when the issue it closes is a row of the normal view. The neighbors: closed without a merge,
+  // canceled, merged before the Done window, and the issue on a hidden column or another board.
+  it('finds a hidden PR of a shown issue by its own number and title', () => {
+    const I = 'tangentcode/x'
+    const bb: Board = {...BOARD, cards: [
+      issue(I, 1, 'Active', {title: 'Open issue'}),
+      pr(I, 2, 'Auto Review', [`${I}#1`], {state: 'CLOSED', title: 'Abandoned attempt'}),
+      pr(I, 3, 'Canceled', [`${I}#1`], {title: 'Canceled attempt'}),
+      pr(I, 4, 'Done', [`${I}#1`], {state: 'MERGED', closed: ago(40), title: 'Old merge'}),
+      pr(I, 5, 'Done', [`${I}#1`], {state: 'MERGED', closed: ago(1), title: 'Recent merge'}),
+      issue(I, 6, 'Deferred', {title: 'Hidden issue'}),
+      pr(I, 7, 'Auto Review', [`${I}#6`], {state: 'CLOSED', title: 'Closed PR of hidden issue'}),
+    ]}
+    const find = (q: string, pick = 'all', boards = [bb]) => rowsOf(buildTable(boards, pick, false, {...opts, query: q})).map((r) => [r.number, r.dim || ''])
+    expect(find('#2')).toEqual([[2, 'closed without a merge']])
+    expect(find('abandoned')).toEqual([[2, 'closed without a merge']])
+    expect(find('#3')).toEqual([[3, 'canceled']])
+    expect(find('old merge')).toEqual([[4, 'closed before the Done window']])
+    // a PR that the normal view shows stays on its issue row, which is not dimmed
+    expect(find('recent merge')).toEqual([[1, '']])
+    expect(find('#7')).toEqual([[7, 'closed without a merge']])
+    // the issue on a board that is not picked: the PR is still found, by its own row
+    const moved: Board = {...BOARD, key: 'tangentcode/6', number: 6, label: 'imp', cards: bb.cards!.slice(1, 2)}
+    const home: Board = {...BOARD, cards: bb.cards!.slice(0, 1)}
+    expect(find('abandoned', 'tangentcode/4', [home, moved])).toEqual([[2, 'closed without a merge']])
+    // with no search, none of them is a row
+    expect(nums(buildTable([bb], 'all', false, opts)).sort()).toEqual([1])
+  })
+
   it('says so when nothing matches', () => {
     expect(tableHtml(buildTable([b], 'all', false, {...opts, query: 'zzz'}))).toContain('No ticket matches "zzz"')
   })

@@ -112,7 +112,8 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     (`#2`, `repo#2`), the title, the labels, and the number and title of each linked PR. Every
     word must match. It also finds the rows that the filters hide: rows only in hidden
     columns, rows of the boards that are not picked, and canceled or closed cards (every Done
-    item, at any age). Those rows are dimmed, and their tooltip says why they are normally
+    item, at any age). A hidden PR has its own row there, also when the issue it closes is
+    shown. Those rows are dimmed, and their tooltip says why they are normally
     hidden. Escape or an empty box gives back the prior view. The search text is not stored.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
