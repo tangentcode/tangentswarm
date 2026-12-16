@@ -322,21 +322,23 @@ export function matchRow(r: Row, query: string): boolean {
   return query.toLowerCase().split(/\s+/).filter(Boolean).every((w) => text.includes(w));
 }
 
-// The table for a pick: "all" or one board key. The columns are the shared columns of all loaded
+// The table for a pick: "all", one board key, or a list of board keys (#637). The columns are the shared columns of all loaded
 // boards (board-lanes.ts) without Canceled, and with Done last (it holds only the items closed
 // or merged in the Done window), kept to the columns of the shown boards and the columns that a
 // mark on a shown row uses. "only": a column that a shown board lacks.
 // A row whose marks are all in hidden columns is left out (#631). Swimlanes on: one group per
-// board. The rows are sorted by opts.sort in each group.
+// board when all or more than one board is picked, and for a board not picked that has a
+// search row. The rows are sorted by opts.sort in each group.
 // A search (opts.query, #634) keeps only the matching rows. It also finds the rows that the
 // filters hide: rows only in hidden columns, rows of the boards not picked, and canceled or
 // closed cards (all Done items, at any age). Those show dimmed ("dim" says why). With no
 // query the table is the same as with no search.
-export function buildTable(boards: Board[], pick: string, lanes: boolean, opts: Partial<TableOpts> = {}): Table {
+export function buildTable(boards: Board[], pick: string | string[], lanes: boolean, opts: Partial<TableOpts> = {}): Table {
   const o = { ...DEFAULT_OPTS, ...opts };
   const all = pick === 'all';
-  const shownBoards = all ? boards : boards.filter((b) => boardKeyOf(b) === pick);
-  const onScreen = (k: string): boolean => all || k === pick;
+  const picked = new Set(Array.isArray(pick) ? pick : [pick]);
+  const onScreen = (k: string): boolean => all || picked.has(k);
+  const shownBoards = boards.filter((b) => onScreen(boardKeyOf(b)));
   const now = o.now ?? Date.now();
   const rows = tableRows(boards, onScreen, o.doneDays, now).filter((r) => onScreen(r.board.key));
   const query = (o.query || '').trim();
@@ -381,8 +383,11 @@ export function buildTable(boards: Board[], pick: string, lanes: boolean, opts: 
   }
   const lit = shown.filter((r) => !r.dim);
   const sorted = (rs: Row[]): Row[] => sortRows(rs, columns, o.sort, o.rev);
-  const groups: Group[] = lanes && all
-    ? shownBoards.map((b) => ({ tag: boardTag(b), rows: sorted(shown.filter((r) => r.board.key === boardKeyOf(b))) }))
+  // Swimlanes with more than one board: one group per picked board, and one per board not
+  // picked that has a search row (#637), so no found row is dropped.
+  const groupBoards = boards.filter((b) => onScreen(boardKeyOf(b)) || shown.some((r) => r.board.key === boardKeyOf(b)));
+  const groups: Group[] = lanes && (all || shownBoards.length > 1)
+    ? groupBoards.map((b) => ({ tag: boardTag(b), rows: sorted(shown.filter((r) => r.board.key === boardKeyOf(b))) }))
     : [{ tag: null, rows: sorted(shown) }];
   // The count of a column label (#633): its distinct items. A PR that closes two issues is one
   // item. The rows hidden by the column count too, so a struck-out label says what it hides.

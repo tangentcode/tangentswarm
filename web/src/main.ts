@@ -10,6 +10,7 @@ import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
+import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
 import { LEGEND_HTML, buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
@@ -501,10 +502,10 @@ let eventsEl = null;   // <swarm-events> while the events panel is open (see bel
 // A new served build reloads the page (build-watch.ts, #528). The Boards view, the swimlane
 // toggle and the events dock are in the URL and in localStorage. The rest of what the page
 // shows is only in memory, so it is saved right before the reload and restored on the new
-// page (page-state.ts): the picked board, the open pane or transcript, the toggles.
+// page (page-state.ts): the open pane or transcript, the toggles. The board selection is in the
+// URL (?boards=..., #637), so the reload keeps it.
 function pageState() {
   return {
-    boardPick,
     view,
     onlyClaude: onlyClaude.checked,
     cols: Object.fromEntries(colOpen),
@@ -661,7 +662,15 @@ function setTableOpts(o) {
 const windowsMetaEl = document.querySelector('#windows-meta');
 let boardsData = null;
 let boardsLoading = false;
-let boardPick = restored.boardPick || 'all';
+// The picked boards (board-pick.ts, #637): 'all' or a list of board keys. One selection for the
+// Boards and the Table view. The URL keeps it; a saved page state of an older build is the fallback.
+let boardPick;
+function setBoardPick(p) {
+  boardPick = p;
+  const search = writePickParam(location.search, p);
+  if (search !== location.search) history.replaceState(null, '', location.pathname + search + location.hash);
+}
+setBoardPick(startPick(location.search, restored.boardPick).pick);   // into the URL at once
 const ALL = 'all';   // the column-state key of the shared columns of "All boards"
 const swimlanesEl = document.querySelector('#swimlanes');
 const swimlanesWrapEl = document.querySelector('#swimlanes-wrap');
@@ -784,18 +793,23 @@ function boardHead(b) {
 function renderBoards() {
   const d = boardsData;
   if (!d) return;
-  const tabs = [...d.boards.map((b) => [boardKeyOf(b), boardLabel(b), boardName(b)]), ['all', 'All boards', 'Every board']];
-  if (!tabs.some(([k]) => k === boardPick)) boardPick = 'all';
+  const keys = d.boards.map(boardKeyOf);
+  const tabs = [...d.boards.map((b) => [boardKeyOf(b), boardLabel(b), boardName(b)]), [ALL_PICK, 'All boards', 'Every board']];
+  const pick = normalizePick(boardPick, keys);
+  if (JSON.stringify(pick) !== JSON.stringify(boardPick)) setBoardPick(pick);
+  const tip = ' (Ctrl-click or Cmd-click: add or remove)';
   boardTabsEl.innerHTML = tabs.map(([k, label, name]) =>
-    `<button type="button" class="vtab${k === boardPick ? ' on' : ''}" data-board-tab="${esc(k)}" title="${esc(name)}">${esc(label)}</button>`).join('');
-  const all = boardPick === 'all';
-  swimlanesWrapEl.hidden = !all;
+    `<button type="button" class="vtab${tabOn(pick, k) ? ' on' : ''}" data-board-tab="${esc(k)}" title="${esc(name + tip)}">${esc(label)}</button>`).join('');
+  const all = isAll(pick);
+  const shown = d.boards.filter((b) => pickHas(pick, boardKeyOf(b)));
+  const many = all || shown.length > 1;   // the shared layouts: swimlanes, or one set of columns
+  swimlanesWrapEl.hidden = !many;
   swimlanesEl.checked = swimlanes;
   const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
-    const t = buildTable(d.boards, boardPick, swimlanes, { ...tableOpts, query: tableQuery });
-    tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t, markCue, workersNow());
+    const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery });
+    tableEl.innerHTML = LEGEND_HTML + boardNotes(shown) + tableHtml(t, markCue, workersNow());
     lastTable = t;
     drawPop();
     // Only the number of issues shown (#633), so the bar does not wrap. The load time is the tip.
@@ -803,10 +817,9 @@ function renderBoards() {
     boardsStatusEl.title = loaded;
     return;
   }
-  const shown = all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick);
   const x = boardsEl.scrollLeft;
-  const html = !shown.length ? '' : !all ? shown.map(boardHtml).join('') : swimlanes ? lanesHtml(shown) : mergedHtml(shown);
-  boardsEl.innerHTML = html || '<div class="muted pad">No boards.</div>';
+  const html = !shown.length ? '' : !many ? shown.map(boardHtml).join('') : swimlanes ? lanesHtml(shown) : mergedHtml(shown);
+  boardsEl.innerHTML = html || `<div class="muted pad">${d.boards.length ? 'No board picked. Click a board tab.' : 'No boards.'}</div>`;
   boardsEl.scrollLeft = x;
   boardsStatusEl.textContent = loaded;
   boardsStatusEl.title = '';
@@ -870,7 +883,11 @@ document.querySelector('.views').addEventListener('click', (e) => {
 });
 boardTabsEl.addEventListener('click', (e) => {
   const b = e.target.closest('[data-board-tab]');
-  if (b) { boardPick = b.dataset.boardTab; renderBoards(); }
+  if (!b || !boardsData) return;
+  // A plain click shows one board (or All boards); a Ctrl-click or Cmd-click adds or removes it (#637).
+  const keys = boardsData.boards.map(boardKeyOf);
+  setBoardPick(clickPick(normalizePick(boardPick, keys), b.dataset.boardTab, e.ctrlKey || e.metaKey, keys));
+  renderBoards();
 });
 boardsEl.addEventListener('click', (e) => {
   if (iconClick(e)) return;   // the worker icon of a card (#639)
