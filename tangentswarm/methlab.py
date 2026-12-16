@@ -327,10 +327,12 @@ class FakeGitHub:
             key = (repo, int(live.group(1)))
             item = self.prs.get(key) or self.issues.get(key)
             return {'repository': {'s': {'state': item['state']} if item else None}}
-        if 'issue(number:$n){state labels' in q:  # webhook.TRIAGE_ISSUE_Q (tangentswarm #616)
+        if 'issue(number:$n){state ' in q and 'issueType' in q:  # webhook.TRIAGE_ISSUE_Q (#616, #649)
             i = self.issues.get((repo, v['n']))
-            return {'repository': {'issue': {'state': i['state'], 'labels': {'nodes': [
-                {'name': x} for x in i.get('labels') or ()]}} if i else None}}
+            return {'repository': {'issue': {
+                'state': i['state'], 'title': i.get('title') or '', 'body': i.get('body') or '',
+                'author': {'login': i.get('author') or SWARM_USER}, 'issueType': i.get('issueType'),
+                'labels': {'nodes': [{'name': x} for x in i.get('labels') or ()]}} if i else None}}
         if 'issueOrPullRequest' in q:
             return {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': self._card_nodes(repo, v['n'])}}}}
         if 'node(id:$id)' in q:
