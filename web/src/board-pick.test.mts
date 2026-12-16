@@ -1,7 +1,7 @@
 // @vitest-environment node
 // tangentswarm #637: Ctrl-click (Cmd-click) on the board tabs picks many boards.
 import {describe, expect, it} from 'vitest'
-import {ALL_PICK, asPick, clickPick, normalizePick, pickHas, readPickParam, tabOn, writePickParam} from './board-pick.ts'
+import {ALL_PICK, asPick, clickPick, normalizePick, pickHas, readPickParam, startPick, tabOn, writePickParam} from './board-pick.ts'
 
 const MN = 'tangentcode/4', METH = 'tangentcode/6', BEX = 'tangentcode/9'
 const KEYS = [MN, METH, BEX]
@@ -104,5 +104,26 @@ describe('the URL parameter', () => {
   it('round-trips every pick', () => {
     for (const p of [[MN], [MN, BEX], []]) expect(readPickParam(writePickParam('?x=1', p))).toEqual(p)
     expect(readPickParam(writePickParam('?x=1', ALL_PICK))).toBeNull()
+  })
+})
+
+// #640 Codex: the start selection goes into the URL, so a second reload keeps it.
+describe('startPick', () => {
+  it.each([
+    ['an old saved single board, no parameter: into the URL', '', MN, [MN], '?boards=tangentcode/4'],
+    ['an old saved board, other parameters kept', '?x=1', METH, [METH], '?x=1&boards=tangentcode/6'],
+    ['the URL wins over the saved board', '?boards=tangentcode/9', MN, [BEX], '?boards=tangentcode/9'],
+    ['an empty pick in the URL stays empty', '?boards=', MN, [], '?boards='],
+    ['nothing saved and no parameter: all, no parameter', '', undefined, ALL_PICK, ''],
+    ['a saved all: no parameter', '?x=1', 'all', ALL_PICK, '?x=1'],
+  ])('%s', (_n, search, legacy, pick, url) => {
+    const s = startPick(search as string, legacy)
+    expect(s.pick).toEqual(pick)
+    expect(s.search).toBe(url)
+  })
+
+  it('a second start from the written URL, with no saved state, keeps the old saved board', () => {
+    const first = startPick('', MN)
+    expect(startPick(first.search, undefined).pick).toEqual([MN])
   })
 })

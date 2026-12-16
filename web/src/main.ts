@@ -10,7 +10,7 @@ import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
-import { ALL_PICK, asPick, clickPick, isAll, normalizePick, pickHas, readPickParam, tabOn, writePickParam } from './board-pick.ts';
+import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
 import { LEGEND_HTML, buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
@@ -664,12 +664,13 @@ let boardsData = null;
 let boardsLoading = false;
 // The picked boards (board-pick.ts, #637): 'all' or a list of board keys. One selection for the
 // Boards and the Table view. The URL keeps it; a saved page state of an older build is the fallback.
-let boardPick = readPickParam(location.search) ?? asPick(restored.boardPick);
+let boardPick;
 function setBoardPick(p) {
   boardPick = p;
   const search = writePickParam(location.search, p);
   if (search !== location.search) history.replaceState(null, '', location.pathname + search + location.hash);
 }
+setBoardPick(startPick(location.search, restored.boardPick).pick);   // into the URL at once
 const ALL = 'all';   // the column-state key of the shared columns of "All boards"
 const swimlanesEl = document.querySelector('#swimlanes');
 const swimlanesWrapEl = document.querySelector('#swimlanes-wrap');

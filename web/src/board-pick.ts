@@ -63,3 +63,12 @@ export function writePickParam(search: string, pick: Pick): string {
   const s = p.toString().replace(/%2F/gi, '/').replace(/%2C/gi, ',');
   return s ? `?${s}` : '';
 }
+
+// The selection when the page starts, and the search string to put in the URL for it.
+// The URL wins. With no parameter, the selection of a saved page state (an older build, which
+// kept it only in memory: one board key) is used, and it goes into the URL, so the next reload
+// keeps it too (#640, Codex). The URL is the only store of the selection after the start.
+export function startPick(search: string, legacy: unknown): { pick: Pick; search: string } {
+  const pick = readPickParam(search) ?? asPick(legacy);
+  return { pick, search: writePickParam(search, pick) };
+}
