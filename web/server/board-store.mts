@@ -151,11 +151,13 @@ export function createBoardStore(opts: {
     const hits = find(id)
     if (!hits.length) return 'unknown'
     const at = msOf(atIso)
+    const newest = Math.max(ver.get(id) ?? -Infinity, ...hits.map((h) => msOf(h.board.cards![h.i].moved)))
     if (hits.every((h) => h.board.cards![h.i].status === col)) {
-      if (at > (ver.get(id) ?? -Infinity)) ver.set(id, at)
+      // no change to draw, but a newer move still sets the order marker (Codex on PR #643): an
+      // item read in flight may hold an older column, and it must not put the card back
+      if (at >= newest) { moves.set(id, now()); ver.set(id, at) }
       return 'same'
     }
-    const newest = Math.max(ver.get(id) ?? -Infinity, ...hits.map((h) => msOf(h.board.cards![h.i].moved)))
     if (at < newest) return 'stale'
     const t = now()
     moves.set(id, t)
@@ -206,8 +208,10 @@ export function createBoardStore(opts: {
       let card = it.card
       const mv = moves.get(it.id)
       const i = cards.findIndex((c) => c.id === it.id)
-      if (mv !== undefined && mv >= askedAt && i >= 0) {
-        card = {...card, status: cards[i].status, moved: cards[i].moved}   // a newer move wins
+      // a move applied after the read was asked for wins, unless the read item is newer than
+      // that move by source time (its updatedAt): the order is the source time, as in applyMove
+      if (mv !== undefined && mv >= askedAt && i >= 0 && !(msOf(card.moved) > (ver.get(it.id) ?? -Infinity))) {
+        card = {...card, status: cards[i].status, moved: cards[i].moved}
       }
       if (i >= 0) {
         if (JSON.stringify(cards[i]) === JSON.stringify(card)) continue

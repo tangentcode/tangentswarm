@@ -170,6 +170,35 @@ describe('board store patches (#642)', () => {
     expect(cardsOf(x.s)[0].status).toBe('Review')
   })
 
+  it('a same-column move newer than an in-flight read keeps the card (Codex on PR #643)', () => {
+    const x = live()
+    x.s.applyMove('I1', 'Active', '2026-12-16T01:00:00Z')
+    x.tick(10)
+    const askedAt = x.t                                   // the read is asked for after that move
+    x.tick(10)
+    // GitHub went Active -> Backlog -> Active; the read caught Backlog, the webhook says Active
+    expect(x.s.applyMove('I1', 'Active', '2026-12-16T01:00:09Z')).toBe('same')
+    x.s.applyItems([{id: 'I1', board: {owner: 'org-one', number: 6}, card: {...card('I1', 'Backlog'), moved: '2026-12-16T01:00:05Z'}}], askedAt)
+    expect(cardsOf(x.s)[0].status).toBe('Active')
+  })
+
+  it('an old echo sets no marker, and a read newer than the move by source time wins', () => {
+    const x = live()
+    x.s.applyMove('I1', 'Active', '2026-12-16T01:00:09Z')
+    x.tick(10)
+    const askedAt = x.t
+    x.tick(10)
+    expect(x.s.applyMove('I1', 'Active', '2026-12-16T01:00:01Z')).toBe('same')   // an old echo
+    x.s.applyItems([{id: 'I1', board: {owner: 'org-one', number: 6}, card: {...card('I1', 'Done'), moved: '2026-12-16T01:00:20Z'}}], askedAt)
+    expect(cardsOf(x.s)[0].status).toBe('Done')
+    // a move after the read was asked for, but older than the read item: the read wins too
+    const asked2 = x.t
+    x.tick(10)
+    x.s.applyMove('I1', 'Staging', '2026-12-16T01:00:30Z')
+    x.s.applyItems([{id: 'I1', board: {owner: 'org-one', number: 6}, card: {...card('I1', 'Review'), moved: '2026-12-16T01:00:40Z'}}], asked2)
+    expect(cardsOf(x.s)[0].status).toBe('Review')
+  })
+
   it('a full board read that started before a patch keeps the patched card (interleaving)', async () => {
     const x = live([card('I1', 'Backlog'), card('I2', 'Backlog', 'org-one/app', 2)])
     x.tick(120000)                                         // stale: the next entry reads the board
