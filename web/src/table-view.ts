@@ -4,6 +4,7 @@
 // closes no shown issue has its own row with only its diamond. Canceled items are left out, and
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
 import { boardKeyOf, boardTag, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
+import { ICON_LEGEND, iconHtml, isNeedsInput, refOf as workerRef, type Index } from './worker-icon.ts';
 
 export type Mark = {
   kind: 'issue' | 'pr' | 'note';
@@ -435,7 +436,22 @@ function markHtml(m: Mark, cue?: MarkCue): string {
   return `<span class="sq ${cls}${c ? ' moved' : ''}" title="${esc(markTip(m) + (c ? ` (${c.tip})` : ''))}"></span>`;
 }
 
-function rowHtml(r: Row, t: Table, cue?: MarkCue): string {
+// The worker icon of a row (#639): the ticket and its linked PRs, and whether one of them is in
+// Needs Input. A done row has none, and neither has a canceled or closed row that only the
+// search shows (gone).
+export function rowRefs(r: Row): string[] {
+  const refs: string[] = [];
+  const add = (k: string) => { if (k && !refs.includes(k)) refs.push(k); };
+  add(workerRef(r.repo, r.number));
+  for (const m of r.marks) add(workerRef(m.repo, m.number));
+  return refs;
+}
+export function rowIcon(r: Row, workers: Index | null | undefined): string {
+  if (r.done || r.gone) return '';
+  return iconHtml(rowRefs(r), `Worker: ${rowId(r)} ${r.title || ''}`.trim(), r.marks.some((m) => !m.offboard && isNeedsInput(m.column)), workers);
+}
+
+function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null): string {
   const cells = t.columns.map((col, i) => {
     const hatched = !r.boardColumns.includes(col);
     const marks = r.marks.filter((m) => m.column === col).map((m) => markHtml(m, cue)).join('');
@@ -455,6 +471,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue): string {
   // A row click opens its popover (#638): main.ts finds the row by data-key.
   return `<tr class="row clickable${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}" data-key="${esc(r.key)}"${dim}>${cells}`
     + `<td class="t id mono">${id}</td>`
+    + `<td class="t wk">${rowIcon(r, workers)}</td>`
     + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${lone}${prs}</td></tr>`;
 }
 
@@ -510,10 +527,11 @@ export function controlsHtml(t: Table): string {
     + `<label class="toggle">Sort by <select id="table-sort">${sorts}</select></label></div>`;
 }
 
-export function tableHtml(t: Table, cue?: MarkCue): string {
+// workers: the worker index of the windows snapshot (#639); null while it is not loaded.
+export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null): string {
   if (t.query && !t.matches) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
   if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No open items.</div></div>`;
-  const n = t.columns.length + 2;
+  const n = t.columns.length + 3;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
   const heads = t.columns.map((c, i) => {
@@ -525,14 +543,14 @@ export function tableHtml(t: Table, cue?: MarkCue): string {
     const head = g.tag
       ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.rows.filter((r) => r.kind !== 'pr' && !r.done).length} open issues</span></td></tr>`
       : '';
-    return head + g.rows.map((r) => rowHtml(r, t, cue)).join('');
+    return head + g.rows.map((r) => rowHtml(r, t, cue, workers)).join('');
   }).join('');
   const note = t.query
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.matches} ${t.matches === 1 ? 'row matches' : 'rows match'} "${esc(t.query)}"${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. Clear the search to see the normal view.</td></tr>`
     : t.hiddenRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}<th class="t ttl">${controlsHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}<th class="t wk" title="the swarm worker of the ticket: click an icon for its screen"></th><th class="t ttl">${controlsHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const LEGEND_HTML = `<div class="legend">
@@ -540,5 +558,6 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr"></span> pull request (one per linked PR)</span>
   <span class="k"><span class="sq pr draft"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
+  ${ICON_LEGEND}
   <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Done shows only recent items</span>
 </div>`;

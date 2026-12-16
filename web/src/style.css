@@ -342,3 +342,17 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 }
 .sq.moved { animation: sq-moved 2.4s ease-out 1; }
 @media (prefers-reduced-motion: reduce) { .kcard.moved { animation: sq-moved 2.4s ease-out 1; } }
+/* the worker status icon (#639): a Table row and a board card. A click opens the worker popup. */
+.wicon { display: inline-block; width: 12px; height: 12px; padding: 0; border-radius: 50%; border: 2px solid transparent; background: none; cursor: pointer; vertical-align: middle; box-sizing: border-box; }
+.legend .wicon { cursor: default; margin-right: 2px; }
+.wicon:hover, .wicon:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.wicon.w-working { background: var(--working); }
+.wicon.w-idle { background: var(--idle); }
+.wicon.w-limit { background: var(--idle); border: 2px dashed var(--muted); }
+.wicon.w-blocked, .wicon.w-input { background: var(--error); }
+.wicon.w-parked { background: var(--shell); }
+.wicon.w-dead { border-color: var(--error); }
+.wicon.w-none { border-color: var(--muted); }
+.wicon.w-unknown { border: 2px dashed var(--muted); }
+.tv-table td.wk, .tv-table th.wk { width: 1%; padding-left: 0; padding-right: 0; text-align: center; }
+.kref .wicon { margin-left: 2px; }

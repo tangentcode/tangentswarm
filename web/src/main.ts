@@ -8,6 +8,7 @@ import { capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
+import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
@@ -34,6 +35,14 @@ const pageStore = (() => { try { return sessionStorage; } catch { return null; }
 const restored = takeState(pageStore) || {};
 if (typeof restored.onlyClaude === 'boolean') onlyClaude.checked = restored.onlyClaude;
 let last = null;
+let lastWorkers = null;   // the worker index of last (#639), made when first asked for
+
+// The worker of each ticket (#639): the index of the newest windows snapshot, null until one came.
+function workersNow() {
+  if (!last) return null;
+  if (!lastWorkers) lastWorkers = workersOf(last);
+  return lastWorkers;
+}
 
 const RANK = { working: 0, limit: 1, idle: 2, program: 3, shell: 4 };
 
@@ -132,6 +141,8 @@ function renderParked(rows, nowS) {
 
 function render(data) {
   last = data;
+  lastWorkers = null;
+  workersChanged();
   const nowS = Date.now() / 1000;
   const c = data.counts || {};
   countsEl.innerHTML = ['working', 'idle', 'shell', 'program']
@@ -254,7 +265,7 @@ const paneErrorEl = document.querySelector('#pane-error');
 const paneScreenEl = document.querySelector('#pane-screen');
 const transcriptEl = document.querySelector('#transcript');
 const reloadBtn = document.querySelector('#pane-reload');
-let view = null;       // {mode: 'pane'|'parked'|'transcript', id, query, label}
+let view = null;       // {mode: 'pane'|'parked'|'transcript'|'worker', id, query, label, target}
 let viewSeq = 0;       // bumps on each open, so late answers for an old view are dropped
 let paneTimer = null;
 let tState = null;     // transcript paging: {start, total, session}
@@ -271,14 +282,25 @@ async function getJson(url) {
   return data;
 }
 
+// The screen that a view shows: its pane or parked screen. A worker view (#639, the worker icon
+// of the Table view and the board cards) shows the screen of the ticket's worker, its target:
+// null while the ticket has no worker.
+function screenOf(v) {
+  if (!v) return null;
+  if (v.mode === 'worker') return v.target || null;
+  return v.mode === 'pane' || v.mode === 'parked' ? { mode: v.mode, id: v.id } : null;
+}
+const paneOf = (v) => { const s = screenOf(v); return s && s.mode === 'pane' ? s.id : null; };
+
 async function loadScreen(first) {
   const v = view;
   const seq = viewSeq;
-  if (!v || v.mode === 'transcript') return;
+  const s = screenOf(v);
+  if (!s) return;
   try {
-    const url = v.mode === 'pane'
-      ? `${PANE_API}?id=${encodeURIComponent(v.id)}`
-      : `${PARKED_SCREEN_API}?key=${encodeURIComponent(v.id)}`;
+    const url = s.mode === 'pane'
+      ? `${PANE_API}?id=${encodeURIComponent(s.id)}`
+      : `${PARKED_SCREEN_API}?key=${encodeURIComponent(s.id)}`;
     const data = await getJson(url);
     if (seq !== viewSeq) return;
     showScreen(v, data, first);
@@ -289,15 +311,17 @@ async function loadScreen(first) {
 
 function showScreen(v, data, first) {
   if (!data.ok) { showError(`Could not load screen: ${data.error || 'no answer'}`); return; }
-  if (v.mode === 'pane' && !isNewer(`pane:${v.id}`, data)) return;
+  const s = screenOf(v);
+  if (!s) return;
+  if (s.mode === 'pane' && !isNewer(`pane:${s.id}`, data)) return;
   {
     const el = paneScreenEl;
     const atBottom = first || el.scrollHeight - el.scrollTop - el.clientHeight < 8;
     el.innerHTML = data.html; // escaped HTML built by the server (ansiToHtml)
     if (atBottom) el.scrollTop = el.scrollHeight;
     showError('');
-    paneUpdatedEl.textContent = v.mode === 'pane'
-      ? `${v.id} · ${new Date(data.generated_at * 1000).toLocaleTimeString()}${data.truncated ? ' · truncated' : ''}`
+    paneUpdatedEl.textContent = s.mode === 'pane'
+      ? `${s.id} · ${new Date(data.generated_at * 1000).toLocaleTimeString()}${data.truncated ? ' · truncated' : ''}`
       : `saved screen${data.parked_at ? ` · parked ${clock(data.parked_at)}` : ''}${data.truncated ? ' · newest part only' : ''}`;
   }
 }
@@ -365,6 +389,8 @@ async function loadTranscript(mode) {
 
 function openView(v) {
   viewSeq += 1;
+  // A worker view finds its worker now (#639): the pane, the parked screen, or none yet.
+  if (v.mode === 'worker') v = { ...v, target: retarget(workersNow(), v.id, null).target };
   view = v;
   tState = null;
   clearInterval(paneTimer);
@@ -376,7 +402,9 @@ function openView(v) {
   paneScreenEl.hidden = isT;
   transcriptEl.hidden = !isT;
   reloadBtn.hidden = !isT;
-  paneScreenEl.textContent = isT ? '' : 'Loading…';
+  const none = v.mode === 'worker' && !v.target;
+  paneScreenEl.textContent = isT ? '' : none ? noWorkerText(v) : 'Loading…';
+  if (none) paneUpdatedEl.textContent = workersNow() ? 'no worker yet' : 'loading the windows…';
   transcriptEl.innerHTML = isT ? '<div class="muted pad">Loading…</div>' : '';
   modalEl.hidden = false;
   document.body.classList.add('modal-open');
@@ -384,9 +412,36 @@ function openView(v) {
     loadTranscript('open');
   } else {
     loadScreen(true);
-    if (v.mode === 'pane' && !wsLive) paneTimer = setInterval(() => loadScreen(false), PANE_REFRESH_MS);
+    if (paneOf(v) && !wsLive) paneTimer = setInterval(() => loadScreen(false), PANE_REFRESH_MS);
   }
   wsSendPane();
+}
+
+function noWorkerText(v) {
+  return `No worker yet for ${(v.label || '').replace(/^Worker: /, '') || 'this ticket'}.\n\n`
+    + 'No Claude runs for it and no parked session is recorded. This popup shows the live screen of\n'
+    + 'its worker as soon as the swarm starts one.';
+}
+
+// A new windows snapshot (#639): paint the worker icons again, and point an open worker view at
+// the worker of its ticket when that changed (a worker started, parked or went away).
+function workersChanged() {
+  const idx = workersNow();
+  // by id, not the consts of the Boards view below: a snapshot can come before they are set
+  for (const id of ['#table-view', '#boards']) { const el = document.querySelector(id); if (el) paintIcons(el, idx); }
+  if (!view || view.mode !== 'worker') return;
+  const r = retarget(idx, view.id, view.target || null);
+  if (r.changed) openView({ mode: 'worker', id: view.id, label: view.label });
+  else if (!r.target) paneUpdatedEl.textContent = 'no worker yet';
+}
+
+// A click on a worker icon (Table row or board card) opens the worker popup of its ticket.
+function iconClick(e) {
+  const b = e.target.closest('button.wicon');
+  if (!b) return false;
+  const refs = iconRefs(b);
+  if (refs.length) openView({ mode: 'worker', id: refs.join(' '), label: b.dataset.wlabel || refs[0] });
+  return true;
 }
 
 function closePane() {
@@ -473,7 +528,7 @@ function wsSend(obj) {
 }
 
 function wsSendPane() {
-  wsSend({ type: 'pane', id: view && view.mode === 'pane' ? view.id : null });
+  wsSend({ type: 'pane', id: paneOf(view) });
 }
 
 function wsSendBoards() {
@@ -494,7 +549,7 @@ function startPolling() {
     setInterval(refreshUptime, REFRESH_MS),
     setInterval(checkBuild, VERSION_POLL_MS),
   ];
-  if (view && view.mode === 'pane' && !paneTimer) paneTimer = setInterval(() => loadScreen(false), PANE_REFRESH_MS);
+  if (paneOf(view) && !paneTimer) paneTimer = setInterval(() => loadScreen(false), PANE_REFRESH_MS);
 }
 
 function stopPolling() {
@@ -511,7 +566,7 @@ function onPush(m) {
   else if (m.type === 'limits') showLimits(m.data);
   else if (m.type === 'uptime') showUptime(m.data);
   else if (m.type === 'pane') {
-    if (view && view.mode === 'pane' && view.id === m.id) showScreen(view, m.data, false);
+    if (paneOf(view) && paneOf(view) === m.id) showScreen(view, m.data, false);
   } else if (m.type === 'boards') showBoardsData(m.data);
 }
 
@@ -631,12 +686,16 @@ function cardHtml(c, tag = null) {
   const title = href
     ? `<a class="tlink" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(c.title || '(no title)')}</a>`
     : esc(c.title || '(no title)');
+  // The worker icon (#639): on each open card, not on a closed, Done or Canceled one.
+  const ended = (c.state && c.state !== 'OPEN') || /^(done|canceled)$/i.test(c.status || '');
+  const ticket = refOf(c.repo, c.number);
+  const icon = !ended && ticket ? iconHtml([ticket], `Worker: ${ref} ${c.title || ''}`.trim(), isNeedsInput(c.status), workersNow()) : '';
   const badge = workerBadge(c.worker);
   const worker = badge ? `<span class="badge ${esc(badge.cls)}" title="${esc(badge.title)}">${esc(badge.label)}</span>` : '';
   const labels = (c.labels || []).map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
   const cue = cues.get(cueKey(c));
   return `<div class="kcard kind-${esc(c.kind)}${cue ? ' moved' : ''}"${cue ? ` title="${esc(cueTip(cue))}"` : ''}>
-    <div class="kref">${tag ? `<span class="btag" title="${esc(tag.name)}">${esc(tag.label)}</span> ` : ''}<span class="mono">${esc(ref)}</span> <span class="kkind">${esc(kind)}</span>${closed}${worker ? ` ${worker}` : ''}</div>
+    <div class="kref">${tag ? `<span class="btag" title="${esc(tag.name)}">${esc(tag.label)}</span> ` : ''}<span class="mono">${esc(ref)}</span> <span class="kkind">${esc(kind)}</span>${closed}${worker ? ` ${worker}` : ''}${icon ? ` ${icon}` : ''}</div>
     <div class="ktitle">${title}</div>
     ${labels ? `<div class="klabels">${labels}</div>` : ''}
   </div>`;
@@ -736,7 +795,7 @@ function renderBoards() {
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
     const t = buildTable(d.boards, boardPick, swimlanes, { ...tableOpts, query: tableQuery });
-    tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t, markCue);
+    tableEl.innerHTML = LEGEND_HTML + boardNotes(all ? d.boards : d.boards.filter((b) => boardKeyOf(b) === boardPick)) + tableHtml(t, markCue, workersNow());
     lastTable = t;
     drawPop();
     // Only the number of issues shown (#633), so the bar does not wrap. The load time is the tip.
@@ -814,6 +873,7 @@ boardTabsEl.addEventListener('click', (e) => {
   if (b) { boardPick = b.dataset.boardTab; renderBoards(); }
 });
 boardsEl.addEventListener('click', (e) => {
+  if (iconClick(e)) return;   // the worker icon of a card (#639)
   const h = e.target.closest('button.khead');
   if (!h || h.disabled) return;
   const k = `${h.dataset.board}:${h.dataset.col}`;
@@ -825,6 +885,7 @@ boardsEl.addEventListener('click', (e) => {
 // A click on a column label hides the rows only in that column, or shows them again; a click
 // on the ID head sorts by it (#631, #638).
 tableEl.addEventListener('click', (e) => {
+  if (iconClick(e)) return;   // the worker icon (#639): the worker popup, not the row popover
   const col = e.target.closest('th[data-col]');
   if (col) { setTableOpts(toggleHidden(tableOpts, col.dataset.col)); return; }
   const head = e.target.closest('th[data-sort]');
