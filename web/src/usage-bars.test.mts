@@ -104,6 +104,21 @@ describe('<usage-strip>', () => {
     el.remove()
   })
 
+  it('hides the strip when no account is configured, and shows it again for a newer answer (#659)', () => {
+    const el = document.createElement('usage-strip') as any
+    document.body.append(el)
+    el.update({ok: true, generated_at: 100, accounts: []})
+    expect(el.querySelectorAll('button.ubar')).toHaveLength(0)
+    expect(el.style.display).toBe('none')
+    el.fail('HTTP 502')
+    expect(el.style.display).toBe('')
+    expect(el.textContent).toContain('HTTP 502')
+    el.update(answer(200, 70))
+    expect(el.style.display).toBe('')
+    expect(el.querySelectorAll('button.ubar')).toHaveLength(3)
+    el.remove()
+  })
+
   it('opens the detail on a click, closes it on a second click, and drops an older answer', () => {
     const el = document.createElement('usage-strip') as any
     document.body.append(el)

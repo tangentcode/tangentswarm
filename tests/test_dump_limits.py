@@ -1,0 +1,187 @@
+"""tangentswarm #659: web/server/dump_limits.py shows only the accounts that are configured.
+
+An unset optional account is left out of "accounts". A configured account whose check fails
+stays in, as "unknown" with the reason. No network: every command path is a missing file or a
+fake `run`, the Claude credentials file is missing or has no token, and HOME and PATH are
+temp dirs."""
+import importlib
+import json
+from pathlib import Path
+
+import pytest
+
+from tangentswarm import usage as U
+
+WEB_SERVER = Path(__file__).resolve().parents[1] / 'web' / 'server'
+NOW = 1_800_000_000.0
+GROK = {'provider': 'grok', 'used': 37.5, 'limit': 100, 'unit': '%', 'resets_at': U.iso(NOW + 3600)}
+REAL_CACHE = U.Cache
+AGY_OUT = 'Gemini Models\tWeekly Limit Remaining\t80%\t2027-01-01T00:00:00Z\n'
+
+
+@pytest.fixture
+def load(monkeypatch, tmp_path):
+    """load(web_toml) -> the dump_limits module, read again with that [web] table."""
+    home = tmp_path / 'h659'
+    home.mkdir()
+    empty_bin = tmp_path / 'bin'
+    empty_bin.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setenv('PATH', str(empty_bin))          # no gh, agy or codex on PATH
+    monkeypatch.setenv('TANGENTSWARM_STATE_DIR', str(tmp_path / 'state'))
+    monkeypatch.setenv('TANGENTSWARM_CONFIG_DIR', str(tmp_path / 'cfgdir'))
+    monkeypatch.setenv('TANGENTSWARM_USAGE_PUSH_KEY_FILE', str(tmp_path / 'no-push-key'))
+    monkeypatch.setenv('SWARM_GQL_LOG', str(tmp_path / 'gql.log'))
+    monkeypatch.syspath_prepend(str(WEB_SERVER))
+
+    def _load(web=''):
+        cfg = tmp_path / 'config.toml'
+        cfg.write_text('[project]\nnumber = 4\n' + ('[web]\n' + web if web else ''))
+        monkeypatch.setenv('TANGENTSWARM_CONFIG', str(cfg))
+        import webconfig
+        importlib.reload(webconfig)
+        import dump_limits as dl
+        dl = importlib.reload(dl)
+        monkeypatch.setattr(dl.usage, 'Cache', cache)
+        return dl
+    return _load
+
+
+def cache():
+    """The usage cache in the temp state dir (dump_limits reads it through usage.Cache())."""
+    return REAL_CACHE(min_age=180, readers=(), clock=lambda: NOW)
+
+
+def shorts(accts):
+    return [a['short'] for a in accts]
+
+
+def missing(tmp_path, name):
+    return str(tmp_path / 'missing' / name)
+
+
+def test_nothing_configured_gives_no_accounts(load):
+    dl = load()
+    assert dl.bar_accounts() == []
+
+
+def test_unconfigured_optional_accounts_are_left_out(load, tmp_path):
+    # only Claude, GitHub and agy are set: the strip has three bars, no placeholders
+    creds = tmp_path / 'creds.json'
+    creds.write_text(json.dumps({'claudeAiOauth': {}}))      # no token: no network call
+    dl = load(f'claude_credentials = "{creds}"\ngh = "{missing(tmp_path, "gh")}"\n'
+              f'agy = "{missing(tmp_path, "agy")}"\n')
+    accts = dl.bar_accounts()
+    assert shorts(accts) == ['Claude', 'Gemini', 'GitHub']
+    for a in ('Grok', 'Muse', 'minbot', 'Codex', 'Talk'):
+        assert a not in shorts(accts)
+
+
+def test_configured_accounts_that_fail_stay_unknown_with_the_reason(load, tmp_path):
+    dl = load(f'claude_credentials = "{missing(tmp_path, "creds.json")}"\n'
+              f'gh = "{missing(tmp_path, "gh")}"\nagy = "{missing(tmp_path, "agy")}"\n'
+              f'codex = "{missing(tmp_path, "codex")}"\ntalk_key = "{missing(tmp_path, "talk.key")}"\n'
+              f'sudo = "{missing(tmp_path, "sudo")}"\nminbot = "{missing(tmp_path, "minbot")}"\n'
+              'minbot_user = "minbot"\n')
+    accts = {a['short']: a for a in dl.bar_accounts()}
+    assert list(accts) == ['Claude', 'Gemini', 'GitHub', 'minbot', 'Codex', 'Talk']
+    for a in accts.values():
+        assert a['status'] == 'unknown' and a['reason'], a
+    assert 'credentials' in accts['Claude']['reason']
+    assert 'agy usage' in accts['Gemini']['reason']
+    assert 'gh api rate_limit failed' in accts['GitHub']['reason']
+    assert 'not found' in accts['Talk']['reason']
+
+
+def test_an_expired_claude_token_stays_unknown(load, tmp_path):
+    creds = tmp_path / 'creds.json'
+    creds.write_text(json.dumps({'claudeAiOauth': {'accessToken': 'x', 'expiresAt': 1000}}))
+    dl = load(f'claude_credentials = "{creds}"\n')
+    (a,) = dl.bar_accounts()
+    assert (a['short'], a['status']) == ('Claude', 'unknown') and 'expired' in a['reason']
+
+
+def test_configured_accounts_that_work_are_ok(load, tmp_path, monkeypatch):
+    dl = load(f'agy = "{missing(tmp_path, "agy")}"\ngh = "{missing(tmp_path, "gh")}"\n')
+    gh_out = json.dumps({'resources': {'core': {'remaining': 4000, 'limit': 5000, 'reset': NOW},
+                                       'graphql': {'remaining': 500, 'limit': 5000, 'reset': NOW}}})
+    calls = []
+
+    def run(cmd, timeout=20):
+        calls.append(cmd[0])
+        return (0, AGY_OUT, '') if cmd[0] == dl.AGY else (0, gh_out, '')
+    monkeypatch.setattr(dl, 'run', run)
+    accts = {a['short']: a for a in dl.bar_accounts()}
+    assert list(accts) == ['Gemini', 'GitHub']
+    assert accts['Gemini']['status'] == 'ok' and accts['Gemini']['windows'][0]['remaining'] == 80.0
+    assert accts['GitHub']['status'] == 'ok' and len(accts['GitHub']['windows']) == 2
+    assert sorted(calls) == sorted([dl.AGY, dl.GH])          # no check runs for a hidden account
+
+
+def test_claude_default_file_and_gh_on_path_count_as_configured(load, tmp_path):
+    home = tmp_path / 'h659'
+    (home / '.claude').mkdir()
+    (home / '.claude' / '.credentials.json').write_text(json.dumps({'claudeAiOauth': {}}))
+    gh = tmp_path / 'bin' / 'gh'
+    gh.write_text('#!/bin/sh\nexit 1\n')
+    gh.chmod(0o755)
+    dl = load()
+    accts = {a['short']: a for a in dl.bar_accounts()}
+    assert list(accts) == ['Claude', 'GitHub']
+    assert accts['GitHub']['status'] == 'unknown'
+
+
+def test_grok_shows_after_a_push_and_with_a_push_key(load, tmp_path, monkeypatch):
+    dl = load()
+    assert dl.bar_accounts() == []
+    key = tmp_path / 'push-key'
+    key.write_text('k' * 40)
+    monkeypatch.setenv('TANGENTSWARM_USAGE_PUSH_KEY_FILE', str(key))
+    (a,) = dl.bar_accounts()
+    assert (a['short'], a['status']) == ('Grok', 'unknown') and 'push' in a['reason']
+    key.unlink()
+    cache().push(U.parse_push(GROK, NOW))
+    (a,) = dl.bar_accounts()
+    assert (a['short'], a['status']) == ('Grok', 'ok')
+
+
+def test_muse_shows_with_a_source_and_not_with_no_source(load):
+    dl = load()
+    c = cache()
+    c.path.parent.mkdir(parents=True)
+    c._write({'providers': [U.row('Muse', error=U.NO_SOURCE)], 'fetched_ts': NOW})
+    assert dl.bar_accounts() == []
+    c._write({'providers': [U.row('Muse', error='no usage data (server_sent_no_usage)')], 'fetched_ts': NOW})
+    (a,) = dl.bar_accounts()
+    assert (a['short'], a['status']) == ('Muse', 'unknown') and 'server_sent_no_usage' in a['reason']
+
+
+def test_an_unreadable_usage_cache_shows_grok_and_muse_unknown(load, monkeypatch):
+    dl = load()
+
+    def boom():
+        raise RuntimeError('bad cache')
+    monkeypatch.setattr(dl, 'usage_rows', boom)
+    accts = dl.bar_accounts()
+    assert shorts(accts) == ['Grok', 'Muse']
+    assert all(a['status'] == 'unknown' and 'RuntimeError' in a['reason'] for a in accts)
+
+
+def test_web_accounts_turns_an_account_on_or_off(load, tmp_path):
+    dl = load(f'talk_key = "{missing(tmp_path, "talk.key")}"\n'
+              f'codex = "{missing(tmp_path, "codex")}"\n'
+              'accounts = { talk = false, minbot = true }\n')
+    accts = {a['short']: a for a in dl.bar_accounts()}
+    assert list(accts) == ['minbot', 'Codex']
+    assert accts['minbot']['status'] == 'unknown' and accts['minbot']['reason'] == 'not configured'
+
+
+@pytest.mark.parametrize('table, err', [
+    ('accounts = { gemeni = true }', 'unknown key'),
+    ('accounts = { codex = "yes" }', 'true or false'),
+    ('accounts = ["codex"]', 'table'),
+])
+def test_a_bad_web_accounts_table_is_an_error(load, table, err):
+    dl = load(table + '\n')
+    with pytest.raises(ValueError, match=err):
+        dl.bar_accounts()

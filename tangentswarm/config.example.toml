@@ -173,16 +173,23 @@ hold_merge = ["tangentcode/minbot"]
 # with no label shows a slug of its GitHub title.
 # board_labels = { "tangentcode/4" = "mn", "tangentcode/6" = "meth" }
 # events_db = "~/.local/state/swarm-flow/events.sqlite"  # the events panel (default: $SWARM_EVENTS_DB or eventdb.PATH)
-# Account limits panel. Commands without a path are looked up on PATH.
-# gh = "gh"
+# Account limits (the usage strip). Commands without a path are looked up on PATH. The strip
+# shows only the accounts that are configured on this host (tangentswarm #659). A configured
+# account whose check fails still shows, as "unknown" with the reason.
+# gh = "gh"                                         # unset: GitHub shows when gh is on PATH
 # gh_label = "gh login"
-# agy = "agy"
-# codex = "codex"
-# claude_credentials = "~/.claude/.credentials.json"
-# minbot = "/opt/minbot/venv/bin/minbot"           # unset: the minbot row says "not configured"
+# agy = "agy"                                       # unset: no Gemini bar
+# codex = "codex"                                   # unset: no Codex bar
+# claude_credentials = "~/.claude/.credentials.json"  # unset: Claude shows when this file exists
+# minbot = "/opt/minbot/venv/bin/minbot"            # minbot and minbot_user unset: no minbot bar
 # minbot_user = "minbot"
 # minbot_label = "minbot app"
-# talk_key = "~/path/to/anthropic.key"              # unset: the Talk key row says "not configured"
+# talk_key = "~/path/to/anthropic.key"              # unset: no Talk bar
+# Grok shows when the usage push key file exists or a row was pushed. Muse shows when the
+# swarm-usage cache has a Muse row from the muse CLI.
+# Turn an account on or off by hand (true: always show it, false: never). Keys (as in
+# bar_labels): claude, grok, muse, gemini, gh, minbot, codex, talk.
+# accounts = { codex = false, grok = true }
 # The short title of each bar of the usage strip. The defaults are in webconfig.DEFAULT_BAR_LABELS:
 # claude "Claude", grok "Grok", muse "Muse", gemini "Gemini", gh "GitHub", minbot "minbot",
 # codex "Codex", talk "Talk". Replace any of them here. An empty or unknown key is ignored.

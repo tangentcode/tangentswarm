@@ -211,6 +211,16 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   App), Codex and Talk (the Anthropic API key). `[web] bar_labels` in `config.toml` replaces
   any of them, keyed `claude`, `grok`, `muse`, `gemini`, `gh`, `minbot`, `codex` or `talk`
   (`webconfig.bar_labels()`, tangentswarm #661).
+- The strip shows only the accounts that are configured on this host (tangentswarm #659), so a
+  host that does not use a provider gets no empty "unknown" bar for it. `dump_limits.py`
+  includes Claude when `[web] claude_credentials` is set or `~/.claude/.credentials.json`
+  exists; GitHub when `[web] gh` is set or `gh` is on PATH; minbot when `[web] minbot`
+  and `minbot_user` are set; Gemini when `[web] agy` is set; Codex when `[web] codex` is set;
+  Talk (the Anthropic API key) when `[web] talk_key` is set; Grok when the push key file exists or a row
+  was pushed; Muse when the swarm-usage cache has a Muse row from the muse CLI. A configured
+  account whose check fails (a timeout, an expired token, a missing file) still shows, as
+  "unknown" with the reason. `[web] accounts = { codex = false, grok = true }` turns an account
+  on or off by hand, with the keys of `[web] bar_labels` (`tangentswarm/config.example.toml`). With no account, the strip is hidden.
 - Grok and Muse come from the swarm-usage rows (`tangentswarm/usage.py`), read by
   `dump_limits.py` as a file read. Grok has no host source: a MethBot routine POSTs its row to
   swarm-api `POST /api/usage/push` with the key in `~/.config/tangentswarm/usage-push-key`
@@ -432,6 +442,6 @@ must pass `Host`.
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),
 and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
-Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
+Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.
