@@ -489,14 +489,16 @@ export function rowIcon(r: Row, workers: Index | null | undefined): string {
 // ---- the stopwatch column (tangentswarm #664) ------------------------------------------------
 // The time since the last real touch of a row: of its issue or of a linked PR. The server gives
 // the touch times from the events DB (/status/api/touched, issue_events.py): noise and skipped
-// events never reset them. A card move on the board (moved) is a real touch too.
+// events never reset them. A column move is in the events DB too (a swarm move, or the
+// issues/status_changed webhook of a move by hand). The card times of the board (moved,
+// updated) are not used: they are the item's updatedAt, so any field edit would reset them.
 export type Touched = Record<string, number>;   // owner/repo#n (lower case) -> epoch seconds
 const MIN_MS = 60000;
 const HOUR_MS = 3600000;
 
-// The last touch of a row in ms (0: not known): the newest of its refs and its card moves.
+// The last touch of a row in ms (0: not known): the newest touch of its refs.
 export function lastTouch(r: Row, touched: Touched | null | undefined): number {
-  let t = r.moved || 0;
+  let t = 0;
   for (const k of rowRefs(r)) {
     const s = touched && Object.hasOwn(touched, k) ? Number(touched[k]) : 0;
     if (Number.isFinite(s) && s * 1000 > t) t = s * 1000;

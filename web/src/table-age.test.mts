@@ -58,11 +58,12 @@ describe('lastTouch', () => {
     expect(lastTouch(r, {[`${R}#664`]: s(NOW - HOUR), [`${R}#668`]: s(NOW - 10 * MIN)})).toBe(NOW - 10 * MIN)
   })
 
-  it('uses the card moves when the events have no newer touch', () => {
+  it('does not use the card moved time: it is the item updatedAt, which a field edit changes (Codex P2)', () => {
     const r = rowOf(cards, 664)
-    expect(lastTouch(r, {})).toBe(NOW - 2 * HOUR)
-    expect(lastTouch(r, null)).toBe(NOW - 2 * HOUR)
-    expect(lastTouch(r, {[`${R}#664`]: s(NOW - 5 * HOUR)})).toBe(NOW - 2 * HOUR)
+    expect(r.moved).toBe(NOW - 2 * HOUR)
+    expect(lastTouch(r, {})).toBe(0)
+    expect(lastTouch(r, null)).toBe(0)
+    expect(lastTouch(r, {[`${R}#664`]: s(NOW - 5 * HOUR)})).toBe(NOW - 5 * HOUR)
   })
 
   it('does not take the touch of the same number in another repo', () => {

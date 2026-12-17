@@ -143,3 +143,60 @@ def test_parse_refs(ie):
     assert ie.parse_refs([f'{SW}#0664', 'TangentCode/TangentSwarm#664']) == [f'{SW}#664']
     assert ie.parse_refs(['x#1']) is None
     assert len(ie.parse_refs([f'a/b#{i}' for i in range(1, ie.MAX_REFS + 5)])) == ie.MAX_REFS
+
+
+def run_json(ie, argv, db):
+    out = io.StringIO()
+    assert ie.run(argv, str(db), out=out, now=NOW) == 0
+    return json.loads(out.getvalue())
+
+
+def test_a_failed_delivery_with_a_bare_failure_row_is_not_a_touch(ie, tmp_path):
+    """Codex P2: webhook.drain records an exception as a handled row with no payload, so no
+    repo and no number. The rows of the delivery are read together, so the delivery is failed,
+    not queued, and it does not reset the clock. The history shows it as failed."""
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    hook(st, 'real', 'issue_comment', payload(SW, 664), NOW - 3000)
+    hook(st, 'boom', 'issue_comment', payload(SW, 664), NOW - 60, handled=False)
+    st.add('handled', 'boom', '', error='Traceback: boom', now=NOW - 59)
+    assert run_json(ie, ['touched'], db)['touched'] == {f'{SW}#664': NOW - 3000}
+    evs = run_json(ie, ['history', f'{SW}#664'], db)['events']
+    assert [(e['status'], e['touch']) for e in evs] == [('handled', True), ('failed', False)]
+    assert 'boom' in evs[1]['error']
+
+
+def status_changed(st, delivery, n, now, changes):
+    p = payload(SW, n, action='status_changed', extra={'changes': changes} if changes is not None else None)
+    hook(st, delivery, 'issues', p, now, decisions=['skip'])
+    return p
+
+
+def test_a_column_move_by_hand_is_a_touch(ie, tmp_path):
+    """A move by hand comes as an issues/status_changed webhook that the swarm skips. It is a
+    real transition, so it counts (the card moved time of the board no longer does)."""
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    hook(st, 'c', 'issue_comment', payload(SW, 664), NOW - 3000)
+    status_changed(st, 'm', 664, NOW - 120, {'status': {'from': {'name': 'In progress'}}})
+    assert run_json(ie, ['touched'], db)['touched'] == {f'{SW}#664': NOW - 120}
+    evs = run_json(ie, ['history', f'{SW}#664'], db)['events']
+    assert [e['touch'] for e in evs] == [True, True]
+
+
+@pytest.mark.parametrize('case', ['no-status-change', 'redelivery', 'bad-signature'])
+def test_a_status_changed_event_that_is_no_move_is_not_a_touch(ie, tmp_path, case):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    hook(st, 'c', 'issue_comment', payload(SW, 664), NOW - 3000)
+    if case == 'no-status-change':
+        status_changed(st, 'm', 664, NOW - 120, {'title': {'from': 'x'}})
+    elif case == 'redelivery':
+        p = status_changed(st, 'm', 664, NOW - 3500, {'status': {'from': {'name': 'Todo'}}})
+        st.add_received('m', 'issues', p, {}, json.dumps(p).encode(), True, now=NOW - 60)
+        # the first delivery is older than the comment; the redelivery is no touch
+    else:
+        p = payload(SW, 664, action='status_changed', extra={'changes': {'status': {'from': {'name': 'Todo'}}}})
+        hook(st, 'm', 'issues', p, NOW - 120, sig_ok=False, reason='bad signature', handled=False)
+    assert run_json(ie, ['touched'], db)['touched'] == {f'{SW}#664': NOW - 3000}
+    assert ie.touched_map(rows(st)) == {f'{SW}#664': NOW - 3000}

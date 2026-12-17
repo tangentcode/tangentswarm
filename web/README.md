@@ -140,8 +140,10 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     `12m`, `5h`, `3d`), in a flow heat color: green up to 5m, yellow up to 30m, orange under
     2h, red from 2h. A done row shows a muted check mark, and a row with no known touch shows
     `-`. The touch times come from `/status/api/touched` (`server/issue_events.py touched`,
-    the events DB of the last 14 days, cached 30 s, no GitHub call), and a card move on the
-    board counts too. Noise does not reset the clock: skipped events (log-only, a `skip`
+    the events DB of the last 14 days, cached 30 s, no GitHub call). A column move counts: a
+    swarm move, or the `issues/status_changed` webhook of a move by hand. The card times of
+    the board do not count: they are the item's `updatedAt`, which any field edit changes. All
+    rows of a delivery are read together, so a failure row with no repo still marks it failed. Noise does not reset the clock: skipped events (log-only, a `skip`
     decision, a cascade pass that did nothing), redeliveries, bad signatures, failed actions
     and bot progress (check runs, workflow runs, statuses). An event row is given to an issue
     or PR only by its repo and its number; a row with no repo counts for none. The page reads

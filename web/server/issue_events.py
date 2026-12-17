@@ -18,6 +18,13 @@ A real touch (touches) is an event on the work: a comment, a push, a review, a c
 swarm action that did something. These do not reset the clock: skipped events (log-only, a
 'skip' decision, a cascade pass that did nothing), redeliveries, rejected deliveries (a bad
 signature, an error) and bot progress (check runs, workflow runs, statuses: events_view.NOISE).
+One skipped event does count: an issues/status_changed webhook with a status change, because
+it is a column move on the board (a move by hand; the swarm takes no action on it).
+
+A delivery has more than one row: the received row has the repo and the number, but a handled
+row may have neither (webhook.drain records an exception with no payload). So the rows of a
+ref are read with every other row of the same deliveries (with_deliveries) before they are
+merged: else a failed delivery looks queued and counts as a touch.
 """
 import json
 import os
@@ -38,7 +45,10 @@ REF_RX = re.compile(r'^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,9})$')
 
 # The columns that events_view.events() reads: no body, so a scan of DAYS days stays small.
 COLS = ('id, delivery, stage, event, action, repo, pr, sender, sig_ok, reason, decisions, notes, '
-        'error, received, received_at, source, actor')
+        'error, received, received_at, source, actor, '
+        "CASE WHEN event = 'issues' AND action = 'status_changed' AND stage = 'received' AND sig_ok = 1 "
+        "THEN json_extract(CAST(body AS TEXT), '$.changes.status') IS NOT NULL END AS status_move")
+CHUNK = 500          # at most this many delivery ids in one IN (...) query
 
 
 def ref_of(repo, pr):
@@ -64,11 +74,28 @@ def base_event(e):
     return str(e.get('event') or '').split('/', 1)[0]
 
 
+def status_move(r):
+    """True for an issues/status_changed webhook row that changed the Status: a column move."""
+    if 'status_move' in r:
+        return bool(r.get('status_move'))
+    if r.get('event') != 'issues' or r.get('action') != 'status_changed' or not r.get('sig_ok'):
+        return False
+    try:
+        p = json.loads(r.get('body') or 'null')
+    except (TypeError, ValueError):
+        return False
+    ch = p.get('changes') if isinstance(p, dict) else None
+    return isinstance(ch, dict) and ch.get('status') is not None
+
+
 def touches(e):
     """True when the event is a real touch of its issue or PR (see the module doc)."""
+    rows = e.get('rows') or []
+    if e.get('status') == 'skipped' and not e.get('error') and e.get('outcome') != 'redelivery' and any(
+            r.get('stage') == 'received' and r.get('reason') is None and status_move(r) for r in rows):
+        return True
     if e.get('status') in ('skipped', 'failed') or e.get('sig_bad') or e.get('error'):
         return False
-    rows = e.get('rows') or []
     if any(r.get('stage') in events_view.WEBHOOK_STAGES for r in rows) and base_event(e) in events_view.NOISE:
         return False
     return True
@@ -86,7 +113,7 @@ def event_ref(e):
 def touched_map(rows):
     """{ref: epoch s of its newest real touch} from DB rows."""
     out = {}
-    for e in events_view.events(rows, False):
+    for e in events_view.events(rows, True):   # touches() drops the skipped ones but a status move
         if not touches(e):
             continue
         k, t = event_ref(e), e.get('t') or 0
@@ -111,10 +138,27 @@ def history(rows, refs, limit=LIMIT):
     return out[-limit:]
 
 
+def with_deliveries(db, rows, cols='*'):
+    """rows plus every other row of the same deliveries, in id order (see the module doc)."""
+    have = {r['id'] for r in rows}
+    ids = sorted({r['delivery'] for r in rows if r.get('delivery')})
+    out = list(rows)
+    for i in range(0, len(ids), CHUNK):
+        part = ids[i:i + CHUNK]
+        q = f"SELECT {cols} FROM events WHERE delivery IN ({', '.join('?' * len(part))})"
+        for r in db.execute(q, part):
+            d = dict(r)
+            if d['id'] not in have:
+                have.add(d['id'])
+                out.append(d)
+    out.sort(key=lambda r: r['id'])
+    return out
+
+
 def read_touched(db, now, days=DAYS):
     since = now - days * 86400
     q = f"SELECT {COLS} FROM events WHERE received >= ? AND pr IS NOT NULL AND repo IS NOT NULL ORDER BY id"
-    return since, [dict(r) for r in db.execute(q, (since,))]
+    return since, with_deliveries(db, [dict(r) for r in db.execute(q, (since,))], COLS)
 
 
 def read_history(db, refs):
@@ -125,12 +169,9 @@ def read_history(db, refs):
         return []
     q = f"SELECT * FROM events WHERE pr IN ({', '.join('?' * len(nums))}) AND repo IS NOT NULL ORDER BY id"
     want = set(refs)
-    rows = []
-    for r in db.execute(q, nums):
-        d = dict(r)
-        if ref_of(d.get('repo'), d.get('pr')) in want:
-            rows.append(events_feed.described({k: v for k, v in d.items() if k != 'headers'}))
-    return rows
+    rows = [dict(r) for r in db.execute(q, nums)]
+    rows = with_deliveries(db, [r for r in rows if ref_of(r.get('repo'), r.get('pr')) in want])
+    return [events_feed.described({k: v for k, v in r.items() if k != 'headers'}) for r in rows]
 
 
 def emit(obj, out=sys.stdout):
