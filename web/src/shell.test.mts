@@ -81,6 +81,20 @@ describe('the status page shell', () => {
     expect(startView('#table')).toBe('table')
   })
 
+  // tangentswarm #665: "Show empty columns" is next to Swimlanes, off by default, shown only in the Table view.
+  it('has a Show empty columns toggle next to Swimlanes, hidden until the Table view', () => {
+    const bar = mount().querySelector('#view-boards .boards-bar')!
+    const wrap = bar.querySelector('#show-empty-wrap') as HTMLElement
+    expect(wrap.previousElementSibling?.id).toBe('swimlanes-wrap')
+    expect(wrap.hidden).toBe(true)
+    expect(wrap.textContent!.trim()).toBe('Show empty columns')
+    expect((wrap.querySelector('input#show-empty') as HTMLInputElement).checked).toBe(false)
+    const main = src('./main.ts')
+    expect(main).toContain(`showEmptyWrapEl.hidden = v !== 'table'`)
+    expect(main).toContain('showEmptyEl.checked = tableOpts.showEmpty')
+    expect(main).toContain('setTableOpts({ ...tableOpts, showEmpty: showEmptyEl.checked })')
+  })
+
   // tangentswarm #634: the search box is in the top nav line, hidden until the Table view.
   it('has a search box in the nav line, hidden until the Table view', () => {
     const nav = mount().querySelector('.views')!

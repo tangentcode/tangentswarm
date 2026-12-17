@@ -146,8 +146,10 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - A click on a column label hides the rows whose marks are all in that column, and a second
     click shows them. A hidden column has a struck-out label, and a line under the rows says
     how many are hidden. Deferred and Discuss are hidden by default.
-  - The sort, the hidden columns and the Done window are kept in localStorage
-    (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
+  - A column with no item is left out by default (tangentswarm #665). The "Show empty
+    columns" toggle, next to Swimlanes and shown only in the Table view, shows all columns.
+  - The sort, the hidden columns, the Done window and "Show empty columns" are kept in
+    localStorage (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
   - A click on a row opens a small popover (tangentswarm #638). It lists the issue and each of
     its PRs, with the column, the draft state, the ID and the title, each a link to GitHub. A
     second click on the row, Escape, or a click outside closes it. A click on the ID opens the

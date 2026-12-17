@@ -39,6 +39,7 @@ export const SHELL_HTML = `
       <div id="board-tabs" class="board-tabs"></div>
       <div id="boards-tools" class="boards-tools">
         <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
+        <label class="toggle" id="show-empty-wrap" title="On: the Table shows all columns. Off: it leaves out the columns with no item." hidden><input type="checkbox" id="show-empty" /> Show empty columns</label>
         <button type="button" id="boards-reload" class="btn icon-btn" title="Reload the boards" aria-label="Reload the boards">&#x21bb;</button>
         <span id="boards-status" class="muted small"></span>
         <span id="agents-active" class="muted small" title="the counted Claudes of the swarm and their cap" hidden></span>

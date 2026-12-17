@@ -653,7 +653,10 @@ function placeBarItems(inTable) {
 }
 let boardsMode = 'boards';   // 'boards' or 'table': the two views of the board data
 const tableStore = (() => { try { return localStorage; } catch { return null; } })();
-let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631)
+let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631), empty columns (#665)
+// Show empty columns (#665): a Table option next to Swimlanes, so it shows only in the Table view.
+const showEmptyEl = document.querySelector('#show-empty');
+const showEmptyWrapEl = document.querySelector('#show-empty-wrap');
 const tableSearchEl = document.querySelector('#table-search');
 // The "?" button at the far right of the boards bar: the help key of the Table view (#657).
 const tableHelp = wireTableHelp(app);
@@ -834,6 +837,7 @@ function renderBoards() {
   const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
+    showEmptyEl.checked = tableOpts.showEmpty;
     const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo });
     // Out of the table first: the new draw would drop them with the old head.
     placeBarItems(false);
@@ -897,6 +901,7 @@ function showView(v) {
   boardsEl.hidden = v !== 'boards';
   tableEl.hidden = v !== 'table';
   tableSearchEl.hidden = v !== 'table';
+  showEmptyWrapEl.hidden = v !== 'table';
   if (v !== 'table') { closePop(); placeBarItems(false); }
   tableHelp.setShown(v === 'table');   // the help key of the Table view (#657)
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
@@ -984,6 +989,7 @@ swimlanesEl.addEventListener('change', () => {
   try { writeSwimlanes(localStorage, swimlanes); } catch { /* no storage: the state lasts until the reload */ }
   renderBoards();
 });
+showEmptyEl.addEventListener('change', () => setTableOpts({ ...tableOpts, showEmpty: showEmptyEl.checked }));
 document.querySelector('#boards-reload').addEventListener('click', loadBoards);
 showView(startView(location.hash));   // no hash: the Table (#655)
 
