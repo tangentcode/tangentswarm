@@ -71,12 +71,13 @@ export type TableOpts = {
   rev: boolean;               // the reverse of the sort's own order
   hidden: string[];           // lower-case column names
   doneDays: number;           // the Done column shows items closed or merged in this many days
+  showEmpty: boolean;         // show the columns with no item (#665); off: they are left out
   now?: number;               // ms, for tests; else Date.now()
   query?: string;             // the search box (#634): never stored
   solo?: string;              // the soloed column (#666): never stored
 };
 export const TABLE_KEY = 'swarm-status:table-view';
-export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7 };
+export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7, showEmpty: false };
 const DAY_MS = 86400000;
 
 type Store = Pick<Storage, 'getItem' | 'setItem'>;
@@ -89,7 +90,7 @@ export function cleanOpts(v: unknown): TableOpts {
     ? [...new Set(o.hidden.filter((x) => typeof x === 'string' && x && x.length <= 100).map((x) => (x as string).toLowerCase()))].slice(0, 100)
     : DEFAULT_OPTS.hidden.slice();
   const doneDays = DONE_DAYS.includes(o.doneDays as number) ? (o.doneDays as number) : DEFAULT_OPTS.doneDays;
-  return { sort, rev: o.rev === true, hidden, doneDays };
+  return { sort, rev: o.rev === true, hidden, doneDays, showEmpty: o.showEmpty === true };
 }
 
 // Nothing stored, no storage or a bad value: the defaults.
@@ -333,7 +334,8 @@ export function matchRow(r: Row, query: string): boolean {
 // The table for a pick: "all", one board key, or a list of board keys (#637). The columns are the shared columns of all loaded
 // boards (board-lanes.ts) without Canceled, and with Done last (it holds only the items closed
 // or merged in the Done window), kept to the columns of the shown boards and the columns that a
-// mark on a shown row uses. "only": a column that a shown board lacks.
+// mark on a shown row uses. "only": a column that a shown board lacks. With opts.showEmpty off
+// (the default, #665) a column that no row has a mark in is left out.
 // A row whose marks are all in hidden columns is left out (#631). Swimlanes on: one group per
 // board when all or more than one board is picked, and for a board not picked that has a
 // search row. The rows are sorted by opts.sort in each group.
@@ -384,6 +386,15 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column) && !isDone(m.column)) columns.push(m.column);
   for (const c of shared) if (isDone(c)) columns.push(c);
   for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column)) columns.push(m.column);
+  // Show empty columns off (#665): a column with no mark on any row is left out. The rows of a
+  // hidden (struck-out) column and the search's extra rows count, so their marks still show.
+  // The soloed column (#666) always stays, so a Ctrl-click on its head can end the solo.
+  if (!o.showEmpty) {
+    const marked = new Set<string>();
+    for (const r of all2) for (const m of r.marks) marked.add(m.column);
+    const keep = (c: string): boolean => marked.has(c) || (!!soloK && c.toLowerCase() === soloK);
+    for (let i = columns.length - 1; i >= 0; i--) if (!keep(columns[i])) columns.splice(i, 1);
+  }
   const only = columns.filter((c) => shownBoards.some((b) => !(b.columns || []).includes(c)));
   const hidden = columns.filter((c) => hiddenSet.has(c.toLowerCase()));
   const isHid = (r: Row): boolean => r.marks.every((m) => hiddenSet.has(m.column.toLowerCase()));

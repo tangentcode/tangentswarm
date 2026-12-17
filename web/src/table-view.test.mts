@@ -96,7 +96,7 @@ describe('table rows', () => {
 describe('the table', () => {
   // #631: Done is the last column (it holds only recent items); Canceled is left out.
   it('uses the union of the loaded board columns, without Canceled and with Done last, and marks the ones a board lacks', () => {
-    const t = buildTable([P4, P6], 'all', true)
+    const t = buildTable([P4, P6], 'all', true, {showEmpty: true})
     expect(t.columns).toEqual(['Triage', 'Backlog', 'Active', 'In Progress', 'Auto Review', 'Staging', 'Done'])
     expect(t.only).toEqual(['Active', 'Auto Review', 'Staging'])
   })
@@ -187,7 +187,7 @@ describe('the table', () => {
 
   it('shows only the picked board, with its columns and the columns its PR squares use', () => {
     const other: Board = {...P4, cards: [pr('tangentcode/tangentswarm', 650, 'Staging', ['tangentcode/tangentswarm#629'])]}
-    const t = buildTable([other, P6], 'tangentcode/6', true)
+    const t = buildTable([other, P6], 'tangentcode/6', true, {showEmpty: true})
     expect(t.groups).toHaveLength(1)
     expect(t.groups[0].tag).toBeNull()
     expect(t.groups[0].rows.map((r) => r.number)).toEqual([640, 629, 627])
@@ -485,9 +485,9 @@ describe('the stored table options (#631)', () => {
 
   it('keeps the sort, the reverse, the hidden columns and the Done window across a reload', () => {
     const s = store()
-    const o: TableOpts = {sort: 'furthest', rev: true, hidden: ['Triage'], doneDays: 14}
+    const o: TableOpts = {sort: 'furthest', rev: true, hidden: ['Triage'], doneDays: 14, showEmpty: false}
     writeTableOpts(s, o)
-    expect(readTableOpts(s)).toEqual({sort: 'furthest', rev: true, hidden: ['triage'], doneDays: 14})
+    expect(readTableOpts(s)).toEqual({sort: 'furthest', rev: true, hidden: ['triage'], doneDays: 14, showEmpty: false})
     writeTableOpts(s, {...o, hidden: []})
     expect(readTableOpts(s).hidden).toEqual([])   // all shown stays all shown
   })
@@ -538,7 +538,7 @@ describe('the head stays under the popups (#645)', () => {
 
   it('has heads above the modal z-index with many columns, so the isolation is what keeps them under it', () => {
     const cols = Array.from({length: 20}, (_, i) => `C${i}`)
-    const {html: h} = {html: tableHtml(buildTable([{...P6, columns: cols, cards: [issue('tangentcode/tangentswarm', 1, 'C0')]}], 'all', true))}
+    const {html: h} = {html: tableHtml(buildTable([{...P6, columns: cols, cards: [issue('tangentcode/tangentswarm', 1, 'C0')]}], 'all', true, {showEmpty: true}))}
     const z = [...h.matchAll(/z-index:(\d+)/g)].map((m) => Number(m[1]))
     const modal = zOf('.modal'), pop = zOf('.tv-pop'), dock = zOf('.events-dock')
     expect(modal).not.toBeNull(); expect(pop).not.toBeNull(); expect(dock).not.toBeNull()
@@ -560,7 +560,7 @@ describe('compact head (#633)', () => {
   const labels = (h: string) => [...h.matchAll(/data-col="([^"]*)"[^>]*><div class="rot">([^<]*)<\/div>/g)].map((m) => [m[1], m[2]])
 
   it('puts the count of items in parentheses after a column label, and only the name on an empty column', () => {
-    const h = tableHtml(buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: []}))
+    const h = tableHtml(buildTable([B], 'all', false, {...DEFAULT_OPTS, hidden: [], showEmpty: true}))
     expect(labels(h)).toEqual([['Triage', 'Triage (2)'], ['Deferred', 'Deferred (1)'], ['Active', 'Active (2)'], ['Auto Review', 'Auto Review (2)'], ['Done', 'Done']])
   })
 
@@ -987,5 +987,67 @@ describe('the column solo (#666)', () => {
     const s = {getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => { m.set(k, v) }}
     writeTableOpts(s, {...DEFAULT_OPTS, solo: 'Triage'})
     expect(m.get(TABLE_KEY)).not.toContain('Triage')
+  })
+})
+
+// tangentswarm #665: a column with no item is left out by default; "Show empty columns" shows it.
+describe('empty columns (#665)', () => {
+  const R = 'tangentcode/tangentswarm'
+  const B: Board = {...P6, columns: ['Triage', 'Backlog', 'Active', 'Deferred', 'Auto Review', 'Done'], cards: [
+    issue(R, 1, 'Triage'), issue(R, 2, 'Deferred'), pr(R, 10, 'Auto Review', [`${R}#1`]),
+  ]}
+  const store = () => {
+    const m = new Map<string, string>()
+    return {getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => { m.set(k, v) }}
+  }
+  const heads = (h: string) => [...h.matchAll(/data-col="([^"]*)"/g)].map((m) => m[1])
+
+  it('is off by default, so an empty column is hidden', () => {
+    expect(DEFAULT_OPTS.showEmpty).toBe(false)
+    const t = buildTable([B], 'all', false)
+    expect(t.columns).toEqual(['Triage', 'Deferred', 'Auto Review'])
+    expect(heads(tableHtml(t))).toEqual(['Triage', 'Deferred', 'Auto Review'])
+  })
+
+  it('shows all columns, the empty ones too, when on; off hides them again', () => {
+    const on = buildTable([B], 'all', false, {showEmpty: true})
+    expect(on.columns).toEqual(['Triage', 'Backlog', 'Active', 'Deferred', 'Auto Review', 'Done'])
+    expect(on.counts).toMatchObject({Backlog: 0, Active: 0, Done: 0})
+    expect(heads(tableHtml(on))).toEqual(on.columns)
+    expect(buildTable([B], 'all', false, {showEmpty: false}).columns).toEqual(['Triage', 'Deferred', 'Auto Review'])
+  })
+
+  it('keeps a hidden (struck-out) column that has rows, so it can be shown again', () => {
+    const t = buildTable([B], 'all', false, {hidden: ['deferred']})
+    expect(t.columns).toContain('Deferred')
+    expect(t.hidden).toEqual(['Deferred'])
+    expect(t.hiddenRows).toBe(1)
+  })
+
+  it('keeps the column of a search row that the filters hide', () => {
+    const C: Board = {...B, cards: [...B.cards, issue(R, 3, 'Canceled')]}
+    expect(buildTable([C], 'all', false).columns).not.toContain('Canceled')
+    const t = buildTable([C], 'all', false, {query: '#3'})
+    expect(t.groups[0].rows.map((r) => r.number)).toContain(3)
+    for (const r of t.groups[0].rows) for (const m of r.marks) expect(t.columns).toContain(m.column)
+  })
+
+  it('keeps the head of a soloed empty column, so a Ctrl-click can end the solo', () => {
+    const t = buildTable([B], 'all', false, {solo: 'Backlog'})
+    expect(t.columns).toContain('Backlog')
+    expect(t.solo).toBe('Backlog')
+    expect(tableHtml(t)).toMatch(/<th class="col[^"]* solo"[^>]*data-col="Backlog"/)
+    expect(t.columns).not.toContain('Active')
+  })
+
+  it('stores the choice with the other Table options, so a reload keeps it', () => {
+    const s = store()
+    expect(readTableOpts(s).showEmpty).toBe(false)
+    writeTableOpts(s, {...DEFAULT_OPTS, showEmpty: true})
+    expect(JSON.parse(s.getItem(TABLE_KEY)!).showEmpty).toBe(true)
+    expect(readTableOpts(s).showEmpty).toBe(true)
+    writeTableOpts(s, {...readTableOpts(s), showEmpty: false})
+    expect(readTableOpts(s).showEmpty).toBe(false)
+    expect(cleanOpts({showEmpty: 'yes'}).showEmpty).toBe(false)
   })
 })
