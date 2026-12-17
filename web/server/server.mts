@@ -1,7 +1,7 @@
 // web/server: read-only JSON API (and live push) for the swarm status page, served under /status/.
 // Settings: config.mts ([web] table of the tangentswarm config). How to run: web/README.md.
 //
-// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards} (and health).
+// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards,touched,issue-events} (and health).
 // The one exception is the login of the site (below): /site-login and /site-logout take a POST.
 // It runs fixed commands only. The two dumps run under the swarm venv python with no arguments:
 //   dump_status.py  reads the tmux windows the same way `swarm-tmux-status` does
@@ -67,6 +67,7 @@ import { loadConfig, PYTHON } from './config.mts';
 import { createSiteAuth } from './site-auth.mts';
 import { workerIndex } from './worker-index.mts';
 import { closedByOf, closesOf } from './card-closes.mts';
+import { MAX_REFS, parseRefs } from './issue-events.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -86,12 +87,12 @@ const LIMITS_TIMEOUT_MS = 75000;
 const ROUTES = new Set([
   '/status/api/windows', '/status/api/limits', '/status/api/health', '/status/api/pane',
   '/status/api/parked-screen', '/status/api/transcript', '/status/api/boards', '/status/api/uptime',
-  '/status/api/events',
+  '/status/api/events', '/status/api/touched', '/status/api/issue-events',
 ]);
 
-function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS) {
+function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []) {
   return new Promise((resolve) => {
-    const child = spawn(PYTHON, [script], {
+    const child = spawn(PYTHON, [script, ...args], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env },
     });
@@ -119,13 +120,13 @@ function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS) {
   });
 }
 
-function makeCache(script, ttl, timeoutMs = DUMP_TIMEOUT_MS) {
+function makeCache(script, ttl, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []) {
   let cache = null;      // {at, status, body}
   let inflight = null;   // Promise shared by concurrent requests
   return function get() {
     if (cache && Date.now() - cache.at < ttl) return Promise.resolve(cache);
     if (inflight) return inflight;
-    inflight = runDump(script, timeoutMs).then((r) => {
+    inflight = runDump(script, timeoutMs, args).then((r) => {
       cache = { at: Date.now(), ...r };
       inflight = null;
       return cache;
@@ -136,6 +137,26 @@ function makeCache(script, ttl, timeoutMs = DUMP_TIMEOUT_MS) {
 
 const getSnapshot = makeCache(DUMP, CACHE_MS);
 const getLimits = makeCache(LIMITS, LIMITS_CACHE_MS, LIMITS_TIMEOUT_MS);
+
+// ---- the stopwatch column of the Table view (#664): issue_events.py reads the events DB ------
+// /status/api/touched: {touched: {"owner/repo#n": epoch s}}, the newest real touch of each issue
+// and PR (no noise, no skipped event). Cached, so many pages make one read.
+// /status/api/issue-events?refs=owner/repo#n,...: the event history of one row (parseRefs).
+// No GitHub call: only the local events DB.
+const ISSUE_EVENTS = path.join(HERE, 'issue_events.py');
+const TOUCHED_CACHE_MS = Math.max(10000, Number(process.env.STATUS_TOUCHED_CACHE_MS || 30000));
+const getTouched = makeCache(ISSUE_EVENTS, TOUCHED_CACHE_MS, DUMP_TIMEOUT_MS, ['touched']);
+const historyRuns = new Map();   // refs key -> the running read, shared by the same requests
+function getIssueEvents(q) {
+  const refs = parseRefs(q);
+  if (!refs) return Promise.resolve({ status: 400, body: JSON.stringify({ ok: false, error: `refs must be 1 to ${MAX_REFS} owner/repo#n, comma separated` }) });
+  const k = refs.join(',');
+  if (historyRuns.has(k)) return historyRuns.get(k);
+  if (historyRuns.size >= 4) return Promise.resolve({ status: 503, body: JSON.stringify({ ok: false, error: 'busy: try again' }) });
+  const run = runDump(ISSUE_EVENTS, DUMP_TIMEOUT_MS, ['history', ...refs]).finally(() => historyRuns.delete(k));
+  historyRuns.set(k, run);
+  return run;
+}
 
 // ---- ticket titles and PRs (GitHub REST, cached) ---------------------------------------
 const GH_API = 'https://api.github.com';
@@ -1186,6 +1207,14 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/status/api/events') {
     const r = await feedReply(eventsFeed);
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/touched') {
+    const r = await getTouched();
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/issue-events') {
+    const r = await getIssueEvents(url.searchParams.get('refs'));
     return send(res, r.status, r.body, req.method);
   }
   if (p === '/status/api/limits') {

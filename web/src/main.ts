@@ -13,7 +13,7 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { buildTable, clickSolo, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { ageCell, buildTable, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { wireTableHelp } from './table-help.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
@@ -683,6 +683,72 @@ function drawPop() {
   el.style.top = `${tr.getBoundingClientRect().bottom + window.scrollY + 2}px`;
 }
 function closePop() { tablePop = null; drawPop(); }
+// The stopwatch column (#664): the touch times of /status/api/touched. They are read again when
+// they are older than TOUCHED_MS, and the age cells tick each TICK_MS with no redraw of the table.
+const TOUCHED_API = '/status/api/touched';
+const ISSUE_EVENTS_API = '/status/api/issue-events';
+const TOUCHED_MS = 30000;
+const TICK_MS = 30000;
+let touched = null;
+let touchedAt = 0;
+let touchedLoading = false;
+async function loadTouched() {
+  if (touchedLoading) return;
+  touchedLoading = true;
+  try {
+    const res = await apiFetch(TOUCHED_API, { cache: 'no-store' });
+    const data = await res.json();
+    if (res.ok && data.ok && data.touched && typeof data.touched === 'object') {
+      touched = data.touched;
+      touchedAt = Date.now();
+      tickAges();
+    }
+  } catch { /* the next tick tries again; the cells keep the times they have */ }
+  finally { touchedLoading = false; }
+}
+function touchedStale() { return Date.now() - touchedAt >= TOUCHED_MS; }
+// Draw the age cells again from the current table and touch times.
+function tickAges() {
+  if (!lastTable || boardsMode !== 'table' || tableEl.hidden) return;
+  const now = Date.now();
+  for (const td of tableEl.querySelectorAll('tr[data-key] > td.age')) {
+    const r = rowByKey(lastTable, td.parentElement.dataset.key);
+    if (r) td.outerHTML = ageCell(r, touched, now);
+  }
+}
+setInterval(() => {
+  if (boardsMode !== 'table' || tableEl.hidden || document.hidden) return;
+  if (touchedStale()) loadTouched();
+  tickAges();
+}, TICK_MS);
+// The event history of a row (#664): a click on its age cell. The answer is drawn only when the
+// popup still shows the same row and the same request (a later click wins).
+const histHost = document.createElement('div');
+histHost.id = 'tv-hist-host';
+document.body.append(histHost);
+const hist = latestRequest();
+function closeHist() { hist.stop(); histHost.innerHTML = ''; }
+async function openHist(key) {
+  const r = lastTable && rowByKey(lastTable, key);
+  if (!r) return;
+  const token = hist.start(key);
+  const refs = rowKeys(r);
+  if (!refs.length) { histHost.innerHTML = historyHtml(r, []); return; }
+  histHost.innerHTML = historyHtml(r, 'loading');
+  let state;
+  try {
+    const res = await apiFetch(`${ISSUE_EVENTS_API}?refs=${encodeURIComponent(refs.join(','))}`, { cache: 'no-store' });
+    const data = await res.json();
+    state = res.ok && data.ok && Array.isArray(data.events) ? data.events : { error: data.error || `HTTP ${res.status}` };
+  } catch (e) {
+    state = { error: e.message };
+  }
+  if (!hist.isCurrent(token, key)) return;
+  histHost.innerHTML = historyHtml(r, state);
+}
+histHost.addEventListener('click', (e) => {
+  if (e.target === histHost || e.target.closest('.hclose')) closeHist();
+});
 function setTableOpts(o) {
   tableOpts = o;
   writeTableOpts(tableStore, o);
@@ -841,9 +907,10 @@ function renderBoards() {
     const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo });
     // Out of the table first: the new draw would drop them with the old head.
     placeBarItems(false);
-    tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow());
+    tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow(), touched);
     placeBarItems(true);
     lastTable = t;
+    if (touchedStale()) loadTouched();
     drawPop();
     // Only the number of rows shown (#633, #663), so the line stays short. The load time is the
     // tip. "<X> of <Y> agents active" is #agents-active, set from the windows snapshot.
@@ -902,7 +969,7 @@ function showView(v) {
   tableEl.hidden = v !== 'table';
   tableSearchEl.hidden = v !== 'table';
   showEmptyWrapEl.hidden = v !== 'table';
-  if (v !== 'table') { closePop(); placeBarItems(false); }
+  if (v !== 'table') { closePop(); closeHist(); placeBarItems(false); }
   tableHelp.setShown(v === 'table');   // the help key of the Table view (#657)
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
   const hash = viewHash(v);
@@ -949,6 +1016,7 @@ tableEl.addEventListener('click', (e) => {
   if (e.target.closest('a')) return;
   const tr = e.target.closest('tr[data-key]');
   if (!tr) return;
+  if (e.target.closest('td.age')) { closePop(); openHist(tr.dataset.key); return; }   // the stopwatch (#664)
   tablePop = tablePop && tablePop.key === tr.dataset.key ? null : { key: tr.dataset.key, x: e.pageX };
   drawPop();
 });
@@ -959,13 +1027,18 @@ document.addEventListener('click', (e) => {
   const path = e.composedPath();
   if (tablePop && !path.includes(popHost) && !path.includes(tableEl)) closePop();
 });
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && tablePop) closePop(); });
-// Escape ends a solo (#666) when nothing else takes it: not the row popover, the worker pane,
-// the help key or a search box with text. In the capture phase, so it sees their state before
-// their own Escape listeners close them.
+// Escape closes the event history popup (#664) first, then the row popover.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (hist.key) closeHist();
+  else if (tablePop) closePop();
+});
+// Escape ends a solo (#666) when nothing else takes it: not the row popover, the history popup
+// (#664), the worker pane, the help key or a search box with text. In the capture phase, so it
+// sees their state before their own Escape listeners close them.
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || !tableSolo || boardsMode !== 'table') return;
-  if (tablePop || view || tableHelp.isOpen || (e.target === tableSearchEl && tableSearchEl.value)) return;
+  if (tablePop || hist.key || view || tableHelp.isOpen || (e.target === tableSearchEl && tableSearchEl.value)) return;
   tableSolo = '';
   renderBoards();
 }, true);
