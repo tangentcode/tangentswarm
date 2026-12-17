@@ -5,6 +5,8 @@
 export interface Capacity {
   free?: number | null;
   why?: string;
+  claudes?: number | null;       // the counted Claudes (tangentswarm #663)
+  max_claudes?: number | null;   // their cap
 }
 
 export interface CapacityLine {
@@ -20,4 +22,16 @@ export function capacityLine(cap: Capacity | null | undefined): CapacityLine {
   }
   if (free > 0) return { text: `capacity: ${free} ${free === 1 ? 'start' : 'starts'} free`, cls: 'cap-ok' };
   return { text: `capacity: none${cap.why ? `: ${cap.why}` : ''}`, cls: 'cap-no' };
+}
+
+// "<X> of <Y> agents active" for the status line of the Table view (tangentswarm #663): the
+// counted Claudes of the capacity and their cap. Empty when either is not known (an older
+// server, or the host state could not be read), so the line never shows a wrong number.
+const count = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0;
+
+export function agentsLine(cap: Capacity | null | undefined): string {
+  if (!cap || typeof cap !== 'object') return '';
+  const { claudes, max_claudes: max } = cap;
+  if (!count(claudes) || !count(max)) return '';
+  return `${claudes} of ${max} ${max === 1 ? 'agent' : 'agents'} active`;
 }

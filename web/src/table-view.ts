@@ -532,10 +532,21 @@ export function controlsHtml(t: Table): string {
     + `<label class="toggle">Sort by <select id="table-sort">${sorts}</select></label></div>`;
 }
 
+// The top of the head above ID and Ticket (tangentswarm #663): the board tabs at the left, and
+// at the right the Done and Sort by menus with the Swimlanes toggle, Reload and the status line
+// under them. The table is drawn again on each change, so it has only empty slots: main.ts moves
+// the live elements of the boards bar (#board-tabs, #boards-tools) into them after each draw.
+export const TABS_SLOT = 'tv-tabs-slot';
+export const TOOLS_SLOT = 'tv-tools-slot';
+export function headbarHtml(t: Table): string {
+  return `<div class="tv-headbar"><div class="${TABS_SLOT}"></div>`
+    + `<div class="tv-headright">${controlsHtml(t)}<div class="${TOOLS_SLOT}"></div></div></div>`;
+}
+
 // workers: the worker index of the windows snapshot (#639); null while it is not loaded.
 export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null): string {
-  if (t.query && !t.matches) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
-  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return `<div class="tv-empty">${controlsHtml(t)}<div class="muted pad">No open items.</div></div>`;
+  if (t.query && !t.matches) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
+  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
   const n = t.columns.length + 3;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
@@ -555,7 +566,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null)
     : t.hiddenRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}<th class="t wk" title="the swarm worker of the ticket: click an icon for its screen"></th><th class="t ttl">${controlsHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}<th class="t wk" title="the swarm worker of the ticket: click an icon for its screen"></th><th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const LEGEND_HTML = `<div class="legend">

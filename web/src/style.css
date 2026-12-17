@@ -170,6 +170,9 @@ tr.row-parked td { opacity: 0.9; }
 
 /* boards (kanban) */
 .boards-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 18px; border-bottom: 1px solid var(--line); }
+.boards-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.boards-bar .boards-tools { flex: 1 1 auto; }
+.icon-btn { font-size: 15px; line-height: 1; padding: 2px 7px; }
 /* #627: #boards scrolls on its own; boards-fit.ts sets its max-height to the visible area, so its
    horizontal scrollbar is at the bottom of the window or just above the events panel. */
 #boards { overflow: auto; max-height: calc(100vh - 120px); overscroll-behavior-x: contain; }
@@ -221,9 +224,10 @@ tr.row-parked td { opacity: 0.9; }
 .colrow { margin-top: 3px; }
 .badge.colbadge { background: none; color: var(--fg); border: 1px solid var(--muted); font-weight: 500; }
 
-/* server time and load averages, upper right of the header */
-header { position: relative; padding-right: 230px; }
-.uptime { display: block; position: absolute; top: 18px; right: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+/* server time and load averages, then Log out, at the far right of the header line (#663) */
+.head-end { margin-left: auto; display: flex; align-items: baseline; gap: 12px; }
+.head-end form.logout { display: inline; }
+.uptime { display: inline-block; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
 .uptime::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--muted); vertical-align: 1px; }
 .uptime[link="live"]::before { background: #2da44e; }
 
@@ -254,7 +258,6 @@ header { position: relative; padding-right: 230px; }
 
 /* ---- events panel (#508): a split view at the bottom, or the whole pop-up window ---- */
 .vtab#events-toggle { margin-left: 8px; }
-.views form.logout { display: inline; margin-left: 8px; }
 .events-dock {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 9;   /* under the pane modal (10) */
   height: var(--events-h, 42vh);
@@ -321,8 +324,15 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table tr.done td.t { opacity: 0.7; }
 /* the Done window and Sort by menus: in the empty top-right corner of the head, above "Ticket" (#633) */
 .tv-controls { display: inline-flex; gap: 14px; align-items: center; white-space: nowrap; font-weight: 400; font-size: 12px; }
-.tv-table th.ttl .tv-controls { position: absolute; top: 6px; right: 8px; }
-.tv-empty .tv-controls { padding: 8px 18px 0; }
+/* #663: the head above ID and Ticket holds the board tabs (left, may wrap) and, at the right,
+   the menus with the boards tools under them. main.ts moves the tabs and tools into the slots. */
+.tv-headbar { position: absolute; top: 4px; left: 8px; right: 8px; display: flex; align-items: flex-start; gap: 4px 14px; font-weight: 400; }
+.tv-empty .tv-headbar { position: static; padding: 8px 4px 0; }
+.tv-tabs-slot { min-width: 0; flex: 1 1 auto; }
+.tv-tabs-slot .board-tabs { gap: 3px; }
+.tv-tabs-slot .vtab { font-size: 12px; padding: 1px 7px; }
+.tv-headright { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-left: auto; }
+.tv-tools-slot .boards-tools { gap: 4px 10px; font-size: 12px; justify-content: flex-end; }
 .tv-controls select { background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
 /* #634: a search match that the filters normally hide */
 .tv-table tr.dim td { opacity: 0.4; filter: grayscale(1); }

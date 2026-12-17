@@ -195,7 +195,7 @@ def test_start_capacity_is_the_capacity_line_of_the_agents_screen(dump_status):
     from tangentswarm import agents_view, livestate, slots
     ds = dump_status('[project]\nnumber = 4\n')
     free = ds.start_capacity(_host(ds, 0))
-    assert free == {'free': slots.MAX_CLAUDES, 'why': ''}
+    assert free == {'free': slots.MAX_CLAUDES, 'why': '', 'claudes': 0, 'max_claudes': slots.MAX_CLAUDES}
     full = _host(ds, slots.MAX_CLAUDES)
     none = ds.start_capacity(full)
     assert none['free'] == 0 and none['why'] == f'{slots.MAX_CLAUDES} Claudes run (cap {slots.MAX_CLAUDES})'
@@ -213,7 +213,7 @@ def test_start_capacity_says_unknown_when_the_host_cannot_be_read(dump_status, m
         raise OSError('no /proc')
 
     monkeypatch.setattr(livestate, 'host', boom)
-    assert ds.start_capacity() == {'free': None, 'why': 'OSError: no /proc'}
+    assert ds.start_capacity() == {'free': None, 'why': 'OSError: no /proc', 'claudes': None, 'max_claudes': None}
 
 
 def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatch):
@@ -225,7 +225,29 @@ def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatc
     from tangentswarm import slots
     snap = ds.snapshot('swarm-test')
     assert snap['ok'] and snap['windows'] == []
-    assert snap['capacity'] == {'free': slots.MAX_CLAUDES - 1, 'why': ''}
+    assert snap['capacity'] == {'free': slots.MAX_CLAUDES - 1, 'why': '', 'claudes': 1, 'max_claudes': slots.MAX_CLAUDES}
+
+
+# tangentswarm #663: the Table view shows "<X> of <Y> agents active" from the counted Claudes
+# and their cap in the capacity of the windows snapshot.
+def test_start_capacity_carries_the_counted_claudes_and_their_cap(dump_status, monkeypatch):
+    from tangentswarm import slots
+    ds = dump_status('[project]\nnumber = 4\n')
+    cap = slots.MAX_CLAUDES + 3
+    monkeypatch.setattr(slots, 'MAX_CLAUDES', cap)
+    got = ds.start_capacity(_host(ds, 2))
+    assert (got['claudes'], got['max_claudes']) == (2, cap)
+    json.dumps(got)
+
+
+def test_start_capacity_says_none_when_the_claudes_cannot_be_counted(dump_status):
+    from tangentswarm import slots
+    ds = dump_status('[project]\nnumber = 4\n')
+    got = ds.start_capacity(_host(ds, None))
+    assert got['free'] == 0 and got['why'] == 'cannot count the running Claudes'
+    assert got['claudes'] is None and got['max_claudes'] == slots.MAX_CLAUDES
+    for bad in (-1, True, 1.5, 'x'):
+        assert ds.count_or_none(bad) is None, bad
 
 
 # -- tangentswarm #592: the session found from the transcripts of a worktree -------------------------

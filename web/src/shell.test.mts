@@ -103,11 +103,47 @@ describe('the status page shell', () => {
     expect(main).toContain('writeTableOpts(tableStore, o)')
   })
 
-  // #633: the summary of the Table view is only the number of issues shown, so the bar never wraps.
-  it('keeps the Table summary to the number of issues', () => {
+  // #633: the summary of the Table view is short, so the line never wraps. #663: it is "<N> shown",
+  // and "<X> of <Y> agents active" from the windows snapshot is next to it.
+  it('keeps the Table summary to the number of rows shown and the active agents', () => {
     const main = src('./main.ts')
-    expect(main).toContain("boardsStatusEl.textContent = `${t.shown} ${t.shown === 1 ? 'issue' : 'issues'}${paused}`")
-    for (const gone of ['linked PRs', ' hidden`', 'columns ·', 'open issues ·']) expect(main, gone).not.toContain(gone)
+    expect(main).toContain('boardsStatusEl.textContent = `${t.shown} shown${paused}`')
+    expect(main).toContain('agentsActiveEl.textContent = agentsLine(data.capacity)')
+    for (const gone of ['linked PRs', ' hidden`', 'columns ·', 'open issues ·', "'issue' : 'issues'"]) expect(main, gone).not.toContain(gone)
+  })
+
+  // #663: line 1 is the usage strip; line 2 is the title, the view tabs, the server load and
+  // Log out at the far right, after the load.
+  it('puts Log out at the far right of the header, after the server load', () => {
+    const app = mount()
+    const header = app.querySelector('header')!
+    expect(app.firstElementChild!.tagName.toLowerCase()).toBe('usage-strip')
+    expect(header.querySelector('.views form.logout')).toBeNull()
+    const end = header.lastElementChild!
+    expect(end.className).toBe('head-end')
+    expect([...end.children].map((e) => e.tagName.toLowerCase() + (e.id ? `#${e.id}` : `.${e.className}`)))
+      .toEqual(['server-clock#uptime', 'form.logout'])
+    expect(header.firstElementChild!.querySelector('h1')!.textContent).toBe('Swarm status')
+    const css = src('./style.css')
+    expect(css).toMatch(/\.head-end\s*\{[^}]*margin-left:\s*auto/)
+    expect(css).not.toMatch(/\.uptime\s*\{[^}]*position:\s*absolute/)
+  })
+
+  // #663: the All tab, and the tools that the Table view moves into its head as one group.
+  it('names the all-boards tab All, and groups Swimlanes, the icon Reload and the status', () => {
+    const main = src('./main.ts')
+    expect(main).toContain("[ALL_PICK, 'All', 'Every board']")
+    expect(main).not.toContain("'All boards'")
+    const app = mount()
+    const tools = app.querySelector('.boards-bar > #boards-tools')!
+    for (const id of ['swimlanes-wrap', 'boards-reload', 'boards-status', 'agents-active', 'table-help-wrap']) {
+      expect(tools.querySelector(`#${id}`), id).not.toBeNull()
+    }
+    const reload = app.querySelector('#boards-reload') as HTMLButtonElement
+    expect(reload.textContent).toBe('\u21bb')
+    expect(reload.getAttribute('aria-label')).toBe('Reload the boards')
+    expect(reload.title).toBe('Reload the boards')
+    expect((app.querySelector('#agents-active') as HTMLElement).hidden).toBe(true)
   })
 
   it('main.ts still reads /status/api/limits and feeds only the strip', () => {

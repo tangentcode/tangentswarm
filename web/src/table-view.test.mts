@@ -2,7 +2,7 @@
 // tangentswarm #629: the Table view: one row per open issue, a narrow Kanban grid on the left.
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, colLabel, controlsHtml, clickSort, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
+import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, colLabel, controlsHtml, clickSort, headbarHtml, TABS_SLOT, TOOLS_SLOT, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const issue = (repo: string, number: number, status: string, extra: Record<string, unknown> = {}) =>
@@ -202,7 +202,7 @@ describe('the table HTML', () => {
     const heads = [...h.matchAll(/<th class="([^"]*)"[^>]*>(?:<div class="rot">([^<]*)<\/div>|([^<]*))<\/th>/g)].map((m) => m[2] ?? m[3])
     expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), 'ID', ''])   // '': the worker icon column (#639)
     expect(h).toMatch(/<th class="t wk" [^>]*><\/th><th class="t ttl">/)
-    expect(h).toMatch(/<th class="t ttl"><div class="tv-controls">.*<\/div>Ticket<\/th><\/tr><\/thead>/)
+    expect(h).toMatch(/<th class="t ttl"><div class="tv-headbar">.*<div class="tv-controls">.*<\/div>Ticket<\/th><\/tr><\/thead>/)
     // each matrix head is above the next one, so a leaning label is not hidden under it
     const z = [...h.matchAll(/z-index:(\d+)/g)].map((m) => Number(m[1]))
     expect(z).toHaveLength(t.columns.length)
@@ -590,6 +590,28 @@ describe('compact head (#633)', () => {
     const h = tableHtml(t)
     expect(h).toContain('No open items.')
     expect(h).toContain(controlsHtml(t))
+  })
+})
+
+// tangentswarm #663: the board tabs and the boards tools go into the head above ID and Ticket.
+describe('the head bar of the Table view (#663)', () => {
+  const R = 'tangentcode/tangentswarm'
+  const B: Board = {...P6, columns: ['Triage', 'Active', 'Done'], cards: [issue(R, 1, 'Triage'), issue(R, 2, 'Active')]}
+  it('has one tabs slot at the left and one tools slot under the menus at the right', () => {
+    const t = buildTable([B], 'all', false, DEFAULT_OPTS)
+    const bar = headbarHtml(t)
+    expect(bar).toBe(`<div class="tv-headbar"><div class="${TABS_SLOT}"></div>`
+      + `<div class="tv-headright">${controlsHtml(t)}<div class="${TOOLS_SLOT}"></div></div></div>`)
+    const h = tableHtml(t)
+    expect(h).toContain(`<th class="t ttl">${bar}Ticket</th>`)
+    expect(h.split(TABS_SLOT)).toHaveLength(2)
+    expect(h.split(TOOLS_SLOT)).toHaveLength(2)
+  })
+
+  it('keeps the slots when no item or no search match shows, so the tabs and Reload stay', () => {
+    const empty = buildTable([{...B, cards: []}], 'all', false, DEFAULT_OPTS)
+    const none = buildTable([B], 'all', false, {...DEFAULT_OPTS, query: 'zzz-no-such-ticket'})
+    for (const t of [empty, none]) expect(tableHtml(t)).toContain(`<div class="tv-empty">${headbarHtml(t)}`)
   })
 })
 
