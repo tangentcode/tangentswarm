@@ -14,6 +14,7 @@ import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, w
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
 import { LEGEND_HTML, buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { createModalHistory, startView, viewHash } from './modal-history.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -416,6 +417,7 @@ function openView(v) {
     if (paneOf(v) && !wsLive) paneTimer = setInterval(() => loadScreen(false), PANE_REFRESH_MS);
   }
   wsSendPane();
+  modalHist.opened();   // one Back entry for the modal; a retarget of an open modal adds none (#655)
 }
 
 function noWorkerText(v) {
@@ -445,7 +447,17 @@ function iconClick(e) {
   return true;
 }
 
+// The modal as one history entry (#655): Back closes it; a close by hand goes back over it.
+const modalHist = createModalHistory(history, closePaneNow);
+window.addEventListener('popstate', (e) => modalHist.popped(e.state));
+
+// The close button, a backdrop click or Escape.
 function closePane() {
+  closePaneNow();
+  modalHist.closedByUser();
+}
+
+function closePaneNow() {
   viewSeq += 1;
   view = null;
   tState = null;
@@ -668,7 +680,7 @@ let boardPick;
 function setBoardPick(p) {
   boardPick = p;
   const search = writePickParam(location.search, p);
-  if (search !== location.search) history.replaceState(null, '', location.pathname + search + location.hash);
+  if (search !== location.search) history.replaceState(history.state, '', location.pathname + search + location.hash);
 }
 setBoardPick(startPick(location.search, restored.boardPick).pick);   // into the URL at once
 const ALL = 'all';   // the column-state key of the shared columns of "All boards"
@@ -869,8 +881,8 @@ function showView(v) {
   tableSearchEl.hidden = v !== 'table';
   if (v !== 'table') closePop();
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
-  const hash = boards ? `#${v}` : '';
-  if (location.hash !== hash) history.replaceState(null, '', hash || location.pathname + location.search);
+  const hash = viewHash(v);
+  if (location.hash !== hash) history.replaceState(history.state, '', location.pathname + location.search + hash);
   if (boards && boardsData) renderBoards();
   if (boards) fitBoards(boardsEl, document.querySelector('#events-dock'));
   if (boards && !boardsData && !wsLive) loadBoards();
@@ -942,7 +954,7 @@ swimlanesEl.addEventListener('change', () => {
   renderBoards();
 });
 document.querySelector('#boards-reload').addEventListener('click', loadBoards);
-showView(location.hash === '#boards' ? 'boards' : location.hash === '#table' ? 'table' : 'windows');
+showView(startView(location.hash));   // no hash: the Table (#655)
 
 // ---- events panel (#508): <swarm-events> in a split view at the bottom, or in its own window ----
 // It shares this page's socket (the link below). ?panel=events is the pop-up: only the panel.
@@ -1017,6 +1029,7 @@ if (eventsOnly) {
 }
 if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'open'; } catch { return false; } })()) openEvents();
 if (restored.view && !eventsOnly) openView(restored.view);
+else modalHist.unmarkStale();
 // #627: the boards fill the visible area, so their horizontal scrollbar stays on screen.
 watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', 'header', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
 connectWs();

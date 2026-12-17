@@ -3,6 +3,7 @@
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
 import {SHELL_HTML} from './shell.ts'
+import {startView} from './modal-history.ts'
 import './usage-strip.ts'
 
 const src = (name: string) => readFileSync(new URL(name, import.meta.url), 'utf8')
@@ -76,7 +77,8 @@ describe('the status page shell', () => {
     expect(tabs.slice(0, 4)).toEqual(['Windows', 'Boards', 'Table', 'Events'])
     const section = app.querySelector('#view-boards')!
     for (const id of ['table-view', 'board-tabs', 'swimlanes', 'boards-reload']) expect(section.querySelector(`#${id}`), id).not.toBeNull()
-    expect(src('./main.ts')).toContain(`location.hash === '#table' ? 'table'`)
+    expect(src('./main.ts')).toContain('showView(startView(location.hash))')
+    expect(startView('#table')).toBe('table')
   })
 
   // tangentswarm #634: the search box is in the top nav line, hidden until the Table view.

@@ -90,19 +90,20 @@ body.modal-open { overflow: hidden; }
   background: rgba(0, 0, 0, 0.6);
   display: flex; align-items: center; justify-content: center;
   padding: 2vh 2vw;
+  height: 100vh; height: 100dvh;   /* dvh: the visible area of a mobile browser (#655) */
 }
 .modal[hidden] { display: none; }
 .modal-box {
   display: flex; flex-direction: column;
-  width: min(100%, 1400px); max-height: 96vh;
+  width: min(100%, 1400px); max-height: 96vh; max-height: 96dvh; min-height: 0; min-width: 0;
   background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
 }
-.modal-head { display: flex; align-items: baseline; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.modal-head { flex: none; display: flex; align-items: baseline; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .modal-title { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modal-close { background: none; border: 0; color: var(--muted); font-size: 20px; cursor: pointer; line-height: 1; }
 .modal-close:hover { color: var(--fg); }
 .term {
-  margin: 0; padding: 10px 12px; overflow: auto; flex: 1;
+  margin: 0; padding: 10px 12px; overflow: auto; flex: 1; min-height: 0;
   background: #0b0d10; color: #e6e6e6;
   font: 12px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: pre;
@@ -113,6 +114,22 @@ body.modal-open { overflow: hidden; }
 .badge.parked { background: var(--shell); }
 .badge.dead { background: var(--error); color: #fff; }
 tr.row-parked td { opacity: 0.9; }
+
+/* The pane modal on a phone (#655): it fills the visible area, so its head and the close button
+   stay on screen at the top; only the screen or the transcript scrolls. */
+@media (max-width: 700px) {
+  /* 100vw, not inset: 0 alone: wide page content can make the layout viewport wider than the
+     screen, and the close button at the right end of the head would be off screen. */
+  .modal {
+    right: auto; width: 100vw;
+    align-items: stretch; padding: 0;
+    padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom);
+  }
+  .modal-box { width: 100%; height: 100%; max-height: none; border-radius: 0; border: 0; }
+  .modal-head > :not(.modal-title):not(.modal-close) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .modal-head { align-items: center; }
+  .modal-close { min-width: 44px; min-height: 44px; font-size: 26px; }
+}
 .btn {
   background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px;
   padding: 1px 8px; font-size: 12px; cursor: pointer;
@@ -122,7 +139,7 @@ tr.row-parked td { opacity: 0.9; }
 .tbtn { margin-top: 4px; }
 
 /* transcript */
-.transcript { flex: 1; overflow: auto; padding: 8px 12px 14px; }
+.transcript { flex: 1; min-height: 0; overflow: auto; padding: 8px 12px 14px; }
 .transcript[hidden], .term[hidden] { display: none; }
 .tmore { text-align: center; padding: 4px 0 10px; }
 .tmsg { margin: 10px 0; padding: 6px 10px; border-left: 3px solid var(--line); }
