@@ -8,15 +8,20 @@ verdict (classify), and the webhook acts on it (webhook.Executor.triage_wake, do
           section, and a GitHub issue type of Feature, Bug or Task. The swarm moves it to
           Backlog (the build queue) itself; a new issue with no Status skips Triage. No wake.
   rule 2  any other ticket that is not a clear bug: MinBot rewrites it into the template (the
-          original text kept verbatim in a quoted block or its own section), adds or cleans up
-          what is missing, and posts the rewrite to Michal as a suggestion. It waits for his
-          approval before any build.
+          original text kept verbatim in a quoted block or its own section) and adds or cleans
+          up what is missing. A ticket of another requester waits in Triage for Michal's
+          approval (the rewrite is posted to him as a suggestion). A ticket of Michal's own
+          login (tangentstorm, by hand or by Claude Code) does not wait for him: MinBot moves
+          it to Backlog once it is rewritten (tangentswarm #653).
   rule 3  a clearly identified bug report (issue type Bug, or the label bug), or a fix to
           existing behavior: MinBot may fix it directly, without waiting.
-  rule 4  a feature request with no mockup: MinBot makes the mockup and waits for Michal's
-          explicit go-ahead. This wins over rule 1: a well-formed feature ticket of Michal's
-          with no mockup (platform #1007, #1008: "no mockup: an MCP change") is not
-          auto-approved, also once its issue type is filled in.
+  rule 4  a feature request with no mockup: MinBot makes the mockup. For another requester it
+          waits for Michal's explicit go-ahead. For a ticket of Michal's own login, MinBot makes
+          the mockup if it knows how, then decides itself whether it needs Michal's call; by
+          default it moves the ticket to Backlog without waiting (tangentswarm #653). This wins
+          over rule 1: a well-formed feature ticket of Michal's with no mockup (platform #1007,
+          #1008: "no mockup: an MCP change") is not auto-approved, also once its issue type is
+          filled in.
 
 A human-review issue gets no verdict here: it waits in Triage for Michal (board.triage_hold).
 A ticket filed straight into Backlog stays there (#502): only a card in Triage, or a new card
@@ -41,7 +46,9 @@ COMMENT = re.compile(r'<!--.*?-->', re.S)
 PICTURE = re.compile(r'!\[[^\]]*\]\(\s*https?://[^)\s]+|<img\b[^>]*\bsrc\s*=\s*["\']?https?://|```\s*mermaid',
                      re.I)
 
-Verdict = namedtuple('Verdict', 'rule why rewrite', defaults=(False,))  # rewrite: rule 2 too
+# rewrite: rule 2 too. michal: the author is Michal's own login (tangentswarm #653): rules 2 and
+# 4 then do not wait in Triage for his approval.
+Verdict = namedtuple('Verdict', 'rule why rewrite michal', defaults=(False, False))
 
 
 def applies(b):
@@ -96,10 +103,14 @@ def labels(issue):
     return {(x or {}).get('name', '').lower() for x in ((issue.get('labels') or {}).get('nodes') or ())}
 
 
+def by_michal(issue):
+    """True when the issue author is Michal's own login (by hand or by Claude Code)."""
+    return ((issue.get('author') or {}).get('login') or '') == MICHAL
+
+
 def by_claude_code_for_michal(issue):
     """True when Claude Code filed the issue under Michal's own login."""
-    return (((issue.get('author') or {}).get('login') or '') == MICHAL
-            and bool(MARK.search(issue.get('body') or '')))
+    return by_michal(issue) and bool(MARK.search(issue.get('body') or ''))
 
 
 def has_mockup(issue):
@@ -123,34 +134,49 @@ def is_feature(issue):
 def classify(issue):
     """The Verdict (rule 1 to 4 of the module doc, and why) of an open issue that is not
     human-review. issue: GraphQL {title, body, author{login}, issueType{name}, labels}."""
-    mine = by_claude_code_for_michal(issue)
+    michal, mine = by_michal(issue), by_claude_code_for_michal(issue)
     gaps = template_gaps(issue)
     if is_feature(issue) and not is_bug(issue) and not has_mockup(issue):
         return Verdict(4, 'a feature request with no mockup' + (f" (it also lacks {'; '.join(gaps)})" if gaps else ''),
-                       rewrite=bool(gaps) and not mine)
+                       rewrite=bool(gaps), michal=michal)
     if mine and not gaps:
         return Verdict(1, f'filed by Claude Code under {MICHAL} and it matches the platform issue template')
     if is_bug(issue):
         return Verdict(3, 'a clearly identified bug report')
-    who = 'Claude Code under Michal\'s name, but it' if mine else 'another requester, and it'
+    who = ('Claude Code under Michal\'s name, but it' if mine else
+           f'Michal ({MICHAL}) by hand, and it' if michal else 'another requester, and it')
     return Verdict(2, f"filed by {who} does not match the platform issue template"
-                      + (f" (it lacks {'; '.join(gaps)})" if gaps else ''))
+                      + (f" (it lacks {'; '.join(gaps)})" if gaps else ''), michal=michal)
 
 
+REWRITE = ("Rewrite it into the platform issue template (.github/ISSUE_TEMPLATE/issue.md). Keep the "
+           "original text verbatim in a quoted block or a separate section, and add or clean up what is "
+           "missing.")
+# another requester's ticket: it waits in Triage for Michal (rules 2 and 4)
 TELL = {
-    2: ("Rewrite it into the platform issue template (.github/ISSUE_TEMPLATE/issue.md). Keep the "
-        "original text verbatim in a quoted block or a separate section, and add or clean up what is "
-        "missing. Post the rewrite to Michal as a suggestion. It waits in Triage for his approval "
+    2: (REWRITE + " Post the rewrite to Michal as a suggestion. It waits in Triage for his approval "
         "before any build."),
     3: ("It is a clearly identified bug report: you may fix it directly, without waiting for Michal "
         "(approve it into Backlog)."),
     4: ("It is a feature request with no mockup: make the mockup, then wait for Michal's explicit "
         "go-ahead. Do not move it to Backlog: Michal has the final say on adding features."),
 }
+# tangentswarm #653: a ticket of Michal's own login does not wait in Triage for his approval
+TELL_MICHAL = {
+    2: (f"Michal ({MICHAL}) filed it: it does not wait in Triage for his approval. " + REWRITE
+        + " Then move it to Backlog."),
+    4: (f"It is a feature request of Michal's ({MICHAL}) with no mockup: make the mockup if you know "
+        "how. Then decide yourself whether you need Michal's approval. Most of the time, move it to "
+        "Backlog without waiting for him; keep it in Triage only when you really need his call."),
+}
 
 
 def tell(verdict):
-    """The manager's instruction for a verdict of rule 2, 3 or 4."""
-    rules = f"{verdict.rule} and 2" if verdict.rewrite and verdict.rule != 2 else f"{verdict.rule}"
-    also = f" {TELL[2]}" if verdict.rewrite and verdict.rule != 2 else ''
-    return f"intake rule {rules} (tangentswarm #649): {verdict.why}. {TELL[verdict.rule]}{also}"
+    """The manager's instruction for a verdict of rule 2, 3 or 4. Rules 2 and 4 of a ticket of
+    Michal's own login (verdict.michal) do not wait in Triage for his approval (#653)."""
+    both = verdict.rewrite and verdict.rule != 2
+    rules = f"{verdict.rule} and 2" if both else f"{verdict.rule}"
+    tells = TELL_MICHAL if verdict.michal and verdict.rule in TELL_MICHAL else TELL
+    # rule 4 of Michal's decides the move itself: only the rewrite is added to it
+    also = f" {REWRITE if tells is TELL_MICHAL else TELL[2]}" if both else ''
+    return f"intake rule {rules} (tangentswarm #649): {verdict.why}. {tells[verdict.rule]}{also}"

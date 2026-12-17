@@ -1,6 +1,7 @@
 """tangentswarm #649: the MinBot ticket intake of the platform board (intake.py).
 
-Rules 1 to 4 each have a classify test and a webhook test. Also: a ticket filed straight into
+Rules 1 to 4 each have a classify test and a webhook test. Rules 2 and 4 are tested for a
+ticket of Michal's own login (no wait for his approval, #653) and of another requester (waits). Also: a ticket filed straight into
 Backlog stays in Backlog (#502), and a human-review issue still waits for Michal.
 
 Classes checked (AGENTS.md): 1 (the card is read again right before the auto-approve move),
@@ -100,8 +101,10 @@ def test_rule3_a_clear_bug_report_may_be_fixed_directly(i):
 def test_rule4_platform_1007_waits_for_michal_also_once_its_type_is_filled_in(kind):
     """The retroactive check: platform #1007 and #1008 are well-formed but have no mockup."""
     v = intake.classify(issue(kind=kind, mockup=NO_MOCKUP))
-    assert v.rule == 4 and not v.rewrite
-    assert 'mockup' in intake.tell(v) and "go-ahead" in intake.tell(v)
+    assert v.rule == 4 and v.michal and v.rewrite == (kind is None)  # #653: no type is a gap to fix
+    # tangentswarm #653: Michal's own ticket: minbot decides, it does not wait for his go-ahead
+    t = intake.tell(v)
+    assert 'mockup if you know how' in t and 'decide yourself' in t and 'go-ahead' not in t
 
 
 @pytest.mark.parametrize('mockup', ['![short description of the wanted UI](url)',  # the placeholder
@@ -121,6 +124,45 @@ def test_rule4_for_another_requester_also_asks_for_the_rewrite():
     assert v.rule == 4 and v.rewrite
     t = intake.tell(v)
     assert 'rule 4 and 2' in t and 'mockup' in t and 'verbatim' in t
+
+
+# -- tangentswarm #653: Michal's own tickets do not wait in Triage for his approval ----------
+
+MICHAL_BY_HAND = dict(mark='')  # Michal's login, no Claude Code mark
+
+
+@pytest.mark.parametrize('extra', [{}, MICHAL_BY_HAND])
+def test_rule2_michals_ticket_is_rewritten_and_moved_to_backlog_without_waiting(extra):
+    v = intake.classify(issue(kind='Task', skip=('Tests',), **extra))
+    assert v.rule == 2 and v.michal and 'another requester' not in v.why
+    t = intake.tell(v)
+    assert 'verbatim' in t and 'Then move it to Backlog' in t and 'does not wait' in t
+    assert 'waits in Triage for his approval' not in t and 'suggestion' not in t
+
+
+@pytest.mark.parametrize('author', ['someone-else', 'tangentcode-minbot', 'Tangentstorm-not'])
+def test_rule2_another_requesters_ticket_waits_in_triage_for_michal(author):
+    v = intake.classify(issue(author=author, kind='Task', skip=('Tests',)))
+    assert v.rule == 2 and not v.michal
+    t = intake.tell(v)
+    assert 'suggestion' in t and 'waits in Triage for his approval' in t and 'Then move it' not in t
+
+
+@pytest.mark.parametrize('extra', [{}, MICHAL_BY_HAND])
+def test_rule4_michals_feature_with_gaps_gets_the_rewrite_and_minbots_call(extra):
+    v = intake.classify(issue(kind=None, mockup=NO_MOCKUP, skip=('Tests',), **extra))
+    assert v.rule == 4 and v.rewrite and v.michal
+    t = intake.tell(v)
+    assert 'rule 4 and 2' in t and 'verbatim' in t and 'mockup if you know how' in t
+    assert 'decide yourself' in t and 'go-ahead' not in t and 'suggestion' not in t
+    assert 'waits in Triage for his approval' not in t
+
+
+def test_rule4_another_requesters_feature_waits_for_michals_go_ahead():
+    v = intake.classify(issue(author='someone-else', kind='Feature', mockup=NO_MOCKUP))
+    assert v.rule == 4 and not v.rewrite and not v.michal
+    t = intake.tell(v)
+    assert 'go-ahead' in t and 'Do not move it to Backlog' in t and 'decide yourself' not in t
 
 
 def test_the_intake_runs_on_the_platform_board_only():
@@ -226,6 +268,35 @@ def test_rules_2_to_4_stay_in_triage_and_tell_the_manager_the_rule(data, rule, w
     ex.run(opened(1103))
     assert gh.moves == [(P4, 1103, board.TRIAGE)] and ex.errors == []
     assert len(posts) == 1 and f'intake rule {rule}' in posts[0]['reason'] and words in posts[0]['reason']
+
+
+@pytest.mark.parametrize('author, words, not_words', [
+    (intake.MICHAL, ('Then move it to Backlog', 'does not wait'), ('waits in Triage for his approval',)),
+    ('someone-else', ('waits in Triage for his approval', 'suggestion'), ('Then move it to Backlog',)),
+])
+def test_rule2_the_wake_says_whether_to_wait_for_michal_by_author(author, words, not_words):
+    """tangentswarm #653: platform#1023 (Michal's, no template) was told to wait for him."""
+    gh, posts = Gh(), []
+    gh.add(P4, 1110, issue(author=author, kind='Task', skip=('Tests',), mark=''))
+    Ex(gh, P4, posts).run(opened(1110))
+    assert gh.moves == [(P4, 1110, board.TRIAGE)] and len(posts) == 1
+    reason = posts[0]['reason']
+    assert 'intake rule 2' in reason and all(w in reason for w in words)
+    assert not any(w in reason for w in not_words)
+
+
+@pytest.mark.parametrize('author, words, not_words', [
+    (intake.MICHAL, ('mockup if you know how', 'decide yourself'), ('go-ahead',)),
+    ('someone-else', ('go-ahead', 'Do not move it to Backlog'), ('decide yourself',)),
+])
+def test_rule4_the_wake_says_whether_to_wait_for_michal_by_author(author, words, not_words):
+    gh, posts = Gh(), []
+    gh.add(P4, 1111, issue(author=author, kind='Feature', mockup=NO_MOCKUP))
+    Ex(gh, P4, posts).run(opened(1111))
+    assert gh.moves == [(P4, 1111, board.TRIAGE)] and len(posts) == 1
+    reason = posts[0]['reason']
+    assert 'intake rule 4' in reason and all(w in reason for w in words)
+    assert not any(w in reason for w in not_words)
 
 
 def test_a_ticket_filed_straight_into_backlog_stays_there():
