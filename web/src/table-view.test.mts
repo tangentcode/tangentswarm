@@ -81,10 +81,15 @@ describe('table rows', () => {
     expect(r.marks.filter((m) => m.kind === 'pr')).toHaveLength(1)
   })
 
-  it('gives a card with no status the No status column, and keeps a draft item as a note row', () => {
+  it('gives a card with no status the Inbox column (#671), and keeps a draft item as a note row', () => {
     const b: Board = {...P6, cards: [{kind: 'draft', title: 'idea', id: 'PVTI_1'}]}
     const r = tableRows([b])[0]
-    expect([r.kind, r.column, r.number]).toEqual(['note', 'No status', null])
+    expect([r.kind, r.column, r.number]).toEqual(['note', 'Inbox', null])
+  })
+
+  it('puts a "No status" card and an Inbox card in the one Inbox column (#671)', () => {
+    const b: Board = {...P6, cards: [{kind: 'draft', title: 'a', id: 'PVTI_1', status: 'No status'}, {kind: 'draft', title: 'b', id: 'PVTI_2', status: 'Inbox'}]}
+    expect(tableRows([b]).map((r) => r.column)).toEqual(['Inbox', 'Inbox'])
   })
 })
 

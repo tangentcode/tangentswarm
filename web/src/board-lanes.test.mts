@@ -31,11 +31,23 @@ describe('board names', () => {
 
 describe('sharedColumns', () => {
   it('is one column list for all boards, with a column of a later board next to its neighbor', () => {
-    expect(sharedColumns([MN, METH, BEX])).toEqual(['Todo', 'Backlog', 'In Progress', 'Review', 'Staging', 'Done', 'No status'])
+    expect(sharedColumns([MN, METH, BEX])).toEqual(['Inbox', 'Todo', 'Backlog', 'In Progress', 'Review', 'Staging', 'Done'])
   })
-  it('adds a status that only a card has, and puts "No status" last', () => {
+  it('adds a status that only a card has, and puts "No status" first as "Inbox" (#671)', () => {
     const b: Board = {number: 1, columns: ['A'], cards: [card('No status', 1), card('Odd', 2)]}
-    expect(sharedColumns([b, {number: 2, columns: ['A', 'B']}])).toEqual(['A', 'B', 'Odd', 'No status'])
+    expect(sharedColumns([b, {number: 2, columns: ['A', 'B']}])).toEqual(['Inbox', 'A', 'B', 'Odd'])
+  })
+  it('makes Inbox, no status and "No status" one column, first, also when a board lists Inbox later (#671)', () => {
+    const a: Board = {number: 1, columns: ['Backlog', 'Inbox', 'Done'], cards: [card('Inbox', 1)]}
+    const b: Board = {number: 2, columns: ['Backlog', 'Done'], cards: [{number: 2}, card('No status', 3), card('inbox', 4)]}
+    expect(sharedColumns([a, b])).toEqual(['Inbox', 'Backlog', 'Done'])
+    const s = shared([a, b])
+    expect(s.lanes[0].cells[0].map((c) => c.number)).toEqual([1])
+    expect(s.lanes[1].cells[0].map((c) => c.number)).toEqual([2, 3, 4])
+    expect(s.counts).toEqual([4, 0, 0])
+  })
+  it('has no Inbox column when no board has it and every card has a status', () => {
+    expect(sharedColumns([{number: 1, columns: ['A', 'B'], cards: [card('B', 1)]}])).toEqual(['A', 'B'])
   })
   it('is empty for no boards', () => {
     expect(sharedColumns([])).toEqual([])
@@ -51,7 +63,7 @@ describe('shared (swimlanes on)', () => {
     expect(s.lanes[0].cells[at('Backlog')].map((c) => c.number)).toEqual([1, 3])
     expect(s.lanes[0].cells[at('In Progress')]).toEqual([])
     expect(s.lanes[1].cells[at('In Progress')].map((c) => c.number)).toEqual([10])
-    expect(s.lanes[2].cells[at('No status')].map((c) => c.number)).toEqual([21])
+    expect(s.lanes[2].cells[at('Inbox')].map((c) => c.number)).toEqual([21])
   })
   it('counts the cards per column over all lanes, and per lane', () => {
     expect(s.counts.reduce((a, b) => a + b, 0)).toBe(7)

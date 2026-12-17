@@ -2,7 +2,7 @@
 // tangentswarm #512: the Boards view lists every open project of the org under a short label.
 // No GitHub here: fetchProjects is a fake.
 import {describe, expect, it} from 'vitest'
-import {columnIndex, createProjectLists, defaultLabel, mergeBoards, pickBoards, swarmKeysOf, type Project} from './board-list.mts'
+import {columnIndex, createProjectLists, defaultLabel, inboxColumns, mergeBoards, pickBoards, swarmKeysOf, type Project} from './board-list.mts'
 
 const CONFIGURED = [
   {number: 4, owner: 'tangentcode', repos: ['tangentcode/platform'], columns: ['Backlog', 'Done'], name: 'platform'},
@@ -206,5 +206,28 @@ describe('columnIndex', () => {
 describe('swarmKeysOf', () => {
   it('is the owner/number keys of the configured boards, in config order, each once', () => {
     expect(swarmKeysOf([...CONFIGURED, {number: 4, owner: 'TangentCode'}, {number: 1.5, owner: 'x'}])).toEqual(['tangentcode/4', 'tangentcode/6'])
+  })
+})
+
+// tangentswarm #671: no status and the Inbox option are one column, "Inbox", at the far left.
+describe('inboxColumns', () => {
+  it('drops the Inbox option and puts Inbox first', () => {
+    expect(inboxColumns(['Triage', 'Inbox', 'Backlog', 'Done'], [])).toEqual(['Inbox', 'Triage', 'Backlog', 'Done'])
+  })
+  it('puts a card with no status, or with the Inbox status in any case, in the Inbox column', () => {
+    const cards: {status?: string; n: number}[] = [{n: 1}, {status: '', n: 2}, {status: 'Inbox', n: 3}, {status: 'INBOX', n: 4}, {status: 'Backlog', n: 5}]
+    const cols = inboxColumns(['Backlog', 'Inbox'], cards)
+    expect(cols).toEqual(['Inbox', 'Backlog'])
+    expect(cards.map((c) => c.status)).toEqual(['Inbox', 'Inbox', 'Inbox', 'Inbox', 'Backlog'])
+  })
+  it('shows Inbox first also on a board that has no Inbox option, and adds an unknown card status after the options', () => {
+    const cards = [{status: 'Odd'}, {status: undefined}]
+    expect(inboxColumns(['Backlog', 'Done'], cards)).toEqual(['Inbox', 'Backlog', 'Done', 'Odd'])
+    expect(cards.map((c) => c.status)).toEqual(['Odd', 'Inbox'])
+  })
+  it('does not change the option list it was given', () => {
+    const options = ['Inbox', 'Done']
+    inboxColumns(options, [])
+    expect(options).toEqual(['Inbox', 'Done'])
   })
 })

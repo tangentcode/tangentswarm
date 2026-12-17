@@ -3,7 +3,7 @@
 // its column, and each PR that closes it has a blue diamond in the PR's own column. A PR that
 // closes no shown issue has its own row with only its diamond. Canceled items are left out, and
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
-import { boardKeyOf, boardTag, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
+import { boardKeyOf, boardTag, columnOfStatus, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { ICON_LEGEND, iconHtml, isNeedsInput, refOf as workerRef, type Index } from './worker-icon.ts';
 
 export type Mark = {
@@ -128,7 +128,6 @@ export function clickSort(o: TableOpts, sort: SortKey): TableOpts {
 
 const CANCELED = new Set(['canceled', 'cancelled']);
 const DONE = new Set(['done', ...CANCELED]);
-const NO_STATUS = 'No status';
 
 type LinkedPr = { ref?: string; title?: string; url?: string; draft?: boolean };
 type TCard = Card & {
@@ -137,7 +136,7 @@ type TCard = Card & {
   created?: string; updated?: string; moved?: string; closed?: string; closedBy?: LinkedPr[];
 };
 
-const colOf = (c: TCard): string => c.status || NO_STATUS;
+const colOf = (c: TCard): string => columnOfStatus(c.status);   // Inbox for no status (#671)
 const ms = (s: unknown): number => {
   const t = Date.parse(String(s || ''));
   return Number.isFinite(t) ? t : 0;

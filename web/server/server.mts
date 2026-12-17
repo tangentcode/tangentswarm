@@ -62,7 +62,7 @@ import { readVersion } from './version.mts';
 import { createFeed } from './feed.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
 import { createBoardEvents } from './board-events.mts';
-import { columnIndex, createProjectLists, mergeBoards, pickBoards, swarmKeysOf } from './board-list.mts';
+import { columnIndex, createProjectLists, inboxColumns, mergeBoards, pickBoards, swarmKeysOf } from './board-list.mts';
 import { loadConfig, PYTHON } from './config.mts';
 import { createSiteAuth } from './site-auth.mts';
 import { workerIndex } from './worker-index.mts';
@@ -1052,10 +1052,7 @@ async function getBoards(params, wait = true) {
       const w = c.repo && c.number ? workers.get(`${c.repo.toLowerCase()}#${c.number}`) : null;
       if (w) c.worker = w;
     }
-    const columns = (g && g.options.length ? g.options : b.columns).slice();
-    for (const c of cards) if (c.status && !columns.includes(c.status)) columns.push(c.status);
-    if (cards.some((c) => !c.status)) columns.push('No status');
-    for (const c of cards) if (!c.status) c.status = 'No status';
+    const columns = inboxColumns(g && g.options.length ? g.options : b.columns, cards);   // #671
     return {
       number: b.number,
       owner: b.owner,

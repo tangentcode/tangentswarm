@@ -20,7 +20,11 @@ export type Lane = { board: Board; tag: Tag; cells: TaggedCard[][]; count: numbe
 export type Shared = { columns: string[]; counts: number[]; lanes: Lane[] };
 
 export const SWIMLANES_KEY = 'swarm-status:board-swimlanes';
-const NO_STATUS = 'No status';
+// tangentswarm #671: "No status" and the Inbox option are one column, labeled "Inbox", at the far
+// left. The server sends it so; a card with no status (or "No status") counts as Inbox here too.
+export const INBOX = 'Inbox';
+export const columnOfStatus = (s: string | undefined): string =>
+  !s || s === 'No status' || s.trim().toLowerCase() === 'inbox' ? INBOX : s;
 
 // A project number is not unique across owners: the key is owner/number when the server sends it.
 export const boardKeyOf = (b: Board): string => String(b.key || b.number);
@@ -34,28 +38,28 @@ export const boardTag = (b: Board): Tag => ({ key: boardKeyOf(b), label: boardLa
 
 // One column list for all boards: the columns of the first board, and each column that only
 // a later board has right after the column before it on that board. A status that only a
-// card has comes after them, and "No status" is last.
+// card has comes after them. Inbox (also "No status") is first.
 export function sharedColumns(boards: Board[]): string[] {
   const out: string[] = [];
   for (const b of boards) {
     let at = -1;
     for (const col of b.columns || []) {
-      if (col === NO_STATUS) continue;
+      if (columnOfStatus(col) === INBOX) continue;
       const i = out.indexOf(col);
       if (i >= 0) { at = i; continue; }
       at += 1;
       out.splice(at, 0, col);
     }
   }
-  let noStatus = boards.some((b) => (b.columns || []).includes(NO_STATUS));
+  let inbox = boards.some((b) => (b.columns || []).some((col) => columnOfStatus(col) === INBOX));
   for (const b of boards) {
     for (const c of b.cards || []) {
-      const col = c.status || NO_STATUS;
-      if (col === NO_STATUS) noStatus = true;
+      const col = columnOfStatus(c.status);
+      if (col === INBOX) inbox = true;
       else if (!out.includes(col)) out.push(col);
     }
   }
-  if (noStatus) out.push(NO_STATUS);
+  if (inbox) out.unshift(INBOX);
   return out;
 }
 
@@ -68,7 +72,7 @@ export function shared(boards: Board[]): Shared {
     const tag = boardTag(board);
     const cells: TaggedCard[][] = columns.map(() => []);
     for (const c of board.cards || []) {
-      const i = index.get(c.status || NO_STATUS) as number;
+      const i = index.get(columnOfStatus(c.status)) as number;
       cells[i].push({ ...c, board: tag });
       counts[i] += 1;
     }
