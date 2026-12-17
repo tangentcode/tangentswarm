@@ -13,8 +13,9 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { LEGEND_HTML, buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
+import { wireTableHelp } from './table-help.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -644,6 +645,8 @@ let boardsMode = 'boards';   // 'boards' or 'table': the two views of the board 
 const tableStore = (() => { try { return localStorage; } catch { return null; } })();
 let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631)
 const tableSearchEl = document.querySelector('#table-search');
+// The "?" button at the far right of the boards bar: the help key of the Table view (#657).
+const tableHelp = wireTableHelp(app);
 let tableQuery = '';   // the search box (#634): only in memory, so a clear gives the prior view
 // The row popover (#638): the key of the open row and the page x of the click. It is drawn again
 // from the new table on each draw, so a push keeps it current, under its row also after a new
@@ -821,7 +824,7 @@ function renderBoards() {
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
     const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery });
-    tableEl.innerHTML = LEGEND_HTML + boardNotes(shown) + tableHtml(t, markCue, workersNow());
+    tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow());
     lastTable = t;
     drawPop();
     // Only the number of issues shown (#633), so the bar does not wrap. The load time is the tip.
@@ -880,6 +883,7 @@ function showView(v) {
   tableEl.hidden = v !== 'table';
   tableSearchEl.hidden = v !== 'table';
   if (v !== 'table') closePop();
+  tableHelp.setShown(v === 'table');   // the help key of the Table view (#657)
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
   const hash = viewHash(v);
   if (location.hash !== hash) history.replaceState(history.state, '', location.pathname + location.search + hash);

@@ -2,6 +2,7 @@
 // The account limits show only as the usage strip at the top (tangentswarm #548): there is no
 // limits side panel, so the windows table has the full width.
 import { LOGOUT_PATH } from './site-login.ts';
+import { TABLE_HELP_HTML } from './table-help.ts';
 // The Table view's own controls (Done window, Sort by) are in the head of the table, not in the
 // boards bar (tangentswarm #633): table-view.ts draws them.
 
@@ -34,6 +35,7 @@ export const SHELL_HTML = `
       <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
       <button type="button" id="boards-reload" class="btn">Reload</button>
       <span id="boards-status" class="muted small"></span>
+      ${TABLE_HELP_HTML}
     </div>
     <p id="boards-error" class="error" hidden></p>
     <div id="boards"><div class="muted pad">Loading…</div></div>
