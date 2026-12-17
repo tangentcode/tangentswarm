@@ -359,8 +359,12 @@ def with_short(a, short):
     return a
 
 
-def main():
+def bar_accounts():
+    """The accounts of the usage strip, in page order, each with its short bar title.
+
+    The titles come from webconfig.bar_labels(): the defaults, then [web] bar_labels (#661)."""
     from concurrent.futures import ThreadPoolExecutor
+    labels = webconfig.bar_labels()
     with ThreadPoolExecutor(max_workers=4) as ex:
         f_claude = ex.submit(claude)
         f_gemini = ex.submit(gemini)
@@ -370,9 +374,13 @@ def main():
         f_gh = ex.submit(lambda: (lambda g: (g, github_minbot(g)))(github_user()))
         g, m = f_gh.result()
         grok, muse = usage_accounts()
-        accts = [with_short(f_claude.result(), "Claude"), grok, muse, with_short(f_gemini.result(), "Gemini"),
-                 with_short(g, "GitHub"), with_short(m, "GitHub app"), with_short(f_codex.result(), "Codex"),
-                 with_short(anthropic_api_key(), "API key")]
+        keyed = (("claude", f_claude.result()), ("grok", grok), ("muse", muse), ("gemini", f_gemini.result()),
+                 ("gh", g), ("minbot", m), ("codex", f_codex.result()), ("talk", anthropic_api_key()))
+    return [with_short(a, labels[k]) for k, a in keyed]
+
+
+def main():
+    accts = bar_accounts()
     print(json.dumps({
         "ok": True,
         "generated_at": time.time(),
