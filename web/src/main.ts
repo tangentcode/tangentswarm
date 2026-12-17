@@ -4,7 +4,7 @@ import './usage-strip.ts';
 import './swarm-events.ts';
 import { SHELL_HTML } from './shell.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
-import { capacityLine } from './capacity.ts';
+import { agentsLine, capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
@@ -16,6 +16,7 @@ import { createCues, cueKey, cueTip } from './move-cue.ts';
 import { buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { wireTableHelp } from './table-help.ts';
+import { placeBarItems as placeBar } from './bar-place.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -30,6 +31,7 @@ const parkedRowsEl = document.querySelector('#parked-rows');
 const parkedCountEl = document.querySelector('#parked-count');
 const countsEl = document.querySelector('#counts');
 const capacityEl = document.querySelector('#capacity');
+const agentsActiveEl = document.querySelector('#agents-active');
 const updatedEl = document.querySelector('#updated');
 const errorEl = document.querySelector('#error');
 const onlyClaude = document.querySelector('#only-claude');
@@ -154,6 +156,7 @@ function render(data) {
   const cap = capacityLine(data.capacity);
   capacityEl.textContent = cap.text;
   capacityEl.className = `capacity ${cap.cls}`;
+  agentsActiveEl.textContent = agentsLine(data.capacity);   // the Table view status line (#663)
   updatedEl.textContent = `tmux session ${data.session} · updated ${new Date(data.generated_at * 1000).toLocaleTimeString()}`;
 
   let windows = [...(data.windows || [])];
@@ -641,6 +644,13 @@ const boardsErrorEl = document.querySelector('#boards-error');
 const viewBoardsEl = document.querySelector('#view-boards');
 const viewWindowsEl = document.querySelector('#view-windows');
 const tableEl = document.querySelector('#table-view');   // the Table view (#629): the same data and bar
+// tangentswarm #663: in the Table view the board tabs and the tools move into the table head
+// (bar-place.ts). The "<X> of <Y> agents active" line shows only there.
+const barItems = { bar: document.querySelector('.boards-bar'), tabs: boardTabsEl, tools: document.querySelector('#boards-tools'), table: tableEl };
+function placeBarItems(inTable) {
+  placeBar(barItems, inTable);
+  agentsActiveEl.hidden = !inTable;
+}
 let boardsMode = 'boards';   // 'boards' or 'table': the two views of the board data
 const tableStore = (() => { try { return localStorage; } catch { return null; } })();
 let tableOpts = readTableOpts(tableStore);   // sort, hidden columns, Done window (#631)
@@ -809,7 +819,7 @@ function renderBoards() {
   const d = boardsData;
   if (!d) return;
   const keys = d.boards.map(boardKeyOf);
-  const tabs = [...d.boards.map((b) => [boardKeyOf(b), boardLabel(b), boardName(b)]), [ALL_PICK, 'All boards', 'Every board']];
+  const tabs = [...d.boards.map((b) => [boardKeyOf(b), boardLabel(b), boardName(b)]), [ALL_PICK, 'All', 'Every board']];
   const pick = normalizePick(boardPick, keys);
   if (JSON.stringify(pick) !== JSON.stringify(boardPick)) setBoardPick(pick);
   const tip = ' (Ctrl-click or Cmd-click: add or remove)';
@@ -824,11 +834,15 @@ function renderBoards() {
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
     const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery });
+    // Out of the table first: the new draw would drop them with the old head.
+    placeBarItems(false);
     tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow());
+    placeBarItems(true);
     lastTable = t;
     drawPop();
-    // Only the number of issues shown (#633), so the bar does not wrap. The load time is the tip.
-    boardsStatusEl.textContent = `${t.shown} ${t.shown === 1 ? 'issue' : 'issues'}${paused}`;
+    // Only the number of rows shown (#633, #663), so the line stays short. The load time is the
+    // tip. "<X> of <Y> agents active" is #agents-active, set from the windows snapshot.
+    boardsStatusEl.textContent = `${t.shown} shown${paused}`;
     boardsStatusEl.title = loaded;
     return;
   }
@@ -882,7 +896,7 @@ function showView(v) {
   boardsEl.hidden = v !== 'boards';
   tableEl.hidden = v !== 'table';
   tableSearchEl.hidden = v !== 'table';
-  if (v !== 'table') closePop();
+  if (v !== 'table') { closePop(); placeBarItems(false); }
   tableHelp.setShown(v === 'table');   // the help key of the Table view (#657)
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
   const hash = viewHash(v);

@@ -22,10 +22,14 @@ const fire = (el: EventTarget, type: string, init: EventInit = {}) =>
   el.dispatchEvent(new Event(type, {bubbles: true, ...init}))
 
 describe('the "?" help button of the Table view', () => {
+  // #663: it is the last item of the boards tools, the group that is last in the boards bar and
+  // that the Table view moves into its head.
   it('is the last item of the boards bar, with the accessible markup', () => {
     const {btn, wrap} = setup()
     const bar = document.querySelector('.boards-bar') as HTMLElement
-    expect(bar.lastElementChild).toBe(wrap)
+    const tools = document.querySelector('#boards-tools') as HTMLElement
+    expect(bar.lastElementChild).toBe(tools)
+    expect(tools.lastElementChild).toBe(wrap)
     expect(btn.getAttribute('aria-label')).toBe('Table legend and help')
     expect(btn.getAttribute('aria-controls')).toBe('table-help-pop')
     expect(btn.getAttribute('aria-expanded')).toBe('false')

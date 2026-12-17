@@ -5,6 +5,9 @@ import { LOGOUT_PATH } from './site-login.ts';
 import { TABLE_HELP_HTML } from './table-help.ts';
 // The Table view's own controls (Done window, Sort by) are in the head of the table, not in the
 // boards bar (tangentswarm #633): table-view.ts draws them.
+// tangentswarm #663: the top bar is the usage strip, then the title, the view tabs, the server
+// load and Log out at the far right. In the Table view the board tabs and #boards-tools move from
+// the boards bar into the table head (main.ts, placeBarItems), and the bar is hidden.
 
 export const SHELL_HTML = `
   <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
@@ -17,7 +20,6 @@ export const SHELL_HTML = `
         <button type="button" class="vtab" data-view="table" title="one row per open issue, with a narrow Kanban column grid">Table</button>
         <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
         <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
-        <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
       </nav>
     </div>
     <div class="meta" id="windows-meta">
@@ -26,16 +28,22 @@ export const SHELL_HTML = `
       <span id="updated" class="muted"></span>
       <label class="toggle"><input type="checkbox" id="only-claude" /> Claude windows only</label>
     </div>
-    <server-clock id="uptime" class="uptime small"></server-clock>
+    <div class="head-end">
+      <server-clock id="uptime" class="uptime small"></server-clock>
+      <form method="post" action="${LOGOUT_PATH}" class="logout"><button type="submit" class="vtab" title="end the login on this browser">Log out</button></form>
+    </div>
   </header>
   <p id="error" class="error" hidden></p>
   <section id="view-boards" class="boards-view" hidden>
     <div class="boards-bar">
       <div id="board-tabs" class="board-tabs"></div>
-      <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
-      <button type="button" id="boards-reload" class="btn">Reload</button>
-      <span id="boards-status" class="muted small"></span>
-      ${TABLE_HELP_HTML}
+      <div id="boards-tools" class="boards-tools">
+        <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
+        <button type="button" id="boards-reload" class="btn icon-btn" title="Reload the boards" aria-label="Reload the boards">&#x21bb;</button>
+        <span id="boards-status" class="muted small"></span>
+        <span id="agents-active" class="muted small" title="the counted Claudes of the swarm and their cap" hidden></span>
+        ${TABLE_HELP_HTML}
+      </div>
     </div>
     <p id="boards-error" class="error" hidden></p>
     <div id="boards"><div class="muted pad">Loading…</div></div>

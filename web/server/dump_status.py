@@ -153,12 +153,21 @@ def found_session(path, projects=None):
 def start_capacity(host=None):
     """How many more workers the swarm can start now, for the header of the Windows tab
     (tangentswarm #553): {free, why}. It is the capacity line of the Agents screen of
-    `swarm-events` (livestate.capacity). free is None when the host state cannot be read."""
+    `swarm-events` (livestate.capacity). free is None when the host state cannot be read.
+    claudes and max_claudes (tangentswarm #663) are the counted Claudes and their cap, for the
+    "<X> of <Y> agents active" line of the Table view; each is None when it is not known."""
     try:
-        free, why = livestate.capacity(livestate.host() if host is None else host)
+        h = livestate.host() if host is None else host
+        free, why = livestate.capacity(h)
     except Exception as e:  # the windows must still show
-        return {'free': None, 'why': f'{type(e).__name__}: {e}'[:200]}
-    return {'free': int(free), 'why': why or ''}
+        return {'free': None, 'why': f'{type(e).__name__}: {e}'[:200], 'claudes': None, 'max_claudes': None}
+    return {'free': int(free), 'why': why or '', 'claudes': count_or_none(h.get('claudes')),
+            'max_claudes': count_or_none(h.get('max_claudes'))}
+
+
+def count_or_none(v):
+    """v as an int when it is a whole count of 0 or more, else None."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
 def ms_to_s(v):
