@@ -146,3 +146,18 @@ export function columnIndex(
 export function swarmKeysOf(configured: Configured[]): string[] {
   return [...new Set((configured || []).filter((b) => b && validRef(b)).map((b) => boardKey(b.owner, b.number)))]
 }
+
+// tangentswarm #671: "No status" and the Inbox option mean the same thing. The Boards view shows
+// them as one column, labeled "Inbox", at the far left. The Inbox option (any case) leaves the
+// option list, a card with no status or with the Inbox status gets the status "Inbox", and a
+// card status that is not an option comes after the options. Changes the cards in place.
+export const INBOX = 'Inbox'
+export const isInbox = (s: unknown): boolean => !s || String(s).trim().toLowerCase() === 'inbox' || s === 'No status'
+export function inboxColumns(options: string[], cards: {status?: string}[]): string[] {
+  const columns = [INBOX, ...(options || []).filter((o) => !isInbox(o))]
+  for (const c of cards) {
+    if (isInbox(c.status)) c.status = INBOX
+    else if (!columns.includes(c.status!)) columns.push(c.status!)
+  }
+  return columns
+}
