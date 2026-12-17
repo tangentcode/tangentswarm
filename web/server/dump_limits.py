@@ -282,9 +282,33 @@ USAGE_ROWS = (("Grok", "Grok (Grok Bot account)", "xAI Grok subscription, pushed
               ("Muse", "Muse (muse CLI)", "Muse subscription (`muse usage --json`)"))
 
 
+class CacheUnreadable(Exception):
+    """A swarm-usage file exists but cannot be read, or is not the shape the cache writes."""
+
+
+def check_cache_file(p, key, kind):
+    """Raise CacheUnreadable when the file p exists and is not a JSON object whose key is a
+    kind (list or dict). A missing file is fine: no cache yet. usage.Cache.read() and
+    read_pushed() give "no rows" for both cases, so a broken file would hide a configured
+    Grok or Muse account (Codex on #660)."""
+    try:
+        d = json.loads(p.read_text())
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise CacheUnreadable("%s: %s" % (p.name, e.__class__.__name__)) from None
+    except ValueError:
+        raise CacheUnreadable("%s: not JSON" % p.name) from None
+    if not isinstance(d, dict) or not isinstance(d.get(key), kind):
+        raise CacheUnreadable("%s: no %s %s" % (p.name, key, kind.__name__))
+
+
 def usage_rows():
-    """{provider: row} from the swarm-usage cache and the pushed rows. A file read only."""
+    """{provider: row} from the swarm-usage cache and the pushed rows. A file read only.
+    CacheUnreadable when one of the two files exists but is broken."""
     c = usage.Cache()
+    check_cache_file(c.path, "providers", list)
+    check_cache_file(c.pushed_path, "rows", dict)
     return {r.get("provider"): r for r in c.public(c.read()).get("providers") or [] if isinstance(r, dict)}
 
 
@@ -319,7 +343,7 @@ def usage_accounts(read=None):
     """The Grok and Muse accounts from read_usage_rows() (read again when read is None)."""
     rows, err = read or read_usage_rows()
     if err is not None:
-        return [account(n, api, "swarm-usage cache", "unknown", reason="cannot read: %s" % err.__class__.__name__, short=p)
+        return [account(n, api, "swarm-usage cache", "unknown", reason="cannot read: %s" % (err if isinstance(err, CacheUnreadable) else err.__class__.__name__), short=p)
                 for p, n, api in USAGE_ROWS]
     return [from_usage(p, n, api, rows) for p, n, api in USAGE_ROWS]
 

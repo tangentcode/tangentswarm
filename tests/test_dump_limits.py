@@ -167,6 +167,41 @@ def test_an_unreadable_usage_cache_shows_grok_and_muse_unknown(load, monkeypatch
     assert all(a['status'] == 'unknown' and 'RuntimeError' in a['reason'] for a in accts)
 
 
+def _broken(path, how):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if how == 'not json':
+        path.write_text('{not json')
+    elif how == 'wrong shape':
+        path.write_text('[1, 2]')
+    elif how == 'unreadable':
+        path.mkdir()                                   # read_text() gives IsADirectoryError (an OSError)
+
+
+@pytest.mark.parametrize('which', ['usage.json', 'usage-pushed.json'])
+@pytest.mark.parametrize('how', ['not json', 'wrong shape', 'unreadable'])
+def test_a_broken_real_cache_file_keeps_grok_and_muse_shown_as_unknown(load, which, how):
+    # Codex on #660: usage.Cache.read() gives None for a broken file, as for no file. A Muse
+    # row that was there must not vanish when the cache file breaks; it shows the error.
+    dl = load()
+    c = cache()
+    c.path.parent.mkdir(parents=True)
+    c._write({'providers': [U.row('Muse', error='no usage data (x)')], 'fetched_ts': NOW})
+    assert shorts(dl.accounts()) == ['Muse']
+    p = c.path if which == 'usage.json' else c.pushed_path
+    if p.exists():
+        p.unlink()
+    _broken(p, how)
+    accts = dl.accounts()
+    assert shorts(accts) == ['Grok', 'Muse']
+    assert all(a['status'] == 'unknown' and which in a['reason'] for a in accts), accts
+
+
+def test_missing_cache_files_are_not_an_error(load):
+    dl = load()
+    assert not cache().path.exists() and not cache().pushed_path.exists()
+    assert dl.read_usage_rows() == ({}, None)
+
+
 def test_web_accounts_turns_an_account_on_or_off(load, tmp_path):
     dl = load(f'talk_key = "{missing(tmp_path, "talk.key")}"\n'
               f'codex = "{missing(tmp_path, "codex")}"\n'
