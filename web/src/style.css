@@ -279,6 +279,14 @@ body.events-only .events-grip { display: none; }
 .tv .bnotes { margin: 6px 0; }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; padding: 4px 0; font-size: 12px; color: var(--muted); }
 .legend .k { display: inline-flex; align-items: center; gap: 6px; }
+/* #657: the help key is in a popover on the "?" button at the far right of the boards bar. The
+   popover is right-aligned to the button, so it does not go past the right edge of the window,
+   and it is over the sticky heads of the table (the table is its own stacking context, #645). */
+.tv-help { position: relative; margin-left: auto; }
+.tv-help-btn { width: 22px; height: 22px; padding: 0; border-radius: 50%; border: 1px solid var(--muted); background: none; color: var(--muted); font-size: 13px; font-weight: 600; line-height: 1; cursor: pointer; }
+.tv-help-btn:hover, .tv-help-btn:focus-visible, .tv-help-btn.on { color: var(--fg); border-color: var(--fg); background: var(--head); }
+.tv-help-pop { position: absolute; top: calc(100% + 6px); right: 0; z-index: 60; width: max-content; max-width: min(480px, calc(100vw - 40px)); background: var(--head); border: 1px solid var(--muted); border-radius: 6px; padding: 6px 10px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); }
+.tv-help-pop .legend { flex-direction: column; align-items: flex-start; gap: 6px; padding: 0; }
 /* isolation (#645): the table is its own stacking context. The matrix heads take z-index 3 + N - i
    so that a leaning label is above the next head; with many columns that is more than the pane
    modal (10), the events dock (9) and the row popover (50). Isolated, the whole table is one layer

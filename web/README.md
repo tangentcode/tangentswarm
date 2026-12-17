@@ -401,7 +401,8 @@ must pass `Host`.
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
 `web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639), `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
-and `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655).
+`web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
+and `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
