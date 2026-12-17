@@ -29,6 +29,7 @@ export type Row = {
   labels: string[];
   column: string;             // the column of the row's own card
   marks: Mark[];
+  items: string[];            // the board item ids of the row's card and its linked PR cards (#664)
   prs: number;                // the number of linked PRs
   noIssue?: 'none' | 'hidden'; // a PR row: it closes no issue, or only issues the table does not show (#638)
   done: boolean;              // the row's own card was closed or merged in the Done window
@@ -186,6 +187,7 @@ function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
     labels: Array.isArray(c.labels) ? c.labels.slice() : [],
     column,
     marks: [markOf(b, c, column)],
+    items: c.id ? [String(c.id)] : [],
     prs: 0,
     done,
     created: ms(c.created) || ms(c.updated),
@@ -269,6 +271,7 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
     const moved = ms(c.moved);
     for (const r of targets) {
       link(r, m, pr || String(c.id || ''));
+      if (c.id && !r.items.includes(String(c.id))) r.items.push(String(c.id));
       r.moved = Math.max(r.moved, moved);
       r.recent = Math.max(r.recent, moved, ms(c.updated));
     }
@@ -496,10 +499,19 @@ export type Touched = Record<string, number>;   // owner/repo#n (lower case) -> 
 const MIN_MS = 60000;
 const HOUR_MS = 3600000;
 
-// The last touch of a row in ms (0: not known): the newest touch of its refs.
+// The keys of a row in the touch times and the event history: the refs of its issue and linked
+// PRs (owner/repo#n), and item:<id> for the board item of each of their cards. A Status move by
+// hand comes as a projects_v2_item webhook with no repo and no number: only the item id (#664).
+export function rowKeys(r: Row): string[] {
+  const keys = rowRefs(r);
+  for (const id of r.items || []) if (id && !keys.includes(`item:${id}`)) keys.push(`item:${id}`);
+  return keys;
+}
+
+// The last touch of a row in ms (0: not known): the newest touch of its keys.
 export function lastTouch(r: Row, touched: Touched | null | undefined): number {
   let t = 0;
-  for (const k of rowRefs(r)) {
+  for (const k of rowKeys(r)) {
     const s = touched && Object.hasOwn(touched, k) ? Number(touched[k]) : 0;
     if (Number.isFinite(s) && s * 1000 > t) t = s * 1000;
   }
@@ -559,11 +571,13 @@ export function latestRequest() {
   };
 }
 
-// The events that belong to the row: only those of its own refs (the issue and its linked PRs),
-// oldest first. The server sends only those already; this check keeps a stale or odd answer out.
+// The events that belong to the row: only those of its own keys (the issue, its linked PRs and
+// their board items), oldest first. The server sends only those already; this check keeps a
+// stale or odd answer out. A ref matches in any case; an item id only as it is.
 export function rowEvents(r: Row, events: HistEvent[]): HistEvent[] {
-  const refs = new Set(rowRefs(r));
-  return events.filter((e) => refs.has(String(e.ref || '').toLowerCase()))
+  const keys = new Set(rowKeys(r));
+  const mine = (ref: string): boolean => (ref.startsWith('item:') ? keys.has(ref) : keys.has(ref.toLowerCase()));
+  return events.filter((e) => mine(String(e.ref || '')))
     .sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
 }
 
@@ -586,7 +600,7 @@ export function historyHtml(r: Row, state: 'loading' | { error: string } | HistE
         const what = href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(e.what || e.status || '-')}</a>` : esc(e.what || e.status || '-');
         const resp = e.error ? `<span class="reason">${esc(e.error)}</span>` : e.response ? `<span class="hresp">${esc(e.response)}</span>` : '';
         const text = e.text ? `<div class="htext">${esc(e.text)}</div>` : '';
-        return `<li class="hitem${e.touch ? '' : ' noise'}" title="${esc(`${e.at || ''}${e.touch ? '' : ' - does not reset the stopwatch'}`)}"><span class="hwhen mono">${esc(when)}</span><span class="href mono">${esc(shortRef({ repo: String(e.ref || '').split('#')[0], number: Number(String(e.ref || '').split('#')[1]) || null }))}</span>${what} ${resp}${text}</li>`;
+        return `<li class="hitem${e.touch ? '' : ' noise'}" title="${esc(`${e.at || ''}${e.touch ? '' : ' - does not reset the stopwatch'}`)}"><span class="hwhen mono">${esc(when)}</span><span class="href mono">${esc(String(e.ref || '').startsWith('item:') ? 'card' : shortRef({ repo: String(e.ref || '').split('#')[0], number: Number(String(e.ref || '').split('#')[1]) || null }))}</span>${what} ${resp}${text}</li>`;
       }).join('')}</ul>`;
   }
   return `<div class="tv-hist" role="dialog" aria-label="event history" data-key="${esc(r.key)}">${close}${head}${body}</div>`;

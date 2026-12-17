@@ -2,7 +2,7 @@
 // tangentswarm #664: the stopwatch column of the Table view (the time since the last real touch,
 // in a flow heat color) and the event history popup of a row.
 import {describe, expect, it} from 'vitest'
-import {AGE_TIP, HEAT, ageCell, buildTable, fmtAge, heatOf, historyHtml, lastTouch, latestRequest, rowEvents, tableHtml, tableRows, type HistEvent, type Row} from './table-view.ts'
+import {AGE_TIP, HEAT, ageCell, buildTable, fmtAge, heatOf, historyHtml, lastTouch, latestRequest, rowKeys, rowEvents, tableHtml, tableRows, type HistEvent, type Row} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const MIN = 60000
@@ -184,5 +184,31 @@ describe('latestRequest', () => {
     const a2 = h.start('row-a')
     expect(h.isCurrent(a, 'row-a')).toBe(false)
     expect(h.isCurrent(a2, 'row-a')).toBe(true)
+  })
+})
+
+describe('board item keys (a Status move by hand, Codex P2)', () => {
+  const cards = [issue(R, 664, 'In Progress', {id: 'PVTI_issue'}), pr(R, 668, 'Auto Review', [`${R}#664`], {id: 'PVTI_pr'}),
+    issue(R, 700, 'Backlog', {id: 'PVTI_other'})]
+
+  it('gives a row the item ids of its card and its linked PR cards', () => {
+    const r = rowOf(cards, 664)
+    expect(r.items).toEqual(['PVTI_issue', 'PVTI_pr'])
+    expect(rowKeys(r)).toEqual([`${R}#664`, `${R}#668`, 'item:PVTI_issue', 'item:PVTI_pr'])
+  })
+
+  it('takes the touch of a board item move of the issue or a linked PR', () => {
+    const r = rowOf(cards, 664)
+    expect(lastTouch(r, {[`${R}#664`]: s(NOW - HOUR), 'item:PVTI_pr': s(NOW - 2 * MIN)})).toBe(NOW - 2 * MIN)
+    expect(lastTouch(r, {[`${R}#664`]: s(NOW - HOUR), 'item:PVTI_other': s(NOW - MIN)})).toBe(NOW - HOUR)
+  })
+
+  it('matches an item id only in its own case', () => {
+    const r = rowOf(cards, 664)
+    expect(lastTouch(r, {'item:pvti_issue': s(NOW - MIN)})).toBe(0)
+    const evs: HistEvent[] = [{ref: 'item:PVTI_issue', t: s(NOW - MIN), what: 'moved a board card to Active', touch: true},
+      {ref: 'item:pvti_issue', t: s(NOW), touch: true}, {ref: 'item:PVTI_other', t: s(NOW), touch: true}]
+    expect(rowEvents(r, evs).map((e) => e.ref)).toEqual(['item:PVTI_issue'])
+    expect(historyHtml(r, evs, NOW)).toContain('<span class="href mono">card</span>')
   })
 })

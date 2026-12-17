@@ -20,4 +20,9 @@ describe('parseRefs', () => {
     expect(parseRefs(refs(MAX_REFS))).toHaveLength(MAX_REFS)
     expect(parseRefs(refs(MAX_REFS + 1))).toBeNull()
   })
+
+  it('takes board item ids and keeps their case (a node id is case sensitive)', () => {
+    expect(parseRefs('a/B#1,item:PVTI_lADOCSzm,item:PVTI_lADOCSzm')).toEqual(['a/b#1', 'item:PVTI_lADOCSzm'])
+    for (const q of ['item:', 'item:a b', 'item:x;rm', 'items:x', `item:${'x'.repeat(101)}`]) expect(parseRefs(q), q).toBeNull()
+  })
 })

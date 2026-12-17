@@ -13,7 +13,7 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, buildTable, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowRefs, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { ageCell, buildTable, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { wireTableHelp } from './table-help.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
@@ -732,7 +732,7 @@ async function openHist(key) {
   const r = lastTable && rowByKey(lastTable, key);
   if (!r) return;
   const token = hist.start(key);
-  const refs = rowRefs(r);
+  const refs = rowKeys(r);
   if (!refs.length) { histHost.innerHTML = historyHtml(r, []); return; }
   histHost.innerHTML = historyHtml(r, 'loading');
   let state;

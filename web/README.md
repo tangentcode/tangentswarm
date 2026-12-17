@@ -141,7 +141,10 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     2h, red from 2h. A done row shows a muted check mark, and a row with no known touch shows
     `-`. The touch times come from `/status/api/touched` (`server/issue_events.py touched`,
     the events DB of the last 14 days, cached 30 s, no GitHub call). A column move counts: a
-    swarm move, or the `issues/status_changed` webhook of a move by hand. The card times of
+    swarm move, or a move by hand: the `issues/status_changed` webhook with a status change,
+    or the `projects_v2_item/edited` webhook of the Status field. That one has no repo and no
+    number, so it is keyed by `item:<node id>`; each row knows the item ids of its card and its
+    linked PR cards. The card times of
     the board do not count: they are the item's `updatedAt`, which any field edit changes. All
     rows of a delivery are read together, so a failure row with no repo still marks it failed. Noise does not reset the clock: skipped events (log-only, a `skip`
     decision, a cascade pass that did nothing), redeliveries, bad signatures, failed actions
@@ -149,7 +152,8 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     or PR only by its repo and its number; a row with no repo counts for none. The page reads
     the times again every 30 s and updates the age cells in place.
   - A click on a stopwatch cell opens the event history of the row: the events of the issue
-    and its linked PRs, newest first, from `/status/api/issue-events?refs=owner/repo#n,...`
+    and its linked PRs (and the Status moves of their board items), newest first, from
+    `/status/api/issue-events?refs=owner/repo#n,item:<node id>,...`
     (`server/issue_events.py history`, at most 300 events). The events that do not reset the
     clock are muted. Escape, the close button or a click outside closes it.
   - Sort (#631): the "Sort by" menu at the right end of the bar. Created (newest first) is

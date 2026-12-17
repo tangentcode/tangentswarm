@@ -200,3 +200,61 @@ def test_a_status_changed_event_that_is_no_move_is_not_a_touch(ie, tmp_path, cas
         hook(st, 'm', 'issues', p, NOW - 120, sig_ok=False, reason='bad signature', handled=False)
     assert run_json(ie, ['touched'], db)['touched'] == {f'{SW}#664': NOW - 3000}
     assert ie.touched_map(rows(st)) == {f'{SW}#664': NOW - 3000}
+
+
+ITEM = 'PVTI_lADOCSzmXs4BpoIXzhShWGI'
+
+
+def item_edit(st, delivery, now, field='Status', node=ITEM, decisions=('fill',), sig_ok=True, reason=None):
+    """A projects_v2_item/edited webhook: no repo, no issue or PR number, only the item node id."""
+    p = {'action': 'edited', 'projects_v2_item': {'node_id': node, 'content_node_id': 'I_x', 'content_type': 'Issue'},
+         'changes': {'field_value': {'field_name': field, 'from': {'name': 'Todo'}, 'to': {'name': 'In Progress'}}},
+         'sender': {'login': 'tangentstorm'}}
+    hook(st, delivery, 'projects_v2_item', p, now, decisions=decisions, sig_ok=sig_ok, reason=reason,
+         handled=sig_ok and reason is None)
+    return p
+
+
+@pytest.mark.parametrize('decisions', [('fill',), ('skip',)])
+def test_a_board_status_move_by_hand_is_a_touch_of_its_item(ie, tmp_path, decisions):
+    """Codex P2: a move by hand on the project board is a projects_v2_item webhook with no repo
+    and no number. It is keyed by its item node id, whatever the swarm did about it."""
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    hook(st, 'c', 'issue_comment', payload(SW, 664), NOW - 3000)
+    item_edit(st, 'm', NOW - 120, decisions=decisions)
+    assert run_json(ie, ['touched'], db)['touched'] == {f'{SW}#664': NOW - 3000, f'item:{ITEM}': NOW - 120}
+    got = run_json(ie, ['history', f'{SW}#664', f'item:{ITEM}'], db)
+    assert got['refs'] == [f'{SW}#664', f'item:{ITEM}']   # the item id keeps its case
+    assert [(e['ref'], e['touch']) for e in got['events']] == [(f'{SW}#664', True), (f'item:{ITEM}', True)]
+    assert 'moved a board card' in got['events'][1]['what']
+
+
+@pytest.mark.parametrize('case', ['other-field', 'redelivery', 'bad-signature', 'other-item', 'too-old'])
+def test_a_board_item_event_that_is_no_status_move_is_not_a_touch(ie, tmp_path, case):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    if case == 'other-field':
+        item_edit(st, 'm', NOW - 120, field='Reviewers', decisions=('skip',))
+    elif case == 'redelivery':
+        p = item_edit(st, 'm', NOW - 3000)
+        st.add_received('m', 'projects_v2_item', p, {}, json.dumps(p).encode(), True, now=NOW - 60)
+    elif case == 'bad-signature':
+        item_edit(st, 'm', NOW - 120, sig_ok=False, reason='bad signature')
+    elif case == 'other-item':
+        item_edit(st, 'm', NOW - 120, node='PVTI_other')
+    else:
+        item_edit(st, 'm', NOW - ie.DAYS * 86400 - 60)
+    touched = run_json(ie, ['touched'], db)['touched']
+    want = {'redelivery': {f'item:{ITEM}': NOW - 3000}, 'other-item': {'item:PVTI_other': NOW - 120}}.get(case, {})
+    assert touched == want
+    hist = run_json(ie, ['history', f'item:{ITEM}'], db)['events']
+    assert all(e['ref'] == f'item:{ITEM}' for e in hist)
+    if case in ('other-field', 'other-item', 'too-old'):
+        assert hist == []
+
+
+def test_parse_refs_takes_item_ids_as_they_are(ie):
+    assert ie.parse_refs([f'item:{ITEM}', f'item:{ITEM}', 'item:pvti_x']) == [f'item:{ITEM}', 'item:pvti_x']
+    for bad in ['item:', 'item:a b', 'item:x;rm', 'items:x', 'item:' + 'x' * 101]:
+        assert ie.parse_refs([bad]) is None
