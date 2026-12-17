@@ -184,6 +184,10 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   "unknown". A click on a bar opens its detail. The strip is the only place that shows the
   limits: the page has no limits side panel (tangentswarm #548). When the limits do not load
   and there are no bars yet, the strip shows the error.
+- Each bar has a short title: Claude, Grok, Muse, Gemini, GitHub, minbot (the minbot GitHub
+  App), Codex and Talk (the Anthropic API key). `[web] bar_labels` in `config.toml` replaces
+  any of them, keyed `claude`, `grok`, `muse`, `gemini`, `gh`, `minbot`, `codex` or `talk`
+  (`webconfig.bar_labels()`, tangentswarm #661).
 - Grok and Muse come from the swarm-usage rows (`tangentswarm/usage.py`), read by
   `dump_limits.py` as a file read. Grok has no host source: a MethBot routine POSTs its row to
   swarm-api `POST /api/usage/push` with the key in `~/.config/tangentswarm/usage-push-key`
@@ -404,6 +408,6 @@ must pass `Host`.
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
 and `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
-Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader.
+Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.

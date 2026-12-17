@@ -183,3 +183,7 @@ hold_merge = ["tangentcode/minbot"]
 # minbot_user = "minbot"
 # minbot_label = "minbot app"
 # talk_key = "~/path/to/anthropic.key"              # unset: the Talk key row says "not configured"
+# The short title of each bar of the usage strip. The defaults are in webconfig.DEFAULT_BAR_LABELS:
+# claude "Claude", grok "Grok", muse "Muse", gemini "Gemini", gh "GitHub", minbot "minbot",
+# codex "Codex", talk "Talk". Replace any of them here. An empty or unknown key is ignored.
+# bar_labels = { minbot = "minbot", talk = "Talk" }

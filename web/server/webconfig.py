@@ -42,6 +42,19 @@ DEFAULT_BOARD_LABELS = {
     'tangentcode/9': 'bex',
 }
 
+# The short title of each bar of the usage strip, keyed by account (tangentswarm #661,
+# Michal 2026-12-17). [web] bar_labels replaces any of them; an empty or unknown entry is ignored.
+DEFAULT_BAR_LABELS = {
+    'claude': 'Claude',
+    'grok': 'Grok',
+    'muse': 'Muse',
+    'gemini': 'Gemini',
+    'gh': 'GitHub',
+    'minbot': 'minbot',
+    'codex': 'Codex',
+    'talk': 'Talk',
+}
+
 
 def get(key, default=None):
     """One [web] value, or default when it is not set."""
@@ -127,3 +140,17 @@ def settings():
         'site_secret_file': site_secret_file(),
         'site_session_days': site_session_days(),
     }
+
+
+def bar_labels():
+    """{account: short title}: DEFAULT_BAR_LABELS, then the [web] bar_labels table on top.
+
+    Keys are lower case. Only the accounts of DEFAULT_BAR_LABELS take a label. An empty label
+    keeps the default, because every bar needs a title."""
+    out = dict(DEFAULT_BAR_LABELS)
+    table = _config.get('web', 'bar_labels', default=None)
+    for k, v in (table.items() if isinstance(table, dict) else ()):
+        key, label = str(k).strip().lower(), v.strip() if isinstance(v, str) else ''
+        if key in out and label:
+            out[key] = label
+    return out

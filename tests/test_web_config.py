@@ -281,3 +281,69 @@ def test_the_snapshot_gives_found_session_only_for_a_window_with_no_claude(dump_
     monkeypatch.setattr(ds, 'start_capacity', lambda host=None: {'free': 0, 'why': ''})
     rows = {r['index']: r['found_session'] for r in ds.snapshot('agents')['windows']}
     assert rows == {1: SID_NEW, 2: '', 3: ''}   # a transcript only; Claude runs; neither
+
+
+# ---- tangentswarm #661: the short title of each bar of the usage strip ----------------------
+
+def test_bar_labels_default_to_minbot_and_talk(webconfig):
+    wc = webconfig('[project]\nnumber = 4\n')
+    assert wc.bar_labels() == wc.DEFAULT_BAR_LABELS
+    assert wc.bar_labels() is not wc.DEFAULT_BAR_LABELS          # a copy: a caller cannot change the defaults
+    assert wc.DEFAULT_BAR_LABELS['minbot'] == 'minbot'
+    assert wc.DEFAULT_BAR_LABELS['talk'] == 'Talk'
+
+
+def test_bar_labels_from_the_config_replace_and_ignore_empty_and_unknown(webconfig):
+    wc = webconfig('[web]\nbar_labels = { MinBot = "bot", talk = "Key", gh = "", nosuch = "x", codex = 3 }\n')
+    labels = wc.bar_labels()
+    assert labels['minbot'] == 'bot'                              # replaced, key in any letter case
+    assert labels['talk'] == 'Key'
+    assert labels['gh'] == wc.DEFAULT_BAR_LABELS['gh']           # an empty label keeps the default
+    assert labels['codex'] == wc.DEFAULT_BAR_LABELS['codex']     # a value that is no string keeps the default
+    assert 'nosuch' not in labels                                # an unknown account gets no bar
+    assert set(labels) == set(wc.DEFAULT_BAR_LABELS)
+
+
+def test_bar_labels_ignore_a_value_that_is_no_table(webconfig):
+    wc = webconfig('[web]\nbar_labels = "minbot"\n')
+    assert wc.bar_labels() == wc.DEFAULT_BAR_LABELS
+
+
+@pytest.fixture
+def dump_limits(monkeypatch, tmp_path):
+    def load(toml):
+        cfg = tmp_path / 'config.toml'
+        cfg.write_text(toml)
+        monkeypatch.setenv('TANGENTSWARM_CONFIG', str(cfg))
+        monkeypatch.setenv('TANGENTSWARM_STATE_DIR', str(tmp_path / 'state'))
+        monkeypatch.syspath_prepend(str(WEB_SERVER))
+        import webconfig as wc
+        importlib.reload(wc)
+        import dump_limits as dl
+        dl = importlib.reload(dl)
+        # no commands and no network: each source is a fake account named for its key
+        fake = lambda key: (lambda *a: dl.account(key, 'api', 'src', short='source short'))
+        for key, fn in (('claude', 'claude'), ('gemini', 'gemini'), ('gh', 'github_user'),
+                        ('codex', 'codex'), ('talk', 'anthropic_api_key')):
+            monkeypatch.setattr(dl, fn, fake(key))
+        monkeypatch.setattr(dl, 'github_minbot', fake('minbot'))
+        monkeypatch.setattr(dl, 'usage_accounts', lambda: [fake('grok')(), fake('muse')()])
+        return dl
+    return load
+
+
+def test_bar_accounts_default_titles(dump_limits):
+    dl = dump_limits('[project]\nnumber = 4\n')
+    accts = dl.bar_accounts()
+    assert [a['name'] for a in accts] == ['claude', 'grok', 'muse', 'gemini', 'gh', 'minbot', 'codex', 'talk']
+    shorts = {a['name']: a['short'] for a in accts}
+    assert shorts == dl.webconfig.DEFAULT_BAR_LABELS
+    assert shorts['minbot'] == 'minbot' and shorts['talk'] == 'Talk'
+    assert 'GitHub app' not in shorts.values() and 'API key' not in shorts.values()
+
+
+def test_bar_accounts_titles_come_from_the_config(dump_limits):
+    dl = dump_limits('[web]\nbar_labels = { minbot = "bot", talk = "Key", grok = "xAI" }\n')
+    shorts = {a['name']: a['short'] for a in dl.bar_accounts()}
+    assert (shorts['minbot'], shorts['talk'], shorts['grok']) == ('bot', 'Key', 'xAI')
+    assert shorts['claude'] == dl.webconfig.DEFAULT_BAR_LABELS['claude']
