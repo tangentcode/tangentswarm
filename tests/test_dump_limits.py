@@ -186,12 +186,12 @@ def test_a_broken_real_cache_file_keeps_grok_and_muse_shown_as_unknown(load, whi
     c = cache()
     c.path.parent.mkdir(parents=True)
     c._write({'providers': [U.row('Muse', error='no usage data (x)')], 'fetched_ts': NOW})
-    assert shorts(dl.accounts()) == ['Muse']
+    assert shorts(dl.bar_accounts()) == ['Muse']
     p = c.path if which == 'usage.json' else c.pushed_path
     if p.exists():
         p.unlink()
     _broken(p, how)
-    accts = dl.accounts()
+    accts = dl.bar_accounts()
     assert shorts(accts) == ['Grok', 'Muse']
     assert all(a['status'] == 'unknown' and which in a['reason'] for a in accts), accts
 

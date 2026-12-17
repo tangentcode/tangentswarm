@@ -335,7 +335,10 @@ def test_bar_labels_ignore_a_value_that_is_no_table(webconfig):
 def dump_limits(monkeypatch, tmp_path):
     def load(toml):
         cfg = tmp_path / 'config.toml'
-        cfg.write_text(toml)
+        # every bar on, so each title shows (#659 leaves out an account that is not configured)
+        on = 'accounts = { %s }\n' % ', '.join('%s = true' % k for k in
+                                               ('claude', 'grok', 'muse', 'gemini', 'gh', 'minbot', 'codex', 'talk'))
+        cfg.write_text(toml.replace('[web]\n', '[web]\n' + on) if '[web]\n' in toml else toml + '\n[web]\n' + on)
         monkeypatch.setenv('TANGENTSWARM_CONFIG', str(cfg))
         monkeypatch.setenv('TANGENTSWARM_STATE_DIR', str(tmp_path / 'state'))
         monkeypatch.syspath_prepend(str(WEB_SERVER))
@@ -349,7 +352,7 @@ def dump_limits(monkeypatch, tmp_path):
                         ('codex', 'codex'), ('talk', 'anthropic_api_key')):
             monkeypatch.setattr(dl, fn, fake(key))
         monkeypatch.setattr(dl, 'github_minbot', fake('minbot'))
-        monkeypatch.setattr(dl, 'usage_accounts', lambda: [fake('grok')(), fake('muse')()])
+        monkeypatch.setattr(dl, 'usage_accounts', lambda *a: [fake('grok')(), fake('muse')()])
         return dl
     return load
 
