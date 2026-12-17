@@ -13,7 +13,7 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { buildTable, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { buildTable, clickSolo, clickSort, popoverHtml, readTableOpts, rowByKey, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { wireTableHelp } from './table-help.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
@@ -658,6 +658,7 @@ const tableSearchEl = document.querySelector('#table-search');
 // The "?" button at the far right of the boards bar: the help key of the Table view (#657).
 const tableHelp = wireTableHelp(app);
 let tableQuery = '';   // the search box (#634): only in memory, so a clear gives the prior view
+let tableSolo = '';    // the soloed column (#666): only in memory, like the search
 // The row popover (#638): the key of the open row and the page x of the click. It is drawn again
 // from the new table on each draw, so a push keeps it current, under its row also after a new
 // sort; it closes when its row is gone.
@@ -833,7 +834,7 @@ function renderBoards() {
   const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
-    const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery });
+    const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo });
     // Out of the table first: the new draw would drop them with the old head.
     placeBarItems(false);
     tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow());
@@ -933,7 +934,10 @@ boardsEl.addEventListener('click', (e) => {
 // on the ID head sorts by it (#631, #638).
 tableEl.addEventListener('click', (e) => {
   if (iconClick(e)) return;   // the worker icon (#639): the worker popup, not the row popover
+  // Ctrl-click or Cmd-click on a column label: solo it, or end the solo (#666).
+  if (e.target.closest('.tv-unsolo')) { tableSolo = ''; renderBoards(); return; }
   const col = e.target.closest('th[data-col]');
+  if (col && (e.ctrlKey || e.metaKey)) { tableSolo = clickSolo(tableSolo, col.dataset.col); renderBoards(); return; }
   if (col) { setTableOpts(toggleHidden(tableOpts, col.dataset.col)); return; }
   const head = e.target.closest('th[data-sort]');
   if (head) { setTableOpts(clickSort(tableOpts, head.dataset.sort)); return; }
@@ -951,6 +955,15 @@ document.addEventListener('click', (e) => {
   if (tablePop && !path.includes(popHost) && !path.includes(tableEl)) closePop();
 });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && tablePop) closePop(); });
+// Escape ends a solo (#666) when nothing else takes it: not the row popover, the worker pane,
+// the help key or a search box with text. In the capture phase, so it sees their state before
+// their own Escape listeners close them.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !tableSolo || boardsMode !== 'table') return;
+  if (tablePop || view || tableHelp.isOpen || (e.target === tableSearchEl && tableSearchEl.value)) return;
+  tableSolo = '';
+  renderBoards();
+}, true);
 // The Done window and Sort by menus are in the table head (#633): the table is drawn again on
 // each change, so the listener is on the table.
 tableEl.addEventListener('change', (e) => {
