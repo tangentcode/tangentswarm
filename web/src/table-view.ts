@@ -50,6 +50,8 @@ export type Table = {
   query: string;              // the search text (#634); '' when there is no search
   matches: number;            // the rows that match the search
   dimmed: number;             // the matches that the filters hide: they show dimmed
+  solo: string;               // the soloed column (#666); '' when no column is soloed
+  soloRows: number;           // the rows that the solo shows, the dimmed ones included
 };
 
 // ---- options (tangentswarm #631): sort, hidden columns and the Done window -------------------
@@ -71,6 +73,7 @@ export type TableOpts = {
   doneDays: number;           // the Done column shows items closed or merged in this many days
   now?: number;               // ms, for tests; else Date.now()
   query?: string;             // the search box (#634): never stored
+  solo?: string;              // the soloed column (#666): never stored
 };
 export const TABLE_KEY = 'swarm-status:table-view';
 export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7 };
@@ -110,6 +113,12 @@ export function toggleHidden(o: TableOpts, column: string): TableOpts {
   const k = column.toLowerCase();
   const hidden = o.hidden.includes(k) ? o.hidden.filter((x) => x !== k) : [...o.hidden, k];
   return { ...o, hidden };
+}
+
+// A Ctrl-click or Cmd-click on a column label (#666): solo that column, or end the solo when it
+// is the soloed column already. The result is the new solo column ('' for none).
+export function clickSolo(solo: string, column: string): string {
+  return solo && solo.toLowerCase() === column.toLowerCase() ? '' : column;
 }
 
 // A click on the ID head: sort by it, or reverse the order when it is the sort already.
@@ -333,6 +342,10 @@ export function matchRow(r: Row, query: string): boolean {
 // filters hide: rows only in hidden columns, rows of the boards not picked, and canceled or
 // closed cards (all Done items, at any age). Those show dimmed ("dim" says why). With no
 // query the table is the same as with no search.
+// A solo (opts.solo, #666) keeps only the rows with a mark in the soloed column. Like the
+// search, it also finds the rows of that column that the filters hide (the Done window, the
+// hidden columns, the board pick), and shows them dimmed. A search and a solo together keep
+// only the rows that match both.
 export function buildTable(boards: Board[], pick: string | string[], lanes: boolean, opts: Partial<TableOpts> = {}): Table {
   const o = { ...DEFAULT_OPTS, ...opts };
   const all = pick === 'all';
@@ -342,14 +355,19 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const now = o.now ?? Date.now();
   const rows = tableRows(boards, onScreen, o.doneDays, now).filter((r) => onScreen(r.board.key));
   const query = (o.query || '').trim();
+  const solo = (o.solo || '').trim();
+  const soloK = solo.toLowerCase();
+  const inSolo = (r: Row): boolean => !soloK || r.marks.some((m) => m.column.toLowerCase() === soloK);
+  const want = (r: Row): boolean => inSolo(r) && (!query || matchRow(r, query));
+  const filtering = !!(query || soloK);
   const hiddenSet = new Set(o.hidden.map((x) => x.toLowerCase()));
   // The search finds the rows that the filters hide: the rows of all boards and all cards
   // (wide), minus the rows of the normal view. A row of the normal view keeps its own form.
   const extra: Row[] = [];
-  if (query) {
+  if (filtering) {
     const have = new Set(rows.map((r) => r.key));
     for (const r of tableRows(boards, () => true, o.doneDays, now, true)) {
-      if (have.has(r.key) || !matchRow(r, query)) continue;
+      if (have.has(r.key) || !want(r)) continue;
       have.add(r.key);
       r.dim = r.gone || (!onScreen(r.board.key) ? `on board ${r.board.label}, which is not picked` : 'filtered out');
       extra.push(r);
@@ -372,10 +390,10 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const isHid = (r: Row): boolean => r.marks.every((m) => hiddenSet.has(m.column.toLowerCase()));
   const visible = rows.filter((r) => !isHid(r));
   let shown = visible;
-  if (query) {
+  if (filtering) {
     shown = [];
     for (const r of rows) {
-      if (!matchRow(r, query)) continue;
+      if (!want(r)) continue;
       if (isHid(r)) r.dim = `only in hidden columns: ${[...new Set(r.marks.map((m) => m.column))].join(', ')}`;
       shown.push(r);
     }
@@ -415,6 +433,8 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
     query,
     matches: query ? shown.length : 0,
     dimmed: shown.length - lit.length,
+    solo: soloK ? (columns.find((c) => c.toLowerCase() === soloK) || solo) : '',
+    soloRows: soloK ? shown.length : 0,
   };
 }
 
@@ -545,15 +565,18 @@ export function headbarHtml(t: Table): string {
 
 // workers: the worker index of the windows snapshot (#639); null while it is not loaded.
 export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null): string {
-  if (t.query && !t.matches) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
-  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
+  if (t.query && !t.matches && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
+  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
   const n = t.columns.length + 3;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
+  // A Ctrl-click or Cmd-click solos the column, or ends the solo (#666).
   const heads = t.columns.map((c, i) => {
     const off = t.hidden.includes(c);
-    const tip = `${c}: click to ${off ? 'show' : 'hide'} the rows that are only in this column`;
-    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}" style="z-index:${3 + t.columns.length - i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
+    const soloed = !!t.solo && t.solo.toLowerCase() === c.toLowerCase();
+    const tip = `${c}: click to ${off ? 'show' : 'hide'} the rows that are only in this column; `
+      + (soloed ? 'Ctrl-click or Escape to end the solo' : 'Ctrl-click to show only this column');
+    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" style="z-index:${3 + t.columns.length - i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
   }).join('');
   const body = t.groups.map((g) => {
     const head = g.tag
@@ -561,7 +584,12 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null)
       : '';
     return head + g.rows.map((r) => rowHtml(r, t, cue, workers)).join('');
   }).join('');
-  const note = t.query
+  const soloNote = t.solo
+    ? `<tr class="tv-hidden tv-solo"><td colspan="${n}">Solo: ${esc(t.solo)}. ${t.soloRows} ${t.soloRows === 1 ? 'row' : 'rows'}${t.query ? ` match "${esc(t.query)}"` : ''}`
+      + `${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. `
+      + `<button type="button" class="tv-unsolo">End solo</button> (or Ctrl-click the label again, or press Escape).</td></tr>`
+    : '';
+  const note = soloNote ? soloNote : t.query
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.matches} ${t.matches === 1 ? 'row matches' : 'rows match'} "${esc(t.query)}"${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. Clear the search to see the normal view.</td></tr>`
     : t.hiddenRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
@@ -575,5 +603,5 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr draft"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
   ${ICON_LEGEND}
-  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Done shows only recent items</span>
+  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label to show only that column · Done shows only recent items</span>
 </div>`;

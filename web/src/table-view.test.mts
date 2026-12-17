@@ -2,7 +2,7 @@
 // tangentswarm #629: the Table view: one row per open issue, a narrow Kanban grid on the left.
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, colLabel, controlsHtml, clickSort, headbarHtml, TABS_SLOT, TOOLS_SLOT, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
+import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, clickSolo, colLabel, controlsHtml, clickSort, headbarHtml, TABS_SLOT, TOOLS_SLOT, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const issue = (repo: string, number: number, status: string, extra: Record<string, unknown> = {}) =>
@@ -895,5 +895,92 @@ describe('one row per issue, whatever the card order (#631 item 7, #638)', () =>
     const h = tableHtml(t)
     expect(h).not.toContain('no linked issue')
     expect(h).not.toContain('issue not shown')
+  })
+})
+
+// tangentswarm #666: a Ctrl-click or Cmd-click on a column label solos that column.
+describe('the column solo (#666)', () => {
+  const b: Board = {...BOARD, columns: ['Triage', 'Active', 'Auto Review', 'Deferred', 'Done', 'Canceled'], cards: [
+    issue(R, 1, 'Triage', {title: 'Fix the login page', created: ago(1)}),
+    issue(R, 2, 'Active', {title: 'Status page search', created: ago(2)}),
+    pr(R, 3, 'Auto Review', [`${R}#2`], {title: 'Add a live search box', created: ago(2)}),
+    issue(R, 4, 'Deferred', {title: 'Old idea', created: ago(3)}),                   // hidden column
+    issue(R, 5, 'Done', {state: 'CLOSED', closed: ago(30), title: 'Old done'}),      // before the Done window
+    issue(R, 8, 'Done', {state: 'CLOSED', closed: ago(1), title: 'Recent done'}),    // in the Done window
+    issue(R, 6, 'Canceled', {title: 'Gone'}),
+    pr(R, 9, 'Triage', [], {title: 'Lone triage PR'}),
+  ]}
+  const other: Board = {...BOARD, key: 'tangentcode/6', number: 6, label: 'imp', title: 'Implish',
+    cards: [issue('tangentcode/implish', 2, 'Triage', {title: 'Parser idea'})]}
+  const opts = {now: NOW}
+  const dimOf = (t: ReturnType<typeof buildTable>) => Object.fromEntries(rowsOf(t).map((r) => [`${r.board.label}-${r.number}`, r.dim || '']))
+
+  it('toggles: a Ctrl-click solos a column, a second one on it ends the solo, another column moves it', () => {
+    expect(clickSolo('', 'Active')).toBe('Active')
+    expect(clickSolo('Active', 'Active')).toBe('')
+    expect(clickSolo('active', 'Active')).toBe('')
+    expect(clickSolo('Active', 'Triage')).toBe('Triage')
+  })
+
+  it('keeps only the rows with a mark in the soloed column, the PR marks included', () => {
+    const t = buildTable([b], 'all', false, {...opts, solo: 'Auto Review'})
+    expect(nums(t)).toEqual([2])                                 // the issue row of the PR in Auto Review
+    expect(t.solo).toBe('Auto Review')
+    expect(t.soloRows).toBe(1)
+    expect(t.dimmed).toBe(0)
+    expect(nums(buildTable([b], 'all', false, {...opts, solo: 'Triage'})).sort()).toEqual([1, 9])
+  })
+
+  it('shows dimmed the rows of the column that the filters hide: the board pick and hidden columns', () => {
+    const t = buildTable([b, other], 'tangentcode/4', false, {...opts, solo: 'Triage'})
+    expect(dimOf(t)).toEqual({'mn-1': '', 'mn-9': '', 'imp-2': 'on board imp, which is not picked'})
+    expect(t.dimmed).toBe(1)
+    expect(t.issues).toBe(1)                                     // the counts are of the lit rows
+    const h = buildTable([b], 'all', false, {...opts, solo: 'Deferred'})
+    expect(dimOf(h)).toEqual({'mn-4': 'only in hidden columns: Deferred'})
+  })
+
+  it('shows dimmed the Done items before the Done window, and lit the ones in it', () => {
+    const t = buildTable([b], 'all', false, {...opts, solo: 'Done'})
+    expect(dimOf(t)).toEqual({'mn-5': 'closed before the Done window', 'mn-8': ''})
+  })
+
+  it('draws the dimmed rows with the dim class of the search, marks the soloed head and tells how to end it', () => {
+    const h = tableHtml(buildTable([b, other], 'tangentcode/4', false, {...opts, solo: 'triage'}))
+    expect(h).toMatch(/<tr class="row clickable dim" data-key="[^"]+#2" title="normally filtered out: on board imp, which is not picked">/)
+    expect(h).toMatch(/<th class="col solo" [^>]*data-col="Triage" title="[^"]*Ctrl-click or Escape to end the solo"/)
+    expect((h.match(/<th class="col[^"]* solo"/g) || []).length).toBe(1)          // only the soloed head
+    expect(h).toContain('Solo: Triage. 3 rows; 1 dimmed')
+    expect(h).toContain('class="tv-unsolo"')
+  })
+
+  it('keeps the heads when the soloed column has no row, so a Ctrl-click can end it', () => {
+    const h = tableHtml(buildTable([b], 'all', false, {...opts, solo: 'Active', query: 'zzz'}))
+    expect(h).toContain('data-col="Active"')
+    expect(h).toContain('Solo: Active. 0 rows match "zzz"')
+  })
+
+  it('keeps only the rows that match both the solo and the search', () => {
+    const t = buildTable([b, other], 'all', false, {...opts, solo: 'Triage', query: 'login'})
+    expect(nums(t)).toEqual([1])
+  })
+
+  it('gives back exactly the prior view when the solo ends', () => {
+    for (const [pick, lanes, o] of [['all', true, {}], ['tangentcode/4', false, {hidden: ['triage'], sort: 'id' as const}]] as const) {
+      const before = buildTable([b, other], pick, lanes, {...opts, ...o})
+      buildTable([b, other], pick, lanes, {...opts, ...o, solo: 'Triage'})
+      for (const s of ['', '  ', undefined]) {
+        const after = buildTable([b, other], pick, lanes, {...opts, ...o, solo: s})
+        expect(after).toEqual(before)
+        expect(tableHtml(after)).toBe(tableHtml(before))
+      }
+    }
+  })
+
+  it('never stores the solo', () => {
+    const m = new Map<string, string>()
+    const s = {getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => { m.set(k, v) }}
+    writeTableOpts(s, {...DEFAULT_OPTS, solo: 'Triage'})
+    expect(m.get(TABLE_KEY)).not.toContain('Triage')
   })
 })

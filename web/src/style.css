@@ -316,6 +316,10 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table thead th.col.odd { background-color: #1c1f27; }
 .tv-table th.col { cursor: pointer; }
 .tv-table th.col.off .rot { color: var(--muted); font-weight: 400; text-decoration: line-through; opacity: 0.6; }
+.tv-table th.col.solo { background-color: #2b3a55; box-shadow: inset 0 -3px 0 #6ea8fe; }
+.tv-table th.col.solo .rot { color: #6ea8fe; font-weight: 700; }
+.tv-table tr.tv-solo td { color: #6ea8fe; }
+.tv-table .tv-unsolo { font: inherit; padding: 0 6px; cursor: pointer; }
 .tv-table th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
 .tv-table th.sortable.on { color: var(--fg); }
 .tv-table th.sortable.on::after { content: " \25BE"; }
