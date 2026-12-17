@@ -24,11 +24,18 @@ Sources:
   slow-track queue             tangentswarm.slowtrack (config + state file) and the local board
                                snapshot cache (tangentswarm.boardcache.PATH). No GitHub call.
 
+Which accounts are shown (tangentswarm #659): only the accounts that are configured on this
+host. Other hosts use other providers, so an account that is not set up is left out of
+"accounts", not shown as an empty "unknown" bar. A configured account whose check fails stays
+in the list as "unknown" with the reason, so a broken monitor is not hidden. See shown() for the
+rules, and [web] accounts to turn an account on or off by hand.
+
 Output: one JSON object on stdout. Times are epoch seconds (UTC); the page shows ET.
 """
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -37,18 +44,22 @@ import urllib.request
 from datetime import datetime, timezone
 
 import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
-from tangentswarm import boardcache, gqlmeter, usage  # noqa: E402
+from tangentswarm import boardcache, gqlmeter, paths, usage  # noqa: E402
 
 # Commands and files, from the [web] table of the tangentswarm config (webconfig.py).
-# A command without a path is looked up on PATH. An unset optional source is shown as
-# "not configured" on the page.
-GH = webconfig.get("gh", "gh")
+# A command without a path is looked up on PATH. An account whose source is not set is left
+# out of the page (shown()).
+GH_SET = webconfig.get("gh")                      # unset: shown when gh is on PATH
+GH = GH_SET or "gh"
 SUDO = webconfig.get("sudo", "sudo")
 MINBOT = webconfig.get("minbot")                  # the minbot CLI; optional
 MINBOT_USER = webconfig.get("minbot_user")        # the user that may run it; optional
-AGY = webconfig.get("agy", "agy")
-CODEX = webconfig.get("codex", "codex")
-CLAUDE_CREDS = webconfig.path("claude_credentials", "~/.claude/.credentials.json")
+AGY_SET = webconfig.get("agy")                    # unset: no Gemini account
+AGY = AGY_SET or "agy"
+CODEX_SET = webconfig.get("codex")                # unset: no Codex account
+CODEX = CODEX_SET or "codex"
+CLAUDE_CREDS_SET = webconfig.path("claude_credentials")  # unset: shown when the default file exists
+CLAUDE_CREDS = CLAUDE_CREDS_SET or os.path.expanduser("~/.claude/.credentials.json")
 CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 TALK_KEY = webconfig.path("talk_key")             # Anthropic API key file; optional
 GH_LABEL = webconfig.get("gh_label", "gh login")
@@ -271,9 +282,33 @@ USAGE_ROWS = (("Grok", "Grok (Grok Bot account)", "xAI Grok subscription, pushed
               ("Muse", "Muse (muse CLI)", "Muse subscription (`muse usage --json`)"))
 
 
+class CacheUnreadable(Exception):
+    """A swarm-usage file exists but cannot be read, or is not the shape the cache writes."""
+
+
+def check_cache_file(p, key, kind):
+    """Raise CacheUnreadable when the file p exists and is not a JSON object whose key is a
+    kind (list or dict). A missing file is fine: no cache yet. usage.Cache.read() and
+    read_pushed() give "no rows" for both cases, so a broken file would hide a configured
+    Grok or Muse account (Codex on #660)."""
+    try:
+        d = json.loads(p.read_text())
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise CacheUnreadable("%s: %s" % (p.name, e.__class__.__name__)) from None
+    except ValueError:
+        raise CacheUnreadable("%s: not JSON" % p.name) from None
+    if not isinstance(d, dict) or not isinstance(d.get(key), kind):
+        raise CacheUnreadable("%s: no %s %s" % (p.name, key, kind.__name__))
+
+
 def usage_rows():
-    """{provider: row} from the swarm-usage cache and the pushed rows. A file read only."""
+    """{provider: row} from the swarm-usage cache and the pushed rows. A file read only.
+    CacheUnreadable when one of the two files exists but is broken."""
     c = usage.Cache()
+    check_cache_file(c.path, "providers", list)
+    check_cache_file(c.pushed_path, "rows", dict)
     return {r.get("provider"): r for r in c.public(c.read()).get("providers") or [] if isinstance(r, dict)}
 
 
@@ -296,11 +331,19 @@ def from_usage(provider, name, api, rows):
     return a
 
 
-def usage_accounts():
+def read_usage_rows():
+    """(rows, error): the swarm-usage rows, or ({}, the exception) when the cache is unreadable."""
     try:
-        rows = usage_rows()
+        return usage_rows(), None
     except Exception as e:  # an unreadable cache: every row unknown, the page still loads
-        return [account(n, api, "swarm-usage cache", "unknown", reason="cannot read: %s" % e.__class__.__name__, short=p)
+        return {}, e
+
+
+def usage_accounts(read=None):
+    """The Grok and Muse accounts from read_usage_rows() (read again when read is None)."""
+    rows, err = read or read_usage_rows()
+    if err is not None:
+        return [account(n, api, "swarm-usage cache", "unknown", reason="cannot read: %s" % (err if isinstance(err, CacheUnreadable) else err.__class__.__name__), short=p)
                 for p, n, api in USAGE_ROWS]
     return [from_usage(p, n, api, rows) for p, n, api in USAGE_ROWS]
 
@@ -353,6 +396,81 @@ def slow_track():
     return q
 
 
+# ---------------------------------------------------------------- which accounts are shown
+# The keys of [web] accounts, in the order of the strip.
+# The same keys as [web] bar_labels (webconfig.DEFAULT_BAR_LABELS, #661).
+ACCOUNT_KEYS = tuple(webconfig.DEFAULT_BAR_LABELS)
+
+
+def overrides():
+    """{key: bool} from the [web] accounts table: true shows the account, false hides it.
+
+    An unknown key or a value that is not a bool is an error, so a typo is not silently
+    ignored."""
+    table = webconfig.get("accounts")
+    if table is None:
+        return {}
+    if not isinstance(table, dict):
+        raise ValueError("[web] accounts must be a table of true/false values")
+    out = {}
+    for k, v in table.items():
+        if k not in ACCOUNT_KEYS:
+            raise ValueError("[web] accounts: unknown key %r (one of: %s)" % (k, ", ".join(ACCOUNT_KEYS)))
+        if not isinstance(v, bool):
+            raise ValueError("[web] accounts.%s must be true or false" % k)
+        out[k] = v
+    return out
+
+
+def usage_row_set(rows, provider):
+    """True when the swarm-usage cache has a row for provider with a real source: a pushed row,
+    a number, or the error of a source that exists. A "no source" row (no muse CLI) is not set."""
+    r = rows.get(provider) if isinstance(rows, dict) else None
+    return bool(r) and r.get("error") != usage.NO_SOURCE
+
+
+def push_key_set():
+    """True when the swarm-usage push key file exists: the Grok push is set up, also before
+    the first push. The same path as status_api.push_key_path(); the key is not read."""
+    v = os.environ.get("TANGENTSWARM_USAGE_PUSH_KEY_FILE")
+    p = os.path.expanduser(v) if v else str(paths.config_dir() / usage.PUSH_KEY_FILE)
+    return os.path.exists(p)
+
+
+def configured(rows, rows_err=None):
+    """{key: bool}: whether each account is set up on this host, from [web] and the host.
+
+    claude      [web] claude_credentials is set, or ~/.claude/.credentials.json exists
+    gh          [web] gh is set, or gh is on PATH
+    minbot      [web] minbot and minbot_user are both set
+    gemini      [web] agy is set
+    codex       [web] codex is set
+    talk        [web] talk_key is set
+    grok        the swarm-usage cache has a row for it, or the push key file exists
+    muse        the swarm-usage cache has a row for it with a source (the muse CLI)
+
+    A set account stays shown when its check fails; only an unset one is left out. When the
+    cache is unreadable (rows_err), Grok and Muse are shown as unknown: no one can tell."""
+    cache_bad = rows_err is not None
+    return {
+        "claude": bool(CLAUDE_CREDS_SET) or os.path.exists(CLAUDE_CREDS),
+        "grok": cache_bad or usage_row_set(rows, "Grok") or push_key_set(),
+        "muse": cache_bad or usage_row_set(rows, "Muse"),
+        "gemini": bool(AGY_SET),
+        "gh": bool(GH_SET) or shutil.which(GH) is not None,
+        "minbot": bool(MINBOT and MINBOT_USER),
+        "codex": bool(CODEX_SET),
+        "talk": bool(TALK_KEY),
+    }
+
+
+def shown(rows, rows_err=None):
+    """{key: bool}: configured(), with [web] accounts on top."""
+    out = configured(rows, rows_err)
+    out.update(overrides())
+    return out
+
+
 def with_short(a, short):
     """The short label of the bar strip (Claude, GitHub, ...)."""
     a["short"] = short
@@ -360,31 +478,41 @@ def with_short(a, short):
 
 
 def bar_accounts():
-    """The accounts of the usage strip, in page order, each with its short bar title.
+    """The shown accounts (shown()), in page order (ACCOUNT_KEYS), each with its short bar
+    title. Only their checks run.
 
     The titles come from webconfig.bar_labels(): the defaults, then [web] bar_labels (#661)."""
     from concurrent.futures import ThreadPoolExecutor
     labels = webconfig.bar_labels()
+    read = read_usage_rows()
+    on = shown(*read)
     with ThreadPoolExecutor(max_workers=4) as ex:
-        f_claude = ex.submit(claude)
-        f_gemini = ex.submit(gemini)
-        f_codex = ex.submit(codex)
-        # the gh chain runs in the pool too, so the slowest source bounds the whole read
-        # (Codex P2 on PR #387); the server waits LIMITS_TIMEOUT_MS for it
-        f_gh = ex.submit(lambda: (lambda g: (g, github_minbot(g)))(github_user()))
-        g, m = f_gh.result()
-        grok, muse = usage_accounts()
-        keyed = (("claude", f_claude.result()), ("grok", grok), ("muse", muse), ("gemini", f_gemini.result()),
-                 ("gh", g), ("minbot", m), ("codex", f_codex.result()), ("talk", anthropic_api_key()))
-    return [with_short(a, labels[k]) for k, a in keyed]
+        f = {}
+        if on["claude"]:
+            f["claude"] = ex.submit(claude)
+        if on["gemini"]:
+            f["gemini"] = ex.submit(gemini)
+        if on["codex"]:
+            f["codex"] = ex.submit(codex)
+        if on["gh"] or on["minbot"]:
+            # the gh chain runs in the pool too, so the slowest source bounds the whole read
+            # (Codex P2 on PR #387); the server waits LIMITS_TIMEOUT_MS for it. The minbot
+            # reading needs the gh login's reset bucket, so gh runs for it too.
+            f["gh"] = ex.submit(lambda: (lambda g: (g, github_minbot(g) if on["minbot"] else None))(github_user()))
+        got = {k: v.result() for k, v in f.items()}
+    grok, muse = usage_accounts(read)
+    g, m = got.get("gh", (None, None))
+    keyed = {"claude": got.get("claude"), "grok": grok, "muse": muse, "gemini": got.get("gemini"),
+             "gh": g, "minbot": m, "codex": got.get("codex"),
+             "talk": anthropic_api_key() if on["talk"] else None}
+    return [with_short(keyed[k], labels[k]) for k in ACCOUNT_KEYS if on[k]]
 
 
 def main():
-    accts = bar_accounts()
     print(json.dumps({
         "ok": True,
         "generated_at": time.time(),
-        "accounts": accts,
+        "accounts": bar_accounts(),
         "waiting": [slow_track()],
     }))
 

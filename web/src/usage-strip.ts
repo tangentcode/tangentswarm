@@ -84,6 +84,7 @@ export class UsageStrip extends HTMLElement {
 
   fail(why: unknown): void {
     if (this.accounts.length) return;
+    this.style.display = '';
     this.innerHTML = `<div class="ubars"><span class="error-text small">limits: ${esc(why)}</span></div>`;
   }
 
@@ -96,6 +97,8 @@ export class UsageStrip extends HTMLElement {
   draw(): void {
     const had = this.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
     const focusName = had && had.dataset.name !== undefined ? had.dataset.name : null;
+    // No configured account (tangentswarm #659): hide the strip, so no empty line shows.
+    this.style.display = this.accounts.length ? '' : 'none';
     const bars = this.accounts.map((a, i) => barHtml(barOf(a), i, a.name === this.openName, a.name)).join('');
     const open = this.accounts.find((a) => a.name === this.openName);
     if (!open) this.openName = null;
