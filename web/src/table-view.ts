@@ -486,7 +486,111 @@ export function rowIcon(r: Row, workers: Index | null | undefined): string {
   return iconHtml(rowRefs(r), `Worker: ${rowId(r)} ${r.title || ''}`.trim(), r.marks.some((m) => !m.offboard && isNeedsInput(m.column)), workers);
 }
 
-function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null): string {
+// ---- the stopwatch column (tangentswarm #664) ------------------------------------------------
+// The time since the last real touch of a row: of its issue or of a linked PR. The server gives
+// the touch times from the events DB (/status/api/touched, issue_events.py): noise and skipped
+// events never reset them. A card move on the board (moved) is a real touch too.
+export type Touched = Record<string, number>;   // owner/repo#n (lower case) -> epoch seconds
+const MIN_MS = 60000;
+const HOUR_MS = 3600000;
+
+// The last touch of a row in ms (0: not known): the newest of its refs and its card moves.
+export function lastTouch(r: Row, touched: Touched | null | undefined): number {
+  let t = r.moved || 0;
+  for (const k of rowRefs(r)) {
+    const s = touched && Object.hasOwn(touched, k) ? Number(touched[k]) : 0;
+    if (Number.isFinite(s) && s * 1000 > t) t = s * 1000;
+  }
+  return t;
+}
+
+// A short age, at most 3 characters: <1m, 12m, 5h, 3d, 99d. A time in the future is <1m.
+export function fmtAge(ms: number): string {
+  if (!(ms >= MIN_MS)) return '<1m';
+  if (ms < HOUR_MS) return `${Math.floor(ms / MIN_MS)}m`;
+  if (ms < DAY_MS) return `${Math.floor(ms / HOUR_MS)}h`;
+  return `${Math.min(99, Math.floor(ms / DAY_MS))}d`;
+}
+
+// The flow heat of an age: the steps of the spectrum from fresh to stuck.
+//   fresh  <= 5m    green
+//   warm   <= 30m   yellow
+//   slow   <  2h    orange
+//   stuck  >= 2h    red
+export type Heat = 'fresh' | 'warm' | 'slow' | 'stuck';
+export const HEAT = { fresh: 5 * MIN_MS, warm: 30 * MIN_MS, stuck: 2 * HOUR_MS };
+export function heatOf(ms: number): Heat {
+  if (ms <= HEAT.fresh) return 'fresh';
+  if (ms <= HEAT.warm) return 'warm';
+  if (ms < HEAT.stuck) return 'slow';
+  return 'stuck';
+}
+
+// The stopwatch cell of a row: a check mark for a done row, '-' when no touch is known, else
+// the age in its heat color. A click opens the event history of the row (main.ts, .age).
+export function ageCell(r: Row, touched: Touched | null | undefined, now: number): string {
+  if (r.done) return '<td class="t age age-done" title="done">\u2713</td>';
+  const t = lastTouch(r, touched);
+  if (!t) return `<td class="t age age-none clickable" title="${esc(touched ? 'no real touch in the events of the last 14 days: click for its events' : 'loading the touch times')}">-</td>`;
+  const age = Math.max(0, now - t);
+  const tip = `last real touch ${fmtAge(age)} ago (${new Date(t).toLocaleString()}): click for its events`;
+  return `<td class="t age age-${heatOf(age)} clickable" title="${esc(tip)}">${fmtAge(age)}</td>`;
+}
+
+// ---- the event history popup (tangentswarm #664) -------------------------------------------
+// One event of /status/api/issue-events (issue_events.py history).
+export type HistEvent = {
+  t?: number; at?: string; ref?: string; what?: string; text?: string; url?: string;
+  response?: string; status?: string; error?: string; touch?: boolean;
+};
+
+// The history popup asks the server for the events of one row. A later click (another row, or
+// a close) makes an earlier answer stale: only the answer of the newest request is drawn.
+export function latestRequest() {
+  let seq = 0;
+  let key: string | null = null;
+  return {
+    start(k: string): number { key = k; return ++seq; },
+    stop(): void { key = null; seq += 1; },
+    isCurrent(token: number, k: string): boolean { return token === seq && key === k; },
+    get key(): string | null { return key; },
+  };
+}
+
+// The events that belong to the row: only those of its own refs (the issue and its linked PRs),
+// oldest first. The server sends only those already; this check keeps a stale or odd answer out.
+export function rowEvents(r: Row, events: HistEvent[]): HistEvent[] {
+  const refs = new Set(rowRefs(r));
+  return events.filter((e) => refs.has(String(e.ref || '').toLowerCase()))
+    .sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
+}
+
+// The popup: a head with the row's ID and title, then one line per event (newest first), its
+// time, its ref, what happened and what the swarm did. An event that did not reset the clock
+// (noise, skipped) is muted. state: 'loading', an error text, or the events.
+export function historyHtml(r: Row, state: 'loading' | { error: string } | HistEvent[], now: number = Date.now()): string {
+  const head = `<div class="hhead"><span class="mono">${esc(rowId(r))}</span> ${esc(r.title || '(no title)')}</div>`;
+  const close = '<button type="button" class="hclose" title="close" aria-label="close">\u00d7</button>';
+  let body: string;
+  if (state === 'loading') body = '<div class="muted">loading the events...</div>';
+  else if (!Array.isArray(state)) body = `<div class="reason">Could not load the events: ${esc(state.error)}</div>`;
+  else {
+    const evs = rowEvents(r, state).reverse();
+    body = !evs.length ? '<div class="muted">No events of this issue or its PRs in the events DB.</div>'
+      : `<ul>${evs.map((e) => {
+        const t = (Number(e.t) || 0) * 1000;
+        const when = t ? `${fmtAge(Math.max(0, now - t))} ago` : '';
+        const href = safeUrl(String(e.url || ''));
+        const what = href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(e.what || e.status || '-')}</a>` : esc(e.what || e.status || '-');
+        const resp = e.error ? `<span class="reason">${esc(e.error)}</span>` : e.response ? `<span class="hresp">${esc(e.response)}</span>` : '';
+        const text = e.text ? `<div class="htext">${esc(e.text)}</div>` : '';
+        return `<li class="hitem${e.touch ? '' : ' noise'}" title="${esc(`${e.at || ''}${e.touch ? '' : ' - does not reset the stopwatch'}`)}"><span class="hwhen mono">${esc(when)}</span><span class="href mono">${esc(shortRef({ repo: String(e.ref || '').split('#')[0], number: Number(String(e.ref || '').split('#')[1]) || null }))}</span>${what} ${resp}${text}</li>`;
+      }).join('')}</ul>`;
+  }
+  return `<div class="tv-hist" role="dialog" aria-label="event history" data-key="${esc(r.key)}">${close}${head}${body}</div>`;
+}
+
+function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touched?: Touched | null, now: number = Date.now()): string {
   const cells = t.columns.map((col, i) => {
     const hatched = !r.boardColumns.includes(col);
     const marks = r.marks.filter((m) => m.column === col).map((m) => markHtml(m, cue)).join('');
@@ -506,6 +610,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null): strin
   // A row click opens its popover (#638): main.ts finds the row by data-key.
   return `<tr class="row clickable${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}" data-key="${esc(r.key)}"${dim}>${cells}`
     + `<td class="t id mono">${id}</td>`
+    + ageCell(r, touched, now)
     + `<td class="t wk">${rowIcon(r, workers)}</td>`
     + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${lone}${prs}</td></tr>`;
 }
@@ -574,10 +679,11 @@ export function headbarHtml(t: Table): string {
 }
 
 // workers: the worker index of the windows snapshot (#639); null while it is not loaded.
-export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null): string {
+// touched: the touch times of /status/api/touched (#664); null while they are not loaded.
+export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now()): string {
   if (t.query && !t.matches && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
   if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
-  const n = t.columns.length + 3;
+  const n = t.columns.length + 4;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
   // A Ctrl-click or Cmd-click solos the column, or ends the solo (#666).
@@ -592,7 +698,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null)
     const head = g.tag
       ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.rows.filter((r) => r.kind !== 'pr' && !r.done).length} open issues</span></td></tr>`
       : '';
-    return head + g.rows.map((r) => rowHtml(r, t, cue, workers)).join('');
+    return head + g.rows.map((r) => rowHtml(r, t, cue, workers, touched, now)).join('');
   }).join('');
   const soloNote = t.solo
     ? `<tr class="tv-hidden tv-solo"><td colspan="${n}">Solo: ${esc(t.solo)}. ${t.soloRows} ${t.soloRows === 1 ? 'row' : 'rows'}${t.query ? ` match "${esc(t.query)}"` : ''}`
@@ -604,8 +710,10 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null)
     : t.hiddenRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}<th class="t wk" title="the swarm worker of the ticket: click an icon for its screen"></th><th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}<th class="t age" title="${esc(AGE_TIP)}">\u23f1</th><th class="t wk" title="the swarm worker of the ticket: click an icon for its screen"></th><th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
+
+export const AGE_TIP = 'time since the last real work or move on the issue or its PRs (green: fresh, yellow, orange, red: stuck for 2h or more; a check mark: done). Noise and skipped events do not count. Click a cell for its events.';
 
 export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq issue"></span> issue: its column</span>
@@ -613,5 +721,6 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr draft"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
   ${ICON_LEGEND}
+  <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events</span>
   <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label to show only that column · Done shows only recent items</span>
 </div>`;

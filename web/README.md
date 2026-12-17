@@ -135,6 +135,21 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - The ID column (tangentswarm #638) names each row by the short tag of its board and its
     number, for example `meth-634`, `imp-2` or `mn-913`. The tooltip names the board and the
     repository. The row has no issue or PR badge; the "N PRs" count is at the end.
+  - The stopwatch column (tangentswarm #664) is a narrow column after the ID. It shows the time
+    since the last real touch of the issue or of a linked PR, at most 3 characters (`<1m`,
+    `12m`, `5h`, `3d`), in a flow heat color: green up to 5m, yellow up to 30m, orange under
+    2h, red from 2h. A done row shows a muted check mark, and a row with no known touch shows
+    `-`. The touch times come from `/status/api/touched` (`server/issue_events.py touched`,
+    the events DB of the last 14 days, cached 30 s, no GitHub call), and a card move on the
+    board counts too. Noise does not reset the clock: skipped events (log-only, a `skip`
+    decision, a cascade pass that did nothing), redeliveries, bad signatures, failed actions
+    and bot progress (check runs, workflow runs, statuses). An event row is given to an issue
+    or PR only by its repo and its number; a row with no repo counts for none. The page reads
+    the times again every 30 s and updates the age cells in place.
+  - A click on a stopwatch cell opens the event history of the row: the events of the issue
+    and its linked PRs, newest first, from `/status/api/issue-events?refs=owner/repo#n,...`
+    (`server/issue_events.py history`, at most 300 events). The events that do not reset the
+    clock are muted. Escape, the close button or a click outside closes it.
   - Sort (#631): the "Sort by" menu at the right end of the bar. Created (newest first) is
     the default, a fixed order, so a row does not jump on an update. Furthest along puts the
     rightmost mark first (a tie: the most recently moved). Recently moved or updated uses the
@@ -408,8 +423,9 @@ must pass `Host`.
 `web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639), `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
-and `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657).
-`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
+`web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),
+and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664).
+`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.

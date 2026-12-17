@@ -303,6 +303,30 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table th.ttl, .tv-table td.ttl { width: 100%; }
 .tv-table td.ttl { white-space: normal; line-height: 1.3; overflow-wrap: anywhere; }
 .tv-table td.ttl .lbl { margin-left: 4px; white-space: nowrap; }
+/* the stopwatch column (#664): about 3 characters wide; the age in its flow heat color */
+.tv-table th.age, .tv-table td.age { width: 3.2em; min-width: 3.2em; max-width: 3.2em; padding-left: 2px; padding-right: 2px; text-align: center; font-family: ui-monospace, monospace; font-size: 12px; }
+.tv-table td.age.clickable { cursor: pointer; }
+.tv-table td.age.clickable:hover { text-decoration: underline; }
+.age-fresh { color: #3fb950; }
+.age-warm { color: #e3c63b; }
+.age-slow { color: #f0883e; }
+.age-stuck { color: #f85149; font-weight: 600; }
+.age-done, .age-none { color: var(--muted); }
+.legend .age { margin-right: 4px; font-family: ui-monospace, monospace; }
+/* the event history popup of a row (#664) */
+#tv-hist-host:empty { display: none; }
+#tv-hist-host { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, 0.45); display: flex; align-items: flex-start; justify-content: center; padding: 6vh 8px; }
+.tv-hist { position: relative; width: min(760px, 100%); max-height: 84vh; overflow: auto; background: var(--head); border: 1px solid var(--muted); border-radius: 6px; padding: 8px 32px 8px 12px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); font-size: 13px; }
+.tv-hist .hclose { position: absolute; top: 4px; right: 6px; background: none; border: 0; color: var(--muted); font-size: 18px; cursor: pointer; }
+.tv-hist .hhead { font-weight: 600; margin-bottom: 6px; }
+.tv-hist ul { list-style: none; margin: 0; padding: 0; }
+.tv-hist .hitem { padding: 3px 0; line-height: 1.35; border-top: 1px solid var(--line); }
+.tv-hist .hitem.noise { opacity: 0.5; }
+.tv-hist .hwhen { display: inline-block; min-width: 4.5em; color: var(--muted); }
+.tv-hist .href { display: inline-block; min-width: 9em; color: var(--muted); margin-right: 6px; }
+.tv-hist .hresp { color: var(--muted); }
+.tv-hist .htext { color: var(--muted); font-size: 12px; margin-left: 4.5em; overflow-wrap: anywhere; }
+.tv-hist a { color: var(--fg); }
 .tv-table th.col, .tv-table td.cell { width: 22px; min-width: 22px; max-width: 22px; }
 .tv-table th.col { position: sticky; overflow: visible; }
 .tv-table th.col .rot {
