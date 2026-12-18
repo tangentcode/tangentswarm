@@ -67,6 +67,7 @@ swarm-park = "tangentswarm.parking:main"
 swarm-card-move = "tangentswarm.cardmove:main"
 swarm-board-store = "tangentswarm.boardstore:main"
 swarm-ci-runner = "tangentswarm.cirunner:main"
+swarm-staging-tests = "tangentswarm.localtests:main"
 
 [tool.setuptools]
 packages = ["tangentswarm", "tangentswarm.cloud", "tangentswarm.queue"]

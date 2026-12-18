@@ -40,6 +40,26 @@ staging = true
 # The staging sites that must serve a PR's head (key = host).
 sites = { work = "work.example.test", minavo = "minavo.example.test" }
 
+[staging_tests]
+# PR #677: where the Linux tests of a staged repo run before Staging and the Ready merge.
+# mode: "github" (the default: dispatch the GitHub workflows) or "local" (run the repo's
+# scripts/affected-tests on this host). One table keyed by owner/repo. A repo not named here
+# uses "github". `swarm-staging-tests REPO local|github` overrides this table without an
+# edit or a restart; `swarm-staging-tests REPO config` clears that override.
+# mode = { "tangentcode/platform" = "local" }
+# The other keys are optional. Each is one table keyed by owner/repo, or one value for all.
+# checkout: the plain clone the runner fetches into (default ~/ver/<repo name>).
+# checkout = { "tangentcode/platform" = "~/ver/platform" }
+# venv: the Python venv of the test worktree (default <checkout>/.venv, else the first
+# ~/ver/<repo name>.<slug>/.venv of a worker tree).
+# venv = { "tangentcode/platform" = "~/ver/platform/.venv" }
+# suites: the scripts/affected-tests groups to run (the ones GitHub Staging runs). Default
+# for tangentcode/platform: vitest, api-docs, rs, ptw-ref, ci, mna, mna-diagram; other repos
+# run every group.
+# suites = { "tangentcode/platform" = ["vitest", "rs", "mna"] }
+# A local run that takes longer than this is stopped and fails.
+timeout_minutes = 30
+
 [webhook]
 # swarm-webhook HMAC secrets (any one may match). "~" is the home directory.
 secret_files = ["~/.config/tangentswarm/webhook-secret"]

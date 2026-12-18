@@ -1,18 +1,31 @@
-"""Local Staging test runner for the platform board (reversible option).
+"""swarm-staging-tests: run a repo's Staging tests on this host or on GitHub, per repo (PR #677).
 
-Controlled by SWARM_STAGING_TEST_MODE ('local' | 'github', default 'github'), or
-~/.local/state/swarm-flow/test-mode when the env var is unset. Applies ONLY to
-tangentcode/platform (unless SWARM_LOCAL_TESTS_REPOS overrides).
+The Staging step and the Ready merge of a staged repo need its Linux tests to pass on the
+PR head. "github" (the default) dispatches the GitHub workflows, as before. "local" runs the
+repo's scripts/affected-tests here instead, one group after the other, in ~/bin/test-slot
+(one slot, hard memory cap, nice 10, idle IO), in a detached worktree of its own. No GitHub
+workflow file changes: switch back to "github" at any time.
 
-Runs platform's scripts/affected-tests sequentially inside ~/bin/test-slot
-(one slot, hard cgroup memory cap, nice 10, idle IO) in a dedicated detached
-worktree so active worker checkouts are never disturbed.
+The mode of a repo comes from the first of these that names it:
+  1. the override file ~/.local/state/swarm-flow/staging-tests.json (swarm-staging-tests
+     REPO local|github sets it; swarm-staging-tests REPO config clears it). It takes effect on
+     the next cascade pass, with no restart.
+  2. [staging_tests] mode in config.toml (config.example.toml has the keys).
+  3. the prototype file ~/.local/state/swarm-flow/test-mode, for tangentcode/platform only.
+  4. "github".
+"local" needs <checkout>/scripts/affected-tests. Without it the repo stays on "github".
+
+    swarm-staging-tests                         the mode of each configured repo, and why
+    swarm-staging-tests REPO local|github       set the override for REPO
+    swarm-staging-tests REPO config             clear the override: config.toml decides
+    swarm-staging-tests --head SHA REPO status  the local run record of one head
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
+from contextlib import contextmanager
 import fcntl
+import hashlib
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import json
@@ -24,58 +37,191 @@ import subprocess
 import sys
 import time
 
-MODE_ENV = 'SWARM_STAGING_TEST_MODE'
-MODE_FILE = Path.home() / '.local/state/swarm-flow/test-mode'
-STATE_DIR = Path.home() / '.local/state/swarm-flow/local-tests'
-WORKTREE = Path.home() / '.local/state/swarm-flow/local-ci-worktree'
-PLATFORM_REPO = Path.home() / 'ver/platform'
+from . import config
+
+MODES = ('local', 'github')
+DEFAULT_MODE = 'github'
+STATE_ROOT = Path.home() / '.local/state/swarm-flow'
+OVERRIDES = STATE_ROOT / 'staging-tests.json'
+LEGACY_MODE_FILE = STATE_ROOT / 'test-mode'  # the prototype's switch (platform only)
+LEGACY_MODE_REPO = 'tangentcode/platform'
+STATE_DIR = STATE_ROOT / 'local-tests'  # <STATE_DIR>/<owner>__<repo>/<head>.json
+WORKTREE_ROOT = STATE_ROOT / 'local-ci'  # <WORKTREE_ROOT>/<owner>__<repo>
+DEPS_DIR = STATE_ROOT / 'local-test-deps'  # keyed by the lockfile digest, shared by repos
 TEST_SLOT = Path.home() / 'bin/test-slot'
-RUN_TIMEOUT = int(os.environ.get('SWARM_LOCAL_TEST_TIMEOUT', '1800'))
-LOCAL_REPOS = frozenset(
-    os.environ.get('SWARM_LOCAL_TESTS_REPOS', 'tangentcode/platform').split()
-)
+RUNNER_SCRIPT = 'scripts/affected-tests'
+NESTED_PACKAGES = ('svc/mcp', 'api/ts')
+DEFAULT_TIMEOUT_MINUTES = 30
+# The scripts/affected-tests groups that GitHub Staging runs (web.yml, rs.yml, mna.yml) for
+# a repo with no [staging_tests] suites entry. A repo not named here runs every group.
+DEFAULT_SUITES = {
+    'tangentcode/platform': ('vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-diagram'),
+}
+HEAD_RE = re.compile(r'^[0-9a-f]{7,64}$')
 
 
-def mode(repo: str = 'tangentcode/platform') -> str:
-    """'local' or 'github'. Only repos in LOCAL_REPOS can use 'local'."""
-    if repo not in LOCAL_REPOS:
-        return 'github'
-    env_val = os.environ.get(MODE_ENV, '').strip().lower()
-    if env_val in ('local', 'github'):
-        return env_val
+# ---------------------------------------------------------------- settings
+
+def _per_repo(key, repo, default=None):
+    """[staging_tests] KEY: a table keyed by owner/repo, or one value for every repo."""
+    v = config.get('staging_tests', key, default=None)
+    if isinstance(v, dict):
+        return v.get(repo, default)
+    return default if v is None else v
+
+
+def checkout(repo: str) -> Path:
+    """The plain clone the local runner fetches into (default ~/ver/<repo name>)."""
+    v = _per_repo('checkout', repo)
+    return Path(os.path.expanduser(str(v))) if v else Path.home() / 'ver' / repo.split('/')[-1]
+
+
+def worktree(repo: str) -> Path:
+    return WORKTREE_ROOT / slug(repo)
+
+
+def suites(repo: str):
+    """The groups to run (a tuple), or None for every group scripts/affected-tests picks."""
+    v = _per_repo('suites', repo, DEFAULT_SUITES.get(repo))
+    return tuple(v) if v is not None else None
+
+
+def timeout_s() -> int:
+    v = config.get('staging_tests', 'timeout_minutes', default=DEFAULT_TIMEOUT_MINUTES)
+    return int(float(v) * 60)
+
+
+def slug(repo: str) -> str:
+    owner, _, name = repo.partition('/')
+    if not owner or not name or '/' in name or owner in ('.', '..') or name in ('.', '..'):
+        raise ValueError(f"repo {repo!r}: want owner/name")
+    return f'{owner}__{name}'
+
+
+# ---------------------------------------------------------------- the switch
+
+@contextmanager
+def _flock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def load_overrides(path: Path | None = None) -> dict:
+    """{owner/repo: {'mode': 'local'|'github', 'at': epoch}}; bad entries are dropped."""
     try:
-        file_val = MODE_FILE.read_text().strip().lower()
-        if file_val in ('local', 'github'):
-            return file_val
-    except OSError:
-        pass
-    return 'github'
+        d = json.loads(Path(path or OVERRIDES).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    return {k: v for k, v in d.items() if isinstance(v, dict) and v.get('mode') in MODES}
 
 
-def is_local(repo: str = 'tangentcode/platform') -> bool:
+def set_override(repo: str, mode_: str | None, path: Path | None = None,
+                 now: float | None = None) -> dict:
+    """Set REPO's override (mode_ 'local' or 'github'), or clear it (mode_ None). The read,
+    the change and the write hold one lock, and the write is atomic: two callers that switch
+    two repos at the same time keep both changes."""
+    slug(repo)
+    if mode_ is not None and mode_ not in MODES:
+        raise ValueError(f"mode {mode_!r}: want one of {', '.join(MODES)}")
+    p = Path(path or OVERRIDES)
+    with _flock(p.with_name(p.name + '.lock')):
+        d = load_overrides(p)
+        if mode_ is None:
+            d.pop(repo, None)
+        else:
+            d[repo] = {'mode': mode_, 'at': int(time.time() if now is None else now)}
+        _atomic_write(p, json.dumps(d, indent=1, sort_keys=True) + '\n')
+    return d
+
+
+def _wanted(repo: str, overrides: Path | None = None) -> tuple[str, str]:
+    o = load_overrides(overrides).get(repo)
+    if o:
+        return o['mode'], 'override (swarm-staging-tests)'
+    c = _per_repo('mode', repo)
+    if isinstance(c, str) and c.strip().lower() in MODES:
+        return c.strip().lower(), 'config.toml [staging_tests] mode'
+    if repo == LEGACY_MODE_REPO:
+        try:
+            v = LEGACY_MODE_FILE.read_text().strip().lower()
+            if v in MODES:
+                return v, f'legacy file {LEGACY_MODE_FILE}'
+        except OSError:
+            pass
+    return DEFAULT_MODE, 'default'
+
+
+def mode_why(repo: str, overrides: Path | None = None) -> tuple[str, str]:
+    """(mode, why). "local" falls back to "github" when the runner script is missing."""
+    want, why = _wanted(repo, overrides)
+    if want == 'local':
+        script = checkout(repo) / RUNNER_SCRIPT
+        if not script.exists():
+            return 'github', f'{why} says local, but {script} is missing'
+    return want, why
+
+
+def mode(repo: str) -> str:
+    return mode_why(repo)[0]
+
+
+def is_local(repo: str) -> bool:
     return mode(repo) == 'local'
 
 
-def state_path(head: str, state_dir: Path | None = None) -> Path:
-    return (state_dir or STATE_DIR) / f'{head}.json'
+# ---------------------------------------------------------------- run records
+
+def repo_dir(repo: str, state_dir: Path | None = None) -> Path:
+    return (state_dir or STATE_DIR) / slug(repo)
 
 
-def read_state(head: str, state_dir: Path | None = None) -> dict | None:
-    p = state_path(head, state_dir)
-    try:
-        d = json.loads(p.read_text())
-        return d if isinstance(d, dict) else None
-    except (OSError, ValueError):
-        return None
+def state_path(repo: str, head: str, state_dir: Path | None = None) -> Path:
+    if not HEAD_RE.match(head or ''):
+        raise ValueError(f"head {head!r}: want a hex commit sha")
+    return repo_dir(repo, state_dir) / f'{head}.json'
 
 
-def write_state(head: str, data: dict, state_dir: Path | None = None) -> None:
-    d = state_dir or STATE_DIR
-    d.mkdir(parents=True, exist_ok=True)
-    p = state_path(head, d)
-    tmp = p.with_name(f'{p.name}.{os.getpid()}.tmp')
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
-    os.replace(tmp, p)
+@contextmanager
+def _state_lock(repo: str, state_dir: Path | None = None):
+    with _flock(repo_dir(repo, state_dir) / '.state.lock'):
+        yield
+
+
+def read_state(repo: str, head: str, state_dir: Path | None = None) -> dict | None:
+    """The run record of repo at head. A record of the prototype (flat <head>.json, no repo
+    dir) is read too, when its repo matches."""
+    for p in (state_path(repo, head, state_dir), (state_dir or STATE_DIR) / f'{head}.json'):
+        try:
+            d = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and d.get('repo') == repo:
+            return d
+    return None
+
+
+def write_state(repo: str, head: str, data: dict, state_dir: Path | None = None) -> None:
+    """Write the run record (atomic). Callers that read, change and write hold _state_lock."""
+    _atomic_write(state_path(repo, head, state_dir), json.dumps(data, indent=1, sort_keys=True))
+
+
+def _save(repo: str, head: str, data: dict, state_dir: Path | None = None) -> None:
+    with _state_lock(repo, state_dir):
+        write_state(repo, head, data, state_dir)
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -90,54 +236,44 @@ def _pid_alive(pid: int | None) -> bool:
         return True
 
 
-def _load_mem_snapshot() -> tuple[str, str]:
-    try:
-        load = ' '.join(Path('/proc/loadavg').read_text().strip().split()[:3])
-    except OSError:
-        load = '?'
-    try:
-        r = subprocess.run(['free', '-m'], capture_output=True, text=True, timeout=5)
-        lines = r.stdout.splitlines()
-        mem = ' '.join(lines[1].split()[:7]) if len(lines) > 1 else '?'
-        swap = ' '.join(lines[2].split()[:4]) if len(lines) > 2 else ''
-        mem_str = f'{mem} | {swap}'.strip(' |')
-    except Exception:
-        mem_str = '?'
-    return load, mem_str
-
-
-def verdict(repo: str, head: str, state_dir: Path | None = None,
-            now: float | None = None) -> tuple[str, dict | None]:
-    """('pass' | 'fail' | 'running' | 'missing', state_or_None)."""
-    st = read_state(head, state_dir)
-    if not st or st.get('repo') != repo:
+def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
+    """verdict() without the lock: the caller holds _state_lock."""
+    st = read_state(repo, head, state_dir)
+    if not st:
         return 'missing', None
     status = st.get('status')
     if status in ('pass', 'fail'):
         return status, st
-    if status == 'running':
-        t = time.time() if now is None else now
-        pid = st.get('pid')
-        started = st.get('started', t)
-        if pid and not _pid_alive(pid):
-            st['status'] = 'fail'
-            st['finished'] = int(t)
-            st['error'] = f'local test runner (pid {pid}) exited unexpectedly'
-            write_state(head, st, state_dir)
-            return 'fail', st
-        if t - started > RUN_TIMEOUT:
-            if pid and _pid_alive(pid):
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                except OSError:
-                    pass
-            st['status'] = 'fail'
-            st['finished'] = int(t)
-            st['error'] = f'local tests timed out after {RUN_TIMEOUT // 60} min'
-            write_state(head, st, state_dir)
-            return 'fail', st
-        return 'running', st
-    return 'missing', None
+    if status != 'running':
+        return 'missing', None
+    t = time.time() if now is None else now
+    pid = st.get('pid')
+    limit = timeout_s()
+    if pid and not _pid_alive(pid):
+        st.update(status='fail', finished=int(t),
+                  error=f'local test runner (pid {pid}) exited unexpectedly')
+        write_state(repo, head, st, state_dir)
+        return 'fail', st
+    if t - st.get('started', t) > limit:
+        if pid and _pid_alive(pid):
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except OSError:
+                pass
+        st.update(status='fail', finished=int(t),
+                  error=f'local tests timed out after {limit // 60} min')
+        write_state(repo, head, st, state_dir)
+        return 'fail', st
+    return 'running', st
+
+
+def verdict(repo: str, head: str, state_dir: Path | None = None,
+            now: float | None = None) -> tuple[str, dict | None]:
+    """('pass' | 'fail' | 'running' | 'missing', record). A running record whose runner died
+    or ran too long becomes 'fail'. The check and that write hold the state lock, so a
+    runner that finishes at the same moment is not overwritten with a stale 'fail'."""
+    with _state_lock(repo, state_dir):
+        return _verdict(repo, head, state_dir, now)
 
 
 def summary(st: dict | None) -> str:
@@ -153,8 +289,7 @@ def fail_log(st: dict | None, max_chars: int = 4000) -> str:
     if not st or not st.get('log'):
         return ''
     try:
-        text = Path(st['log']).read_text(errors='replace')
-        return text[-max_chars:]
+        return Path(st['log']).read_text(errors='replace')[-max_chars:]
     except OSError:
         return ''
 
@@ -174,60 +309,66 @@ def gate_rows(rows: list, repo: str, head: str, state_dir: Path | None = None) -
 
 
 def start(repo: str, pr: int, head: str, branch: str = '',
-          state_dir: Path | None = None) -> dict:
-    """Spawn a detached local test run for (repo, pr, head) if not already running."""
-    d = state_dir or STATE_DIR
+          state_dir: Path | None = None, spawn=None) -> dict:
+    """Start a detached local test run for (repo, head), unless one runs or has finished.
+    The check and the spawn hold the state lock: two callers (the Staging step and the Ready
+    merge) start one run, not two."""
+    d = repo_dir(repo, state_dir)
     d.mkdir(parents=True, exist_ok=True)
-    kind, cur = verdict(repo, head, d)
-    if kind == 'running' and cur:
-        return cur
-    stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
-    log_path = d / f'{head[:8]}-{stamp}.log'
-    now = int(time.time())
-    st = {
-        'repo': repo,
-        'pr': int(pr),
-        'head': head,
-        'branch': branch or '',
-        'status': 'running',
-        'pid': None,
-        'started': now,
-        'groups': [],
-        'current_group': 'preparing worktree',
-        'log': str(log_path),
-    }
-    write_state(head, st, d)
-    cmd = [
-        sys.executable, '-m', 'tangentswarm.localtests', 'run',
-        '--repo', repo, '--pr', str(pr), '--head', head,
-        '--branch', branch or '', '--log', str(log_path),
-        '--state-dir', str(d),
-    ]
-    env = dict(os.environ)
-    # Ensure PYTHONPATH includes our tangentswarm checkout
-    src_root = str(Path(__file__).resolve().parent.parent)
-    pp = env.get('PYTHONPATH', '')
-    if src_root not in pp.split(':'):
-        env['PYTHONPATH'] = f'{src_root}:{pp}' if pp else src_root
-    with open(log_path, 'ab') as lf:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=lf,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            env=env,
-        )
-    st['pid'] = proc.pid
-    write_state(head, st, d)
+    with _state_lock(repo, state_dir):
+        kind, cur = _verdict(repo, head, state_dir, None)
+        if kind in ('running', 'pass') and cur:
+            return cur
+        stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
+        log_path = d / f'{head[:8]}-{stamp}.log'
+        st = {
+            'repo': repo, 'pr': int(pr), 'head': head, 'branch': branch or '',
+            'status': 'running', 'pid': None, 'started': int(time.time()),
+            'groups': [], 'current_group': 'starting', 'log': str(log_path),
+        }
+        write_state(repo, head, st, state_dir)
+        cmd = [
+            sys.executable, '-m', 'tangentswarm.localtests', 'run',
+            '--repo', repo, '--pr', str(pr), '--head', head,
+            '--branch', branch or '', '--log', str(log_path),
+            '--state-dir', str(state_dir or STATE_DIR),
+        ]
+        env = dict(os.environ)
+        src_root = str(Path(__file__).resolve().parent.parent)  # this tangentswarm checkout
+        pp = env.get('PYTHONPATH', '')
+        if src_root not in pp.split(':'):
+            env['PYTHONPATH'] = f'{src_root}:{pp}' if pp else src_root
+        try:
+            with open(log_path, 'ab') as lf:
+                proc = (spawn or subprocess.Popen)(
+                    cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
+                    start_new_session=True, env=env)
+        except Exception as e:  # record the outcome: no runner, so no 'running' record
+            st.update(status='fail', finished=int(time.time()),
+                      error=f'local test runner did not start: {type(e).__name__}: {e}')
+            write_state(repo, head, st, state_dir)
+            return st
+        st['pid'] = proc.pid
+        write_state(repo, head, st, state_dir)
     return st
 
 
+# ---------------------------------------------------------------- the runner
 
-DEPS_DIR = Path.home() / '.local/state/swarm-flow/local-test-deps'
-
-
-NESTED_PACKAGES = ('svc/mcp', 'api/ts')
+def _load_mem_snapshot() -> tuple[str, str]:
+    try:
+        load = ' '.join(Path('/proc/loadavg').read_text().strip().split()[:3])
+    except OSError:
+        load = '?'
+    try:
+        r = subprocess.run(['free', '-m'], capture_output=True, text=True, timeout=5)
+        lines = r.stdout.splitlines()
+        mem = ' '.join(lines[1].split()[:7]) if len(lines) > 1 else '?'
+        swap = ' '.join(lines[2].split()[:4]) if len(lines) > 2 else ''
+        mem_str = f'{mem} | {swap}'.strip(' |')
+    except Exception:
+        mem_str = '?'
+    return load, mem_str
 
 
 def _use_lockfile_node_modules(wt: Path, log_fp) -> None:
@@ -241,29 +382,31 @@ def _use_lockfile_node_modules(wt: Path, log_fp) -> None:
 def _link_lockfile_modules(pkg: Path, wt: Path, sub: str, log_fp) -> None:
     lock = pkg / 'package-lock.json'
     if not lock.exists():
-        raise RuntimeError(f'no package-lock.json in {wt}')
+        if not sub:
+            return  # no npm package at the root: nothing to install
+        raise RuntimeError(f'no package-lock.json in {pkg}')
     digest = hashlib.sha256(lock.read_bytes()).hexdigest()[:16]
     prefix = (sub.replace('/', '-') + '-') if sub else ''
     cache = DEPS_DIR / f'{prefix}{digest}'
     marker = cache / '.installed'
-    if not marker.exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        for name in ('package.json', 'package-lock.json'):
-            (cache / name).write_bytes((pkg / name).read_bytes())
-        vendor = pkg / 'vendor'
-        if vendor.is_dir():
-            dest = cache / 'vendor'
-            dest.mkdir(exist_ok=True)
-            for src in vendor.iterdir():
-                if src.is_file():
-                    (dest / src.name).write_bytes(src.read_bytes())
-        log_fp.write(f'local tests: npm ci for lockfile {digest}\n')
-        log_fp.flush()
-        subprocess.run(
-            [str(TEST_SLOT), 'npm', 'ci', '--no-audit', '--no-fund'],
-            cwd=cache, stdout=log_fp, stderr=subprocess.STDOUT, check=True,
-        )
-        marker.write_text(digest + '\n')
+    with _flock(DEPS_DIR / f'.{prefix}{digest}.lock'):  # one npm ci per lockfile at a time
+        if not marker.exists():
+            cache.mkdir(parents=True, exist_ok=True)
+            for name in ('package.json', 'package-lock.json'):
+                (cache / name).write_bytes((pkg / name).read_bytes())
+            vendor = pkg / 'vendor'
+            if vendor.is_dir():
+                dest = cache / 'vendor'
+                dest.mkdir(exist_ok=True)
+                for src in vendor.iterdir():
+                    if src.is_file():
+                        (dest / src.name).write_bytes(src.read_bytes())
+            log_fp.write(f'local tests: npm ci for lockfile {digest}\n')
+            log_fp.flush()
+            argv = ['npm', 'ci', '--no-audit', '--no-fund']
+            subprocess.run(([str(TEST_SLOT)] if TEST_SLOT.exists() else []) + argv,
+                           cwd=cache, stdout=log_fp, stderr=subprocess.STDOUT, check=True)
+            marker.write_text(digest + '\n')  # only after npm ci succeeded
     nm = pkg / 'node_modules'
     target = cache / 'node_modules'
     if nm.is_symlink() or nm.exists():
@@ -276,53 +419,62 @@ def _link_lockfile_modules(pkg: Path, wt: Path, sub: str, log_fp) -> None:
     nm.symlink_to(target)
 
 
-def _prepare_worktree(head: str, branch: str, log_fp) -> Path:
-    repo = PLATFORM_REPO
-    wt = WORKTREE
-    # Fetch commit if missing
-    has = subprocess.run(['git', '-C', str(repo), 'cat-file', '-e', f'{head}^{{commit}}'],
+def _venv(repo: str, src: Path) -> Path | None:
+    """[staging_tests] venv, else <checkout>/.venv, else the .venv of a worker tree
+    ~/ver/<name>.<slug> (sorted, first found)."""
+    v = _per_repo('venv', repo)
+    if v:
+        p = Path(os.path.expanduser(str(v)))
+        return p if p.exists() else None
+    if (src / '.venv').exists():
+        return src / '.venv'
+    for cand in sorted(src.parent.glob(f'{src.name}.*/.venv')):
+        if cand.exists():
+            return cand
+    return None
+
+
+def _prepare_worktree(repo: str, head: str, branch: str, log_fp) -> Path:
+    src = checkout(repo)
+    wt = worktree(repo)
+    has = subprocess.run(['git', '-C', str(src), 'cat-file', '-e', f'{head}^{{commit}}'],
                          capture_output=True)
     if has.returncode != 0:
-        fetch_args = ['git', '-C', str(repo), 'fetch', 'origin']
-        if branch:
-            fetch_args.append(branch)
+        fetch_args = ['git', '-C', str(src), 'fetch', 'origin'] + ([branch] if branch else [])
         r = subprocess.run(fetch_args, stdout=log_fp, stderr=subprocess.STDOUT)
         if r.returncode != 0:
-            subprocess.run(['git', '-C', str(repo), 'fetch', 'origin'],
+            subprocess.run(['git', '-C', str(src), 'fetch', 'origin'],
                            stdout=log_fp, stderr=subprocess.STDOUT, check=True)
-    # Also keep origin/main fresh enough for merge-base
-    subprocess.run(['git', '-C', str(repo), 'fetch', 'origin', 'main'],
+    # Keep origin/main fresh for the merge base of scripts/affected-tests.
+    subprocess.run(['git', '-C', str(src), 'fetch', 'origin', 'main'],
                    stdout=log_fp, stderr=subprocess.STDOUT)
     if not (wt / '.git').exists():
         wt.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(['git', '-C', str(repo), 'worktree', 'add', '--detach', str(wt), head],
+        subprocess.run(['git', '-C', str(src), 'worktree', 'add', '--detach', str(wt), head],
                        stdout=log_fp, stderr=subprocess.STDOUT, check=True)
     else:
         subprocess.run(['git', '-C', str(wt), 'checkout', '--detach', '--force', head],
                        stdout=log_fp, stderr=subprocess.STDOUT, check=True)
-        subprocess.run(
-            ['git', '-C', str(wt), 'clean', '-fd', '-e', 'node_modules', '-e', '.venv',
-             '-e', 'api/ts/node_modules', '-e', 'svc/mcp/node_modules'],
-            stdout=log_fp, stderr=subprocess.STDOUT, check=True,
-        )
-    # Install this commit's lockfile, the way GitHub web.yml runs npm ci.
-    # Do not reuse ~/ver/platform/node_modules: that copy can hold an older b4.
+        excl = []
+        for p in ('node_modules', '.venv', *(f'{s}/node_modules' for s in NESTED_PACKAGES)):
+            excl += ['-e', p]
+        subprocess.run(['git', '-C', str(wt), 'clean', '-fd', *excl],
+                       stdout=log_fp, stderr=subprocess.STDOUT, check=True)
+    # Install this commit's lockfile, the way GitHub web.yml runs npm ci. The checkout's own
+    # node_modules can hold older packages.
     _use_lockfile_node_modules(wt, log_fp)
     venv = wt / '.venv'
     if not venv.exists():
-        for cand in (
-            repo / '.venv',
-            Path.home() / 'ver/platform.howto-9c3yo-v6/.venv',
-            Path.home() / 'ver/platform.mcp-add-window-commands/.venv',
-        ):
-            if cand.exists():
-                venv.symlink_to(cand)
-                break
+        found = _venv(repo, src)
+        if found:
+            if venv.is_symlink():
+                venv.unlink()  # a dangling link
+            venv.symlink_to(found)
     return wt
 
 
 def _load_affected_tests(wt: Path):
-    script = wt / 'scripts/affected-tests'
+    script = wt / RUNNER_SCRIPT
     loader = SourceFileLoader('affected_tests', str(script))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
@@ -330,59 +482,65 @@ def _load_affected_tests(wt: Path):
     return mod
 
 
-def _append_tsv(st: dict, state_dir: Path) -> None:
-    tsv = state_dir / 'results.tsv'
+def pick_groups(repo: str, groups: list) -> tuple[list, list]:
+    """(groups to run, names skipped) by the repo's suites setting."""
+    want = suites(repo)
+    if want is None:
+        return list(groups), []
+    return [g for g in groups if g.name in want], [g.name for g in groups if g.name not in want]
+
+
+def _append_tsv(st: dict, d: Path) -> None:
     ts_utc = time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(st.get('finished') or time.time()))
     groups_s = ','.join(g['name'] for g in st.get('groups') or []) or 'none'
     line = '\t'.join([
-        ts_utc,
-        f"#{st.get('pr')}",
-        (st.get('head') or '')[:8],
-        st.get('branch') or '',
-        st.get('status') or '?',
-        f"{st.get('duration_s', 0):.1f}s",
-        groups_s,
-        st.get('load_before') or '',
-        st.get('load_after') or '',
-        st.get('log') or '',
+        ts_utc, st.get('repo') or '', f"#{st.get('pr')}", (st.get('head') or '')[:8],
+        st.get('branch') or '', st.get('status') or '?', f"{st.get('duration_s', 0):.1f}s",
+        groups_s, st.get('load_before') or '', st.get('load_after') or '', st.get('log') or '',
     ]) + '\n'
-    with open(tsv, 'a') as f:
+    with open(d / 'results.tsv', 'a') as f:
         f.write(line)
 
 
-def _wake_cascade(pr: int, status: str) -> None:
+def _wake_cascade(repo: str, pr: int, status: str) -> None:
     try:
         from . import advance
-        advance.flag_rerun(by=f'localtests #{pr} {status}')
+        advance.flag_rerun(by=f'localtests {repo}#{pr} {status}')
         advance.queue_cascade()
     except Exception:
         pass
 
 
+VITEST_FAILED_FILE = re.compile(r'^\s*\u276f\s+(\S+\.(?:test|spec)\.[cm]?[jt]sx?)\s+\(', re.M)
+
+
+def vitest_failed_files(log_text: str) -> list[str]:
+    """The test files a vitest run reports as failed (the lines with the U+276F marker)."""
+    return sorted(set(VITEST_FAILED_FILE.findall(re.sub(r'\x1b\[[0-9;]*m', '', log_text))))
+
+
 def run_once(repo: str, pr: int, head: str, branch: str = '',
              log_path: str | None = None, state_dir: Path | None = None) -> int:
-    d = state_dir or STATE_DIR
+    d = repo_dir(repo, state_dir)
     d.mkdir(parents=True, exist_ok=True)
     lp = Path(log_path) if log_path else d / f"{head[:8]}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.log"
-    lock_path = d / 'runner.lock'
+    # One runner at a time on this host, for every repo: the tests must not starve the swarm.
+    lock_path = (state_dir or STATE_DIR) / 'runner.lock'
     t0_all = time.time()
     load_before, mem_before = _load_mem_snapshot()
-    st = read_state(head, d) or {}
-    st.update({
-        'repo': repo,
-        'pr': int(pr),
-        'head': head,
-        'branch': branch or '',
-        'status': 'running',
-        'pid': os.getpid(),
-        'started': st.get('started') or int(t0_all),
-        'groups': [],
-        'current_group': 'waiting for runner lock',
-        'log': str(lp),
-        'load_before': load_before,
-        'mem_before': mem_before,
-    })
-    write_state(head, st, d)
+    with _state_lock(repo, state_dir):
+        st = read_state(repo, head, state_dir) or {}
+        st.update({
+            'repo': repo, 'pr': int(pr), 'head': head, 'branch': branch or '',
+            'status': 'running', 'pid': os.getpid(),
+            'started': st.get('started') or int(t0_all),
+            'groups': [], 'current_group': 'waiting for runner lock', 'log': str(lp),
+            'load_before': load_before, 'mem_before': mem_before,
+        })
+        write_state(repo, head, st, state_dir)
+
+    def save():
+        _save(repo, head, st, state_dir)
 
     with open(lock_path, 'w') as lf, open(lp, 'a') as log_fp:
         fcntl.flock(lf, fcntl.LOCK_EX)
@@ -390,11 +548,11 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             print(f"=== localtests start: {repo}#{pr} {head[:8]} ({branch}) ===", file=log_fp, flush=True)
             print(f"load_before={load_before} | {mem_before}", file=log_fp, flush=True)
             st['current_group'] = 'preparing worktree'
-            write_state(head, st, d)
-            wt = _prepare_worktree(head, branch, log_fp)
+            save()
+            wt = _prepare_worktree(repo, head, branch, log_fp)
 
             env_base = dict(os.environ)
-            env_base['CARGO_TARGET_DIR'] = str(PLATFORM_REPO / 'tools/mna/target')
+            env_base['CARGO_TARGET_DIR'] = str(checkout(repo) / 'tools/mna/target')
             env_base['CARGO_BUILD_JOBS'] = '2'
             venv_py = wt / '.venv/bin/python'
             if venv_py.exists():
@@ -403,132 +561,138 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             mod = _load_affected_tests(wt)
             paths = mod.changed('origin/main', wt)
             groups, notes = mod.plan(paths, wt)
-            # Match the GitHub Staging workflows this step replaces: web.yml, rs.yml, mna.yml.
-            # scripts/affected-tests also selects local-only suites, including the api
-            # unittests, which fail on main itself and are not part of that gate.
-            staging_groups = {'vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-diagram'}
-            skipped = [g.name for g in groups if g.name not in staging_groups]
-            groups = [g for g in groups if g.name in staging_groups]
+            groups, skipped = pick_groups(repo, groups)
             st['changed_paths'] = len(paths)
             st['notes'] = list(notes)
             print(f"changed_paths={len(paths)} selected={[g.name for g in groups]}", file=log_fp, flush=True)
             if skipped:
-                print(f"  skipped local-only groups not in GitHub Staging: {skipped}", file=log_fp, flush=True)
+                print(f"  skipped groups not in [staging_tests] suites: {skipped}", file=log_fp, flush=True)
             for note in notes:
                 print(f"  note: {note}", file=log_fp, flush=True)
 
+            slot = [str(TEST_SLOT)] if TEST_SLOT.exists() else []
             failed_group = None
             error = None
             for g in groups:
                 st['current_group'] = g.name
-                write_state(head, st, d)
+                save()
                 cmd_str = g.shell()
                 print(f"\n--- [{g.name}] {cmd_str} ---", file=log_fp, flush=True)
                 t0 = time.time()
-                argv = [str(TEST_SLOT)] + list(g.argv) if TEST_SLOT.exists() else list(g.argv)
                 log_fp.flush()
                 group_offset = log_fp.tell()
-                r = subprocess.run(
-                    argv,
-                    cwd=wt / g.cwd,
-                    env={**env_base, **g.env},
-                    stdout=log_fp,
-                    stderr=subprocess.STDOUT,
-                )
+                r = subprocess.run(slot + list(g.argv), cwd=wt / g.cwd, env={**env_base, **g.env},
+                                   stdout=log_fp, stderr=subprocess.STDOUT)
                 if r.returncode != 0 and g.name == 'vitest':
+                    # A flaky vitest file gets one serial retry, like a GitHub re-run.
                     log_fp.flush()
                     with open(log_fp.name, errors='replace') as reader:
                         reader.seek(group_offset)
-                        chunk = reader.read()
-                    chunk = re.sub(r'\x1b\[[0-9;]*m', '', chunk)
-                    failed_files = sorted(set(re.findall(
-                        r'^\s*❯\s+(\S+\.(?:test|spec)\.[cm]?[jt]sx?)\s+\(', chunk, re.M)))
+                        failed_files = vitest_failed_files(reader.read())
                     if failed_files:
                         print(f"--- [vitest] retrying failed files once: {failed_files} ---",
                               file=log_fp, flush=True)
-                        retry_argv = ([str(TEST_SLOT)] if TEST_SLOT.exists() else []) + [
-                            'npx', 'vitest', 'run', '--maxWorkers=1', '--no-file-parallelism',
-                            *failed_files]
                         retry = subprocess.run(
-                            retry_argv,
-                            cwd=wt / g.cwd,
-                            env={**env_base, **g.env},
-                            stdout=log_fp,
-                            stderr=subprocess.STDOUT,
-                        )
-                        print(f"--- [vitest] retry exit={retry.returncode} ---",
-                              file=log_fp, flush=True)
+                            slot + ['npx', 'vitest', 'run', '--maxWorkers=1',
+                                    '--no-file-parallelism', *failed_files],
+                            cwd=wt / g.cwd, env={**env_base, **g.env},
+                            stdout=log_fp, stderr=subprocess.STDOUT)
+                        print(f"--- [vitest] retry exit={retry.returncode} ---", file=log_fp, flush=True)
                         if retry.returncode == 0:
                             r = retry
                 dt = round(time.time() - t0, 1)
                 ld, mm = _load_mem_snapshot()
-                rec_g = {
-                    'name': g.name,
-                    'cmd': cmd_str,
-                    'exit_code': r.returncode,
+                st['groups'].append({
+                    'name': g.name, 'cmd': cmd_str, 'exit_code': r.returncode,
                     'status': 'pass' if r.returncode == 0 else 'fail',
-                    'duration_s': dt,
-                    'load': ld,
-                }
-                st['groups'].append(rec_g)
+                    'duration_s': dt, 'load': ld,
+                })
                 print(f"--- [{g.name}] exit={r.returncode} duration={dt}s load={ld} | {mm} ---",
                       file=log_fp, flush=True)
                 if r.returncode != 0:
                     failed_group = g.name
                     error = f'{g.name} exited {r.returncode}'
                     break
-
-            load_after, mem_after = _load_mem_snapshot()
-            st['current_group'] = None
-            st['finished'] = int(time.time())
-            st['duration_s'] = round(time.time() - t0_all, 1)
-            st['load_after'] = load_after
-            st['mem_after'] = mem_after
             st['failed_group'] = failed_group
             st['error'] = error
             st['status'] = 'fail' if failed_group else 'pass'
-            write_state(head, st, d)
-            _append_tsv(st, d)
-            print(f"\n=== localtests {st['status']}: {summary(st)} | load_after={load_after} | {mem_after} ===",
-                  file=log_fp, flush=True)
         except Exception as e:
+            st['error'] = f'{type(e).__name__}: {e}'
+            st['status'] = 'fail'
+        finally:
             load_after, mem_after = _load_mem_snapshot()
             st['current_group'] = None
             st['finished'] = int(time.time())
             st['duration_s'] = round(time.time() - t0_all, 1)
             st['load_after'] = load_after
             st['mem_after'] = mem_after
-            st['error'] = f'{type(e).__name__}: {e}'
-            st['status'] = 'fail'
-            write_state(head, st, d)
+            if st.get('status') == 'running':  # interrupted: never leave 'running' behind
+                st['status'] = 'fail'
+                st['error'] = st.get('error') or 'local test runner was interrupted'
+            save()
             _append_tsv(st, d)
-            print(f"\n=== localtests ERROR: {st['error']} ===", file=log_fp, flush=True)
-        finally:
+            print(f"\n=== localtests {st['status']}: {st.get('error') or summary(st)} "
+                  f"| load_after={load_after} | {mem_after} ===", file=log_fp, flush=True)
             fcntl.flock(lf, fcntl.LOCK_UN)
 
-    _wake_cascade(pr, st['status'])
+    _wake_cascade(repo, pr, st['status'])
     return 0 if st['status'] == 'pass' else 1
 
 
+# ---------------------------------------------------------------- CLI
+
+def _known_repos() -> list[str]:
+    repos = []
+    try:
+        from . import board
+        repos += list(board.all_repos())
+    except Exception:
+        pass
+    v = config.get('staging_tests', 'mode', default=None)
+    if isinstance(v, dict):
+        repos += list(v)
+    repos += list(load_overrides())
+    return list(dict.fromkeys(repos))
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description='Local platform Staging test runner')
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    p_run = sub.add_parser('run')
-    p_run.add_argument('--repo', default='tangentcode/platform')
-    p_run.add_argument('--pr', type=int, required=True)
-    p_run.add_argument('--head', required=True)
-    p_run.add_argument('--branch', default='')
-    p_run.add_argument('--log', default='')
-    p_run.add_argument('--state-dir', default='')
-    p_st = sub.add_parser('status')
-    p_st.add_argument('--repo', default='tangentcode/platform')
-    p_st.add_argument('--head', required=True)
-    a = ap.parse_args(argv)
-    if a.cmd == 'run':
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ['run']:  # the detached runner (start() spawns it)
+        ap = argparse.ArgumentParser(prog='tangentswarm.localtests run')
+        ap.add_argument('--repo', required=True)
+        ap.add_argument('--pr', type=int, required=True)
+        ap.add_argument('--head', required=True)
+        ap.add_argument('--branch', default='')
+        ap.add_argument('--log', default='')
+        ap.add_argument('--state-dir', default='')
+        a = ap.parse_args(argv[1:])
         return run_once(a.repo, a.pr, a.head, a.branch, a.log or None,
                         Path(a.state_dir) if a.state_dir else None)
-    kind, st = verdict(a.repo, a.head)
-    print(json.dumps({'mode': mode(a.repo), 'verdict': kind, 'state': st}, indent=2))
+    ap = argparse.ArgumentParser(prog='swarm-staging-tests', description=__doc__.split('\n')[0])
+    ap.add_argument('repo', nargs='?', help='owner/repo')
+    ap.add_argument('action', nargs='?', choices=(*MODES, 'config', 'status'),
+                    help='local|github: set the override; config: clear it; status: show one head')
+    ap.add_argument('--head', default='', help='with status: the commit sha')
+    a = ap.parse_args(argv)
+    if a.action and not a.repo:
+        ap.error('give a repo')
+    try:
+        if a.action in MODES:
+            set_override(a.repo, a.action)
+        elif a.action == 'config':
+            set_override(a.repo, None)
+        elif a.action == 'status':
+            if not a.head:
+                ap.error('status needs --head')
+            kind, st = verdict(a.repo, a.head)
+            print(json.dumps({'mode': mode(a.repo), 'verdict': kind, 'state': st}, indent=2))
+            return 0
+    except ValueError as e:
+        print(f'swarm-staging-tests: {e}', file=sys.stderr)
+        return 2
+    for repo in ([a.repo] if a.repo else _known_repos()):
+        m, why = mode_why(repo)
+        print(f'{repo}: {m} ({why})')
     return 0
 
 
