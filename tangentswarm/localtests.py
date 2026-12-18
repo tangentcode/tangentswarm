@@ -294,15 +294,30 @@ def fail_log(st: dict | None, max_chars: int = 4000) -> str:
         return ''
 
 
+LINUX_PART = re.compile(r'Linux GitHub (.*?)(; other GitHub failures: .*)?$')
+
+
 def gate_rows(rows: list, repo: str, head: str, state_dir: Path | None = None) -> list:
-    """When local tests passed on head, satisfy hr-gate row 5 ('5 CI green (Linux)')."""
+    """When local tests passed on head, satisfy the Linux-test part of hr-gate row 5
+    ('5 CI green (Linux)'). Codex on PR #677: only that part. A row that also names other
+    GitHub failures ('Linux GitHub ...; other GitHub failures: [build=failure]') stays failed
+    with those failures, and a row text that names no Linux test state stays as it is."""
+    from .advance import MISSING_LINUX, NO_LINUX
     kind, st = verdict(repo, head, state_dir)
     if kind != 'pass':
         return rows
+    passed = f'local tests passed on {head[:8]}: {summary(st)}'
     out = []
     for name, ok, why in rows:
-        if name.startswith('5 ') and not ok:
-            out.append((name, True, f'local tests passed on {head[:8]}: {summary(st)}'))
+        if not name.startswith('5 ') or ok:
+            out.append((name, ok, why))
+            continue
+        text = why or ''
+        m = LINUX_PART.match(text)
+        if text.startswith(NO_LINUX) or MISSING_LINUX.match(text) or (m and not m.group(2)):
+            out.append((name, True, passed))
+        elif m:
+            out.append((name, False, passed + m.group(2)))
         else:
             out.append((name, ok, why))
     return out

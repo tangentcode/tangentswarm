@@ -629,7 +629,8 @@ class ReadyMerge:
         kind, st = localtests.verdict(self.repo, head)
         if kind == 'pass':
             return None
-        if kind == 'fail':
+        if kind == 'fail':  # Codex on PR #677: a failed local run is rework, as a red GitHub run is (#531)
+            self.red = [local_red(self.repo, head, st)]
             return f"Local Linux tests failed on {head[:8]}: {st.get('error') or st.get('failed_group') or 'failed'}"
         if kind == 'running':
             self.wait = True
@@ -829,8 +830,10 @@ class ReadyMerge:
     def red_fix(self):
         """What the worker does about the failed runs (self.red): where their logs are."""
         urls = [r['html_url'] for r in self.red if r.get('html_url')]
+        logs = [r['local']['log'] for r in self.red if (r.get('local') or {}).get('log')]
+        where = urls[0] if urls else (f"local log {logs[0]}" if logs else '')
         return ("the tests failed on the exact head that would merge: read the failing log"
-                + (f" ({urls[0]})" if urls else '') + ", fix the root cause and push")
+                + (f" ({where})" if where else '') + ", fix the root cause and push")
 
     def red_log(self):
         """(run, text): the end of the failing log of the first failed run that has one, as
@@ -838,10 +841,11 @@ class ReadyMerge:
         read that fails is a note and never stops the send-back. A log with a mark of the
         swarm's own comments in it (webhook.ours: the sendback relay skips such a comment, so
         the worker would get nothing) is left out too."""
-        from . import stagingplace, webhook
+        from . import localtests, stagingplace, webhook
         for r in self.red:
             try:
-                log = (self._log or stagingplace.failed_log)(self.repo, r)
+                log = (localtests.fail_log(r['local']) if r.get('local')
+                       else (self._log or stagingplace.failed_log)(self.repo, r))
             except Exception as e:
                 self.note(f"failing log of {r.get('name')} not read: {type(e).__name__}: {str(e)[:120]}")
                 continue
@@ -871,6 +875,16 @@ class ReadyMerge:
         else:
             self.note('the merge event closes the issues, moves the cards to Done, runs the cascade and '
                       'cleans up the worker')
+
+
+def local_red(repo, head, st):
+    """A failed local test run (localtests record st) as one entry of ReadyMerge.red, so it
+    takes the send-back path of a red GitHub run (Codex on PR #677). Its fields come from the
+    record only, so two reads of one unchanged record give equal entries (send_back_fixable
+    checks that the run whose log it read is still red)."""
+    st = st or {}
+    return {'name': f"local tests ({st.get('failed_group') or 'failed'})", 'repo': repo, 'head': head,
+            'status': 'completed', 'conclusion': 'failure', 'local': st}
 
 
 def run(repo, n, **kw):

@@ -191,12 +191,48 @@ def test_a_prototype_record_is_read_for_its_own_repo_only():
 
 
 def test_gate_rows_marks_row5_pass_only_when_local_green():
-    rows = [('1 Not draft', True, 'ok'), ('5 CI green (Linux)', False, 'missing Linux checks')]
+    rows = [('1 Not draft', True, 'ok'), ('5 CI green (Linux)', False, 'no Linux GitHub checks on this exact head')]
     assert L.gate_rows(rows, PTW, H) == rows
     L.write_state(PTW, H, rec())
     out = L.gate_rows(rows, PTW, H)
     assert out[1][1] and f'local tests passed on {H[:8]}' in out[1][2] and 'vitest (42.5s)' in out[1][2]
     assert L.gate_rows(rows, MNV, H) == rows
+
+
+@pytest.mark.parametrize('why, ok, kept', [
+    # only the Linux tests are named: the local pass stands in for them
+    ('no Linux GitHub checks on this exact head', True, None),
+    ('CI PR merged: missing Linux mna/rs checks on this exact head', True, None),
+    ('Linux GitHub Linux mna tests=skipped', True, None),
+    ('Linux GitHub Linux mna tests=skipped, Linux rs tests=IN_PROGRESS', True, None),
+    ('Linux GitHub Linux rs tests=failure', True, None),
+    # Codex on PR #677: other GitHub failures stay a failure of the row
+    ('Linux GitHub Linux mna tests=skipped; other GitHub failures: [build=failure]', False,
+     '; other GitHub failures: [build=failure]'),
+    ('Linux GitHub Linux rs tests=failure; other GitHub failures: [lint=failure, e2e=timed_out]', False,
+     '; other GitHub failures: [lint=failure, e2e=timed_out]'),
+    # a text that names no Linux test state is left as it is
+    ('build=failure', False, 'build=failure'),
+    ('', False, ''),
+])
+def test_gate_rows_replaces_only_the_linux_test_part_of_row5(why, ok, kept):
+    L.write_state(PTW, H, rec())
+    rows = [('5 CI green (Linux)', False, why)]
+    (name, got_ok, got_why), = L.gate_rows(rows, PTW, H)
+    assert got_ok is ok
+    if ok:
+        assert got_why.startswith(f'local tests passed on {H[:8]}')
+    elif kept == why:
+        assert got_why == why  # unchanged
+    else:
+        assert got_why.startswith(f'local tests passed on {H[:8]}') and got_why.endswith(kept)
+        assert 'Linux GitHub' not in got_why
+
+
+def test_gate_rows_leaves_a_failed_other_row_and_a_passed_row5_alone():
+    L.write_state(PTW, H, rec())
+    rows = [('4 MinBot pass', False, 'no pass'), ('5 CI green (Linux)', True, 'green')]
+    assert L.gate_rows(rows, PTW, H) == rows
 
 
 def test_a_dead_runner_is_a_failure(monkeypatch):

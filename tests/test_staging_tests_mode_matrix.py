@@ -138,7 +138,9 @@ def test_ready_merge_ci_check(tmp_path, monkeypatch, mode, record, repo):
         assert why is None and starts.calls == []
     elif record == 'fail':
         assert 'Local Linux tests failed' in why and 'vitest exited 1' in why and starts.calls == []
+        # Codex on PR #677: rework, as a red GitHub run is: the plain sweep sends it back
+        assert not m.wait and [r['local']['status'] for r in m.red] == ['fail']
     elif record == 'running':
-        assert 'still running' in why and m.wait and starts.calls == []
+        assert 'still running' in why and m.wait and m.red == [] and starts.calls == []
     else:  # missing: no green GitHub run either, so the local run starts once
         assert 'started' in why and m.wait and starts.calls == [(repo, 7, H, 'feat')]
