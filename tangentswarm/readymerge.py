@@ -597,7 +597,9 @@ class ReadyMerge:
             if why and not self.wait:  # tangentswarm #531: a required check that failed is rework
                 self.red = p6merge.failed_checks(pr, head)
             return why
-        from . import flow, stagingplace
+        from . import flow, localtests, stagingplace
+        if localtests.is_local(self.repo):
+            return self.ci_problem_local(pr, head)
         try:
             want = self.applying(pr, head)
             runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs, full=True)))(
@@ -621,6 +623,32 @@ class ReadyMerge:
             return (f"Linux tests on {head[:8]} have not passed yet: "
                     + ', '.join([f"{w} has no run" for w in missing] + [f"{w} still runs" for w in running]))
         return None
+
+    def ci_problem_local(self, pr, head):
+        from . import flow, localtests
+        kind, st = localtests.verdict(self.repo, head)
+        if kind == 'pass':
+            return None
+        if kind == 'fail':
+            return f"Local Linux tests failed on {head[:8]}: {st.get('error') or st.get('failed_group') or 'failed'}"
+        if kind == 'running':
+            self.wait = True
+            return f"Local Linux tests on {head[:8]} are still running"
+        try:
+            want = self.applying(pr, head)
+            if not want:
+                return None
+            runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs, full=True)))(
+                head, self.repo, want)
+            by = {r.get('name'): r for r in runs or []}
+            if all(w in by and by[w].get('status') == 'completed' and by[w].get('conclusion') in LINUX_OK for w in want):
+                return None
+        except Exception:
+            pass
+        if not self.dry:
+            localtests.start(self.repo, pr.get('number') or self.n, head, pr.get('headRefName') or '')
+        self.wait = True
+        return f"Local Linux tests on {head[:8]} started"
 
     def confirm_merged(self, head):
         state = '?'
