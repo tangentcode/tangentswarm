@@ -327,6 +327,36 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-hist .hresp { color: var(--muted); }
 .tv-hist .htext { color: var(--muted); font-size: 12px; margin-left: 4.5em; overflow-wrap: anywhere; }
 .tv-hist a { color: var(--fg); }
+/* the time breakdown at the top of the event history popup (#675): one stacked bar of five
+   phases, event ticks, a legend of clickable pills and the filter line */
+.tv-hist .ph-dev { --ph: #3fb950; }
+.tv-hist .ph-review { --ph: #a371f7; }
+.tv-hist .ph-tests { --ph: #d29922; }
+.tv-hist .ph-ci { --ph: #58a6ff; }
+.tv-hist .ph-wait { --ph: #6e7681; }
+.tv-timeline { margin: 2px 0 8px; }
+.tv-timeline .tl-head { font-size: 12px; margin-bottom: 2px; }
+.tv-timeline .tl-clock { position: relative; height: 14px; font-size: 11px; color: var(--muted); }
+.tv-timeline .tl-clock span { position: absolute; top: 0; transform: translateX(-50%); white-space: nowrap; }
+.tv-timeline .tl-clock .tl-c0 { left: 0; transform: none; }
+.tv-timeline .tl-clock .tl-c1 { right: 0; transform: none; }
+.tv-timeline .tl-bar { position: relative; height: 18px; background: var(--line); border-radius: 3px; overflow: hidden; }
+.tv-timeline .tl-block { position: absolute; top: 0; bottom: 0; min-width: 2px; padding: 0; margin: 0; border: 0; background: var(--ph); cursor: pointer; }
+.tv-timeline .tl-block:hover { filter: brightness(1.25); }
+.tv-timeline .tl-block.dim { opacity: 0.3; }
+.tv-timeline .tl-block.on.one, .tv-timeline .tl-block.on { box-shadow: inset 0 0 0 2px var(--fg); z-index: 1; }
+.tv-timeline .tl-ticks { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
+.tv-timeline .tl-ticks i { position: absolute; top: 0; height: 5px; width: 1px; background: rgba(255, 255, 255, 0.55); }
+.tv-timeline .tl-dots { position: relative; height: 6px; margin-top: 2px; }
+.tv-timeline .tl-dots i { position: absolute; top: 1px; width: 3px; height: 3px; margin-left: -1px; border-radius: 50%; background: var(--muted); }
+.tv-timeline .tl-legend { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.tv-timeline .tl-pill, .tv-timeline .tl-all { font: inherit; font-size: 12px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 1px 8px; cursor: pointer; }
+.tv-timeline .tl-pill .sw { display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: 2px; background: var(--ph); }
+.tv-timeline .tl-pill.none { opacity: 0.5; }
+.tv-timeline .tl-pill.on, .tv-timeline .tl-all.on { border-color: var(--fg); }
+.tv-timeline .tl-filter { display: flex; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+.tv-timeline .tl-clear { font: inherit; background: none; border: 0; color: var(--fg); cursor: pointer; white-space: nowrap; }
+.tv-hist .hph { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; background: var(--ph, transparent); vertical-align: 0; }
 .tv-table th.col, .tv-table td.cell { width: 22px; min-width: 22px; max-width: 22px; }
 .tv-table th.col { position: sticky; overflow: visible; }
 .tv-table th.col .rot {

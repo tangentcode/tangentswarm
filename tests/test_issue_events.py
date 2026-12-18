@@ -258,3 +258,171 @@ def test_parse_refs_takes_item_ids_as_they_are(ie):
     assert ie.parse_refs([f'item:{ITEM}', f'item:{ITEM}', 'item:pvti_x']) == [f'item:{ITEM}', 'item:pvti_x']
     for bad in ['item:', 'item:a b', 'item:x;rm', 'items:x', 'item:' + 'x' * 101]:
         assert ie.parse_refs([bad]) is None
+
+
+# ---- tangentswarm #675: rows with no repo, the Staging place lines and the phase signals ----
+
+def history_of(ie, db, refs):
+    return run_json(ie, ['history', *refs], db)['events']
+
+
+def test_a_swarm_row_with_no_repo_goes_to_the_one_repo_of_its_number(ie, tmp_path):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    st.add_event('board', 'move', action='Auto Review', pr=1095, repo=PL, now=NOW - 900)
+    st.add_event('cascade', 'minbot-check', action='no pass', pr=1095, notes=['Auto Review: #1095 waits for the Staging place'],
+                 now=NOW - 600)
+    hist = history_of(ie, db, [f'{PL}#1095'])
+    assert [(e['ref'], e['touch'], e['phase']) for e in hist] == [(f'{PL}#1095', True, 'review?'), (f'{PL}#1095', False, 'wait')]
+    assert 'waits for the Staging place' in hist[1]['response']
+    # the stopwatch is not reset by it: the touched map keeps the board move
+    assert run_json(ie, ['touched'], db)['touched'] == {f'{PL}#1095': NOW - 900}
+
+
+def test_a_row_with_no_repo_is_never_given_to_the_wrong_repo(ie, tmp_path):
+    """Class 4 (keys qualified by repo): the same number in two repos, a named repo, another repo."""
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    st.add_event('board', 'move', action='In Progress', pr=7, repo=SW, now=NOW - 900)
+    st.add_event('board', 'move', action='In Progress', pr=7, repo=PL, now=NOW - 890)
+    st.add_event('stop-hook', 'stop', pr=7, notes=['#7 head pushed'], now=NOW - 800)                 # 7 is in two repos
+    st.add_event('gh', 'command', action='pr ready 7', pr=7, notes=[f'gh pr ready 7 -R {PL}'], now=NOW - 700)   # named
+    st.add_event('minbot', 'command', action='label remove 7', pr=7, notes=[f'minbot label remove 7 --repo {SW}'], now=NOW - 600)
+    st.add_event('mcp', 'handoff', pr=7, notes=[f'{SW}#7 and {PL}#7'], now=NOW - 500)                # names two: nowhere
+    st.add_event('board', 'move', action='Auto Review', pr=8, repo=SW, now=NOW - 400)
+    st.add_event('gh', 'command', action='pr ready 8', pr=8, notes=[f'gh pr ready 8 -R {PL}'], now=NOW - 300)  # 8 named in PL
+    pl = history_of(ie, db, [f'{PL}#7', f'{PL}#8'])
+    assert [(e['ref'], e['what']) for e in pl] == [(f'{PL}#7', 'board move In Progress #7'), (f'{PL}#7', 'gh pr ready 7 #7'),
+                                                   (f'{PL}#8', 'gh pr ready 8 #8')]
+    sw = history_of(ie, db, [f'{SW}#7', f'{SW}#8'])
+    assert [(e['ref'], e['what']) for e in sw] == [(f'{SW}#7', 'board move In Progress tangentswarm#7'),
+                                                   (f'{SW}#7', 'minbot label remove 7 tangentswarm#7'),
+                                                   (f'{SW}#8', 'board move Auto Review tangentswarm#8')]
+
+
+def test_a_row_with_no_repo_and_no_known_repo_goes_nowhere(ie, tmp_path):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    st.add_event('slots', 'resume', action='done', pr=9, now=NOW - 60)
+    assert history_of(ie, db, [f'{PL}#9']) == []
+    # a repo seen only before the window does not count
+    st.add_event('board', 'move', action='In Progress', pr=9, repo=PL, now=NOW - ie.DAYS * 86400 - 60)
+    hist = ie.history(ie.read_history(eventdb.EventStore(db)._db, [f'{PL}#9'], NOW), [f'{PL}#9'])
+    assert [e['what'] for e in hist] == ['board move In Progress #9']
+
+
+def place_row(st, notes, now):
+    st.add_event('cascade', 'cascade', notes=notes, now=now)
+
+
+def test_the_place_lines_go_to_the_prs_they_name(ie, tmp_path):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    pr = f'{ie.PLACE_REPO}#1076'
+    other = f'{ie.PLACE_REPO}#1077'
+    wf = ', '.join(ie.TESTS)
+    place_row(st, ['place: #1076, #1077 wait(s) for #1055 in Ready to merge to main or go back', 'park: pane %1'], NOW - 900)
+    place_row(st, ['place: #1076 Auto Review -> Pending: the place is free', f'place: #1076 tests started on c9f4671f: {wf}'], NOW - 800)
+    for i in range(3):
+        place_row(st, [f'place: #1076 tests still running: {wf}'], NOW - 700 + i)
+    place_row(st, [f'place: #1076 tests green on c9f4671f: {wf}', 'place: #1076 c9f4671f merged into staging (0b90a13e); staging redeploys'],
+              NOW - 500)
+    place_row(st, ['place: #1076 gate waits: the site does not serve it yet'], NOW - 400)
+    place_row(st, [f'place: #1076 tests still running: {wf}'], NOW - 350)   # after another line: shown again
+    place_row(st, ['place: #1076 Staging -> Ready: tests, staging and the gate pass on c9f4671f'], NOW - 300)
+    place_row(st, ['place: #10760 tests started on x: y', 'Ready merge of board 4 queued'], NOW - 200)   # another number
+    hist = history_of(ie, db, [pr, other])
+    mine = [(e['phase'], e['response']) for e in hist if e['ref'] == pr]
+    assert [p for p, _ in mine] == ['wait', 'tests', '', 'ci', 'ci', '', 'wait']
+    assert 'park' not in mine[0][1] and 'Pending' in mine[1][1] and 'tests started' in mine[1][1]
+    assert [e['ref'] for e in hist].count(other) == 1
+    keys = [e['key'] for e in hist]
+    assert len(keys) == len(set(keys))   # one place row given to two PRs: two keys
+    assert all(e['touch'] is False for e in hist)
+
+
+def test_the_place_lines_go_only_to_the_place_repo(ie, tmp_path):
+    """Class 4: the place serves one repo, so #N of another repo gets no place line."""
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    st.add_event('board', 'move', action='Auto Review', pr=1076, repo=SW, now=NOW - 900)
+    place_row(st, ['place: #1076 tests started on c9f4671f: x'], NOW - 800)
+    hist = history_of(ie, db, [f'{SW}#1076'])
+    assert [e['what'] for e in hist] == ['board move Auto Review tangentswarm#1076']
+    assert SW != ie.PLACE_REPO
+
+
+def test_place_lines_before_the_window_are_left_out(ie, tmp_path):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    place_row(st, ['place: #5 tests started on x: y'], NOW - ie.DAYS * 86400 - 60)
+    place_row(st, ['place: #5 tests green on x: y'], NOW - 60)
+    hist = ie.history(ie.read_history(eventdb.EventStore(db)._db, [f'{ie.PLACE_REPO}#5'], NOW), [f'{ie.PLACE_REPO}#5'])
+    assert [e['phase'] for e in hist] == ['ci']
+
+
+def workflow(st, repo, n, path, action, now):
+    p = payload(repo, n, 'pull_request', action, {'workflow_run': {'name': path.split('.')[0], 'path': f'.github/workflows/{path}',
+                                                                    'pull_requests': [{'number': n}]}})
+    hook(st, f'w{now}', 'workflow_run', p, now, decisions=['skip'])
+
+
+@pytest.mark.parametrize('make,want', [
+    (lambda st, ie: st.add_event('launcher', 'worker-start', action='claude', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('slots', 'resume', action='done', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('slots', 'feedback', action='done', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('slots', 'resume', action='held', pr=1, repo=PL, now=NOW), 'held'),
+    (lambda st, ie: st.add_event('stop-hook', 'stop', pr=1, repo=PL, now=NOW), 'stop'),
+    (lambda st, ie: st.add_event('codex', 'codex-round', action='round 1', pr=1, repo=PL, now=NOW), 'review'),
+    (lambda st, ie: st.add_event('codex', 'codex-result', action='clean', pr=1, repo=PL, now=NOW), 'wait'),
+    (lambda st, ie: st.add_event('codex', 'codex-result', action='findings', pr=1, repo=PL, now=NOW), 'wait'),
+    (lambda st, ie: st.add_event('gh', 'command', action='pr ready 1', pr=1, repo=PL, notes=['gh pr ready 1'], now=NOW), 'review?'),
+    (lambda st, ie: st.add_event('gh', 'command', action='pr ready 1', pr=1, repo=PL, notes=['gh pr ready 1 --undo'], now=NOW), ''),
+    (lambda st, ie: st.add_event('readymerge', 'ready-merge', action='merged', pr=1, repo=PL, now=NOW), 'end'),
+    (lambda st, ie: st.add_event('board', 'move', action='Done', pr=1, repo=PL, error='gh failed', now=NOW), ''),
+    (lambda st, ie: st.add_event('watch', 'alert', pr=1, repo=PL, now=NOW), ''),
+    (lambda st, ie: hook(st, 'r', 'pull_request', payload(PL, 1, 'pull_request', 'ready_for_review'), NOW), 'review?'),
+    (lambda st, ie: hook(st, 'c', 'pull_request', payload(PL, 1, 'pull_request', 'closed'), NOW), 'end'),
+    (lambda st, ie: hook(st, 'i', 'issues', payload(PL, 1, 'issue', 'closed'), NOW), 'end'),
+    (lambda st, ie: hook(st, 'x', 'issue_comment', payload(PL, 1), NOW), ''),
+    (lambda st, ie: workflow(st, PL, 1, ie.TESTS[0], 'requested', NOW), 'tests'),
+    (lambda st, ie: workflow(st, PL, 1, ie.TESTS[0], 'completed', NOW), ''),
+    (lambda st, ie: workflow(st, PL, 1, 'no-work-prs.yml', 'requested', NOW), ''),
+])
+def test_the_phase_signal_of_each_kind_of_event(ie, tmp_path, make, want):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    make(st, ie)
+    hist = history_of(ie, db, [f'{PL}#1'])
+    assert len(hist) == 1 and hist[0]['phase'] == want
+
+
+def test_the_test_workflows_are_the_configured_ones(ie, tmp_path, monkeypatch):
+    monkeypatch.setattr(ie, 'TESTS', ('only.yml',))
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    workflow(st, PL, 1, 'only.yml', 'requested', NOW - 10)
+    workflow(st, PL, 1, 'other.yml', 'requested', NOW)
+    assert [e['phase'] for e in ie.history(rows(st), [f'{PL}#1'])] == ['tests', '']
+
+
+@pytest.mark.parametrize('line,want', [
+    ('place: #1 Auto Review -> Pending: the place is free', 'tests'),
+    ('place: #1 tests started on abc: x', 'tests'),
+    ('place: #1 tests started, not reported yet: x', 'tests'),
+    ('place: #1 tests still running: x', ''),
+    ('place: #1 tests did not start: boom; the next pass tries again', ''),
+    ('place: #1 tests green on abc: x', 'ci'),
+    ('place: #1 abc merged into staging (def); staging redeploys', 'ci'),
+    ('place: #1 waits for staging to serve abc: lag', 'ci'),
+    ('place: #1 gate waits: not served', 'ci'),
+    ('place: #1 waits for the rerun of the work Redeploy run 5 on abc', 'ci'),
+    ('place: #1 Pending -> Staging: tests green', 'ci'),
+    ('place: #1 Staging -> Ready: tests, staging and the gate pass on abc', 'wait'),
+    ('place: did: #1 -> In Progress: the test run x on abc ended failure', 'wait'),
+    ('place: #2, #1 wait(s) for #3 in Ready to merge to main or go back', 'wait'),
+    ('place: #1 waits: a human-review PR is ahead', 'wait'),
+    ('place: #1 takes the AI path: no other PR without the label is in Staging or Ready', ''),
+])
+def test_the_phase_signal_of_each_place_line(ie, line, want):
+    assert ie.place_signal(line) == want

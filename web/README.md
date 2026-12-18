@@ -156,6 +156,25 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     `/status/api/issue-events?refs=owner/repo#n,item:<node id>,...`
     (`server/issue_events.py history`, at most 300 events). The events that do not reset the
     clock are muted. Escape, the close button or a click outside closes it.
+  - The history also lists two kinds of rows with no repo (#675). A swarm row with a number
+    but no repo (cascade MinBot checks, `gh` and `minbot` commands, the launcher, slots, the
+    stop hook) goes to `owner/repo#n` when its notes name that repo (`-R`, `--repo`,
+    `owner/repo#n`), or else when the number has rows of only one repo in the last 14 days.
+    The same number in two repos: the row goes nowhere. The Staging place lines of the global
+    cascade rows (`place: #N tests started ...`) go to each PR of the place repo that they name;
+    a run of `tests still running` shows once. These rows never reset the stopwatch.
+  - At the top of the history is a stacked bar of where the time went (#675,
+    `src/hist-timeline.ts`): from the first event to the merge or Done, or to now for an open
+    item, in five phases: Active dev (green), Review (purple), Tests (amber), CI (blue) and
+    Waiting (gray). `issue_events.py` gives each event a phase signal (`phase`): a worker start
+    or resume is dev, a Codex round is review, the place tests are tests, tests green to the gate
+    is CI, and Codex results, a held resume, Ready and the waiting columns are waiting. Board
+    moves are the fallback; an event with no signal is a tick only. Clock labels (ET) are above
+    the bar, a tick and a dot mark each event, a block's tooltip gives its phase, times,
+    duration, reason and event count, and the legend gives each phase's total and percent.
+    A click on a block or a legend pill limits the list to that span or phase, and a filter line
+    says what it shows. A second click, "All phases", "clear filter" or Escape (before Escape
+    closes the popup) clears it. Each event line has a square in the color of its phase.
   - Sort (#631): the "Sort by" menu at the right end of the bar. Created (newest first) is
     the default, a fixed order, so a row does not jump on an update. Furthest along puts the
     rightmost mark first (a tie: the most recently moved). Recently moved or updated uses the
@@ -440,8 +459,9 @@ must pass `Host`.
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),
-and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664).
-`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
+and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664),
+and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675).
+`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.

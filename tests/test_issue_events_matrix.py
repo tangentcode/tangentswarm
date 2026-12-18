@@ -1,0 +1,48 @@
+"""tangentswarm #675: the phase signal of a card move into each board column, on Project 4
+(the platform, with the Staging place) and Project 6 (tangentswarm, no staging), and whether
+the place lines reach the PR. The timeline reads the moves only; it moves no card."""
+import io
+import json
+from pathlib import Path
+
+import pytest
+
+from tangentswarm import eventdb
+
+WEB_SERVER = Path(__file__).resolve().parents[1] / 'web' / 'server'
+NOW = 1_800_000_000.0
+P4 = 'tangentcode/platform'
+P6 = 'tangentcode/tangentswarm'
+
+# (board repo, column, the signal of a move into it)
+STATE_MATRIX = [
+    (repo, col, sig)
+    for repo in (P4, P6)
+    for col, sig in [
+        ('Triage', 'wait'), ('Backlog', 'wait'), ('Todo', 'wait'), ('Blocked', 'wait'), ('Needs Input', 'wait'),
+        ('In Progress', 'dev?'), ('Active', 'dev'), ('Auto Review', 'review?'), ('Pending', 'tests'),
+        ('Staging', 'ci'), ('Ready', 'wait'), ('Human Review', 'wait'), ('Final Review', 'wait'),
+        ('Done', 'end'), ('Some New Column', ''),
+    ]
+]
+
+
+@pytest.fixture
+def ie(monkeypatch):
+    monkeypatch.syspath_prepend(str(WEB_SERVER))
+    import issue_events
+    return issue_events
+
+
+@pytest.mark.parametrize('repo,col,want', STATE_MATRIX)
+def test_a_move_into_each_column_on_each_board(ie, tmp_path, repo, col, want):
+    db = tmp_path / 'e.sqlite'
+    st = eventdb.EventStore(db)
+    st.add_event('board', 'move', action=col, pr=3, repo=repo, now=NOW - 60)
+    st.add_event('cascade', 'cascade', notes=['place: #3 tests started on abc: x'], now=NOW - 30)
+    out = io.StringIO()
+    assert ie.run(['history', f'{repo}#3'], str(db), out=out, now=NOW) == 0
+    evs = json.loads(out.getvalue())['events']
+    assert evs[0]['phase'] == want
+    # the place lines reach only the PR of the place repo (Project 4)
+    assert [e['phase'] for e in evs[1:]] == (['tests'] if repo == ie.PLACE_REPO else [])
