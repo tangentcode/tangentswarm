@@ -14,8 +14,11 @@ waiting PR only when the Staging column is empty:
     does the next one start. No pooling. tangentswarm #504: a Ready PR that the Ready sweep
     refuses (a judgment, or a wait of readysweep.HOLD_WAIT s; readysweep.released) does not
     hold the place: the next one starts, and the refused PR waits in Ready for its fix.
-Queue order: the shared pick order (board.pick_key): fast-track, milestone, lowest number.
-A PR with the label does not wait for a PR without it.
+Queue order (tangentswarm #673, Michal 2026-12-17 7:22 PM ET: "first come first serve";
+queue_key): fast-track first (board.item_fast_track), then first come first served by the
+time the PR began to wait on its current head (the waiting record's since, note_waiting),
+then the lowest number. A new head, or a PR that left Auto Review and came back, gets a new
+since and goes to the back. A PR with the label does not wait for a PR without it.
 
 The steps for the one PR in Staging, under the shared lock, one check per cascade pass (no
 waits in the lock):
@@ -125,8 +128,9 @@ def destination(p, gql=None):
 
 def admit(cols, waiting, active=None, gql=None, released=None):
     """(card, why) of the next PR to take into the Staging place, or (None, why not).
-    cols: {column: [cards]}. waiting: {str(n): {head}} of the Auto Review PRs that passed the
-    MinBot check on that head. active: the active fast-track ticket (board.pick_key).
+    cols: {column: [cards]}. waiting: {str(n): {head, since}} of the Auto Review PRs that
+    passed the MinBot check on that head. active: the active fast-track ticket
+    (board.item_fast_track). Order: queue_key (first come first served, #673).
     released (tangentswarm #504): card -> why that Ready PR does not hold the place (the Ready
     sweep refuses it: readysweep.released), or ''. None: every Ready PR holds. A released
     that raises holds too."""
@@ -148,7 +152,7 @@ def admit(cols, waiting, active=None, gql=None, released=None):
     if not cands:
         return None, 'no Auto Review PR waits for the place'
     held = []
-    for p in sorted(cands, key=lambda q: board.pick_key(q, active)):
+    for p in sorted(cands, key=lambda q: queue_key(q, waiting, active)):
         if tagged(p, gql):
             return p, f"#{p['number']} has the {LABEL} label and the place is empty"
         if not ai and free:  # tangentswarm #504
@@ -159,6 +163,20 @@ def admit(cols, waiting, active=None, gql=None, released=None):
         held.append(p['number'])
     return None, (', '.join(f"#{n}" for n in held) + ' wait(s) for '
                   + ', '.join(f"#{p['number']}" for p in ai) + ' in Ready to merge to main or go back')
+
+
+def queue_key(p, waiting, active=None):
+    """The admission order of the waiting PRs (tangentswarm #673): (1) fast-track first
+    (board.item_fast_track); (2) the earliest since of the waiting record (the MinBot pass on
+    the current head), a record with no valid since after every one that has one; (3) the
+    lowest number."""
+    since = (waiting.get(str(p['number'])) or {}).get('since')
+    try:
+        since = int(since)
+    except (TypeError, ValueError):
+        since = None
+    return (0 if board.item_fast_track(p, active) else 1,
+            0 if since is not None else 1, since or 0, p['number'])
 
 
 def _n(p):

@@ -471,7 +471,8 @@ def transitions(b):
             _t('MinBot pass', [board.AUTO_REVIEW], board.AUTO_REVIEW, 'swarm-advance --minbot',
                f'{gate}: the PR waits in Auto Review for the Staging place on that head'),
             _t('to Staging', [board.AUTO_REVIEW], board.STAGING, by,
-               f'the Staging column is empty: the next waiting PR in pick order (board.pick_key); a PR '
+               f'the Staging column is empty: the next waiting PR, first come first served: fast-track first, then the earliest '
+               f'MinBot pass on its current head, then the lowest number; a PR '
                f'without the {board.HUMAN_REVIEW_LABEL} label also needs no other unlabeled PR in Staging '
                f'or Ready; one PR at a time'),
             _t('new head', [board.STAGING], board.AUTO_REVIEW, by,

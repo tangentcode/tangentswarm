@@ -125,12 +125,69 @@ def test_an_ai_path_pr_waits_for_the_ready_one_but_a_labeled_pr_does_not():
     assert p['number'] == 5
 
 
-def test_admit_queue_order_is_fast_track_then_milestone_then_number():
-    a, b, c = card(9), card(8, due='2026-12-20', milestone='M'), card(12, labels=['fast-track'])
-    p, _ = S.admit({board.AUTO_REVIEW: [a, b, c]}, wait(a, b, c))
-    assert p['number'] == 12
-    p, _ = S.admit({board.AUTO_REVIEW: [a, b]}, wait(a, b))
+def wait_at(*pairs):
+    """{str(n): {head, since}} from (card, since) pairs; since None: no since field."""
+    return {str(c['number']): {'head': c['head'], **({} if t is None else {'since': t})} for c, t in pairs}
+
+
+def test_admit_is_first_come_first_served_not_lowest_number():
+    # tangentswarm #673: #8 passed its MinBot check before #3 and #5
+    a, b, c = card(3), card(5), card(8, due='2026-12-20', milestone='M')
+    p, _ = S.admit({board.AUTO_REVIEW: [a, b, c]}, wait_at((a, 300), (b, 200), (c, 100)))
     assert p['number'] == 8
+    p, _ = S.admit({board.AUTO_REVIEW: [a, b]}, wait_at((a, 300), (b, 200)))
+    assert p['number'] == 5
+
+
+def test_admit_takes_a_fast_track_pr_first():
+    a, b = card(3), card(12, labels=['fast-track'])
+    p, _ = S.admit({board.AUTO_REVIEW: [a, b]}, wait_at((a, 100), (b, 900)))
+    assert p['number'] == 12
+    p, _ = S.admit({board.AUTO_REVIEW: [a, b]}, wait_at((a, 100), (b, 900)), active=0)
+    assert p['number'] == 12
+    a = card(3)
+    p, _ = S.admit({board.AUTO_REVIEW: [a, card(12)]}, wait_at((a, 900), (card(12), 100)), active=3)
+    assert p['number'] == 3  # the active fast-track ticket
+    f, g = card(20, labels=['fast-track']), card(21, labels=['fast-track'])
+    p, _ = S.admit({board.AUTO_REVIEW: [f, g]}, wait_at((f, 500), (g, 400)))
+    assert p['number'] == 21  # first come first served among fast-track PRs too
+
+
+def test_admit_ties_and_a_missing_since_go_by_number():
+    a, b, c = card(9), card(4), card(2)
+    p, _ = S.admit({board.AUTO_REVIEW: [a, b]}, wait_at((a, 100), (b, 100)))
+    assert p['number'] == 4
+    p, _ = S.admit({board.AUTO_REVIEW: [a, c]}, wait_at((a, 100), (c, None)))
+    assert p['number'] == 9  # a record with no since goes after one that has it
+    p, _ = S.admit({board.AUTO_REVIEW: [a, c]}, {'9': {'head': H, 'since': 'x'}, '2': {'head': H}})
+    assert p['number'] == 2  # no valid since on either: lowest number
+
+
+def test_a_reworked_pr_goes_to_the_back():
+    S.note_waiting(3, H, now=100)
+    S.note_waiting(7, H, now=200)
+    S.note_waiting(3, H, now=300)  # the same head again: the record keeps its place
+    a, b = card(3), card(7)
+    p, _ = S.admit({board.AUTO_REVIEW: [a, b]}, S.load()['waiting'])
+    assert p['number'] == 3
+    # #3 gets a new head (rework) and passes the MinBot check again: the back of the line
+    S.note_waiting(3, H2, now=400)
+    a = card(3, head=H2)
+    p, _ = S.admit({board.AUTO_REVIEW: [a, b]}, S.load()['waiting'])
+    assert p['number'] == 7
+
+
+def test_a_pr_that_left_auto_review_waits_again_at_the_back():
+    S.note_waiting(3, H, now=100)
+    S.note_waiting(7, H, now=200)
+    a, b, r = card(3), card(7), card(40)
+    # #3 goes back to In Progress for rework; #40 in Ready holds the place, so nothing enters
+    g, f, out = G(), F(), []
+    assert place(g, f, out).run({board.IN_PROGRESS: [a], board.AUTO_REVIEW: [b], board.READY: [r]}) == []
+    assert '3' not in S.load()['waiting']
+    S.note_waiting(3, H, now=300)  # back in Auto Review, the MinBot check passes again
+    p, _ = S.admit({board.AUTO_REVIEW: [a, b]}, S.load()['waiting'])
+    assert p['number'] == 7
 
 
 def test_admit_needs_a_pass_on_the_current_head_and_no_draft():
