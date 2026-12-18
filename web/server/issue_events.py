@@ -12,8 +12,22 @@ DB is opened with mode=ro. It prints one JSON object:
       the events of these issues and PRs, oldest first (at most LIMIT, the newest)
 
 A REF is owner/repo#n, or item:<node id> for a board item (its Status moves, last DAYS days).
-The touched map has both kinds of keys. A row matches a ref only by its repo AND its number: a row with no repo
-(some swarm actions) is never given to a ref, because the same number is in many repos.
+The touched map has both kinds of keys. In the touched map a row matches a ref only by its repo
+AND its number: a row with no repo (some swarm actions) never resets a clock.
+
+The history adds two kinds of rows that have no repo (tangentswarm #675):
+- A swarm row with a number but no repo (cascade minbot-check, gh and minbot commands, launcher,
+  slots, stop-hook, mcp, watch). It goes to owner/repo#n only when its notes name that repo for
+  the number (-R owner/repo, --repo owner/repo, owner/repo#n), or, when they name none, when the
+  number has rows of exactly one repo in the last DAYS days. The same number in two repos: the
+  row goes nowhere.
+- The Staging place lines of a global cascade row ("place: #N tests started on ..."). The place
+  serves one repo (advance.REPO), so a line goes to that repo's #N for each number it names.
+  A run of "tests still running" lines of one PR shows once.
+Neither kind resets the stopwatch (touch false), as in the touched map.
+
+Each history event has a phase signal (phase_signal): what the event says about where the time
+goes from then on. The page turns the signals into the spans of its timeline.
 
 A real touch (touches) is an event on the work: a comment, a push, a review, a card move, a
 swarm action that did something. These do not reset the clock: skipped events (log-only, a
@@ -38,7 +52,9 @@ import sys
 import time
 
 import webconfig  # noqa: F401  (puts the tangentswarm package on sys.path)
-from tangentswarm import eventdb, events_view
+from tangentswarm import eventdb, events_view, workeragent
+from tangentswarm.advance import REPO as PLACE_REPO
+from tangentswarm.stagingplace import TESTS
 
 import events_feed
 
@@ -57,6 +73,10 @@ COLS = ('id, delivery, stage, event, action, repo, pr, sender, sig_ok, reason, d
         "AND json_extract(CAST(body AS TEXT), '$.changes.field_value.field_name') = 'Status' "
         "THEN json_extract(CAST(body AS TEXT), '$.projects_v2_item.node_id') END AS item_move")
 CHUNK = 500          # at most this many delivery ids in one IN (...) query
+NAMED_RX = re.compile(r'(?:-R|--repo)[ =]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)')
+NAMED_REF_RX = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,9})\b')
+NUM_RX = re.compile(r'#(\d{1,9})\b')
+STILL_RUNNING = 'tests still running'
 
 
 def ref_of(repo, pr):
@@ -161,18 +181,167 @@ def touched_map(rows):
 
 def history(rows, refs, limit=LIMIT):
     """The events of refs from DB rows, oldest first, each as events_feed.event_json plus its
-    ref and whether it is a real touch. Skipped events are in the list too (touch false), so
-    the page can say why a ticket did not move."""
+    ref, whether it is a real touch and its phase signal. Skipped events are in the list too
+    (touch false), so the page can say why a ticket did not move. A row with '_ref' (a row with
+    no repo or a place line, given to a ref by read_history) belongs to that ref only, and is
+    never a touch."""
     want = set(refs)
     out = []
     for e in events_view.events(rows, True):
-        k = event_ref(e)
+        given = next((r.get('_ref') for r in e.get('rows') or [] if r.get('_ref')), '')
+        k = given or event_ref(e)
         if k not in want:
             continue
         j = events_feed.event_json(e)
-        j.update(ref=k, touch=touches(e))
+        j.update(ref=k, touch=False if given else touches(e), phase=phase_signal(e))
+        if given:
+            j['key'] = f"{j['key']}:{k}"   # one place line can go to two PRs
         out.append(j)
     return out[-limit:]
+
+
+# ---- the phase signals of the timeline (tangentswarm #675) ----------------------------------
+# A signal says where the time goes from the event on:
+#   dev      a worker works (any launcher starts it, or it is resumed)
+#   dev?     the card moves to In Progress: dev, unless a resume is held (no rework slot)
+#   held     a resume is held: waiting, until a worker starts
+#   stop     the worker stopped: the end of dev (the next signal says what comes)
+#   review   Codex reviews a head
+#   review?  the PR is ready for review: review, when it ends dev
+#   tests    the staging tests of the PR run
+#   ci       the tests are green: staging merge, redeploy, the gate
+#   wait     waiting: on the place, on a person, in Ready, after a review
+#   end      merged, closed or Done
+# A column move gives the signal of its column, by the swarm (board move) or by hand (moved_to).
+#   ''       no signal: the event is a tick only
+WAIT_COLS = ('ready', 'human review', 'final review', 'needs input', 'blocked', 'backlog', 'triage',
+             'todo', 'waiting')
+
+
+def _payload(e):
+    """The JSON body of the received row of a webhook event, or {}."""
+    for r in e.get('rows') or []:
+        if r.get('stage') == 'received' and r.get('body'):
+            try:
+                p = json.loads(r['body'])
+            except (TypeError, ValueError):
+                return {}
+            return p if isinstance(p, dict) else {}
+    return {}
+
+
+def _notes(r):
+    try:
+        v = json.loads(r.get('notes') or '[]')
+    except (TypeError, ValueError):
+        return []
+    return [str(x) for x in v] if isinstance(v, list) else []
+
+
+def place_signal(line):
+    """The signal of one 'place: ...' line of the Staging place."""
+    if ' -> Ready' in line or ' -> In Progress' in line or ' in Ready ' in line:
+        return 'wait'
+    if ' -> Pending' in line or 'tests started' in line:
+        return 'tests'
+    if (' -> Staging' in line or 'tests green' in line or 'merged into staging' in line or 'waits for staging to serve' in line
+            or 'gate waits' in line or 'Redeploy run' in line):
+        return 'ci'
+    if ' waits: ' in line:
+        return 'wait'
+    return ''
+
+
+def board_signal(col):
+    c = (col or '').strip().lower()
+    if c == 'in progress':
+        return 'dev?'
+    if c == 'active':
+        return 'dev'
+    if c == 'auto review':
+        return 'review?'
+    if c == 'pending':
+        return 'tests'
+    if c == 'staging':
+        return 'ci'
+    if c == 'done':
+        return 'end'
+    return 'wait' if c in WAIT_COLS else ''
+
+
+# A worker starts: worker-start from any launcher (workeragent.log_start: launcher, p6launch,
+# cursor), and the launch rows of each launcher. (source, event): the action that counts, None: any.
+WORKER_STARTS = {('launcher', 'launch'): None, ('launcher', 'start'): None, ('p6launch', 'p6-launch'): 'launched',
+                 ('cursor', 'start'): None}
+
+
+def moved_to(e, name, action):
+    """The column a card moved into by hand, from its webhook: a projects_v2_item edit of the
+    Status field (changes.field_value.to.name), or an issues/status_changed with a 'to' status.
+    '' when the event is no such move."""
+    if not (name == 'projects_v2_item' and action == 'edited' or name == 'issues' and action == 'status_changed'):
+        return ''
+    ch = _payload(e).get('changes')
+    if not isinstance(ch, dict):
+        return ''
+    if name == 'projects_v2_item':
+        fv = ch.get('field_value')
+        if not isinstance(fv, dict) or fv.get('field_name') != 'Status':
+            return ''
+        to = fv.get('to')
+    else:
+        st = ch.get('status')
+        to = st.get('to') if isinstance(st, dict) else None
+    to = to.get('name') if isinstance(to, dict) else to
+    return to if isinstance(to, str) else ''
+
+
+def phase_signal(e):
+    """The phase signal of an event (see above), '' for a tick only."""
+    rows = e.get('rows') or []
+    r = rows[0] if rows else {}
+    src, ev, act = r.get('source') or '', r.get('event') or '', str(r.get('action') or '')
+    if any(x.get('stage') in events_view.WEBHOOK_STAGES for x in rows):
+        name, action = base_event(e), str(e.get('event') or '').partition('/')[2]
+        if e.get('status') in ('failed',) or e.get('sig_bad'):
+            return ''
+        if name == 'pull_request' and action == 'ready_for_review':
+            return 'review?'
+        if name == 'pull_request' and action == 'closed':
+            return 'end'
+        if name == 'issues' and action == 'closed':
+            return 'end'
+        if name == 'workflow_run' and action == 'requested':
+            path = str((_payload(e).get('workflow_run') or {}).get('path') or '')
+            return 'tests' if path.rsplit('/', 1)[-1] in TESTS else ''
+        col = moved_to(e, name, action)
+        return board_signal(col) if col else ''
+    if r.get('error'):
+        return ''
+    if src == 'cascade' and ev == 'place':
+        sigs = [place_signal(n) for n in _notes(r)]
+        return next((x for x in reversed(sigs) if x), '')
+    if src == 'board' and ev == 'move':
+        return board_signal(act)
+    if ev == workeragent.START or (src, ev) in WORKER_STARTS and WORKER_STARTS[(src, ev)] in (None, act):
+        return 'dev'
+    # A cursor tell/cloud row is no signal (Codex on #676): cursor_workers.tell() writes it also when
+    # the follow-up failed and only went to the retry queue, so it does not say the worker works.
+    if src == 'slots' and ev in ('resume', 'feedback'):
+        return 'dev' if act == 'done' else 'held' if act == 'held' else ''
+    if src == 'stop-hook' and ev == 'stop':
+        return 'stop'
+    if src == 'codex' and ev == 'codex-round':
+        return 'review'
+    if src == 'codex' and ev == 'codex-result':
+        return 'wait'
+    if src == 'readymerge' and act.startswith('merged'):
+        return 'end'
+    if src == 'gh' and ev == 'command' and act.startswith('pr ready') and not any('--undo' in n for n in _notes(r)):
+        return 'review?'
+    if src == 'cascade' and ev == 'minbot-check' and any('waits for the Staging place' in n for n in _notes(r)):
+        return 'wait'
+    return ''
 
 
 def with_deliveries(db, rows, cols='*'):
@@ -199,23 +368,95 @@ def read_touched(db, now, days=DAYS):
     return since, with_deliveries(db, [dict(r) for r in db.execute(q, (since,))], COLS)
 
 
+def named_repo(notes, n):
+    """The repo that notes name for number n: one, '' when they name none, None when they name two."""
+    got = set()
+    for t in notes:
+        got |= {m.lower() for m in NAMED_RX.findall(t)}
+        got |= {m[0].lower() for m in NAMED_REF_RX.findall(t) if int(m[1]) == n}
+    return None if len(got) > 1 else next(iter(got), '')
+
+
+def repoless(db, nums, want, since):
+    """The swarm rows (stage 'event') with a number of nums and no repo in the window, each with
+    '_ref' and the repo of the one ref it belongs to (see the module doc); the others are left
+    out. A webhook row with no repo is left out: its delivery has the repo in another row."""
+    if not nums:
+        return []
+    marks = ', '.join('?' * len(nums))
+    seen = {}
+    for repo, pr in db.execute(f"SELECT DISTINCT lower(repo), pr FROM events WHERE pr IN ({marks}) "
+                               "AND repo IS NOT NULL AND received >= ?", [*nums, since]):
+        seen.setdefault(int(pr), set()).add(repo)
+    out = []
+    q = (f"SELECT * FROM events WHERE pr IN ({marks}) AND repo IS NULL AND stage = 'event' "
+         "AND received >= ? ORDER BY id")
+    for d in (dict(r) for r in db.execute(q, [*nums, since])):
+        n = int(d['pr'])
+        named = named_repo(_notes(d) + [str(d.get('action') or '')], n)
+        if named is None:
+            continue
+        if not named:
+            repos = seen.get(n) or set()
+            if len(repos) != 1:
+                continue
+            named = next(iter(repos))
+        k = ref_of(named, n)
+        if k in want:
+            out.append(dict(d, repo=named, _ref=k))
+    return out
+
+
+def place_rows(db, nums, want, since):
+    """The Staging place lines of the global cascade rows in the window, as one row per PR of
+    refs that a row names: source cascade, event place, its own lines only, '_ref' its ref.
+    The place serves PLACE_REPO only. A run of 'tests still running' lines shows once."""
+    mine = {n for n in nums if ref_of(PLACE_REPO, n) in want}
+    if not mine:
+        return []
+    q = ("SELECT * FROM events WHERE source = 'cascade' AND event = 'cascade' AND received >= ? "
+         "AND notes LIKE '%place: %' ORDER BY id")
+    out, running = [], set()
+    for d in (dict(r) for r in db.execute(q, [since])):
+        per = {}
+        for t in _notes(d):
+            if not t.startswith('place: '):
+                continue
+            for n in {int(x) for x in NUM_RX.findall(t)} & mine:
+                per.setdefault(n, []).append(t)
+        for n, lines in sorted(per.items()):
+            still = all(STILL_RUNNING in t for t in lines)
+            if still and n in running:
+                continue
+            if still:
+                running.add(n)
+            else:
+                running.discard(n)
+            out.append(dict(d, repo=PLACE_REPO, pr=n, event='place', notes=json.dumps(lines),
+                            decisions='[]', _ref=ref_of(PLACE_REPO, n)))
+    return out
+
+
 def read_history(db, refs, now=None, days=DAYS):
     """The rows of refs: by number through the (pr, id) index, then kept only when the repo is
     the ref's repo too. The rows of item:<node id> refs: the Status moves of those board items
-    in the last days (no index has the node id: a scan of the projects_v2_item rows)."""
+    in the last days (no index has the node id: a scan of the projects_v2_item rows). Then the
+    rows with no repo and the place lines of the last days (see the module doc)."""
     nums = sorted({int(r.rsplit('#', 1)[1]) for r in refs if not r.startswith('item:')})
     items = sorted({r[5:] for r in refs if r.startswith('item:')})
     want = set(refs)
+    since = (time.time() if now is None else now) - days * 86400
     rows = []
     if nums:
         q = f"SELECT * FROM events WHERE pr IN ({', '.join('?' * len(nums))}) AND repo IS NOT NULL ORDER BY id"
         rows += [d for d in (dict(r) for r in db.execute(q, nums)) if ref_of(d.get('repo'), d.get('pr')) in want]
     if items:
-        since = (time.time() if now is None else now) - days * 86400
         q = ("SELECT * FROM events WHERE event = 'projects_v2_item' AND stage = 'received' AND received >= ? "
              f"AND json_extract(CAST(body AS TEXT), '$.projects_v2_item.node_id') IN ({', '.join('?' * len(items))})")
         rows += [dict(r) for r in db.execute(q, [since, *items])]
     rows = with_deliveries(db, rows)
+    extra = repoless(db, nums, want, since) + place_rows(db, nums, want, since)
+    rows = sorted(rows + extra, key=lambda r: (r['id'], r.get('_ref') or ''))
     return [events_feed.described({k: v for k, v in r.items() if k != 'headers'}) for r in rows]
 
 

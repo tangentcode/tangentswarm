@@ -15,6 +15,7 @@ import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, write
 import { createCues, cueKey, cueTip } from './move-cue.ts';
 import { ageCell, buildTable, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
+import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
 
@@ -720,6 +721,7 @@ setInterval(() => {
   if (boardsMode !== 'table' || tableEl.hidden || document.hidden) return;
   if (touchedStale()) loadTouched();
   tickAges();
+  tickHist();
 }, TICK_MS);
 // The event history of a row (#664): a click on its age cell. The answer is drawn only when the
 // popup still shows the same row and the same request (a later click wins).
@@ -727,13 +729,36 @@ const histHost = document.createElement('div');
 histHost.id = 'tv-hist-host';
 document.body.append(histHost);
 const hist = latestRequest();
-function closeHist() { hist.stop(); histHost.innerHTML = ''; }
+// The drawn answer of the popup and its filter (#675): a click on a block or pill of the time
+// bar limits the list, and the popup is drawn again from histState. A new row starts unfiltered;
+// the same row keeps its filter.
+let histState = null;
+let histFilter = null;
+let histFilterKey = null;
+function closeHist() { hist.stop(); histHost.innerHTML = ''; histState = null; histFilter = null; histFilterKey = null; }
+function drawHist() {
+  const key = hist.key;
+  const r = key && lastTable && rowByKey(lastTable, key);
+  if (!r || !histState) return;
+  const box = histHost.querySelector('.tv-hist');
+  const top = box ? box.scrollTop : 0;
+  histHost.innerHTML = historyHtml(r, histState, Date.now(), histFilter);
+  const again = histHost.querySelector('.tv-hist');
+  if (again) again.scrollTop = top;
+}
+// An open item's bar grows to now: draw it again on the age tick.
+function tickHist() {
+  const r = hist.key && lastTable && rowByKey(lastTable, hist.key);
+  if (r && !r.done && Array.isArray(histState)) drawHist();
+}
 async function openHist(key) {
   const r = lastTable && rowByKey(lastTable, key);
   if (!r) return;
   const token = hist.start(key);
+  if (histFilterKey !== key) { histFilter = null; histFilterKey = key; }
+  histState = null;
   const refs = rowKeys(r);
-  if (!refs.length) { histHost.innerHTML = historyHtml(r, []); return; }
+  if (!refs.length) { histState = []; drawHist(); return; }
   histHost.innerHTML = historyHtml(r, 'loading');
   let state;
   try {
@@ -744,10 +769,18 @@ async function openHist(key) {
     state = { error: e.message };
   }
   if (!hist.isCurrent(token, key)) return;
-  histHost.innerHTML = historyHtml(r, state);
+  histState = state;
+  drawHist();
 }
 histHost.addEventListener('click', (e) => {
-  if (e.target === histHost || e.target.closest('.hclose')) closeHist();
+  if (e.target === histHost || e.target.closest('.hclose')) { closeHist(); return; }
+  const block = e.target.closest('.tl-block');
+  const pill = e.target.closest('.tl-pill');
+  if (block) histFilter = clickFilter(histFilter, block.dataset.phase, Number(block.dataset.span));
+  else if (pill) histFilter = clickFilter(histFilter, pill.dataset.phase);
+  else if (e.target.closest('.tl-all, .tl-clear')) histFilter = null;
+  else return;
+  drawHist();
 });
 function setTableOpts(o) {
   tableOpts = o;
@@ -1027,10 +1060,12 @@ document.addEventListener('click', (e) => {
   const path = e.composedPath();
   if (tablePop && !path.includes(popHost) && !path.includes(tableEl)) closePop();
 });
-// Escape closes the event history popup (#664) first, then the row popover.
+// Escape clears the filter of the event history popup (#675) first, then closes the popup (#664),
+// then the row popover.
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (hist.key) closeHist();
+  if (hist.key && histFilter) { histFilter = null; drawHist(); }
+  else if (hist.key) closeHist();
   else if (tablePop) closePop();
 });
 // Escape ends a solo (#666) when nothing else takes it: not the row popover, the history popup

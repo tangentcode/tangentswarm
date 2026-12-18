@@ -5,6 +5,7 @@
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
 import { boardKeyOf, boardTag, columnOfStatus, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { ICON_LEGEND, iconHtml, isNeedsInput, refOf as workerRef, type Index } from './worker-icon.ts';
+import { PHASE_NAME, filterEvents, spanAt, timeSpans, timelineHtml, type HistFilter } from './hist-timeline.ts';
 
 export type Mark = {
   kind: 'issue' | 'pr' | 'note';
@@ -556,6 +557,7 @@ export function ageCell(r: Row, touched: Touched | null | undefined, now: number
 export type HistEvent = {
   t?: number; at?: string; ref?: string; what?: string; text?: string; url?: string;
   response?: string; status?: string; error?: string; touch?: boolean;
+  phase?: string;   // its phase signal for the timeline (#675, hist-timeline.ts)
 };
 
 // The history popup asks the server for the events of one row. A later click (another row, or
@@ -581,27 +583,35 @@ export function rowEvents(r: Row, events: HistEvent[]): HistEvent[] {
     .sort((a, b) => (Number(a.t) || 0) - (Number(b.t) || 0));
 }
 
-// The popup: a head with the row's ID and title, then one line per event (newest first), its
-// time, its ref, what happened and what the swarm did. An event that did not reset the clock
-// (noise, skipped) is muted. state: 'loading', an error text, or the events.
-export function historyHtml(r: Row, state: 'loading' | { error: string } | HistEvent[], now: number = Date.now()): string {
+// The popup: a head with the row's ID and title, the time breakdown (#675, hist-timeline.ts),
+// then one line per event (newest first): its phase color, its time, its ref, what happened and
+// what the swarm did. An event that did not reset the clock (noise, skipped) is muted. state:
+// 'loading', an error text, or the events. filter: the phase or span the list is limited to.
+export function historyHtml(r: Row, state: 'loading' | { error: string } | HistEvent[], now: number = Date.now(), filter: HistFilter = null): string {
   const head = `<div class="hhead"><span class="mono">${esc(rowId(r))}</span> ${esc(r.title || '(no title)')}</div>`;
   const close = '<button type="button" class="hclose" title="close" aria-label="close">\u00d7</button>';
   let body: string;
   if (state === 'loading') body = '<div class="muted">loading the events...</div>';
   else if (!Array.isArray(state)) body = `<div class="reason">Could not load the events: ${esc(state.error)}</div>`;
   else {
-    const evs = rowEvents(r, state).reverse();
-    body = !evs.length ? '<div class="muted">No events of this issue or its PRs in the events DB.</div>'
+    const all = rowEvents(r, state);
+    const spans = timeSpans(all, !!r.done, now);
+    const f = filter && spans.some((s) => s.phase === filter.phase) ? filter : null;
+    const evs = filterEvents(all, spans, f).reverse();
+    const list = !all.length ? '<div class="muted">No events of this issue or its PRs in the events DB.</div>'
+      : !evs.length ? '<div class="muted">No events in this part of the time.</div>'
       : `<ul>${evs.map((e) => {
         const t = (Number(e.t) || 0) * 1000;
         const when = t ? `${fmtAge(Math.max(0, now - t))} ago` : '';
+        const sp = t ? spanAt(spans, t) : null;
+        const sq = sp ? `<span class="hph ph-${sp.phase}" title="${esc(PHASE_NAME[sp.phase])}"></span>` : '<span class="hph"></span>';
         const href = safeUrl(String(e.url || ''));
         const what = href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(e.what || e.status || '-')}</a>` : esc(e.what || e.status || '-');
         const resp = e.error ? `<span class="reason">${esc(e.error)}</span>` : e.response ? `<span class="hresp">${esc(e.response)}</span>` : '';
         const text = e.text ? `<div class="htext">${esc(e.text)}</div>` : '';
-        return `<li class="hitem${e.touch ? '' : ' noise'}" title="${esc(`${e.at || ''}${e.touch ? '' : ' - does not reset the stopwatch'}`)}"><span class="hwhen mono">${esc(when)}</span><span class="href mono">${esc(String(e.ref || '').startsWith('item:') ? 'card' : shortRef({ repo: String(e.ref || '').split('#')[0], number: Number(String(e.ref || '').split('#')[1]) || null }))}</span>${what} ${resp}${text}</li>`;
+        return `<li class="hitem${e.touch ? '' : ' noise'}" title="${esc(`${e.at || ''}${e.touch ? '' : ' - does not reset the stopwatch'}`)}">${sq}<span class="hwhen mono">${esc(when)}</span><span class="href mono">${esc(String(e.ref || '').startsWith('item:') ? 'card' : shortRef({ repo: String(e.ref || '').split('#')[0], number: Number(String(e.ref || '').split('#')[1]) || null }))}</span>${what} ${resp}${text}</li>`;
       }).join('')}</ul>`;
+    body = timelineHtml(spans, all, f, !!r.done) + list;
   }
   return `<div class="tv-hist" role="dialog" aria-label="event history" data-key="${esc(r.key)}">${close}${head}${body}</div>`;
 }
