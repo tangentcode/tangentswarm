@@ -52,7 +52,7 @@ import sys
 import time
 
 import webconfig  # noqa: F401  (puts the tangentswarm package on sys.path)
-from tangentswarm import eventdb, events_view
+from tangentswarm import eventdb, events_view, workeragent
 from tangentswarm.advance import REPO as PLACE_REPO
 from tangentswarm.stagingplace import TESTS
 
@@ -202,7 +202,7 @@ def history(rows, refs, limit=LIMIT):
 
 # ---- the phase signals of the timeline (tangentswarm #675) ----------------------------------
 # A signal says where the time goes from the event on:
-#   dev      a worker works (it starts, or it is resumed)
+#   dev      a worker works (any launcher starts it, or it is resumed)
 #   dev?     the card moves to In Progress: dev, unless a resume is held (no rework slot)
 #   held     a resume is held: waiting, until a worker starts
 #   stop     the worker stopped: the end of dev (the next signal says what comes)
@@ -212,6 +212,7 @@ def history(rows, refs, limit=LIMIT):
 #   ci       the tests are green: staging merge, redeploy, the gate
 #   wait     waiting: on the place, on a person, in Ready, after a review
 #   end      merged, closed or Done
+# A column move gives the signal of its column, by the swarm (board move) or by hand (moved_to).
 #   ''       no signal: the event is a tick only
 WAIT_COLS = ('ready', 'human review', 'final review', 'needs input', 'blocked', 'backlog', 'triage',
              'todo', 'waiting')
@@ -268,6 +269,33 @@ def board_signal(col):
     return 'wait' if c in WAIT_COLS else ''
 
 
+# A worker starts: worker-start from any launcher (workeragent.log_start: launcher, p6launch,
+# cursor), and the launch rows of each launcher. (source, event): the action that counts, None: any.
+WORKER_STARTS = {('launcher', 'launch'): None, ('launcher', 'start'): None, ('p6launch', 'p6-launch'): 'launched',
+                 ('cursor', 'start'): None}
+
+
+def moved_to(e, name, action):
+    """The column a card moved into by hand, from its webhook: a projects_v2_item edit of the
+    Status field (changes.field_value.to.name), or an issues/status_changed with a 'to' status.
+    '' when the event is no such move."""
+    if not (name == 'projects_v2_item' and action == 'edited' or name == 'issues' and action == 'status_changed'):
+        return ''
+    ch = _payload(e).get('changes')
+    if not isinstance(ch, dict):
+        return ''
+    if name == 'projects_v2_item':
+        fv = ch.get('field_value')
+        if not isinstance(fv, dict) or fv.get('field_name') != 'Status':
+            return ''
+        to = fv.get('to')
+    else:
+        st = ch.get('status')
+        to = st.get('to') if isinstance(st, dict) else None
+    to = to.get('name') if isinstance(to, dict) else to
+    return to if isinstance(to, str) else ''
+
+
 def phase_signal(e):
     """The phase signal of an event (see above), '' for a tick only."""
     rows = e.get('rows') or []
@@ -286,7 +314,8 @@ def phase_signal(e):
         if name == 'workflow_run' and action == 'requested':
             path = str((_payload(e).get('workflow_run') or {}).get('path') or '')
             return 'tests' if path.rsplit('/', 1)[-1] in TESTS else ''
-        return ''
+        col = moved_to(e, name, action)
+        return board_signal(col) if col else ''
     if r.get('error'):
         return ''
     if src == 'cascade' and ev == 'place':
@@ -294,8 +323,10 @@ def phase_signal(e):
         return next((x for x in reversed(sigs) if x), '')
     if src == 'board' and ev == 'move':
         return board_signal(act)
-    if src == 'launcher' and ev in ('worker-start', 'launch', 'start'):
+    if ev == workeragent.START or (src, ev) in WORKER_STARTS and WORKER_STARTS[(src, ev)] in (None, act):
         return 'dev'
+    if src == 'cursor' and ev == 'tell' and act == 'cloud':
+        return 'dev'   # the cloud worker got its feedback: it works again (as slots feedback done)
     if src == 'slots' and ev in ('resume', 'feedback'):
         return 'dev' if act == 'done' else 'held' if act == 'held' else ''
     if src == 'stop-hook' and ev == 'stop':

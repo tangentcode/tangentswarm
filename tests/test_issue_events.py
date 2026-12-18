@@ -370,6 +370,18 @@ def workflow(st, repo, n, path, action, now):
 @pytest.mark.parametrize('make,want', [
     (lambda st, ie: st.add_event('launcher', 'worker-start', action='claude', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('slots', 'resume', action='done', pr=1, repo=PL, now=NOW), 'dev'),
+    # Codex P2 on #676: a worker start of every launcher (workeragent.log_start), and their launch rows
+    (lambda st, ie: st.add_event('p6launch', 'worker-start', action='claude', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('cursor', 'worker-start', action='cursor', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('some-new-launcher', 'worker-start', action='x', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('p6launch', 'p6-launch', action='launched', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('p6launch', 'p6-launch', action='held', pr=1, repo=PL, now=NOW), ''),
+    (lambda st, ie: st.add_event('p6launch', 'p6-launch', action='failed', pr=1, repo=PL, now=NOW), ''),
+    (lambda st, ie: st.add_event('cursor', 'start', action='cloud', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('cursor', 'start', action='cloud', pr=1, repo=PL, error='UnknownModel', now=NOW), ''),
+    (lambda st, ie: st.add_event('cursor', 'tell', action='cloud', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('cursor', 'tell', action='queued', pr=1, repo=PL, now=NOW), ''),
+    (lambda st, ie: st.add_event('launcher', 'start', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('slots', 'feedback', action='done', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('slots', 'resume', action='held', pr=1, repo=PL, now=NOW), 'held'),
     (lambda st, ie: st.add_event('stop-hook', 'stop', pr=1, repo=PL, now=NOW), 'stop'),
@@ -426,3 +438,43 @@ def test_the_test_workflows_are_the_configured_ones(ie, tmp_path, monkeypatch):
 ])
 def test_the_phase_signal_of_each_place_line(ie, line, want):
     assert ie.place_signal(line) == want
+
+
+def item_move_to(st, delivery, to, now, field='Status', sig_ok=True):
+    p = {'action': 'edited', 'projects_v2_item': {'node_id': ITEM, 'content_node_id': 'I_x', 'content_type': 'Issue'},
+         'changes': {'field_value': {'field_name': field, 'from': {'name': 'Todo'}, 'to': {'name': to}}},
+         'sender': {'login': 'tangentstorm'}}
+    hook(st, delivery, 'projects_v2_item', p, now, decisions=('skip',), sig_ok=sig_ok,
+         reason=None if sig_ok else 'bad signature', handled=sig_ok)
+
+
+@pytest.mark.parametrize('to,want', [('In Progress', 'dev?'), ('Blocked', 'wait'), ('Done', 'end'), ('Auto Review', 'review?'),
+                                     ('Staging', 'ci'), ('Some New Column', '')])
+def test_a_move_by_hand_on_the_board_gives_the_signal_of_its_column(ie, tmp_path, to, want):
+    """Codex P2 on #676: a projects_v2_item Status edit (a move by hand) names its column in
+    changes.field_value.to.name; it is a phase change like a swarm move."""
+    db = tmp_path / 'e.sqlite'
+    item_move_to(eventdb.EventStore(db), 'm', to, NOW - 60)
+    hist = run_json(ie, ['history', f'item:{ITEM}'], db)['events']
+    assert [e['phase'] for e in hist] == [want]
+
+
+def test_an_edit_of_another_field_or_a_bad_signature_is_no_phase_change(ie, tmp_path):
+    st = eventdb.EventStore(tmp_path / 'e.sqlite')
+    item_move_to(st, 'p', 'Done', NOW - 60, field='Priority')
+    item_move_to(st, 'b', 'Done', NOW - 30, sig_ok=False)
+    assert [e['phase'] for e in ie.history(rows(st), [f'item:{ITEM}'])] == []
+    assert ie.phase_signal({'event': 'projects_v2_item/edited', 'rows': [{'stage': 'received', 'body': json.dumps(
+        {'changes': {'field_value': {'field_name': 'Priority', 'to': {'name': 'Done'}}}})}]}) == ''
+    assert ie.phase_signal({'event': 'projects_v2_item/edited', 'sig_bad': True, 'rows': [{'stage': 'received', 'body': json.dumps(
+        {'changes': {'field_value': {'field_name': 'Status', 'to': {'name': 'Done'}}}})}]}) == ''
+
+
+@pytest.mark.parametrize('changes,want', [({'status': {'from': {'name': 'Todo'}, 'to': {'name': 'Done'}}}, 'end'),
+                                          ({'status': {'from': {'name': 'Todo'}}}, ''),
+                                          ({'status': {'to': 'Blocked'}}, 'wait'),
+                                          (None, '')])
+def test_an_issue_status_change_with_a_to_status_is_a_phase_change(ie, tmp_path, changes, want):
+    st = eventdb.EventStore(tmp_path / 'e.sqlite')
+    status_changed(st, 's', 664, NOW - 60, changes)
+    assert [e['phase'] for e in ie.history(rows(st), [f'{SW}#664'])] == [want]

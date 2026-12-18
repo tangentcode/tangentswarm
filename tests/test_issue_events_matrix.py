@@ -1,4 +1,4 @@
-"""tangentswarm #675: the phase signal of a card move into each board column, on Project 4
+"""tangentswarm #675: the phase signal of a card move (by the swarm, and by hand) into each board column, on Project 4
 (the platform, with the Staging place) and Project 6 (tangentswarm, no staging), and whether
 the place lines reach the PR. The timeline reads the moves only; it moves no card."""
 import io
@@ -46,3 +46,22 @@ def test_a_move_into_each_column_on_each_board(ie, tmp_path, repo, col, want):
     assert evs[0]['phase'] == want
     # the place lines reach only the PR of the place repo (Project 4)
     assert [e['phase'] for e in evs[1:]] == (['tests'] if repo == ie.PLACE_REPO else [])
+
+
+def by_hand(st, col, now):
+    """A move by hand: the projects_v2_item Status edit (Codex P2 on #676)."""
+    p = {'action': 'edited', 'projects_v2_item': {'node_id': 'PVTI_m', 'content_node_id': 'I_x', 'content_type': 'Issue'},
+         'changes': {'field_value': {'field_name': 'Status', 'from': {'name': 'Todo'}, 'to': {'name': col}}},
+         'sender': {'login': 'tangentstorm'}}
+    body = json.dumps(p).encode()
+    st.add_received('h', 'projects_v2_item', p, {}, body, True, decisions=['skip'], now=now)
+    st.add('handled', 'h', 'projects_v2_item', p, decisions=['skip'], now=now + 1)
+
+
+@pytest.mark.parametrize('repo,col,want', STATE_MATRIX)
+def test_a_move_by_hand_into_each_column_on_each_board(ie, tmp_path, repo, col, want):
+    db = tmp_path / 'e.sqlite'
+    by_hand(eventdb.EventStore(db), col, NOW - 60)
+    out = io.StringIO()
+    assert ie.run(['history', 'item:PVTI_m'], str(db), out=out, now=NOW) == 0
+    assert [e['phase'] for e in json.loads(out.getvalue())['events']] == [want]

@@ -167,9 +167,9 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     `src/hist-timeline.ts`): from the first event to the merge or Done, or to now for an open
     item, in five phases: Active dev (green), Review (purple), Tests (amber), CI (blue) and
     Waiting (gray). `issue_events.py` gives each event a phase signal (`phase`): a worker start
-    or resume is dev, a Codex round is review, the place tests are tests, tests green to the gate
-    is CI, and Codex results, a held resume, Ready and the waiting columns are waiting. Board
-    moves are the fallback; an event with no signal is a tick only. Clock labels (ET) are above
+    (the `worker-start` row of any launcher, or a launch row) or resume is dev, a Codex round is review, the place tests are tests, tests green to the gate
+    is CI, and Codex results, a held resume, Ready and the waiting columns are waiting. Column
+    moves are the fallback, by the swarm or by hand (the Status edit of the board item); an event with no signal is a tick only. Clock labels (ET) are above
     the bar, a tick and a dot mark each event, a block's tooltip gives its phase, times,
     duration, reason and event count, and the legend gives each phase's total and percent.
     A click on a block or a legend pill limits the list to that span or phase, and a filter line
