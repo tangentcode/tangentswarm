@@ -127,6 +127,14 @@ def isolated_state(tmp_path, monkeypatch):
     from tangentswarm import covered
     monkeypatch.setattr(covered, '_gh', lambda argv: (
         '{"data": {"repository": {"issue": null, "pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}}'))
+    # PR #677: localtests reads its paths at import, from the real HOME. Never read the live
+    # Staging tests switch (staging-tests.json, test-mode) or write a live run record.
+    from tangentswarm import localtests
+    lt = tmp_path / 'home' / '.local' / 'state' / 'swarm-flow'
+    for name, sub in (('STATE_ROOT', ''), ('OVERRIDES', 'staging-tests.json'), ('LEGACY_MODE_FILE', 'test-mode'),
+                      ('STATE_DIR', 'local-tests'), ('WORKTREE_ROOT', 'local-ci'), ('DEPS_DIR', 'local-test-deps')):
+        monkeypatch.setattr(localtests, name, lt / sub if sub else lt)
+    monkeypatch.setattr(localtests, 'TEST_SLOT', tmp_path / 'home' / 'bin' / 'test-slot')
     from tangentswarm import board
     monkeypatch.setattr(board, 'FT_STATE', tmp_path / 'swarm-fasttrack.json')
     # tangentswarm #502: the new-issue grace never waits for real in a test. A test that checks

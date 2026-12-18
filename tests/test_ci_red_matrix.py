@@ -559,3 +559,68 @@ def test_the_failing_log_is_read_before_the_last_reads_and_dropped_when_its_run_
     assert order == ['log 77', 'reread'] and res['state'] == 'sent-back'
     body, = comments(w)
     assert LOG not in body and 'failing log:' not in body  # the log of run 77 says nothing about run 88
+
+
+# -- Codex on PR #677: a failed local Staging test run at Ready is rework too -------------------------
+
+def local_mode(tmp_path, record):
+    """Put tangentcode/platform in local test mode with a local run record at HX (or none)."""
+    from tangentswarm import localtests as L
+    script = L.checkout(PTW) / L.RUNNER_SCRIPT
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text('# fake\n')
+    L.set_override(PTW, 'local')
+    if record:
+        log = tmp_path / 'local.log'
+        log.write_text('noise\n' + LOG + '\n')
+        L.write_state(PTW, HX, {'repo': PTW, 'pr': 7, 'head': HX, 'status': record, 'pid': None,
+                               'started': 0, 'groups': [], 'failed_group': 'vitest',
+                               'error': 'vitest exited 1', 'log': str(log)})
+    return L
+
+
+HX = 'abcdef12' * 5  # a local run record is kept by a hex commit sha
+
+
+def test_project_4_a_failed_local_run_at_ready_goes_back_with_the_local_log(tmp_path):
+    local_mode(tmp_path, 'fail')
+    R.note_staged(PTW, 7, HX, board.READY)
+    w = World([pr(head=HX)], runs=runs())  # GitHub has no say in local mode
+    m = w.m(7, log=lambda repo, r: pytest.fail('a GitHub log was read for a local run'))
+    res = m.run()
+    assert res['state'] == 'sent-back' and w.merges() == [] and w.ex.moves == [(7, 'I7', board.IN_PROGRESS)]
+    assert 'Local Linux tests failed' in res['why'] and 'vitest exited 1' in res['why']
+    body, = comments(w)
+    assert body.startswith('Sent back from Ready: ') and LOG in body and str(tmp_path / 'local.log') in body
+    assert not m.wait
+
+
+def test_project_4_a_local_run_that_passes_before_the_send_back_stays_in_ready(tmp_path, monkeypatch):
+    """Class 1: the record is read again right before the send-back. A run that passed meanwhile
+    (a rerun on the same head) is no send-back."""
+    L = local_mode(tmp_path, 'fail')
+    R.note_staged(PTW, 7, HX, board.READY)
+    real, calls = L.verdict, []
+
+    def verdict(repo, head, *a, **k):
+        calls.append(head)
+        if len(calls) == 2:
+            st = L.read_state(repo, head)
+            L.write_state(repo, head, dict(st, status='pass', error=None))
+        return real(repo, head, *a, **k)
+
+    monkeypatch.setattr(L, 'verdict', verdict)
+    w = World([pr(head=HX)], runs=runs())
+    res = w.m(7, log=logs()).run()
+    assert res['state'] == 'refused' and 'reason changed' in res['why'] and w.ex.moves == [] and comments(w) == []
+
+
+def test_project_4_a_running_local_run_at_ready_is_a_wait_and_no_send_back(tmp_path):
+    L = local_mode(tmp_path, 'running')
+    L.write_state(PTW, HX, dict(L.read_state(PTW, HX), started=__import__('time').time()))
+    R.note_staged(PTW, 7, HX, board.READY)
+    w = World([pr(head=HX)], runs=runs())
+    m = w.m(7, log=logs())
+    res = m.run()
+    assert res['state'] == 'refused' and 'still running' in res['why'] and m.wait and m.red == []
+    assert w.ex.moves == [] and comments(w) == []

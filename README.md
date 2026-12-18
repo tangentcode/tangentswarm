@@ -325,6 +325,7 @@ tangentswarm/
   testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
+  localtests.py    swarm-staging-tests: local or GitHub Staging tests, per repo
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
 
@@ -1298,6 +1299,38 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   `SWARM_PLACE_EVERY` s, and its pause still drains the gate queue. At its start it queues
   every kept pass again. A pass that ran to its end clears the queue; an entry is given up
   after `SWARM_LIMITQ_MAX_AGE` s (the backstop above still runs the pass).
+
+### swarm-staging-tests: local or GitHub Staging tests, per repo (PR #677)
+
+The tests step of the Staging place and the Ready merge of a staged repo need the Linux tests
+to pass on the PR head. Each repo has one of two modes:
+
+- `github` (the default): the place dispatches the GitHub test workflows, as above.
+- `local`: the place runs the repo's `scripts/affected-tests` on this host
+  (`tangentswarm/localtests.py`). The groups run one after the other in `~/bin/test-slot`, in
+  a detached worktree of the repo's own (`~/.local/state/swarm-flow/local-ci/<owner>__<repo>`),
+  with `node_modules` installed by `npm ci` from the head's own lockfile (cached by its
+  digest). A red vitest file gets one serial retry. One local run at a time on the host, for
+  every repo. A pass satisfies hr-gate row 5. A run record is kept per repo and head
+  (`~/.local/state/swarm-flow/local-tests/<owner>__<repo>/<head>.json`).
+
+The switch changes no GitHub workflow file, so it is reversible at any time. A GitHub run
+that was already dispatched for a head finishes as a GitHub run.
+
+```sh
+swarm-staging-tests                                  # the mode of each repo, and why
+swarm-staging-tests tangentcode/platform local       # switch one repo to local
+swarm-staging-tests tangentcode/platform github      # switch it back
+swarm-staging-tests tangentcode/platform config      # clear the switch: config.toml decides
+swarm-staging-tests tangentcode/platform status --head SHA   # the local run record of a head
+```
+
+The mode of a repo is the first of: the switch above (the file
+`~/.local/state/swarm-flow/staging-tests.json`, read on every pass, so no restart), the
+`[staging_tests] mode` table in config.toml, the prototype file
+`~/.local/state/swarm-flow/test-mode` (tangentcode/platform only), and `github`. A repo whose
+checkout has no `scripts/affected-tests` stays on `github`. The other `[staging_tests]` keys
+(checkout, venv, suites, timeout_minutes) are in `config.example.toml`.
 
 ### swarm-flow: the just-in-time flow
 

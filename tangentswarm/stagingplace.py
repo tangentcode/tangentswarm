@@ -842,6 +842,9 @@ class Place:
         if not TESTS:
             rec['step'] = 'deploy'
             return 'next'
+        from . import localtests
+        if localtests.is_local(self.repo) and not rec.get('dispatched'):
+            return self.step_tests_local(p, rec)
         try:
             want = self.applying(n, head)
             runs = self.g.get('place_runs', head_runs)(self.repo, head, want)
@@ -896,6 +899,33 @@ class Place:
         rec.pop('dispatch_failed', None)
         rec['dispatched'] = dict(started, **{w: int(self.now()) for w in todo})
         self.out(f"place: #{n} tests started on {head[:8]}: {', '.join(todo)}")
+        return 'hold'
+
+    def step_tests_local(self, p, rec):
+        from . import localtests
+        n, head = p['number'], p['head']
+        kind, st = localtests.verdict(self.repo, head)
+        if kind == 'pass':
+            self.out(f"place: #{n} local tests green on {head[:8]}: {localtests.summary(st)}")
+            rec['step'] = 'deploy'
+            return 'next'
+        if kind == 'fail':
+            why = f"local tests on {head[:8]} failed: {st.get('error') or st.get('failed_group') or 'failed'}"
+            return 'fail', why, None, localtests.fail_log(st)
+        if kind == 'running':
+            elapsed = max(0, int(self.now() - st.get('started', self.now())))
+            done = [g['name'] for g in st.get('groups') or [] if g.get('status') == 'pass']
+            cur = st.get('current_group') or ''
+            prog = f" ({cur}, {len(done)} done, {elapsed}s)" if cur else f" ({elapsed}s)"
+            self.out(f"place: #{n} local tests still running on {head[:8]}{prog}")
+            return 'hold'
+        if self.dry:
+            self.out(f"place: would start local tests on #{n} {head[:8]}")
+            return 'hold'
+        branch = p.get('branch') or ''
+        localtests.start(self.repo, n, head, branch)
+        rec['local_started'] = int(self.now())
+        self.out(f"place: #{n} local tests started on {head[:8]}")
         return 'hold'
 
     def applying(self, n, head):
@@ -1010,6 +1040,9 @@ class Place:
         with self.g['ScratchRepo']() as scratch:
             rows, _ = self.g['evaluate'](full, hr_peers=self.g['list_hr_prs'](refresh=True), scratch=scratch)
         rows = gatechecks.row8(rows, full)  # tangentswarm #441: a swarm note is no request
+        from . import localtests
+        if localtests.is_local(self.repo):
+            rows = localtests.gate_rows(rows, self.repo, head)
         verdict, why = gate_verdict(rows)
         held, status_job = self.f.status_hold(n, full, head) if verdict != 'fail' else (None, None)
         if held:  # tangentswarm #130 (Codex on PR #235): a body that says where the PR stands holds
