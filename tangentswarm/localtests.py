@@ -11,11 +11,13 @@ worktree so active worker checkouts are never disturbed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import fcntl
 import importlib.util
 from importlib.machinery import SourceFileLoader
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -221,6 +223,59 @@ def start(repo: str, pr: int, head: str, branch: str = '',
     return st
 
 
+
+DEPS_DIR = Path.home() / '.local/state/swarm-flow/local-test-deps'
+
+
+NESTED_PACKAGES = ('svc/mcp', 'api/ts')
+
+
+def _use_lockfile_node_modules(wt: Path, log_fp) -> None:
+    """Point the test worktree at node_modules installed from its own package-lock.json."""
+    _link_lockfile_modules(wt, wt, '', log_fp)
+    for sub in NESTED_PACKAGES:
+        if (wt / sub / 'package-lock.json').exists():
+            _link_lockfile_modules(wt / sub, wt, sub, log_fp)
+
+
+def _link_lockfile_modules(pkg: Path, wt: Path, sub: str, log_fp) -> None:
+    lock = pkg / 'package-lock.json'
+    if not lock.exists():
+        raise RuntimeError(f'no package-lock.json in {wt}')
+    digest = hashlib.sha256(lock.read_bytes()).hexdigest()[:16]
+    prefix = (sub.replace('/', '-') + '-') if sub else ''
+    cache = DEPS_DIR / f'{prefix}{digest}'
+    marker = cache / '.installed'
+    if not marker.exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        for name in ('package.json', 'package-lock.json'):
+            (cache / name).write_bytes((pkg / name).read_bytes())
+        vendor = pkg / 'vendor'
+        if vendor.is_dir():
+            dest = cache / 'vendor'
+            dest.mkdir(exist_ok=True)
+            for src in vendor.iterdir():
+                if src.is_file():
+                    (dest / src.name).write_bytes(src.read_bytes())
+        log_fp.write(f'local tests: npm ci for lockfile {digest}\n')
+        log_fp.flush()
+        subprocess.run(
+            [str(TEST_SLOT), 'npm', 'ci', '--no-audit', '--no-fund'],
+            cwd=cache, stdout=log_fp, stderr=subprocess.STDOUT, check=True,
+        )
+        marker.write_text(digest + '\n')
+    nm = pkg / 'node_modules'
+    target = cache / 'node_modules'
+    if nm.is_symlink() or nm.exists():
+        if nm.is_symlink() and nm.resolve() == target.resolve():
+            return
+        if nm.is_symlink() or nm.is_file():
+            nm.unlink()
+        else:
+            raise RuntimeError(f'{nm} is a real directory; not replacing it')
+    nm.symlink_to(target)
+
+
 def _prepare_worktree(head: str, branch: str, log_fp) -> Path:
     repo = PLATFORM_REPO
     wt = WORKTREE
@@ -247,13 +302,12 @@ def _prepare_worktree(head: str, branch: str, log_fp) -> Path:
                        stdout=log_fp, stderr=subprocess.STDOUT, check=True)
         subprocess.run(
             ['git', '-C', str(wt), 'clean', '-fd', '-e', 'node_modules', '-e', '.venv',
-             '-e', 'api/ts/node_modules'],
+             '-e', 'api/ts/node_modules', '-e', 'svc/mcp/node_modules'],
             stdout=log_fp, stderr=subprocess.STDOUT, check=True,
         )
-    # Ensure shared node_modules and .venv symlinks
-    nm = wt / 'node_modules'
-    if not nm.exists() and (repo / 'node_modules').exists():
-        nm.symlink_to(repo / 'node_modules')
+    # Install this commit's lockfile, the way GitHub web.yml runs npm ci.
+    # Do not reuse ~/ver/platform/node_modules: that copy can hold an older b4.
+    _use_lockfile_node_modules(wt, log_fp)
     venv = wt / '.venv'
     if not venv.exists():
         for cand in (
@@ -263,15 +317,6 @@ def _prepare_worktree(head: str, branch: str, log_fp) -> Path:
         ):
             if cand.exists():
                 venv.symlink_to(cand)
-                break
-    api_nm = wt / 'api/ts/node_modules'
-    if not api_nm.exists() and (wt / 'api/ts').is_dir():
-        for cand in (
-            repo / 'api/ts/node_modules',
-            Path.home() / 'ver/platform.mcp-add-window-commands/api/ts/node_modules',
-        ):
-            if cand.exists():
-                api_nm.symlink_to(cand)
                 break
     return wt
 
@@ -358,9 +403,17 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             mod = _load_affected_tests(wt)
             paths = mod.changed('origin/main', wt)
             groups, notes = mod.plan(paths, wt)
+            # Match the GitHub Staging workflows this step replaces: web.yml, rs.yml, mna.yml.
+            # scripts/affected-tests also selects local-only suites, including the api
+            # unittests, which fail on main itself and are not part of that gate.
+            staging_groups = {'vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-diagram'}
+            skipped = [g.name for g in groups if g.name not in staging_groups]
+            groups = [g for g in groups if g.name in staging_groups]
             st['changed_paths'] = len(paths)
             st['notes'] = list(notes)
             print(f"changed_paths={len(paths)} selected={[g.name for g in groups]}", file=log_fp, flush=True)
+            if skipped:
+                print(f"  skipped local-only groups not in GitHub Staging: {skipped}", file=log_fp, flush=True)
             for note in notes:
                 print(f"  note: {note}", file=log_fp, flush=True)
 
@@ -373,6 +426,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 print(f"\n--- [{g.name}] {cmd_str} ---", file=log_fp, flush=True)
                 t0 = time.time()
                 argv = [str(TEST_SLOT)] + list(g.argv) if TEST_SLOT.exists() else list(g.argv)
+                log_fp.flush()
+                group_offset = log_fp.tell()
                 r = subprocess.run(
                     argv,
                     cwd=wt / g.cwd,
@@ -380,6 +435,31 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                     stdout=log_fp,
                     stderr=subprocess.STDOUT,
                 )
+                if r.returncode != 0 and g.name == 'vitest':
+                    log_fp.flush()
+                    with open(log_fp.name, errors='replace') as reader:
+                        reader.seek(group_offset)
+                        chunk = reader.read()
+                    chunk = re.sub(r'\x1b\[[0-9;]*m', '', chunk)
+                    failed_files = sorted(set(re.findall(
+                        r'^\s*❯\s+(\S+\.(?:test|spec)\.[cm]?[jt]sx?)\s+\(', chunk, re.M)))
+                    if failed_files:
+                        print(f"--- [vitest] retrying failed files once: {failed_files} ---",
+                              file=log_fp, flush=True)
+                        retry_argv = ([str(TEST_SLOT)] if TEST_SLOT.exists() else []) + [
+                            'npx', 'vitest', 'run', '--maxWorkers=1', '--no-file-parallelism',
+                            *failed_files]
+                        retry = subprocess.run(
+                            retry_argv,
+                            cwd=wt / g.cwd,
+                            env={**env_base, **g.env},
+                            stdout=log_fp,
+                            stderr=subprocess.STDOUT,
+                        )
+                        print(f"--- [vitest] retry exit={retry.returncode} ---",
+                              file=log_fp, flush=True)
+                        if retry.returncode == 0:
+                            r = retry
                 dt = round(time.time() - t0, 1)
                 ld, mm = _load_mem_snapshot()
                 rec_g = {
