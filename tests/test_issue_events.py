@@ -379,7 +379,8 @@ def workflow(st, repo, n, path, action, now):
     (lambda st, ie: st.add_event('p6launch', 'p6-launch', action='failed', pr=1, repo=PL, now=NOW), ''),
     (lambda st, ie: st.add_event('cursor', 'start', action='cloud', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('cursor', 'start', action='cloud', pr=1, repo=PL, error='UnknownModel', now=NOW), ''),
-    (lambda st, ie: st.add_event('cursor', 'tell', action='cloud', pr=1, repo=PL, now=NOW), 'dev'),
+    (lambda st, ie: st.add_event('cursor', 'tell', action='cloud', pr=1, repo=PL, now=NOW), ''),   # maybe only queued
+    (lambda st, ie: st.add_event('cursor', 'tell', action='refused', pr=1, repo=PL, error='busy', now=NOW), ''),
     (lambda st, ie: st.add_event('cursor', 'tell', action='queued', pr=1, repo=PL, now=NOW), ''),
     (lambda st, ie: st.add_event('launcher', 'start', pr=1, repo=PL, now=NOW), 'dev'),
     (lambda st, ie: st.add_event('slots', 'feedback', action='done', pr=1, repo=PL, now=NOW), 'dev'),
@@ -478,3 +479,13 @@ def test_an_issue_status_change_with_a_to_status_is_a_phase_change(ie, tmp_path,
     st = eventdb.EventStore(tmp_path / 'e.sqlite')
     status_changed(st, 's', 664, NOW - 60, changes)
     assert [e['phase'] for e in ie.history(rows(st), [f'{SW}#664'])] == [want]
+
+
+def test_a_cursor_follow_up_that_failed_into_the_queue_keeps_the_wait(ie, tmp_path):
+    """Codex P2 on #676: a refused follow-up still writes tell/cloud (it is queued for retry).
+    The wait after the Codex result stays a wait; only a real worker start or resume is dev."""
+    st = eventdb.EventStore(tmp_path / 'e.sqlite')
+    st.add_event('codex', 'codex-result', action='findings', pr=1, repo=PL, now=NOW - 30)
+    st.add_event('cursor', 'tell', action='refused', pr=1, repo=PL, error='CursorError: busy', now=NOW - 20)
+    st.add_event('cursor', 'tell', action='cloud', pr=1, repo=PL, now=NOW - 19)
+    assert [e['phase'] for e in ie.history(rows(st), [f'{PL}#1'])] == ['wait', '', '']

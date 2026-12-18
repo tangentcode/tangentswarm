@@ -325,8 +325,8 @@ def phase_signal(e):
         return board_signal(act)
     if ev == workeragent.START or (src, ev) in WORKER_STARTS and WORKER_STARTS[(src, ev)] in (None, act):
         return 'dev'
-    if src == 'cursor' and ev == 'tell' and act == 'cloud':
-        return 'dev'   # the cloud worker got its feedback: it works again (as slots feedback done)
+    # A cursor tell/cloud row is no signal (Codex on #676): cursor_workers.tell() writes it also when
+    # the follow-up failed and only went to the retry queue, so it does not say the worker works.
     if src == 'slots' and ev in ('resume', 'feedback'):
         return 'dev' if act == 'done' else 'held' if act == 'held' else ''
     if src == 'stop-hook' and ev == 'stop':
