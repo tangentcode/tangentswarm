@@ -25,20 +25,24 @@ IP = board.IN_PROGRESS
 
 
 def world(monkeypatch, tmp_path, repo, live=False, col=IP, state='OPEN', worker=None, in_flight=()):
-    """p6_move_fake, plus: the card read (card_direct) finds the card in col, the PR is in
-    state, has_worker reads worker (default: live), and the launches are recorded."""
+    """p6_move_fake, plus: the card reads (card_direct, STATUS_AT_Q) find the card in col,
+    with its last Status change at ex.status_at (None: no time), the PR is in state,
+    has_worker reads worker (default: live), and the launches are recorded."""
     monkeypatch.setattr(tick, 'STATE_DIR', tmp_path / 'tick-state')
     ex, host = p6_move_fake(monkeypatch, tmp_path, repo, live=live)
     ex.full['state'] = state
     ex.card_cols = {repo: col}
+    ex.status_at = None
     inner = ex._g['gql']
 
     def gql(q, **v):
-        if q == W.CARD_QUERY:
+        if q in (W.CARD_QUERY, W.STATUS_AT_Q):
             c = ex.card_cols.get(f"{v['owner']}/{v['name']}")
             items = [{'id': 'ITEM', 'project': {'id': ex.board_.id},
-                      'fieldValueByName': {'name': c, 'optionId': board.OPTION.get(c)}}] if c else []
-            return {'repository': {'issueOrPullRequest': {'state': state, 'projectItems': {'nodes': items}}}}
+                      'fieldValueByName': {'name': c, 'optionId': board.OPTION.get(c),
+                                           'updatedAt': ex.status_at}}] if c else []
+            node = {'state': state, 'projectItems': {'nodes': items}}
+            return {'repository': {'issueOrPullRequest': node, 'pullRequest': node}}
         return inner(q, **v)
     ex._g['gql'] = gql
     ex.launched = []
@@ -117,9 +121,42 @@ def test_a_later_reject_of_the_same_head_starts_a_worker_again(monkeypatch, tmp_
     """A second rejection (a new move) of the same head, after the first worker left with no
     push, gets its own worker: the key holds the move's time."""
     ex, _ = world(monkeypatch, tmp_path, TS)
+    ex.status_at = '2026-12-19T03:02:00Z'
     ex.run(at('reject', TS, '2026-12-19T03:02:00Z'))
+    ex.status_at = '2026-12-19T05:00:00Z'
     ex.run(at('reject', TS, '2026-12-19T05:00:00Z'))
     assert len(ex.launched) == 2 and ex.wakes == []
+
+
+@pytest.mark.parametrize('kind', ['reject', 'sendback'])
+@pytest.mark.usefixtures('swarm_made_trees')
+def test_a_late_delivery_of_an_older_send_back_starts_no_worker(monkeypatch, tmp_path, kind):
+    """Classes 1 and 5 (Codex on PR #694): the card moved again (In Progress -> Human Review
+    -> In Progress) after this move. The late delivery of the first move starts no worker on
+    its old feedback; the newer move's own delivery starts it."""
+    ex, _ = world(monkeypatch, tmp_path, TS)
+    ex.status_at = '2026-12-19T05:00:00Z'
+    ex.run(at(kind, TS, '2026-12-19T03:02:00Z'))
+    assert ex.launched == [] and len(ex.wakes) == 1
+    assert any('moved again' in d for d in ex.done)
+    ex.run(at(kind, TS, '2026-12-19T05:00:00Z'))
+    assert len(ex.launched) == 1
+
+
+@pytest.mark.usefixtures('swarm_made_trees')
+def test_a_status_change_within_the_slack_is_the_same_move(monkeypatch, tmp_path):
+    """The item's move time and its Status updatedAt may differ by a few seconds."""
+    ex, _ = world(monkeypatch, tmp_path, TS)
+    ex.status_at = '2026-12-19T03:02:0%dZ' % W.STATUS_SLACK
+    ex.run(at('reject', TS, '2026-12-19T03:02:00Z'))
+    assert len(ex.launched) == 1 and ex.wakes == []
+
+
+@pytest.mark.usefixtures('swarm_made_trees')
+def test_a_card_not_on_the_board_starts_no_worker(monkeypatch, tmp_path):
+    ex, _ = world(monkeypatch, tmp_path, TS, col=None)
+    ex.run(at('reject', TS))
+    assert ex.launched == [] and len(ex.wakes) == 1
 
 
 @pytest.mark.usefixtures('swarm_made_trees')

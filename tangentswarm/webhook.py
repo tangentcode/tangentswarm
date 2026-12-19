@@ -1999,6 +1999,12 @@ class Executor:
         """Why the approval of PR n (the move to Ready at the ISO time at) no longer
         stands, read now from the card itself; or None. The card is not in Ready on this
         board, or its Status changed after at."""
+        return self.move_superseded(repo, n, at, board.READY)
+
+    def move_superseded(self, repo, n, at, want):
+        """Why the move of PR n to column want at the ISO time at no longer stands, read now
+        from the card itself (STATUS_AT_Q); or None. The card is not in want on this board, or
+        its Status changed after at (a newer move: AGENTS.md classes 1 and 5)."""
         owner, name = repo.split('/')
         d = self.g['gql'](STATUS_AT_Q, owner=owner, name=name, n=int(n))
         node = (((d or {}).get('repository') or {}).get('pullRequest') or {})
@@ -2006,8 +2012,8 @@ class Executor:
             if ((it.get('project') or {}).get('id')) == self.board_.id:
                 st = it.get('fieldValueByName') or {}
                 col = board.column(st)
-                if col != board.READY:
-                    return f"the card is in {col} now, not in Ready"
+                if col != want:
+                    return f"the card is in {col} now, not in {want}"
                 if at and _later(st.get('updatedAt'), at, slack=STATUS_SLACK):
                     return f"the card moved again at {st.get('updatedAt')}, after the move at {at}"
                 return None
@@ -2040,8 +2046,10 @@ class Executor:
         """tangentswarm #691 (methodology #409): the relay of a send-back to In Progress found
         no Claude. A Project 6 PR with no live Claude and no parked session gets a worker
         started on the PR, with the relay text as its brief (boardflow.rework_start, as for an
-        Auto Review rework bounce). The PR and its card are read again first (AGENTS.md class
-        1): an open PR whose card is still in In Progress, on its head now. Once per repo, PR,
+        Auto Review rework bounce). The PR and its card are read again first (AGENTS.md classes
+        1 and 5): an open PR whose card is still in In Progress, with no Status change after
+        this move (move_superseded; Codex on PR #694: a late delivery of an older send-back
+        would start a worker on old feedback), on its head now. Once per repo, PR,
         head and move (the move's time in the key: a duplicate delivery starts no second
         worker, and a later send-back of the same head gets its own). True when a worker is
         started or on its way: then no swarmbot wake. Never raises: a failed read or start is
@@ -2052,10 +2060,12 @@ class Executor:
         from . import boardflow, noissue
         try:
             pr = self.pr_full(n) or {}
-            _, col = self.card_direct(n)
-            if (pr.get('state') or 'OPEN') != 'OPEN' or col != board.IN_PROGRESS:
-                self.note(f"{self.repo}#{n}: no worker start: the PR is {(pr.get('state') or '?').lower()} "
-                          f"and its card is in {col or 'no column'} now")
+            if (pr.get('state') or 'OPEN') != 'OPEN':
+                self.note(f"{self.repo}#{n}: no worker start: the PR is {(pr.get('state') or '?').lower()}")
+                return False
+            gone = self.move_superseded(self.repo, n, a.args.get('at'), board.IN_PROGRESS)
+            if gone:
+                self.note(f"{self.repo}#{n}: no worker start for this move: {gone}")
                 return False
             head = pr.get('headRefOid') or ''
             if not head:
