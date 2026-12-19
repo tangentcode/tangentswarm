@@ -2352,6 +2352,11 @@ model call. Name its systemd unit in `config.toml`:
   started again, and a merge event that is older (`merged_at`) than the newest started merge
   of the repo is ignored. A failed start records no success, so the next event or pass tries
   again.
+- A start is only queued (`--no-block`), so it stays pending until its outcome is confirmed:
+  the host serves the sha (`deploy_sha`), or with no `deploy_sha`, `systemctl show` says the
+  unit's last run began after the start and has `Result=success`. A failed run, or a run that
+  began before the start, is started again, at most `SWARM_REPO_DEPLOY_TRIES` (default 3)
+  times for one head. Then one `gave-up` row is logged and the repo waits for a new head.
 - swarm-promoted runs a reconcile pass every `SWARM_DEPLOY_PASS_EVERY` s: `git ls-remote` of
   the branch (`remote`, default `https://github.com/OWNER/REPO.git`). A head that was never
   started is started. With `deploy_sha` (a path to the host's `.deploy-sha`), the pass starts

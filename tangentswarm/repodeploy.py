@@ -30,6 +30,12 @@ Rules:
     ignored: that start deployed origin/<branch>, which holds the older merge.
   - The sha is recorded as started only after systemctl returned 0. A failed start records
     nothing but a 'failed' log row, so the next event or pass tries again.
+  - A start is only queued (--no-block): it stays 'pending' until its outcome is confirmed
+    (Codex on PR #692). The pass confirms it when the host serves the sha (deploy_sha), or,
+    with no deploy_sha, when the unit's last run began after the start and its Result is
+    success (systemctl show). A run that failed, or that began before the start (a start
+    that a running unit absorbed), is started again, at most TRIES times for one head; then
+    one 'gave-up' row, and the repo waits for a new head. A running unit is left alone.
   - swarm-promoted runs pass_all() every deploy.PASS_EVERY s: a missed webhook still converges.
   - STATE and LOG are keyed by owner/repo. One lock covers each read-modify-write of STATE.
 
@@ -56,6 +62,8 @@ REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 KEEP = 50  # started shas kept per repo
 TIMEOUT = 20  # s for one systemctl start (it does not wait for the deploy)
+TRIES = int(os.environ.get('SWARM_REPO_DEPLOY_TRIES', '3'))  # starts of one head before 'gave-up'
+RUNNING = ('active', 'activating', 'reloading', 'deactivating')
 
 
 def state_dir():
@@ -183,8 +191,9 @@ def read_log():
     return out
 
 
-def trigger(repo, sha, pr=None, merged_at=None, source='merge', run=None, now=None, force=False):
-    """Start the deploy unit of repo for sha, once (force: again). Returns one note line."""
+def trigger(repo, sha, pr=None, merged_at=None, source='merge', run=None, now=None, force=False, mono=None):
+    """Start the deploy unit of repo for sha, once (force: again). Returns one note line.
+    A start that systemd accepted is 'pending' until pass_one confirms its outcome."""
     e = entry(repo)
     if e is None:
         return f"{repo}: no deploy_on_merge entry: nothing to start"
@@ -208,7 +217,10 @@ def trigger(repo, sha, pr=None, merged_at=None, source='merge', run=None, now=No
             detail = ' '.join((out or '').split())[-200:]
             log(dict(row, result='failed', rc=rc, detail=detail))
             return f"{repo}: deploy unit {e['unit']} did not start for {sha[:8]}: rc={rc} {detail}"
-        rs = dict(rs, started=([x for x in started if x != sha] + [sha])[-KEEP:], last=sha, last_at=now)
+        prev = rs.get('pending') if isinstance(rs.get('pending'), dict) else {}
+        tries = (prev.get('tries') or 0) + 1 if prev.get('sha') == sha else 1
+        rs = dict(rs, started=([x for x in started if x != sha] + [sha])[-KEEP:], last=sha, last_at=now,
+                  pending=dict(sha=sha, at=now, mono=time.monotonic() if mono is None else mono, tries=tries))
         if merged_at and merged_at > newest:
             rs['merged_at'] = merged_at
         st[repo] = rs
@@ -231,21 +243,94 @@ def served(e):
         return ''
 
 
+def unit_state(e, run=None):
+    """(ActiveState, Result, ExecMainStartTimestampMonotonic in s) of the unit, or None when
+    systemctl cannot tell. A read: no sudo, also for a system unit."""
+    scope = [] if e['scope'] == 'system' else ['--user']
+    rc, out = (run or _run)(['systemctl', *scope, 'show', '-p', 'ActiveState', '-p', 'Result',
+                             '-p', 'ExecMainStartTimestampMonotonic', '--', e['unit']])
+    if rc:
+        return None
+    kv = dict(line.split('=', 1) for line in (out or '').splitlines() if '=' in line)
+    try:
+        began = int(kv.get('ExecMainStartTimestampMonotonic') or 0) / 1e6
+    except ValueError:
+        return None
+    return kv.get('ActiveState') or '', kv.get('Result') or '', began
+
+
+def _update(repo, fn):
+    """fn(repo state) under the lock, written atomically."""
+    with locked():
+        st = read_state()
+        rs = st.get(repo) if isinstance(st.get(repo), dict) else {}
+        st[repo] = fn(dict(rs))
+        write_state(st)
+
+
+def _done(e, pend, how, now):
+    """Record the confirmed outcome of the pending start (only if it is still the pending one)."""
+    def fn(rs):
+        if (rs.get('pending') or {}).get('sha') == pend['sha']:
+            rs.pop('pending', None)
+            rs['deployed'] = pend['sha']
+        return rs
+    _update(e['repo'], fn)
+    log(dict(at=now, repo=e['repo'], sha=pend['sha'], source='pass', unit=e['unit'], scope=e['scope'],
+             result='deployed', detail=how))
+
+
 def pass_one(e, run=None, now=None):
     """The reconcile check of one repo. Returns a note or None (nothing to do)."""
+    now = time.time() if now is None else now
     sha = head(e, run=run)
     if not sha:
         return None
-    if e.get('deploy_sha'):
-        if served(e) == sha:
-            return None
-        # the host does not serve the head: start the idempotent unit again, also for a sha
-        # that was started before (a start that a running unit absorbed)
-        return trigger(e['repo'], sha, source='pass', run=run, now=now, force=True)
     rs = read_state().get(e['repo'])
-    if isinstance(rs, dict) and sha in (rs.get('started') or []):
+    rs = rs if isinstance(rs, dict) else {}
+    pend = rs.get('pending') if isinstance(rs.get('pending'), dict) else None
+    if e.get('deploy_sha') and served(e) == sha:
+        if pend:
+            _done(e, pend, f"the host serves {sha[:8]}", now)
         return None
-    return trigger(e['repo'], sha, source='pass', run=run, now=now)
+    if pend is None:
+        if e.get('deploy_sha'):  # the host does not serve the head: start the unit again
+            return trigger(e['repo'], sha, source='pass', run=run, now=now, force=True)
+        if sha in (rs.get('started') or []):
+            return None
+        return trigger(e['repo'], sha, source='pass', run=run, now=now)
+    if pend.get('gave_up'):
+        if pend.get('sha') == sha or sha in (rs.get('started') or []):
+            return None  # wait for a new head
+        return trigger(e['repo'], sha, source='pass', run=run, now=now)
+    state = unit_state(e, run=run)
+    if state is None:
+        return f"{e['repo']}: cannot read the state of {e['unit']}: the pending start of {pend['sha'][:8]} waits"
+    active, result, began = state
+    if active in RUNNING:
+        return None
+    if began >= (pend.get('mono') or 0) and result == 'success' and not e.get('deploy_sha'):
+        _done(e, pend, f"{e['unit']} ran after the start: Result=success", now)
+        if sha == pend['sha'] or sha in (rs.get('started') or []):
+            return None
+        return trigger(e['repo'], sha, source='pass', run=run, now=now)
+    why = (f"{e['unit']} Result={result or '?'}" if began >= (pend.get('mono') or 0)
+           else f"{e['unit']} did not run after the start")
+    if e.get('deploy_sha'):
+        why += f"; the host does not serve {sha[:8]}"
+    tries = pend.get('tries') or 1
+    if pend['sha'] == sha and tries >= TRIES:
+        def fn(r):
+            if (r.get('pending') or {}).get('sha') == sha:
+                r['pending'] = dict(r['pending'], gave_up=True)
+            return r
+        _update(e['repo'], fn)
+        log(dict(at=now, repo=e['repo'], sha=sha, source='pass', unit=e['unit'], scope=e['scope'],
+                 result='gave-up', detail=f"{why}; {tries} starts"))
+        return f"{e['repo']}: gave up on {sha[:8]} after {tries} starts ({why}); a new head starts again"
+    log(dict(at=now, repo=e['repo'], sha=pend['sha'], source='pass', unit=e['unit'], scope=e['scope'],
+             result='failed', detail=why))
+    return trigger(e['repo'], sha, source='pass', run=run, now=now, force=True)
 
 
 def pass_all(run=None, now=None):

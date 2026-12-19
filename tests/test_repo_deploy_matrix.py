@@ -35,20 +35,30 @@ def entry_line(repo, unit, **kw):
 
 class FakeRun:
     """A fake systemctl / git ls-remote. rc: the systemctl result; heads: repo remote -> sha."""
-    def __init__(self, rc=0, out='', heads=None, delay=0.0):
+    def __init__(self, rc=0, out='', heads=None, delay=0.0, unit=None):
         self.rc, self.out, self.heads, self.delay, self.calls = rc, out, heads or {}, delay, []
+        # systemctl show: (ActiveState, Result, ExecMainStartTimestampMonotonic in s); None: rc 1
+        self.unit = unit if unit is not None else ('inactive', 'success', 10.0 ** 12)
 
     def __call__(self, argv, timeout=None):
         self.calls.append(list(argv))
         if argv[:2] == ['git', 'ls-remote']:
             sha = self.heads.get(argv[3])
             return (0, f"{sha}\t{argv[4]}") if sha else (2, 'fatal: could not read')
+        if 'show' in argv:
+            if not self.unit:
+                return 1, 'Failed to connect to bus'
+            active, result, began = self.unit
+            return 0, f"Result={result}\nExecMainStartTimestampMonotonic={int(began * 1e6)}\nActiveState={active}"
         if self.delay:
             time.sleep(self.delay)
         return self.rc, self.out
 
     def starts(self):
         return [c for c in self.calls if 'start' in c]
+
+    def shows(self):
+        return [c for c in self.calls if 'show' in c]
 
 
 def merged_pr(base='main', merged=True, merged_at='2026-12-18T10:00:00Z', sha=SHA_A, n=7):
@@ -272,3 +282,74 @@ def test_swarm_promoted_runs_the_pass_at_most_once_per_pass_interval():
     def boom():
         raise OSError('disk')
     assert 'repo deploy pass failed' in p.repo_deploy_pass(now=1000 + 3 * D.PASS_EVERY, check=boom)[0]
+
+
+# -- the outcome of a queued start (Codex on PR #692: --no-block rc 0 is not a deploy) --------
+
+def pending_repo(tmp_path, monkeypatch, unit, **kw):
+    use_config(tmp_path, monkeypatch, entry_line(P6, 'p6.service', **kw))
+    run = FakeRun(heads={f'https://github.com/{P6}.git': HEAD}, unit=unit)
+    R.trigger(P6, HEAD, run=run, mono=100.0)
+    assert R.read_state()[P6]['pending'] == dict(sha=HEAD, at=R.read_state()[P6]['pending']['at'], mono=100.0, tries=1)
+    return run
+
+
+def test_a_unit_that_failed_after_the_start_is_started_again_then_given_up(tmp_path, monkeypatch):
+    run = pending_repo(tmp_path, monkeypatch, ('failed', 'exit-code', 200.0))
+    for n in range(2, R.TRIES + 1):
+        notes = R.pass_all(run=run)
+        assert len(notes) == 1 and 'started deploy unit' in notes[0] and len(run.starts()) == n
+        assert R.read_state()[P6]['pending']['tries'] == n
+    assert [r['result'] for r in log_rows()].count('failed') == R.TRIES - 1
+    notes = R.pass_all(run=run)
+    assert 'gave up' in notes[0] and len(run.starts()) == R.TRIES and log_rows()[-1]['result'] == 'gave-up'
+    assert R.pass_all(run=run) == [] and len(run.starts()) == R.TRIES  # waits for a new head
+    run.heads[f'https://github.com/{P6}.git'] = SHA_B
+    assert 'started deploy unit' in R.pass_all(run=run)[0] and run.starts()[-1][-1] == 'p6.service'
+    assert R.read_state()[P6]['pending'] == dict(R.read_state()[P6]['pending'], sha=SHA_B, tries=1)
+
+
+def test_a_unit_that_succeeded_after_the_start_confirms_the_deploy(tmp_path, monkeypatch):
+    run = pending_repo(tmp_path, monkeypatch, ('inactive', 'success', 200.0))
+    assert R.pass_all(run=run) == [] and len(run.starts()) == 1
+    st = R.read_state()[P6]
+    assert 'pending' not in st and st['deployed'] == HEAD and log_rows()[-1]['result'] == 'deployed'
+    assert R.pass_all(run=run) == [] and len(run.starts()) == 1 and len(run.shows()) == 1  # done: no more reads
+
+
+def test_a_success_from_a_run_that_began_before_the_start_is_not_a_deploy(tmp_path, monkeypatch):
+    run = pending_repo(tmp_path, monkeypatch, ('inactive', 'success', 50.0))  # a run the start was absorbed by
+    notes = R.pass_all(run=run)
+    assert 'started deploy unit' in notes[0] and len(run.starts()) == 2
+    assert 'did not run after the start' in log_rows()[-2]['detail']
+
+
+def test_a_running_unit_and_an_unreadable_state_start_nothing(tmp_path, monkeypatch):
+    run = pending_repo(tmp_path, monkeypatch, ('activating', '', 200.0))
+    assert R.pass_all(run=run) == [] and len(run.starts()) == 1
+    run.unit = ()
+    notes = R.pass_all(run=run)
+    assert 'cannot read the state' in notes[0] and len(run.starts()) == 1
+    assert R.read_state()[P6]['pending']['sha'] == HEAD
+
+
+def test_a_duplicate_webhook_while_a_start_is_pending_does_not_start_again(tmp_path, monkeypatch):
+    run = pending_repo(tmp_path, monkeypatch, ('activating', '', 200.0))
+    assert 'already started' in R.trigger(P6, HEAD, run=run)
+    assert len(run.starts()) == 1
+
+
+def test_the_unit_state_read_needs_no_sudo_for_a_system_unit(tmp_path, monkeypatch):
+    run = pending_repo(tmp_path, monkeypatch, ('failed', 'exit-code', 200.0), scope='system')
+    R.pass_all(run=run)
+    assert run.shows()[0][:2] == ['systemctl', 'show'] and run.shows()[0][-1] == 'p6.service'
+    assert run.starts()[-1][:2] == ['sudo', '-n']
+
+
+def test_with_deploy_sha_a_successful_run_that_left_an_old_sha_is_started_again(tmp_path, monkeypatch):
+    served = tmp_path / '.deploy-sha'
+    served.write_text(SHA_A)
+    run = pending_repo(tmp_path, monkeypatch, ('inactive', 'success', 200.0), deploy_sha=str(served))
+    assert 'started deploy unit' in R.pass_all(run=run)[0] and len(run.starts()) == 2
+    served.write_text(HEAD)
+    assert R.pass_all(run=run) == [] and R.read_state()[P6]['deployed'] == HEAD
