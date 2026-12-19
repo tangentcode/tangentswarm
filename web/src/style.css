@@ -453,3 +453,27 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .wicon.w-unknown { border: 2px dashed var(--muted); }
 .tv-table td.wk, .tv-table th.wk { width: 1%; padding-left: 0; padding-right: 0; text-align: center; }
 .kref .wicon { margin-left: 2px; }
+
+/* The Petri net view of the Boards view (#371, petri-board.ts): the net on white, a chip per card
+   beside its place, a "+N" badge when a place is crowded, and the statuses with no place below. */
+.petri-note { margin: 8px 18px; font-size: 12px; }
+.pboard { padding: 10px 18px 18px; border-bottom: 1px solid var(--line); }
+.pnet { position: relative; background: #fff; border-radius: 6px; }
+.psketch, .poverlay { position: absolute; inset: 0; }
+.poverlay { pointer-events: none; }
+.pchips { position: absolute; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; max-width: 150px; pointer-events: auto; }
+.pchips.left { align-items: flex-end; }
+.pchip { display: inline-flex; align-items: center; gap: 3px; font: 11px/16px ui-monospace, monospace; color: #1b1f24;
+  background: #f1f3f5; border: 1px solid #ced4da; border-radius: 8px; padding: 0 6px; white-space: nowrap; }
+.pchip .pref { color: #1b4fd8; text-decoration: none; }
+.pchip a.pref:hover { text-decoration: underline; }
+.pmark { font-size: 9px; font-weight: 700; padding: 0 3px; border-radius: 4px; color: #fff; background: #6e7681; }
+.pmark.pm-ft { background: #2b8a3e; }
+.pmark.pm-hr { background: #c77700; }
+.pmark.pm-w.working { background: var(--working); }
+.pmark.pm-w.idle { background: var(--idle); }
+.pmark.pm-w.dead { background: var(--error); }
+.pmore { font: 700 11px/16px ui-monospace, monospace; color: #fff; background: #3b5bdb; border-radius: 8px; padding: 0 6px; cursor: help; }
+.punmapped { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.punmapped-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.punmapped .pstatus { font-weight: 600; }
