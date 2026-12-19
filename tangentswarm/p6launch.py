@@ -1705,8 +1705,10 @@ def pr_launches(now=None, held_path=None, spool_dir=None, wait_max=None):
     """{(repo, pr)} of the launches keyed by a PR (kind PR: a rework start, tangentswarm #474)
     that wait in the held queue (p6launch-held.json) or in the spool (tangentswarm #688). Such a
     PR is a queue, not a fault: the sanity check does not report it as no-live-claude. A launch
-    counts only while its wait (at: the first hold, or the spool request time) is not past the
-    sweep's limit (sweep.WAIT_MAX_HOURS, tangentswarm #610); past it, it is a fault again.
+    counts only while its wait is not past the sweep's limit (sweep.WAIT_MAX_HOURS, tangentswarm #610); past it, it is a fault again.
+    The wait starts at the first hold: held_at of a spool request that retry_held queued again
+    (its at is the requeue time), else at (the hold, or the spool request of a launch never
+    held). So a requeue does not start a new wait (Codex on PR #693).
     A launch keyed by an issue does not name a PR here (a held first start: held_prs)."""
     import time
     from . import spool, sweep
@@ -1718,7 +1720,7 @@ def pr_launches(now=None, held_path=None, spool_dir=None, wait_max=None):
         if not isinstance(r, dict) or r.get('kind') != PR or not r.get('repo') \
                 or not str(r.get('issue') or '').isdigit():
             continue
-        if now - float(r.get('at') or 0) >= wait_max:
+        if now - float(r.get('held_at') or r.get('at') or 0) >= wait_max:
             continue
         out.add((r['repo'], int(r['issue'])))
     return out
