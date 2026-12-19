@@ -1,7 +1,12 @@
 """`swarm auth ...`: administer the built-in OAuth authorization server.
 
   swarm auth set-password                 set the admin password (scrypt hash, 0600)
-  swarm auth approve [--ttl 600]          print a one-time approval code for the login page
+  swarm auth approve [--ttl 600] [--link] print a one-time approval code for the login page;
+                                          --link prints a one-tap URL for the newest pending
+                                          sign-in (or the browser sign-in page if none)
+  swarm auth login-link [--ttl 600]       print a one-time URL that signs a browser in as
+                                          the admin, so /login needs only one tap on Approve
+  swarm auth logout-all                   sign every browser out (rotates the cookie key)
   swarm auth client add --name N [--scopes ...]   confidential client for client_credentials
   swarm auth client list | remove <client_id>
   swarm auth token issue --client X [--scopes ...] [--ttl 30d] [--subject LOGIN]
@@ -20,6 +25,7 @@ import json
 import re
 import sys
 import time
+import urllib.parse
 
 from . import auth as A
 
@@ -58,6 +64,15 @@ def _when(ts):
     return 'never' if not ts else time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(ts))
 
 
+def login_url(issuer, code, pend=None):
+    """The one-tap URL: the pending request's /login page, or /login/session."""
+    base = issuer.rstrip('/')
+    q = urllib.parse.quote
+    if pend:
+        return f"{base}/login?req={q(pend['req_id'])}&code={q(code)}"
+    return f"{base}/login/session?code={q(code)}"
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog='swarm auth', description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -65,6 +80,10 @@ def main(argv):
     sub.add_parser('set-password')
     p = sub.add_parser('approve')
     p.add_argument('--ttl', type=parse_ttl, default=600)
+    p.add_argument('--link', action='store_true', help='print a one-tap URL, not only the code')
+    p = sub.add_parser('login-link')
+    p.add_argument('--ttl', type=parse_ttl, default=600)
+    sub.add_parser('logout-all')
     pc = sub.add_parser('client').add_subparsers(dest='sub', required=True)
     p = pc.add_parser('add')
     p.add_argument('--name', required=True)
@@ -105,9 +124,20 @@ def main(argv):
             return 1
         store.set_admin_password(pw)
         print(f'admin password hash written to {store.admin_file} (mode 600)')
-    elif a.cmd == 'approve':
+    elif a.cmd in ('approve', 'login-link'):
+        if a.ttl <= 0:
+            raise SystemExit('an approval code needs a ttl above 0')
         code = store.create_approval(a.ttl)
-        print(f'one-time approval code (valid {a.ttl}s): {code}')
+        if a.cmd == 'approve' and not a.link:
+            print(f'one-time approval code (valid {a.ttl}s): {code}')
+        else:
+            print(login_url(A.load_auth_config().issuer_url, code,
+                            store.latest_pending() if a.cmd == 'approve' else None))
+            print(f'(one-time link, valid {a.ttl}s; opening it never approves until you tap the button)',
+                  file=sys.stderr)
+    elif a.cmd == 'logout-all':
+        store.rotate_session_key()
+        print('every browser is signed out; sign in again with the password or `swarm auth login-link`')
     elif a.cmd == 'client':
         if a.sub == 'add':
             cid, secret = A.create_confidential_client(store, a.name, _scopes(a.scopes))

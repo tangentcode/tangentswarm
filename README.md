@@ -730,7 +730,13 @@ JWT access token against the issuer's JWKS, which it finds through
   `/token`, `/revoke`, `/.well-known/oauth-authorization-server`) for interactive MCP
   clients. The authorize step shows `/login`, where you approve with the admin password
   (`swarm auth set-password`, stored as a scrypt hash in `admin.json`, mode 0600) or a
-  one-time code from `swarm auth approve`.
+  one-time code from `swarm auth approve`. A successful sign-in sets a signed admin session
+  cookie (`HttpOnly`, `SameSite=Lax`, `Secure` on an https issuer, path `/login`, 90 days).
+  With that cookie, `/login` shows only the client, its scopes and one **Approve** button
+  (with a CSRF token). `swarm auth approve --link` prints a one-time URL for the newest
+  pending request, with the code filled in; `swarm auth login-link` prints a one-time
+  `/login/session` URL that signs a browser in. Opening a link never approves and never uses
+  up the code: only the button does. `swarm auth logout-all` signs every browser out.
 - `client_credentials` for confidential clients from `swarm auth client add`. The CLI
   shows the secret once and stores a hash.
 - Pre-issued bearer tokens from `swarm auth token issue`, managed with
@@ -786,7 +792,8 @@ Use the access token as in (a), and fetch a new one when it expires.
 
 **(c) Interactive clients** (authorization code with PKCE). Point the client at
 `http://127.0.0.1:8765/mcp`. It reads the metadata, registers itself and opens `/login`,
-where you enter the admin password or a `swarm auth approve` code. The device-code flow
+where you enter the admin password or a `swarm auth approve` code, or tap **Approve** in a
+browser that is already signed in. The device-code flow
 is not implemented, so use (a) or (b) for headless clients.
 
 The MCP SDK client for Python works with a static token:
