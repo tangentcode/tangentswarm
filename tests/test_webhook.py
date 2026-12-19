@@ -66,7 +66,8 @@ def test_ci_completed_on_a_pr_and_merged_closed_opened():
     # tangentswarm #118: a platform merge also cleans up its worker and worktree
     assert kinds('pull_request', {'action': 'closed', 'repository': REPO, 'pull_request': pr(merged=True)}) == [
         ('merged', 7), ('cleanup', 7)]
-    assert kinds('pull_request', {'action': 'closed', 'repository': REPO, 'pull_request': pr()}) == [('closed', 7)]
+    assert kinds('pull_request', {'action': 'closed', 'repository': REPO, 'pull_request': pr()}) == [
+        ('closed', 7), ('closed_issue', 7)]  # tangentswarm #679
     assert kinds('pull_request', {'action': 'opened', 'repository': REPO, 'pull_request': pr(draft=True)}) == [('card', 7)]
     assert kinds('pull_request', {'action': 'opened', 'repository': REPO, 'pull_request': pr(base='work')}) == [('wake', 7)]
     assert kinds('issues', {'action': 'opened', 'repository': REPO, 'issue': {'number': 600}}) == [('card', 600)]

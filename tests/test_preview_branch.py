@@ -103,8 +103,8 @@ def test_a_merge_event_runs_the_preview_delete():
 def test_a_close_without_a_merge_deletes_its_preview_branch_and_record():
     p = {'action': 'closed', 'repository': REPO,
          'pull_request': dict(pr(541), head={'sha': 'a' * 40, 'ref': 'gone'})}
-    (a,) = W.classify('pull_request', p)
-    assert a.kind == 'closed' and a.args['branch'] == 'gone'
+    a, issues = W.classify('pull_request', p)  # tangentswarm #679: then its open issues
+    assert a.kind == 'closed' and a.args['branch'] == 'gone' and issues.kind == 'closed_issue'
     fork = dict(p, pull_request=dict(p['pull_request'], head={'sha': 'a' * 40, 'ref': 'gone',
                                                               'repo': {'full_name': 'someone/platform'}}))
     assert W.classify('pull_request', fork)[0].args['branch'] is None
@@ -127,7 +127,7 @@ def live(state):
 
 def closed_event(n=541, ref='gone'):
     p = {'action': 'closed', 'repository': REPO, 'pull_request': dict(pr(n), head={'sha': 'a' * 40, 'ref': ref})}
-    (a,) = W.classify('pull_request', p)
+    a, _ = W.classify('pull_request', p)  # tangentswarm #679: 'closed', then 'closed_issue'
     return a
 
 
