@@ -64,6 +64,13 @@ export function binStart(t: number, unit: Unit): number {
   return s;
 }
 
+// The identity of the bin that holds t. An hour bin is its UTC hour start: on the fall-back
+// day ET has two 01:00 hours, so the ET text is not unique and is only the label (Codex P2 on
+// PR #729). A day bin is its ET date: the 23 and 25 hour days are one bin each.
+export function binId(t: number, unit: Unit): string {
+  return unit === 'hour' ? String(Math.floor(t / HOUR) * HOUR) : etKey(t, 'day');
+}
+
 // The bins of view, oldest first, each with the merges of its time by repo. The first bin
 // starts at the bin start of view.from; the last bin is the one that holds view.to - 1.
 export function binsOf(merges: Merge[], view: View): Bin[] {
@@ -71,11 +78,14 @@ export function binsOf(merges: Merge[], view: View): Bin[] {
   const byKey = new Map<string, Bin>();
   const last = view.to - 1;
   for (let t = binStart(view.from, view.unit); t <= last; t += HOUR) {
-    const key = etKey(t, view.unit);
+    const key = binId(t, view.unit);
     if (byKey.has(key)) continue;
     const prev = bins[bins.length - 1];
     if (prev) prev.end = t;
-    const b: Bin = { key, start: t, end: t + HOUR, label: keyLabel(key, view.unit), total: 0, by: {} };
+    let label = keyLabel(etKey(t, view.unit), view.unit);
+    // the second 01:00 of the fall-back day: the same ET text, so say which one it is
+    if (view.unit === 'hour' && etKey(t - HOUR, 'hour') === etKey(t, 'hour')) label += ' (2nd)';
+    const b: Bin = { key, start: t, end: t + HOUR, label, total: 0, by: {} };
     bins.push(b);
     byKey.set(key, b);
   }
@@ -92,7 +102,7 @@ export function binsOf(merges: Merge[], view: View): Bin[] {
   const hi = bins[bins.length - 1].end;
   for (const m of merges) {
     if (!(m.at >= lo && m.at < hi)) continue;
-    const b = byKey.get(etKey(m.at, view.unit));
+    const b = byKey.get(binId(m.at, view.unit));
     if (!b) continue;
     b.total += 1;
     b.by[m.repo] = (b.by[m.repo] || 0) + 1;

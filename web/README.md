@@ -238,6 +238,8 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   the total of the shown window ("545 in 14d").
   - Day and Hour pick the bar size. The bars are ET days and ET hours. The default window is
     the last 14 days (Day) or the last 48 hours (Hour).
+    On the fall-back day the two 01:00 hours are two bars (the second says "(2nd)"), and the
+    day bar is 25 hours long. The spring-forward day has no 02:00 bar.
   - Zoom: the mouse wheel (or `+` and `-`) zooms around the pointer, a drag pans, a
     double-click (or Reset) goes back to the default window. A click on a day bar shows the
     hours of that day. The narrowest window is 3 days (Day) or 6 hours (Hour); the widest is

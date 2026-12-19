@@ -37,6 +37,34 @@ describe('ET bins', () => {
     expect((b.end - b.start) / HOUR).toBe(25)
   })
 
+  it('keeps the two 01:00 hours of the fall-back day in two bars (Codex P2 on PR #729)', () => {
+    // 2026-11-01: 04:00-08:00 UTC is 00:00 EDT, 01:00 EDT, 01:00 EST, 02:00 EST
+    const from = Date.UTC(2026, 10, 1, 4) / 1000
+    const bins = binsOf([m(SW, 1, from + 1.5 * HOUR), m(PL, 2, from + 2.5 * HOUR)], {unit: 'hour', from, to: from + 4 * HOUR})
+    expect(bins.length).toBe(4)
+    expect(bins.map((b) => b.label)).toEqual(['Nov 1 00:00', 'Nov 1 01:00', 'Nov 1 01:00 (2nd)', 'Nov 1 02:00'])
+    expect(bins.map((b) => b.total)).toEqual([0, 1, 1, 0])
+    expect(bins[1].by).toEqual({[SW]: 1})
+    expect(bins[2].by).toEqual({[PL]: 1})
+    expect(new Set(bins.map((b) => b.key)).size).toBe(4)
+  })
+
+  it('has no bar for the missing 02:00 hour of the spring-forward day, and loses no merge', () => {
+    // 2026-03-08: 06:00-09:00 UTC is 01:00 EST, 03:00 EDT, 04:00 EDT
+    const from = Date.UTC(2026, 2, 8, 6) / 1000
+    const bins = binsOf([m(SW, 1, from + 30), m(SW, 2, from + HOUR + 30), m(SW, 3, from + 2 * HOUR + 30)],
+      {unit: 'hour', from, to: from + 3 * HOUR})
+    expect(bins.map((b) => b.label)).toEqual(['Mar 8 01:00', 'Mar 8 03:00', 'Mar 8 04:00'])
+    expect(bins.map((b) => b.total)).toEqual([1, 1, 1])
+  })
+
+  it('counts every merge of the 25 hour fall-back day in its one day bar', () => {
+    const fall = Date.UTC(2026, 10, 1, 4) / 1000            // 00:00 EDT
+    const merges = [m(SW, 1, fall + 30), m(SW, 2, fall + 1.5 * HOUR), m(SW, 3, fall + 2.5 * HOUR), m(SW, 4, fall + 24.5 * HOUR)]
+    const [b] = binsOf(merges, {unit: 'day', from: fall + 60, to: fall + 120})
+    expect(b.total).toBe(4)
+  })
+
   it('counts each merge in its bar, by repo, and leaves out merges outside the view', () => {
     const view: View = {unit: 'day', from: NOON - 2 * DAY, to: NOON + 1}
     const merges = [
