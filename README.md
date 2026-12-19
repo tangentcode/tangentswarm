@@ -2185,6 +2185,21 @@ no session that can be resumed, the card gets a worker start instead. The same o
 head, 2 hours and 3 tries rules hold. Right before a resume the sweep reads the live Claudes
 and the waiting workers again, and skips a worker that runs again.
 
+**A stuck or Blocked rework worker holds no rework slot** (tangentswarm #707). On Dec 18-19,
+three stuck rework workers held all 3 rework slots for 19 to 37 hours, and the revive queue
+never drained. `slots.rework_holders` counts a rework Claude only when it is not stuck (its
+pane is in the `stuck` records of `slots.json`, the rule of `kinds()`, #168) and its card is not
+in Blocked. The cascade's park step sets the `blocked` flag of a rework record whose card is in
+Blocked, and clears it when the card leaves Blocked. A stuck worker is told again each
+`SWARM_STUCK_REALERT` seconds (default 4 hours) while its Claude still sits in the same pane
+(`slots.stuck_followup`, and `stuck.check` for the relay timer). The stuck alerts go to the
+board's stall bot (`alerts.stall_bot`): a `stall_bot` key of the board, else its owner bot
+(MethBot on Project 6), else SwarmBot (the stall webhook or the swarmbot wake). For example:
+
+```toml
+stall_bot = { name = "swarmbot", url_file = "~/.config/tangentswarm/swarmbot-wake-url", key_file = "~/.config/tangentswarm/swarmbot-wake-key" }
+```
+
 The sweep records its waits in `sweep.json` (tangentswarm #610): a pick that waits for a free
 worker slot (the `waits:` line in the cascade log), and a pick whose worker start it queued.
 The sanity check reads them: such a PR is a queue, not a fault, so it gets no `no-live-claude`

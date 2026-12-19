@@ -114,6 +114,10 @@ class Board:
                    judgment exceptions of the plain Ready sweep (readysweep), so the swarm
                    still merges the board by script (owner_bot alone turns the sweep off).
                    Default: the owner bot (alerts.exception_bot).
+      stall_bot    {name, url_file, key_file}: tangentswarm #707: the bot told when a worker of
+                   the board is stuck (stuck.check, slots.clear_and_retry, slots.stuck_followup).
+                   Default: the owner bot (MethBot on a "swarm" flow board), else SwarmBot (the
+                   stall webhook or the swarmbot wake, as before). alerts.stall_bot.
       merge        tangentswarm #539: who merges the Ready column. "script": the plain Ready
                    sweep (readysweep). "bot": the owner bot, woken with the 'ready' POST
                    (readywake.post_bot). Default: "bot" on a board with an owner_bot key, else
@@ -136,7 +140,7 @@ class Board:
 
     def __init__(self, number, id, status_field, option, repos, staging, owner=None, window_code=None,
                  checks=None, base=None, owner_bot=None, flow=None, hold_merge=None, name=None,
-                 exception_bot=None, merge=None, protected=None):
+                 exception_bot=None, merge=None, protected=None, stall_bot=None):
         self.number, self.id, self.status_field = number, id, status_field
         self.option, self.repos, self.staging = dict(option), tuple(repos), bool(staging)
         self.owner = str(owner or DEFAULT_OWNER)
@@ -147,6 +151,7 @@ class Board:
         self.owner_bot = dict(owner_bot) if isinstance(owner_bot, dict) and owner_bot.get('url_file') else None
         self.exception_bot = (dict(exception_bot) if isinstance(exception_bot, dict) and exception_bot.get('url_file')
                               else None)
+        self.stall_bot = dict(stall_bot) if isinstance(stall_bot, dict) and stall_bot.get('url_file') else None
         self.flow = str(flow or FLOW_SWARM).strip().lower()
         self.name = str(name or '').strip() or (' + '.join(r.split('/')[-1] for r in self.repos)
                                                  or f'Project {number}')
@@ -220,7 +225,7 @@ def _board(d, options, default_staging):
                  d.get('staging', default_staging), owner=d.get('owner'), window_code=d.get('window_code'),
                  checks=d.get('checks'), base=d.get('base'), owner_bot=d.get('owner_bot'), flow=d.get('flow'),
                  hold_merge=d.get('hold_merge'), name=d.get('name'), exception_bot=d.get('exception_bot'),
-                 merge=d.get('merge'), protected=d.get('protected'))
+                 merge=d.get('merge'), protected=d.get('protected'), stall_bot=d.get('stall_bot'))
 
 
 def _staged(value, repos, number):

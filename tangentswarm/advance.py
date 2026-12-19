@@ -1451,8 +1451,13 @@ class Cascade(Advance):
             self.out(f"auto review: skipped: {type(e).__name__}: {str(e)[:200]}")
 
     def revive_queue(self):
-        """tangentswarm #102: the revives held for a rework slot run once a slot is free."""
+        """tangentswarm #102: the revives held for a rework slot run once a slot is free.
+        tangentswarm #707: first, a worker that is still stuck long after its alert is told again."""
         from . import slots
+        try:
+            slots.stuck_followup(out=self.out, prs=getattr(self, 'prs', None), dry=self.dry)
+        except Exception as e:
+            self.out(f"stuck: follow-up skipped: {type(e).__name__}: {str(e)[:200]}")
         try:
             slots.run_queued(out=self.out, prs=getattr(self, 'prs', None), dry=self.dry)
         except Exception as e:
