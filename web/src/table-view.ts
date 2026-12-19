@@ -54,7 +54,13 @@ export type Table = {
   dimmed: number;             // the matches that the filters hide: they show dimmed
   solo: string;               // the soloed column (#666); '' when no column is soloed
   soloRows: number;           // the rows that the solo shows, the dimmed ones included
+  labels: LabelPill[];        // the label filter pills above Ticket (#719)
+  labelSolo: string;          // the soloed label (#719), as the pill shows it; '' when none
+  labelRows: number;          // the rows that the label filter hides (not those of hidden columns)
 };
+// A label filter pill (#719): the label, the number of shown-board rows that have it, and its state.
+// off: its rows are filtered out (a hidden label, or any other label while one is soloed).
+export type LabelPill = { name: string; n: number; off: boolean; solo: boolean };
 
 // ---- options (tangentswarm #631): sort, hidden columns and the Done window -------------------
 // Kept in localStorage, so a reload keeps them.
@@ -77,6 +83,8 @@ export type TableOpts = {
   hidden: string[];           // lower-case column names
   doneDays: number;           // the Done column shows items closed or merged in this many days
   showEmpty: boolean;         // show the columns with no item (#665); off: they are left out
+  hiddenLabels: string[];     // lower-case labels whose rows are filtered out (#719)
+  labelSolo: string;          // lower-case label: only its rows show (#719); '' for none
   now?: number;               // ms, for tests; else Date.now()
   query?: string;             // the search box (#634): never stored
   solo?: string;              // the soloed column (#666): never stored
@@ -84,7 +92,7 @@ export type TableOpts = {
   touched?: Touched | null;   // the touch times, for the age sort (#717): never stored
 };
 export const TABLE_KEY = 'swarm-status:table-view';
-export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7, showEmpty: false };
+export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7, showEmpty: false, hiddenLabels: [], labelSolo: '' };
 const DAY_MS = 86400000;
 
 type Store = Pick<Storage, 'getItem' | 'setItem'>;
@@ -93,11 +101,15 @@ export function cleanOpts(v: unknown): TableOpts {
   const o = (v && typeof v === 'object' ? v : {}) as Record<string, unknown>;
   const sort = SORTS.some(([k]) => k === o.sort) ? (o.sort as SortKey)
     : typeof o.sort === 'string' && Object.hasOwn(OLD_SORTS, o.sort) ? OLD_SORTS[o.sort] : DEFAULT_OPTS.sort;
-  const hidden = Array.isArray(o.hidden)
-    ? [...new Set(o.hidden.filter((x) => typeof x === 'string' && x && x.length <= 100).map((x) => (x as string).toLowerCase()))].slice(0, 100)
-    : DEFAULT_OPTS.hidden.slice();
+  const names = (v: unknown, dflt: string[]): string[] => (Array.isArray(v)
+    ? [...new Set(v.filter((x) => typeof x === 'string' && x && x.length <= 100).map((x) => (x as string).toLowerCase()))].slice(0, 100)
+    : dflt.slice());
+  const hidden = names(o.hidden, DEFAULT_OPTS.hidden);
   const doneDays = DONE_DAYS.includes(o.doneDays as number) ? (o.doneDays as number) : DEFAULT_OPTS.doneDays;
-  return { sort, rev: o.rev === true, hidden, doneDays, showEmpty: o.showEmpty === true };
+  // The label filter (#719). A state stored before #719 has neither field: no label is filtered.
+  const hiddenLabels = names(o.hiddenLabels, DEFAULT_OPTS.hiddenLabels);
+  const labelSolo = typeof o.labelSolo === 'string' && o.labelSolo.length <= 100 ? o.labelSolo.trim().toLowerCase() : '';
+  return { sort, rev: o.rev === true, hidden, doneDays, showEmpty: o.showEmpty === true, hiddenLabels, labelSolo };
 }
 
 // Nothing stored, no storage or a bad value: the defaults.
@@ -127,6 +139,31 @@ export function toggleHidden(o: TableOpts, column: string): TableOpts {
 // is the soloed column already. The result is the new solo column ('' for none).
 export function clickSolo(solo: string, column: string): string {
   return solo && solo.toLowerCase() === column.toLowerCase() ? '' : column;
+}
+
+// ---- the label filter (tangentswarm #719) --------------------------------------------------
+// Pills above Ticket, one per label of the rows of the shown boards. The state is in TableOpts,
+// so a reload keeps it.
+//   A click on a pill hides the rows that have its label, or shows them again. While a label is
+//   soloed, a click on any pill ends the solo (the pills then show the stored hidden labels again).
+//   A Ctrl-click or Cmd-click (a long press on a phone) solos the label: only the rows with it
+//   show. A Ctrl-click on the soloed label ends the solo; on another label it moves the solo there.
+// A row with no label is filtered out only by a solo, so with all labels on it always shows.
+// A row with a hidden label is filtered out, also when it has other labels that are on.
+export function clickLabel(o: TableOpts, label: string): TableOpts {
+  if (o.labelSolo) return { ...o, labelSolo: '' };
+  const k = label.toLowerCase();
+  const hiddenLabels = o.hiddenLabels.includes(k) ? o.hiddenLabels.filter((x) => x !== k) : [...o.hiddenLabels, k];
+  return { ...o, hiddenLabels };
+}
+export function soloLabel(o: TableOpts, label: string): TableOpts {
+  const k = label.toLowerCase();
+  return { ...o, labelSolo: o.labelSolo === k ? '' : k };
+}
+// Whether the label filter hides a row. hidden: the lower-case hidden labels; solo: lower case.
+export function labelOut(r: { labels: string[] }, hidden: ReadonlySet<string>, solo: string): boolean {
+  const ls = r.labels.map((l) => String(l).toLowerCase());
+  return solo ? !ls.includes(solo) : ls.some((l) => hidden.has(l));
 }
 
 // A click on a sortable head (ID, worker, stopwatch): sort by it, or reverse the order when it is the sort already.
@@ -442,13 +479,21 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const only = columns.filter((c) => shownBoards.some((b) => !(b.columns || []).includes(c)));
   const hidden = columns.filter((c) => hiddenSet.has(c.toLowerCase()));
   const isHid = (r: Row): boolean => r.marks.every((m) => hiddenSet.has(m.column.toLowerCase()));
-  const visible = rows.filter((r) => !isHid(r));
+  // The label filter (#719): hidden labels, or a soloed label.
+  const hidLabels = new Set(o.hiddenLabels.map((x) => x.toLowerCase()));
+  const labelSoloK = (o.labelSolo || '').trim().toLowerCase();
+  const isLabelOut = (r: Row): boolean => labelOut(r, hidLabels, labelSoloK);
+  const labelWhy = (r: Row): string => (labelSoloK
+    ? `the label ${labelSoloK} is soloed`
+    : `hidden label: ${r.labels.filter((l) => hidLabels.has(l.toLowerCase())).join(', ')}`);
+  const visible = rows.filter((r) => !isHid(r) && !isLabelOut(r));
   let shown = visible;
   if (filtering) {
     shown = [];
     for (const r of rows) {
       if (!want(r)) continue;
       if (isHid(r)) r.dim = `only in hidden columns: ${[...new Set(r.marks.map((m) => m.column))].join(', ')}`;
+      else if (isLabelOut(r)) r.dim = labelWhy(r);
       shown.push(r);
     }
     shown.push(...extra);
@@ -470,6 +515,20 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   }
   const counts: Record<string, number> = {};
   for (const c of columns) counts[c] = seen.get(c)?.size || 0;
+  // The pills (#719): each label of the rows of the shown boards, in the case it first shows in,
+  // with its rows count. A hidden or soloed label stays a pill when no row has it any more, so a
+  // click can still clear it.
+  const pillN = new Map<string, { name: string; n: number }>();
+  const pillOf = (l: string) => {
+    const k = l.toLowerCase();
+    return pillN.get(k) || pillN.set(k, { name: l, n: 0 }).get(k)!;
+  };
+  for (const r of rows) for (const l of new Set(r.labels.filter((x) => typeof x === 'string' && x))) pillOf(l).n += 1;
+  for (const k of hidLabels) pillOf(k);
+  if (labelSoloK) pillOf(labelSoloK);
+  const labels: LabelPill[] = [...pillN.entries()]
+    .map(([k, p]) => ({ name: p.name, n: p.n, solo: k === labelSoloK, off: labelSoloK ? k !== labelSoloK : hidLabels.has(k) }))
+    .sort((a, b) => natural(a.name, b.name));
   const prKeys = new Set<string>();
   for (const r of lit) for (const m of r.marks) if (m.kind === 'pr') prKeys.add(refOf(m.repo, m.number) || `${r.key}:pr`);
   return {
@@ -478,7 +537,7 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
     prs: prKeys.size,
     done: lit.filter((r) => r.done).length,
     hidden,
-    hiddenRows: rows.length - visible.length,
+    hiddenRows: rows.filter(isHid).length,
     shown: lit.filter((r) => r.kind !== 'pr').length,
     counts,
     sort: o.sort,
@@ -489,6 +548,9 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
     dimmed: shown.length - lit.length,
     solo: soloK ? (columns.find((c) => c.toLowerCase() === soloK) || solo) : '',
     soloRows: soloK ? shown.length : 0,
+    labels,
+    labelSolo: labelSoloK ? (labels.find((p) => p.solo)?.name || labelSoloK) : '',
+    labelRows: rows.filter((r) => !isHid(r) && isLabelOut(r)).length,
   };
 }
 
@@ -745,15 +807,31 @@ export function controlsHtml(t: Table): string {
 export const TABS_SLOT = 'tv-tabs-slot';
 export const TOOLS_SLOT = 'tv-tools-slot';
 export function headbarHtml(t: Table): string {
-  return `<div class="tv-headbar"><div class="${TABS_SLOT}"></div>`
+  return `<div class="tv-headbar"><div class="tv-headleft"><div class="${TABS_SLOT}"></div>${labelPillsHtml(t)}</div>`
     + `<div class="tv-headright">${controlsHtml(t)}<div class="${TOOLS_SLOT}"></div></div></div>`;
+}
+
+// The label filter pills (#719), under the board tabs. An off pill (its rows filtered out) is a
+// hollow outline. main.ts finds the pill by data-label.
+export function labelPillsHtml(t: Table): string {
+  const labels = t.labels || [];
+  if (!labels.length) return '';
+  const pills = labels.map((p) => {
+    const tip = p.solo
+      ? `${p.name}: only the rows with this label show. Click, Ctrl-click or long-press to end the solo`
+      : `${p.name}: ${t.labelSolo ? 'click to end the solo' : `click to ${p.off ? 'show' : 'hide'} the rows with this label`}; `
+        + 'Ctrl-click (long-press on a phone) to show only this label';
+    return `<button type="button" class="lbl lbl-${esc(p.name)} tv-lpill${p.off ? ' off' : ''}${p.solo ? ' solo' : ''}"`
+      + ` data-label="${esc(p.name)}" aria-pressed="${p.off ? 'false' : 'true'}" title="${esc(tip)}">${esc(p.name)}${p.n ? ` (${p.n})` : ''}</button>`;
+  }).join('');
+  return `<div class="tv-labels" role="group" aria-label="label filter">${pills}</div>`;
 }
 
 // workers: the worker index of the windows snapshot (#639); null while it is not loaded.
 // touched: the touch times of /status/api/touched (#664); null while they are not loaded.
 export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now()): string {
   if (t.query && !t.matches && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
-  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
+  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.labelRows && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
   const n = t.columns.length + 4;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
@@ -778,8 +856,11 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
     : '';
   const note = soloNote ? soloNote : t.query
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.matches} ${t.matches === 1 ? 'row matches' : 'rows match'} "${esc(t.query)}"${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. Clear the search to see the normal view.</td></tr>`
-    : t.hiddenRows
-    ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
+    : t.hiddenRows || t.labelRows
+    ? `<tr class="tv-hidden"><td colspan="${n}">${[
+      t.hiddenRows ? `${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.` : '',
+      t.labelRows ? `${t.labelRows} ${t.labelRows === 1 ? 'row is' : 'rows are'} hidden by the label filter${t.labelSolo ? ` (solo: ${esc(t.labelSolo)})` : ''}. Click a label pill above Ticket to change it.` : '',
+    ].filter(Boolean).join(' ')}</td></tr>`
     : '';
   return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working"></span>', 'worker state (working first, then usage limit, idle, blocked or needs input, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
@@ -793,5 +874,5 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
   ${ICON_LEGEND}
   <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events</span>
-  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column · Done shows only recent items</span>
+  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column · click a label pill above Ticket to hide or show its rows; Ctrl-click it (long-press) to show only that label · Done shows only recent items</span>
 </div>`;

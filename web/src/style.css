@@ -411,9 +411,21 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-controls { display: inline-flex; gap: 14px; align-items: center; white-space: nowrap; font-weight: 400; font-size: 12px; }
 /* #663: the head above ID and Ticket holds the board tabs (left, may wrap) and, at the right,
    the menus with the boards tools under them. main.ts moves the tabs and tools into the slots. */
-.tv-headbar { position: absolute; top: 4px; left: 8px; right: 8px; display: flex; align-items: flex-start; gap: 4px 14px; font-weight: 400; }
+/* In the flow, not absolute (#719, Codex): the 100px of the head is only its least height, so
+   when the board tabs, the label pills or the tools wrap onto more lines, the head grows and
+   they never cover "Ticket" or the first rows. */
+.tv-headbar { position: static; display: flex; align-items: flex-start; gap: 4px 14px; font-weight: 400; padding: 4px 0 6px; }
 .tv-empty .tv-headbar { position: static; padding: 8px 4px 0; }
+.tv-headleft { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 4px; }
 .tv-tabs-slot { min-width: 0; flex: 1 1 auto; }
+/* #719: the label filter pills, under the board tabs. A click hides or shows the rows of a label;
+   Ctrl-click or a long press solos it. An off pill is a hollow outline: no fill. */
+.tv-labels { display: flex; flex-wrap: wrap; gap: 3px; }
+.tv-labels .tv-lpill { font: inherit; font-size: 10px; line-height: 1.5; cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+/* A plain label has no fill of its own: the on pill gets one. :where() keeps the .lbl-* colors. */
+:where(.tv-labels .tv-lpill) { background: var(--line); color: var(--fg); }
+.tv-labels .tv-lpill.off { background: transparent; color: var(--muted); }
+.tv-labels .tv-lpill.solo { box-shadow: 0 0 0 1px #6ea8fe; }
 .tv-tabs-slot .board-tabs { gap: 3px; }
 .tv-tabs-slot .vtab { font-size: 12px; padding: 1px 7px; }
 .tv-headright { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-left: auto; }
