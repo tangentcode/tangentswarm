@@ -66,6 +66,7 @@ import { columnIndex, createProjectLists, inboxColumns, mergeBoards, pickBoards,
 import { loadConfig, PYTHON } from './config.mts';
 import { createSiteAuth } from './site-auth.mts';
 import { workerIndex } from './worker-index.mts';
+import { liveColumn, liveColumns } from './column-names.mts';
 import { closedByOf, closesOf } from './card-closes.mts';
 import { MAX_REFS, parseRefs } from './issue-events.mts';
 
@@ -1014,8 +1015,11 @@ function boardColumnIndex() {
   const key = `${swarmKeys.map((n) => `${n}:${(boardCache.get(n) || {}).at}`).join(',')}|${boards.rev}|${p4Memo ? p4Memo.mtimeMs : 0}`;
   if (colMemo && colMemo.key === key) return colMemo.index;
   const index = columnIndex(boardCache, swarmKeys);   // 'owner/repo#n' (lower case) -> {status, board}
+  // #690: the snapshot names a column by the swarm's name ("Parked", "Pending"): show the live one
+  const p4Key = swarmKeys.find((k) => k.endsWith('/4')) || boardKey('tangentcode', 4);
+  const p4Options = ((boardCache.get(p4Key) || {}).board || {}).options;
   for (const c of (p4 && p4.cards) || []) {
-    if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: c.status, board: 4 });
+    if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: liveColumn(c.status, p4Options), board: 4 });
   }
   colMemo = { key, index };
   return index;
@@ -1056,10 +1060,14 @@ async function getBoards(params, wait = true) {
     const g = hit.board;
     let cards = g ? g.cards.map((c) => ({ ...c })) : [];
     let snapshotAt = null;
+    // #690: the live Status options; the configured columns (internal keys) only without a read
+    const options = g && g.options.length ? g.options : liveColumns(b.columns);
     if (b.number === 4 && p4) {
       // the event-patched snapshot is newer than our query for the open items it holds
       const byId = new Map(cards.map((c) => [c.id, c]));
-      for (const s of p4.cards) {
+      for (const snap of p4.cards) {
+        // #690: the snapshot names a column by the swarm's name ("Parked", "Pending")
+        const s = { ...snap, status: liveColumn(snap.status, options) };
         const c = byId.get(s.id);
         if (c) {
           Object.assign(c, { status: s.status, title: s.title || c.title, state: s.state || c.state, draft: s.draft, labels: s.labels, closes: s.closes });
@@ -1073,7 +1081,7 @@ async function getBoards(params, wait = true) {
       const w = c.repo && c.number ? workers.get(`${c.repo.toLowerCase()}#${c.number}`) : null;
       if (w) c.worker = w;
     }
-    const columns = inboxColumns(g && g.options.length ? g.options : b.columns, cards);   // #671
+    const columns = inboxColumns(options, cards);   // #671
     return {
       number: b.number,
       owner: b.owner,

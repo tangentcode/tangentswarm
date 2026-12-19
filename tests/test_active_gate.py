@@ -223,3 +223,13 @@ def test_whole_lists_with_page_info_still_defer(gate):
     board(gate, {471: ('Active', iss)}, {486: 'Deferred'})
     gate.main(['--sweep', '--demote'])
     assert gate.moves == [('ITEM471', 'Deferred')]
+
+
+def test_blocked_option_has_its_new_name(gate):
+    """tangentswarm #690: option e3fa7392 is the Blocked column (it was Parked, #432). The gate
+    names a status by its option id in the data it hands to the board snapshot, and the status
+    page shows that name: it must never be "Parked"."""
+    data = gate.canon_status({'item': {'fieldValueByName': {'name': 'Blocked', 'optionId': 'e3fa7392'}}})
+    assert data['item']['fieldValueByName']['name'] == 'Blocked'
+    assert 'Parked' not in gate.OPT and 'Parked' not in gate.STATUS_BY_ID.values()
+    assert gate.OPT['Blocked'] == 'e3fa7392'
