@@ -80,11 +80,24 @@ def notify(text, k, pr=None, post=None, wake=None, now=time.time):
     return note
 
 
-def send(text, k, pr=None, post=None, wake=None, now=None, kind='stall'):
+def send(text, k, pr=None, post=None, wake=None, now=None, kind='stall', repo=None, bot_post=None):
     """Deliver one notice to Michal: the stall webhook, or a swarmbot wake when no webhook is
-    set. No dedupe here (the caller keeps its own). Returns (delivered, note for the log)."""
+    set. No dedupe here (the caller keeps its own). Returns (delivered, note for the log).
+    repo (tangentswarm #707): the notice goes to the stall bot of repo's board when it has one
+    (alerts.stall_bot: its stall_bot key, else its owner bot, MethBot on Project 6); with
+    none it goes the way above (SwarmBot). bot_post(payload, bot): the POST, for tests."""
     from . import alerts
     t = time.time() if now is None else now
+    bot = alerts.stall_bot(repo) if repo else None
+    if bot is not None:
+        # the bots take the 'exception' kind (alerts.tell_methbot); 'event' names the notice
+        payload = {'source': 'swarm', 'kind': 'exception', 'event': kind, 'repo': repo, 'pr': pr,
+                   'reason': text[:4000], 'text': text[:4000], 'key': k, 'at': alerts.et_stamp(t)}
+        if (bot_post or alerts.bot_post)(payload, bot) is False:
+            alerts.record(f'{kind}-failed', text, pr=pr, key=k, now=t, repo=repo)
+            return False, f"the POST to {bot['name']} failed; the next pass tries again"
+        alerts.record(kind, text, pr=pr, key=k, now=t, repo=repo)
+        return True, f"sent to {bot['name']}"
     if _url_set():
         from . import webhook
         payload = {'source': 'swarm', 'kind': kind, 'pr': pr, 'text': text, 'at': alerts.et_stamp(t)}

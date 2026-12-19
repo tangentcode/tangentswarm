@@ -248,6 +248,22 @@ def kinds(claudes, state):
     return out
 
 
+def rework_holders(st, claudes, skip=None):
+    """[(PR key, claude)]: the live Claudes that hold a rework slot. A rework record's Claude
+    holds one, except (tangentswarm #707: 3 stuck workers held all 3 slots for 19 to 37 hours,
+    and the revive queue never drained):
+      - a stuck Claude (its pane is in st['stuck'], or c['stuck']): it cannot take a relay,
+        finish or park, the same rule as kinds() (tangentswarm #168);
+      - the Claude of a PR whose card is in Blocked (the record's 'blocked' flag, set by the
+        cascade's park step, park_ready).
+    skip: the PR being revived (its own Claude is not a rival)."""
+    stuck = {r.get('pane') for r in (st.get('stuck') or {}).values() if r.get('pane')}
+    by_wt = {r.get('worktree'): k for k, r in (st.get('rework') or {}).items()
+             if k != str(skip) and not r.get('blocked') and r.get('worktree')}
+    return [(by_wt[c['cwd']], c) for c in claudes if c.get('cwd') in by_wt
+            and not c.get('stuck') and not (c.get('pane') and c['pane'] in stuck)]
+
+
 def latest_session(worktree, projects=None):
     """The newest Claude session id for a worktree, from ~/.claude/projects (a fallback when
     nothing was recorded at park time)."""
@@ -685,6 +701,9 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
         with update(path) as st:
             for k in gone:
                 st['rework'].pop(k, None)
+    if prs and not dry:
+        mark_blocked(prs, out=out, path=path)
+        st = load(path)
     done = []
     for c in claudes:
         n = c.get('pr')
@@ -735,6 +754,32 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
         out(f"park: #{n} parked; session {c['session']} kept for swarm-revive {n}")
         _event('park', pr=n, actor=c.get('window'), notes=[f"its PR is in {col}; session {c['session']}"])
     return done
+
+
+def mark_blocked(prs, out=print, path=None):
+    """tangentswarm #707 (#1081 on 2026-12-18: its card went to Blocked and its Claude held a
+    rework slot for 37 hours): set the 'blocked' flag of each rework record whose PR card is in
+    Blocked, and clear it when the card left Blocked. rework_holders does not count a flagged
+    record. prs: the open board PRs of this pass ({n: {col}}); the flags are set under the
+    state lock from the record as it is then (AGENTS.md classes 1 and 2). Returns the PR keys
+    that changed."""
+    changed = []
+    with update(path) as st:
+        for k, r in st['rework'].items():
+            p = prs.get(int(k)) if str(k).isdigit() else None
+            if p is None:
+                continue  # not on this read: keep the flag as it is
+            now_blocked = p.get('col') == board.BLOCKED
+            if bool(r.get('blocked')) != now_blocked:
+                if now_blocked:
+                    r['blocked'] = True
+                else:
+                    r.pop('blocked', None)
+                changed.append(k)
+    for k in changed:
+        flag = (st['rework'].get(k) or {}).get('blocked')
+        out(f"park: #{k} is {'in Blocked: its rework Claude no longer holds a rework slot' if flag else 'out of Blocked: its rework Claude holds a rework slot again'}")
+    return changed
 
 
 def resolve(sp, host, n, wt=None, path=None):
@@ -920,18 +965,109 @@ def clear_and_retry(n, pane, window, attempt, clear, out=print, path=None, owner
         return None
     if not input_not_empty(why):
         return why
+    t = time.time()
     with update(path) as st:
-        st['stuck'][str(n)] = dict(pane=pane, window=window, why=str(why)[:300], at=et_now())
+        st['stuck'][str(n)] = dict(pane=pane, window=window, why=str(why)[:300], at=et_now(), since=t)
     text = (f"#{n}: the worker in {window} ({pane}) is stuck: its input is still not empty after one clear "
-            f"({why}). Relays to it fail; it no longer counts as a live worker of #{n}. Please look at the pane.")
+            f"({why}). Relays to it fail; it no longer counts as a live worker of #{n}, and it holds no "
+            f"rework slot. Please look at the pane.")
     try:
-        from . import alerts
-        sent = (owner or alerts.alert)(text, f"stuck:{n}:{pane}", pr=int(n) if str(n).isdigit() else None)
+        sent = (owner or stuck_alert)(text, f"stuck:{n}:{pane}", pr=int(n) if str(n).isdigit() else None)
     except Exception as e:
         sent = f"not reported: {type(e).__name__}: {str(e)[:120]}"
+    if sent is True:  # AGENTS.md class 3: the time of a delivered alert only (stuck_followup)
+        with update(path) as st:
+            r = st['stuck'].get(str(n))
+            if r and r.get('pane') == pane:
+                r['told_at'] = t
     _event('stuck', pr=int(n) if str(n).isdigit() else None, actor=window, notes=[text[:600]])
     out(text + (' Reported to swarmbot.' if sent is True else f' ({sent})' if isinstance(sent, str) else ''))
     return f"the worker of #{n} in {pane} is stuck: its input is not empty after one clear ({why})"
+
+
+def stuck_alert(text, key, pr=None, repo=REPO):
+    """tangentswarm #707: tell the stall bot of repo's board (alerts.stall_bot) that a worker is
+    stuck; with none (the platform board by default), wake SwarmBot (alerts.alert, once per
+    key). True when delivered (or queued for swarmbot), else why not (a str) or False (the key
+    was sent before)."""
+    from . import alerts, stall
+    if alerts.stall_bot(repo) is None:
+        return alerts.alert(text, key, pr=pr)
+    ok, note = stall.send(text, key, pr=pr, kind='stuck', repo=repo)
+    return True if ok else note
+
+
+STUCK_REALERT = int(os.environ.get('SWARM_STUCK_REALERT', '14400'))  # s: a stuck worker is told again
+
+
+def _et_epoch(at):
+    """The epoch time of an et_now() stamp ('2026-12-18 01:26 ET'), or None."""
+    from datetime import datetime
+    try:
+        d = datetime.strptime(str(at or '')[:16], '%Y-%m-%d %H:%M')
+        from zoneinfo import ZoneInfo
+        return d.replace(tzinfo=ZoneInfo('America/New_York')).timestamp()
+    except Exception:
+        return None
+
+
+def stuck_followup(out=print, path=None, now=None, claudes=None, prs=None, send=None, dry=False):
+    """tangentswarm #707 (Michal 2026-12-19: a worker stuck for 19 to 37 hours was told once):
+    each worker in st['stuck'] whose Claude still runs in its pane and that was last told
+    STUCK_REALERT s ago or more is reported again to its board's bot (stuck_alert). It already
+    holds no rework slot (rework_holders). The time is claimed under the state lock before the
+    send and given back when the send fails (AGENTS.md classes 2, 3 and 6), so two passes do
+    not both send it and a failed send is tried on the next pass. A record of an older version
+    has no since: its 'at' stamp is used. prs: the open board PRs; a PR not open is skipped.
+    Returns the PR keys that were told again."""
+    t = time.time() if now is None else now
+    st = load(path)
+    if not st['stuck']:
+        return []
+    claudes = running() if claudes is None else claudes
+    live = {c.get('pane') for c in claudes if c.get('pane')}
+    done = []
+    for k, rec in sorted(st['stuck'].items()):
+        pane = rec.get('pane')
+        since = rec.get('since') or _et_epoch(rec.get('at')) or t
+        told = float(rec.get('told_at') or since)
+        if t - told < STUCK_REALERT or pane not in live:
+            continue
+        if prs is not None and str(k).isdigit() and (prs.get(int(k)) or {}).get('state', 'GONE') != 'OPEN':
+            continue
+        hours = int(t - float(since)) // 3600
+        text = (f"#{k}: the worker in {rec.get('window') or '?'} ({pane}) is still stuck after {hours} h: its "
+                f"input is not empty ({str(rec.get('why') or '')[:200]}). It holds no rework slot, and relays to "
+                f"it fail. Please look at the pane, then answer or close that Claude.")
+        if dry:
+            out(f"stuck: would tell again: {text}")
+            continue
+        with update(path) as d:  # claim: the record as it is now, the same pane, still due
+            r = d['stuck'].get(k)
+            if not r or r.get('pane') != pane or t - float(r.get('told_at') or since) < STUCK_REALERT:
+                continue
+            old = r.get('told_at')
+            r['told_at'] = t
+            r.setdefault('since', since)
+        try:
+            sent = (send or stuck_alert)(text, f"stuck:{k}:{pane}:again@{int(t)}",
+                                         pr=int(k) if str(k).isdigit() else None)
+        except Exception as e:
+            sent = f"{type(e).__name__}: {str(e)[:120]}"
+        if sent is not True:
+            with update(path) as d:  # give the claim back: the next pass tries again
+                r = d['stuck'].get(k)
+                if r and r.get('pane') == pane and r.get('told_at') == t:
+                    if old is None:
+                        r.pop('told_at', None)
+                    else:
+                        r['told_at'] = old
+            out(f"stuck: #{k} still stuck after {hours} h; not told again ({sent}); the next pass tries again")
+            continue
+        _event('stuck', pr=int(k) if str(k).isdigit() else None, actor=rec.get('window'), notes=[text[:600]])
+        out(f"stuck: {text} Reported again.")
+        done.append(k)
+    return done
 
 
 def unstick(n, path=None):
@@ -1352,11 +1488,10 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
         st = load(path)
         claudes = running() if claudes is None else claudes
         mine = [c for c in claudes if c['cwd'] == wt]
-        rework_wts = {r.get('worktree') for k, r in st['rework'].items() if k != str(n)}
-        busy = [c for c in claudes if c['cwd'] in rework_wts]
+        busy = rework_holders(st, claudes, skip=n)  # tangentswarm #707: not a stuck or Blocked one
         if not mine and not priority and len(busy) >= REWORK_SLOTS:
             out(f"held: the {REWORK_SLOTS} rework slots are in use ("
-                + ', '.join('#' + k for k, r in st['rework'].items() if r.get('worktree') in {c['cwd'] for c in busy})
+                + ', '.join(sorted({'#' + k for k, _ in busy}, key=lambda x: int(x[1:]) if x[1:].isdigit() else 0))
                 + "); try again when one is parked")
             return 3
         rec = st['parked'].get(str(n)) or {}
@@ -1513,8 +1648,9 @@ def report(out=print, path=None):
         out(f"{'rework #' + k if k else 'new work':12} pid {c['pid']} {c['pane'] or '-':6} {c['status']:6} "
             f"{c['branch']} (session {c['session'][:8]})")
     nr = sum(1 for c in claudes if c['cwd'] in rw)
+    held = len(rework_holders(st, claudes))  # tangentswarm #707: a stuck or Blocked one holds none
     out(f"running: {len(claudes) - nr} not rework (new work, or done and waiting to be parked; "
-        f"keep {NEW_SLOTS} new), {nr}/{REWORK_SLOTS} rework")
+        f"keep {NEW_SLOTS} new), {nr} rework, {held}/{REWORK_SLOTS} rework slots held")
     for k, r in sorted(st['parked'].items(), key=lambda kv: (not kv[0].isdigit(), int(kv[0]) if kv[0].isdigit() else kv[0])):
         label = f"#{k}" if k.isdigit() else k
         out(f"parked {label} {r.get('window') or r.get('pane')} session {r.get('session')} since {r.get('parked_at')}")
