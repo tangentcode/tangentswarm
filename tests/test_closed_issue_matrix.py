@@ -201,6 +201,18 @@ def test_a_new_open_pr_seen_in_the_fresh_read_keeps_the_issue(monkeypatch):
     assert w.moves == []
 
 
+def test_a_reopen_between_the_stale_check_and_the_fresh_read_keeps_the_issue(monkeypatch):
+    """Codex on PR #686 (AGENTS.md class 1): the PR reopens after stale() read it closed. The
+    fresh card read shows it open, and it still closes the issue: no move."""
+    w = World(P4, PLAT)
+    w.issue(836, ACTIVE)
+    w.before_item_read = lambda w: setattr(w, 'pr_state', 'OPEN')
+    ex = _ex(w, monkeypatch)
+    _run(w, ex)
+    assert w.moves == [] and w.issues[(PLAT, 836)]['col'] == ACTIVE
+    assert any(f'open PR #{CLOSED_PR} closes it' in l for l in ex.done)
+
+
 def test_a_card_moved_on_before_the_fresh_read_stays(monkeypatch):
     """AGENTS.md class 1: the card read by card_direct says Active; the item read says Triage."""
     w = World(P4, PLAT)

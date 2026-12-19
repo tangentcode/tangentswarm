@@ -54,7 +54,7 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
   closed   SIGUSR1 to swarm-promoted first, card Canceled; a close in Human Review or
            Staging queues the cascade (tangentswarm #136: its slot refills at once)
   closed_issue  after 'closed' (tangentswarm #679): each open issue of this repo that the
-           closed PR closes goes Active -> Backlog when no other open PR closes it
+           closed PR closes goes Active -> Backlog when no open PR closes it now
   issue_closed  an issue closed while its card is in an open column (any column but Done and
            Canceled; tangentswarm #122, #264, #509): card Done (completed) or Canceled (not
            planned, duplicate); off the board if the board has no such column
@@ -2527,8 +2527,8 @@ class Executor:
 
     def do_closed_issue(self, a):
         """tangentswarm #679 (methodology #403): PR a.pr was closed without a merge. Each open
-        issue of this repo that it closes, whose card is in Active and that no other open PR
-        closes, goes to Backlog (the sweep's open-issue-pr-col target). An issue that another
+        issue of this repo that it closes, whose card is in Active and that no open PR closes
+        (read now), goes to Backlog (the sweep's open-issue-pr-col target). An issue that another
         open PR still closes, a closed issue, a card in another column and a closing PR list
         cut short are left alone. The card is read again right before the move (AGENTS.md
         class 1), and the move expects Active. A late close after a reopen does nothing (class
@@ -2560,9 +2560,11 @@ class Executor:
             if c.get('prs_partial'):
                 self.note(f"#{a.pr} closed: {name}: {colsweep.PARTIAL}")
                 continue
-            other = [p for p, s, _, _ in c['prs'] if s == 'OPEN' and p != int(a.pr)]
-            if other:
-                self.note(f"#{a.pr} closed: {name} stays in Active: open PR #{other[0]} closes it")
+            # Codex on PR #686 (class 1): this read is newer than the stale() check, so the
+            # closed PR counts too: when it was reopened in between, it is open here
+            still = [p for p, s, _, _ in c['prs'] if s == 'OPEN']
+            if still:
+                self.note(f"#{a.pr} closed: {name} stays in Active: open PR #{still[0]} closes it")
                 continue
             if (self.held_launch or colsweep.hold_test())(c):
                 self.note(f"#{a.pr} closed: {name}: a launch is in flight: left alone")
