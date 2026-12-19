@@ -486,9 +486,9 @@ describe('the stored table options (#631)', () => {
 
   it('keeps the sort, the reverse, the hidden columns and the Done window across a reload', () => {
     const s = store()
-    const o: TableOpts = {sort: 'furthest', rev: true, hidden: ['Triage'], doneDays: 14, showEmpty: false}
+    const o: TableOpts = {sort: 'furthest', rev: true, hidden: ['Triage'], doneDays: 14, showEmpty: false, hiddenLabels: [], labelSolo: ''}
     writeTableOpts(s, o)
-    expect(readTableOpts(s)).toEqual({sort: 'furthest', rev: true, hidden: ['triage'], doneDays: 14, showEmpty: false})
+    expect(readTableOpts(s)).toEqual({sort: 'furthest', rev: true, hidden: ['triage'], doneDays: 14, showEmpty: false, hiddenLabels: [], labelSolo: ''})
     writeTableOpts(s, {...o, hidden: []})
     expect(readTableOpts(s).hidden).toEqual([])   // all shown stays all shown
   })
@@ -606,7 +606,8 @@ describe('the head bar of the Table view (#663)', () => {
   it('has one tabs slot at the left and one tools slot under the menus at the right', () => {
     const t = buildTable([B], 'all', false, DEFAULT_OPTS)
     const bar = headbarHtml(t)
-    expect(bar).toBe(`<div class="tv-headbar"><div class="${TABS_SLOT}"></div>`
+    // #719: the tabs slot and the label pills (none here: no row has a label) share the left column.
+    expect(bar).toBe(`<div class="tv-headbar"><div class="tv-headleft"><div class="${TABS_SLOT}"></div></div>`
       + `<div class="tv-headright">${controlsHtml(t)}<div class="${TOOLS_SLOT}"></div></div></div>`)
     const h = tableHtml(t)
     expect(h).toContain(`<th class="t ttl">${bar}Ticket</th>`)

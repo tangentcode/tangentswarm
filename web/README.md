@@ -194,8 +194,15 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     how many are hidden. Deferred and Discuss are hidden by default.
   - A column with no item is left out by default (tangentswarm #665). The "Show empty
     columns" toggle, next to Swimlanes and shown only in the Table view, shows all columns.
-  - The sort, the hidden columns, the Done window and "Show empty columns" are kept in
-    localStorage (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
+  - Label filter (tangentswarm #719): the head above Ticket has one pill for each label of the
+    rows of the picked boards, under the board tabs. A click on a pill hides the rows with that
+    label (also when they have other labels), and a second click shows them. A hidden label is
+    a hollow outline. A Ctrl-click or Cmd-click (a long press on a phone) solos the label: only
+    its rows show, and the other pills are outlines. A row with no label always shows, except
+    during a solo. A Ctrl-click on the soloed pill, or a plain click on any pill, ends the solo.
+    A search finds the rows that the label filter hides, dimmed.
+  - The sort, the hidden columns, the Done window, "Show empty columns" and the label filter
+    (hidden labels and the label solo) are kept in localStorage (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
   - A click on a row opens a small popover (tangentswarm #638). It lists the issue and each of
     its PRs, with the column, the draft state, the ID and the title, each a link to GitHub. A
     second click on the row, Escape, or a click outside closes it. A click on the ID opens the
@@ -467,6 +474,7 @@ must pass `Host`.
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),
 and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664),
 and `web/src/table-sort-heads.test.mts` (the worker and stopwatch sort heads, #717),
+and `web/src/table-labels.test.mts` (the label filter pills above Ticket: hide, solo, outline when off, kept across a reload, #719),
 and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675),
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Staging" column, #690).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the

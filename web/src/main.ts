@@ -13,7 +13,7 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, buildTable, sortStale, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { ageCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
@@ -1077,6 +1077,10 @@ tableEl.addEventListener('click', (e) => {
   const col = e.target.closest('th[data-col]');
   if (col && (e.ctrlKey || e.metaKey)) { tableSolo = clickSolo(tableSolo, col.dataset.col); renderBoards(); return; }
   if (col) { setTableOpts(toggleHidden(tableOpts, col.dataset.col)); return; }
+  // A label pill above Ticket (#719): a click hides or shows its rows (or ends a label solo);
+  // a Ctrl-click or Cmd-click solos the label, or ends the solo. Both are stored, like the hidden columns.
+  const pill = e.target.closest('[data-label]');
+  if (pill) { setTableOpts(e.ctrlKey || e.metaKey ? soloLabel(tableOpts, pill.dataset.label) : clickLabel(tableOpts, pill.dataset.label)); return; }
   const head = e.target.closest('th[data-sort]');
   if (head) { setTableOpts(clickSort(tableOpts, head.dataset.sort)); return; }
   if (e.target.closest('a')) return;
@@ -1089,6 +1093,8 @@ tableEl.addEventListener('click', (e) => {
 // A long press on a column label on a phone solos it, or ends the solo, like a Ctrl-click (#696).
 // The click that follows the long press is stopped, so it does not also hide the rows.
 wireLongPress(tableEl, 'th[data-col]', (th) => { tableSolo = clickSolo(tableSolo, th.dataset.col); renderBoards(); });
+// A long press on a label pill solos the label, or ends the solo, like a Ctrl-click (#719).
+wireLongPress(tableEl, '[data-label]', (el) => setTableOpts(soloLabel(tableOpts, el.dataset.label)));
 popHost.addEventListener('click', (e) => { if (e.target.closest('.pclose')) closePop(); });
 // A click outside the popover and the table, or Escape, closes it. The path of the event, not
 // contains(): a click on a head draws the table again, so its target is no longer in the page.
