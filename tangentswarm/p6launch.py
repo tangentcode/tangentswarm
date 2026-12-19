@@ -152,6 +152,12 @@ def rate_reset(e, now):
     return reset if reset and reset > now else now + RATE_WAIT
 
 
+class CannotReuse(RuntimeError):
+    """tangentswarm #711: the issue's open PR is on a branch this launch may not reuse (a
+    protected branch, or a PR that is not the issue's own). A run again gives the same answer
+    until a person acts, so execute gives up after GIVE_UP_TRIES of it in a row."""
+
+
 class CrossRepo(RuntimeError):
     """The issue's PR would be in another repo: the launch is refused and nothing is made."""
 
@@ -455,6 +461,7 @@ class P6Launcher:
         self.made = None  # (PR, branch, worktree) once make() made them: a hold then marks the PR (#388)
         self.fails = int(fails or 0)  # tangentswarm #372: earlier fails of this launch after its PR
         self.pr = None  # the issue's open PR, once known (existing_branch or draft_pr)
+        self.linked = set()  # tangentswarm #711: the open PRs GitHub links as closing the issue (linked_prs)
         self.made_pr = False  # draft_pr opened the PR in this run (no person had it yet)
         self.made_branch = self.made_wt = None  # the branch and worktree of this run (#409: a rate hold)
         self._park_tell = None  # tests: the MethBot exception of a parked launch (tell_kept's tell)
@@ -500,10 +507,14 @@ class P6Launcher:
         return ((d or {}).get('repository') or {}).get('issueOrPullRequest') or {}
 
     def linked_prs(self, node):
-        """[(PR number, head branch)] of the open PRs of this repo that close the issue."""
-        return [(p['number'], p.get('headRefName') or '')
-                for p in ((node.get('closedByPullRequestsReferences') or {}).get('nodes') or [])
-                if p.get('state') == 'OPEN' and (p.get('repository') or {}).get('nameWithOwner') == self.repo]
+        """[(PR number, head branch)] of the open PRs of this repo that close the issue. Their
+        numbers are kept in self.linked (tangentswarm #711): owns() takes GitHub's link as proof
+        that such a PR is the issue's own, whatever form its closing line has."""
+        out = [(p['number'], p.get('headRefName') or '')
+               for p in ((node.get('closedByPullRequestsReferences') or {}).get('nodes') or [])
+               if p.get('state') == 'OPEN' and (p.get('repository') or {}).get('nameWithOwner') == self.repo]
+        self.linked = {int(pr) for pr, _ in out}
+        return out
 
     def other_repo_prs(self, node):
         """[(repo, PR number)] of the open PRs of another repo that close the issue."""
@@ -550,13 +561,31 @@ class P6Launcher:
         return (int(d['number']), d.get('body') or '') if d.get('number') else (None, '')
 
     def closes(self, body):
-        """True when body closes exactly this issue ("Fixes #98", not "#980")."""
-        return re.search(rf'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:{re.escape(self.repo)})?'
-                         rf'#{self.n}(?!\d)', body or '') is not None
+        """True when body closes exactly this issue ("Fixes #98", not "#980"). tangentswarm #711:
+        the forms GitHub takes are all matched: "Fixes #98", "Fixes: #98", "Fixes owner/repo#98"
+        and "Fixes https://github.com/owner/repo/issues/98"."""
+        repo = re.escape(self.repo)
+        return re.search(rf'(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+'
+                         rf'(?:(?:{repo})?#|https?://(?:www\.)?github\.com/{repo}/issues/){self.n}(?!\d)',
+                         body or '') is not None
+
+    def linked_to(self, pr):
+        """True when GitHub links open PR pr as closing this issue (tangentswarm #711). The
+        issue's closing links are read again now, not taken from the read at the start of the
+        launch (Codex on PR #724): a link taken off while the launch runs (the PR now does other
+        work) refuses the reuse. A failed read raises: no answer is not "linked"."""
+        try:
+            pr = int(pr)
+        except (TypeError, ValueError):
+            return False
+        self.linked_prs(self.node(self.n))  # refreshes self.linked
+        return pr in self.linked
 
     def owns(self, pr, body):
-        """True when the open PR pr (with body) of a candidate branch is this launch's own."""
-        return self.closes(body)
+        """True when the open PR pr (with body) of a candidate branch is this launch's own: its
+        body closes the issue, or GitHub links it as closing the issue (tangentswarm #711: a
+        closing line in a form closes() does not know, as GitHub's own link source)."""
+        return self.closes(body) or self.linked_to(pr)  # the link is read fresh, only when needed
 
     def start_message(self):
         return f'Start work on {self.name} #{self.n}'
@@ -661,8 +690,8 @@ class P6Launcher:
         if branch and branch in board.protected_branches(self.repo):
             # tangentswarm #563: the handoff refuses this head on this repo, so a worker on it
             # can never report done. A name that is protected only on another repo is fine here.
-            raise RuntimeError(f"{self.repo}#{self.n} already has open PR #{pr} on {branch}, which is a protected "
-                               f"branch of {self.repo}: no worker is started on it")
+            raise CannotReuse(f"{self.repo}#{self.n} already has open PR #{pr} on {branch}, which is a protected "
+                              f"branch of {self.repo}: no worker is started on it")
         o = self.owner(branch) if branch else 'other'
         if o == 'ours':
             self.note(f"{self.repo}#{self.n} already has open PR #{pr} on {branch}")
@@ -670,8 +699,8 @@ class P6Launcher:
             return branch
         if o == 'conflict':
             raise self.conflict(branch)
-        raise RuntimeError(f"{self.repo}#{self.n} already has open PR #{pr} on {branch or 'an unknown branch'}, "
-                           "which this launcher cannot reuse: no second PR or worker is started")
+        raise CannotReuse(f"{self.repo}#{self.n} already has open PR #{pr} on {branch or 'an unknown branch'}, "
+                          "which this launcher cannot reuse: no second PR or worker is started")
 
     def builds_on(self):
         """(PR, branch) when the issue body says "Builds on #X" and #X is an open PR of this
@@ -712,7 +741,7 @@ class P6Launcher:
     def draft_pr(self, branch):
         pr, body = self.open_pr(branch)
         if pr:
-            if not self.closes(body):  # never another issue's PR, even if the branch changed hands
+            if not self.owns(pr, body):  # never another issue's PR, even if the branch changed hands
                 raise RuntimeError(f"the open PR #{pr} of {branch} does not close {self.repo}#{self.n}")
             self.note(f"draft PR #{pr} exists")
             self.pr = int(pr)
@@ -1531,6 +1560,12 @@ def drop_held(repo, n, path=None):
 FAIL_BACKOFF = int(os.environ.get('SWARM_P6_FAIL_BACKOFF', '1800'))  # s the pull skips an issue after a failed launch
 FAIL_BACKOFF_MAX = int(os.environ.get('SWARM_P6_FAIL_BACKOFF_MAX', '21600'))  # s, the longest backoff
 FAIL_WINDOW = int(os.environ.get('SWARM_P6_FAIL_WINDOW', '900'))  # s of failed launches the pull note counts
+# tangentswarm #711: a launch that cannot reuse the issue's open PR (CannotReuse) gives up after
+# GIVE_UP_TRIES fails in a row with the same error: one MethBot exception, and no launch of it
+# by any caller (the pull, the idle sweep, a held retry) for GIVE_UP_HOLD s. A hand launch
+# (swarm-p6-launch) that runs takes the record off.
+GIVE_UP_TRIES = int(os.environ.get('SWARM_P6_GIVE_UP_TRIES', '3'))
+GIVE_UP_HOLD = int(os.environ.get('SWARM_P6_GIVE_UP_HOLD', str(7 * 86400)))
 
 
 def failed_file():
@@ -1553,9 +1588,14 @@ def backoff_for(count):
     return min(FAIL_BACKOFF * 2 ** max(int(count) - 1, 0), max(FAIL_BACKOFF_MAX, FAIL_BACKOFF))
 
 
-def note_failed(repo, n, text, path=None, now=None):
+def note_failed(repo, n, text, path=None, now=None, final=False):
     """Record one failed launch of repo#n (under the lock). The same error again doubles the
-    backoff; another error starts it again. Returns the record."""
+    backoff; another error starts it again. Returns the record.
+
+    final (tangentswarm #711): the error does not go away by itself (CannotReuse). After
+    GIVE_UP_TRIES of it in a row the record gets gave_up, and its until is GIVE_UP_HOLD s on:
+    execute launches it no more until then. The returned record has new_give_up True only on
+    the fail that gave up (read and written under the lock), so one caller reports it."""
     import time
     now = time.time() if now is None else now
     fp = fingerprint(text)
@@ -1563,12 +1603,17 @@ def note_failed(repo, n, text, path=None, now=None):
     def add(d):
         k = _held_key(repo, n)
         old = d.get(k) or {}
-        count = int(old.get('count') or 0) + 1 if old.get('fp') == fp else 1
+        same = old.get('fp') == fp
+        count = int(old.get('count') or 0) + 1 if same else 1
         rec = dict(repo=repo, issue=int(n), error=str(text)[:400], fp=fp, count=count, at=now,
-                   first_at=old.get('first_at') if old.get('fp') == fp else now,
+                   first_at=old.get('first_at') if same else now,
                    until=now + backoff_for(count))
+        if final and count >= GIVE_UP_TRIES:
+            rec.update(gave_up=True, until=now + max(GIVE_UP_HOLD, backoff_for(count)))
         d[k] = rec
-        return dict(rec)
+        out = dict(rec)
+        out['new_give_up'] = bool(rec.get('gave_up')) and not (same and old.get('gave_up'))
+        return out
     return _held_rw(path or failed_file(), add, read=failed_records)
 
 
@@ -1601,6 +1646,19 @@ def backing_off(path=None, now=None):
     now = time.time() if now is None else now
     return {(r.get('repo'), int(r.get('issue') or 0)) for r in failed_records(path).values()
             if float(r.get('until') or 0) > now}
+
+
+def gave_up(repo, n, path=None, now=None):
+    """The failed record of repo#n when its launch gave up (tangentswarm #711) and its hold has
+    not passed, else None. An unreadable file reads as None: the launch then runs, and its
+    own fail is recorded as usual."""
+    import time
+    now = time.time() if now is None else now
+    try:
+        rec = failed_records(path).get(_held_key(repo, n)) or {}
+    except (OSError, ValueError):
+        return None
+    return rec if rec.get('gave_up') and float(rec.get('until') or 0) > now else None
 
 
 def failed_since(window=None, path=None, now=None):
@@ -1864,6 +1922,12 @@ def execute(req, launcher=None, tell=None, alert=None):
     repo, n, title = req.get('repo'), int(req['issue']), req.get('title') or ''
     after = req.get('after') or {}
     by = req.get('by')
+    stop = gave_up(repo, n)
+    if stop:  # tangentswarm #711: it gave up; reported once when it did, so no new report
+        text = (f"the launch of {repo}#{n} gave up after {stop.get('count')} fails in a row: "
+                f"{stop.get('error')}")
+        eventdb.log_event('p6-launch', source='p6launch', action='gave-up', pr=n, repo=repo, notes=[text])
+        return {'ok': False, 'issue': n, 'repo': repo, 'gave_up': text, 'methbot': 'None'}
     try:
         kw = {'pr_repo': req['pr_repo']} if req.get('pr_repo') else {}
         if req.get('brief'):
@@ -1901,13 +1965,22 @@ def execute(req, launcher=None, tell=None, alert=None):
         rec = None
         if not deferred:
             try:  # the record first: the next pull reads it
-                rec = note_failed(repo, n, text)
+                rec = note_failed(repo, n, text, final=isinstance(e, CannotReuse))
             except Exception as e2:
                 eventdb.log_event('p6-launch', source='p6launch', action='failed', pr=n, repo=repo,
                                   notes=[f"failed record not written: {type(e2).__name__}: {str(e2)[:160]}"])
             off_main(e, alert)
         sent = None
-        if after.get('repo') and after.get('pr') and after.get('head'):
+        if rec and rec.get('new_give_up'):
+            # tangentswarm #711: it gave up now. One MethBot exception on the issue, whoever asked
+            # for the launch (its own key: a pull's report of the first fail does not hide it)
+            sent = tell_kept({'repo': repo, 'pr': n, 'head': fingerprint(text), 'key': f"launch-gave-up:{repo}#{n}",
+                              'reason': f"launch of issue {repo}#{n} gave up after {rec['count']} fails in a row "
+                                        f"with the same error; no launch of it for "
+                                        f"{int(GIVE_UP_HOLD // 3600)} h or until a hand launch "
+                                        f"(swarm-p6-launch) runs: {text} (#{n} is the issue, and the head "
+                                        f"is the id of this error, not a commit)"}, tell=tell)
+        elif after.get('repo') and after.get('pr') and after.get('head'):
             sent = tell_kept({'repo': after['repo'], 'pr': int(after['pr']), 'head': after['head'],
                               'key': f"launch:{repo}#{n}",
                               'reason': f"Backlog pull after {after['repo']}#{after['pr']} merged: {repo}#{n} "
@@ -1965,6 +2038,10 @@ def main(argv=None):
     try:
         for line in P6Launcher(a.repo, a.issue, title, pr_repo=a.pr_repo).run():
             print(line)
+        try:
+            clear_failed(a.repo, a.issue)  # tangentswarm #711: it ran, so a give-up ends
+        except Exception:
+            pass
     except Deferred as e:
         print(f"deferred: {e}", file=sys.stderr)
         return 3
