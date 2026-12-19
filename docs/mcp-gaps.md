@@ -55,7 +55,7 @@ the gap), or missing. `tests/test_mcp_gaps_doc.py` checks that each tool named h
 |---|---|---|
 | List worktrees and branches, and find unmerged or unpushed work | `git worktree list`, `git log origin/main..`, `for-each-ref` | partly covered: `list_worktrees` gives path, branch, head, dirty and panes. It does not fetch and does not show unmerged or unpushed commits. |
 | Remove clean worktrees and merged branches | `git worktree remove`, `git branch -d`, `gh api` to delete remote branches | partly covered: `remove_worktree` removes a clean, unused worktree and deletes the local branch if merged. It does not delete remote branches. |
-| Repair a checkout (for example the detached HEAD on `~/ver/tangentswarm` that broke launches) | `git switch main && git pull --ff-only` | missing. `start_agent` fast-forwards a clean checkout on its default branch, but it refuses a detached or diverged one. |
+| Repair a checkout (for example the detached HEAD on `~/ver/tangentswarm` that broke launches) | `git switch main && git pull --ff-only` | partly covered: `start_agent` repairs a clean detached HEAD as a side effect: it switches back to the default branch when HEAD and the local default branch are both ancestors of `origin/<default>`, then fast-forwards (`worktrees.sync_default`, #420). It refuses a dirty, diverged or other-branch checkout, and there is no repair tool that does not also start an agent. |
 
 ## Deploys, services and config
 | Operation | How it's done now | MCP? |
@@ -74,6 +74,8 @@ the gap), or missing. `tests/test_mcp_gaps_doc.py` checks that each tool named h
 ## Summary
 
 - Covered: 2 of 28 (reading and telling workers).
-- Partly covered: 6 of 28.
-- Missing: 20 of 28. All board, ticket, deploy, service, config and limit operations are
+- Partly covered: 7 of 28.
+- Missing: 19 of 28. All board, ticket, deploy, service, config and limit operations are
   missing, and so are merge and CI rerun.
+- A verdict comes from the code, not from a docstring: a tool can cover an operation as a
+  side effect (the repair row).

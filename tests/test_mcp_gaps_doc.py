@@ -1,8 +1,11 @@
 """docs/mcp-gaps.md must not lie about the MCP tools (tangentswarm #435)."""
 import re
+import subprocess
 from pathlib import Path
 
-from tangentswarm import agent_mcp_server, mcp_server, worker_mcp
+import pytest
+
+from tangentswarm import agent_mcp_server, mcp_server, worker_mcp, worktrees
 
 DOC = Path(__file__).resolve().parent.parent / 'docs' / 'mcp-gaps.md'
 VERDICTS = ('covered', 'partly covered', 'missing')
@@ -77,3 +80,51 @@ def test_no_kill_tool_so_kill_stays_missing():
     assert not [n for n in tool_names() if 'kill' in n]
     kill = [c for op, c in rows() if op.startswith('Kill')]
     assert kill and verdict(kill[0]) == 'missing'
+
+
+
+def _sh(*args, cwd):
+    return subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_start_agent_repairs_a_clean_detached_checkout(tmp_path, monkeypatch):
+    # Codex on #706: the repair row said "missing", but start_agent (spawn_agent ->
+    # _ensure_locked -> sync_default -> switch_back, #420) puts a clean detached plain
+    # checkout back on its default branch. Run that path for real; stop before tmux.
+    for k, v in {'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.com',
+                 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.com',
+                 'GIT_CONFIG_GLOBAL': str(tmp_path / 'gitconfig'), 'GIT_CONFIG_NOSYSTEM': '1'}.items():
+        monkeypatch.setenv(k, v)
+    seed = tmp_path / 'seed'
+    seed.mkdir()
+    _sh('git', 'init', '-q', '-b', 'main', cwd=seed)
+    (seed / 'README').write_text('x')
+    _sh('git', 'add', '.', cwd=seed)
+    _sh('git', 'commit', '-q', '-m', 'one', cwd=seed)
+    origin = tmp_path / 'origin.git'
+    _sh('git', 'clone', '-q', '--bare', str(seed), str(origin), cwd=tmp_path)
+    top = tmp_path / 'ver'
+    top.mkdir()
+    _sh('git', 'clone', '-q', str(origin), 'proj', cwd=top)
+    repo = str((top / 'proj').resolve())
+    _sh('git', 'checkout', '-q', '--detach', 'HEAD', cwd=repo)
+    assert _sh('git', 'branch', '--show-current', cwd=repo) == ''
+    monkeypatch.setenv('TANGENTSWARM_AGENT_ROOT', str(top))
+    monkeypatch.setattr(worktrees, '_all_panes', lambda: [])
+    monkeypatch.setattr(worktrees.registry, 'launch_argv', lambda agent: ['true'])
+
+    class Reached(Exception):
+        pass
+    real = worktrees._ensure_locked
+
+    def ensure_then_stop(*a, **kw):
+        real(*a, **kw)
+        raise Reached()
+    monkeypatch.setattr(worktrees, '_ensure_locked', ensure_then_stop)
+    with pytest.raises(Reached):
+        worktrees.spawn_agent('claude', 'proj', 'feat', top=str(top))
+    assert _sh('git', 'branch', '--show-current', cwd=repo) == 'main'
+
+    repair = [c for op, c in rows() if op.startswith('Repair a checkout')]
+    assert repair and verdict(repair[0]) == 'partly covered'
+    assert 'start_agent' in named_tools(repair[0])
