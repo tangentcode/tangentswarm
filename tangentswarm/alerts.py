@@ -124,6 +124,22 @@ def owner_bot(repo):
     return None
 
 
+def stall_bot(repo):
+    """tangentswarm #707 (Michal 2026-12-19 1:56 PM ET): the bot told when a worker of repo's
+    board is stuck (owner_bot's shape), or None. A board's stall_bot key wins; else the board's
+    owner bot (MethBot on Project 6). None: SwarmBot, by the stall webhook or the swarmbot wake
+    (stall.send, slots.clear_and_retry), as on the platform board (Project 4)."""
+    from . import board
+    b = board.for_repo(repo) if repo else None
+    if b is not None and getattr(b, 'stall_bot', None):
+        bot = b.stall_bot
+        return {'name': bot.get('name') or f"the board {b.number} stall bot", 'board': b.number,
+                'url_file': Path(os.path.expanduser(str(bot['url_file']))),
+                'key_file': Path(os.path.expanduser(str(bot['key_file']))) if bot.get('key_file') else None,
+                'default': False}
+    return owner_bot(repo)
+
+
 def minbot_wake_files():
     """tangentswarm #504: (URL file, key file) of minbot's exception wake hook, read at call
     time. The defaults are the files the README names for Project 4's exception_bot."""
