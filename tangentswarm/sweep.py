@@ -416,16 +416,22 @@ def parked_test(st=None, windows=None, find=None):
     return parked
 
 
-def waiting_test(st=None, p6flying=None):
-    """waiting(card): a worker on its way (slots.waiting for platform, a p6launch in flight)."""
-    from . import p6launch, slots
+def waiting_test(st=None, p6flying=None, p6kept=None):
+    """waiting(card): a worker on its way (slots.waiting for platform, a p6launch in flight, or
+    tangentswarm #710: a Project 6 line kept as a held wake, that parking.retry_held sends)."""
+    from . import p6launch, parking, slots
     st = slots.load() if st is None else st
     plat = slots.waiting(st=st)
     p6flying = p6launch.in_flight() if p6flying is None else p6flying
+    if p6kept is None:
+        p6kept = {(r.get('repo'), int(r['pr'])) for r in parking.pending().values()
+                  if r.get('texts') and str(r.get('pr', '')).isdigit()}
 
     def waiting(c):
         if c['repo'] == PLATFORM:
             return int(c['n']) in plat
+        if (c['repo'], int(c['n'])) in p6kept:
+            return True
         # tangentswarm #474: a launch keyed by the PR (it closes no issue) waits as (repo, PR)
         return (c['repo'], int(c['n'])) in p6flying or any((c['repo'], int(i)) in p6flying for i, _ in c['issues'])
     return waiting
