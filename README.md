@@ -2127,6 +2127,16 @@ The merge event starts it (swarm-webhook `cleanup` for platform, p6merge for Pro
 - A worktree with uncommitted or untracked changes is kept, with its worker, and reported once
   (MethBot exception for Project 6, swarmbot alert for platform). A local branch with commits
   that the PR head does not have is kept and reported once too.
+- Such a dirty or kept cleanup is tried again with backoff (tangentswarm #714): 1 minute after
+  the first try, then twice as long each time, up to 4 hours (`SWARM_CLEANUP_BACKOFF_MAX`). A
+  pass logs nothing for a cleanup that waits. After 24 hours dirty or kept
+  (`SWARM_CLEANUP_GIVE_UP`) it is stuck: it is reported once more, as needing a person, and no
+  pass tries it again. Commit and push the work, or remove the tree, then run
+  `swarm-merge-cleanup --retry owner/repo#N`. A stuck cleanup whose tree is gone, or whose PR
+  is open again, is tried once more by itself.
+- An untracked generated file (`SWARM_CLEANUP_DROPPABLE`, default `.browsers-installed`) does not
+  keep a tree: it is deleted right before the remove. A changed tracked file or any other
+  untracked file is never deleted.
 - Every 15 minutes swarm-promoted also sweeps `~/ver`: a worktree whose latest PR merged or
   closed, and that no open PR uses, gets the same cleanup. A worktree with no PR is left.
 - Never removed: `tangentswarm.flow-live`, `tangentswarm.swarm-tick`, `tangentswarm.agent-dashboard`
@@ -2144,6 +2154,7 @@ The merge event starts it (swarm-webhook `cleanup` for platform, p6merge for Pro
 ```sh
 swarm-merge-cleanup              # one full sweep now
 swarm-merge-cleanup --pending    # the pending cleanups and what they wait for
+swarm-merge-cleanup --retry tangentcode/platform#686   # try one now, also a stuck one
 ```
 
 ### swarm-sanity: the sanity check (tangentswarm #43)
