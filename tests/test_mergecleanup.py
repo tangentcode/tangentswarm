@@ -156,14 +156,19 @@ def test_a_dirty_worktree_is_kept_with_its_worker_and_reported_once(w):
     path, head = w.worktree('methodology', 'docs-x')
     w.worker(path, '@4')
     (w.top / 'methodology.docs-x' / 'notes.md').write_text('wip')
-    r = C.after_merge('tangentcode/methodology', 111, 'docs-x', head, **w.kw())
+    t = [1000.0]
+    kw = w.kw(now=lambda: t[0])
+    r = C.after_merge('tangentcode/methodology', 111, 'docs-x', head, **kw)
     assert r['state'] == C.DIRTY and any('notes.md' in n for n in r['notes'])
     assert w.exited == [] and w.killed == [] and not gone(path)
     assert [x[2] for x in w.reports] == ['dirty'] and 'notes.md' in w.reports[0][3]
-    C.sweep(full=False, out=lambda line: None, **w.kw())
+    for _ in range(2):  # within its backoff, then after it (tangentswarm #714)
+        C.sweep(full=False, out=lambda line: None, **kw)
+        t[0] += C.RETRY_EVERY
     assert len(w.reports) == 1  # once
-    (w.top / 'methodology.docs-x' / 'notes.md').unlink()  # someone cleaned it: the next pass removes it
-    assert [x['state'] for x in C.sweep(full=False, out=lambda line: None, **w.kw())] == [C.DONE]
+    (w.top / 'methodology.docs-x' / 'notes.md').unlink()  # someone cleaned it: the next due pass removes it
+    t[0] += C.BACKOFF_MAX
+    assert [x['state'] for x in C.sweep(full=False, out=lambda line: None, **kw)] == [C.DONE]
     assert gone(path) and len(w.reports) == 1
 
 
@@ -199,12 +204,15 @@ def test_a_worktree_with_unpushed_submodule_work_is_kept_with_its_worker(w):
     git(path, 'push', '-q', 'origin', 'sub-y')
     head = git(path, 'rev-parse', 'HEAD')
     assert worktrees_mod._dirty_lines(path) == []  # the tree's own status shows nothing
-    r = C.after_merge('tangentstorm/b4', 74, 'sub-y', head, **w.kw())
+    t = [1000.0]
+    kw = w.kw(now=lambda: t[0])
+    r = C.after_merge('tangentstorm/b4', 74, 'sub-y', head, **kw)
     assert r['state'] == C.DIRTY and any('unpushed work in its submodules' in n for n in r['notes'])
     assert w.exited == [] and w.killed == [] and not gone(path)  # the worker was not ended
     assert [x[2] for x in w.reports] == ['dirty']
-    git(lib, 'push', '-q', 'origin', 'HEAD:main')  # made safe: a later pass removes it
-    res = C.sweep(full=False, out=lambda line: None, **w.kw())
+    git(lib, 'push', '-q', 'origin', 'HEAD:main')  # made safe: a later pass (after its backoff, #714) removes it
+    t[0] += C.RETRY_EVERY
+    res = C.sweep(full=False, out=lambda line: None, **kw)
     assert [x['state'] for x in res] == [C.DONE] and gone(path)
 
 
@@ -294,14 +302,18 @@ def test_the_sweep_removes_merged_and_closed_trees_and_skips_open_no_pr_and_kept
            'docs-dirty': [dict(number=65, state='MERGED', headRefOid=dh)],
            'docs-reused': [dict(number=40, state='CLOSED', headRefOid=rh), dict(number=80, state='OPEN', headRefOid=rh)]}
     lines = []
-    res = C.sweep(repos=['tangentcode/methodology'], prs=lambda repo: prs, out=lines.append, **w.kw())
+    t = [1000.0]
+    kw = w.kw(now=lambda: t[0])
+    res = C.sweep(repos=['tangentcode/methodology'], prs=lambda repo: prs, out=lines.append, **kw)
     states = {r['pr']: r['state'] for r in res}
     assert states == {63: C.DONE, 64: C.DONE, 65: C.DIRTY}
     assert gone(merged) and gone(closed)
     assert not gone(still) and not gone(nopr) and not gone(dirty) and not gone(reused)
     assert [x[2] for x in w.reports] == ['dirty']
     assert any(line.startswith('cleanup tangentcode/methodology#63: done') for line in lines)
-    res = C.sweep(repos=['tangentcode/methodology'], prs=lambda repo: prs, out=lines.append, **w.kw())
+    assert C.sweep(repos=['tangentcode/methodology'], prs=lambda repo: prs, out=lines.append, **kw) == []  # its backoff (#714)
+    t[0] += C.RETRY_EVERY
+    res = C.sweep(repos=['tangentcode/methodology'], prs=lambda repo: prs, out=lines.append, **kw)
     assert [r['pr'] for r in res] == [65] and len(w.reports) == 1  # the pending one only, no new report
 
 
@@ -403,3 +415,199 @@ def test_a_report_that_was_not_delivered_is_sent_again_on_the_next_pass(w, failu
 def test_delivered_results(result):
     assert C.delivered(result)
     assert not C.delivered('POST failed: timeout')
+
+
+# -- tangentswarm #714: a dirty or kept cleanup backs off, then stops and is reported once ---------
+
+def dirty_tree(w, branch, n, kw):
+    path, head = w.worktree('platform', branch)
+    (w.top / f'platform.{branch}' / 'wip.txt').write_text('work')
+    assert C.after_merge(PLATFORM, n, branch, head, **kw)['state'] == C.DIRTY
+    return path, head
+
+
+def test_a_dirty_cleanup_backs_off_and_is_silent_while_it_waits(w, monkeypatch):
+    monkeypatch.setattr(C, 'GIVE_UP_AFTER', 10 ** 9)  # no stop in this test
+    t = [1000.0]
+    kw = w.kw(now=lambda: t[0])
+    dirty_tree(w, 'ptw-bo', 601, kw)
+    waits, lines = [], []
+    for _ in range(12):
+        rec = C.load()[C.key(PLATFORM, 601)]
+        waits.append(rec['next'] - t[0])
+        t[0] = rec['next'] - 1  # one second early: not tried, and nothing is logged
+        before = len(lines)
+        assert C.sweep(full=False, out=lines.append, **kw) == [] and len(lines) == before
+        t[0] += 1
+        assert [r['state'] for r in C.sweep(full=False, out=lines.append, **kw)] == [C.DIRTY]
+    want = [min(C.RETRY_EVERY * 2 ** i, C.BACKOFF_MAX) for i in range(12)]
+    assert waits == want and len(lines) == 12
+    assert C.load()[C.key(PLATFORM, 601)]['stay_tries'] == 13
+
+
+def test_a_dirty_cleanup_stops_after_the_limit_and_is_reported_once_as_needing_a_person(w):
+    t = [1000.0]
+    kw = w.kw(now=lambda: t[0])
+    path, head = dirty_tree(w, 'ptw-stuck2', 602, kw)
+    k = C.key(PLATFORM, 602)
+    while not C.load()[k].get('stuck'):
+        t[0] = C.load()[k]['next']
+        C.sweep(full=False, out=lambda line: None, **kw)
+    assert t[0] - 1000.0 >= C.GIVE_UP_AFTER
+    assert [x[2] for x in w.reports] == ['dirty', C.STUCK]
+    assert 'needs a person' in w.reports[1][3] and f'--retry {k}' in w.reports[1][3]
+    tries = C.load()[k]['tries']
+    prs = {'ptw-stuck2': [dict(number=602, state='MERGED', headRefOid=head)]}
+    s = C.Sweeper(every=10 ** 9, retry=60, run=lambda full: None)
+    s.at = t[0]
+    for _ in range(3):  # no pass tries it again, the full sweep neither
+        t[0] += C.BACKOFF_MAX * 10
+        assert C.sweep(repos=[PLATFORM], prs=lambda repo: prs, full=True, out=lambda line: None, **kw) == []
+        assert s.due(now=t[0]) is None
+    assert C.load()[k]['tries'] == tries and len(w.reports) == 2 and not gone(path)
+    assert (w.top / 'platform.ptw-stuck2' / 'wip.txt').read_text() == 'work'  # never deleted
+    assert C.retry(PLATFORM, 602, **kw) is None  # an event's retry (p6merge) waits too
+
+
+def test_a_stuck_report_that_was_not_delivered_is_sent_on_the_next_pass(w, monkeypatch):
+    monkeypatch.setattr(C, 'GIVE_UP_AFTER', 0)
+    t = [1000.0]
+    kw = w.kw(now=lambda: t[0])
+    w.report_result = 'MethBot POST failed: 503'
+    dirty_tree(w, 'ptw-stuck3', 603, kw)
+    k = C.key(PLATFORM, 603)
+    assert C.load()[k]['stuck'] and C.load()[k]['reported'] == []
+    w.report_result = True
+    assert [r['state'] for r in C.sweep(full=False, out=lambda line: None, **kw)] == [C.DIRTY]  # no backoff
+    assert [x[2] for x in w.reports] == ['dirty', C.STUCK, 'dirty', C.STUCK]
+    assert sorted(C.load()[k]['reported']) == ['dirty', C.STUCK]
+    assert C.sweep(full=False, out=lambda line: None, **kw) == [] and len(w.reports) == 4
+
+
+def test_an_old_dirty_record_with_no_backoff_stops_on_its_next_try(w):
+    """The two live records of the issue: dirty since Dec 4, 20,509 tries, from the older version."""
+    path, head = w.worktree('platform', 'gsd-sidecar-autosave')
+    (w.top / 'platform.gsd-sidecar-autosave' / 'wip.txt').write_text('work')
+    k = C.key(PLATFORM, 317)
+    t = [2_000_000.0]
+    with C.update() as st:
+        st[k] = dict(repo=PLATFORM, pr=317, branch='gsd-sidecar-autosave', head=head, merged=True,
+                     since=t[0] - 15 * 86400, last=t[0] - 60, state=C.DIRTY, tries=20509, reported=['dirty'],
+                     notes=['old'])
+    kw = w.kw(now=lambda: t[0])
+    assert [r['state'] for r in C.sweep(full=False, out=lambda line: None, **kw)] == [C.DIRTY]
+    rec = C.load()[k]
+    assert rec['stuck'] and rec['reported'] == ['dirty', C.STUCK] and [x[2] for x in w.reports] == [C.STUCK]
+    t[0] += C.BACKOFF_MAX * 10
+    assert C.sweep(full=False, out=lambda line: None, **kw) == [] and not gone(path)
+
+
+def test_another_state_ends_the_backoff_streak(w):
+    t = [1000.0]
+    kw = w.kw(now=lambda: t[0])
+    path, head = dirty_tree(w, 'ptw-streak', 604, kw)
+    k = C.key(PLATFORM, 604)
+    t[0] = C.load()[k]['next']
+    C.sweep(full=False, out=lambda line: None, **kw)
+    assert C.load()[k]['stay_tries'] == 2
+    w.worker(path, '@2', status='busy')  # a Claude works in it again
+    t[0] = C.load()[k]['next']
+    assert [r['state'] for r in C.sweep(full=False, out=lambda line: None, **kw)] == [C.BUSY]
+    rec = C.load()[k]
+    assert not {'stay_since', 'stay_tries', 'next', 'stuck'} & set(rec)
+
+
+def test_a_stuck_cleanup_runs_again_with_retry_or_when_its_tree_is_gone(w, monkeypatch, capsys):
+    monkeypatch.setattr(C, 'GIVE_UP_AFTER', 0)
+    t = [1000.0]
+    kw = w.kw(now=lambda: t[0])
+    path, head = dirty_tree(w, 'ptw-forced', 605, kw)
+    path2, head2 = dirty_tree(w, 'ptw-byhand', 606, kw)
+    assert C.load()[C.key(PLATFORM, 605)]['stuck'] and C.load()[C.key(PLATFORM, 606)]['stuck']
+    (w.top / 'platform.ptw-forced' / 'wip.txt').unlink()  # a person pushed the work and cleaned it
+    assert C.retry(PLATFORM, 605, force=True, **kw)['state'] == C.DONE and gone(path)
+    git(w.top / 'platform', 'worktree', 'remove', '--force', path2)  # a person removed the tree
+    t[0] += 1
+    assert [(r['pr'], r['state']) for r in C.sweep(full=False, out=lambda line: None, **kw)] == [(606, C.DONE)]
+    assert C.load() == {} and 'ptw-byhand' not in w.branches('platform')
+
+
+def test_the_retry_command_needs_a_pending_cleanup(capsys):
+    assert C.main(['--retry', 'tangentcode/platform#999']) == 1
+    assert 'no pending cleanup' in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        C.main(['--retry', '999'])
+
+
+def test_two_runs_at_once_record_the_stop_once(w, monkeypatch):
+    """Concurrent callers (a sweep and an event): the store lock makes the stuck report once."""
+    import threading
+    monkeypatch.setattr(C, 'GIVE_UP_AFTER', 0)
+    path, head = w.worktree('platform', 'ptw-twice')
+    (w.top / 'platform.ptw-twice' / 'wip.txt').write_text('work')
+    gate = threading.Barrier(2)
+    kw = w.kw(now=lambda: 1000.0, procs=lambda p: [])
+
+    def one():
+        gate.wait()
+        C.after_merge(PLATFORM, 607, 'ptw-twice', head, **kw)
+    ts = [threading.Thread(target=one) for _ in range(2)]
+    for x in ts:
+        x.start()
+    for x in ts:
+        x.join()
+    whys = [x[2] for x in w.reports]
+    assert C.load()[C.key(PLATFORM, 607)]['reported'] == ['dirty', C.STUCK]
+    assert whys.count(C.STUCK) >= 1 and C.load()[C.key(PLATFORM, 607)]['tries'] == 2
+
+
+# -- tangentswarm #714: an untracked generated marker does not keep a merged tree ----------------
+
+def test_an_untracked_generated_marker_alone_does_not_keep_the_tree(w):
+    path, head = w.worktree('platform', 'gsd-x')
+    w.worker(path, '@4')
+    d = w.top / 'platform.gsd-x' / 'tools' / 'mna' / 'driver'
+    d.mkdir(parents=True)
+    (d / 'keep.txt').write_text('tracked')
+    git(path, 'add', '.')
+    git(path, 'commit', '-q', '-m', 'driver')
+    git(path, 'push', '-q', 'origin', 'gsd-x')
+    head = git(path, 'rev-parse', 'HEAD')
+    (d / C.DROPPABLE[0]).write_text('')
+    r = C.after_merge(PLATFORM, 608, 'gsd-x', head, **w.kw())
+    assert r['state'] == C.DONE and gone(path) and w.reports == []
+    assert any('deleted the generated file' in n for n in r['notes'])
+
+
+def test_changed_tracked_files_are_never_deleted_with_the_marker(w):
+    path, head = w.worktree('platform', 'scene-x')
+    w.worker(path, '@4')
+    (w.top / 'platform.scene-x' / 'f.txt').write_text('changed')  # tracked, modified
+    (w.top / 'platform.scene-x' / C.DROPPABLE[0]).write_text('')
+    r = C.after_merge(PLATFORM, 609, 'scene-x', head, **w.kw())
+    assert r['state'] == C.DIRTY and not gone(path) and w.exited == [] and w.killed == []
+    assert (w.top / 'platform.scene-x' / 'f.txt').read_text() == 'changed'
+    assert (w.top / 'platform.scene-x' / C.DROPPABLE[0]).exists()  # nothing is deleted while it stays
+    assert any('f.txt' in n for n in r['notes']) and not any(C.DROPPABLE[0] in n for n in r['notes'])
+
+
+def test_work_that_appears_before_the_remove_keeps_the_tree_and_the_marker(w):
+    """Stale state: the status is read again right before the marker is deleted."""
+    path, head = w.worktree('platform', 'late-x')
+    (w.top / 'platform.late-x' / C.DROPPABLE[0]).write_text('')
+
+    def procs(p):  # the wait for the closed windows: someone writes work meanwhile
+        (w.top / 'platform.late-x' / 'late.txt').write_text('work')
+        return []
+    r = C.after_merge(PLATFORM, 610, 'late-x', head, **w.kw(procs=procs))
+    assert r['state'] == C.DIRTY and not gone(path)
+    assert (w.top / 'platform.late-x' / C.DROPPABLE[0]).exists()
+
+
+@pytest.mark.parametrize('line,ok', [('?? a/b/.browsers-installed', True), ('?? .browsers-installed', True),
+                                     (' M .browsers-installed', False), ('?? .browsers-installed/', False),
+                                     ('?? other.txt', False), ('?? "a b/.browsers-installed"', False),
+                                     ('A  .browsers-installed', False)])
+def test_droppable_lines(line, ok, monkeypatch):
+    monkeypatch.setattr(C, 'DROPPABLE', ('.browsers-installed',))
+    assert C.droppable(line) is ok
