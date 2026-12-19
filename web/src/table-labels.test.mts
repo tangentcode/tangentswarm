@@ -119,6 +119,20 @@ describe('the pills (#719)', () => {
     expect(css).toMatch(/\.tv-labels \.tv-lpill \{[^}]*user-select: none;[^}]*-webkit-touch-callout: none;/)
   })
 
+  // Codex on #730: many labels (or many board tabs, or a narrow window) wrap onto more lines. The
+  // head bar must be in the flow of the head cell, so the head grows; an absolute head bar in a
+  // head of fixed height would cover "Ticket" and the first rows. Neighbors: the board tabs and
+  // the tools slot wrap in the same head bar, so the same rule covers them.
+  it('the head bar is in the flow, so wrapped pills or tabs make the head taller', () => {
+    const css = src('./style.css')
+    const rule = css.match(/^\.tv-headbar \{[^}]*\}/m)![0]
+    expect(rule).toContain('position: static;')
+    expect(rule).not.toMatch(/position: (absolute|fixed)/)
+    expect(css).toMatch(/\.tv-labels \{[^}]*flex-wrap: wrap;/)
+    expect(css).not.toMatch(/\.tv-table thead th \{[^}]*max-height/)
+    expect(css).not.toMatch(/\.tv-labels \{[^}]*max-height/)
+  })
+
   it('escapes a label in the pill', () => {
     const b = board('tangentcode/6', 'meth', [issue(1, ['<x>"'])])
     const h = labelPillsHtml(buildTable([b], 'all', false, opts()))
