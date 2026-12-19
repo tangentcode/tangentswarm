@@ -241,3 +241,38 @@ def test_a_conflict_with_a_dependency_base_names_that_base(monkeypatch):
     text = w.relays[0][3]
     assert 'git rebase origin/dep-branch' in text and 'origin/main' not in text
     assert 'conflicts with dep-branch' in w.adv.lines[-1]
+
+
+def badge_thread(prio, title, commit=H, resolved=False, outdated=False):
+    """A Codex thread with the real priority badge (codexrounds.finding_line reads it)."""
+    t = head_thread(commit=commit, outdated=outdated, tid=f'T-{title}',
+                    body=f'**<sub><sub>![{prio} Badge](https://img.shields.io/badge/{prio}-red)</sub></sub>  {title}**')
+    t['isResolved'] = resolved
+    return t
+
+
+# tangentswarm #583: the rework relay of open Codex threads names the P0/P1 classes of the PR so far.
+# (cell, repo, labels, threads, the titles the class line names (None: no class line))
+CLASS_ROWS = [
+    ('p6 tangentswarm unlabeled, p1 thread on the head: class line', TS, [],
+     [badge_thread('P1', 'Claim kept on a failed move')], ['Claim kept on a failed move']),
+    ('p6 methodology human-review, p1 on the head and a resolved p0 of an older head: both named', METH,
+     ['human-review'], [badge_thread('P1', 'Stale answer routed'),
+                        badge_thread('P0', 'Legacy brief not seen', commit='o' * 40, resolved=True, outdated=True)],
+     ['Stale answer routed', 'Legacy brief not seen']),
+    ('p6 tangentswarm p2 thread only: no class line', TS, [], [badge_thread('P2', 'A small case')], None),
+]
+
+
+@pytest.mark.parametrize('cell,repo,labels,threads,named', CLASS_ROWS, ids=[r[0] for r in CLASS_ROWS])
+def test_rework_class_line_matrix(monkeypatch, cell, repo, labels, threads, named):
+    w = World(monkeypatch, [node(40, AR, labels, repo=repo)],
+              {(repo, 40): det(40, reviewThreads={'nodes': threads})})
+    boardflow.board_pass(w.adv, B6)
+    assert [(r[0], r[1]) for r in w.relays] == [(repo, 40)]
+    assert [(m[0], m[2]) for m in w.moved] == [('I40', IP)]
+    text = w.relays[0][3]
+    if named is None:
+        assert 'CLASS RULE' not in text
+    else:
+        assert 'CLASS RULE' in text and all(t in text for t in named)

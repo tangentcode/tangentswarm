@@ -1952,6 +1952,21 @@ worker stops as for any Needs Input (a Project 6 PR wakes MethBot instead). A re
 same head after a Codex error or a timeout is not a new round. `SWARM_CODEX_ROUND_LIMIT`
 changes the limit. A carried clean result (same patch, tangentswarm #162) is not a round.
 
+Fewer rounds (tangentswarm #583, `edgecases.py`). The weekly Codex-rounds review found that most
+rounds came from four cases that the brief did not name. So:
+
+- Every worker brief (`p6launch.brief_text`, `launcher.brief_text`) has a required
+  "Edge-case checklist" section: failure and rollback, stale or out-of-order events, existing
+  or legacy state, and concurrent callers. The worker adds a test for each item that applies.
+- The brief tells the worker to review its own diff against the checklist before the first
+  `@codex review` (a platform worker: before its final push).
+- Each relay of Codex findings to a worker (the webhook's `codex` action and the Auto Review
+  rework of open Codex threads) adds a "CLASS RULE" line: the P0/P1 titles of all Codex
+  findings on the PR so far (open, resolved or outdated), so the worker fixes the whole class.
+- The swarm page API (`GET /api/swarms/N/places`) gives each PR card `codex_rounds` (its logged
+  rounds) and `codex_flag`. The flag is true at `SWARM_CODEX_ROUND_FLAG` rounds (5) or more:
+  the PR needs a brief review. The page shows the count on the card and lists the flagged PRs.
+
 One code path posts `@codex review`: `codexrounds.ask()` (tangentswarm #63). The tick, the
 Stop hook, the worker MCP and the webhook all call it. It holds an interprocess lock and
 posts at most one ask per (repo, PR, head SHA). It skips a head that Codex already answered

@@ -413,6 +413,30 @@ def places(b, cards, active=None):
     return out
 
 
+def with_rounds(cards, counts):
+    """tangentswarm #583: copies of cards, each PR card with codex_rounds (its logged Codex review
+    rounds, from codexrounds.round_counts) and codex_flag (true at edgecases.FLAG_AT rounds or
+    more: the PR needs a brief review). Copies, so a kept board read is not changed."""
+    from . import edgecases
+    out = []
+    for c in cards:
+        if c.get('kind') == 'pr':
+            n = counts.get((c.get('repo') or '', c['number']), 0)
+            c = dict(c, codex_rounds=n, codex_flag=edgecases.flagged(n))
+        out.append(c)
+    return out
+
+
+def _round_counts(src):
+    """codexrounds.round_counts of the API's event store, or {} when it cannot be read: the
+    board view does not fail for a missing count."""
+    from . import codexrounds
+    try:
+        return codexrounds.round_counts(src.events())
+    except Exception:
+        return {}
+
+
 def _t(name, frm, to, by, rule, human=False, action=None):
     return {'name': name, 'from': list(frm), 'to': to, 'by': by, 'rule': rule, 'human': human,
             'action': action}
@@ -760,7 +784,7 @@ def _places(ctx, who, qs, body, b):
     # the active fast-track ticket is a Project 4 number (other boards pass None)
     active = board.active_fast_track() if bd is board.DEFAULT else None
     return {'board': bd.number, 'at': time.time(), 'active_fast_track': active,
-            'places': places(bd, ctx.src.cards(bd), active)}
+            'places': places(bd, with_rounds(ctx.src.cards(bd), _round_counts(ctx.src)), active)}
 
 
 @route('GET', r'/api/swarms/(?P<b>\d+)/transitions')

@@ -4,7 +4,9 @@ export type HumanActionId = 'approve' | 'close' | 'answer'
 
 export interface Place {id: string, name: string, human?: boolean, limit?: number, tokens?: number}
 export interface Card {id: string, title: string, place: string, number?: number, url?: string,
-  summary?: string, proposed?: string, question?: string}
+  summary?: string, proposed?: string, question?: string,
+  /** tangentswarm #583: the PR's Codex review rounds, and true when it has so many that its brief needs a review. */
+  rounds?: number, roundFlag?: boolean}
 export interface HumanAction {id: HumanActionId, label: string, to?: string}
 export interface Transition {id: string, name: string, from: string[], to: string[], doc: string,
   human?: boolean, actions?: HumanAction[]}
@@ -24,7 +26,8 @@ type Fetch = (url: string, init?: RequestInit) => Promise<Response>
 // The swarm-api response shapes (tangentswarm/status_api.py). Only the fields the page reads.
 export interface ApiSwarm {board: number, name?: string, owner?: string, repos?: string[], staging?: boolean,
   flow?: string, path?: string}
-export interface ApiCard {number: number, repo: string, kind?: string, title?: string, col?: string | null, url?: string}
+export interface ApiCard {number: number, repo: string, kind?: string, title?: string, col?: string | null, url?: string,
+  codex_rounds?: number, codex_flag?: boolean}
 export interface ApiPlace {key: string, name: string, count?: number, cards?: ApiCard[]}
 export interface ApiTransition {name: string, from: string[], to: string, by?: string, rule?: string,
   human?: boolean, action?: string | null}
@@ -52,7 +55,8 @@ export function adaptPlaces(body: {places?: ApiPlace[]}, limits: Record<string, 
     places.push(max != null ? {id: p.key, name: p.name, limit: max} : {id: p.key, name: p.name})
     for (const c of p.cards ?? [])
       cards.push({id: cardId(c.repo, c.number), number: c.number, title: c.title || `#${c.number}`, place: p.key,
-        ...(c.url ? {url: c.url} : {})})}
+        ...(c.url ? {url: c.url} : {}),
+        ...(typeof c.codex_rounds === 'number' ? {rounds: c.codex_rounds, roundFlag: !!c.codex_flag} : {})})}
   return {places, cards}}
 
 /** transitions envelope -> steps. "(none)" and "(any)" are not places, so they are left out.

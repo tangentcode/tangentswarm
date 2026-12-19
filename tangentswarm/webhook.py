@@ -1473,8 +1473,11 @@ class Executor:
             reviewed = status == 'findings' or advance.codex_decision(full, carry=False)[0] == 'clean'
             codexrounds.result(a.pr, full.get('headRefOid'), status, detail, repo=self.repo, reviewed=reviewed)
         if status == 'findings':
+            from . import edgecases
+            classes = edgecases.relay_lines(full)  # tangentswarm #583: the P0/P1 titles so far
             text = (f"Coordinator: #{a.pr}: Codex found issues on your head {full['headRefOid'][:8]} ({detail}). "
-                    f"Read them with: gh pr view {a.pr} --comments (and the review threads). {self.root_cause()}")
+                    f"Read them with: gh pr view {a.pr} --comments (and the review threads). {self.root_cause()}"
+                    + (f" {classes}" if classes else ''))
             return self.back_to_work(a.pr, text, 'Codex findings')
         if status == 'clean':
             self.ready_draft(a.pr, full)

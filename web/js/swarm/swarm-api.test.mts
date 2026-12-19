@@ -1,6 +1,6 @@
 // Tests for the Swarm status API client, the demo fixture and the source choice.
 import {describe, it, expect} from 'vitest'
-import {actionsFor, adaptLease, SwarmClient} from './swarm-api.mjs'
+import {actionsFor, adaptLease, adaptPlaces, SwarmClient} from './swarm-api.mjs'
 import {emptyPanelState, layoutBoard} from './petri-layout.mjs'
 import {FixtureSwarm, fixtureSnapshot} from './swarm-fixture.mjs'
 import {pickSource} from './swarm-source.mjs'
@@ -98,6 +98,14 @@ describe('SwarmClient', () => {
     const ip = s.cards.filter(c => c.place === 'In Progress').map(c => c.id)
     expect(new Set(ip).size).toBe(2)
     expect(s.events[0].card).not.toBe(s.events[1].card)})
+
+  it('carries the Codex round count and flag of a PR card, keyed by repo (tangentswarm #583)', () => {
+    const {cards} = adaptPlaces({places: [{key: 'Auto Review', name: 'Auto Review', cards: [
+      {...apiCard(R, 12, 'Auto Review'), codex_rounds: 6, codex_flag: true},
+      {...apiCard(O, 12, 'Auto Review'), codex_rounds: 1, codex_flag: false},
+      apiCard(R, 11, 'Auto Review', 'issue')]}]})
+    expect(cards.map(c => [c.id, c.rounds, c.roundFlag])).toEqual([
+      [`${R}#12`, 6, true], [`${O}#12`, 1, false], [`${R}#11`, undefined, undefined]])})
 
   it('shows a coordinator lease when one is held', () => {
     expect(adaptLease({coordinator: {holder: 'swarmbot', kind: 'bot', expires_at: '2026-12-07T11:00:00Z'}}))

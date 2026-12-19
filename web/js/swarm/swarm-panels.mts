@@ -10,6 +10,7 @@ const CSS = `<style>
   :host { display:block; font: 13px system-ui, sans-serif; color:#222; padding:8px; overflow:auto; max-height:100% }
   h3 { margin:4px 0 6px; font-size:15px } h4 { margin:10px 0 4px; font-size:13px }
   .banner { background:#fff3cd; border:1px solid #e0c36a; padding:6px; border-radius:4px; margin-bottom:6px }
+  .flag { color:#a1131f; font-weight:600 }
   .err { background:#f8d7da; border:1px solid #e3a1a8; padding:6px; border-radius:4px; margin-bottom:6px }
   .muted { color:#666 } .row { display:flex; gap:6px; flex-wrap:wrap; margin:4px 0 }
   button { font:inherit; padding:3px 8px; border:1px solid #888; border-radius:4px; background:#fff; cursor:pointer }
@@ -103,7 +104,8 @@ export class SwarmDetailPanel extends SwarmPanel {
     if (ctl.demo) h += `<div class="banner">${esc(ctl.demo)}</div>`
     if (ctl.error) h += `<div class="err">${esc(ctl.error)}</div>`
     h += `<div class="row"><span>${lease}</span><button data-refresh>Refresh</button></div>`
-    const cardLink = (c: Card) => `<li><button class="link" data-kind="card" data-id="${esc(c.id)}">${esc(cardName(c))}</button></li>`
+    const flag = (c: Card) => c.roundFlag ? ` <span class="flag">${c.rounds} Codex rounds</span>` : ''
+    const cardLink = (c: Card) => `<li><button class="link" data-kind="card" data-id="${esc(c.id)}">${esc(cardName(c))}</button>${flag(c)}</li>`
     if (sel?.kind === 'place') {
       const p = s.places.find(p => p.id === sel.id)
       const cards = s.cards.filter(c => c.place === sel.id)
@@ -116,6 +118,8 @@ export class SwarmDetailPanel extends SwarmPanel {
       const p = c && s.places.find(p => p.id === c.place)
       if (c) h += `<h3>${esc(cardName(c))}</h3>`
         + `<div>In <button class="link" data-kind="place" data-id="${esc(c.place)}">${esc(p?.name ?? c.place)}</button></div>`
+        + (c.rounds != null ? `<div${c.roundFlag ? ' class="flag"' : ''}>Codex review rounds: ${c.rounds}`
+          + (c.roundFlag ? '. Many rounds: review the brief of this PR.' : '') + `</div>` : '')
         + (c.proposed ? `<div class="muted">Proposed place: ${esc(s.places.find(p => p.id === c.proposed)?.name ?? c.proposed)}</div>` : '')
         + (c.summary ? `<p>${esc(c.summary)}</p>` : '')
         + (c.question ? `<h4>Question</h4><p>${esc(c.question)}</p>` : '')
@@ -135,6 +139,8 @@ export class SwarmDetailPanel extends SwarmPanel {
     else h += `<h3>Board</h3><div class="muted">Click a place, card or step in the diagram.</div><ul>`
       + s.places.map(p => `<li><button class="link" data-kind="place" data-id="${esc(p.id)}">${esc(p.name)}</button>: `
         + `${p.tokens ?? s.cards.filter(c => c.place === p.id).length}${p.limit != null ? '/' + p.limit : ''}</li>`).join('') + `</ul>`
+      + (s.cards.some(c => c.roundFlag)
+        ? `<h4>Many Codex rounds</h4><ul>${s.cards.filter(c => c.roundFlag).map(cardLink).join('')}</ul>` : '')
     this.paint(h)}}
 
 export class SwarmLogPanel extends SwarmPanel {
