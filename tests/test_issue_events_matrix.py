@@ -20,7 +20,7 @@ STATE_MATRIX = [
     for repo in (P4, P6)
     for col, sig in [
         ('Triage', 'wait'), ('Backlog', 'wait'), ('Todo', 'wait'), ('Blocked', 'wait'), ('Needs Input', 'wait'),
-        ('In Progress', 'dev?'), ('Active', 'dev'), ('Auto Review', 'review?'), ('Pending', 'tests'),
+        ('In Progress', 'dev?'), ('Active', 'dev?'), ('Auto Review', 'review?'), ('Pending', 'tests'),
         ('Staging', 'ci'), ('Ready', 'wait'), ('Human Review', 'wait'), ('Final Review', 'wait'),
         ('Done', 'end'), ('Some New Column', ''),
     ]

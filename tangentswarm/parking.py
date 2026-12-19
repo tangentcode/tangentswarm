@@ -955,6 +955,27 @@ def _event(event, **kw):
         pass
 
 
+def window_pr(window, repo, branch):
+    """The PR number of a worker window named <code>-<PR>-<branch> (launcher.runnerfield_window,
+    swarm-start-scoped), when <code> is repo's window code and the rest is branch ('/' as '-').
+    Else None. tangentswarm #718: the park and resume rows name the PR, so the timeline of the
+    status page sees the worker stop and start again."""
+    if not window or not repo or not branch:
+        return None
+    try:
+        from . import board
+        code = board.window_code(repo)
+    except Exception:
+        return None
+    m = re.fullmatch(re.escape(code or '') + r'-(\d+)-(.+)', window) if code else None
+    return int(m.group(1)) if m and m.group(2) == branch.replace('/', '-') else None
+
+
+def event_pr(pr, repo, branch, window):
+    """The PR of a park or resume row: the given one, else the one of its window (window_pr)."""
+    return int(pr) if str(pr or '').isdigit() else window_pr(window, repo, branch)
+
+
 def _resume_lock(window):
     """The window's resume lock of swarm_parking (a context manager that yields False when
     another resume holds it), or a stand-in that always yields True when it is missing."""
@@ -1308,7 +1329,7 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None, menu=False):
         shown = None
         if ops.show(pane, '#{pane_current_command}') in SHELLS:
             shown = show_hint(ops, pane, root, sid)
-    _event('park', pr=int(pr) if str(pr).isdigit() else None, repo=repo or None, actor=window,
+    _event('park', pr=event_pr(pr, rec['repo'], rec['branch'], window), repo=rec['repo'] or None, actor=window,
            notes=[f"session {sid}; screen {rec['screen']}; {rec['note']}".strip('; ')])
     from . import p6merge  # tangentswarm #282: the slot is free now; swarm-promoted pulls soon
     p6merge.request_pull(f"{window} parked")
@@ -1471,7 +1492,8 @@ def _wake(pane, ops, sp, host, path, legacy, lock_wait, admit_fn, cap_fn=None):
             if not ok:
                 return False, f"{at}: resume failed: {why}"
         append('live', path=path, **_carry(rec, pane=at, window=window, note='resumed'))
-    _event('resume', pr=int(rec['pr']) if rec.get('pr', '').isdigit() else None, repo=rec.get('repo') or None,
+    _event('resume', pr=event_pr(rec.get('pr'), rec.get('repo'), rec.get('branch'), rec.get('window') or window),
+           repo=rec.get('repo') or None,
            actor=window, notes=[f"session {rec['session']}"])
     return True, f"{pane}: resumed session {rec['session']} in {window}" + (f" (new pane {at})" if at != pane else '')
 
@@ -1902,8 +1924,8 @@ def _record_exited(ops, p, table, pats, path, legacy, lock, out, want=None):
             return None
         row = append('park', path=path, at=at, **rec)
     out(f"{pane} ({window}) parked: {EXITED_NOTE}; session {rec['session']} recorded")
-    _event('park', repo=rec['repo'] or None, actor=window,
-           notes=[f"session {rec['session']}; screen {rec['screen']}; {EXITED_NOTE}"])
+    _event('park', pr=event_pr(rec.get('pr'), rec['repo'], rec['branch'], window), repo=rec['repo'] or None,
+           actor=window, notes=[f"session {rec['session']}; screen {rec['screen']}; {EXITED_NOTE}"])
     return row
 
 

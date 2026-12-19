@@ -25,9 +25,11 @@ const reasonOf = (e: TimedEvent): string => String(e.response || e.what || '').r
 
 // The spans of the events (oldest first is not needed: they are sorted here). The signals:
 //   dev, review, tests, ci, wait   that phase starts
-//   dev?     In Progress: dev, unless a resume is held (no free rework slot)
-//   held     a resume is held: wait until a worker starts (dev clears it)
-//   stop     the worker stopped: dev ends (wait), any other phase stays
+//   dev?     In Progress or Active: dev, unless the worker is idle (tangentswarm #718)
+//   held     a resume is held: wait; the worker is idle until it starts (dev)
+//   stop     the worker stopped or was parked: dev ends (wait), any other phase stays; the
+//            worker is idle until it starts again (dev)
+// Idle: a column move (dev?) starts no worker, so it does not end the wait of a parked worker.
 //   review?  ready for review: review, when it ends dev
 //   end      merged, closed or Done: the bar ends here when the row is done
 // Anything else is a tick only. The bar starts at the first event, in wait (the time before a
@@ -48,16 +50,16 @@ export function timeSpans(events: TimedEvent[], done: boolean, now: number): Spa
   // the changes of phase: [time, phase, reason]
   const marks: [number, Phase, string][] = [[start, 'wait', 'before the work started']];
   let cur = 'wait' as Phase;
-  let held = false;
+  let idle = false;   // a held resume, a stop or a park since the last worker start
   const set = (t: number, p: Phase, e: TimedEvent) => { cur = p; marks.push([t, p, reasonOf(e)]); };
   for (const { e, t } of evs) {
     if (t > end) break;
     switch (e.phase) {
-      case 'dev': held = false; set(t, 'dev', e); break;
-      case 'dev?': if (!held) set(t, 'dev', e); break;
-      case 'held': held = true; set(t, 'wait', e); break;
-      case 'stop': if (cur === 'dev') set(t, 'wait', e); break;
-      case 'review': held = false; set(t, 'review', e); break;
+      case 'dev': idle = false; set(t, 'dev', e); break;
+      case 'dev?': if (!idle) set(t, 'dev', e); break;
+      case 'held': idle = true; set(t, 'wait', e); break;
+      case 'stop': idle = true; if (cur === 'dev') set(t, 'wait', e); break;
+      case 'review': set(t, 'review', e); break;
       case 'review?': if (cur === 'dev') set(t, 'review', e); break;
       case 'tests': case 'ci': case 'wait': set(t, e.phase as Phase, e); break;
       case 'end': if (t < end) set(t, 'wait', e); break;   // closed, then work went on

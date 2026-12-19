@@ -24,7 +24,10 @@ The history adds two kinds of rows that have no repo (tangentswarm #675):
 - The Staging place lines of a global cascade row ("place: #N tests started on ..."). The place
   serves one repo (advance.REPO), so a line goes to that repo's #N for each number it names.
   A run of "tests still running" lines of one PR shows once.
-Neither kind resets the stopwatch (touch false), as in the touched map.
+- A park or resume row of parking with no number (written before tangentswarm #718): it goes to
+  owner/repo#n when its worker window is <code>-<n>-<branch> and <code> is the window code of
+  owner/repo (board.window_code).
+Neither kind resets the stopwatch (touch false), as in the touched map. A park is never a touch.
 
 Each history event has a phase signal (phase_signal): what the event says about where the time
 goes from then on. The page turns the signals into the spans of its timeline.
@@ -52,7 +55,7 @@ import sys
 import time
 
 import webconfig  # noqa: F401  (puts the tangentswarm package on sys.path)
-from tangentswarm import eventdb, events_view, workeragent
+from tangentswarm import board, eventdb, events_view, workeragent
 from tangentswarm.advance import REPO as PLACE_REPO
 from tangentswarm.stagingplace import TESTS
 
@@ -76,6 +79,7 @@ CHUNK = 500          # at most this many delivery ids in one IN (...) query
 NAMED_RX = re.compile(r'(?:-R|--repo)[ =]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)')
 NAMED_REF_RX = re.compile(r'([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,9})\b')
 NUM_RX = re.compile(r'#(\d{1,9})\b')
+WINDOW_RX = re.compile(r'(\d{1,9})-.')   # the rest of a worker window <code>-<PR>-<branch> after '<code>-'
 STILL_RUNNING = 'tests still running'
 
 
@@ -148,6 +152,8 @@ def touches(e):
         return True
     if e.get('status') in ('skipped', 'failed') or e.get('sig_bad') or e.get('error'):
         return False
+    if any((r.get('source'), r.get('event')) in WORKER_STOPS for r in rows):
+        return False   # a park is no work on the ticket (tangentswarm #718)
     if any(r.get('stage') in events_view.WEBHOOK_STAGES for r in rows) and base_event(e) in events_view.NOISE:
         return False
     return True
@@ -203,9 +209,10 @@ def history(rows, refs, limit=LIMIT):
 # ---- the phase signals of the timeline (tangentswarm #675) ----------------------------------
 # A signal says where the time goes from the event on:
 #   dev      a worker works (any launcher starts it, or it is resumed)
-#   dev?     the card moves to In Progress: dev, unless a resume is held (no rework slot)
+#   dev?     the card moves to In Progress or Active: dev, unless the worker is idle (a held
+#            resume, a stop or a park since its last start): a move starts no worker (#718)
 #   held     a resume is held: waiting, until a worker starts
-#   stop     the worker stopped: the end of dev (the next signal says what comes)
+#   stop     the worker stopped or was parked: the end of dev (the next signal says what comes)
 #   review   Codex reviews a head
 #   review?  the PR is ready for review: review, when it ends dev
 #   tests    the staging tests of the PR run
@@ -254,10 +261,8 @@ def place_signal(line):
 
 def board_signal(col):
     c = (col or '').strip().lower()
-    if c == 'in progress':
+    if c in ('in progress', 'active'):   # a column move starts no worker (tangentswarm #718)
         return 'dev?'
-    if c == 'active':
-        return 'dev'
     if c == 'auto review':
         return 'review?'
     if c == 'pending':
@@ -271,6 +276,9 @@ def board_signal(col):
 
 # A worker starts: worker-start from any launcher (workeragent.log_start: launcher, p6launch,
 # cursor), and the launch rows of each launcher. (source, event): the action that counts, None: any.
+# A worker stops (tangentswarm #718): it is parked (parking: a board-event park, the fast and
+# backup passes, an exited Claude; slots: a park of a Ready PR or an idle worker).
+WORKER_STOPS = {('parking', 'park'), ('slots', 'park')}
 WORKER_STARTS = {('launcher', 'launch'): None, ('launcher', 'start'): None, ('p6launch', 'p6-launch'): 'launched',
                  ('cursor', 'start'): None}
 
@@ -329,8 +337,10 @@ def phase_signal(e):
     # the follow-up failed and only went to the retry queue, so it does not say the worker works.
     if src == 'slots' and ev in ('resume', 'feedback'):
         return 'dev' if act == 'done' else 'held' if act == 'held' else ''
-    if src == 'stop-hook' and ev == 'stop':
+    if src == 'stop-hook' and ev == 'stop' or (src, ev) in WORKER_STOPS:
         return 'stop'
+    if (src, ev) == ('parking', 'resume'):
+        return 'dev'
     if src == 'codex' and ev == 'codex-round':
         return 'review'
     if src == 'codex' and ev == 'codex-result':
@@ -407,6 +417,37 @@ def repoless(db, nums, want, since):
     return out
 
 
+def window_rows(db, nums, want, since):
+    """The park and resume rows of parking in the window that name no PR (written before
+    tangentswarm #718), each given to the ref of its worker window: <code>-<n>-<branch>, where
+    <code> is the window code of the ref's repo (board.window_code; unique per repo). A row with
+    a repo that is not the ref's repo goes nowhere. '_ref' its ref; never a touch."""
+    codes = {}
+    for k in want:
+        repo, _, n = k.rpartition('#')
+        if repo and n.isdigit() and int(n) in nums:
+            try:
+                code = board.window_code(repo)
+            except Exception:
+                code = None
+            if code and repo not in codes.setdefault(code.lower(), []):
+                codes[code.lower()].append(repo)
+    if not codes:
+        return []
+    q = ("SELECT * FROM events WHERE source = 'parking' AND event IN ('park', 'resume') AND pr IS NULL "
+         "AND stage = 'event' AND received >= ? ORDER BY id")
+    out = []
+    for d in (dict(r) for r in db.execute(q, [since])):
+        w = str(d.get('actor') or '').lower()
+        for code, repos in codes.items():
+            m = WINDOW_RX.match(w[len(code) + 1:]) if w.startswith(code + '-') else None
+            for repo in repos if m else ():
+                k = ref_of(repo, int(m.group(1)))
+                if k in want and (not d.get('repo') or str(d['repo']).lower() == repo):
+                    out.append(dict(d, repo=repo, pr=int(m.group(1)), _ref=k))
+    return out
+
+
 def place_rows(db, nums, want, since):
     """The Staging place lines of the global cascade rows in the window, as one row per PR of
     refs that a row names: source cascade, event place, its own lines only, '_ref' its ref.
@@ -455,7 +496,7 @@ def read_history(db, refs, now=None, days=DAYS):
              f"AND json_extract(CAST(body AS TEXT), '$.projects_v2_item.node_id') IN ({', '.join('?' * len(items))})")
         rows += [dict(r) for r in db.execute(q, [since, *items])]
     rows = with_deliveries(db, rows)
-    extra = repoless(db, nums, want, since) + place_rows(db, nums, want, since)
+    extra = repoless(db, nums, want, since) + window_rows(db, nums, want, since) + place_rows(db, nums, want, since)
     rows = sorted(rows + extra, key=lambda r: (r['id'], r.get('_ref') or ''))
     return [events_feed.described({k: v for k, v in r.items() if k != 'headers'}) for r in rows]
 

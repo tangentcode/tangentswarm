@@ -206,3 +206,19 @@ def test_a_window_with_recent_activity_waits(parent):
     assert run(ops)[0] == [] and parking.read_rows() == []
     ops.rows['%1']['activity'] = NOW - parking.EXITED_QUIET
     assert run(ops)[0] == ['%1']
+
+
+def test_the_park_row_of_an_exited_worker_names_the_pr_of_its_window(parent, monkeypatch):
+    """tangentswarm #718: the timeline of the status page reads the PR of the park row."""
+    from tangentswarm import board
+    got = []
+    monkeypatch.setattr(parking, '_event', lambda event, **kw: got.append((event, kw)))
+    monkeypatch.setattr(board, 'window_code', lambda repo: 'cd' if repo == slots.REPO else None)
+    worktree(parent)
+    worktree(parent, name='platform.other', branch='other', sid='0ef2d77c-8079-4b66-9267-c677ec95a5be')
+    ops = Ops(dict(pane='%378', window='cd-735-feat', cwd=str(parent / 'platform.feat')),
+              dict(pane='%379', window='cd-736-not-its-branch', cwd=str(parent / 'platform.other')))
+    done, _ = run(ops)
+    assert sorted(done) == ['%378', '%379']
+    assert sorted((kw['actor'], kw['pr'], kw['repo']) for e, kw in got if e == 'park') == [
+        ('cd-735-feat', 735, slots.REPO), ('cd-736-not-its-branch', None, slots.REPO)]
