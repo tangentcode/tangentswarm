@@ -203,3 +203,87 @@ def test_a_dry_run_moves_nothing():
     assert edits(gh) == [] and gh.cards[(P4, 15)][1] == board.ACTIVE
     assert any('would move' in d for d in ex.done)
     assert not any('moved to Backlog for the launcher' in d for d in ex.done)
+
+
+# -- a rate-limited move must not undo a newer move (Codex on PR #687) -----------------------
+
+LIMIT = 'gh project item-edit: API rate limit exceeded for user ID 1'
+
+
+class LimitedGh(Gh):
+    """The first card edit is rate-limited, and during it someone moves the card to moved_to."""
+    def __init__(self, moved_to):
+        super().__init__()
+        self.moved_to, self.limited = moved_to, False
+
+    def gql(self, q, **v):
+        if q == board.ITEM_COL_Q:
+            col = next(c for it, c in self.cards.values() if it == v['id'])
+            return {'node': {'fieldValueByName': {'name': col}}}
+        return super().gql(q, **v)
+
+    def sh(self, argv):
+        if argv[:3] == ['gh', 'project', 'item-edit'] and not self.limited:
+            self.limited = True
+            self.calls.append(argv)
+            item = argv[argv.index('--id') + 1]
+            for k, (it, _) in list(self.cards.items()):
+                if it == item:
+                    self.cards[k] = (it, self.moved_to)
+            raise RuntimeError(LIMIT)
+        return super().sh(argv)
+
+
+@pytest.mark.parametrize('moved_to', [board.BLOCKED, board.DEFERRED, board.TRIAGE])
+def test_a_rate_limited_move_does_not_undo_a_newer_hold(moved_to):
+    """Codex on PR #687: the Backlog move is rate-limited, and the card goes to Blocked during
+    the call. The retry starts from Active (what the handler read), so it does not move it."""
+    gh = LimitedGh(moved_to)
+    gh.issue(P4, 20)
+    ex = run(gh, move(board.DEFAULT, board.TRIAGE))
+    assert len(edits(gh)) == 1 and gh.cards[(P4, 20)][1] == moved_to
+    assert not any('moved to Backlog for the launcher' in d for d in ex.done)
+
+
+def test_a_rate_limited_move_of_a_card_still_in_active_is_tried_again():
+    gh = LimitedGh(board.ACTIVE)
+    gh.issue(P4, 21)
+    ex = run(gh, move(board.DEFAULT, board.TRIAGE))
+    assert len(edits(gh)) == 2 and gh.cards[(P4, 21)][1] == board.BACKLOG and ex.errors == []
+
+
+# the neighbors: every Executor move after a fresh column check names that column as frm
+
+def _spy(monkeypatch):
+    seen = []
+    monkeypatch.setattr(board, 'move_card', lambda *a, **kw: seen.append((a[2], kw.get('frm'))))
+    return seen
+
+
+def test_backlog_to_work_names_backlog_as_frm(monkeypatch):
+    seen, gh = _spy(monkeypatch), Gh()
+    gh.issue(P4, 30, col=board.BACKLOG)
+    ex = Ex(gh)
+    ex.repo, ex.board_ = P4, board.DEFAULT
+    ex.backlog_to_work(30)
+    assert seen == [(board.IN_PROGRESS, board.BACKLOG)]
+
+
+def test_hold_blocked_names_backlog_as_frm(monkeypatch):
+    seen, gh = _spy(monkeypatch), Gh()
+    gh.issue(P4, 31, col=board.BACKLOG)
+    ex = Ex(gh)
+    ex.repo, ex.board_, ex.node_kind = P4, board.DEFAULT, 'Issue'
+    ex.hold_blocked(31, 'test')
+    assert seen == [(board.BLOCKED, board.BACKLOG)]
+
+
+def test_answer_by_comment_names_needs_input_as_frm(monkeypatch):
+    seen, gh = _spy(monkeypatch), Gh()
+    gh.issue(P4, 32, col=board.NEEDS_INPUT)
+    ex = Ex(gh)
+    ex.repo, ex.board_, ex.node_kind = P4, board.DEFAULT, 'PullRequest'
+    ex.older_than_question = lambda n, created: None
+    ex.deliver_answer = lambda n, text, body=None: (True, 'relayed')
+    ex.answer_by_comment(W.Action('issue_comment', 32, args={'body': 'yes', 'url': 'u'}), None)
+    assert seen == [(board.IN_PROGRESS, board.NEEDS_INPUT)]

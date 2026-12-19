@@ -1089,9 +1089,13 @@ class Executor:
                 col = self.board_item(n, repo)[1]
         return node.get('state'), col
 
-    def move(self, n, item, col, repo=None, retry=False, expect=None):
+    def move(self, n, item, col, repo=None, retry=False, expect=None, frm=None):
         """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
         each ghretry.BACKOFF delay, while the card is still in expect (or col).
+        frm (Codex on PR #687): the column the caller read right before the move. A rate-limit
+        retry (cardmove.retry) then moves only a card still in frm: a card that a person or
+        another handler moved during the backoff stays (cardmove.Changed). Without it, the
+        retry starts from the column read after the first failure, and undoes that newer move.
         tangentswarm #177 (#184): an archived card is not moved: a note, no error, no wake, and
         the action goes on. Returns False then, else True."""
         from . import harmless
@@ -1100,7 +1104,7 @@ class Executor:
             return self.note(f"would move {name} to {col}")
         try:
             board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
-                            sleep=self.gh_sleep if retry else None, expect=expect)
+                            sleep=self.gh_sleep if retry else None, expect=expect, frm=frm)
         except harmless.Skip as e:
             self.note(f"{name} not moved to {col}: skipped ({e.reason})")
             return False
@@ -2240,7 +2244,7 @@ class Executor:
                 self.note(f"would add the {BLOCKED_LABEL} label to {repo}#{x}")
             else:
                 self._sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{x}/labels', '-f', f'labels[]={BLOCKED_LABEL}'])
-        self.move(n, item, board.BLOCKED)
+        self.move(n, item, board.BLOCKED, frm=board.BACKLOG)
 
     def backlog_to_work(self, n):
         """tangentswarm #203: the worker of PR n has Michal's answer (his Needs Input -> Backlog
@@ -2251,7 +2255,7 @@ class Executor:
         item, col = self.card_direct(n)
         if not item or col != board.BACKLOG:
             return self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.BACKLOG}: not moved")
-        self.move(n, item, board.IN_PROGRESS)
+        self.move(n, item, board.IN_PROGRESS, frm=board.BACKLOG)
 
     def answer_by_comment(self, a, item):
         """tangentswarm #176 (Michal 2026-12-01 2:36 PM ET): his comment on a PR whose card is in
@@ -2281,7 +2285,7 @@ class Executor:
         if not item or col != board.NEEDS_INPUT:
             self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.NEEDS_INPUT}: not moved")
         else:
-            self.move(n, item, board.IN_PROGRESS)
+            self.move(n, item, board.IN_PROGRESS, frm=board.NEEDS_INPUT)
         self.note(f"#{n}: the owner bot's comment relayed as its answer ({note})" if a.args.get('owner_bot')
                   else f"#{n}: Michal's comment relayed as his answer ({note})")
 
@@ -2691,7 +2695,7 @@ class Executor:
         item, col = self.card_direct(n)
         if not item or col != board.ACTIVE:
             return self.note(f"{self.repo}#{n}: the card is in {col or 'no column'} now, not {board.ACTIVE}: not moved")
-        if self.move(n, item, board.BACKLOG) and not self.dry:
+        if self.move(n, item, board.BACKLOG, frm=board.ACTIVE) and not self.dry:
             self.note(f"{self.repo}#{n}: approved into {board.ACTIVE} with no PR: moved to {board.BACKLOG} for the launcher")
 
     triage_tell = None  # tangentswarm #616: alerts.tell_methbot; tests set a fake
