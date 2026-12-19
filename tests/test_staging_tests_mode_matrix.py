@@ -4,7 +4,8 @@ Staging tests, in the two board-flow places that read it.
 Axes:
   - the repo's mode: github (default), local by the swarm-staging-tests override, local by
     config.toml, and local asked for but with no scripts/affected-tests (stays github);
-  - the local run record of the head: missing, running, pass, fail;
+  - the local run record of the head: missing, running, pass, fail, error (a runner setup
+    error, tangentswarm #712: a hold, never a send-back);
   - a GitHub run already dispatched for this head by the Staging place (in flight) or not;
   - the place: the Staging place tests step (stagingplace.Place.step_tests) and the Ready
     merge CI check (readymerge.ReadyMerge.ci_problem);
@@ -25,7 +26,7 @@ WF = 'web.yml'
 GREEN = {'status': 'completed', 'conclusion': 'success', 'name': WF}
 
 MODES = ('github', 'local-override', 'local-config', 'local-no-runner')
-RECORDS = ('missing', 'running', 'pass', 'fail')
+RECORDS = ('missing', 'running', 'pass', 'fail', 'error')
 INFLIGHT = (False, True)
 
 PLACE_MATRIX = list(itertools.product(MODES, RECORDS, INFLIGHT))
@@ -58,7 +59,7 @@ def set_record(record, repo):
     if record == 'missing':
         return
     st = {'repo': repo, 'pr': 7, 'head': H, 'status': record, 'started': 0, 'pid': None,
-          'groups': [{'name': 'vitest', 'status': 'pass'}], 'error': 'vitest exited 1' if record == 'fail' else None}
+          'groups': [{'name': 'vitest', 'status': 'pass'}], 'error': {'fail': 'vitest exited 1', 'error': 'runner setup error: no module numpy'}.get(record)}
     if record == 'running':
         import time
         st['started'] = int(time.time())
@@ -106,6 +107,9 @@ def test_staging_place_tests_step(tmp_path, monkeypatch, mode, record, inflight)
         assert res == 'hold' and starts.calls == [] and any('still running' in x for x in logs)
     elif record == 'pass':
         assert res == 'next' and rec['step'] == 'deploy' and starts.calls == []
+    elif record == 'error':  # tangentswarm #712: the host's fault: hold, ask start() to retry
+        assert res == 'hold' and starts.calls == [(PTW, 7, H, 'feat')]
+        assert any('setup error' in x and 'no module numpy' in x for x in logs)
     else:
         assert res[0] == 'fail' and 'vitest exited 1' in res[1] and starts.calls == []
 
@@ -142,5 +146,8 @@ def test_ready_merge_ci_check(tmp_path, monkeypatch, mode, record, repo):
         assert not m.wait and [r['local']['status'] for r in m.red] == ['fail']
     elif record == 'running':
         assert 'still running' in why and m.wait and m.red == [] and starts.calls == []
+    elif record == 'error':  # tangentswarm #712: a wait with no rework, and start() may retry
+        assert 'wait for the runner' in why and 'no module numpy' in why
+        assert m.wait and m.red == [] and starts.calls == [(repo, 7, H, 'feat')]
     else:  # missing: no green GitHub run either, so the local run starts once
         assert 'started' in why and m.wait and starts.calls == [(repo, 7, H, 'feat')]

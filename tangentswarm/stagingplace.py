@@ -912,6 +912,12 @@ class Place:
         if kind == 'fail':
             why = f"local tests on {head[:8]} failed: {st.get('error') or st.get('failed_group') or 'failed'}"
             return 'fail', why, None, localtests.fail_log(st)
+        if kind == 'error':  # tangentswarm #712: the runner's setup failed, not the PR: hold
+            self.out(f"place: #{n} local test runner setup error on {head[:8]}, not the PR's fault "
+                     f"(tried again {localtests.setup_retry_s() // 60} min after it): {st.get('error') or '?'}")
+            if not self.dry:
+                localtests.start(self.repo, n, head, p.get('branch') or '')  # no-op until the retry time
+            return 'hold'
         if kind == 'running':
             elapsed = max(0, int(self.now() - st.get('started', self.now())))
             done = [g['name'] for g in st.get('groups') or [] if g.get('status') == 'pass']

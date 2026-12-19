@@ -50,9 +50,19 @@ sites = { work = "work.example.test", minavo = "minavo.example.test" }
 # The other keys are optional. Each is one table keyed by owner/repo, or one value for all.
 # checkout: the plain clone the runner fetches into (default ~/ver/<repo name>).
 # checkout = { "tangentcode/platform" = "~/ver/platform" }
-# venv: the Python venv of the test worktree (default <checkout>/.venv, else the first
-# ~/ver/<repo name>.<slug>/.venv of a worker tree).
+# venv: a Python venv for the test worktree. Without it, the runner builds its own venv from
+# python_requirements (tangentswarm #712), else uses <checkout>/.venv. It never borrows the
+# venv of a worker tree.
 # venv = { "tangentcode/platform" = "~/ver/platform/.venv" }
+# python_requirements: the pip install arguments of the runner's own venv; "-r PATH" is a
+# requirements file of the repo at the tested head. Default for tangentcode/platform: what its
+# GitHub Staging jobs install (api/requirements*.txt, playwright, lxml, numpy, pillow, requests,
+# chess, pyyaml). The venv is kept in ~/.local/state/swarm-flow/local-test-deps, one per digest.
+# python_requirements = { "tangentcode/platform" = ["-r api/requirements.txt", "numpy"] }
+# python: the Python that builds that venv (default python3).
+# A run that ends in a runner setup error (a venv that cannot be built, a test package the venv
+# lacks) holds the PR, sends nothing back, and is tried again after this many minutes.
+setup_retry_minutes = 30
 # suites: the scripts/affected-tests groups to run (the ones GitHub Staging runs). Default
 # for tangentcode/platform: vitest, api-docs, rs, ptw-ref, ci, mna, mna-diagram; other repos
 # run every group.

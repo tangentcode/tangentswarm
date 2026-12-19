@@ -1343,8 +1343,14 @@ to pass on the PR head. Each repo has one of two modes:
   (`tangentswarm/localtests.py`). The groups run one after the other in `~/bin/test-slot`, in
   a detached worktree of the repo's own (`~/.local/state/swarm-flow/local-ci/<owner>__<repo>`),
   with `node_modules` installed by `npm ci` from the head's own lockfile (cached by its
-  digest). A red vitest file gets one serial retry. One local run at a time on the host, for
-  every repo. A pass satisfies hr-gate row 5. A run record is kept per repo and head
+  digest). Python tests use the runner's own venv, built from the repo's
+  `python_requirements` (for tangentcode/platform: what its GitHub Staging jobs install) and
+  cached by their digest; it never borrows a worker tree's venv (tangentswarm #712). A red
+  vitest file gets one serial retry. One local run at a time on the host, for every repo. A
+  pass satisfies hr-gate row 5. A runner setup error (a venv that cannot be built, or a test
+  package that the venv lacks: `No module named X` for an X that is not a module of the repo)
+  is status `error`: the PR holds, nobody sends it back, and the run starts again after
+  `setup_retry_minutes`. A run record is kept per repo and head
   (`~/.local/state/swarm-flow/local-tests/<owner>__<repo>/<head>.json`).
 
 The switch changes no GitHub workflow file, so it is reversible at any time. A GitHub run
@@ -1363,7 +1369,8 @@ The mode of a repo is the first of: the switch above (the file
 `[staging_tests] mode` table in config.toml, the prototype file
 `~/.local/state/swarm-flow/test-mode` (tangentcode/platform only), and `github`. A repo whose
 checkout has no `scripts/affected-tests` stays on `github`. The other `[staging_tests]` keys
-(checkout, venv, suites, timeout_minutes) are in `config.example.toml`.
+(checkout, venv, python_requirements, python, suites, timeout_minutes,
+setup_retry_minutes) are in `config.example.toml`.
 
 ### swarm-flow: the just-in-time flow
 

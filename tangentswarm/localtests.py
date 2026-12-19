@@ -32,6 +32,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -57,7 +58,24 @@ DEFAULT_TIMEOUT_MINUTES = 30
 DEFAULT_SUITES = {
     'tangentcode/platform': ('vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-diagram'),
 }
+# tangentswarm #712: the Python packages the GitHub Staging jobs install (rs.yml: playwright,
+# lxml, numpy, pillow, requests, chess; its CI contract step: pyyaml; mna.yml: api/requirements.txt),
+# for a repo with no [staging_tests] python_requirements entry. An entry "-r PATH" names a
+# requirements file of the repo, read at the tested head. The runner builds its own venv from
+# them; it never borrows the venv of a worker tree.
+DEFAULT_PY_REQUIREMENTS = {
+    'tangentcode/platform': ('-r api/requirements.txt', '-r api/requirements-test.txt',
+                             'playwright==1.64.*', 'lxml', 'numpy', 'pillow', 'requests', 'chess',
+                             'pyyaml'),
+}
+# A run that ends in a runner setup error (status 'error') is started again after this.
+DEFAULT_SETUP_RETRY_MINUTES = 30
 HEAD_RE = re.compile(r'^[0-9a-f]{7,64}$')
+
+
+class SetupError(Exception):
+    """The runner could not set up the tests (its venv, a missing test package). It is not
+    the PR's fault: the run record gets status 'error', and nobody sends the PR back."""
 
 
 # ---------------------------------------------------------------- settings
@@ -84,6 +102,20 @@ def suites(repo: str):
     """The groups to run (a tuple), or None for every group scripts/affected-tests picks."""
     v = _per_repo('suites', repo, DEFAULT_SUITES.get(repo))
     return tuple(v) if v is not None else None
+
+
+def py_requirements(repo: str) -> tuple:
+    """The pip install arguments of the runner venv ("-r PATH" for a requirements file of the
+    repo), or () when the repo has none: then the runner uses <checkout>/.venv when it exists."""
+    v = _per_repo('python_requirements', repo, DEFAULT_PY_REQUIREMENTS.get(repo))
+    if isinstance(v, str):
+        v = [v]
+    return tuple(str(x) for x in v or ())
+
+
+def setup_retry_s() -> int:
+    v = config.get('staging_tests', 'setup_retry_minutes', default=DEFAULT_SETUP_RETRY_MINUTES)
+    return int(float(v) * 60)
 
 
 def timeout_s() -> int:
@@ -242,7 +274,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
     if not st:
         return 'missing', None
     status = st.get('status')
-    if status in ('pass', 'fail'):
+    if status in ('pass', 'fail', 'error'):
         return status, st
     if status != 'running':
         return 'missing', None
@@ -269,9 +301,11 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
 
 def verdict(repo: str, head: str, state_dir: Path | None = None,
             now: float | None = None) -> tuple[str, dict | None]:
-    """('pass' | 'fail' | 'running' | 'missing', record). A running record whose runner died
-    or ran too long becomes 'fail'. The check and that write hold the state lock, so a
-    runner that finishes at the same moment is not overwritten with a stale 'fail'."""
+    """('pass' | 'fail' | 'error' | 'running' | 'missing', record). 'error' is a runner setup
+    error (tangentswarm #712): not the PR's fault, so no caller sends the PR back for it. A
+    running record whose runner died or ran too long becomes 'fail'. The check and that write
+    hold the state lock, so a runner that finishes at the same moment is not overwritten with
+    a stale 'fail'."""
     with _state_lock(repo, state_dir):
         return _verdict(repo, head, state_dir, now)
 
@@ -327,12 +361,15 @@ def start(repo: str, pr: int, head: str, branch: str = '',
           state_dir: Path | None = None, spawn=None) -> dict:
     """Start a detached local test run for (repo, head), unless one runs or has finished.
     The check and the spawn hold the state lock: two callers (the Staging step and the Ready
-    merge) start one run, not two."""
+    merge) start one run, not two. A run that ended in a setup error (tangentswarm #712) is
+    started again only setup_retry_s() after it finished: the fix is on the host, not in the PR."""
     d = repo_dir(repo, state_dir)
     d.mkdir(parents=True, exist_ok=True)
     with _state_lock(repo, state_dir):
         kind, cur = _verdict(repo, head, state_dir, None)
         if kind in ('running', 'pass') and cur:
+            return cur
+        if kind == 'error' and cur and time.time() - (cur.get('finished') or 0) < setup_retry_s():
             return cur
         stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
         log_path = d / f'{head[:8]}-{stamp}.log'
@@ -434,19 +471,127 @@ def _link_lockfile_modules(pkg: Path, wt: Path, sub: str, log_fp) -> None:
     nm.symlink_to(target)
 
 
-def _venv(repo: str, src: Path) -> Path | None:
-    """[staging_tests] venv, else <checkout>/.venv, else the .venv of a worker tree
-    ~/ver/<name>.<slug> (sorted, first found)."""
+def _base_python() -> str:
+    """The Python that builds the runner venv ([staging_tests] python, default python3)."""
+    v = str(config.get('staging_tests', 'python', default='python3'))
+    found = shutil.which(os.path.expanduser(v))
+    if not found:
+        raise SetupError(f'no Python {v!r} on this host to build the test venv')
+    return found
+
+
+REQ_INCLUDE = re.compile(r'^\s*(?:-r|-c|--requirement|--constraint)(?:\s*=\s*|\s+|(?=\S))(\S+)')
+
+
+def _req_lines(text: str) -> list[str]:
+    """The logical lines of a requirements file, as pip's req_file.preprocess reads them: a
+    line that ends in a backslash goes on with the next line (Codex on PR #725), and a comment
+    ('#' at the start or after whitespace) is removed."""
+    out, cur = [], ''
+    for raw in text.splitlines():
+        if raw.endswith('\\') and not re.match(r'^\s*#', raw):
+            cur += raw[:-1] + ' '
+            continue
+        out.append(cur + raw)
+        cur = ''
+    if cur:
+        out.append(cur)
+    return [re.sub(r'(^|\s+)#.*$', '', line) for line in out]
+
+
+def _hash_requirements(f: Path, h, seen: set) -> None:
+    """Hash a requirements file and every file it includes (-r, -c, --requirement,
+    --constraint; relative to the including file, as pip reads them), so a change in a nested
+    file builds a new venv (Codex on PR #725). A missing included file is a SetupError."""
+    key = os.path.realpath(f)
+    if key in seen:
+        return
+    seen.add(key)
+    try:
+        data = f.read_bytes()
+    except OSError as e:
+        raise SetupError(f'the requirements file {f} of the test venv cannot be read: {e}') from e
+    h.update(b'\0' + str(f).encode() + b'\0' + data)
+    for line in _req_lines(data.decode(errors='replace')):
+        m = REQ_INCLUDE.match(line)
+        if m and '://' not in m.group(1):
+            _hash_requirements(f.parent / os.path.expanduser(m.group(1)), h, seen)
+
+
+def _runner_venv(repo: str, wt: Path, reqs: tuple, log_fp) -> Path:
+    """tangentswarm #712: the runner's own venv with reqs installed, in DEPS_DIR and keyed by
+    the digest of the base Python, the entries and the requirements files at the head (one
+    build per digest, under a lock; the marker is written only after every step succeeded).
+    Any failure is a SetupError, and a half-built venv is removed before the next try."""
+    base = _base_python()
+    h = hashlib.sha256(os.path.realpath(base).encode())
+    args, seen = [], set()
+    for r in reqs:
+        h.update(b'\0' + r.encode())
+        if r.startswith('-r'):
+            rel = r[2:].strip()
+            f = wt / rel
+            if not f.is_file():
+                raise SetupError(f'the requirements file {rel} of the test venv is not in the head')
+            _hash_requirements(f, h, seen)
+            args += ['-r', str(f)]
+        else:
+            args.append(r)
+    digest = h.hexdigest()[:16]
+    venv = DEPS_DIR / f'venv-{digest}'
+    marker = venv / '.installed'
+    py = venv / 'bin/python'
+    slot = [str(TEST_SLOT)] if TEST_SLOT.exists() else []
+    with _flock(DEPS_DIR / f'.venv-{digest}.lock'):  # one build per digest at a time
+        if marker.exists():
+            return venv
+        if venv.exists() or venv.is_symlink():  # a build that failed halfway
+            shutil.rmtree(venv, ignore_errors=True)
+        log_fp.write(f'local tests: building the test venv {venv.name}: pip install {" ".join(reqs)}\n')
+        log_fp.flush()
+        steps = [[base, '-m', 'venv', str(venv)],
+                 slot + [str(py), '-m', 'pip', 'install', '-q', *args]]
+        try:
+            for argv in steps:
+                subprocess.run(argv, cwd=wt, stdout=log_fp, stderr=subprocess.STDOUT, check=True)
+            if (venv / 'bin/playwright').exists():  # rs.yml: python -m playwright install chromium
+                subprocess.run(slot + [str(py), '-m', 'playwright', 'install', 'chromium'],
+                               cwd=wt, stdout=log_fp, stderr=subprocess.STDOUT, check=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise SetupError(f'the test venv {venv.name} could not be built: {type(e).__name__}: {e}') from e
+        marker.write_text(digest + '\n')  # only after every step succeeded
+    return venv
+
+
+def _venv(repo: str, src: Path, wt: Path, log_fp) -> Path | None:
+    """The venv of the test worktree: [staging_tests] venv, else the runner's own venv when the
+    repo has python requirements (tangentswarm #712), else <checkout>/.venv, else None. It never
+    borrows the .venv of a worker tree ~/ver/<name>.<slug>: that venv lacks test packages."""
     v = _per_repo('venv', repo)
     if v:
         p = Path(os.path.expanduser(str(v)))
-        return p if p.exists() else None
+        if not p.exists():
+            raise SetupError(f'[staging_tests] venv {p} does not exist')
+        return p
+    reqs = py_requirements(repo)
+    if reqs:
+        return _runner_venv(repo, wt, reqs, log_fp)
     if (src / '.venv').exists():
         return src / '.venv'
-    for cand in sorted(src.parent.glob(f'{src.name}.*/.venv')):
-        if cand.exists():
-            return cand
     return None
+
+
+def _link_venv(link: Path, target: Path | None) -> None:
+    """Point <worktree>/.venv at target. A link that an older runner made to another venv (a
+    worker's, tangentswarm #712) is replaced; a real directory is never removed."""
+    if link.is_symlink():
+        if target is not None and os.readlink(link) == str(target):
+            return
+        link.unlink()
+    elif link.exists():
+        raise SetupError(f'{link} is a real directory; not replacing it')
+    if target is not None:
+        link.symlink_to(target)
 
 
 def _prepare_worktree(repo: str, head: str, branch: str, log_fp) -> Path:
@@ -478,13 +623,7 @@ def _prepare_worktree(repo: str, head: str, branch: str, log_fp) -> Path:
     # Install this commit's lockfile, the way GitHub web.yml runs npm ci. The checkout's own
     # node_modules can hold older packages.
     _use_lockfile_node_modules(wt, log_fp)
-    venv = wt / '.venv'
-    if not venv.exists():
-        found = _venv(repo, src)
-        if found:
-            if venv.is_symlink():
-                venv.unlink()  # a dangling link
-            venv.symlink_to(found)
+    _link_venv(wt / '.venv', _venv(repo, src, wt, log_fp))
     return wt
 
 
@@ -532,6 +671,66 @@ VITEST_FAILED_FILE = re.compile(r'^\s*\u276f\s+(\S+\.(?:test|spec)\.[cm]?[jt]sx?
 def vitest_failed_files(log_text: str) -> list[str]:
     """The test files a vitest run reports as failed (the lines with the U+276F marker)."""
     return sorted(set(VITEST_FAILED_FILE.findall(re.sub(r'\x1b\[[0-9;]*m', '', log_text))))
+
+
+MISSING_MODULE = re.compile(r"ModuleNotFoundError: No module named '([A-Za-z_][\w.]*)'")
+
+
+def missing_modules(log_text: str) -> list[str]:
+    """The full names of the modules a Python test run could not import."""
+    return sorted(set(MISSING_MODULE.findall(log_text)))
+
+
+def _importable(py: str, names: list, cwd: Path) -> set:
+    """The names of names that the test interpreter py finds (importlib.util.find_spec). A
+    probe that fails counts every name as importable: then nothing is a setup error."""
+    code = ('import importlib.util, json, sys\n'
+            'out = []\n'
+            'for n in sys.argv[1:]:\n'
+            '    try:\n'
+            '        if importlib.util.find_spec(n) is not None: out.append(n)\n'
+            '    except Exception: pass\n'
+            'print(json.dumps(out))\n')
+    try:
+        r = subprocess.run([py, '-c', code, *names], cwd=cwd, capture_output=True, text=True, timeout=60)
+        return set(json.loads(r.stdout)) if r.returncode == 0 else set(names)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return set(names)
+
+
+def _repo_modules(wt: Path) -> set:
+    """The names a module of the repo can have, at the head and on origin/main: each
+    directory and each .py file stem. A module the head deleted is still the repo's."""
+    names = set()
+    for argv in (['git', '-C', str(wt), 'ls-files'],
+                 ['git', '-C', str(wt), 'ls-tree', '-r', '--name-only', 'origin/main']):
+        try:
+            out = subprocess.run(argv, capture_output=True, text=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for path in out.splitlines():
+            *dirs, leaf = path.split('/')
+            names.update(dirs)
+            if leaf.endswith('.py'):
+                names.add(leaf[:-3])
+    return names
+
+
+def setup_gap(log_text: str, wt: Path, py: str | None = None) -> list[str]:
+    """tangentswarm #712: the missing modules of a failed group that are test packages the
+    runner venv lacks, so the PR did not cause them. A name counts only when it is a top-level
+    name (Python names the first missing part, so 'pkg.sub' means pkg was found: a bad import
+    of the PR; Codex on PR #725), it is not a module of the repo, and the test interpreter py
+    really cannot find it."""
+    cand = [m for m in missing_modules(log_text) if '.' not in m]
+    if not cand:
+        return []
+    ours = _repo_modules(wt)
+    cand = [m for m in cand if m not in ours]
+    if not cand:
+        return []
+    found = _importable(py or 'python3', cand, wt)
+    return [m for m in cand if m not in found]
 
 
 def run_once(repo: str, pr: int, head: str, branch: str = '',
@@ -598,12 +797,15 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 group_offset = log_fp.tell()
                 r = subprocess.run(slot + list(g.argv), cwd=wt / g.cwd, env={**env_base, **g.env},
                                    stdout=log_fp, stderr=subprocess.STDOUT)
-                if r.returncode != 0 and g.name == 'vitest':
-                    # A flaky vitest file gets one serial retry, like a GitHub re-run.
+                group_text = ''
+                if r.returncode != 0:
                     log_fp.flush()
                     with open(log_fp.name, errors='replace') as reader:
                         reader.seek(group_offset)
-                        failed_files = vitest_failed_files(reader.read())
+                        group_text = reader.read()
+                if r.returncode != 0 and g.name == 'vitest':
+                    # A flaky vitest file gets one serial retry, like a GitHub re-run.
+                    failed_files = vitest_failed_files(group_text)
                     if failed_files:
                         print(f"--- [vitest] retrying failed files once: {failed_files} ---",
                               file=log_fp, flush=True)
@@ -625,12 +827,20 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 print(f"--- [{g.name}] exit={r.returncode} duration={dt}s load={ld} | {mm} ---",
                       file=log_fp, flush=True)
                 if r.returncode != 0:
+                    gap = setup_gap(group_text, wt, env_base.get('MN_TEST_PY'))
+                    if gap:  # tangentswarm #712: the runner venv lacks a test package
+                        raise SetupError(f"the test venv has no module {', '.join(gap)} "
+                                         f"(group {g.name} exited {r.returncode}); add it to "
+                                         "[staging_tests] python_requirements")
                     failed_group = g.name
                     error = f'{g.name} exited {r.returncode}'
                     break
             st['failed_group'] = failed_group
             st['error'] = error
             st['status'] = 'fail' if failed_group else 'pass'
+        except SetupError as e:  # tangentswarm #712: the host's fault, not the PR's
+            st['error'] = f'runner setup error: {e}'
+            st['status'] = 'error'
         except Exception as e:
             st['error'] = f'{type(e).__name__}: {e}'
             st['status'] = 'fail'
