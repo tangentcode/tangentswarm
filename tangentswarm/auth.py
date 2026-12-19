@@ -13,7 +13,8 @@ and the authorization-server routes) and adds one of two modes.
   that stores its state in sqlite at ~/.local/state/tangentswarm/auth.db. It supports:
     - Authorization code with PKCE and dynamic client registration, for interactive
       clients. The admin approves the authorize step with the local admin password or
-      a one-time approval code from `swarm auth approve`.
+      a one-time approval code from `swarm auth approve`, or with one tap on Approve in a
+      browser that holds the signed admin session cookie (#703).
     - client_credentials for confidential clients made with `swarm auth client add`.
       The CLI shows the secret once and stores only its hash.
     - Pre-issued bearer tokens from `swarm auth token issue`.
@@ -226,6 +227,7 @@ CREATE TABLE IF NOT EXISTS pending (
   expires_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS approvals (
   code_hash TEXT PRIMARY KEY, expires_at REAL NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
 
 
@@ -247,6 +249,13 @@ class AuthStore:
     def x(self, sql, args=()):
         with self._lock:
             return self.db.execute(sql, args).fetchall()
+
+    def changed(self, sql, args=()):
+        """Run one write statement and return its row count. sqlite runs each statement
+        atomically, also across processes, so a guarded UPDATE or DELETE that changed one
+        row is the one caller that won."""
+        with self._lock:
+            return self.db.execute(sql, args).rowcount
 
     # -- admin password -----------------------------------------------------
     @property
@@ -272,13 +281,30 @@ class AuthStore:
         self.x('INSERT INTO approvals VALUES (?,?,0)', (token_hash(code), time.time() + ttl))
         return code
 
+    def check_approval(self, code):
+        """True if the code is valid now. Does not use it up (for GET pages)."""
+        rows = self.x('SELECT expires_at, used FROM approvals WHERE code_hash=?', (token_hash(code.strip()),))
+        return bool(rows) and not rows[0]['used'] and rows[0]['expires_at'] >= time.time()
+
     def consume_approval(self, code):
-        h = token_hash(code.strip())
-        rows = self.x('SELECT expires_at, used FROM approvals WHERE code_hash=?', (h,))
-        if not rows or rows[0]['used'] or rows[0]['expires_at'] < time.time():
-            return False
-        self.x('UPDATE approvals SET used=1 WHERE code_hash=?', (h,))
-        return True
+        # one guarded UPDATE, so two requests with the same code cannot both win
+        return self.changed('UPDATE approvals SET used=1 WHERE code_hash=? AND used=0 AND expires_at>=?',
+                            (token_hash(code.strip()), time.time())) == 1
+
+    def release_approval(self, code):
+        """Give a consumed code back when the step it was used for failed."""
+        self.x('UPDATE approvals SET used=0 WHERE code_hash=?', (token_hash(code.strip()),))
+
+    # -- admin browser sessions ----------------------------------------------
+    def session_key(self):
+        """The HMAC key for admin session cookies. Made on first use; INSERT OR IGNORE
+        keeps the first key when two processes make one at the same time."""
+        self.x("INSERT OR IGNORE INTO meta VALUES ('session_key', ?)", (secrets.token_hex(32),))
+        return bytes.fromhex(self.x("SELECT v FROM meta WHERE k='session_key'")[0]['v'])
+
+    def rotate_session_key(self):
+        """Sign out every browser: cookies signed with the old key stop working."""
+        self.x("INSERT OR REPLACE INTO meta VALUES ('session_key', ?)", (secrets.token_hex(32),))
 
     # -- clients -----------------------------------------------------------------
     def save_client(self, info: dict, kind: str, secret_hash=None):
@@ -341,9 +367,16 @@ class AuthStore:
         rows = self.x('SELECT * FROM pending WHERE req_id=?', (req_id,))
         if not rows or rows[0]['expires_at'] < time.time():
             return None
-        if consume:
-            self.x('DELETE FROM pending WHERE req_id=?', (req_id,))
+        # a double click or two tabs: only the caller whose DELETE removed the row wins
+        if consume and self.changed('DELETE FROM pending WHERE req_id=?', (req_id,)) != 1:
+            return None
         return dict(rows[0])
+
+    def latest_pending(self):
+        """The newest authorization request that has not expired, or None."""
+        rows = self.x('SELECT * FROM pending WHERE expires_at>=? ORDER BY expires_at DESC LIMIT 1',
+                      (time.time(),))
+        return dict(rows[0]) if rows else None
 
     def put_code(self, code, data_json, expires_at):
         self.x('INSERT INTO codes VALUES (?,?,?)', (token_hash(code), data_json, expires_at))
@@ -631,15 +664,78 @@ class ExternalTokenVerifier:
 # ---------------------------------------------------------------------------
 # HTTP routes added next to the SDK's routes, /token for client_credentials and /login
 
-LOGIN_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>tangentswarm login</title>
-<style>body{{font-family:sans-serif;max-width:32em;margin:4em auto}}input{{font-size:1.1em;width:100%;margin:.3em 0}}</style>
-</head><body><h2>Authorize MCP client</h2>
+# Admin browser session (tangentswarm #703). After the admin signs in once on the issuer
+# origin (password or a one-time code), /login sets a signed cookie. With it, /login shows
+# one "Approve" button with a CSRF token instead of the password and code fields.
+SESSION_COOKIE = 'tsw_admin'
+SESSION_PATH = '/login'           # sent to /login and /login/session only
+SESSION_TTL = 90 * 24 * 3600
+
+
+def _sign(key: bytes, msg: str) -> str:
+    return hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
+
+
+def make_session(store: AuthStore, ttl=SESSION_TTL, now=None) -> str:
+    """A cookie value: v1.<expiry>.<nonce>.<HMAC-SHA256 of the rest>."""
+    body = f"v1.{int((now or time.time()) + ttl)}.{secrets.token_urlsafe(16)}"
+    return f"{body}.{_sign(store.session_key(), body)}"
+
+
+def verify_session(store: AuthStore, value, now=None):
+    """Return the session nonce if the cookie is signed with the current key and has not
+    expired, else None."""
+    parts = (value or '').split('.')
+    if len(parts) != 4 or parts[0] != 'v1' or not parts[1].isdigit():
+        return None
+    body = '.'.join(parts[:3])
+    if not hmac.compare_digest(parts[3], _sign(store.session_key(), body)):
+        return None
+    if int(parts[1]) < (now or time.time()):
+        return None
+    return parts[2]
+
+
+def csrf_token(store: AuthStore, nonce: str, req_id: str) -> str:
+    """Binds the one-click form to this browser session and this request."""
+    return _sign(store.session_key(), f"csrf.{nonce}.{req_id}")
+
+
+PAGE_HEAD = """<!doctype html><html><head><meta charset="utf-8"><title>tangentswarm login</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{{font-family:sans-serif;max-width:32em;margin:4em auto;padding:0 1em}}
+input{{font-size:1.1em;width:100%;margin:.3em 0}}input[type=submit]{{padding:.6em}}</style></head><body>"""
+# PAGE_HEAD and the pages below are str.format templates: CSS braces are doubled
+
+LOGIN_PAGE = PAGE_HEAD + """<h2>Authorize MCP client</h2>
 <p>Client <b>{client}</b> is asking for: <code>{scopes}</code></p>
 <p>{error}</p>
-<form method="post"><input type="hidden" name="req" value="{req}">
+<form method="post" action="/login"><input type="hidden" name="req" value="{req}">
+<input type="text" name="username" value="admin" autocomplete="username" readonly hidden>
 <label>Admin password<input type="password" name="password" autocomplete="current-password"></label>
-<label>or one-time approval code (<code>swarm auth approve</code>)<input type="text" name="approval"></label>
+<label>or one-time approval code (<code>swarm auth approve</code>)<input type="text" name="approval" value="{code}" autocomplete="off"></label>
 <input type="submit" value="Approve"></form></body></html>"""
+
+ONE_CLICK_PAGE = PAGE_HEAD + """<h2>Authorize MCP client</h2>
+<p>Client <b>{client}</b> is asking for: <code>{scopes}</code></p>
+<p>{error}</p>
+<form method="post" action="/login"><input type="hidden" name="req" value="{req}">
+<input type="hidden" name="csrf" value="{csrf}">
+<input type="submit" value="Approve"></form>
+<p><small>This browser is signed in as the admin.</small></p></body></html>"""
+
+SESSION_PAGE = PAGE_HEAD + """<h2>Sign in this browser</h2>
+<p>{error}</p>
+<form method="post" action="/login/session">
+<input type="text" name="username" value="admin" autocomplete="username" readonly hidden>
+{fields}
+<input type="submit" value="Sign in"></form></body></html>"""
+
+SESSION_FIELDS = """<label>Admin password<input type="password" name="password" autocomplete="current-password"></label>
+<label>or one-time approval code (<code>swarm auth approve</code>)<input type="text" name="approval" autocomplete="off"></label>"""
+
+PAGE_HEADERS = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+                'X-Frame-Options': 'DENY', 'Content-Security-Policy': "frame-ancestors 'none'"}
 
 
 def make_extra_routes(provider: BuiltinProvider):
@@ -680,37 +776,111 @@ def make_extra_routes(provider: BuiltinProvider):
             return _err(error, 'requested scope not allowed for this client')
         return JSONResponse(result, headers={'Cache-Control': 'no-store', 'Pragma': 'no-cache'})
 
+    secure = urllib.parse.urlsplit(provider.config.issuer_url).scheme == 'https'
+
+    def page(html, status=200):
+        return HTMLResponse(html, status, headers=PAGE_HEADERS)
+
+    def set_session(resp):
+        resp.set_cookie(SESSION_COOKIE, make_session(provider.store), max_age=SESSION_TTL,
+                        path=SESSION_PATH, httponly=True, secure=secure, samesite='lax')
+        return resp
+
+    def client_label(client_id):
+        row = provider.store.get_client(client_id)
+        name = json.loads(row['info_json']).get('client_name') if row else None
+        return f"{name} ({client_id})" if name else client_id
+
+    def render_login(request, req_id, pend, error='', status=200, code=''):
+        store = provider.store
+        p = json.loads(pend['params_json'])
+        args = dict(client=escape(client_label(pend['client_id'])),
+                    scopes=escape(' '.join(p.get('scopes') or ALL_SCOPES)),
+                    req=escape(req_id), error=error)
+        nonce = verify_session(store, request.cookies.get(SESSION_COOKIE))
+        if nonce:
+            return page(ONE_CLICK_PAGE.format(csrf=csrf_token(store, nonce, req_id), **args), status)
+        return page(LOGIN_PAGE.format(code=escape(code), **args), status)
+
+    def expired():
+        return page('<p>Authorization request expired or already approved. '
+                    'Start again from your client.</p>', 400)
+
     async def login(request):
         store = provider.store
         if request.method == 'GET':
             req_id = request.query_params.get('req', '')
             pend = store.pop_pending(req_id, consume=False)
             if not pend:
-                return HTMLResponse('<p>Authorization request expired. Start again from your client.</p>', 400)
-            p = json.loads(pend['params_json'])
-            return HTMLResponse(LOGIN_PAGE.format(client=escape(pend['client_id']),
-                                                  scopes=escape(' '.join(p.get('scopes') or ALL_SCOPES)),
-                                                  req=escape(req_id), error=''))
+                return expired()
+            # ?code= only fills in the field: a GET never approves and never uses the code up
+            code = request.query_params.get('code', '').strip()
+            error = ''
+            if code and not store.check_approval(code):
+                error, code = '<b>That approval code is expired or already used.</b>', ''
+            return render_login(request, req_id, pend, error, code=code)
         form = await request.form()
         req_id = str(form.get('req', ''))
+        if not store.pop_pending(req_id, consume=False):
+            return expired()
+        new_session = False
+        used_code = None
+        ok = False
+        if form.get('csrf'):
+            nonce = verify_session(store, request.cookies.get(SESSION_COOKIE))
+            ok = bool(nonce) and hmac.compare_digest(str(form['csrf']), csrf_token(store, nonce, req_id))
+        if not ok and form.get('password') and store.has_admin_password():
+            ok = new_session = store.check_admin_password(str(form['password']))
+        if not ok and form.get('approval'):
+            used_code = str(form['approval'])
+            ok = new_session = store.consume_approval(used_code)
+        if not ok:
+            pend = store.pop_pending(req_id, consume=False)
+            if not pend:
+                return expired()
+            return render_login(request, req_id, pend, '<b>Not approved.</b>', 401)
+        try:
+            url = provider.complete_authorization(req_id)
+        except ValueError:
+            if used_code:
+                store.release_approval(used_code)   # nothing was approved; the code stays usable
+            return expired()
+        resp = RedirectResponse(url, status_code=302)
+        return set_session(resp) if new_session else resp
+
+    async def login_session(request):
+        """Sign this browser in without a pending request. The `swarm auth login-link` URL
+        lands here. A GET only shows the form, because link previews fetch URLs."""
+        store = provider.store
+        if request.method == 'GET':
+            code = request.query_params.get('code', '').strip()
+            signed_in = verify_session(store, request.cookies.get(SESSION_COOKIE))
+            error = '<b>This browser is already signed in.</b>' if signed_in else ''
+            if code and not store.check_approval(code):
+                error, code = '<b>That approval code is expired or already used.</b>', ''
+            if code:
+                fields = f'<input type="hidden" name="approval" value="{escape(code)}">'
+            else:
+                fields = SESSION_FIELDS
+            return page(SESSION_PAGE.format(error=error, fields=fields))
+        form = await request.form()
         ok = False
         if form.get('password') and store.has_admin_password():
             ok = store.check_admin_password(str(form['password']))
         if not ok and form.get('approval'):
             ok = store.consume_approval(str(form['approval']))
         if not ok:
-            pend = store.pop_pending(req_id, consume=False)
-            if not pend:
-                return HTMLResponse('<p>Authorization request expired.</p>', 400)
-            p = json.loads(pend['params_json'])
-            return HTMLResponse(LOGIN_PAGE.format(client=escape(pend['client_id']),
-                                                  scopes=escape(' '.join(p.get('scopes') or ALL_SCOPES)),
-                                                  req=escape(req_id), error='<b>Not approved.</b>'), 401)
-        try:
-            url = provider.complete_authorization(req_id)
-        except ValueError as e:
-            return HTMLResponse(f'<p>{escape(str(e))}</p>', 400)
-        return RedirectResponse(url, status_code=302)
+            return page(SESSION_PAGE.format(error='<b>Not signed in.</b>', fields=SESSION_FIELDS), 401)
+        pend = store.latest_pending()
+        if pend:
+            # open the newest request, ready for one tap on Approve
+            resp = RedirectResponse(f"/login?req={urllib.parse.quote(pend['req_id'])}", status_code=303)
+        else:
+            resp = page(PAGE_HEAD.format() + '<h2>Signed in</h2><p>This browser is signed in for '
+                        f'{SESSION_TTL // 86400} days. A connector sign-in now needs one tap '
+                        'on Approve.</p></body></html>')
+        return set_session(resp)
 
     return [Route('/token', token_endpoint, methods=['POST']),
-            Route('/login', login, methods=['GET', 'POST'])]
+            Route('/login', login, methods=['GET', 'POST']),
+            Route('/login/session', login_session, methods=['GET', 'POST'])]
