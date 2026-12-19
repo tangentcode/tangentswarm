@@ -266,7 +266,7 @@ class Sweep:
         self.dry, self.out, self.st = dry, out, st
         self.results = []
 
-    def gql(self, q, **v):
+    def gql(self, q, /, **v):  # positional-only: a GraphQL variable $q must not clash (#713)
         if self._gql is None:
             from .advance import hr_gate
             self._gql = hr_gate()['gql']
@@ -469,7 +469,7 @@ class Backfill:
         self.dry, self.out = dry, out
         self.results = []
 
-    def gql(self, q, **v):
+    def gql(self, q, /, **v):  # positional-only: a GraphQL variable $q must not clash (#713)
         if self._gql is None:
             from .advance import hr_gate
             self._gql = hr_gate()['gql']

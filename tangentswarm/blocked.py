@@ -80,7 +80,7 @@ ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,
   ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
    closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD, _CARD)
 
-SEARCH_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
+SEARCH_Q = """query($search:String!,$after:String){search(query:$search,type:ISSUE,first:100,after:$after){
  pageInfo{hasNextPage endCursor} nodes{
  ...on Issue{number repository{nameWithOwner} comments(last:100){nodes{body}}}
  ...on PullRequest{number repository{nameWithOwner} comments(last:100){nodes{body}}}}}}"""
@@ -92,7 +92,7 @@ PRS_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,n
  closedByPullRequestsReferences(first:20){nodes{number state repository{nameWithOwner}}}}}}"""
 
 # tangentswarm #590: every open `blocked` item, with the labels of the issues a PR closes (the sanity rules)
-LABELED_Q = """query($q:String!,$after:String){search(query:$q,type:ISSUE,first:100,after:$after){
+LABELED_Q = """query($search:String!,$after:String){search(query:$search,type:ISSUE,first:100,after:$after){
  pageInfo{hasNextPage endCursor} nodes{__typename
  ...on Issue{number repository{nameWithOwner}}
  ...on PullRequest{number repository{nameWithOwner}
@@ -254,7 +254,9 @@ def search_all(gql, query, q, pages=None):
     pages = SEARCH_PAGES if pages is None else pages
     out, after = [], None
     for _ in range(pages):
-        d = gql(query, q=q, **({'after': after} if after else {}))
+        # the variable is $search, not $q: hr-gate's gql(q, **v) takes q as its own first
+        # parameter, so q=... raised "got multiple values for argument 'q'" (tangentswarm #713)
+        d = gql(query, search=q, **({'after': after} if after else {}))
         s = (d or {}).get('search') or {}
         out += [x for x in s.get('nodes') or [] if x]
         info = s.get('pageInfo') or {}
