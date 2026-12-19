@@ -891,3 +891,46 @@ def test_a_failed_move_gives_back_only_its_own_claim(wt, held_before):
     stophook.run(wt, g=g, sh=calls.append, merges=lambda cwd, head: True, sleep=lambda s: None, outcome=outcome)
     assert outcome == {'state': 'held'}
     assert webhook.claim_answer(stophook.REPO, 7) is (not held_before)
+
+
+SLOT_1144 = ('The shot run still waits for the one shared test slot; other workers hold it. '
+             'I wait for the run to finish before I go on.')
+
+
+@pytest.mark.parametrize('text', [
+    SLOT_1144,
+    'The build runs in the background. I check its result before I continue.',
+    'Tests are green. I rebase on main before I go on.',
+])
+def test_a_status_note_with_before_i_go_on_is_not_a_question(wt, tmp_path, text):
+    """tangentswarm #698, platform #1144: a worker that waits on its own test run is not asking
+    Michal, so the Stop hook posts nothing and does not move the card to Needs Input."""
+    t = transcript(tmp_path, text)
+    assert stophook.last_question(str(t)) is None and not stophook.looks_like_asking(text)
+    g = G(run(wt, 'rev-parse', 'HEAD'))
+    g['OPT'] = {'In Progress': 'x', 'Auto Review': 'y'}
+    g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
+    calls = []
+    line = stophook.needs_input(wt, 'feat', str(t), g=g, sh=calls.append, merges=lambda c, h: True)
+    assert line is None and calls == []
+
+
+@pytest.mark.parametrize('text', [
+    'Step 2 changes the API. Please confirm the new route name before I go on.',
+    'Two ways to store the token. Let me know which one you want before I continue.',
+    'I need your go-ahead to drop the old table before I go on.',
+    'This is a question for Michal: keep the old flag.',
+    'Step 2 needs your decision.',
+])
+def test_a_real_ask_still_goes_to_needs_input(wt, tmp_path, text):
+    """tangentswarm #698: the tighter WAITING_RE still catches a worker that asks Michal."""
+    t = transcript(tmp_path, text)
+    assert stophook.last_question(str(t)) == text and stophook.looks_like_asking(text)
+    g = G(run(wt, 'rev-parse', 'HEAD'))
+    g['OPT'] = {'In Progress': 'x', 'Auto Review': 'y'}
+    g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
+    calls = []
+    line = stophook.needs_input(wt, 'feat', str(t), g=g, sh=calls.append, merges=lambda c, h: True)
+    assert 'Moved the card to Needs Input' in line
+    assert any(board.OPTION[board.NEEDS_INPUT] in c for c in calls)
+    assert any(stophook.QUESTION_MARK in str(c) for c in calls)
