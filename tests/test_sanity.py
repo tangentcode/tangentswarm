@@ -1067,3 +1067,73 @@ def test_an_unreadable_sweep_state_checks_the_prs_as_usual(monkeypatch):
     found = sanity.gather({'gql': None}, sweep_snap(), T0, claudes=[], units=[], parked=[], menus=[],
                           testslots=[], labels=[], failed=failed)
     assert rules(found).count(('no-live-claude', 1)) == 2 and 'bad sweep.json' in failed['sweep']
+
+
+# -- tangentswarm #688: a PR whose own rework launch waits in the held queue is a queue --------
+
+def test_a_pr_whose_rework_launch_is_held_or_spooled_gets_no_no_live_claude(monkeypatch):
+    """bex#40 and bex#42: Codex rework sent each back to In Progress with no worker; the rework
+    launch (keyed by the PR) waited in p6launch-held.json while p6launch-held-prs.json was {}.
+    #1 is held, #2 is in the spool, #3 has no launch: only #3 is a fault. An issue launch held
+    with the number 3 does not name PR #3, and TS #1 (the same number in another repo) is not held."""
+    from tangentswarm import p6launch, spool
+    p6launch.hold(P, 1, 'PR #1', brief='/b/rework-1.md', why='no free slot', kind=p6launch.PR, now=T0 - 60)
+    p6launch.hold(P, 3, 'issue 3', why='no free slot', now=T0 - 60)
+    spool.SPOOL.mkdir(parents=True, exist_ok=True)  # a spooled rework launch, as queue_pr writes it
+    (spool.SPOOL / '1-1.req.json').write_text(json.dumps(dict(op='p6launch', repo=P, issue=2, kind=p6launch.PR,
+                                                              brief='/b/rework-2.md', at=T0 - 60)))
+    run = sweep_gather(monkeypatch)
+    monkeypatch.setattr(sanity, 'sweep_waits', lambda now, failed=None: set())
+    assert p6launch.pr_launches(T0) == {(P, 1), (P, 2)}
+    assert run(T0) == [('no-live-claude', 1), ('no-live-claude', 3)]
+    found = sanity.gather({'gql': None}, sweep_snap(), T0, claudes=[], units=[], parked=[], menus=[],
+                          testslots=[], labels=[])
+    assert {(f['repo'], f['n']) for f in found if f['rule'] == 'no-live-claude'} == {(TS, 1), (P, 3)}
+
+
+def test_a_held_rework_launch_past_the_wait_limit_or_gone_is_reported_again(monkeypatch):
+    from tangentswarm import p6launch, sweep
+    monkeypatch.setattr(sweep, 'WAIT_MAX_HOURS', 3)
+    limit = sweep.WAIT_MAX_HOURS * 3600
+    p6launch.hold(P, 1, 'PR #1', brief='/b/r.md', why='no free slot', kind=p6launch.PR, now=T0)
+    run = sweep_gather(monkeypatch)
+    assert run(T0 + limit - 1).count(('no-live-claude', 1)) == 1  # TS #1 only: P #1 still waits
+    assert run(T0 + limit).count(('no-live-claude', 1)) == 2      # past the limit: a fault again
+    p6launch.drop_held(P, 1)  # the launch ran: a worker is there, or it is a fault
+    assert run(T0 + 10).count(('no-live-claude', 1)) == 2
+
+
+def test_an_unreadable_held_queue_checks_the_prs_as_usual(monkeypatch):
+    from tangentswarm import p6launch
+
+    def broken(now):
+        raise ValueError('bad held queue')
+    monkeypatch.setattr(p6launch, 'pr_launches', broken)
+    sweep_gather(monkeypatch)
+    failed = {}
+    found = sanity.gather({'gql': None}, sweep_snap(), T0, claudes=[], units=[], parked=[], menus=[],
+                          testslots=[], labels=[], failed=failed)
+    assert rules(found).count(('no-live-claude', 1)) == 2 and 'bad held queue' in failed['p6launch']
+
+
+def test_a_requeued_held_launch_keeps_its_first_hold_time_for_the_wait_limit(monkeypatch):
+    """Codex on PR #693: retry_held queues a held launch again with held_at (the first hold) and
+    the spool gives it a new at. The wait counts from held_at, waiting or running, so a requeue
+    past the limit is reported; one within the limit is still a queue."""
+    from tangentswarm import p6cap, p6launch, spool, sweep
+    monkeypatch.setattr(sweep, 'WAIT_MAX_HOURS', 3)
+    monkeypatch.setattr(p6cap, 'headroom', lambda **kw: (1, 'a slot is free'))
+    limit = sweep.WAIT_MAX_HOURS * 3600
+    now = T0 + limit
+    p6launch.hold(P, 1, 'PR #1', brief='/b/r.md', why='no free slot', kind=p6launch.PR, now=T0)
+    p6launch.retry_held(live=lambda: 0, out=lambda *a: None, now=now - 60)
+    reqs = spool.in_flight(ops=('p6launch',))
+    assert [(r['issue'], r.get('held_at')) for r in reqs] == [(1, T0)] and not p6launch.held()
+    for f in spool.SPOOL.glob('*.req.json'):  # the spool's own time is the real clock: set it near now
+        f.write_text(json.dumps(dict(json.loads(f.read_text()), at=now - 60)))
+    assert p6launch.pr_launches(now) == set() and p6launch.pr_launches(now - 1) == {(P, 1)}
+    run = sweep_gather(monkeypatch)
+    assert run(now).count(('no-live-claude', 1)) == 2  # TS #1 and P #1: past the limit since the first hold
+    for f in list(spool.SPOOL.glob('*.req.json')):  # running now: the same start time
+        f.rename(f.with_name(f.name.replace('.req.json', '.run.json')))
+    assert p6launch.pr_launches(now) == set() and p6launch.pr_launches(now - 1) == {(P, 1)}
