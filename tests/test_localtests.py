@@ -359,3 +359,215 @@ def test_a_runner_error_records_fail_not_running(monkeypatch, tmp_path):
     assert L.run_once(PTW, 7, H) == 1
     st = L.read_state(PTW, H)
     assert st['status'] == 'fail' and 'CalledProcessError' in st['error'] and st['current_group'] is None
+
+
+# ---------------------------------------------------------------- tangentswarm #712: the runner venv
+#
+# Edge cases: 1 failure and rollback (a failed build leaves no marker, and the next try starts
+# clean; a setup error records 'error', never 'pass' or a PR 'fail'); 2 stale or duplicate
+# events (start() does not rerun an 'error' record before the retry time); 3 legacy state (a
+# worktree .venv link that an older runner made to a worker venv is replaced); 4 concurrent
+# callers (two builds of one venv digest run pip once).
+
+import threading
+
+
+def test_platform_requirements_name_what_github_installs(cfg):
+    reqs = L.py_requirements(PTW)
+    for pkg in ('numpy', 'pillow', 'lxml', 'requests', 'chess', 'pyyaml'):
+        assert pkg in reqs
+    assert any(r.startswith('playwright') for r in reqs) and '-r api/requirements.txt' in reqs
+    assert L.py_requirements(MNV) == ()
+    cfg('[staging_tests]\npython_requirements = { "tangentcode/minavo.app" = ["numpy", "-r req.txt"] }\n')
+    assert L.py_requirements(MNV) == ('numpy', '-r req.txt')
+    cfg('[staging_tests]\nsetup_retry_minutes = 7\n')
+    assert L.setup_retry_s() == 7 * 60
+
+
+class FakePip:
+    """subprocess.run of the venv build: makes the venv dir, records each argv."""
+    def __init__(self, fail_at=None, playwright=True, gate=None):
+        self.calls, self.fail_at, self.playwright, self.gate = [], fail_at, playwright, gate
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        if self.gate:
+            self.gate.wait(10)
+        if argv[1:3] == ['-m', 'venv']:
+            (Path(argv[3]) / 'bin').mkdir(parents=True)
+        elif 'pip' in argv and self.playwright:
+            (Path(argv[argv.index('pip') - 2]).parent / 'playwright').write_text('')
+        if self.fail_at and any(self.fail_at == a for a in argv):
+            raise subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace(returncode=0)
+
+
+@pytest.fixture
+def wt_reqs(tmp_path, monkeypatch):
+    wt = tmp_path / 'wt'
+    (wt / 'api').mkdir(parents=True)
+    (wt / 'api/requirements.txt').write_text('quart\n')
+    monkeypatch.setattr(L, '_base_python', lambda: '/usr/bin/python3')
+    monkeypatch.setattr(L, 'TEST_SLOT', tmp_path / 'no-test-slot')
+    return wt
+
+
+def test_the_runner_venv_is_built_once_with_the_packages(monkeypatch, wt_reqs, tmp_path):
+    pip = FakePip()
+    monkeypatch.setattr(L.subprocess, 'run', pip)
+    reqs = ('-r api/requirements.txt', 'numpy')
+    with open(tmp_path / 'log', 'w') as log:
+        v = L._runner_venv(PTW, wt_reqs, reqs, log)
+        assert v.parent == L.DEPS_DIR and (v / '.installed').exists()
+        install = pip.calls[1]
+        assert install[-3:] == ['-r', str(wt_reqs / 'api/requirements.txt'), 'numpy']
+        assert pip.calls[2][-3:] == ['playwright', 'install', 'chromium']
+        assert L._runner_venv(PTW, wt_reqs, reqs, log) == v and len(pip.calls) == 3  # cached
+        (wt_reqs / 'api/requirements.txt').write_text('quart\nnumpy\n')  # a new list at the head
+        assert L._runner_venv(PTW, wt_reqs, reqs, log) != v and len(pip.calls) == 6
+
+
+def test_a_failed_venv_build_is_a_setup_error_and_the_next_try_starts_clean(monkeypatch, wt_reqs, tmp_path):
+    """Edge case 1: no marker after a failed pip, and the half-built venv is removed."""
+    monkeypatch.setattr(L.subprocess, 'run', FakePip(fail_at='install'))
+    with open(tmp_path / 'log', 'w') as log:
+        with pytest.raises(L.SetupError, match='could not be built'):
+            L._runner_venv(PTW, wt_reqs, ('numpy',), log)
+        built = list(L.DEPS_DIR.glob('venv-*'))
+        assert built and not (built[0] / '.installed').exists()
+        (built[0] / 'bin/stale').write_text('')
+        pip = FakePip()
+        monkeypatch.setattr(L.subprocess, 'run', pip)
+        v = L._runner_venv(PTW, wt_reqs, ('numpy',), log)
+        assert v == built[0] and (v / '.installed').exists() and not (v / 'bin/stale').exists()
+
+
+def test_a_missing_requirements_file_is_a_setup_error(wt_reqs, tmp_path):
+    with open(tmp_path / 'log', 'w') as log, pytest.raises(L.SetupError, match='not in the head'):
+        L._runner_venv(PTW, wt_reqs, ('-r svc/rs/requirements.txt',), log)
+
+
+def test_two_builds_of_one_venv_run_pip_once(monkeypatch, wt_reqs, tmp_path):
+    """Edge case 4: the second caller waits on the lock and then finds the marker."""
+    gate = threading.Event()
+    pip = FakePip(gate=gate)
+    monkeypatch.setattr(L.subprocess, 'run', pip)
+    out = []
+
+    def build():
+        with open(tmp_path / f'log-{threading.get_ident()}', 'w') as log:
+            out.append(L._runner_venv(PTW, wt_reqs, ('numpy',), log))
+    ts = [threading.Thread(target=build) for _ in range(2)]
+    for t in ts:
+        t.start()
+    time.sleep(0.2)
+    gate.set()
+    for t in ts:
+        t.join(15)
+    assert not any(t.is_alive() for t in ts)
+    assert len(out) == 2 and out[0] == out[1]
+    assert sum(1 for c in pip.calls if c[1:3] == ['-m', 'venv']) == 1
+
+
+def test_the_venv_is_never_borrowed_from_a_worker_tree(monkeypatch, tmp_path):
+    src = L.checkout(MNV)
+    worker = src.parent / f'{src.name}.some-slug/.venv'
+    worker.mkdir(parents=True)
+    src.mkdir(parents=True, exist_ok=True)
+    assert L._venv(MNV, src, tmp_path, None) is None  # no requirements, no checkout .venv
+    (src / '.venv').mkdir()
+    assert L._venv(MNV, src, tmp_path, None) == src / '.venv'
+    got = []
+    monkeypatch.setattr(L, '_runner_venv', lambda repo, wt, reqs, log: got.append(reqs) or tmp_path / 'own')
+    assert L._venv(PTW, L.checkout(PTW), tmp_path, None) == tmp_path / 'own'
+    assert got == [L.py_requirements(PTW)]
+
+
+def test_a_configured_venv_that_is_gone_is_a_setup_error(cfg, tmp_path):
+    cfg(f'[staging_tests]\nvenv = "{tmp_path / "gone"}"\n')
+    with pytest.raises(L.SetupError, match='does not exist'):
+        L._venv(PTW, L.checkout(PTW), tmp_path, None)
+
+
+def test_a_legacy_link_to_a_worker_venv_is_replaced(tmp_path):
+    """Edge case 3: an older runner linked the worktree .venv to a worker's venv."""
+    link, worker, own = tmp_path / '.venv', tmp_path / 'worker-venv', tmp_path / 'own'
+    worker.mkdir()
+    own.mkdir()
+    link.symlink_to(worker)
+    L._link_venv(link, own)
+    assert os.readlink(link) == str(own)
+    L._link_venv(link, own)  # the same target: kept
+    assert os.readlink(link) == str(own)
+    L._link_venv(link, None)  # no venv now: no stale link either
+    assert not link.is_symlink() and not link.exists()
+    link.mkdir()
+    with pytest.raises(L.SetupError, match='real directory'):
+        L._link_venv(link, own)
+
+
+def test_missing_modules_are_read_from_the_log():
+    log = ("ModuleNotFoundError: No module named 'numpy'\n"
+           "ModuleNotFoundError: No module named 'PIL.Image'\nImportError: other\n")
+    assert L.missing_modules(log) == ['PIL', 'numpy']
+
+
+NUMPY_LOG = "import numpy as np\nModuleNotFoundError: No module named 'numpy'\nFAILED (errors=3)\n"
+
+
+def test_a_missing_test_package_is_a_setup_error_not_a_red_pr(monkeypatch, tmp_path):
+    """The issue's case: rs fails on 'No module named numpy'. The record is 'error', not 'fail'."""
+    g = Group('rs', [sys.executable, '-c', f'import sys; sys.stdout.write({NUMPY_LOG!r}); sys.exit(1)'])
+    woke = fake_runner(monkeypatch, tmp_path, [g, Group('mna', ['true'])])
+    monkeypatch.setattr(L, '_repo_modules', lambda wt: {'svc', 'rs', 'test_frame_compare'})
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'error' and 'no module numpy' in st['error'] and 'rs' in st['error']
+    assert L.verdict(PTW, H)[0] == 'error' and woke == [(PTW, 7, 'error')]
+
+
+def test_a_missing_module_of_the_repo_is_still_a_red_pr(monkeypatch, tmp_path):
+    log = "ModuleNotFoundError: No module named 'frame_tools'\n"
+    g = Group('rs', [sys.executable, '-c', f'import sys; sys.stdout.write({log!r}); sys.exit(1)'])
+    fake_runner(monkeypatch, tmp_path, [g])
+    monkeypatch.setattr(L, '_repo_modules', lambda wt: {'svc', 'frame_tools'})
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'fail' and st['failed_group'] == 'rs'
+
+
+def test_repo_modules_include_main_and_the_head(tmp_path):
+    wt = tmp_path / 'repo'
+    wt.mkdir()
+    git = ['git', '-C', str(wt), '-c', 'user.name=t', '-c', 'user.email=t@t']
+    subprocess.run(git + ['init', '-q', '-b', 'main'], check=True)
+    (wt / 'gone.py').write_text('')
+    (wt / 'pkg').mkdir()
+    (wt / 'pkg/mod.py').write_text('')
+    subprocess.run(git + ['add', '.'], check=True)
+    subprocess.run(git + ['commit', '-qm', 'main'], check=True)
+    subprocess.run(git + ['update-ref', 'refs/remotes/origin/main', 'HEAD'], check=True)
+    subprocess.run(git + ['rm', '-q', 'gone.py'], check=True)
+    subprocess.run(git + ['commit', '-qm', 'head'], check=True)
+    names = L._repo_modules(wt)
+    assert {'gone', 'pkg', 'mod'} <= names and 'numpy' not in names
+
+
+def test_a_setup_error_while_preparing_records_error(monkeypatch, tmp_path):
+    def boom(repo, head, branch, log):
+        raise L.SetupError('no Python on this host')
+    woke = fake_runner(monkeypatch, tmp_path, [], prepare=boom)
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'error' and st['error'].startswith('runner setup error: ')
+    assert st['current_group'] is None and woke == [(PTW, 7, 'error')]
+
+
+def test_start_retries_a_setup_error_only_after_the_configured_time(cfg):
+    """Edge case 2: a pass that comes again soon starts no new run; after the retry time it does."""
+    cfg('[staging_tests]\nsetup_retry_minutes = 3\n')
+    L.write_state(PTW, H, rec(status='error', finished=int(time.time()) - L.setup_retry_s() + 30))
+    sp = Spawn()
+    assert L.start(PTW, 7, H, spawn=sp)['status'] == 'error' and sp.calls == []
+    L.write_state(PTW, H, rec(status='error', finished=int(time.time()) - L.setup_retry_s() - 1))
+    assert L.start(PTW, 7, H, spawn=sp)['status'] == 'running' and len(sp.calls) == 1
