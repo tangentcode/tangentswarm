@@ -23,6 +23,7 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - `transcript?...`
   - `boards[?board=N|owner/N|all]`
   - `events` (the events panel, below)
+  - `merged` (the merged-PRs chart, below)
 - `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
   when it changed:
   - windows
@@ -232,6 +233,26 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   "unknown". A click on a bar opens its detail. The strip is the only place that shows the
   limits: the page has no limits side panel (tangentswarm #548). When the limits do not load
   and there are no bars yet, the strip shows the error.
+- The merged-PRs chart (tangentswarm #723, `src/merged-chart.ts`) is a thin row under the usage
+  strip: a stacked bar chart of the PRs merged to the default branch, one color per repo, and
+  the total of the shown window ("545 in 14d").
+  - Day and Hour pick the bar size. The bars are ET days and ET hours. The default window is
+    the last 14 days (Day) or the last 48 hours (Hour).
+  - Zoom: the mouse wheel (or `+` and `-`) zooms around the pointer, a drag pans, a
+    double-click (or Reset) goes back to the default window. A click on a day bar shows the
+    hours of that day. The narrowest window is 3 days (Day) or 6 hours (Hour); the widest is
+    90 days (Day) or 7 days (Hour), and never wider than the data. A window that ends now
+    follows the clock; a window moved back stays where it is.
+  - Hover a bar for its time, its total and the count of each repo. Expand makes the chart
+    taller, with time labels, the y scale and a legend of each repo's total in the window.
+    The bar size and Expand are kept in `localStorage` (`swarm-status:merged-chart`).
+  - The data is `/status/api/merged` (`server/merged_prs.py`): the stored `pull_request`
+    webhooks of the events DB with action `closed`, a good signature, `merged` true, and a base
+    branch that is the default branch of the repo, in the last 90 days. The time is
+    `merged_at`. A PR counts one time (by repo and number), also when GitHub sent the webhook
+    again. The server caches the answer for 60 s (`STATUS_MERGED_CACHE_MS`) and the page reads
+    it each 60 s. There is no GitHub call, so a page load spends no API quota. There is no
+    backfill: a merge from before the events DB had webhooks does not show.
 - Each bar has a short title: Claude, Grok, Muse, Gemini, GitHub, minbot (the minbot GitHub
   App), Codex and Talk (the Anthropic API key). `[web] bar_labels` in `config.toml` replaces
   any of them, keyed `claude`, `grok`, `muse`, `gemini`, `gh`, `minbot`, `codex` or `talk`
@@ -468,8 +489,9 @@ must pass `Host`.
 and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664),
 and `web/src/table-sort-heads.test.mts` (the worker and stopwatch sort heads, #717),
 and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675),
+and `web/src/merged-chart.test.mts` (the merged-PRs chart, #723),
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Staging" column, #690).
-`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
+`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.
