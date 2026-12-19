@@ -38,6 +38,7 @@ export const SHELL_HTML = `
     <div class="boards-bar">
       <div id="board-tabs" class="board-tabs"></div>
       <div id="boards-tools" class="boards-tools">
+        <label class="toggle" id="petri-wrap" title="On: each board is drawn as the methodology Petri net, each card a chip beside its place (#371). Off: the column grid." hidden><input type="checkbox" id="petri" /> Petri net</label>
         <label class="toggle" id="swimlanes-wrap" title="On: each board is one lane across shared status columns. Off: all cards share the columns, and each card shows its board." hidden><input type="checkbox" id="swimlanes" /> Swimlanes</label>
         <label class="toggle" id="show-empty-wrap" title="On: the Table shows all columns. Off: it leaves out the columns with no item." hidden><input type="checkbox" id="show-empty" /> Show empty columns</label>
         <button type="button" id="boards-reload" class="btn icon-btn" title="Reload the boards" aria-label="Reload the boards">&#x21bb;</button>

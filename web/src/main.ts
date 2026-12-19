@@ -18,6 +18,7 @@ import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
+import { drawBoards, fallbackNote, gsLoader, readPetri, writePetri } from './petri-board.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -802,6 +803,12 @@ setBoardPick(startPick(location.search, restored.boardPick).pick);   // into the
 const ALL = 'all';   // the column-state key of the shared columns of "All boards"
 const swimlanesEl = document.querySelector('#swimlanes');
 const swimlanesWrapEl = document.querySelector('#swimlanes-wrap');
+// The Petri net view of the Boards view (#371, petri-board.ts): the GS library is imported from
+// its hosted URL on the first use. While it loads, or when it does not load, the grid is shown.
+const petriEl = document.querySelector('#petri');
+const petriWrapEl = document.querySelector('#petri-wrap');
+let petri = readPetri((() => { try { return localStorage; } catch { return null; } })());
+const gsLib = gsLoader();
 let swimlanes = readSwimlanes((() => { try { return localStorage; } catch { return null; } })());
 const colOpen = new Map(Object.entries(restored.cols || {}));   // `${board}:${column}` -> true/false (user choice)
 
@@ -951,9 +958,25 @@ function renderBoards() {
     boardsStatusEl.title = loaded;
     return;
   }
+  petriEl.checked = petri;
+  let note = '';
+  if (petri && shown.length) {
+    const st = gsLib.state;
+    if (st.status === 'ready') {
+      let view = boardsEl.querySelector(':scope > .petri-view');
+      if (!view) { boardsEl.innerHTML = '<div class="petri-view"></div>'; view = boardsEl.firstElementChild; }
+      drawBoards(view, st.gs, shown, boardHead);
+      swimlanesWrapEl.hidden = true;   // the net draws each board on its own
+      boardsStatusEl.textContent = loaded;
+      boardsStatusEl.title = '';
+      return;
+    }
+    gsLib.load(renderBoards);
+    note = fallbackNote(gsLib.state, gsLib.url);
+  }
   const x = boardsEl.scrollLeft;
   const html = !shown.length ? '' : !many ? shown.map(boardHtml).join('') : swimlanes ? lanesHtml(shown) : mergedHtml(shown);
-  boardsEl.innerHTML = html || `<div class="muted pad">${d.boards.length ? 'No board picked. Click a board tab.' : 'No boards.'}</div>`;
+  boardsEl.innerHTML = note + (html || `<div class="muted pad">${d.boards.length ? 'No board picked. Click a board tab.' : 'No boards.'}</div>`);
   boardsEl.scrollLeft = x;
   boardsStatusEl.textContent = loaded;
   boardsStatusEl.title = '';
@@ -1002,6 +1025,7 @@ function showView(v) {
   tableEl.hidden = v !== 'table';
   tableSearchEl.hidden = v !== 'table';
   showEmptyWrapEl.hidden = v !== 'table';
+  petriWrapEl.hidden = v !== 'boards';
   if (v !== 'table') { closePop(); closeHist(); placeBarItems(false); }
   tableHelp.setShown(v === 'table');   // the help key of the Table view (#657)
   for (const b of document.querySelectorAll('.views .vtab')) b.classList.toggle('on', b.dataset.view === v);
@@ -1095,6 +1119,11 @@ tableSearchEl.addEventListener('keydown', (e) => {
 swimlanesEl.addEventListener('change', () => {
   swimlanes = swimlanesEl.checked;
   try { writeSwimlanes(localStorage, swimlanes); } catch { /* no storage: the state lasts until the reload */ }
+  renderBoards();
+});
+petriEl.addEventListener('change', () => {
+  petri = petriEl.checked;
+  try { writePetri(localStorage, petri); } catch { /* no storage: the state lasts until the reload */ }
   renderBoards();
 });
 showEmptyEl.addEventListener('change', () => setTableOpts({ ...tableOpts, showEmpty: showEmptyEl.checked }));
