@@ -353,3 +353,19 @@ def test_with_deploy_sha_a_successful_run_that_left_an_old_sha_is_started_again(
     assert 'started deploy unit' in R.pass_all(run=run)[0] and len(run.starts()) == 2
     served.write_text(HEAD)
     assert R.pass_all(run=run) == [] and R.read_state()[P6]['deployed'] == HEAD
+
+
+def test_a_run_that_began_while_the_start_command_ran_confirms_the_deploy(tmp_path, monkeypatch):
+    """Codex on PR #692: the unit can start before systemctl returns; that run is ours."""
+    use_config(tmp_path, monkeypatch, entry_line(P6, 'p6.service'))
+    run = FakeRun(heads={f'https://github.com/{P6}.git': HEAD}, unit=())
+    real = run.__call__
+
+    def starting(argv, timeout=None):
+        if 'start' in argv:  # the service begins inside the start call, before it returns
+            run.unit = ('inactive', 'success', time.monotonic())
+            time.sleep(0.01)
+        return real(argv, timeout=timeout)
+    assert 'started deploy unit' in R.trigger(P6, HEAD, run=starting)
+    assert R.pass_all(run=starting) == [] and len(run.starts()) == 1
+    assert R.read_state()[P6]['deployed'] == HEAD and log_rows()[-1]['result'] == 'deployed'

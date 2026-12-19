@@ -212,6 +212,8 @@ def trigger(repo, sha, pr=None, merged_at=None, source='merge', run=None, now=No
             log(dict(row, result='skipped', detail=f"merged at {merged_at}, older than {newest}"))
             return (f"{repo}: no deploy start for {sha[:8]}: merged at {merged_at}, older than the "
                     f"last started merge ({newest})")
+        # Codex on PR #692: taken before the start, so a run that began during the call counts
+        mono = time.monotonic() if mono is None else mono
         rc, out = (run or _run)(argv(e))
         if rc:
             detail = ' '.join((out or '').split())[-200:]
@@ -220,7 +222,7 @@ def trigger(repo, sha, pr=None, merged_at=None, source='merge', run=None, now=No
         prev = rs.get('pending') if isinstance(rs.get('pending'), dict) else {}
         tries = (prev.get('tries') or 0) + 1 if prev.get('sha') == sha else 1
         rs = dict(rs, started=([x for x in started if x != sha] + [sha])[-KEEP:], last=sha, last_at=now,
-                  pending=dict(sha=sha, at=now, mono=time.monotonic() if mono is None else mono, tries=tries))
+                  pending=dict(sha=sha, at=now, mono=mono, tries=tries))
         if merged_at and merged_at > newest:
             rs['merged_at'] = merged_at
         st[repo] = rs
