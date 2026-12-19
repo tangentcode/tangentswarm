@@ -161,7 +161,8 @@ def _check(n, said, now, send, repo):
             rec['told'] = False
         rec['note'] = note
         eventdb.log_event('stuck', source='stuck', action=('realerted' if again else 'alerted') if ok
-                          else 'alert-failed', pr=int(n), notes=[text[:600]], error=None if ok else note[:300])
+                          else 'alert-failed', pr=int(n), repo=repo, notes=[text[:600]],
+                          error=None if ok else note[:300])
     if why:
         rec['why'] = why
     _save(d)

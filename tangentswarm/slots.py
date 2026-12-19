@@ -984,7 +984,7 @@ def clear_and_retry(n, pane, window, attempt, clear, out=print, path=None, owner
             r = st['stuck'].get(str(n))
             if r and r.get('pane') == pane:
                 r['told_at'] = t
-    _event('stuck', pr=num, actor=window, notes=[text[:600]])
+    _event('stuck', pr=num, repo=repo, actor=window, notes=[text[:600]])
     out(text + (' Reported to the board bot (alerts.stall_bot, else swarmbot).' if sent is True else f' ({sent})' if isinstance(sent, str) else ''))
     return f"the worker of #{n} in {pane} is stuck: its input is not empty after one clear ({why})"
 
@@ -1085,7 +1085,7 @@ def stuck_followup(out=print, path=None, now=None, claudes=None, prs=None, send=
                         r['told_at'] = old
             out(f"stuck: #{k} still stuck after {hours} h; not told again ({sent}); the next pass tries again")
             continue
-        _event('stuck', pr=num, actor=rec.get('window'), notes=[text[:600]])
+        _event('stuck', pr=num, repo=repo, actor=rec.get('window'), notes=[text[:600]])
         out(f"stuck: {text} Reported again.")
         done.append(k)
     return done

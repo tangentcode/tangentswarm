@@ -252,3 +252,42 @@ def test_followup_routes_a_project6_key_to_its_repo_and_ignores_the_platform_rea
     got = slots.stuck_followup(out=lambda s: None, now=T0 + slots.STUCK_REALERT, claudes=cl,
                                prs={7: dict(state='MERGED')})
     assert got == ['o/r#7'] and [s[:2] for s in seen] == [('o/r', 7)]
+
+
+# -- Codex on PR #715: every stuck event row names its repo ----------------------------------
+
+def events(monkeypatch):
+    from tangentswarm import eventdb
+    rows = []
+    monkeypatch.setattr(eventdb, 'log_event', lambda event, **kw: rows.append(dict(kw, event=event)))
+    return rows
+
+
+def test_the_stuck_event_rows_name_the_repo(monkeypatch):
+    monkeypatch.setattr(slots, 'STUCK_REALERT', 3600)
+    rows = events(monkeypatch)
+    route(monkeypatch)
+    calls = iter(['its prompt is not empty: x', 'its prompt is not empty: y'])
+    slots.clear_and_retry('o/r#7', '%5', '%5', lambda: next(calls), lambda: None, out=lambda s: None)
+    calls = iter(['its prompt is not empty: x', 'its prompt is not empty: y'])
+    slots.clear_and_retry(8, '%6', 'mn-8', lambda: next(calls), lambda: None, out=lambda s: None)
+    assert [(r['repo'], r['pr']) for r in rows if r['event'] == 'stuck'] == [('o/r', 7), (slots.REPO, 8)]
+    rows.clear()
+    with slots.update() as st:
+        st['stuck']['o/r#7']['told_at'] = T0
+    got = slots.stuck_followup(out=lambda s: None, now=T0 + slots.STUCK_REALERT,
+                               claudes=[claude(1, '/w', 'b', 's', pane='%5')])
+    assert got == ['o/r#7'] and [(r['repo'], r['pr']) for r in rows] == [('o/r', 7)]
+
+
+def test_stuck_check_and_stall_send_rows_name_the_repo(monkeypatch, sent):
+    rows = events(monkeypatch)
+    stuck.check(7, f'not ready: {NOT_READY}', now=T0, send=sent)
+    stuck.check(7, f'not ready: {NOT_READY}', now=T0 + stuck.STUCK_AFTER, send=sent)
+    assert [r['repo'] for r in rows] == [stuck.REPO]
+    recs = []
+    monkeypatch.setattr(alerts, 'record', lambda kind, text, **kw: recs.append(kw.get('repo')))
+    monkeypatch.setattr(alerts, 'stall_bot', lambda repo: None)
+    assert stall.wake_now('t', 'k', pr=7, post=lambda payload: True, repo='o/r') is True
+    assert stall.send('t', 'k', pr=7, repo='o/r', wake=lambda *a, **k: recs.append(k.get('repo')) or True)[0]
+    assert recs == ['o/r', 'o/r']

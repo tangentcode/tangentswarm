@@ -104,17 +104,18 @@ def send(text, k, pr=None, post=None, wake=None, now=None, kind='stall', repo=No
         ok = (post or webhook.post_wake)(payload, url_file=STALL_URL_FILE, key_file=STALL_KEY_FILE,
                                          background=False)
         if ok is False:
-            alerts.record(f'{kind}-failed', text, pr=pr, key=k, now=t)
+            alerts.record(f'{kind}-failed', text, pr=pr, key=k, now=t, repo=repo)
             return False, 'the POST to the stall webhook failed; the next pass tries again'
-        alerts.record(kind, text, pr=pr, key=k, now=t)
+        alerts.record(kind, text, pr=pr, key=k, now=t, repo=repo)
         return True, 'sent to the stall webhook'
-    if (wake or wake_now)(text, f"{kind}:{k}", pr=pr, kind=kind, now=t) is False:
+    # the events row names the repo (Codex on PR #715); older wake stand-ins take no repo
+    if (wake or wake_now)(text, f"{kind}:{k}", pr=pr, kind=kind, now=t, **({'repo': repo} if repo else {})) is False:
         return False, (f'no stall webhook ({STALL_URL_FILE}) and the swarmbot wake POST failed; '
                        'the next pass tries again')
     return True, f'no stall webhook ({STALL_URL_FILE}): swarmbot woken'
 
 
-def wake_now(text, key, pr=None, kind='stall', now=None, post=None):
+def wake_now(text, key, pr=None, kind='stall', now=None, post=None, repo=None):
     """Wake swarmbot with text and wait for the answer (Codex on PR #194): True after a 2xx,
     False with no wake URL or after the last failed try. alerts.wake_swarmbot only queues
     its POST, so a caller that marks a key as told must use this one. Each try is an events
@@ -128,5 +129,5 @@ def wake_now(text, key, pr=None, kind='stall', now=None, post=None):
     else:
         ok = webhook.post_wake(payload, url_file=webhook.WAKE_URL_FILE, key_file=webhook.WAKE_KEY_FILE,
                                background=False)
-    alerts.record(kind if ok else f'{kind}-failed', text, pr=pr, key=key, now=t)
+    alerts.record(kind if ok else f'{kind}-failed', text, pr=pr, key=key, now=t, repo=repo)
     return bool(ok)
