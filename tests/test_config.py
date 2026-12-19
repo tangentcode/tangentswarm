@@ -31,12 +31,13 @@ def test_python_310_uses_the_tomli_backport(monkeypatch):
         if name == 'tomllib':
             raise ModuleNotFoundError("No module named 'tomllib'")
         return real_import(name, *a, **kw)
-    monkeypatch.setitem(sys.modules, 'tomli', types.SimpleNamespace(load=tomllib.load, loads=tomllib.loads))
-    monkeypatch.delitem(sys.modules, 'tomllib')
-    monkeypatch.setattr(builtins, '__import__', no_tomllib)
+    # tangentswarm #530: never monkeypatch.undo(): it undoes the conftest isolation of the live state too
     try:
-        mod = importlib.reload(config)
-        assert mod.tomllib is sys.modules['tomli']
+        with monkeypatch.context() as m:
+            m.setitem(sys.modules, 'tomli', types.SimpleNamespace(load=tomllib.load, loads=tomllib.loads))
+            m.delitem(sys.modules, 'tomllib')
+            m.setattr(builtins, '__import__', no_tomllib)
+            mod = importlib.reload(config)
+            assert mod.tomllib is sys.modules['tomli']
     finally:
-        monkeypatch.undo()
         importlib.reload(config)

@@ -425,13 +425,14 @@ def test_a_merge_on_another_repo_never_deletes_platforms_vn_branches(b8, monkeyp
 
 def test_the_idle_sweep_skips_a_manager_board_and_reads_the_boards_org(b8, monkeypatch):
     from tangentswarm import sweep
-    read = []
+    read, real_read = [], sweep.read_cards
     monkeypatch.setattr(sweep, 'read_cards', lambda gql, b: read.append(b.number) or [])
     sweep.run(None, now=1_900_000_000, force=True, dry=True, boards=[b8, manager_board()], live=set(),
               parked=lambda c: False, waiting=lambda c: False, out=lambda line: None)
     assert read == [8]
     g = OrgGql([])
-    monkeypatch.undo()
+    # tangentswarm #530: never monkeypatch.undo(): it undoes the conftest isolation of the live state too
+    monkeypatch.setattr(sweep, 'read_cards', real_read)
     other = board.Board(9, 'P9', 'F9', opts('o9'), [B4], False, owner='tangentstorm')
     sweep.read_cards(g, other)
     assert g.orgs == ['tangentstorm']

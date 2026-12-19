@@ -292,6 +292,13 @@ a test writes in its `tmp_path` still runs. **No test may leave a thread running
 thread makes every later `os.fork()` a fork of a threaded process, which can deadlock the child.
 A test that starts a hub or a server stops it in its teardown (`tests/hubthread.py`).
 
+**No test may write the live swarm state** (tangentswarm #530). The autouse fixture
+`isolated_state` in `tests/conftest.py` points every state path (board snapshot, events DB,
+slots, locks ...) at `tmp_path`. `tests/liveguard.py` refuses each write under the real home
+directory of the run while a test runs (outside the checkout, the Python prefix and the temp
+dir), and fails the test that made it. Never call `monkeypatch.undo()`: it undoes that
+isolation too. Use `monkeypatch.context()` for a scoped patch, or set the attribute back.
+
 The deploy's test run has a hard timeout (`SWARM_DEPLOY_TEST_TIMEOUT`, 900 s) and a per-test
 timeout (`SWARM_DEPLOY_PER_TEST_TIMEOUT`, 300 s): `tests/testwatch.py` writes the running test to
 a file, and the deploy dumps the stacks, kills every process of the run, and names the test.

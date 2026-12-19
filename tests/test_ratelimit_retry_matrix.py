@@ -18,6 +18,7 @@ from test_stophook import G, run
 LIMIT = 'gh pr ready...: GraphQL: API rate limit already exceeded for user ID 2150613.'
 OWNER = 'gh project item-list...: unknown owner type'
 P4, P6 = 'tangentcode/platform', 'tangentcode/tangentswarm'
+REAL_RESET_TIME = gqlmeter.reset_time
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +30,8 @@ def no_rate_limit_read(monkeypatch):
 # -- gqlmeter: a secondary limit clears in SECONDARY_WAIT s, not at the hourly reset -------------
 
 def test_a_secondary_limit_with_points_left_clears_soon_not_at_the_hourly_reset(monkeypatch):
-    monkeypatch.undo()  # the real reset_time
+    # tangentswarm #530: never monkeypatch.undo(): it undoes the conftest isolation of the live state too
+    monkeypatch.setattr(gqlmeter, 'reset_time', REAL_RESET_TIME)  # the real reset_time
     monkeypatch.setattr(gqlmeter, 'TALLY', dict(gqlmeter.TALLY, remaining=None, reset=None))
 
     def rl(remaining):

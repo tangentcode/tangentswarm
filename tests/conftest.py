@@ -4,6 +4,10 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# tangentswarm #530: the real home of the run, read before any test points HOME at tmp_path.
+# tests/liveguard.py refuses each write under it while a test runs (the live swarm state).
+REAL_HOME = os.path.expanduser('~')
+CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # tangentswarm #360: modules read SWARM_* / TANGENTSWARM_* settings at import (cursor_workers.MODEL
 # from SWARM_CURSOR_MODEL). The live units set some of them, and a run started from a service
 # inherits them. Drop them all before any tangentswarm import, so the suite never depends on the
@@ -363,6 +367,9 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(prestaging, 'kick', lambda why, run=None: kicked.append(why) or f"kicked (test) ({why})")
     monkeypatch.setattr(prestaging, 'KICKED', kicked, raising=False)
     monkeypatch.setattr(gatelock, 'LOCK', tmp_path / 'swarm-serial.lock')  # never the live gate lock
+    from tangentswarm import oneactive  # tangentswarm #530: never the live one-active lock or record
+    monkeypatch.setattr(oneactive, 'LOCK', tmp_path / 'one-active.lock')
+    monkeypatch.setattr(oneactive, 'FILED', tmp_path / 'one-active-filed.json')
     yield tmp_path
 
 
@@ -375,7 +382,10 @@ import realtmux  # noqa: E402
 import realcalls  # noqa: E402
 import testwatch  # noqa: E402
 import threadguard  # noqa: E402
+import liveguard  # noqa: E402
 REAL_CALLS_SEEN = [0]
+LIVE_SEEN = [0]
+LIVE_LATE = []  # refusals that came after their test's check (a later fixture teardown)
 
 
 def pytest_configure(config):
@@ -385,10 +395,33 @@ def pytest_configure(config):
     realtmux.reap_orphans()
     realcalls.install()
     testwatch.install(SCRUBBED_ENV.get(testwatch.ENV))
+    liveguard.install(REAL_HOME, liveguard.default_allow(CHECKOUT), allow_files=[testwatch.PATH])
 
 
 def pytest_runtest_logstart(nodeid, location):
     testwatch.started(nodeid)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    """tangentswarm #530: the live-state guard is on for the whole test: setup, call, teardown."""
+    liveguard.on(item.nodeid)
+    try:
+        yield
+    finally:
+        liveguard.off()
+
+
+@pytest.fixture(autouse=True)
+def no_live_writes():
+    """tangentswarm #530: fail the test that wrote the live swarm state (liveguard refused it)."""
+    late = liveguard.new_failure(LIVE_SEEN)  # refused after an earlier test's own check
+    if late:
+        LIVE_LATE.append(late)
+    yield
+    why = liveguard.new_failure(LIVE_SEEN)
+    if why:
+        pytest.fail(why, pytrace=False)
 
 
 @pytest.fixture(autouse=True)
@@ -420,6 +453,10 @@ def pytest_sessionfinish(session, exitstatus):
     left = realcalls.lines(realcalls.SESSION_LOG)[REAL_CALLS_SEEN[0]:]
     if left:
         print('\ntangentswarm tests: real gh/minbot/sudo calls after their test ended:\n' + '\n'.join(left[:20]))
+        session.exitstatus = 1
+    late = LIVE_LATE + [w for w in [liveguard.new_failure(LIVE_SEEN)] if w]
+    if late:
+        print('\n' + '\n'.join(late))
         session.exitstatus = 1
 
 
