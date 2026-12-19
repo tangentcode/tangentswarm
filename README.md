@@ -1302,6 +1302,10 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   send-back.
 - `swarm-promoted` queues the cascade when main moves, and as a backstop while the place
   holds a PR or a PR waits for it (every `SWARM_PLACE_EVERY` s).
+- `swarm-promoted` also queues the cascade every `SWARM_WAITERS_EVERY` s (300) while the
+  revive queue or the held worker starts in `slots.json` are not empty (#709). Only the cascade
+  runs them, so with no webhook event they waited for hours. The check reads local files
+  only. The request goes through the gate queue and the rerun flag, like every other cascade.
 - A GitHub rate limit does not stop the place until the reset (#520, platform #913). GraphQL
   and REST have separate quotas, so the place reads the entry (head, branch) and the files of
   the tests step by REST when GraphQL is limited: the tests of a PR that enters during the

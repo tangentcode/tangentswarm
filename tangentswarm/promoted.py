@@ -18,7 +18,8 @@ SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
   2. Queued gate requests: a caller that found the serial lock busy queued its command
      (tangentswarm.gatelock) instead of giving up; the daemon runs each one under the lock.
   3. The cascade is queued when main moved, or as a backstop while the place holds a PR or
-     a PR waits for it (stagingplace.backstop, every stagingplace.EVERY s).
+     a PR waits for it (stagingplace.backstop, every stagingplace.EVERY s), or while revives
+     or worker starts wait in slots.json (waiters_due, every WAITERS_EVERY s; #709).
 
   tangentswarm #136: every event that frees a Human Review slot (a merge, a close, a reject,
   any move out) sends SIGUSR1, so the refill starts within a second. The movers read a board
@@ -71,6 +72,9 @@ BOARD_EVERY = int(os.environ.get('SWARM_BOARD_EVERY', '300'))  # s between passe
 DEPLOY_LAG = int(os.environ.get('SWARM_DEPLOY_LAG', '600'))  # s before a staging deploy lag wakes swarmbot (#37)
 LAG_EVERY = 60  # s between deploy-lag checks
 WATCH = os.environ.get('SWARM_WATCH', '1') != '0'  # the watchdog thread (tangentswarm.watchdog)
+# tangentswarm #709: the waiters backstop. While the revive queue or the held worker starts of
+# slots.json are not empty, a cascade is queued at least this often, also with no event.
+WAITERS_EVERY = int(os.environ.get('SWARM_WAITERS_EVERY', '300'))
 
 
 
@@ -247,6 +251,28 @@ def staging_head(cols, queue):
     return order[0] if order else None
 
 
+def waiters_due(now=None, path=None):
+    """tangentswarm #709: why the cascade must run for the PRs that wait for a Claude, or None.
+    Only the cascade runs the revive queue (slots.run_queued; a parked platform session that
+    the idle sweep resumes is queued there too) and the held worker starts (retry_starts of
+    slots 'unstarted'). With no webhook event, nothing else queues the cascade, so they waited
+    for hours. A queued revive that backs off (slots.backing_off) does not count: the cascade
+    would skip it. Local file reads only (slots.json): no GitHub quota when nothing waits.
+    The held wakes of Project 6 (parking.retry_held) are not counted: this daemon retries them
+    itself, with no cascade."""
+    from . import slots
+    try:
+        st = slots.load(path)
+        revives = [k for k, rec in st['queued'].items()
+                   if isinstance(rec, dict) and not slots.backing_off(rec, now)]
+        starts = list(st['unstarted'])
+    except Exception:
+        return None
+    parts = ([f"{len(revives)} queued revive(s)"] if revives else []) + \
+        ([f"{len(starts)} held worker start(s)"] if starts else [])
+    return ' and '.join(parts) + ' wait for the cascade' if parts else None
+
+
 class Promoter:
     def __init__(self, g=None, dry_run=False):
         import runpy
@@ -287,7 +313,8 @@ class Promoter:
     def cascade_due(self, cols, main_moved, now=None):
         """Why to queue `swarm-advance --cascade` now, or None. tangentswarm #210: Human Review
         has no target, so its count queues nothing. A main move queues it, and so does the
-        Staging place backstop (a PR in the place or waiting for it) every stagingplace.EVERY s."""
+        Staging place backstop (a PR in the place or waiting for it) every stagingplace.EVERY s.
+        tangentswarm #709: the waiters backstop (waiters_due) every WAITERS_EVERY s."""
         now = time.time() if now is None else now
         self.last_hr = len(cols.get(board.HUMAN_REVIEW, []))
         if main_moved and self.last_main is not None:
@@ -296,6 +323,8 @@ class Promoter:
         place = stagingplace.backstop()
         if place and now - self.cascade_at >= stagingplace.EVERY:
             return place
+        if now - self.cascade_at >= WAITERS_EVERY:
+            return waiters_due(now)
         return None
 
     def work_sha(self):
@@ -912,13 +941,23 @@ class Promoter:
             go()
 
     def queue_cascade(self, why, now=None):
+        """Set the rerun flag and queue `swarm-advance --cascade --if-flagged` in the gate
+        queue. tangentswarm #709 (AGENTS.md class 3): cascade_at, which spaces the backstops,
+        is kept only when the request was queued; a failed flag or queue write is tried again
+        at the next poll."""
         from . import advance
-        self.cascade_at = time.time() if now is None else now
+        prev, self.cascade_at = self.cascade_at, time.time() if now is None else now
         if self.dry:
             say(f"{why}: would queue swarm-advance --cascade")
             return
-        advance.flag_rerun(by=f"swarm-promoted: {why}")
-        say(f"{why}: cascade {advance.queue_cascade()}")
+        try:
+            advance.flag_rerun(by=f"swarm-promoted: {why}")
+            note = advance.queue_cascade()
+        except OSError as e:
+            note = f"NOT queued ({e})"
+        if note.startswith('NOT'):
+            self.cascade_at = prev
+        say(f"{why}: cascade {note}")
 
     def drain(self):
         """Run the queued gate requests (tangentswarm.gatelock queue) under our lock."""
