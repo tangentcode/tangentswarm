@@ -81,6 +81,7 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
     """The brief of a worker. tangentswarm #190: a cloud agent gets this same text, with only
     the runner lines of runners.SWAPS changed (runner='cloud'). on: (PR, branch) that the PR
     builds on (tangentswarm #164), or None."""
+    from . import edgecases
     from .gatechecks import AFTER_REPORT_RULE, DRIVER_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     BODY_RULE = prbody.RULE
     base = on[1] if on else 'main'
@@ -108,11 +109,12 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
         f"from staging or a local run of the real app, never an isolated component page. {SCRATCH_RULE} {SHOTS_RULE} {DRIVER_RULE} "
         "Before your final push, stop every dev server, watcher and background test run you started "
         "(kill the pids you started): the handoff does not run while one is left in your worktree. "
-        "When you are done, commit and push, then fill in the PR body: write text under each template "
+        "Before your final push, review your own diff against the edge-case checklist below, and fix what "
+        "it finds. When you are done, commit and push, then fill in the PR body: write text under each template "
         "heading, and keep the 'Fixes' line and the swarm brief section as they are. Reply with: what "
         f"changed, the tests you ran and their result. {BODY_RULE} {STATUS_RULE} Then call "
         f"report_status(state='done', pr={pr}, window=<your window>) and end your turn.\n\n"
-        f"{AFTER_REPORT_RULE}\n"), runner, pr)
+        f"{AFTER_REPORT_RULE}\n" + edgecases.brief_section()), runner, pr)
 
 
 def names_task(text, n, branch):

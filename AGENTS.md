@@ -29,6 +29,10 @@ README.md describes the package. This file gives the rules for changes and revie
 Most Codex rounds on tangentswarm PRs came from the same few classes of bug.
 Before you mark a PR ready, check every changed code path against each class below.
 Then fix the whole class, not only the named instance.
+Do this self-review before the first `@codex review`, together with the edge-case checklist of
+your brief (failure and rollback, stale or out-of-order events, existing or legacy state,
+concurrent callers; `tangentswarm/edgecases.py`, #583). A Codex relay lists the P0/P1 findings
+of the PR so far: check every changed code path for those classes too.
 
 1. **Recheck state right before each action.** A card column, PR head, label, pane or file
    that you read earlier can be stale when you act on it. Read it again just before the move,
@@ -45,6 +49,10 @@ Then fix the whole class, not only the named instance.
 5. **Handle out-of-order and duplicate webhooks and events.** A late event can arrive after a
    newer one, and the same event can arrive twice. Make handlers idempotent, and ignore an event
    that is older than the state you already have (for example an old head sha). (#66, #71, #103, #117)
+6. **Release every claim, lock or label on each failure path.** Code that takes a claim, a
+   lock, a label, a slot or a queue entry must give it back when a later step fails: a failed
+   move, post, launch or route. Use `try`/`finally` or an explicit rollback, and add a test that
+   makes the later step fail and checks the release. (#455, #491, #583)
 
 ### One test per touched class
 
@@ -52,8 +60,9 @@ For each class above that your change touches, add at least one test that fails 
 
 - an interleaving test for classes 1, 2 and 5: change the state between the read and the
   action, run two writers, or deliver events out of order or twice;
-- a failure-path test for classes 3 and 4: make the action fail and check that no success
-  is recorded, or use the same number in two repos and check they do not collide.
+- a failure-path test for classes 3, 4 and 6: make the action fail and check that no success
+  is recorded and that every claim, lock or label is released, or use the same number in two
+  repos and check they do not collide.
 
 Name the classes you checked and the tests you added in the PR body or the push summary.
 
@@ -82,4 +91,4 @@ For Codex and any other PR reviewer. The goal is a few findings that matter, not
 - Start the summary with the number of findings. When there is nothing to fix, say so plainly.
 - After 3 review rounds on a PR, only P0/P1 findings in lines the PR changed get acted on; the rest go to Michal as one line.
 - Know what failure looks like here: for docs it's "it lies", for config it's "it misroutes", for the swarm it's a wrong card move, a lost or double action, or work done in the wrong repo.
-- Check changed code against the pre-ready self-check classes above: stale state, unlocked read-modify-write, success recorded before the outcome, keys not qualified by repo, and out-of-order or duplicate events.
+- Check changed code against the pre-ready self-check classes above: stale state, unlocked read-modify-write, success recorded before the outcome, keys not qualified by repo, out-of-order or duplicate events, and a claim, lock or label not released on a failure path.

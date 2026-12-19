@@ -78,6 +78,18 @@ def round_count(n, repo=REPO, store=None):
         return 0
 
 
+def round_counts(store=None):
+    """{(repo, PR): the number of logged rounds}, from one read (tangentswarm #583: the status page
+    shows it on each PR card). A row with no repo is a platform row, as in round_count."""
+    out = {}
+    for r in (store or _store()).rows("stage='event' AND event=?", (ROUND,)):
+        if r.get('pr') is None:
+            continue
+        key = (r.get('repo') or REPO, int(r['pr']))
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
 _BADGE_RE = re.compile(r'!\[([^\]]*)\]\([^)]*\)')
 _TAG_RE = re.compile(r'<[^>]+>')
 _PRIO_RE = re.compile(r'\b(P[0-3])\s+Badge\b', re.I)

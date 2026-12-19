@@ -259,7 +259,7 @@ def rework_reason(n, repo, b, card, d):
     threads = A.head_threads(d)
     if threads:
         return ('codex', f"has {len(threads)} open Codex thread(s) on {head[:8]}",
-                A.thread_rework_text(n, head, threads, repo=repo))
+                A.thread_rework_text(n, head, threads, repo=repo, full=d))
     return None
 
 
