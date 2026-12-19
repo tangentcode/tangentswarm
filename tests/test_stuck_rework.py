@@ -213,3 +213,42 @@ def test_stuck_alert_wakes_swarmbot_on_the_platform_board_and_the_bot_elsewhere(
     monkeypatch.setattr(alerts, 'stall_bot', lambda repo: {'name': 'stallbot'})
     monkeypatch.setattr(stall, 'send', lambda text, key, pr=None, kind=None, repo=None: (False, 'POST failed'))
     assert slots.stuck_alert('t', 'stuck:7:%5', pr=7) == 'POST failed' and woke == ['stuck:7:%5']
+
+
+# -- Codex on PR #715: a Project 6 worker's stuck alert goes to its own board's bot ----------
+
+@pytest.mark.parametrize('key,repo,pr', [
+    ('7', slots.REPO, 7), ('#7', slots.REPO, 7), ('tangentcode/methodology#7', 'tangentcode/methodology', 7),
+    ('o/r#12', 'o/r', 12), ('junk', slots.REPO, None)])
+def test_stuck_key_reads_the_repo_and_the_number(key, repo, pr):
+    assert slots.stuck_key(key) == (repo, pr)
+
+
+def route(monkeypatch):
+    seen = []
+    monkeypatch.setattr(slots, 'stuck_alert', lambda text, key, pr=None, repo=slots.REPO:
+                        seen.append((repo, pr, key)) or True)
+    return seen
+
+
+def test_clear_and_retry_routes_a_project6_worker_to_its_repo(monkeypatch):
+    seen = route(monkeypatch)
+    calls = iter(['its prompt is not empty: x', 'its prompt is not empty: y'])
+    slots.clear_and_retry('tangentcode/methodology#7', '%5', '%5', lambda: next(calls), lambda: None,
+                          out=lambda s: None)
+    assert seen == [('tangentcode/methodology', 7, 'stuck:tangentcode/methodology#7:%5')]
+    calls = iter(['its prompt is not empty: x', 'its prompt is not empty: y'])
+    slots.clear_and_retry(8, '%6', 'mn-8', lambda: next(calls), lambda: None, out=lambda s: None)
+    assert seen[-1][:2] == (slots.REPO, 8)  # a bare number: the platform board
+
+
+def test_followup_routes_a_project6_key_to_its_repo_and_ignores_the_platform_read(monkeypatch):
+    monkeypatch.setattr(slots, 'STUCK_REALERT', 3600)
+    seen = route(monkeypatch)
+    slots.save({'stuck': {'o/r#7': dict(pane='%7', window='w', why='x', since=T0),
+                          '7': dict(pane='%8', window='w', why='x', since=T0)}})
+    cl = [claude(1, '/w/a', 'b', 's', pane='%7'), claude(2, '/w/b', 'b', 's', pane='%8')]
+    # the platform read has #7 closed: only the platform #7 is skipped, not o/r#7
+    got = slots.stuck_followup(out=lambda s: None, now=T0 + slots.STUCK_REALERT, claudes=cl,
+                               prs={7: dict(state='MERGED')})
+    assert got == ['o/r#7'] and [s[:2] for s in seen] == [('o/r', 7)]

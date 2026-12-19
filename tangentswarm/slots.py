@@ -971,8 +971,12 @@ def clear_and_retry(n, pane, window, attempt, clear, out=print, path=None, owner
     text = (f"#{n}: the worker in {window} ({pane}) is stuck: its input is still not empty after one clear "
             f"({why}). Relays to it fail; it no longer counts as a live worker of #{n}, and it holds no "
             f"rework slot. Please look at the pane.")
+    repo, num = stuck_key(n)  # Codex on PR #715: a Project 6 worker's key is "owner/repo#n"
     try:
-        sent = (owner or stuck_alert)(text, f"stuck:{n}:{pane}", pr=int(n) if str(n).isdigit() else None)
+        if owner is not None:
+            sent = owner(text, f"stuck:{n}:{pane}", pr=num)
+        else:
+            sent = stuck_alert(text, f"stuck:{n}:{pane}", pr=num, repo=repo)
     except Exception as e:
         sent = f"not reported: {type(e).__name__}: {str(e)[:120]}"
     if sent is True:  # AGENTS.md class 3: the time of a delivered alert only (stuck_followup)
@@ -980,9 +984,21 @@ def clear_and_retry(n, pane, window, attempt, clear, out=print, path=None, owner
             r = st['stuck'].get(str(n))
             if r and r.get('pane') == pane:
                 r['told_at'] = t
-    _event('stuck', pr=int(n) if str(n).isdigit() else None, actor=window, notes=[text[:600]])
-    out(text + (' Reported to swarmbot.' if sent is True else f' ({sent})' if isinstance(sent, str) else ''))
+    _event('stuck', pr=num, actor=window, notes=[text[:600]])
+    out(text + (' Reported to the board bot (alerts.stall_bot, else swarmbot).' if sent is True else f' ({sent})' if isinstance(sent, str) else ''))
     return f"the worker of #{n} in {pane} is stuck: its input is not empty after one clear ({why})"
+
+
+def stuck_key(n):
+    """(repo, PR number or None) of a stuck record key: a bare number is a platform PR
+    (REPO); "owner/repo#n" (_tell_p6) is a PR of that repo."""
+    k = str(n).strip().lstrip('#')
+    if k.isdigit():
+        return REPO, int(k)
+    repo, sep, num = k.rpartition('#')
+    if sep and '/' in repo and num.isdigit():
+        return repo, int(num)
+    return REPO, None
 
 
 def stuck_alert(text, key, pr=None, repo=REPO):
@@ -1033,7 +1049,10 @@ def stuck_followup(out=print, path=None, now=None, claudes=None, prs=None, send=
         told = float(rec.get('told_at') or since)
         if t - told < STUCK_REALERT or pane not in live:
             continue
-        if prs is not None and str(k).isdigit() and (prs.get(int(k)) or {}).get('state', 'GONE') != 'OPEN':
+        repo, num = stuck_key(k)
+        # prs: the platform board's open PRs; a Project 6 key is not on that read
+        if prs is not None and repo == REPO and num is not None \
+                and (prs.get(num) or {}).get('state', 'GONE') != 'OPEN':
             continue
         hours = int(t - float(since)) // 3600
         text = (f"#{k}: the worker in {rec.get('window') or '?'} ({pane}) is still stuck after {hours} h: its "
@@ -1050,8 +1069,10 @@ def stuck_followup(out=print, path=None, now=None, claudes=None, prs=None, send=
             r['told_at'] = t
             r.setdefault('since', since)
         try:
-            sent = (send or stuck_alert)(text, f"stuck:{k}:{pane}:again@{int(t)}",
-                                         pr=int(k) if str(k).isdigit() else None)
+            if send is not None:
+                sent = send(text, f"stuck:{k}:{pane}:again@{int(t)}", pr=num)
+            else:
+                sent = stuck_alert(text, f"stuck:{k}:{pane}:again@{int(t)}", pr=num, repo=repo)
         except Exception as e:
             sent = f"{type(e).__name__}: {str(e)[:120]}"
         if sent is not True:
@@ -1064,7 +1085,7 @@ def stuck_followup(out=print, path=None, now=None, claudes=None, prs=None, send=
                         r['told_at'] = old
             out(f"stuck: #{k} still stuck after {hours} h; not told again ({sent}); the next pass tries again")
             continue
-        _event('stuck', pr=int(k) if str(k).isdigit() else None, actor=rec.get('window'), notes=[text[:600]])
+        _event('stuck', pr=num, actor=rec.get('window'), notes=[text[:600]])
         out(f"stuck: {text} Reported again.")
         done.append(k)
     return done
