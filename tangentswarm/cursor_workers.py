@@ -22,6 +22,13 @@ Cursor's machines, so it does not count against tcode's memory and load limits.
            Input with the question, and the unstarted record stays, so the start retry launches
            once the label is fixed. Never Cursor's paid default in place of a named model.
 
+  billing  tangentswarm #708: a launch that Cursor refuses for billing (cursor_api.BillingError,
+           "Your prepaid balance is used up") is not retried in the cloud. The PR's unstarted
+           record becomes a local Claude start (setup redone: local brief and Runner tmux), and
+           the start retry starts it on tcode within the Claude cap. slots.json 'cursor_hold'
+           stops new cloud picks for BILLING_HOLD s, and one alert (a swarmbot wake) goes out
+           per hold, not one per PR or retry.
+
 Out of scope: work that needs staging, the PTW video pipeline, or tools that exist only on
 tcode. An issue with a label in LOCAL_LABELS always gets a local worker.
 
@@ -58,6 +65,7 @@ LIVE = ('CREATING', 'RUNNING')
 HANDING = 'HANDING'
 HANDING_TTL = int(os.environ.get('SWARM_CURSOR_HANDING_TTL', '1800'))
 ENDED = ('ERROR', 'EXPIRED')
+BILLING_HOLD = int(os.environ.get('SWARM_CURSOR_BILLING_HOLD', '21600'))  # s with no cloud picks after a billing refusal
 # runners.CLOUD_ASK: the final message starts with a NEEDS-INPUT (or BLOCKED) line, and the
 # question (or blocker) follows on that line or below it. A marker line after some text counts
 # too: a missed question would hand the PR off as done.
@@ -107,11 +115,21 @@ def eligible(issue):
     return True, ''
 
 
-def cloud_picks(issues, st, ok=None, flying=None):
+def held(st, now=None):
+    """tangentswarm #708: the billing hold of slots.json while it lasts, else None."""
+    h = (st or {}).get('cursor_hold') or {}
+    now = time.time() if now is None else now
+    try:
+        return h if h and now - float(h.get('at') or 0) < BILLING_HOLD else None
+    except (TypeError, ValueError):
+        return None
+
+
+def cloud_picks(issues, st, ok=None, flying=None, now=None):
     """The issues (in order) that start as cloud workers: eligible, within MAX_AGENTS (the
     live agents, the cloud starts not done yet and the cloud launches in the spool), and only
-    when a Cursor API key is set on this host."""
-    if not (enabled() if ok is None else ok):
+    when a Cursor API key is set on this host and no billing hold lasts (tangentswarm #708)."""
+    if not (enabled() if ok is None else ok) or held(st, now):
         return []
     if flying is None:
         from . import spool
@@ -247,9 +265,55 @@ def _ask_model(pr, branch, q, ask=None, path=None):
     return note + ' ' + said
 
 
-def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=None, ask=None):
+def send_billing_alert(text, key, pr):
+    from . import alerts
+    return alerts.alert(text, key, pr=pr)
+
+
+def billing_refused(pr, branch, error, path=None, now=None, alert=None):
+    """tangentswarm #708 (platform #1042, #1148: 939 refused starts in two days): Cursor refused
+    the launch for billing. The PR's unstarted record turns into a local Claude start: no
+    'cloud', agent claude, setup pending (so the start retry writes the local brief and sets
+    Runner tmux), queued 0. A record that is gone or no longer cloud is left alone. The billing
+    hold stops new cloud picks; the first refusal of a hold sends the one alert, and a failed
+    alert is sent again by the next refusal. Returns a note."""
+    now = time.time() if now is None else now
+    with slots.update(path) as d:
+        rec = d['unstarted'].get(str(pr))
+        moved = bool(rec and rec.get('cloud'))
+        if moved:
+            rec.pop('cloud', None)
+            rec.update(agent='claude', setup='pending', queued=0, cloud_refused=error[:300])
+        h = held(d, now)
+        if h is None:
+            h = d['cursor_hold'] = dict(at=now, error=error[:300], prs=[])
+        if pr not in h.setdefault('prs', []):
+            h['prs'].append(pr)
+        send = not h.get('alerted')
+        key = f"cursor-billing:{REPO}@{int(float(h['at']))}"
+    _event('start', action='cloud', pr=pr, error=f"BillingError: {error[:300]}")
+    note = (f"cloud worker of #{pr} not started: Cursor refused it for billing ({error[:200]}). "
+            + (f"It falls back to a local Claude worker on tcode: the start retry starts it on {branch}."
+               if moved else "No cloud start record was left to change."))
+    if send:
+        text = (f"Cursor refused a cloud worker start for billing on {REPO}: {error[:300]}. "
+                f"PR #{pr} falls back to a local Claude worker. No new cloud worker starts for "
+                f"{BILLING_HOLD // 3600} h. Add funds or enable auto top-up in the Cursor billing settings.")
+        try:
+            (alert or send_billing_alert)(text, key, pr)
+        except Exception as e:  # the next refusal of this hold sends it again
+            return note + f" The billing alert was not sent ({type(e).__name__}: {str(e)[:120]})."
+        with slots.update(path) as d:
+            if (d.get('cursor_hold') or {}).get('at') == h['at']:
+                d['cursor_hold']['alerted'] = now
+        note += ' Alert sent.'
+    return note
+
+
+def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=None, ask=None, alert=None):
     """Launch the Cursor agent of PR pr. Returns a note; raises when the launch fails (the
-    unstarted record stays, so the cascade's start retry tries again)."""
+    unstarted record stays, so the cascade's start retry tries again). A billing refusal
+    does not raise: the PR falls back to a local Claude (billing_refused, tangentswarm #708)."""
     pr = int(pr)
     old = record(pr, path)
     if old and old.get('status') not in ENDED:
@@ -268,9 +332,11 @@ def start(pr, branch, issue, brief_path, client=None, sh=None, path=None, now=No
     # tangentswarm #256: the labels are read just before the launch (a fix since the last try counts)
     try:
         model = pick_model(issue_labels(issue, sh) if issue else [], client)
+        a = client.launch(text, f"{REPO_URL}/pull/{pr}", model=model)
     except UnknownModel as e:
         return _ask_model(pr, branch, str(e), ask, path)
-    a = client.launch(text, f"{REPO_URL}/pull/{pr}", model=model)
+    except cursor_api.BillingError as e:  # tangentswarm #708: a retry cannot help
+        return billing_refused(pr, branch, str(e), path=path, now=now, alert=alert)
     agent = a.get('id')
     if not agent:
         raise cursor_api.CursorError(f"the launch gave no agent id: {str(a)[:200]}")

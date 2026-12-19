@@ -10,6 +10,7 @@ A key file must not be readable by group or others (chmod 600). The key is never
 """
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 
@@ -25,6 +26,22 @@ urlopen = urllib.request.urlopen  # tests replace it: no network in a test
 
 class CursorError(RuntimeError):
     pass
+
+
+class BillingError(CursorError):
+    """tangentswarm #708: Cursor refused the call for billing ("Your prepaid balance is used up").
+    A retry cannot help until someone adds funds, so the swarm does not retry it."""
+
+
+BILLING_CODES = (400, 402, 403)
+BILLING_RE = re.compile(r'prepaid balance|balance is used up|billing|quota|top[- ]?up|payment required|'
+                        r'insufficient (?:funds|credits?|balance)|out of credits|add funds', re.I)
+
+
+def is_billing(code, text):
+    """True when an HTTP error is a billing or balance refusal: 402, or 400/403 with billing
+    words. A 5xx, a 429 or a timeout is temporary and never counts."""
+    return code == 402 or (code in BILLING_CODES and BILLING_RE.search(text or '') is not None)
 
 
 def key_file(env=None):
@@ -70,7 +87,8 @@ class Client:
                 raw = r.read()
         except urllib.error.HTTPError as e:
             text = e.read().decode(errors='replace')[:300] if hasattr(e, 'read') else ''
-            raise CursorError(f"{method} {path}: HTTP {e.code}: {text}") from None
+            kind = BillingError if is_billing(e.code, text) else CursorError
+            raise kind(f"{method} {path}: HTTP {e.code}: {text}") from None
         except (urllib.error.URLError, OSError) as e:
             raise CursorError(f"{method} {path}: {type(e).__name__}: {str(e)[:200]}") from None
         try:
