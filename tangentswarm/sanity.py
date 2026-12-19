@@ -31,7 +31,9 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
                          check saw in Needs Input in the last SANITY_NI_GRACE s, and not a
                          platform PR while the platform start hold is on, #286; not a PR
                          that the idle sweep records as waiting for a worker slot or whose
-                         launch it queued, until the wait passes SWARM_SWEEP_WAIT_MAX_HOURS, #610)
+                         launch it queued, until the wait passes SWARM_SWEEP_WAIT_MAX_HOURS, #610;
+                         nor a PR whose own launch (a rework start) waits in the p6launch held
+                         queue or the spool, within that limit, #688)
   active-work2           an Active issue with the work2 label
   active-pr-count        an Active issue without exactly one open PR in a flow column
   flow-pr-active-count   a flow-column PR that does not belong to exactly one Active issue
@@ -778,6 +780,19 @@ def sweep_waits(now, failed=None):
         return set()
 
 
+def pr_launch_waits(now, failed=None):
+    """p6launch.pr_launches(now), or an empty set when it cannot be read (the PRs are then
+    checked as usual; the error goes in failed['p6launch'])."""
+    from . import p6launch
+    try:
+        return p6launch.pr_launches(now)
+    except Exception as e:
+        if failed is None:
+            raise
+        failed['p6launch'] = f"{type(e).__name__}: {str(e)[:200]}"
+        return set()
+
+
 def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, record=False, menus=None,
            testslots=None, labels=None):
     """Every card (Project 4 from the snapshot, the other boards read now), the live Claudes,
@@ -811,6 +826,9 @@ def gather(g, snap, now, claudes=None, failed=None, units=None, parked=None, rec
     # tangentswarm #610: a PR that the sweep queues for a free worker slot, or whose launch it
     # queued, is a queue, not a fault (sweep.waiting_prs; a wait past the sweep's limit counts again)
     hold_prs |= sweep_waits(now, failed)
+    # tangentswarm #688: a PR whose rework launch (keyed by the PR) waits in the held queue or
+    # the spool is a queue too, within the same wait limit
+    hold_prs |= pr_launch_waits(now, failed)
     if units is None:
         from . import unitcheck
         try:

@@ -1701,6 +1701,29 @@ def held_prs(path=None, flying=None):
     return {(r['repo'], int(r['pr'])) for r in recs if (r['repo'], int(r.get('issue') or 0)) in flying}
 
 
+def pr_launches(now=None, held_path=None, spool_dir=None, wait_max=None):
+    """{(repo, pr)} of the launches keyed by a PR (kind PR: a rework start, tangentswarm #474)
+    that wait in the held queue (p6launch-held.json) or in the spool (tangentswarm #688). Such a
+    PR is a queue, not a fault: the sanity check does not report it as no-live-claude. A launch
+    counts only while its wait (at: the first hold, or the spool request time) is not past the
+    sweep's limit (sweep.WAIT_MAX_HOURS, tangentswarm #610); past it, it is a fault again.
+    A launch keyed by an issue does not name a PR here (a held first start: held_prs)."""
+    import time
+    from . import spool, sweep
+    now = time.time() if now is None else now
+    wait_max = sweep.WAIT_MAX_HOURS * 3600 if wait_max is None else wait_max
+    recs = list(held(held_path).values()) + spool.in_flight(ops=('p6launch',), spool=spool_dir)
+    out = set()
+    for r in recs:
+        if not isinstance(r, dict) or r.get('kind') != PR or not r.get('repo') \
+                or not str(r.get('issue') or '').isdigit():
+            continue
+        if now - float(r.get('at') or 0) >= wait_max:
+            continue
+        out.add((r['repo'], int(r['issue'])))
+    return out
+
+
 def retry_held(path=None, live=None, flying=None, submit=None, out=print, fresh=None, host=None, now=None):
     """Queue the held launches again, in the pick order (held_order: board.cross_board_key, the hold
     time only as the tiebreak; tangentswarm #311), while the worker cap has a free slot
