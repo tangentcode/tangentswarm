@@ -11,6 +11,8 @@
 //     of a move that came after the read was asked for (out of order, #642).
 //   - invalidate(key) marks a board dirty: the next entry() reads it again and waits for the
 //     read, so a reload never shows a board that an event said is out of date.
+import {liveColumn} from './column-names.mts'
+
 export const boardKey = (owner: unknown, number: unknown): string =>
   `${String(owner || '').toLowerCase()}/${number}`
 
@@ -46,7 +48,12 @@ export function createBoardStore(opts: {
     for (const b of (raw && raw.boards) || []) {
       const owner = b && (b.owner || (b.board && b.board.owner))
       if (b && Number.isInteger(b.number) && b.board && owner) {
-        cache.set(boardKey(owner, b.number), {at: b.at, board: b.board, error: ''})
+        // #690: a cache saved by an older server can hold an internal name ("Parked", "Pending")
+        const opts = b.board.options as string[] | undefined
+        const cards = Array.isArray(b.board.cards)
+          ? b.board.cards.map((c: Card) => (c && c.status ? {...c, status: liveColumn(c.status, opts)} : c))
+          : b.board.cards
+        cache.set(boardKey(owner, b.number), {at: b.at, board: {...b.board, cards}, error: ''})
       }
     }
     const c = raw && raw.events_after
@@ -152,7 +159,10 @@ export function createBoardStore(opts: {
     if (!hits.length) return 'unknown'
     const at = msOf(atIso)
     const newest = Math.max(ver.get(id) ?? -Infinity, ...hits.map((h) => msOf(h.board.cards![h.i].moved)))
-    if (hits.every((h) => h.board.cards![h.i].status === col)) {
+    // #690: a swarm move names the column by its internal key ("Pending", an old "Parked"):
+    // each board gets the name of its own Status option
+    const to = (h: {board: Board}): string => liveColumn(col, h.board.options as string[] | undefined)
+    if (hits.every((h) => h.board.cards![h.i].status === to(h))) {
       // no change to draw, but a newer move still sets the order marker (Codex on PR #643): an
       // item read in flight may hold an older column, and it must not put the card back
       if (at >= newest) { moves.set(id, now()); ver.set(id, at) }
@@ -165,8 +175,9 @@ export function createBoardStore(opts: {
     for (const h of hits) {
       const cards = h.board.cards!
       const c = cards[h.i]
-      if (c.status === col) continue
-      cards[h.i] = {...c, status: col, moved: new Date(at).toISOString()}
+      const name = to(h)
+      if (c.status === name) continue
+      cards[h.i] = {...c, status: name, moved: new Date(at).toISOString()}
       touched.set(id, t)
     }
     changed()
