@@ -124,7 +124,7 @@ def test_a_comment_on_a_triage_issue_wakes_swarmbot():
 def test_a_closed_pr_goes_to_canceled():
     f = lab()
     f.deliver(f.open_pr(4))
-    assert step(f, f.close(4)) == ['closed']
+    assert step(f, f.close(4)) == ['closed', 'closed_issue']  # tangentswarm #679
     assert f.col(4) == board.CANCELED
 
 
