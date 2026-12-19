@@ -17,6 +17,7 @@ import { ageCell, buildTable, clickSolo, clickSort, historyHtml, latestRequest, 
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
+import { wireLongPress } from './long-press.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
 import { drawBoards, fallbackNote, gsLoader, readPetri, writePetri } from './petri-board.ts';
 
@@ -1077,6 +1078,9 @@ tableEl.addEventListener('click', (e) => {
   tablePop = tablePop && tablePop.key === tr.dataset.key ? null : { key: tr.dataset.key, x: e.pageX };
   drawPop();
 });
+// A long press on a column label on a phone solos it, or ends the solo, like a Ctrl-click (#696).
+// The click that follows the long press is stopped, so it does not also hide the rows.
+wireLongPress(tableEl, 'th[data-col]', (th) => { tableSolo = clickSolo(tableSolo, th.dataset.col); renderBoards(); });
 popHost.addEventListener('click', (e) => { if (e.target.closest('.pclose')) closePop(); });
 // A click outside the popover and the table, or Escape, closes it. The path of the event, not
 // contains(): a click on a head draws the table again, so its target is no longer in the page.

@@ -368,7 +368,7 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 /* The sticky head is opaque (#631): the odd band is --head with the same 2.5% white, as a solid
    color, so the rows do not show through while they scroll under it. */
 .tv-table thead th.col.odd { background-color: #1c1f27; }
-.tv-table th.col { cursor: pointer; }
+.tv-table th.col { cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }   /* a long press solos it (#696) */
 .tv-table th.col.off .rot { color: var(--muted); font-weight: 400; text-decoration: line-through; opacity: 0.6; }
 .tv-table th.col.solo { background-color: #2b3a55; box-shadow: inset 0 -3px 0 #6ea8fe; }
 .tv-table th.col.solo .rot { color: #6ea8fe; font-weight: 700; }
