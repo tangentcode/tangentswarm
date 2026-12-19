@@ -89,10 +89,10 @@ class Hub:
                 {'number': pn, 'state': p['state'], 'repository': {'nameWithOwner': pr}}
                 for (pr, pn), p in self.items.items() if (repo, v['n']) in p['closes']]}}}}
         if 'search(' in q:
-            self.search = v['q']
+            self.search = v['search']
             nodes = [dict(self.node(r, n), number=n, repository={'nameWithOwner': r})
                      for (r, n), it in self.items.items()
-                     if it['state'] == 'OPEN' and B.LABEL in it['labels'] and f"repo:{r}" in v['q']]
+                     if it['state'] == 'OPEN' and B.LABEL in it['labels'] and f"repo:{r}" in v['search']]
             if not self.page:
                 return {'search': {'nodes': nodes}}
             at = int(v.get('after') or 0)  # pages of self.page items; the cursor is the offset
