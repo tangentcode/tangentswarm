@@ -233,6 +233,33 @@ tr.row-parked td { opacity: 0.9; }
 
 /* usage strip at the very top (tangentswarm #434): tiny 0-100% bars, one per account */
 .usage-strip { display: block; padding: 3px 18px; border-bottom: 1px solid var(--line); font-size: 11px; }
+/* The merged-PRs chart under the usage strip (#723, merged-chart.ts). */
+.merged-chart { display: block; position: relative; padding: 2px 18px; border-bottom: 1px solid var(--line); font-size: 11px; user-select: none; }
+.mc-row { display: flex; align-items: center; gap: 8px; min-height: 24px; }
+.mc-title { color: var(--muted); }
+.mc-total { color: var(--fg); white-space: nowrap; min-width: 6em; }
+.mc-plot { flex: 1; min-width: 120px; height: 22px; overflow: hidden; }
+.merged-chart.expanded .mc-plot { height: 0; }
+.mc-svg { display: block; width: 100%; cursor: grab; }
+.mc-svg rect.mc-hit { fill: transparent; }
+.mc-svg rect:hover { opacity: 0.85; }
+.mc-ctl { display: flex; gap: 2px; }
+.mc-ctl button { background: none; border: 1px solid var(--line); color: var(--muted); font: inherit; padding: 0 6px; border-radius: 3px; cursor: pointer; }
+.mc-ctl button.on, .mc-ctl button:hover { color: var(--fg); border-color: var(--muted); }
+.mc-err { color: var(--error); }
+.mc-detail { display: flex; gap: 4px; height: 140px; margin-top: 4px; }
+.mc-yax { display: flex; flex-direction: column; justify-content: space-between; color: var(--muted); min-width: 2em; text-align: right; }
+.mc-big { flex: 1; overflow: hidden; }
+.mc-xax { display: flex; justify-content: space-between; color: var(--muted); margin-left: calc(2em + 4px); }
+.mc-legend { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 3px; }
+.mc-leg { display: inline-flex; align-items: center; gap: 4px; }
+.mc-sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; }
+.mc-hint { margin-top: 2px; }
+.mc-tip { position: absolute; z-index: 20; background: var(--head); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; min-width: 140px; pointer-events: none; }
+.mc-tiphead { font-weight: bold; margin-bottom: 2px; }
+.mc-tiprow { display: grid; grid-template-columns: 12px 1fr auto; gap: 4px; align-items: center; }
+.mc-tot { border-top: 1px solid var(--line); margin-top: 2px; }
+.mc-n { text-align: right; }
 .ubars { display: flex; flex-wrap: wrap; gap: 2px 14px; align-items: center; }
 .ubar {
   display: inline-flex; align-items: center; gap: 5px; padding: 1px 2px;

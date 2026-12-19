@@ -1,7 +1,7 @@
 // web/server: read-only JSON API (and live push) for the swarm status page, served under /status/.
 // Settings: config.mts ([web] table of the tangentswarm config). How to run: web/README.md.
 //
-// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards,touched,issue-events} (and health).
+// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards,touched,issue-events,merged} (and health).
 // The one exception is the login of the site (below): /site-login and /site-logout take a POST.
 // It runs fixed commands only. The two dumps run under the swarm venv python with no arguments:
 //   dump_status.py  reads the tmux windows the same way `swarm-tmux-status` does
@@ -88,7 +88,7 @@ const LIMITS_TIMEOUT_MS = 75000;
 const ROUTES = new Set([
   '/status/api/windows', '/status/api/limits', '/status/api/health', '/status/api/pane',
   '/status/api/parked-screen', '/status/api/transcript', '/status/api/boards', '/status/api/uptime',
-  '/status/api/events', '/status/api/touched', '/status/api/issue-events',
+  '/status/api/events', '/status/api/touched', '/status/api/issue-events', '/status/api/merged',
 ]);
 
 function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []) {
@@ -158,6 +158,14 @@ function getIssueEvents(q) {
   historyRuns.set(k, run);
   return run;
 }
+
+// ---- the merged-PRs chart at the top of the page (#723): merged_prs.py reads the events DB --
+// /status/api/merged: {merges: [{repo, n, at}]}, the PRs merged to the default branch in the
+// last 90 days, from the stored pull_request webhooks. Cached, so many pages make one read.
+// No GitHub call: a page load never spends API quota.
+const MERGED_PRS = path.join(HERE, 'merged_prs.py');
+const MERGED_CACHE_MS = Math.max(10000, Number(process.env.STATUS_MERGED_CACHE_MS || 60000));
+const getMerged = makeCache(MERGED_PRS, MERGED_CACHE_MS);
 
 // ---- ticket titles and PRs (GitHub REST, cached) ---------------------------------------
 const GH_API = 'https://api.github.com';
@@ -1219,6 +1227,10 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/status/api/touched') {
     const r = await getTouched();
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/merged') {
+    const r = await getMerged();
     return send(res, r.status, r.body, req.method);
   }
   if (p === '/status/api/issue-events') {

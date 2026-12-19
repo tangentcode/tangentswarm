@@ -11,6 +11,7 @@ import { TABLE_HELP_HTML } from './table-help.ts';
 
 export const SHELL_HTML = `
   <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
+  <merged-chart id="merged-chart" class="merged-chart"></merged-chart>
   <header>
     <div class="title-row">
       <h1>Swarm status</h1>

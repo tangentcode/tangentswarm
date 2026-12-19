@@ -1,6 +1,7 @@
 import './style.css';
 import './server-clock.ts';
 import './usage-strip.ts';
+import './merged-chart.ts';
 import './swarm-events.ts';
 import { SHELL_HTML } from './shell.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
@@ -209,6 +210,29 @@ async function refresh() {
   }
 }
 
+
+// ---- the merged-PRs chart under the usage strip (#723) ------------------------------------
+// /status/api/merged reads only the local events DB (the server caches it for 60 s), so a load
+// never spends GitHub quota. Read again each MERGED_MS while the page is visible.
+const MERGED_API = '/status/api/merged';
+const MERGED_MS = 60000;
+const mergedEl = document.querySelector('#merged-chart');
+let mergedLoading = false;
+async function loadMerged() {
+  if (mergedLoading || !mergedEl) return;
+  mergedLoading = true;
+  try {
+    const res = await apiFetch(MERGED_API, { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok && data.ok) data.ok = false;
+    mergedEl.update(data);
+  } catch (e) {
+    mergedEl.fail(e.message);
+  } finally { mergedLoading = false; }
+}
+loadMerged();
+setInterval(() => { if (!document.hidden) loadMerged(); }, MERGED_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadMerged(); });
 
 // ---- account limits: the usage strip at the top (tangentswarm #548: no side panel) --------
 const usageStripEl = document.querySelector('#usage-strip');
@@ -1217,5 +1241,5 @@ if (eventsOnly || (() => { try { return localStorage.getItem(EVENTS_KEY) === 'op
 if (restored.view && !eventsOnly) openView(restored.view);
 else modalHist.unmarkStale();
 // #627: the boards fill the visible area, so their horizontal scrollbar stays on screen.
-watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', 'header', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
+watchBoardsFit(boardsEl, eventsDockEl, ['#usage-strip', '#merged-chart', 'header', '#error', '.boards-bar', '#boards-error'].map((q) => document.querySelector(q)));
 connectWs();
