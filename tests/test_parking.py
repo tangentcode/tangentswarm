@@ -1389,3 +1389,66 @@ def test_has_worker_is_true_for_a_parked_session_without_reading_github(tmp_path
     assert parking.has_worker(TS, 'fix-x') is True
     monkeypatch.setattr(slots, 'p6_worker', lambda *a, **k: (None, 'no live Claude'))
     assert parking.has_worker(TS, 'other-branch') is False
+
+
+# -- tangentswarm #718: the park and resume rows name the PR of the worker window ----------------
+
+@pytest.fixture
+def events(monkeypatch):
+    got = []
+    monkeypatch.setattr(parking, '_event', lambda event, **kw: got.append((event, kw)))
+    monkeypatch.setattr(board, 'window_code', lambda repo: {TS: 'swarm', 'o/other': 'oth'}.get(repo))
+    return got
+
+
+def test_window_pr_reads_the_pr_only_from_a_window_of_the_repo_and_branch(events):
+    assert parking.window_pr('swarm-73-fix-x', TS, 'fix-x') == 73
+    assert parking.window_pr('swarm-73-fix-x', TS, 'fix/x') == 73          # '/' in the branch is '-'
+    assert parking.window_pr('swarm-73-fix-x', TS, 'fix-y') is None        # another branch
+    assert parking.window_pr('oth-73-fix-x', TS, 'fix-x') is None          # class 4: another repo's code
+    assert parking.window_pr('swarm-73-fix-x', 'o/none', 'fix-x') is None  # a repo on no board
+    assert parking.window_pr('swarm-fix-x', TS, 'fix-x') is None
+    assert parking.window_pr('', TS, 'fix-x') is None and parking.window_pr('swarm-73-fix-x', TS, '') is None
+    assert parking.event_pr('12', TS, 'fix-x', 'swarm-73-fix-x') == 12      # a given PR wins
+
+
+def test_window_pr_is_none_when_the_board_config_cannot_be_read(monkeypatch):
+    def boom(repo):
+        raise RuntimeError('no config')
+    monkeypatch.setattr(board, 'window_code', boom)
+    assert parking.window_pr('swarm-73-fix-x', TS, 'fix-x') is None
+
+
+def test_an_idle_park_with_no_pr_logs_the_pr_and_repo_of_its_window(tmp_path, events, monkeypatch):
+    """The fast and backup passes park with no repo and no PR: the row names them anyway."""
+    wt = worktree(tmp_path)
+    monkeypatch.setattr(sanity, 'git_info', lambda root: (TS, 'fix-x'))
+    ok, note = parking.park('%55', why='idle 10s at its prompt (fast pass)', ops=FakeOps(cwd=wt), settle=1,
+                            lock=open_lock)
+    assert ok, note
+    assert [(e, kw['pr'], kw['repo']) for e, kw in events] == [('park', 73, TS)]
+
+
+def test_a_park_whose_window_is_not_its_branch_logs_no_pr(tmp_path, events, monkeypatch):
+    wt = worktree(tmp_path)
+    monkeypatch.setattr(sanity, 'git_info', lambda root: (TS, 'other-branch'))
+    ok, note = parking.park('%55', why='idle', ops=FakeOps(cwd=wt), settle=1, lock=open_lock)
+    assert ok, note
+    assert [(e, kw['pr']) for e, kw in events] == [('park', None)]
+
+
+def test_a_failed_park_logs_no_park_row(tmp_path, events):
+    """Class 3: a Claude that does not end after /exit is not parked, and no park row says so."""
+    wt = worktree(tmp_path)
+    ok, _ = parking.park('%55', repo=TS, pr=73, why='x', ops=FakeOps(cwd=wt, exits=False), settle=0, lock=open_lock)
+    assert not ok and [e for e, _ in events if e == 'park'] == []
+
+
+def test_a_wake_of_a_record_with_no_pr_logs_the_pr_of_its_window(tmp_path, events):
+    wt = worktree(tmp_path)
+    park_row(wt, pr='')
+    ops = FakeOps(cwd=wt, cursor=f'memnar@tcode:~/ver/x$ claude --resume {SID}')
+    ops.gone = True
+    ok, note = parking.wake('%55', ops=ops, sp=FakeSP(), host=FakeHost(ops))
+    assert ok, note
+    assert [(e, kw['pr'], kw['repo']) for e, kw in events] == [('resume', 73, TS)]

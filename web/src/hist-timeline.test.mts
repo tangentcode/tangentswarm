@@ -37,6 +37,27 @@ describe('timeSpans', () => {
     expect(shape(noHold)).toEqual([['wait', 0, 10], ['dev', 10, 20]])
   })
 
+  // tangentswarm #718: platform #1144 showed Active dev 16h: the worker was parked overnight, then a
+  // move to Active and the colsweep move Active -> In Progress flipped the bar back to dev.
+  it('keeps a parked worker in Waiting through moves to Active and In Progress until it starts again', () => {
+    const evs = [ev(0, 'dev?', 'board move In Progress'), ev(1, 'dev', 'launcher worker-start'),
+      ev(40, 'wait', 'board move Needs Input'), ev(45, 'stop', 'stop-hook stop'), ev(60, 'stop', 'parking park'),
+      ev(170, 'held', 'slots resume held'), ev(171, 'dev?', 'board move In Progress'), ev(171, 'dev?', 'board move Active'),
+      ev(190, 'dev?', 'watch colsweep: Active -> In Progress')]
+    expect(shape(evs, false, T0 + 1150 * MIN)).toEqual([['dev', 0, 40], ['wait', 40, 1150]])
+    // the worker resumes: dev again, and a later stop or park ends it
+    const resumed = [...evs, ev(900, 'dev', 'parking resume'), ev(930, 'stop', 'parking park'), ev(940, 'dev?', 'board move In Progress')]
+    expect(shape(resumed, false, T0 + 1150 * MIN)).toEqual([['dev', 0, 40], ['wait', 40, 900], ['dev', 900, 930], ['wait', 930, 1150]])
+  })
+
+  it('a stop in another phase still makes the worker idle for a later move to In Progress', () => {
+    expect(shape([ev(0, 'dev'), ev(10, 'review'), ev(11, 'stop'), ev(20, 'wait'), ev(30, 'dev?'), ev(40, 'end')]))
+      .toEqual([['dev', 0, 10], ['review', 10, 20], ['wait', 20, 40]])
+    // a review alone does not start a worker either
+    expect(shape([ev(0, 'held'), ev(10, 'review'), ev(20, 'dev?'), ev(30, 'end')]))
+      .toEqual([['wait', 0, 10], ['review', 10, 30]])
+  })
+
   it('ends dev on stop and ready for review only; in other phases they are ticks', () => {
     expect(shape([ev(0, 'dev'), ev(10, 'stop'), ev(20, 'end')])).toEqual([['dev', 0, 10], ['wait', 10, 20]])
     expect(shape([ev(0, 'dev'), ev(10, 'review?'), ev(20, 'end')])).toEqual([['dev', 0, 10], ['review', 10, 20]])
