@@ -509,7 +509,7 @@ def test_a_legacy_link_to_a_worker_venv_is_replaced(tmp_path):
 def test_missing_modules_are_read_from_the_log():
     log = ("ModuleNotFoundError: No module named 'numpy'\n"
            "ModuleNotFoundError: No module named 'PIL.Image'\nImportError: other\n")
-    assert L.missing_modules(log) == ['PIL', 'numpy']
+    assert L.missing_modules(log) == ['PIL.Image', 'numpy']  # full names (Codex on PR #725)
 
 
 NUMPY_LOG = "import numpy as np\nModuleNotFoundError: No module named 'numpy'\nFAILED (errors=3)\n"
@@ -520,6 +520,7 @@ def test_a_missing_test_package_is_a_setup_error_not_a_red_pr(monkeypatch, tmp_p
     g = Group('rs', [sys.executable, '-c', f'import sys; sys.stdout.write({NUMPY_LOG!r}); sys.exit(1)'])
     woke = fake_runner(monkeypatch, tmp_path, [g, Group('mna', ['true'])])
     monkeypatch.setattr(L, '_repo_modules', lambda wt: {'svc', 'rs', 'test_frame_compare'})
+    monkeypatch.setattr(L, '_importable', lambda py, names, cwd: set())
     assert L.run_once(PTW, 7, H) == 1
     st = L.read_state(PTW, H)
     assert st['status'] == 'error' and 'no module numpy' in st['error'] and 'rs' in st['error']
@@ -571,3 +572,62 @@ def test_start_retries_a_setup_error_only_after_the_configured_time(cfg):
     assert L.start(PTW, 7, H, spawn=sp)['status'] == 'error' and sp.calls == []
     L.write_state(PTW, H, rec(status='error', finished=int(time.time()) - L.setup_retry_s() - 1))
     assert L.start(PTW, 7, H, spawn=sp)['status'] == 'running' and len(sp.calls) == 1
+
+
+# -- Codex on PR #725: a missing submodule is the PR's bad import; nested requirements files
+
+def classify(monkeypatch, tmp_path, log, importable=()):
+    g = Group('rs', [sys.executable, '-c', f'import sys; sys.stdout.write({log!r}); sys.exit(1)'])
+    fake_runner(monkeypatch, tmp_path, [g])
+    monkeypatch.setattr(L, '_repo_modules', lambda wt: {'svc'})
+    probed = []
+    monkeypatch.setattr(L, '_importable', lambda py, names, cwd: probed.append(list(names)) or set(importable))
+    L.run_once(PTW, 7, H)
+    return L.read_state(PTW, H)['status'], probed
+
+
+def test_a_missing_submodule_of_an_installed_package_is_a_red_pr(monkeypatch, tmp_path):
+    """P1: 'unittest.nonexistent' means unittest was found; the import of the PR is wrong."""
+    status, probed = classify(monkeypatch, tmp_path, "ModuleNotFoundError: No module named 'unittest.nonexistent'\n")
+    assert status == 'fail' and probed == []
+
+
+def test_a_missing_name_the_test_python_can_import_is_a_red_pr(monkeypatch, tmp_path):
+    status, probed = classify(monkeypatch, tmp_path, "ModuleNotFoundError: No module named 'numpy'\n",
+                              importable={'numpy'})
+    assert status == 'fail' and probed == [['numpy']]
+
+
+def test_only_a_name_the_test_python_cannot_find_is_a_setup_error(monkeypatch, tmp_path):
+    log = ("ModuleNotFoundError: No module named 'numpy'\n"
+           "ModuleNotFoundError: No module named 'numpy.nothere'\n")
+    status, probed = classify(monkeypatch, tmp_path, log)
+    assert status == 'error' and probed == [['numpy']]
+
+
+def test_importable_asks_the_given_interpreter(tmp_path):
+    assert L._importable(sys.executable, ['json', 'no_such_module_712'], tmp_path) == {'json'}
+    # a probe that cannot run is no setup error: every name counts as found
+    assert L._importable(str(tmp_path / 'no-python'), ['numpy'], tmp_path) == {'numpy'}
+
+
+def test_a_change_in_a_nested_requirements_file_builds_a_new_venv(monkeypatch, wt_reqs, tmp_path):
+    """P2: -r and -c files that a requirements file includes are in the digest too."""
+    api = wt_reqs / 'api'
+    (api / 'requirements.txt').write_text('quart\n-r nested.txt\n--constraint=pins.txt  # pins\n-r nested.txt\n')
+    (api / 'nested.txt').write_text('lxml\n-r requirements.txt\n')  # a cycle is read once
+    (api / 'pins.txt').write_text('lxml==5.0\n')
+    pip = FakePip()
+    monkeypatch.setattr(L.subprocess, 'run', pip)
+    reqs = ('-r api/requirements.txt',)
+    with open(tmp_path / 'log', 'w') as log:
+        v1 = L._runner_venv(PTW, wt_reqs, reqs, log)
+        (api / 'nested.txt').write_text('lxml\nnumpy\n')
+        v2 = L._runner_venv(PTW, wt_reqs, reqs, log)
+        (api / 'pins.txt').write_text('lxml==5.1\n')
+        v3 = L._runner_venv(PTW, wt_reqs, reqs, log)
+        assert len({v1, v2, v3}) == 3
+        assert L._runner_venv(PTW, wt_reqs, reqs, log) == v3
+        (api / 'pins.txt').unlink()
+        with pytest.raises(L.SetupError, match='cannot be read'):
+            L._runner_venv(PTW, wt_reqs, reqs, log)

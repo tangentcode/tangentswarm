@@ -480,6 +480,28 @@ def _base_python() -> str:
     return found
 
 
+REQ_INCLUDE = re.compile(r'^\s*(?:-r|-c|--requirement|--constraint)(?:\s*=\s*|\s+|(?=\S))(\S+)')
+
+
+def _hash_requirements(f: Path, h, seen: set) -> None:
+    """Hash a requirements file and every file it includes (-r, -c, --requirement,
+    --constraint; relative to the including file, as pip reads them), so a change in a nested
+    file builds a new venv (Codex on PR #725). A missing included file is a SetupError."""
+    key = os.path.realpath(f)
+    if key in seen:
+        return
+    seen.add(key)
+    try:
+        data = f.read_bytes()
+    except OSError as e:
+        raise SetupError(f'the requirements file {f} of the test venv cannot be read: {e}') from e
+    h.update(b'\0' + str(f).encode() + b'\0' + data)
+    for line in data.decode(errors='replace').splitlines():
+        m = REQ_INCLUDE.match(line.split(' #')[0])
+        if m and '://' not in m.group(1):
+            _hash_requirements(f.parent / os.path.expanduser(m.group(1)), h, seen)
+
+
 def _runner_venv(repo: str, wt: Path, reqs: tuple, log_fp) -> Path:
     """tangentswarm #712: the runner's own venv with reqs installed, in DEPS_DIR and keyed by
     the digest of the base Python, the entries and the requirements files at the head (one
@@ -487,7 +509,7 @@ def _runner_venv(repo: str, wt: Path, reqs: tuple, log_fp) -> Path:
     Any failure is a SetupError, and a half-built venv is removed before the next try."""
     base = _base_python()
     h = hashlib.sha256(os.path.realpath(base).encode())
-    args = []
+    args, seen = [], set()
     for r in reqs:
         h.update(b'\0' + r.encode())
         if r.startswith('-r'):
@@ -495,7 +517,7 @@ def _runner_venv(repo: str, wt: Path, reqs: tuple, log_fp) -> Path:
             f = wt / rel
             if not f.is_file():
                 raise SetupError(f'the requirements file {rel} of the test venv is not in the head')
-            h.update(f.read_bytes())
+            _hash_requirements(f, h, seen)
             args += ['-r', str(f)]
         else:
             args.append(r)
@@ -639,8 +661,25 @@ MISSING_MODULE = re.compile(r"ModuleNotFoundError: No module named '([A-Za-z_][\
 
 
 def missing_modules(log_text: str) -> list[str]:
-    """The top-level modules a Python test run could not import."""
-    return sorted({m.split('.')[0] for m in MISSING_MODULE.findall(log_text)})
+    """The full names of the modules a Python test run could not import."""
+    return sorted(set(MISSING_MODULE.findall(log_text)))
+
+
+def _importable(py: str, names: list, cwd: Path) -> set:
+    """The names of names that the test interpreter py finds (importlib.util.find_spec). A
+    probe that fails counts every name as importable: then nothing is a setup error."""
+    code = ('import importlib.util, json, sys\n'
+            'out = []\n'
+            'for n in sys.argv[1:]:\n'
+            '    try:\n'
+            '        if importlib.util.find_spec(n) is not None: out.append(n)\n'
+            '    except Exception: pass\n'
+            'print(json.dumps(out))\n')
+    try:
+        r = subprocess.run([py, '-c', code, *names], cwd=cwd, capture_output=True, text=True, timeout=60)
+        return set(json.loads(r.stdout)) if r.returncode == 0 else set(names)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return set(names)
 
 
 def _repo_modules(wt: Path) -> set:
@@ -661,14 +700,21 @@ def _repo_modules(wt: Path) -> set:
     return names
 
 
-def setup_gap(log_text: str, wt: Path) -> list[str]:
-    """tangentswarm #712: the missing modules of a failed group that are not modules of the
-    repo: test packages that the runner venv lacks. The PR did not cause them."""
-    missing = missing_modules(log_text)
-    if not missing:
+def setup_gap(log_text: str, wt: Path, py: str | None = None) -> list[str]:
+    """tangentswarm #712: the missing modules of a failed group that are test packages the
+    runner venv lacks, so the PR did not cause them. A name counts only when it is a top-level
+    name (Python names the first missing part, so 'pkg.sub' means pkg was found: a bad import
+    of the PR; Codex on PR #725), it is not a module of the repo, and the test interpreter py
+    really cannot find it."""
+    cand = [m for m in missing_modules(log_text) if '.' not in m]
+    if not cand:
         return []
     ours = _repo_modules(wt)
-    return [m for m in missing if m not in ours]
+    cand = [m for m in cand if m not in ours]
+    if not cand:
+        return []
+    found = _importable(py or 'python3', cand, wt)
+    return [m for m in cand if m not in found]
 
 
 def run_once(repo: str, pr: int, head: str, branch: str = '',
@@ -765,7 +811,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 print(f"--- [{g.name}] exit={r.returncode} duration={dt}s load={ld} | {mm} ---",
                       file=log_fp, flush=True)
                 if r.returncode != 0:
-                    gap = setup_gap(group_text, wt)
+                    gap = setup_gap(group_text, wt, env_base.get('MN_TEST_PY'))
                     if gap:  # tangentswarm #712: the runner venv lacks a test package
                         raise SetupError(f"the test venv has no module {', '.join(gap)} "
                                          f"(group {g.name} exited {r.returncode}); add it to "
