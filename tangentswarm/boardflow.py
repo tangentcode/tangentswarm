@@ -350,29 +350,43 @@ def start_rework_worker(adv, repo, n, branch, head, kind, text, why, url='', no_
     its own workers). Never raises: a failed start is one line, and the idle sweep is the
     backstop (it starts a PR-keyed worker too). Returns the note. by: who sent the PR back, for
     the brief (tangentswarm #586: the Ready merge, for a conflict with the base)."""
+    return rework_start(adv, repo, n, branch, head, kind, text, why, url, no_issue=no_issue, by=by)[1]
+
+
+# rework_start statuses (tangentswarm #691): a worker is started or on its way (STARTED), or not
+STARTED = ('queued', 'started-before', 'in-flight')
+
+
+def rework_start(adv, repo, n, branch, head, kind, text, why, url='', no_issue=False,
+                 by='The MinBot check'):
+    """start_rework_worker, as (status, note). status: 'queued' (a launch was queued now),
+    'started-before' (this key queued one already: a duplicate event), 'in-flight' (a launch
+    of the PR is in the spool), 'worker' (it has a live Claude or a parked session), 'off' (not
+    a swarm-flow repo), 'no-branch' or 'failed'. tangentswarm #691: the webhook relays wake
+    swarmbot only when no worker is there and none was started (status not in STARTED)."""
     from . import p6launch, tick
     try:
         if not board.is_flow_repo(repo):
-            return None
+            return 'off', None
         if not branch:
-            return _say(adv, f"{repo}#{n}: its head branch is not known: no worker start for the rework")
+            return 'no-branch', _say(adv, f"{repo}#{n}: its head branch is not known: no worker start for the rework")
         state = tick.State(tick.STATE_DIR / 'state.json')
         key = f"p6-rework-start:{repo}#{n}@{head}:{kind}"
         if state.done(key):
-            return None
+            return 'started-before', None
         if has_worker(repo, n, branch):  # it gets the relay (kept: parking.retry_held sends it)
-            return None
+            return 'worker', None
         if (repo, int(n)) in p6launch.in_flight():
-            return _say(adv, f"{repo}#{n}: a worker start of the PR is on its way already")
+            return 'in-flight', _say(adv, f"{repo}#{n}: a worker start of the PR is on its way already")
         path = rework_brief(repo, n, branch, url, text, why, no_issue=no_issue, by=by)
         p6launch.queue_pr(repo, n, f"PR #{n}", str(path))
         state.mark(key)
-        note = f"{repo}#{n}: no worker to resume: p6launch of PR #{n} queued with brief {path}"
+        status, note = 'queued', f"{repo}#{n}: no worker to resume: p6launch of PR #{n} queued with brief {path}"
     except Exception as e:
-        note = (f"{repo}#{n}: the worker start for the rework failed ({type(e).__name__}: {str(e)[:160]}); "
-                "the idle sweep starts one later")
+        status, note = 'failed', (f"{repo}#{n}: the worker start for the rework failed ({type(e).__name__}: "
+                                  f"{str(e)[:160]}); the idle sweep starts one later")
     _say(adv, note)
-    return note
+    return status, note
 
 
 def rework_brief(repo, n, branch, url, text, why, no_issue=False, by='The MinBot check'):
