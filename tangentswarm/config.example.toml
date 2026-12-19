@@ -60,6 +60,15 @@ sites = { work = "work.example.test", minavo = "minavo.example.test" }
 # A local run that takes longer than this is stopped and fails.
 timeout_minutes = 30
 
+[deploy_on_merge]
+# tangentswarm #689: optional. After a merge into its branch (default main), swarm-webhook starts
+# the repo's systemd unit with --no-block, and swarm-promoted's reconcile pass catches a missed
+# webhook. A repo not named here starts nothing. scope: "user" (systemctl --user, the default)
+# or "system" (sudo -n /usr/bin/systemctl, a narrow sudoers line). Optional keys: branch,
+# remote (for git ls-remote), deploy_sha (the host's .deploy-sha file). The unit must be
+# idempotent. `swarm-repo-deploy config` shows what is parsed.
+# "tangentcode/implish" = { unit = "deploy-hook-reconcile.service", scope = "system" }
+
 [webhook]
 # swarm-webhook HMAC secrets (any one may match). "~" is the home directory.
 secret_files = ["~/.config/tangentswarm/webhook-secret"]

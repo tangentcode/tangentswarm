@@ -1029,6 +1029,23 @@ class Promoter:
             say(note)
         return note
 
+    def repo_deploy_pass(self, now=None, check=None):
+        """tangentswarm #689: every deploy.PASS_EVERY s, the reconcile pass of the per-repo deploy
+        units (repodeploy.pass_all): a merge whose webhook was missed still starts its unit.
+        One git ls-remote per configured repo, no GraphQL. Returns the notes."""
+        from . import deploy, repodeploy
+        now = time.time() if now is None else now
+        if now - getattr(self, 'repo_deploy_at', 0.0) < deploy.PASS_EVERY:
+            return []
+        self.repo_deploy_at = now
+        try:
+            notes = (check or repodeploy.pass_all)()
+        except Exception as e:
+            notes = [f"repo deploy pass failed: {type(e).__name__}: {str(e)[:160]}"]
+        for note in notes:
+            say(note)
+        return notes
+
     def resync(self):
         """tangentswarm #136: the movers act on a board cache that is only stale (an event that
         only the other readers need). The board read that clears it runs at the END of once():
@@ -1052,6 +1069,7 @@ class Promoter:
             self.ready_sweeps()
             self.deploy_lag()
             self.deploy_pass()
+            self.repo_deploy_pass()
         why = self.cascade_due(cols, main_moved) or self.deploy_due()
         if why:
             self.queue_cascade(why)
