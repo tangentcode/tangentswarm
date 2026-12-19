@@ -971,14 +971,20 @@ def p6_worker(repo, branch, claudes=None, sessions=None, alive=None, branch_of=N
     return with_pane[0], None
 
 
-def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None, clear=None, keep=False):
+def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_parked=None, clear=None, keep=False,
+            keep_resumed=False, pane_claude=None):
     """(ok, note): send one line to the live Claude of Project 6 PR repo#n (tangentswarm #99).
     No rework slot. tangentswarm #219: a parked worker session on the PR's branch (parking) is
     resumed first, and waits for its empty prompt; a worker with no session is not started.
     tell(pane, text): the send (tests); else swarm_parking's Host.tell (an empty prompt first).
     keep (the Codex relay, tangentswarm #335): a send that fails because the worker's prompt is
     not empty is kept as a held wake (parking.hold_wake) and sent by parking.retry_held, and a
-    relay that is kept already is not sent or kept again (a duplicate Codex event)."""
+    relay that is kept already is not sent or kept again (a duplicate Codex event).
+    keep_resumed (revive_p6, the idle sweep: tangentswarm #710): a line that is not sent after
+    this call resumed the parked session is kept as a held wake with the reason, so the resumed
+    worker is not parked again with no record, and parking.retry_held sends it (it resumes the
+    session again when the fast pass parked it). pane_claude(pane): the cwd of the Claude that
+    runs in pane, or None (tests; default _pane_claude)."""
     from . import parking as parked
     try:
         text = one_line(text)
@@ -986,14 +992,66 @@ def tell_p6(repo, n, branch, text, claudes=None, tell=None, wake=None, find_park
         return False, f"refused: {e}"
     if keep and branch and parked.is_kept(repo, n, text):
         return True, f"{repo}#{n}: the same relay is kept already; it is sent when the worker's prompt is empty"
-    ok, note = _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, clear)
+    done = {}
+    ok, note = _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, clear, pane_claude, done)
+    if not ok and keep_resumed and branch and done.get('resumed'):
+        parked.hold_wake(repo, n, branch, text=text, why=f"resumed, the line was not sent: {note}",
+                         not_ready=parked.not_ready(note))
+        _event('resumed-unsent', pr=int(n), actor=f"{repo} {done['resumed']}", notes=[f"{note}"[:600]])
+        return True, (f"{note}; the parked session was resumed but the line was not sent: it is kept "
+                      "and sent by parking.retry_held")
     if not ok and keep and branch and parked.not_ready(note):
         parked.hold_wake(repo, n, branch, text=text, why=note, not_ready=True)
         return True, f"{note}; the relay is kept and sent when its prompt is empty (parking.retry_held)"
     return ok, note
 
 
-def _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, clear):
+WAKE_NEW_PANE = re.compile(r'\(new pane (%\d+)\)')  # parking.wake's note for a resume in a fresh window
+
+
+def _pane_claude(pane):
+    """The cwd of the Claude that runs in tmux pane, or None (no Claude, or unreadable)."""
+    from . import parking as parked
+    ops = parked.Ops()
+    agent, pid = ops.agent(pane)
+    if agent != 'claude' or not pid:
+        return None
+    return ops.cwd_of(int(pid)) or None
+
+
+def _unseen(why):
+    """True when p6_worker found no Claude it can use from the session files alone: none on the
+    branch, or one whose session file names no agents pane. Never for a stuck Claude or two."""
+    return str(why or '').startswith('no live Claude') or f"has no {TMUX_SESSION} pane" in str(why or '')
+
+
+def woken_claude(rec, note, pane_claude=None):
+    """tangentswarm #710: the Claude that parking.wake just resumed for park record rec, found by
+    its pane: dict(pane, cwd), or None. p6_worker reads Claude's session files, and right after a
+    resume they need not name the new Claude yet, while the wake already saw it at an empty
+    prompt in the pane (tangentswarm#619, bex#43, bex#44: resumed, then 'no live Claude', and the
+    line never went in). The pane is the new one of the wake note, else the parked one; its
+    Claude must run in the parked worktree."""
+    m = WAKE_NEW_PANE.search(str(note or ''))
+    pane = m.group(1) if m else (rec or {}).get('pane')
+    wt = (rec or {}).get('cwd')
+    if not pane or not wt:
+        return None
+    try:
+        cwd = (pane_claude or _pane_claude)(pane)
+    except Exception:
+        return None
+    if not cwd:
+        return None
+    try:
+        inside = Path(cwd).resolve().is_relative_to(Path(wt).resolve())
+    except (OSError, ValueError):
+        return None
+    return dict(pane=pane, cwd=wt) if inside else None
+
+
+def _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, clear, pane_claude=None, done=None):
+    done = {} if done is None else done
     if branch:
         parked.intend(repo, n, 'wake')  # a park that waits for idle stops: work came back
     c, why = p6_worker(repo, branch, claudes, recover=True)
@@ -1022,7 +1080,12 @@ def _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, cl
                                   "(parking.retry_held)")
                 if not ok:
                     return False, f"{why}; the parked session was not resumed: {note}"
+                done['resumed'] = rec['pane']
                 c, why = p6_worker(repo, branch, claudes, recover=True)
+                if c is None and _unseen(why):  # tangentswarm #710: its session file may come later
+                    c = woken_claude(rec, note, pane_claude)
+                    if c is None:
+                        why = f"{why}; the session was resumed ({note}), but its pane runs no Claude in {rec.get('cwd')}"
         if c is None:
             return False, why
         try:
@@ -1611,11 +1674,12 @@ def closed_record(repo, n, branch, path=None):
 
 
 def revive_p6(repo, n, text, dry=False, out=print, path=None, branch_of=None, claudes=None, tell=None,
-              wake=None, find_parked=None):
+              wake=None, find_parked=None, pane_claude=None):
     """swarm-revive for Project 6 PR repo#n (tangentswarm #364): send one line to its live
     Claude, or resume its parked session first (tell_p6: no rework slot; the Project 6 worker
     cap holds a resume). A worker that agent_report closed after its report is only in
     slots.json: that record goes into the parking log first, so the wake finds it.
+    tangentswarm #710: a line that is not sent after the resume is kept (tell_p6 keep_resumed).
     0 sent (or held and kept for the resume), 1 refused or failed."""
     from . import parking as parked
     where = f"{repo}#{n}"
@@ -1650,7 +1714,7 @@ def revive_p6(repo, n, text, dry=False, out=print, path=None, branch_of=None, cl
             return 1
         return 0
     send = lambda: tell_p6(repo, n, branch, text, claudes=claudes, tell=tell, wake=wake,  # noqa: E731
-                           find_parked=find_parked)
+                           find_parked=find_parked, keep_resumed=True, pane_claude=pane_claude)
     if not closed:
         ok, note = send()
     else:
