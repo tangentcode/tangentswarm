@@ -184,3 +184,42 @@ def test_a_hand_launch_that_fails_keeps_the_give_up(monkeypatch):
     monkeypatch.setattr(L, 'P6Launcher', Fails)
     assert L.main([METH, '120', 'a title']) == 1
     assert L.gave_up(METH, 120)
+
+
+# -- Codex on PR #724: the link is read fresh at each step that relies on it -----------------
+
+def test_a_link_taken_off_during_the_launch_refuses_the_reuse_at_draft_pr(tmp_path):
+    """Class 1: GitHub links PR #7 when the launch starts. While the worktree is made, the link
+    is taken off (the PR now does other work, and its body does not close the issue). draft_pr
+    reads the link again and refuses: no card move, no worker."""
+    branch = 'feat/x'
+    w = World(tmp_path, remote={branch}, prs={branch: (7, 'Other work now.')}, linked=[(7, branch, 'OPEN', TS)])
+    make = w.worktree
+
+    def unlink(name, b):
+        w.linked = []
+        return make(name, b)
+    w.worktree = unlink
+    with pytest.raises(RuntimeError, match='does not close'):
+        w.launcher().run()
+    assert w.starts == [] and w.moves() == []
+
+
+def test_a_link_taken_off_before_the_owner_check_makes_the_branch_other_work(tmp_path):
+    """Class 1, the other step: owner() reads the link again right after the branch's open PR,
+    so a link that is gone by then is not taken from the issue read at the start."""
+    branch = 'feat/x'
+    w = World(tmp_path, remote={branch}, prs={branch: (7, 'Other work now.')}, linked=[(7, branch, 'OPEN', TS)])
+    lz = w.launcher()
+    lz.linked_prs(lz.node(98))
+    assert lz.linked == {7}
+    w.linked = []
+    assert lz.owner(branch) == 'other'
+
+
+def test_a_body_that_closes_the_issue_needs_no_second_read(tmp_path):
+    """The fresh read is done only when the body does not close the issue."""
+    w = World(tmp_path, remote={'b'}, prs={'b': (7, 'Fixes #98')}, linked=[(7, 'b', 'OPEN', TS)])
+    lz = w.launcher()
+    lz.node = lambda n: pytest.fail('no read of the issue')
+    assert lz.owns(7, 'Fixes #98')

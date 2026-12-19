@@ -570,18 +570,22 @@ class P6Launcher:
                          body or '') is not None
 
     def linked_to(self, pr):
-        """True when GitHub links open PR pr as closing this issue (self.linked, from the issue
-        node read at this launch: tangentswarm #711)."""
+        """True when GitHub links open PR pr as closing this issue (tangentswarm #711). The
+        issue's closing links are read again now, not taken from the read at the start of the
+        launch (Codex on PR #724): a link taken off while the launch runs (the PR now does other
+        work) refuses the reuse. A failed read raises: no answer is not "linked"."""
         try:
-            return int(pr) in self.linked
+            pr = int(pr)
         except (TypeError, ValueError):
             return False
+        self.linked_prs(self.node(self.n))  # refreshes self.linked
+        return pr in self.linked
 
     def owns(self, pr, body):
         """True when the open PR pr (with body) of a candidate branch is this launch's own: its
         body closes the issue, or GitHub links it as closing the issue (tangentswarm #711: a
         closing line in a form closes() does not know, as GitHub's own link source)."""
-        return self.closes(body) or self.linked_to(pr)
+        return self.closes(body) or self.linked_to(pr)  # the link is read fresh, only when needed
 
     def start_message(self):
         return f'Start work on {self.name} #{self.n}'
