@@ -483,6 +483,22 @@ def _base_python() -> str:
 REQ_INCLUDE = re.compile(r'^\s*(?:-r|-c|--requirement|--constraint)(?:\s*=\s*|\s+|(?=\S))(\S+)')
 
 
+def _req_lines(text: str) -> list[str]:
+    """The logical lines of a requirements file, as pip's req_file.preprocess reads them: a
+    line that ends in a backslash goes on with the next line (Codex on PR #725), and a comment
+    ('#' at the start or after whitespace) is removed."""
+    out, cur = [], ''
+    for raw in text.splitlines():
+        if raw.endswith('\\') and not re.match(r'^\s*#', raw):
+            cur += raw[:-1] + ' '
+            continue
+        out.append(cur + raw)
+        cur = ''
+    if cur:
+        out.append(cur)
+    return [re.sub(r'(^|\s+)#.*$', '', line) for line in out]
+
+
 def _hash_requirements(f: Path, h, seen: set) -> None:
     """Hash a requirements file and every file it includes (-r, -c, --requirement,
     --constraint; relative to the including file, as pip reads them), so a change in a nested
@@ -496,8 +512,8 @@ def _hash_requirements(f: Path, h, seen: set) -> None:
     except OSError as e:
         raise SetupError(f'the requirements file {f} of the test venv cannot be read: {e}') from e
     h.update(b'\0' + str(f).encode() + b'\0' + data)
-    for line in data.decode(errors='replace').splitlines():
-        m = REQ_INCLUDE.match(line.split(' #')[0])
+    for line in _req_lines(data.decode(errors='replace')):
+        m = REQ_INCLUDE.match(line)
         if m and '://' not in m.group(1):
             _hash_requirements(f.parent / os.path.expanduser(m.group(1)), h, seen)
 

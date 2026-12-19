@@ -631,3 +631,23 @@ def test_a_change_in_a_nested_requirements_file_builds_a_new_venv(monkeypatch, w
         (api / 'pins.txt').unlink()
         with pytest.raises(L.SetupError, match='cannot be read'):
             L._runner_venv(PTW, wt_reqs, reqs, log)
+
+
+def test_requirements_lines_are_read_as_pip_reads_them():
+    """Codex on PR #725: a backslash goes on with the next line; comments are removed."""
+    text = '-r \\\n  nested.txt\n# -r gone.txt \\\nlxml\t# a comment\n--constraint \\\n=pins.txt\n'
+    lines = L._req_lines(text)
+    assert [L.REQ_INCLUDE.match(x).group(1) for x in lines if L.REQ_INCLUDE.match(x)] == ['nested.txt', 'pins.txt']
+    assert 'lxml' in lines and not any('gone' in x for x in lines)
+
+
+def test_a_continued_include_line_is_hashed_and_builds(monkeypatch, wt_reqs, tmp_path):
+    api = wt_reqs / 'api'
+    (api / 'requirements.txt').write_text('quart\n-r \\\n  nested.txt\n')
+    (api / 'nested.txt').write_text('lxml\n')
+    monkeypatch.setattr(L.subprocess, 'run', FakePip())
+    reqs = ('-r api/requirements.txt',)
+    with open(tmp_path / 'log', 'w') as log:
+        v1 = L._runner_venv(PTW, wt_reqs, reqs, log)
+        (api / 'nested.txt').write_text('lxml\nnumpy\n')
+        assert L._runner_venv(PTW, wt_reqs, reqs, log) != v1
