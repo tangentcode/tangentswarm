@@ -253,14 +253,14 @@ def test_a_setup_failure_after_the_draft_pr_is_recovered_by_the_start_retry(tmp_
     lz = L.Launcher(g=gate(), run=Run(), git_dir=tmp_path,
                     launch=lambda branch, pr, brief: started.append(pr) or ('launched', {'window': 'w', 'pane': '%9'}))
     slots.launch_mark([412])
-    monkeypatch.setattr(L.Launcher, 'board', lambda self, n, pr: (_ for _ in ()).throw(RuntimeError('rate limited')))
-    with pytest.raises(RuntimeError):
-        lz.launch(412, 'Board marks right and wrong')
+    # tangentswarm #530: a scoped patch, never monkeypatch.undo(): that undid the conftest
+    # isolation too, and the retry below wrote this fake board into the live board snapshot
+    with monkeypatch.context() as m:
+        m.setattr(L.Launcher, 'board', lambda self, n, pr: (_ for _ in ()).throw(RuntimeError('rate limited')))
+        with pytest.raises(RuntimeError):
+            lz.launch(412, 'Board marks right and wrong')
     rec = slots.load()['unstarted']['601']
     assert rec['setup'] == 'pending' and rec['queued'] > 0 and '412' not in slots.load()['launching']
-    monkeypatch.undo()
-    monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
-    monkeypatch.setattr(brief, 'write_brief', lambda n, **k: None)
     note = lz.start_existing(601, rec)
     assert started == [601] and 'claude runs' in note and '601' not in slots.load()['unstarted']
     assert (tmp_path / 'briefs' / '601.txt').exists()

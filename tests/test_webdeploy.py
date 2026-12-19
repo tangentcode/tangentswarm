@@ -285,9 +285,10 @@ def test_a_lost_build_of_an_uninstalled_bundle_builds_the_tree_again(tmp_path, m
     f.tree(NEW, 'tree1')
     f.tree(MERGED, 'tree1')
     w, d = web(tmp_path), FakeDeploy(f)
-    monkeypatch.setattr(WD, 'copy_atomic', lambda src, dst: (_ for _ in ()).throw(OSError('disk full')))
-    w.step(d, NEW)
-    monkeypatch.undo()
+    # tangentswarm #530: never monkeypatch.undo(): it undoes the conftest isolation of the live state too
+    with monkeypatch.context() as m:
+        m.setattr(WD, 'copy_atomic', lambda src, dst: (_ for _ in ()).throw(OSError('disk full')))
+        w.step(d, NEW)
     import shutil
     shutil.rmtree(w.build / 'web' / 'dist-server')  # the build tree lost the bundle
     f.calls.clear()
