@@ -570,6 +570,9 @@ expose port 5002 or 5003.
 | `cloud_get_latest_response(session_id)` | read | last transcript message |
 | `cloud_wait_for_response(session_id, text?, timeout_sec=120, poll_ms=1500)` | shell | send, then poll until settled (max 600s) |
 
+[docs/mcp-gaps.md](docs/mcp-gaps.md) lists what MethBot still does by shell and which
+operations no tool covers yet.
+
 There are no kill-pane, kill-window or kill-session tools, and no tool that runs an
 arbitrary command. `shell_exec` and the free `command` argument of `new_session` and
 `new_window` are gone. You start agents with `start_agent` and drive them through their
