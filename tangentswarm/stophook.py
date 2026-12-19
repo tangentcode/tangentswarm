@@ -328,9 +328,14 @@ def minbot_check(n):
     return ([l for l in (r.stdout + r.stderr).splitlines() if l.strip()] or [f'rc={r.returncode}'])[-1]
 
 
+# "before I go on" asks only after a word that asks Michal in the same sentence ("confirm ...
+# before I go on"). Alone it is a status note: "I wait for the test run before I go on" is not a
+# question (tangentswarm #698, platform #1144).
 WAITING_RE = __import__('re').compile(
     r'partial scope|waiting (?:for|on) (?:a |your |michal.s )?decision|needs? (?:a |your |michal.s )?decision|'
-    r'question for michal|before i (?:go on|continue)', __import__('re').I)
+    r'question for michal|'
+    r'(?:confirm|answer|decide|approve|tell me|let me know|your (?:ok|okay|go-ahead|answer|decision|input|approval)|'
+    r'michal)[^.?!\n]{0,120}before i (?:go on|continue)', __import__('re').I)
 QUESTION_MARK = '<!-- swarm-needs-input -->'
 
 
