@@ -181,7 +181,13 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
     item and content times of the row card and its linked PRs. ID is a natural sort: by board
     tag, then by number as a number, so `imp-2` comes before `imp-10`. A click on the ID head
     sorts by it, and a second click reverses the order. A stored Number or Board sort reads as
-    ID. Swimlanes on: one group per
+    ID. The worker icon head (a green dot) and the stopwatch head sort too (#717), and a second
+    click reverses them. Worker state uses the order of the Windows view: working, usage limit,
+    idle, blocked or needs input, parked, no Claude, no worker yet, not loaded; a tie goes by
+    ID. The stopwatch puts the shortest time since the last real touch first, and a second
+    click puts the longest first. Rows with no icon or no known touch, and done rows, are last
+    in both directions. A new windows snapshot or new touch times draw the table again only
+    when they change the order. Swimlanes on: one group per
     board, each sorted on its own.
   - A click on a column label hides the rows whose marks are all in that column, and a second
     click shows them. A hidden column has a struck-out label, and a line under the rows says
@@ -460,6 +466,7 @@ must pass `Host`.
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),
 and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664),
+and `web/src/table-sort-heads.test.mts` (the worker and stopwatch sort heads, #717),
 and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675),
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Staging" column, #690).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the

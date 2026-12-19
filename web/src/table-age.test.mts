@@ -110,7 +110,9 @@ describe('the stopwatch column in the table', () => {
   it('has a stopwatch head with a tooltip and one age cell per row, after the ID', () => {
     const b = board([issue(R, 1, 'In Progress'), issue(R, 2, 'Backlog')])
     const h = tableHtml(buildTable([b], 'all', false, {now: NOW}), undefined, null, {[`${R}#1`]: s(NOW - 40 * MIN)}, NOW)
-    expect(h).toContain(`<th class="t age" title="${AGE_TIP}">\u23f1</th>`)
+    // a sort head since #717: its tooltip says the sort, then AGE_TIP
+    expect(h).toMatch(/<th class="t age sortable" data-sort="age" title="sort by [^"]*">\u23f1<\/th>/)
+    expect(h).toContain(`. ${AGE_TIP}">\u23f1</th>`)
     expect(h.match(/<td class="t age /g)).toHaveLength(2)
     expect(h).toMatch(/<td class="t id mono">.*?<\/td><td class="t age age-slow clickable"[^>]*>40m<\/td><td class="t wk">/)
   })

@@ -13,7 +13,7 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, buildTable, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { ageCell, buildTable, sortStale, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
@@ -439,6 +439,7 @@ function workersChanged() {
   const idx = workersNow();
   // by id, not the consts of the Boards view below: a snapshot can come before they are set
   for (const id of ['#table-view', '#boards']) { const el = document.querySelector(id); if (el) paintIcons(el, idx); }
+  resortTable();
   if (!view || view.mode !== 'worker') return;
   const r = retarget(idx, view.id, view.target || null);
   if (r.changed) openView({ mode: 'worker', id: view.id, label: view.label });
@@ -705,9 +706,16 @@ async function loadTouched() {
       touched = data.touched;
       touchedAt = Date.now();
       tickAges();
+      resortTable();
     }
   } catch { /* the next tick tries again; the cells keep the times they have */ }
   finally { touchedLoading = false; }
+}
+// The worker and age sorts (#717): a new windows snapshot or new touch times can change the
+// order. Draw the table again only when they do.
+function resortTable() {
+  if (!lastTable || boardsMode !== 'table' || tableEl.hidden) return;
+  if (sortStale(lastTable, { workers: workersNow(), touched })) renderBoards();
 }
 function touchedStale() { return Date.now() - touchedAt >= TOUCHED_MS; }
 // Draw the age cells again from the current table and touch times.
@@ -945,7 +953,7 @@ function renderBoards() {
   const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
     showEmptyEl.checked = tableOpts.showEmpty;
-    const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo });
+    const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo, workers: workersNow(), touched });
     // Out of the table first: the new draw would drop them with the old head.
     placeBarItems(false);
     tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow(), touched);

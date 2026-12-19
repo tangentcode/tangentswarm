@@ -4,7 +4,7 @@
 // closes no shown issue has its own row with only its diamond. Canceled items are left out, and
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
 import { boardKeyOf, boardTag, columnOfStatus, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
-import { ICON_LEGEND, iconHtml, isNeedsInput, refOf as workerRef, type Index } from './worker-icon.ts';
+import { ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
 import { PHASE_NAME, filterEvents, spanAt, timeSpans, timelineHtml, type HistFilter } from './hist-timeline.ts';
 
 export type Mark = {
@@ -59,12 +59,15 @@ export type Table = {
 // ---- options (tangentswarm #631): sort, hidden columns and the Done window -------------------
 // Kept in localStorage, so a reload keeps them.
 // The ID sort (#638) took the place of the Number and Board sorts: a stored one of them reads as ID.
-export type SortKey = 'created' | 'furthest' | 'recent' | 'id';
+// The worker and age sorts (#717) are the heads of the worker icon and stopwatch columns.
+export type SortKey = 'created' | 'furthest' | 'recent' | 'id' | 'worker' | 'age';
 export const SORTS: [SortKey, string][] = [
   ['created', 'Created (newest first)'],
   ['furthest', 'Furthest along'],
   ['recent', 'Recently moved or updated'],
   ['id', 'ID'],
+  ['worker', 'Worker state (working first)'],
+  ['age', 'Last touch (newest first)'],
 ];
 const OLD_SORTS: Record<string, SortKey> = { number: 'id', board: 'id' };
 export const DONE_DAYS = [1, 3, 7, 14, 30];
@@ -77,6 +80,8 @@ export type TableOpts = {
   now?: number;               // ms, for tests; else Date.now()
   query?: string;             // the search box (#634): never stored
   solo?: string;              // the soloed column (#666): never stored
+  workers?: Index | null;     // the worker index, for the worker sort (#717): never stored
+  touched?: Touched | null;   // the touch times, for the age sort (#717): never stored
 };
 export const TABLE_KEY = 'swarm-status:table-view';
 export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7, showEmpty: false };
@@ -124,7 +129,7 @@ export function clickSolo(solo: string, column: string): string {
   return solo && solo.toLowerCase() === column.toLowerCase() ? '' : column;
 }
 
-// A click on the ID head: sort by it, or reverse the order when it is the sort already.
+// A click on a sortable head (ID, worker, stopwatch): sort by it, or reverse the order when it is the sort already.
 export function clickSort(o: TableOpts, sort: SortKey): TableOpts {
   return o.sort === sort ? { ...o, rev: !o.rev } : { ...o, sort, rev: false };
 }
@@ -296,6 +301,11 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
 //   recent:   the most recently moved or updated first
 //   id:       the natural order of the ID (#638): by board tag, then by number as a number, so
 //             imp-2 comes before imp-10. Never a plain string sort. A row with no number is last.
+//   worker:   by the state of the worker icon (#717), in the order of the Windows view: working
+//             first (WORKER_ORDER). Same state: by ID.
+//   age:      by the last real touch (#717): the shortest time first. Same time: by ID.
+// For worker and age, rev turns only the main order around: the rows with no state (done, or no
+// known touch) stay last, and the ID order of a tie stays the same.
 const byNumber = (a: Row, b: Row): number =>
   ((b.number ?? -1) - (a.number ?? -1)) || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
 const natural = (x: string, y: string): number => x.localeCompare(y, 'en', { numeric: true, sensitivity: 'base' }) || (x < y ? -1 : x > y ? 1 : 0);
@@ -305,7 +315,28 @@ export const byId = (a: Row, b: Row): number =>
   || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
 // The ID of a row (#638): the short tag of its board and its number, for example meth-634.
 export const rowId = (r: { board: Tag; number: number | null }): string => `${r.board.label}-${r.number ?? 'draft'}`;
-export function sortRows(rows: Row[], columns: string[], sort: SortKey, rev = false): Row[] {
+export const WORKER_ORDER = ['working', 'limit', 'idle', 'blocked', 'input', 'parked', 'dead', 'none', 'unknown'];
+// The rank of a row's worker icon state; a row with no icon (done, or gone) is after all of them.
+export function workerRank(r: Row, workers: Index | null | undefined): number {
+  if (r.done || r.gone) return Infinity;
+  const i = WORKER_ORDER.indexOf(rowIconState(r, workers).cls);
+  return i < 0 ? WORKER_ORDER.length : i;
+}
+export type SortData = { workers?: Index | null; touched?: Touched | null };
+export function sortRows(rows: Row[], columns: string[], sort: SortKey, rev = false, data: SortData = {}): Row[] {
+  if (sort === 'worker' || sort === 'age') {
+    // The key of each row once, then a sort with the rows of no key last in both directions.
+    const key = new Map<Row, number>(rows.map((r) => [r, sort === 'worker'
+      ? workerRank(r, data.workers)
+      : (r.done || r.gone ? 0 : lastTouch(r, data.touched))]));
+    const none = (r: Row): boolean => (sort === 'worker' ? key.get(r) === Infinity : !key.get(r));
+    return rows.slice().sort((a, b) => {
+      const na = none(a), nb = none(b);
+      if (na || nb) return (Number(na) - Number(nb)) || (Number(!!a.done) - Number(!!b.done)) || byId(a, b);
+      const d = sort === 'worker' ? key.get(a)! - key.get(b)! : key.get(b)! - key.get(a)!;
+      return (rev ? -d : d) || byId(a, b);
+    });
+  }
   const at = new Map(columns.map((c, i) => [c, i]));
   const far = (r: Row): number => Math.max(...r.marks.map((m) => at.get(m.column) ?? -1));
   const cmp: Record<SortKey, (a: Row, b: Row) => number> = {
@@ -313,9 +344,18 @@ export function sortRows(rows: Row[], columns: string[], sort: SortKey, rev = fa
     furthest: (a, b) => (far(b) - far(a)) || (b.moved - a.moved) || (b.created - a.created) || byNumber(a, b),
     recent: (a, b) => (b.recent - a.recent) || byNumber(a, b),
     id: byId,
+    worker: byId,   // handled above
+    age: byId,
   };
   const f = cmp[sort] || cmp.created;
   return rows.slice().sort((a, b) => (rev ? -f(a, b) : f(a, b)));
+}
+
+// Whether new worker or touch data changes the order of a table that sorts by them (#717): then
+// main.ts draws the table again. Other sorts never change with them.
+export function sortStale(t: Table, data: SortData): boolean {
+  if (t.sort !== 'worker' && t.sort !== 'age') return false;
+  return t.groups.some((g) => sortRows(g.rows, t.columns, t.sort, t.rev, data).some((r, i) => r !== g.rows[i]));
 }
 
 // ---- search (tangentswarm #634) ------------------------------------------------------------
@@ -414,7 +454,7 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
     shown.push(...extra);
   }
   const lit = shown.filter((r) => !r.dim);
-  const sorted = (rs: Row[]): Row[] => sortRows(rs, columns, o.sort, o.rev);
+  const sorted = (rs: Row[]): Row[] => sortRows(rs, columns, o.sort, o.rev, { workers: o.workers, touched: o.touched });
   // Swimlanes with more than one board: one group per picked board, and one per board not
   // picked that has a search row (#637), so no found row is dropped.
   const groupBoards = boards.filter((b) => onScreen(boardKeyOf(b)) || shown.some((r) => r.board.key === boardKeyOf(b)));
@@ -485,10 +525,14 @@ export function rowRefs(r: Row): string[] {
   for (const m of r.marks) add(workerRef(m.repo, m.number));
   return refs;
 }
+const rowNeedsInput = (r: Row): boolean => r.marks.some((m) => !m.offboard && isNeedsInput(m.column));
 export function rowIcon(r: Row, workers: Index | null | undefined): string {
   if (r.done || r.gone) return '';
-  return iconHtml(rowRefs(r), `Worker: ${rowId(r)} ${r.title || ''}`.trim(), r.marks.some((m) => !m.offboard && isNeedsInput(m.column)), workers);
+  return iconHtml(rowRefs(r), `Worker: ${rowId(r)} ${r.title || ''}`.trim(), rowNeedsInput(r), workers);
 }
+// The state of a row's icon, as rowIcon draws it (the worker sort, #717).
+export const rowIconState = (r: Row, workers: Index | null | undefined): IconState =>
+  iconState(workers, rowRefs(r), rowNeedsInput(r));
 
 // ---- the stopwatch column (tangentswarm #664) ------------------------------------------------
 // The time since the last real touch of a row: of its issue or of a linked PR. The server gives
@@ -675,9 +719,10 @@ export const rowByKey = (t: Table, key: string): Row | undefined => {
 };
 
 // The head of a sortable text column: a click sorts by it, a second click reverses the order.
-function sortHead(t: Table, cls: string, key: SortKey, text: string, what: string): string {
+// html: the head's own content, already escaped. more: more tooltip text.
+function sortHead(t: Table, cls: string, key: SortKey, html: string, what: string, more = ''): string {
   const on = t.sort === key;
-  return `<th class="t ${cls} sortable${on ? ` on${t.rev ? ' rev' : ''}` : ''}" data-sort="${key}" title="sort by ${esc(what)}; click again to reverse">${esc(text)}</th>`;
+  return `<th class="t ${cls} sortable${on ? ` on${t.rev ? ' rev' : ''}` : ''}" data-sort="${key}" title="${esc(`sort by ${what}; click again to reverse${more ? `. ${more}` : ''}`)}">${html}</th>`;
 }
 
 // The label of a column head: the name, and the count in parentheses when the column has items (#633).
@@ -736,7 +781,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
     : t.hiddenRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}<th class="t age" title="${esc(AGE_TIP)}">\u23f1</th><th class="t wk" title="the swarm worker of the ticket: click an icon for its screen"></th><th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working"></span>', 'worker state (working first, then usage limit, idle, blocked or needs input, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const AGE_TIP = 'time since the last real work or move on the issue or its PRs (green: fresh, yellow, orange, red: stuck for 2h or more; a check mark: done). Noise and skipped events do not count. Click a cell for its events.';

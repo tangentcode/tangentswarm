@@ -103,7 +103,7 @@ describe('the status page shell', () => {
     expect(box.hidden).toBe(true)
     const main = src('./main.ts')
     expect(main).toContain(`tableSearchEl.hidden = v !== 'table'`)
-    expect(main).toContain('{ ...tableOpts, query: tableQuery, solo: tableSolo }')
+    expect(main).toContain('{ ...tableOpts, query: tableQuery, solo: tableSolo, workers: workersNow(), touched }')
     expect(main).not.toMatch(/writeTableOpts\([^)]*tableQuery/)
   })
 
