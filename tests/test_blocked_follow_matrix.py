@@ -69,7 +69,7 @@ def test_a_held_issue_holds_its_flow_pr_in_blocked(repo, col, moves, mover):
         assert m.calls == [] and it['col'] == col and it['labels'] == [] and not follows(h, (repo, 120))
 
 
-@pytest.mark.parametrize('col', [board.BLOCKED, board.DONE, board.CANCELED, None])
+@pytest.mark.parametrize('col', [board.DONE, board.CANCELED, None])
 def test_a_pr_outside_the_flow_columns_is_left_alone(col, mover):
     h = world(col=col)
     m = mover(h)
@@ -406,3 +406,82 @@ def test_an_issue_unheld_during_the_follow_gets_no_move_and_the_next_pass_lifts_
     w = Waker()
     B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
     assert h.items[(TS, 120)]['labels'] == [] and len(w.calls) == 1
+
+
+# -- tangentswarm #680: a held issue's PR already in Blocked without the label ----------------------
+
+# (repo, issue labels, PR labels, PR comments, label added?, follow comments after)
+IN_BLOCKED_MATRIX = [(repo, il, pl, cm, add, nf)
+                     for repo in (PTW, TS)
+                     for il, pl, cm, add, nf in [
+                         (('blocked',), (), (), True, 1),                    # moved there from Needs Input
+                         ((), (), (), False, 0),                             # its issue is not held
+                         (('blocked',), ('blocked',), (), False, 0),         # it has the label already
+                         (('blocked',), (), (B.follow_body([(TS, 928)]),), True, 1),  # an old follow comment, no label
+                     ]]
+
+
+@pytest.mark.parametrize('repo,ilabels,plabels,comments,adds,n_follow', IN_BLOCKED_MATRIX)
+def test_a_held_issues_pr_in_blocked_gets_the_label_and_no_move(repo, ilabels, plabels, comments, adds, n_follow,
+                                                                mover):
+    h = world(repo, board.BLOCKED, issue_labels=ilabels, pr_labels=plabels, comments=comments)
+    m = mover(h)
+    rs = B.sweep(gql=h.gql, sh=h.sh, repos=[repo], wake=Waker())
+    it = h.items[(repo, 120)]
+    assert m.calls == [] and it['col'] == board.BLOCKED
+    assert ('blocked' in it['labels']) == (adds or 'blocked' in plabels)
+    assert len(follows(h, (repo, 120))) == n_follow
+    got = [(r['repo'], r['n'], r['state']) for r in rs if r['state'] in ('followed', 'error')]
+    assert got == ([(repo, 120, 'followed')] if adds else [])
+
+
+def test_a_pr_in_blocked_then_counts_for_its_active_issue(mover):
+    """platform #1064 / #1081: the issue in Active with the label, its PR moved from Needs Input to
+    Blocked with no label. Before the pass active-pr-count reports the issue; after it, nothing."""
+    h = world(PTW, board.BLOCKED)
+    h.items[(PTW, 928)]['col'] = board.ACTIVE
+    mover(h)
+
+    def cards():
+        pr = h.items[(PTW, 120)]
+        return [_issue(928, board.ACTIVE, ['blocked'], PTW, 4),
+                _pr(120, pr['col'], [(928, ['blocked'])], PTW, 4, pr['labels'])]
+    assert [f['rule'] for f in sanity.check(cards(), [_claude(120, PTW)])] == ['active-pr-count']
+    B.follow(gql=h.gql, sh=h.sh, repos=[PTW], wake=Waker())
+    assert sanity.check(cards(), [_claude(120, PTW)]) == []
+
+
+# class 1: the issue label comes off between the search and the PR's fresh read
+def test_a_pr_in_blocked_whose_issue_lost_the_label_before_the_read_is_left_alone(mover):
+    h = world(col=board.BLOCKED)
+    h.before[(TS, 120)] = lambda: h.items[(TS, 928)].update(labels=[])
+    mover(h)
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert h.items[(TS, 120)]['labels'] == [] and not follows(h)
+
+
+# class 3: a label that does not stick is an error, and the next pass adds it with no second comment
+def test_a_failed_label_in_blocked_is_an_error_and_the_next_pass_finishes_it(mover):
+    h = world(col=board.BLOCKED)
+    mover(h)
+    real = h.sh
+
+    def no_label(argv):
+        if argv[-1] == 'labels[]=blocked':
+            return ''
+        return real(argv)
+    rs = B.follow(gql=h.gql, sh=no_label, repos=[TS], wake=Waker())
+    assert [r['state'] for r in rs] == ['error'] and h.items[(TS, 120)]['labels'] == []
+    rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert [r['state'] for r in rs] == ['followed'] and 'blocked' in h.items[(TS, 120)]['labels']
+    assert len(follows(h)) == 1
+
+
+# the hold then lifts with the issue, as for a PR the follow moved
+def test_a_pr_labeled_in_blocked_is_lifted_with_its_issue(mover):
+    h = world(col=board.BLOCKED)
+    mover(h)
+    B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    h.items[(TS, 928)]['labels'] = []
+    rs = B.follow(gql=h.gql, sh=h.sh, repos=[TS], wake=Waker())
+    assert [r['state'] for r in rs] == ['unfollowed'] and h.items[(TS, 120)]['labels'] == []

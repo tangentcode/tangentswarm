@@ -951,7 +951,9 @@ def follow(gql=None, sh=None, repos=None, wake=None, out=None):
     """tangentswarm #607: one pass over the open `blocked` items of the swarm repos.
       - an issue with the label: each open PR that closes it and sits in a flow column
         (FOLLOW_COLS) gets the label and goes to Blocked (follow_pr), on a board with a
-        Blocked column; on a board without one it is left as it is;
+        Blocked column; on a board without one it is left as it is. A PR that already sits in
+        Blocked without the label (moved there by hand, for example from Needs Input) gets the
+        follow comment and the label, with no move (tangentswarm #680);
       - a PR held only this way (follow_state) whose issues no longer have the label: the label
         comes off and the PR goes back to the normal flow (unfollow_pr: Blocked -> In Progress
         and its worker resumed, through the lift's next step).
@@ -1025,6 +1027,8 @@ def _follow_pr(repo, n, gql, sh, move):
     if not issues:
         return _res('skip', f"{what}: no issue it closes has the {LABEL} label now")
     card, col = card_of(item, repo)
+    if col == board.BLOCKED:  # tangentswarm #680: it came to Blocked by hand (from Needs Input)
+        return _follow_in_blocked(repo, n, item, issues, gql, sh)
     if col not in FOLLOW_COLS:
         return _res('skip', f"{what} is in {col or 'no column'}, not a flow column it leaves for Blocked")
     b = board.for_repo(repo)
@@ -1050,6 +1054,25 @@ def _follow_pr(repo, n, gql, sh, move):
                              "tries again")
     _log('follow', repo, n, [f"held with {', '.join(ref(i) for i in issues)}: {col} -> Blocked"])
     return _res('followed', f"{what}: held with {', '.join(ref(i) for i in issues)}; moved {col} -> Blocked")
+
+
+def _follow_in_blocked(repo, n, item, issues, gql, sh):
+    """tangentswarm #680: a held issue's open PR that is already in Blocked without the label (a
+    person moved it there, for example from Needs Input). It gets the follow comment and the
+    label, with no move, so the sanity check counts it for its issue and the hold lifts with the
+    issue (unfollow_pr). A PR that has the label is left alone."""
+    what = f"{repo}#{n}"
+    if is_blocked(_names(item)):
+        return _res('skip', f"{what} waits in Blocked with the {LABEL} label")
+    at, lifted = follow_state(_comments(item))
+    if at is None or lifted:
+        sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={follow_body(issues)}'])
+    _label(sh, repo, n)
+    now = read_item(gql, repo, n)
+    if not is_blocked(_names(now)):
+        return _res('error', f"{what}: the {LABEL} label is not on it; the next pass tries again")
+    _log('follow', repo, n, [f"held with {', '.join(ref(i) for i in issues)}: in Blocked, label added"])
+    return _res('followed', f"{what}: held with {', '.join(ref(i) for i in issues)}; in Blocked, label added")
 
 
 def unfollow_pr(repo, n, gql=None, sh=None, wake=None):
