@@ -64,6 +64,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            branch (mergecleanup; a busy worker is retried by swarm-promoted, a dirty tree reported once)
   deploy   a tangentcode/tangentswarm merge into main: start the deploy of main in its own
            unit (tangentswarm.deploy, #113: tests, restart, unit check, rollback)
+  repo_deploy  a merge into the deploy branch of a repo with a [deploy_on_merge] entry: start
+           its systemd unit with --no-block (tangentswarm.repodeploy, #689)
   card     a new PR or issue: Project 4 card with the right Status. A new platform PR is then
            checked for exactly one Active issue (tangentswarm #264, tangentswarm.oneactive)
   draft    a PR card moved into In Progress, Needs Input or Blocked by anyone (tangentswarm #266):
@@ -473,6 +475,11 @@ def _classify(event, p):
     if event == 'projects_v2_item':
         return project_move(p)
     if board.for_repo(repo) is None:
+        if event == 'pull_request' and action == 'closed':  # tangentswarm #689: an explicit opt-in
+            from . import repodeploy
+            dep = repodeploy.action(repo, p.get('pull_request') or {})
+            if dep:
+                return dep
         return [Action('skip', why=f'not a swarm repo ({repo or "no repo"})')]
     if log_only(event):
         return [Action('log-only', why=f'{event}: logged only (Michal 2026-11-15 1:55 PM ET)')]
@@ -584,6 +591,8 @@ def _classify(event, p):
                       'review_request_removed', 'milestoned', 'demilestoned', 'locked', 'unlocked'):
             return [Action('skip', pr=n, why=f'pull_request {action}')]
         if action == 'closed':
+            from . import repodeploy
+            dep = repodeploy.action(repo, pr)  # tangentswarm #689: the optional per-repo deploy unit
             if pr.get('merged') and base == main:
                 head = pr.get('head') or {}
                 # a fork's branch name says nothing about this repo's branches (Codex on PR #42);
@@ -603,9 +612,9 @@ def _classify(event, p):
                     merged = pr.get('merge_commit_sha') or ''  # tangentswarm #113: deploy main after a merge
                     acts.append(Action('deploy', n, f"#{n} merged: deploy tangentswarm main",
                                        dict(sha=merged if p6merge.SHA_RE.match(merged) else head.get('sha'))))
-                return acts
+                return acts + dep
             if pr.get('merged'):
-                return [Action('wake', n, f"#{n} merged into {base}, not {main}", dict(key=f'merge-base:{n}'))]
+                return [Action('wake', n, f"#{n} merged into {base}, not {main}", dict(key=f'merge-base:{n}'))] + dep
             head = pr.get('head') or {}
             own = ((head.get('repo') or {}).get('full_name') or repo) == repo  # tangentswarm #220
             return [Action('closed', n, f"#{n} closed without a merge",
@@ -956,7 +965,7 @@ class Executor:
     """Runs actions with the swarm's tools. Every tool is injectable for tests."""
 
     def __init__(self, g=None, dry=False, sh=None, enqueue=None, cascade=None, give=None, wake_post=None,
-                 signal_promoted=None, p6merge=None, deploy_start=None, check_runs=None, merge_cleanup=None,
+                 signal_promoted=None, p6merge=None, deploy_start=None, repo_deploy=None, check_runs=None, merge_cleanup=None,
                  park_queue=None):
         self._g, self.dry = g, dry
         self.park_queue = park_queue  # tangentswarm #219: the spool submit of a park or a wake
@@ -967,6 +976,7 @@ class Executor:
         self.p6merge = p6merge
         self.p6ready = None  # tangentswarm #486: p6merge.ready_draft; tests set a fake
         self.deploy_start = deploy_start
+        self.repo_deploy = repo_deploy  # tangentswarm #689: repodeploy.trigger in a test
         self.sh = sh
         self.signal_promoted = signal_promoted
         self.enqueue = enqueue
@@ -2454,6 +2464,15 @@ class Executor:
         if (self.live_check or deploy.is_live)(sha):
             return self.note(f"no deploy: the live checkout already has {sha[:8]}")
         self.note((self.deploy_start or deploy.start)(sha, a.pr))
+
+    def do_repo_deploy(self, a):
+        """tangentswarm #689: start the repo's configured deploy unit (repodeploy), no wait."""
+        from . import repodeploy
+        sha = a.args.get('sha') or ''
+        if self.dry:
+            return self.note(f"would start the deploy unit of {self.repo} at {sha[:8]}")
+        self.note((self.repo_deploy or repodeploy.trigger)(self.repo, sha, pr=a.pr,
+                                                           merged_at=a.args.get('merged_at')))
 
     def drop_premerge_labels(self, n):
         """Remove merge-ready and pre-merging from a PR merged to main (tangentswarm #65), and

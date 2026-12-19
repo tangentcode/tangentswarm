@@ -257,6 +257,11 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(stagingdeploy, 'start', lambda why='', sh=None: staged.append(why) or f"started (test) ({why})")
     monkeypatch.setattr(stagingdeploy, 'STARTED', staged, raising=False)
     monkeypatch.setenv('SWARM_DEPLOY_STATE', str(tmp_path / 'deploy-state'))
+    from tangentswarm import repodeploy  # tangentswarm #689: never a real systemctl or ls-remote
+
+    def no_repo_deploy_run(argv, timeout=None):
+        raise AssertionError(f'a test ran a real repo deploy command: {argv}')
+    monkeypatch.setattr(repodeploy, '_run', no_repo_deploy_run)
     monkeypatch.setenv('SWARM_FLOW_LIVE', str(tmp_path / 'no-flow-live'))
     # tangentswarm #401: never the real nginx root or a real sudo systemctl restart in a test
     monkeypatch.setenv('SWARM_WEB_ROOT', str(tmp_path / 'web-root' / 'dist-root'))
