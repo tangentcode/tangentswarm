@@ -825,6 +825,13 @@ def _project_move(p):
         # tangentswarm #616: an issue added to the board in Triage wakes the board's manager bot
         triage = Action('triage', 0, f"card added to the board in {to}", dict(node=node, board=b.number))
         return [a for a in acts if a.kind != 'skip'] + [triage]
+    if to == board.ACTIVE and frm in APPROVE_FROM and node and item.get('content_type') not in NOT_AN_ISSUE:
+        # tangentswarm #682 (methodology #405): a move from Triage, Inbox or Discuss to Active is an
+        # approval, but the launcher starts only Backlog issues. An open issue with no open PR goes
+        # on to Backlog now (do_approved_active), not at the next hourly sweep. Whoever moved it.
+        approved = Action('approved_active', 0, f"card moved {frm} -> {to}: approved",
+                          dict(node=node, board=b.number))
+        return [a for a in acts if a.kind != 'skip'] + [approved]
     if to == board.NEEDS_INPUT and frm != board.NEEDS_INPUT:
         # tangentswarm #176: a new question (by anyone's move): the next answer revives again
         asked = Action('asked', 0, f"card moved {frm} -> {to}: a new question", dict(node=node, board=b.number))
@@ -865,6 +872,14 @@ def _card_move(p, b, frm, to, node, wake, moved_at):
 
 # tangentswarm #176: the working columns a card that leaves Needs Input can reach; the move is his answer
 ANSWER_COLS = (board.ACTIVE, board.IN_PROGRESS)
+
+# tangentswarm #682: the intake columns a move to Active from approves the issue (the launcher
+# itself moves Backlog -> Active, and the unblock step Blocked -> Active: neither is here)
+APPROVE_FROM = (board.INBOX, board.TRIAGE, board.DISCUSS)
+# tangentswarm #682: an issue's state and the open PRs that close it, read fresh
+APPROVED_ISSUE_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name)'
+                    '{issue(number:$n){state closedByPullRequestsReferences(first:20, includeClosedPrs:false)'
+                    '{totalCount nodes{number state repository{nameWithOwner}}}}}}')
 
 
 # tangentswarm #122, #264, #509: a closed issue's card leaves every open column (Triage, Discuss,
@@ -1074,9 +1089,13 @@ class Executor:
                 col = self.board_item(n, repo)[1]
         return node.get('state'), col
 
-    def move(self, n, item, col, repo=None, retry=False, expect=None):
+    def move(self, n, item, col, repo=None, retry=False, expect=None, frm=None):
         """retry (the handoff, tangentswarm #284): a rate-limited move is tried again after
         each ghretry.BACKOFF delay, while the card is still in expect (or col).
+        frm (Codex on PR #687): the column the caller read right before the move. A rate-limit
+        retry (cardmove.retry) then moves only a card still in frm: a card that a person or
+        another handler moved during the backoff stays (cardmove.Changed). Without it, the
+        retry starts from the column read after the first failure, and undoes that newer move.
         tangentswarm #177 (#184): an archived card is not moved: a note, no error, no wake, and
         the action goes on. Returns False then, else True."""
         from . import harmless
@@ -1085,7 +1104,7 @@ class Executor:
             return self.note(f"would move {name} to {col}")
         try:
             board.move_card(self.g, item, col, self._sh, n=n, b=self.board_, repo=repo or self.repo,
-                            sleep=self.gh_sleep if retry else None, expect=expect)
+                            sleep=self.gh_sleep if retry else None, expect=expect, frm=frm)
         except harmless.Skip as e:
             self.note(f"{name} not moved to {col}: skipped ({e.reason})")
             return False
@@ -2228,7 +2247,7 @@ class Executor:
                 self.note(f"would add the {BLOCKED_LABEL} label to {repo}#{x}")
             else:
                 self._sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{x}/labels', '-f', f'labels[]={BLOCKED_LABEL}'])
-        self.move(n, item, board.BLOCKED)
+        self.move(n, item, board.BLOCKED, frm=board.BACKLOG)
 
     def backlog_to_work(self, n):
         """tangentswarm #203: the worker of PR n has Michal's answer (his Needs Input -> Backlog
@@ -2239,7 +2258,7 @@ class Executor:
         item, col = self.card_direct(n)
         if not item or col != board.BACKLOG:
             return self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.BACKLOG}: not moved")
-        self.move(n, item, board.IN_PROGRESS)
+        self.move(n, item, board.IN_PROGRESS, frm=board.BACKLOG)
 
     def answer_by_comment(self, a, item):
         """tangentswarm #176 (Michal 2026-12-01 2:36 PM ET): his comment on a PR whose card is in
@@ -2269,7 +2288,7 @@ class Executor:
         if not item or col != board.NEEDS_INPUT:
             self.note(f"#{n}: the card is in {col or 'no column'} now, not {board.NEEDS_INPUT}: not moved")
         else:
-            self.move(n, item, board.IN_PROGRESS)
+            self.move(n, item, board.IN_PROGRESS, frm=board.NEEDS_INPUT)
         self.note(f"#{n}: the owner bot's comment relayed as its answer ({note})" if a.args.get('owner_bot')
                   else f"#{n}: Michal's comment relayed as his answer ({note})")
 
@@ -2651,6 +2670,36 @@ class Executor:
         if not n or getattr(self, 'node_kind', None) != 'Issue':
             return self.note('triage: not an issue of this board')
         self.triage_wake(n, 'added to the board')
+
+    def do_approved_active(self, a):
+        """tangentswarm #682 (methodology #405, platform #1140): an issue was moved from Triage,
+        Inbox or Discuss to Active. That is an approval, but the launcher starts only Backlog
+        issues, and the hourly sweep (watchdog.issue_sweep) stays the backstop. So an open issue
+        that no open PR closes goes to Backlog now. The issue and its card are read fresh right
+        before the move: a closed issue, an open closing PR, or a card that left Active since (a
+        newer move, a replay of this event) is left alone. A failed read raises: nothing moves,
+        and the sweep or a replay decides again."""
+        n = self.pr_of(a.args['node'])
+        if not n or getattr(self, 'node_kind', None) != 'Issue':
+            return self.note('approved_active: not an issue of this board')
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](APPROVED_ISSUE_Q, owner=owner, name=name, n=int(n))
+        issue = ((d or {}).get('repository') or {}).get('issue')
+        if not issue:
+            return self.note(f"{self.repo}#{n}: the issue cannot be read: left in {board.ACTIVE}")
+        if (issue.get('state') or '').upper() != 'OPEN':
+            return self.note(f"{self.repo}#{n}: not open: left alone")
+        refs = issue.get('closedByPullRequestsReferences') or {}
+        prs = [f"{(p.get('repository') or {}).get('nameWithOwner') or self.repo}#{p.get('number')}"
+               for p in refs.get('nodes') or [] if (p.get('state') or 'OPEN').upper() == 'OPEN']
+        if prs or len(refs.get('nodes') or []) < (refs.get('totalCount') or 0):
+            return self.note(f"{self.repo}#{n}: open PR {', '.join(prs) or '(more than one read shows)'} "
+                             f"closes it: left in {board.ACTIVE}")
+        item, col = self.card_direct(n)
+        if not item or col != board.ACTIVE:
+            return self.note(f"{self.repo}#{n}: the card is in {col or 'no column'} now, not {board.ACTIVE}: not moved")
+        if self.move(n, item, board.BACKLOG, frm=board.ACTIVE) and not self.dry:
+            self.note(f"{self.repo}#{n}: approved into {board.ACTIVE} with no PR: moved to {board.BACKLOG} for the launcher")
 
     triage_tell = None  # tangentswarm #616: alerts.tell_methbot; tests set a fake
 
