@@ -2221,6 +2221,12 @@ Needs Input question on the closing issue and moved the issue card to In Progres
 that the owner bot gets for a question now says which card to move (`answer_how`): only the
 PR card, never the issue that the PR closes.
 
+The issue column rule for a pull request also runs at once (tangentswarm #700). When anyone
+moves a pull request card into an issue column (Inbox, Triage, Discuss, Backlog, Active),
+swarm-webhook reads that card again and moves it to its PR column in the delivery of the move,
+by the same rule as the sweep. On platform PR #1144, a draft PR was moved from In Progress to
+Active. It stayed there until the hourly sweep, and the sanity check reported it first.
+
 ```sh
 swarm-colsweep           # dry run: what the sweep would move or close now
 swarm-colsweep --apply   # move the cards and close the issues now
