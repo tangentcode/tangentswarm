@@ -174,6 +174,24 @@ describe('the stored label filter (#719)', () => {
     expect([o.sort, o.hidden, o.hiddenLabels, o.labelSolo]).toEqual(['id', ['triage'], [], ''])
   })
 
+  // Two tabs share the store. Each keeps its options in memory and writes them whole. Without the
+  // reload on the storage event, tab B writes back its old state and drops the label of tab A.
+  it('two tabs: a change in one tab is not lost by a later click in the other', () => {
+    const s = store()
+    const tab = () => {
+      const t = {opts: readTableOpts(s)}
+      return {t, click: (l: string) => { t.opts = clickLabel(t.opts, l); writeTableOpts(s, t.opts) },
+        onStorage: (key: string | null) => { if (key === TABLE_KEY || key === null) t.opts = readTableOpts(s) }}
+    }
+    const a = tab(), b = tab()
+    a.click('blocked')
+    b.onStorage(TABLE_KEY)   // the browser sends it to the other tab
+    b.click('slow-track')
+    expect(readTableOpts(s).hiddenLabels).toEqual(['blocked', 'slow-track'])
+    const main = src('./main.ts')
+    expect(main).toMatch(/window\.addEventListener\('storage', \(e\) => \{\n  if \(e\.key !== TABLE_KEY && e\.key !== null\) return;\n  tableOpts = readTableOpts\(tableStore\);/)
+  })
+
   it('drops bad label values', () => {
     expect(cleanOpts({hiddenLabels: 'x', labelSolo: 5})).toMatchObject({hiddenLabels: [], labelSolo: ''})
     expect(cleanOpts({hiddenLabels: ['ok', 3, '', 'y'.repeat(101)], labelSolo: 'z'.repeat(101)})).toMatchObject({hiddenLabels: ['ok'], labelSolo: ''})

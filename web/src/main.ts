@@ -13,7 +13,7 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { ageCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
@@ -797,6 +797,13 @@ function setTableOpts(o) {
   writeTableOpts(tableStore, o);
   renderBoards();
 }
+// Another tab changed the stored options (the label filter, #719, the hidden columns, the sort):
+// read them again, so the next click here starts from them and does not write back an old state.
+window.addEventListener('storage', (e) => {
+  if (e.key !== TABLE_KEY && e.key !== null) return;
+  tableOpts = readTableOpts(tableStore);
+  renderBoards();
+});
 const windowsMetaEl = document.querySelector('#windows-meta');
 let boardsData = null;
 let boardsLoading = false;
