@@ -712,12 +712,12 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
   const n = t.columns.length + 4;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
-  // A Ctrl-click or Cmd-click solos the column, or ends the solo (#666).
+  // A Ctrl-click or Cmd-click solos the column, or ends the solo (#666); so does a long press (#696).
   const heads = t.columns.map((c, i) => {
     const off = t.hidden.includes(c);
     const soloed = !!t.solo && t.solo.toLowerCase() === c.toLowerCase();
     const tip = `${c}: click to ${off ? 'show' : 'hide'} the rows that are only in this column; `
-      + (soloed ? 'Ctrl-click or Escape to end the solo' : 'Ctrl-click to show only this column');
+      + (soloed ? 'Long-press, Ctrl-click or Escape to end the solo' : 'Ctrl-click (long-press on a phone) to show only this column');
     return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" style="z-index:${3 + t.columns.length - i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
   }).join('');
   const body = t.groups.map((g) => {
@@ -729,7 +729,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
   const soloNote = t.solo
     ? `<tr class="tv-hidden tv-solo"><td colspan="${n}">Solo: ${esc(t.solo)}. ${t.soloRows} ${t.soloRows === 1 ? 'row' : 'rows'}${t.query ? ` match "${esc(t.query)}"` : ''}`
       + `${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. `
-      + `<button type="button" class="tv-unsolo">End solo</button> (or Ctrl-click the label again, or press Escape).</td></tr>`
+      + `<button type="button" class="tv-unsolo">End solo</button> (or Ctrl-click or long-press the label again, or press Escape).</td></tr>`
     : '';
   const note = soloNote ? soloNote : t.query
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.matches} ${t.matches === 1 ? 'row matches' : 'rows match'} "${esc(t.query)}"${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. Clear the search to see the normal view.</td></tr>`
@@ -748,5 +748,5 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
   ${ICON_LEGEND}
   <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events</span>
-  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label to show only that column · Done shows only recent items</span>
+  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column · Done shows only recent items</span>
 </div>`;
