@@ -485,7 +485,10 @@ def test_an_open_pr_of_the_issue_on_another_name_is_used_or_refused(tmp_path, kw
 
 
 def test_an_open_pr_of_the_issue_on_a_branch_of_other_work_is_refused(tmp_path):
-    w = World(tmp_path, remote={'x'}, prs={'x': (77, 'Fixes #5')}, linked=[(77, 'x', 'OPEN', TS)])
+    # tangentswarm #711: GitHub's link of PR #77 makes #77 the issue's own, whatever its body
+    # says. The branch is other work when its open PR, read right before the reuse, is another
+    # PR (#78) that GitHub does not link and that does not close the issue.
+    w = World(tmp_path, remote={'x'}, prs={'x': (78, 'Fixes #5')}, linked=[(77, 'x', 'OPEN', TS)])
     with pytest.raises(RuntimeError, match='already has open PR #77 on x'):
         w.launcher().run()
     assert w.writes() == [] and w.starts == []
