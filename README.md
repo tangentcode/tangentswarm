@@ -1173,6 +1173,18 @@ start retry launches once the label is fixed; then move the card back to In Prog
 question is asked once. A failed read of the labels or of the model list launches nothing, and
 the start is retried.
 
+### Cloud worker billing refusal (tangentswarm #708)
+
+When Cursor refuses a cloud start for billing (HTTP 402, or 400/403 with words such as "prepaid
+balance", "billing" or "quota": `cursor_api.BillingError`), the swarm does not retry it in the
+cloud. The PR's unstarted record becomes a local Claude start: its setup is redone with the
+local brief and Runner tmux, and the start retry starts it on tcode within the Claude cap. The
+refusal sets a hold in `slots.json` (`cursor_hold`): no new issue is picked for a cloud worker
+for `SWARM_CURSOR_BILLING_HOLD` s (default 21600, 6 h). One alert (a swarmbot wake) goes out
+per hold, not one per PR or retry; a failed alert is sent by the next refusal. A temporary error
+(5xx, 429, a timeout) is still retried in the cloud. To end the hold early after adding funds,
+remove `cursor_hold` from `slots.json`.
+
 ### Where finished work goes: the human-review label (tangentswarm #210)
 
 Michal decided this on 2026-12-05. After the Staging step, the `human-review` label alone

@@ -346,11 +346,16 @@ class Launcher:
             except FileNotFoundError:
                 old = None
             note = f"brief {path}"
-            if old is None or not names_task(old, n, branch):
+            # tangentswarm #708: a cloud start that Cursor refused for billing falls back to a
+            # local Claude, so a cloud brief of this task is written again for a local start
+            # (a local brief is kept for a cloud start, as before)
+            other = not cloud and old is not None and names_task(old, n, branch) and runners.CLOUD_DONE in old
+            if old is None or not names_task(old, n, branch) or other:
                 if old is not None:
                     stale = stale_path(path)
                     os.replace(path, stale)
-                    note = f"brief {path} (moved a stale brief of another task to {stale.name})"
+                    note = (f"brief {path} (moved the cloud brief of this task to {stale.name})"
+                            if other else f"brief {path} (moved a stale brief of another task to {stale.name})")
                 text = brief_text(n, title, branch, pr, runner=runners.CLOUD if cloud else runners.LOCAL,
                                   on=on)
                 tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")

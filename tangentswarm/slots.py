@@ -96,7 +96,8 @@ def load(path=None):
             'launching': dict(d.get('launching') or {}), 'unstarted': dict(d.get('unstarted') or {}),
             'told': dict(d.get('told') or {}), 'queued': dict(d.get('queued') or {}),
             'stuck': dict(d.get('stuck') or {}),
-            'cursor': dict(d.get('cursor') or {}), 'cursor_ended': dict(d.get('cursor_ended') or {})}
+            'cursor': dict(d.get('cursor') or {}), 'cursor_ended': dict(d.get('cursor_ended') or {}),
+            'cursor_hold': dict(d.get('cursor_hold') or {})}  # tangentswarm #708
 
 
 def save(d, path=None):
