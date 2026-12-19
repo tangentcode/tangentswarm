@@ -161,6 +161,35 @@ describe('what cancels a long press (#696)', () => {
     expect(st.solo).toBe('')
   })
 
+  it('a second finger outside the table (#697 review)', () => {
+    const {st, head} = setup()
+    const out = document.createElement('div')
+    document.body.appendChild(out)
+    ptr(head('Active'), 'pointerdown', {pointerId: 51, clientX: 50, clientY: 50})
+    ptr(out, 'pointerdown', {pointerId: 52, clientX: 300, clientY: 300})
+    vi.advanceTimersByTime(LONG_PRESS_MS * 2)
+    expect(st.solo).toBe('')
+  })
+
+  it('a press that starts outside the table never solos, and a later press on a label still works', () => {
+    const {st, head} = setup()
+    const out = document.createElement('div')
+    document.body.appendChild(out)
+    tap(() => out, LONG_PRESS_MS + 10)
+    expect(st.solo).toBe('')
+    tap(() => head('Active'), LONG_PRESS_MS + 10)
+    expect(st.solo).toBe('Active')
+  })
+
+  it('stops listening after dispose, on the table and on the document', () => {
+    const {st, head} = setup()
+    lp!.dispose()
+    lp = null
+    tap(() => head('Active'), LONG_PRESS_MS + 10)
+    expect(st.solo).toBe('')
+    expect(st.opts.hidden).toEqual(['active'])                       // the plain click still works
+  })
+
   it('a move or lift of another pointer does not cancel it', () => {
     const {st, head} = setup()
     ptr(head('Active'), 'pointerdown', {pointerId: 7, clientX: 50, clientY: 50})

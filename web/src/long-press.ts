@@ -5,7 +5,8 @@
 // Rules:
 // - Only a touch or pen press starts the timer. A mouse keeps its plain click and Ctrl-click.
 // - The press fires after LONG_PRESS_MS when the finger stays down and moves less than MOVE_PX.
-// - A lift, a move past MOVE_PX (a scroll), a pointercancel or a second finger cancels it.
+// - A lift, a move past MOVE_PX (a scroll), a pointercancel or a second finger (anywhere on the
+//   page) cancels it.
 //   The move, lift and cancel are read on the document, so a label that is drawn again during
 //   the press does not lose them.
 // - After the press fires, the click that follows is stopped, so it does not also hide the rows
@@ -106,8 +107,10 @@ export function wireLongPress(
 
   // The move, lift and cancel are on the document: the label can be drawn again, or the finger
   // can leave root, during the press.
+  // The down is on the document too: a second finger outside root must cancel a pending press.
+  // Only a down on a label in root starts a press (onDown checks it).
   const doc = root.ownerDocument;
-  root.addEventListener('pointerdown', onDown as EventListener);
+  doc.addEventListener('pointerdown', onDown as EventListener);
   doc.addEventListener('pointermove', onMove as EventListener);
   doc.addEventListener('pointerup', onUp as EventListener);
   doc.addEventListener('pointercancel', onUp as EventListener);
@@ -117,7 +120,7 @@ export function wireLongPress(
     dispose() {
       stopTimer();
       stopEat();
-      root.removeEventListener('pointerdown', onDown as EventListener);
+      doc.removeEventListener('pointerdown', onDown as EventListener);
       doc.removeEventListener('pointermove', onMove as EventListener);
       doc.removeEventListener('pointerup', onUp as EventListener);
       doc.removeEventListener('pointercancel', onUp as EventListener);
