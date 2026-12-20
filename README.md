@@ -1385,6 +1385,16 @@ and each group keeps `duration_s`, `wait_s` and `exec_s`; the runner log prints 
 that hits either limit fails with "local tests timed out ..." (the error names the limit), and
 the head falls back to GitHub Actions (#735).
 
+Nothing a run starts may outlive it (#763). Each group carries `SWARM_LOCALTESTS_RUN=<run tag>`
+in its environment (the tag is in the run record). When a group ends, on pass, fail or error,
+the runner kills every process with that tag, also a detached mna driver or a browser in its
+own systemd scope, and checks that none is left. A timed-out or dead runner has its tagged
+processes killed by the next verdict. Before each group, the runner also ends every mna
+session in the test homes under its `CARGO_TARGET_DIR/tmp` (found by the `TMPDIR` of the
+driver and browser): one run at a time holds `runner.lock`, so such a session is a leftover.
+A process that will not die, or a group that fails on `session "..." is already running`
+for a session older than the group, is status `error` (run again later), not a PR failure.
+
 ### swarm-flow: the just-in-time flow
 
 ### swarm-flow: the just-in-time flow

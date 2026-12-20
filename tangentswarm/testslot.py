@@ -226,10 +226,11 @@ def tree_rss(root):
 
 # -- killing a job ----------------------------------------------------------------------------
 
-def tagged(unit, proc=Path("/proc")):
+def tagged(unit, proc=Path("/proc"), tag=TAG):
     """The pids whose environment carries TEST_SLOT_LEASE=unit: the job's processes, also the
-    ones that daemonized and left its process tree (#405)."""
-    want = f"{TAG}={unit}".encode()
+    ones that daemonized and left its process tree (#405). tag names another variable: the
+    local Staging runner tags its own runs (tangentswarm #763)."""
+    want = f"{tag}={unit}".encode()
     me = os.getpid()
     out = []
     for d in proc.iterdir() if proc.is_dir() else ():
@@ -244,11 +245,13 @@ def tagged(unit, proc=Path("/proc")):
 
 
 def kill_job(unit, use_scope, env=None, proc=Path("/proc"), run=subprocess.run, signal_fn=os.kill,
-             sleep=time.sleep, grace=2.0, rounds=20):
+             sleep=time.sleep, grace=2.0, rounds=20, tag=TAG, find=None):
     """Kill every process of one job: stop its scope, then TERM and KILL each tagged process.
     The tagged processes are read again on each round, so a child that a TERM handler or a
     supervisor starts during the shutdown is killed too (Codex on PR #417). Returns the tagged
-    pids that were signalled."""
+    pids that were signalled. tag: the variable that marks the job (tagged()); find: a function
+    that lists the job's pids instead of tagged() (tangentswarm #763)."""
+    find = find or (lambda: tagged(unit, proc, tag))
     if use_scope:
         try:
             run(["systemctl", "--user", "stop", f"{unit}.scope"], env=env, stdin=subprocess.DEVNULL,
@@ -258,7 +261,7 @@ def kill_job(unit, use_scope, env=None, proc=Path("/proc"), run=subprocess.run, 
     sent = set()
     waited = 0.0
     while True:
-        pids = tagged(unit, proc)
+        pids = find()
         if not pids or waited >= grace:
             break
         for pid in pids:
@@ -271,7 +274,7 @@ def kill_job(unit, use_scope, env=None, proc=Path("/proc"), run=subprocess.run, 
         sleep(0.1)
         waited += 0.1
     for _ in range(rounds):
-        pids = tagged(unit, proc)
+        pids = find()
         if not pids:
             break
         for pid in pids:
