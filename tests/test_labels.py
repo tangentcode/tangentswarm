@@ -103,3 +103,13 @@ def test_assigned_means_a_card_in_active_or_later(col):
 def test_not_assigned_before_active_or_after_the_flow(col):
     assert not L.assigned_by_card(card(col))[0]
     assert L.assigned_by_card(card(board.ACTIVE, project=9)) == (False, 'no Project 4 card')
+
+
+def test_a_card_in_merge_queue_is_assigned(monkeypatch):
+    """tangentswarm #741 (Codex on PR #742, the same class): Merge Queue holds the PRs that
+    waited in Auto Review before; the swarm still owns their issues."""
+    monkeypatch.setitem(board.OPTION, board.MERGE_QUEUE, 'opt-mq-test')
+    monkeypatch.setitem(board.DEFAULT.option, board.MERGE_QUEUE, 'opt-mq-test')
+    monkeypatch.setitem(board.BY_ID, 'opt-mq-test', board.MERGE_QUEUE)
+    ok, why = L.assigned_by_card(card(board.MERGE_QUEUE))
+    assert ok and why == f"Project 4 card in {board.MERGE_QUEUE}"

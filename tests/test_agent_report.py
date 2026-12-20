@@ -324,6 +324,15 @@ def test_a_question_from_a_card_in_ready_moves_it_to_needs_input(monkeypatch, tm
     assert any('moved the card to Needs Input' in l for l in res['lines']) and f.owned == []
 
 
+def test_a_question_from_a_card_in_merge_queue_moves_it_to_needs_input(monkeypatch, tmp_path):
+    """tangentswarm #741 (Codex on PR #742): a PR that waits for the Staging place in Merge
+    Queue is still the worker's: a question puts it on hold, as it did in Auto Review."""
+    f = Fake(monkeypatch, tmp_path, col=board.MERGE_QUEUE)
+    res = f.run('needs-input', question='Which?')
+    assert f.moves == [('ITEM12', board.NEEDS_INPUT)]
+    assert any('moved the card to Needs Input' in l for l in res['lines']) and f.owned == []
+
+
 def test_a_card_in_another_column_is_left_alone(monkeypatch, tmp_path):
     f = Fake(monkeypatch, tmp_path, col=board.HUMAN_REVIEW)
     for state, kw in (('needs-input', {'question': 'Which?'}), ('blocked', {'message': 'x'})):

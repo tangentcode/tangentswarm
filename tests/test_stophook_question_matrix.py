@@ -17,8 +17,8 @@ REPORT = ('Merged main; 42/42 tests pass.\n\n**Possible follow-up**\n'
 ASK = 'Two ways to do step 2. Port 80 or 8080?'
 WAIT = 'Step 1 is pushed (partial scope). Step 2 needs your decision.'
 DEFER = 'Tests pass. I did not change the API because it needs your decision.'  # Codex on #456
-COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.NEEDS_INPUT, board.HUMAN_REVIEW)
-ASKS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY)  # stophook.ASK_COLS
+COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY, board.NEEDS_INPUT, board.HUMAN_REVIEW)
+ASKS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY)  # stophook.ASK_COLS (#741: Merge Queue)
 
 
 def want(col, text, handed):
