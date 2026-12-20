@@ -188,7 +188,7 @@ CLOSING_RULE = ("Keep a closing link in the PR body, for example `Closes #N`, or
 
 def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
     """on: (PR, branch) that the PR builds on (tangentswarm #164), or None."""
-    from . import edgecases
+    from . import edgecases, updaterule
     from .gatechecks import AFTER_REPORT_RULE
     name = repo.split('/')[1]
     b = b or board.for_repo(repo) or board.DEFAULT
@@ -207,7 +207,7 @@ def brief_text(repo, n, title, branch, pr, wt, spec='', b=None, on=None):
         "merges first.\n"
         f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass.\n"
         f"3. Commit and push. No force-push of shared history and never merge {base} into the branch: "
-        f"rebase instead, which is fine before it is merged. {edgecases.SELF_REVIEW} "
+        f"rebase instead, which is fine before it is merged. {updaterule.REBASE_RULE} {edgecases.SELF_REVIEW} "
         f"Run `gh pr ready {pr} -R {repo}`, then "
         "comment `@codex review` ONCE per head, then end your turn: the swarm relays the Codex review to "
         "you and resumes you. Loop on Codex findings until it is clean. If Codex goes "

@@ -68,6 +68,13 @@ The wake clears the typed resume line (C-u, only when the line is exactly a resu
 starts `claude --resume <session>` in its own scope in swarm-workers.slice (the swarm_parking
 launch), and waits for the empty prompt.
 
+`swarm-revive` feedback is free text (minbot or a human writes it). It gets the update method of
+the PR's brief first (`updaterule.guard`, tangentswarm #774): for a platform PR an ask to
+rebase on main becomes "merge origin/main", and for a Project 6 PR an ask to merge main becomes
+"rebase on origin/main". A short note says not to stop and ask which one. A "do not rebase" or
+"do not merge main" is left as it is. The swarm's own relays are not changed: they already name
+the right method. Both briefs also say to follow their method when a later prompt says the other.
+
 ### A session with no park row (tangentswarm #592)
 
 `claude --resume` works in a worktree where Claude ran, also when the swarm recorded no session.
