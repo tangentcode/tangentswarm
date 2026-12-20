@@ -23,6 +23,7 @@ The mode of a repo comes from the first of these that names it:
 from __future__ import annotations
 
 import argparse
+import contextlib
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -39,6 +40,7 @@ import sys
 import time
 
 from . import config
+from . import testslot
 
 MODES = ('local', 'github')
 DEFAULT_MODE = 'github'
@@ -75,6 +77,17 @@ DEFAULT_PY_REQUIREMENTS = {
 # A run that ends in a runner setup error (status 'error') is started again after this.
 DEFAULT_SETUP_RETRY_MINUTES = 30
 HEAD_RE = re.compile(r'^[0-9a-f]{7,64}$')
+
+
+def slot_env(base: dict | None = None, hold: str | None = None) -> dict:
+    """The environment of a test-slot run of the Staging runner: Staging priority (#738), so
+    test-slot gives it the next free slot ahead of worker jobs; hold: the id of the priority
+    hold that run_once keeps across its groups."""
+    env = dict(os.environ if base is None else base)
+    env[testslot.PRIORITY_ENV] = 'high'
+    if hold:
+        env[testslot.HOLD_ENV] = hold
+    return env
 
 
 class SetupError(Exception):
@@ -550,7 +563,7 @@ def _link_lockfile_modules(pkg: Path, wt: Path, sub: str, log_fp) -> None:
             log_fp.write(f'local tests: npm ci for lockfile {digest}\n')
             log_fp.flush()
             argv = ['npm', 'ci', '--no-audit', '--no-fund']
-            subprocess.run(([str(TEST_SLOT)] if TEST_SLOT.exists() else []) + argv,
+            subprocess.run(([str(TEST_SLOT)] if TEST_SLOT.exists() else []) + argv, env=slot_env(),
                            cwd=cache, stdout=log_fp, stderr=subprocess.STDOUT, check=True)
             marker.write_text(digest + '\n')  # only after npm ci succeeded
     nm = pkg / 'node_modules'
@@ -647,9 +660,10 @@ def _runner_venv(repo: str, wt: Path, reqs: tuple, log_fp) -> Path:
                  slot + [str(py), '-m', 'pip', 'install', '-q', *args]]
         try:
             for argv in steps:
-                subprocess.run(argv, cwd=wt, stdout=log_fp, stderr=subprocess.STDOUT, check=True)
+                subprocess.run(argv, cwd=wt, env=slot_env(), stdout=log_fp, stderr=subprocess.STDOUT,
+                               check=True)
             if (venv / 'bin/playwright').exists():  # rs.yml: python -m playwright install chromium
-                subprocess.run(slot + [str(py), '-m', 'playwright', 'install', 'chromium'],
+                subprocess.run(slot + [str(py), '-m', 'playwright', 'install', 'chromium'], env=slot_env(),
                                cwd=wt, stdout=log_fp, stderr=subprocess.STDOUT, check=True)
         except (OSError, subprocess.CalledProcessError) as e:
             raise SetupError(f'the test venv {venv.name} could not be built: {type(e).__name__}: {e}') from e
@@ -857,6 +871,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
     def save():
         _save(repo, head, st, state_dir)
 
+    holds = contextlib.ExitStack()  # the Staging priority hold of the group loop (#738)
     # The prepare steps (npm ci, pip) call test-slot with os.environ, the groups with env_base.
     with _env(SLOT_STATE_ENV, str(events)), open(lock_path, 'w') as lf, open(lp, 'a') as log_fp:
         fcntl.flock(lf, fcntl.LOCK_EX)
@@ -893,6 +908,13 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             slot = [str(TEST_SLOT)] if TEST_SLOT.exists() else []
             failed_group = None
             error = None
+            if slot:
+                # tangentswarm #738: one Staging priority hold across every group of this pass, so
+                # no worker job takes the slot between two groups. Each group runs with Staging
+                # priority and names the hold, so test-slot counts the hold as covered while a
+                # group holds the slot. The finally below releases the hold on every path.
+                hold = holds.enter_context(testslot.priority_hold(cmd=f'localtests {repo}#{pr} {head[:8]}'))
+                env_base = slot_env(env_base, hold)
             for g in groups:
                 st['current_group'] = g.name
                 save()
@@ -955,6 +977,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             st['error'] = f'{type(e).__name__}: {e}'
             st['status'] = 'fail'
         finally:
+            holds.close()
             load_after, mem_after = _load_mem_snapshot()
             st['current_group'] = None
             st['finished'] = int(time.time())

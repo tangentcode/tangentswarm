@@ -651,3 +651,62 @@ def test_a_continued_include_line_is_hashed_and_builds(monkeypatch, wt_reqs, tmp
         v1 = L._runner_venv(PTW, wt_reqs, reqs, log)
         (api / 'nested.txt').write_text('lxml\nnumpy\n')
         assert L._runner_venv(PTW, wt_reqs, reqs, log) != v1
+
+
+# ---------------------------------------------------------------- Staging priority (#738)
+
+def fake_test_slot(tmp_path):
+    """A test-slot that runs its command: the hold logic is in run_once and the env it passes."""
+    L.TEST_SLOT.parent.mkdir(parents=True, exist_ok=True)
+    L.TEST_SLOT.write_text('#!/bin/sh\nexec "$@"\n')
+    L.TEST_SLOT.chmod(0o755)
+    out = tmp_path / 'seen'
+    probe = (f'echo "$TEST_SLOT_PRIORITY $TEST_SLOT_HOLD '
+             f'$(test -e "$HOME/.cache/test-slot/priority-$TEST_SLOT_HOLD.want" && echo live)" >> {out}')
+    return out, ['sh', '-c', probe]
+
+
+def test_the_runner_keeps_one_priority_hold_across_its_groups(monkeypatch, tmp_path):
+    """Every group runs with Staging priority under the same live hold; it is gone after."""
+    from tangentswarm import testslot
+    out, probe = fake_test_slot(tmp_path)
+    fake_runner(monkeypatch, tmp_path, [Group('vitest', probe), Group('mna', probe)])
+    assert L.run_once(PTW, 7, H) == 0
+    rows = [line.split() for line in out.read_text().splitlines()]
+    assert len(rows) == 2 and rows[0] == rows[1]
+    assert rows[0][0] == 'high' and rows[0][2] == 'live'
+    assert testslot.live_holds(testslot.slot_dir()) == []
+    assert not list(testslot.slot_dir().glob('*priority-*'))
+
+
+def test_a_failed_group_releases_the_priority_hold(monkeypatch, tmp_path):
+    """Edge case 1: a group that cannot start ends the pass; the hold does not outlive it, so
+    workers are not kept off the slot."""
+    from tangentswarm import testslot
+    fake_test_slot(tmp_path)
+    fake_runner(monkeypatch, tmp_path, [Group('vitest', ['true'], cwd='no-such-dir')])
+    assert L.run_once(PTW, 7, H) == 1
+    assert L.read_state(PTW, H)['status'] == 'fail'
+    assert testslot.live_holds(testslot.slot_dir()) == []
+
+
+def test_no_test_slot_means_no_hold(monkeypatch, tmp_path):
+    from tangentswarm import testslot
+    fake_runner(monkeypatch, tmp_path, [Group('vitest', ['true'])])
+    assert not L.TEST_SLOT.exists()
+    assert L.run_once(PTW, 7, H) == 0
+    assert not testslot.slot_dir().exists() or not list(testslot.slot_dir().glob('*priority-*'))
+
+
+def test_setup_runs_ask_for_staging_priority(monkeypatch, wt_reqs, tmp_path):
+    """The venv build and npm ci of the runner also go through test-slot with priority."""
+    from tangentswarm import testslot
+    envs = []
+
+    def run(argv, **kw):
+        envs.append(kw.get('env') or {})
+        return FakePip()(argv, **kw)
+    monkeypatch.setattr(L.subprocess, 'run', run)
+    with open(tmp_path / 'log', 'w') as log:
+        L._runner_venv(PTW, wt_reqs, ('numpy',), log)
+    assert envs and all(e.get(testslot.PRIORITY_ENV) == 'high' for e in envs)
