@@ -53,6 +53,10 @@ TEST_SLOT = Path.home() / 'bin/test-slot'
 RUNNER_SCRIPT = 'scripts/affected-tests'
 NESTED_PACKAGES = ('svc/mcp', 'api/ts')
 DEFAULT_TIMEOUT_MINUTES = 30
+# tangentswarm #737: timeout_minutes counts only test execution. The time a run waits for
+# runner.lock or a test slot counts toward this separate, generous cap instead.
+DEFAULT_WAIT_TIMEOUT_MINUTES = 180
+SLOT_STATE_ENV = 'TEST_SLOT_STATE_FILE'  # tangentswarm.testslot.STATE_FILE_ENV
 # The scripts/affected-tests groups that GitHub Staging runs (web.yml, rs.yml, mna.yml) for
 # a repo with no [staging_tests] suites entry. A repo not named here runs every group.
 DEFAULT_SUITES = {
@@ -123,6 +127,11 @@ def timeout_s() -> int:
     return int(float(v) * 60)
 
 
+def wait_timeout_s() -> int:
+    v = config.get('staging_tests', 'wait_timeout_minutes', default=DEFAULT_WAIT_TIMEOUT_MINUTES)
+    return int(float(v) * 60)
+
+
 def slug(repo: str) -> str:
     owner, _, name = repo.partition('/')
     if not owner or not name or '/' in name or owner in ('.', '..') or name in ('.', '..'):
@@ -141,6 +150,20 @@ def _flock(path: Path):
             yield
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _env(name: str, value: str):
+    """Set os.environ[name] for the block, then put back what was there."""
+    old = os.environ.get(name)
+    os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -268,6 +291,55 @@ def _pid_alive(pid: int | None) -> bool:
         return True
 
 
+def slot_wait_s(path, now: float) -> float:
+    """tangentswarm #737: the seconds the test-slot calls of a run waited for a slot, from the
+    events file that test-slot appends to ($TEST_SLOT_STATE_FILE). A wait with no 'acquired'
+    event counts up to now while its test-slot process lives; a dead one that never got the
+    slot counts nothing. Events are keyed by id, so a duplicate line counts once, and a bad or
+    partial line is skipped."""
+    if not path:
+        return 0.0
+    try:
+        text = Path(path).read_text(errors='replace')
+    except OSError:
+        return 0.0
+    waits, got = {}, {}
+    for line in text.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or not e.get('id') or not isinstance(e.get('t'), (int, float)):
+            continue
+        if e.get('ev') == 'wait':
+            waits.setdefault(e['id'], (float(e['t']), e.get('pid')))
+        elif e.get('ev') == 'acquired':
+            got.setdefault(e['id'], float(e['t']))
+    total = 0.0
+    for key, (t0, pid) in waits.items():
+        if key in got:
+            total += max(0.0, got[key] - t0)
+        elif isinstance(pid, int) and _pid_alive(pid):
+            total += max(0.0, now - t0)
+    return total
+
+
+def clocks(st: dict, now: float) -> tuple[float, float]:
+    """tangentswarm #737: (wait_s, exec_s) of a run record at now. wait_s is the time spent
+    waiting for runner.lock and for test slots; exec_s is the rest since the runner got
+    runner.lock. A record without exec_clock was written before #737: all of its time counts
+    as execution, as before."""
+    started = float(st.get('started') or now)
+    if not st.get('exec_clock'):
+        return 0.0, max(0.0, now - started)
+    ex0 = st.get('exec_started_at')
+    if not isinstance(ex0, (int, float)):  # still waiting for runner.lock
+        return max(0.0, now - started), 0.0
+    slot = slot_wait_s(st.get('slot_events'), now)
+    lock = float(st.get('lock_wait_s') or 0.0)
+    return lock + slot, max(0.0, now - float(ex0) - slot)
+
+
 def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
     """verdict() without the lock: the caller holds _state_lock."""
     st = read_state(repo, head, state_dir)
@@ -286,20 +358,29 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
                   error=f'local test runner (pid {pid}) exited unexpectedly')
         write_state(repo, head, st, state_dir)
         return 'fail', st
-    if t - st.get('started', t) > limit:
+    wait, exec_ = clocks(st, t)
+    wait_limit = wait_timeout_s()
+    if exec_ > limit or wait > wait_limit:
         if pid and _pid_alive(pid):
             try:
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
             except OSError:
                 pass
-        st.update(status='fail', finished=int(t), timed_out=True,
-                  error=f'{TIMEOUT_ERROR} after {limit // 60} min')
+        if exec_ > limit:
+            error = f'{TIMEOUT_ERROR} after {limit // 60} min of test execution'
+        else:  # a deadlocked slot or lock: not a test that ran too long
+            error = f'{WAIT_TIMEOUT_ERROR} after {wait_limit // 60} min'
+        st.update(status='fail', finished=int(t), timed_out=True, wait_timed_out=exec_ <= limit,
+                  wait_s=round(wait, 1), exec_s=round(exec_, 1), error=error)
         write_state(repo, head, st, state_dir)
         return 'fail', st
     return 'running', st
 
 
 TIMEOUT_ERROR = 'local tests timed out'
+# tangentswarm #737: it starts with TIMEOUT_ERROR, so is_timeout() is True and the head falls
+# back to GitHub Actions (#735) as for an execution timeout.
+WAIT_TIMEOUT_ERROR = f'{TIMEOUT_ERROR} waiting for runner.lock or a test slot'
 GITHUB_FALLBACK = 'github-fallback'  # a step result: use the GitHub Actions path for this head (#735)
 
 
@@ -389,6 +470,7 @@ def start(repo: str, pr: int, head: str, branch: str = '',
             'repo': repo, 'pr': int(pr), 'head': head, 'branch': branch or '',
             'status': 'running', 'pid': None, 'started': int(time.time()),
             'groups': [], 'current_group': 'starting', 'log': str(log_path),
+            'exec_clock': 1,  # tangentswarm #737: timeout_s() counts execution, not waits
         }
         write_state(repo, head, st, state_dir)
         cmd = [
@@ -752,6 +834,10 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
     lp = Path(log_path) if log_path else d / f"{head[:8]}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.log"
     # One runner at a time on this host, for every repo: the tests must not starve the swarm.
     lock_path = (state_dir or STATE_DIR) / 'runner.lock'
+    # tangentswarm #737: the test-slot calls of this run (npm ci, pip, the groups) append their
+    # wait and acquire times here; one file per run, so an older run of the head counts nothing.
+    events = lp.with_name(lp.stem + '.slot.jsonl')
+    events.write_text('')
     t0_all = time.time()
     load_before, mem_before = _load_mem_snapshot()
     with _state_lock(repo, state_dir):
@@ -762,17 +848,25 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             'started': st.get('started') or int(t0_all),
             'groups': [], 'current_group': 'waiting for runner lock', 'log': str(lp),
             'load_before': load_before, 'mem_before': mem_before,
+            'exec_clock': 1, 'slot_events': str(events),
         })
+        for k in ('exec_started_at', 'lock_wait_s', 'wait_s', 'exec_s'):
+            st.pop(k, None)
         write_state(repo, head, st, state_dir)
 
     def save():
         _save(repo, head, st, state_dir)
 
-    with open(lock_path, 'w') as lf, open(lp, 'a') as log_fp:
+    # The prepare steps (npm ci, pip) call test-slot with os.environ, the groups with env_base.
+    with _env(SLOT_STATE_ENV, str(events)), open(lock_path, 'w') as lf, open(lp, 'a') as log_fp:
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
+            got = time.time()
+            st['exec_started_at'] = round(got, 3)
+            st['lock_wait_s'] = round(max(0.0, got - float(st['started'])), 1)
             print(f"=== localtests start: {repo}#{pr} {head[:8]} ({branch}) ===", file=log_fp, flush=True)
             print(f"load_before={load_before} | {mem_before}", file=log_fp, flush=True)
+            print(f"runner.lock wait={st['lock_wait_s']}s", file=log_fp, flush=True)
             st['current_group'] = 'preparing worktree'
             save()
             wt = _prepare_worktree(repo, head, branch, log_fp)
@@ -805,6 +899,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 cmd_str = g.shell()
                 print(f"\n--- [{g.name}] {cmd_str} ---", file=log_fp, flush=True)
                 t0 = time.time()
+                waited0 = slot_wait_s(events, t0)
                 log_fp.flush()
                 group_offset = log_fp.tell()
                 r = subprocess.run(slot + list(g.argv), cwd=wt / g.cwd, env={**env_base, **g.env},
@@ -829,15 +924,18 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                         print(f"--- [vitest] retry exit={retry.returncode} ---", file=log_fp, flush=True)
                         if retry.returncode == 0:
                             r = retry
-                dt = round(time.time() - t0, 1)
+                t1 = time.time()
+                dt = round(t1 - t0, 1)
+                gw = round(min(t1 - t0, max(0.0, slot_wait_s(events, t1) - waited0)), 1)
+                ge = round(max(0.0, dt - gw), 1)
                 ld, mm = _load_mem_snapshot()
                 st['groups'].append({
                     'name': g.name, 'cmd': cmd_str, 'exit_code': r.returncode,
                     'status': 'pass' if r.returncode == 0 else 'fail',
-                    'duration_s': dt, 'load': ld,
+                    'duration_s': dt, 'wait_s': gw, 'exec_s': ge, 'load': ld,
                 })
-                print(f"--- [{g.name}] exit={r.returncode} duration={dt}s load={ld} | {mm} ---",
-                      file=log_fp, flush=True)
+                print(f"--- [{g.name}] exit={r.returncode} duration={dt}s wait={gw}s exec={ge}s "
+                      f"load={ld} | {mm} ---", file=log_fp, flush=True)
                 if r.returncode != 0:
                     gap = setup_gap(group_text, wt, env_base.get('MN_TEST_PY'))
                     if gap:  # tangentswarm #712: the runner venv lacks a test package
@@ -860,7 +958,10 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             load_after, mem_after = _load_mem_snapshot()
             st['current_group'] = None
             st['finished'] = int(time.time())
-            st['duration_s'] = round(time.time() - t0_all, 1)
+            t_end = time.time()
+            st['duration_s'] = round(t_end - t0_all, 1)
+            wait, exec_ = clocks(st, t_end)
+            st['wait_s'], st['exec_s'] = round(wait, 1), round(exec_, 1)
             st['load_after'] = load_after
             st['mem_after'] = mem_after
             if st.get('status') == 'running':  # interrupted: never leave 'running' behind
@@ -869,6 +970,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             save()
             _append_tsv(st, d)
             print(f"\n=== localtests {st['status']}: {st.get('error') or summary(st)} "
+                  f"| wait={st['wait_s']}s exec={st['exec_s']}s "
                   f"| load_after={load_after} | {mem_after} ===", file=log_fp, flush=True)
             fcntl.flock(lf, fcntl.LOCK_UN)
 

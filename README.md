@@ -1369,8 +1369,15 @@ The mode of a repo is the first of: the switch above (the file
 `[staging_tests] mode` table in config.toml, the prototype file
 `~/.local/state/swarm-flow/test-mode` (tangentcode/platform only), and `github`. A repo whose
 checkout has no `scripts/affected-tests` stays on `github`. The other `[staging_tests]` keys
-(checkout, venv, python_requirements, python, suites, timeout_minutes,
+(checkout, venv, python_requirements, python, suites, timeout_minutes, wait_timeout_minutes,
 setup_retry_minutes) are in `config.example.toml`.
+
+`timeout_minutes` (default 30) counts only test execution (#737). The time a run waits for
+`runner.lock` (another local run) or for a test slot (`test-slot`) does not count. That wait has
+its own cap, `wait_timeout_minutes` (default 180). The run record keeps `wait_s` and `exec_s`,
+and each group keeps `duration_s`, `wait_s` and `exec_s`; the runner log prints both. A run
+that hits either limit fails with "local tests timed out ..." (the error names the limit), and
+the head falls back to GitHub Actions (#735).
 
 ### swarm-flow: the just-in-time flow
 
@@ -1945,6 +1952,9 @@ each in its own systemd scope with a memory cap (`TEST_SLOT_MEMMAX`, default 2G)
   removed. When tmux cannot be read, no lease with a pane is released.
 - The sanity rule `test-slot` reports a lease held past its max, or held by a job whose owner
   pane is gone.
+- When `TEST_SLOT_STATE_FILE` names a file, test-slot appends one JSON line when it starts to
+  wait for a slot (`{"ev": "wait", "id", "pid", "t"}`) and one when it holds the slot
+  (`"ev": "acquired"`). The local Staging runner reads its wait time from it (#737).
 
 ### Processes of a dead worker (tangentswarm #552)
 

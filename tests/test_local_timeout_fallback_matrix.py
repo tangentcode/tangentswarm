@@ -4,7 +4,8 @@ the time limit (localtests.timeout_s) falls back to GitHub Actions, for that hea
 Axes:
   - the local run record of the head: a timeout written by this version (timed_out flag), a
     legacy timeout (error text only, written before #735), a running record past the limit
-    (verdict() turns it into a timeout now), a real failure ('vitest exited 1'), a runner
+    (verdict() turns it into a timeout now), a running record of the #737 clock whose test
+    execution or whose wait for runner.lock and test slots is past its limit, a real failure ('vitest exited 1'), a runner
     setup error (#712), and a pass;
   - the GitHub Actions run of the head: none, in flight, green, red;
   - the place: the Staging place tests step (stagingplace.Place.step_tests), the Staging gate
@@ -28,8 +29,9 @@ H = '9abcdef0' * 5
 WF = 'web.yml'
 
 MODES = ('local-override', 'local-config')
-RECORDS = ('timeout', 'timeout-legacy', 'running-overdue', 'fail', 'error', 'pass')
-TIMEOUTS = ('timeout', 'timeout-legacy', 'running-overdue')
+RECORDS = ('timeout', 'timeout-legacy', 'running-overdue', 'exec-overdue', 'wait-overdue',
+           'fail', 'error', 'pass')
+TIMEOUTS = ('timeout', 'timeout-legacy', 'running-overdue', 'exec-overdue', 'wait-overdue')
 GH = ('none', 'inflight', 'green', 'red')
 
 PLACE_MATRIX = list(itertools.product(MODES, RECORDS, GH))
@@ -66,6 +68,13 @@ def set_record(record, repo):
         st.update(error='local tests timed out after 30 min')
     elif record == 'running-overdue':
         st.update(status='running', started=now - L.timeout_s() - 10)
+        st.pop('finished')
+    elif record == 'exec-overdue':  # tangentswarm #737: execution past timeout_s()
+        st.update(status='running', exec_clock=1, started=now - L.timeout_s() - 100,
+                  exec_started_at=now - L.timeout_s() - 10, lock_wait_s=90)
+        st.pop('finished')
+    elif record == 'wait-overdue':  # tangentswarm #737: still waiting for runner.lock past the cap
+        st.update(status='running', exec_clock=1, started=now - L.wait_timeout_s() - 10)
         st.pop('finished')
     elif record == 'fail':
         st.update(error='vitest exited 1', failed_group='vitest')
