@@ -17,7 +17,8 @@ Q1191 = ('The palette entry comes from the command registry, so it needed no cha
          'Should I take the local screenshots for PR #1191 now and put them in the PR body before the handoff?')
 OWN = {'1110': Q1110, '1191': Q1191,
        'push': 'Tests pass. Shall I push and hand off now?',
-       'want': 'The suite passes locally. Do you want me to run the full suite again in the foreground?'}
+       'want': 'The suite passes locally. Do you want me to run the full suite again in the foreground?',
+       'fgbg': 'Should I run that one test in the foreground or in the background?'}
 # real questions for Michal: they still go to Needs Input
 REAL = {'port': 'Two ways to do step 2. Port 80 or 8080?',
         'colors': 'Should the badge use the old colors or the new ones?',
@@ -29,7 +30,16 @@ REAL = {'port': 'Two ways to do step 2. Port 80 or 8080?',
         'michal': 'Michal, should I run the full suite now?',
         'pick': 'Options: A) one file, B) two files. I pick A. Should I push it?',
         'wait': 'Step 1 is pushed (partial scope). Should I run the tests? Step 2 needs your decision.',
-        'other': 'Should I run the tests? And should the badge be red or blue?'}
+        'other': 'Should I run the tests? And should the badge be red or blue?',
+        # Codex on #764: alternatives or a target in the ask are a decision for Michal
+        'targets': 'Should I run the tests against production or staging?',
+        'against': 'Should I run the test suite against the live database?',
+        'prod': 'Should I run the checks on prod?',
+        'slash': 'Should I run the tests on staging/prod first?',
+        'vs': 'Should I push the fix to main vs a new branch?',
+        'either': 'Should I take the screenshots with either the old theme first?',
+        'or': 'Should I take the screenshots now or after the review?',
+        'server': 'Should I run the screenshots on the shared server?'}
 
 
 @pytest.mark.parametrize('name', sorted(OWN))

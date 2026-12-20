@@ -147,6 +147,17 @@ NOT_SELF_RE = re.compile(
     r"disabl\w*|xfail|ignor\w*|chang\w*|new\s+(?:issue|ticket)|file\s+(?:an?\s+)?(?:issue|ticket))\b", re.I)
 
 
+# CHOICE_RE: an asking sentence that names alternatives or a target is a decision (Codex on #764:
+# "Should I run the tests against production or staging?"): "or", "vs", "either", "a/b", and a
+# target (an environment, a shared branch, a server or database, "against ..."). Only "foreground
+# or background" is the worker's own choice (#762: run a test in the foreground or background).
+OWN_CHOICE_RE = re.compile(r"\b(?:fore|back)ground\s+or\s+(?:in\s+the\s+|the\s+)?(?:fore|back)ground\b", re.I)
+CHOICE_RE = re.compile(
+    r"\b(?:or|vs|versus|either|against)\b|[a-z]/[a-z]|"
+    r"\b(?:prod(?:uction)?|staging|stage|live|main|master|work\s+branch|server|host|database|db|remote|cloud|"
+    r"real|shared|human|user)\b", re.I)
+
+
 # PICK_RE: the worker lays out options or its pick: a decision, even when its "?" reads routine.
 PICK_RE = re.compile(r"\boptions?\s*(?:\(?[a-c1-3]\)|:)|\bi\s+(?:pick|recommend|prefer|lean)\b|"
                      r"\bmy\s+(?:pick|choice|recommendation)\b|\byour\s+call\b", re.I)
@@ -156,7 +167,8 @@ def self_step(q, waiting=None):
     """True when q (the question part of the worker's last text) asks only about the worker's
     own next routine step (tangentswarm #762): every sentence that asks ("?") asks leave for
     the worker itself (SELF_ASK_RE) to do a routine step (STEP_RE), and none of them names a
-    decision (NOT_SELF_RE) or Michal (ADDRESSED_RE); no other sentence names Michal or lays out
+    decision (NOT_SELF_RE), alternatives or a target (CHOICE_RE, Codex on #764) or Michal
+    (ADDRESSED_RE); no other sentence names Michal or lays out
     options or a pick (PICK_RE). Waiting words (stophook.WAITING_RE)
     anywhere in q, or an ask with no "?", make it a real question."""
     text = ' '.join((q or '').split())
@@ -167,7 +179,8 @@ def self_step(q, waiting=None):
     if not asking or any(ADDRESSED_RE.search(s) or PICK_RE.search(s) for s in rest):
         return False
     return all(SELF_ASK_RE.search(s) and STEP_RE.search(s) and not NOT_SELF_RE.search(s)
-               and not ADDRESSED_RE.search(s) for s in asking)
+               and not CHOICE_RE.search(OWN_CHOICE_RE.sub(' ', s)) and not ADDRESSED_RE.search(s)
+               for s in asking)
 
 
 def pointer_only(q):
