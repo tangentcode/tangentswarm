@@ -283,3 +283,46 @@ def test_the_needs_input_with_no_clean_pass_keeps_the_old_text():
     res, _, _ = ask(pr(), route=lambda n, repo, q, branch=None: sent.append(q) or True)
     assert res['kind'] == 'limit'
     assert f'{CR.LIMIT} Codex review rounds without a clean pass' in sent[0]
+
+
+# -- Codex on PR #800: a dropped hunk is landed only in the same place on main -----------
+
+GUARD = {'filename': 'src/api.py', 'status': 'modified',
+         'patch': '@@ -10,3 +10,4 @@\n def sensitive():\n+    authorize()\n     wipe()\n     log()'}
+
+
+def test_the_same_lines_elsewhere_in_the_file_on_main_get_a_review():
+    elsewhere = dict(GUARD, patch='@@ -40,3 +40,4 @@\n def unrelated():\n+    authorize()\n     read()\n     log()')
+    res, calls, _ = ask_landed([FIX, GUARD], [FIX], [elsewhere])
+    assert res['kind'] == 'ask' and rows(CR.CARRY) == []
+
+
+def test_the_same_change_in_the_same_place_on_main_carries():
+    res, calls, _ = ask_landed([FIX, GUARD], [FIX], [GUARD])
+    assert res['kind'] == 'carry' and CC.LANDED_WHY in res['why']
+
+
+def test_a_bigger_main_hunk_that_holds_the_dropped_hunk_carries():
+    bigger = dict(GUARD, patch='@@ -8,6 +8,8 @@\n import os\n+import sys\n \n def sensitive():\n+    authorize()\n'
+                              '     wipe()\n     log()\n+    done()')
+    res, calls, _ = ask_landed([FIX, GUARD], [FIX], [bigger])
+    assert res['kind'] == 'carry'
+
+
+def test_the_lines_split_over_two_main_hunks_get_a_review():
+    split = dict(GUARD, patch='@@ -10,1 +10,2 @@\n def sensitive():\n+    authorize()\n@@ -30,2 +31,2 @@\n     wipe()\n     log()')
+    res, calls, _ = ask_landed([FIX, GUARD], [FIX], [split])
+    assert res['kind'] == 'ask'
+
+
+def test_the_lines_in_another_order_on_main_get_a_review():
+    order = dict(GUARD, patch='@@ -10,3 +10,4 @@\n def sensitive():\n     wipe()\n+    authorize()\n     log()')
+    res, calls, _ = ask_landed([FIX, GUARD], [FIX], [order])
+    assert res['kind'] == 'ask'
+
+
+def test_a_removed_line_removed_elsewhere_on_main_gets_a_review():
+    rem = dict(GUARD, patch='@@ -10,4 +10,3 @@\n def sensitive():\n-    skip_auth()\n     wipe()\n     log()')
+    other = dict(GUARD, patch='@@ -50,4 +50,3 @@\n def unrelated():\n-    skip_auth()\n     read()\n     log()')
+    res, calls, _ = ask_landed([FIX, rem], [FIX], [other])
+    assert res['kind'] == 'ask'

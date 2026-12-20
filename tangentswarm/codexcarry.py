@@ -22,9 +22,9 @@ the patch differs, but the new head adds nothing that Codex did not see. find() 
 when both of these hold:
   - each hunk of the new patch (file, status, lines without the hunk header) is a hunk of the
     old patch: the new head adds no hunk and changes none;
-  - each hunk that the new patch dropped is on main: its added and removed lines are added
-    and removed lines of the same file in main's diff since the old merge-base (compare
-    old merge-base...base, three dots).
+  - each hunk that the new patch dropped is on main in the same place: all its lines
+    (context, removed and added, in order) are one contiguous run of a hunk of the same file
+    in main's diff since the old merge-base (compare old merge-base...base, three dots).
 Any other change, or a diff that GitHub does not give in full, gets a Codex review.
 
 On a carry the swarm posts one marker comment that names the head and the clean head, and
@@ -183,18 +183,36 @@ def patch(repo, base, head, sh=None):
     return Patch(pid, hunks(d['files']), ((d.get('merge_base_commit') or {}).get('sha')) or None)
 
 
-def _changed(lines):
-    """(added, removed) lines of hunk lines, as Counters."""
-    add = Counter(ln[1:] for ln in lines if ln.startswith('+'))
-    rem = Counter(ln[1:] for ln in lines if ln.startswith('-'))
-    return add, rem
+def _hunk_lines(patch):
+    """The hunks of one file patch: a list of line lists, with no hunk headers."""
+    out, cur = [], None
+    for line in (patch or '').split('\n'):
+        if line.startswith('@@'):
+            cur = []
+            out.append(cur)
+        elif cur is not None:
+            cur.append(line)
+    return out
+
+
+def _runs(seq, lines):
+    """The number of non-overlapping places where seq is a contiguous run of lines."""
+    k, i, n = 0, 0, len(seq)
+    while n and i + n <= len(lines):
+        if lines[i:i + n] == seq:
+            k, i = k + 1, i + n
+        else:
+            i += 1
+    return k
 
 
 def landed(old, new, main_files):
     """True when the new patch is the old one less hunks that main landed (tangentswarm #790):
-    each hunk of new is a hunk of old, at least one hunk was dropped, and the added and removed
-    lines of each dropped hunk are added and removed lines of the same file in main_files (the
-    compare of the old merge-base...base). Pure."""
+    each hunk of new is a hunk of old, at least one hunk was dropped, and each dropped hunk is
+    on main in the same place: all its lines (context, removed and added, in order) are one
+    contiguous run of a hunk of the same file in main_files (the compare of the old
+    merge-base...base). The same lines elsewhere in the file do not count (Codex on PR #800).
+    Pure."""
     oh, nh = getattr(old, 'hunks', None), getattr(new, 'hunks', None)
     if oh is None or nh is None or not isinstance(main_files, list):
         return False
@@ -205,24 +223,13 @@ def landed(old, new, main_files):
         return False
     on_main = {}  # a file with no patch (or past GitHub's 300) shows nothing: its hunks need a review
     for f in main_files:
-        if not f.get('filename'):
-            continue
-        add, rem = _changed((f.get('patch') or '').split('\n'))
-        a, r = on_main.setdefault(f['filename'], (Counter(), Counter()))
-        a.update(add)
-        r.update(rem)
-    need = {}
+        if f.get('filename'):
+            on_main.setdefault(f['filename'], []).extend(_hunk_lines(f.get('patch')))
     for (status, prev, name, lines), k in dropped.items():
-        if not lines:
-            return False  # a dropped pure rename: no line shows it on main
-        add, rem = _changed(lines)
-        a, r = need.setdefault(name, (Counter(), Counter()))
-        for _ in range(k):
-            a.update(add)
-            r.update(rem)
-    for name, (a, r) in need.items():
-        ma, mr = on_main.get(name, (Counter(), Counter()))
-        if a - ma or r - mr:
+        seq = list(lines)
+        if not any(ln.startswith(('+', '-')) for ln in seq):
+            return False  # a dropped pure rename (or no change): no line shows it on main
+        if sum(_runs(seq, h) for h in on_main.get(name, [])) < k:
             return False
     return True
 
