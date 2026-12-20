@@ -253,3 +253,57 @@ def test_the_fast_pass_waits_for_the_stale_limit_not_its_few_seconds(tmp_path, m
     parking.fast_pass(ops=ops, now=now, out=out.append, sample=0, hz=100, excludes=[], verbose=True,
                       park_fn=lambda pane, **k: parked.append(pane) or (True, 'x'))
     assert ops.cleared == 0 and parked == []
+
+
+# -- Codex on PR #747: a dialog below the box never gets the clearing keys ----------------------------
+
+DIALOG = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\n'
+
+
+def test_a_short_dialog_below_a_coordinator_box_is_not_a_stale_paste():
+    """Codex's case: an old Coordinator box, then a short approval dialog with no bar of its own,
+    close to the end of the pane. The box is not the last thing, so nothing is cleared."""
+    ops = PasteOps([])
+    ops.hist = paste_hist(below=DIALOG)
+    assert parking.stale_paste(ops, '%55') is None
+    for below in ('Proceed?\n  1. Yes\n  2. No\n', '  Esc to cancel\n', '› 1. Yes\n'):
+        ops.hist = paste_hist(below=below)
+        assert parking.stale_paste(ops, '%55') is None, below
+    ops.hist = paste_hist(below='  ⏵⏵ accept edits on (shift+tab to cycle)\n  1 shell\n')
+    assert parking.stale_paste(ops, '%55').startswith('Coordinator:')   # a footer is fine
+
+
+def test_a_box_that_does_not_end_at_the_lowest_bar_is_not_last():
+    screen = f"{BAR}\n❯ {COORD}\n{BAR}\n  ? for shortcuts\n{BAR}\n Pick one\n"
+    assert agents.box_is_last(screen) is None
+    assert agents.box_is_last(f"{BAR}\n❯ {COORD}\n{BAR}\n  ? for shortcuts\n")[2] == COORD
+
+
+def test_the_idle_pass_sends_no_keys_to_a_dialog_below_the_box(tmp_path, monkeypatch):
+    monkeypatch.setattr(parking, 'STALE_PASTE_IDLE', 60)
+    now = 1_800_000_000
+    ops = PasteOps([('agents', 'swarm-1098-x', '%55', now - 7200)], hist=paste_hist(below=DIALOG),
+                   cwd=worktree(tmp_path))
+    done, parked, out = run_pass(ops, now, min_idle=60)
+    assert ops.cleared == 0 and done == parked == [] and any(parking.INPUT_NOT_EMPTY in l for l in out)
+
+
+class DialogBelowPane(ClearPane):
+    """The box keeps the text (Enter is lost) and a dialog shows below the box's footer."""
+
+    def raw(self):
+        return super().raw() + DIALOG
+
+
+def test_a_send_with_a_dialog_below_the_box_sends_no_clearing_keys():
+    pane = DialogBelowPane(drop=99)
+    with pytest.raises(agents.SubmitError) as e:
+        tui(pane).send_text(COORD)
+    assert not e.value.cleared and keys(pane) == []
+
+
+def test_clear_input_offscreen_sends_no_ctrl_c_with_a_dialog_below():
+    pane = DialogBelowPane(garbled=True)
+    pane.buf = COORD + '\nmore'
+    assert not tui(pane).clear_input(offscreen=True)
+    assert 'C-c' not in keys(pane)

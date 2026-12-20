@@ -190,6 +190,13 @@ def input_box(screen, glyph, framed=False):
     box ends at the first blank line, above the footer. Codex's dialogs' menus
     ('› 3. Cancel') also start in column 0, so callers compare the box with what they
     typed rather than only asking if it is blank."""
+    span = input_box_span(screen, glyph, framed)
+    return None if span is None else span[2]
+
+
+def input_box_span(screen, glyph, framed=False):
+    """input_box() with where the box is: (start, end, text), start the glyph line's index
+    and end the index of the line that ends the box (its closing bar when framed), or None."""
     lines = screen.split('\n')
     boxes = []      # (start, end): the glyph line and the line that ends the box
     for start, line in enumerate(lines):
@@ -212,8 +219,41 @@ def input_box(screen, glyph, framed=False):
         if framed and any(s < start and e >= end for s, e in boxes):
             continue        # a quoted prompt inside the real box
         out = [lines[start].lstrip(' ' + _BORDER)[len(glyph):]] + lines[start + 1:end]
-        return '\n'.join(l.strip(' ' + _BORDER) for l in out)
+        return start, end, '\n'.join(l.strip(' ' + _BORDER) for l in out)
     return None
+
+
+# tangentswarm #743 (Codex on PR #747): what may sit below Claude's input box before keys that
+# clear it are sent. Only the footer: no prompt glyph, no numbered option, no dialog phrase.
+FOOTER_DEPTH = 8
+_NOT_FOOTER_RE = re.compile(r'[❯›]|^\s*[>●]?\s*\d\.\s|do you want to|esc to cancel|enter to select|'
+                            r'enter to confirm|press enter|\(y/n\)|\[y/n\]|allow once|always allow|'
+                            r'trust the files|esc to interrupt|proceed\?', re.I)
+
+
+def footer_only(screen):
+    """True when below the lowest ─ bar of screen sit only footer lines (see box_is_last)."""
+    lines = (screen or '').rstrip('\n').split('\n')
+    bars = _bar_lines(lines)
+    if not bars:
+        return False
+    foot = [l for l in lines[bars[-1] + 1:] if l.strip()]
+    return len(foot) <= FOOTER_DEPTH and not any(_NOT_FOOTER_RE.search(l) for l in foot)
+
+
+def box_is_last(screen, glyph='❯', framed=True):
+    """(start, end, text) of the input box when it is the last thing on screen, else None: the
+    box ends at the lowest ─ bar, and below that bar sit at most FOOTER_DEPTH lines of
+    footer, none of them a prompt glyph, a menu option or a dialog's text. A dialog drawn
+    below the box (with or without its own bar) fails, so no clearing key can answer it."""
+    if not footer_only(screen):
+        return None
+    lines = (screen or '').rstrip('\n').split('\n')
+    bars = _bar_lines(lines)
+    span = input_box_span('\n'.join(lines), glyph, framed)
+    if span is None or span[1] != bars[-1]:
+        return None
+    return span
 
 
 # Long pastes collapse to a placeholder: Claude and Muse '[Pasted text #1 +40 lines]',
@@ -677,10 +717,11 @@ class TuiAgent:
         if not self.clears:
             return ''
         try:
-            state = self._submit_state(self.screen(), text, typed)
+            screen = self.screen()
+            state = self._submit_state(screen, text, typed)
         except Exception:
             return ''
-        if state != 'pending':
+        if state != 'pending' or box_is_last(screen, self.glyph, self.framed) is None:
             return ''
         self._cleared = self.clear_input()
         return ('; the leftover text was cleared from the input box' if self._cleared
@@ -691,16 +732,18 @@ class TuiAgent:
         the prompt still does not read blank (a multiline paste, or a garbled redraw), one
         Ctrl-C, which clears Claude's input and redraws the prompt (one Ctrl-C never exits:
         that takes two). The caller makes sure the box holds a leftover text and the agent is
-        idle. The Ctrl-C goes only to a box on screen, since on a dialog it would answer it;
-        offscreen: the caller found the box above the screen (a long paste pushed it up) and
-        ruled out a dialog. Returns True when the prompt reads blank after."""
+        idle. The Ctrl-C goes only to a box that is the last thing on screen (box_is_last),
+        since on a dialog it would answer it; offscreen: the box's top is above the screen (a
+        long paste pushed it up), so only the lines below its closing bar are checked
+        (footer_only). Returns True when the prompt reads blank after."""
         self._send_key(self.target, 'C-e')
         self._send_key(self.target, 'C-u')
         self._sleep(CLEAR_SETTLE)
         screen = self.screen()
         if self.detect(screen):
             return True
-        if not offscreen and input_box(screen, self.glyph, self.framed) is None:
+        safe = footer_only(screen) if offscreen else box_is_last(screen, self.glyph, self.framed)
+        if not safe:
             return False
         self._send_key(self.target, 'C-c')
         self._sleep(CLEAR_SETTLE)

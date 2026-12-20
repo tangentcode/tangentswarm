@@ -103,7 +103,6 @@ MIN_IDLE = int(os.environ.get('SWARM_PARK_MIN_IDLE', str(15 * 60)))  # s unchang
 # cleared, and the Claude parked; its text is kept in CLEARED_PASTES
 STALE_PASTE_IDLE = int(os.environ.get('SWARM_PARK_STALE_PASTE_IDLE', str(10 * 60)))
 STALE_PASTE_PREFIX = 'Coordinator:'
-STALE_PASTE_FOOT = 8                                            # lines below the box: Claude's footer
 CLEARED_PASTES = Path(os.environ.get('SWARM_PARK_CLEARED_PASTES', str(STATE_DIR / 'cleared-pastes')))
 SAMPLE = 5.0                                                    # s of the backup's CPU sample
 CPU_MAX = 3.0                                                   # % of one core over SAMPLE
@@ -965,22 +964,19 @@ def _hash(text):
 def stale_paste(ops, pane):
     """The text of an unsubmitted 'Coordinator:' message in the Claude input box of pane, or
     None. It reads the whole pane with its scrollback (ops.history), so it finds a box that a
-    long paste pushed above the screen too. The box must be the last thing on the pane (its
-    closing bar within STALE_PASTE_FOOT lines of the end, below it only Claude's footer): a
-    dialog or menu replaces the box, so then this is None."""
+    long paste pushed above the screen too. The box must be the last thing on the pane
+    (agents.box_is_last: it ends at the lowest bar, and below it sits only Claude's footer, no
+    glyph, menu option or dialog text): with a dialog below the box this is None (Codex on
+    PR #747)."""
     from . import agents
     try:
         text = ops.history(pane)
     except Exception:
         return None
-    lines = agents.input_view(text or '').rstrip('\n').split('\n')
-    bars = agents._bar_lines(lines)
-    if not bars or len(lines) - 1 - bars[-1] > STALE_PASTE_FOOT:
+    span = agents.box_is_last(agents.input_view(text or ''), '❯', framed=True)
+    if span is None:
         return None
-    box = agents.input_box('\n'.join(lines[:bars[-1] + 1]), '❯', framed=True)
-    if box is None:
-        return None
-    box = box.strip()
+    box = span[2].strip()
     return box if box.startswith(STALE_PASTE_PREFIX) else None
 
 
