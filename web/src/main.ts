@@ -673,7 +673,7 @@ const viewBoardsEl = document.querySelector('#view-boards');
 const viewWindowsEl = document.querySelector('#view-windows');
 const tableEl = document.querySelector('#table-view');   // the Table view (#629): the same data and bar
 // tangentswarm #663: in the Table view the board tabs and the tools move into the table head
-// (bar-place.ts). The "<X> of <Y> agents active" line shows only there.
+// (bar-place.ts). The "<N> of <M> workers open (<K> working)" line shows only there.
 const barItems = { bar: document.querySelector('.boards-bar'), tabs: boardTabsEl, tools: document.querySelector('#boards-tools'), table: tableEl };
 function placeBarItems(inTable) {
   placeBar(barItems, inTable);
@@ -993,7 +993,7 @@ function renderBoards() {
     if (touchedStale()) loadTouched();
     drawPop();
     // Only the number of rows shown (#633, #663), so the line stays short. The load time is the
-    // tip. "<X> of <Y> agents active" is #agents-active, set from the windows snapshot.
+    // tip. "<N> of <M> workers open (<K> working)" is #agents-active, set from the windows snapshot.
     boardsStatusEl.textContent = `${t.shown} shown${paused}`;
     boardsStatusEl.title = loaded;
     return;

@@ -400,17 +400,26 @@ def live_claudes(sessions=None, alive=None):
     other Claude counts while it is not idle (busy, or running a shell command). An idle
     non-worker Claude (such as implish's imp-22, idle since 11 PM) uses no CPU, and
     swarm-start-scoped's memory admission guards the RAM."""
+    return claude_counts(sessions, alive)[0]
+
+
+def claude_counts(sessions=None, alive=None):
+    """(counted, working) from one read of the session files (tangentswarm #745): counted is
+    live_claudes, and working is how many of them are not idle at their prompt. One read, so
+    working is never more than counted. A session with no status is idle, as in live_claudes."""
     alive = alive or _alive
-    n = 0
+    n = k = 0
     for f in (sessions or SESSIONS).glob('*.json'):
         try:
             d = json.loads(f.read_text())
             pid = int(d.get('pid') or f.stem)
         except (OSError, ValueError, TypeError):
             continue
-        if alive(pid) and (is_platform_worktree(d.get('cwd')) or (d.get('status') or 'idle') != 'idle'):
+        busy = (d.get('status') or 'idle') != 'idle'
+        if alive(pid) and (is_platform_worktree(d.get('cwd')) or busy):
             n += 1
-    return n
+            k += busy
+    return n, k
 
 
 def claude_load(spool=None):

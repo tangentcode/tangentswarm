@@ -139,6 +139,24 @@ def test_running_lists_only_live_claudes_in_platform_worktrees(tmp_path, monkeyp
         (11, 's-a', '%30', 'a'), (15, 's-c', '', 'c')]
 
 
+def test_claude_counts_split_the_counted_claudes_into_working_and_idle(tmp_path, monkeypatch):
+    """tangentswarm #745: the status page shows how many of the counted Claudes work. Idle
+    platform workers count, but do not work; an idle non-worker Claude is not counted."""
+    monkeypatch.setattr(slots, 'WORKTREE_PARENT', tmp_path / 'ver')
+    ver = tmp_path / 'ver'
+    session(tmp_path, 21, ver / 'platform.a', 's-a', status='busy')
+    session(tmp_path, 22, ver / 'platform.b', 's-b')                    # idle worker: counted, not working
+    session(tmp_path, 23, ver / 'platform.c', 's-c', status='busy')     # dead
+    session(tmp_path, 24, tmp_path / 'other', 's-o', status='busy')     # busy non-worker
+    session(tmp_path, 25, tmp_path / 'other2', 's-o2')                  # idle non-worker: not counted
+    session(tmp_path, 26, ver / 'platform.d', 's-d', status='')         # no status: idle
+    d = tmp_path / 'claude-sessions'
+    (d / '27.json').write_text('not json')
+    alive = lambda pid: pid != 23
+    assert slots.claude_counts(sessions=d, alive=alive) == (4, 2)
+    assert slots.live_claudes(sessions=d, alive=alive) == 4
+
+
 def test_kinds_split_rework_from_new_work():
     claudes = slots.attach_prs([dict(cwd='/w/a', session='s1', branch='a'), dict(cwd='/w/b', session='s2', branch='b'),
                                 dict(cwd='/w/c', session='s3', branch='c')],
