@@ -452,11 +452,20 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table thead th.col.col-hover:not(.solo) { background-color: #222838; }
 .tv-table th.col.col-hover .rot { background-color: #222838; border-radius: 3px; }
 .tv-table tr.clickable { cursor: pointer; }
-.sq { display: inline-block; width: 12px; height: 12px; vertical-align: middle; margin: 1px; }
-.sq.issue { background: var(--working); border-radius: 2px; }
-.sq.pr { background: var(--program); transform: rotate(45deg) scale(0.78); border-radius: 2px; }
-.sq.pr.draft { background: transparent; border: 2px solid var(--program); }
-.sq.pr.offboard { background: transparent; border: 2px dashed var(--program); }
+/* A mark's color comes from its column (#782, markTone in table-view.ts): the same for issues and
+   PRs. A mark with no tone (Inbox, Triage, Backlog, Ready, ..., or a PR on no loaded board) is
+   muted. Every tone reads on the even, odd and hovered cells. */
+.sq { --mk: var(--muted); display: inline-block; width: 12px; height: 12px; vertical-align: middle; margin: 1px; }
+.sq[data-tone="active"] { --mk: var(--working); }
+.sq[data-tone="review"] { --mk: var(--program); }
+.sq[data-tone="human"] { --mk: var(--idle); }
+.sq[data-tone="blocked"] { --mk: var(--error); }
+.sq[data-tone="queue"] { --mk: #a371f7; }
+.sq[data-tone="done"] { --mk: var(--shell); }
+.sq.issue { background: var(--mk); border-radius: 2px; }
+.sq.pr { background: var(--mk); transform: rotate(45deg) scale(0.78); border-radius: 2px; }
+.sq.pr.draft { background: transparent; border: 2px solid var(--mk); }
+.sq.pr.offboard { background: transparent; border: 2px dashed var(--mk); }
 .tv-table td.ttl .lbl.lone { color: var(--muted); font-style: italic; }
 /* the row popover (#638): the issue and its PRs, each a link */
 .tv-pop { position: absolute; z-index: 50; min-width: 260px; max-width: min(560px, calc(100vw - 16px)); background: var(--head); border: 1px solid var(--muted); border-radius: 6px; padding: 6px 28px 6px 10px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5); font-size: 13px; }

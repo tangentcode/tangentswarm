@@ -596,10 +596,29 @@ export function markTip(m: Mark): string {
 // The move cue of a mark (#642, move-cue.ts): a mark that just moved or is new flashes.
 export type MarkCue = (m: Mark) => { tip: string } | null;
 
+// The color of a mark (#782): one scheme for issues and PRs, by the mark's column.
+// active: green, review: blue, human: gold, blocked: red, queue: purple, done: dim.
+// Any other column (Inbox, Triage, Backlog, Deferred, Discuss, Ready, ...) has no tone: muted.
+export type MarkTone = 'active' | 'review' | 'human' | 'blocked' | 'queue' | 'done' | '';
+const TONES: Record<string, MarkTone> = {
+  'in progress': 'active', 'active': 'active',
+  'auto review': 'review',
+  'needs input': 'human', 'human review': 'human',
+  'blocked': 'blocked',
+  'merge queue': 'queue', 'staging': 'queue',
+  'done': 'done', 'canceled': 'done', 'cancelled': 'done',
+};
+export function markTone(m: Pick<Mark, 'column' | 'offboard'>): MarkTone {
+  // A PR on no loaded board is drawn in its issue's column: that column is not its state.
+  if (m.offboard) return '';
+  return TONES[String(m.column || '').trim().toLowerCase()] || '';
+}
+
 function markHtml(m: Mark, cue?: MarkCue): string {
   const cls = m.kind === 'pr' ? `pr${m.draft ? ' draft' : ''}${m.offboard ? ' offboard' : ''}` : 'issue';
   const c = cue && !m.offboard ? cue(m) : null;
-  return `<span class="sq ${cls}${c ? ' moved' : ''}" title="${esc(markTip(m) + (c ? ` (${c.tip})` : ''))}"></span>`;
+  const tone = markTone(m);
+  return `<span class="sq ${cls}${c ? ' moved' : ''}"${tone ? ` data-tone="${tone}"` : ''} title="${esc(markTip(m) + (c ? ` (${c.tip})` : ''))}"></span>`;
 }
 
 // The worker icon of a row (#639): the ticket and its linked PRs, and whether one of them is in
@@ -893,10 +912,11 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
 export const AGE_TIP = 'time since the last real work or move on the issue or its PRs (green: fresh, yellow, orange, red: stuck for 2h or more; a check mark: done). Noise and skipped events do not count. Click a cell for its events.';
 
 export const LEGEND_HTML = `<div class="legend">
-  <span class="k"><span class="sq issue"></span> issue: its column</span>
-  <span class="k"><span class="sq pr"></span> pull request (one per linked PR)</span>
-  <span class="k"><span class="sq pr draft"></span> draft PR</span>
+  <span class="k"><span class="sq issue" data-tone="active"></span> issue: its column</span>
+  <span class="k"><span class="sq pr" data-tone="active"></span> pull request (one per linked PR)</span>
+  <span class="k"><span class="sq pr draft" data-tone="active"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
+  <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Merge Queue, Staging <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
   ${ICON_LEGEND}
   <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events</span>
   <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column · click a label pill above Ticket to hide or show its rows; Ctrl-click it (long-press) to show only that label · Done shows only recent items</span>
