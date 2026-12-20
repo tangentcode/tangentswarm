@@ -36,6 +36,15 @@ Contract (hr-gate and pending-promote implement the same one inline):
                drains the due swarm-advance requests (a swarm-advance run that meets the limit
                exits EXIT_BUSY and is queued again); hr-gate and pending-promote requests
                wait for the end of the pause.
+               tangentswarm #754 (platform #1144 sat 4 h after its queued MinBot check was
+               lost): the drain claims a request (renames it to <key>.claim-<pid>) and does
+               not delete it before the run. The claim is removed only after the run ended
+               and any retry was queued. A claim whose drainer is gone (a daemon stop or
+               restart, a crash), or that is older than CLAIM_MAX_AGE, is put back in the
+               queue by the next drain (recover); an unexpected error in the run puts it back
+               at once. A child killed by a signal (rc < 0) is queued again like a tempfail.
+               Every dropped, given-up or recovered request is also an events DB row of kind
+               'gate-queue' (lost), so it can be read after the journal is gone.
 
   waiting      to wait for the lock, use swarm-lock --wait SECONDS (flock). Never a
                `until ! pgrep -f pending-promote` loop: -f matches the loop's own command
@@ -69,6 +78,10 @@ HELD_ENV = 'SWARM_SERIAL_HELD'
 RETRY_BASE = int(os.environ.get('SWARM_GATE_RETRY_BASE', '30'))  # s before the first retry (#443)
 RETRY_MAX = int(os.environ.get('SWARM_GATE_RETRY_MAX', '900'))  # s: the longest backoff
 RETRY_TRIES = int(os.environ.get('SWARM_GATE_RETRY_TRIES', '8'))  # retries before the drain gives up
+# #754: a claim older than this is stale even when its pid is alive (pid reuse): the run
+# timeout of run_held (1800 s) plus slack
+CLAIM_MAX_AGE = int(os.environ.get('SWARM_GATE_CLAIM_MAX_AGE', '2100'))
+CLAIM = '.claim-'
 OLD_HELD_ENV = 'HR_GATE_LOCK_HELD'
 
 
@@ -222,10 +235,117 @@ def queued(qdir=None, now=None):
     return sorted(out, key=lambda pr: pr[1].get('at', 0))
 
 
+def lost(say, action, note):
+    """tangentswarm #754: say a dropped, given-up or recovered queue request, and keep it as an
+    events DB row (kind 'gate-queue'), so it can be read after the daemon's journal is gone.
+    Never raises."""
+    say(f"queue: {note}")
+    try:
+        from . import eventdb
+        eventdb.log_event('gate-queue', source='swarm-promoted', action=action, notes=[note[:300]])
+    except Exception:
+        pass
+
+
+def claim_path(path, pid=None):
+    return path.with_name(f"{path.stem}{CLAIM}{os.getpid() if pid is None else pid}")
+
+
+def _claim_pid(path):
+    try:
+        return int(path.name.rsplit(CLAIM, 1)[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def put_back(claim, say, why, qdir=None, count=True):
+    """#754: return the claimed request in file `claim` to the queue, due now (its age counts
+    from now), and remove the claim. count: the interrupted run counts as one try (RETRY_TRIES), so a run that kills its
+    drainer each time is not run for ever. A request for the same argv that was queued since
+    is kept as it is (it runs the same command). Returns a note."""
+    qdir = qdir or claim.parent
+    try:
+        req = json.loads(claim.read_text())
+    except (OSError, ValueError):
+        req = None
+    if not isinstance(req, dict) or not req.get('argv'):
+        claim.unlink(missing_ok=True)
+        note = f"dropped an unreadable claimed request {claim.name} ({why})"
+        lost(say, 'dropped', note)
+        return note
+    argv = list(req['argv'])
+    tries = int(req.get('tries') or 0) + (1 if count else 0)
+    if tries > RETRY_TRIES:
+        claim.unlink(missing_ok=True)
+        note = f"gave up on {' '.join(argv)} after {RETRY_TRIES} retries ({why})"
+        lost(say, 'gave up', note)
+        return note
+    path = qdir / f"{queue_key(argv)}.json"
+    try:
+        if path.exists():
+            note = f"{' '.join(argv)} is queued again already ({why})"
+        else:
+            # its age counts from now: it did not wait too long, its run was cut off
+            enqueue(argv, by=req.get('by') or '', qdir=qdir, now=time.time(), tries=tries)
+            note = f"put back {' '.join(argv)} (retry {tries} of {RETRY_TRIES}; {why})"
+    except (OSError, ValueError) as e:
+        note = f"{' '.join(argv)} NOT put back ({e}; {why})"
+        lost(say, 'lost', note)
+        return note  # the claim stays: the next recover tries again
+    claim.unlink(missing_ok=True)
+    lost(say, 'recovered', note)
+    return note
+
+
+def stale_claims(qdir=None, now=None, alive=None):
+    """#754: [(claim file, why)] of the claimed requests whose drainer is gone (no live pid) or
+    whose claim is older than CLAIM_MAX_AGE. A young claim of a live drainer is not stale: it
+    may still run (the caller holds the lock, so this only guards pid reuse and a second
+    process with HELD_ENV). The daemon drains when there is one, also with no queued request."""
+    qdir = qdir or QUEUE_DIR
+    now = time.time() if now is None else now
+    alive = alive or pid_alive
+    out = []
+    for claim in sorted(qdir.glob(f'*{CLAIM}*')) if qdir.exists() else []:
+        pid = _claim_pid(claim)
+        try:
+            age = now - claim.stat().st_mtime
+        except OSError:
+            continue  # another drainer put it back
+        if pid is not None and age <= CLAIM_MAX_AGE and alive(pid):
+            continue
+        out.append((claim, f"its drainer pid {pid} is gone" if pid is None or not alive(pid)
+                    else f"claimed {int(age)}s ago by pid {pid}"))
+    return out
+
+
+def recover(say, qdir=None, now=None, alive=None):
+    """#754: put back in the queue each stale claimed request (stale_claims). Returns the notes."""
+    qdir = qdir or QUEUE_DIR
+    return [put_back(claim, say, why, qdir=qdir) for claim, why in stale_claims(qdir, now, alive)]
+
+
 def drain(run, say, qdir=None, now=None, max_age=None, clock=None, only=None):
-    """Run every queued request that is due (the caller holds the lock). The file is removed
-    before the run, so a request queued again during the run waits for the next drain.
-    Returns [(argv, rc)]. A request older than max_age, or not for QUEUE_TOOLS, is dropped.
+    """Run every queued request that is due (the caller holds the lock). tangentswarm #754:
+    each request is first claimed (renamed to <key>.claim-<pid>), not deleted, so a request
+    queued again during the run waits for the next drain, and a run that never ends (the
+    daemon stops, the drainer dies) leaves the claim for recover, which the next drain runs
+    first. The claim is removed after the run and any retry. Returns [(argv, rc)].
+    A request older than max_age, or not for QUEUE_TOOLS, is dropped (and logged, lost).
     A request with a not-before time stays queued until then; its age counts from then.
     clock: the time after a run (default: time.time, or now when now is given); a retry's
     backoff counts from the end of the failed run (Codex on PR #444). only(argv): when given,
@@ -234,30 +354,44 @@ def drain(run, say, qdir=None, now=None, max_age=None, clock=None, only=None):
     clock = clock or (time.time if now is None else (lambda: now))
     now = time.time() if now is None else now
     max_age = QUEUE_MAX_AGE if max_age is None else max_age
+    qdir = qdir or QUEUE_DIR
+    recover(say, qdir, now=time.time())  # claims carry a real mtime: compare with the real clock
     done = []
     for path, req in queued(qdir, now=now):
         argv = req.get('argv') or []
         if only is not None and argv and not only(argv):
             continue
+        claim = claim_path(path)
         try:
-            path.unlink()
+            os.rename(path, claim)
         except OSError:
             continue  # another drainer took it
         if not argv or os.path.basename(argv[0]) not in QUEUE_TOOLS:
-            say(f"queue: dropped a request that is not for {', '.join(QUEUE_TOOLS)}: {argv[:1]}")
+            claim.unlink(missing_ok=True)
+            lost(say, 'dropped', f"dropped a request that is not for {', '.join(QUEUE_TOOLS)}: {argv[:1]}")
             continue
         age = now - max(req.get('at', now), not_before(req) or req.get('at', now))
         if age > max_age:
-            say(f"queue: dropped {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'})")
+            claim.unlink(missing_ok=True)
+            lost(say, 'dropped', f"dropped {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'})")
             continue
         try:
-            rc = run(argv)
-        except (subprocess.TimeoutExpired, OSError) as e:  # #443: a failed run is not a drop
-            rc = None
-            say(f"queue: {' '.join(argv)} did not finish: {type(e).__name__}: {str(e)[:160]}")
+            try:
+                rc = run(argv)
+            except (subprocess.TimeoutExpired, OSError) as e:  # #443: a failed run is not a drop
+                rc = None
+                say(f"queue: {' '.join(argv)} did not finish: {type(e).__name__}: {str(e)[:160]}")
+        except BaseException as e:  # #754: an unexpected error (or a stop) puts the request back
+            put_back(claim, say, f"the run raised {type(e).__name__}", qdir=qdir)
+            raise
         say(f"queue: ran {' '.join(argv)} (queued {int(age)}s ago by {req.get('by') or '?'}): rc={rc}")
-        if rc is None or rc == EXIT_BUSY:
-            say('queue: ' + requeue(argv, req, max(now, clock()), qdir))
+        if rc is None or rc == EXIT_BUSY or rc < 0:  # #754: rc < 0: the child was killed
+            note = requeue(argv, req, max(now, clock()), qdir)
+            if note.startswith('gave up') or ' NOT ' in note:
+                lost(say, 'gave up' if note.startswith('gave up') else 'lost', note)
+            else:
+                say('queue: ' + note)
+        claim.unlink(missing_ok=True)
         done.append((argv, rc))
     return done
 
@@ -308,6 +442,12 @@ def main(argv=None):
     if a.queued:
         for _, req in queued():
             print(f"{int(time.time() - req.get('at', 0))}s\t{req.get('by') or '?'}\t{' '.join(req.get('argv') or [])}")
+        for claim in sorted(QUEUE_DIR.glob(f'*{CLAIM}*')) if QUEUE_DIR.exists() else []:  # #754
+            try:
+                req = json.loads(claim.read_text())
+            except (OSError, ValueError):
+                continue
+            print(f"running\tpid {_claim_pid(claim)}\t{' '.join(req.get('argv') or [])}")
         return 0
     cmd = a.cmd[1:] if a.cmd[:1] == ['--'] else a.cmd
     if not cmd and a.wait:
