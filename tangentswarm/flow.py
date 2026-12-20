@@ -1466,26 +1466,30 @@ class Flow:
         self.change(f"#{n} -> In Progress, STUCK_WORKER: its worker cannot take the relay; the relay "
                     f"waits for a Claude and the fill goes on to the next Ready PR ({said[:200]})")
 
-    def fail(self, p, reason, relay=None, text=None):
+    def fail(self, p, reason, relay=None, text=None, send=True):
         """Send a pulled PR back to its worker. tangentswarm #83: only for a real conflict
         (a PR that does not merge onto main); any other way out of the pull is leave().
         tangentswarm #101 (Michal 2026-11-17 8:49 AM ET: drop parking; this replaces the Nov
         15 rule never to move a card into a column with no worker): the card always goes to
         In Progress. Its Claude gets the relay now, or the relay waits for a Claude
         (to_worker) and the move note says so. Nothing is held, so nothing behind it in Ready
-        waits. Returns True when the card moved."""
+        waits. Returns True when the card moved. send=False (tangentswarm #744): its worker
+        already got this relay on this head; the card moves and nothing is sent again."""
         n = p['number']
         text = text or pull_fail_text(n, reason)
         if self.dry:
             self.change(f"#{n} -> In Progress (its worker gets the relay, or it waits for a Claude): {reason[:200]}")
             return False
         drop_pull(n)
-        relay_path = RELAY_DIR / f"relay-{n}-{relay or 'gate'}.md"
-        try:
-            relay_path.write_text(text + '\n')
-        except OSError:
-            pass
-        waiting, said = self.to_worker(p, text, relay_path)
+        if send:
+            relay_path = RELAY_DIR / f"relay-{n}-{relay or 'gate'}.md"
+            try:
+                relay_path.write_text(text + '\n')
+            except OSError:
+                pass
+            waiting, said = self.to_worker(p, text, relay_path)
+        else:
+            waiting, said = False, 'its worker already got this report on this head; not sent again'
         board.move_card(self.g, p['item'], board.IN_PROGRESS, n=n, repo=REPO)
         from . import moves
         moves.log_move(n, p.get('col') or '?', 'In Progress', p.get('head', ''),
@@ -1493,7 +1497,8 @@ class Flow:
         if waiting:
             self.change(f"#{n} -> In Progress, WAITING_FOR_CLAUDE: {reason[:200]} ({said})")
         else:
-            self.change(f"#{n} -> In Progress: {reason[:200]} (its worker has the relay: {said})")
+            self.change(f"#{n} -> In Progress: {reason[:200]} "
+                        + (f"(its worker has the relay: {said})" if send else f"({said})"))
         return True
 
     # -- the step ---------------------------------------------------------------

@@ -99,6 +99,9 @@ REDEPLOY_BRANCH = os.environ.get('SWARM_REDEPLOY_BRANCH', 'work')
 REDEPLOY_WAIT = int(os.environ.get('SWARM_REDEPLOY_WAIT', str(30 * 60)))
 RERUNNING = 'rerunning'  # Place.redeploy: the place's own rerun is not done yet
 REDEPLOY_KEEP = int(os.environ.get('SWARM_REDEPLOY_KEEP', str(7 * 86400)))  # how long a rerun record is kept
+# tangentswarm #744: how long the record of a failure relay is kept (place.json 'relayed')
+RELAY_KEEP = int(os.environ.get('SWARM_PLACE_RELAY_KEEP', str(14 * 86400)))
+RELAY_SIGS = 50  # the most reason signatures kept for one PR head
 FILES_READ = 100  # hr-gate reads files(first:100): a list this long may be cut
 SKIP = 'skip'  # Place.no_entry: the admitted PR does not enter, and nothing is sent back
 HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
@@ -523,6 +526,22 @@ def log_block(log):
     return f"The end of the failing log:\n{FENCE}text\n{log}\n{FENCE}" if log else ''
 
 
+MINUTES = re.compile(r'\b\d+ min\b')
+
+
+def relay_sig(reason):
+    """tangentswarm #744: the signature of a failure reason. A count of minutes waited (the
+    job wait) is not part of it, so the same failure later is still the same failure."""
+    return hashlib.sha256(MINUTES.sub('N min', reason or '').encode('utf-8', 'replace')).hexdigest()[:16]
+
+
+def relayed_sigs(rec):
+    """tangentswarm #744: the reason signatures relayed on the head of relay record rec. A
+    record of the first version of #744 has one 'sig' and no 'sigs'."""
+    sigs = [x for x in rec.get('sigs') or [] if isinstance(x, str)]
+    return sigs + ([rec['sig']] if isinstance(rec.get('sig'), str) and rec['sig'] not in sigs else [])
+
+
 def log_relay(log, width=None):
     """The failing log for the worker's relay, or '': one line (a newline in a relay would
     submit a prompt of its own) with the last LOG_RELAY chars of the log, so the relay stays
@@ -775,7 +794,10 @@ class Place:
         text: the worker's relay, when the reason alone is not the job (tangentswarm #475).
         log (tangentswarm #531): the end of the failing log of a red test run. The comment
         has all of it (log_block); the relay has its last part on one line (log_relay); the
-        one-line reason of the move log and the notes has none."""
+        one-line reason of the move log and the notes has none.
+        tangentswarm #744: the worker gets a failure relay once per head and reason
+        (relayed_before). The same failure on the same head moves the card and posts the
+        comment, but its worker does not get the same report again."""
         n, head = p['number'], p.get('head') or ''
         left = 'left the Staging place' if frm == board.STAGING else 'may not enter the Staging place'
         text = text or send_back_text(n, left, reason)
@@ -790,12 +812,44 @@ class Place:
                                                     + "The card goes back to In Progress (Staging place, mechanical).")
         if err:
             self.out(f"place: #{n} comment not posted: {err}")
-        if self.f.fail(dict(p, col=frm), reason, relay='staging', text=text) and frm == board.STAGING:
+        sig = relay_sig(reason)
+        again = self.relayed_before(n, head, sig)  # read right before the relay (class 1)
+        if again:
+            self.out(f"place: #{n}: its worker already got this failure on {head[:8]}: not sent again")
+            moved = self.f.fail(dict(p, col=frm), reason, relay='staging', text=text, send=False)
+        else:
+            moved = self.f.fail(dict(p, col=frm), reason, relay='staging', text=text)
+        if moved and frm == board.STAGING:
             self.note_left(p, board.IN_PROGRESS)
+        if moved and not again:  # class 3: only a relay that went out (or waits for a Claude)
+            self.note_relayed(n, head, sig)
         for line in self.f.did[-1:]:
             self.out('place: ' + line)
         self.d['current'] = None
+        if moved:
+            self._save()  # the relay record must survive a later error in this pass
         return board.IN_PROGRESS
+
+    def relayed_before(self, n, head, sig):
+        """tangentswarm #744: True when the worker of PR n (this repo) already got the failure
+        sig on head. A new head or a new reason is a new relay."""
+        rec = (self.d.get('relayed') or {}).get(f"{self.repo}#{n}") or {}
+        return bool(head) and rec.get('head') == head and sig in relayed_sigs(rec)
+
+    def note_relayed(self, n, head, sig):
+        """tangentswarm #744: record the failure relay of PR n on head, keyed by repo and PR
+        (class 4). Every reason relayed on the head is kept (Codex on PR #748: failures A, B,
+        then A again on one head relay A once); a new head starts a new list. Records older
+        than RELAY_KEEP s go."""
+        now = int(self.now())
+        key = f"{self.repo}#{n}"
+        recs = {k: v for k, v in (self.d.get('relayed') or {}).items()
+                if isinstance(v, dict) and now - int(v.get('at') or 0) < RELAY_KEEP}
+        old = recs.get(key) or {}
+        sigs = relayed_sigs(old) if old.get('head') == head else []
+        sigs = [x for x in sigs if x != sig] + [sig]
+        recs[key] = {'head': head, 'sigs': sigs[-RELAY_SIGS:], 'at': now}
+        self.d['relayed'] = recs
 
     # -- the steps ------------------------------------------------------------------------
     def work(self, p):
