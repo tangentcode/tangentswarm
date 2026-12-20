@@ -123,6 +123,23 @@ def _tell_stall(text, key, pr):
 
 
 _TELLER = {'thread': None}
+_QUEUE_WINDOW = {'last': None}
+
+
+def keep_queue_window(ensure=None):
+    """tangentswarm #779: make the merge-queue tmux window again when it is gone (it shows the
+    Staging place and its local test run live). Says only a change of the outcome, so a
+    missing session is not said on each pass. Never raises."""
+    try:
+        if ensure is None:
+            from .mergequeue import ensure_window as ensure
+        got = ensure()
+    except Exception as e:
+        got = f"{type(e).__name__}: {e}"[:200]
+    if got != _QUEUE_WINDOW['last'] and got not in ('ok', 'off'):
+        say(f"merge-queue window: {got}")
+    _QUEUE_WINDOW['last'] = 'ok' if got in ('made', 'restarted') else got
+    return got
 
 
 def tell_stalls(tell=None, ft_state=None, start=None):
@@ -1248,6 +1265,7 @@ def run(p, poll=POLL, retry=RETRY, sleep=time.sleep):
             what = 'idle' if limited else 'busy'
         if not getattr(p, 'dry', False):
             tell_stalls()  # after the pass, outside the lock, in its own thread (tangentswarm #201)
+            keep_queue_window()
         pause = limited or (retry if what == 'busy' else poll)
         if not limited:
             wake['over'] = False  # a "limit over" from before is not for a later pause

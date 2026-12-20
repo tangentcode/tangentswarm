@@ -333,6 +333,7 @@ tangentswarm/
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
   localtests.py    swarm-staging-tests: local or GitHub Staging tests, per repo
+  mergequeue.py    the merge-queue tmux window: the Staging place and its local test run, live, and the header status (#779)
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
 
@@ -1362,6 +1363,19 @@ to pass on the PR head. Each repo has one of two modes:
   runs in a transient systemd user scope of its own (`swarm-localtests-*`), so a restart of
   `swarm-promoted` does not kill an in-flight run (tangentswarm #772). A run record is kept per repo and head
   (`~/.local/state/swarm-flow/local-tests/<owner>__<repo>/<head>.json`).
+
+**Watch it: the merge-queue window (tangentswarm #779).** After each pass `swarm-promoted` makes
+the tmux window `agents:merge-queue` when it is gone (`tangentswarm/mergequeue.py`;
+`SWARM_MERGE_QUEUE_WINDOW` names it, `''` makes none). The window runs
+`python -m tangentswarm.mergequeue follow`: it prints the `place: ...` lines of the cascade log
+and follows the log of the local run of the PR in the place, switching to the next run log when
+a new head starts. It stays open between runs and prints an idle line. The runner itself still
+runs detached in its own scope. The window runs no Claude, its name has no ticket and its
+directory is `~/.local/state/swarm-flow`, so it counts in no slot and no park, stall, pane
+watch or merge cleanup treats it as a worker. On the status page, the **Merge Queue** button
+after **Events** opens the window in the live pane popup, and the indicator next to it shows
+what the runner does (`#1163 tests`, `2 waiting`, or a green check mark and `empty`) and the
+time since that changed, in the heat colors of the Table stopwatch.
 
 The switch changes no GitHub workflow file, so it is reversible at any time. A GitHub run
 that was already dispatched for a head finishes as a GitHub run.
