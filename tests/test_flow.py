@@ -270,6 +270,56 @@ def test_needs_screenshots_exempts_api_docs_and_tooling():
     assert ns(['web/src/a.tsx'], body='This is code-only.')  # web/ files still need shots
 
 
+# tangentswarm #794: platform #1189's file list (a vitest speed-up) changes only tests.
+PR_1189_PATHS = [
+    'scripts/affected-tests', 'test/ci/test_affected_tests.py',
+    'vitest.config.mts', 'vitest.env.mts', 'vitest.files.mts', 'vitest.setup.mts',
+    'web/js/fs/dg-live.test.mts', 'web/js/fs/ui-file-list.remote.test.mts',
+    'web/js/mn-menu.test.mts', 'web/js/ui-edit.move.test.mts',
+    'web/js/ui-file-clerk.test.mts', 'web/js/vitest-files.test.mts',
+    'web/tc/virtual-time.mts',
+]
+
+
+def test_a_test_only_pr_needs_no_screenshots_794():
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert not ns(PR_1189_PATHS)
+    assert not ns(PR_1189_PATHS, body='This PR has no visible UI.')
+
+
+@pytest.mark.parametrize('path', [
+    'web/js/a.test.mts', 'web/js/a.spec.ts', 'app/view.test.tsx', 'web/__tests__/a.mts',
+    'web/js/__mocks__/net.mts', 'web/test-utils/clock.mts', 'proto/obs-sync/vitest.config.mts',
+    'vitest.workspace.ts', 'jest.config.js', 'playwright.config.ts', 'web/tc/virtual-time.mts',
+])
+def test_each_test_only_file_is_exempt_794(path):
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert not ns([path])
+
+
+@pytest.mark.parametrize('extra', [
+    'web/js/ui-file-clerk.mts', 'web/tc/Captions.mts', 'web/css/site.css', 'app/view.tsx',
+    'web/tc/virtual-time-ui.mts', 'web/js/vitest-files.mts', 'web/latest.mts',
+    'web/js/testbed.mts', 'web/index.html',
+])
+def test_a_real_ui_file_next_to_tests_still_needs_screenshots_794(extra):
+    """7a still applies when the PR also changes a non-test UI source file, also with a
+    code-only body (web/ and app/ files keep the old rule)."""
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert ns(PR_1189_PATHS + [extra])
+    if extra.startswith(('web/', 'app/')):
+        assert ns(PR_1189_PATHS + [extra], body='This is code-only.')
+
+
+def test_body_problem_takes_the_test_only_exemption_794():
+    """The promotion fast path (body_problem) uses the same rule as hr-gate's 7a row."""
+    from tangentswarm.gatechecks import body_problem
+    why = body_problem(PR_1189_PATHS, 'body with no image')
+    assert why is None or 'no image' not in why
+    why = body_problem(PR_1189_PATHS + ['web/js/ui-file-clerk.mts'], 'body with no image')
+    assert why and 'no image' in why
+
+
 def test_shots_relay_tells_the_worker_to_use_a_throwaway_user_or_scratch_root():
     """#64: the screenshot relay sends a worker to staging, so it carries the scratch rule."""
     from tangentswarm.gatechecks import SCRATCH_RULE
