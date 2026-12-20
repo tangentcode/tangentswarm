@@ -100,6 +100,7 @@ RERUNNING = 'rerunning'  # Place.redeploy: the place's own rerun is not done yet
 REDEPLOY_KEEP = int(os.environ.get('SWARM_REDEPLOY_KEEP', str(7 * 86400)))  # how long a rerun record is kept
 # tangentswarm #744: how long the record of a failure relay is kept (place.json 'relayed')
 RELAY_KEEP = int(os.environ.get('SWARM_PLACE_RELAY_KEEP', str(14 * 86400)))
+RELAY_SIGS = 50  # the most reason signatures kept for one PR head
 FILES_READ = 100  # hr-gate reads files(first:100): a list this long may be cut
 SKIP = 'skip'  # Place.no_entry: the admitted PR does not enter, and nothing is sent back
 HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
@@ -533,6 +534,13 @@ def relay_sig(reason):
     return hashlib.sha256(MINUTES.sub('N min', reason or '').encode('utf-8', 'replace')).hexdigest()[:16]
 
 
+def relayed_sigs(rec):
+    """tangentswarm #744: the reason signatures relayed on the head of relay record rec. A
+    record of the first version of #744 has one 'sig' and no 'sigs'."""
+    sigs = [x for x in rec.get('sigs') or [] if isinstance(x, str)]
+    return sigs + ([rec['sig']] if isinstance(rec.get('sig'), str) and rec['sig'] not in sigs else [])
+
+
 def log_relay(log, width=None):
     """The failing log for the worker's relay, or '': one line (a newline in a relay would
     submit a prompt of its own) with the last LOG_RELAY chars of the log, so the relay stays
@@ -820,15 +828,21 @@ class Place:
         """tangentswarm #744: True when the worker of PR n (this repo) already got the failure
         sig on head. A new head or a new reason is a new relay."""
         rec = (self.d.get('relayed') or {}).get(f"{self.repo}#{n}") or {}
-        return bool(head) and rec.get('head') == head and rec.get('sig') == sig
+        return bool(head) and rec.get('head') == head and sig in relayed_sigs(rec)
 
     def note_relayed(self, n, head, sig):
         """tangentswarm #744: record the failure relay of PR n on head, keyed by repo and PR
-        (class 4). Records older than RELAY_KEEP s go."""
+        (class 4). Every reason relayed on the head is kept (Codex on PR #748: failures A, B,
+        then A again on one head relay A once); a new head starts a new list. Records older
+        than RELAY_KEEP s go."""
         now = int(self.now())
+        key = f"{self.repo}#{n}"
         recs = {k: v for k, v in (self.d.get('relayed') or {}).items()
                 if isinstance(v, dict) and now - int(v.get('at') or 0) < RELAY_KEEP}
-        recs[f"{self.repo}#{n}"] = {'head': head, 'sig': sig, 'at': now}
+        old = recs.get(key) or {}
+        sigs = relayed_sigs(old) if old.get('head') == head else []
+        sigs = [x for x in sigs if x != sig] + [sig]
+        recs[key] = {'head': head, 'sigs': sigs[-RELAY_SIGS:], 'at': now}
         self.d['relayed'] = recs
 
     # -- the steps ------------------------------------------------------------------------

@@ -133,3 +133,27 @@ def test_flow_fail_with_send_false_moves_the_card_and_relays_nothing(monkeypatch
     assert not (tmp_path / 'relay-5-staging.md').exists()
     assert f.fail(p, REASON, relay='staging', text='T') is True
     assert relayed == ['T'] and (tmp_path / 'relay-5-staging.md').read_text() == 'T\n'
+
+
+@pytest.mark.parametrize('frm,repo', STATE_MATRIX)
+def test_a_reason_seen_before_on_the_head_is_not_relayed_again(frm, repo):
+    """Codex on PR #748: failures A, B, then A again on one head relay A once and B once."""
+    f = F()
+    a, b = REASON, 'the gate failed: 2 mergeable onto main'
+    for why in (a, b, a, b):
+        place(f, repo).send_back(card(), why, frm=frm)
+    assert [t for _, t in f.sent if a in t] and len(f.sent) == 2
+    place(f, repo).send_back(card(head=H2), a, frm=frm)  # a new head starts a new list
+    assert len(f.sent) == 3 and S.load()['relayed'][f"{repo}#5"]['sigs'] == [S.relay_sig(a)]
+
+
+def test_a_record_with_one_sig_is_still_read():
+    """Legacy state: a record of the first version of #744 has 'sig', not 'sigs'."""
+    S.PATH.write_text(json.dumps({'waiting': {}, 'current': None, 'relayed': {
+        f"{P4}#5": {'head': H, 'sig': S.relay_sig(REASON), 'at': 1000}}}))
+    f = F()
+    place(f, P4).send_back(card(), REASON)
+    place(f, P4).send_back(card(), 'the gate failed: x')
+    place(f, P4).send_back(card(), REASON)
+    assert len(f.sent) == 1
+    assert S.load()['relayed'][f"{P4}#5"]['sigs'] == [S.relay_sig(REASON), S.relay_sig('the gate failed: x')]
