@@ -1077,14 +1077,6 @@ class Place:
         from . import localtests
         n, head = p['number'], p['head']
         kind, st = localtests.verdict(self.repo, head)
-        if kind == 'pass':
-            self.out(f"place: #{n} local tests green on {head[:8]}: {localtests.summary(st)}")
-            rec['step'] = 'deploy'
-            return 'next'
-        if kind == 'fail' and localtests.is_timeout(st):  # tangentswarm #735: GitHub Actions for this head only
-            self.out(f"place: #{n} local tests timed out on {head[:8]} ({st.get('error') or '?'}): "
-                     "GitHub Actions run the tests of this head")
-            return localtests.GITHUB_FALLBACK
         entered = rec.get('started')
         if kind == 'fail' and localtests.stale_fail(st, entered):
             # tangentswarm #755: the PR entered again on the same head after this run failed
@@ -1095,19 +1087,26 @@ class Place:
                 self.out(f"place: would run the local tests again on #{n} {head[:8]}")
                 return 'hold'
             new = localtests.start(self.repo, n, head, p.get('branch') or '', rerun_before=entered)
-            if new.get('status') == 'fail' and not localtests.stale_fail(new, entered):
-                kind, st = 'fail', new  # another caller's run of this entry already failed
-            elif new.get('status') == 'pass':
-                kind, st = 'pass', new
-            else:
+            if new.get('status') == 'running':
                 rec['local_started'] = int(self.now())
                 self.out(f"place: #{n} local tests run again on {head[:8]}: the failed run "
                          f"finished before this entry ({st.get('error') or '?'})")
+                return 'hold'
+            # Codex on PR #760: start() found a record that another caller wrote after our read
+            # (a pass, a timeout, a failure or error of this entry). Read the verdict again and
+            # take it through the same branches as a first read: a timeout falls back to GitHub.
+            kind, st = localtests.verdict(self.repo, head)
+            if kind == 'fail' and localtests.stale_fail(st, entered):  # not expected: never replay it
+                self.out(f"place: #{n} local tests on {head[:8]}: the rerun did not start; the next pass tries again")
                 return 'hold'
         if kind == 'pass':
             self.out(f"place: #{n} local tests green on {head[:8]}: {localtests.summary(st)}")
             rec['step'] = 'deploy'
             return 'next'
+        if kind == 'fail' and localtests.is_timeout(st):  # tangentswarm #735: GitHub Actions for this head only
+            self.out(f"place: #{n} local tests timed out on {head[:8]} ({st.get('error') or '?'}): "
+                     "GitHub Actions run the tests of this head")
+            return localtests.GITHUB_FALLBACK
         if kind == 'fail':
             why = f"local tests on {head[:8]} failed: {st.get('error') or st.get('failed_group') or 'failed'}"
             return 'fail', why, None, localtests.fail_log(st)

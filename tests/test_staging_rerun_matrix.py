@@ -156,13 +156,33 @@ def test_the_rerun_of_this_entry_that_fails_sends_the_pr_back(tmp_path, monkeypa
     assert res[0] == 'fail' and len(spawn.calls) == 1
 
 
-def test_a_failure_written_by_another_caller_after_the_entry_is_used(tmp_path, monkeypatch):
-    """Edge case 2: the place read a stale failure, but before its start() another caller ran
-    and failed the head after the entry. start() keeps that run; the place sends the PR back
-    with it, and starts nothing."""
+# Codex on PR #760: what another caller writes between the place's read and its start().
+RACES = {
+    'fail-after-entry': ({'started': ENTRY + 5, 'finished': ENTRY + 50, 'error': 'rs exited 2'}, 'fail'),
+    'timeout-after-entry': ({'started': ENTRY + 5, 'finished': ENTRY + 50, 'timed_out': True,
+                             'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'github'),
+    'timeout-before-entry': ({'timed_out': True,
+                              'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'github'),
+    'pass': ({'status': 'pass', 'finished': ENTRY + 50, 'error': None, 'failed_group': None}, 'next'),
+    'error': ({'status': 'error', 'finished': int(time.time()), 'error': 'runner host error: x'}, 'hold'),
+    'legacy-runner-gone': ({'finished': ENTRY + 50, 'error': 'local test runner was interrupted'}, 'hold'),
+    'running': ({'status': 'running', 'pid': os.getpid(), 'exec_clock': 1, 'started': int(time.time()),
+                 'finished': None}, 'hold'),
+}
+
+
+@pytest.mark.parametrize('race', sorted(RACES))
+def test_a_record_written_by_another_caller_before_start_is_read_as_a_first_read(
+        tmp_path, monkeypatch, race):
+    """Edge case 2 (Codex on PR #760): the place read a stale failure, but before its start()
+    another caller wrote a newer record. start() keeps it and starts nothing, and the place
+    takes it through the normal branches: a timeout falls back to GitHub Actions (#735), a pass
+    goes on, a failure of this entry sends the PR back, an error or a run holds."""
     set_mode('local-override', PTW, tmp_path, monkeypatch)
+    monkeypatch.setattr(L, 'setup_retry_s', lambda: 600)
     set_record('stale-fail')
-    newer = dict(L.read_state(PTW, H), started=ENTRY + 5, finished=ENTRY + 50, error='rs exited 2')
+    fields, want = RACES[race]
+    newer = {k: v for k, v in dict(L.read_state(PTW, H), **fields).items() if v is not None}
     real, sp = L.start, Spawn()
 
     def racing_start(*a, **kw):
@@ -170,8 +190,17 @@ def test_a_failure_written_by_another_caller_after_the_entry_is_used(tmp_path, m
         return real(*a, **dict(kw, spawn=sp))
     monkeypatch.setattr(L, 'start', racing_start)
     pl, _ = place()
-    res = pl.step_tests_local({'number': 7, 'head': H, 'branch': 'feat'}, place_rec('entered'))
-    assert res[0] == 'fail' and 'rs exited 2' in res[1] and sp.calls == []
+    rec = place_rec('entered')
+    res = pl.step_tests_local({'number': 7, 'head': H, 'branch': 'feat'}, rec)
+    assert sp.calls == []
+    if want == 'fail':
+        assert res[0] == 'fail' and 'rs exited 2' in res[1]
+    elif want == 'github':
+        assert res == L.GITHUB_FALLBACK
+    elif want == 'next':
+        assert res == 'next' and rec['step'] == 'deploy'
+    else:
+        assert res == 'hold' and rec['step'] == 'tests'
 
 
 def test_a_rerun_that_does_not_start_holds_and_is_not_a_failure(tmp_path, monkeypatch):
