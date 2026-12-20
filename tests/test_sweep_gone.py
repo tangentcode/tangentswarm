@@ -31,15 +31,19 @@ def bounce(n=1179, head=HEAD, note=None, to=board.IN_PROGRESS, frm=board.STAGING
 class Fake:
     """The steps of requeue_gone. now: changes of the fresh read per (repo, n)."""
 
-    def __init__(self, now=None, ready_ok=True, move_ok=True, ask_ok=True, after_col=None):
+    def __init__(self, now=None, ready_ok=True, move_ok=True, ask_ok=True, after_col=None, after_read=None):
         self.now, self.ready_ok, self.move_ok, self.ask_ok = dict(now or {}), ready_ok, move_ok, ask_ok
-        self.after_col = after_col  # the card's column read after a failed move
+        # the read after a failed move: changes of the card, or an exception for a failed read
+        self.after_read = dict(col=after_col) if after_col else after_read
         self.readied, self.moved, self.drafted, self.asked, self.reads = [], [], [], [], []
 
     def reread(self, c):
         self.reads.append((c['repo'], c['n']))
-        if self.moved_failed and self.after_col:
-            return dict(state='OPEN', draft=False, head=c['head'], item=f"I{c['n']}", col=self.after_col)
+        if self.moved_failed and self.after_read is not None:
+            if isinstance(self.after_read, Exception):
+                raise self.after_read
+            return dict(dict(state='OPEN', draft=False, head=c['head'], item=f"I{c['n']}", col=c['col']),
+                        **self.after_read)
         base = dict(state='OPEN', draft=True, head=c['head'], item=f"I{c['n']}", col=c['col'])
         return dict(base, **self.now.get((c['repo'], c['n']), {}))
 
@@ -243,6 +247,23 @@ def test_a_move_that_raised_but_went_through_is_a_success():
     done, out, d = requeue([c], f)
     assert done == [f'{PLAT}#1179'] and f.drafted == [] and c['col'] == board.AUTO_REVIEW
     assert f.asked == [(PLAT, 1179, HEAD)]
+
+
+@pytest.mark.parametrize('after', [dict(col=board.READY), dict(col=board.STAGING),
+                                   dict(col=board.AUTO_REVIEW, head='b' * 40), dict(head='b' * 40),
+                                   dict(state='CLOSED'), RuntimeError('read failed')])
+def test_a_failed_move_never_rolls_back_a_card_that_changed(after):
+    """Codex on PR #765 (class 6, with class 1): another handler moved the card on during the
+    mover's backoff, a new head came, the PR closed, or the read after the failure failed. The
+    ready mark stays: a draft would undo newer work. Nothing is recorded, nothing is asked."""
+    record()
+    bounce()
+    c = card()
+    f = Fake(move_ok=False, after_read=after)
+    done, out, d = requeue([c], f)
+    assert done == [] and f.drafted == [] and f.asked == [] and not d['gone']
+    assert c['draft'] and c['col'] == board.IN_PROGRESS
+    assert 'no rollback, no requeue' in out[0]
 
 
 def test_a_failed_codex_ask_is_kept_for_the_next_sweep():

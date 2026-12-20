@@ -874,12 +874,22 @@ def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, re
             notes = mover(c, now['item'], c['col'])
         except Exception as e:
             after = _reread_quiet(reread, c)  # the move may have happened before the error
-            if not after or after['col'] != board.AUTO_REVIEW:
+            fail = f"the move to Auto Review failed: {type(e).__name__}: {str(e)[:160]}"
+            same = bool(after) and after.get('state') == 'OPEN' and after.get('head') == c['head']
+            if same and after.get('col') == board.AUTO_REVIEW:
+                notes = [f"the mover raised {type(e).__name__}, but the card is in Auto Review"]
+            elif same and after.get('col') == c['col']:
+                # class 6: the card did not move, so the ready mark is rolled back
                 undone = 'it is a draft again' if draft(c) else 'the draft conversion failed too (see the event log)'
-                out(f"sweep: {key}: the move to Auto Review failed: {type(e).__name__}: {str(e)[:160]}: "
-                    f"{undone}; tried again next sweep")
+                out(f"sweep: {key}: {fail}: {undone}; tried again next sweep")
                 continue
-            notes = [f"the mover raised {type(e).__name__}, but the card is in Auto Review"]
+            else:
+                # Codex on PR #765: another handler moved the card, a new head came or the read
+                # failed. A rollback would undo newer work: leave the PR as it is, record nothing.
+                state = (f"now {after.get('col')} at {(after.get('head') or '')[:8]}, {after.get('state')}"
+                         if after else 'the read after it failed')
+                out(f"sweep: {key}: {fail}; the card or PR changed ({state}): no rollback, no requeue")
+                continue
         frm = c['col']
         c['col'], c['draft'] = board.AUTO_REVIEW, False  # never a worker pick for it now
         done_heads[key] = {'head': c['head'], 'at': time.time()}
