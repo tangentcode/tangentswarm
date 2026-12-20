@@ -906,6 +906,103 @@ def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, re
     return done
 
 
+# -- tangentswarm #798: the old Needs Input question of a requeued PR -------------------------
+
+SETTLE_MARK = '<!-- swarm-requeue-settled -->'  # webhook.ours: a swarm post, never an answer
+
+SETTLE_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+ pullRequest(number:$n){state isDraft headRefOid
+  closingIssuesReferences(first:5){nodes{number repository{nameWithOwner}
+   comments(last:1){nodes{body createdAt}}}}}}}"""
+
+
+def settle_text(key, head):
+    return (f"{SETTLE_MARK}\nThe swarm moved {key} back to Auto Review at head {head[:8]}: a dead local "
+            "test runner sent it back from Staging, not a worker question (tangentswarm #761). The "
+            "Needs Input question above is moot, so it no longer holds the PR (tangentswarm #798). "
+            "A new question after this comment holds it again.")
+
+
+def read_settle(gql, c):
+    """The SETTLE_Q read of card c's PR: {'state', 'isDraft', 'headRefOid', 'closingIssuesReferences'}."""
+    owner, name = c['repo'].split('/')
+    d = gql(SETTLE_Q, owner=owner, name=name, n=int(c['n']))
+    return ((d or {}).get('repository') or {}).get('pullRequest') or {}
+
+
+def _post_comment(repo, n, body):
+    from . import ghretry, proc
+    ghretry.comment(lambda argv: proc.sh(*argv, who='swarm-sweep'), repo, n, body, backoff=())
+
+
+def settle_gone(cards, gql, d, dry=False, out=print, read=None, post=None):
+    """tangentswarm #798: a PR that requeue_gone moved out of Needs Input still had the worker's
+    old Needs Input question (stophook.QUESTION_MARK) as the last comment of the issue it
+    closes, and advance.open_question held it in Auto Review on that question. For each
+    requeue record in d['gone'] that is not settled yet (a record from before #798 has no
+    'settled' key, so it gets this pass too: class 3 of the checklist, legacy state), this pass posts SETTLE_MARK on each closing issue whose last
+    comment is such a question from before the requeue ('at'). Then that question is not the
+    last comment, so open_question passes; a new question after the marker holds the PR again.
+
+    The card must still be open on a board at the requeued head, not a draft, and out of
+    In Progress and Needs Input (a card back there may have a live question). A fresh read of
+    the PR and its issues comes right before the posts (class 1); a question newer than the
+    requeue is never settled. The record is marked settled only after every post worked
+    (class 3); a failed read or post leaves it for the next sweep. A second run reads the
+    marker as the last comment and posts nothing (class 4). Returns the issue keys settled."""
+    from .stophook import QUESTION_MARK
+    read = read or (lambda c: read_settle(gql, c))
+    post = post or _post_comment
+    by_key = {f"{c['repo']}#{c['n']}": c for c in cards}
+    done = []
+    for key, rec in list((d.get('gone') or {}).items()):
+        if not isinstance(rec, dict) or rec.get('settled'):
+            continue
+        c = by_key.get(key)
+        if not c or c['head'] != rec.get('head') or c['draft'] or c['col'] in GONE_COLS:
+            continue
+        try:
+            pr = read(c)
+        except Exception as e:
+            out(f"sweep: {key}: the read before the question settle failed: {type(e).__name__}: "
+                f"{str(e)[:160]}: tried again next sweep")
+            continue
+        if pr.get('state') != 'OPEN' or pr.get('isDraft') or pr.get('headRefOid') != rec.get('head'):
+            out(f"sweep: {key} changed since the requeue (state {pr.get('state')}, draft={pr.get('isDraft')}, "
+                f"head {(pr.get('headRefOid') or '-')[:8]}): no question settle")
+            continue
+        at, todo = rec.get('at'), []
+        for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or []:
+            last = ((i.get('comments') or {}).get('nodes') or [{}])[-1]
+            if QUESTION_MARK not in (last.get('body') or ''):
+                continue
+            asked = _ts(last.get('createdAt'))
+            irepo = (i.get('repository') or {}).get('nameWithOwner') or c['repo']
+            ikey = f"{irepo}#{i.get('number')}"
+            if asked is None or at is None or asked >= at:
+                out(f"sweep: {key}: issue {ikey} has a question from after the requeue: left to hold the PR")
+                continue
+            todo.append((irepo, i.get('number'), ikey))
+        if dry:
+            for _, _, ikey in todo:
+                out(f"sweep: would settle the old Needs Input question on {ikey} for {key}")
+            continue
+        ok = True
+        for irepo, n, ikey in todo:
+            try:
+                post(irepo, int(n), settle_text(key, rec['head']))
+            except Exception as e:
+                ok = False
+                out(f"sweep: {key}: the settle comment on {ikey} failed: {type(e).__name__}: "
+                    f"{str(e)[:160]}: tried again next sweep")
+                continue
+            done.append(ikey)
+            out(f"sweep: SETTLE {ikey}: its old Needs Input question no longer holds {key} (tangentswarm #798)")
+        if ok:
+            rec['settled'] = True
+    return done
+
+
 def _mark_ready(c):
     from . import draftq
     draftq.mark_ready(c['repo'], c['n'])
@@ -930,14 +1027,14 @@ def prune(d, cards, read_repos):
 
 
 def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None, waiting=None,
-        starter=None, force=False, fix=None, room=None, fresh=None, exited=None, busy=None, gone=None):
+        starter=None, force=False, fix=None, room=None, fresh=None, exited=None, busy=None, gone=None, settle=None):
     """One sweep of every board (at most once every EVERY s unless force). Returns the started
     keys, or None when it was not due. A board whose read fails is skipped with one line.
     fix: keyword arguments of fix_ready (the tests' fakes). fresh: act's read right before a
     start (default: board.pr_card on the card's board). exited: parking.exited_pass (the
     tests' fake), or False for no park of exited workers. busy: act's check of a 'parked' pick
     right before its resume (default: busy_now). gone: keyword arguments of requeue_gone (the
-    tests' fakes)."""
+    tests' fakes); settle: those of settle_gone (tangentswarm #798)."""
     now = time.time() if now is None else now
     d = load()
     if not force and not due(d, now):
@@ -956,6 +1053,10 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
         requeue_gone(cards, gql, d, dry=dry, out=out, live=live, **(gone or {}))
     except Exception as e:
         out(f"sweep: the dead-runner requeue failed: {type(e).__name__}: {str(e)[:160]}")
+    try:  # tangentswarm #798: never stops the sweep
+        settle_gone(cards, gql, d, dry=dry, out=out, **(settle or {}))
+    except Exception as e:
+        out(f"sweep: the question settle failed: {type(e).__name__}: {str(e)[:160]}")
     picks = []
     if cards:
         if exited is not False:  # tangentswarm #547: first, so that the parked test sees the new records
