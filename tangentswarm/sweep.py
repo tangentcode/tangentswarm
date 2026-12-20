@@ -52,6 +52,10 @@ while the worker cap has a free slot (p6cap.headroom: the cap minus the live wor
 queued launches, and what the memory and the load admit), so the sweep fills every free slot.
 A platform pick starts at most MAX_STARTS per sweep (the cascade's start retry starts it).
 
+tangentswarm #761: before the picks, a draft in In Progress or Needs Input that a dead local
+test runner sent back from Staging before #752 (requeue_gone) is marked ready and moved to
+Auto Review, so the Staging place runs its tests again; its worker is not revived.
+
 Before the picks, the sweep fixes each ready (not draft) PR in In Progress, Needs Input or
 Blocked (board.DRAFT_COLS; tangentswarm #266, the sanity rule not-draft). It reads the PR and
 its card again first and skips the PR when either changed. Then:
@@ -755,6 +759,158 @@ def fix_ready(cards, gql, dry=False, out=print, reread=None, reviewed=None, draf
     return done
 
 
+# -- tangentswarm #761: a draft that a dead local test runner sent back before #752 ----------
+
+GONE_COLS = (board.IN_PROGRESS, board.NEEDS_INPUT)  # where such a draft waits: its worker, or a question
+
+
+def gone_record(c, state_dir=None):
+    """The local test record of card c's head when it is a failure that only says the runner
+    died, was interrupted or did not start (localtests.runner_gone; written as 'fail' before
+    #752), else None. A record of a real test failure or a timeout is never such a record."""
+    from . import localtests
+    if not c.get('head'):
+        return None
+    st = localtests.read_state(c['repo'], c['head'], state_dir)
+    return st if st and st.get('status') == 'fail' and localtests.runner_gone(st) else None
+
+
+def gone_bounce(c, log=None):
+    """True when the last logged move of card c into In Progress at its head is a Staging
+    send-back for a dead runner ("local tests on <head> failed: local test runner ... exited
+    unexpectedly"). A later bounce on the same head for another reason (a conflict, a Codex
+    thread, a closing link) is the worker's work: False."""
+    from . import localtests, moves
+    note = moves.last_into(c['n'], board.IN_PROGRESS, c['head'], log=log)
+    if not note:
+        return False
+    tag = f"local tests on {c['head'][:8]} failed: "
+    _, hit, why = note.partition(tag)
+    return bool(hit) and bool(localtests.RUNNER_GONE_RE.match(why))
+
+
+def requeue_card(c, item, frm, dry=False):
+    """Move card c from frm to Auto Review (frm: a rate-limit retry moves only a card still in
+    frm). Returns the notes. Raises when the move fails."""
+    from . import moves
+    ex = _executor(c, dry)
+    if ex.move(c['n'], item, board.AUTO_REVIEW, repo=c['repo'], frm=frm) is False:  # an archived card
+        raise RuntimeError(f"not moved: {'; '.join(ex.done[-1:])}")
+    if not dry:
+        moves.log_move(c['n'], frm, board.AUTO_REVIEW, c['head'],
+                       note='idle sweep: a dead local test runner sent it back; tests run again (tangentswarm #761)')
+    return ex.done
+
+
+def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, record=None, bounce=None,
+                 ready=None, mover=None, draft=None, asker=None):
+    """tangentswarm #761: before #752, a dead local test runner on a PR's head was a test
+    failure, and the Staging place sent the PR back to In Progress as a draft. #752 holds such
+    a PR in Staging, but the PRs it sent back before stay drafts: the idle sweep revives their
+    worker, and the worker asks Michal. This pass sends them back to the tests instead.
+
+    A card qualifies when it is an open draft in In Progress or Needs Input, no Claude runs on
+    its branch, the local test record of its head is a dead-runner failure (gone_record), and
+    its last move into In Progress at that head was the Staging send-back for it (gone_bounce).
+    Then, after a fresh read of the card and the record (class 1): the PR is marked ready,
+    the card moves to Auto Review, and Codex is asked for the head (as fix_ready's advance; a
+    head Codex already answered gets its MinBot check, #625), so the Staging place runs the
+    tests again under #752. Its worker is not revived. Each step is told after it worked
+    (class 3): a failed mark changes nothing; a failed move makes the PR a draft again
+    (class 6); a failed Codex ask goes in d['asks'], which fix_ready tries again. Once per
+    head (d['gone'], keyed by repo#n: class 4); a later bounce on the head is the worker's.
+    Changes the cards in place, so the picks skip them. Returns the keys requeued."""
+    reread = reread or (lambda c: board.pr_card(gql, c['repo'], c['n'],
+                                                next((b for b in board.BOARDS if b.number == c['board']), None)))
+    record = record or gone_record
+    bounce = bounce or gone_bounce
+    ready = ready or (lambda c: _mark_ready(c))
+    mover = mover or (lambda c, item, frm: requeue_card(c, item, frm, dry=dry))
+    draft = draft or (lambda c: board.make_draft(c['n'], c['repo']))
+    asker = asker or (lambda c: ask_review(c, dry=dry))
+    done_heads = d.setdefault('gone', {})
+    asks = d.setdefault('asks', {})
+    done = []
+    for c in cards:
+        key = f"{c['repo']}#{c['n']}"
+        if not c['draft'] or c['col'] not in GONE_COLS or c['labels'] & HOLD_LABELS:
+            continue
+        if (done_heads.get(key) or {}).get('head') == c['head']:
+            continue  # requeued once at this head: a new bounce on it is the worker's
+        try:
+            if record(c) is None or not bounce(c):
+                continue
+        except Exception as e:
+            out(f"sweep: {key}: the dead-runner check failed: {type(e).__name__}: {str(e)[:160]}")
+            continue
+        live_now = live_set() if live is None else live
+        if (_name(c['repo']), c['branch']) in live_now or (None, c['branch']) in live_now:
+            out(f"sweep: {key}: a dead local test runner sent it back, but a Claude runs on its branch: left to it")
+            continue
+        why = f"a dead local test runner sent head {c['head'][:8]} back from Staging (tangentswarm #761)"
+        if dry:
+            out(f"sweep: would mark {key} ready and move it {c['col']} -> Auto Review: {why}")
+            continue
+        try:
+            now = reread(c)  # class 1: the card, the PR and the record right before the action
+            if not now or now['state'] != 'OPEN' or not now['draft'] or now['col'] != c['col'] \
+                    or now['head'] != c['head']:
+                out(f"sweep: {key} changed since the board read (now {now and now['col']}, "
+                    f"draft={now and now['draft']}): no requeue")
+                continue
+            if record(c) is None:
+                out(f"sweep: {key}: the local test record of {c['head'][:8]} changed: no requeue")
+                continue
+        except Exception as e:
+            out(f"sweep: {key}: the read before the requeue failed: {type(e).__name__}: {str(e)[:160]}: "
+                "tried again next sweep")
+            continue
+        try:
+            ready(c)
+        except Exception as e:
+            out(f"sweep: {key}: gh pr ready failed: {type(e).__name__}: {str(e)[:160]}: tried again next sweep")
+            continue
+        try:
+            notes = mover(c, now['item'], c['col'])
+        except Exception as e:
+            after = _reread_quiet(reread, c)  # the move may have happened before the error
+            fail = f"the move to Auto Review failed: {type(e).__name__}: {str(e)[:160]}"
+            same = bool(after) and after.get('state') == 'OPEN' and after.get('head') == c['head']
+            if same and after.get('col') == board.AUTO_REVIEW:
+                notes = [f"the mover raised {type(e).__name__}, but the card is in Auto Review"]
+            elif same and after.get('col') == c['col']:
+                # class 6: the card did not move, so the ready mark is rolled back
+                undone = 'it is a draft again' if draft(c) else 'the draft conversion failed too (see the event log)'
+                out(f"sweep: {key}: {fail}: {undone}; tried again next sweep")
+                continue
+            else:
+                # Codex on PR #765: another handler moved the card, a new head came or the read
+                # failed. A rollback would undo newer work: leave the PR as it is, record nothing.
+                state = (f"now {after.get('col')} at {(after.get('head') or '')[:8]}, {after.get('state')}"
+                         if after else 'the read after it failed')
+                out(f"sweep: {key}: {fail}; the card or PR changed ({state}): no rollback, no requeue")
+                continue
+        frm = c['col']
+        c['col'], c['draft'] = board.AUTO_REVIEW, False  # never a worker pick for it now
+        done_heads[key] = {'head': c['head'], 'at': time.time()}
+        done.append(key)
+        out(f"sweep: REQUEUE {key} {frm} -> Auto Review, marked ready: {why}; the Staging place runs the "
+            f"tests again ({'; '.join(notes or [])})")
+        try:
+            asker(c)
+            asks.pop(key, None)
+        except Exception as e:
+            asks[key] = c['head']
+            out(f"sweep: {key}: the Codex ask for head {c['head'][:8]} failed: {type(e).__name__}: "
+                f"{str(e)[:200]}: tried again next sweep")
+    return done
+
+
+def _mark_ready(c):
+    from . import draftq
+    draftq.mark_ready(c['repo'], c['n'])
+
+
 def prune(d, cards, read_repos):
     """Forget the records of PRs that are not open on a board any more. Only a record of a
     repo whose board was read is forgotten (Codex on PR #274): a board that was not read
@@ -768,16 +924,20 @@ def prune(d, cards, read_repos):
     waits = d.get('waits') or {}  # tangentswarm #610
     for k in [k for k in waits if k not in keep and k.rsplit('#', 1)[0] in read_repos]:
         waits.pop(k)
+    gone = d.get('gone') or {}  # tangentswarm #761
+    for k in [k for k in gone if k not in keep and k.rsplit('#', 1)[0] in read_repos]:
+        gone.pop(k)
 
 
 def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None, waiting=None,
-        starter=None, force=False, fix=None, room=None, fresh=None, exited=None, busy=None):
+        starter=None, force=False, fix=None, room=None, fresh=None, exited=None, busy=None, gone=None):
     """One sweep of every board (at most once every EVERY s unless force). Returns the started
     keys, or None when it was not due. A board whose read fails is skipped with one line.
     fix: keyword arguments of fix_ready (the tests' fakes). fresh: act's read right before a
     start (default: board.pr_card on the card's board). exited: parking.exited_pass (the
     tests' fake), or False for no park of exited workers. busy: act's check of a 'parked' pick
-    right before its resume (default: busy_now)."""
+    right before its resume (default: busy_now). gone: keyword arguments of requeue_gone (the
+    tests' fakes)."""
     now = time.time() if now is None else now
     d = load()
     if not force and not due(d, now):
@@ -792,6 +952,10 @@ def run(gql, now=None, dry=False, out=print, boards=None, live=None, parked=None
         except Exception as e:
             out(f"sweep: board {b.number} not read: {type(e).__name__}: {str(e)[:160]}")
     fix_ready(cards, gql, dry=dry, out=out, asks=d.setdefault('asks', {}), **(fix or {}))
+    try:  # tangentswarm #761: never stops the sweep
+        requeue_gone(cards, gql, d, dry=dry, out=out, live=live, **(gone or {}))
+    except Exception as e:
+        out(f"sweep: the dead-runner requeue failed: {type(e).__name__}: {str(e)[:160]}")
     picks = []
     if cards:
         if exited is not False:  # tangentswarm #547: first, so that the parked test sees the new records

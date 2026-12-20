@@ -82,6 +82,21 @@ def log_move(n, frm, to, head='', note='', floor=None, now=None, log=None, seen=
         return None
 
 
+def last_into(n, to, head, log=None):
+    """tangentswarm #761: the note of the last logged move of PR n into column to at head (the
+    first 8 characters, as logged), or None when there is none or the log cannot be read."""
+    found = None
+    try:
+        with open(log or LOG) as f:
+            for line in f:
+                parts = line.rstrip('\n').split('\t')
+                if len(parts) >= 9 and parts[2] == f"#{n}" and parts[4] == to and parts[5] == (head or '')[:8]:
+                    found = parts[8]
+    except OSError:
+        return None
+    return found
+
+
 def _pending(path):
     try:
         d = json.loads(path.read_text())
