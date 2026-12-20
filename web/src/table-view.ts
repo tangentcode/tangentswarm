@@ -751,7 +751,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
   const cells = t.columns.map((col, i) => {
     const hatched = !r.boardColumns.includes(col);
     const marks = r.marks.filter((m) => m.column === col).map((m) => markHtml(m, cue)).join('');
-    return `<td class="cell${i % 2 ? ' odd' : ''}${hatched ? ' dimcell' : ''}">${marks}</td>`;
+    return `<td class="cell${i % 2 ? ' odd' : ''}${hatched ? ' dimcell' : ''}" data-ci="${i}">${marks}</td>`;
   }).join('');
   const href = safeUrl(r.url);
   // One ID cell (#638): the board tag and the number. The tooltip names the board and repo.
@@ -866,7 +866,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
     const soloed = !!t.solo && t.solo.toLowerCase() === c.toLowerCase();
     const tip = `${c}: click to ${off ? 'show' : 'hide'} the rows that are only in this column; `
       + (soloed ? 'Long-press, Ctrl-click or Escape to end the solo' : 'Ctrl-click (long-press on a phone) to show only this column');
-    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" style="z-index:${3 + t.columns.length - i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
+    return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" style="z-index:${3 + t.columns.length - i}" data-ci="${i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
   }).join('');
   const body = t.groups.map((g) => {
     const head = g.tag
