@@ -1077,6 +1077,28 @@ class Place:
         from . import localtests
         n, head = p['number'], p['head']
         kind, st = localtests.verdict(self.repo, head)
+        entered = rec.get('started')
+        if kind == 'fail' and localtests.stale_fail(st, entered):
+            # tangentswarm #755: the PR entered again on the same head after this run failed
+            # (a flaky host error leaves the worker nothing to push): run the tests again once
+            # for this entry instead of sending it back with the old log. The run of this entry
+            # finishes after rec['started'], so its own failure sends the PR back.
+            if self.dry:
+                self.out(f"place: would run the local tests again on #{n} {head[:8]}")
+                return 'hold'
+            new = localtests.start(self.repo, n, head, p.get('branch') or '', rerun_before=entered)
+            if new.get('status') == 'running':
+                rec['local_started'] = int(self.now())
+                self.out(f"place: #{n} local tests run again on {head[:8]}: the failed run "
+                         f"finished before this entry ({st.get('error') or '?'})")
+                return 'hold'
+            # Codex on PR #760: start() found a record that another caller wrote after our read
+            # (a pass, a timeout, a failure or error of this entry). Read the verdict again and
+            # take it through the same branches as a first read: a timeout falls back to GitHub.
+            kind, st = localtests.verdict(self.repo, head)
+            if kind == 'fail' and localtests.stale_fail(st, entered):  # not expected: never replay it
+                self.out(f"place: #{n} local tests on {head[:8]}: the rerun did not start; the next pass tries again")
+                return 'hold'
         if kind == 'pass':
             self.out(f"place: #{n} local tests green on {head[:8]}: {localtests.summary(st)}")
             rec['step'] = 'deploy'
