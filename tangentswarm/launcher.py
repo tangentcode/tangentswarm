@@ -46,7 +46,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import board, prbody, runners, stacked, workeragent
+from . import board, prbody, runners, stacked, updaterule, workeragent
 from .runners import REPORT_RULE  # tangentswarm #53; it lives in runners (#190)
 
 REPO = 'tangentcode/platform'
@@ -103,7 +103,7 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
         f"(base {base}, 'Fixes #{n}', with the PR body template) already exists and is in In Progress. {stack}Never "
         f"post on GitHub: no gh comments or reviews, and no PR edits except the PR body text described "
         f"below; just commit and push to {branch}. Do not rebase and do not "
-        "force-push. Keep comments sparse; every new code file starts with a 1-2 line file-purpose "
+        f"force-push. {updaterule.MERGE_RULE} Keep comments sparse; every new code file starts with a 1-2 line file-purpose "
         f"header. {runners.TEST_RULE} Fix the root cause and cover the neighbor cases. A UI change needs screenshots "
         f"from staging or a local run of the real app, never an isolated component page. {SCRATCH_RULE} {SHOTS_RULE} {DRIVER_RULE} "
         "Before your final push, stop every dev server, watcher and background test run you started "

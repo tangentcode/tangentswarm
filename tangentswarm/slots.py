@@ -1921,6 +1921,11 @@ def revive_main(argv=None):
         print(f"refused: {e}")
         return 1
     text = sys.stdin.read() if a.feedback == ['-'] else ' '.join(a.feedback)
+    # tangentswarm #774: free-text feedback (minbot, a human) that asks for the other update
+    # method than the PR's brief gets the brief's method, so the worker does not stop on a menu.
+    # Only here: the swarm's own relays already name the right method and can quote code text.
+    from . import updaterule
+    text = updaterule.guard(text, merge=(repo == REPO))
     if repo != REPO:
         if not board.is_flow_repo(repo):
             print(f"refused: {repo} is not on a board that runs the swarm flow; swarm-revive has no worker there")
