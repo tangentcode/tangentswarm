@@ -26,6 +26,7 @@ write is the order and the Cancel of the Merge Queue modal (below, tangentswarm 
   - `events` (the events panel, below)
   - `merged` (the merged-PRs chart, below)
   - `merge-queue` (the Merge Queue modal, below)
+  - `why?refs=owner/repo#n,...` (why a Table row waits, below)
 - `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
   when it changed:
   - windows
@@ -215,6 +216,24 @@ write is the order and the Cancel of the Merge Queue modal (below, tangentswarm 
     its PRs, with the column, the draft state, the ID and the title, each a link to GitHub. A
     second click on the row, Escape, or a click outside closes it. A click on the ID opens the
     ticket at once. The table fits the page width: the title wraps.
+  - Why a card waits (tangentswarm #788, `src/why-cache.ts`, `server/why.mts`,
+    `server/why_card.py`). When the card of a row, or one of its PRs, is in Needs Input or
+    Blocked, its popover also shows why, under the list:
+    - Needs Input: the newest swarm question (`<!-- swarm-needs-input -->`) on those cards or
+      on the row's issue, the text under "The question:", when it was asked and a link to the
+      comment. "answered since" when a later comment that the swarm did not post came in.
+    - Blocked: the open GitHub "Blocked by" links of those cards and of the row's issue, each a
+      link with its title. With none: the newest `Blocked by: owner/repo#N` hold that no lift
+      on the same card followed, with its reason. With none: a worker blocker report, else
+      "no blocker recorded".
+    - The page reads it from `/status/api/why?refs=owner/repo#n,...` when the popover opens,
+      and, one row at a time, for the other waiting rows of the table. The server reads GitHub
+      REST only (comments and dependencies: no GraphQL quota) and keeps a good answer for
+      2 min per refs (`STATUS_WHY_TTL_MS`). The page keeps it 2 min too; a failed read keeps
+      the last good answer and is tried again after 30 s.
+    - Once the answer is loaded, the tooltip of a mark in Needs Input or Blocked adds a
+      one-line preview (the first 120 characters of the question, or "blocked by
+      platform#806"). A hover never waits for a read. Other rows and marks do not change.
   - Search (#634): the search box in the top nav line (shown with the Table view) filters the
     rows on each key. It matches the ID (board label and number, as `imp-2`), the number
     (`#2`, `repo#2`), the title, the labels, and the number and title of each linked PR. Every
@@ -507,8 +526,9 @@ and `web/src/table-sort-heads.test.mts` (the worker and stopwatch sort heads, #7
 and `web/src/table-labels.test.mts` (the label filter pills above Ticket: hide, solo, outline when off, kept across a reload, #719),
 and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675),
 and `web/src/merged-chart.test.mts` (the merged-PRs chart, #723),
+and `web/src/table-why.test.mts` and `web/server/why.test.mts` (why a row waits: the popover section, the tooltip preview and the two caches, #788),
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Staging" column, #690).
-`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
+`pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_why_card.py` tests the reader of why a row waits (#788). `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.

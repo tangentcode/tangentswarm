@@ -1,7 +1,7 @@
 // web/server: read-only JSON API (and live push) for the swarm status page, served under /status/.
 // Settings: config.mts ([web] table of the tangentswarm config). How to run: web/README.md.
 //
-// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards,touched,issue-events,merged} (and health).
+// Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards,touched,issue-events,merged,why} (and health).
 // The one exception is the login of the site (below): /site-login and /site-logout take a POST.
 // tangentswarm #781: the Merge Queue modal's two writes, /status/api/merge-queue/order and
 // /status/api/merge-queue/cancel, take a POST too: login cookie, same origin, JSON
@@ -74,6 +74,7 @@ import { liveColumn, liveColumns } from './column-names.mts';
 import { closedByOf, closesOf } from './card-closes.mts';
 import { MAX_REFS, parseRefs } from './issue-events.mts';
 import { answerStatus, MQ_MAX_BODY, MQ_READ, MQ_WRITES, refuseWrite, writeArgs } from './merge-queue-api.mts';
+import { createWhy } from './why.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -95,6 +96,7 @@ const ROUTES = new Set([
   '/status/api/parked-screen', '/status/api/transcript', '/status/api/boards', '/status/api/uptime',
   '/status/api/events', '/status/api/touched', '/status/api/issue-events', '/status/api/merged',
   MQ_READ,
+  '/status/api/why',
 ]);
 
 function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []) {
@@ -164,6 +166,13 @@ function getIssueEvents(q) {
   historyRuns.set(k, run);
   return run;
 }
+
+// ---- why a card waits (#788): why_card.py reads GitHub REST ------------------------------
+// /status/api/why?refs=owner/repo#n,...: the Needs Input question and the Blocked reason of one
+// Table row, for its popover and the tooltip of its marks. Cached per refs (why.mts), so a page
+// that asks again, or many pages, make one read. REST only: no GraphQL quota.
+const WHY_CARD = path.join(HERE, 'why_card.py');
+const getWhy = createWhy((refs) => runDump(WHY_CARD, DUMP_TIMEOUT_MS, refs) as Promise<{ status: number; body: string }>);
 
 // ---- the merged-PRs chart at the top of the page (#723): merged_prs.py reads the events DB --
 // /status/api/merged: {merges: [{repo, n, at}]}, the PRs merged to the default branch in the
@@ -1308,6 +1317,10 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === MQ_READ) {
     const r = await getMergeQueue();
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === '/status/api/why') {
+    const r = await getWhy(url.searchParams.get('refs'));
     return send(res, r.status, r.body, req.method);
   }
   if (p === '/status/api/limits') {
