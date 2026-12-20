@@ -281,6 +281,7 @@ class Promoter:
         self.last_main = None  # main SHA the last main-merge recheck ran for
         self.last_hr = None    # Human Review count at the last check
         self.cascade_at = 0.0  # when this daemon last queued a cascade (an empty Human Review, a timed pull re-check)
+        self.net_kicked, self.net_pending = {}, []  # tangentswarm #754: MinBot safety-net records (net_due)
         self.last_deploy = None  # the staging .deploy-sha values at the last check
         self.work_seen = (None, 0.0)  # (origin work SHA, when this daemon first saw it)
         self.lag_woken = set()  # work SHAs whose lag already woke swarmbot (once per SHA)
@@ -323,9 +324,26 @@ class Promoter:
         place = stagingplace.backstop()
         if place and now - self.cascade_at >= stagingplace.EVERY:
             return place
+        net = self.net_due(now)  # tangentswarm #754 (Codex on PR #759): a PR waits for its MinBot check
+        if net:
+            return f"MinBot safety net: {', '.join(net)} wait(s) for a MinBot result"
         if now - self.cascade_at >= WAITERS_EVERY:
             return waiters_due(now)
         return None
+
+    def net_due(self, now):
+        """tangentswarm #754: the MinBot safety-net records (minbotnet.due) that this daemon did
+        not run a cascade for in the last minbotnet.LOST_AFTER s. They are kept in
+        net_pending; queue_cascade marks them in net_kicked only once the request was queued."""
+        from . import minbotnet
+        try:
+            keys = minbotnet.due(now)
+        except Exception as e:
+            say(f"MinBot safety net: not read: {type(e).__name__}: {str(e)[:160]}")
+            return []
+        kicked = self.__dict__.setdefault('net_kicked', {})
+        self.net_pending = [k for k in keys if now - kicked.get(k, float('-inf')) >= minbotnet.LOST_AFTER]
+        return self.net_pending
 
     def work_sha(self):
         """origin work's SHA via git ls-remote (no API quota), or None on an error."""
@@ -958,6 +976,11 @@ class Promoter:
             note = f"NOT queued ({e})"
         if note.startswith('NOT'):
             self.cascade_at = prev
+        else:  # tangentswarm #754: the net records this cascade is for (class 3: after the queue write)
+            kicked = self.__dict__.setdefault('net_kicked', {})
+            for k in getattr(self, 'net_pending', None) or []:
+                kicked[k] = self.cascade_at
+            self.net_pending = []
         say(f"{why}: cascade {note}")
 
     def drain(self):

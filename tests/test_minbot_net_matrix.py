@@ -178,3 +178,68 @@ def test_a_new_head_during_the_queue_write_is_not_marked_queued(net):
         minbotnet.check('o/a', 7, NEW, lambda: None, now=T0 + LOST)
     assert minbotnet.check('o/a', 7, H, push, now=T0 + LOST)
     assert minbotnet.load()['o/a#7'] == {'head': NEW, 'seen': T0 + LOST}
+
+
+# -- Codex on PR #759: the daemon runs the cascade for a due record (an idle board) -----------
+
+def promoter(monkeypatch, queued_ok=True):
+    p = promoted.Promoter(g={})
+    p.last_main = 'm' * 40
+    calls = []
+
+    def q():
+        calls.append(1)
+        return 'queued for swarm-promoted' if queued_ok else 'NOT queued (disk full)'
+    monkeypatch.setattr(A, 'queue_cascade', q)
+    monkeypatch.setattr(A, 'flag_rerun', lambda by='': None)
+    monkeypatch.setattr(promoted, 'waiters_due', lambda now: None)
+    return p, calls
+
+
+# (name, record (dt seen, dt queued or None), dt since the last cascade, want a cascade reason)
+DAEMON_MATRIX = [
+    ('no record', None, 10 ** 6, False),
+    ('seen, not yet due', (LOST - 1, None), 10 ** 6, False),
+    ('seen, due, idle board', (LOST, None), 10 ** 6, True),
+    ('due, queued by the net just now', (2 * LOST, 1), 10 ** 6, False),
+    ('due, queued long ago', (3 * LOST, LOST), 10 ** 6, True),
+]
+
+
+@pytest.mark.parametrize('name, rec, since, want', DAEMON_MATRIX, ids=[r[0] for r in DAEMON_MATRIX])
+def test_the_daemon_runs_the_cascade_for_a_due_net_record(net, monkeypatch, name, rec, since, want):
+    p, calls = promoter(monkeypatch)
+    now = T0 + 10 ** 5
+    p.cascade_at = now - since
+    if rec:
+        r = {'head': H, 'seen': now - rec[0]}
+        if rec[1] is not None:
+            r['queued'] = now - rec[1]
+        minbotnet._update(lambda d: d.update({f"{A.REPO}#7": r}))
+    why = p.cascade_due({}, False, now=now)
+    assert bool(why and 'MinBot safety net' in why) is want, why
+
+
+def test_the_daemon_kicks_a_record_once_per_lost_after_and_only_after_a_queued_cascade(net, monkeypatch):
+    p, calls = promoter(monkeypatch, queued_ok=False)
+    now = T0 + 10 ** 5
+    minbotnet._update(lambda d: d.update({f"{A.REPO}#7": {'head': H, 'seen': now - LOST}}))
+    why = p.cascade_due({}, False, now=now)
+    p.queue_cascade(why, now=now)  # the queue write fails: the record is not marked
+    assert p.cascade_due({}, False, now=now + 1)
+    monkeypatch.setattr(A, 'queue_cascade', lambda: 'queued for swarm-promoted')
+    p.queue_cascade(why, now=now + 1)
+    # the cascade failed to act (the record stays due): no cascade loop, at most once per LOST_AFTER
+    assert p.cascade_due({}, False, now=now + LOST) is None
+    assert 'MinBot safety net' in p.cascade_due({}, False, now=now + 1 + LOST)
+
+
+def test_an_empty_auto_review_prunes_the_net(net, monkeypatch):
+    """Neighbor: the PR left Auto Review; with no other PR there, the record must not stay due."""
+    cols, g, c, out = setup(monkeypatch)
+    monkeypatch.setattr(c, 'retry_minbot', lambda *a, **k: False)
+    c.auto_review(cols)
+    assert minbotnet.load()
+    cols[board.AUTO_REVIEW].clear()
+    c.auto_review(cols)
+    assert minbotnet.load() == {} and minbotnet.due(T0 + 10 * LOST) == []

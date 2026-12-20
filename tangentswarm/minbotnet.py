@@ -18,7 +18,13 @@ The state file minbot-net.json (beside minbot-failed.json) keeps one record per 
 the head, when a pass first saw it unchecked, and when the net last queued its check. Each
 change is a locked read-modify-write with an atomic replace. A record is written as queued
 only after the queue write worked. prune() forgets the records of the PRs that are no
-longer waiting for a check, so a PR that is unchecked again later waits the full time.
+longer waiting for a check (also when Auto Review is empty), so a PR that is unchecked again
+later waits the full time.
+
+Codex on PR #759: the first pass only notes the PR, and on an idle board no event runs the
+cascade again. So swarm-promoted reads due() at each poll (Promoter.cascade_due) and queues a
+cascade for a due record, at most once per LOST_AFTER s per record (kept in memory, and set
+only after the cascade request was queued).
 """
 import fcntl
 import json
@@ -107,6 +113,18 @@ def check(repo, n, head, enqueue, now=None, lost_after=None):
     _update(mark)
     return (f"{repo}#{n}: Codex clean on {head[:8]} with no MinBot result for {int(lost_after)}s or more: "
             "MinBot check queued again (#754)")
+
+
+def due(now=None, lost_after=None):
+    """The keys of the records whose PR waited lost_after s for a MinBot result and whose check
+    the net did not queue in the last lost_after s: the next cascade pass queues them. Read
+    only. Codex on PR #759: the daemon runs the cascade for them (Promoter.cascade_due), so an
+    idle board does not leave a PR for the 4-hour sitting check."""
+    now = time.time() if now is None else now
+    lost_after = LOST_AFTER if lost_after is None else lost_after
+    return sorted(k for k, rec in load().items() if isinstance(rec, dict)
+                  and now - float(rec.get('seen') or now) >= lost_after
+                  and now - float(rec.get('queued') or 0) >= lost_after)
 
 
 def prune(repo, keep):

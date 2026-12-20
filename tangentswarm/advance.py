@@ -1489,6 +1489,12 @@ class Cascade(Advance):
         ar = list(cols.get(board.AUTO_REVIEW, [])) + [dict(p, col=board.MERGE_QUEUE)
                                                        for p in cols.get(board.MERGE_QUEUE, [])]
         if not ar:
+            if not self.dry:  # tangentswarm #754: no PR waits: no net record may stay due
+                try:
+                    from . import minbotnet
+                    minbotnet.prune(REPO, [])
+                except Exception as e:
+                    self.out(f"auto review: MinBot net prune skipped: {type(e).__name__}: {str(e)[:200]}")
             return
         try:
             details, cached = self.ar_details(ar)
