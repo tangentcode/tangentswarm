@@ -106,6 +106,8 @@ def isolated_state(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     # tangentswarm #321: no pin of a config value here (#320 pinned p6cap.LIVE_TARGET to 4).
     # A test that depends on a knob reads it, or sets it with monkeypatch and asserts on that.
+    from tangentswarm import localtests  # tangentswarm #772: no test makes a real systemd scope
+    monkeypatch.setattr(localtests, 'scope_ok', lambda env: False)
     for var in list(os.environ):  # a SWARM_* set after the import-time scrub (a test module, a plugin)
         if var.startswith('SWARM_') and var not in TEST_KNOBS:
             monkeypatch.delenv(var, raising=False)
