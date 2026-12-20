@@ -332,3 +332,4 @@ def test_the_transitions_go_auto_review_merge_queue_staging(monkeypatch):
     assert on['MinBot pass'] == ([AR], MQ) and on['to Staging'] == ([MQ], ST)
     assert on['new head in Merge Queue'] == ([MQ], AR)
     assert MQ in on['back to work'][0]
+    assert MQ in on['needs input'][0] and MQ not in off['needs input'][0]  # Codex on PR #742

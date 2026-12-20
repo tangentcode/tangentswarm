@@ -233,3 +233,11 @@ def test_blocked_option_has_its_new_name(gate):
     assert data['item']['fieldValueByName']['name'] == 'Blocked'
     assert 'Parked' not in gate.OPT and 'Parked' not in gate.STATUS_BY_ID.values()
     assert gate.OPT['Blocked'] == 'e3fa7392'
+
+
+def test_a_pr_in_merge_queue_counts_as_a_flow_pr(gate):
+    """tangentswarm #741 (Codex on PR #742, the same class): a PR that waits for the Staging
+    place in Merge Queue is still in the flow (it waited in Auto Review before)."""
+    board = {7: ('I7', 'Merge Queue', 'OPEN', 't'), 8: ('I8', 'Auto Review', 'OPEN', 't'),
+             9: ('I9', 'Done', 'OPEN', 't')}
+    assert gate.flow_pr_nums([7, 8, 9], board) == [7, 8]

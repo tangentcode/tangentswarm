@@ -50,8 +50,8 @@ def mover(monkeypatch):
 # (repo, PR column, moved to Blocked?)
 STATE_MATRIX = [(repo, col, col != board.NEEDS_INPUT)
                 for repo in (PTW, TS)
-                for col in (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT, board.READY,
-                            board.STAGING, board.HUMAN_REVIEW)]
+                for col in (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.NEEDS_INPUT, board.READY,
+                            board.STAGING, board.HUMAN_REVIEW)]  # #741: Merge Queue
 
 
 @pytest.mark.parametrize('repo,col,moves', STATE_MATRIX)
