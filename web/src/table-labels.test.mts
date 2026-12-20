@@ -133,6 +133,29 @@ describe('the pills (#719)', () => {
     expect(css).not.toMatch(/\.tv-labels \{[^}]*max-height/)
   })
 
+  // #731: in a narrow Ticket column the left part (board tabs, label pills) shrank to about 90px
+  // and the pills stacked one per line, while the right controls kept their full width. The bar
+  // must wrap the controls to a line below, the left part must keep its content width, and no
+  // pill or tab text may break inside the pill.
+  it('the head bar wraps the controls below instead of crushing the pills (#731)', () => {
+    const css = src('./style.css')
+    const rule = (sel: string) => {
+      const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const m = css.match(new RegExp(`^${esc} \\{[^}]*\\}`, 'm'))
+      expect(m, sel).not.toBeNull()
+      return m![0]
+    }
+    expect(rule('.tv-headbar')).toContain('flex-wrap: wrap;')
+    const left = rule('.tv-headleft')
+    expect(left).not.toMatch(/min-width: 0/)
+    expect(left).toContain('flex: 1 1 max-content;')
+    expect(left).toContain('max-width: 100%;')
+    expect(rule('.tv-tabs-slot')).not.toMatch(/min-width: 0/)
+    expect(rule('.tv-labels .tv-lpill')).toContain('white-space: nowrap;')
+    expect(rule('.tv-tabs-slot .vtab')).toContain('white-space: nowrap;')
+    expect(rule('.tv-headright')).toContain('margin-left: auto;')
+  })
+
   it('escapes a label in the pill', () => {
     const b = board('tangentcode/6', 'meth', [issue(1, ['<x>"'])])
     const h = labelPillsHtml(buildTable([b], 'all', false, opts()))

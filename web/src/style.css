@@ -414,20 +414,23 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 /* In the flow, not absolute (#719, Codex): the 100px of the head is only its least height, so
    when the board tabs, the label pills or the tools wrap onto more lines, the head grows and
    they never cover "Ticket" or the first rows. */
-.tv-headbar { position: static; display: flex; align-items: flex-start; gap: 4px 14px; font-weight: 400; padding: 4px 0 6px; }
+/* #731: the bar wraps. When the tabs and label pills do not fit beside the right controls, the
+   controls go to a line below; the left part keeps its content width and is not crushed into a
+   narrow column of pills. */
+.tv-headbar { position: static; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 14px; font-weight: 400; padding: 4px 0 6px; }
 .tv-empty .tv-headbar { position: static; padding: 8px 4px 0; }
-.tv-headleft { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 4px; }
-.tv-tabs-slot { min-width: 0; flex: 1 1 auto; }
+.tv-headleft { flex: 1 1 max-content; max-width: 100%; display: flex; flex-direction: column; gap: 4px; }
+.tv-tabs-slot { flex: 1 1 auto; }
 /* #719: the label filter pills, under the board tabs. A click hides or shows the rows of a label;
    Ctrl-click or a long press solos it. An off pill is a hollow outline: no fill. */
 .tv-labels { display: flex; flex-wrap: wrap; gap: 3px; }
-.tv-labels .tv-lpill { font: inherit; font-size: 10px; line-height: 1.5; cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.tv-labels .tv-lpill { font: inherit; font-size: 10px; line-height: 1.5; cursor: pointer; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; white-space: nowrap; }
 /* A plain label has no fill of its own: the on pill gets one. :where() keeps the .lbl-* colors. */
 :where(.tv-labels .tv-lpill) { background: var(--line); color: var(--fg); }
 .tv-labels .tv-lpill.off { background: transparent; color: var(--muted); }
 .tv-labels .tv-lpill.solo { box-shadow: 0 0 0 1px #6ea8fe; }
 .tv-tabs-slot .board-tabs { gap: 3px; }
-.tv-tabs-slot .vtab { font-size: 12px; padding: 1px 7px; }
+.tv-tabs-slot .vtab { font-size: 12px; padding: 1px 7px; white-space: nowrap; }
 .tv-headright { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; margin-left: auto; }
 .tv-tools-slot .boards-tools { gap: 4px 10px; font-size: 12px; justify-content: flex-end; }
 .tv-controls select { background: var(--head); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
