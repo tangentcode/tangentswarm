@@ -2,10 +2,16 @@
 
 The Merging step (the Staging place) and the Ready merge of a staged repo need its Linux tests
 to pass on the PR head. A local run tests the head merged onto the current origin/main
-(merge_main, tangentswarm #795). "github" (the default) dispatches the GitHub workflows, as before. "local" runs the
-repo's scripts/affected-tests here instead, one group after the other, in ~/bin/test-slot
-(one slot, hard memory cap, nice 10, idle IO), in a detached worktree of its own. No GitHub
-workflow file changes: switch back to "github" at any time.
+(merge_main, tangentswarm #795). "github" (the default) dispatches the GitHub workflows, as
+before. "local" runs the repo's scripts/affected-tests here instead, in ~/bin/test-slot, in a
+detached worktree of its own. No GitHub workflow file changes: switch back to "github" at any time.
+
+tangentswarm #803: the groups run in the Staging slice of test-slot (normal priority, a 3G cap,
+2 vitest workers; [staging_tests] memmax, vitest_workers), and up to 2 groups run at once
+([staging_tests] parallel_groups; 1 runs them one after the other, as before). A second group
+starts only when MemAvailable is at least [staging_tests] parallel_mem_floor (default 3G), and
+mna and mna-diagram never run at the same time (EXCLUSIVE). Each group carries its own run tag
+(<run tag>-<group>), so the end of one group never kills a sibling group.
 
 The mode of a repo comes from the first of these that names it:
   1. the override file ~/.local/state/swarm-flow/staging-tests.json (swarm-staging-tests
@@ -40,6 +46,7 @@ import subprocess
 import sys
 import codecs
 import threading
+import queue
 import time
 import uuid
 
@@ -92,14 +99,109 @@ DEFAULT_RUNNER_RETRY_MINUTES = 2
 DEFAULT_RUNNER_RETRY_MAX = 3
 RUNNER_UNIT_PREFIX = 'swarm-localtests-'
 HEAD_RE = re.compile(r'^[0-9a-f]{7,64}$')
+# tangentswarm #803: the Staging speedups. Each is a [staging_tests] key in config.toml.
+DEFAULT_VITEST_WORKERS = 2  # vitest_workers: --maxWorkers of a Staging vitest run
+DEFAULT_MEMMAX = '3G'  # memmax: the memory cap of one Staging test-slot job
+DEFAULT_PARALLEL_GROUPS = 2  # parallel_groups: the groups of one run at once (1: one by one)
+DEFAULT_PARALLEL_MEM_FLOOR = '3G'  # parallel_mem_floor: MemAvailable to start a second group
+# Groups that must never run at the same time: mna and mna-diagram share CARGO_TARGET_DIR and
+# the mna test homes under it.
+EXCLUSIVE = (frozenset({'mna', 'mna-diagram'}),)
+
+
+def vitest_workers() -> int:
+    """tangentswarm #803: the vitest workers of a Staging run ([staging_tests] vitest_workers)."""
+    v = config.get('staging_tests', 'vitest_workers', default=DEFAULT_VITEST_WORKERS)
+    try:
+        return max(1, int(v))
+    except (TypeError, ValueError):  # a bad config value must not fail every run
+        return DEFAULT_VITEST_WORKERS
+
+
+def memmax() -> str:
+    """tangentswarm #803: the memory cap of one Staging test-slot job ([staging_tests] memmax)."""
+    v = str(config.get('staging_tests', 'memmax', default=DEFAULT_MEMMAX))
+    try:
+        testslot.parse_size(v)
+    except (ValueError, IndexError):  # a bad value: the default, not a refusal in each test-slot call
+        return DEFAULT_MEMMAX
+    return v
+
+
+def parallel_groups() -> int:
+    """tangentswarm #803: how many groups of one run may run at once ([staging_tests]
+    parallel_groups); 1 runs them one after the other."""
+    v = config.get('staging_tests', 'parallel_groups', default=DEFAULT_PARALLEL_GROUPS)
+    try:
+        return max(1, int(v))
+    except (TypeError, ValueError):
+        return 1  # in doubt: one group at a time
+
+
+def parallel_mem_floor() -> int:
+    """tangentswarm #803: the MemAvailable (bytes) that a second group needs to start
+    ([staging_tests] parallel_mem_floor, a size such as 3G)."""
+    v = str(config.get('staging_tests', 'parallel_mem_floor', default=DEFAULT_PARALLEL_MEM_FLOOR))
+    try:
+        return testslot.parse_size(v)
+    except (ValueError, IndexError):
+        return testslot.parse_size(DEFAULT_PARALLEL_MEM_FLOOR)
+
+
+def mem_available(meminfo: Path = Path('/proc/meminfo')) -> int:
+    """MemAvailable in bytes; 0 when it cannot be read (then the groups run one by one)."""
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith('MemAvailable:'):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def exclusive(name: str, running) -> bool:
+    """True when group name must not start while the groups in running run (EXCLUSIVE)."""
+    return any(name in pair and any(r in pair for r in running) for pair in EXCLUSIVE)
+
+
+def staging_argv(argv, workers: int) -> list:
+    """tangentswarm #803: argv of a Staging group with its vitest limits rewritten for workers:
+    each --maxWorkers flag (--maxWorkers=N or --maxWorkers N) gets workers, and with more than
+    one worker the --no-file-parallelism flags go. scripts/affected-tests puts --maxWorkers=1
+    --no-file-parallelism on its vitest commands; an argv without those flags stays as it is."""
+    argv = list(argv)
+    if workers <= 1:
+        return argv
+    out, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == '--maxWorkers':
+            out.append(f'--maxWorkers={workers}')
+            i += 2
+            continue
+        if a.startswith('--maxWorkers='):
+            out.append(f'--maxWorkers={workers}')
+        elif a not in testslot.NO_FILE_PARALLELISM:
+            out.append(a)
+        i += 1
+    return out
+
+
+def retry_argv(files, workers: int) -> list:
+    """The serial-retry command of flaky vitest files, with the Staging vitest workers (#803)."""
+    return staging_argv(['npx', 'vitest', 'run', '--maxWorkers=1', '--no-file-parallelism', *files],
+                        workers)
 
 
 def slot_env(base: dict | None = None, hold: str | None = None) -> dict:
     """The environment of a test-slot run of the Staging runner: Staging priority (#738), so
     test-slot gives it the next free slot ahead of worker jobs; hold: the id of the priority
-    hold that run_once keeps across its groups."""
+    hold that run_once keeps across its groups. tangentswarm #803: the Staging memory cap and
+    vitest workers too; test-slot runs it in the Staging slice at normal priority."""
     env = dict(os.environ if base is None else base)
     env[testslot.PRIORITY_ENV] = 'high'
+    env['TEST_SLOT_MEMMAX'] = memmax()
+    env['VITEST_MAX_WORKERS'] = env['VITEST_MAX_THREADS'] = str(vitest_workers())
     if hold:
         env[testslot.HOLD_ENV] = hold
     return env
@@ -360,13 +462,17 @@ def slot_wait_s(path, now: float) -> float:
     events file that test-slot appends to ($TEST_SLOT_STATE_FILE). A wait with no 'acquired'
     event counts up to now while its test-slot process lives; a dead one that never got the
     slot counts nothing. Events are keyed by id, so a duplicate line counts once, and a bad or
-    partial line is skipped."""
-    if not path:
-        return 0.0
-    try:
-        text = Path(path).read_text(errors='replace')
-    except OSError:
-        return 0.0
+    partial line is skipped. tangentswarm #803: path can be a list of files (the run's and each
+    group's), and waits that overlap in time (two groups that wait at once) count once."""
+    paths = [path] if isinstance(path, (str, Path)) else list(path or ())
+    text = ''
+    for p in paths:
+        if not p:
+            continue
+        try:
+            text += Path(p).read_text(errors='replace') + '\n'
+        except OSError:
+            continue
     waits, got = {}, {}
     for line in text.splitlines():
         try:
@@ -379,12 +485,21 @@ def slot_wait_s(path, now: float) -> float:
             waits.setdefault(e['id'], (float(e['t']), e.get('pid')))
         elif e.get('ev') == 'acquired':
             got.setdefault(e['id'], float(e['t']))
-    total = 0.0
+    spans = []
     for key, (t0, pid) in waits.items():
         if key in got:
-            total += max(0.0, got[key] - t0)
+            spans.append((t0, max(t0, got[key])))
         elif isinstance(pid, int) and _pid_alive(pid):
-            total += max(0.0, now - t0)
+            spans.append((t0, max(t0, now)))
+    total, end = 0.0, None
+    for a, b in sorted(spans):
+        if end is not None and a < end:
+            if b > end:
+                total += b - end
+                end = b
+            continue
+        total += b - a
+        end = b
     return total
 
 
@@ -399,7 +514,7 @@ def clocks(st: dict, now: float) -> tuple[float, float]:
     ex0 = st.get('exec_started_at')
     if not isinstance(ex0, (int, float)):  # still waiting for runner.lock
         return max(0.0, now - started), 0.0
-    slot = slot_wait_s(st.get('slot_events'), now)
+    slot = slot_wait_s([st.get('slot_events'), *(st.get('group_events') or [])], now)
     lock = float(st.get('lock_wait_s') or 0.0)
     return lock + slot, max(0.0, now - float(ex0) - slot)
 
@@ -420,7 +535,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
     pid = st.get('pid')
     limit = timeout_s()
     if pid and not _pid_alive(pid):  # tangentswarm #752: the host's fault, not the PR's
-        end_run(st.get('run_tag'))  # #763: what its groups started dies with it
+        end_all(st)  # #763: what its groups started dies with it
         st.update(status='error', finished=int(t),
                   error=f'local test runner (pid {pid}) exited unexpectedly')
         suiteprogress.close(st.get('suites'), suiteprogress.ERROR, t)  # #799 (Codex P2 on PR #801)
@@ -434,7 +549,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
             except OSError:
                 pass
-        end_run(st.get('run_tag'))  # #763: also a driver that left the process group
+        end_all(st)  # #763: also a driver that left the process group
         if exec_ > limit:
             error = f'{TIMEOUT_ERROR} after {limit // 60} min of test execution'
         else:  # a deadlocked slot or lock: not a test that ran too long
@@ -522,7 +637,7 @@ def cancel(repo: str, head: str, why: str = '', state_dir: Path | None = None,
                 (kill or os.killpg)(os.getpgid(pid), signal.SIGTERM)
             except OSError:
                 pass
-        end_run(st.get('run_tag'))
+        end_all(st)
         st.update(status=CANCELED, finished=int(t), current_group=None,
                   error=f"local test run canceled{': ' + why if why else ''}")
         suiteprogress.close(st.get('suites'), suiteprogress.CANCELED, t)  # #799
@@ -1084,6 +1199,29 @@ def end_run(run_tag: str | None, proc: Path = Path('/proc'), kill=None, grace: f
     return list(killed), testslot.tagged(run_tag, proc, RUN_TAG)
 
 
+def group_tag(run_tag: str, name: str) -> str:
+    """tangentswarm #803: the run tag of one group of a run, so ending it never kills a sibling."""
+    return f"{run_tag}-{re.sub(r'[^A-Za-z0-9_.-]+', '-', name)}"
+
+
+def end_all(st: dict | None) -> tuple[list[int], list[int]]:
+    """tangentswarm #803: end every process of a whole run: its run tag (a record written before
+    #803, or a process that a step outside the groups started) and each group tag it recorded."""
+    st = st or {}
+    killed, left = [], []
+    tags = [st.get('run_tag'), *(st.get('group_tags') or [])]
+    for tag in dict.fromkeys(t for t in tags if t):
+        k, l = end_run(tag)
+        killed += k
+        left += l
+    return killed, left
+
+
+def _has_tag(pid: int, tags, proc: Path = Path('/proc')) -> bool:
+    want = {f'{RUN_TAG}={t}'.encode() for t in tags}
+    return any(item in want for item in _environ(proc / str(pid)))
+
+
 def session_pids(target: Path, proc: Path = Path('/proc')) -> list[int]:
     """The pids of mna session processes in a test home under target/tmp: the driver sets
     TMPDIR=<MNA_HOME>/sessions/<name>/tmp, and its browser inherits it."""
@@ -1108,16 +1246,20 @@ def session_pids(target: Path, proc: Path = Path('/proc')) -> list[int]:
 
 
 def clear_sessions(target: str | None, proc: Path = Path('/proc'), kill=None, grace: float = 2.0,
-                   ) -> tuple[list[int], list[int]]:
+                   keep=()) -> tuple[list[int], list[int]]:
     """Kill the leftover mna sessions in the test homes under target/tmp before a group starts.
     One runner at a time holds runner.lock, so a live one there is left from an earlier run.
-    Returns (the pids signalled, the pids still there after the kill)."""
+    keep (tangentswarm #803): the run tags of the sibling groups that run now; their sessions
+    are not leftovers and stay. Returns (the pids signalled, the pids still there after the kill)."""
     if not target:
         return [], []
     kill = kill or testslot.kill_job
     t = Path(target)
-    killed = kill('', False, proc=proc, grace=grace, find=lambda: session_pids(t, proc))
-    return list(killed), session_pids(t, proc)
+
+    def find():
+        return [p for p in session_pids(t, proc) if not (keep and _has_tag(p, keep, proc))]
+    killed = kill('', False, proc=proc, grace=grace, find=find)
+    return list(killed), find()
 
 
 def _started_at(pid: int, proc: Path = Path('/proc')) -> float | None:
@@ -1219,6 +1361,187 @@ class Progress:
         return False
 
 
+def _run_group(g, argv: list, env: dict, cwd: Path, out_path: Path, slot: list, workers: int,
+               tag: str) -> dict:
+    """tangentswarm #803: run one group (in a thread of its own when groups run at once). Its
+    output goes to out_path, a file of its own, so two groups do not mix their lines. At its
+    end every process that carries its run tag is ended, on pass, fail or error (#763).
+    Returns its result; an exception is returned in 'exc', never raised."""
+    res = {'name': g.name, 'rc': None, 'text': '', 'exc': None, 'ended': [], 'stuck': []}
+    try:
+        with open(out_path, 'w') as out:
+            r = subprocess.run(slot + argv, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT)
+            rc = r.returncode
+            text = ''
+            if rc != 0:
+                out.flush()
+                text = Path(out_path).read_text(errors='replace')
+            if rc != 0 and g.name == 'vitest':
+                # A flaky vitest file gets one serial retry, like a GitHub re-run.
+                failed_files = vitest_failed_files(text)
+                if failed_files:
+                    print(f"--- [vitest] retrying failed files once: {failed_files} ---", file=out, flush=True)
+                    retry = subprocess.run(slot + retry_argv(failed_files, workers), cwd=cwd, env=env,
+                                           stdout=out, stderr=subprocess.STDOUT)
+                    print(f"--- [vitest] retry exit={retry.returncode} ---", file=out, flush=True)
+                    if retry.returncode == 0:
+                        rc = 0
+            res['rc'], res['text'] = rc, text
+    except BaseException as e:  # noqa: BLE001 - the main thread decides (run_once)
+        res['exc'] = e
+    finally:
+        # #763: on pass, fail or error, nothing the group started may outlive it. #803: only
+        # this group's tag, so a sibling group that still runs is not touched.
+        try:
+            res['ended'], res['stuck'] = end_run(tag)
+        except BaseException as e:  # noqa: BLE001
+            res['exc'] = res['exc'] or e
+        res['t1'] = time.time()
+    return res
+
+
+def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, slot: list,
+                run_tag: str, workers: int, limit: int, floor: int, running: dict):
+    """tangentswarm #803: run the groups, up to limit at once. A second group starts only when
+    MemAvailable is at least floor, and never next to a group it excludes (EXCLUSIVE). After
+    a failure or an error no new group starts; the groups that run are let finish, and their
+    results are recorded. running is filled with name -> run tag while a group runs (the
+    caller ends them if it is interrupted). Returns (failed group, error, the first exception
+    to raise)."""
+    pending = list(groups)
+    done: queue.Queue = queue.Queue()
+    info: dict = {}
+    failed_group = error = first_exc = None
+    stop = False
+
+    def show():
+        st['current_group'] = ', '.join(running) or None
+        st['running_groups'] = list(running)
+        save()
+
+    def launch(g):
+        tag = group_tag(run_tag, g.name)
+        others = list(running)
+        avail = mem_available()
+        # #763: a leftover mna session of an earlier run would fail this group. #803: the
+        # sessions of a sibling group that runs now are not leftovers.
+        cleared, left = clear_sessions(env_base.get('CARGO_TARGET_DIR'), keep=list(running.values()))
+        cmd_str = g.shell()
+        print(f"\n--- [{g.name}] {cmd_str} ---", file=log_fp, flush=True)
+        if others:
+            print(f"--- [{g.name}] runs together with {others} | MemAvailable={avail / 2 ** 30:.1f}G ---",
+                  file=log_fp, flush=True)
+        if cleared:
+            print(f"--- [{g.name}] ended leftover mna session processes {cleared} ---", file=log_fp, flush=True)
+        if left:
+            raise HostError(f"leftover mna session processes {left} under "
+                            f"{env_base.get('CARGO_TARGET_DIR')}/tmp did not end")
+        safe = re.sub(r'[^A-Za-z0-9_.-]+', '-', g.name)
+        out_path = lp.with_name(f'{lp.stem}.{safe}.out')
+        events = lp.with_name(f'{lp.stem}.{safe}.slot.jsonl')
+        events.write_text('')
+        st.setdefault('group_tags', []).append(tag)
+        st.setdefault('group_events', []).append(str(events))
+        w = workers if slot else 1  # with no test-slot (no cap), the command as written
+        argv = staging_argv(g.argv, w)
+        env = {**env_base, **g.env, RUN_TAG: tag, SLOT_STATE_ENV: str(events)}
+        t0 = time.time()
+        info[g.name] = dict(g=g, cmd=cmd_str, t0=t0, cleared=cleared, events=events, out=out_path,
+                            others=others, avail=avail)
+        running[g.name] = tag
+        show()
+        th = threading.Thread(target=lambda: done.put(_run_group(g, argv, env, wt / g.cwd, out_path,
+                                                                 slot, w, tag)),
+                              name=f'localtests-{g.name}', daemon=True)
+        th.start()
+
+    def fill():
+        nonlocal stop, first_exc
+        while not stop and pending and len(running) < limit:
+            g = next((x for x in pending if not exclusive(x.name, running)), None)
+            if g is None:
+                return
+            if running:
+                avail = mem_available()
+                if avail < floor:
+                    print(f"--- [{g.name}] waits: MemAvailable={avail / 2 ** 30:.1f}G is below "
+                          f"parallel_mem_floor {floor / 2 ** 30:.1f}G; it runs after {list(running)} ---",
+                          file=log_fp, flush=True)
+                    return
+            pending.remove(g)
+            try:
+                launch(g)
+            except SetupError as e:
+                first_exc, stop = e, True
+
+    def finish(res):
+        nonlocal stop, first_exc, failed_group, error
+        name = res['name']
+        running.pop(name, None)
+        i = info[name]
+        try:
+            with open(i['out'], errors='replace') as f:
+                shutil.copyfileobj(f, log_fp)
+            log_fp.flush()
+            i['out'].unlink(missing_ok=True)
+        except OSError:
+            pass
+        if res['ended']:
+            print(f"--- [{name}] ended processes left by the group: {res['ended']} ---", file=log_fp, flush=True)
+        if res['stuck']:
+            print(f"--- [{name}] processes still running after the kill: {res['stuck']} ---",
+                  file=log_fp, flush=True)
+        if res['exc'] is not None:
+            first_exc = first_exc or res['exc']
+            stop = True
+            return
+        if res['stuck']:
+            first_exc = first_exc or HostError(f"processes {res['stuck']} of group {name} did not end")
+            stop = True
+            return
+        rc, text, t0, t1 = res['rc'], res['text'], i['t0'], res['t1']
+        dt = round(t1 - t0, 1)
+        gw = round(min(t1 - t0, slot_wait_s(i['events'], t1)), 1)
+        ge = round(max(0.0, dt - gw), 1)
+        ld, mm = _load_mem_snapshot()
+        rec = {'name': name, 'cmd': i['cmd'], 'exit_code': rc, 'status': 'pass' if rc == 0 else 'fail',
+               'duration_s': dt, 'wait_s': gw, 'exec_s': ge, 'load': ld}
+        if i['others']:
+            rec['parallel_with'] = i['others']
+        st['groups'].append(rec)
+        print(f"--- [{name}] exit={rc} duration={dt}s wait={gw}s exec={ge}s "
+              f"load={ld} | {mm} ---", file=log_fp, flush=True)
+        if rc == 0:
+            return
+        stop = True
+        if name == 'vitest' and vitest_rpc_timeout_only(text):
+            first_exc = first_exc or HostError(
+                f"vitest exited {rc} with every test passed and only "
+                'the vitest worker RPC timeout (Timeout calling "onTaskUpdate")')
+            return
+        stale = leftover_session(text, t0, i['cleared'])
+        if stale is not None:
+            first_exc = first_exc or HostError(f"{name} exited {rc} on mna session pid {stale}, "
+                                               "left running by an earlier run")
+            return
+        gap = setup_gap(text, wt, env_base.get('MN_TEST_PY'))
+        if gap:  # tangentswarm #712: the runner venv lacks a test package
+            first_exc = first_exc or SetupError(
+                f"the test venv has no module {', '.join(gap)} (group {name} exited {rc}); add it to "
+                "[staging_tests] python_requirements")
+            return
+        if failed_group is None:
+            failed_group, error = name, f'{name} exited {rc}'
+
+    fill()
+    while running:
+        finish(done.get())
+        show()
+        fill()
+    return failed_group, error, first_exc
+
+
+
 def run_once(repo: str, pr: int, head: str, branch: str = '',
              log_path: str | None = None, state_dir: Path | None = None) -> int:
     d = repo_dir(repo, state_dir)
@@ -1246,7 +1569,10 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             'load_before': load_before, 'mem_before': mem_before,
             'exec_clock': 1, 'slot_events': str(events), 'run_tag': run_tag,
         })
-        for k in ('exec_started_at', 'lock_wait_s', 'wait_s', 'exec_s'):
+        # #803: the group tags, wait files and running groups of an earlier run of the head are
+        # not this run's: an old wait file would count in this run's clocks.
+        for k in ('exec_started_at', 'lock_wait_s', 'wait_s', 'exec_s', 'group_tags', 'group_events',
+                  'running_groups'):
             st.pop(k, None)
         write_state(repo, head, st, state_dir)
 
@@ -1260,6 +1586,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             write_state(repo, head, st, state_dir)
 
     holds = contextlib.ExitStack()  # the Staging priority hold of the group loop (#738)
+    running: dict = {}  # #803: the groups that run now, name -> their run tag
     # The prepare steps (npm ci, pip) call test-slot with os.environ, the groups with env_base.
     with _env(SLOT_STATE_ENV, str(events)), open(lock_path, 'w') as lf, open(lp, 'a') as log_fp:
         fcntl.flock(lf, fcntl.LOCK_EX)
@@ -1303,99 +1630,23 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 print(f"  note: {note}", file=log_fp, flush=True)
 
             slot = [str(TEST_SLOT)] if TEST_SLOT.exists() else []
-            failed_group = None
-            error = None
+            workers = vitest_workers()
+            limit = parallel_groups()
+            floor = parallel_mem_floor()
             if slot:
                 # tangentswarm #738: one Staging priority hold across every group of this pass, so
                 # no worker job takes the slot between two groups. Each group runs with Staging
                 # priority and names the hold, so test-slot counts the hold as covered while a
                 # group holds the slot. The finally below releases the hold on every path.
-                hold = holds.enter_context(testslot.priority_hold(cmd=f'localtests {repo}#{pr} {head[:8]}'))
+                # #803: the hold wants a slot for each group that may run at once.
+                hold = holds.enter_context(testslot.priority_hold(
+                    cmd=f'localtests {repo}#{pr} {head[:8]}', want=min(limit, max(1, len(groups)))))
                 env_base = slot_env(env_base, hold)
-            for g in groups:
-                st['current_group'] = g.name
-                save()
-                cmd_str = g.shell()
-                print(f"\n--- [{g.name}] {cmd_str} ---", file=log_fp, flush=True)
-                # #763: a leftover mna session of an earlier run would fail this group
-                cleared, left = clear_sessions(env_base.get('CARGO_TARGET_DIR'))
-                if cleared:
-                    print(f"--- [{g.name}] ended leftover mna session processes {cleared} ---",
-                          file=log_fp, flush=True)
-                if left:
-                    raise HostError(f"leftover mna session processes {left} under "
-                                    f"{env_base.get('CARGO_TARGET_DIR')}/tmp did not end")
-                t0 = time.time()
-                waited0 = slot_wait_s(events, t0)
-                log_fp.flush()
-                group_offset = log_fp.tell()
-                suite = suiteprogress.find(st['suites'], g.name) or suiteprogress.entry(g.name)
-                suiteprogress.start(suite, t0)
-                save()
-                try:
-                    with Progress(lp, group_offset, suite, save):  # #799: the live counts
-                        r = subprocess.run(slot + list(g.argv), cwd=wt / g.cwd, env={**env_base, **g.env},
-                                           stdout=log_fp, stderr=subprocess.STDOUT)
-                    group_text = ''
-                    if r.returncode != 0:
-                        log_fp.flush()
-                        with open(log_fp.name, errors='replace') as reader:
-                            reader.seek(group_offset)
-                            group_text = reader.read()
-                    if r.returncode != 0 and g.name == 'vitest':
-                        # A flaky vitest file gets one serial retry, like a GitHub re-run.
-                        failed_files = vitest_failed_files(group_text)
-                        if failed_files:
-                            print(f"--- [vitest] retrying failed files once: {failed_files} ---",
-                                  file=log_fp, flush=True)
-                            retry = subprocess.run(
-                                slot + ['npx', 'vitest', 'run', '--maxWorkers=1',
-                                        '--no-file-parallelism', *failed_files],
-                                cwd=wt / g.cwd, env={**env_base, **g.env},
-                                stdout=log_fp, stderr=subprocess.STDOUT)
-                            print(f"--- [vitest] retry exit={retry.returncode} ---", file=log_fp, flush=True)
-                            if retry.returncode == 0:
-                                r = retry
-                finally:
-                    # #763: on pass, fail or error, nothing the group started may outlive it
-                    ended, stuck = end_run(run_tag)
-                    if ended:
-                        print(f"--- [{g.name}] ended processes left by the group: {ended} ---",
-                              file=log_fp, flush=True)
-                    if stuck:
-                        print(f"--- [{g.name}] processes still running after the kill: {stuck} ---",
-                              file=log_fp, flush=True)
-                if stuck:
-                    raise HostError(f"processes {stuck} of group {g.name} did not end")
-                t1 = time.time()
-                dt = round(t1 - t0, 1)
-                gw = round(min(t1 - t0, max(0.0, slot_wait_s(events, t1) - waited0)), 1)
-                ge = round(max(0.0, dt - gw), 1)
-                ld, mm = _load_mem_snapshot()
-                st['groups'].append({
-                    'name': g.name, 'cmd': cmd_str, 'exit_code': r.returncode,
-                    'status': 'pass' if r.returncode == 0 else 'fail',
-                    'duration_s': dt, 'wait_s': gw, 'exec_s': ge, 'load': ld,
-                })
-                suiteprogress.end(suite, suiteprogress.PASSED if r.returncode == 0 else suiteprogress.FAILED, t1)
-                print(f"--- [{g.name}] exit={r.returncode} duration={dt}s wait={gw}s exec={ge}s "
-                      f"load={ld} | {mm} ---", file=log_fp, flush=True)
-                if r.returncode != 0 and g.name == 'vitest' and vitest_rpc_timeout_only(group_text):
-                    raise HostError(f"vitest exited {r.returncode} with every test passed and only "
-                                    'the vitest worker RPC timeout (Timeout calling "onTaskUpdate")')
-                stale = leftover_session(group_text, t0, cleared) if r.returncode != 0 else None
-                if stale is not None:
-                    raise HostError(f"{g.name} exited {r.returncode} on mna session pid {stale}, "
-                                    "left running by an earlier run")
-                if r.returncode != 0:
-                    gap = setup_gap(group_text, wt, env_base.get('MN_TEST_PY'))
-                    if gap:  # tangentswarm #712: the runner venv lacks a test package
-                        raise SetupError(f"the test venv has no module {', '.join(gap)} "
-                                         f"(group {g.name} exited {r.returncode}); add it to "
-                                         "[staging_tests] python_requirements")
-                    failed_group = g.name
-                    error = f'{g.name} exited {r.returncode}'
-                    break
+            failed_group, error, first_exc = _run_groups(
+                groups, st, save, log_fp, lp, wt, env_base, slot, run_tag, workers, limit, floor,
+                running)
+            if first_exc is not None:
+                raise first_exc
             st['failed_group'] = failed_group
             st['error'] = error
             st['status'] = 'fail' if failed_group else 'pass'
@@ -1408,9 +1659,12 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             st['status'] = 'fail'
             _suite_error(st)
         finally:
+            for tag in list(running.values()):  # #803: interrupted while groups ran: end them
+                end_run(tag)
             holds.close()
             load_after, mem_after = _load_mem_snapshot()
             st['current_group'] = None
+            st['running_groups'] = []
             st['finished'] = int(time.time())
             t_end = time.time()
             st['duration_s'] = round(t_end - t0_all, 1)

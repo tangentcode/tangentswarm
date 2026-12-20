@@ -1,0 +1,22 @@
+# swarm-staging.slice: the Staging test jobs of test-slot (tangentswarm #803). The local Staging
+# runner (localtests.py) runs its groups through ~/bin/test-slot with TEST_SLOT_PRIORITY=high;
+# test-slot puts those jobs here, outside the 2.5-core CPUQuota of swarm-workers.slice.
+# The name puts it in swarm.slice, next to swarm-workers.slice, so the weights below compare with
+# the workers' slice. CPUWeight and IOWeight 200 (default 100): while Staging runs it gets twice
+# the CPU and IO share of the workers, also of their tests that run outside test-slot.
+# Memory, tcode (4 CPUs, 7.8G RAM): each job has its own cap (TEST_SLOT_MEMMAX, [staging_tests]
+# memmax, default 3G); this slice caps all Staging jobs together (up to 2 groups at once) at
+# 4.5G. The workers use about 3.1G. The two slice maxima add up to more than the RAM, so the
+# runner starts a second group only when MemAvailable is at least [staging_tests]
+# parallel_mem_floor (3G), and MemoryHigh slows the slice down before it reaches its max.
+# Install: cp deploy/swarm-staging.slice ~/.config/systemd/user/ && systemctl --user daemon-reload
+[Unit]
+Description=Staging test jobs of test-slot (tangentswarm #803)
+
+[Slice]
+CPUWeight=200
+IOWeight=200
+MemoryHigh=4G
+MemoryMax=4608M
+MemorySwapMax=1G
+TasksMax=2048

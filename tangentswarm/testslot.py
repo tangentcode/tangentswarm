@@ -51,6 +51,23 @@ tangentswarm #738 (Staging waited up to 19 min for the slot behind worker jobs):
      slice max and brings back the methodology #217 OOM thrash; a smaller cap fails vitest and
      mna. So TEST_SLOTS stays 1 and there is no dedicated Staging slot: priority (5, 6) gives
      Staging the slot instead.
+
+tangentswarm #803 (Staging tests were "ridiculously slow" in the worker slice):
+  9. Staging jobs (TEST_SLOT_PRIORITY=high) run in their own slice, STAGING_SLICE
+     (deploy/swarm-staging.slice), outside the 2.5-core CPUQuota of swarm-workers.slice,
+     at normal CPU and IO priority (no nice 10, no idle IO, no low weight). The caller sets their
+     memory cap (localtests.slot_env: TEST_SLOT_MEMMAX, default 3G) and their vitest workers
+     (VITEST_MAX_WORKERS, default 2): vitest_limits() adds --maxWorkers=N and no
+     --no-file-parallelism when N > 1. Worker jobs stay as they are: swarm-workers.slice, 2G,
+     nice 10, idle IO, one vitest worker.
+ 10. Staging has its own slots on top of the shared ones: TEST_SLOT_STAGING_SLOTS (default 1)
+     more slot locks that only a Staging caller takes, so two Staging groups can run at once
+     while two worker jobs still never do (TEST_SLOTS stays 1). A Staging caller takes the
+     shared slots first, so a worker job does not run while Staging runs one group.
+ 11. A priority hold can want more than one slot ('want' in its file, default 1): a Staging run
+     that runs 2 groups at once keeps a hold that wants 2. A worker yields one slot for each
+     slot that a live hold wants and no held lease of that hold covers. A hold file written
+     before #803 has no 'want': it wants 1, as before.
 """
 import contextlib
 import fcntl
@@ -67,6 +84,9 @@ import time
 import uuid
 
 SLICE = "swarm-workers.slice"
+STAGING_SLICE = "swarm-staging.slice"  # #803: Staging jobs (deploy/swarm-staging.slice)
+STAGING_SLOTS_ENV = "TEST_SLOT_STAGING_SLOTS"  # #803: the slots only Staging takes (default 1)
+DEFAULT_STAGING_SLOTS = 1
 SIZE_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 DEFAULT_MAX = 1800
 TAG = "TEST_SLOT_LEASE"
@@ -115,8 +135,34 @@ def parse_size(text):
     return value
 
 
-def vitest_limits(command):
-    """Limit Vitest's internal pool as well as the host-wide slot count."""
+def staging_slots(env=None):
+    """TEST_SLOT_STAGING_SLOTS: the slots that only a Staging caller takes (#803). Raises ValueError."""
+    env = os.environ if env is None else env
+    value = int(env.get(STAGING_SLOTS_ENV, str(DEFAULT_STAGING_SLOTS)))
+    if value < 0:
+        raise ValueError("negative")
+    return value
+
+
+def is_staging(env):
+    """True for a Staging caller: TEST_SLOT_PRIORITY=high (localtests.slot_env, #738, #803)."""
+    return (env.get(PRIORITY_ENV) or "").lower() == "high"
+
+
+def vitest_workers(env):
+    """The vitest workers of one job (#803): VITEST_MAX_WORKERS for a Staging caller (default 1),
+    always 1 for a worker job."""
+    if not is_staging(env):
+        return 1
+    try:
+        return max(1, int(env.get("VITEST_MAX_WORKERS") or 1))
+    except ValueError:
+        return 1
+
+
+def vitest_limits(command, workers=1):
+    """Limit Vitest's internal pool as well as the host-wide slot count. workers > 1 (a Staging
+    job, #803): --maxWorkers=workers and file parallelism stays on."""
     command = list(command)
     binary = Path(command[0]).name if command else ""
     index = None
@@ -143,13 +189,28 @@ def vitest_limits(command):
     args = command[index + 1:]
     extra = []
     if not any(arg == "--maxWorkers" or arg.startswith("--maxWorkers=") for arg in args):
-        extra.append("--maxWorkers=1")
-    if not any(arg in ("--no-file-parallelism", "--fileParallelism=false", "--file-parallelism=false") for arg in args):
+        extra.append(f"--maxWorkers={max(1, int(workers))}")
+    if workers <= 1 and not any(arg in NO_FILE_PARALLELISM for arg in args):
         extra.append("--no-file-parallelism")
     # Put options before a Vitest argument separator, if present.
     pos = next((i for i in range(index + 1, len(command)) if command[i] == "--"), len(command))
     command[pos:pos] = extra
     return command
+
+
+NO_FILE_PARALLELISM = ("--no-file-parallelism", "--fileParallelism=false", "--file-parallelism=false")
+
+
+def job_profile(env):
+    """(slice, command prefix, scope properties) of one job (#803). A worker job: the worker
+    slice, nice 10, idle IO, low CPU and IO weight. A Staging job: the Staging slice at normal
+    priority, so it wins CPU over the workers."""
+    if is_staging(env):
+        return STAGING_SLICE, [], []
+    prefix = ["nice", "-n", "10"]
+    if shutil.which("ionice"):
+        prefix += ["ionice", "-c3"]
+    return SLICE, prefix, ["-p", "CPUWeight=20", "-p", "IOWeight=20"]
 
 
 def user_bus_ok(env):
@@ -168,10 +229,10 @@ def user_bus_ok(env):
         sock.close()
 
 
-def scope_works(env, memmax):
+def scope_works(env, memmax, slice_=SLICE):
     """Probe once that a capped scope can really be created (controllers delegated, bus usable)."""
     try:
-        r = subprocess.run(["systemd-run", "--user", "--quiet", "--scope", f"--slice={SLICE}",
+        r = subprocess.run(["systemd-run", "--user", "--quiet", "--scope", f"--slice={slice_}",
                             "-p", f"MemoryMax={memmax}", "-p", "MemorySwapMax=0", "--", "true"],
                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=15)
@@ -542,10 +603,11 @@ def priority_path(cache, hold):
 
 
 @contextlib.contextmanager
-def priority_hold(cache=None, hold=None, cmd=""):
+def priority_hold(cache=None, hold=None, cmd="", want=1):
     """Keep a Staging priority hold while the block runs; yields its id. The file is locked
     before it gets its name (temp file plus rename), so a reader never sees a live hold as
-    unlocked. On exit the file is removed before its lock goes."""
+    unlocked. On exit the file is removed before its lock goes. want: the slots the hold wants
+    at once (#803: the parallel groups of a Staging run)."""
     cache = slot_dir() if cache is None else Path(cache)
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     hold = hold or uuid.uuid4().hex
@@ -554,7 +616,8 @@ def priority_hold(cache=None, hold=None, cmd=""):
     f = open(tmp, "w")
     try:
         fcntl.flock(f, fcntl.LOCK_EX)
-        f.write(json.dumps(dict(hold=hold, pid=os.getpid(), started=time.time(), cmd=cmd[:300])))
+        f.write(json.dumps(dict(hold=hold, pid=os.getpid(), started=time.time(), cmd=cmd[:300],
+                                want=max(1, int(want)))))
         f.flush()
         os.replace(tmp, path)
     except BaseException:
@@ -606,15 +669,33 @@ def live_holds(cache):
     return sorted(f.name[len("priority-"):-len(".want")] for f in cache.glob("priority-*.want") if _live(f))
 
 
+def hold_want(cache, hold):
+    """The slots a live hold wants at once (#803); 1 for a hold file without 'want' (before #803)
+    or one that cannot be read."""
+    d = _read(priority_path(cache, hold)) or {}
+    try:
+        return max(1, int(d.get("want") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def waiting_holds(cache, rows=None):
-    """The live priority holds that no held slot covers: the Staging callers that want a slot
-    now. rows: the leases (default: read now)."""
+    """The slots that live priority holds want and no held slot covers: the Staging callers that
+    want a slot now. A hold id is listed once for each slot it still wants (#803: a hold of a
+    run with 2 parallel groups that holds one slot is listed once). rows: the leases (default:
+    read now)."""
     holds = live_holds(cache)
     if not holds:
         return []
     rows = leases(cache) if rows is None else rows
-    covered = {l.get("hold") for l in rows if l.get("held") and l.get("hold")}
-    return [h for h in holds if h not in covered]
+    covered = {}
+    for l in rows:
+        if l.get("held") and l.get("hold"):
+            covered[l["hold"]] = covered.get(l["hold"], 0) + 1
+    out = []
+    for h in holds:
+        out += [h] * max(0, hold_want(cache, h) - covered.get(h, 0))
+    return out
 
 
 def acquire(cache, slots, reserve=0):
@@ -651,7 +732,7 @@ def report_wait(cache, waited, yielded, out=None):
               for l in rows]
     if not rows:
         lines.append("  no lease file names the holder")
-    for hold in yielded:
+    for hold in dict.fromkeys(yielded):
         d = _read(priority_path(cache, hold)) or {}
         lines.append(f"  yielding to Staging priority hold {hold} (pid {d.get('pid')}, {(d.get('cmd') or '?')[:120]})")
     print("\n".join(lines), file=sys.stderr if out is None else out, flush=True)
@@ -663,17 +744,18 @@ def run_capped(command, env, lock_fd, memmax_text, memmax, unit, use_scope, max_
     """Run command under the memory cap and the max runtime, then kill what is left of its job.
     Returns (exit_status, killed_by_cap, expired)."""
     env = dict(env)
-    env.setdefault("VITEST_MAX_WORKERS", "1")
-    env.setdefault("VITEST_MAX_THREADS", "1")
+    workers = str(vitest_workers(env))
+    if not is_staging(env):  # #803: a worker job keeps one vitest worker, whatever its env says
+        env["VITEST_MAX_WORKERS"] = env["VITEST_MAX_THREADS"] = workers
+    env.setdefault("VITEST_MAX_WORKERS", workers)
+    env.setdefault("VITEST_MAX_THREADS", workers)
     env[TAG] = unit
-    inner = ["nice", "-n", "10"]
-    if shutil.which("ionice"):
-        inner += ["ionice", "-c3"]
-    inner += command
+    slice_, prefix, weights = job_profile(env)
+    inner = prefix + list(command)
     if use_scope:
-        argv = ["systemd-run", "--user", "--quiet", f"--slice={SLICE}", "--scope", f"--unit={unit}",
-                "-p", f"MemoryMax={memmax_text}", "-p", "MemorySwapMax=0", "-p", "CPUWeight=20",
-                "-p", "IOWeight=20", "-p", "OOMPolicy=kill", "-p", "TimeoutStopSec=10", "--", *inner]
+        argv = ["systemd-run", "--user", "--quiet", f"--slice={slice_}", "--scope", f"--unit={unit}",
+                "-p", f"MemoryMax={memmax_text}", "-p", "MemorySwapMax=0", *weights,
+                "-p", "OOMPolicy=kill", "-p", "TimeoutStopSec=10", "--", *inner]
     else:
         print(f"test-slot: warning: no usable systemd user scope; enforcing {memmax_text} cap with an RSS watchdog",
               file=sys.stderr, flush=True)
@@ -768,7 +850,13 @@ def main(argv=None, run=run_capped):
     except ValueError:
         print("test-slot: TEST_SLOT_WAIT_LOG must be a number of seconds", file=sys.stderr)
         return 2
-    high = os.environ.get(PRIORITY_ENV, "").lower() == "high"
+    try:
+        extra = staging_slots()
+    except ValueError:
+        print(f"test-slot: {STAGING_SLOTS_ENV} must be a non-negative integer", file=sys.stderr)
+        return 2
+    high = is_staging(os.environ)
+    pool = slots + extra if high else slots  # #803: only Staging takes the Staging slots
     parent_hold = (os.environ.get(HOLD_ENV) or None) if high else None
     cache = slot_dir()
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -782,7 +870,7 @@ def main(argv=None, run=run_capped):
     with own:
         while True:
             yielded = [] if high else waiting_holds(cache)
-            got = acquire(cache, slots, reserve=len(yielded))
+            got = acquire(cache, pool, reserve=len(yielded))
             if got is not None and not high:
                 # Read the holds again now that the lock is ours (Codex on PR #740): a Staging
                 # group can drop its lease and unlock between the read above and acquire, which
@@ -798,7 +886,7 @@ def main(argv=None, run=run_capped):
             if high and own_hold is None and not hold_live(cache, parent_hold):
                 own_hold = own.enter_context(priority_hold(cache, cmd=" ".join(argv)))
             if not notice:
-                print(f"test-slot: waiting for one of {slots} test/browser slots"
+                print(f"test-slot: waiting for one of {pool} test/browser slots"
                       + (" (Staging priority)" if high else ""), file=sys.stderr, flush=True)
                 notice = True
             waited = time.monotonic() - t0
@@ -814,7 +902,7 @@ def main(argv=None, run=run_capped):
         # Inherit the lease: if the wrapper dies, its command still holds it.
         unit = f"swarm-test-{uuid.uuid4().hex}"
         try:
-            command = vitest_limits(argv)
+            command = vitest_limits(argv, vitest_workers(os.environ))
             env = dict(os.environ)
             env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
             if not shutil.which(command[0], path=env.get("PATH")):
@@ -822,7 +910,7 @@ def main(argv=None, run=run_capped):
                     raise PermissionError()
                 raise FileNotFoundError()
             use_scope = (not env.get("TEST_SLOT_NO_SCOPE") and user_bus_ok(env)
-                         and scope_works(env, memmax_text))
+                         and scope_works(env, memmax_text, job_profile(env)[0]))
             write_lease(cache, dict(slot=slot, pid=os.getpid(), unit=unit, scope=use_scope,
                                     pane=os.environ.get("TMUX_PANE") or None, cwd=os.getcwd(),
                                     started=time.time(), max=max_s, cmd=" ".join(argv)[:300],

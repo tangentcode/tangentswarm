@@ -5,7 +5,10 @@ README.md describes the package. This file gives the rules for changes and revie
 
 ## Tests
 
-- Run the full suite before you push: `~/.venvs/swarm-tmux/bin/python -m pytest`.
+- Run only the exact test files you add or change, through `~/bin/test-slot`, never the whole
+  suite: `~/bin/test-slot ~/.venvs/swarm-tmux/bin/python -m pytest tests/test_x.py`. The deploy
+  runs the full suite (`tangentswarm.deploy`). test-slot runs your tests at low priority and
+  gives the slot to the Staging tests first, so they do not wait for you (#803, `runners.TEST_RULE`).
 - Tests use no network. Use the fakes in `tests/` (for example `boardfake.py`, `minbotfake.py`, `fake_shell.py`).
 - NEVER delete or weaken a test unless you are told to.
 - No test may hardcode a config value (a cap, a memory floor, a slot count, a timeout). Read the

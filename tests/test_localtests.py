@@ -393,7 +393,10 @@ class Group:
         return ' '.join(self.argv)
 
 
-def fake_runner(monkeypatch, tmp_path, groups, prepare=None):
+def fake_runner(monkeypatch, tmp_path, groups, prepare=None, parallel=1):
+    """parallel: the groups at once (#803). These tests describe the one-by-one rules, so 1;
+    the parallel rules are in tests/test_localtests_parallel.py."""
+    monkeypatch.setattr(L, 'parallel_groups', lambda: parallel)
     wt = tmp_path / 'wt'
     wt.mkdir(exist_ok=True)
     mod = SimpleNamespace(changed=lambda base, w: ['web/x.ts'], plan=lambda paths, w: (groups, ['n1']))

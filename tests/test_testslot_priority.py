@@ -19,6 +19,7 @@ def fallback(monkeypatch):
     """Run test-slot jobs without a systemd scope (the /proc fallback), with one slot."""
     monkeypatch.setenv('TEST_SLOT_NO_SCOPE', '1')
     monkeypatch.setenv('TEST_SLOTS', '1')
+    monkeypatch.setenv(testslot.STAGING_SLOTS_ENV, '0')  # #803: one pool; Staging slots: test_staging_slice.py
     monkeypatch.delenv('TMUX_PANE', raising=False)
     monkeypatch.delenv(testslot.PRIORITY_ENV, raising=False)
     monkeypatch.delenv(testslot.HOLD_ENV, raising=False)
