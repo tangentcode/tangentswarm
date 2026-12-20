@@ -25,6 +25,11 @@ slot for 7.5 hours):
      and removes a lease file whose slot no process holds.
   4. The sanity check (rule test-slot, findings) reports a lease held longer than its max, or
      held by a job whose owner pane is gone.
+
+tangentswarm #737: when TEST_SLOT_STATE_FILE names a file, test-slot appends one JSON line to it
+when it starts to wait for a slot ({"ev": "wait", "id", "pid", "t"}) and one when it holds the
+slot ({"ev": "acquired", "id", "pid", "t"}). A caller (the local Staging runner) reads the exact
+wait and run times from it, without reading stderr. A write that fails is ignored.
 """
 import contextlib
 import fcntl
@@ -45,6 +50,7 @@ SIZE_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 DEFAULT_MAX = 1800
 TAG = "TEST_SLOT_LEASE"
 EXPIRED = 124
+STATE_FILE_ENV = "TEST_SLOT_STATE_FILE"
 
 
 def slot_dir():
@@ -470,6 +476,25 @@ def findings(now=None, cache=None, panes=None, held=None, alive=pid_alive):
     return out
 
 
+def report(event, token, env=None, now=None):
+    """Append one wait/acquire event to $TEST_SLOT_STATE_FILE (tangentswarm #737). One short
+    O_APPEND write per line, so a reader sees whole lines or a partial last line it skips."""
+    env = os.environ if env is None else env
+    path = env.get(STATE_FILE_ENV)
+    if not path:
+        return
+    line = json.dumps({"ev": event, "id": token, "pid": os.getpid(),
+                       "t": time.time() if now is None else now}) + "\n"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 # -- the wrapper ------------------------------------------------------------------------------
 
 def run_capped(command, env, lock_fd, memmax_text, memmax, unit, use_scope, max_s, kill=kill_job):
@@ -579,6 +604,8 @@ def main(argv=None, run=run_capped):
     cache = slot_dir()
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     notice = False
+    token = uuid.uuid4().hex
+    report("wait", token)
     while True:
         for slot in range(slots):
             lock = open(cache / f"slot-{slot}.lock", "a")
@@ -587,6 +614,7 @@ def main(argv=None, run=run_capped):
             except BlockingIOError:
                 lock.close()
                 continue
+            report("acquired", token)
             # Inherit the lease: if the wrapper dies, its command still holds it.
             unit = f"swarm-test-{uuid.uuid4().hex}"
             try:

@@ -67,8 +67,12 @@ setup_retry_minutes = 30
 # for tangentcode/platform: vitest, api-docs, rs, ptw-ref, ci, mna, mna-diagram; other repos
 # run every group.
 # suites = { "tangentcode/platform" = ["vitest", "rs", "mna"] }
-# A local run that takes longer than this is stopped and fails.
+# A local run whose test execution takes longer than this is stopped and fails. The time it
+# waits for runner.lock or a test slot does not count (tangentswarm #737).
 timeout_minutes = 30
+# A local run that waits longer than this in all for runner.lock and test slots is stopped
+# and fails. Both timeouts send the head to GitHub Actions (tangentswarm #735).
+wait_timeout_minutes = 180
 
 [deploy_on_merge]
 # tangentswarm #689: optional. After a merge into its branch (default main), swarm-webhook starts
