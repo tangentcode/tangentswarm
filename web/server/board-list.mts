@@ -20,6 +20,7 @@ export type ListedBoard = {
   repos: string[]
   columns: string[]
   swarm: boolean     // false: the swarm does not run this board
+  prefixes: Record<string, string>  // owner/repo (lower case) -> ticket prefix of its rows (#770)
 }
 
 const OWNER_RE = /^[A-Za-z0-9-]{1,39}$/
@@ -39,9 +40,22 @@ function labelOf(labels: Record<string, unknown>, owner: string, number: number,
   return defaultLabel(name, number)
 }
 
+// The ticket prefix of each repo (tangentswarm #770, webconfig.repo_prefixes): keys lower case,
+// values trimmed. A key that is no owner/repo or an empty value is left out.
+export function cleanPrefixes(prefixes: Record<string, unknown> | null | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(prefixes && typeof prefixes === 'object' ? prefixes : {})) {
+    const key = k.trim().toLowerCase()
+    if (/^[^/\s]+\/[^/\s]+$/.test(key) && typeof v === 'string' && v.trim()) out[key] = v.trim()
+  }
+  return out
+}
+
 // The boards to show: the configured boards in config order (also when GitHub says closed, or
 // says nothing), then every other open project by owner and number.
-export function mergeBoards(configured: Configured[], projects: Project[], labels: Record<string, unknown> = {}): ListedBoard[] {
+export function mergeBoards(configured: Configured[], projects: Project[], labels: Record<string, unknown> = {},
+  repoPrefixes: Record<string, unknown> = {}): ListedBoard[] {
+  const prefixes = cleanPrefixes(repoPrefixes)
   const byKey = new Map<string, Project>()
   for (const p of projects || []) if (p && validRef(p)) byKey.set(boardKey(p.owner, p.number), p)
   const out: ListedBoard[] = []
@@ -55,7 +69,7 @@ export function mergeBoards(configured: Configured[], projects: Project[], label
     const name = (p && p.title) || ''
     out.push({
       number: b.number, owner: b.owner, key, label: labelOf(labels, b.owner, b.number, name || b.name || ''),
-      name, url: (p && p.url) || '', repos: [...(b.repos || [])], columns: [...(b.columns || [])], swarm: true,
+      name, url: (p && p.url) || '', repos: [...(b.repos || [])], columns: [...(b.columns || [])], swarm: true, prefixes: {...prefixes},
     })
   }
   const rest = [...byKey.entries()].filter(([key, p]) => !seen.has(key) && !p.closed)
@@ -63,7 +77,7 @@ export function mergeBoards(configured: Configured[], projects: Project[], label
   for (const [key, p] of rest) {
     out.push({
       number: p.number, owner: p.owner, key, label: labelOf(labels, p.owner, p.number, p.title || ''),
-      name: p.title || '', url: p.url || '', repos: [], columns: [], swarm: false,
+      name: p.title || '', url: p.url || '', repos: [], columns: [], swarm: false, prefixes: {...prefixes},
     })
   }
   return out

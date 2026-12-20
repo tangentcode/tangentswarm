@@ -4,8 +4,9 @@
 It prints tangentswarm.board.BOARDS (built from the tangentswarm config.toml) as JSON:
 number, owner, repos, name and the configured Status column names in config order. Node ids,
 option ids and bot files are left out. "labels" is the short label of each board on the grid,
-keyed owner/number (webconfig.board_labels, tangentswarm #512). The Node server adds the other
-open projects of the owners from GitHub (web/server/board-list.mts).
+keyed owner/number (webconfig.board_labels, tangentswarm #512). "prefixes" is the ticket
+prefix of a repo, keyed owner/repo (webconfig.repo_prefixes, tangentswarm #770). The Node
+server adds the other open projects of the owners from GitHub (web/server/board-list.mts).
 """
 import json
 import os
@@ -26,7 +27,8 @@ def main():
             'name': ' + '.join(dict.fromkeys(x.name for x in board.parts(b))),
             'columns': [c for c, opt in b.option.items() if opt],
         } for b in board.projects()]
-        print(json.dumps({'ok': True, 'boards': boards, 'labels': webconfig.board_labels()}))
+        print(json.dumps({'ok': True, 'boards': boards, 'labels': webconfig.board_labels(),
+                          'prefixes': webconfig.repo_prefixes()}))
         return 0
     except Exception as e:
         print(json.dumps({'ok': False, 'error': f'{type(e).__name__}: {e}'}))

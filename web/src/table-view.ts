@@ -3,7 +3,7 @@
 // its column, and each PR that closes it has a blue diamond in the PR's own column. A PR that
 // closes no shown issue has its own row with only its diamond. Canceled items are left out, and
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
-import { boardKeyOf, boardTag, columnOfStatus, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
+import { boardKeyOf, boardTag, columnOfStatus, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
 import { PHASE_NAME, filterEvents, spanAt, timeSpans, timelineHtml, type HistFilter } from './hist-timeline.ts';
 
@@ -15,7 +15,7 @@ export type Mark = {
   title: string;
   draft: boolean;
   url: string;                // its GitHub link ('' when not known)
-  tag: string;                // the short tag of its card's board ('' for a PR on no loaded board)
+  tag: string;                // its ID prefix: its repo's prefix, else its card's board label (#770; '' for a PR on no loaded board)
   offboard?: true;            // a PR that is on no loaded board: drawn in the column of its issue
 };
 export type Row = {
@@ -211,7 +211,7 @@ const kindOf = (c: TCard): 'issue' | 'pr' | 'note' => (c.kind === 'pr' ? 'pr' : 
 const doneColOf = (b: Board): string => (b.columns || []).find((x) => x.toLowerCase() === 'done') || 'Done';
 const markOf = (b: Board, c: TCard, column: string): Mark => ({
   kind: kindOf(c), column, repo: c.repo || '', number: c.number ?? null,
-  title: c.title || '', draft: !!c.draft, url: typeof c.url === 'string' ? c.url : '', tag: boardTag(b).label,
+  title: c.title || '', draft: !!c.draft, url: typeof c.url === 'string' ? c.url : '', tag: idPrefix(boardTag(b), c.repo),
 });
 
 function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
@@ -336,7 +336,7 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
 //   created:  the newest created first: a fixed order, so a row does not jump on an update
 //   furthest: the rightmost mark first, then the most recently moved
 //   recent:   the most recently moved or updated first
-//   id:       the natural order of the ID (#638): by board tag, then by number as a number, so
+//   id:       the natural order of the ID (#638): by ID prefix, then by number as a number, so
 //             imp-2 comes before imp-10. Never a plain string sort. A row with no number is last.
 //   worker:   by the state of the worker icon (#717), in the order of the Windows view: working
 //             first (WORKER_ORDER). Same state: by ID.
@@ -347,11 +347,14 @@ const byNumber = (a: Row, b: Row): number =>
   ((b.number ?? -1) - (a.number ?? -1)) || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
 const natural = (x: string, y: string): number => x.localeCompare(y, 'en', { numeric: true, sensitivity: 'base' }) || (x < y ? -1 : x > y ? 1 : 0);
 export const byId = (a: Row, b: Row): number =>
-  natural(a.board.label, b.board.label)
+  natural(idPrefix(a.board, a.repo), idPrefix(b.board, b.repo))
   || ((a.number ?? Infinity) - (b.number ?? Infinity) || 0)
   || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
-// The ID of a row (#638): the short tag of its board and its number, for example meth-634.
-export const rowId = (r: { board: Tag; number: number | null }): string => `${r.board.label}-${r.number ?? 'draft'}`;
+// The ID of a row (#638): its ID prefix and its number, for example meth-634. The prefix is the
+// repo's own prefix when the config gives one (#770: mb-5 for tangentcode/minbot), else the
+// short tag of its board.
+export const rowId = (r: { board: Tag; repo?: string; number: number | null }): string =>
+  `${idPrefix(r.board, r.repo)}-${r.number ?? 'draft'}`;
 export const WORKER_ORDER = ['working', 'limit', 'idle', 'blocked', 'input', 'parked', 'dead', 'none', 'unknown'];
 // The rank of a row's worker icon state; a row with no icon (done, or gone) is after all of them.
 export function workerRank(r: Row, workers: Index | null | undefined): number {
@@ -396,14 +399,14 @@ export function sortStale(t: Table, data: SortData): boolean {
 }
 
 // ---- search (tangentswarm #634) ------------------------------------------------------------
-// The text that the search box matches: the ID (board label and number, as "imp-2"), the
+// The text that the search box matches: the ID (ID prefix and number, as "imp-2" or "mb-5"), the
 // number ("#2", "repo#2", "owner/repo#2"), the title and the labels, and the number and title
 // of each linked PR. Lower case.
 const refTexts = (label: string, repo: string, n: number | null): string[] =>
   (n ? [`${label}-${n}`, `#${n}`, `${repo.split('/').pop() || ''}#${n}`, `${repo}#${n}`] : []);
 export function searchText(r: Row): string {
-  const parts = [...refTexts(r.board.label, r.repo, r.number), r.title, ...r.labels];
-  for (const m of r.marks) if (m.kind === 'pr') parts.push(...refTexts(r.board.label, m.repo, m.number), m.title);
+  const parts = [...refTexts(idPrefix(r.board, r.repo), r.repo, r.number), r.title, ...r.labels];
+  for (const m of r.marks) if (m.kind === 'pr') parts.push(...refTexts(idPrefix(r.board, m.repo), m.repo, m.number), m.title);
   return parts.join('\n').toLowerCase();
 }
 // Every word of the query must be in the text of the row. An empty query matches every row.

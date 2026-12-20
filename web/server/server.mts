@@ -886,7 +886,7 @@ async function listedBoards(cfg) {
   const configured = (cfg.boards || []).filter((b) => Number.isInteger(b.number) && OWNER_RE.test(b.owner || ''));
   swarmKeys = swarmKeysOf(configured);
   const projects = await projectLists.list(configured.map((b) => b.owner));
-  return mergeBoards(configured, projects, cfg.labels || {});
+  return mergeBoards(configured, projects, cfg.labels || {}, cfg.prefixes || {});
 }
 
 async function gqlPost(token, variables, query = BOARD_Q) {
@@ -1095,6 +1095,7 @@ async function getBoards(params, wait = true) {
       owner: b.owner,
       key: b.key,
       label: b.label,
+      prefixes: b.prefixes || {},   // #770: the ticket prefix of a repo (mb for minbot)
       swarm: b.swarm,
       repos: b.repos.length ? b.repos : [...new Set(cards.map((c) => c.repo).filter(Boolean))].sort(),
       title: (g && g.title) || b.name || `Project ${b.number}`,

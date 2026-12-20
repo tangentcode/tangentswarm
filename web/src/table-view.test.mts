@@ -1054,3 +1054,58 @@ describe('empty columns (#665)', () => {
     expect(cleanOpts({showEmpty: 'yes'}).showEmpty).toBe(false)
   })
 })
+
+// ---- tangentswarm #770: a repo can have its own ID prefix (mb for tangentcode/minbot) -----------
+describe('the ID prefix of a repo (#770)', () => {
+  const MB = 'tangentcode/minbot', TS = 'tangentcode/tangentswarm'
+  const PREFIXES = {'tangentcode/minbot': 'mb'}
+  const board = (cards: unknown[], prefixes: Record<string, string> | undefined = PREFIXES): Board =>
+    ({...P6, prefixes, cards: cards as Board['cards']})
+  const rows = (b: Board, opts: Partial<TableOpts> = {}) =>
+    buildTable([b], 'all', false, {now: NOW, sort: 'id', ...opts}).groups.flatMap((g) => g.rows)
+
+  it('names a minbot row mb-<N>, and the other repos of the board keep the board label', () => {
+    const b = board([issue(MB, 8, 'Triage'), pr(MB, 5, 'Active', []), issue(TS, 634, 'Active')])
+    expect(rows(b).map(rowId)).toEqual(['mb-5', 'mb-8', 'meth-634'])
+  })
+
+  it('keeps the board label for every row when the server sends no prefixes (an older server)', () => {
+    const b: Board = {...P6, cards: [issue(MB, 8, 'Triage'), issue(TS, 634, 'Active')] as Board['cards']}
+    expect(rows(b).map(rowId).sort()).toEqual(['meth-634', 'meth-8'])
+  })
+
+  it('matches the repo key in any letter case', () => {
+    const b = board([issue('TangentCode/MinBot', 8, 'Triage')])
+    expect(rows(b).map(rowId)).toEqual(['mb-8'])
+  })
+
+  it('sorts by the ID prefix: mb rows before meth rows, numbers in natural order', () => {
+    const b = board([issue(TS, 2, 'Triage'), issue(MB, 10, 'Triage'), issue(MB, 9, 'Triage')])
+    expect(rows(b).map(rowId)).toEqual(['mb-9', 'mb-10', 'meth-2'])
+  })
+
+  it('finds a minbot row by mb-<N> and not by meth-<N>; a linked minbot PR by its mb ID too', () => {
+    const b = board([issue(MB, 8, 'Triage'), pr(MB, 9, 'Active', [`${MB}#8`])])
+    const r = rows(b).find((x) => x.number === 8)!
+    expect(matchRow(r, 'mb-8')).toBe(true)
+    expect(matchRow(r, 'meth-8')).toBe(false)
+    expect(matchRow(r, 'mb-9')).toBe(true)
+    expect(rows(b, {query: 'mb-8'}).map(rowId)).toEqual(['mb-8'])
+  })
+
+  it('shows the mb ID in the popover, for the row and for its linked PR', () => {
+    const b = board([issue(MB, 8, 'Triage'), pr(MB, 9, 'Active', [`${MB}#8`])])
+    const h = popoverHtml(rows(b).find((x) => x.number === 8)!)
+    expect(h).toContain('mb-8')
+    expect(h).toContain('mb-9')
+    expect(h).not.toContain('meth-')
+  })
+
+  it('shows the mb ID in the table cell', () => {
+    const b = board([issue(MB, 8, 'Triage'), issue(TS, 634, 'Active')])
+    const h = tableHtml(buildTable([b], 'all', false, {now: NOW}))
+    expect(h).toContain('>mb-8<')
+    expect(h).toContain('>meth-634<')
+    expect(h).not.toContain('meth-8')
+  })
+})

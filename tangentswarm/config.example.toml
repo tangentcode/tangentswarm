@@ -219,6 +219,10 @@ hold_merge = ["tangentcode/minbot"]
 # (webconfig.DEFAULT_BOARD_LABELS). Add or replace one here, keyed "owner/number". A board
 # with no label shows a slug of its GitHub title.
 # board_labels = { "tangentcode/4" = "mn", "tangentcode/6" = "meth" }
+# The ID prefix of the rows of a repo in the Table view (tangentswarm #770), keyed "owner/repo".
+# A repo with no prefix uses the label of its board. Built in: tangentcode/minbot = "mb"
+# (webconfig.DEFAULT_REPO_PREFIXES). An empty value removes a built-in prefix.
+# repo_prefixes = { "tangentcode/minbot" = "mb" }
 # events_db = "~/.local/state/swarm-flow/events.sqlite"  # the events panel (default: $SWARM_EVENTS_DB or eventdb.PATH)
 # Account limits (the usage strip). Commands without a path are looked up on PATH. The strip
 # shows only the accounts that are configured on this host (tangentswarm #659). A configured
