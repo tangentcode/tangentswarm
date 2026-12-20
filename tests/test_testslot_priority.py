@@ -332,3 +332,47 @@ def test_staging_gets_the_slot_before_a_worker_that_waited_longer(fallback, tmp_
         assert p.wait(timeout=60) == 0
     assert order.read_text().split() == ['staging', 'worker']
     assert no_priority_files(fallback) and testslot.held_slots(fallback) == set()
+
+
+def test_a_worker_rechecks_the_holds_after_it_takes_the_lock(fallback, monkeypatch):
+    """Codex on PR #740 (edge case 2, stale read): the worker reads the holds while a Staging
+    group still holds the slot (hold covered), then the group drops its lease and unlocks
+    before acquire. The worker must give the slot back to Staging, not run on the stale read."""
+    with testslot.priority_hold(fallback) as parent:
+        lock = hold_slot(fallback, 0)
+        testslot.write_lease(fallback, dict(slot=0, unit='u0', pid=os.getpid(), hold=parent,
+                                            priority=True, started=time.time(), max=60))
+        real = testslot.acquire
+        calls = []
+
+        def acquire(cache, slots, reserve=0):
+            calls.append(reserve)
+            if len(calls) == 1:  # the Staging group ends between the read and acquire
+                testslot.drop_lease(cache, 0, 'u0')
+                free(lock)
+            return real(cache, slots, reserve)
+        monkeypatch.setattr(testslot, 'acquire', acquire)
+        sleeps = []
+
+        def sleep(s):
+            sleeps.append(s)
+            testslot.priority_path(fallback, parent).unlink(missing_ok=True)  # Staging is done
+        monkeypatch.setattr(testslot.time, 'sleep', sleep)
+        ran = []
+
+        def run(*a):
+            ran.append(testslot.priority_path(fallback, parent).exists())
+            return 0, False, False
+        assert testslot.main(['true'], run=run) == 0
+    assert calls[0] == 0 and sleeps  # it gave the slot back and waited
+    assert ran == [False]  # it ran only after the Staging hold ended
+    assert testslot.held_slots(fallback) == set()
+
+
+def test_a_priority_job_does_not_give_back_the_slot(fallback, monkeypatch):
+    """Neighbor: the recheck is for workers only; a Staging job keeps the slot it took even
+    while another uncovered hold exists."""
+    monkeypatch.setenv(testslot.PRIORITY_ENV, 'high')
+    monkeypatch.setattr(testslot.time, 'sleep', lambda s: pytest.fail('waited'))
+    with testslot.priority_hold(fallback):
+        assert testslot.main(['true'], run=lambda *a: (0, False, False)) == 0

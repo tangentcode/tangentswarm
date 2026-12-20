@@ -780,6 +780,16 @@ def main(argv=None, run=run_capped):
         while True:
             yielded = [] if high else waiting_holds(cache)
             got = acquire(cache, slots, reserve=len(yielded))
+            if got is not None and not high:
+                # Read the holds again now that the lock is ours (Codex on PR #740): a Staging
+                # group can drop its lease and unlock between the read above and acquire, which
+                # uncovers its hold. A Staging job drops its lease before it unlocks, so this read
+                # sees every hold that the lock we took was freed for.
+                now = waiting_holds(cache)
+                if len(now) > len(yielded):
+                    fcntl.flock(got[1], fcntl.LOCK_UN)
+                    got[1].close()
+                    got, yielded = None, now
             if got is not None:
                 break
             if high and own_hold is None and not hold_live(cache, parent_hold):
