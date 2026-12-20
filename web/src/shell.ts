@@ -14,11 +14,11 @@ export const SHELL_HTML = `
   <merged-chart id="merged-chart" class="merged-chart"></merged-chart>
   <header>
     <div class="title-row">
-      <h1>Swarm status</h1>
+      <h1>tangentswarm</h1>
       <nav class="views">
-        <button type="button" class="vtab" data-view="windows">Windows</button>
-        <button type="button" class="vtab" data-view="boards">Boards</button>
         <button type="button" class="vtab" data-view="table" title="one row per open issue, with a narrow Kanban column grid">Table</button>
+        <button type="button" class="vtab" data-view="boards">Boards</button>
+        <button type="button" class="vtab" data-view="windows">Windows</button>
         <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
         <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
       </nav>
