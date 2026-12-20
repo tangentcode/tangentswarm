@@ -11,9 +11,10 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   no-status              an open card with an empty Status
   unknown-column         a column that workflow.md does not name (one finding per column)
   pr-in-issue-column     an open PR in Inbox, Discuss, Triage, Backlog or Active
-  issue-in-pr-column     an open issue in a PR column (In Progress .. Blocked, Done, Canceled;
+  issue-in-pr-column     an open issue in a PR column (In Progress .. Blocked, Done;
                          an issue with the `blocked` label may wait in Blocked: #432),
-                         except Needs Input
+                         except Needs Input and Canceled (an open issue may stay in
+                         Canceled: #753)
   issue-in-needs-input   an open issue in Needs Input (#82: with no PR it goes in Triage or
                          Discuss; with a PR, the PR goes in Needs Input and the issue in Active)
   issue-not-active       an issue in Inbox, Discuss, Triage or Backlog that an open flow-column
@@ -123,7 +124,7 @@ RULES = {
     'pr-in-issue-column': 'Issues go in Inbox, Discuss, Triage, Backlog and Active; pull requests go in the '
                           'columns from In Progress to Blocked.',
     'issue-in-pr-column': 'An issue never goes in a pull-request column. An open issue never goes in Done. '
-                          'An issue with the blocked label may wait in Blocked.',
+                          'An issue with the blocked label may wait in Blocked. An open issue may stay in Canceled.',
     'issue-in-needs-input': 'An issue in Needs Input with no PR goes in Triage (a simple question) or Discuss. '
                             'When the issue has a PR, the PR goes in Needs Input and the issue in Active.',
     'issue-not-active': 'An issue moves to Active as soon as its PR is made.',
@@ -427,6 +428,8 @@ def check(cards, claudes, hold_issues=(), hold_prs=(), parked=(), left_ni=(), he
                 continue  # issue-in-needs-input, in _active_rules (it needs the PRs)
             if _waits_blocked(c):
                 continue  # tangentswarm #432: it waits in Blocked for its blockers
+            if col == board.CANCELED:
+                continue  # tangentswarm #753: canceled on purpose and left open
             if col not in ISSUE_COLS:
                 add('issue-in-pr-column', f"is an open issue in {col}")
             continue

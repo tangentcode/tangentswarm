@@ -2268,8 +2268,9 @@ A scripted sweep (no LLM) of every swarm board (never a board with `flow = "mana
 watchdog runs it with its hourly sweep (`SWARM_SWEEP_EVERY`). It puts each card that sits in
 a column it does not belong in into a valid column:
 
-- An open issue in Canceled, or in Blocked without the `blocked` label, goes to Triage. An open
-  issue in Blocked with the label waits there for its blockers (tangentswarm #432).
+- An open issue in Blocked without the `blocked` label goes to Triage. An open issue in Blocked
+  with the label waits there for its blockers (tangentswarm #432). An open issue in Canceled
+  stays there: Michal can cancel an issue and leave it open (tangentswarm #753).
 - An open issue in another pull-request column goes to Active when an open PR closes it,
   else to Backlog.
 - An open issue in Done is closed as completed when a PR merged into the repo's base

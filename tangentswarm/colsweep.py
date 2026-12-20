@@ -13,9 +13,10 @@ such card in a valid column. The column groups are the ones of tangentswarm.sani
 
 The rules (target):
 
-  open-issue-parked    an open issue in Canceled, or in Blocked without the `blocked` label,
-                       -> Triage (it was put on hold: Michal decides again). An open issue
-                       in Blocked with the label waits there for its blockers (#432)
+  open-issue-parked    an open issue in Blocked without the `blocked` label -> Triage (it was
+                       put on hold: Michal decides again). An open issue in Blocked with the
+                       label waits there for its blockers (#432). An open issue in Canceled
+                       stays: Canceled is a deliberate end state, open or closed (#753)
   open-issue-pr-col    an open issue in another PR column -> Active when an open PR closes
                        it, else Backlog
   open-issue-done      an open issue in Done: a PR merged into the repo's base branch closes it
@@ -59,7 +60,7 @@ from . import board
 ISSUE_COLS = (board.INBOX, board.TRIAGE, board.DISCUSS, board.BACKLOG, board.ACTIVE)
 PR_FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY, board.STAGING,
                 board.HUMAN_REVIEW)
-HOLD_ISSUE_COLS = (board.BLOCKED, board.CANCELED)  # an open issue here was put on hold: Triage
+HOLD_ISSUE_COLS = (board.BLOCKED,)  # an open issue here was put on hold: Triage
 BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an open issue in Blocked with this label is held there
 PLATFORM = 'tangentcode/platform'
 
@@ -143,6 +144,8 @@ def decide(c):
             return 'closed-issue', 'move', to, f"issue #{n} is closed ({how}) but its card is in {col}"
         if col == board.BLOCKED and BLOCKED_LABEL in (c.get('labels') or ()):
             return None  # tangentswarm #432: it waits for its blockers; the unblock step moves it
+        if col == board.CANCELED:
+            return None  # tangentswarm #753: Michal can cancel an issue and leave it open on purpose
         if col in HOLD_ISSUE_COLS:
             return 'open-issue-parked', 'move', board.TRIAGE, f"open issue #{n} sits in {col}"
         if col in PR_FLOW_COLS:
