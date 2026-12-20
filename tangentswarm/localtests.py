@@ -1369,8 +1369,10 @@ class Progress:
     tests do not wait for it. The thread ends (and reads once more) when the block ends; the
     record is changed by nobody else while the block runs."""
 
-    def __init__(self, log_path, offset: int, e: dict, save, tick: float | None = None):
+    def __init__(self, log_path, offset: int, e: dict, save, tick: float | None = None, lock=None):
         self.path, self.pos, self.e, self.save = str(log_path), offset, e, save
+        # #803: with groups at once, the record is shared; lock covers each change and save
+        self.lock = lock or contextlib.nullcontext()
         self.tick = PROGRESS_TICK_S if tick is None else tick
         self.counter = suiteprogress.Counter()
         self.dec = codecs.getincrementaldecoder('utf-8')(errors='replace')
@@ -1388,8 +1390,9 @@ class Progress:
     def _loop(self):
         while not self.halt.wait(self.tick):
             try:
-                if self.poll():
-                    self.save()
+                with self.lock:
+                    if self.poll():
+                        self.save()
             except Exception:  # the counts are only shown: they never stop a run
                 pass
 
@@ -1401,7 +1404,8 @@ class Progress:
         self.halt.set()
         self.th.join()
         try:
-            self.poll()
+            with self.lock:
+                self.poll()
         except Exception:
             pass
         return False
@@ -1456,13 +1460,17 @@ def _run_group(g, argv: list, env: dict, cwd: Path, out_path: Path, slot: list, 
 
 
 def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, slot: list,
-                run_tag: str, workers: int, limit: int, floor: int, running: dict):
+                run_tag: str, workers: int, limit: int, floor: int, running: dict, lock=None):
     """tangentswarm #803: run the groups, up to limit at once. A second group starts only when
     MemAvailable is at least floor, and never next to a group it excludes (EXCLUSIVE). After
     a failure or an error no new group starts; the groups that run are let finish, and their
     results are recorded. running is filled with name -> run tag while a group runs (the
     caller ends them if it is interrupted). Returns (failed group, error, the first exception
-    to raise)."""
+    to raise). #799: each group's suite entry (st['suites']) starts, counts its tests from the
+    group's own output file (Progress) and ends with the group. lock: one lock for each change
+    of st and each save, shared with the Progress threads."""
+    lock = lock or threading.RLock()
+    progress: dict = {}  # name -> its Progress, while the group runs
     pending = list(groups)
     done: queue.Queue = queue.Queue()
     info: dict = {}
@@ -1506,7 +1514,14 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
         info[g.name] = dict(g=g, cmd=cmd_str, t0=t0, cleared=cleared, events=events, out=out_path,
                             others=others, avail=avail)
         running[g.name] = tag
+        suite = suiteprogress.find(st.get('suites') or [], g.name)
+        if suite is None:
+            suite = suiteprogress.entry(g.name)
+            st.setdefault('suites', []).append(suite)
+        suiteprogress.start(suite, t0)
+        info[g.name]['suite'] = suite
         show()
+        progress[g.name] = Progress(out_path, 0, suite, save, lock=lock).__enter__()  # #799
         th = threading.Thread(target=lambda: done.put(_run_group(g, argv, env, wt / g.cwd, out_path,
                                                                  slot, w, tag, cancel)),
                               name=f'localtests-{g.name}', daemon=True)
@@ -1550,11 +1565,14 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
         if res['stuck']:
             print(f"--- [{name}] processes still running after the kill: {res['stuck']} ---",
                   file=log_fp, flush=True)
+        suite = i['suite']
         if res['exc'] is not None:
+            suiteprogress.end(suite, suiteprogress.ERROR, res['t1'])
             first_exc = first_exc or res['exc']
             stop = True
             return
         if res['stuck']:
+            suiteprogress.end(suite, suiteprogress.ERROR, res['t1'])
             first_exc = first_exc or HostError(f"processes {res['stuck']} of group {name} did not end")
             stop = True
             return
@@ -1568,23 +1586,28 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
         if i['others']:
             rec['parallel_with'] = i['others']
         st['groups'].append(rec)
+        suiteprogress.end(suite, suiteprogress.PASSED if rc == 0 else suiteprogress.FAILED, t1)
         print(f"--- [{name}] exit={rc} duration={dt}s wait={gw}s exec={ge}s "
               f"load={ld} | {mm} ---", file=log_fp, flush=True)
         if rc == 0:
             return
         stop = True
+        host = suiteprogress.ERROR  # #799: a failure that is the host's, not the PR's
         if name == 'vitest' and vitest_rpc_timeout_only(text):
+            suiteprogress.end(suite, host, t1)
             first_exc = first_exc or HostError(
                 f"vitest exited {rc} with every test passed and only "
                 'the vitest worker RPC timeout (Timeout calling "onTaskUpdate")')
             return
         stale = leftover_session(text, t0, i['cleared'])
         if stale is not None:
+            suiteprogress.end(suite, host, t1)
             first_exc = first_exc or HostError(f"{name} exited {rc} on mna session pid {stale}, "
                                                "left running by an earlier run")
             return
         gap = setup_gap(text, wt, env_base.get('MN_TEST_PY'))
         if gap:  # tangentswarm #712: the runner venv lacks a test package
+            suiteprogress.end(suite, host, t1)
             first_exc = first_exc or SetupError(
                 f"the test venv has no module {', '.join(gap)} (group {name} exited {rc}); add it to "
                 "[staging_tests] python_requirements")
@@ -1592,15 +1615,27 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
         if failed_group is None:
             failed_group, error = name, f'{name} exited {rc}'
 
+    def stop_progress(name=None):
+        for n in ([name] if name else list(progress)):
+            pr_ = progress.pop(n, None)
+            if pr_ is not None:
+                pr_.__exit__(None, None, None)  # outside the lock: it joins a thread that takes it
+
     try:
-        fill()
-        while running:
-            finish(done.get())
-            show()
+        with lock:
             fill()
+        while running:
+            res = done.get()
+            stop_progress(res['name'])
+            with lock:
+                finish(res)
+                show()
+                fill()
     except BaseException:
         stop_groups(threads, cancel)
         raise
+    finally:
+        stop_progress()
     return failed_group, error, first_exc
 
 
@@ -1662,10 +1697,12 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             st.pop(k, None)
         write_state(repo, head, st, state_dir)
 
+    st_lock = threading.RLock()  # #803: the group threads and Progress threads share st
+
     def save():
         # tangentswarm #781: never write over a canceled run (cancel) or the record of a newer
         # run of the head: the record is this run's only while it carries this run's tag.
-        with _state_lock(repo, state_dir):
+        with st_lock, _state_lock(repo, state_dir):
             cur = read_state(repo, head, state_dir)
             if cur and (cur.get('status') == CANCELED or cur.get('run_tag') != run_tag):
                 return
@@ -1730,7 +1767,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 env_base = slot_env(env_base, hold)
             failed_group, error, first_exc = _run_groups(
                 groups, st, save, log_fp, lp, wt, env_base, slot, run_tag, workers, limit, floor,
-                running)
+                running, st_lock)
             if first_exc is not None:
                 raise first_exc
             st['failed_group'] = failed_group
