@@ -88,3 +88,35 @@ def test_the_platform_brief_says_merge_and_not_to_ask():
 def test_the_project6_brief_says_rebase_and_not_to_ask(tmp_path):
     text = L.brief_text(TS, 98, 'T', 'b', 108, tmp_path)
     assert 'never merge main into the branch' in text and U.REBASE_RULE in text
+
+
+@pytest.mark.parametrize('text', [
+    'Run git rebase --abort, then merge origin/main.',  # Codex on #775: the recovery command stays
+    'git rebase --continue', 'git rebase --skip', 'git rebase --quit', 'git rebase --edit-todo',
+    'git rebase -i HEAD~3 to squash', 'rebase origin/feature-x', 'git rebase upstream/release-2',
+])
+def test_a_rebase_flag_or_another_ref_is_no_update_ask(text):
+    assert U.guard(text) == text
+
+
+@pytest.mark.parametrize('ask, want', [
+    ('git rebase origin/main and push', 'git merge origin/main and push'),  # the target is consumed
+    ('git rebase main', 'git merge origin/main'),
+    ('Abort with git rebase --abort, then rebase onto main.',
+     'Abort with git rebase --abort, then merge origin/main.'),
+])
+def test_a_rebase_command_onto_main_becomes_one_merge_command(ask, want):
+    assert U.guard(ask) == f"{want} {U.MERGE_NOTE}"
+
+
+@pytest.mark.parametrize('ask, want', [
+    ('git merge origin/main then push', 'git rebase origin/main then push'),  # a valid git command
+    ('merge main into your branch', 'rebase on origin/main'),
+])
+def test_a_project6_merge_command_becomes_a_valid_rebase(ask, want):
+    assert U.guard(ask, merge=False) == f"{want} {U.REBASE_NOTE}"
+
+
+@pytest.mark.parametrize('text', ['git merge --abort', 'merge origin/feature-x into it'])
+def test_a_project6_merge_flag_or_another_ref_is_left_as_it_is(text):
+    assert U.guard(text, merge=False) == text

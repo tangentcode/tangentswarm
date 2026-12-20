@@ -19,10 +19,13 @@ REBASE_NOTE = ("(Swarm note: this PR updates its branch by rebase, not by a merg
 # A word in the few words before the ask that turns it into "do not ...".
 _NEG = re.compile(r"\b(not|no|never|don't|dont|do\s+not|without|instead\s+of|nor|rather\s+than)\b", re.I)
 _OBJ = r"(?:\s+(?:it|your\s+branch|the\s+branch|this\s+branch|the\s+pr|your\s+pr|#?\d+))?"
-_REBASE = re.compile(r"(?<![\w/-])rebas(?:e|ing)\b(?![/-])" + _OBJ +
-                     r"(?:\s+(?:onto|on\s+top\s+of|on|against|over)\s+(?:the\s+)?(?:latest\s+)?"
-                     r"(?:origin/)?main\b)?", re.I)
-_MERGE = re.compile(r"(?<![\w/-])merg(?:e|ing)(?![/-])\s+(?:the\s+)?(?:latest\s+)?(?:origin/)?main\b"
+_TARGET = r"(?:\s+(?:(?:onto|on\s+top\s+of|on|against|over)\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?main\b)"
+# Codex on #775: a bare "rebase" followed by a flag (git rebase --abort, --continue, -i) or by
+# another ref (origin/feature) is no ask to update from main. Only a bare rebase with no flag
+# and no other ref after it, or a rebase onto main, is one.
+_OTHER = r"(?!\s*-)(?!\s+(?!main\b)(?:[\w.-]+/)+[\w.-]+)"
+_REBASE = re.compile(r"(?<![\w/-])rebas(?:e|ing)\b(?![/-])" + _OBJ + f"(?:{_TARGET}|{_OTHER})", re.I)
+_MERGE = re.compile(r"(?<![\w/-])merg(?:e|ing)(?![/-])" + _TARGET +
                     r"(?:\s+into\s+(?:it|your\s+branch|the\s+branch|this\s+branch|the\s+pr|your\s+pr))?", re.I)
 
 
@@ -32,6 +35,12 @@ def _asked(text, m):
     clause = re.split(r"[.;:!?()]", text[:m.start()])[-1]
     before = ' '.join(clause.split()[-4:])
     return not _NEG.search(before)
+
+
+def _git(text, m):
+    """True when the match is a git command line: 'git merge origin/main' becomes
+    'git rebase origin/main', not 'git rebase on origin/main' (Codex on #775)."""
+    return text[:m.start()].rstrip().lower().endswith('git')
 
 
 def _rewrite(text, pattern, repl):
@@ -54,5 +63,5 @@ def guard(text, merge=True):
     if merge:
         new, hit = _rewrite(text, _REBASE, lambda m: 'merge origin/main')
         return f"{new} {MERGE_NOTE}" if hit else text
-    new, hit = _rewrite(text, _MERGE, lambda m: 'rebase on origin/main')
+    new, hit = _rewrite(text, _MERGE, lambda m: 'rebase origin/main' if _git(text, m) else 'rebase on origin/main')
     return f"{new} {REBASE_NOTE}" if hit else text
