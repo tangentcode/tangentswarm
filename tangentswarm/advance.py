@@ -1137,6 +1137,27 @@ class Advance:
         self.out(f"#{n} stays in Auto Review: " + (self.why[-1] if self.why else 'no MinBot pass'))
         return False
 
+    def lost_minbot(self, p, d):
+        """tangentswarm #754 (platform #1144: a queued MinBot check was lost, and the PR sat 4 h):
+        an Auto Review PR (not Merge Queue: it passed) that is Codex clean on its head and has no
+        MinBot result for that head gets its check queued again once it stayed so for
+        minbotnet.LOST_AFTER s. True while the PR waits for a check (the net keeps its record)."""
+        from . import minbotnet, stagingplace
+        n, head = p['number'], p.get('head') or ''
+        if self.dry or p.get('col') == board.MERGE_QUEUE or not head or codex_decision(d)[0] != 'clean':
+            return False
+        if not minbotnet.unchecked(n, head, load_failed(), stagingplace.waiting_on):  # read now: the retry may have run
+            return False
+        from .promoted import BIN
+        note = minbotnet.check(REPO, n, head, lambda: gatelock.enqueue(
+            [str(BIN / 'swarm-advance'), '--minbot', str(n)], by='swarm-advance: MinBot safety net (#754)'))
+        if note:
+            self.out(note)
+            from . import eventdb
+            eventdb.log_event('minbot-net', source='cascade', action='NOT queued' if ' NOT ' in note else 'queued',
+                              pr=n, repo=REPO, notes=[note])
+        return True
+
     def no_closing(self, p, d):
         """tangentswarm #467 (platform #783 held the one-at-a-time place in Ready for hours): an
         Auto Review PR that passed minbot_check but closes no issue goes back to rework, so it
@@ -1398,6 +1419,9 @@ class Cascade(Advance):
                    head or a conflict with main goes back to rework (back_to_rework).
                    (tangentswarm #185) an Auto Review PR whose last MinBot check failed gets
                    the check again once it changed (retry_minbot).
+                   (tangentswarm #754) an Auto Review PR that is Codex clean on its head with
+                   no MinBot result for it gets its check queued again (lost_minbot,
+                   tangentswarm.minbotnet), well before the 4-hour sitting check.
       park         (tangentswarm.slots) the Claude of each PR in Ready exits; its tmux
                    window, branch and worktree stay, and its session id is kept so that
                    swarm-revive PR FEEDBACK can resume it in a rework slot. Then the queued
@@ -1470,6 +1494,7 @@ class Cascade(Advance):
             details, cached = self.ar_details(ar)
             failed = load_failed()
             prs = self.open_prs_once()  # tangentswarm #174: one read per cascade, only if a PR waits
+            net = []  # tangentswarm #754: the PRs that wait for a MinBot result on their head
             for p in ar:
                 d = details.get(p['number']) or {}
                 if p['number'] in cached and self.ar_acts(p, d, failed.get(str(p['number'])), prs):
@@ -1481,6 +1506,11 @@ class Cascade(Advance):
                 if self.back_to_rework(p, d):
                     continue
                 self.retry_minbot(p, d, failed.get(str(p['number'])), prs=prs)
+                if self.lost_minbot(p, d):
+                    net.append(p['number'])
+            if not self.dry:
+                from . import minbotnet
+                minbotnet.prune(REPO, net)
         except Exception as e:
             self.out(f"auto review: skipped: {type(e).__name__}: {str(e)[:200]}")
 

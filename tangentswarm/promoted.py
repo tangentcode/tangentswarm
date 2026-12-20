@@ -636,7 +636,8 @@ class Promoter:
         def ours(argv):
             return os.path.basename(argv[0]) == 'swarm-advance'
         try:
-            if not [1 for _, r in gatelock.queued(now=now) if r.get('argv') and ours(r['argv'])]:
+            if not [1 for _, r in gatelock.queued(now=now) if r.get('argv') and ours(r['argv'])] \
+                    and not gatelock.stale_claims():  # #754: the drain puts a stale claim back first
                 return []
             with gatelock.gate_lock('swarm-promoted'):
                 return gatelock.drain(gatelock.run_held, say, only=ours)
@@ -1114,7 +1115,8 @@ class Promoter:
             self.queue_cascade(why)
         if main_moved:
             say(f"main is at {main[:8]} (was {(self.last_main or 'unknown')[:8]}): Staging merge recheck")
-        return main, main_moved, gatelock.queued(now=time.time())  # tangentswarm #411: due only
+        # tangentswarm #411: due only; #754: a stale claim (its drainer died) also needs a drain
+        return main, main_moved, gatelock.queued(now=time.time()) + gatelock.stale_claims()
 
     def once(self, retry=False):
         """One check. Returns 'idle', 'busy' or 'promoted'. A retry after busy goes straight
