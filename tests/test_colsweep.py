@@ -102,10 +102,21 @@ def test_an_open_issue_in_a_pr_column_with_an_open_pr_goes_to_active(lock):
     assert f.moves == []
 
 
-def test_an_open_issue_in_canceled_goes_to_triage(lock):
-    f = Fake([issue(7, board.CANCELED)])
+def test_an_open_issue_in_canceled_stays_in_canceled(lock):
+    """tangentswarm #753 (platform #450): Michal canceled an issue and left it open on purpose."""
+    f = Fake([issue(450, board.CANCELED), issue(451, board.CANCELED, prs=[(9, 'OPEN')]),
+              issue(452, board.CANCELED, prs=[(10, 'MERGED')])])
+    lines = f.run(tmp=lock)
+    assert f.moves == [] and f.closed == [] and lines == ['every card is in a valid column']
+    f.run(tmp=lock)  # a second pass leaves it too
+    assert f.moves == [] and f.closed == []
+
+
+def test_an_open_issue_in_blocked_without_the_label_still_goes_to_triage(lock):
+    """tangentswarm #753 keeps the Blocked rule."""
+    f = Fake([issue(7, board.BLOCKED)])
     f.run(tmp=lock)
-    assert f.moves == [(TS, 7, board.CANCELED, board.TRIAGE)]
+    assert f.moves == [(TS, 7, board.BLOCKED, board.TRIAGE)]
 
 
 def test_an_open_issue_in_done_with_a_merged_pr_is_closed_and_stays_in_done(lock):

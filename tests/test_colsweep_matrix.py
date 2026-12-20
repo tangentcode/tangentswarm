@@ -49,12 +49,13 @@ def _row(issue_cols, pr_cols, needs_input, done, canceled, blocked):
 # card -> {column: outcome}: a column to move to, CLOSE (the issue is closed, the card stays),
 # SKIP (a line for a person, no action) or STAY (valid: nothing)
 EXPECT = {
-    'issue open, no PR': _row(STAY, BACKLOG, STAY, BACKLOG, TRIAGE, TRIAGE),
-    'issue open, open PR': _row(STAY, ACTIVE, STAY, ACTIVE, TRIAGE, TRIAGE),
-    'issue open, PR merged into main': _row(STAY, BACKLOG, STAY, CLOSE, TRIAGE, TRIAGE),
-    'issue open, PR merged into feature': _row(STAY, BACKLOG, STAY, SKIP, TRIAGE, TRIAGE),
-    'issue open, PR list cut short': _row(STAY, SKIP, STAY, SKIP, TRIAGE, TRIAGE),
-    'issue open, blocked label': _row(STAY, BACKLOG, STAY, BACKLOG, TRIAGE, STAY),  # #432: it waits in Blocked
+    # tangentswarm #753: an open issue in Canceled stays (canceled on purpose, left open)
+    'issue open, no PR': _row(STAY, BACKLOG, STAY, BACKLOG, STAY, TRIAGE),
+    'issue open, open PR': _row(STAY, ACTIVE, STAY, ACTIVE, STAY, TRIAGE),
+    'issue open, PR merged into main': _row(STAY, BACKLOG, STAY, CLOSE, STAY, TRIAGE),
+    'issue open, PR merged into feature': _row(STAY, BACKLOG, STAY, SKIP, STAY, TRIAGE),
+    'issue open, PR list cut short': _row(STAY, SKIP, STAY, SKIP, STAY, TRIAGE),
+    'issue open, blocked label': _row(STAY, BACKLOG, STAY, BACKLOG, STAY, STAY),  # #432: it waits in Blocked
     'issue closed completed': _row(DONE, DONE, STAY, STAY, DONE, DONE),
     'issue closed not planned': _row(CANCELED, CANCELED, STAY, STAY, STAY, CANCELED),
     'pr draft': _row(IP, STAY, STAY, STAY, STAY, STAY),
@@ -113,6 +114,7 @@ def test_the_board_axis(b, want, tmp_path):
 @pytest.mark.parametrize('node, change', [
     (lambda: issue(161, BLOCKED), lambda fk: fk.set_col(f'I-{TS}-161', BACKLOG)),            # Michal moved it
     (lambda: issue(161, BLOCKED), lambda fk: fk.nodes.pop(f'I-{TS}-161')),                   # off the board
+    (lambda: issue(450, BLOCKED), lambda fk: fk.set_col(f'I-{TS}-450', CANCELED)),           # canceled, left open (#753)
     (lambda: issue(353, DONE, prs=[(4, 'MERGED')]),                                         # closed by someone
      lambda fk: fk.nodes[f'I-{TS}-353']['content'].update(state='CLOSED', stateReason='COMPLETED')),
     (lambda: pr(704, DISCUSS, draft=True),                                                  # marked ready
@@ -120,7 +122,7 @@ def test_the_board_axis(b, want, tmp_path):
     (lambda: issue(5, IP), lambda fk: fk.nodes[f'I-{TS}-5']['content'][                      # a PR opened
         'closedByPullRequestsReferences']['nodes'].append(
         {'number': 9, 'state': 'OPEN', 'merged': False, 'baseRefName': 'main', 'repository': {'nameWithOwner': TS}})),
-], ids=['moved', 'gone', 'closed', 'marked ready', 'pr opened'])
+], ids=['moved', 'gone', 'canceled', 'closed', 'marked ready', 'pr opened'])
 def test_a_card_that_changed_after_the_read_is_left_for_the_next_pass(node, change, tmp_path):
     f = Fake([node()])
     f.before_reread = change

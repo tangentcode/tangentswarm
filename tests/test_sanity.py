@@ -53,6 +53,14 @@ def test_each_column_rule_has_its_finding():
                    ('open-pr-in-canceled', 7), ('open-pr-in-done', 6), ('pr-in-issue-column', 3)]
 
 
+def test_an_open_issue_in_canceled_is_not_a_finding():
+    """tangentswarm #753 (platform #450): an issue canceled on purpose may stay open in Canceled."""
+    cards = [issue(450, board.CANCELED), issue(451, board.CANCELED, b=6, repo=TS),
+             issue(452, board.CANCELED, labels=['work2'])]
+    assert sanity.check(cards, []) == []
+    assert rules(sanity.check([issue(453, board.DONE)], [])) == [('issue-in-pr-column', 453)]
+
+
 def test_a_column_that_workflow_md_does_not_name_is_one_finding():
     cards = [issue(1, 'Later'), pr(2, 'Later'), issue(3, 'Later', b=6)]
     got = sanity.check(cards, [])
