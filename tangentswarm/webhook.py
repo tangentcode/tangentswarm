@@ -693,6 +693,9 @@ def project_move(p):
     r = _pr_col_action(p)
     if r is not None:
         acts = [a for a in acts if a.kind != 'skip'] + [r]
+    dl = _done_labels_action(p)
+    if dl is not None:
+        acts = [a for a in acts if a.kind != 'skip'] + [dl]
     f = _fill_action(p)
     # the staging board's 'cascade' action is the same cascade: one is enough. tangentswarm #594:
     # not when the project has a flow part too: its Backlog pull is the fill's own step (do_fill)
@@ -797,6 +800,25 @@ def _pr_col_action(p):
         return None
     return Action('pr_col', 0, f"card moved {frm} -> {to}: a pull request card in an issue column",
                   dict(node=node, item=it, board=b.number, to=to))
+
+
+def _done_labels_action(p):
+    """tangentswarm #787: the 'done_labels' Action of a Status move into Done, by anyone (a hand
+    move, the merge, a sweep), or None. The action reads the item again and removes its
+    fast-track, blocked and slow-track labels only when it is done now (donelabels.drop)."""
+    item = p.get('projects_v2_item') or {}
+    ch = ((p.get('changes') or {}).get('field_value') or {})
+    b = board.for_project(item.get('project_node_id'))
+    if p.get('action') != 'edited' or not ch or b is None or \
+            (ch.get('field_node_id') and ch.get('field_node_id') != b.status_field):
+        return None
+    frm = board.column({'optionId': (ch.get('from') or {}).get('id'), 'name': (ch.get('from') or {}).get('name')})
+    to = board.column({'optionId': (ch.get('to') or {}).get('id'), 'name': (ch.get('to') or {}).get('name')})
+    node = item.get('content_node_id')
+    if frm == to or to != board.DONE or not node:
+        return None
+    return Action('done_labels', 0, f"card moved {frm} -> {to}: the Done labels end",
+                  dict(node=node, board=b.number))
 
 
 def _with_park(p):
@@ -2052,6 +2074,36 @@ class Executor:
             self.unlabel_approved(repo, nd.get('number'), a.args.get('at') or '')
         self.note(readywake.wake(self.board_.number, repo, nd.get('number'), nd.get('headRefOid'), dry=self.dry))
 
+    def drop_done_labels(self, n, kind, repo=None, replay=False):
+        """tangentswarm #787: remove the fast-track, blocked and slow-track labels of repo#n when
+        it is done now: a merged PR, or an issue closed as completed (donelabels.drop reads it
+        again first, so an open item keeps them). kind: donelabels.ISSUE or donelabels.PR.
+        replay: a rate limit or a transient error is raised, so the delivery is held and
+        replayed; else it is an error line, and the column sweep tries again later."""
+        from . import donelabels, gqlmeter, proc
+        repo = repo or self.repo
+        if self.dry:
+            return self.note(f"would remove the Done labels of {repo}#{n} when it is done")
+        try:
+            removed, why = donelabels.drop(self.g['gql'], self._sh, repo, n, kind)
+        except Exception as e:
+            if replay and (gqlmeter.limited(e) or proc.transient(e)):
+                raise
+            self.errors.append(f"{repo}#{n}: the Done labels were not removed: {type(e).__name__}: {str(e)[:200]}")
+            return
+        if removed:
+            self.note(f"{repo}#{n} is done: {', '.join(removed)} removed")
+
+    def do_done_labels(self, a):
+        """tangentswarm #787: a card came into Done (by anyone's move, also the swarm's own): its
+        item loses the Done labels when it is done now (drop_done_labels)."""
+        from . import donelabels
+        n = self.pr_of(a.args['node'])
+        kind = {'Issue': donelabels.ISSUE, 'PullRequest': donelabels.PR}.get(getattr(self, 'node_kind', None))
+        if not n or not kind:
+            return self.note('done_labels: not an issue or PR of this board')
+        self.drop_done_labels(n, kind, replay=True)
+
     def unlabel_approved(self, repo, n, at=''):
         """tangentswarm #472: a move from Human Review to Ready removes the human-review
         label from PR n and from every issue it closes, so a later head routes Staging -> Ready
@@ -2516,6 +2568,7 @@ class Executor:
         item, _ = self.card(a.pr)
         if item:
             self.move(a.pr, item, board.DONE)
+        self.drop_done_labels(a.pr, 'pr')  # tangentswarm #787: the PR's own labels end at the merge
         for i in self.closing_issues(a.pr):
             num = i.get('number')
             repo = (i.get('repository') or {}).get('nameWithOwner')
@@ -2536,6 +2589,7 @@ class Executor:
             ghretry.close_issue(self._sh, repo, num, sleep=self.gh_sleep)
             if it:
                 self.move(num, it, board.DONE, repo=repo)
+            self.drop_done_labels(num, 'issue', repo)  # tangentswarm #787
         if not self.dry and self.platform():  # active-gate knows only Project 4
             from .promoted import BIN
             for argv in ([BIN / 'active-gate', '--sweep', '--demote'], [BIN / 'active-gate', '--promote-missing']):
@@ -2750,6 +2804,9 @@ class Executor:
         card with no Status."""
         if self.stale(a.pr, False, 'issue closed'):  # Codex on PR #173: a late close after a reopen
             return
+        # tangentswarm #787: closed as completed, it loses its Done labels (read again now: an
+        # issue closed as not planned, or reopened since, keeps them), whatever its card holds
+        self.drop_done_labels(a.pr, 'issue', replay=True)
         item, col = self.card(a.pr)
         if not item or not col or col in ISSUE_CLOSE_KEEP:
             return self.note(f"issue #{a.pr} closed: card in {col or 'no column'}, left alone")

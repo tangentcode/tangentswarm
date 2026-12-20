@@ -40,9 +40,10 @@ import os
 import re
 import sqlite3
 import sys
+import urllib.parse
 from pathlib import Path
 
-from . import board, codexrounds, config, webhook as W
+from . import board, codexrounds, config, donelabels, webhook as W
 
 MICHAL = W.MICHAL
 CODEX_USER = 'chatgpt-codex-connector[bot]'
@@ -333,6 +334,16 @@ class FakeGitHub:
                 'state': i['state'], 'title': i.get('title') or '', 'body': i.get('body') or '',
                 'author': {'login': i.get('author') or SWARM_USER}, 'issueType': i.get('issueType'),
                 'labels': {'nodes': [{'name': x} for x in i.get('labels') or ()]}} if i else None}}
+        if q in (donelabels.ISSUE_Q, donelabels.PR_Q):  # tangentswarm #787: the Done labels read
+            pr = q == donelabels.PR_Q
+            item = (self.prs if pr else self.issues).get((repo, v['n']))
+            node = None
+            if item:
+                node = {'state': 'CLOSED' if item['state'] == 'MERGED' else item['state'],
+                        'labels': {'nodes': [{'name': x} for x in item.get('labels') or ()]}}
+                node.update({'merged': item['state'] == 'MERGED'} if pr else
+                            {'stateReason': item.get('stateReason') or ('COMPLETED' if item['state'] == 'CLOSED' else None)})
+            return {'repository': {'pullRequest' if pr else 'issue': node}}
         if 'issueOrPullRequest' in q:
             return {'repository': {'issueOrPullRequest': {'projectItems': {'nodes': self._card_nodes(repo, v['n'])}}}}
         if 'node(id:$id)' in q:
@@ -399,6 +410,14 @@ class FakeGitHub:
             if i is None:
                 raise FakeGitHubError(f'meth lab: no issue {argv[3]}')
             i['state'] = 'CLOSED'
+            return ''
+        lab = re.fullmatch(r'repos/([^/]+/[^/]+)/issues/(\d+)/labels/(.+)', argv[4]) if len(argv) > 4 else None
+        if argv[:4] == ['gh', 'api', '-X', 'DELETE'] and lab:  # tangentswarm #787: a label removal
+            key, name = (lab.group(1), int(lab.group(2))), urllib.parse.unquote(lab.group(3))
+            item = self.prs.get(key) or self.issues.get(key)
+            if item is None or name not in (item.get('labels') or ()):
+                raise FakeGitHubError(f'meth lab: HTTP 404: no label {name} on {key}')
+            item['labels'] = [x for x in item['labels'] if x != name]
             return ''
         if argv[:2] == ['gh', 'api'] and any('matching-refs' in a or '/pulls?' in a for a in argv):
             return '[]'

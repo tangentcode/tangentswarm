@@ -633,7 +633,8 @@ class MergedEx(W.Executor):
 @pytest.mark.parametrize('repo', [TS, METH])
 def test_a_project_6_merge_event_runs_the_cleanup(repo):
     ran = []
-    ex = MergedEx(g={'gql': 'GQL'}, sh=lambda argv: '', enqueue=lambda argv, by='': None,
+    # tangentswarm #787: the merge reads the PR for its Done labels; an empty answer: none
+    ex = MergedEx(g={'gql': lambda q, **v: {}}, sh=lambda argv: '', enqueue=lambda argv, by='': None,
                   p6merge=lambda *a, **k: ran.append(a) or {'merged': True, 'notes': ['closed window swarm-90-x']})
     acts = W.classify('pull_request', merged_event(repo))
     # tangentswarm #113: a tangentswarm merge also starts the deploy

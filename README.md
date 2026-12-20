@@ -2346,6 +2346,24 @@ swarm-colsweep           # dry run: what the sweep would move or close now
 swarm-colsweep --apply   # move the cards and close the issues now
 ```
 
+### The fast-track, blocked and slow-track labels end at Done (tangentswarm #787)
+
+When an item is done, the swarm removes its `fast-track`, `blocked` and `slow-track` labels
+(any case; "fast track" and other spellings too). Done means a merged PR, or an issue closed
+as completed. An open item, a closed PR that was not merged and an issue closed as not
+planned or as a duplicate keep their labels. A card that is moved into Done while its item
+is open keeps them too.
+
+- swarm-webhook removes them at the merge (the PR and each issue it closes), at the close of
+  an issue, and at each move of a card into Done, by anyone.
+- swarm-colsweep removes them from each done item in Done that still has one, for an event
+  that was lost.
+
+`tangentswarm/donelabels.py` reads the item again (one GraphQL query) right before it
+removes a label, so a late event for an item that was reopened removes nothing. The removal
+is a REST `DELETE`. A label that is already gone is a 404, and the read after the removal
+decides. In the webhook, a rate limit or a transient error holds the delivery for a replay.
+
 ### swarm-unit-check: every swarm unit runs from flow-live (methodology #84)
 
 In methodology #84, two MCP units ran from `~/srv/swarm-tmux` while the other swarm units
