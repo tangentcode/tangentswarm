@@ -57,7 +57,7 @@ export function indicator(mq: MergeQueue | null | undefined, now: number): Indic
   const stepAge = ms === null ? '' : fmtAge(ms);
   const age = entered !== null ? fmtAge(Math.max(0, now - entered)) : stepAge;
   const when = since === null ? '' : `; changed ${stepAge} ago (${new Date(since).toLocaleString()})`;
-  const inStaging = entered === null ? '' : `; in Staging ${age} (since ${new Date(entered).toLocaleString()})`;
+  const inStaging = entered === null ? '' : `; in Merging ${age} (since ${new Date(entered).toLocaleString()})`;
   const title = `Merge Queue: ${mq.note || mq.text || mq.state}${inStaging}${when}`;
   return { icon, text: mq.text || mq.state, age, heat, title };
 }

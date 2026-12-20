@@ -80,7 +80,7 @@ describe('the total time in Staging', () => {
     const mq = {state: 'running', icon: 'working', text: '#1104 tests 2/4 suites', note: 'n', since: S - 1 * MIN, entered: S - 23 * MIN}
     const s = indicator(mq, NOW)!
     expect([s.text, s.age, s.heat]).toEqual(['#1104 tests 2/4 suites', '23m', 'fresh'])
-    expect(s.title).toContain('in Staging 23m')
+    expect(s.title).toContain('in Merging 23m')
     expect(s.title).toContain('changed 1m ago')
     // a step change moves since, never the headline time
     expect(indicator({...mq, since: S}, NOW)!.age).toBe('23m')
@@ -89,6 +89,6 @@ describe('the total time in Staging', () => {
   it('no entry time (an older server): the age of the last change, as before', () => {
     const s = indicator({state: 'running', icon: 'working', text: '#1 tests', since: S - 2 * MIN}, NOW)!
     expect(s.age).toBe('2m')
-    expect(s.title).not.toContain('in Staging')
+    expect(s.title).not.toContain('in Merging')
   })
 })
