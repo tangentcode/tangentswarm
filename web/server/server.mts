@@ -3,6 +3,10 @@
 //
 // Serves ONLY GET/HEAD on /status/api/{windows,limits,pane,parked-screen,transcript,boards,touched,issue-events,merged} (and health).
 // The one exception is the login of the site (below): /site-login and /site-logout take a POST.
+// tangentswarm #781: the Merge Queue modal's two writes, /status/api/merge-queue/order and
+// /status/api/merge-queue/cancel, take a POST too: login cookie, same origin, JSON
+// (merge-queue-api.mts). They change only the order and the Cancel request of the Staging place
+// (tangentswarm.queueorder); the place itself moves the cards.
 // It runs fixed commands only. The two dumps run under the swarm venv python with no arguments:
 //   dump_status.py  reads the tmux windows the same way `swarm-tmux-status` does
 //   dump_limits.py  reads AI-account and GitHub token limits (see its docstring)
@@ -69,6 +73,7 @@ import { workerIndex } from './worker-index.mts';
 import { liveColumn, liveColumns } from './column-names.mts';
 import { closedByOf, closesOf } from './card-closes.mts';
 import { MAX_REFS, parseRefs } from './issue-events.mts';
+import { answerStatus, MQ_MAX_BODY, MQ_READ, MQ_WRITES, refuseWrite, writeArgs } from './merge-queue-api.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -89,6 +94,7 @@ const ROUTES = new Set([
   '/status/api/windows', '/status/api/limits', '/status/api/health', '/status/api/pane',
   '/status/api/parked-screen', '/status/api/transcript', '/status/api/boards', '/status/api/uptime',
   '/status/api/events', '/status/api/touched', '/status/api/issue-events', '/status/api/merged',
+  MQ_READ,
 ]);
 
 function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []) {
@@ -1144,6 +1150,60 @@ async function feedReply(feed) {
   return { status: ok ? 200 : 503, body };
 }
 
+// ---- the Merge Queue modal (tangentswarm #781, merge-queue-api.mts) -----------------------
+// GET: the Staging place and its ordered queue (merge_queue.py read, no GitHub call), cached
+// for a short time. POST order / cancel: merge_queue.py writes them (its own lock, atomic);
+// a write drops the cache, so the next read shows it.
+const MERGE_QUEUE = path.join(HERE, 'merge_queue.py');
+const MQ_CACHE_MS = 1500;
+let mqCache = null;      // {at, status, body}
+let mqInflight = null;
+function getMergeQueue() {
+  if (mqCache && Date.now() - mqCache.at < MQ_CACHE_MS) return Promise.resolve(mqCache);
+  if (mqInflight) return mqInflight;
+  mqInflight = runDump(MERGE_QUEUE, DUMP_TIMEOUT_MS, ['read']).then((r) => {
+    mqCache = { at: Date.now(), ...r };
+    mqInflight = null;
+    return mqCache;
+  });
+  return mqInflight;
+}
+
+function readJsonBody(req, max) {
+  return new Promise((resolve) => {
+    let size = 0;
+    const parts = [];
+    let done = false;
+    const end = (v) => { if (!done) { done = true; resolve(v); } };
+    req.on('data', (d) => {
+      size += d.length;
+      if (size > max) { end(null); req.resume(); return; }
+      parts.push(d);
+    });
+    req.on('end', () => end(Buffer.concat(parts).toString('utf8')));
+    req.on('error', () => end(null));
+  });
+}
+
+let mqWrites = 0;   // at most a few writes run at a time; the script serializes them by its lock
+async function writeMergeQueue(req, p) {
+  const no = refuseWrite(req, !!siteAuth.session(req.headers.cookie));
+  if (no) { req.resume(); return { status: no.status, body: JSON.stringify({ ok: false, error: no.error }) }; }
+  const text = await readJsonBody(req, MQ_MAX_BODY);
+  if (text === null) return { status: 413, body: JSON.stringify({ ok: false, error: 'body too large' }) };
+  const args = writeArgs(p, text, 'site');
+  if (!Array.isArray(args)) return { status: args.status, body: JSON.stringify({ ok: false, error: args.error }) };
+  if (mqWrites >= 4) return { status: 503, body: JSON.stringify({ ok: false, error: 'busy: try again' }) };
+  mqWrites += 1;
+  try {
+    const r = await runDump(MERGE_QUEUE, DUMP_TIMEOUT_MS, args);
+    mqCache = null;   // the next read shows the write
+    return { status: answerStatus(r.body), body: r.body };
+  } finally {
+    mqWrites -= 1;
+  }
+}
+
 // ---- WebSocket push (ws.mts) --------------------------------------------------------------
 const hub = createPushHub({
   topics: {
@@ -1192,6 +1252,14 @@ const server = http.createServer(async (req, res) => {
   }
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname.replace(/\/+$/, '') || '/';
+  if (MQ_WRITES.has(p)) {   // tangentswarm #781: the only POSTs under /status/api/
+    if (req.method !== 'POST') {
+      res.setHeader('Allow', 'POST');
+      return send(res, 405, JSON.stringify({ ok: false, error: 'POST only' }), req.method);
+    }
+    const r = await writeMergeQueue(req, p);
+    return send(res, r.status, r.body, req.method);
+  }
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.setHeader('Allow', 'GET, HEAD');
     return send(res, 405, JSON.stringify({ ok: false, error: 'read-only: GET only' }), req.method);
@@ -1236,6 +1304,10 @@ const server = http.createServer(async (req, res) => {
   }
   if (p === '/status/api/issue-events') {
     const r = await getIssueEvents(url.searchParams.get('refs'));
+    return send(res, r.status, r.body, req.method);
+  }
+  if (p === MQ_READ) {
+    const r = await getMergeQueue();
     return send(res, r.status, r.body, req.method);
   }
   if (p === '/status/api/limits') {

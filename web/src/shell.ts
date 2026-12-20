@@ -3,6 +3,7 @@
 // limits side panel, so the windows table has the full width.
 import { LOGOUT_PATH } from './site-login.ts';
 import { TABLE_HELP_HTML } from './table-help.ts';
+import { MQ_MODAL_HTML } from './merge-queue-modal.ts';
 // The Table view's own controls (Done window, Sort by) are in the head of the table, not in the
 // boards bar (tangentswarm #633): table-view.ts draws them.
 // tangentswarm #663: the top bar is the usage strip, then the title, the view tabs, the server
@@ -105,4 +106,5 @@ export const SHELL_HTML = `
       <div id="transcript" class="transcript" hidden></div>
     </div>
   </div>
+${MQ_MODAL_HTML}
 `;

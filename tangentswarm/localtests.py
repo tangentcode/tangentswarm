@@ -491,6 +491,35 @@ def verdict(repo: str, head: str, state_dir: Path | None = None,
         return _verdict(repo, head, state_dir, now)
 
 
+CANCELED = 'canceled'  # tangentswarm #781: a run stopped by Cancel in the Merge Queue modal
+
+
+def cancel(repo: str, head: str, why: str = '', state_dir: Path | None = None,
+           now: float | None = None, kill=None) -> dict | None:
+    """tangentswarm #781: stop the running local test run of (repo, head): Cancel in the Merge
+    Queue modal took its PR out of the Staging place. The kill and the write hold the state
+    lock, so a runner that finishes at the same moment is not mixed with the cancel. The record
+    gets status CANCELED, which verdict() reads as 'missing': the next entry of the PR starts a
+    new run, and no caller reads the stop as a test failure. The runner does not write over it
+    (run_once: save). Returns the canceled record, or None when no run was running."""
+    t = time.time() if now is None else now
+    with _state_lock(repo, state_dir):
+        st = read_state(repo, head, state_dir)
+        if not st or st.get('status') != 'running':
+            return None
+        pid = st.get('pid')
+        if pid and _pid_alive(pid):
+            try:
+                (kill or os.killpg)(os.getpgid(pid), signal.SIGTERM)
+            except OSError:
+                pass
+        end_run(st.get('run_tag'))
+        st.update(status=CANCELED, finished=int(t), current_group=None,
+                  error=f"local test run canceled{': ' + why if why else ''}")
+        write_state(repo, head, st, state_dir)
+        return st
+
+
 def summary(st: dict | None) -> str:
     if not st:
         return 'unknown'
@@ -1092,6 +1121,9 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
     run_tag = uuid.uuid4().hex  # #763: every process of this run's groups carries it
     with _state_lock(repo, state_dir):
         st = read_state(repo, head, state_dir) or {}
+        if st.get('status') == CANCELED:  # tangentswarm #781: canceled before this runner wrote
+            print(f"localtests: the run of {repo} {head[:8]} was canceled before it began", file=sys.stderr)
+            return 1
         st.update({
             'repo': repo, 'pr': int(pr), 'head': head, 'branch': branch or '',
             'status': 'running', 'pid': os.getpid(),
@@ -1105,7 +1137,13 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
         write_state(repo, head, st, state_dir)
 
     def save():
-        _save(repo, head, st, state_dir)
+        # tangentswarm #781: never write over a canceled run (cancel) or the record of a newer
+        # run of the head: the record is this run's only while it carries this run's tag.
+        with _state_lock(repo, state_dir):
+            cur = read_state(repo, head, state_dir)
+            if cur and (cur.get('status') == CANCELED or cur.get('run_tag') != run_tag):
+                return
+            write_state(repo, head, st, state_dir)
 
     holds = contextlib.ExitStack()  # the Staging priority hold of the group loop (#738)
     # The prepare steps (npm ci, pip) call test-slot with os.environ, the groups with env_base.
