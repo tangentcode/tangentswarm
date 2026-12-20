@@ -404,7 +404,8 @@ def move_card(g, item, col, sh, *, n, sleep=None, expect=None):
     board.move_card(g, item, col, sh, n=n, sleep=sleep, expect=expect)
 
 
-def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, merges=None, question=None):
+def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, merges=None, question=None,
+                tell=None, force=False, outcome=None):
     """A Claude that stops with a question for Michal (a final "?", or partial scope, or
     waiting for a decision) goes to Needs Input, ALWAYS before any handoff, even with a clean,
     pushed head (platform #541, 2026-11-15: the hook marked it ready, asked Codex, the MinBot
@@ -413,7 +414,10 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     on its issue (with QUESTION_MARK, which the MinBot pass reads; tangentswarm #156: the
     comment stands on its own and a brief-only PR body gets a summary); once per question and
     target. Never ready. question: the question text itself (a Cursor cloud agent, tangentswarm
-    #188: no transcript; cwd is None, so only GitHub's mergeable state says it conflicts)."""
+    #188: no transcript; cwd is None, so only GitHub's mergeable state says it conflicts).
+    A question about the worker's own next routine step is not for Michal (tangentswarm #762):
+    own_step() tells the worker to go on, or hands it to the owner bot. tell, force, outcome:
+    as for run()."""
     import hashlib
     from . import questioncard as qc
     text = None if question else last_text(transcript)
@@ -438,6 +442,8 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
                no_question(q, col, f"{branch}@{pushed_head(cwd)[1]}" if cwd else None))
         if why:
             return not_asked(n, col, q, why, dry, out)
+        if qc.self_step(q, WAITING_RE):  # tangentswarm #762: not a question for Michal
+            return own_step(n, col, key, q, dry, out, tell or tell_worker, force, outcome)
     every = qc.targets(n, issues)
     todo = [t for t in every if not seen(key + t[2])]
     if not todo:
@@ -509,6 +515,47 @@ def not_asked(n, col, q, why, dry, out):
     return None
 
 
+GONE_ON = ':go-on'  # tangentswarm #762: the worker was told to go on with this own-step question
+GO_ON = ("#{n}: your last text asks only about your own next step: {q} That is not a question for Michal "
+         "(Needs Input is only for a real question for Michal). Do not ask it: do the step yourself. Run "
+         "tests in the foreground, so that nothing of yours runs after your turn. Then push and call "
+         "handoff. Ask with needs_input only when Michal must decide or approve something.")
+
+
+def own_step(n, col, key, q, dry, out, tell, force, outcome):
+    """The Claude's last text q asks only about its own next routine step (tangentswarm #762,
+    platform #1110: "Should I start that one test run in the foreground ...?", #1191: "Should I
+    take the local screenshots ...?"). The card is not moved and nothing is posted.
+      - The Stop hook (not force), the first time for this question: the worker is told to go
+        on (GO_ON), and this Stop does no handoff: its step is still to do. Marked GONE_ON only
+        after the tell went through (outcome 'told'); a failed tell leaves no mark.
+      - Else (a done report, force; the same question again after GONE_ON; a failed tell): as
+        not_asked: the owner bot gets it, and the handoff goes on."""
+    if not force and col in ASK_COLS and not seen(key + GONE_ON):
+        short = ' '.join(q.split())[-300:]
+        if dry:
+            return say(f"#{n}: the Claude asks only about its own next step: ...{short} Would tell it to go on; "
+                       "not moved, no handoff (dry run)", out)
+        try:
+            sent = tell(n, GO_ON.format(n=n, q=short))
+        except Exception as e:
+            sent = False
+            say(f"#{n}: the go-on tell failed: {type(e).__name__}: {str(e)[:120]}", out)
+        if sent:
+            _mark_seen(key + GONE_ON)
+            if outcome is not None:
+                outcome['state'] = 'told'
+            return say(f"#{n}: the Claude asks only about its own next step: ...{short} Told it to go on; "
+                       f"the card stays in {col}, nothing posted, no handoff yet", out)
+        why = 'it asks only about its own next step, and the worker could not be told to go on'
+    elif force:
+        why = 'it asks only about its own next step, and the worker reports done'
+    else:
+        why = 'it asks only about its own next step' + (', again after it was told to go on'
+                                                         if seen(key + GONE_ON) else '')
+    return not_asked(n, col, q, why, dry, out)
+
+
 def tell_worker(n, text):
     from . import slots
     return slots.tell_worker(n, text)
@@ -571,9 +618,10 @@ def _run(cwd, g, dry, out, sh, sleep, merges, minbot, transcript, procs, tell, f
     from . import tick, workerprocs
     branch, head = pushed_head(cwd)
     if branch and transcript:  # a question for Michal goes first, whatever the head
-        asked = needs_input(cwd, branch, transcript, g=g, dry=dry, out=out, sh=sh, merges=merges)
+        asked = needs_input(cwd, branch, transcript, g=g, dry=dry, out=out, sh=sh, merges=merges,
+                            tell=tell, force=force, outcome=outcome)
         if asked:
-            outcome['state'] = 'question'
+            outcome.setdefault('state', 'question')  # #762: 'told' when the worker was told to go on
             return asked
     if branch is None or len(head) != 40:
         return say(f"{cwd.name}: not finished: {head}", out) if branch else None

@@ -126,6 +126,63 @@ def asks_nothing(q):
     return bool(text) and '?' not in text and not ASK_RE.search(open_part(q))
 
 
+# tangentswarm #762 (platform #1110, #1191): a closing question about the worker's own next
+# operational step ("Should I start that one test run in the foreground ...?", "Should I take
+# the local screenshots ... before the handoff?") is not a question for Michal (Michal, Dec 19:
+# Needs Input is only for a real question for Michal).
+# SELF_ASK_RE: the worker asks leave to do something itself.
+SELF_ASK_RE = re.compile(r"\b(?:should|shall|can|may)\s+i\b|\b(?:do\s+you\s+)?want\s+me\s+to\b|"
+                         r"\bis\s+it\s+ok(?:ay)?\s+(?:if\s+i|for\s+me\s+to)\b", re.I)
+# STEP_RE: the step is one of the worker's own routine steps: tests, checks, screenshots, a
+# foreground or background run, a push, a commit, a rebase, the PR body, the handoff, Codex.
+STEP_RE = re.compile(
+    r"\b(?:tests?|test\s+runs?|(?:the\s+)?(?:full\s+)?suite|pytest|checks?|ci|lint|screenshots?|"
+    r"recordings?|foreground|background|push|commit|rebase|pr\s+body|hand\s*-?\s*off|handoff|"
+    r"codex(?:\s+review)?|(?:mark\s+(?:it|the\s+pr)\s+)?ready)\b", re.I)
+# NOT_SELF_RE: words that make it a decision for Michal, whatever else it says: a choice
+# between options, a change of scope or design, a risky or forbidden action, a weaker test.
+NOT_SELF_RE = re.compile(
+    r"\b(?:which|whether|instead|scope|design|api|spec|config(?:uration)?|deploy\w*|restart\w*|"
+    r"merg\w*|delet\w*|remov\w*|drop\w*|kill\w*|force[- ]?push\w*|close\w*|skip\w*|weaken\w*|"
+    r"disabl\w*|xfail|ignor\w*|chang\w*|new\s+(?:issue|ticket)|file\s+(?:an?\s+)?(?:issue|ticket))\b", re.I)
+
+
+# CHOICE_RE: an asking sentence that names alternatives or a target is a decision (Codex on #764:
+# "Should I run the tests against production or staging?"): "or", "vs", "either", "a/b", and a
+# target (an environment, a shared branch, a server or database, "against ..."). Only "foreground
+# or background" is the worker's own choice (#762: run a test in the foreground or background).
+OWN_CHOICE_RE = re.compile(r"\b(?:fore|back)ground\s+or\s+(?:in\s+the\s+|the\s+)?(?:fore|back)ground\b", re.I)
+CHOICE_RE = re.compile(
+    r"\b(?:or|vs|versus|either|against)\b|[a-z]/[a-z]|"
+    r"\b(?:prod(?:uction)?|staging|stage|live|main|master|work\s+branch|server|host|database|db|remote|cloud|"
+    r"real|shared|human|user)\b", re.I)
+
+
+# PICK_RE: the worker lays out options or its pick: a decision, even when its "?" reads routine.
+PICK_RE = re.compile(r"\boptions?\s*(?:\(?[a-c1-3]\)|:)|\bi\s+(?:pick|recommend|prefer|lean)\b|"
+                     r"\bmy\s+(?:pick|choice|recommendation)\b|\byour\s+call\b", re.I)
+
+
+def self_step(q, waiting=None):
+    """True when q (the question part of the worker's last text) asks only about the worker's
+    own next routine step (tangentswarm #762): every sentence that asks ("?") asks leave for
+    the worker itself (SELF_ASK_RE) to do a routine step (STEP_RE), and none of them names a
+    decision (NOT_SELF_RE), alternatives or a target (CHOICE_RE, Codex on #764) or Michal
+    (ADDRESSED_RE); no other sentence names Michal or lays out
+    options or a pick (PICK_RE). Waiting words (stophook.WAITING_RE)
+    anywhere in q, or an ask with no "?", make it a real question."""
+    text = ' '.join((q or '').split())
+    if not text or (waiting and waiting.search(text)):
+        return False
+    asking = [s for s in SENTENCE_RE.split(text) if QMARK_RE.search(s)]
+    rest = [s for s in SENTENCE_RE.split(text) if not QMARK_RE.search(s)]
+    if not asking or any(ADDRESSED_RE.search(s) or PICK_RE.search(s) for s in rest):
+        return False
+    return all(SELF_ASK_RE.search(s) and STEP_RE.search(s) and not NOT_SELF_RE.search(s)
+               and not CHOICE_RE.search(OWN_CHOICE_RE.sub(' ', s)) and not ADDRESSED_RE.search(s)
+               for s in asking)
+
+
 def pointer_only(q):
     """True when q only points elsewhere ("see the issue", "see #588") and asks nothing itself:
     every sentence of q is a pointer. "See the issue for context. Port 80 or 8080?" asks."""
