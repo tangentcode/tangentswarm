@@ -245,3 +245,63 @@ def test_dry_run_changes_nothing(mq_on):
     S.Place(g, F(), dry_run=True, out=out.append, now=lambda: 1000).run({k: list(v) for k, v in cols.items()})
     assert g.moves == [] and Q.cancel_of(A.REPO) is not None
     assert any('would cancel #4' in line for line in out)
+
+
+# -- Codex P1 on PR #784: a Cancel that is not done yet holds the occupant ---------------------
+
+def run_held(monkeypatch, *, move_fails=False, read_fails=False, late=False, req_head=H):
+    turn_on(monkeypatch)
+    S.note_waiting(5, H, now=10)
+    hold()
+    if not late:
+        Q.request_cancel(A.REPO, 4, req_head)
+    cols = {ST: [card(4)], MQ: [U5]}
+    g, f, out = G(), F(), []
+    read = reader(cols)
+    if read_fails:
+        def read(repo, n):
+            raise RuntimeError('GraphQL down')
+    g['place_card'] = read
+    if move_fails:
+        def boom(item, col):
+            if item == 'I4':
+                raise RuntimeError('GitHub said no')
+            g.moves.append((item, col))
+        g['move'] = boom
+    if late:  # the request is written while the pass runs, after cancel() read it
+        real = S.Place.cancel
+
+        def cancel_then_request(self, cols, q):
+            moved = real(self, cols, q)
+            Q.request_cancel(A.REPO, 4, H)
+            return moved
+        monkeypatch.setattr(S.Place, 'cancel', cancel_then_request)
+    moved = place(g, f, out).run({k: list(v) for k, v in cols.items()})
+    return moved, g, f, out
+
+
+@pytest.mark.parametrize('case', ['move fails', 'fresh read fails', 'request comes during the pass'])
+def test_a_pending_cancel_holds_the_occupant_and_runs_no_step(monkeypatch, case):
+    moved, g, f, out = run_held(monkeypatch, move_fails=case == 'move fails',
+                                read_fails=case == 'fresh read fails', late=case == 'request comes during the pass')
+    assert moved == [] and g.dispatched == [] and f.merged == [] and f.failed == []
+    assert not any(m[0] in ('I4', 'I5') for m in g.moves)
+    assert S.load()['current']['pr'] == 4 and S.load()['current']['step'] == 'tests'
+    assert Q.cancel_of(A.REPO) is not None   # the next pass tries again
+    assert any('#4 holds: a Cancel of it waits' in line for line in out)
+
+
+def test_a_stale_cancel_does_not_hold_the_occupant(monkeypatch):
+    """The neighbor case: a request for another head is dropped, and the occupant's step runs."""
+    moved, g, f, out = run_held(monkeypatch, req_head=H2)
+    assert Q.cancel_of(A.REPO) is None and g.dispatched   # the tests step ran
+    assert not any('holds: a Cancel' in line for line in out)
+
+
+def test_after_a_failed_move_the_next_pass_cancels(monkeypatch):
+    run_held(monkeypatch, move_fails=True)
+    cols = {ST: [card(4)], MQ: [U5]}
+    g, f, out = G(), F(), []
+    g['place_card'] = reader(cols)
+    moved = place(g, f, out).run({k: list(v) for k, v in cols.items()})
+    assert moved == [(4, MQ), (5, ST)] and Q.cancel_of(A.REPO) is None

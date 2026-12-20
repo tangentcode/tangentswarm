@@ -692,6 +692,10 @@ class Place:
                 st = sorted(st, key=lambda q: board.pick_key(q, active))[:1]
             if st:
                 p = self.on = st[0]
+                if self.cancel_pending(p):  # tangentswarm #781 (Codex P1 on PR #784)
+                    self.out(f"place: #{p['number']} holds: a Cancel of it waits (its move did not go "
+                             "through yet); no step runs until the Cancel is done or stale")
+                    break
                 to = self.work(p)
                 if to is None:
                     break
@@ -842,6 +846,19 @@ class Place:
         self._save()  # the place is free and the PR waits: keep it if a later step of the pass fails
         self.out(f"place: #{n} canceled in Staging: it waits at the back of {q}; the next PR may start")
         return [(n, q)]
+
+    def cancel_pending(self, p):
+        """tangentswarm #781 (Codex P1 on PR #784): True when an open Cancel request names Staging
+        card p on its head, read right before the step runs (class 1). Such a request was not
+        done in this pass (its fresh read or its move failed, or it came during the pass): the
+        PR must not take a step toward Ready or Human Review. It holds until the Cancel is done
+        or the request is stale (dropped by cancel()). A failed read holds nothing."""
+        from . import queueorder
+        try:
+            req = queueorder.cancel_of(self.repo)
+        except Exception:
+            return False
+        return bool(req and req.get('pr') == p.get('number') and req.get('head') == p.get('head'))
 
     def unqueue(self, p, note):
         """tangentswarm #741: Merge Queue card p goes back to Auto Review; its waiting record
