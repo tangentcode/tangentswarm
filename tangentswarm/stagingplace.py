@@ -463,6 +463,20 @@ def waiting_on(n, head):
     return rec if rec and head and rec.get('head') == head else None
 
 
+def premerge_row(row):
+    """tangentswarm #795 (Codex on PR #797): a Pre-Merge row as Pre-Merge judges it. Row 5 that
+    fails only because no real Linux mna or rs run is on the head (advance.linux_left_to_place:
+    skipped or absent runs) passes: the Merging step starts those tests on the exact head (step
+    tests) and runs row 5 again at its gate, as the MinBot check in Auto Review does (#412).
+    Without this a PR could not enter the queue before its tests ran, and its tests run only
+    after the queue. A red, cancelled or running Linux job, or another failure, stays."""
+    from .advance import LINUX_ROW, linux_left_to_place
+    name, ok, why = row
+    if not ok and name.startswith(LINUX_ROW) and linux_left_to_place(why):
+        return name, True, f"left to the Merging step, which runs the Linux tests on the head ({why})"
+    return row
+
+
 # -- the pre-staging tree ----------------------------------------------------------------
 
 def build_tree(scratch, main, peers, n, head):
@@ -1034,7 +1048,7 @@ class Place:
         if why:
             return self.premerge_fail(p, f"{why}; add a closing line (for example \"Closes #N\") to the PR body")
         rows, _ = self.g['evaluate'](full, hr_peers=[], scratch=scratch)
-        rows = gatechecks.row8([r for r in rows if not r[0].startswith(PREMERGE_SKIP)], full)
+        rows = gatechecks.row8([premerge_row(r) for r in rows if not r[0].startswith(PREMERGE_SKIP)], full)
         verdict, why = gate_verdict(rows)
         held, status_job = self.f.status_hold(n, full, head) if verdict != 'fail' else (None, None)
         if held:
@@ -1044,6 +1058,8 @@ class Place:
         if verdict == 'fail':
             return self.premerge_fail(p, 'the Pre-Merge checks failed: ' + '; '.join(why)[:300])
         jobs_now = worker_job_list(n, why, status_job)
+        if jobs_now and not self.fresh(p, board.PRE_MERGE):  # class 1 (Codex on PR #797): no relay to a moved card
+            return None
         if jobs_now:
             self.f.worker_jobs(n, head, jobs_now, p)
             rec.update(jobs=[j for j, _ in jobs_now], pr=n, repo=self.repo, branch=p.get('branch') or '')
@@ -1096,7 +1112,11 @@ class Place:
     def premerge_fail(self, p, reason, text=None):
         """Pre-Merge card p goes to In Progress (send_back). Its Pre-Merge record goes only after
         the move went through (class 3): a failed move raises first and keeps it, and the next
-        pass checks again."""
+        pass checks again. The card is read again right before (AGENTS.md class 1, Codex on PR
+        #797): a card that left Pre-Merge (a person moved it to Needs Input) or got a new head
+        since the board read is not moved and gets no relay; the next pass sees it."""
+        if not self.fresh(p, board.PRE_MERGE):
+            return None
         to = self.send_back(p, reason, frm=board.PRE_MERGE, text=text)
         self.d['premerge'].pop(str(p['number']), None)
         return to

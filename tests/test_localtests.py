@@ -383,7 +383,6 @@ def fake_runner(monkeypatch, tmp_path, groups, prepare=None):
     wt.mkdir(exist_ok=True)
     mod = SimpleNamespace(changed=lambda base, w: ['web/x.ts'], plan=lambda paths, w: (groups, ['n1']))
     monkeypatch.setattr(L, '_prepare_worktree', prepare or (lambda repo, head, branch, log: wt))
-    monkeypatch.setattr(L, 'merge_main', lambda w, log: 'f' * 40)  # tangentswarm #795: no real git here
     monkeypatch.setattr(L, '_load_affected_tests', lambda w: mod)
     woke = []
     monkeypatch.setattr(L, '_wake_cascade', lambda repo, pr, status: woke.append((repo, pr, status)))
@@ -1197,17 +1196,37 @@ def test_merge_main_fails_the_run_on_a_conflict_and_leaves_a_clean_tree(merge_re
 
 
 def test_a_conflict_with_main_is_the_prs_failure_not_a_host_error(monkeypatch, tmp_path):
-    fake_runner(monkeypatch, tmp_path, [])
-
-    def conflict(w, log):
+    def conflict(repo, head, branch, log):
         raise RuntimeError(f"{L.MERGE_CONFLICT} origin/main (abcdef12): update the branch onto main")
-    monkeypatch.setattr(L, 'merge_main', conflict)
+    fake_runner(monkeypatch, tmp_path, [], prepare=conflict)
     L.run_once(PTW, 7, H)
     st = L.read_state(PTW, H)
     assert st['status'] == 'fail' and L.MERGE_CONFLICT in st['error']
 
 
 def test_the_run_records_the_main_it_merged(monkeypatch, tmp_path):
-    fake_runner(monkeypatch, tmp_path, [])
+    def prepare(repo, head, branch, log):
+        L.MERGED_MAIN[str(tmp_path / 'wt')] = 'f' * 40
+        return tmp_path / 'wt'
+    fake_runner(monkeypatch, tmp_path, [], prepare=prepare)
     L.run_once(PTW, 7, H)
-    assert L.read_state(PTW, H)['main'] == 'f' * 40
+    assert L.read_state(PTW, H)['main'] == 'f' * 40 and not L.MERGED_MAIN
+
+
+def test_the_dependencies_come_from_the_merged_tree(monkeypatch, tmp_path, merge_repo):
+    """Codex on PR #797: main may change the lockfile or the requirements, so the merge comes
+    before the dependencies are picked."""
+    src, head = merge_repo
+    _git(src, 'switch', '-q', 'main')  # the checkout itself is on main; the worktree gets the head
+    wt = tmp_path / 'ci' / 'wt'
+    monkeypatch.setattr(L, 'checkout', lambda repo: src)
+    monkeypatch.setattr(L, 'worktree', lambda repo: wt)
+    seen = {}
+    monkeypatch.setattr(L, '_use_lockfile_node_modules',
+                        lambda w, log: seen.setdefault('npm', (w / 'c.txt').exists()))
+    monkeypatch.setattr(L, '_venv', lambda repo, s, w, log: seen.setdefault('venv', (w / 'c.txt').exists()))
+    monkeypatch.setattr(L, '_link_venv', lambda link, target: None)
+    with open(tmp_path / 'log', 'w') as log:
+        assert L._prepare_worktree(PTW, head, 'pr', log) == wt
+    assert seen == {'npm': True, 'venv': True}  # main's new file is there before the packages
+    assert L.MERGED_MAIN.pop(str(wt)) == _git(src, 'rev-parse', 'main')

@@ -31,6 +31,11 @@ T0 = NOW - 5  # the MinBot pass of a Pre-Merge record: a moment ago
 CONFLICT = GREEN[:1] + [('2 mergeable onto main', False, 'CONFLICTS with origin/main')] + GREEN[2:]
 CI_RUNS = GREEN[:3] + [('5 CI green (Linux)', False, 'web IN_PROGRESS')]
 BODY = GREEN + [('7b where-to-see line', False, 'no ## Steps to reproduce')]
+NO_LINUX = GREEN[:3] + [('5 CI green (Linux)', False, 'no Linux GitHub checks on this head')]
+LINUX_SKIPPED = GREEN[:3] + [('5 CI green (Linux)', False, 'Linux GitHub Linux rs tests=skipped, Linux mna=skipped')]
+LINUX_RED = GREEN[:3] + [('5 CI green (Linux)', False, 'Linux GitHub Linux rs tests=failure')]
+LINUX_SKIPPED_OTHER_RED = GREEN[:3] + [('5 CI green (Linux)', False,
+                                        "Linux GitHub Linux rs tests=skipped; other GitHub failures: [('build', 'FAILURE')]")]
 STAGING_ROWS = GREEN + [('6 deployed + served', False, 'work LACKS head'), ('9 stack-clean', False, 'stacked: #3')]
 
 
@@ -121,6 +126,13 @@ STATE_MATRIX = [
     ('pm one, hard failure', True, {PM: [A5]}, ONE, [], CONFLICT, [(5, IP)], []),
     ('pm one, ci still runs', True, {PM: [A5]}, ONE, [], CI_RUNS, [], []),
     ('pm one, body job', True, {PM: [A5]}, ONE, [], BODY, [], []),
+    # Codex on PR #797: no real Linux run yet is left to Merging, which starts them; real failures stay
+    ('pm one, no Linux run on the head', True, {PM: [A5]}, ONE, [], NO_LINUX,
+     [(5, MQ), (5, ST)], [('I5', MQ), ('I5', ST)]),
+    ('pm one, Linux runs skipped', True, {PM: [A5]}, ONE, [], LINUX_SKIPPED,
+     [(5, MQ), (5, ST)], [('I5', MQ), ('I5', ST)]),
+    ('pm one, Linux run red', True, {PM: [A5]}, ONE, [], LINUX_RED, [(5, IP)], []),
+    ('pm one, Linux skipped and other CI red', True, {PM: [A5]}, ONE, [], LINUX_SKIPPED_OTHER_RED, [(5, IP)], []),
     ('pm one, only staging rows fail', True, {PM: [A5]}, ONE, [], STAGING_ROWS,
      [(5, MQ), (5, ST)], [('I5', MQ), ('I5', ST)]),
     ('pm one, record on an old head', True, {PM: [A5]}, [(5, H2, T0)], [], GREEN, [(5, AR)], [('I5', AR)]),
@@ -440,3 +452,30 @@ def test_the_transitions_go_auto_review_pre_merge_merge_queue_merging(monkeypatc
     assert on['Pre-Merge fail'] == ([PM], IP) and on['new head in Pre-Merge'] == ([PM], AR)
     assert on['to Staging'] == ([MQ], ST)
     assert PM in on['back to work'][0] and PM in on['needs input'][0]
+
+
+# -- Codex on PR #797 (class 1): the card is read again right before a failure or a relay ----------
+
+@pytest.mark.parametrize('rows, now', [
+    (CONFLICT, NOW),                                 # a hard failure
+    (CI_RUNS, T0 + S.TIMEOUT + 1),                   # a wait past the timeout
+    (BODY, NOW),                                     # a worker job relay
+], ids=['hard failure', 'timeout', 'job relay'])
+@pytest.mark.parametrize('now_card', [
+    dict(state='OPEN', head=H, item='I5', col=board.NEEDS_INPUT),  # a person asked a question
+    dict(state='OPEN', head=H2, item='I5', col=PM),                # a new head since the board read
+    dict(state='OPEN', head=H, item='I5', col=PM, draft=True),     # back to draft
+], ids=['needs input', 'new head', 'draft'])
+def test_a_card_that_changed_is_not_sent_back_or_relayed(pm, rows, now, now_card):
+    pre_on((5, H, T0))
+    moved, g, f, out = run({PM: [A5]}, rows, now=now, override={5: now_card})
+    assert moved == [] and g.moves == [] and f.failed == [] and f.jobs == [] and g.comments == []
+    assert S.load()['premerge']['5']['head'] == H  # the next pass decides
+    assert any('changed since the board read' in line for line in out)
+
+
+def test_premerge_row_keeps_every_other_row():
+    for row in GREEN + CONFLICT + CI_RUNS + LINUX_RED + LINUX_SKIPPED_OTHER_RED:
+        if row[0].startswith('5 ') and not row[1]:
+            assert S.premerge_row(row) == row
+    assert S.premerge_row(NO_LINUX[-1])[1] is True

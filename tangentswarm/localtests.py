@@ -878,6 +878,10 @@ def _prepare_worktree(repo: str, head: str, branch: str, log_fp) -> Path:
             excl += ['-e', p]
         subprocess.run(['git', '-C', str(wt), 'clean', '-fd', *excl],
                        stdout=log_fp, stderr=subprocess.STDOUT, check=True)
+    # tangentswarm #795: the final tests run on the head merged onto main. Merge before the
+    # dependencies are picked (Codex on PR #797): main can change package-lock.json or the
+    # Python requirements, and the tests must run with the merged tree's packages.
+    MERGED_MAIN[str(wt)] = merge_main(wt, log_fp)
     # Install this commit's lockfile, the way GitHub web.yml runs npm ci. The checkout's own
     # node_modules can hold older packages.
     _use_lockfile_node_modules(wt, log_fp)
@@ -889,6 +893,7 @@ def _prepare_worktree(repo: str, head: str, branch: str, log_fp) -> Path:
 # merge branch". The Merging step tests the head merged onto the current origin/main, not the
 # bare head. A head that does not merge cleanly fails the run (the PR goes back to its worker).
 MAIN_REF = 'origin/main'
+MERGED_MAIN: dict = {}  # worktree path -> the sha of MAIN_REF that _prepare_worktree merged in
 MERGE_CONFLICT = 'the head does not merge cleanly onto'
 
 
@@ -1186,8 +1191,9 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             print(f"runner.lock wait={st['lock_wait_s']}s", file=log_fp, flush=True)
             st['current_group'] = 'preparing worktree'
             save()
+            MERGED_MAIN.pop(str(worktree(repo)), None)
             wt = _prepare_worktree(repo, head, branch, log_fp)
-            st['main'] = merge_main(wt, log_fp)  # tangentswarm #795: the merged tree
+            st['main'] = MERGED_MAIN.pop(str(wt), None)  # tangentswarm #795: the merged tree
             save()
 
             env_base = dict(os.environ)
