@@ -7,7 +7,11 @@
 // and the stopwatch age and heat of the Table view (fmtAge, heatOf) for the age.
 //
 // The data is `merge_queue` of the windows snapshot (web/server/dump_status.py):
-//   {state: 'empty'|'running'|'waiting'|'unknown', icon, text, note, since (unix s), pane, window}
+//   {state: 'empty'|'running'|'waiting'|'unknown', icon, text, note, since (unix s), pane, window,
+//    entered (unix s: when the PR in Staging entered it), suites ({done, total, failed} or null)}
+// tangentswarm #799: for a PR in Staging the age is the total time in Staging (from entered),
+// which no step or group change resets; the heat still comes from since (the last progress),
+// so a run that stopped moving still shows red.
 // This file is plain data and strings, so it is tested in node.
 import { fmtAge, heatOf } from './table-view.ts';
 
@@ -20,6 +24,8 @@ export interface MergeQueue {
   pane?: string;
   window?: string;
   waiting?: number[];
+  entered?: number | null;
+  suites?: { done: number; total: number; failed: number } | null;
 }
 
 export interface Indicator {
@@ -42,13 +48,17 @@ function esc(s: unknown): string {
 export function indicator(mq: MergeQueue | null | undefined, now: number): Indicator | null {
   if (!mq || typeof mq !== 'object' || !mq.state) return null;
   const icon = ICONS.has(mq.icon || '') ? (mq.icon as string) : 'none';
-  const since = typeof mq.since === 'number' && Number.isFinite(mq.since) && mq.since > 0 ? mq.since * 1000 : null;
+  const secs = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v * 1000 : null);
+  const since = secs(mq.since);
+  const entered = mq.state === 'running' ? secs(mq.entered) : null;
   const ms = since === null ? null : Math.max(0, now - since);
   // The empty queue is the OK state: its age is only a fact, never a warning color.
   const heat = ms === null || mq.state === 'empty' ? '' : heatOf(ms);
-  const age = ms === null ? '' : fmtAge(ms);
-  const when = since === null ? '' : `; changed ${age} ago (${new Date(since).toLocaleString()})`;
-  const title = `Merge Queue: ${mq.note || mq.text || mq.state}${when}`;
+  const stepAge = ms === null ? '' : fmtAge(ms);
+  const age = entered !== null ? fmtAge(Math.max(0, now - entered)) : stepAge;
+  const when = since === null ? '' : `; changed ${stepAge} ago (${new Date(since).toLocaleString()})`;
+  const inStaging = entered === null ? '' : `; in Staging ${age} (since ${new Date(entered).toLocaleString()})`;
+  const title = `Merge Queue: ${mq.note || mq.text || mq.state}${inStaging}${when}`;
   return { icon, text: mq.text || mq.state, age, heat, title };
 }
 

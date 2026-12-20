@@ -582,6 +582,25 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .badge.mqm-hr { background: none; color: var(--fg); border: 1px solid var(--muted); }
 .badge.mqm-canceled { background: var(--error); color: #fff; }
 .mqm-empty { padding: 4px; }
+/* the per-suite bars of the PR in Staging (tangentswarm #799): one compact row per suite */
+.mqm-total { margin-left: auto; font-weight: 600; }
+.mqm-suites { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; font-size: 11px; }
+.mqm-suite { display: grid; grid-template-columns: minmax(0, 7em) 1fr auto; align-items: center; gap: 6px; }
+.mqm-sname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mqm-bar { position: relative; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.mqm-fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--working); }
+.mqm-fill.mqm-ind { width: 100%; opacity: 0.6;
+  background: repeating-linear-gradient(45deg, var(--working) 0 6px, transparent 6px 12px); background-size: 17px 100%;
+  animation: mqm-stripes 1s linear infinite; }
+@keyframes mqm-stripes { from { background-position: 0 0; } to { background-position: 17px 0; } }
+.mqm-snum { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
+.mqm-s-running .mqm-fill { background-color: #58a6ff; }
+.mqm-s-running .mqm-fill.mqm-ind { background-color: transparent; background-image: repeating-linear-gradient(45deg, #58a6ff 0 6px, transparent 6px 12px); }
+.mqm-s-running .mqm-snum { color: var(--fg); }
+.mqm-s-failed .mqm-fill, .mqm-s-error .mqm-fill { background: var(--error); }
+.mqm-s-failed .mqm-snum, .mqm-sfail { color: var(--error); }
+.mqm-s-skipped, .mqm-s-canceled, .mqm-s-unknown { opacity: 0.45; }
+.mqm-s-skipped .mqm-sname { text-decoration: line-through; }
 @media (max-width: 700px) {
   .mqm-body { flex-direction: column; }
   .mqm-column { width: auto; max-width: none; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--line); }

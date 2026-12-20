@@ -10,7 +10,7 @@ import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
-import { indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
+import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
@@ -488,8 +488,11 @@ const mqNow = () => (last && last.merge_queue) || null;
 
 function paintMq() {
   const mq = mqNow();
-  mqStatusEl.innerHTML = indicatorHtml(mq, Date.now());
-  const tip = mqStatusEl.querySelector('.mq-text') ? `${(mq && mq.note) || ''}. Click to see its screen.` : '';
+  const at = Date.now();
+  mqStatusEl.innerHTML = indicatorHtml(mq, at);
+  // #799: the tooltip has the detail: the suites, the total time in Staging and the step age
+  const s = indicator(mq, at);
+  const tip = s && mqStatusEl.querySelector('.mq-text') ? `${s.title}. Click to see its screen.` : '';
   mqStatusEl.title = tip;
   mqStatusEl.hidden = !mqStatusEl.innerHTML;
 }

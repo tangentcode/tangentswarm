@@ -81,13 +81,40 @@ def run_activity(run):
     return _latest(*times)
 
 
+def tests_view(cur, run):
+    """tangentswarm #799: what the page shows of the tests of the PR in the place, from the
+    place's current record and the local run record of its head (or None). Pure.
+
+    None: the place is empty. {'on': 'github'}: the tests run on GitHub (no local run of this
+    entry, the place dispatched GitHub workflows, or the local run timed out and the place fell
+    back to GitHub, #735): no suites. {'on': 'local', status, error, suites, summary}: the local
+    run of this head; suites is [] for a record of an older runner."""
+    if not isinstance(cur, dict) or not cur.get('pr'):
+        return None
+    if not isinstance(run, dict) or run.get('head') != cur.get('head'):
+        return {'on': 'github'}
+    entered = _int(cur.get('started'))
+    fin = _int(run.get('finished'))
+    if entered and fin and fin < entered and run.get('status') != 'running':
+        return {'on': 'github'}  # a run of an earlier entry of this head
+    from . import localtests
+    if cur.get('dispatched') or localtests.is_timeout(run):
+        return {'on': 'github'}
+    from . import suiteprogress
+    suites = [x for x in run.get('suites') or [] if isinstance(x, dict)]
+    return {'on': 'local', 'status': run.get('status') or '', 'error': run.get('error') or '',
+            'suites': suites, 'summary': suiteprogress.summary(suites)}
+
+
 def derive(place, run=None, run_at=None):
     """The status of the runner from the place record and the local run record of the PR in
     the place (or None). Pure: no reads.
 
-    {state, icon, text, note, since, pr, step, waiting}:
-    - 'running': a PR is in the place. text '#N step'; since is the place's last step or note
-      change (current.changed), or the run's newer progress (run_at), whichever is later.
+    {state, icon, text, note, since, entered, suites, pr, step, waiting}:
+    - 'running': a PR is in the place. text '#N step' (and 'D/T suites' when the local run
+      records its suites, #799); since is the place's last step or note change
+      (current.changed), or the run's newer progress (run_at), whichever is later; entered is
+      the time the PR entered the place (current.started), which no step change resets.
     - 'waiting': the place is empty, but PRs wait for it (the Merge Queue). This is not
       'empty': nothing moves, so the age shows a stuck queue. since is the last change: the
       newest waiting entry or the last PR that left the place.
@@ -98,7 +125,7 @@ def derive(place, run=None, run_at=None):
     waiting = place.get('waiting') if isinstance(place.get('waiting'), dict) else {}
     left = place.get('left') if isinstance(place.get('left'), dict) else {}
     nums = sorted((k for k in waiting if str(k).isdigit()), key=int)
-    out = {'pr': None, 'step': '', 'waiting': [int(k) for k in nums]}
+    out = {'pr': None, 'step': '', 'waiting': [int(k) for k in nums], 'entered': None, 'suites': None}
     if cur and cur.get('pr'):
         step = str(cur.get('step') or 'tests')
         run = run if isinstance(run, dict) and run.get('head') == cur.get('head') else None
@@ -108,10 +135,16 @@ def derive(place, run=None, run_at=None):
         note = str(cur.get('note') or f"#{cur['pr']} in the Staging place, step {step}")
         if run and step == 'tests':
             note += f" (local run: {status or '?'}, group {run.get('current_group') or '?'})"
+        tv = tests_view(cur, run) or {}
+        sm = tv.get('summary') if step == 'tests' else None
+        text = f"#{cur['pr']} {step}"
+        if sm:
+            text += f" {sm['done']}/{sm['total']} suites"
+            note += '; suites: ' + ', '.join(_suite_word(x) for x in tv['suites'])
         if nums:
             note += f"; waiting: {', '.join('#' + k for k in nums)}"
-        return dict(out, state='running', icon=icon, text=f"#{cur['pr']} {step}", note=note, since=since,
-                    pr=_int(cur['pr']), step=step)
+        return dict(out, state='running', icon=icon, text=text, note=note, since=since,
+                    entered=_int(cur.get('started')), suites=sm, pr=_int(cur['pr']), step=step)
     if nums:
         newest = _latest(*((waiting[k] or {}).get('since') for k in nums if isinstance(waiting[k], dict)))
         since = _latest(newest, left.get('at'))
@@ -121,6 +154,14 @@ def derive(place, run=None, run_at=None):
     if left.get('pr'):
         note += f"; the last PR to leave was #{left['pr']}" + (f" (to {left['to']})" if left.get('to') else '')
     return dict(out, state='empty', icon='ok', text='empty', note=note, since=_int(left.get('at')))
+
+
+def _suite_word(x):
+    """'vitest running 312/508', 'rs passed 40', 'mna skipped': one suite in the note."""
+    st = x.get('status') or '?'
+    done, total = x.get('completed') or 0, x.get('total')
+    count = f" {done}/{total}" if total else (f" {done}" if done else '')
+    return f"{x.get('name') or '?'} {st}{'' if st == 'skipped' else count}"
 
 
 def current_run(place=None):

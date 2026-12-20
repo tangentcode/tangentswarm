@@ -38,10 +38,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import codecs
+import threading
 import time
 import uuid
 
 from . import config
+from . import suiteprogress
 from . import testslot
 
 MODES = ('local', 'github')
@@ -517,6 +520,7 @@ def cancel(repo: str, head: str, why: str = '', state_dir: Path | None = None,
         end_run(st.get('run_tag'))
         st.update(status=CANCELED, finished=int(t), current_group=None,
                   error=f"local test run canceled{': ' + why if why else ''}")
+        suiteprogress.close(st.get('suites'), suiteprogress.CANCELED, t)  # #799
         write_state(repo, head, st, state_dir)
         return st
 
@@ -1138,6 +1142,77 @@ def leftover_session(log_text: str, before: float, cleared=(), proc: Path = Path
     return None
 
 
+# ---------------------------------------------------------------- per-suite progress (#799)
+
+PROGRESS_TICK_S = 2.0  # how often the runner reads a running group's output for its counts
+
+
+def all_suites(mod) -> list:
+    """Every group that the repo's scripts/affected-tests defines (its suites() table), or []
+    when the script has no such table."""
+    fn = getattr(mod, 'suites', None)
+    if not callable(fn):
+        return []
+    try:
+        table = fn('python3')
+    except Exception:
+        return []
+    return [str(k) for k in table] if isinstance(table, dict) else []
+
+
+def _suite_error(st: dict) -> None:
+    """The run stopped on a runner error in its current group: that suite ends as 'error' (a
+    group whose failure was the host's, #755, #763, or one that never got to run)."""
+    e = suiteprogress.find(st.get('suites') or [], st.get('current_group') or '')
+    if e and e.get('status') in (suiteprogress.QUEUED, suiteprogress.RUNNING, suiteprogress.FAILED):
+        suiteprogress.end(e, suiteprogress.ERROR, time.time())
+
+
+class Progress:
+    """tangentswarm #799: while one group runs, read its new output from the run log every
+    PROGRESS_TICK_S seconds, count its tests (suiteprogress.Counter) and save the record when the
+    counts changed. It reads only the bytes after its last read, in a thread of its own, so the
+    tests do not wait for it. The thread ends (and reads once more) when the block ends; the
+    record is changed by nobody else while the block runs."""
+
+    def __init__(self, log_path, offset: int, e: dict, save, tick: float | None = None):
+        self.path, self.pos, self.e, self.save = str(log_path), offset, e, save
+        self.tick = PROGRESS_TICK_S if tick is None else tick
+        self.counter = suiteprogress.Counter()
+        self.dec = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self.halt = threading.Event()
+        self.th = threading.Thread(target=self._loop, name='localtests-progress', daemon=True)
+
+    def poll(self) -> bool:
+        with open(self.path, 'rb') as f:
+            f.seek(self.pos)
+            data = f.read()
+        self.pos += len(data)
+        self.counter.feed(self.dec.decode(data))
+        return self.counter.apply(self.e)
+
+    def _loop(self):
+        while not self.halt.wait(self.tick):
+            try:
+                if self.poll():
+                    self.save()
+            except Exception:  # the counts are only shown: they never stop a run
+                pass
+
+    def __enter__(self):
+        self.th.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.halt.set()
+        self.th.join()
+        try:
+            self.poll()
+        except Exception:
+            pass
+        return False
+
+
 def run_once(repo: str, pr: int, head: str, branch: str = '',
              log_path: str | None = None, state_dir: Path | None = None) -> int:
     d = repo_dir(repo, state_dir)
@@ -1161,7 +1236,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             'repo': repo, 'pr': int(pr), 'head': head, 'branch': branch or '',
             'status': 'running', 'pid': os.getpid(),
             'started': st.get('started') or int(t0_all),
-            'groups': [], 'current_group': 'waiting for runner lock', 'log': str(lp),
+            'groups': [], 'suites': [], 'current_group': 'waiting for runner lock', 'log': str(lp),
             'load_before': load_before, 'mem_before': mem_before,
             'exec_clock': 1, 'slot_events': str(events), 'run_tag': run_tag,
         })
@@ -1210,6 +1285,11 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             groups, skipped = pick_groups(repo, groups)
             st['changed_paths'] = len(paths)
             st['notes'] = list(notes)
+            # #799: every suite of the repo, with the selected ones queued, saved with the plan
+            configured = suites(repo)
+            order = [*configured, *skipped] if configured is not None else all_suites(mod)
+            st['suites'] = suiteprogress.plan(order, [g.name for g in groups], configured)
+            save()
             print(f"changed_paths={len(paths)} selected={[g.name for g in groups]}", file=log_fp, flush=True)
             if skipped:
                 print(f"  skipped groups not in [staging_tests] suites: {skipped}", file=log_fp, flush=True)
@@ -1243,9 +1323,13 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 waited0 = slot_wait_s(events, t0)
                 log_fp.flush()
                 group_offset = log_fp.tell()
+                suite = suiteprogress.find(st['suites'], g.name) or suiteprogress.entry(g.name)
+                suiteprogress.start(suite, t0)
+                save()
                 try:
-                    r = subprocess.run(slot + list(g.argv), cwd=wt / g.cwd, env={**env_base, **g.env},
-                                       stdout=log_fp, stderr=subprocess.STDOUT)
+                    with Progress(lp, group_offset, suite, save):  # #799: the live counts
+                        r = subprocess.run(slot + list(g.argv), cwd=wt / g.cwd, env={**env_base, **g.env},
+                                           stdout=log_fp, stderr=subprocess.STDOUT)
                     group_text = ''
                     if r.returncode != 0:
                         log_fp.flush()
@@ -1287,6 +1371,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                     'status': 'pass' if r.returncode == 0 else 'fail',
                     'duration_s': dt, 'wait_s': gw, 'exec_s': ge, 'load': ld,
                 })
+                suiteprogress.end(suite, suiteprogress.PASSED if r.returncode == 0 else suiteprogress.FAILED, t1)
                 print(f"--- [{g.name}] exit={r.returncode} duration={dt}s wait={gw}s exec={ge}s "
                       f"load={ld} | {mm} ---", file=log_fp, flush=True)
                 if r.returncode != 0 and g.name == 'vitest' and vitest_rpc_timeout_only(group_text):
@@ -1311,9 +1396,11 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
         except SetupError as e:  # tangentswarm #712, #755: the host's fault, not the PR's
             st['error'] = f"runner {'host' if isinstance(e, HostError) else 'setup'} error: {e}"
             st['status'] = 'error'
+            _suite_error(st)
         except Exception as e:
             st['error'] = f'{type(e).__name__}: {e}'
             st['status'] = 'fail'
+            _suite_error(st)
         finally:
             holds.close()
             load_after, mem_after = _load_mem_snapshot()
@@ -1328,6 +1415,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             if st.get('status') == 'running':  # interrupted: never leave 'running' behind (#752: 'error')
                 st['status'] = 'error'
                 st['error'] = st.get('error') or 'local test runner was interrupted'
+            # #799: no suite stays 'running' or 'queued' in an ended run
+            suiteprogress.close(st.get('suites'), suiteprogress.ERROR, t_end)
             save()
             _append_tsv(st, d)
             print(f"\n=== localtests {st['status']}: {st.get('error') or summary(st)} "
