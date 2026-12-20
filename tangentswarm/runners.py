@@ -38,6 +38,12 @@ REPORT_RULE = (
     "for done, needs_input(pr, question) for a question. If both are missing, push and stop: the "
     "Stop hook is the fallback.")
 
+# tangentswarm #746 (Michal 2026-12-20): worker test runs are ultra-targeted. Staging and the
+# Merge Queue run the full checks, so the brief and every rework relay say this one line, and no
+# relay asks for test counts (a count makes a worker rerun whole groups).
+TEST_RULE = ("Run only the exact test files you add or change, through ~/bin/test-slot, never the "
+             "whole suite.")
+
 # (local text, cloud text). {pr} is the PR number. Each local text must appear word for word in
 # the text it is for (tests/test_runners.py checks every pair against the real brief and relay).
 SWAPS = (
@@ -54,8 +60,7 @@ SWAPS = (
      CLOUD_ASK),
     ("Never ask Michal in your pane.", "Never ask Michal any other way."),
     # launcher.brief_text: tests
-    ("Run only the exact test files you add or change, through ~/bin/test-slot, never the "
-     "whole suite.",
+    (TEST_RULE,
      "Run only the exact test files you add or change, with the repo's own test command on your "
      "VM, never the whole suite."),
     # launcher.brief_text: the last step

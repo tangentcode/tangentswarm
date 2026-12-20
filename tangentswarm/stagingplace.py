@@ -75,6 +75,7 @@ import time
 from pathlib import Path
 
 from . import board, boards, gatechecks, proc
+from .runners import TEST_RULE  # tangentswarm #746
 
 LABEL = board.HUMAN_REVIEW_LABEL
 # tangentswarm #494: web.yml (the web unit tests) gates the merge too, as rs and mna do.
@@ -562,6 +563,12 @@ def comment(repo, n, head, body):
     return None if r.returncode == 0 else ((r.stderr or r.stdout or '').strip()[:200] or f'rc={r.returncode}')
 
 
+def send_back_text(n, left, reason):
+    """The default relay of a PR that the Staging place sends back (Place.send_back)."""
+    return (f"Coordinator: #{n} {left}: {reason}. Fix the root cause. {TEST_RULE} Then push, and "
+            "report the head commit.")
+
+
 # -- the driver ---------------------------------------------------------------------------
 
 class Place:
@@ -771,8 +778,7 @@ class Place:
         one-line reason of the move log and the notes has none."""
         n, head = p['number'], p.get('head') or ''
         left = 'left the Staging place' if frm == board.STAGING else 'may not enter the Staging place'
-        text = text or (f"Coordinator: #{n} {left}: {reason}. Fix the root cause, push, and "
-                        "report the head commit and test counts.")
+        text = text or send_back_text(n, left, reason)
         if log:
             text = f"{text} {log_relay(log)}".rstrip()
         if self.dry:
