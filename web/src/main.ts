@@ -19,6 +19,7 @@ import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
 import { wireLongPress } from './long-press.ts';
+import { wireColHover } from './col-hover.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
 import { drawBoards, fallbackNote, gsLoader, readPetri, writePetri } from './petri-board.ts';
 
@@ -672,6 +673,8 @@ const boardsErrorEl = document.querySelector('#boards-error');
 const viewBoardsEl = document.querySelector('#view-boards');
 const viewWindowsEl = document.querySelector('#view-windows');
 const tableEl = document.querySelector('#table-view');   // the Table view (#629): the same data and bar
+// The hovered column: its head and its cells are marked, and marked again after each draw (#777).
+const colHover = wireColHover(tableEl);
 // tangentswarm #663: in the Table view the board tabs and the tools move into the table head
 // (bar-place.ts). The "<N>/<M> active" line shows only there.
 const barItems = { bar: document.querySelector('.boards-bar'), tabs: boardTabsEl, tools: document.querySelector('#boards-tools'), table: tableEl };
@@ -988,6 +991,7 @@ function renderBoards() {
     // Out of the table first: the new draw would drop them with the old head.
     placeBarItems(false);
     tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow(), touched);
+    colHover.refresh();
     placeBarItems(true);
     lastTable = t;
     if (touchedStale()) loadTouched();

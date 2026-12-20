@@ -444,6 +444,13 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table tr.tv-lane td { background: var(--head); padding: 2px 8px; font-size: 13px; font-weight: 700; border-top: 1px solid var(--line); }
 .tv-table tr.tv-lane .cnt { color: var(--muted); font-weight: 400; margin-left: 8px; font-size: 12px; }
 .tv-table tr.row:hover td { background-color: #171b24; }
+/* The hovered column (#777): col-hover.ts marks its cells and its slanted head. The colors are
+   opaque, as the head is sticky (#631). The cell where the row and the column cross is lighter.
+   A soloed head keeps its own color; the hidden (off) head keeps its strike-out. */
+.tv-table td.cell.col-hover { background-color: #171b24; }
+.tv-table tr.row:hover td.cell.col-hover { background-color: #222838; }
+.tv-table thead th.col.col-hover:not(.solo) { background-color: #222838; }
+.tv-table th.col.col-hover .rot { background-color: #222838; border-radius: 3px; }
 .tv-table tr.clickable { cursor: pointer; }
 .sq { display: inline-block; width: 12px; height: 12px; vertical-align: middle; margin: 1px; }
 .sq.issue { background: var(--working); border-radius: 2px; }
