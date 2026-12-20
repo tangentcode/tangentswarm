@@ -59,7 +59,7 @@ def conflicts(staging, main, clean, cache):
 
 
 def _col(p):
-    return {board.READY: 'Ready', board.HUMAN_REVIEW: 'Human Review'}.get(p.get('col'), 'Staging')
+    return {board.READY: 'Ready', board.HUMAN_REVIEW: 'Human Review'}.get(p.get('col'), board.shown(board.STAGING))
 
 
 def relay_text(n, branch, head, main):

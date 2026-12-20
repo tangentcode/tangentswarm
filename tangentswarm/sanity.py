@@ -105,11 +105,11 @@ FORGET = int(os.environ.get('SANITY_FORGET', '21600'))
 WORK2 = 'work2'
 
 ISSUE_COLS = (board.INBOX, board.DISCUSS, board.TRIAGE, board.BACKLOG, board.ACTIVE)
-FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.NEEDS_INPUT, board.READY, board.STAGING,
+FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.NEEDS_INPUT, board.READY, board.STAGING,
              board.HUMAN_REVIEW)
 PR_COLS = FLOW_COLS + (board.DONE, board.CANCELED, board.BLOCKED)
 DRAFT_COLS = board.DRAFT_COLS
-READY_COLS = (board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY, board.STAGING, board.HUMAN_REVIEW)
+READY_COLS = (board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY, board.STAGING, board.HUMAN_REVIEW)
 BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an issue with it may wait in Blocked
 DEFERRED = 'Deferred'  # #82: a valid holding column of Project 4 (no option id in the config)
 

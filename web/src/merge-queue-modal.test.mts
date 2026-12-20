@@ -117,7 +117,7 @@ describe('the card column', () => {
 
   it('an empty place says so', () => {
     const el = mount(place({current: null, waiting: []}))
-    expect(el.textContent).toContain('Staging is empty.')
+    expect(el.textContent).toContain('Merging is empty.')
     expect(el.textContent).toContain('No PR waits.')
   })
 })
@@ -287,7 +287,7 @@ describe('the modal', () => {
     mq.open()
     await settle(); await settle()
     ;(app.querySelectorAll('.mqm-tab')[1] as HTMLElement).click()
-    expect(app.querySelector('#mqm-column')!.textContent).toContain('Staging is empty.')
+    expect(app.querySelector('#mqm-column')!.textContent).toContain('Merging is empty.')
     expect(mq.state().sel).toBe(1)
     mq.close(); app.remove()
   })

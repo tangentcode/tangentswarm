@@ -1,7 +1,8 @@
 """swarm-staging-tests: run a repo's Staging tests on this host or on GitHub, per repo (PR #677).
 
-The Staging step and the Ready merge of a staged repo need its Linux tests to pass on the
-PR head. "github" (the default) dispatches the GitHub workflows, as before. "local" runs the
+The Merging step (the Staging place) and the Ready merge of a staged repo need its Linux tests
+to pass on the PR head. A local run tests the head merged onto the current origin/main
+(merge_main, tangentswarm #795). "github" (the default) dispatches the GitHub workflows, as before. "local" runs the
 repo's scripts/affected-tests here instead, one group after the other, in ~/bin/test-slot
 (one slot, hard memory cap, nice 10, idle IO), in a detached worktree of its own. No GitHub
 workflow file changes: switch back to "github" at any time.
@@ -884,6 +885,33 @@ def _prepare_worktree(repo: str, head: str, branch: str, log_fp) -> Path:
     return wt
 
 
+# tangentswarm #795 (Michal 2026-12-20 2:55 PM ET): "running the final tests after we're on the
+# merge branch". The Merging step tests the head merged onto the current origin/main, not the
+# bare head. A head that does not merge cleanly fails the run (the PR goes back to its worker).
+MAIN_REF = 'origin/main'
+MERGE_CONFLICT = 'the head does not merge cleanly onto'
+
+
+def merge_main(wt: Path, log_fp, ref: str = MAIN_REF) -> str:
+    """Merge ref into the detached test worktree wt (a merge commit that no branch keeps).
+    Returns the sha of ref that the tests run on. A conflict aborts the merge and raises
+    RuntimeError (the run fails: the PR, not the host, must fix it)."""
+    base = subprocess.run(['git', '-C', str(wt), 'rev-parse', '--verify', f'{ref}^{{commit}}'],
+                          capture_output=True, text=True)
+    if base.returncode != 0:
+        raise SetupError(f"{ref} is not known in the test worktree")
+    sha = base.stdout.strip()
+    r = subprocess.run(['git', '-C', str(wt), '-c', 'user.name=swarm-localtests',
+                        '-c', 'user.email=swarm-localtests@localhost', 'merge', '--no-edit', '--no-ff',
+                        '-m', f'localtests: merge {ref} for the final tests', sha],
+                       stdout=log_fp, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        subprocess.run(['git', '-C', str(wt), 'merge', '--abort'], stdout=log_fp, stderr=subprocess.STDOUT)
+        raise RuntimeError(f"{MERGE_CONFLICT} {ref} ({sha[:8]}): update the branch onto main")
+    print(f"merged {ref} {sha[:8]} into the test worktree", file=log_fp, flush=True)
+    return sha
+
+
 def _load_affected_tests(wt: Path):
     script = wt / RUNNER_SCRIPT
     loader = SourceFileLoader('affected_tests', str(script))
@@ -1159,6 +1187,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             st['current_group'] = 'preparing worktree'
             save()
             wt = _prepare_worktree(repo, head, branch, log_fp)
+            st['main'] = merge_main(wt, log_fp)  # tangentswarm #795: the merged tree
+            save()
 
             env_base = dict(os.environ)
             env_base['CARGO_TARGET_DIR'] = str(checkout(repo) / 'tools/mna/target')

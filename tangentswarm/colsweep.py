@@ -63,7 +63,7 @@ from pathlib import Path
 from . import board
 
 ISSUE_COLS = (board.INBOX, board.TRIAGE, board.DISCUSS, board.BACKLOG, board.ACTIVE)
-PR_FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY, board.STAGING,
+PR_FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY, board.STAGING,
                 board.HUMAN_REVIEW)
 HOLD_ISSUE_COLS = (board.BLOCKED,)  # an open issue here was put on hold: Triage
 BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an open issue in Blocked with this label is held there

@@ -242,7 +242,7 @@ def test_agents_screen_lines(monkeypatch):
     body = '\n'.join(lines)
     assert 'mn-1-busy' in body and 'tests: pytest -q' in body and '#601' in body and 'In Progress' in body
     idle = next(l for l in lines if 'mn-2-idle' in l)
-    assert 'idle 10m' in idle and 'Staging' in idle
+    assert 'idle 10m' in idle and 'Merging' in idle  # tangentswarm #795: Pending is shown as Merging
     shell = next(l for l in lines if 'mn-3-shell' in l)
     assert 'no claude' in shell and '1 other: server.js' in shell
     assert lines[-1].startswith('3 panes; 2 with a Claude (1 active); 1 running tests')

@@ -1300,6 +1300,29 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   waiting Auto Review card to Merge Queue (a failed move, or a PR that waited before the
   column existed), and moves a Merge Queue card that does not wait on its head back to Auto
   Review. A new head in Merge Queue goes back to Auto Review (the webhook, and the place).
+- Pre-Merge (tangentswarm #795). The pipeline is Auto Review -> Pre-Merge -> Merge Queue ->
+  Merging -> Human Review or Ready. On a board with option ids for `Merge Queue` and
+  `Pre-Merge`, a PR that passes its MinBot check goes to Pre-Merge, not to Merge Queue. Each
+  cascade pass checks every Pre-Merge PR, many at once (`Place.premerge`): hr-gate's rows on the
+  head without row 6 (served) and row 9 (stack-clean), which need the staging deploy and the
+  PRs ahead, and the body status text (#130). A PR is checked again at most every
+  `SWARM_PREMERGE_EVERY` s (60). A pass moves the card to Merge Queue; its waiting record
+  starts there, so the queue order counts from that time. A hard failure goes to In Progress
+  with one comment and one relay. A wait on worker jobs (7a screenshots from a local run of the
+  real app, 7b body, status text) relays the jobs and keeps the worker running, with the same
+  clocks as the place: resume at 5 and 20 min, In Progress after 60 min with no progress. Any
+  other wait goes to In Progress after `SWARM_PLACE_TIMEOUT` (90 min). A new head goes back to
+  Auto Review. A Pre-Merge card with no record (a hand move) gets one: its checks include the
+  MinBot rows. Rollout: deploy the code first, then add the `Pre-Merge` Status option on the
+  board, then put its id in the config. Without the id, nothing changes.
+- Merging (tangentswarm #795). The column with the internal key and option name `Pending` was
+  shown as Staging. It is shown as Merging now; its option ids stay the same (as Parked ->
+  Blocked kept its id, #432). The swarm reads `Staging` and `Merging` as the same column, so
+  the GitHub option can be renamed at any time. Merging does only the work that depends on
+  main or on other PRs: the local tests on the head merged onto the current `origin/main`
+  (`localtests.merge_main`; a conflict sends the PR back), the pre-staging deploy and its
+  served check, and the full gate again (row 8, row 9, a new head, a draft and the closing
+  link can change while a PR waits).
 - When the Staging column is empty, `swarm-advance --cascade` takes the next waiting PR in
   pick order. A PR without the `human-review` label enters only when no other unlabeled PR
   is in Staging or Ready.
@@ -1313,8 +1336,8 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   drops the request otherwise. It moves the card back to the queue column, stops the local
   test run (`localtests.cancel`), marks the PR `canceled` at the back of the queue, and starts
   the next waiting PR in the same pass. A failed move keeps the request for the next pass.
-- In Staging: the tests on the head, the pre-staging deploy, the served check and hr-gate's
-  rows. A pass moves the card by its label: Human Review or Ready. A new head goes back to
+- In Staging (shown as Merging): the tests on the head (local tests: merged onto main), the
+  pre-staging deploy, the served check and hr-gate's rows. A pass moves the card by its label: Human Review or Ready. A new head goes back to
   Auto Review; a red test or a conflict goes to In Progress.
 - CI runs once per head, here (tangentswarm #531). A push to a PR branch starts no test run:
   the test workflows (`SWARM_STAGING_TESTS`) have no `pull_request` trigger, and the place

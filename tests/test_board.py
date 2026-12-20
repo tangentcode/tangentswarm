@@ -13,7 +13,7 @@ def test_unknown_id_falls_back_to_the_name_and_missing_value_is_none():
 
 
 def test_event_names_include_old_and_new_names():
-    assert board.event_names(board.STAGING) == {'Pending', 'Approved', 'Staging'}
+    assert board.event_names(board.STAGING) == {'Pending', 'Approved', 'Staging', 'Merging'}  # #795
 
 
 def test_board_prs_uses_option_ids():

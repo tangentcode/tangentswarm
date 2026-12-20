@@ -277,6 +277,13 @@ def test_shots_relay_tells_the_worker_to_use_a_throwaway_user_or_scratch_root():
     assert SCRATCH_RULE in text and 'staging' in text and text.isascii()
 
 
+def test_the_screenshot_job_asks_for_a_local_run_of_the_real_app():
+    """tangentswarm #795: the job comes in Pre-Merge, before staging serves the head."""
+    text = flow.shots_text(7)
+    assert 'local run of the real app' in text and 'does not serve your head yet' in text
+    assert 'it serves work with your head' not in text
+
+
 # --- tangentswarm #101: drop parking ---------------------------------------------
 
 def test_a_conflicting_pr_with_no_worktree_waits_for_a_worker_start_with_its_relay(monkeypatch):

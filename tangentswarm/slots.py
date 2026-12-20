@@ -736,7 +736,7 @@ def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=No
         if not c.get('pane'):
             out(f"park: #{n} Claude pid {c['pid']} is not in the {TMUX_SESSION} tmux session: not parked")
             continue
-        col = 'Staging' if ready[n] == board.STAGING else ready[n]
+        col = board.shown(ready[n])
         if ready[n] != board.READY and c.get('status') not in (None, 'idle'):
             continue  # MethBot 4:13 AM ET: past Ready, park only an idle Claude
         if dry:

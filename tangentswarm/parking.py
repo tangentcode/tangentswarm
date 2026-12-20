@@ -903,18 +903,20 @@ def hold_reason(repo=None, pr=None, cwd=None, table=None, root=None):
         a test-slot run in flight.
     Keys are repo-qualified: #864 of another repo is not the place's #864."""
     from . import stagingplace
-    h = stagingplace.job_holder()
-    if h:
+    where = None  # tangentswarm #795: the PR in the place, then each Pre-Merge PR with a job
+    for h in stagingplace.job_holders():
         mine = str(pr or '') == str(h['pr']) and _same_repo(repo, h['repo'])
-        cwd = cwd() if callable(cwd) else cwd  # read only when the place waits on a job
         if not mine and cwd and h['branch']:
-            from . import sanity
-            top = sanity.worktree_root(str(cwd))
-            r, b = sanity.git_info(top) if top else (None, None)
+            if where is None:  # read only when the place waits on a job, and only once
+                cwd = cwd() if callable(cwd) else cwd
+                from . import sanity
+                top = sanity.worktree_root(str(cwd)) if cwd else None
+                where = sanity.git_info(top) if top else (None, None)
+            r, b = where
             mine = b == h['branch'] and _same_repo(r, h['repo'])
         if mine:
-            return (f"its PR {h['repo']}#{h['pr']} holds the Staging place with an open worker job "
-                    f"({', '.join(h['jobs'])})")
+            what = 'holds the Staging place' if h['where'] == 'place' else 'is in Pre-Merge'
+            return f"its PR {h['repo']}#{h['pr']} {what} with an open worker job ({', '.join(h['jobs'])})"
     if table is not None and root:
         runs = test_slot_runs(table, root)
         if runs:

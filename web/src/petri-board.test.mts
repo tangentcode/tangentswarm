@@ -217,13 +217,32 @@ describe('Merge Queue (tangentswarm #741)', () => {
     expect(at('merge-queue').y).toBeLessThan(at('staging').y)
     expect(at('merge-queue').x).toBe(at('staging').x)
   })
-  it('draws Auto Review -> Merge Queue -> Staging, and no arc that skips the queue', () => {
+  it('draws Auto Review -> Pre-Merge -> Merge Queue -> Merging, and no arc that skips the queue', () => {
     const arcs = ARCS.map(([a, b]) => `${a}>${b}`)
-    for (const a of ['auto-review>clean-post-check', 'clean-post-check>merge-queue', 'merge-queue>next-in-line',
-      'next-in-line>staging']) expect(arcs).toContain(a)
-    expect(arcs).not.toContain('clean-post-check>staging')
+    for (const a of ['auto-review>clean-post-check', 'clean-post-check>pre-merge', 'pre-merge>pre-merge-pass',
+      'pre-merge-pass>merge-queue', 'merge-queue>next-in-line', 'next-in-line>staging']) expect(arcs).toContain(a)
+    for (const a of ['clean-post-check>staging', 'clean-post-check>merge-queue']) expect(arcs).not.toContain(a)
     const step = (id: string) => STEPS.find((s) => s[0] === id)!
-    expect(step('clean-post-check')[2]).toBeLessThan(PLACES.find((p) => p.id === 'merge-queue')!.y)
+    expect(step('clean-post-check')[2]).toBeLessThan(PLACES.find((p) => p.id === 'pre-merge')!.y)
+    expect(step('pre-merge-pass')[2]).toBeLessThan(PLACES.find((p) => p.id === 'merge-queue')!.y)
     expect(step('next-in-line')[2]).toBeGreaterThan(PLACES.find((p) => p.id === 'merge-queue')!.y)
+  })
+})
+
+describe('Pre-Merge and Merging (tangentswarm #795)', () => {
+  it('has a Pre-Merge place between Auto Review and Merge Queue, on the same spine', () => {
+    const at = (id: string) => PLACES.find((p) => p.id === id)!
+    expect(placeFor('Pre-Merge')?.id).toBe('pre-merge')
+    expect(at('auto-review').y).toBeLessThan(at('pre-merge').y)
+    expect(at('pre-merge').y).toBeLessThan(at('merge-queue').y)
+    expect(at('pre-merge').x).toBe(at('merge-queue').x)
+  })
+  it('a failed Pre-Merge check goes back to In Progress', () => {
+    const arcs = ARCS.map(([a, b]) => `${a}>${b}`)
+    expect(arcs).toContain('pre-merge>pre-merge-fails')
+    expect(arcs).toContain('pre-merge-fails>in-progress')
+  })
+  it('maps Merging, and the old names Staging and Pending, to the one-at-a-time place', () => {
+    for (const name of ['Merging', 'Staging', 'Pending']) expect(placeFor(name)?.id).toBe('staging')
   })
 })

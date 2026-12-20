@@ -237,6 +237,7 @@ def fake_runner(monkeypatch, tmp_path, groups, wait=0.4, prepare=None):
     wt.mkdir(exist_ok=True)
     mod = SimpleNamespace(changed=lambda base, w: ['web/x.ts'], plan=lambda paths, w: (groups, []))
     monkeypatch.setattr(L, '_prepare_worktree', prepare or (lambda repo, head, branch, log: wt))
+    monkeypatch.setattr(L, 'merge_main', lambda w, log: 'f' * 40)  # tangentswarm #795: no real git here
     monkeypatch.setattr(L, '_load_affected_tests', lambda w: mod)
     monkeypatch.setattr(L, '_wake_cascade', lambda repo, pr, status: None)
     monkeypatch.setattr(L, '_load_mem_snapshot', lambda: ('0 0 0', 'mem'))

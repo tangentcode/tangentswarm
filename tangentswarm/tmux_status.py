@@ -264,7 +264,7 @@ def read_zoom(pane, history=ZOOM_HISTORY):
 
 LABEL = {'working': 'WORKING', 'blocked': 'BLOCKED', 'limit': 'LIMIT', 'idle': 'IDLE', 'shell': 'shell', 'program': 'program'}
 CLAUDE_CLASSES = ('working', 'blocked', 'limit', 'idle')
-CARD_NAMES = {'Pending': 'Staging'}   # board.STAGING keeps the internal key "Pending"
+CARD_NAMES = {'Pending': 'Merging'}   # board.STAGING keeps the internal key "Pending" (shown as Merging: #795)
 
 
 def ago(s):

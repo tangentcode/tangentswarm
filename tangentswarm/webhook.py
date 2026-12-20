@@ -1913,7 +1913,7 @@ class Executor:
         if col != board.AUTO_REVIEW:
             self.move(a.pr, item, board.AUTO_REVIEW, retry=True, expect=(col,))
         self.ask_codex(a.pr, head, full, col=col, item=item)
-        if col in (board.MERGE_QUEUE, board.READY, board.STAGING, board.HUMAN_REVIEW):  # #741: Merge Queue too
+        if col in (board.PRE_MERGE, board.MERGE_QUEUE, board.READY, board.STAGING, board.HUMAN_REVIEW):  # #741, #795
             self.cascade(f'#{a.pr} left {col} with a new head')
 
     def do_relay(self, a):
@@ -1930,7 +1930,8 @@ class Executor:
             return self.note(f"#{a.pr}: owner bot comment while in {col}: no relay")
         if col in (board.HUMAN_REVIEW, board.NEEDS_INPUT):
             return self.note(f"#{a.pr}: comment while in {col}: waiting for Michal's card move")
-        if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY, board.STAGING):
+        if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY,
+                       board.STAGING):
             return self.note(f"#{a.pr}: comment while in {col}: no relay")
         text = (f"Coordinator: #{a.pr}: {a.args.get('author')} commented ({a.args.get('url')}): "
                 f"{' '.join((a.args.get('body') or '').split())[:600]} {self.root_cause()}")

@@ -483,7 +483,7 @@ function workersChanged() {
 const MQ_TICK_MS = 30000;
 const mqOpenEl = document.querySelector('#mq-open');
 const mqStatusEl = document.querySelector('#mq-status');
-const MQ_LABEL = 'Merge Queue (local Staging runner)';
+const MQ_LABEL = 'Merge Queue (local Merging runner)';  // tangentswarm #795: Staging is shown as Merging
 const mqNow = () => (last && last.merge_queue) || null;
 
 function paintMq() {

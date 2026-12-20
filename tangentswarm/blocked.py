@@ -191,7 +191,7 @@ def _closes(node, repo):
 # follows its issue's hold (tangentswarm #607) is still in Blocked when the issue is lifted.
 # The keys are board's (Pending is the Staging column); work_prs also takes their other names.
 # tangentswarm #741: Merge Queue (a PR that waits for the Staging place) is work too.
-WORK_PR_COLS = ('In Progress', 'Auto Review', 'Merge Queue', 'Needs Input', 'Ready', 'Pending', 'Human Review',
+WORK_PR_COLS = ('In Progress', 'Auto Review', 'Pre-Merge', 'Merge Queue', 'Needs Input', 'Ready', 'Pending', 'Human Review',
                 'Blocked')
 
 
@@ -909,7 +909,7 @@ FOLLOW_LIFT_MARK = '<!-- swarm-blocked-follow-lifted -->'
 # the flow columns a held issue's PR leaves for Blocked. Not Needs Input: there the PR waits for
 # an answer to its worker's question, and an answer must still reach it.
 # tangentswarm #741 (Codex on PR #742): Merge Queue too, or a held issue's PR could take the Staging place.
-FOLLOW_COLS = ('In Progress', 'Auto Review', 'Merge Queue', 'Ready', 'Pending', 'Human Review')
+FOLLOW_COLS = ('In Progress', 'Auto Review', 'Pre-Merge', 'Merge Queue', 'Ready', 'Pending', 'Human Review')
 
 
 def follow_body(issues):

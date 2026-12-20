@@ -253,7 +253,7 @@ def test_why_idle_texts():
     w.branch = 'mn-1-t'
     assert ts.why_idle(w) == 'idle ?, no open PR on the board for mn-1-t'
     w.pr, w.draft, w.card, w.idle_s = 7, True, 'Pending', 3 * 3600 + 5
-    assert ts.why_idle(w) == 'idle 3h, PR #7 draft Staging'
+    assert ts.why_idle(w) == 'idle 3h, PR #7 draft Merging'  # tangentswarm #795
     w.card = ''
     assert ts.why_idle(w) == 'idle 3h, PR #7 draft no column'
 

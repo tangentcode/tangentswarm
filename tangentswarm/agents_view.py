@@ -95,7 +95,7 @@ def procs_text(r):
     return '; '.join(out)
 
 
-CARD_NAMES = {'Pending': 'Staging'}  # board.STAGING keeps the internal key "Pending"
+CARD_NAMES = {'Pending': 'Merging'}  # board.STAGING keeps the internal key "Pending" (shown as Merging: #795)
 
 
 def row(r, width=200):

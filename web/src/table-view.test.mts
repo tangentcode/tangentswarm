@@ -1157,6 +1157,13 @@ describe('Merge Queue right before Staging (#776)', () => {
     expect(tableColumnOrder(['A', 'Merge Queue', 'Done'])).toEqual(['A', 'Merge Queue', 'Done'])
   })
 
+  it('tableColumnOrder: Pre-Merge goes right before Merge Queue, before Merging (tangentswarm #795)', () => {
+    expect(tableColumnOrder(['A', 'Auto Review', 'Pre-Merge', 'Merge Queue', 'Needs Input', 'Ready', 'Merging', 'Done']))
+      .toEqual(['A', 'Auto Review', 'Needs Input', 'Ready', 'Pre-Merge', 'Merge Queue', 'Merging', 'Done'])
+    expect(tableColumnOrder(['Pre-Merge', 'Merge Queue', 'Ready', 'Staging']))
+      .toEqual(['Ready', 'Pre-Merge', 'Merge Queue', 'Staging'])
+  })
+
   it('tableColumnOrder: no Merge Queue: no change, and the input is not changed', () => {
     const cols = ['A', 'Ready', 'Staging']
     expect(tableColumnOrder(cols)).toEqual(cols)

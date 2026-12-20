@@ -383,6 +383,7 @@ def fake_runner(monkeypatch, tmp_path, groups, prepare=None):
     wt.mkdir(exist_ok=True)
     mod = SimpleNamespace(changed=lambda base, w: ['web/x.ts'], plan=lambda paths, w: (groups, ['n1']))
     monkeypatch.setattr(L, '_prepare_worktree', prepare or (lambda repo, head, branch, log: wt))
+    monkeypatch.setattr(L, 'merge_main', lambda w, log: 'f' * 40)  # tangentswarm #795: no real git here
     monkeypatch.setattr(L, '_load_affected_tests', lambda w: mod)
     woke = []
     monkeypatch.setattr(L, '_wake_cascade', lambda repo, pr, status: woke.append((repo, pr, status)))
@@ -1140,3 +1141,73 @@ def test_a_legacy_record_without_a_run_tag_kills_nothing(monkeypatch):
     assert L.end_run(None, kill=lambda *a, **kw: called.append(a) or []) == ([], [])
     assert L.clear_sessions(None, kill=lambda *a, **kw: called.append(a) or []) == ([], [])
     assert called == []
+
+
+# -- tangentswarm #795: the final tests run on the head merged onto main ----------------------
+
+def _git(cwd, *args):
+    import subprocess
+    return subprocess.run(['git', '-C', str(cwd), '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def merge_repo(tmp_path):
+    """A repo with main and a PR branch off its first commit; main moved on since."""
+    r = tmp_path / 'r'
+    r.mkdir()
+    _git(r, 'init', '-q', '-b', 'main')
+    (r / 'a.txt').write_text('one\n')
+    _git(r, 'add', '.')
+    _git(r, 'commit', '-qm', 'base')
+    _git(r, 'switch', '-qc', 'pr')
+    (r / 'b.txt').write_text('pr\n')
+    _git(r, 'add', '.')
+    _git(r, 'commit', '-qm', 'pr')
+    head = _git(r, 'rev-parse', 'HEAD')
+    _git(r, 'switch', '-q', 'main')
+    (r / 'c.txt').write_text('main\n')
+    _git(r, 'add', '.')
+    _git(r, 'commit', '-qm', 'main moved')
+    _git(r, 'update-ref', 'refs/remotes/origin/main', 'main')
+    _git(r, 'checkout', '-q', '--detach', head)
+    return r, head
+
+
+def test_merge_main_tests_the_head_merged_onto_main(merge_repo, tmp_path):
+    r, head = merge_repo
+    with open(tmp_path / 'log', 'w') as log:
+        sha = L.merge_main(r, log)
+    assert sha == _git(r, 'rev-parse', 'main')
+    assert (r / 'b.txt').exists() and (r / 'c.txt').exists()  # the PR's file and main's new file
+    assert _git(r, 'rev-parse', 'HEAD^1') == head and _git(r, 'rev-parse', 'HEAD^2') == sha
+
+
+def test_merge_main_fails_the_run_on_a_conflict_and_leaves_a_clean_tree(merge_repo, tmp_path):
+    r, head = merge_repo
+    _git(r, 'switch', '-q', 'main')
+    (r / 'b.txt').write_text('main too\n')
+    _git(r, 'add', '.')
+    _git(r, 'commit', '-qm', 'main adds b')
+    _git(r, 'update-ref', 'refs/remotes/origin/main', 'main')
+    _git(r, 'checkout', '-q', '--detach', head)
+    with open(tmp_path / 'log', 'w') as log, pytest.raises(RuntimeError, match=L.MERGE_CONFLICT):
+        L.merge_main(r, log)
+    assert _git(r, 'rev-parse', 'HEAD') == head and _git(r, 'status', '--porcelain') == ''
+
+
+def test_a_conflict_with_main_is_the_prs_failure_not_a_host_error(monkeypatch, tmp_path):
+    fake_runner(monkeypatch, tmp_path, [])
+
+    def conflict(w, log):
+        raise RuntimeError(f"{L.MERGE_CONFLICT} origin/main (abcdef12): update the branch onto main")
+    monkeypatch.setattr(L, 'merge_main', conflict)
+    L.run_once(PTW, 7, H)
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'fail' and L.MERGE_CONFLICT in st['error']
+
+
+def test_the_run_records_the_main_it_merged(monkeypatch, tmp_path):
+    fake_runner(monkeypatch, tmp_path, [])
+    L.run_once(PTW, 7, H)
+    assert L.read_state(PTW, H)['main'] == 'f' * 40
