@@ -15,7 +15,8 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, writeTableOpts } from './table-view.ts';
+import { ageCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
+import { createWhyCache } from './why-cache.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
@@ -744,7 +745,7 @@ document.body.append(popHost);
 function drawPop() {
   const r = tablePop && lastTable && boardsMode === 'table' && !tableEl.hidden ? rowByKey(lastTable, tablePop.key) : null;
   if (!r) { tablePop = null; popHost.innerHTML = ''; return; }
-  popHost.innerHTML = popoverHtml(r);
+  popHost.innerHTML = popoverHtml(r, whyCache.get(whyKey(r)));
   const el = popHost.firstElementChild;
   const tr = tableEl.querySelector(`tr[data-key="${CSS.escape(tablePop.key)}"]`);
   if (!tr) { closePop(); return; }
@@ -754,6 +755,28 @@ function drawPop() {
   el.style.top = `${tr.getBoundingClientRect().bottom + window.scrollY + 2}px`;
 }
 function closePop() { tablePop = null; drawPop(); }
+// Why a row waits (#788): the Needs Input question or the Blocked reason, from /status/api/why.
+// The popover of a waiting row asks for it at once; the other waiting rows of the table are
+// read one at a time in the background, so their tooltips get a preview. A new answer draws
+// the table again (at most once per WHY_DRAW_MS), which also draws the open popover.
+const whyCache = createWhyCache({
+  fetchWhy: async (key) => {
+    const res = await apiFetch(`/status/api/why?refs=${encodeURIComponent(key)}`, { cache: 'no-store' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  },
+  changed: () => scheduleWhyDraw(),
+});
+const WHY_DRAW_MS = 300;
+let whyDrawTimer = null;
+function scheduleWhyDraw() {
+  if (whyDrawTimer) return;
+  whyDrawTimer = setTimeout(() => {
+    whyDrawTimer = null;
+    if (boardsMode === 'table' && !tableEl.hidden) renderBoards();
+  }, WHY_DRAW_MS);
+}
 // The stopwatch column (#664): the touch times of /status/api/touched. They are read again when
 // they are older than TOUCHED_MS, and the age cells tick each TICK_MS with no redraw of the table.
 const TOUCHED_API = '/status/api/touched';
@@ -1030,11 +1053,12 @@ function renderBoards() {
     const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo, workers: workersNow(), touched });
     // Out of the table first: the new draw would drop them with the old head.
     placeBarItems(false);
-    tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow(), touched);
+    tableEl.innerHTML = boardNotes(shown) + tableHtml(t, markCue, workersNow(), touched, Date.now(), (r) => whyCache.get(whyKey(r)));
     colHover.refresh();
     placeBarItems(true);
     lastTable = t;
     if (touchedStale()) loadTouched();
+    if (!document.hidden) whyCache.prefetch(t.groups.flatMap((g) => g.rows.map(whyKey)));
     drawPop();
     // Only the number of rows shown (#633, #663), so the line stays short. The load time is the
     // tip. "<N>/<M> active" is #agents-active, set from the windows snapshot.
@@ -1163,6 +1187,8 @@ tableEl.addEventListener('click', (e) => {
   if (!tr) return;
   if (e.target.closest('td.age')) { closePop(); openHist(tr.dataset.key); return; }   // the stopwatch (#664)
   tablePop = tablePop && tablePop.key === tr.dataset.key ? null : { key: tr.dataset.key, x: e.pageX };
+  const popRow = tablePop && lastTable ? rowByKey(lastTable, tablePop.key) : null;
+  if (popRow) whyCache.load(whyKey(popRow));   // a row that waits (#788): read why, unless fresh
   drawPop();
 });
 // A long press on a column label on a phone solos it, or ends the solo, like a Ctrl-click (#696).

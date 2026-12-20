@@ -10,5 +10,5 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["node"]
   },
-  "include": ["server/ws.mts", "server/board-store.mts", "server/board-events.mts", "server/board-list.mts", "src/board-lanes.ts", "server/config.mts", "server/feed.mts", "server/version.mts", "server/site-auth.mts", "src/site-login.ts", "src/build-watch.ts", "src/page-state.ts", "src/swarm-events.ts", "src/server-clock.ts", "src/usage-bars.ts", "src/usage-strip.ts", "src/table-view.ts", "src/hist-timeline.ts", "src/move-cue.ts", "server/card-closes.mts", "src/worker-icon.ts", "server/worker-index.mts", "src/merged-chart.ts", "src/col-hover.ts", "server/merge-queue-api.mts", "src/merge-queue-modal.ts"]
+  "include": ["server/ws.mts", "server/board-store.mts", "server/board-events.mts", "server/board-list.mts", "src/board-lanes.ts", "server/config.mts", "server/feed.mts", "server/version.mts", "server/site-auth.mts", "src/site-login.ts", "src/build-watch.ts", "src/page-state.ts", "src/swarm-events.ts", "src/server-clock.ts", "src/usage-bars.ts", "src/usage-strip.ts", "src/table-view.ts", "src/hist-timeline.ts", "src/move-cue.ts", "server/card-closes.mts", "src/worker-icon.ts", "server/worker-index.mts", "src/merged-chart.ts", "src/col-hover.ts", "server/merge-queue-api.mts", "src/merge-queue-modal.ts", "src/why-cache.ts", "server/why.mts", "server/issue-events.mts"]
 }

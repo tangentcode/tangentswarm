@@ -250,20 +250,13 @@ def _epoch(iso):
         return 0.0
 
 
-def read_question(gql, repo, n):
-    """The newest swarm Needs Input question of card n (on the PR, or the issue it closes, or
-    the issue card itself): {'at', 'text', 'issues', 'answered'}, or None with no question.
-    answered: a comment after it, on any of those threads, that the swarm did not post."""
+def pick_question(threads):
+    """The newest swarm Needs Input question of threads ([(ref, [comment])], each comment with
+    body and createdAt): (comment, ref of its thread, answered), or None with no question.
+    answered: a comment after it, on any of the threads, that the swarm did not post.
+    Shared by read_question and the status page (web/server/why_card.py, tangentswarm #788)."""
     from .stophook import QUESTION_MARK
     from .webhook import ours, worker_status
-    owner_, name = repo.split('/')
-    node = ((gql(QUESTION_Q, owner=owner_, name=name, n=int(n)) or {}).get('repository') or {}).get('issueOrPullRequest') or {}
-    issues = [i for i in (node.get('closingIssuesReferences') or {}).get('nodes') or [] if i.get('number')]
-    # tangentswarm #647 (Codex on PR #648): each thread with its repo-qualified name; a closing
-    # issue may live in another repo of the board, so its number alone names the wrong issue
-    refs = [f"{(i.get('repository') or {}).get('nameWithOwner') or repo}#{i['number']}" for i in issues]
-    threads = [(f"{repo}#{int(n)}", (node.get('comments') or {}).get('nodes') or [])] + \
-        [(ref, (i.get('comments') or {}).get('nodes') or []) for ref, i in zip(refs, issues)]
     cs = [c for _, t in threads for c in t]
     asked = [(c, ref) for ref, t in threads for c in t if QUESTION_MARK in (c.get('body') or '')]
     if not asked:
@@ -272,6 +265,27 @@ def read_question(gql, repo, n):
     at = q.get('createdAt') or ''
     answered = any((c.get('createdAt') or '') > at and not ours(c.get('body')) and not worker_status(c.get('body'))
                    for c in cs)
+    return q, on, answered
+
+
+def read_question(gql, repo, n):
+    """The newest swarm Needs Input question of card n (on the PR, or the issue it closes, or
+    the issue card itself): {'at', 'text', 'issues', 'answered'}, or None with no question.
+    answered: a comment after it, on any of those threads, that the swarm did not post."""
+    from .stophook import QUESTION_MARK
+    owner_, name = repo.split('/')
+    node = ((gql(QUESTION_Q, owner=owner_, name=name, n=int(n)) or {}).get('repository') or {}).get('issueOrPullRequest') or {}
+    issues = [i for i in (node.get('closingIssuesReferences') or {}).get('nodes') or [] if i.get('number')]
+    # tangentswarm #647 (Codex on PR #648): each thread with its repo-qualified name; a closing
+    # issue may live in another repo of the board, so its number alone names the wrong issue
+    refs = [f"{(i.get('repository') or {}).get('nameWithOwner') or repo}#{i['number']}" for i in issues]
+    threads = [(f"{repo}#{int(n)}", (node.get('comments') or {}).get('nodes') or [])] + \
+        [(ref, (i.get('comments') or {}).get('nodes') or []) for ref, i in zip(refs, issues)]
+    got = pick_question(threads)
+    if not got:
+        return None
+    q, on, answered = got
+    at = q.get('createdAt') or ''
     text = (q.get('body') or '').replace(QUESTION_MARK, '').strip()
     return {'id': q.get('id') or '', 'at': _epoch(at), 'text': text, 'issues': [i['number'] for i in issues],
             'issue_refs': refs, 'on': on, 'answered': answered, 'kind': node.get('__typename') or ''}

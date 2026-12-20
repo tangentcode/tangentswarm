@@ -481,6 +481,13 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-pop a:hover { text-decoration: underline; }
 .tv-pop .pid { color: var(--program); font-weight: 600; }
 .tv-pop .phead { font-size: 11px; font-style: italic; padding-bottom: 2px; }
+.tv-pop .pwhy { margin-top: 6px; padding-top: 4px; border-top: 1px solid var(--muted); }
+.tv-pop .pwhy-h { font-size: 11px; font-weight: 600; color: var(--idle); padding: 2px 0; }
+.tv-pop .pwhy-h + .pwhy-h, .tv-pop .pwhy-text + .pwhy-h, .tv-pop .pwhy-by + .pwhy-h { margin-top: 4px; }
+.tv-pop .pwhy-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow-y: auto; line-height: 1.35; }
+.tv-pop .pwhy-by li { padding: 1px 0; }
+.tv-pop .pwhen, .tv-pop .pans { font-weight: normal; color: var(--muted); }
+.tv-pop .pwhy-err { font-size: 11px; margin-top: 4px; }
 .tv-pop .pclose { position: absolute; top: 2px; right: 4px; background: none; border: none; color: var(--muted); font-size: 16px; cursor: pointer; }
 /* the "All boards" .lane rule above is a flex box: the lane head row of the table is tv-lane */
 .tv-table a.tnum { text-decoration: none; }

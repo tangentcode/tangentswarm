@@ -614,11 +614,120 @@ export function markTone(m: Pick<Mark, 'column' | 'offboard'>): MarkTone {
   return TONES[String(m.column || '').trim().toLowerCase()] || '';
 }
 
-function markHtml(m: Mark, cue?: MarkCue): string {
+// why: the row's answer of /status/api/why (#788), when it is loaded: a mark in Needs Input or
+// Blocked adds a one-line preview of the question or the blockers to its tooltip.
+function markHtml(m: Mark, cue?: MarkCue, why?: WhyState): string {
   const cls = m.kind === 'pr' ? `pr${m.draft ? ' draft' : ''}${m.offboard ? ' offboard' : ''}` : 'issue';
   const c = cue && !m.offboard ? cue(m) : null;
   const tone = markTone(m);
-  return `<span class="sq ${cls}${c ? ' moved' : ''}"${tone ? ` data-tone="${tone}"` : ''} title="${esc(markTip(m) + (c ? ` (${c.tip})` : ''))}"></span>`;
+  const more = !m.offboard ? whyTip(why, m.column) : '';
+  return `<span class="sq ${cls}${c ? ' moved' : ''}"${tone ? ` data-tone="${tone}"` : ''} title="${esc(markTip(m) + (c ? ` (${c.tip})` : '') + (more ? ` - ${more}` : ''))}"></span>`;
+}
+
+// ---- why a card waits (#788) ----------------------------------------------------------------
+// A row whose card, or one of its PRs, is in Needs Input or Blocked gets the question it waits
+// on or what blocks it, from /status/api/why (web/server/why_card.py): in its popover, and as a
+// short preview in the tooltip of its marks once the answer is loaded. Other rows: no change.
+export type WhyBlocker = { ref: string; title?: string; url?: string };
+export type WhyQuestion = { text: string; at: number; on: string; url: string; answered: boolean; blocker: boolean };
+export type Why = {
+  question: WhyQuestion | null;
+  blocked: { by: WhyBlocker[]; source: string; reason: string; at: number; url: string };
+  errors?: string[];
+};
+export type WhyState = 'loading' | { error: string } | Why;
+export const isBlockedColumn = (column: string | undefined): boolean => (column || '').trim().toLowerCase() === 'blocked';
+// A mark that waits: on a loaded board (an offboard PR is drawn in its issue's column, which is
+// not its own), in Needs Input or Blocked.
+const waits = (m: Mark): boolean => !m.offboard && (isNeedsInput(m.column) || isBlockedColumn(m.column));
+export function rowWaits(r: Row): { input: boolean; blocked: boolean } {
+  const live = r.done || r.gone ? [] : r.marks.filter(waits);
+  return { input: live.some((m) => isNeedsInput(m.column)), blocked: live.some((m) => isBlockedColumn(m.column)) };
+}
+// The refs to read for a row that waits (the server's key, lower case and sorted): the cards in
+// Needs Input or Blocked, and the row's own issue (a PR's question is also posted there, and a
+// PR is blocked by its issue's blockers). [] for a row that does not wait. At most 10.
+export const WHY_MAX_REFS = 10;
+export function whyRefs(r: Row): string[] {
+  const w = rowWaits(r);
+  if (!w.input && !w.blocked) return [];
+  const out: string[] = [];
+  const add = (repo: string, n: number | null) => {
+    const k = n ? `${repo}#${n}`.toLowerCase() : '';
+    if (k && repo && !out.includes(k)) out.push(k);
+  };
+  for (const m of r.marks) if (waits(m)) add(m.repo, m.number);
+  add(r.repo, r.number);
+  return out.sort().slice(0, WHY_MAX_REFS);
+}
+export const whyKey = (r: Row): string => whyRefs(r).join(',');
+// A loaded answer, or null ('loading', an error, or nothing).
+const whyOk = (st: WhyState | undefined): Why | null =>
+  (st && st !== 'loading' && !('error' in st) ? st : null);
+const oneLine = (s: string, max = 120): string => {
+  const t = String(s || '').replace(/\s+/g, ' ').trim();
+  return t.length > max ? `${t.slice(0, max - 3).trimEnd()}...` : t;
+};
+const refShort = (ref: string): string => {
+  const [repo, n] = String(ref || '').split('#');
+  return `${repo.split('/').pop() || repo}#${n || ''}`;
+};
+// The tooltip preview of a mark in column: '' while nothing is loaded, or for a mark that
+// does not wait. Never asks the server: the hover is never held up.
+export function whyTip(st: WhyState | undefined, column: string): string {
+  const w = whyOk(st);
+  if (!w) return '';
+  const q = w.question;
+  if (isNeedsInput(column)) {
+    if (!q) return '';
+    return `${q.blocker ? 'blocker' : 'question'}${q.answered ? ' (answered)' : ''}: ${oneLine(q.text)}`;
+  }
+  if (isBlockedColumn(column)) {
+    if (w.blocked.by.length) return `blocked by ${w.blocked.by.map((b) => refShort(b.ref)).join(', ')}`;
+    if (q && q.blocker && !q.answered) return `blocker: ${oneLine(q.text)}`;
+    return 'no blocker recorded';
+  }
+  return '';
+}
+const whenHtml = (at: number, now: number): string =>
+  (at > 0 ? `<span class="pwhen" title="${esc(new Date(at * 1000).toISOString())}">${esc(fmtAge(now - at * 1000))} ago</span>` : '');
+const linkHtml = (url: string | undefined, text: string): string => {
+  const href = safeUrl(url || '');
+  return href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text);
+};
+function questionHtml(q: WhyQuestion, head: string, now: number): string {
+  const where = q.on ? ` on ${linkHtml(q.url, refShort(q.on))}` : '';
+  const answered = q.answered ? ' <span class="pans">answered since</span>' : '';
+  return `<div class="pwhy-h">${esc(head)} ${q.blocker ? 'reported' : 'asked'} ${whenHtml(q.at, now)}${where}${answered}</div>`
+    + `<div class="pwhy-text">${esc(q.text)}</div>`;
+}
+// The section under the popover's list: '' for a row that does not wait.
+export function whyHtml(r: Row, st: WhyState | undefined, now: number = Date.now()): string {
+  const wt = rowWaits(r);
+  if (!wt.input && !wt.blocked) return '';
+  if (!st || st === 'loading') return '<div class="pwhy muted">Reading why it waits...</div>';
+  if ('error' in st) return `<div class="pwhy"><span class="reason">Could not read why it waits: ${esc(st.error)}</span></div>`;
+  const parts: string[] = [];
+  const q = st.question;
+  if (wt.input) {
+    parts.push(q ? questionHtml(q, q.blocker ? 'Needs Input: the blocker' : 'Needs Input: the question', now)
+      : '<div class="pwhy-h">Needs Input: no question found</div>');
+  }
+  if (wt.blocked) {
+    const b = st.blocked;
+    if (b.by.length) {
+      const src = b.source === 'comment' ? ` (from the ${linkHtml(b.url, 'Blocked by comment')} ${whenHtml(b.at, now)})` : '';
+      parts.push(`<div class="pwhy-h">Blocked by${src}</div><ul class="pwhy-by">${b.by.map((x) =>
+        `<li>${linkHtml(x.url, refShort(x.ref))}${x.title ? ` ${esc(x.title)}` : ''}</li>`).join('')}</ul>`
+        + (b.reason ? `<div class="pwhy-text">Reason: ${esc(b.reason)}</div>` : ''));
+    } else if (q && q.blocker && !q.answered && !wt.input) {
+      parts.push(questionHtml(q, 'Blocked: the blocker', now));
+    } else {
+      parts.push('<div class="pwhy-h">Blocked: no blocker recorded</div>');
+    }
+  }
+  if (st.errors && st.errors.length) parts.push(`<div class="pwhy-err muted">Not all of it could be read: ${esc(st.errors.join('; '))}</div>`);
+  return `<div class="pwhy">${parts.join('')}</div>`;
 }
 
 // The worker icon of a row (#639): the ticket and its linked PRs, and whether one of them is in
@@ -766,10 +875,11 @@ export function historyHtml(r: Row, state: 'loading' | { error: string } | HistE
   return `<div class="tv-hist" role="dialog" aria-label="event history" data-key="${esc(r.key)}">${close}${head}${body}</div>`;
 }
 
-function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touched?: Touched | null, now: number = Date.now()): string {
+function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touched?: Touched | null, now: number = Date.now(), why?: WhyOf): string {
+  const w = why ? why(r) : undefined;
   const cells = t.columns.map((col, i) => {
     const hatched = !r.boardColumns.includes(col);
-    const marks = r.marks.filter((m) => m.column === col).map((m) => markHtml(m, cue)).join('');
+    const marks = r.marks.filter((m) => m.column === col).map((m) => markHtml(m, cue, w)).join('');
     return `<td class="cell${i % 2 ? ' odd' : ''}${hatched ? ' dimcell' : ''}" data-ci="${i}">${marks}</td>`;
   }).join('');
   const href = safeUrl(r.url);
@@ -794,7 +904,8 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
 // The popover of a row (#638): the issue (or the row's own card) and each of its PRs, one item
 // each, with its column, draft state, ID and title, each a link to GitHub. A PR in two columns
 // (on two boards) is one item with both columns.
-export function popoverHtml(r: Row): string {
+// why: the row's answer of /status/api/why (#788): a row that waits shows it under the list.
+export function popoverHtml(r: Row, why?: WhyState, now: number = Date.now()): string {
   type Item = { m: Mark; columns: string[] };
   const items: Item[] = [];
   for (const m of r.marks) {
@@ -815,7 +926,7 @@ export function popoverHtml(r: Row): string {
   };
   const head = r.noIssue === 'none' ? '<div class="phead muted">no linked issue</div>'
     : r.noIssue === 'hidden' ? '<div class="phead muted">its issues are not shown here</div>' : '';
-  return `<div class="tv-pop" role="dialog" data-key="${esc(r.key)}"><button type="button" class="pclose" title="close" aria-label="close">\u00d7</button>${head}<ul>${items.map(li).join('')}</ul></div>`;
+  return `<div class="tv-pop" role="dialog" data-key="${esc(r.key)}"><button type="button" class="pclose" title="close" aria-label="close">\u00d7</button>${head}<ul>${items.map(li).join('')}</ul>${whyHtml(r, why, now)}</div>`;
 }
 
 // The row of a key in a table, for the popover.
@@ -873,7 +984,9 @@ export function labelPillsHtml(t: Table): string {
 
 // workers: the worker index of the windows snapshot (#639); null while it is not loaded.
 // touched: the touch times of /status/api/touched (#664); null while they are not loaded.
-export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now()): string {
+// why: the loaded /status/api/why answer of a row (#788), for the tooltips of its marks.
+export type WhyOf = (r: Row) => WhyState | undefined;
+export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now(), why?: WhyOf): string {
   if (t.query && !t.matches && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
   if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.labelRows && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
   const n = t.columns.length + 4;
@@ -891,7 +1004,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
     const head = g.tag
       ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.rows.filter((r) => r.kind !== 'pr' && !r.done).length} open issues</span></td></tr>`
       : '';
-    return head + g.rows.map((r) => rowHtml(r, t, cue, workers, touched, now)).join('');
+    return head + g.rows.map((r) => rowHtml(r, t, cue, workers, touched, now, why)).join('');
   }).join('');
   const soloNote = t.solo
     ? `<tr class="tv-hidden tv-solo"><td colspan="${n}">Solo: ${esc(t.solo)}. ${t.soloRows} ${t.soloRows === 1 ? 'row' : 'rows'}${t.query ? ` match "${esc(t.query)}"` : ''}`
