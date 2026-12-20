@@ -172,6 +172,28 @@ export function clickSort(o: TableOpts, sort: SortKey): TableOpts {
 }
 
 const CANCELED = new Set(['canceled', 'cancelled']);
+
+// The Table's column order (tangentswarm #776): Merge Queue right before Staging, so it comes
+// after Needs Input, Human Review and Ready. The boards' Status options put it earlier. Without
+// Staging, Merge Queue goes right after the last of Needs Input, Human Review and Ready. Names
+// match case-insensitively. The other columns keep their order. The Boards view keeps the order
+// of the boards.
+const MERGE_QUEUE = 'merge queue';
+const BEFORE_MERGE_QUEUE = new Set(['needs input', 'human review', 'ready']);
+export function tableColumnOrder(columns: string[]): string[] {
+  const low = (c: string): string => c.trim().toLowerCase();
+  const out = columns.filter((c) => low(c) !== MERGE_QUEUE);
+  const mq = columns.filter((c) => low(c) === MERGE_QUEUE);
+  if (!mq.length) return columns.slice();
+  const staging = out.findIndex((c) => low(c) === 'staging');
+  let at = staging;
+  if (at < 0) {
+    for (let i = out.length - 1; i >= 0; i--) if (BEFORE_MERGE_QUEUE.has(low(out[i]))) { at = i + 1; break; }
+  }
+  if (at < 0) return columns.slice();
+  out.splice(at, 0, ...mq);
+  return out;
+}
 const DONE = new Set(['done', ...CANCELED]);
 
 type LinkedPr = { ref?: string; title?: string; url?: string; draft?: boolean };
@@ -464,7 +486,7 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   for (const b of shownBoards) for (const c of b.columns || []) used.add(c);
   for (const r of all2) for (const m of r.marks) used.add(m.column);
   const isDone = (c: string): boolean => c.toLowerCase() === 'done';
-  const shared = sharedColumns(boards).filter((c) => !CANCELED.has(c.toLowerCase()) && used.has(c));
+  const shared = tableColumnOrder(sharedColumns(boards)).filter((c) => !CANCELED.has(c.toLowerCase()) && used.has(c));
   const columns = shared.filter((c) => !isDone(c));
   // A mark in a column that no board lists (a card status the server did not add) still shows.
   for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column) && !isDone(m.column)) columns.push(m.column);

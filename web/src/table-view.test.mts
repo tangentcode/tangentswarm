@@ -2,7 +2,7 @@
 // tangentswarm #629: the Table view: one row per open issue, a narrow Kanban grid on the left.
 import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
-import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, clickSolo, colLabel, controlsHtml, clickSort, headbarHtml, TABS_SLOT, TOOLS_SLOT, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
+import {DEFAULT_OPTS, DONE_DAYS, SORTS, TABLE_KEY, buildTable, cleanOpts, clickSolo, colLabel, controlsHtml, clickSort, headbarHtml, TABS_SLOT, TOOLS_SLOT, markTip, matchRow, popoverHtml, readTableOpts, rowByKey, rowId, sortRows, tableColumnOrder, tableHtml, tableRows, toggleHidden, writeTableOpts, type Row, type TableOpts} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const issue = (repo: string, number: number, status: string, extra: Record<string, unknown> = {}) =>
@@ -1107,5 +1107,61 @@ describe('the ID prefix of a repo (#770)', () => {
     expect(h).toContain('>mb-8<')
     expect(h).toContain('>meth-634<')
     expect(h).not.toContain('meth-8')
+  })
+})
+
+describe('Merge Queue right before Staging (#776)', () => {
+  // The Status options of the live boards, in the order the server sends them (Project 4 first).
+  const P4COLS = ['Inbox', 'Deferred', 'Discuss', 'Triage', 'Backlog', 'Active', 'Blocked', 'In Progress', 'Auto Review',
+    'Merge Queue', 'Needs Input', 'Human Review', 'Ready', 'Staging', 'Done', 'Canceled']
+  const P6COLS = ['Inbox', 'Triage', 'Backlog', 'Active', 'In Progress', 'Auto Review', 'Needs Input', 'Staging',
+    'Human Review', 'Ready', 'Done', 'Canceled', 'Blocked']
+  const P8COLS = ['Inbox', 'Triage', 'Backlog', 'Active', 'In Progress', 'Auto Review', 'Needs Input', 'Ready',
+    'Staging', 'Human Review', 'Done', 'Canceled', 'Blocked']
+  const WANT = ['Inbox', 'Deferred', 'Discuss', 'Triage', 'Backlog', 'Active', 'Blocked', 'In Progress', 'Auto Review',
+    'Needs Input', 'Human Review', 'Ready', 'Merge Queue', 'Staging', 'Done']
+  const R4 = 'tangentcode/minnow'
+  const statuses = ['Auto Review', 'Merge Queue', 'Needs Input', 'Human Review', 'Ready', 'Staging']
+  const cards = statuses.map((st, i) => issue(R4, 100 + i, st, {created: ago(i + 1), moved: ago(i + 1)}))
+  const boards = (): Board[] => [
+    {number: 4, key: 'tangentcode/4', owner: 'tangentcode', label: 'mn', columns: P4COLS, cards},
+    {number: 6, key: 'tangentcode/6', owner: 'tangentcode', label: 'meth', columns: P6COLS, cards: []},
+    {number: 8, key: 'tangentcode/8', owner: 'tangentcode', label: 'tcode', columns: P8COLS, cards: []},
+  ]
+
+  it('orders the Table columns with Merge Queue right before Staging', () => {
+    const t = buildTable(boards(), 'all', false, {now: NOW, showEmpty: true})
+    expect(t.columns).toEqual(WANT)
+  })
+
+  it('keeps the order when empty columns are hidden', () => {
+    const t = buildTable(boards(), 'all', false, {now: NOW, showEmpty: false})
+    expect(t.columns).toEqual(['Auto Review', 'Needs Input', 'Human Review', 'Ready', 'Merge Queue', 'Staging'])
+  })
+
+  it('furthest along: Merge Queue after Needs Input, Human Review and Ready, before Staging', () => {
+    const t = buildTable(boards(), 'all', false, {now: NOW, sort: 'furthest'})
+    // Staging (105), Merge Queue (101), Ready (104), Human Review (103), Needs Input (102), Auto Review (100)
+    expect(nums(t)).toEqual([105, 101, 104, 103, 102, 100])
+  })
+
+  it('tableColumnOrder: moves only Merge Queue, case-insensitively', () => {
+    expect(tableColumnOrder(['A', 'merge queue', 'Needs Input', 'Ready', 'STAGING', 'Done']))
+      .toEqual(['A', 'Needs Input', 'Ready', 'merge queue', 'STAGING', 'Done'])
+  })
+
+  it('tableColumnOrder: without Staging, after the last of Needs Input, Human Review and Ready', () => {
+    expect(tableColumnOrder(['A', 'Merge Queue', 'Human Review', 'Needs Input', 'Done']))
+      .toEqual(['A', 'Human Review', 'Needs Input', 'Merge Queue', 'Done'])
+    // nothing to place it after: no change
+    expect(tableColumnOrder(['A', 'Merge Queue', 'Done'])).toEqual(['A', 'Merge Queue', 'Done'])
+  })
+
+  it('tableColumnOrder: no Merge Queue: no change, and the input is not changed', () => {
+    const cols = ['A', 'Ready', 'Staging']
+    expect(tableColumnOrder(cols)).toEqual(cols)
+    const mq = ['Staging', 'Merge Queue']
+    expect(tableColumnOrder(mq)).toEqual(['Merge Queue', 'Staging'])
+    expect(mq).toEqual(['Staging', 'Merge Queue'])
   })
 })
