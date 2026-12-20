@@ -2,11 +2,13 @@
 event DB, so a weekly review can list the PRs with the most rounds and why.
 
 The round limit (tangentswarm #183; Michal, Dec 1, 2026: "Enforce 10 rounds, then Needs
-Input"; methodology review.md "Round limit"): a plain count of the logged rounds of a PR, no
-AI. When a PR has LIMIT rounds and Codex is not clean, ask() never asks Codex again (no new
-round, and no re-ask of an answered head). It sends the PR to Needs Input once per head, with
-a plain question that says it has had LIMIT rounds without a clean pass and lists the open
-Codex findings; the worker stops as for any Needs Input. A retry of the same head after a
+Input"; methodology review.md "Round limit"): a plain count of the logged rounds of a PR since
+its last clean pass, no AI (streak(); tangentswarm #790: a clean round, a clean result or a
+carry starts the count again, so clean rounds never count toward the limit). When a PR has
+LIMIT such rounds, ask() never asks Codex again (no new round, and no re-ask of an answered
+head). It sends the PR to Needs Input once per head, with a plain question that says it has
+had LIMIT rounds without a clean pass and lists the open Codex findings (never a finding on a
+head at or before the last clean pass); the worker stops as for any Needs Input. A retry of the same head after a
 Codex error or a timeout is not a new round, so it is still allowed.
 
 ask() is the one code path that posts "@codex review" (tangentswarm #63). It is
@@ -78,6 +80,45 @@ def round_count(n, repo=REPO, store=None):
         return 0
 
 
+def streak(n, repo=REPO, store=None, full=None):
+    """(the number of logged rounds of PR n in repo after its last clean pass, the heads of the
+    rounds at or before that pass) (tangentswarm #790). A clean pass is a round whose head has a
+    clean codex-result row, the "from" head of a codex-carry row, or a round head that Codex is
+    clean on in the PR read full. The rows are taken in log order, and the pass is the last
+    such round, so a late clean result of an older head does not reset the rounds after it.
+    A row with no repo is a platform row, as in round_count."""
+    from . import codexcarry
+    try:
+        rows = (store or _store()).rows("stage='event' AND event IN (?, ?, ?) AND pr=?",
+                                        (ROUND, RESULT, CARRY, int(n)))
+    except Exception:
+        return 0, set()
+    heads, clean, carried = [], set(), {}
+    for r in rows:
+        if (r.get('repo') or REPO) != repo:
+            continue
+        try:
+            d = json.loads(r['body'] or '{}')
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if r['event'] == ROUND:
+            heads.append(d.get('head'))
+        elif r['event'] == RESULT and d.get('status') == 'clean' and d.get('head'):
+            clean.add(d['head'])
+        elif r['event'] == CARRY and d.get('from'):
+            clean.add(d['from'])
+            if d.get('head'):
+                carried[d['head']] = d['from']
+    clean |= {carried[h] for h in list(clean) if h in carried}  # a clean result of a carried head
+    at = -1
+    for i, h in enumerate(heads):
+        if h and (h in clean or (full is not None and codexcarry.codex_clean_on(full, h))):
+            at = i
+    return len(heads) - at - 1, {h for h in heads[:at + 1] if h}
+
+
 def round_counts(store=None):
     """{(repo, PR): the number of logged rounds}, from one read (tangentswarm #583: the status page
     shows it on each PR card). A row with no repo is a platform row, as in round_count."""
@@ -106,8 +147,15 @@ def finding_line(thread):
     return f"{prio.group(1).upper() + ' ' if prio else ''}{where}: {title or 'no text'}"
 
 
-def open_findings(full):
-    """The plain lines of the Codex review threads that are not resolved, current ones first."""
+def _thread_head(thread):
+    c = (((thread.get('comments') or {}).get('nodes')) or [{}])[0]
+    return (c.get('originalCommit') or {}).get('oid')
+
+
+def open_findings(full, before=()):
+    """The plain lines of the Codex review threads that are not resolved, current ones first.
+    before: the heads at or before the last clean pass; a thread on one of them is not listed
+    (tangentswarm #790)."""
     out = []
     threads = ((full.get('reviewThreads') or {}).get('nodes')) or []
     for outdated in (False, True):
@@ -115,15 +163,20 @@ def open_findings(full):
             nodes = ((t.get('comments') or {}).get('nodes')) or []
             if t.get('isResolved') or bool(t.get('isOutdated')) != outdated or not nodes:
                 continue
+            if before and _thread_head(t) in before:
+                continue
             if _login(nodes[0]).startswith(CODEX):
                 out.append(finding_line(t) + (' (on an older head)' if outdated else ''))
     return out
 
 
-def limit_question(n, count, findings):
-    """The plain-English Needs Input question when PR n reaches the round limit."""
-    lines = [f"PR #{n} has had {count} Codex review rounds without a clean pass. The limit is {LIMIT} rounds, "
-             "so the swarm does not ask Codex again.",
+def limit_question(n, count, findings, since_clean=False):
+    """The plain-English Needs Input question when PR n reaches the round limit. since_clean:
+    the PR had a clean pass before these rounds."""
+    what = ('since its last clean pass, and none of them was clean' if since_clean
+            else 'without a clean pass')
+    lines = [f"PR #{n} has had {count} Codex review rounds {what}. The limit is {LIMIT} "
+             "rounds, so the swarm does not ask Codex again.",
              '', 'Open Codex findings:' if findings else 'No Codex finding thread is open now.']
     lines += [f"- {f}" for f in findings[:20]]
     if len(findings) > 20:
@@ -181,12 +234,12 @@ def limit_key(n, head, repo=REPO):
 def at_limit(n, head, by, full, repo, state, store, route):
     """The round limit is reached: route the PR to Needs Input once per head. Returns the
     result dict of ask()."""
-    count = round_count(n, repo, store)
+    count, before = streak(n, repo, store, full)
     why = f"{count} Codex rounds without a clean pass (the limit is {LIMIT}): sent to Needs Input"
     key = limit_key(n, head, repo)
     if state.done(key):
         return {'posted': False, 'kind': 'limit', 'why': why + ' (already sent)', 'round': count, 'sent': True}
-    q = limit_question(n, count, open_findings(full))
+    q = limit_question(n, count, open_findings(full, before), since_clean=bool(before))
     try:
         sent = (route or route_limit)(n, repo, q, full.get('headRefName'))
     except Exception as e:
@@ -458,7 +511,7 @@ class _lock:
 
 
 def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None, dry=False, wait=ASK_WAIT,
-        retry_only=False, again=False, patch_of=None, route=None, sleep=time.sleep, still=None,
+        retry_only=False, again=False, patch_of=None, compare_of=None, route=None, sleep=time.sleep, still=None,
         no_silent_retry=False, guard_first=False):
     """The one way to post "@codex review" (tangentswarm #63). full is the PR read (head,
     commits, comments, reviews). Under the lock: read the earlier asks, decide(), and on
@@ -473,7 +526,7 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
     #162): kind 'carry', the marker comment posted, no "@codex review". patch_of(repo, base,
     head) is the patch id (codexcarry.patch). A carry is not a round, so the limit does not
     stop it. At the round limit (tangentswarm #183) a new round or a re-ask of an answered
-    head is never posted: kind 'limit', and the PR goes to Needs Input through route
+    head is never posted (streak(): the rounds since the last clean pass, tangentswarm #790): kind 'limit', and the PR goes to Needs Input through route
     (route_limit; a dry run sends nothing); 'sent' says whether the Needs Input went through
     (a caller that remembers the head marks it only then).
     Returns {'posted', 'kind', 'why', 'round'} (and 'sent' for a non-dry 'limit').
@@ -531,11 +584,11 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
             kind, why = 'skip', f"{why}: this head was asked once, so no new ask"
         if kind == 'ask':
             from . import codexcarry
-            frm, pid, cwhy = codexcarry.find(n, head, full, repo, store or _store(), patch_of)
+            frm, pid, cwhy = codexcarry.find(n, head, full, repo, store or _store(), patch_of, compare_of)
             if frm:
                 kind, why = 'carry', f"skipped: {cwhy}"
         new_review = kind == 'ask' or (kind == 'retry' and answered(full))
-        if new_review and round_count(n, repo, store) >= LIMIT:
+        if new_review and streak(n, repo, store, full)[0] >= LIMIT:
             if dry:
                 return {'posted': False, 'kind': 'limit', 'why': f"at the limit of {LIMIT} Codex rounds: "
                         'would send it to Needs Input', 'round': None}
@@ -562,9 +615,10 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
             return {'posted': False, 'kind': 'skip', 'round': None,
                     'why': f"{why}: no post: the card changed since the read"}
         if kind == 'carry':
-            ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid), sleep=sleep, still=unchanged)
+            landed = codexcarry.LANDED_WHY in why
+            ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid, landed=landed), sleep=sleep, still=unchanged)
             state.mark(key)
-            log_carry(n, head, frm, pid, by, store=store, now=now, repo=repo)
+            log_carry(n, head, frm, pid, by, store=store, now=now, repo=repo, landed=landed)
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
         ghretry.comment(sh, repo, n, ASK, sleep=sleep, still=unchanged)
         state.mark(key)
@@ -600,11 +654,13 @@ def log_retry(n, head, by, why, store=None, now=None, repo=REPO):
     return k
 
 
-def log_carry(n, head, frm, pid, by, store=None, now=None, repo=REPO):
-    """Log a carried clean result: head has the same patch as frm (not a round)."""
+def log_carry(n, head, frm, pid, by, store=None, now=None, repo=REPO, landed=False):
+    """Log a carried clean result: head has the same patch as frm, or (landed) the patch of frm
+    less changes that main landed (tangentswarm #790). Not a round."""
+    what = 'main landed the rest of the patch' if landed else 'same patch'
     try:
-        (store or _store()).add_event('codex', CARRY, action='skipped: same patch', pr=int(n), actor=by, repo=repo,
-                                      notes=[f"skipped: same patch on {(head or '')[:8]} as {(frm or '')[:8]}"],
+        (store or _store()).add_event('codex', CARRY, action=f"skipped: {what}", pr=int(n), actor=by, repo=repo,
+                                      notes=[f"skipped: {what} on {(head or '')[:8]} as {(frm or '')[:8]}"],
                                       detail={'head': head, 'from': frm, 'patch': pid, 'by': by}, now=now)
     except Exception:
         pass
