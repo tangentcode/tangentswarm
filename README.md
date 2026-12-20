@@ -1303,6 +1303,16 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
 - When the Staging column is empty, `swarm-advance --cascade` takes the next waiting PR in
   pick order. A PR without the `human-review` label enters only when no other unlabeled PR
   is in Staging or Ready.
+- The manual order (tangentswarm #781). The Merge Queue modal of the status page
+  (`web/README.md`) can reorder the waiting PRs and cancel the PR in Staging. Both are kept in
+  `place-order.json` next to `place.json` (`tangentswarm/queueorder.py`, keyed by repo, with
+  its own lock, so a write of the page is never lost to a place pass). A PR in the manual order
+  goes before every PR that is not in it, also before a fast-track PR. A PR that waits no more
+  leaves the order at the next pass, so when it comes back it goes to the back. Cancel names
+  the PR and its head; the place acts only when that PR holds the place on that head, and
+  drops the request otherwise. It moves the card back to the queue column, stops the local
+  test run (`localtests.cancel`), marks the PR `canceled` at the back of the queue, and starts
+  the next waiting PR in the same pass. A failed move keeps the request for the next pass.
 - In Staging: the tests on the head, the pre-staging deploy, the served check and hr-gate's
   rows. A pass moves the card by its label: Human Review or Ready. A new head goes back to
   Auto Review; a red test or a conflict goes to In Progress.

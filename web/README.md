@@ -11,12 +11,13 @@ esbuild bundles it to `dist-server/server.mjs`, because Node 20 does not run `.m
 ## Status page
 
 The status page shows the swarm's tmux windows, parked workers, account limits (as small bars
-at the top) and the project boards. It is read-only: it never sends keys, moves cards or writes to GitHub.
+at the top) and the project boards. It never sends keys, moves cards or writes to GitHub. Its one
+write is the order and the Cancel of the Merge Queue modal (below, tangentswarm #781).
 
 - `server/server.mts` is the Node 20 API. It listens on `127.0.0.1:8781`. It also serves the
   login of the site (`/site-login`, `/site-logout` and `/site-auth/gate`, see "Login" below);
-  those are the only paths that take a `POST`. Under `/status/api/` it serves only
-  `GET`/`HEAD`:
+  those and the two Merge Queue writes (below) are the only paths that take a `POST`. Under
+  `/status/api/` it serves `GET`/`HEAD`:
   - `windows`, `limits`, `uptime`, `health`
   - `pane?id=%NNN`
   - `parked-screen?key=...`
@@ -24,6 +25,7 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - `boards[?board=N|owner/N|all]`
   - `events` (the events panel, below)
   - `merged` (the merged-PRs chart, below)
+  - `merge-queue` (the Merge Queue modal, below)
 - `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
   when it changed:
   - windows
@@ -510,3 +512,39 @@ and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pendi
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.
 `pytest tests/test_web_favicon.py` tests the favicon files in `public/` and their `<link>` tags in `index.html`.
+
+## Merge Queue modal (tangentswarm #781)
+
+The **Merge Queue** button on the top line, right after **Events**, and its status icon
+(tangentswarm #779, `src/merge-queue.ts`) open a modal (`src/merge-queue-modal.ts`):
+
+- One tab across the top for each board that runs a Staging place. The tab shows the PR in
+  Staging and the count that waits, or `✓ empty`. A tab switch changes both sides.
+- Left: a column of cards in the Boards card shape. The PR in Staging is pinned at the top. It
+  is not draggable, and it shows the step and the time since the step changed. Its **Cancel**
+  button asks for a confirm. Below it, the waiting PRs in merge order, with `fast-track`,
+  `human-review` and `canceled` marks and the wait time. Drag a card, or use the hover buttons
+  `⤒` (Move to top), `↑` and `↓`, to reorder them.
+- Right: the live tmux pane of the runner window: `merge-queue-<repo name>` when each place has
+  its own window, else the window of #779 (`merge_queue` of the windows snapshot, default
+  `merge-queue`), with the `#pane-modal` look. With no such window, the
+  pane says so.
+
+Data and writes (`server/merge-queue-api.mts`, `server/merge_queue.py`, no GitHub call):
+
+- `GET /status/api/merge-queue`: the places, each with the PR in Staging and the waiting PRs in
+  merge order. Titles and labels come from the kept board snapshot. The modal reads it every 2 s
+  while it is open, and at once after a write.
+- `POST /status/api/merge-queue/order` `{"repo", "order": [n, ...]}`: the manual order.
+- `POST /status/api/merge-queue/cancel` `{"repo", "pr", "head"}`: cancel the PR in Staging.
+- A write needs the login cookie of the site, the same origin and a JSON body. The script
+  checks it again against the place record: an order may name only waiting PRs, and a Cancel
+  must name the PR in Staging on its head (else 409).
+
+The order and the Cancel request are kept in `place-order.json` next to the place record
+(`tangentswarm/queueorder.py`, keyed by repo, with its own lock). The Staging place reads them:
+a PR in the manual order goes before every PR that is not in it, also before a fast-track PR
+(the manual order overrides fast-track). Cancel: on its next pass (the Cancel asks for one), the
+place moves the PR from Staging back to Merge Queue (Auto Review on a board without that column),
+stops its local test run, marks it `canceled`, puts it at the back of the queue, and starts the
+next waiting PR. When no other PR waits, the canceled PR starts again.

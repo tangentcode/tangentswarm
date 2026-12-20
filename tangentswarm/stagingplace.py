@@ -21,6 +21,10 @@ queue_key): fast-track first (board.item_fast_track), then first come first serv
 time the PR began to wait on its current head (the waiting record's since, note_waiting),
 then the lowest number. A new head, or a PR that left Auto Review and came back, gets a new
 since and goes to the back. A PR with the label does not wait for a PR without it.
+tangentswarm #781: a manual order set in the Merge Queue modal of the status page
+(queueorder.order_of) goes first: a listed PR goes before every PR that is not listed, in the
+list's order, even before a fast-track PR. Cancel in that modal (Place.cancel) sends the PR in
+Staging back to the queue, at the back, marked canceled, and the next PR starts.
 
 The steps for the one PR in Staging, under the shared lock, one check per cascade pass (no
 waits in the lock):
@@ -132,7 +136,7 @@ def destination(p, gql=None):
     return boards.review_route(gql, p)
 
 
-def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_REVIEW):
+def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_REVIEW, order=None):
     """(card, why) of the next PR to take into the Staging place, or (None, why not).
     cols: {column: [cards]}. waiting: {str(n): {head, since}} of the PRs that passed the
     MinBot check on that head. queue (tangentswarm #741): the column they wait in, Merge Queue
@@ -140,7 +144,8 @@ def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_
     (board.item_fast_track). Order: queue_key (first come first served, #673).
     released (tangentswarm #504): card -> why that Ready PR does not hold the place (the Ready
     sweep refuses it: readysweep.released), or ''. None: every Ready PR holds. A released
-    that raises holds too."""
+    that raises holds too. order (tangentswarm #781): the manual order (queueorder.order_of),
+    or None."""
     st = cols.get(board.STAGING) or []
     if st:
         return None, 'the Staging place holds ' + ', '.join(f"#{_n(p)}" for p in st)
@@ -159,7 +164,7 @@ def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_
     if not cands:
         return None, f'no {queue} PR waits for the place'
     held = []
-    for p in sorted(cands, key=lambda q: queue_key(q, waiting, active)):
+    for p in sorted(cands, key=lambda q: queue_key(q, waiting, active, order)):
         if tagged(p, gql):
             return p, f"#{p['number']} has the {LABEL} label and the place is empty"
         if not ai and free:  # tangentswarm #504
@@ -172,17 +177,21 @@ def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_
                   + ', '.join(f"#{p['number']}" for p in ai) + ' in Ready to merge to main or go back')
 
 
-def queue_key(p, waiting, active=None):
+def queue_key(p, waiting, active=None, order=None):
     """The admission order of the waiting PRs (tangentswarm #673): (1) fast-track first
     (board.item_fast_track); (2) the earliest since of the waiting record (the MinBot pass on
     the current head), a record with no valid since after every one that has one; (3) the
-    lowest number."""
+    lowest number. tangentswarm #781: order, the manual order of the Merge Queue modal
+    (queueorder.order_of), goes before all of that: a PR in the list goes first, in the
+    list's order, also before a fast-track PR that is not in the list."""
+    if order and p['number'] in order:
+        return (0, order.index(p['number']))
     since = (waiting.get(str(p['number'])) or {}).get('since')
     try:
         since = int(since)
     except (TypeError, ValueError):
         since = None
-    return (0 if board.item_fast_track(p, active) else 1,
+    return (1, 0 if board.item_fast_track(p, active) else 1,
             0 if since is not None else 1, since or 0, p['number'])
 
 
@@ -661,9 +670,20 @@ class Place:
         gone = [k for k in self.d['waiting'] if k not in ar]
         for k in gone:  # a PR that left Auto Review and Merge Queue waits no more
             self.d['waiting'].pop(k)
+        if not self.dry:  # tangentswarm #781: a PR that waits no more leaves the manual order
+            from . import queueorder
+            try:
+                dropped = queueorder.prune(self.repo, self.d['waiting'])
+            except Exception as e:  # the order is a preference: never stop the pass for it
+                dropped = []
+                self.out(f"place: manual queue order not pruned: {type(e).__name__}: {str(e)[:120]}")
+            if dropped:
+                self.out('place: left the manual queue order (they wait no more): '
+                         + ', '.join(f"#{x}" for x in dropped))
         self.retry_stalls()
         if q == board.MERGE_QUEUE:
             moved += self.queue_sync(cols)
+        moved += self.cancel(cols, q)  # tangentswarm #781: Cancel in the Merge Queue modal
         for _ in range(4):  # each failure frees the place; the next PR starts in the same pass
             st = [p for p in cols.get(board.STAGING) or [] if isinstance(p, dict)]
             if len(st) > 1:
@@ -680,7 +700,9 @@ class Place:
                 cols.setdefault(to, []).append(p)
                 continue
             self.d['current'] = None  # the place is empty
-            p, why = admit(cols, self.d['waiting'], active, self.g.get('gql'), released=self.released, queue=q)
+            from . import queueorder  # tangentswarm #781: read right before the admission (class 1)
+            p, why = admit(cols, self.d['waiting'], active, self.g.get('gql'), released=self.released, queue=q,
+                           order=queueorder.order_of(self.repo))
             self.out(f"place: {why}")
             if p is None:
                 break
@@ -758,6 +780,68 @@ class Place:
                 cols[board.MERGE_QUEUE] = [x for x in cols.get(board.MERGE_QUEUE) or [] if _n(x) != p['number']]
                 cols.setdefault(to, []).append(dict(p, col=to))
         return moved
+
+    def cancel(self, cols, q):
+        """tangentswarm #781: act on the Cancel request of the Merge Queue modal
+        (queueorder.cancel_of). The request names a PR and its head. It is acted on only when
+        that PR holds the place on that head, on the board read and on a fresh read of the card
+        (AGENTS.md classes 1 and 5); a request that does not match is dropped. Then: the card
+        goes from Staging back to the queue column q (Merge Queue, or Auto Review), its local
+        test run stops (localtests.cancel), its waiting record gets a new since and the mark
+        canceled, and the manual order puts it at the back (queueorder.finish_cancel). The place
+        is free, so the loop of _pass starts the next waiting PR in the same pass. A failed move
+        keeps the request and changes nothing else: the next pass tries again (class 3).
+        Returns the moves [(n, to)]; cols is changed to match."""
+        from . import localtests, queueorder
+        req = queueorder.cancel_of(self.repo)
+        if not req:
+            return []
+        n, head = req['pr'], req['head']
+        cur = self.d.get('current') or {}
+        p = next((x for x in cols.get(board.STAGING) or [] if isinstance(x, dict) and x.get('number') == n), None)
+        if p is None or p.get('head') != head or cur.get('pr') != n or cur.get('head') != head:
+            self.out(f"place: Cancel of #{n} at {head[:8]} dropped: #{n} does not hold the place on that head "
+                     f"(the place holds {('#' + str(cur.get('pr')) + ' at ' + str(cur.get('head') or '')[:8]) if cur else 'nothing'})")
+            if not self.dry:
+                queueorder.drop_cancel(self.repo, req)
+            return []
+        if self.dry:
+            self.out(f"place: would cancel #{n} in Staging: back to {q}, at the back of the queue")
+            return []
+        if not self.fresh(p, board.STAGING):
+            return []  # the request stays: the next pass reads the card again
+        try:
+            self._move(p, q, board.STAGING, 'canceled in the Merge Queue modal: back of the queue')
+        except Exception as e:
+            self.out(f"place: Cancel of #{n}: not moved to {q}: {type(e).__name__}: {str(e)[:120]}; "
+                     "the next pass tries again")
+            return []
+        now = int(self.now())
+        self.d['current'] = None
+        self.note_left(p, q)
+        self.d['waiting'][str(n)] = {'head': head, 'since': now, 'canceled': now}
+        try:
+            stopped = localtests.cancel(self.repo, head, why=f'#{n} canceled in the Merge Queue modal')
+        except Exception as e:
+            stopped = None
+            self.out(f"place: #{n} local test run not stopped: {type(e).__name__}: {str(e)[:120]}")
+        if stopped:
+            self.out(f"place: #{n} local test run on {head[:8]} stopped")
+        waits = [x for x in cols.get(q) or [] if isinstance(x, dict) and x.get('number') != n
+                 and (self.d['waiting'].get(str(x['number'])) or {}).get('head') == x.get('head')]
+
+        def arrange(order):  # the queue as it is now, then the canceled PR last
+            rest = sorted(waits, key=lambda x: queue_key(x, self.d['waiting'], self.active, order))
+            return [x['number'] for x in rest] + [n]
+        try:
+            queueorder.finish_cancel(self.repo, req, arrange)
+        except Exception as e:  # the card moved: the next pass drops the request (no PR matches)
+            self.out(f"place: #{n} canceled, but the queue order was not written: {type(e).__name__}: {str(e)[:120]}")
+        cols[board.STAGING] = [x for x in cols.get(board.STAGING) or [] if _n(x) != n]
+        cols.setdefault(q, []).append(dict(p, col=q))
+        self._save()  # the place is free and the PR waits: keep it if a later step of the pass fails
+        self.out(f"place: #{n} canceled in Staging: it waits at the back of {q}; the next PR may start")
+        return [(n, q)]
 
     def unqueue(self, p, note):
         """tangentswarm #741: Merge Queue card p goes back to Auto Review; its waiting record

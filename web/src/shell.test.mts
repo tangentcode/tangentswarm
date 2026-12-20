@@ -79,7 +79,7 @@ describe('the status page shell', () => {
     expect([...app.querySelectorAll('.views > .vtab')].slice(0, 3).map((b) => (b as HTMLElement).dataset.view))
       .toEqual(['table', 'boards', 'windows'])
     expect([...app.querySelector('.views')!.children].map((e) => e.id || (e as HTMLElement).dataset.view))
-      .toEqual(['table', 'boards', 'windows', 'table-search', 'events-toggle'])
+      .toEqual(['table', 'boards', 'windows', 'table-search', 'events-toggle', 'mq-open', 'mq-status'])
     const section = app.querySelector('#view-boards')!
     for (const id of ['table-view', 'board-tabs', 'swimlanes', 'boards-reload']) expect(section.querySelector(`#${id}`), id).not.toBeNull()
     expect(src('./main.ts')).toContain('showView(startView(location.hash))')

@@ -23,6 +23,7 @@ import { wireLongPress } from './long-press.ts';
 import { wireColHover } from './col-hover.ts';
 import { placeBarItems as placeBar } from './bar-place.ts';
 import { drawBoards, fallbackNote, gsLoader, readPetri, writePetri } from './petri-board.ts';
+import { createMergeQueue } from './merge-queue-modal.ts';
 
 const REFRESH_MS = 5000;
 const API = "/status/api/windows"; // absolute, so the page works at / and at /status/
@@ -500,8 +501,10 @@ function mqChanged() {
   if ((target ? target.id : '') !== was) openView({ mode: 'mq', id: 'merge-queue', label: MQ_LABEL });
 }
 
+// tangentswarm #781: the button and the indicator open the Merge Queue modal (merge-queue-modal.ts):
+// the ordered queue on the left and this runner window's live pane on the right.
 function openMq() {
-  openView({ mode: 'mq', id: 'merge-queue', label: MQ_LABEL });
+  mergeQueue.open();
 }
 mqOpenEl.addEventListener('click', openMq);
 mqStatusEl.addEventListener('click', openMq);
@@ -1265,6 +1268,14 @@ function closeEvents() {
 }
 
 eventsToggleEl.addEventListener('click', () => (eventsEl ? closeEvents() : openEvents()));
+
+// The Merge Queue modal (tangentswarm #781, merge-queue.ts). The runner pane is found in the
+// windows snapshot that the page already keeps (last).
+const mergeQueue = createMergeQueue(app, {
+  fetch: apiFetch,
+  windows: () => (last && last.windows) || [],
+  runner: () => { const t = mqTarget(mqNow()); return t ? t.id : null; },
+});
 eventsDockEl.addEventListener('panel-close', closeEvents);
 eventsDockEl.addEventListener('popout', () => {
   const url = `${location.pathname}?panel=events`;

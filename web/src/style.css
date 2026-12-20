@@ -536,3 +536,37 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .punmapped { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .punmapped-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .punmapped .pstatus { font-weight: 600; }
+
+/* the Merge Queue modal (tangentswarm #781, merge-queue.ts) */
+.mqm-box { height: 96vh; height: 96dvh; }
+.mqm-tabs { display: flex; flex-wrap: wrap; gap: 4px; }
+.mqm-badge { font-size: 11px; margin-left: 4px; }
+.mqm-badge.mqm-ok { color: var(--working); }
+.mqm-badge.mqm-active { color: var(--fg); }
+.mqm-badge.mqm-waiting { color: var(--idle); }
+.mqm-body { flex: 1; min-height: 0; display: flex; }
+.mqm-column { flex: none; width: 320px; max-width: 40%; overflow-y: auto; padding: 8px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.mqm-screen { flex: 1; min-width: 0; }
+.mqm-card { white-space: normal; }
+.mqm-title { overflow-wrap: anywhere; margin: 2px 0; }
+.mqm-line { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.mqm-tag { font-size: 11px; font-weight: 600; color: var(--working); }
+.mqm-staging { border-color: var(--working); }
+.mqm-actions { margin-top: 4px; }
+.mqm-confirm { font-size: 12px; }
+.mqm-subhead { font-weight: 600; margin-top: 6px; }
+.mqm-list { display: flex; flex-direction: column; gap: 6px; }
+.mqm-wait { cursor: grab; }
+.mqm-wait.dragging { opacity: 0.5; }
+.mqm-moves { margin-left: auto; visibility: hidden; }
+.mqm-wait:hover .mqm-moves, .mqm-wait:focus-within .mqm-moves { visibility: visible; }
+.mqm-move { background: none; border: 1px solid var(--line); color: var(--fg); border-radius: 3px; padding: 0 4px; cursor: pointer; font-size: 12px; }
+.mqm-move:disabled { opacity: 0.3; cursor: default; }
+.badge.mqm-ft { background: #8957e5; color: #fff; }
+.badge.mqm-hr { background: none; color: var(--fg); border: 1px solid var(--muted); }
+.badge.mqm-canceled { background: var(--error); color: #fff; }
+.mqm-empty { padding: 4px; }
+@media (max-width: 700px) {
+  .mqm-body { flex-direction: column; }
+  .mqm-column { width: auto; max-width: none; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--line); }
+}
