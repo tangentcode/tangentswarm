@@ -18,9 +18,9 @@ question: the newest swarm Needs Input comment (stophook.QUESTION_MARK) on any o
   swarm did not post. blocker: it is a worker blocker report (agent_report.BLOCKED_MARK).
 blocked: {"by": [{"ref", "title", "url", "state"}], "source", "reason", "at", "url"}.
   source "native": the open GitHub "Blocked by" links of the refs (each ref is its own item
-  or an issue the PR closes). Else "comment": the latest "Blocked by: owner/repo#N" lines
-  (blocked.hold_state) that no lift comment followed, with the "Reason:" line of that
-  comment. Else source "" and no blockers.
+  or an issue the PR closes). Else "comment": the newest "Blocked by: owner/repo#N" hold of
+  any ref that no lift comment on the same ref followed (blocked.hold_state per ref), with
+  the "Reason:" line of that comment. Else source "" and no blockers.
 errors: ["owner/repo#n: why"] of the refs whose reads failed. ok is false only when every
   ref failed.
 """
@@ -155,11 +155,16 @@ def why(refs, sh=gh, now=None):
                     'url': q.get('url') or '', 'answered': bool(answered), 'blocker': BLOCKED_MARK in body}
     blocked = {'by': native, 'source': 'native' if native else '', 'reason': '', 'at': 0, 'url': ''}
     if not native:
-        # The fallback note: the latest "Blocked by:" comment of all the refs, unless a lift
-        # comment came after it (blocked.hold_state over the comments of every ref, by time).
-        merged = sorted((c for _, t in threads for c in t), key=lambda c: c.get('createdAt') or '')
-        hold, at, lifted = blocked_mod.hold_state(merged)
-        if hold and at is not None and not lifted:
+        # The fallback note: the newest hold that is still active. A hold and its lift belong to
+        # one item, so blocked.hold_state runs on each ref's own comments (Codex on PR #793: a
+        # lift on the PR must not end a hold on its issue); then the newest active hold wins.
+        holds = []
+        for _, t in threads:
+            h, c, lifted = blocked_mod.hold_state(sorted(t, key=lambda x: x.get('createdAt') or ''))
+            if h and c is not None and not lifted:
+                holds.append((c.get('createdAt') or '', h, c))
+        if holds:
+            _, hold, at = max(holds, key=lambda x: x[0])
             m = _REASON_RE.search(at.get('body') or '')
             blocked = {'by': [{'ref': blocked_mod.ref(b), 'title': '', 'url': _url_of(blocked_mod.ref(b)), 'state': ''}
                               for b in hold],

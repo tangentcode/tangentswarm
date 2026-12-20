@@ -163,3 +163,25 @@ def test_main_refuses_bad_refs_and_prints_json(wc):
     out = io.StringIO()
     assert wc.main([f'{PL}#5', f'{PL}#5'], sh=fake(), out=out) == 0
     assert json.loads(out.getvalue())['refs'] == [f'{PL}#5']
+
+
+def test_a_lift_on_one_ref_does_not_end_the_hold_of_another(wc):
+    """Codex on PR #793: the issue's hold stays when the PR's own, later hold is lifted."""
+    sh = fake({f'{SW}#1': [c(hold_body([(SW, 10)], 'issue hold'), '2026-12-20T10:00:00Z', '1')],
+               f'{SW}#2': [c(hold_body([(SW, 20)], 'pr hold'), '2026-12-20T10:30:00Z', '2'),
+                           c(f'{LIFT_MARK}\nlifted', '2026-12-20T11:00:00Z', '3')]})
+    got = wc.why([f'{SW}#1', f'{SW}#2'], sh=sh)
+    assert got['blocked']['source'] == 'comment'
+    assert [b['ref'] for b in got['blocked']['by']] == [f'{SW}#10'] and got['blocked']['reason'] == 'issue hold'
+
+
+def test_a_lift_on_one_ref_ends_only_its_own_hold_in_either_order(wc):
+    """The neighbor case: the issue's hold is lifted and the PR's hold, older, stays."""
+    sh = fake({f'{SW}#2': [c(hold_body([(SW, 20)], 'pr hold'), '2026-12-20T09:00:00Z', '2')],
+               f'{SW}#1': [c(hold_body([(SW, 10)], 'issue hold'), '2026-12-20T10:00:00Z', '1'),
+                           c(f'{LIFT_MARK}\nlifted', '2026-12-20T11:00:00Z', '3')]})
+    got = wc.why([f'{SW}#1', f'{SW}#2'], sh=sh)
+    assert [b['ref'] for b in got['blocked']['by']] == [f'{SW}#20']
+    both = fake({f'{SW}#1': [c(hold_body([(SW, 10)], 'a'), '2026-12-20T10:00:00Z', '1'), c(f'{LIFT_MARK}\nx', '2026-12-20T11:00:00Z', '2')],
+                 f'{SW}#2': [c(hold_body([(SW, 20)], 'b'), '2026-12-20T09:00:00Z', '3'), c(f'{LIFT_MARK}\ny', '2026-12-20T09:30:00Z', '4')]})
+    assert wc.why([f'{SW}#1', f'{SW}#2'], sh=both)['blocked']['source'] == ''

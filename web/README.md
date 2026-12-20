@@ -223,8 +223,8 @@ write is the order and the Cancel of the Merge Queue modal (below, tangentswarm 
       on the row's issue, the text under "The question:", when it was asked and a link to the
       comment. "answered since" when a later comment that the swarm did not post came in.
     - Blocked: the open GitHub "Blocked by" links of those cards and of the row's issue, each a
-      link with its title. With none: the latest `Blocked by: owner/repo#N` comment that no
-      lift followed, with its reason. With none: a worker blocker report, else
+      link with its title. With none: the newest `Blocked by: owner/repo#N` hold that no lift
+      on the same card followed, with its reason. With none: a worker blocker report, else
       "no blocker recorded".
     - The page reads it from `/status/api/why?refs=owner/repo#n,...` when the popover opens,
       and, one row at a time, for the other waiting rows of the table. The server reads GitHub
