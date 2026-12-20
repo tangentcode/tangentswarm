@@ -300,3 +300,38 @@ def test_an_old_runner_does_not_write_over_a_newer_run(monkeypatch, tmp_path):
     L.run_once(PTW, 7, H)
     st = L.read_state(PTW, H)
     assert st['run_tag'] == 'NEW' and st['status'] == 'running'
+
+
+def test_read_takes_titles_and_labels_from_the_snapshot_items(capsys, monkeypatch):
+    """Codex P2 on PR #784: a snapshot entry is a project item; the PR is its content. Titles,
+    the fast-track and human-review marks and the fast-track order come from it. A PR of another
+    repo with the same number is not used (class 4)."""
+    from tangentswarm import boardcache
+    snap = boardcache.PATH
+    snap.parent.mkdir(parents=True, exist_ok=True)
+
+    def item(n, title, labels=(), repo=A.REPO, closes=()):
+        return {'id': f'I{n}', 'fieldValueByName': {'name': 'Merge Queue'},
+                'content': {'number': n, 'title': title, 'repository': {'nameWithOwner': repo},
+                            'labels': {'nodes': [{'name': x} for x in labels]},
+                            'closingIssuesReferences': {'nodes': [{'number': 90, 'labels': {'nodes': [{'name': x} for x in closes]}}]}}}
+    snap.write_text(json.dumps({'prs': [item(5, 'five'), item(6, 'six', labels=['fast-track']),
+                                        item(7, 'seven', closes=[S.LABEL]),
+                                        item(5, 'other repo', repo='tangentcode/other')],
+                                'issues': []}))
+    S.save({'current': {'pr': 7, 'head': H, 'step': 'tests'},
+            'waiting': {'5': {'head': H, 'since': 10}, '6': {'head': H, 'since': 20}}})
+    p = run_mq(capsys, 'read')['places'][0]
+    assert p['current']['title'] == 'seven'
+    assert [(w['pr'], w['title'], w['fast_track']) for w in p['waiting']] == [(6, 'six', True), (5, 'five', False)]
+
+
+def test_read_with_a_legacy_bare_snapshot_node(capsys):
+    from tangentswarm import boardcache
+    boardcache.PATH.parent.mkdir(parents=True, exist_ok=True)
+    boardcache.PATH.write_text(json.dumps({'prs': [{'number': 5, 'title': 'five', 'repository': {'nameWithOwner': A.REPO},
+                                                    'labels': {'nodes': [{'name': S.LABEL}]}}, None, {'content': None}],
+                                           'issues': []}))
+    S.save({'current': None, 'waiting': {'5': {'head': H, 'since': 10}}})
+    w = run_mq(capsys, 'read')['places'][0]['waiting'][0]
+    assert w['title'] == 'five' and w['human_review'] is True

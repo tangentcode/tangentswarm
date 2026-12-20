@@ -2,7 +2,7 @@
 import {describe, expect, it, vi} from 'vitest'
 import {SHELL_HTML} from './shell.ts'
 import {
-  columnHtml, createMergeQueue, dropAt, dropBefore, moveTo, MQ_API, MQ_CANCEL_API, MQ_ORDER_API,
+  columnHtml, confirmFor, createMergeQueue, dropAt, dropBefore, moveTo, MQ_API, MQ_CANCEL_API, MQ_ORDER_API,
   runnerPane, tabBadge, tabsHtml, type Place,
 } from './merge-queue-modal.ts'
 
@@ -119,6 +119,59 @@ describe('the card column', () => {
     const el = mount(place({current: null, waiting: []}))
     expect(el.textContent).toContain('Staging is empty.')
     expect(el.textContent).toContain('No PR waits.')
+  })
+})
+
+describe('the Cancel confirm is bound to its PR and head (Codex P1 on PR #784)', () => {
+  const t = {repo: 'tangentcode/platform', pr: 4, head: H}
+  it('matches only the same repo, PR and head', () => {
+    expect(confirmFor(place(), t)).toBe(true)
+    expect(confirmFor(place(), {...t, head: 'b'.repeat(40)})).toBe(false)
+    expect(confirmFor(place(), {...t, pr: 8})).toBe(false)
+    expect(confirmFor(place(), {...t, repo: 'tangentcode/b4'})).toBe(false)
+    expect(confirmFor(place({current: null}), t)).toBe(false)
+    expect(confirmFor(place(), null)).toBe(false)
+  })
+
+  async function confirmThenChange(next: Place) {
+    const app = document.createElement('div')
+    app.innerHTML = SHELL_HTML
+    let now = [place()]
+    const posts: string[] = []
+    const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init && init.method === 'POST') posts.push(url)
+      if (url === MQ_API) return new Response(JSON.stringify({ok: true, places: now}), {status: 200})
+      return new Response(JSON.stringify({ok: true, html: ''}), {status: 200})
+    })
+    const mq = createMergeQueue(app, {fetch, windows: () => [], now: () => NOW})
+    const settle = () => new Promise((r) => setTimeout(r, 0))
+    mq.open()
+    await settle(); await settle()
+    ;(app.querySelector('.mqm-cancel') as HTMLElement).click()
+    expect(app.querySelector('.mqm-cancel-yes')).not.toBeNull()
+    now = [next]
+    mq.open()   // one more read, as the 2 s poll does
+    await settle(); await settle()
+    return {app, mq, posts}
+  }
+
+  it.each([
+    ['another PR took the place', place({current: {pr: 8, head: H, step: 'tests', title: 'eight'}})],
+    ['the same PR on a new head', place({current: {pr: 4, head: 'b'.repeat(40), step: 'tests'}})],
+    ['the place is empty', place({current: null})],
+  ])('%s: the confirm is dismissed and nothing is posted', async (_name, next) => {
+    const {app, mq, posts} = await confirmThenChange(next)
+    expect(app.querySelector('.mqm-cancel-yes')).toBeNull()
+    expect(app.querySelector('#mqm-error')!.textContent).toContain('Cancel dismissed')
+    expect(posts).toEqual([])
+    expect(mq.state().target).toBeNull()
+    mq.close()
+  })
+
+  it('a new read of the same PR and head keeps the confirm open', async () => {
+    const {app, mq} = await confirmThenChange(place())
+    expect(app.querySelector('.mqm-cancel-yes')).not.toBeNull()
+    mq.close()
   })
 })
 

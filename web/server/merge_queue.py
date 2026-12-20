@@ -38,13 +38,20 @@ class Refused(Exception):
 
 
 def _cards(repo):
-    """{number: PR node} of repo from the kept board snapshot (no GitHub read)."""
+    """{number: PR node} of repo from the kept board snapshot (no GitHub read). Each entry of
+    the snapshot's prs is a project item ({id, fieldValueByName, content}); the PR is its
+    content (boardcache.fetch). A bare PR node is read as it is."""
     from tangentswarm import boardcache
     snap = boardcache._load(boardcache.PATH) or {}
     out = {}
-    for p in snap.get('prs') or []:
-        if isinstance(p, dict) and ((p.get('repository') or {}).get('nameWithOwner') or repo) == repo:
-            out[p.get('number')] = p
+    for it in snap.get('prs') or []:
+        if not isinstance(it, dict):
+            continue
+        p = it.get('content') if 'content' in it else it
+        if not isinstance(p, dict) or not isinstance(p.get('number'), int):
+            continue
+        if ((p.get('repository') or {}).get('nameWithOwner') or repo) == repo:
+            out[p['number']] = p
     return out
 
 

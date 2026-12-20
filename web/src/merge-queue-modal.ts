@@ -93,7 +93,17 @@ function prLink(owner: string, repo: string, n: number): string {
   return `<a href="https://github.com/${esc(repo)}/pull/${esc(n)}" target="_blank" rel="noopener">#${esc(n)}</a>`;
 }
 
-// The pinned card of the PR in Staging. confirm: the inline Cancel confirm is open.
+// The PR that an open Cancel confirm is for (Codex P1 on PR #784): the confirm is bound to it,
+// never to whatever PR holds the place when "Yes" is clicked.
+export type CancelTarget = { repo: string; pr: number; head: string };
+
+// True when target is the PR that holds place p now, on the same head.
+export function confirmFor(p: Place | null | undefined, t: CancelTarget | null | undefined): boolean {
+  const c = p && p.current;
+  return !!(t && c && p!.repo === t.repo && c.pr === t.pr && c.head === t.head);
+}
+
+// The pinned card of the PR in Staging. confirm: the inline Cancel confirm is open for it.
 export function stagingCardHtml(p: Place, nowMs: number, confirm: boolean): string {
   const c = p.current;
   if (!c) return '<div class="mqm-empty muted">Staging is empty.</div>';
@@ -181,7 +191,7 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
   const updated = $('#mqm-updated');
   let places: Place[] = [];
   let sel = 0;
-  let confirm = false;
+  let target: CancelTarget | null = null;   // the PR the open Cancel confirm is for
   let timer: ReturnType<typeof setInterval> | null = null;
   let seq = 0;           // a late answer of an older read is dropped
   let busy = false;      // a write runs: no reorder until it is done
@@ -194,7 +204,7 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
   function draw() {
     tabs.innerHTML = tabsHtml(places, sel);
     const p = place();
-    col.innerHTML = p ? columnHtml(p, now(), confirm) : '<div class="mqm-empty muted">No board runs a Staging place.</div>';
+    col.innerHTML = p ? columnHtml(p, now(), confirmFor(p, target)) : '<div class="mqm-empty muted">No board runs a Staging place.</div>';
   }
 
   async function load() {
@@ -206,7 +216,10 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
       if (!res.ok || !d.ok) throw new Error(d.error || `HTTP ${res.status}`);
       places = d.places || [];
       if (sel >= places.length) sel = 0;
-      if (confirm && !place()?.current) confirm = false;
+      if (target && !confirmFor(place(), target)) {   // the place changed: never retarget the confirm
+        writeErr = `#${target.pr} does not hold the Staging place on ${target.head.slice(0, 8)} any more: Cancel dismissed`;
+        target = null;
+      }
       if (!busy) draw();
       updated.textContent = new Date(now()).toLocaleTimeString();
       showError(writeErr);
@@ -275,17 +288,27 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
     const t = ev.target as HTMLElement;
     const p = place();
     if (!p) return;
-    if (t.closest('.mqm-cancel')) { confirm = true; draw(); return; }
-    if (t.closest('.mqm-cancel-no')) { confirm = false; draw(); return; }
-    if (t.closest('.mqm-cancel-yes') && p.current) {
-      confirm = false;
-      void post(MQ_CANCEL_API, { repo: p.repo, pr: p.current.pr, head: p.current.head });
+    const card = t.closest('.mqm-staging') as HTMLElement | null;
+    if (t.closest('.mqm-cancel') && card) {   // bound to the card that was clicked, as drawn
+      const want = { repo: p.repo, pr: Number(card.dataset.pr), head: card.dataset.head || '' };
+      target = confirmFor(p, want) ? want : null;
+      draw();
+      return;
+    }
+    if (t.closest('.mqm-cancel-no')) { target = null; draw(); return; }
+    if (t.closest('.mqm-cancel-yes')) {
+      const want = target;
+      target = null;
+      // Codex P1 on PR #784: post the PR the confirm was opened for, and only while it still
+      // holds the place on that head; the server checks it again.
+      if (want && confirmFor(p, want)) void post(MQ_CANCEL_API, want);
+      else draw();
       return;
     }
     const mv = t.closest('.mqm-move') as HTMLElement | null;
-    const card = t.closest('.mqm-wait') as HTMLElement | null;
-    if (mv && card) {
-      reorder(moveTo(p.waiting.map((w) => w.pr), Number(card.dataset.pr), mv.dataset.move as any));
+    const wcard = t.closest('.mqm-wait') as HTMLElement | null;
+    if (mv && wcard) {
+      reorder(moveTo(p.waiting.map((w) => w.pr), Number(wcard.dataset.pr), mv.dataset.move as any));
     }
   });
   col.addEventListener('dragstart', (ev) => {
@@ -311,7 +334,7 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
     const b = (ev.target as HTMLElement).closest('.mqm-tab') as HTMLElement | null;
     if (!b) return;
     sel = Number(b.dataset.tab) || 0;
-    confirm = false;
+    target = null;
     screen.textContent = '';
     draw();
     void loadScreen();
@@ -330,7 +353,7 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
     document.body.classList.remove('modal-open');
     if (timer) clearInterval(timer);
     timer = null;
-    confirm = false;
+    target = null;
     writeErr = '';
     showError('');
     seq++;
@@ -339,5 +362,5 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
   modal.addEventListener('click', (ev) => { if (ev.target === modal) close(); });
   document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !modal.hidden) close(); });
 
-  return { open, close, isOpen: () => !modal.hidden, state: () => ({ places, sel, confirm }) };
+  return { open, close, isOpen: () => !modal.hidden, state: () => ({ places, sel, target }) };
 }
