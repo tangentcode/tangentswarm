@@ -231,8 +231,8 @@ def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatc
                                 'working': 1}
 
 
-# tangentswarm #745: the Table view shows "<N> of <M> workers open (<K> working)": K is how many of
-# the counted Claudes are busy. K is None when it is not known or more than N.
+# tangentswarm #745: the capacity carries K, how many of the counted Claudes are busy (the Table
+# view does not show it since #767). K is None when it is not known or more than N.
 def test_start_capacity_carries_the_working_claudes(dump_status, monkeypatch):
     from tangentswarm import slots
     ds = dump_status('[project]\nnumber = 4\n')
@@ -249,7 +249,7 @@ def test_start_capacity_carries_the_working_claudes(dump_status, monkeypatch):
     json.dumps(got)
 
 
-# tangentswarm #663: the Table view shows "<X> of <Y> agents active" from the counted Claudes
+# tangentswarm #663, #767: the Table view shows "<X>/<Y> active" from the counted Claudes
 # and their cap in the capacity of the windows snapshot.
 def test_start_capacity_carries_the_counted_claudes_and_their_cap(dump_status, monkeypatch):
     from tangentswarm import slots

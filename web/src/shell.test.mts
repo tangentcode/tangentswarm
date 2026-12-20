@@ -130,7 +130,7 @@ describe('the status page shell', () => {
   })
 
   // #633: the summary of the Table view is short, so the line never wraps. #663: it is "<N> shown",
-  // and "<N> of <M> workers open (<K> working)" from the windows snapshot is next to it.
+  // and "<N>/<M> active" from the windows snapshot is next to it.
   it('keeps the Table summary to the number of rows shown and the active agents', () => {
     const main = src('./main.ts')
     expect(main).toContain('boardsStatusEl.textContent = `${t.shown} shown${paused}`')
