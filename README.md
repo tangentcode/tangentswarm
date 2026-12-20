@@ -1356,7 +1356,11 @@ to pass on the PR head. Each repo has one of two modes:
   pass satisfies hr-gate row 5. A runner setup error (a venv that cannot be built, or a test
   package that the venv lacks: `No module named X` for an X that is not a module of the repo)
   is status `error`: the PR holds, nobody sends it back, and the run starts again after
-  `setup_retry_minutes`. A run record is kept per repo and head
+  `setup_retry_minutes`. A runner that died, was interrupted or did not start is also `error`,
+  but its run starts again after `runner_retry_minutes` (default 2), at most `runner_retry_max`
+  (default 3) times in a row for one head; then it waits `setup_retry_minutes`. The runner
+  runs in a transient systemd user scope of its own (`swarm-localtests-*`), so a restart of
+  `swarm-promoted` does not kill an in-flight run (tangentswarm #772). A run record is kept per repo and head
   (`~/.local/state/swarm-flow/local-tests/<owner>__<repo>/<head>.json`).
 
 The switch changes no GitHub workflow file, so it is reversible at any time. A GitHub run
@@ -1376,7 +1380,7 @@ The mode of a repo is the first of: the switch above (the file
 `~/.local/state/swarm-flow/test-mode` (tangentcode/platform only), and `github`. A repo whose
 checkout has no `scripts/affected-tests` stays on `github`. The other `[staging_tests]` keys
 (checkout, venv, python_requirements, python, suites, timeout_minutes, wait_timeout_minutes,
-setup_retry_minutes) are in `config.example.toml`.
+setup_retry_minutes, runner_retry_minutes, runner_retry_max) are in `config.example.toml`.
 
 `timeout_minutes` (default 30) counts only test execution (#737). The time a run waits for
 `runner.lock` (another local run) or for a test slot (`test-slot`) does not count. That wait has

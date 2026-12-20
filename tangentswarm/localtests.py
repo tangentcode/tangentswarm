@@ -77,6 +77,13 @@ DEFAULT_PY_REQUIREMENTS = {
 }
 # A run that ends in a runner setup error (status 'error') is started again after this.
 DEFAULT_SETUP_RETRY_MINUTES = 30
+# tangentswarm #772: a run whose runner died, was interrupted or did not start (runner_gone) is
+# started again after this, not after setup_retry_minutes: the single Staging slot must not idle
+# for 30 min after a restart of swarm-promoted. Only DEFAULT_RUNNER_RETRY_MAX such quick retries
+# in a row; after that a death waits setup_retry_minutes, as a setup error.
+DEFAULT_RUNNER_RETRY_MINUTES = 2
+DEFAULT_RUNNER_RETRY_MAX = 3
+RUNNER_UNIT_PREFIX = 'swarm-localtests-'
 HEAD_RE = re.compile(r'^[0-9a-f]{7,64}$')
 
 
@@ -140,6 +147,36 @@ def py_requirements(repo: str) -> tuple:
 def setup_retry_s() -> int:
     v = config.get('staging_tests', 'setup_retry_minutes', default=DEFAULT_SETUP_RETRY_MINUTES)
     return int(float(v) * 60)
+
+
+def runner_retry_s() -> int:
+    """tangentswarm #772: the wait before a dead runner is started again. Never longer than
+    setup_retry_s()."""
+    v = config.get('staging_tests', 'runner_retry_minutes', default=DEFAULT_RUNNER_RETRY_MINUTES)
+    return min(max(0, int(float(v) * 60)), setup_retry_s())
+
+
+def runner_retry_max() -> int:
+    """tangentswarm #772: the quick retries of a dead runner in a row, for one head."""
+    v = config.get('staging_tests', 'runner_retry_max', default=DEFAULT_RUNNER_RETRY_MAX)
+    return max(0, int(v))
+
+
+def retry_after_s(st: dict | None) -> int:
+    """The wait after 'error' record st finished before start() runs its head again: the
+    quick runner_retry_s() when its runner died (runner_gone) and fewer than runner_retry_max()
+    quick retries came before it, else setup_retry_s(). A record written before #772 has no
+    gone_retries: it counts as 0."""
+    if runner_gone(st) and _gone_retries(st) < runner_retry_max():
+        return runner_retry_s()
+    return setup_retry_s()
+
+
+def _gone_retries(st: dict | None) -> int:
+    try:
+        return max(0, int((st or {}).get('gone_retries') or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def timeout_s() -> int:
@@ -519,7 +556,7 @@ def start(repo: str, pr: int, head: str, branch: str = '',
             return cur
         if kind == 'fail' and cur and not stale_fail(cur, rerun_before):
             return cur
-        if kind == 'error' and cur and time.time() - (cur.get('finished') or 0) < setup_retry_s():
+        if kind == 'error' and cur and time.time() - (cur.get('finished') or 0) < retry_after_s(cur):
             return cur
         stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
         log_path = d / f'{head[:8]}-{stamp}.log'
@@ -528,6 +565,8 @@ def start(repo: str, pr: int, head: str, branch: str = '',
             'status': 'running', 'pid': None, 'started': int(time.time()),
             'groups': [], 'current_group': 'starting', 'log': str(log_path),
             'exec_clock': 1,  # tangentswarm #737: timeout_s() counts execution, not waits
+            # tangentswarm #772: the dead runners in a row before this run (retry_after_s)
+            'gone_retries': _gone_retries(cur) + 1 if kind == 'error' and runner_gone(cur) else 0,
         }
         write_state(repo, head, st, state_dir)
         cmd = [
@@ -541,6 +580,7 @@ def start(repo: str, pr: int, head: str, branch: str = '',
         pp = env.get('PYTHONPATH', '')
         if src_root not in pp.split(':'):
             env['PYTHONPATH'] = f'{src_root}:{pp}' if pp else src_root
+        cmd = own_scope(cmd, repo, head, env)
         try:
             with open(log_path, 'ab') as lf:
                 proc = (spawn or subprocess.Popen)(
@@ -554,6 +594,42 @@ def start(repo: str, pr: int, head: str, branch: str = '',
         st['pid'] = proc.pid
         write_state(repo, head, st, state_dir)
     return st
+
+
+_SCOPE_PROBE: dict = {}  # XDG_RUNTIME_DIR -> did a probe scope work (once per process)
+
+
+def scope_ok(env: dict) -> bool:
+    """True when a user systemd manager can take a transient scope (tests set this False). A
+    cheap bus probe, then one real probe scope per process: when systemd-run cannot make a
+    scope, the runner starts plainly instead of dying at once on each retry."""
+    if not testslot.user_bus_ok(env):
+        return False
+    key = env.get('XDG_RUNTIME_DIR', '')
+    if key not in _SCOPE_PROBE:
+        try:
+            r = subprocess.run(['systemd-run', '--user', '--quiet', '--scope', '--collect', '--', 'true'],
+                               env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=15)
+            _SCOPE_PROBE[key] = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _SCOPE_PROBE[key] = False
+    return _SCOPE_PROBE[key]
+
+
+def own_scope(cmd: list, repo: str, head: str, env: dict) -> list:
+    """tangentswarm #772: cmd in a transient systemd scope of its own, so a restart of
+    swarm-promoted (whose cgroup the caller is in) does not kill an in-flight run. systemd-run
+    --scope execs cmd in place: the pid start() records is still the runner's, and its process
+    group (start_new_session) is still the one _verdict() and end_run() kill. With no usable
+    user bus, cmd runs as before. env gets XDG_RUNTIME_DIR, which systemd-run --user needs."""
+    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    if not scope_ok(env):
+        return cmd
+    name = re.sub(r'[^A-Za-z0-9_.-]+', '-', f'{slug(repo)}-{head[:12]}')
+    unit = f'{RUNNER_UNIT_PREFIX}{name}-{uuid.uuid4().hex[:8]}'
+    return ['systemd-run', '--user', '--quiet', '--scope', '--collect', '--expand-environment=no',
+            f'--unit={unit}', '--', *cmd]
 
 
 # ---------------------------------------------------------------- the runner

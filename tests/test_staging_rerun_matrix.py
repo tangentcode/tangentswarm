@@ -180,6 +180,7 @@ def test_a_record_written_by_another_caller_before_start_is_read_as_a_first_read
     goes on, a failure of this entry sends the PR back, an error or a run holds."""
     set_mode('local-override', PTW, tmp_path, monkeypatch)
     monkeypatch.setattr(L, 'setup_retry_s', lambda: 600)
+    monkeypatch.setattr(L, 'runner_retry_s', lambda: 600)  # #772: the quick retry of a dead runner
     set_record('stale-fail')
     fields, want = RACES[race]
     newer = {k: v for k, v in dict(L.read_state(PTW, H), **fields).items() if v is not None}

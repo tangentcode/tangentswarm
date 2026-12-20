@@ -67,6 +67,12 @@ sites = { work = "work.example.test", minavo = "minavo.example.test" }
 # A run that ends in a runner setup error (a venv that cannot be built, a test package the venv
 # lacks) holds the PR, sends nothing back, and is tried again after this many minutes.
 setup_retry_minutes = 30
+# A run whose runner died, was interrupted or did not start (for example a restart of
+# swarm-promoted) is tried again after runner_retry_minutes (never more than
+# setup_retry_minutes), at most runner_retry_max times in a row for one head; after that it
+# waits setup_retry_minutes (tangentswarm #772).
+runner_retry_minutes = 2
+runner_retry_max = 3
 # suites: the scripts/affected-tests groups to run (the ones GitHub Staging runs). Default
 # for tangentcode/platform: vitest, api-docs, rs, ptw-ref, ci, mna, mna-diagram; other repos
 # run every group.

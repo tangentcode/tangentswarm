@@ -1112,7 +1112,7 @@ class Place:
             return 'fail', why, None, localtests.fail_log(st)
         if kind == 'error':  # tangentswarm #712, #752: the runner's setup failed or it died, not the PR: hold
             self.out(f"place: #{n} local test runner error on {head[:8]}, not the PR's fault "
-                     f"(tried again {localtests.setup_retry_s() // 60} min after it): {st.get('error') or '?'}")
+                     f"(tried again {localtests.retry_after_s(st) // 60} min after it): {st.get('error') or '?'}")
             if not self.dry:
                 localtests.start(self.repo, n, head, p.get('branch') or '')  # no-op until the retry time
             return 'hold'
