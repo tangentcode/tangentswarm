@@ -63,8 +63,11 @@ DEFAULT_WAIT_TIMEOUT_MINUTES = 180
 SLOT_STATE_ENV = 'TEST_SLOT_STATE_FILE'  # tangentswarm.testslot.STATE_FILE_ENV
 # The scripts/affected-tests groups that GitHub Staging runs (web.yml, rs.yml, mna.yml) for
 # a repo with no [staging_tests] suites entry. A repo not named here runs every group.
+# tangentswarm #806: mna-app (platform#1188) runs the app-driving serve and verify tests, as
+# mna.yml does; scripts/affected-tests picks it only when the app code changes.
+# api-ts stays out: GitHub Staging does not run it, and its npm test did not end in 10 min here.
 DEFAULT_SUITES = {
-    'tangentcode/platform': ('vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-diagram'),
+    'tangentcode/platform': ('vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-app', 'mna-diagram'),
 }
 # tangentswarm #712: the Python packages the GitHub Staging jobs install (rs.yml: playwright,
 # lxml, numpy, pillow, requests, chess; its CI contract step: pyyaml; mna.yml: api/requirements.txt),
