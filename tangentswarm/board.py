@@ -28,9 +28,14 @@ READY, STAGING, HUMAN_REVIEW = 'Ready', 'Pending', 'Human Review'  # STAGING kee
 # (parking.py) is a different thing and keeps its name.
 DONE, CANCELED, BLOCKED = 'Done', 'Canceled', 'Blocked'
 OLD_NAMES = {'Parked': BLOCKED}
+# tangentswarm #741 (Michal 2026-12-20 1:16 AM ET): the Merge Queue column, between Auto Review
+# and Staging. It holds the PRs that passed the MinBot check and wait for the Staging place.
+# It is optional: a board with no option id for it keeps them in Auto Review (Board.merge_queue).
+MERGE_QUEUE = 'Merge Queue'
+OPTIONAL_COLS = (MERGE_QUEUE,)  # a board may have no option id for these
 
-COLUMNS = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, AUTO_REVIEW, NEEDS_INPUT, READY, STAGING,
-           HUMAN_REVIEW, DONE, CANCELED, BLOCKED)
+COLUMNS = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, AUTO_REVIEW, MERGE_QUEUE, NEEDS_INPUT, READY,
+           STAGING, HUMAN_REVIEW, DONE, CANCELED, BLOCKED)
 # tangentswarm #266: these columns hold draft pull requests only (workflow.md; sanity rule not-draft)
 DRAFT_COLS = (IN_PROGRESS, NEEDS_INPUT, BLOCKED)
 
@@ -195,6 +200,18 @@ class Board:
         """True for a board without staging whose flow the swarm runs (Project 6 today): the
         MERGE-READY merge (p6merge), the Backlog pull and the no-AI launch (p6launch)."""
         return not self.staging and self.flow == FLOW_SWARM
+
+    @property
+    def merge_queue(self):
+        """tangentswarm #741: True when the PRs that wait for this board's Staging place sit in
+        the Merge Queue column: the board has a staging site and an option id for the column.
+        Else they wait in Auto Review, as before (queue_col)."""
+        return self.staging and bool(self.option.get(MERGE_QUEUE))
+
+    @property
+    def queue_col(self):
+        """The column of the PRs that wait for the Staging place (tangentswarm #741)."""
+        return MERGE_QUEUE if self.merge_queue else AUTO_REVIEW
 
     def window_for(self, repo):
         # tangentswarm #594: a window code has no dot (tmux reads "window.pane"): minavo.app
@@ -608,7 +625,7 @@ def priority_rank(fast_track, priority_milestone):
 # other readers (swarm-tick, swarm-flow, hr-gate) read it with active_fast_track().
 FT_STATE = Path(os.environ.get('SWARM_FASTTRACK_STATE',
                                str(Path.home() / '.local' / 'state' / 'swarm-fasttrack.json')))
-FT_STAGES = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, READY, STAGING)
+FT_STAGES = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, MERGE_QUEUE, READY, STAGING)
 # tangentswarm #201: platform #646 held the place for four days in Auto Review. The active
 # ticket is stalled when, from In Progress on, no card that carries it moved and no head was
 # pushed for FT_STALL seconds. Then the place goes to the next fast-track candidate (pick_active
@@ -616,7 +633,7 @@ FT_STAGES = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, NEEDS_INPUT, 
 # carries it moves or gets a push. With no other candidate it keeps the place, and Michal is
 # told once. No label changes.
 FT_STALL = int(os.environ.get('SWARM_FASTTRACK_STALL', '7200'))
-FT_CLOCK_STAGES = (IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, READY, STAGING)
+FT_CLOCK_STAGES = (IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, MERGE_QUEUE, READY, STAGING)
 _SHOWN = {STAGING: 'Staging'}  # internal key -> board name
 
 

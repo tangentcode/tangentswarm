@@ -432,6 +432,8 @@ def test_the_test_workflows_are_the_configured_ones(ie, tmp_path, monkeypatch):
     ('place: #1 waits for the rerun of the work Redeploy run 5 on abc', 'ci'),
     ('place: #1 Pending -> Staging: tests green', 'ci'),
     ('place: #1 Staging -> Ready: tests, staging and the gate pass on abc', 'wait'),
+    ('place: #1 Auto Review -> Merge Queue: passed the MinBot check: waits for the place', 'wait'),  # #741
+    ('place: #1 Merge Queue -> Pending: the place is free', 'tests'),
     ('place: did: #1 -> In Progress: the test run x on abc ended failure', 'wait'),
     ('place: #2, #1 wait(s) for #3 in Ready to merge to main or go back', 'wait'),
     ('place: #1 waits: a human-review PR is ahead', 'wait'),

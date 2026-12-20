@@ -9,8 +9,8 @@ from tangentswarm import board, colsweep
 
 from test_colsweep import B, TS, Fake, issue, pr
 
-(INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IP, AR, NI, READY, STAGING, HR, DONE, CANCELED,
- BLOCKED) = board.COLUMNS
+(INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IP, AR, MQ, NI, READY, STAGING, HR, DONE, CANCELED,
+ BLOCKED) = board.COLUMNS  # MQ: Merge Queue (tangentswarm #741)
 STAY = None
 CLOSE = 'close'
 SKIP = 'skip'
@@ -41,7 +41,7 @@ def _labeled(node, *names):
 def _row(issue_cols, pr_cols, needs_input, done, canceled, blocked):
     """{column: outcome} from the outcome in each column group."""
     out = {c: issue_cols for c in (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE)}
-    out.update({c: pr_cols for c in (IP, AR, READY, STAGING, HR)})
+    out.update({c: pr_cols for c in (IP, AR, MQ, READY, STAGING, HR)})
     out.update({NI: needs_input, DONE: done, CANCELED: canceled, BLOCKED: blocked})
     return out
 

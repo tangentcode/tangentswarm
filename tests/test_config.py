@@ -14,7 +14,13 @@ def test_the_example_is_package_data_and_has_every_column():
     assert config.EXAMPLE.parent == Path(config.__file__).resolve().parent  # inside the package
     pyproject = tomllib.loads((Path(__file__).parent.parent / 'pyproject.toml').read_text())
     assert 'config.example.toml' in pyproject['tool']['setuptools']['package-data']['tangentswarm']
-    assert all(board.OPTION[c] for c in board.COLUMNS) and len(set(board.OPTION.values())) == len(board.COLUMNS)
+    must = [c for c in board.COLUMNS if c not in board.OPTIONAL_COLS]
+    assert all(board.OPTION[c] for c in must) and len(set(board.OPTION[c] for c in must)) == len(must)
+    # tangentswarm #741: an optional column has no id in the example (its flow stays off in the
+    # tests), but the example names it, so a new board can add it
+    text = config.EXAMPLE.read_text()
+    assert all(f'"{c}" = ' in text for c in board.OPTIONAL_COLS)
+    assert not any(board.OPTION[c] for c in board.OPTIONAL_COLS)
 
 
 def test_a_missing_config_falls_back_to_the_example(tmp_path, monkeypatch, capsys):

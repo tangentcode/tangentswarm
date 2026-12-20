@@ -28,6 +28,10 @@ staging = true
 "Active" = "opt-active"
 "In Progress" = "opt-in-progress"
 "Auto Review" = "opt-auto-review"
+# tangentswarm #741: optional. With it, a PR that passed the MinBot check waits for the Staging
+# place in Merge Queue; without it, it waits in Auto Review. Add the Status option on the board
+# first, then its id here.
+# "Merge Queue" = "opt-merge-queue"
 "Needs Input" = "opt-needs-input"
 "Ready" = "opt-ready"
 "Pending" = "opt-staging"          # shown as "Staging" on the board
