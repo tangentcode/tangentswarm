@@ -351,6 +351,14 @@ def held(n):
     return cur if cur.get('pr') == n else None
 
 
+def last_left():
+    """tangentswarm #733: {pr, repo, to, at} of the last PR that the place moved out of
+    Staging, or None. The watchdog does not report a PR that the place released within
+    PROMOTE_GRACE: a board snapshot can still list it in Staging."""
+    rec = load().get('left')
+    return rec if isinstance(rec, dict) else None
+
+
 def wait_of(rec):
     """(what the place waits for, since when, the step's limit in s) of a place record
     (tangentswarm #477). A running test run, a staging deploy and a gate wait are normal work:
@@ -739,12 +747,19 @@ class Place:
         written only after the move went through: a failed move raises first."""
         self._move(p, to, 'Staging', note)
         self.d['current'] = None
+        self.note_left(p, to)
         if to in (board.READY, board.HUMAN_REVIEW) and not self.dry:
             from . import readymerge
             readymerge.note_staged(self.repo, p['number'], p.get('head') or '', to)
         if to == board.READY and not self.dry:
             from . import readywake  # tangentswarm #208: the board owner bot reviews and merges
             self.out(readywake.wake(board.DEFAULT.number, self.repo, p['number'], p['head']))
+
+    def note_left(self, p, to):
+        """tangentswarm #733: the card of p left Staging for to (the move went through: class 3).
+        The watchdog reads it (last_left). A dry run moved nothing, so it keeps nothing."""
+        if not self.dry:
+            self.d['left'] = {'pr': p['number'], 'repo': self.repo, 'to': to, 'at': int(self.now())}
 
     def send_back(self, p, reason, frm=board.STAGING, text=None, log=None):
         """Red tests, a conflict, a failed smoke test or a failed gate: one PR comment with the
@@ -769,7 +784,8 @@ class Place:
                                                     + "The card goes back to In Progress (Staging place, mechanical).")
         if err:
             self.out(f"place: #{n} comment not posted: {err}")
-        self.f.fail(dict(p, col=frm), reason, relay='staging', text=text)
+        if self.f.fail(dict(p, col=frm), reason, relay='staging', text=text) and frm == board.STAGING:
+            self.note_left(p, board.IN_PROGRESS)
         for line in self.f.did[-1:]:
             self.out('place: ' + line)
         self.d['current'] = None
