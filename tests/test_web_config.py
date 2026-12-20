@@ -432,3 +432,18 @@ def test_bar_accounts_titles_come_from_the_config(dump_limits):
     shorts = {a['name']: a['short'] for a in dl.bar_accounts()}
     assert (shorts['minbot'], shorts['talk'], shorts['grok']) == ('bot', 'Key', 'xAI')
     assert shorts['claude'] == dl.webconfig.DEFAULT_BAR_LABELS['claude']
+
+
+def test_the_windows_snapshot_gives_the_merge_queue_status_and_window_pane(dump_status, monkeypatch):
+    """tangentswarm #779: merge_queue of the snapshot: the runner status, and the pane of its
+    window for the live modal ('' when the window is not there, so the modal says so)."""
+    from tangentswarm import mergequeue, stagingplace
+    ds = dump_status('[project]\nnumber = 4\n')
+    monkeypatch.setattr(mergequeue, 'WINDOW', 'merge-queue')
+    stagingplace.save({'current': None, 'waiting': {}})
+    rows = [{'name': 'imp-3', 'pane': '%1'}, {'name': 'merge-queue', 'pane': '%9'}]
+    got = ds.merge_queue(rows)
+    assert (got['state'], got['text'], got['pane'], got['window']) == ('empty', 'empty', '%9', 'merge-queue')
+    assert ds.merge_queue(rows[:1])['pane'] == ''
+    monkeypatch.setattr(mergequeue, 'WINDOW', '')
+    assert ds.merge_queue(rows)['pane'] == ''

@@ -495,6 +495,16 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .wicon.w-unknown { border: 2px dashed var(--muted); }
 .tv-table td.wk, .tv-table th.wk { width: 1%; padding-left: 0; padding-right: 0; text-align: center; }
 .kref .wicon { margin-left: 2px; }
+/* the Merge Queue indicator next to its header button (#779): icon, what the runner does, age */
+.wicon.w-error { background: var(--error); }
+.mq-status { display: inline-flex; align-items: center; gap: 4px; margin-left: 2px; font-size: 12px; white-space: nowrap; cursor: pointer; }
+.mq-status .wicon { cursor: pointer; }
+.mq-status .mq-ok { color: var(--working); font-weight: 600; }
+.mq-status .mq-age { color: var(--muted); }
+.mq-status .mq-age.age-fresh { color: #3fb950; }
+.mq-status .mq-age.age-warm { color: #e3c63b; }
+.mq-status .mq-age.age-slow { color: #f0883e; }
+.mq-status .mq-age.age-stuck { color: #f85149; font-weight: 600; }
 
 /* The Petri net view of the Boards view (#371, petri-board.ts): the net on white, a chip per card
    beside its place, a "+N" badge when a place is crowded, and the statuses with no place below. */

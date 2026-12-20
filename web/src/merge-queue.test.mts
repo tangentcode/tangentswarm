@@ -1,0 +1,75 @@
+// tangentswarm #779: the Merge Queue indicator next to its header button, and the modal target.
+import {describe, expect, it} from 'vitest'
+import {indicator, indicatorHtml, missingText, mqTarget} from './merge-queue.ts'
+import {HEAT} from './table-view.ts'
+
+const NOW = Date.UTC(2026, 11, 20, 18, 0, 0)
+const S = NOW / 1000
+const MIN = 60
+
+describe('the Merge Queue indicator', () => {
+  it('shows a green check mark and "empty" for an empty place and queue, never a warning color', () => {
+    const mq = {state: 'empty', icon: 'ok', text: 'empty', note: 'the Staging place is empty', since: S - 5 * 3600}
+    const s = indicator(mq, NOW)!
+    expect([s.icon, s.text, s.heat, s.age]).toEqual(['ok', 'empty', '', '5h'])
+    const html = indicatorHtml(mq, NOW)
+    expect(html).toContain('class="mq-ok"')
+    expect(html).toContain('\u2713')
+    expect(html).toContain('>empty<')
+    expect(html).not.toContain('age-stuck')
+  })
+
+  it('shows the PR and step of a running place with the worker icon colors', () => {
+    const mq = {state: 'running', icon: 'working', text: '#1163 tests', note: 'place: #1163 local tests still running', since: S - 2 * MIN}
+    const s = indicator(mq, NOW)!
+    expect([s.icon, s.text, s.age, s.heat]).toEqual(['working', '#1163 tests', '2m', 'fresh'])
+    expect(s.title).toContain('place: #1163 local tests still running')
+    expect(indicatorHtml(mq, NOW)).toContain('class="wicon w-working"')
+    expect(indicatorHtml({...mq, icon: 'error'}, NOW)).toContain('w-error')
+  })
+
+  it('colors the age with the Table heat: fresh, warm, slow, stuck', () => {
+    const at = (ms: number) => indicator({state: 'running', icon: 'working', text: '#1 deploy', since: (NOW - ms) / 1000}, NOW)!
+    expect(at(HEAT.fresh).heat).toBe('fresh')
+    expect(at(HEAT.fresh + 60000).heat).toBe('warm')
+    expect(at(HEAT.warm + 60000).heat).toBe('slow')
+    const stuck = at(HEAT.stuck)
+    expect([stuck.heat, stuck.age]).toEqual(['stuck', '2h'])
+    expect(indicatorHtml({state: 'running', icon: 'working', text: '#1 deploy', since: (NOW - HEAT.stuck) / 1000}, NOW))
+      .toContain('mq-age age-stuck')
+  })
+
+  it('shows waiting PRs with an empty place as waiting, with the age, so a stuck queue shows', () => {
+    const mq = {state: 'waiting', icon: 'idle', text: '2 waiting', since: S - 3 * 3600}
+    const s = indicator(mq, NOW)!
+    expect([s.icon, s.text, s.heat]).toEqual(['idle', '2 waiting', 'stuck'])
+    expect(indicatorHtml(mq, NOW)).toContain('w-idle')
+  })
+
+  it('shows nothing for an older server, and no age when no change time is known', () => {
+    expect(indicator(null, NOW)).toBeNull()
+    expect(indicator({}, NOW)).toBeNull()
+    expect(indicatorHtml(undefined, NOW)).toBe('')
+    const s = indicator({state: 'empty', icon: 'ok', text: 'empty', since: null}, NOW)!
+    expect([s.age, s.heat]).toEqual(['', ''])
+    expect(indicator({state: 'running', icon: '<x>', text: '#1 tests'}, NOW)!.icon).toBe('none')
+  })
+
+  it('escapes the text', () => {
+    expect(indicatorHtml({state: 'running', icon: 'working', text: '<b>x</b>'}, NOW)).not.toContain('<b>')
+  })
+})
+
+describe('the Merge Queue modal target', () => {
+  it('opens the pane of the merge-queue window', () => {
+    expect(mqTarget({state: 'empty', pane: '%42', window: 'merge-queue'})).toEqual({mode: 'pane', id: '%42'})
+  })
+
+  it('has no target when the window is not there, and says so', () => {
+    expect(mqTarget({state: 'empty', pane: ''})).toBeNull()
+    expect(mqTarget({state: 'empty', pane: 'x;rm'})).toBeNull()
+    expect(mqTarget(null)).toBeNull()
+    expect(missingText({window: 'merge-queue'}, true)).toContain('The merge-queue tmux window is not there')
+    expect(missingText(null, false)).toContain('Loading')
+  })
+})

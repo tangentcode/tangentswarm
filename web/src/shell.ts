@@ -8,6 +8,8 @@ import { TABLE_HELP_HTML } from './table-help.ts';
 // tangentswarm #663: the top bar is the usage strip, then the title, the view tabs, the server
 // load and Log out at the far right. In the Table view the board tabs and #boards-tools move from
 // the boards bar into the table head (main.ts, placeBarItems), and the bar is hidden.
+// tangentswarm #779: Merge Queue, right after Events, opens the tmux window of the local Merge
+// Queue / Staging runner; #mq-status next to it says what the runner does (merge-queue.ts).
 
 export const SHELL_HTML = `
   <usage-strip id="usage-strip" class="usage-strip"></usage-strip>
@@ -21,6 +23,8 @@ export const SHELL_HTML = `
         <button type="button" class="vtab" data-view="table" title="one row per open issue, with a narrow Kanban column grid">Table</button>
         <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
         <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
+        <button type="button" class="vtab" id="mq-open" title="the live screen of the local Merge Queue / Staging runner (its tmux window)">Merge Queue</button>
+        <span id="mq-status" class="mq-status" role="button" tabindex="0"></span>
       </nav>
     </div>
     <div class="meta" id="windows-meta">

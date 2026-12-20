@@ -185,6 +185,8 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(parking, 'exited_pass', lambda **kw: [])  # tangentswarm #547: the sweep's, never real tmux
     monkeypatch.setattr(parking, 'adopt_of_pr', lambda *a, **kw: None)  # tangentswarm #592: never real tmux
     monkeypatch.setattr(parking, 'capture_pane', lambda pane: f'last screen of {pane}\n')  # no real tmux
+    from tangentswarm import mergequeue  # tangentswarm #779: a daemon test never makes a real tmux window
+    monkeypatch.setattr(mergequeue, 'WINDOW', '')
     from tangentswarm import brief  # parking.ticket_of reads the briefs: never the real ones
     monkeypatch.setattr(brief, 'BRIEF_DIR', tmp_path / 'briefs')
     from tangentswarm import moves

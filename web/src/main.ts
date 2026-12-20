@@ -10,6 +10,7 @@ import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
+import { indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
@@ -197,6 +198,7 @@ function showWindows(data) {
   }
   errorEl.hidden = true;
   render(data);
+  mqChanged();
 }
 
 async function refresh() {
@@ -320,7 +322,7 @@ async function getJson(url) {
 // null while the ticket has no worker.
 function screenOf(v) {
   if (!v) return null;
-  if (v.mode === 'worker') return v.target || null;
+  if (v.mode === 'worker' || v.mode === 'mq') return v.target || null;
   return v.mode === 'pane' || v.mode === 'parked' ? { mode: v.mode, id: v.id } : null;
 }
 const paneOf = (v) => { const s = screenOf(v); return s && s.mode === 'pane' ? s.id : null; };
@@ -424,6 +426,7 @@ function openView(v) {
   viewSeq += 1;
   // A worker view finds its worker now (#639): the pane, the parked screen, or none yet.
   if (v.mode === 'worker') v = { ...v, target: retarget(workersNow(), v.id, null).target };
+  if (v.mode === 'mq') v = { ...v, target: mqTarget(mqNow()) };   // #779: the merge-queue window
   view = v;
   tState = null;
   clearInterval(paneTimer);
@@ -435,9 +438,9 @@ function openView(v) {
   paneScreenEl.hidden = isT;
   transcriptEl.hidden = !isT;
   reloadBtn.hidden = !isT;
-  const none = v.mode === 'worker' && !v.target;
-  paneScreenEl.textContent = isT ? '' : none ? noWorkerText(v) : 'Loading…';
-  if (none) paneUpdatedEl.textContent = workersNow() ? 'no worker yet' : 'loading the windows…';
+  const none = (v.mode === 'worker' || v.mode === 'mq') && !v.target;
+  paneScreenEl.textContent = isT ? '' : none ? (v.mode === 'mq' ? missingText(mqNow(), !!last) : noWorkerText(v)) : 'Loading…';
+  if (none) paneUpdatedEl.textContent = !last ? 'loading the windows…' : v.mode === 'mq' ? 'no window' : 'no worker yet';
   transcriptEl.innerHTML = isT ? '<div class="muted pad">Loading…</div>' : '';
   modalEl.hidden = false;
   document.body.classList.add('modal-open');
@@ -469,6 +472,40 @@ function workersChanged() {
   if (r.changed) openView({ mode: 'worker', id: view.id, label: view.label });
   else if (!r.target) paneUpdatedEl.textContent = 'no worker yet';
 }
+
+// ---- the Merge Queue button and indicator (#779) --------------------------------------------
+// The status of the local Merge Queue / Staging runner comes with each windows snapshot
+// (merge_queue). The indicator is painted on each snapshot and on an age tick; the button (or
+// the indicator) opens the runner's tmux window in this modal, and follows it to a new pane.
+const MQ_TICK_MS = 30000;
+const mqOpenEl = document.querySelector('#mq-open');
+const mqStatusEl = document.querySelector('#mq-status');
+const MQ_LABEL = 'Merge Queue (local Staging runner)';
+const mqNow = () => (last && last.merge_queue) || null;
+
+function paintMq() {
+  const mq = mqNow();
+  mqStatusEl.innerHTML = indicatorHtml(mq, Date.now());
+  const tip = mqStatusEl.querySelector('.mq-text') ? `${(mq && mq.note) || ''}. Click to see its screen.` : '';
+  mqStatusEl.title = tip;
+  mqStatusEl.hidden = !mqStatusEl.innerHTML;
+}
+
+function mqChanged() {
+  paintMq();
+  if (!view || view.mode !== 'mq') return;
+  const target = mqTarget(mqNow());
+  const was = view.target ? view.target.id : '';
+  if ((target ? target.id : '') !== was) openView({ mode: 'mq', id: 'merge-queue', label: MQ_LABEL });
+}
+
+function openMq() {
+  openView({ mode: 'mq', id: 'merge-queue', label: MQ_LABEL });
+}
+mqOpenEl.addEventListener('click', openMq);
+mqStatusEl.addEventListener('click', openMq);
+mqStatusEl.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openMq(); } });
+setInterval(() => { if (!document.hidden) paintMq(); }, MQ_TICK_MS);
 
 // A click on a worker icon (Table row or board card) opens the worker popup of its ticket.
 function iconClick(e) {

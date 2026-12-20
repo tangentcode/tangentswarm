@@ -209,3 +209,30 @@ describe('<usage-strip> with no side panel', () => {
     el.remove()
   })
 })
+
+describe('the Merge Queue button (#779)', () => {
+  const mount = () => {
+    const app = document.createElement('div')
+    app.innerHTML = SHELL_HTML
+    return app
+  }
+
+  it('is on the top header line right after Events, with its status indicator next to it', () => {
+    const nav = mount().querySelector('header .title-row nav.views')!
+    const kids = Array.from(nav.children)
+    const events = kids.findIndex((el) => el.id === 'events-toggle')
+    expect(events).toBeGreaterThan(-1)
+    expect(kids[events + 1].id).toBe('mq-open')
+    expect(kids[events + 1].textContent).toBe('Merge Queue')
+    expect(kids[events + 1].tagName).toBe('BUTTON')
+    expect(kids[events + 2].id).toBe('mq-status')
+  })
+
+  it('opens the merge-queue window in the live pane modal (main.ts)', () => {
+    const main = src('main.ts')
+    expect(main).toMatch(/mqOpenEl\.addEventListener\('click', openMq\)/)
+    expect(main).toMatch(/openView\(\{ mode: 'mq'/)
+    expect(main).toMatch(/v\.mode === 'mq'\) v = \{ \.\.\.v, target: mqTarget\(mqNow\(\)\) \}/)
+    expect(main).toMatch(/if \(v\.mode === 'worker' \|\| v\.mode === 'mq'\) return v\.target/)
+  })
+})

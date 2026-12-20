@@ -19,7 +19,7 @@ import sys
 import time
 
 import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
-from tangentswarm import livestate, tmux_status  # noqa: E402
+from tangentswarm import livestate, mergequeue, tmux_status  # noqa: E402
 
 SESSION_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
 PARKED_DIR = os.environ.get('STATUS_PARKED_DIR') or webconfig.parked_dir() or ''
@@ -183,6 +183,15 @@ def ms_to_s(v):
         return None
 
 
+def merge_queue(rows):
+    """tangentswarm #779: the status of the local Merge Queue / Staging runner for the header
+    indicator (mergequeue.status), and the pane of its tmux window for the live modal: '' when
+    the window is not there (the modal says so). Read-only. Never raises."""
+    st = mergequeue.status()
+    pane = next((r['pane'] for r in rows if r['name'] == mergequeue.WINDOW and r['pane']), '') if mergequeue.WINDOW else ''
+    return dict(st, window=mergequeue.WINDOW, pane=pane)
+
+
 def snapshot(session):
     now = time.time()
     windows = tmux_status.read_windows(session)
@@ -235,6 +244,7 @@ def snapshot(session):
         'capacity': start_capacity(),
         'windows': rows,
         'parked': parked_sessions(),
+        'merge_queue': merge_queue(rows),
     }
 
 
