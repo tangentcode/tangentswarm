@@ -30,6 +30,7 @@ TYPED_POLL = 0.25        # while waiting for typed text to show in the input box
 TYPED_TIMEOUT = 8.0      # give up waiting for it after this long (a loaded box can be slow to draw)
 SUBMIT_BACKOFF = (0.5, 1.0, 2.0, 4.0)   # waits before each check that the text left the box
 NEW_CONVERSATION_WAIT = 10.0   # after "/new" is submitted
+CLEAR_SETTLE = 0.5       # after the keys that clear a leftover text from the input box (#743)
 RESUME_READY_WAIT = 30.0  # s a relay waits for the prompt after it answered the resume dialog (#476)
 STARTUP_WAIT = 5.0       # how long start_agent watches a new pane for a first-run screen
 STARTUP_POLL = 0.5
@@ -579,6 +580,7 @@ class TuiAgent:
     detect = staticmethod(lambda screen: False)
     glyph = None
     framed = True       # see input_box()
+    clears = False      # clear_input() works on this TUI (tangentswarm #743)
 
     def __init__(self, target, capture=None, send_literal=None, send_key=None, sleep=time.sleep):
         self.target = target
@@ -657,11 +659,52 @@ class TuiAgent:
         if state == 'pending':
             raise SubmitError('pending', screen,
                               f"{self.target}: the text is still in {self.name}'s input box after "
-                              f"{presses} Enter presses over {waited:g}s; it was not submitted")
+                              f"{presses} Enter presses over {waited:g}s; it was not submitted"
+                              + self._drop_leftover(text, typed), cleared=self._cleared)
         raise SubmitError('unconfirmed', screen,
                           f"{self.target}: pressed Enter {presses} time(s) but {self.name}'s input box "
                           f"never came back blank within {waited:g}s (a dialog or menu may be open), so "
-                          "Enter was not pressed again; the text may or may not have been submitted")
+                          "Enter was not pressed again; the text may or may not have been submitted"
+                          + self._drop_leftover(text, typed), cleared=self._cleared)
+
+    def _drop_leftover(self, text, typed=None):
+        """tangentswarm #743: a send that ends unsubmitted must not leave its text in the input
+        box: a leftover paste blocks every later relay and the idle park. Read the box again
+        now; only when it still holds exactly the text as typed (the 'pending' state: never a
+        dialog's menu, never a box that changed) clear it (clear_input). Sets self._cleared
+        and returns a note for the SubmitError message."""
+        self._cleared = False
+        if not self.clears:
+            return ''
+        try:
+            state = self._submit_state(self.screen(), text, typed)
+        except Exception:
+            return ''
+        if state != 'pending':
+            return ''
+        self._cleared = self.clear_input()
+        return ('; the leftover text was cleared from the input box' if self._cleared
+                else '; the leftover text could not be cleared from the input box')
+
+    def clear_input(self, offscreen=False):
+        """tangentswarm #743: delete what is typed in the input box. Ctrl-E Ctrl-U first; when
+        the prompt still does not read blank (a multiline paste, or a garbled redraw), one
+        Ctrl-C, which clears Claude's input and redraws the prompt (one Ctrl-C never exits:
+        that takes two). The caller makes sure the box holds a leftover text and the agent is
+        idle. The Ctrl-C goes only to a box on screen, since on a dialog it would answer it;
+        offscreen: the caller found the box above the screen (a long paste pushed it up) and
+        ruled out a dialog. Returns True when the prompt reads blank after."""
+        self._send_key(self.target, 'C-e')
+        self._send_key(self.target, 'C-u')
+        self._sleep(CLEAR_SETTLE)
+        screen = self.screen()
+        if self.detect(screen):
+            return True
+        if not offscreen and input_box(screen, self.glyph, self.framed) is None:
+            return False
+        self._send_key(self.target, 'C-c')
+        self._sleep(CLEAR_SETTLE)
+        return bool(self.is_prompt_blank())
 
     def _submit_state(self, screen, text, typed=None):
         """'pending' if the text is still in the input box, 'sent' if the box is blank,
@@ -702,7 +745,7 @@ class TuiAgent:
         raise SubmitError('not_typed', screen,
                           f"{self.target}: the typed text never showed up in {self.name}'s input box "
                           f"within {TYPED_TIMEOUT:g}s (a dialog or menu may have taken the keystrokes), "
-                          "so Enter was not pressed")
+                          "so Enter was not pressed" + self._drop_leftover(text), cleared=self._cleared)
 
     def new_conversation(self):
         """Send '/new' and submit it as send_text does, then wait 10s for the fresh session."""
@@ -714,6 +757,7 @@ class ClaudeTui(TuiAgent):
     name = 'claude'
     detect = staticmethod(claude_prompt_blank)
     glyph = '❯'
+    clears = True
 
 
 class CodexTui(TuiAgent):
@@ -868,10 +912,12 @@ class SubmitError(AgentNotReady):
     """Typed text could not be confirmed as submitted. `state` is 'not_typed' (it never
     showed in the input box; Enter was not pressed), 'pending' (still in the box after
     every retry) or 'unconfirmed' (the box never came back blank, e.g. a dialog opened).
+    A text left in the box as typed is cleared first (cleared, tangentswarm #743).
     The message ends with the screen's last lines, so the caller sees what happened."""
 
-    def __init__(self, state, screen, message):
+    def __init__(self, state, screen, message, cleared=False):
         self.state = state
+        self.cleared = cleared      # tangentswarm #743: the leftover text was cleared from the box
         self.last_lines = [l.rstrip() for l in screen.rstrip('\n').split('\n')][-8:]
         super().__init__(message + '. Last lines on screen:\n' + '\n'.join(self.last_lines))
 

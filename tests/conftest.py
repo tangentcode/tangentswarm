@@ -178,6 +178,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(parking, 'still_wanted', lambda repo, n: None)  # Codex on PR #392: no GitHub read
     monkeypatch.setattr(parking, 'SCREENS', tmp_path / 'park-screens')  # tangentswarm #367
     monkeypatch.setattr(parking, 'FAST_STATE', tmp_path / 'park-fast.json')
+    monkeypatch.setattr(parking, 'CLEARED_PASTES', tmp_path / 'cleared-pastes')  # tangentswarm #743
     monkeypatch.setattr(parking, 'FAST', False)  # never a real tmux pass from a daemon test
     monkeypatch.setattr(parking, 'exited_pass', lambda **kw: [])  # tangentswarm #547: the sweep's, never real tmux
     monkeypatch.setattr(parking, 'adopt_of_pr', lambda *a, **kw: None)  # tangentswarm #592: never real tmux
