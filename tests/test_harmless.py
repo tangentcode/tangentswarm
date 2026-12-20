@@ -103,7 +103,7 @@ def test_an_item_already_on_the_board_with_a_status_is_left_alone(monkeypatch, w
 
 
 def test_another_item_add_error_still_fails_and_wakes(monkeypatch):
-    ex, b = executor(monkeypatch, Gh(add='gh project item-add...: HTTP 502 bad gateway'), [])
+    ex, b = executor(monkeypatch, Gh(add='gh project item-add...: HTTP 422: Validation Failed'), [])
     ex.run(card())
     assert ex.errors and len(ex.woken) == 1
 

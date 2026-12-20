@@ -209,7 +209,7 @@ class Ex(W.Executor):
             return '{"id": "NEW"}'
         if argv[:3] == ['gh', 'project', 'item-edit']:
             if self.gh.fail_move:
-                raise RuntimeError('gh: HTTP 502')
+                raise RuntimeError('gh: HTTP 422: Validation Failed')
             col = col_of(argv[argv.index('--single-select-option-id') + 1])
             self.gh.moves.append((self.repo, self.n, col))
             self.gh.cards[(self.repo, self.n)] = ('ITEM', col)

@@ -419,7 +419,7 @@ def test_a_failed_rerun_is_not_recorded_so_the_next_event_tries_again(monkeypatc
     """Class 3: the rerun POST fails, so no rerun is recorded and the replay reruns it."""
     from tangentswarm import advance
     monkeypatch.setattr(advance, 'check_runs', lambda sha, repo=None: CANCELLED)
-    bad = rerun_fake(fail=RuntimeError('HTTP 500'))
+    bad = rerun_fake(fail=RuntimeError('HTTP 422: Validation Failed'))
     bad.run(W.Action('ci', 9, args={'sha': C40, 'conclusion': 'cancelled'}))
     assert bad.reruns == [] and bad.errors and bad.relays == [] and moves(bad) == []
     ok = rerun_fake()

@@ -67,7 +67,7 @@ class GitHub:
             parts = path.split('/')
             key = (f'{parts[1]}/{parts[2]}', int(parts[4]))
             if key in self.fail:
-                err = self.fail[key] if isinstance(self.fail, dict) else RuntimeError('HTTP 500')
+                err = self.fail[key] if isinstance(self.fail, dict) else RuntimeError('HTTP 422: Validation Failed')
                 if isinstance(self.fail, dict):
                     del self.fail[key]  # fails once
                 raise err
@@ -230,7 +230,8 @@ def test_a_label_put_back_after_his_move_is_kept(repo):
 
 @pytest.mark.parametrize('repo', REPOS)
 @pytest.mark.parametrize('err', [subprocess.TimeoutExpired(['gh'], 30),
-                                 gqlmeter.RateLimited('API rate limit exceeded', reset=1)])
+                                 gqlmeter.RateLimited('API rate limit exceeded', reset=1),
+                                 RuntimeError('gh: HTTP 502: Bad Gateway')])  # tangentswarm #751
 def test_a_transient_or_rate_limited_removal_is_held_and_the_replay_removes_it(repo, err):
     from tangentswarm import readywake
     gh = GitHub(repo)

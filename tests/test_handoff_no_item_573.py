@@ -156,10 +156,10 @@ def test_a_handoff_does_not_take_the_card_of_the_same_number_in_another_repo(mon
 def test_a_failed_add_moves_nothing_and_records_no_move(monkeypatch, b8, rows):
     """Class 3: the add fails, so no status is set, no move row says done, and no Codex ask is
     made. The error is reported; a redelivery tries again and completes."""
-    w = World(b8, add_error='gh project item-add...: HTTP 502')
+    w = World(b8, add_error='gh project item-add...: HTTP 422')
     ex = w.executor(monkeypatch)
     ex.run(ready())
-    assert len(ex.errors) == 1 and 'HTTP 502' in ex.errors[0] and len(ex.woken) == 1
+    assert len(ex.errors) == 1 and 'HTTP 422' in ex.errors[0] and len(ex.woken) == 1
     assert w.moves() == [] and ex.asked == [] and not [r for r in rows if r['event'] == 'move']
     w.add_error = None
     ex2 = w.executor(monkeypatch)
@@ -178,12 +178,12 @@ def test_an_add_that_says_already_there_with_no_item_found_fails_with_a_clear_me
 
 def test_a_failed_status_move_after_the_add_records_the_failure(monkeypatch, b8, rows):
     """Class 3: the add works and the move fails. The row has the error, and no Codex ask goes out."""
-    w = World(b8, edit_error='gh project item-edit...: HTTP 502')
+    w = World(b8, edit_error='gh project item-edit...: HTTP 422')
     ex = w.executor(monkeypatch)
     ex.run(ready())
     assert len(ex.errors) == 1 and ex.asked == []
     move, = [r for r in rows if r['event'] == 'move']
-    assert 'HTTP 502' in move['error'] and move['detail']['item'] == 'NEW'
+    assert 'HTTP 422' in move['error'] and move['detail']['item'] == 'NEW'
 
 
 def test_a_push_with_no_card_and_a_dry_run_add_nothing(monkeypatch, b8, rows):

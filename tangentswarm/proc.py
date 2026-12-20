@@ -21,8 +21,9 @@ child it started. A `gh api --paginate` child that hit the 120 s limit while tco
              and the child is reaped, then TimeoutExpired is raised as before. sh() uses it.
   harden     put run_group under the name subprocess.run inside a namespace loaded with
              runpy (the live ~/bin/hr-gate), so its own sh() kills and reaps the group too.
-  transient  True for a tooling error that is not an answer: a timeout, or a truncated
-             `gh api --paginate` reply ("unexpected end of JSON input", bad JSON).
+  transient  True for a tooling error that is not an answer: a timeout, a truncated
+             `gh api --paginate` reply ("unexpected end of JSON input", bad JSON), or a
+             GitHub 5xx reply (HTTP 500/502/503/504, "Server Error"; tangentswarm #751).
   read_json  a read-only gh call that returns parsed JSON; a transient error is tried again
              after each READ_BACKOFF delay. Only reads are retried: a write can have happened.
 """
@@ -39,7 +40,12 @@ SH_TIMEOUT = int(os.environ.get('HR_GATE_SH_TIMEOUT', '120'))
 TIMED_OUT = 124
 REAP_TIMEOUT = 5          # s to wait for the pipes to close after the group is killed
 READ_BACKOFF = (5, 20)    # s between the tries of a read after a transient error
-TRANSIENT_RE = re.compile(r'timed out after \d+s|unexpected end of JSON input', re.I)
+# tangentswarm #751: a GitHub 5xx reply (gh: HTTP 503, 502 Bad Gateway, Server Error) is a
+# temporary GitHub fault, not an answer about the PR: tried again and held, like a timeout.
+TRANSIENT_RE = re.compile(r'timed out after \d+s|unexpected end of JSON input'
+                          r'|\bHTTP 50[0234]\b'
+                          r'|\b50[0234] (?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)\b'
+                          r'|\bServer Error\b', re.I)
 
 
 def kill_group(p):
@@ -119,7 +125,8 @@ def harden(g):
 
 
 def transient(e):
-    """True for a tooling error that says nothing about the PR: a timeout or a truncated reply."""
+    """True for a tooling error that says nothing about the PR: a timeout, a truncated reply
+    or a GitHub 5xx reply (tangentswarm #751)."""
     if isinstance(e, (subprocess.TimeoutExpired, json.JSONDecodeError)):
         return True
     if isinstance(e, BaseException) and isinstance(e.__cause__, (subprocess.TimeoutExpired, json.JSONDecodeError)):
@@ -128,7 +135,7 @@ def transient(e):
 
 
 def read_json(*a, who='hr-gate', timeout=None, sleep=None, backoff=None, run=None, what=None):
-    """Parsed JSON from a read-only call (gh api ...). A timeout or a truncated reply is tried
+    """Parsed JSON from a read-only call (gh api ...). A timeout, a truncated reply or a 5xx is tried
     again after each backoff delay; the last one is raised. Any other failure is a
     RuntimeError at once."""
     waits = list(READ_BACKOFF if backoff is None else backoff)

@@ -1428,7 +1428,7 @@ class Executor:
                 self.limited = getattr(e, 'reset', None) or 0
                 return self.note(f"{a.kind} #{a.pr}: GitHub rate limit, held for replay after "
                                  f"{gqlmeter.when(self.limited)}: {str(e)[:160]}")
-            if proc.transient(e):  # tangentswarm #205: a timeout or truncated reply is no CI failure
+            if proc.transient(e):  # tangentswarm #205, #751: a timeout, truncated reply or 5xx is no CI failure
                 return self.tooling(a, e)
             self.errors.append(f"{a.kind} #{a.pr}: {type(e).__name__}: {str(e)[:300]}")
             try:

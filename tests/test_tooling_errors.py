@@ -119,6 +119,14 @@ def test_advance_hr_gate_hardens_what_it_loads(monkeypatch, tmp_path):
     RuntimeError('hr-gate: timed out after 120s: gh api repos/x/pulls/736/comments --paginate'),
     RuntimeError('check runs of c0788a01: unexpected end of JSON input'),
     json.JSONDecodeError('Expecting value', '[{"a":', 6),
+    RuntimeError('gh api repos/tangentcode/platform/pulls/1188 --jq ...: gh: HTTP 503'),  # #751
+    RuntimeError('ci on #640: gh: HTTP 502'),
+    RuntimeError('could not mint installation token: HTTP 502'),
+    RuntimeError('gh: HTTP 500: Internal Server Error'),
+    RuntimeError('gh: HTTP 504: Gateway Timeout'),
+    RuntimeError('502 Bad Gateway'),
+    RuntimeError('503 Service Unavailable'),
+    RuntimeError('gh: Server Error'),
 ])
 def test_timeouts_and_truncated_replies_are_transient(e):
     assert proc.transient(e)
@@ -128,6 +136,9 @@ def test_timeouts_and_truncated_replies_are_transient(e):
     RuntimeError('gh api ...: HTTP 404: Not Found'),
     RuntimeError('CI is not green: "Linux mna tests" failure on this head'),
     KeyError('headRefOid'),
+    RuntimeError('gh: HTTP 501: Not Implemented'),
+    RuntimeError('gh: HTTP 422: Validation Failed'),
+    RuntimeError('gh: HTTP 5031'),
 ])
 def test_other_errors_are_not_transient(e):
     assert not proc.transient(e)
@@ -167,6 +178,14 @@ def test_after_the_last_try_the_error_is_raised_as_a_tooling_error():
     with pytest.raises(RuntimeError) as ei:
         proc.read_json('gh', 'api', 'x', run=run, sleep=lambda s: None, backoff=(1, 1))
     assert proc.transient(ei.value) and run.calls == 3
+
+
+def test_a_5xx_read_is_read_again_with_the_backoff():
+    """tangentswarm #751: a GitHub 5xx on a read is tried again, not raised at once."""
+    run = Replies((1, '', 'gh: HTTP 503'), (1, '', 'HTTP 502: Bad Gateway'), (0, '{"number": 1188}', ''))
+    waits = []
+    assert proc.read_json('gh', 'api', 'x', run=run, sleep=waits.append, backoff=(5, 20)) == {'number': 1188}
+    assert waits == [5, 20] and run.calls == 3
 
 
 def test_a_real_error_is_not_retried():
@@ -408,3 +427,47 @@ def test_old_errors_drop_out_of_the_window(world, monkeypatch):
     ex.tooling(a, TIMEOUT, now=lambda: t0 + W.TOOL_WINDOW + 2)  # the first two are too old
     assert world.wakes == []
     assert len(W._seen()['tooling'][ex._tool_key(a)]) == 1
+
+
+# -- tangentswarm #751: a GitHub 5xx on the webhook's PR read is held, not a CI failure -------
+
+FIVE = RuntimeError('gh api repos/tangentcode/platform/pulls/1188 --jq ...: gh: HTTP 503')
+
+
+def test_a_503_on_the_pr_read_is_held_for_replay_and_wakes_no_one(world):
+    world.fail = FIVE
+    deliver(world, 'd1', n=1188)
+    assert world.wakes == []
+    [p] = replayq.entries()
+    assert replayq.read(p)['delivery'] == 'd1'
+    rows = W.eventdb.store().rows("delivery='d1' AND stage='handled'")
+    assert f'tooling error 1 of {WAKES}, not a CI failure' in rows[0]['notes']
+    assert not rows[0]['error'] and 'failed' not in rows[0]['notes']
+
+
+def test_the_503_is_replayed_and_runs_once_github_answers(world):
+    world.fail = FIVE
+    deliver(world, 'd1', n=1188)
+    world.fail = None
+    W.replay_pending(world.Ex, now=later)
+    assert world.ran == [('d1', 'ci')] and replayq.entries() == [] and world.wakes == []
+
+
+def test_later_ci_events_after_a_503_run_and_are_not_deduped(world):
+    """The 503 sends no exception, so a later CI event for the PR is not dropped as
+    'exception already sent': it runs (or is held behind the first, in order)."""
+    world.fail = FIVE
+    deliver(world, 'd1', n=1188)
+    deliver(world, 'd2', n=1188)
+    assert world.wakes == []
+    assert not any('already sent' in (r['notes'] or '') for r in W.eventdb.store().rows("stage='handled'"))
+    world.fail = None
+    W.replay_pending(world.Ex, now=later)
+    assert sorted(world.ran) == [('d1', 'ci'), ('d2', 'ci')] and replayq.entries() == []
+
+
+def test_a_duplicate_503_delivery_is_held_once(world):
+    world.fail = FIVE
+    deliver(world, 'd1', n=1188)
+    deliver(world, 'd1', n=1188)
+    assert len(replayq.entries()) == 1 and world.wakes == []
