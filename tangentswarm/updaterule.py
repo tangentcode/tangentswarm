@@ -19,12 +19,15 @@ REBASE_NOTE = ("(Swarm note: this PR updates its branch by rebase, not by a merg
 # A word in the few words before the ask that turns it into "do not ...".
 _NEG = re.compile(r"\b(not|no|never|don't|dont|do\s+not|without|instead\s+of|nor|rather\s+than)\b", re.I)
 _OBJ = r"(?:\s+(?:it|your\s+branch|the\s+branch|this\s+branch|the\s+pr|your\s+pr|#?\d+))?"
-_TARGET = r"(?:\s+(?:(?:onto|on\s+top\s+of|on|against|over)\s+)?(?:the\s+)?(?:latest\s+)?(?:origin/)?main\b)"
-# Codex on #775: a bare "rebase" followed by a flag (git rebase --abort, --continue, -i) or by
-# another ref (origin/feature) is no ask to update from main. Only a bare rebase with no flag
-# and no other ref after it, or a rebase onto main, is one.
-_OTHER = r"(?!\s*-)(?!\s+(?!main\b)(?:[\w.-]+/)+[\w.-]+)"
-_REBASE = re.compile(r"(?<![\w/-])rebas(?:e|ing)\b(?![/-])" + _OBJ + f"(?:{_TARGET}|{_OTHER})", re.I)
+# main and nothing more: not main-v2, main.bak, main~1 or main@{1} (Codex on #775).
+_MAIN = r"(?:origin/)?main(?![\w/~^@-])(?!\.\w)"
+_TARGET = r"(?:\s+(?:(?:onto|on\s+top\s+of|on|against|over)\s+)?(?:the\s+)?(?:latest\s+)?" + _MAIN + ")"
+# Codex on #775: a bare "rebase" is an ask to update from main only when nothing names another
+# target after it: the end of the text, a punctuation mark, or a joining word. A flag
+# (git rebase --abort, -i), a branch (feature-x, origin/feature-x) or a revision (HEAD~3) is
+# another operation, and the text is left as it is.
+_BARE = r"(?=\s*(?:$|[.,;:!?)]|(?:and|then|before|after|so|now|again|first|once|to|please)\b))"
+_REBASE = re.compile(r"(?<![\w/-])rebas(?:e|ing)\b(?![/-])" + _OBJ + f"(?:{_TARGET}|{_BARE})", re.I)
 _MERGE = re.compile(r"(?<![\w/-])merg(?:e|ing)(?![/-])" + _TARGET +
                     r"(?:\s+into\s+(?:it|your\s+branch|the\s+branch|this\s+branch|the\s+pr|your\s+pr))?", re.I)
 

@@ -120,3 +120,26 @@ def test_a_project6_merge_command_becomes_a_valid_rebase(ask, want):
 @pytest.mark.parametrize('text', ['git merge --abort', 'merge origin/feature-x into it'])
 def test_a_project6_merge_flag_or_another_ref_is_left_as_it_is(text):
     assert U.guard(text, merge=False) == text
+
+
+@pytest.mark.parametrize('text', [
+    'git rebase feature-x',  # Codex round 2: a local branch is another target
+    'git rebase HEAD~3', 'git rebase v1.2', 'rebase it on feature-x', 'rebase onto main-v2',
+    'git rebase origin/main.bak', 'rebase main~1', 'rebase onto main@{1}',
+])
+def test_a_rebase_onto_any_other_target_is_left_as_it_is(text):
+    assert U.guard(text) == text
+
+
+@pytest.mark.parametrize('ask, want', [
+    ('rebase it and push', 'merge origin/main and push'), ('rebase, then push', 'merge origin/main, then push'),
+    ('rebase then push', 'merge origin/main then push'), ('rebase', 'merge origin/main'),
+    ('rebase onto main.', 'merge origin/main.'),
+])
+def test_a_bare_rebase_with_no_target_is_an_update_ask(ask, want):
+    assert U.guard(ask) == f"{want} {U.MERGE_NOTE}"
+
+
+@pytest.mark.parametrize('text', ['git merge main-v2', 'merge origin/main.bak', 'merge main~1 into it'])
+def test_a_project6_merge_of_a_main_lookalike_is_left_as_it_is(text):
+    assert U.guard(text, merge=False) == text
