@@ -87,8 +87,67 @@ def test_a_kept_request_limited_again_is_kept_again_with_one_more_try(wt, monkey
 
 def test_another_error_is_not_kept(wt, monkeypatch):
     spool.submit('stophook', wt)
-    _serve(monkeypatch, [RuntimeError('gh: HTTP 502 bad gateway')])
+    _serve(monkeypatch, [RuntimeError('gh api repos/x/pulls/1: gh: HTTP 404: Not Found')])
     assert list(spool.SPOOL.iterdir()) == []
+
+
+# -- spool: a Stop-hook request that failed on a GitHub 5xx is kept too (tangentswarm #751) -------
+
+FIVE = 'gh api repos/tangentcode/platform/pulls/1188 --jq ...: gh: HTTP 503'
+
+
+@pytest.mark.parametrize('text', [FIVE, 'could not mint installation token: HTTP 502',
+                                  'gh: HTTP 500: Internal Server Error', 'gh: 504 Gateway Timeout'])
+def test_a_5xx_stop_hook_request_is_kept_and_runs_after_the_transient_wait(wt, monkeypatch, text):
+    t0 = time.time()
+    spool.submit('stophook', wt)
+    assert len(_serve(monkeypatch, [RuntimeError(text)])) == 1
+    [w] = spool.SPOOL.glob('*.wait.json')
+    d = json.loads(w.read_text())
+    assert d['op'] == 'stophook' and d['tries'] == 1
+    assert t0 + spool.TRANSIENT_WAIT <= d['due'] <= time.time() + spool.TRANSIENT_WAIT
+    assert 'kept: runs again at' in stophook.LOG.read_text()
+    assert spool.release(now=lambda: d['due'] - 1) == []
+    assert len(spool.release(now=lambda: d['due'] + 1)) == 1
+    assert len(_serve(monkeypatch, [])) == 1
+    assert list(spool.SPOOL.iterdir()) == []  # done: nothing kept
+
+
+def test_the_transient_wait_is_the_configured_knob(wt, monkeypatch):
+    monkeypatch.setattr(spool, 'TRANSIENT_WAIT', 7)
+    spool.submit('stophook', wt)
+    t0 = time.time()
+    _serve(monkeypatch, [RuntimeError(FIVE)])
+    due = json.loads(next(spool.SPOOL.glob('*.wait.json')).read_text())['due']
+    assert t0 + 7 <= due <= time.time() + 7
+
+
+def test_a_5xx_then_a_rate_limit_keeps_one_request_with_two_tries(wt, monkeypatch):
+    spool.submit('stophook', wt)
+    _serve(monkeypatch, [RuntimeError(FIVE)])
+    w = next(spool.SPOOL.glob('*.wait.json'))
+    spool.release(now=lambda: json.loads(w.read_text())['due'] + 1)
+    _serve(monkeypatch, [RuntimeError(LIMIT)])
+    [w] = spool.SPOOL.glob('*.wait.json')
+    assert json.loads(w.read_text())['tries'] == 2 and not list(spool.SPOOL.glob('*.req.json'))
+
+
+def test_a_5xx_request_kept_past_hold_max_is_given_up(wt, monkeypatch):
+    spool.submit('stophook', wt)
+    req = next(spool.SPOOL.glob('*.req.json'))
+    req.write_text(json.dumps(dict(json.loads(req.read_text()), at=time.time() - spool.HOLD_MAX - 10)))
+    _serve(monkeypatch, [RuntimeError(FIVE)])
+    assert list(spool.SPOOL.iterdir()) == []
+    assert f'not kept: older than {spool.HOLD_MAX}s' in stophook.LOG.read_text()
+
+
+def test_a_5xx_on_an_answer_op_is_not_kept(wt, monkeypatch):
+    """Only RETRY_OPS are kept: a worker MCP tool gets its error back at once."""
+    monkeypatch.setattr(spool, 'execute', lambda req: (_ for _ in ()).throw(RuntimeError(FIVE)))
+    rid = spool.submit('handoff', wt)
+    spool.dispatch(spawn=lambda cmd, **k: spool.serve(cmd[-1]), command=['serve'])
+    assert not list(spool.SPOOL.glob('*.wait.json'))
+    assert 'HTTP 503' in json.loads(next(spool.SPOOL.glob('*.res.json')).read_text())['error']
 
 
 def test_a_request_kept_past_hold_max_is_given_up(wt, monkeypatch):

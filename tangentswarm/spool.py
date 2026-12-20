@@ -15,7 +15,8 @@ worker MCP tools) gets a result file, which the worker side waits for.
   <id>.run.json   claimed by the daemon (rename), being served
   <id>.res.json   the answer {ok, ...} or {ok: false, error: "<real error text>"}
   <id>.wait.json  tangentswarm #452: a stophook request that failed on a GitHub rate limit, kept
-                  with {due}: dispatch puts it back as <id>.req.json at that time, so the
+                  with {due}; tangentswarm #751: also one that failed on a transient error (a
+                  GitHub 5xx, a timeout, a truncated reply), due TRANSIENT_WAIT s later: dispatch puts it back as <id>.req.json at that time, so the
                   handoff runs again after the limit clears (the head is not marked seen until
                   a handoff of it is done). Given up HOLD_MAX s after the first request.
 
@@ -86,16 +87,18 @@ def peek(rid, spool=None):
 
 RETRY_OPS = ('stophook',)  # no-answer ops that are safe to run again (once per head)
 HOLD_MAX = int(os.environ.get('SWARM_SPOOL_HOLD_MAX', '14400'))  # s after the first request
+TRANSIENT_WAIT = int(os.environ.get('SWARM_SPOOL_TRANSIENT_WAIT', '60'))  # s after a 5xx (#751)
 
 
 def hold(run_path, req, error, now=time.time):
     """tangentswarm #452: keep a rate-limited request: <id>.wait.json with the time it is due
-    (gqlmeter.retry_at). Returns a note, or None when it is too old to keep."""
+    (gqlmeter.retry_at). tangentswarm #751: a request that failed on a transient error (a
+    GitHub 5xx) is due TRANSIENT_WAIT s later. Returns a note, or None when it is too old to keep."""
     from . import gqlmeter
     t = now()
     if t - float(req.get('at') or t) > HOLD_MAX:
         return None
-    due = gqlmeter.retry_at(error, now=now)
+    due = gqlmeter.retry_at(error, now=now) if gqlmeter.limited(error) else t + TRANSIENT_WAIT
     _write(run_path.with_name(run_path.name.split('.')[0] + '.wait.json'),
            dict(req, due=due, tries=int(req.get('tries') or 0) + 1))
     return f"kept: runs again at {gqlmeter.when(due)}"
@@ -250,9 +253,9 @@ def serve(run_path):
         out = execute(req)
     except Exception as e:
         out = {'ok': False, 'error': f'{type(e).__name__}: {str(e)[:600]}'}
-        from . import gqlmeter
-        if req.get('op') in RETRY_OPS and gqlmeter.limited(e):
-            kept = hold(run_path, req, e)  # tangentswarm #452: not dropped; runs after the reset
+        from . import gqlmeter, proc
+        if req.get('op') in RETRY_OPS and (gqlmeter.limited(e) or proc.transient(e)):
+            kept = hold(run_path, req, e)  # tangentswarm #452, #751: not dropped; runs again later
             if not kept:
                 out['error'] += f'; not kept: older than {HOLD_MAX}s'
     if req.get('op') in ('stophook', 'launch', 'start', 'report', 'p6launch', 'park'):
