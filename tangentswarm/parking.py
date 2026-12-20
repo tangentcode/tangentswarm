@@ -99,6 +99,11 @@ EXIT_WAIT = 30.0                                                # s for Claude t
 POLL = 3.0
 WAKE_LOCK_WAIT = 300                                            # s a wake waits for another resume
 MIN_IDLE = int(os.environ.get('SWARM_PARK_MIN_IDLE', str(15 * 60)))  # s unchanged before the backup parks
+# tangentswarm #743: an unsubmitted coordinator paste that sat this long (s, screen unchanged) is
+# cleared, and the Claude parked; its text is kept in CLEARED_PASTES
+STALE_PASTE_IDLE = int(os.environ.get('SWARM_PARK_STALE_PASTE_IDLE', str(10 * 60)))
+STALE_PASTE_PREFIX = 'Coordinator:'
+CLEARED_PASTES = Path(os.environ.get('SWARM_PARK_CLEARED_PASTES', str(STATE_DIR / 'cleared-pastes')))
 SAMPLE = 5.0                                                    # s of the backup's CPU sample
 CPU_MAX = 3.0                                                   # % of one core over SAMPLE
 CPU_SINCE_MAX = 1.0                                             # % of one core since the last pass
@@ -788,6 +793,10 @@ class Ops:
     def blank(self, raw):
         return self.agents.claude_prompt_blank(self.agents.input_view(raw))
 
+    def clear_input(self, pane):
+        """tangentswarm #743: clear Claude's input box (the box may sit above the screen)."""
+        return self.agents.ClaudeTui(pane).clear_input(offscreen=True)
+
     def blocking(self, raw):
         return self.agents.blocking_screen(self.agents.strip_ansi(raw), 'claude')
 
@@ -913,6 +922,9 @@ def hold_reason(repo=None, pr=None, cwd=None, table=None, root=None):
     return None
 
 
+INPUT_NOT_EMPTY = 'the input box is not empty (typed or pasted text, a menu or a dialog)'
+
+
 def busy(ops, pane, pid, raw=None, table=None):
     """Why the Claude (pid) in pane must not be parked now, or None: its PR holds the Staging
     place with an open worker job (hold_reason, tangentswarm #475), a child process other than
@@ -933,7 +945,7 @@ def busy(ops, pane, pid, raw=None, table=None):
     if bg:
         return f"busy: background tasks still listed ({bg})"
     if not ops.blank(raw):
-        return 'the input box is not empty (typed or pasted text, a menu or a dialog)'
+        return INPUT_NOT_EMPTY
     if ops.blocking(raw):
         return 'a blocking screen (login, trust, update or a dialog)'
     tail = [l for l in plain.split('\n') if l.strip()][-14:]
@@ -945,6 +957,74 @@ def busy(ops, pane, pid, raw=None, table=None):
 
 def _hash(text):
     return hashlib.sha256((text or '').encode('utf-8', 'replace')).hexdigest()
+
+
+# -- tangentswarm #743: an unsubmitted coordinator paste in the input box ----------------------------
+
+def stale_paste(ops, pane):
+    """The text of an unsubmitted 'Coordinator:' message in the Claude input box of pane, or
+    None. It reads the whole pane with its scrollback (ops.history), so it finds a box that a
+    long paste pushed above the screen too. The box must be the last thing on the pane
+    (agents.box_is_last: it ends at the lowest bar, and below it sits only Claude's footer, no
+    glyph, menu option or dialog text): with a dialog below the box this is None (Codex on
+    PR #747)."""
+    from . import agents
+    try:
+        text = ops.history(pane)
+    except Exception:
+        return None
+    span = agents.box_is_last(agents.input_view(text or ''), '❯', framed=True)
+    if span is None:
+        return None
+    box = span[2].strip()
+    return box if box.startswith(STALE_PASTE_PREFIX) else None
+
+
+def save_cleared(text, pane, window, at=None):
+    """Keep the text of a cleared paste in CLEARED_PASTES (atomic write). Returns the path."""
+    at = at or utc_now()
+    name = re.sub(r'[^A-Za-z0-9_.-]', '_', f"{at.replace(' ', 'T')}-{window or pane}-{pane}") + '.txt'
+    CLEARED_PASTES.mkdir(parents=True, exist_ok=True)
+    path = CLEARED_PASTES / name
+    _write_atomic(path, f"# {at} pane {pane} window {window}\n{text}\n")
+    return path
+
+
+def clear_stale_paste(ops, pane, pid, window, paste, out=print):
+    """tangentswarm #743: clear the unsubmitted coordinator paste (stale_paste) from the input
+    box of the idle Claude pid in pane. Under the pane lock (a relay or a park holds it), the
+    pane is read again right before the keys: the same paste, still the only reason the Claude
+    is not idle, no blocking screen. The paste is saved and the clear is logged only after the
+    prompt reads blank. Returns None when cleared, else why it was kept."""
+    with hold(pane, timeout=0) as mine:
+        if not mine:
+            return 'a relay, a wake or a park holds the pane'
+        raw = ops.raw(pane)
+        why = busy(ops, pane, pid, raw)
+        if why != INPUT_NOT_EMPTY:
+            return why or 'the input box is empty now'
+        if ops.blocking(raw):
+            return 'a blocking screen (login, trust, update or a dialog)'
+        if stale_paste(ops, pane) != paste:
+            return 'the input box changed'
+        try:
+            ok = ops.clear_input(pane)
+        except Exception as e:
+            ok, err = False, f"{type(e).__name__}: {str(e)[:120]}"
+        else:
+            err = ''
+        if not ok:
+            note = f"a stale coordinator paste ({len(paste)} chars) could not be cleared {err}".strip()
+            _event('stale-paste', actor=window, action='clear-failed', notes=[note, paste[:600]])
+            return note
+    try:
+        where = str(save_cleared(paste, pane, window))
+    except OSError as e:
+        where = f"not saved ({type(e).__name__})"
+    first = paste.split('\n', 1)[0][:160]
+    _event('stale-paste', actor=window, action='cleared', notes=[f"saved: {where}", paste[:600]])
+    out(f"cleared {pane} {window}: an unsubmitted coordinator paste ({len(paste)} chars, saved: {where}): {first}")
+    return None
 
 
 def _event(event, **kw):
@@ -1753,10 +1833,21 @@ def _idle_pass(ops, dry, min_idle, out, state_path, now, park_fn, sample, hz, ex
         since_pct = (100.0 * (ticks - prev['ticks']) / hz / (now - prev['ts'])
                      if prev.get('pid') == pid and now - prev.get('ts', now) >= 60 else None)
         why = busy(ops, pane, pid, raw, table2)
+        # tangentswarm #743: an unsubmitted coordinator paste does not keep an idle Claude forever.
+        # The scrollback is read only once the screen sat unchanged that long.
+        paste = (stale_paste(ops, pane) if why == INPUT_NOT_EMPTY
+                 and now - since >= max(min_idle, STALE_PASTE_IDLE) else None)
+        if paste is not None:
+            why = None
         if not why and (pct > CPU_MAX or (since_pct is not None and since_pct > CPU_SINCE_MAX)):
             why = f"CPU not near zero ({pct:.1f}%)"
         if not why and now - since < min_idle:
             why = f"the pane changed {(now - since) / 60:.1f} min ago (needs {min_idle / 60:.0f})"
+        if not why and paste is not None:
+            if dry:
+                out(f"would clear an unsubmitted coordinator paste in {pane} {win}")
+            else:
+                why = clear_stale_paste(ops, pane, pid, win, paste, out=out)
         if why:
             keep_out(f"keep {pane} {win}: {why}")
             continue
