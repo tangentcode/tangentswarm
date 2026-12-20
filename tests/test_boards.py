@@ -49,8 +49,9 @@ def test_a_project_6_card_move_carries_its_board():
          'projects_v2_item': {'content_node_id': 'PR_x', 'project_node_id': B6.id},
          'changes': {'field_value': {'field_node_id': B6.status_field, 'from': {'id': B6.option[board.HUMAN_REVIEW]},
                                      'to': {'id': B6.option[board.DONE]}}}}
-    (a,) = W.classify('projects_v2_item', p)
+    a, dl = W.classify('projects_v2_item', p)  # tangentswarm #787: then the Done labels
     assert a.kind == 'cascade' and a.args['board'] == 6
+    assert dl.kind == 'done_labels' and dl.args['board'] == 6
 
 
 import pytest

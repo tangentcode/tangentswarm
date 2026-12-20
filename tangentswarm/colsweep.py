@@ -31,6 +31,11 @@ The rules (target):
                        Progress, open and ready -> Auto Review, merged into the base branch
                        -> Done, merged into another branch -> In Progress, closed -> Canceled
 
+Done labels (tangentswarm #787): a card in Done whose item is done (a merged PR, or an issue
+closed as completed) loses its fast-track, blocked and slow-track labels (donelabels.drop
+reads the item again first). The webhook removes them at the merge, the close and the move
+into Done; this pass catches an event that was lost.
+
 A rule that needs an issue's closing PRs leaves the card alone when the list of those PRs
 has more pages than one read shows. An open issue with a launch in flight (a platform launch record, a queued or running
 p6launch) is left alone this pass. A board with no option id for the target column is left
@@ -68,7 +73,7 @@ _CONTENT = """content{__typename
    ...on Issue{number state stateReason url repository{nameWithOwner} labels(first:20){nodes{name}}
     closedByPullRequestsReferences(first:50, includeClosedPrs:true){pageInfo{hasNextPage} nodes{number state
      merged baseRefName repository{nameWithOwner}}}}
-   ...on PullRequest{number state merged isDraft baseRefName url repository{nameWithOwner}}}"""
+   ...on PullRequest{number state merged isDraft baseRefName url repository{nameWithOwner} labels(first:20){nodes{name}}}}"""
 _STATUS = 'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c){pageInfo{hasNextPage endCursor} nodes{id %s %s}}}}}""" % (_STATUS, _CONTENT)
@@ -79,7 +84,7 @@ def card_of(it, b):
     """The card dict of a project item node of board b, or None (no content, a draft item, or
     a repo the board does not run): {board, item, repo, n, kind, col, state, reason, merged,
     draft, base (a PR's base branch), main (the repo's base branch, board.base_for), url,
-    labels (an issue's label names),
+    labels (the label names),
     prs: [(number, state, merged, base)] (an issue's closing PRs in its repo), prs_partial
     (True when the closing PR list has more pages than were read)}."""
     c = (it or {}).get('content') or {}
@@ -182,6 +187,43 @@ def decide(c):
     return 'pr-issue-col', 'move', to, f"{state} PR #{n} sits in {col}, an issue column"
 
 
+def done_labels_due(c):
+    """tangentswarm #787: the Done labels card c still carries while it is in Done and done
+    (a merged PR, or an issue closed as completed), else []. Pure."""
+    if c['col'] != board.DONE:
+        return []
+    if c['kind'] == 'pr':
+        done = c['merged']
+    else:
+        done = c['state'] == 'CLOSED' and (c['reason'] or 'COMPLETED') == 'COMPLETED'
+    from . import donelabels
+    return sorted(donelabels.done_labels(c.get('labels') or ())) if done else []
+
+
+def default_unlabel(gql, sh=None):
+    def unlabel(c):
+        from . import donelabels, tick
+        return donelabels.drop(gql, sh or (lambda argv: tick.sh(argv, check=True).stdout), c['repo'], c['n'],
+                               donelabels.PR if c['kind'] == 'pr' else donelabels.ISSUE)[0]
+    return unlabel
+
+
+def unlabel_done(c, apply, unlabel, record):
+    """Remove the Done labels of card c (done_labels_due). Returns the line to log."""
+    name, due = f"{c['repo']}#{c['n']}", ', '.join(done_labels_due(c))
+    if not apply:
+        return f"would remove {due} from {name} (done-labels)"
+    try:
+        removed = unlabel(c)
+    except Exception as e:  # nothing is recorded: the next pass tries again
+        return f"{name} (done-labels): removing {due} failed: {type(e).__name__}: {str(e)[:200]}"
+    if not removed:
+        return f"{name} (done-labels): nothing removed (changed since the read); the next pass looks again"
+    line = f"removed {', '.join(removed)} from {name} (done-labels): it is done"
+    record(line, c)
+    return line
+
+
 def hold_test(now=None):
     """held(card): True for an open issue with a launch in flight (a platform launch record,
     or a queued or running p6launch)."""
@@ -263,11 +305,12 @@ def _record(text, c):
 
 
 def run(gql, apply=False, boards=None, held=None, move=None, close=None, record=None, g=None, sh=None,
-        lock=None):
+        lock=None, unlabel=None):
     """One pass over every board. Returns the lines to log. A board whose read fails is
-    skipped with one line."""
+    skipped with one line. unlabel(card): removes the Done labels, returns the names removed."""
     move = move or default_move(g if g is not None else {'gql': gql}, sh)
     close = close or default_close(sh)
+    unlabel = unlabel or default_unlabel(gql, sh)
     record = record or _record
     with _locked(lock):
         held = held or hold_test()
@@ -281,6 +324,8 @@ def run(gql, apply=False, boards=None, held=None, move=None, close=None, record=
                 lines.append(f"Project {b.number} not read: {type(e).__name__}: {str(e)[:160]}")
                 continue
             for c in cards:
+                if done_labels_due(c):  # tangentswarm #787
+                    lines.append(unlabel_done(c, apply, unlabel, record))
                 d = decide(c)
                 if not d:
                     continue

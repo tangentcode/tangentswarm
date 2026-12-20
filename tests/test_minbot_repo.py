@@ -63,7 +63,7 @@ def test_a_minbot_merge_ready_comment_is_a_p6merge():
 
 def test_a_minbot_merge_event_runs_the_project_6_cleanup_and_no_deploy():
     ran = []
-    ex = TM.MergedEx(g={'gql': 'GQL'}, sh=lambda argv: '', enqueue=lambda argv, by='': None,
+    ex = TM.MergedEx(g={'gql': lambda q, **v: {}},  # #787: the Done labels read finds nothing sh=lambda argv: '', enqueue=lambda argv, by='': None,
                      p6merge=lambda *a, **k: ran.append(a) or {'merged': True, 'notes': ['closed window minbot-90-x']})
     acts = W.classify('pull_request', TM.merged_event(MINBOT))
     assert [a.kind for a in acts] == ['merged', 'p6cleanup']  # deploy runs only for tangentswarm

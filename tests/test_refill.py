@@ -334,13 +334,15 @@ def test_any_other_move_out_of_human_review_wakes_swarm_promoted(to):
     W.handle('projects_v2_item', michal_move(HR, to), ex=ex)
     # tangentswarm #176: a move into Needs Input also starts a new question, after the refill
     # tangentswarm #266: and the PR becomes a draft (a second pr_of: the 'draft' action)
-    assert ex.order == ['signal', 'cascade'] + (['pr_of', 'pr_of'] if to == board.NEEDS_INPUT else [])
+    # tangentswarm #787: a move into Done reads its item for the Done labels ('done_labels')
+    assert ex.order == ['signal', 'cascade'] + (['pr_of', 'pr_of'] if to == board.NEEDS_INPUT else []) + \
+        (['pr_of'] if to == board.DONE else [])
 
 
 def test_a_move_that_frees_no_human_review_slot_sends_no_signal():
     ex = Ex()
     W.handle('projects_v2_item', michal_move(ST, board.DONE), ex=ex)
-    assert ex.order == ['cascade']
+    assert ex.order == ['cascade', 'pr_of']  # tangentswarm #787: then the Done labels ('done_labels')
 
 
 @pytest.mark.parametrize('col,cascade', [(HR, True), (ST, True), (IP, False)])

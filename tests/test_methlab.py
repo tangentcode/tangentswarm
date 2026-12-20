@@ -60,6 +60,23 @@ def test_a_project_6_pr_walks_the_whole_flow_from_open_to_done():
     assert f.errors() == [] and f.wakes == []
 
 
+def test_a_merge_takes_the_done_labels_off_the_pr_and_its_issue_and_an_open_issue_keeps_them():
+    """tangentswarm #787: at the merge, the PR and the issue it closes lose fast-track, blocked and
+    slow-track; an open issue that the PR does not close keeps its labels."""
+    f = lab()
+    f.deliver(f.open_issue(115))
+    f.deliver(f.open_issue(116))
+    f.deliver(f.open_pr(125, draft=False, closes=[115]))
+    f.issues[(P6, 115)]['labels'] = ['slow-track', 'blocked', 'bug']
+    f.issues[(P6, 116)]['labels'] = ['fast-track']
+    f.pr(125)['labels'] = ['Fast Track']
+    f.pr(125)['state'] = 'MERGED'
+    f.deliver(f.merge(125))
+    assert f.pr(125)['labels'] == [] and f.issues[(P6, 115)]['labels'] == ['bug']
+    assert f.issues[(P6, 116)]['labels'] == ['fast-track']
+    assert f.errors() == []
+
+
 def test_a_merge_ready_for_an_old_head_does_not_merge():
     f = lab()
     f.deliver(f.open_pr(7, draft=False))
