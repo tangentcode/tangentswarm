@@ -24,7 +24,7 @@ export const SHELL_HTML = `
         <button type="button" class="vtab" data-view="windows">Windows</button>
         <input type="search" id="table-search" class="tv-search" placeholder="Search tickets" aria-label="Search tickets" autocomplete="off" spellcheck="false" title="filter the table rows by ID (imp-2, #2), title or PR; matches that the filters hide show dimmed" hidden />
         <button type="button" class="vtab" id="events-toggle" title="the swarm events (split view)">Events</button>
-        <button type="button" class="vtab" id="mq-open" title="the live screen of the local Merge Queue / Staging runner (its tmux window)">Merge Queue</button>
+        <button type="button" class="vtab" id="mq-open" title="the live screen of the local Merge Queue / Merging runner (its tmux window)">Merge Queue</button>
         <span id="mq-status" class="mq-status" role="button" tabindex="0"></span>
       </nav>
     </div>

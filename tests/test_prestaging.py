@@ -872,7 +872,7 @@ def test_the_staging_candidate_that_conflicts_gets_its_vn_relay_named_staging(wo
     f = relay_flow(world)
     prestaging.compose(f, s, h['main'], [card(1, HR, h['hr']), card(3, ST, h['clash'])])
     assert [n for n, _ in f.sent] == [3]
-    assert 'is in Staging' in f.sent[0][1] and 'Pending' not in f.sent[0][1]
+    assert 'is in Merging' in f.sent[0][1] and 'Pending' not in f.sent[0][1]  # #795: shown as Merging
     assert no_moves == []
 
 

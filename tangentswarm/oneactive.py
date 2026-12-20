@@ -69,9 +69,9 @@ from . import board, noissue
 DEFERRED = 'Deferred'  # tangentswarm #82: an issue in Deferred still owns its PR
 OWNER_COLS = (board.ACTIVE, DEFERRED)
 ISSUE_COLS = (board.INBOX, board.TRIAGE, board.DISCUSS, board.BACKLOG)
-FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.NEEDS_INPUT, board.READY, board.STAGING,
+FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.NEEDS_INPUT, board.READY, board.STAGING,
              board.HUMAN_REVIEW)
-MOVE_FROM = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY)  # to Needs Input
+MOVE_FROM = (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY)  # to Needs Input
 FLAG_ONLY = (board.STAGING, board.HUMAN_REVIEW)                    # comment, no move
 WORK2 = 'work2'
 MARK = '<!-- swarm-one-active'

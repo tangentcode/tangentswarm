@@ -20,7 +20,14 @@ describe('liveColumn', () => {
 
   it('maps the internal "Pending" key to the live "Staging" option', () => {
     expect(liveColumn('Pending', P4_OPTIONS)).toBe('Staging')
-    expect(liveColumn('Pending', null)).toBe('Staging')
+    expect(liveColumn('Pending', null)).toBe('Merging')  // tangentswarm #795: the new name with no options
+  })
+
+  it('maps "Pending" and "Staging" to "Merging" on a board whose option is renamed (tangentswarm #795)', () => {
+    const opts = P4_OPTIONS.map((o) => (o === 'Staging' ? 'Merging' : o))
+    expect(liveColumn('Pending', opts)).toBe('Merging')
+    expect(liveColumn('Staging', opts)).toBe('Merging')
+    expect(liveColumn('Merging', P4_OPTIONS)).toBe('Staging')  // before the rename: the live name
   })
 
   it('keeps a name that is a live option, and any other name', () => {
@@ -38,7 +45,7 @@ describe('liveColumn', () => {
 
 describe('liveColumns', () => {
   it('gives the configured columns (internal keys) as live names, each once', () => {
-    expect(liveColumns(['Backlog', 'Pending', 'Parked', 'Blocked', 'Done'])).toEqual(['Backlog', 'Staging', 'Blocked', 'Done'])
+    expect(liveColumns(['Backlog', 'Pending', 'Parked', 'Blocked', 'Done'])).toEqual(['Backlog', 'Merging', 'Blocked', 'Done'])
     expect(liveColumns(undefined)).toEqual([])
   })
 })

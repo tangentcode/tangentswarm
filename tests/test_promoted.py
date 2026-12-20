@@ -371,5 +371,5 @@ def test_a_main_move_rechecks_the_ready_prs_already_on_staging(tmp_path, monkeyp
             board.READY: [dict(number=5, head=H5, item='I5'), dict(number=6, head=H6, item='I6')]}
     p.main_pass(cols, [], 'm' * 40)
     assert seen == [[(8, None), (5, board.READY)]]  # #5 has a gate pass in LOG; #6 is BLOCKED
-    assert mainmerge._col({'col': board.READY}) == 'Ready' and mainmerge._col({}) == 'Staging'
+    assert mainmerge._col({'col': board.READY}) == 'Ready' and mainmerge._col({}) == 'Merging'
 

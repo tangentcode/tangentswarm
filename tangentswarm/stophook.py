@@ -385,7 +385,7 @@ def last_text(transcript):
 # and the swarm kept moving it). Human Review and later are left alone.
 # tangentswarm #741 (Codex on PR #742): Merge Queue too. Its PRs waited in Auto Review before; a
 # worker that asks while its PR waits for the Staging place must still put it on hold.
-ASK_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY)
+ASK_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY)
 
 
 # The marks of one question's card move, next to its post marks in SEEN (Codex on #171). The

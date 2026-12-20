@@ -106,7 +106,7 @@ export function confirmFor(p: Place | null | undefined, t: CancelTarget | null |
 // The pinned card of the PR in Staging. confirm: the inline Cancel confirm is open for it.
 export function stagingCardHtml(p: Place, nowMs: number, confirm: boolean): string {
   const c = p.current;
-  if (!c) return '<div class="mqm-empty muted">Staging is empty.</div>';
+  if (!c) return '<div class="mqm-empty muted">Merging is empty.</div>';
   const since = c.changed || c.started;
   const pending = p.cancel && p.cancel.pr === c.pr && p.cancel.head === c.head;
   const btn = pending
@@ -117,7 +117,7 @@ export function stagingCardHtml(p: Place, nowMs: number, confirm: boolean): stri
         + '<button type="button" class="btn mqm-cancel-no">No</button></span>'
       : '<button type="button" class="btn mqm-cancel" title="stop this run, send the PR to the back of the queue, start the next PR">Cancel</button>';
   return `<div class="kcard kind-pr mqm-card mqm-staging" data-pr="${esc(c.pr)}" data-head="${esc(c.head)}">
-    <div class="mqm-line"><span class="mqm-tag">In Staging</span> ${prLink(p.owner, p.repo, c.pr)}</div>
+    <div class="mqm-line"><span class="mqm-tag">In Merging</span> ${prLink(p.owner, p.repo, c.pr)}</div>
     <div class="mqm-title">${esc(c.title || '')}</div>
     <div class="mqm-line small"><span title="${esc(c.note || '')}">${esc(c.step || '?')}</span> ${age(since, nowMs)}</div>
     <div class="mqm-actions">${btn}</div>
@@ -128,7 +128,7 @@ export function waitingCardHtml(p: Place, w: Waiting, i: number, count: number, 
   const tags = [
     w.fast_track ? '<span class="badge mqm-ft">fast-track</span>' : '',
     w.human_review ? '<span class="badge mqm-hr">human-review</span>' : '',
-    w.canceled ? '<span class="badge mqm-canceled" title="canceled in Staging">canceled</span>' : '',
+    w.canceled ? '<span class="badge mqm-canceled" title="canceled in Merging">canceled</span>' : '',
   ].join('');
   const b = (kind: string, sym: string, tip: string, off: boolean) =>
     `<button type="button" class="mqm-move" data-move="${kind}" title="${tip}"${off ? ' disabled' : ''}>${sym}</button>`;

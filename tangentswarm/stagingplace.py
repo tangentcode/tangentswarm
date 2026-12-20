@@ -63,6 +63,23 @@ issue (Place.closing_problem reads the author by REST, because hr-gate's fetch h
 A new head in Staging sends the card back to Auto Review (Codex and the MinBot check must see
 the new head). When the PR leaves, the next waiting PR starts in the same pass.
 
+Pre-Merge (tangentswarm #795, Michal 2026-12-20 2:55 PM ET: "a lot of these checks could be done
+on many tickets at once, and then we only put them into the queue ... if they pass all the
+checks"). On a board with the Pre-Merge column (board.Board.pre_merge), a PR that passed the
+MinBot check goes to Pre-Merge (note_premerge), not to Merge Queue. Each pass checks every
+Pre-Merge PR (Place.premerge), so many PRs are checked at once, not one at a time: hr-gate's
+rows on its head, without the rows that need the shared staging deploy or the PRs ahead
+(PREMERGE_SKIP: 6 served, 9 stack-clean), and the body status text (#130). A pass moves the
+card to Merge Queue: its waiting record starts there, so the queue order (queue_key) counts
+from the time it entered the queue. A hard failure sends it to In Progress. A wait on worker
+jobs (7a screenshots from a local run of the real app, 7b body, status text) relays the jobs
+and has the same job clocks as the place (JOB_RECHECK, JOB_WAIT, JOB_TIMEOUT); any other wait
+fails after TIMEOUT. A new head goes back to Auto Review. The single-slot step (shown as
+Merging) runs only what depends on main or on other PRs: the local tests on the head merged
+onto main (localtests.merge_main), the pre-staging deploy and its served check, and the full
+gate again (rows 8 and 9, a new head, a draft, the closing link may have changed while the PR
+waited).
+
 A GitHub rate limit (tangentswarm #520, platform #913). The GraphQL quota and the REST quota are
 not the same. So the reads of the entry and of the tests step fall back to REST when GraphQL is
 limited (rest_pr, rest_files): a PR that enters during the limit gets its tests started at once.
@@ -113,6 +130,10 @@ SKIP = 'skip'  # Place.no_entry: the admitted PR does not enter, and nothing is 
 HOLD = 'hold: '  # Place.prestage: the push was refused; the place waits (it is not a conflict)
 # the daemon's backstop: a cascade at least this often while the place holds or a PR waits
 EVERY = int(os.environ.get('SWARM_PLACE_EVERY', '300'))
+# tangentswarm #795: a Pre-Merge PR is checked again at most this often (s), so that many PRs in
+# Pre-Merge do not spend the GraphQL quota on every cascade pass.
+PREMERGE_EVERY = int(os.environ.get('SWARM_PREMERGE_EVERY', '60'))
+PREMERGE_SKIP = ('6 ', '9 ')  # hr-gate rows that Pre-Merge leaves to the single slot
 # tangentswarm #475 (platform #864 held the place 15 hours on worker jobs): the progress limit of
 # a gate that waits on worker jobs only. No new head and no PR body change for JOB_RECHECK s: a
 # parked or gone worker is resumed with its jobs; for JOB_WAIT s: the worker is checked and
@@ -278,6 +299,7 @@ def load():
         d = {}
     d = d if isinstance(d, dict) else {}
     d.setdefault('waiting', {})
+    d.setdefault('premerge', {})
     d.setdefault('current', None)
     return d
 
@@ -298,6 +320,23 @@ def note_waiting(n, head, now=None):
         save(d)
 
 
+def note_premerge(n, head, now=None, repo=None):
+    """tangentswarm #795: the MinBot check passed for PR n on head on a board with Pre-Merge: the
+    Pre-Merge checks run on that head (Place.premerge)."""
+    d = load()
+    old = d['premerge'].get(str(n)) or {}
+    if old.get('head') != head:
+        d['premerge'][str(n)] = {'head': head, 'since': int(now if now is not None else time.time()),
+                                 **({'repo': repo} if repo else {})}
+        save(d)
+
+
+def premerge_on(n, head):
+    """The Pre-Merge record of PR n if its checks run on head, else None (tangentswarm #795)."""
+    rec = load()['premerge'].get(str(n))
+    return rec if rec and head and rec.get('head') == head else None
+
+
 def occupant():
     """The record of the PR in the place ({pr, head, step, ...}), or None (the place is
     empty). swarm-promoted watches staging deploys for it."""
@@ -308,11 +347,24 @@ def job_holder():
     """tangentswarm #475: {pr, repo, branch, jobs} of the PR in the place while its gate waits on
     open worker jobs (jobs: 'shots', 'body', 'status'), else None. The park rule
     (parking.hold_reason) keeps that PR's worker running: the place waits on it."""
-    cur = load()['current'] or {}
-    jobs = [str(j) for j in cur.get('jobs') or []]
-    if not jobs or not cur.get('pr'):
-        return None
-    return dict(pr=cur['pr'], repo=cur.get('repo') or '', branch=cur.get('branch') or '', jobs=jobs)
+    hs = [h for h in job_holders() if h.pop('where') == 'place']
+    return hs[0] if hs else None
+
+
+def job_holders():
+    """[{pr, repo, branch, jobs, where}]: the PR in the place (where 'place'), then each Pre-Merge
+    PR (where 'pre-merge', tangentswarm #795), whose checks wait on open worker jobs. The park
+    rule keeps each of these workers running."""
+    d = load()
+    out = []
+    recs = [('place', d['current'] or {})] + [('pre-merge', v) for _, v in sorted(d['premerge'].items())
+                                              if isinstance(v, dict)]
+    for where, rec in recs:
+        jobs = [str(j) for j in rec.get('jobs') or []]
+        n = rec.get('pr')
+        if jobs and n:
+            out.append(dict(pr=n, repo=rec.get('repo') or '', branch=rec.get('branch') or '', jobs=jobs, where=where))
+    return out
 
 
 def worker_state(repo, n, branch):
@@ -399,6 +451,8 @@ def backstop():
         return f"the Staging place holds #{cur.get('pr')} (step {cur.get('step', '?')})"
     if d['waiting']:
         return ', '.join(f"#{k}" for k in sorted(d['waiting'], key=int)) + ' wait(s) for the Staging place'
+    if d['premerge']:  # tangentswarm #795: the Pre-Merge checks need a later pass
+        return ', '.join(f"#{k}" for k in sorted(d['premerge'], key=int)) + ' run(s) the Pre-Merge checks'
     return None
 
 
@@ -407,6 +461,20 @@ def waiting_on(n, head):
     #200: the Auto Review timer tells a waiting PR from a stuck one)."""
     rec = load()['waiting'].get(str(n))
     return rec if rec and head and rec.get('head') == head else None
+
+
+def premerge_row(row):
+    """tangentswarm #795 (Codex on PR #797): a Pre-Merge row as Pre-Merge judges it. Row 5 that
+    fails only because no real Linux mna or rs run is on the head (advance.linux_left_to_place:
+    skipped or absent runs) passes: the Merging step starts those tests on the exact head (step
+    tests) and runs row 5 again at its gate, as the MinBot check in Auto Review does (#412).
+    Without this a PR could not enter the queue before its tests ran, and its tests run only
+    after the queue. A red, cancelled or running Linux job, or another failure, stays."""
+    from .advance import LINUX_ROW, linux_left_to_place
+    name, ok, why = row
+    if not ok and name.startswith(LINUX_ROW) and linux_left_to_place(why):
+        return name, True, f"left to the Merging step, which runs the Linux tests on the head ({why})"
+    return row
 
 
 # -- the pre-staging tree ----------------------------------------------------------------
@@ -665,11 +733,15 @@ class Place:
         self.cols, self.active = cols, active
         moved = []
         q = self.staging_board().queue_col  # tangentswarm #741: Merge Queue, or Auto Review with no such column
-        ar = {str(p['number']) for c in (board.AUTO_REVIEW, board.MERGE_QUEUE)
+        ar = {str(p['number']) for c in (board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE)
               for p in cols.get(c) or [] if isinstance(p, dict)}
         gone = [k for k in self.d['waiting'] if k not in ar]
-        for k in gone:  # a PR that left Auto Review and Merge Queue waits no more
+        for k in gone:  # a PR that left Auto Review, Pre-Merge and Merge Queue waits no more
             self.d['waiting'].pop(k)
+        pm = {str(p['number']) for c in (board.AUTO_REVIEW, board.PRE_MERGE)
+              for p in cols.get(c) or [] if isinstance(p, dict)}
+        for k in [k for k in self.d['premerge'] if k not in pm]:  # tangentswarm #795
+            self.d['premerge'].pop(k)
         if not self.dry:  # tangentswarm #781: a PR that waits no more leaves the manual order
             from . import queueorder
             try:
@@ -683,6 +755,8 @@ class Place:
         self.retry_stalls()
         if q == board.MERGE_QUEUE:
             moved += self.queue_sync(cols)
+        if self.staging_board().pre_merge:  # tangentswarm #795: many PRs at once, before the queue
+            moved += self.premerge(cols)
         moved += self.cancel(cols, q)  # tangentswarm #781: Cancel in the Merge Queue modal
         for _ in range(4):  # each failure frees the place; the next PR starts in the same pass
             st = [p for p in cols.get(board.STAGING) or [] if isinstance(p, dict)]
@@ -759,20 +833,33 @@ class Place:
         again first (fresh); a failed move changes nothing and the next pass tries again.
         Returns the moves [(n, to)]; cols is changed to match."""
         moved = []
-        for p in [x for x in cols.get(board.AUTO_REVIEW) or [] if isinstance(x, dict)]:
-            rec = self.d['waiting'].get(str(p['number'])) or {}
-            if p.get('draft') or not p.get('head') or rec.get('head') != p.get('head'):
+        pre = self.staging_board().pre_merge
+        # tangentswarm #795: (3) a Pre-Merge PR whose checks passed on its head (its waiting record
+        # is written before the move) moves to Merge Queue when that move failed. (4) An Auto
+        # Review PR whose Pre-Merge checks run on its head (the MinBot pass moved it to no column)
+        # moves to Pre-Merge.
+        for frm, keep, to, note in (
+                (board.AUTO_REVIEW, 'waiting', board.MERGE_QUEUE, 'passed the MinBot check: waits for the place'),
+                (board.PRE_MERGE, 'waiting', board.MERGE_QUEUE, 'passed the Pre-Merge checks: waits for the place'),
+                (board.AUTO_REVIEW, 'premerge', board.PRE_MERGE, 'passed the MinBot check: the Pre-Merge checks run')):
+            if (frm == board.PRE_MERGE or to == board.PRE_MERGE) and not pre:
                 continue
-            if not self.fresh(p, board.AUTO_REVIEW):
-                continue
-            try:
-                self._move(p, board.MERGE_QUEUE, board.AUTO_REVIEW, 'passed the MinBot check: waits for the place')
-            except Exception as e:
-                self.out(f"place: #{p['number']} not moved to {board.MERGE_QUEUE}: {type(e).__name__}: {str(e)[:120]}")
-                continue
-            moved.append((p['number'], board.MERGE_QUEUE))
-            cols[board.AUTO_REVIEW] = [x for x in cols.get(board.AUTO_REVIEW) or [] if _n(x) != p['number']]
-            cols.setdefault(board.MERGE_QUEUE, []).append(dict(p, col=board.MERGE_QUEUE))
+            for p in [x for x in cols.get(frm) or [] if isinstance(x, dict)]:
+                rec = self.d[keep].get(str(p['number'])) or {}
+                if p.get('draft') or not p.get('head') or rec.get('head') != p.get('head'):
+                    continue
+                if not self.fresh(p, frm):
+                    continue
+                try:
+                    self._move(p, to, frm, note)
+                except Exception as e:
+                    self.out(f"place: #{p['number']} not moved to {to}: {type(e).__name__}: {str(e)[:120]}")
+                    continue
+                if to == board.MERGE_QUEUE:
+                    self.d['premerge'].pop(str(p['number']), None)
+                moved.append((p['number'], to))
+                cols[frm] = [x for x in cols.get(frm) or [] if _n(x) != p['number']]
+                cols.setdefault(to, []).append(dict(p, col=to))
         for p in [x for x in cols.get(board.MERGE_QUEUE) or [] if isinstance(x, dict)]:
             rec = self.d['waiting'].get(str(p['number'])) or {}
             if p.get('head') and rec.get('head') == p.get('head'):
@@ -860,10 +947,12 @@ class Place:
             return False
         return bool(req and req.get('pr') == p.get('number') and req.get('head') == p.get('head'))
 
-    def unqueue(self, p, note):
+    def unqueue(self, p, note, frm=board.MERGE_QUEUE):
         """tangentswarm #741: Merge Queue card p goes back to Auto Review; its waiting record
         goes only after the move went through. Returns Auto Review, or None (not moved).
-        The card is read again first, but only its column is checked: its head moved."""
+        The card is read again first, but only its column is checked: its head moved.
+        frm (tangentswarm #795): Pre-Merge too; there its Pre-Merge record tells whether it
+        still waits on its head."""
         try:
             read = self.g.get('place_card') or (lambda r, n: board.pr_card(self.g['gql'], r, n, self.staging_board()))
             now = read(self.repo, p['number']) or {}
@@ -871,20 +960,166 @@ class Place:
             self.out(f"place: #{p['number']} not read before the {board.AUTO_REVIEW} move: "
                      f"{type(e).__name__}: {str(e)[:120]}")
             return None
-        if now.get('state', 'OPEN') != 'OPEN' or now.get('col') != board.MERGE_QUEUE:
-            self.out(f"place: #{p['number']} is in {now.get('col')} now, not {board.MERGE_QUEUE}: not moved")
+        if now.get('state', 'OPEN') != 'OPEN' or now.get('col') != frm:
+            self.out(f"place: #{p['number']} is in {now.get('col')} now, not {frm}: not moved")
             return None
-        rec = self.d['waiting'].get(str(p['number'])) or {}
+        rec = self.d['waiting' if frm == board.MERGE_QUEUE else 'premerge'].get(str(p['number'])) or {}
         if now.get('head') and rec.get('head') == now.get('head') and not now.get('draft'):
-            self.out(f"place: #{p['number']} waits on its head {now['head'][:8]} after all: stays in {board.MERGE_QUEUE}")
+            self.out(f"place: #{p['number']} waits on its head {now['head'][:8]} after all: stays in {frm}")
             return None
         try:
-            self._move(dict(p, head=now.get('head') or p.get('head')), board.AUTO_REVIEW, board.MERGE_QUEUE, note)
+            self._move(dict(p, head=now.get('head') or p.get('head')), board.AUTO_REVIEW, frm, note)
         except Exception as e:
             self.out(f"place: #{p['number']} not moved to {board.AUTO_REVIEW}: {type(e).__name__}: {str(e)[:120]}")
             return None
         self.d['waiting'].pop(str(p['number']), None)
+        self.d['premerge'].pop(str(p['number']), None)
         return board.AUTO_REVIEW
+
+    # -- Pre-Merge (tangentswarm #795) ------------------------------------------------------
+    def premerge(self, cols):
+        """Check every Pre-Merge card (premerge_one), at most once per PREMERGE_EVERY s each,
+        in one scratch repo. A card whose waiting record names its head passed already: its move
+        to Merge Queue is queue_sync's. A card with no Pre-Merge record (a hand move, or a record
+        that a concurrent writer lost) gets one: the checks themselves include the MinBot rows
+        (3, 4), so nothing is skipped. A Pre-Merge record of an older head: the card goes back
+        to Auto Review (Codex and the MinBot check must see the new head). An error on one card
+        never stops the others; a rate limit stops the pass. Returns the moves [(n, to)]."""
+        from . import gqlmeter
+        moved, now = [], int(self.now())
+        recs = self.d['premerge']
+        todo = []
+        for p in [x for x in cols.get(board.PRE_MERGE) or [] if isinstance(x, dict)]:
+            k = str(p['number'])
+            if p.get('draft') or not p.get('head'):
+                continue
+            if (self.d['waiting'].get(k) or {}).get('head') == p['head']:
+                continue
+            rec = recs.get(k)
+            if rec and rec.get('head') != p['head']:
+                to = self.unqueue(p, 'head moved in Pre-Merge: Codex and the MinBot check must see the new head',
+                                  frm=board.PRE_MERGE)
+                if to:
+                    moved.append((p['number'], to))
+                    cols[board.PRE_MERGE] = [x for x in cols.get(board.PRE_MERGE) or [] if _n(x) != p['number']]
+                    cols.setdefault(to, []).append(dict(p, col=to))
+                continue
+            if not rec:
+                rec = recs[k] = {'head': p['head'], 'since': now}
+                self.out(f"place: #{p['number']} is in Pre-Merge with no record on {p['head'][:8]}: its checks start now")
+            if now - int(rec.get('checked') or 0) < PREMERGE_EVERY:
+                continue
+            todo.append((p, rec))
+        if not todo:
+            return moved
+        with self.g['ScratchRepo']() as scratch:
+            for p, rec in todo:
+                self.on = p
+                try:
+                    to = self.premerge_one(p, rec, scratch)
+                except Exception as e:
+                    if gqlmeter.limited(e):
+                        raise
+                    self.out(f"place: #{p['number']} Pre-Merge check stopped: {type(e).__name__}: {str(e)[:160]}")
+                    continue
+                if to:
+                    moved.append((p['number'], to))
+                    cols[board.PRE_MERGE] = [x for x in cols.get(board.PRE_MERGE) or [] if _n(x) != p['number']]
+                    cols.setdefault(to, []).append(dict(p, col=to))
+        self.on = None
+        return moved
+
+    def premerge_one(self, p, rec, scratch):
+        """The Pre-Merge checks of card p on its head (tangentswarm #795): the PR is read again
+        (AGENTS.md class 1); hr-gate's rows but PREMERGE_SKIP, row 8 as the place reads it, and
+        the body status text (#130). Returns the column p left for, or None (it stays)."""
+        from .flow import WORKER_JOB_ROWS, gate_verdict, worker_job_list
+        n, head = p['number'], p['head']
+        k, now = str(n), int(self.now())
+        full = self.g['fetch'](n, refresh=True) or {}
+        if full.get('state', 'OPEN') != 'OPEN':
+            return None
+        cur = full.get('headRefOid') or head
+        if cur != head:
+            return self.unqueue(dict(p, head=cur), f"head moved in Pre-Merge ({head[:8]} -> {cur[:8]}): Codex "
+                                "and the MinBot check must see the new head", frm=board.PRE_MERGE)
+        rec['checked'] = now
+        why = self.closing_problem(full, n)  # tangentswarm #576: a failed author read raises
+        if why:
+            return self.premerge_fail(p, f"{why}; add a closing line (for example \"Closes #N\") to the PR body")
+        rows, _ = self.g['evaluate'](full, hr_peers=[], scratch=scratch)
+        rows = gatechecks.row8([premerge_row(r) for r in rows if not r[0].startswith(PREMERGE_SKIP)], full)
+        verdict, why = gate_verdict(rows)
+        held, status_job = self.f.status_hold(n, full, head) if verdict != 'fail' else (None, None)
+        if held:
+            verdict, why = 'wait', why + [held]
+        if verdict == 'pass':
+            return self.premerged(p)
+        if verdict == 'fail':
+            return self.premerge_fail(p, 'the Pre-Merge checks failed: ' + '; '.join(why)[:300])
+        jobs_now = worker_job_list(n, why, status_job)
+        if jobs_now and not self.fresh(p, board.PRE_MERGE):  # class 1 (Codex on PR #797): no relay to a moved card
+            return None
+        if jobs_now:
+            self.f.worker_jobs(n, head, jobs_now, p)
+            rec.update(jobs=[j for j, _ in jobs_now], pr=n, repo=self.repo, branch=p.get('branch') or '')
+        else:
+            for x in ('jobs', 'pr', 'branch'):
+                rec.pop(x, None)
+        jobs = [w for w in why if w.startswith(WORKER_JOB_ROWS)]
+        age = now - int(rec.get('since') or now)
+        if age > TIMEOUT and len(jobs) < len(why):
+            return self.premerge_fail(p, f"the Pre-Merge checks still wait after {age // 60} min: "
+                                      + '; '.join(why)[:300])
+        if jobs_now and len(jobs) == len(why):
+            seen = {}
+
+            def state():
+                if 'v' not in seen:
+                    seen['v'] = (self.g.get('worker_state') or worker_state)(self.repo, n, p.get('branch') or '')
+                return seen['v']
+            res = self.job_progress(p, rec, full, jobs_now, why, state, pre=True)
+            if res:
+                return self.premerge_fail(p, res[1], text=res[2])
+        else:
+            for x in ('job_sig', 'job_since', 'job_resent', 'job_nudged', 'stall_told'):
+                rec.pop(x, None)
+        self.out(f"place: #{n} Pre-Merge waits: " + '; '.join(w[:120] for w in why))
+        return None
+
+    def premerged(self, p):
+        """Pre-Merge card p passed on its head: it waits for the place in Merge Queue. The card is
+        read again right before the move (class 1). The waiting record is written first (its
+        since starts the queue clock), so a failed move is retried by queue_sync (class 3); the
+        Pre-Merge record goes only after the move went through."""
+        n, head = p['number'], p['head']
+        if not self.fresh(p, board.PRE_MERGE):
+            return None
+        old = self.d['waiting'].get(str(n)) or {}
+        if old.get('head') != head:
+            self.d['waiting'][str(n)] = {'head': head, 'since': int(self.now())}
+        try:
+            self._move(p, board.MERGE_QUEUE, board.PRE_MERGE, f"passed the Pre-Merge checks on {head[:8]}: "
+                       "waits for the place")
+        except Exception as e:
+            self.out(f"place: #{n} not moved to {board.MERGE_QUEUE}: {type(e).__name__}: {str(e)[:120]}; "
+                     "the next pass moves it")
+            return None
+        if not self.dry:
+            self.d['premerge'].pop(str(n), None)
+        return board.MERGE_QUEUE
+
+    def premerge_fail(self, p, reason, text=None):
+        """Pre-Merge card p goes to In Progress (send_back). Its Pre-Merge record goes only after
+        the move went through (class 3): a failed move raises first and keeps it, and the next
+        pass checks again. The card is read again right before (AGENTS.md class 1, Codex on PR
+        #797): a card that left Pre-Merge (a person moved it to Needs Input) or got a new head
+        since the board read is not moved and gets no relay; the next pass sees it."""
+        if not self.fresh(p, board.PRE_MERGE):
+            return None
+        to = self.send_back(p, reason, frm=board.PRE_MERGE, text=text)
+        self.d['premerge'].pop(str(p['number']), None)
+        return to
 
     def released(self, p):
         """tangentswarm #504: why Ready card p does not hold the place (the Ready sweep refuses
@@ -994,17 +1229,22 @@ class Place:
         (relayed_before). The same failure on the same head moves the card and posts the
         comment, but its worker does not get the same report again."""
         n, head = p['number'], p.get('head') or ''
-        left = 'left the Staging place' if frm == board.STAGING else 'may not enter the Staging place'
+        left = ('left the Staging place' if frm == board.STAGING else
+                'did not pass the Pre-Merge checks' if frm == board.PRE_MERGE else 'may not enter the Staging place')
         text = text or send_back_text(n, left, reason)
+        mine = frm == board.STAGING  # tangentswarm #795: only a PR in the place frees it
         if log:
             text = f"{text} {log_relay(log)}".rstrip()
         if self.dry:
             self.out(f"place: would send #{n} back to In Progress: {reason[:200]}")
-            self.d['current'] = None
+            if mine:
+                self.d['current'] = None
             return board.IN_PROGRESS
         err = self.g.get('place_comment', comment)(self.repo, n, head,
                                                     f"{reason}.\n" + (f"{log_block(log)}\n" if log else '')
-                                                    + "The card goes back to In Progress (Staging place, mechanical).")
+                                                    + "The card goes back to In Progress ("
+                                                    + ('Pre-Merge' if frm == board.PRE_MERGE else 'Staging place')
+                                                    + ", mechanical).")
         if err:
             self.out(f"place: #{n} comment not posted: {err}")
         sig = relay_sig(reason)
@@ -1020,7 +1260,8 @@ class Place:
             self.note_relayed(n, head, sig)
         for line in self.f.did[-1:]:
             self.out('place: ' + line)
-        self.d['current'] = None
+        if mine:
+            self.d['current'] = None
         if moved:
             self._save()  # the relay record must survive a later error in this pass
         return board.IN_PROGRESS
@@ -1468,16 +1709,18 @@ class Place:
                + (f": {run['html_url']}" if run.get('html_url') else ''))
         return 'fail', why, None, log
 
-    def job_progress(self, p, rec, full, jobs_now, why, state):
+    def job_progress(self, p, rec, full, jobs_now, why, state, pre=False):
         """tangentswarm #475: the progress limit of a gate that waits on worker jobs only.
         Progress is a new head (the place lets the PR go) or a PR body change (the clock starts
         again). With no progress: a parked or gone worker is resumed with its jobs after
         JOB_RECHECK s (once per state and body); after JOB_WAIT s the worker is checked and
         resumed with its jobs once (not while it is busy); after JOB_TIMEOUT s the PR leaves
         the place for In Progress with its jobs, and Michal gets one stall notice. Returns
-        None (hold) or ('fail', reason, the worker's relay)."""
+        None (hold) or ('fail', reason, the worker's relay). pre (tangentswarm #795): rec is a
+        Pre-Merge record, not the place's."""
         n, head = p['number'], p['head']
         now = int(self.now())
+        where = 'Pre-Merge' if pre else 'the place'
         sig = hashlib.sha256((full.get('body') or '').encode('utf-8', 'replace')).hexdigest()[:16]
         if rec.get('job_sig') != sig:
             if rec.get('job_sig'):
@@ -1487,7 +1730,7 @@ class Place:
             rec.update(job_sig=sig, job_since=now)
         waited = now - int(rec.get('job_since', now))
         if waited >= JOB_TIMEOUT:
-            return self.job_timeout(p, rec, jobs_now, why, waited, state(), sig)
+            return self.job_timeout(p, rec, jobs_now, why, waited, state(), sig, pre=pre)
         if waited < JOB_RECHECK:
             return None
         st = state()
@@ -1496,13 +1739,13 @@ class Place:
             rec['job_resent'] = f"{st}@{sig}"  # after the send: a raise sends it again next pass
             if waited >= JOB_WAIT:  # this resend is the JOB_WAIT one too: never two in a row
                 rec['job_nudged'] = now
-            self.out(f"place: #{n}: its worker is {st} while the place waits on its jobs: "
+            self.out(f"place: #{n}: its worker is {st} while {where} waits on its jobs: "
                      "sent the jobs again (a resume)")
         elif waited >= JOB_WAIT and not rec.get('job_nudged'):
             if st != 'busy':
                 self.f.worker_jobs(n, head, jobs_now, p, again=True)
             rec['job_nudged'] = now
-            self.out(f"place: #{n}: the place waited {waited // 60} min on its worker jobs with no progress; "
+            self.out(f"place: #{n}: {where} waited {waited // 60} min on its worker jobs with no progress; "
                      f"its worker is {st}" + ('' if st == 'busy' else ': sent the jobs again'))
         return None
 
@@ -1528,25 +1771,30 @@ class Place:
         if not self.d.get('stall_retry'):
             self.d.pop('stall_retry', None)
 
-    def job_timeout(self, p, rec, jobs_now, why, waited, st, sig):
-        """The PR leaves the place for In Progress with its jobs; one stall notice to Michal
-        (tangentswarm #202 channel: stall.send). The notice is marked only once delivered."""
+    def job_timeout(self, p, rec, jobs_now, why, waited, st, sig, pre=False):
+        """The PR leaves the place (pre: Pre-Merge, tangentswarm #795) for In Progress with its
+        jobs; one stall notice to Michal (tangentswarm #202 channel: stall.send). The notice is
+        marked only once delivered."""
         from . import stall
         n, head = p['number'], p['head']
-        held = int(self.now() - rec.get('started', self.now())) // 60
+        held = int(self.now() - rec.get('since' if pre else 'started', self.now())) // 60
         waits = '; '.join(w[:120] for w in why)[:300]
         reason = (f"the gate waited {waited // 60} min on worker jobs only ({waits}) with no new head and "
                   f"no PR body change; its worker is {st}")
-        text = (f"#{n} held the one-at-a-time Staging place for {held} min. It waited {waited // 60} min on "
+        text = (f"#{n} " + (f"was in Pre-Merge for {held} min" if pre else
+                            f"held the one-at-a-time Staging place for {held} min")
+                + f". It waited {waited // 60} min on "
                 f"its worker's jobs only ({waits}), with no new head and no PR body change. Its worker is "
-                f"{st}. The swarm sends #{n} back to In Progress with its jobs, and the next PR takes the place.")
+                f"{st}. The swarm sends #{n} back to In Progress with its jobs"
+                + ("." if pre else ", and the next PR takes the place."))
         if rec.get('stall_told') != sig and not self.dry:
-            k = stall.key(n, head, 'place job wait')
+            k = stall.key(n, head, 'pre-merge job wait' if pre else 'place job wait')
             ok = self.send_stall(k, text, n)
             if ok:
                 rec['stall_told'] = sig
             else:  # Codex on PR #481: the place lets the PR go, so the retry lives outside it
                 self.d.setdefault('stall_retry', {})[k] = {'text': text, 'pr': n, 'repo': self.repo}
-        relay = (f"Coordinator: #{n} left the Staging place: {reason}. Do these jobs, edit the PR body "
+        relay = (f"Coordinator: #{n} " + ('did not pass the Pre-Merge checks' if pre else 'left the Staging place')
+                 + f": {reason}. Do these jobs, edit the PR body "
                  "(and push if you change code), then report done.\n\n" + '\n\n'.join(t for _, t in jobs_now))
         return 'fail', reason, relay

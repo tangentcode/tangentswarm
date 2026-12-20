@@ -111,7 +111,7 @@ def note_run(path, name, t):
     except OSError:
         return False
 LIMIT_RE = re.compile(r'usage limits?', re.I)
-ISSUE_SWEEP_COLS = (board.ACTIVE, board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY, board.STAGING,
+ISSUE_SWEEP_COLS = (board.ACTIVE, board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY, board.STAGING,
                     board.HUMAN_REVIEW)
 
 

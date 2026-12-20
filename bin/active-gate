@@ -111,10 +111,10 @@ def _labels():
 def col_of(value):
     """Column name for a Status value, by option id (the shown name may change)."""
     value = value or {}
-    return BY_OPT.get(value.get("optionId")) or {"Staging": "Pending"}.get(value.get("name"), value.get("name"))
+    return BY_OPT.get(value.get("optionId")) or {"Staging": "Pending", "Merging": "Pending"}.get(value.get("name"), value.get("name"))
 WORK2 = "work2"
 FLOW_COLS = {
-    "In Progress", "Auto Review", "Merge Queue", "Needs Input", "Pending", "Human Review",  # #741: Merge Queue
+    "In Progress", "Auto Review", "Pre-Merge", "Merge Queue", "Needs Input", "Pending", "Human Review",  # #741, #795
 }
 DEFERRED = "Deferred"
 # tangentswarm #612: columns before Active that --promote-missing takes an issue from when it
@@ -618,8 +618,8 @@ def main(argv):
     if promote:
         print(f"promote-missing {datetime.now(ET):%-I:%M %p} ET: open swarm-assigned issues with a link")
         # Swarm-assigned = the card is in Active or a later column; plus Inbox, Triage, Discuss and Backlog issues (below).
-        assigned_cols = {"Active", "In Progress", "Auto Review", "Merge Queue", "Needs Input", "Ready", "Pending",
-                         "Human Review"}  # tangentswarm #741: Merge Queue
+        assigned_cols = {"Active", "In Progress", "Auto Review", "Pre-Merge", "Merge Queue", "Needs Input", "Ready", "Pending",
+                         "Human Review"}  # tangentswarm #741: Merge Queue; #795: Pre-Merge
         want = set()
         on_board = {}
         pr_board = pr_board_from_items(items)

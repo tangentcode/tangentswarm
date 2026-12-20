@@ -177,15 +177,17 @@ const CANCELED = new Set(['canceled', 'cancelled']);
 // after Needs Input, Human Review and Ready. The boards' Status options put it earlier. Without
 // Staging, Merge Queue goes right after the last of Needs Input, Human Review and Ready. Names
 // match case-insensitively. The other columns keep their order. The Boards view keeps the order
-// of the boards.
-const MERGE_QUEUE = 'merge queue';
+// of the boards. tangentswarm #795: Pre-Merge goes with it, right before Merge Queue, and
+// Staging is shown as Merging (both names count).
+const QUEUE_COLS = ['pre-merge', 'merge queue'];
+const MERGING = new Set(['merging', 'staging']);
 const BEFORE_MERGE_QUEUE = new Set(['needs input', 'human review', 'ready']);
 export function tableColumnOrder(columns: string[]): string[] {
   const low = (c: string): string => c.trim().toLowerCase();
-  const out = columns.filter((c) => low(c) !== MERGE_QUEUE);
-  const mq = columns.filter((c) => low(c) === MERGE_QUEUE);
+  const out = columns.filter((c) => !QUEUE_COLS.includes(low(c)));
+  const mq = QUEUE_COLS.flatMap((q) => columns.filter((c) => low(c) === q));
   if (!mq.length) return columns.slice();
-  const staging = out.findIndex((c) => low(c) === 'staging');
+  const staging = out.findIndex((c) => MERGING.has(low(c)));
   let at = staging;
   if (at < 0) {
     for (let i = out.length - 1; i >= 0; i--) if (BEFORE_MERGE_QUEUE.has(low(out[i]))) { at = i + 1; break; }
@@ -605,7 +607,7 @@ const TONES: Record<string, MarkTone> = {
   'auto review': 'review',
   'needs input': 'human', 'human review': 'human',
   'blocked': 'blocked',
-  'merge queue': 'queue', 'staging': 'queue',
+  'pre-merge': 'queue', 'merge queue': 'queue', 'staging': 'queue', 'merging': 'queue',  // #795
   'done': 'done', 'canceled': 'done', 'cancelled': 'done',
 };
 export function markTone(m: Pick<Mark, 'column' | 'offboard'>): MarkTone {
@@ -1029,7 +1031,7 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr" data-tone="active"></span> pull request (one per linked PR)</span>
   <span class="k"><span class="sq pr draft" data-tone="active"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
-  <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Merge Queue, Staging <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
+  <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Pre-Merge, Merge Queue, Merging <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
   ${ICON_LEGEND}
   <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events</span>
   <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column · click a label pill above Ticket to hide or show its rows; Ctrl-click it (long-press) to show only that label · Done shows only recent items</span>

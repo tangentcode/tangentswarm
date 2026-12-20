@@ -1,7 +1,7 @@
 """The swarm's project boards (Project 4, and Project 6: #45) and their Status columns, matched
 by option id, never by name.
 
-The board renames columns (Pending is now shown as Staging). Option ids stay the same,
+The board renames columns (Pending was shown as Staging, now as Merging: #795). Option ids stay the same,
 so every reader maps a status value's optionId to the stable internal key below.
 """
 import contextlib
@@ -32,9 +32,17 @@ OLD_NAMES = {'Parked': BLOCKED}
 # and Staging. It holds the PRs that passed the MinBot check and wait for the Staging place.
 # It is optional: a board with no option id for it keeps them in Auto Review (Board.merge_queue).
 MERGE_QUEUE = 'Merge Queue'
-OPTIONAL_COLS = (MERGE_QUEUE,)  # a board may have no option id for these
+# tangentswarm #795 (Michal 2026-12-20 2:55 PM ET): the Pre-Merge column, between Auto Review and
+# Merge Queue. It holds the PRs that passed the MinBot check while the swarm runs the checks that
+# do not need the shared staging deploy, on many PRs at once (stagingplace.Place.premerge). Only a
+# PR that passed them all enters Merge Queue. It is optional: a board with no option id for it
+# (or with no Merge Queue) sends the PRs to Merge Queue (or Auto Review) as before (Board.pre_merge).
+# The column that holds the one PR on the staging deploy keeps the key and option id "Pending".
+# It is shown as Merging now (it was Staging): _SHOWN, ALIASES.
+PRE_MERGE = 'Pre-Merge'
+OPTIONAL_COLS = (PRE_MERGE, MERGE_QUEUE)  # a board may have no option id for these
 
-COLUMNS = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, AUTO_REVIEW, MERGE_QUEUE, NEEDS_INPUT, READY,
+COLUMNS = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, AUTO_REVIEW, PRE_MERGE, MERGE_QUEUE, NEEDS_INPUT, READY,
            STAGING, HUMAN_REVIEW, DONE, CANCELED, BLOCKED)
 # tangentswarm #266: these columns hold draft pull requests only (workflow.md; sanity rule not-draft)
 DRAFT_COLS = (IN_PROGRESS, NEEDS_INPUT, BLOCKED)
@@ -212,6 +220,18 @@ class Board:
     def queue_col(self):
         """The column of the PRs that wait for the Staging place (tangentswarm #741)."""
         return MERGE_QUEUE if self.merge_queue else AUTO_REVIEW
+
+    @property
+    def pre_merge(self):
+        """tangentswarm #795: True when a PR that passed the MinBot check goes to the Pre-Merge
+        column first: the board has Merge Queue and an option id for Pre-Merge."""
+        return self.merge_queue and bool(self.option.get(PRE_MERGE))
+
+    @property
+    def pass_col(self):
+        """The column a PR goes to when it passes the MinBot check (tangentswarm #795):
+        Pre-Merge, else the queue column (queue_col)."""
+        return PRE_MERGE if self.pre_merge else self.queue_col
 
     def window_for(self, repo):
         # tangentswarm #594: a window code has no dot (tmux reads "window.pane"): minavo.app
@@ -581,7 +601,7 @@ def window_code(repo):
 
 
 # Timeline status-change events carry the column name as it was at the time.
-ALIASES = {STAGING: {'Approved', 'Staging'}, BLOCKED: set(OLD_NAMES)}
+ALIASES = {STAGING: {'Approved', 'Staging', 'Merging'}, BLOCKED: set(OLD_NAMES)}  # #795: Merging
 
 
 def by_name(name):
@@ -625,7 +645,8 @@ def priority_rank(fast_track, priority_milestone):
 # other readers (swarm-tick, swarm-flow, hr-gate) read it with active_fast_track().
 FT_STATE = Path(os.environ.get('SWARM_FASTTRACK_STATE',
                                str(Path.home() / '.local' / 'state' / 'swarm-fasttrack.json')))
-FT_STAGES = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, MERGE_QUEUE, READY, STAGING)
+FT_STAGES = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, PRE_MERGE, MERGE_QUEUE, READY,
+             STAGING)
 # tangentswarm #201: platform #646 held the place for four days in Auto Review. The active
 # ticket is stalled when, from In Progress on, no card that carries it moved and no head was
 # pushed for FT_STALL seconds. Then the place goes to the next fast-track candidate (pick_active
@@ -633,8 +654,13 @@ FT_STAGES = (INBOX, TRIAGE, DISCUSS, BACKLOG, ACTIVE, IN_PROGRESS, NEEDS_INPUT, 
 # carries it moves or gets a push. With no other candidate it keeps the place, and Michal is
 # told once. No label changes.
 FT_STALL = int(os.environ.get('SWARM_FASTTRACK_STALL', '7200'))
-FT_CLOCK_STAGES = (IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, MERGE_QUEUE, READY, STAGING)
-_SHOWN = {STAGING: 'Staging'}  # internal key -> board name
+FT_CLOCK_STAGES = (IN_PROGRESS, NEEDS_INPUT, AUTO_REVIEW, PRE_MERGE, MERGE_QUEUE, READY, STAGING)
+_SHOWN = {STAGING: 'Merging'}  # internal key -> board name (tangentswarm #795: it was Staging)
+
+
+def shown(col):
+    """The name a column is shown with (tangentswarm #795: the key "Pending" is shown as Merging)."""
+    return _SHOWN.get(col, col)
 
 
 def _ft_tickets(it):

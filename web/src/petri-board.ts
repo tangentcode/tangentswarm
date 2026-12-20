@@ -8,7 +8,7 @@ export const GS_URL = 'https://make.minneron.com/lib/gs/0.1.0/gs.js';
 export const MAX_CHIPS = 4;   // chips beside a place; more cards show as a "+N" count badge
 export const MAX_DOTS = 5;    // token dots drawn in a place
 export const NET_W = 1000;
-export const NET_H = 1660;
+export const NET_H = 1850;  // tangentswarm #795: one more place (Pre-Merge)
 
 export interface Gs {
   createSketch(parent: Element, attrs: Record<string, unknown>): Element;
@@ -34,13 +34,16 @@ export const PLACES: PlaceDef[] = [
   { id: 'in-progress', column: 'In Progress', x: 390, y: 470, tone: 'flow', side: 'left' },
   { id: 'needs-input', column: 'Needs Input', x: 660, y: 400, tone: 'human', side: 'right' },
   { id: 'auto-review', column: 'Auto Review', x: 390, y: 660, tone: 'flow', side: 'right' },
-  // tangentswarm #741: Merge Queue, between Auto Review and Staging: the PRs that wait for the place
-  { id: 'merge-queue', column: 'Merge Queue', x: 390, y: 850, tone: 'flow', side: 'right' },
-  { id: 'staging', column: 'Staging', x: 390, y: 1040, tone: 'flow', side: 'right' },
-  { id: 'human-review', column: 'Human Review', x: 600, y: 1235, tone: 'human', side: 'right' },
-  { id: 'ready', column: 'Ready', x: 390, y: 1325, tone: 'flow', side: 'left' },
-  { id: 'done', column: 'Done', x: 390, y: 1530, tone: 'done', side: 'right' },
-  { id: 'cancelled', column: 'Cancelled', x: 660, y: 1530, tone: 'cancel', side: 'right' },
+  // tangentswarm #795: Pre-Merge, between Auto Review and Merge Queue: the checks that need no staging
+  // deploy run on many PRs at once; only a PR that passed them all enters Merge Queue
+  { id: 'pre-merge', column: 'Pre-Merge', x: 390, y: 850, tone: 'flow', side: 'right' },
+  // tangentswarm #741: Merge Queue, between Pre-Merge and Merging: the PRs that wait for the place
+  { id: 'merge-queue', column: 'Merge Queue', x: 390, y: 1040, tone: 'flow', side: 'right' },
+  { id: 'staging', column: 'Merging', x: 390, y: 1230, tone: 'flow', side: 'right' },
+  { id: 'human-review', column: 'Human Review', x: 600, y: 1425, tone: 'human', side: 'right' },
+  { id: 'ready', column: 'Ready', x: 390, y: 1515, tone: 'flow', side: 'left' },
+  { id: 'done', column: 'Done', x: 390, y: 1720, tone: 'done', side: 'right' },
+  { id: 'cancelled', column: 'Cancelled', x: 660, y: 1720, tone: 'cancel', side: 'right' },
   { id: 'worker-slot', column: 'Worker slot', x: 80, y: 375, tone: 'slot', side: 'right' },
 ];
 const PLACE_D = 80;
@@ -55,10 +58,11 @@ export const STEPS: [string, number, number, number, number, 'tool' | 'human'][]
   ['close-not-planned', 604, 108, 12, 44, 'tool'], ['launch', 375, 409, 110, 12, 'tool'],
   ['ask', 559, 386, 12, 44, 'tool'], ['answer', 559, 450, 12, 44, 'human'],
   ['mark-ready', 375, 599, 110, 12, 'tool'], ['codex-finding', 244, 678, 12, 44, 'tool'],
-  ['clean-post-check', 375, 789, 110, 12, 'tool'], ['next-in-line', 375, 979, 110, 12, 'tool'], ['staging-fails', 244, 1058, 12, 44, 'tool'],
-  ['gate-no-label', 375, 1179, 110, 12, 'tool'], ['gate-human-review-label', 585, 1169, 110, 12, 'tool'],
-  ['human-approves', 539, 1318, 12, 44, 'human'], ['human-rejects', 844, 1253, 12, 44, 'human'],
-  ['sent-back', 244, 1343, 12, 44, 'tool'], ['merge-to-main', 375, 1464, 110, 12, 'tool'],
+  ['clean-post-check', 375, 789, 110, 12, 'tool'],
+  ['pre-merge-pass', 375, 979, 110, 12, 'tool'], ['pre-merge-fails', 244, 868, 12, 44, 'tool'], ['next-in-line', 375, 1169, 110, 12, 'tool'], ['staging-fails', 244, 1248, 12, 44, 'tool'],
+  ['gate-no-label', 375, 1369, 110, 12, 'tool'], ['gate-human-review-label', 585, 1359, 110, 12, 'tool'],
+  ['human-approves', 539, 1508, 12, 44, 'human'], ['human-rejects', 844, 1443, 12, 44, 'human'],
+  ['sent-back', 244, 1533, 12, 44, 'tool'], ['merge-to-main', 375, 1654, 110, 12, 'tool'],
 ];
 
 // Arcs: [src, dst, extra attrs]. The loops back to In Progress bend round the left side.
@@ -68,18 +72,20 @@ export const ARCS: [string, string, Record<string, unknown>?][] = [
   ['triage', 'close-not-planned'], ['backlog', 'launch'], ['launch', 'in-progress'],
   ['in-progress', 'ask'], ['ask', 'needs-input'], ['needs-input', 'answer'], ['answer', 'in-progress'],
   ['in-progress', 'mark-ready'], ['mark-ready', 'auto-review'], ['auto-review', 'codex-finding'],
-  ['auto-review', 'clean-post-check'], ['clean-post-check', 'merge-queue'], ['merge-queue', 'next-in-line'],
+  ['auto-review', 'clean-post-check'], ['clean-post-check', 'pre-merge'], ['pre-merge', 'pre-merge-pass'],
+  ['pre-merge-pass', 'merge-queue'], ['pre-merge', 'pre-merge-fails'], ['merge-queue', 'next-in-line'],
   ['next-in-line', 'staging'], ['staging', 'staging-fails'],
   ['staging', 'gate-no-label'], ['staging', 'gate-human-review-label'], ['gate-no-label', 'ready'],
   ['gate-human-review-label', 'human-review'], ['human-review', 'human-approves'], ['human-approves', 'ready'],
   ['human-review', 'human-rejects'], ['ready', 'sent-back'], ['ready', 'merge-to-main'], ['merge-to-main', 'done'],
   ['codex-finding', 'in-progress', { ...BACK, 'ctrl1-x': 250, 'ctrl1-y': 550, 'ctrl2-x': 250, 'ctrl2-y': 510 }],
-  ['staging-fails', 'in-progress', { ...BACK, 'ctrl1-x': 250, 'ctrl1-y': 930, 'ctrl2-x': 250, 'ctrl2-y': 510 }],
-  ['sent-back', 'in-progress', { ...BACK, 'ctrl1-x': 250, 'ctrl1-y': 1215, 'ctrl2-x': 250, 'ctrl2-y': 510 }],
+  ['pre-merge-fails', 'in-progress', { ...BACK, 'ctrl1-x': 250, 'ctrl1-y': 760, 'ctrl2-x': 250, 'ctrl2-y': 510 }],
+  ['staging-fails', 'in-progress', { ...BACK, 'ctrl1-x': 250, 'ctrl1-y': 1120, 'ctrl2-x': 250, 'ctrl2-y': 510 }],
+  ['sent-back', 'in-progress', { ...BACK, 'ctrl1-x': 250, 'ctrl1-y': 1405, 'ctrl2-x': 250, 'ctrl2-y': 510 }],
   ['human-rejects', 'in-progress', { 'control-count': 2, 'ctrl1-x': 850, 'ctrl1-y': 685, 'ctrl2-x': 600, 'ctrl2-y': 545, 'dst-anchor-x': 0.85, 'dst-anchor-y': 0.85 }],
-  ['close-not-planned', 'cancelled', { 'control-count': 2, 'ctrl1-x': 950, 'ctrl1-y': 130, 'ctrl2-x': 950, 'ctrl2-y': 1570, 'dst-anchor-x': 1, 'dst-anchor-y': 0.5 }],
+  ['close-not-planned', 'cancelled', { 'control-count': 2, 'ctrl1-x': 950, 'ctrl1-y': 130, 'ctrl2-x': 950, 'ctrl2-y': 1760, 'dst-anchor-x': 1, 'dst-anchor-y': 0.5 }],
   ['worker-slot', 'launch', { 'dst-anchor-x': 0, 'dst-anchor-y': 0.5 }],
-  ['merge-to-main', 'worker-slot', { sc: '#868e96', dashed: 'true', 'control-count': 2, 'ctrl1-x': 120, 'ctrl1-y': 1470, 'ctrl2-x': 120, 'ctrl2-y': 600, 'src-anchor-x': 0, 'src-anchor-y': 0.5, 'dst-anchor-x': 0.5, 'dst-anchor-y': 1 }],
+  ['merge-to-main', 'worker-slot', { sc: '#868e96', dashed: 'true', 'control-count': 2, 'ctrl1-x': 120, 'ctrl1-y': 1660, 'ctrl2-x': 120, 'ctrl2-y': 600, 'src-anchor-x': 0, 'src-anchor-y': 0.5, 'dst-anchor-x': 0.5, 'dst-anchor-y': 1 }],
 ];
 
 // Step labels: [x, y, anchor, label, who fires it].
@@ -88,10 +94,11 @@ const LABELS: [number, number, string, string, string][] = [
   [610, 85, 'middle', 'close: not planned', 'manager agent'], [495, 412, 'start', 'launch', 'free slot'],
   [565, 363, 'middle', 'ask', 'worker'], [565, 507, 'middle', 'answer', 'human'],
   [495, 602, 'start', 'push, mark ready', 'worker'], [234, 697, 'end', 'Codex finding', 'back to draft'],
-  [495, 792, 'start', 'clean + post-check', 'MinBot pass'], [495, 982, 'start', 'next in line', 'the place is free'], [234, 1077, 'end', 'tests or gate fail', 'back to draft'],
-  [365, 1182, 'end', 'no label', 'gate passes'], [705, 1172, 'start', 'human-review label', 'gate passes'],
-  [545, 1375, 'middle', 'moves card to Ready', 'human approves'], [850, 1310, 'middle', 'reject', 'comments, then moves the card'],
-  [234, 1362, 'end', 'sent back', 'manager agent'], [495, 1467, 'start', 'merge to main', 'manager agent'],
+  [495, 792, 'start', 'clean + post-check', 'MinBot pass'],
+  [495, 982, 'start', 'Pre-Merge checks pass', 'many PRs at once'], [234, 887, 'end', 'Pre-Merge fails', 'back to draft'], [495, 1172, 'start', 'next in line', 'the place is free'], [234, 1267, 'end', 'tests or gate fail', 'back to draft'],
+  [365, 1372, 'end', 'no label', 'gate passes'], [705, 1362, 'start', 'human-review label', 'gate passes'],
+  [545, 1565, 'middle', 'moves card to Ready', 'human approves'], [850, 1500, 'middle', 'reject', 'comments, then moves the card'],
+  [234, 1552, 'end', 'sent back', 'manager agent'], [495, 1657, 'start', 'merge to main', 'manager agent'],
 ];
 
 // ---- statuses to places ----
@@ -101,7 +108,8 @@ export function statusKey(s: string | null | undefined): string {
   return String(s ?? '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
 }
 // Spellings that name the same column. Listed by hand: anything else is unmapped.
-const ALIASES: Record<string, string> = { canceled: 'cancelled' };
+// tangentswarm #795: the Staging column is shown as Merging (internal key Pending), with the same option id.
+const ALIASES: Record<string, string> = { canceled: 'cancelled', staging: 'merging', pending: 'merging' };
 const BY_KEY = new Map(PLACES.map((p) => [statusKey(p.column), p]));
 
 /** The place of a board status, or null when the net has no place for it. */

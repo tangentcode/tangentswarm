@@ -359,8 +359,9 @@ RELAY_DIR = Path(os.environ.get('SWARM_RELAY_DIR', '/tmp'))  # relay-<N>-<kind>.
 
 def shots_text(n):
     from .gatechecks import SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
-    return (f"Coordinator: #{n} needs screenshots before Human Review. Take them from staging (it serves "
-            f"work with your head) or from a local run of the real app, never an isolated component page. "
+    # tangentswarm #795: the job comes in Pre-Merge, before staging serves the head: a local run
+    return (f"Coordinator: #{n} needs screenshots before Human Review. Take them from a local run of the "
+            f"real app, never an isolated component page (staging does not serve your head yet). "
             f"{SCRATCH_RULE} {SHOTS_RULE} {STATUS_RULE} Do not change code; push only the PR body edit.")
 
 
@@ -472,7 +473,7 @@ def vn_text(n, branch, rec, col=None):
         return (f"Coordinator: #{n}: your {vn} tip {rec['bad_tip'][:8]} still has conflict markers (<<<<<<< or "
                 f">>>>>>>). Finish the merge on {vn} only: remove every marker. {TEST_RULE} Then commit, and git push "
                 f"origin {vn}. Never change {branch}. No rebase, no force-push. Report the new {vn} tip.")
-    name = 'Staging' if col == board.STAGING else col  # STAGING keeps the internal key "Pending"
+    name = board.shown(col)  # STAGING keeps the internal key "Pending" (shown as Merging: #795)
     where = ('is next in Ready' if col in (None, board.READY) else
              f"is in {name} and must stay current with main to keep its place (the card does not move)")
     return (f"Coordinator: #{n} {where}, and its head {rec['head'][:8]} conflicts with future main "
@@ -1513,7 +1514,7 @@ class Flow:
         prs, cols = self.columns()
         for key in (board.HUMAN_REVIEW, board.STAGING, board.READY):
             ps = cols.get(key, [])
-            label = 'Staging' if key == board.STAGING else key
+            label = board.shown(key)
             self.out(f"{label} {len(ps)}: " + (', '.join(f"#{p['number']}" for p in ps) or '-'))
         pulls = load_pulls()
         for d in pulls:

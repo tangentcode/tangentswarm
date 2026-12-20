@@ -60,7 +60,9 @@ def wait_on(*pairs):
 # -- the board and its column ------------------------------------------------------------
 
 def test_the_column_sits_between_auto_review_and_staging_and_is_optional():
-    assert board.COLUMNS.index(AR) + 1 == board.COLUMNS.index(MQ) < board.COLUMNS.index(ST)
+    # tangentswarm #795: Pre-Merge sits between Auto Review and Merge Queue
+    assert board.COLUMNS.index(AR) + 2 == board.COLUMNS.index(board.PRE_MERGE) + 1 == board.COLUMNS.index(MQ) \
+        < board.COLUMNS.index(ST)
     assert MQ in board.OPTIONAL_COLS
     assert not board.DEFAULT.merge_queue and board.DEFAULT.queue_col == AR  # the example has no id
 

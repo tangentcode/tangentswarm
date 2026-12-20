@@ -222,7 +222,7 @@ def history(rows, refs, limit=LIMIT):
 # A column move gives the signal of its column, by the swarm (board move) or by hand (moved_to).
 #   ''       no signal: the event is a tick only
 WAIT_COLS = ('ready', 'human review', 'final review', 'needs input', 'blocked', 'backlog', 'triage',
-             'todo', 'waiting', 'merge queue')  # tangentswarm #741: Merge Queue waits for the Staging place
+             'todo', 'waiting', 'merge queue', 'pre-merge')  # #741: Merge Queue waits for the place; #795: Pre-Merge
 
 
 def _payload(e):
@@ -247,8 +247,9 @@ def _notes(r):
 
 def place_signal(line):
     """The signal of one 'place: ...' line of the Staging place."""
-    if ' -> Ready' in line or ' -> In Progress' in line or ' in Ready ' in line or ' -> Merge Queue' in line:
-        return 'wait'  # tangentswarm #741: a PR in Merge Queue waits for the place
+    if ' -> Ready' in line or ' -> In Progress' in line or ' in Ready ' in line or ' -> Merge Queue' in line \
+            or ' -> Pre-Merge' in line:
+        return 'wait'  # tangentswarm #741: a PR in Merge Queue waits for the place; #795: Pre-Merge too
     if ' -> Pending' in line or 'tests started' in line:
         return 'tests'
     if (' -> Staging' in line or 'tests green' in line or 'merged into staging' in line or 'waits for staging to serve' in line
@@ -349,7 +350,8 @@ def phase_signal(e):
         return 'end'
     if src == 'gh' and ev == 'command' and act.startswith('pr ready') and not any('--undo' in n for n in _notes(r)):
         return 'review?'
-    if src == 'cascade' and ev == 'minbot-check' and any('waits for the Staging place' in n for n in _notes(r)):
+    if src == 'cascade' and ev == 'minbot-check' and any('waits for the Staging place' in n or 'Pre-Merge' in n
+                                                          for n in _notes(r)):
         return 'wait'
     return ''
 

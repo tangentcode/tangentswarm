@@ -24,12 +24,12 @@ describe('layoutBoard', () => {
 
   it('shows the Staging limit, marks a place over its limit, and counts worker slots as tokens', () => {
     const at = parse(layoutBoard(snap).html)
-    expect(shape(at, 'place', 'staging').getAttribute('text')).toBe('Staging: 1/1')
+    expect(shape(at, 'place', 'staging').getAttribute('text')).toBe('Merging: 1/1')
     expect(shape(at, 'place', 'worker-slot').getAttribute('text')).toBe('Worker slot: 2')
     const over = structuredClone(snap)
     over.cards.push({id: 'x1', title: 'a', place: 'staging'})
     const p = shape(parse(layoutBoard(over).html), 'place', 'staging')
-    expect(p.getAttribute('text')).toBe('Staging: 2/1')
+    expect(p.getAttribute('text')).toBe('Merging: 2/1')
     expect(p.getAttribute('sc')).toBe('#c0392b')})
 
   it('draws every step with an edge from each input place and to each output place', () => {
@@ -73,7 +73,7 @@ describe('rows', () => {
   it('draws the demo net top to bottom as in the mockup', () => {
     const r = rows(fixtureSnapshot())
     expect(Object.fromEntries(r)).toEqual({triage: 0, backlog: 1, 'worker-slot': 1, 'in-progress': 2, 'needs-input': 2,
-      'auto-review': 3, 'merge-queue': 4, staging: 5, 'human-review': 6, ready: 7, done: 8, cancelled: 8})})
+      'auto-review': 3, 'pre-merge': 4, 'merge-queue': 5, staging: 6, 'human-review': 7, ready: 8, done: 9, cancelled: 9})})
 
   it('puts the sources in the top row and the sinks in the bottom row', () => {
     for (const b of [fixtureSnapshot(), {places: places('a', 's', 'x', 'y', 'end', 'early'), cards: [],
@@ -129,7 +129,7 @@ describe('portrait drawing', () => {
     for (const id of ['mark-ready', 'clean', 'gate-pass', 'merge']) {
       const s = step(id)
       expect(s.w).toBeGreaterThan(s.h)
-      expect(cx(s)).toBe(spine)}
+      expect([id, cx(s)]).toEqual([id, spine])}
     for (const [a, z] of [['triage', 'backlog'], ['backlog', 'in-progress'], ['in-progress', 'auto-review'], ['auto-review', 'staging'], ['human-review', 'ready'], ['ready', 'done']])
       expect(place(z).y).toBeGreaterThan(place(a).y + place(a).h)})
 
@@ -198,7 +198,7 @@ describe('demo fixture', () => {
   it('has every place and step of the staging-first flow, and no Inbox, Discuss or Active', () => {
     const s = fixtureSnapshot()
     expect(s.places.map(p => p.name).sort()).toEqual(['Auto Review', 'Backlog', 'Cancelled', 'Done', 'Human Review',
-      'In Progress', 'Merge Queue', 'Needs Input', 'Ready', 'Staging', 'Triage', 'Worker slot'])
+      'In Progress', 'Merge Queue', 'Merging', 'Needs Input', 'Pre-Merge', 'Ready', 'Triage', 'Worker slot'])
     const arcs = s.transitions.map(x => `${x.id}: ${x.from.join('+')} -> ${x.to.join('+')}`)
     expect(arcs).toEqual([
       'approve: triage -> backlog',
@@ -208,8 +208,11 @@ describe('demo fixture', () => {
       'answer: needs-input -> in-progress',
       'mark-ready: in-progress -> auto-review',
       'codex-finding: auto-review -> in-progress',
-      'clean: auto-review -> merge-queue',
+      'clean: auto-review -> pre-merge',
+      'pre-merge-pass: pre-merge -> merge-queue',
+      'pre-merge-fail: pre-merge -> in-progress',
       'next-in-line: merge-queue -> staging',
+      'pre-merge-new-head: pre-merge -> auto-review',
       'new-head: merge-queue -> auto-review',
       'gate-fail: staging -> in-progress',
       'gate-pass: staging -> ready',

@@ -933,7 +933,8 @@ class Advance:
             self.why.append('Auto Review empty')
             return False
         from . import stagingplace  # tangentswarm #211: a PR that waits for the place is not checked again
-        waits = [p for p in ar if stagingplace.waiting_on(p['number'], p.get('head'))]
+        waits = [p for p in ar if stagingplace.waiting_on(p['number'], p.get('head'))
+                 or stagingplace.premerge_on(p['number'], p.get('head'))]  # tangentswarm #795
         ar = [p for p in ar if p not in waits]
         if not ar:
             self.why.append('Auto Review: ' + ', '.join(f"#{p['number']} waits for the Staging place"
@@ -1020,10 +1021,12 @@ class Advance:
             self.out(f"#{n} stays in Auto Review: " + why)
             log('no pass', why)
             return 0
-        log('pass', 'waits for the Staging place')
+        then = ('the Pre-Merge checks run' if (board.for_repo(REPO) or board.DEFAULT).pre_merge
+                else 'waits for the Staging place')  # tangentswarm #795
+        log('pass', then)
         if not self.dry:  # Codex on PR #26: the place may take it now, not at the next tick
             flag_rerun(by=f'MinBot pass #{n}')
-            self.out(f"#{n} waits for the Staging place: cascade {queue_cascade()}")
+            self.out(f"#{n} {then}: cascade {queue_cascade()}")
         return 0
 
     def minbot_ready(self, p, log):
@@ -1144,9 +1147,13 @@ class Advance:
         minbotnet.LOST_AFTER s. True while the PR waits for a check (the net keeps its record)."""
         from . import minbotnet, stagingplace
         n, head = p['number'], p.get('head') or ''
-        if self.dry or p.get('col') == board.MERGE_QUEUE or not head or codex_decision(d)[0] != 'clean':
+        if self.dry or p.get('col') in (board.PRE_MERGE, board.MERGE_QUEUE) or not head \
+                or codex_decision(d)[0] != 'clean':
             return False
-        if not minbotnet.unchecked(n, head, load_failed(), stagingplace.waiting_on):  # read now: the retry may have run
+
+        def passed(m, h):  # tangentswarm #795: a Pre-Merge record is a MinBot pass too
+            return stagingplace.waiting_on(m, h) or stagingplace.premerge_on(m, h)
+        if not minbotnet.unchecked(n, head, load_failed(), passed):  # read now: the retry may have run
             return False
         from .promoted import BIN
         note = minbotnet.check(REPO, n, head, lambda: gatelock.enqueue(
@@ -1237,7 +1244,7 @@ class Advance:
         if gone:
             self.out(f"#{n} {why}: {gone} during the relay: not moved")
             return f"{why}: {gone}, not moved"
-        frm = p.get('col') if p.get('col') == board.MERGE_QUEUE else board.AUTO_REVIEW  # tangentswarm #741
+        frm = p.get('col') if p.get('col') in (board.PRE_MERGE, board.MERGE_QUEUE) else board.AUTO_REVIEW  # #741, #795
         board.move_card(self.g, p['item'], board.IN_PROGRESS, n=n, repo=REPO)
         moves.log_move(n, frm, 'In Progress', head, note=f"swarm-advance: {why}"[:120])
         self.out(f"NEEDS_REWORK #{n} {why}: {frm} -> In Progress, draft")
@@ -1359,12 +1366,16 @@ class Advance:
     def apply_pass(self, p, d=None):
         """No pass comment (tangentswarm #154): hr-gate condition 4 runs minbot_check on the head
         itself. tangentswarm #211, #381: the card stays in Auto Review and waits for the
-        Staging place on this head."""
+        Staging place on this head. tangentswarm #795: on a board with Pre-Merge it goes there
+        (note_premerge), and only the Pre-Merge pass of the place puts it in the queue."""
         n, head = p['number'], p['head']
         from . import stagingplace
-        if not self.dry:
-            stagingplace.note_waiting(n, head)
         b = board.for_repo(REPO) or board.DEFAULT
+        if not self.dry:
+            if b.pre_merge:
+                stagingplace.note_premerge(n, head, repo=REPO)
+            else:
+                stagingplace.note_waiting(n, head)
         if not b.merge_queue:
             self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: waits in Auto Review "
                      "for the Staging place")
@@ -1376,26 +1387,27 @@ class Advance:
         the Merge Queue column. The waiting record is written first (apply_pass); the card is
         read again right before the move (AGENTS.md class 1). A move that fails or does not
         happen is said, never fatal: the place's queue_sync moves the card on its next pass,
-        since the waiting record names its head."""
+        since the waiting record names its head. tangentswarm #795: on a board with Pre-Merge
+        the card goes there (b.pass_col), with its Pre-Merge record."""
         from . import moves
         n, head = p['number'], p['head']
+        to = b.pass_col
+        then = 'the Pre-Merge checks run' if to == board.PRE_MERGE else 'waits for the Staging place'
         if self.dry:
-            return self.out(f"would MinBot-pass #{n} at {head[:8]}: {board.AUTO_REVIEW} -> {board.MERGE_QUEUE}, "
-                            "waits for the Staging place")
+            return self.out(f"would MinBot-pass #{n} at {head[:8]}: {board.AUTO_REVIEW} -> {to}, {then}")
         try:
             now = board.pr_card(self.g['gql'], REPO, n, b) or {}
             if now.get('state') != 'OPEN' or now.get('col') != board.AUTO_REVIEW or now.get('head') != head \
                     or now.get('draft'):
-                return self.out(f"MinBot-pass #{n} at {head[:8]}: not moved to {board.MERGE_QUEUE}: it is in "
+                return self.out(f"MinBot-pass #{n} at {head[:8]}: not moved to {to}: it is in "
                                 f"{now.get('col')} at {(now.get('head') or '')[:8]} now")
-            board.move_card(self.g, now.get('item') or p['item'], board.MERGE_QUEUE, n=n, b=b, repo=REPO,
+            board.move_card(self.g, now.get('item') or p['item'], to, n=n, b=b, repo=REPO,
                             frm=board.AUTO_REVIEW)
         except Exception as e:
-            return self.out(f"MinBot-pass #{n} at {head[:8]}: waits for the Staging place; the move to "
-                            f"{board.MERGE_QUEUE} failed ({type(e).__name__}: {str(e)[:120]}): the place moves it")
-        moves.log_move(n, board.AUTO_REVIEW, board.MERGE_QUEUE, head, note='swarm-advance: MinBot pass')
-        self.out(f"MinBot-pass #{n} at {head[:8]}: {board.AUTO_REVIEW} -> {board.MERGE_QUEUE}, waits for the "
-                 "Staging place")
+            return self.out(f"MinBot-pass #{n} at {head[:8]}: {then}; the move to "
+                            f"{to} failed ({type(e).__name__}: {str(e)[:120]}): the place moves it")
+        moves.log_move(n, board.AUTO_REVIEW, to, head, note='swarm-advance: MinBot pass')
+        self.out(f"MinBot-pass #{n} at {head[:8]}: {board.AUTO_REVIEW} -> {to}, {then}")
 
     # the step ----------------------------------------------------------------
     def step(self):
@@ -1486,8 +1498,8 @@ class Cascade(Advance):
         tangentswarm #185). One GraphQL read for all of them. A failure here never stops the
         cascade. tangentswarm #741: the Merge Queue PRs too: they waited in Auto Review before,
         and a conflict or a new Codex thread while they wait still sends them back."""
-        ar = list(cols.get(board.AUTO_REVIEW, [])) + [dict(p, col=board.MERGE_QUEUE)
-                                                       for p in cols.get(board.MERGE_QUEUE, [])]
+        ar = list(cols.get(board.AUTO_REVIEW, [])) + [dict(p, col=c) for c in (board.PRE_MERGE, board.MERGE_QUEUE)
+                                                       for p in cols.get(c, [])]  # #741, #795
         if not ar:
             if not self.dry:  # tangentswarm #754: no PR waits: no net record may stay due
                 try:
