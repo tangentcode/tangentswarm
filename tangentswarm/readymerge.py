@@ -599,7 +599,9 @@ class ReadyMerge:
             return why
         from . import flow, localtests, stagingplace
         if localtests.is_local(self.repo):
-            return self.ci_problem_local(pr, head)
+            why = self.ci_problem_local(pr, head)
+            if why != localtests.GITHUB_FALLBACK:
+                return why
         try:
             want = self.applying(pr, head)
             runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs, full=True)))(
@@ -629,6 +631,10 @@ class ReadyMerge:
         kind, st = localtests.verdict(self.repo, head)
         if kind == 'pass':
             return None
+        if kind == 'fail' and localtests.is_timeout(st):  # tangentswarm #735: GitHub Actions for this head only
+            self.note(f"local tests timed out on {head[:8]} ({st.get('error') or '?'}): "
+                      "GitHub Actions run the tests of this head")
+            return localtests.GITHUB_FALLBACK
         if kind == 'fail':  # Codex on PR #677: a failed local run is rework, as a red GitHub run is (#531)
             self.red = [local_red(self.repo, head, st)]
             return f"Local Linux tests failed on {head[:8]}: {st.get('error') or st.get('failed_group') or 'failed'}"
