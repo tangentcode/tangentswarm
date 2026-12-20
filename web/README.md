@@ -136,6 +136,11 @@ at the top) and the project boards. It is read-only: it never sends keys, moves 
   - The ID column (tangentswarm #638) names each row by the short tag of its board and its
     number, for example `meth-634`, `imp-2` or `mn-913`. The tooltip names the board and the
     repository. The row has no issue or PR badge; the "N PRs" count is at the end.
+    A repo can have its own prefix (tangentswarm #770): `tangentcode/minbot` rows are `mb-5`,
+    `mb-8`, while the other repos of Project 6 keep `meth-`. The prefixes are built in
+    (`webconfig.DEFAULT_REPO_PREFIXES`); `[web] repo_prefixes` in the config adds or replaces
+    one, keyed `"owner/repo"`, and an empty value removes one. The sort, the search and the
+    row popover use the same ID. The board label on the Boards grid does not change.
   - The stopwatch column (tangentswarm #664) is a narrow column after the ID. It shows the time
     since the last real touch of the issue or of a linked PR, at most 3 characters (`<1m`,
     `12m`, `5h`, `3d`), in a flow heat color: green up to 5m, yellow up to 30m, orange under

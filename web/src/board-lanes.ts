@@ -12,9 +12,10 @@ export type Board = {
   owner?: string;
   columns?: string[];
   cards?: Card[];
+  prefixes?: Record<string, string>;  // owner/repo (lower case) -> the ticket prefix of its rows (#770)
   [k: string]: unknown;
 };
-export type Tag = { key: string; label: string; name: string };
+export type Tag = { key: string; label: string; name: string; prefixes?: Record<string, string> };
 export type TaggedCard = Card & { board: Tag };
 export type Lane = { board: Board; tag: Tag; cells: TaggedCard[][]; count: number };
 export type Shared = { columns: string[]; counts: number[]; lanes: Lane[] };
@@ -34,7 +35,17 @@ export function boardName(b: Board): string {
   const where = `${b.owner ? `${b.owner} ` : ''}#${b.number}`;
   return b.title ? `${b.title} (${where})` : where;
 }
-export const boardTag = (b: Board): Tag => ({ key: boardKeyOf(b), label: boardLabel(b), name: boardName(b) });
+export const boardTag = (b: Board): Tag => {
+  const t: Tag = { key: boardKeyOf(b), label: boardLabel(b), name: boardName(b) };
+  if (b.prefixes && typeof b.prefixes === 'object') t.prefixes = b.prefixes;
+  return t;
+};
+// The ticket prefix of an item of a repo on a board (tangentswarm #770): the repo's own prefix
+// when the config gives one (mb for tangentcode/minbot), else the board label (meth).
+export function idPrefix(tag: Tag, repo: string | null | undefined): string {
+  const own = repo && tag.prefixes ? tag.prefixes[repo.toLowerCase()] : undefined;
+  return typeof own === 'string' && own.trim() ? own.trim() : tag.label;
+}
 
 // One column list for all boards: the columns of the first board, and each column that only
 // a later board has right after the column before it on that board. A status that only a

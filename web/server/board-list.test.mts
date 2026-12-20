@@ -2,7 +2,7 @@
 // tangentswarm #512: the Boards view lists every open project of the org under a short label.
 // No GitHub here: fetchProjects is a fake.
 import {describe, expect, it} from 'vitest'
-import {columnIndex, createProjectLists, defaultLabel, inboxColumns, mergeBoards, pickBoards, swarmKeysOf, type Project} from './board-list.mts'
+import {cleanPrefixes, columnIndex, createProjectLists, defaultLabel, inboxColumns, mergeBoards, pickBoards, swarmKeysOf, type Project} from './board-list.mts'
 
 const CONFIGURED = [
   {number: 4, owner: 'tangentcode', repos: ['tangentcode/platform'], columns: ['Backlog', 'Done'], name: 'platform'},
@@ -61,6 +61,26 @@ describe('mergeBoards', () => {
 
   it('matches a label key without regard to the owner case', () => {
     expect(mergeBoards([{number: 4, owner: 'TangentCode'}], [], {'tangentcode/4': 'mn'})[0].label).toBe('mn')
+  })
+})
+
+describe('repo prefixes (#770)', () => {
+  it('gives every board the ticket prefix of each repo, and keeps the board label', () => {
+    const out = mergeBoards(CONFIGURED, PROJECTS, LABELS, {'tangentcode/minbot': 'mb'})
+    expect(out.map((b) => b.label)).toEqual(['mn', 'meth', 'imp', 'tcode', 'bex'])
+    for (const b of out) expect(b.prefixes).toEqual({'tangentcode/minbot': 'mb'})
+    out[0].prefixes['tangentcode/x'] = 'x'                       // each board has its own copy
+    expect(out[1].prefixes).toEqual({'tangentcode/minbot': 'mb'})
+  })
+
+  it('has no prefixes when the config has none (an older dump without the key)', () => {
+    expect(mergeBoards(CONFIGURED, PROJECTS, LABELS).every((b) => Object.keys(b.prefixes).length === 0)).toBe(true)
+  })
+
+  it('cleans the keys and values: lower case, trimmed, owner/repo only, no empty prefix', () => {
+    expect(cleanPrefixes({'TangentCode/MinBot': ' mb ', 'nobody': 'x', 'a/b/c': 'y', 'o/r': '', 'o/s': 5 as unknown as string}))
+      .toEqual({'tangentcode/minbot': 'mb'})
+    expect(cleanPrefixes(null)).toEqual({})
   })
 })
 

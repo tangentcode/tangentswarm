@@ -184,6 +184,45 @@ def test_dump_boards_prints_the_names_and_the_labels(tmp_path):
     assert all('name' in b and 'owner' in b for b in out['boards'])
 
 
+# ---- tangentswarm #770: the ticket prefix of a repo (mb for minbot) ------------------------
+
+def test_repo_prefixes_default_to_mb_for_minbot(webconfig):
+    wc = webconfig('[project]\nnumber = 4\n')
+    assert wc.repo_prefixes() == wc.DEFAULT_REPO_PREFIXES
+    assert wc.repo_prefixes()['tangentcode/minbot'] == 'mb'
+    assert wc.repo_prefixes() is not wc.DEFAULT_REPO_PREFIXES        # a copy
+
+
+def test_repo_prefixes_from_the_config_add_replace_and_remove(webconfig):
+    wc = webconfig('[web]\nrepo_prefixes = { "TangentCode/Foo" = " fo ", "other-org/minbot" = "omb" }\n')
+    prefixes = wc.repo_prefixes()
+    assert prefixes['tangentcode/foo'] == 'fo'                       # added, key lower case, value trimmed
+    assert prefixes['other-org/minbot'] == 'omb'                     # the same repo name of another owner: its own
+    assert prefixes['tangentcode/minbot'] == 'mb'                    # the default stays
+
+
+def test_repo_prefixes_an_empty_prefix_removes_the_default(webconfig):
+    wc = webconfig('[web]\nrepo_prefixes = { "tangentcode/minbot" = "" }\n')
+    assert 'tangentcode/minbot' not in wc.repo_prefixes()
+
+
+def test_repo_prefixes_ignore_a_value_that_is_no_table(webconfig):
+    wc = webconfig('[web]\nrepo_prefixes = "mb"\n')
+    assert wc.repo_prefixes() == wc.DEFAULT_REPO_PREFIXES            # a value that is no table is ignored
+
+
+def test_dump_boards_prints_the_repo_prefixes(tmp_path):
+    cfg = tmp_path / 'config.toml'
+    cfg.write_text('[web]\nrepo_prefixes = { "tangentcode/foo" = "fo" }\n')
+    env = {**os.environ, 'TANGENTSWARM_CONFIG': str(cfg),
+           'TANGENTSWARM_SRC': str(Path(__file__).resolve().parents[1])}
+    r = subprocess.run([sys.executable, str(WEB_SERVER / 'dump_boards.py')], env=env,
+                       capture_output=True, text=True, timeout=60)
+    out = json.loads(r.stdout)
+    assert out['ok'] is True
+    assert out['prefixes'] == {'tangentcode/minbot': 'mb', 'tangentcode/foo': 'fo'}
+
+
 # ---- the start capacity in the windows snapshot (tangentswarm #553) --------------------------
 def _host(ds, claudes, load=0.0, working=None):
     from tangentswarm import slots

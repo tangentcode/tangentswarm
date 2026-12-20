@@ -42,6 +42,13 @@ DEFAULT_BOARD_LABELS = {
     'tangentcode/9': 'bex',
 }
 
+# The ticket prefix of a repo, keyed "owner/repo" (tangentswarm #770, Michal 2026-12-20). The
+# Table view ID of a row of such a repo is this prefix and its number (mb-5), not the label of
+# its board (meth-5). [web] repo_prefixes adds to them or replaces them; an empty entry removes one.
+DEFAULT_REPO_PREFIXES = {
+    'tangentcode/minbot': 'mb',
+}
+
 # The short title of each bar of the usage strip, keyed by account (tangentswarm #661,
 # Michal 2026-12-17). [web] bar_labels replaces any of them; an empty or unknown entry is ignored.
 DEFAULT_BAR_LABELS = {
@@ -88,6 +95,21 @@ def board_labels():
         key, label = str(k).strip().lower(), str(v).strip() if isinstance(v, str) else ''
         if label:
             out[key] = label
+        else:
+            out.pop(key, None)
+    return out
+
+
+def repo_prefixes():
+    """{"owner/repo": prefix}: DEFAULT_REPO_PREFIXES, then the [web] repo_prefixes table on top.
+
+    Keys are lower case. An empty prefix in the config removes the default one."""
+    out = dict(DEFAULT_REPO_PREFIXES)
+    table = _config.get('web', 'repo_prefixes', default=None)
+    for k, v in (table.items() if isinstance(table, dict) else ()):
+        key, prefix = str(k).strip().lower(), str(v).strip() if isinstance(v, str) else ''
+        if prefix:
+            out[key] = prefix
         else:
             out.pop(key, None)
     return out
