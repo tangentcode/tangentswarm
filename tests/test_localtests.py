@@ -888,3 +888,255 @@ def test_a_rerun_whose_spawn_fails_records_a_runner_error():
 ])
 def test_stale_fail(st, before, want):
     assert L.stale_fail(st, before) is want
+
+
+# ---------------------------------------------------------------- leftover processes (#763)
+#
+# Edge cases: 1 failure and rollback (a group that fails or raises still has what it started
+# killed; a leftover that will not die is a host error, never a pass); 2 stale events (a stale
+# session from an earlier run is a host error, a session that the group started twice is the
+# PR's failure); 3 legacy state (a record with no run tag kills nothing; a session left by a
+# run before #763 is cleared by its TMPDIR); 4 concurrent callers (one runner at a time holds
+# runner.lock; a session of another checkout's target is not touched).
+
+DETACH = """
+import os, sys, time
+if os.fork():
+    sys.exit(0)
+os.setsid()
+if os.fork():
+    os._exit(0)
+for fd in (0, 1, 2):
+    os.close(fd)
+with open(sys.argv[1] + '.tmp', 'w') as f:
+    f.write(str(os.getpid()))
+os.rename(sys.argv[1] + '.tmp', sys.argv[1])
+time.sleep(60)
+"""
+
+
+def wait_dead(pid, limit=5.0):
+    from tangentswarm import testslot
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        if not testslot.pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def detach(tmp_path, name, env=None):
+    """Start a detached process (double fork, setsid) and return its pid."""
+    script = tmp_path / 'detach.py'
+    script.write_text(DETACH)
+    pidfile = tmp_path / f'{name}.pid'
+    subprocess.run([sys.executable, str(script), str(pidfile)], env=env, check=True)
+    end = time.monotonic() + 5
+    while not pidfile.exists() and time.monotonic() < end:
+        time.sleep(0.02)
+    return int(pidfile.read_text())
+
+
+def reap(*pids):
+    for pid in pids:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
+
+@pytest.mark.parametrize('slot, exit_code, want', [(False, 0, 'pass'), (False, 3, 'fail'),
+                                                  (True, 0, 'pass'), (True, 3, 'fail')])
+def test_a_group_that_leaves_a_detached_child_has_it_killed(monkeypatch, tmp_path, slot,
+                                                             exit_code, want):
+    """A group starts a detached child and exits (pass or fail), also under a test-slot that
+    kills nothing (the pre-#405 copy in ~/bin): the runner kills the child at the group's end."""
+    if slot:
+        fake_test_slot(tmp_path)
+    script = tmp_path / 'detach.py'
+    script.write_text(DETACH)
+    pidfile = tmp_path / 'child.pid'
+    code = (f"import subprocess, sys, time, pathlib\n"
+            f"subprocess.run([sys.executable, {str(script)!r}, {str(pidfile)!r}])\n"
+            f"p = pathlib.Path({str(pidfile)!r})\n"
+            f"end = time.time() + 5\n"
+            f"while not p.exists() and time.time() < end: time.sleep(0.02)\n"
+            f"sys.exit({exit_code})\n")
+    fake_runner(monkeypatch, tmp_path, [Group('mna', [sys.executable, '-c', code])])
+    rc = L.run_once(PTW, 7, H)
+    pid = int(pidfile.read_text())
+    try:
+        assert wait_dead(pid, 0.5), f'detached child {pid} outlived its group'
+    finally:
+        reap(pid)
+    st = L.read_state(PTW, H)
+    assert st['status'] == want and rc == (0 if want == 'pass' else 1)
+    assert st['run_tag'] and f'ended processes left by the group: [{pid}]' in Path(st['log']).read_text()
+
+
+def test_a_group_that_raises_still_has_its_children_killed(monkeypatch, tmp_path):
+    """Edge case 1: the group's subprocess call raises after the child started."""
+    tagged = []
+    real = subprocess.run
+
+    def run(argv, **kw):
+        if argv and argv[0] == 'boom':
+            tagged.append(detach(tmp_path, 'boom', env=kw['env']))
+            raise OSError('lost the slot')
+        return real(argv, **kw)
+    monkeypatch.setattr(L.subprocess, 'run', run)
+    fake_runner(monkeypatch, tmp_path, [Group('mna', ['boom'])])
+    try:
+        assert L.run_once(PTW, 7, H) == 1
+        assert wait_dead(tagged[0], 0.5)
+    finally:
+        reap(*tagged)
+
+
+def test_a_child_that_does_not_die_is_a_host_error(monkeypatch, tmp_path):
+    """Edge case 1: the check after the kill finds a survivor: 'error', never 'pass'."""
+    monkeypatch.setattr(L, 'end_run', lambda tag, **kw: ([4242], [4242]))
+    woke = fake_runner(monkeypatch, tmp_path, [Group('mna', ['true']), Group('rs', ['true'])])
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'error' and '[4242]' in st['error'] and len(st['groups']) == 0
+    assert woke == [(PTW, 7, 'error')]
+
+
+def mna_target(monkeypatch, tmp_path, name='co'):
+    co = tmp_path / name
+    monkeypatch.setattr(L, 'checkout', lambda repo: co)
+    return co / 'tools/mna/target'
+
+
+def stale_session(tmp_path, target, name='serve-avo'):
+    """A driver left by an earlier run: TMPDIR in its session dir, no run tag of ours."""
+    tmp = target / 'tmp/serve-home/sessions' / name / 'tmp'
+    tmp.mkdir(parents=True)
+    env = {k: v for k, v in os.environ.items() if k != L.RUN_TAG}
+    env['TMPDIR'] = str(tmp)
+    return detach(tmp_path, f'stale-{name}', env=env)
+
+
+SERVE = ('import os, sys\n'
+         'pid = int(sys.argv[1])\n'
+         'try:\n'
+         '    os.kill(pid, 0)\n'
+         'except OSError:\n'
+         '    sys.exit(0)\n'
+         'print(f\'avo: mna: session "serve-avo" is already running (pid {pid}, '
+         'http://localhost:5370); mna stop -s serve-avo first\')\n'
+         'sys.exit(101)\n')
+
+
+def test_a_stale_serve_avo_session_does_not_fail_the_next_run(monkeypatch, tmp_path):
+    """The issue's test: a driver left by an earlier run holds serve-avo. The runner ends it
+    before the mna group, so the group passes."""
+    target = mna_target(monkeypatch, tmp_path)
+    pid = stale_session(tmp_path, target)
+    fake_runner(monkeypatch, tmp_path, [Group('mna', [sys.executable, '-c', SERVE, str(pid)])])
+    try:
+        assert L.run_once(PTW, 7, H) == 0
+        assert wait_dead(pid, 0.5)
+    finally:
+        reap(pid)
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'pass'
+    assert f'ended leftover mna session processes [{pid}]' in Path(st['log']).read_text()
+
+
+def test_a_session_of_another_checkout_is_not_touched(monkeypatch, tmp_path):
+    """Edge case 4: only the test homes under this repo's CARGO_TARGET_DIR are cleared."""
+    other = stale_session(tmp_path, tmp_path / 'other/tools/mna/target')
+    mna_target(monkeypatch, tmp_path)
+    fake_runner(monkeypatch, tmp_path, [Group('mna', ['true'])])
+    try:
+        assert L.run_once(PTW, 7, H) == 0
+        assert not wait_dead(other, 0.2)
+    finally:
+        reap(other)
+
+
+def test_a_stale_session_that_does_not_end_is_a_host_error(monkeypatch, tmp_path):
+    """The group does not run on a host with a leftover session it cannot end."""
+    mna_target(monkeypatch, tmp_path)
+    monkeypatch.setattr(L, 'clear_sessions', lambda target, **kw: ([77], [77]))
+    ran = tmp_path / 'ran'
+    fake_runner(monkeypatch, tmp_path, [Group('mna', ['touch', str(ran)])])
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'error' and '[77]' in st['error'] and not ran.exists()
+
+
+def already_running(pid):
+    return (f'avo: mna: session "serve-avo" is already running (pid {pid}, http://localhost:5370); '
+            'mna stop -s serve-avo first')
+
+
+def test_a_failure_on_a_session_older_than_the_group_is_a_host_error(monkeypatch, tmp_path):
+    """Edge case 2: the group failed on a session process that started before it (here the
+    test process itself): a host error, run again later, not a PR failure."""
+    fake_runner(monkeypatch, tmp_path, [Group('mna', ['sh', '-c', f"echo '{already_running(os.getpid())}'; exit 101"])])
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'error' and 'left running by an earlier run' in st['error']
+
+
+def test_a_session_the_group_started_twice_is_the_prs_failure(monkeypatch, tmp_path):
+    """Edge case 2: the pid that the message names started inside the group: a red PR."""
+    fake_runner(monkeypatch, tmp_path, [Group('mna', ['sh', '-c', f"echo '{already_running('$$')}' | sed \"s/[$][$]/$$/\"; exit 101"])])
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'fail' and st['failed_group'] == 'mna'
+
+
+def test_leftover_session_reads_the_pid():
+    me = os.getpid()
+    text = already_running(me)
+    assert L.leftover_session(text, time.time() + 60) == me  # started before the group
+    assert L.leftover_session(text, 0.0) is None  # started after it
+    assert L.leftover_session(text, 0.0, cleared={me}) == me  # clear_sessions found it
+    assert L.leftover_session(already_running(2 ** 30), time.time() + 60) is None  # gone
+    assert L.leftover_session('vitest exited 1', time.time() + 60) is None
+
+
+def tagged_child(tmp_path, tag):
+    env = dict(os.environ)
+    env[L.RUN_TAG] = tag
+    return detach(tmp_path, f'tag-{tag}', env=env)
+
+
+def test_a_timed_out_run_has_its_tagged_processes_killed(cfg, monkeypatch, tmp_path):
+    """On timeout the runner's process group gets TERM; a detached driver is not in it."""
+    cfg('[staging_tests]\ntimeout_minutes = 3\n')
+    limit = L.timeout_s()
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
+    monkeypatch.setattr(os, 'getpgid', lambda pid: (_ for _ in ()).throw(ProcessLookupError()))
+    pid = tagged_child(tmp_path, 'tagT')
+    try:
+        L.write_state(PTW, H, rec(status='running', pid=12345, started=1000, run_tag='tagT'))
+        kind, st = L.verdict(PTW, H, now=1000 + limit + 1)
+        assert kind == 'fail' and st['timed_out']
+        assert wait_dead(pid, 0.5)
+    finally:
+        reap(pid)
+
+
+def test_a_dead_runner_has_its_tagged_processes_killed(monkeypatch, tmp_path):
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: False)
+    pid = tagged_child(tmp_path, 'tagD')
+    other = tagged_child(tmp_path, 'tagOther')  # another run's process
+    try:
+        L.write_state(PTW, H, rec(status='running', pid=12345, started=int(time.time()), run_tag='tagD'))
+        assert L.verdict(PTW, H)[0] == 'error'
+        assert wait_dead(pid, 0.5) and not wait_dead(other, 0.2)
+    finally:
+        reap(pid, other)
+
+
+def test_a_legacy_record_without_a_run_tag_kills_nothing(monkeypatch):
+    """Edge case 3: a record written before #763 has no run_tag."""
+    called = []
+    assert L.end_run(None, kill=lambda *a, **kw: called.append(a) or []) == ([], [])
+    assert L.clear_sessions(None, kill=lambda *a, **kw: called.append(a) or []) == ([], [])
+    assert called == []

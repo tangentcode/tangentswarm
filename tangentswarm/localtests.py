@@ -38,6 +38,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 from . import config
 from . import testslot
@@ -375,6 +376,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
     pid = st.get('pid')
     limit = timeout_s()
     if pid and not _pid_alive(pid):  # tangentswarm #752: the host's fault, not the PR's
+        end_run(st.get('run_tag'))  # #763: what its groups started dies with it
         st.update(status='error', finished=int(t),
                   error=f'local test runner (pid {pid}) exited unexpectedly')
         write_state(repo, head, st, state_dir)
@@ -387,6 +389,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
             except OSError:
                 pass
+        end_run(st.get('run_tag'))  # #763: also a driver that left the process group
         if exec_ > limit:
             error = f'{TIMEOUT_ERROR} after {limit // 60} min of test execution'
         else:  # a deadlocked slot or lock: not a test that ran too long
@@ -902,6 +905,101 @@ def setup_gap(log_text: str, wt: Path, py: str | None = None) -> list[str]:
     return [m for m in cand if m not in found]
 
 
+# ---------------------------------------------------------------- leftover processes (#763)
+#
+# tangentswarm #763: a failed mna serve test left its detached driver (setsid) and its browser
+# (in a systemd scope of its own) running for 8 hours, and the host's test-slot did not kill
+# them. Every later run shares the mna test home under CARGO_TARGET_DIR, so its mna tests failed
+# with 'session "serve-avo" is already running'. The runner now ends what each group started,
+# clears leftover mna sessions before each group, and reads such a failure as a host error.
+
+RUN_TAG = 'SWARM_LOCALTESTS_RUN'  # every group of one run carries RUN_TAG=<the run's tag>
+LEFTOVER_SESSION_RE = re.compile(r'session "[^"]+" is already running \(pid (\d+)')
+
+
+def _environ(pid_dir: Path) -> list[bytes]:
+    try:
+        return (pid_dir / 'environ').read_bytes().split(b'\0')
+    except OSError:
+        return []
+
+
+def end_run(run_tag: str | None, proc: Path = Path('/proc'), kill=None, grace: float = 2.0,
+            ) -> tuple[list[int], list[int]]:
+    """Kill every process that carries RUN_TAG=run_tag: what the groups of one run started, also
+    a detached driver or a browser that left the process group or moved to its own scope.
+    Returns (the pids signalled, the pids still there after the kill)."""
+    if not run_tag:  # a record written before #763 has no tag
+        return [], []
+    kill = kill or testslot.kill_job
+    killed = kill(run_tag, False, proc=proc, tag=RUN_TAG, grace=grace)
+    return list(killed), testslot.tagged(run_tag, proc, RUN_TAG)
+
+
+def session_pids(target: Path, proc: Path = Path('/proc')) -> list[int]:
+    """The pids of mna session processes in a test home under target/tmp: the driver sets
+    TMPDIR=<MNA_HOME>/sessions/<name>/tmp, and its browser inherits it."""
+    root = Path(os.path.realpath(target / 'tmp'))
+    me = os.getpid()
+    out = []
+    for d in proc.iterdir() if proc.is_dir() else ():
+        if not d.name.isdigit() or int(d.name) == me:
+            continue
+        for item in _environ(d):
+            if not item.startswith(b'TMPDIR='):
+                continue
+            v = Path(os.path.realpath(os.fsdecode(item[len(b'TMPDIR='):]) or '/'))
+            try:
+                parts = v.relative_to(root).parts
+            except ValueError:
+                break
+            if len(parts) == 4 and parts[1] == 'sessions' and parts[3] == 'tmp':
+                out.append(int(d.name))
+            break
+    return out
+
+
+def clear_sessions(target: str | None, proc: Path = Path('/proc'), kill=None, grace: float = 2.0,
+                   ) -> tuple[list[int], list[int]]:
+    """Kill the leftover mna sessions in the test homes under target/tmp before a group starts.
+    One runner at a time holds runner.lock, so a live one there is left from an earlier run.
+    Returns (the pids signalled, the pids still there after the kill)."""
+    if not target:
+        return [], []
+    kill = kill or testslot.kill_job
+    t = Path(target)
+    killed = kill('', False, proc=proc, grace=grace, find=lambda: session_pids(t, proc))
+    return list(killed), session_pids(t, proc)
+
+
+def _started_at(pid: int, proc: Path = Path('/proc')) -> float | None:
+    """The epoch time at which process pid started, or None when it is gone."""
+    try:
+        stat = (proc / str(pid) / 'stat').read_text()
+        ticks = int(stat.rsplit(')', 1)[1].split()[19])
+        btime = next(int(line.split()[1]) for line in (proc / 'stat').read_text().splitlines()
+                     if line.startswith('btime '))
+        return btime + ticks / os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def leftover_session(log_text: str, before: float, cleared=(), proc: Path = Path('/proc'),
+                     ) -> int | None:
+    """tangentswarm #763: the pid of an mna session that a group failed on ('session ... is
+    already running (pid N') when that session was left by an earlier run: a pid that
+    clear_sessions() found, or a process that started before the group did. None otherwise:
+    a session that the group itself started twice is the PR's failure."""
+    for m in LEFTOVER_SESSION_RE.finditer(log_text):
+        pid = int(m.group(1))
+        if pid in cleared:
+            return pid
+        t = _started_at(pid, proc)
+        if t is not None and t < before:
+            return pid
+    return None
+
+
 def run_once(repo: str, pr: int, head: str, branch: str = '',
              log_path: str | None = None, state_dir: Path | None = None) -> int:
     d = repo_dir(repo, state_dir)
@@ -915,6 +1013,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
     events.write_text('')
     t0_all = time.time()
     load_before, mem_before = _load_mem_snapshot()
+    run_tag = uuid.uuid4().hex  # #763: every process of this run's groups carries it
     with _state_lock(repo, state_dir):
         st = read_state(repo, head, state_dir) or {}
         st.update({
@@ -923,7 +1022,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             'started': st.get('started') or int(t0_all),
             'groups': [], 'current_group': 'waiting for runner lock', 'log': str(lp),
             'load_before': load_before, 'mem_before': mem_before,
-            'exec_clock': 1, 'slot_events': str(events),
+            'exec_clock': 1, 'slot_events': str(events), 'run_tag': run_tag,
         })
         for k in ('exec_started_at', 'lock_wait_s', 'wait_s', 'exec_s'):
             st.pop(k, None)
@@ -950,6 +1049,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             env_base = dict(os.environ)
             env_base['CARGO_TARGET_DIR'] = str(checkout(repo) / 'tools/mna/target')
             env_base['CARGO_BUILD_JOBS'] = '2'
+            env_base[RUN_TAG] = run_tag
             venv_py = wt / '.venv/bin/python'
             if venv_py.exists():
                 env_base['MN_TEST_PY'] = str(venv_py)
@@ -981,32 +1081,52 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 save()
                 cmd_str = g.shell()
                 print(f"\n--- [{g.name}] {cmd_str} ---", file=log_fp, flush=True)
+                # #763: a leftover mna session of an earlier run would fail this group
+                cleared, left = clear_sessions(env_base.get('CARGO_TARGET_DIR'))
+                if cleared:
+                    print(f"--- [{g.name}] ended leftover mna session processes {cleared} ---",
+                          file=log_fp, flush=True)
+                if left:
+                    raise HostError(f"leftover mna session processes {left} under "
+                                    f"{env_base.get('CARGO_TARGET_DIR')}/tmp did not end")
                 t0 = time.time()
                 waited0 = slot_wait_s(events, t0)
                 log_fp.flush()
                 group_offset = log_fp.tell()
-                r = subprocess.run(slot + list(g.argv), cwd=wt / g.cwd, env={**env_base, **g.env},
-                                   stdout=log_fp, stderr=subprocess.STDOUT)
-                group_text = ''
-                if r.returncode != 0:
-                    log_fp.flush()
-                    with open(log_fp.name, errors='replace') as reader:
-                        reader.seek(group_offset)
-                        group_text = reader.read()
-                if r.returncode != 0 and g.name == 'vitest':
-                    # A flaky vitest file gets one serial retry, like a GitHub re-run.
-                    failed_files = vitest_failed_files(group_text)
-                    if failed_files:
-                        print(f"--- [vitest] retrying failed files once: {failed_files} ---",
+                try:
+                    r = subprocess.run(slot + list(g.argv), cwd=wt / g.cwd, env={**env_base, **g.env},
+                                       stdout=log_fp, stderr=subprocess.STDOUT)
+                    group_text = ''
+                    if r.returncode != 0:
+                        log_fp.flush()
+                        with open(log_fp.name, errors='replace') as reader:
+                            reader.seek(group_offset)
+                            group_text = reader.read()
+                    if r.returncode != 0 and g.name == 'vitest':
+                        # A flaky vitest file gets one serial retry, like a GitHub re-run.
+                        failed_files = vitest_failed_files(group_text)
+                        if failed_files:
+                            print(f"--- [vitest] retrying failed files once: {failed_files} ---",
+                                  file=log_fp, flush=True)
+                            retry = subprocess.run(
+                                slot + ['npx', 'vitest', 'run', '--maxWorkers=1',
+                                        '--no-file-parallelism', *failed_files],
+                                cwd=wt / g.cwd, env={**env_base, **g.env},
+                                stdout=log_fp, stderr=subprocess.STDOUT)
+                            print(f"--- [vitest] retry exit={retry.returncode} ---", file=log_fp, flush=True)
+                            if retry.returncode == 0:
+                                r = retry
+                finally:
+                    # #763: on pass, fail or error, nothing the group started may outlive it
+                    ended, stuck = end_run(run_tag)
+                    if ended:
+                        print(f"--- [{g.name}] ended processes left by the group: {ended} ---",
                               file=log_fp, flush=True)
-                        retry = subprocess.run(
-                            slot + ['npx', 'vitest', 'run', '--maxWorkers=1',
-                                    '--no-file-parallelism', *failed_files],
-                            cwd=wt / g.cwd, env={**env_base, **g.env},
-                            stdout=log_fp, stderr=subprocess.STDOUT)
-                        print(f"--- [vitest] retry exit={retry.returncode} ---", file=log_fp, flush=True)
-                        if retry.returncode == 0:
-                            r = retry
+                    if stuck:
+                        print(f"--- [{g.name}] processes still running after the kill: {stuck} ---",
+                              file=log_fp, flush=True)
+                if stuck:
+                    raise HostError(f"processes {stuck} of group {g.name} did not end")
                 t1 = time.time()
                 dt = round(t1 - t0, 1)
                 gw = round(min(t1 - t0, max(0.0, slot_wait_s(events, t1) - waited0)), 1)
@@ -1022,6 +1142,10 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 if r.returncode != 0 and g.name == 'vitest' and vitest_rpc_timeout_only(group_text):
                     raise HostError(f"vitest exited {r.returncode} with every test passed and only "
                                     'the vitest worker RPC timeout (Timeout calling "onTaskUpdate")')
+                stale = leftover_session(group_text, t0, cleared) if r.returncode != 0 else None
+                if stale is not None:
+                    raise HostError(f"{g.name} exited {r.returncode} on mna session pid {stale}, "
+                                    "left running by an earlier run")
                 if r.returncode != 0:
                     gap = setup_gap(group_text, wt, env_base.get('MN_TEST_PY'))
                     if gap:  # tangentswarm #712: the runner venv lacks a test package
