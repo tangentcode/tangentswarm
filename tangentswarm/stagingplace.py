@@ -860,7 +860,9 @@ class Place:
             return 'next'
         from . import localtests
         if localtests.is_local(self.repo) and not rec.get('dispatched'):
-            return self.step_tests_local(p, rec)
+            res = self.step_tests_local(p, rec)
+            if res != localtests.GITHUB_FALLBACK:
+                return res
         try:
             want = self.applying(n, head)
             runs = self.g.get('place_runs', head_runs)(self.repo, head, want)
@@ -925,6 +927,10 @@ class Place:
             self.out(f"place: #{n} local tests green on {head[:8]}: {localtests.summary(st)}")
             rec['step'] = 'deploy'
             return 'next'
+        if kind == 'fail' and localtests.is_timeout(st):  # tangentswarm #735: GitHub Actions for this head only
+            self.out(f"place: #{n} local tests timed out on {head[:8]} ({st.get('error') or '?'}): "
+                     "GitHub Actions run the tests of this head")
+            return localtests.GITHUB_FALLBACK
         if kind == 'fail':
             why = f"local tests on {head[:8]} failed: {st.get('error') or st.get('failed_group') or 'failed'}"
             return 'fail', why, None, localtests.fail_log(st)

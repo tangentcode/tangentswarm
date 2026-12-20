@@ -292,11 +292,23 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
             except OSError:
                 pass
-        st.update(status='fail', finished=int(t),
-                  error=f'local tests timed out after {limit // 60} min')
+        st.update(status='fail', finished=int(t), timed_out=True,
+                  error=f'{TIMEOUT_ERROR} after {limit // 60} min')
         write_state(repo, head, st, state_dir)
         return 'fail', st
     return 'running', st
+
+
+TIMEOUT_ERROR = 'local tests timed out'
+GITHUB_FALLBACK = 'github-fallback'  # a step result: use the GitHub Actions path for this head (#735)
+
+
+def is_timeout(st: dict | None) -> bool:
+    """True when record st is a failed local run that hit timeout_s() (tangentswarm #735). A
+    record written before #735 has no timed_out flag: its error text marks it."""
+    if not st or st.get('status') != 'fail':
+        return False
+    return bool(st.get('timed_out')) or str(st.get('error') or '').startswith(TIMEOUT_ERROR)
 
 
 def verdict(repo: str, head: str, state_dir: Path | None = None,
