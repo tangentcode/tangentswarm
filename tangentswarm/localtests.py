@@ -457,30 +457,76 @@ def _pid_alive(pid: int | None) -> bool:
         return True
 
 
-def slot_wait_s(path, now: float) -> float:
+def _read_events(path) -> list:
+    """The events of one or more test-slot events files (#737); bad or partial lines skipped."""
+    paths = [path] if isinstance(path, (str, Path)) else list(path or ())
+    out = []
+    for p in paths:
+        if not p:
+            continue
+        try:
+            text = Path(p).read_text(errors='replace')
+        except OSError:
+            continue
+        for line in text.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get('id') and isinstance(e.get('t'), (int, float)):
+                out.append(e)
+    return out
+
+
+def _union(spans) -> list:
+    """The time ranges spans, merged where they overlap."""
+    out = []
+    for a, b in sorted(spans):
+        if b <= a:
+            continue
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _minus_length(spans, cut) -> float:
+    """The length of the union of spans that lies outside the union of cut."""
+    total = 0.0
+    cut = _union(cut)
+    for a, b in _union(spans):
+        total += b - a
+        for c, d in cut:
+            total -= max(0.0, min(b, d) - max(a, c))
+    return total
+
+
+def exec_spans(st: dict, now: float) -> list:
+    """tangentswarm #803 (Codex on PR #805): the time ranges in which a group of the run executes:
+    from the 'acquired' event in the group's own events file to the group's end (group_ends), or
+    to now while it runs. A wait of a sibling group in such a range is not idle time."""
+    ends = st.get('group_ends') or {}
+    out = []
+    for path in st.get('group_events') or []:
+        got = [float(e['t']) for e in _read_events(path) if e.get('ev') == 'acquired']
+        if not got:
+            continue
+        end = ends.get(str(path))
+        out.append((min(got), float(end) if isinstance(end, (int, float)) else now))
+    return out
+
+
+def slot_wait_s(path, now: float, busy=()) -> float:
     """tangentswarm #737: the seconds the test-slot calls of a run waited for a slot, from the
     events file that test-slot appends to ($TEST_SLOT_STATE_FILE). A wait with no 'acquired'
     event counts up to now while its test-slot process lives; a dead one that never got the
     slot counts nothing. Events are keyed by id, so a duplicate line counts once, and a bad or
     partial line is skipped. tangentswarm #803: path can be a list of files (the run's and each
-    group's), and waits that overlap in time (two groups that wait at once) count once."""
-    paths = [path] if isinstance(path, (str, Path)) else list(path or ())
-    text = ''
-    for p in paths:
-        if not p:
-            continue
-        try:
-            text += Path(p).read_text(errors='replace') + '\n'
-        except OSError:
-            continue
+    group's), and waits that overlap in time (two groups that wait at once) count once. busy:
+    the time ranges in which a group executes (exec_spans); a wait counts only outside them."""
     waits, got = {}, {}
-    for line in text.splitlines():
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(e, dict) or not e.get('id') or not isinstance(e.get('t'), (int, float)):
-            continue
+    for e in _read_events(path):
         if e.get('ev') == 'wait':
             waits.setdefault(e['id'], (float(e['t']), e.get('pid')))
         elif e.get('ev') == 'acquired':
@@ -491,16 +537,7 @@ def slot_wait_s(path, now: float) -> float:
             spans.append((t0, max(t0, got[key])))
         elif isinstance(pid, int) and _pid_alive(pid):
             spans.append((t0, max(t0, now)))
-    total, end = 0.0, None
-    for a, b in sorted(spans):
-        if end is not None and a < end:
-            if b > end:
-                total += b - end
-                end = b
-            continue
-        total += b - a
-        end = b
-    return total
+    return _minus_length(spans, busy)
 
 
 def clocks(st: dict, now: float) -> tuple[float, float]:
@@ -514,7 +551,8 @@ def clocks(st: dict, now: float) -> tuple[float, float]:
     ex0 = st.get('exec_started_at')
     if not isinstance(ex0, (int, float)):  # still waiting for runner.lock
         return max(0.0, now - started), 0.0
-    slot = slot_wait_s([st.get('slot_events'), *(st.get('group_events') or [])], now)
+    slot = slot_wait_s([st.get('slot_events'), *(st.get('group_events') or [])], now,
+                       busy=exec_spans(st, now))
     lock = float(st.get('lock_wait_s') or 0.0)
     return lock + slot, max(0.0, now - float(ex0) - slot)
 
@@ -1361,15 +1399,22 @@ class Progress:
         return False
 
 
+class GroupCanceled(Exception):
+    """The runner stopped while this group was about to start a command (#803)."""
+
+
 def _run_group(g, argv: list, env: dict, cwd: Path, out_path: Path, slot: list, workers: int,
-               tag: str) -> dict:
+               tag: str, cancel: threading.Event | None = None) -> dict:
     """tangentswarm #803: run one group (in a thread of its own when groups run at once). Its
     output goes to out_path, a file of its own, so two groups do not mix their lines. At its
     end every process that carries its run tag is ended, on pass, fail or error (#763).
     Returns its result; an exception is returned in 'exc', never raised."""
     res = {'name': g.name, 'rc': None, 'text': '', 'exc': None, 'ended': [], 'stuck': []}
+    cancel = cancel or threading.Event()
     try:
         with open(out_path, 'w') as out:
+            if cancel.is_set():  # Codex on PR #805: no command after the runner stopped
+                raise GroupCanceled(g.name)
             r = subprocess.run(slot + argv, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT)
             rc = r.returncode
             text = ''
@@ -1381,6 +1426,8 @@ def _run_group(g, argv: list, env: dict, cwd: Path, out_path: Path, slot: list, 
                 failed_files = vitest_failed_files(text)
                 if failed_files:
                     print(f"--- [vitest] retrying failed files once: {failed_files} ---", file=out, flush=True)
+                    if cancel.is_set():
+                        raise GroupCanceled(g.name)
                     retry = subprocess.run(slot + retry_argv(failed_files, workers), cwd=cwd, env=env,
                                            stdout=out, stderr=subprocess.STDOUT)
                     print(f"--- [vitest] retry exit={retry.returncode} ---", file=out, flush=True)
@@ -1411,6 +1458,8 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
     pending = list(groups)
     done: queue.Queue = queue.Queue()
     info: dict = {}
+    cancel = threading.Event()
+    threads: list = []
     failed_group = error = first_exc = None
     stop = False
 
@@ -1451,8 +1500,9 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
         running[g.name] = tag
         show()
         th = threading.Thread(target=lambda: done.put(_run_group(g, argv, env, wt / g.cwd, out_path,
-                                                                 slot, w, tag)),
+                                                                 slot, w, tag, cancel)),
                               name=f'localtests-{g.name}', daemon=True)
+        threads.append((th, tag))
         th.start()
 
     def fill():
@@ -1479,6 +1529,7 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
         name = res['name']
         running.pop(name, None)
         i = info[name]
+        st.setdefault('group_ends', {})[str(i['events'])] = res['t1']  # its execution ends here
         try:
             with open(i['out'], errors='replace') as f:
                 shutil.copyfileobj(f, log_fp)
@@ -1533,12 +1584,39 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
         if failed_group is None:
             failed_group, error = name, f'{name} exited {rc}'
 
-    fill()
-    while running:
-        finish(done.get())
-        show()
+    try:
         fill()
+        while running:
+            finish(done.get())
+            show()
+            fill()
+    except BaseException:
+        stop_groups(threads, cancel)
+        raise
     return failed_group, error, first_exc
+
+
+GROUP_STOP_S = 60.0  # how long stop_groups waits for the group threads
+
+
+def stop_groups(threads, cancel: threading.Event, limit: float | None = None, end=None) -> list:
+    """Codex on PR #805: the runner is stopped (an interrupt, an error) while group threads run.
+    Tell them to start no more commands, then end their processes by tag until each thread is
+    done: a thread that passed its cancel check just before the cancel starts a command that
+    carries its tag, so the next round ends it. Only after that may the runner give back its
+    priority hold and runner.lock. Returns the threads still alive at the limit."""
+    cancel.set()
+    end = end or end_run
+    limit = GROUP_STOP_S if limit is None else limit
+    deadline = time.monotonic() + limit
+    alive = [(th, tag) for th, tag in threads if th.is_alive()]
+    while alive and time.monotonic() < deadline:
+        for _th, tag in alive:
+            end(tag)
+        for th, _tag in alive:
+            th.join(timeout=0.2)
+        alive = [(th, tag) for th, tag in alive if th.is_alive()]
+    return [th for th, _tag in alive]
 
 
 
@@ -1572,7 +1650,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
         # #803: the group tags, wait files and running groups of an earlier run of the head are
         # not this run's: an old wait file would count in this run's clocks.
         for k in ('exec_started_at', 'lock_wait_s', 'wait_s', 'exec_s', 'group_tags', 'group_events',
-                  'running_groups'):
+                  'group_ends', 'running_groups'):
             st.pop(k, None)
         write_state(repo, head, st, state_dir)
 

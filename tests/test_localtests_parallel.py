@@ -478,11 +478,12 @@ def test_a_rerun_of_the_head_drops_the_old_group_tags_and_wait_files(monkeypatch
     old = events(tmp_path / 'old.jsonl', {'ev': 'wait', 'id': 'o', 'pid': 1, 't': 0},
                  {'ev': 'acquired', 'id': 'o', 'pid': 1, 't': 5000})
     L.write_state(PTW, H, rec(status='error', group_tags=['OLD-vitest'], group_events=[str(old)],
-                              running_groups=['vitest']))
+                              group_ends={str(old): 1}, running_groups=['vitest']))
     runner(monkeypatch, tmp_path, [Group('vitest', ['true'])])
     assert L.run_once(PTW, 7, H) == 0
     st = L.read_state(PTW, H)
     assert 'OLD-vitest' not in st['group_tags'] and str(old) not in st['group_events']
+    assert str(old) not in st['group_ends']
     assert st['wait_s'] < 5000 and st['running_groups'] == []
 
 
@@ -494,3 +495,99 @@ def test_without_test_slot_the_group_runs_as_written(monkeypatch, tmp_path):
     runner(monkeypatch, tmp_path, [g], slot=False)
     assert L.run_once(PTW, 7, H) == 0
     assert out.read_text().split() == ['--maxWorkers=1', '--no-file-parallelism']
+
+
+# -- Codex on PR #805: no group command after the runner stops (P1) ---------------------------
+
+def test_a_canceled_group_starts_no_command(tmp_path):
+    """The cancel comes before the thread reaches its command: the command never runs."""
+    import threading
+    mark = tmp_path / 'ran'
+    cancel = threading.Event()
+    cancel.set()
+    res = L._run_group(Group('vitest', ['touch', str(mark)]), ['touch', str(mark)], dict(os.environ),
+                       tmp_path, tmp_path / 'out', [], 1, 'R5-vitest', cancel)
+    assert isinstance(res['exc'], L.GroupCanceled) and not mark.exists()
+
+
+def test_stop_groups_ends_a_command_started_just_after_the_cancel(tmp_path):
+    """Interleaving: the thread passed its cancel check, then the runner stops, then the thread
+    starts its command. stop_groups ends it by its tag and joins the thread before it returns."""
+    import subprocess
+    import threading
+    cancel = threading.Event()
+    pidfile = tmp_path / 'late.pid'
+    code = f"import os, pathlib, time; pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(30)"
+
+    def late():
+        cancel.wait(5)  # it is past its check when the cancel comes
+        subprocess.run([sys.executable, '-c', code], env=dict(os.environ, **{L.RUN_TAG: 'R6-vitest'}))
+    th = threading.Thread(target=late, daemon=True)
+    th.start()
+    try:
+        assert L.stop_groups([(th, 'R6-vitest')], cancel, limit=10) == []
+        assert not th.is_alive()
+        assert not pidfile.exists() or wait_dead(int(pidfile.read_text()), 0.5)
+    finally:
+        if pidfile.exists():
+            reap(int(pidfile.read_text()))
+
+
+def test_an_error_in_the_main_loop_stops_the_group_threads(monkeypatch, tmp_path):
+    """Neighbor: not only an interrupt; an error while a group runs (here in the result
+    handling of a sibling) also stops and joins the running groups before run_once returns."""
+    script = tmp_path / 'detach.py'
+    script.write_text(DETACH)
+    pidfile = tmp_path / 'g.pid'
+    long_ = Group('vitest', [sys.executable, '-c', KEEP, str(script), str(pidfile), str(tmp_path / 'never'),
+                             str(tmp_path / 'g.done'), '20'])
+    runner(monkeypatch, tmp_path, [long_, Group('rs', ['false'])])
+    monkeypatch.setattr(L, 'setup_gap', lambda *a: (_ for _ in ()).throw(RuntimeError('boom')))
+    try:
+        assert L.run_once(PTW, 7, H) == 1
+        assert 'RuntimeError: boom' in L.read_state(PTW, H)['error']
+        assert [t for t in __import__('threading').enumerate() if t.name == 'localtests-vitest'] == []
+        if pidfile.exists():
+            assert wait_dead(int(pidfile.read_text()), 1.0)
+    finally:
+        if pidfile.exists():
+            reap(int(pidfile.read_text()))
+
+
+# -- Codex on PR #805: a sibling's wait does not hide execution (P2) --------------------------
+
+def clock_rec(tmp_path, ends=None, **files):
+    paths = {}
+    for name, rows in files.items():
+        paths[name] = str(events(tmp_path / f'{name}.jsonl', *rows))
+    st = {'started': 0, 'exec_clock': 1, 'exec_started_at': 0, 'lock_wait_s': 0,
+          'group_events': list(paths.values()),
+          'group_ends': {paths[k]: v for k, v in (ends or {}).items()}}
+    return st
+
+
+def test_execution_counts_while_a_sibling_waits(tmp_path, monkeypatch):
+    """vitest executes from 10 on; rs waits from 20 to now: all of it is execution."""
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
+    st = clock_rec(tmp_path,
+                   vitest=[{'ev': 'wait', 'id': 'v', 'pid': 1, 't': 0}, {'ev': 'acquired', 'id': 'v', 'pid': 1, 't': 10}],
+                   rs=[{'ev': 'wait', 'id': 'r', 'pid': 2, 't': 20}])
+    assert L.clocks(st, 1920) == (10, 1910)
+
+
+def test_a_wait_after_the_sibling_ended_counts_as_wait(tmp_path, monkeypatch):
+    """Neighbor: vitest ran 10..500 (group_ends); rs waited 400..900: 500..900 is idle wait."""
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
+    st = clock_rec(tmp_path, ends={'vitest': 500},
+                   vitest=[{'ev': 'wait', 'id': 'v', 'pid': 1, 't': 0}, {'ev': 'acquired', 'id': 'v', 'pid': 1, 't': 10}],
+                   rs=[{'ev': 'wait', 'id': 'r', 'pid': 2, 't': 400}, {'ev': 'acquired', 'id': 'r', 'pid': 2, 't': 900}])
+    assert L.clocks(st, 1000) == (10 + 400, 1000 - 410)
+
+
+def test_two_groups_that_wait_at_once_count_as_wait(tmp_path, monkeypatch):
+    """Neighbor: nothing executes while both wait: the shared wait counts once, as wait."""
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
+    st = clock_rec(tmp_path,
+                   vitest=[{'ev': 'wait', 'id': 'v', 'pid': 1, 't': 0}],
+                   rs=[{'ev': 'wait', 'id': 'r', 'pid': 2, 't': 50}])
+    assert L.clocks(st, 100) == (100, 0)
