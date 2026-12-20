@@ -128,6 +128,23 @@ def shots_path(url, repo):
 UI_RE = re.compile(r'^web/|\.(css|html|mts|tsx?|jsx?|svg)$')
 NO_SHOTS_PREFIXES = ('api/', 'docs/', '.github/', 'scripts/', 'tests/', 'test/')
 CODE_ONLY_RE = re.compile(r'code[- ]only|tooling[- ]only|no deployable surface|nothing (?:to )?deploy', re.I)
+# tangentswarm #794 (platform #1189): files that only tests run need no screenshots, also
+# under web/: test files (*.test.*, *.spec.*), test runner config (vitest.*, jest.config.*,
+# playwright.config.*), files in a test-only folder, and named test-only helpers.
+TEST_FILE_RE = re.compile(r'(^|/)[^/]+\.(test|spec)\.[^/]+$')
+TEST_CONFIG_RE = re.compile(r'(^|/)(vitest|jest|playwright)(\.[^/]+)?\.(mts|cts|ts|mjs|cjs|js|json)$')
+TEST_DIR_RE = re.compile(r'(^|/)(__tests__|__mocks__|__fixtures__|test-utils|test-helpers)/')
+# Helpers that only test files import. A path cannot show what imports a file, so each one
+# is named here after a check by hand. Put a new helper here or in a test-only folder.
+TEST_HELPER_PATHS = frozenset({
+    'web/tc/virtual-time.mts',  # platform #1189: only *.test.mts files import it
+})
+
+
+def is_test_only(path):
+    """True when path is a file that only tests run (tangentswarm #794)."""
+    return bool(path in TEST_HELPER_PATHS or TEST_FILE_RE.search(path)
+                or TEST_CONFIG_RE.search(path) or TEST_DIR_RE.search(path))
 
 
 def template_problem(body):
@@ -270,7 +287,9 @@ def needs_screenshots(paths, body=''):
     """True when condition 7a applies: the PR changes a visible UI file. api-only and
     docs-only PRs (and tooling: .github/, scripts/, tests/) are exempt, and so is a body
     that says code-only (Michal 2026-11-15: #519 was demoted for screenshots it did not
-    need a worker for)."""
+    need a worker for). Test-only files (is_test_only: test files, test runner config and
+    test-only helpers, also under web/) never count (tangentswarm #794)."""
+    paths = [p for p in paths if not is_test_only(p)]
     if CODE_ONLY_RE.search(body or '') and not any(p.startswith(('web/', 'app/')) for p in paths):
         return False
     return any(UI_RE.search(p) and not p.startswith(NO_SHOTS_PREFIXES) and not p.endswith('.md')
