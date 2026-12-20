@@ -168,7 +168,7 @@ def test_a_second_run_posts_nothing():
     d1, d2 = gone(), gone()
     assert settle([c], gh, d1)[0] == [f'{PLAT}#800']
     assert settle([c], gh, d2)[0] == [] and gh.posts == [(PLAT, 800)] and d2['gone'][f'{PLAT}#1179']['settled']
-    assert settle([c], gh, d1)[0] == [] and gh.reads == 2  # settled: not read again
+    assert settle([c], gh, d1)[0] == [] and gh.reads == 3  # 2 reads (plan, before the post), 1 for d2; settled: not read again
 
 
 def test_the_same_number_in_two_repos_is_settled_per_repo():
@@ -203,3 +203,51 @@ def test_run_settles_after_the_requeue(monkeypatch):
               busy=lambda c: None, fix=dict(reread=f.reread, asker=f.ask), gone=f.kw(),
               settle=dict(read=gh.read, post=gh.post))
     assert gh.posts == [(PLAT, 800)] and sweep.load()['gone'][f'{PLAT}#1179']['settled']
+
+
+class Racy(GH):
+    """GH where each post runs a change first: changes[k](gh) before the post k."""
+
+    def __init__(self, issues, changes, **kw):
+        super().__init__(issues, **kw)
+        self.changes = changes
+
+    def post(self, repo, n, body):
+        change = self.changes.get(len(self.posts))
+        if change:
+            change(self)
+        super().post(repo, n, body)
+
+
+def test_a_new_question_during_the_posts_is_never_settled():
+    """Codex on PR #804 (class 1, interleaving): a worker asks a new question on the second
+    issue while the swarm posts on the first. The fresh read before the second post sees it:
+    no marker over it, and open_question still holds the PR."""
+    gh = Racy({(PLAT, 800): [question(NOW - 5 * H)], (PLAT, 801): [question(NOW - 4 * H)]},
+              {0: lambda g: g.issues[(PLAT, 801)].append(question(NOW + 30))})
+    d = gone()
+    done, out = settle([card(col=board.AUTO_REVIEW, draft=False)], gh, d)
+    assert done == [f'{PLAT}#800'] and gh.posts == [(PLAT, 800)]
+    assert any(f'{PLAT}#801 changed before the settle comment' in line for line in out)
+    assert advance.open_question(gh.pr(), PLAT) == 'issue #801 has an unanswered question for Michal'
+    assert d['gone'][f'{PLAT}#1179']['settled']  # the new question is the worker's: no later post
+
+
+def test_a_pr_back_to_draft_during_the_posts_stops_them():
+    """The same race for the PR: back in Needs Input (a draft) or at a new head before the
+    second post. No more posts, and the record stays open for the next sweep."""
+    for change in (lambda g: setattr(g, 'draft', True), lambda g: setattr(g, 'head', 'c' * 40)):
+        gh = Racy({(PLAT, 800): [question(NOW - 5 * H)], (PLAT, 801): [question(NOW - 4 * H)]}, {0: change})
+        d = gone()
+        done, _ = settle([card(col=board.AUTO_REVIEW, draft=False)], gh, d)
+        assert done == [f'{PLAT}#800'] and gh.posts == [(PLAT, 800)] and not d['gone'][f'{PLAT}#1179'].get('settled')
+
+
+def test_a_failed_read_before_a_post_stops_the_posts_and_records_nothing():
+    def fail(g):
+        g.read_ok = False
+    gh = Racy({(PLAT, 800): [question(NOW - 5 * H)], (PLAT, 801): [question(NOW - 4 * H)]}, {0: fail})
+    d = gone()
+    done, out = settle([card(col=board.AUTO_REVIEW, draft=False)], gh, d)
+    assert done == [f'{PLAT}#800'] and gh.posts == [(PLAT, 800)] and not d['gone'][f'{PLAT}#1179'].get('settled')
+    assert any('read before the settle comment' in line for line in out)

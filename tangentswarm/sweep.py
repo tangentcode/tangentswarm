@@ -935,6 +935,30 @@ def _post_comment(repo, n, body):
     ghretry.comment(lambda argv: proc.sh(*argv, who='swarm-sweep'), repo, n, body, backoff=())
 
 
+def _settle_plan(pr, c, key, rec, out, say=True):
+    """The issue keys (repo#n) of PR pr (a SETTLE_Q read) whose last comment is a Needs Input
+    question from before the requeue of record rec, or None when the PR is not open at the
+    requeued head as a ready PR any more. say: tell each issue left with a newer question."""
+    from .stophook import QUESTION_MARK
+    if pr.get('state') != 'OPEN' or pr.get('isDraft') or pr.get('headRefOid') != rec.get('head'):
+        out(f"sweep: {key} changed since the requeue (state {pr.get('state')}, draft={pr.get('isDraft')}, "
+            f"head {(pr.get('headRefOid') or '-')[:8]}): no question settle")
+        return None
+    at, todo = rec.get('at'), []
+    for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or []:
+        last = ((i.get('comments') or {}).get('nodes') or [{}])[-1]
+        if QUESTION_MARK not in (last.get('body') or ''):
+            continue
+        asked = _ts(last.get('createdAt'))
+        ikey = f"{(i.get('repository') or {}).get('nameWithOwner') or c['repo']}#{i.get('number')}"
+        if asked is None or at is None or asked >= at:
+            if say:
+                out(f"sweep: {key}: issue {ikey} has a question from after the requeue: left to hold the PR")
+            continue
+        todo.append(ikey)
+    return todo
+
+
 def settle_gone(cards, gql, d, dry=False, out=print, read=None, post=None):
     """tangentswarm #798: a PR that requeue_gone moved out of Needs Input still had the worker's
     old Needs Input question (stophook.QUESTION_MARK) as the last comment of the issue it
@@ -946,11 +970,10 @@ def settle_gone(cards, gql, d, dry=False, out=print, read=None, post=None):
 
     The card must still be open on a board at the requeued head, not a draft, and out of
     In Progress and Needs Input (a card back there may have a live question). A fresh read of
-    the PR and its issues comes right before the posts (class 1); a question newer than the
-    requeue is never settled. The record is marked settled only after every post worked
+    the PR and its issues comes right before each post (class 1; Codex on PR #804); a question
+    newer than the requeue is never settled. The record is marked settled only after every post worked
     (class 3); a failed read or post leaves it for the next sweep. A second run reads the
     marker as the last comment and posts nothing (class 4). Returns the issue keys settled."""
-    from .stophook import QUESTION_MARK
     read = read or (lambda c: read_settle(gql, c))
     post = post or _post_comment
     by_key = {f"{c['repo']}#{c['n']}": c for c in cards}
@@ -962,33 +985,35 @@ def settle_gone(cards, gql, d, dry=False, out=print, read=None, post=None):
         if not c or c['head'] != rec.get('head') or c['draft'] or c['col'] in GONE_COLS:
             continue
         try:
-            pr = read(c)
+            todo = _settle_plan(read(c), c, key, rec, out)
         except Exception as e:
             out(f"sweep: {key}: the read before the question settle failed: {type(e).__name__}: "
                 f"{str(e)[:160]}: tried again next sweep")
             continue
-        if pr.get('state') != 'OPEN' or pr.get('isDraft') or pr.get('headRefOid') != rec.get('head'):
-            out(f"sweep: {key} changed since the requeue (state {pr.get('state')}, draft={pr.get('isDraft')}, "
-                f"head {(pr.get('headRefOid') or '-')[:8]}): no question settle")
+        if todo is None:
             continue
-        at, todo = rec.get('at'), []
-        for i in (pr.get('closingIssuesReferences') or {}).get('nodes') or []:
-            last = ((i.get('comments') or {}).get('nodes') or [{}])[-1]
-            if QUESTION_MARK not in (last.get('body') or ''):
-                continue
-            asked = _ts(last.get('createdAt'))
-            irepo = (i.get('repository') or {}).get('nameWithOwner') or c['repo']
-            ikey = f"{irepo}#{i.get('number')}"
-            if asked is None or at is None or asked >= at:
-                out(f"sweep: {key}: issue {ikey} has a question from after the requeue: left to hold the PR")
-                continue
-            todo.append((irepo, i.get('number'), ikey))
         if dry:
-            for _, _, ikey in todo:
+            for ikey in todo:
                 out(f"sweep: would settle the old Needs Input question on {ikey} for {key}")
             continue
         ok = True
-        for irepo, n, ikey in todo:
+        for ikey in todo:
+            # Codex on PR #804: a new question can come on an issue while the swarm posts on
+            # another one. Read the PR and its issues again right before each post (class 1).
+            try:
+                now = _settle_plan(read(c), c, key, rec, out, say=False)
+            except Exception as e:
+                ok = False
+                out(f"sweep: {key}: the read before the settle comment on {ikey} failed: "
+                    f"{type(e).__name__}: {str(e)[:160]}: tried again next sweep")
+                break
+            if now is None:
+                ok = False
+                break
+            if ikey not in now:
+                out(f"sweep: {key}: issue {ikey} changed before the settle comment: no post")
+                continue
+            irepo, n = ikey.rsplit('#', 1)
             try:
                 post(irepo, int(n), settle_text(key, rec['head']))
             except Exception as e:
