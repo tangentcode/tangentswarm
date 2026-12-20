@@ -1085,6 +1085,29 @@ class Place:
             self.out(f"place: #{n} local tests timed out on {head[:8]} ({st.get('error') or '?'}): "
                      "GitHub Actions run the tests of this head")
             return localtests.GITHUB_FALLBACK
+        entered = rec.get('started')
+        if kind == 'fail' and localtests.stale_fail(st, entered):
+            # tangentswarm #755: the PR entered again on the same head after this run failed
+            # (a flaky host error leaves the worker nothing to push): run the tests again once
+            # for this entry instead of sending it back with the old log. The run of this entry
+            # finishes after rec['started'], so its own failure sends the PR back.
+            if self.dry:
+                self.out(f"place: would run the local tests again on #{n} {head[:8]}")
+                return 'hold'
+            new = localtests.start(self.repo, n, head, p.get('branch') or '', rerun_before=entered)
+            if new.get('status') == 'fail' and not localtests.stale_fail(new, entered):
+                kind, st = 'fail', new  # another caller's run of this entry already failed
+            elif new.get('status') == 'pass':
+                kind, st = 'pass', new
+            else:
+                rec['local_started'] = int(self.now())
+                self.out(f"place: #{n} local tests run again on {head[:8]}: the failed run "
+                         f"finished before this entry ({st.get('error') or '?'})")
+                return 'hold'
+        if kind == 'pass':
+            self.out(f"place: #{n} local tests green on {head[:8]}: {localtests.summary(st)}")
+            rec['step'] = 'deploy'
+            return 'next'
         if kind == 'fail':
             why = f"local tests on {head[:8]} failed: {st.get('error') or st.get('failed_group') or 'failed'}"
             return 'fail', why, None, localtests.fail_log(st)

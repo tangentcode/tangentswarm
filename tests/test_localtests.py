@@ -777,3 +777,114 @@ def test_setup_runs_ask_for_staging_priority(monkeypatch, wt_reqs, tmp_path):
     with open(tmp_path / 'log', 'w') as log:
         L._runner_venv(PTW, wt_reqs, ('numpy',), log)
     assert envs and all(e.get(testslot.PRIORITY_ENV) == 'high' for e in envs)
+
+
+# ---------------------------------------------------------------- tangentswarm #755
+
+RPC_LOG = ('\x1b[31m\u23af\u23af\u23af Unhandled Errors \u23af\u23af\u23af\x1b[39m\n'
+           'Error: [vitest-worker]: Timeout calling "onTaskUpdate"\n'
+           ' \u276f Object.onTimeoutError node_modules/vitest/dist/chunks/rpc.js:53:10\n\n'
+           ' Test Files  506 passed (506)\n'
+           '      Tests  9905 passed | 6 skipped (9911)\n'
+           '     Errors  1 error\n'
+           '   Duration  862.80s\n')
+
+
+@pytest.mark.parametrize('text,want', [
+    (RPC_LOG, True),  # platform #1103 at cdae05cc
+    (RPC_LOG.replace('\x1b[31m', ''), True),
+    (RPC_LOG.replace('Errors  1 error', 'Errors  2 errors'), False),  # another error too
+    (RPC_LOG + 'Error: [vitest-worker]: Timeout calling "onTaskUpdate"\n', False),
+    (RPC_LOG.replace('506 passed (506)', '505 passed | 1 failed (506)'), False),
+    (RPC_LOG.replace('9905 passed | 6 skipped', '9904 passed | 1 failed | 6 skipped'), False),
+    (RPC_LOG.replace('"onTaskUpdate"', '"onCollected"'), False),
+    (RPC_LOG.replace('     Errors  1 error\n', ''), False),  # no error count: a plain red exit
+    ('', False),
+])
+def test_vitest_rpc_timeout_only(text, want):
+    assert L.vitest_rpc_timeout_only(text) is want
+
+
+def test_an_all_passed_vitest_run_with_only_the_rpc_timeout_is_a_host_error(monkeypatch, tmp_path):
+    """tangentswarm #755: every test passed; the only error is the vitest worker RPC timeout.
+    That is the host, not the PR: 'error' (run again after setup_retry_s()), not 'fail'."""
+    g = Group('vitest', [sys.executable, '-c', f'import sys; sys.stdout.write({RPC_LOG!r}); sys.exit(1)'])
+    woke = fake_runner(monkeypatch, tmp_path, [g, Group('mna', ['true'])])
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'error' and st['error'].startswith('runner host error:')
+    assert 'onTaskUpdate' in st['error'] and [x['name'] for x in st['groups']] == ['vitest']
+    assert L.verdict(PTW, H)[0] == 'error' and woke == [(PTW, 7, 'error')]
+
+
+def test_a_vitest_run_with_a_failed_test_and_the_rpc_timeout_is_still_a_fail(monkeypatch, tmp_path):
+    log = RPC_LOG.replace('9905 passed | 6 skipped', '9904 passed | 1 failed | 6 skipped')
+    g = Group('vitest', [sys.executable, '-c', f'import sys; sys.stdout.write({log!r}); sys.exit(1)'])
+    fake_runner(monkeypatch, tmp_path, [g])
+    assert L.run_once(PTW, 7, H) == 1
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'fail' and st['error'] == 'vitest exited 1'
+
+
+def test_the_rpc_timeout_rule_is_for_vitest_only(monkeypatch, tmp_path):
+    g = Group('rs', [sys.executable, '-c', f'import sys; sys.stdout.write({RPC_LOG!r}); sys.exit(1)'])
+    fake_runner(monkeypatch, tmp_path, [g])
+    assert L.run_once(PTW, 7, H) == 1
+    assert L.read_state(PTW, H)['status'] == 'fail'
+
+
+def failed(finished, **kw):
+    return rec(**dict({'status': 'fail', 'finished': finished, 'error': 'vitest exited 1',
+                       'failed_group': 'vitest'}, **kw))
+
+
+def test_start_keeps_a_failed_run_without_rerun_before():
+    """start() reuses a finished failure unless the caller names a newer Staging entry."""
+    L.write_state(PTW, H, failed(1000))
+    sp = Spawn()
+    assert L.start(PTW, 7, H, spawn=sp)['status'] == 'fail' and sp.calls == []
+    assert L.start(PTW, 7, H, spawn=sp, rerun_before=1000)['status'] == 'fail'  # not older than it
+    assert sp.calls == []
+
+
+def test_start_reruns_a_failed_run_from_before_the_entry_once():
+    """tangentswarm #755, edge cases 2 and 4: two callers with the same entry time start one
+    new run; the second finds it running."""
+    L.write_state(PTW, H, failed(1000))
+    sp = Spawn()
+    st = L.start(PTW, 7, H, spawn=sp, rerun_before=2000)
+    assert st['status'] == 'running' and len(sp.calls) == 1
+    assert L.start(PTW, 7, H, spawn=sp, rerun_before=2000)['status'] == 'running'
+    assert len(sp.calls) == 1
+
+
+def test_start_does_not_rerun_a_timeout_or_another_repo():
+    """A timeout goes to GitHub Actions (#735), not a rerun. Class 4: a failed record of
+    another repo with the same head is not this repo's."""
+    L.write_state(PTW, H, failed(1000, timed_out=True, error=f'{L.TIMEOUT_ERROR} after 30 min'))
+    L.write_state(MNV, H, failed(1000, repo=MNV))
+    sp = Spawn()
+    assert L.start(PTW, 7, H, spawn=sp, rerun_before=2000)['status'] == 'fail' and sp.calls == []
+    assert L.read_state(MNV, H)['status'] == 'fail'
+
+
+def test_a_rerun_whose_spawn_fails_records_a_runner_error():
+    """Edge case 1: the new run did not start. 'error' (held, tried again), not the old 'fail'."""
+    L.write_state(PTW, H, failed(1000))
+    st = L.start(PTW, 7, H, spawn=Spawn(fail=True), rerun_before=2000)
+    assert st['status'] == 'error' and 'did not start' in st['error']
+    assert L.verdict(PTW, H)[0] == 'error'
+
+
+@pytest.mark.parametrize('st,before,want', [
+    (None, 2000, False),
+    ({'status': 'fail', 'finished': 1000}, None, False),
+    ({'status': 'fail', 'finished': 1000}, 2000, True),
+    ({'status': 'fail', 'finished': 3000}, 2000, False),
+    ({'status': 'fail'}, 2000, False),  # no finish time: not known to be older
+    ({'status': 'fail', 'finished': 1000, 'timed_out': True}, 2000, False),
+    ({'status': 'pass', 'finished': 1000}, 2000, False),
+    ({'status': 'error', 'finished': 1000}, 2000, False),
+])
+def test_stale_fail(st, before, want):
+    assert L.stale_fail(st, before) is want

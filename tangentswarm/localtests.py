@@ -95,6 +95,12 @@ class SetupError(Exception):
     the PR's fault: the run record gets status 'error', and nobody sends the PR back."""
 
 
+class HostError(SetupError):
+    """tangentswarm #755: the test runner failed on this host, not a test of the PR (a vitest
+    run in which every test passed and the only error is the worker RPC timeout). The run
+    record gets status 'error', as a SetupError: it is run again after setup_retry_s()."""
+
+
 # ---------------------------------------------------------------- settings
 
 def _per_repo(key, repo, default=None):
@@ -423,6 +429,16 @@ def is_timeout(st: dict | None) -> bool:
     return bool(st.get('timed_out')) or str(st.get('error') or '').startswith(TIMEOUT_ERROR)
 
 
+def stale_fail(st: dict | None, before: float | None) -> bool:
+    """tangentswarm #755: True when record st is a failed run (not a timeout: #735 sends those to
+    GitHub Actions) that finished before time before, so a new Staging entry at that time runs
+    the tests again on the same head instead of reusing the old failure."""
+    if not st or st.get('status') != 'fail' or is_timeout(st) or before is None:
+        return False
+    fin = st.get('finished')
+    return isinstance(fin, (int, float)) and fin < before
+
+
 def verdict(repo: str, head: str, state_dir: Path | None = None,
             now: float | None = None) -> tuple[str, dict | None]:
     """('pass' | 'fail' | 'error' | 'running' | 'missing', record). 'error' is a runner setup
@@ -483,16 +499,22 @@ def gate_rows(rows: list, repo: str, head: str, state_dir: Path | None = None) -
 
 
 def start(repo: str, pr: int, head: str, branch: str = '',
-          state_dir: Path | None = None, spawn=None) -> dict:
+          state_dir: Path | None = None, spawn=None, rerun_before: float | None = None) -> dict:
     """Start a detached local test run for (repo, head), unless one runs or has finished.
     The check and the spawn hold the state lock: two callers (the Staging step and the Ready
     merge) start one run, not two. A run that ended in a setup error (tangentswarm #712) is
-    started again only setup_retry_s() after it finished: the fix is on the host, not in the PR."""
+    started again only setup_retry_s() after it finished: the fix is on the host, not in the PR.
+    rerun_before (tangentswarm #755): a failed run is started again when it finished before this
+    time (the PR entered the Staging place again after it). The check is made under the lock
+    on the record as it is now, so two callers with the same time start one new run, and a
+    run that finished after that time is kept."""
     d = repo_dir(repo, state_dir)
     d.mkdir(parents=True, exist_ok=True)
     with _state_lock(repo, state_dir):
         kind, cur = _verdict(repo, head, state_dir, None)
         if kind in ('running', 'pass') and cur:
+            return cur
+        if kind == 'fail' and cur and not stale_fail(cur, rerun_before):
             return cur
         if kind == 'error' and cur and time.time() - (cur.get('finished') or 0) < setup_retry_s():
             return cur
@@ -800,6 +822,26 @@ def vitest_failed_files(log_text: str) -> list[str]:
     return sorted(set(VITEST_FAILED_FILE.findall(re.sub(r'\x1b\[[0-9;]*m', '', log_text))))
 
 
+VITEST_RPC_TIMEOUT = re.compile(r'^\s*Error: \[vitest-worker\]: Timeout calling "onTaskUpdate"', re.M)
+
+
+def vitest_rpc_timeout_only(log_text: str) -> bool:
+    """tangentswarm #755: True when a failed vitest run passed every test file and every test,
+    and each of its errors is the vitest worker RPC timeout (Timeout calling "onTaskUpdate").
+    That is a host error, not a failure of the PR. The last summary of log_text counts."""
+    t = re.sub(r'\x1b\[[0-9;]*m', '', log_text)
+    files = re.findall(r'^\s*Test Files\s+(.*)$', t, re.M)
+    tests = re.findall(r'^\s*Tests\s+(.*)$', t, re.M)
+    errs = re.findall(r'^\s*Errors\s+(\d+) errors?\b', t, re.M)
+    if not files or not tests or not errs:
+        return False
+    for line in (files[-1], tests[-1]):
+        if 'fail' in line or not re.match(r'\d+ passed\b', line.strip()):
+            return False
+    n = int(errs[-1])
+    return n >= 1 and len(VITEST_RPC_TIMEOUT.findall(t)) == n
+
+
 MISSING_MODULE = re.compile(r"ModuleNotFoundError: No module named '([A-Za-z_][\w.]*)'")
 
 
@@ -977,6 +1019,9 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 })
                 print(f"--- [{g.name}] exit={r.returncode} duration={dt}s wait={gw}s exec={ge}s "
                       f"load={ld} | {mm} ---", file=log_fp, flush=True)
+                if r.returncode != 0 and g.name == 'vitest' and vitest_rpc_timeout_only(group_text):
+                    raise HostError(f"vitest exited {r.returncode} with every test passed and only "
+                                    'the vitest worker RPC timeout (Timeout calling "onTaskUpdate")')
                 if r.returncode != 0:
                     gap = setup_gap(group_text, wt, env_base.get('MN_TEST_PY'))
                     if gap:  # tangentswarm #712: the runner venv lacks a test package
@@ -989,8 +1034,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             st['failed_group'] = failed_group
             st['error'] = error
             st['status'] = 'fail' if failed_group else 'pass'
-        except SetupError as e:  # tangentswarm #712: the host's fault, not the PR's
-            st['error'] = f'runner setup error: {e}'
+        except SetupError as e:  # tangentswarm #712, #755: the host's fault, not the PR's
+            st['error'] = f"runner {'host' if isinstance(e, HostError) else 'setup'} error: {e}"
             st['status'] = 'error'
         except Exception as e:
             st['error'] = f'{type(e).__name__}: {e}'
