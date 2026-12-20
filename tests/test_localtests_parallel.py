@@ -591,3 +591,32 @@ def test_two_groups_that_wait_at_once_count_as_wait(tmp_path, monkeypatch):
                    vitest=[{'ev': 'wait', 'id': 'v', 'pid': 1, 't': 0}],
                    rs=[{'ev': 'wait', 'id': 'r', 'pid': 2, 't': 50}])
     assert L.clocks(st, 100) == (100, 0)
+
+
+def test_a_retry_wait_of_the_group_itself_counts_as_wait(tmp_path, monkeypatch):
+    """Codex on PR #805: vitest got its slot at 10, its retry waits from 20 on, and no sibling
+    runs: 20..2000 is wait, not execution."""
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
+    st = clock_rec(tmp_path,
+                   vitest=[{'ev': 'wait', 'id': 'v', 'pid': 1, 't': 0}, {'ev': 'acquired', 'id': 'v', 'pid': 1, 't': 10},
+                           {'ev': 'wait', 'id': 'v2', 'pid': 3, 't': 20}])
+    assert L.clocks(st, 2000) == (10 + 1980, 10)
+
+
+def test_a_retry_wait_while_a_sibling_runs_counts_as_execution(tmp_path, monkeypatch):
+    """Neighbor: the retry of vitest waits 20..1000 while rs executes 15..1000: execution."""
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
+    st = clock_rec(tmp_path,
+                   vitest=[{'ev': 'wait', 'id': 'v', 'pid': 1, 't': 0}, {'ev': 'acquired', 'id': 'v', 'pid': 1, 't': 10},
+                           {'ev': 'wait', 'id': 'v2', 'pid': 3, 't': 20}],
+                   rs=[{'ev': 'wait', 'id': 'r', 'pid': 2, 't': 5}, {'ev': 'acquired', 'id': 'r', 'pid': 2, 't': 15}])
+    assert L.clocks(st, 1000) == (10, 990)
+
+
+def test_the_retry_executes_again_after_its_acquire(tmp_path, monkeypatch):
+    """Neighbor: the retry got its slot at 500: 500..now is execution again."""
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: True)
+    st = clock_rec(tmp_path,
+                   vitest=[{'ev': 'wait', 'id': 'v', 'pid': 1, 't': 0}, {'ev': 'acquired', 'id': 'v', 'pid': 1, 't': 10},
+                           {'ev': 'wait', 'id': 'v2', 'pid': 3, 't': 20}, {'ev': 'acquired', 'id': 'v2', 'pid': 3, 't': 500}])
+    assert L.clocks(st, 1000) == (10 + 480, 10 + 500)

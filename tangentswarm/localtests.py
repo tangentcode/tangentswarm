@@ -504,16 +504,24 @@ def _minus_length(spans, cut) -> float:
 
 def exec_spans(st: dict, now: float) -> list:
     """tangentswarm #803 (Codex on PR #805): the time ranges in which a group of the run executes:
-    from the 'acquired' event in the group's own events file to the group's end (group_ends), or
-    to now while it runs. A wait of a sibling group in such a range is not idle time."""
+    each command of the group from its 'acquired' event (in the group's own events file) to its
+    next wait or the group's end (group_ends), or to now while it runs. A wait of a sibling group
+    in such a range is not idle time; a wait of the group itself never is in one."""
     ends = st.get('group_ends') or {}
     out = []
     for path in st.get('group_events') or []:
-        got = [float(e['t']) for e in _read_events(path) if e.get('ev') == 'acquired']
-        if not got:
-            continue
         end = ends.get(str(path))
-        out.append((min(got), float(end) if isinstance(end, (int, float)) else now))
+        end = float(end) if isinstance(end, (int, float)) else now
+        # One range per command (Codex on PR #805): a group runs its commands one after the
+        # other (the group command, then a vitest retry), so a command executes from its
+        # 'acquired' to the next 'wait' of the group, or to the group's end.
+        evs = sorted({(float(e['t']), e['ev'], e['id']) for e in _read_events(path)
+                      if e.get('ev') in ('wait', 'acquired')})
+        for i, (t, ev, _id) in enumerate(evs):
+            if ev != 'acquired':
+                continue
+            nxt = next((u for u, ev2, _ in evs[i + 1:] if ev2 == 'wait'), None)
+            out.append((t, min(end, nxt) if nxt is not None else end))
     return out
 
 
