@@ -128,6 +128,24 @@ def test_host_reports_an_unreadable_memory():
     assert got['mem'] is None and 'no systemd' in got['mem_error'] and got['claudes'] == 2
 
 
+def test_host_counts_open_and_working_claudes_from_one_read():
+    """tangentswarm #745: claudes and claudes_working come from one call, so they agree."""
+    calls = []
+
+    def counts():
+        calls.append(1)
+        return 5, 2
+    got = LS.host(mem=lambda: None, counts=counts, loadavg=lambda: (1, 2, 3), cpus=lambda: 4)
+    assert (got['claudes'], got['claudes_working'], len(calls)) == (5, 2, 1)
+
+    def boom():
+        raise OSError('no sessions')
+    got = LS.host(mem=lambda: None, counts=boom, loadavg=lambda: (1, 2, 3), cpus=lambda: 4)
+    assert got['claudes'] is None and got['claudes_working'] is None
+    got = LS.host(mem=lambda: None, counted=lambda: 3, loadavg=lambda: (1, 2, 3), cpus=lambda: 4)
+    assert got['claudes'] == 3 and got['claudes_working'] is None
+
+
 def test_procs_reads_proc(tmp_path):
     d = tmp_path / '42'
     d.mkdir()

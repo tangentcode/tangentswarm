@@ -185,17 +185,18 @@ def test_dump_boards_prints_the_names_and_the_labels(tmp_path):
 
 
 # ---- the start capacity in the windows snapshot (tangentswarm #553) --------------------------
-def _host(ds, claudes, load=0.0):
+def _host(ds, claudes, load=0.0, working=None):
     from tangentswarm import slots
     return dict(load=[load, load, load], cpus=4, mem=None, mem_error='no cgroup', claudes=claudes,
-                max_claudes=slots.MAX_CLAUDES)
+                claudes_working=working, max_claudes=slots.MAX_CLAUDES)
 
 
 def test_start_capacity_is_the_capacity_line_of_the_agents_screen(dump_status):
     from tangentswarm import agents_view, livestate, slots
     ds = dump_status('[project]\nnumber = 4\n')
     free = ds.start_capacity(_host(ds, 0))
-    assert free == {'free': slots.MAX_CLAUDES, 'why': '', 'claudes': 0, 'max_claudes': slots.MAX_CLAUDES}
+    assert free == {'free': slots.MAX_CLAUDES, 'why': '', 'claudes': 0, 'max_claudes': slots.MAX_CLAUDES,
+                    'working': None}
     full = _host(ds, slots.MAX_CLAUDES)
     none = ds.start_capacity(full)
     assert none['free'] == 0 and none['why'] == f'{slots.MAX_CLAUDES} Claudes run (cap {slots.MAX_CLAUDES})'
@@ -213,7 +214,8 @@ def test_start_capacity_says_unknown_when_the_host_cannot_be_read(dump_status, m
         raise OSError('no /proc')
 
     monkeypatch.setattr(livestate, 'host', boom)
-    assert ds.start_capacity() == {'free': None, 'why': 'OSError: no /proc', 'claudes': None, 'max_claudes': None}
+    assert ds.start_capacity() == {'free': None, 'why': 'OSError: no /proc', 'claudes': None, 'max_claudes': None,
+                                   'working': None}
 
 
 def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatch):
@@ -221,11 +223,30 @@ def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatc
     ds = dump_status('[project]\nnumber = 4\n')
     monkeypatch.setattr(tmux_status, 'read_windows', lambda session: [])
     monkeypatch.setattr(ds, 'window_activity', lambda session: {})
-    monkeypatch.setattr(livestate, 'host', lambda: _host(ds, 1))
+    monkeypatch.setattr(livestate, 'host', lambda: _host(ds, 1, working=1))
     from tangentswarm import slots
     snap = ds.snapshot('swarm-test')
     assert snap['ok'] and snap['windows'] == []
-    assert snap['capacity'] == {'free': slots.MAX_CLAUDES - 1, 'why': '', 'claudes': 1, 'max_claudes': slots.MAX_CLAUDES}
+    assert snap['capacity'] == {'free': slots.MAX_CLAUDES - 1, 'why': '', 'claudes': 1, 'max_claudes': slots.MAX_CLAUDES,
+                                'working': 1}
+
+
+# tangentswarm #745: the Table view shows "<N> of <M> workers open (<K> working)": K is how many of
+# the counted Claudes are busy. K is None when it is not known or more than N.
+def test_start_capacity_carries_the_working_claudes(dump_status, monkeypatch):
+    from tangentswarm import slots
+    ds = dump_status('[project]\nnumber = 4\n')
+    cap = slots.MAX_CLAUDES + 3
+    monkeypatch.setattr(slots, 'MAX_CLAUDES', cap)
+    got = ds.start_capacity(_host(ds, 3, working=1))
+    assert (got['claudes'], got['max_claudes'], got['working']) == (3, cap, 1)
+    assert ds.start_capacity(_host(ds, 3, working=4))['working'] is None    # never more than open
+    assert ds.start_capacity(_host(ds, None, working=1))['working'] is None
+    assert ds.start_capacity(_host(ds, 3, working=True))['working'] is None
+    legacy = _host(ds, 3)
+    del legacy['claudes_working']                                            # an older host dict
+    assert ds.start_capacity(legacy)['working'] is None
+    json.dumps(got)
 
 
 # tangentswarm #663: the Table view shows "<X> of <Y> agents active" from the counted Claudes

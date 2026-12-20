@@ -25,6 +25,9 @@ describe('icon state', () => {
     const cls = (n: number) => iconState(idx, [ref(n)]).cls
     expect([1, 2, 3, 4, 5, 6, 7, 8].map(cls)).toEqual(['working', 'idle', 'limit', 'blocked', 'dead', 'parked', 'parked', 'none'])
     expect(iconState(idx, [ref(8)]).label).toBe('worker: no worker yet')
+    // #745: yellow is a Claude idle at its prompt, not one that needs input
+    expect(iconState(idx, [ref(2)]).label).toBe('worker: idle at prompt (w2)')
+    expect(iconState(idx, [ref(2)]).label).not.toContain('input')
   })
 
   it('is unknown, not "no worker", while the windows snapshot is not loaded', () => {

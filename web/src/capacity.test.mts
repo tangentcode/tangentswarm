@@ -22,11 +22,19 @@ describe('capacityLine', () => {
   })
 })
 
-// tangentswarm #663: the Table view status line.
+// tangentswarm #663, #745: the Table view status line.
 describe('agentsLine', () => {
-  it('says how many of the capped agents are active', () => {
-    expect(agentsLine({free: 2, why: '', claudes: 3, max_claudes: 5})).toBe('3 of 5 agents active')
-    expect(agentsLine({free: 0, why: 'x', claudes: 0, max_claudes: 1})).toBe('0 of 1 agent active')
+  it('says how many of the capped workers are open and how many of them work', () => {
+    expect(agentsLine({free: 2, why: '', claudes: 3, max_claudes: 5, working: 1})).toBe('3 of 5 workers open (1 working)')
+    expect(agentsLine({free: 0, why: 'x', claudes: 0, max_claudes: 1, working: 0})).toBe('0 of 1 worker open (0 working)')
+    expect(agentsLine({free: 0, why: 'x', claudes: 10, max_claudes: 10, working: 2})).toBe('10 of 10 workers open (2 working)')
+  })
+
+  it('leaves out the working count when it is not known or more than the open count', () => {
+    expect(agentsLine({free: 2, why: '', claudes: 3, max_claudes: 5})).toBe('3 of 5 workers open')   // an older server
+    expect(agentsLine({free: 2, why: '', claudes: 3, max_claudes: 5, working: null})).toBe('3 of 5 workers open')
+    expect(agentsLine({free: 2, why: '', claudes: 3, max_claudes: 5, working: 4})).toBe('3 of 5 workers open')
+    expect(agentsLine({free: 2, why: '', claudes: 3, max_claudes: 5, working: 0.5 as any})).toBe('3 of 5 workers open')
   })
 
   it('shows nothing when a count is not known', () => {

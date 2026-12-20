@@ -272,18 +272,22 @@ def agent_rows(panes, table, sess, cards, cpu=None, screen=None, now=None, branc
     return rows
 
 
-def host(mem=launches.memory, counted=slots.live_claudes, loadavg=os.getloadavg, cpus=os.cpu_count):
-    """{load, cpus, mem (launches.memory, or None), mem_error, claudes, max_claudes}."""
+def host(mem=launches.memory, counted=None, loadavg=os.getloadavg, cpus=os.cpu_count,
+         counts=slots.claude_counts):
+    """{load, cpus, mem (launches.memory, or None), mem_error, claudes, claudes_working,
+    max_claudes}. claudes and claudes_working (tangentswarm #745) come from one read
+    (counts, slots.claude_counts); counted, when given, gives claudes only, and
+    claudes_working is then None. Each is None when it cannot be read."""
     try:
         m, err = mem(), ''
     except Exception as e:
         m, err = None, f"{type(e).__name__}: {e}"
     try:
-        n = counted()
+        n, k = (counted(), None) if counted is not None else counts()
     except Exception:
-        n = None
+        n, k = None, None
     return dict(load=list(loadavg()), cpus=cpus() or 1, mem=m, mem_error=err, claudes=n,
-                max_claudes=slots.MAX_CLAUDES)
+                claudes_working=k, max_claudes=slots.MAX_CLAUDES)
 
 
 def capacity(h):

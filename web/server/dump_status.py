@@ -154,15 +154,21 @@ def start_capacity(host=None):
     """How many more workers the swarm can start now, for the header of the Windows tab
     (tangentswarm #553): {free, why}. It is the capacity line of the Agents screen of
     `swarm-events` (livestate.capacity). free is None when the host state cannot be read.
-    claudes and max_claudes (tangentswarm #663) are the counted Claudes and their cap, for the
-    "<X> of <Y> agents active" line of the Table view; each is None when it is not known."""
+    claudes and max_claudes (tangentswarm #663) are the counted Claudes and their cap, and
+    working (tangentswarm #745) is how many of the counted Claudes are busy, for the
+    "<N> of <M> workers open (<K> working)" line of the Table view; each is None when it is
+    not known. working is None also when it is more than claudes, so the line never lies."""
     try:
         h = livestate.host() if host is None else host
         free, why = livestate.capacity(h)
     except Exception as e:  # the windows must still show
-        return {'free': None, 'why': f'{type(e).__name__}: {e}'[:200], 'claudes': None, 'max_claudes': None}
-    return {'free': int(free), 'why': why or '', 'claudes': count_or_none(h.get('claudes')),
-            'max_claudes': count_or_none(h.get('max_claudes'))}
+        return {'free': None, 'why': f'{type(e).__name__}: {e}'[:200], 'claudes': None, 'max_claudes': None,
+                'working': None}
+    claudes, working = count_or_none(h.get('claudes')), count_or_none(h.get('claudes_working'))
+    if claudes is None or (working is not None and working > claudes):
+        working = None
+    return {'free': int(free), 'why': why or '', 'claudes': claudes,
+            'max_claudes': count_or_none(h.get('max_claudes')), 'working': working}
 
 
 def count_or_none(v):

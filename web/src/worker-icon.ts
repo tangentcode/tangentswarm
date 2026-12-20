@@ -46,7 +46,7 @@ export function iconState(idx: Index | null | undefined, refs: string[], needsIn
   if (w && w.kind === 'live') {
     const s = w.state;
     if (s === 'working') return { cls: 'working', label: `worker: working (${w.window})` };
-    if (s === 'idle') return { cls: 'idle', label: `worker: idle, waits for input (${w.window})` };
+    if (s === 'idle') return { cls: 'idle', label: `worker: idle at prompt (${w.window})` };
     if (s === 'limit') return { cls: 'limit', label: `worker: waits for its usage limit to reset (${w.window})` };
     if (s === 'blocked') return { cls: 'blocked', label: `worker: blocked on a screen that needs attention (${w.window})` };
     return { cls: 'idle', label: `worker: live (${w.window})` };
