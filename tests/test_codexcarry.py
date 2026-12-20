@@ -105,13 +105,26 @@ def test_a_carry_at_the_round_limit_is_still_a_carry_and_not_a_needs_input():
 
 
 def test_another_patch_at_the_round_limit_goes_to_needs_input_and_never_asks():
+    # tangentswarm #790: the limit counts the rounds after the last clean pass (A, round 1)
+    CR.log_round(7, A, 'test')
+    for k in range(CR.LIMIT):
+        CR.log_round(7, f'{k:040x}', 'test')
+    sent = []
+    res, calls, _ = ask(pr(comments=[receipt(A)]), table={A: 'P1', B: 'P2'},
+                        route=lambda *a, **k: sent.append(a) or True)
+    assert res['kind'] == 'limit' and calls == [] and len(sent) == 1 and rows(CR.CARRY) == []
+
+
+def test_another_patch_after_a_clean_last_round_gets_a_review_not_the_limit():
+    # tangentswarm #790 (platform#1081): the last of LIMIT rounds was clean, so no round since
+    # the clean pass counts and the new patch gets a Codex review
     for k in range(CR.LIMIT - 1):
         CR.log_round(7, f'{k:040x}', 'test')
     CR.log_round(7, A, 'test')
     sent = []
     res, calls, _ = ask(pr(comments=[receipt(A)]), table={A: 'P1', B: 'P2'},
                         route=lambda *a, **k: sent.append(a) or True)
-    assert res['kind'] == 'limit' and calls == [] and len(sent) == 1 and rows(CR.CARRY) == []
+    assert res['kind'] == 'ask' and ghretry.comment_body(calls[-1]) == CR.ASK and sent == []
 
 
 def test_findings_on_the_last_head_get_a_review_and_no_patch_read():

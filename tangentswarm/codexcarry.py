@@ -16,6 +16,17 @@ line next to them, gives another patch: Codex reviews that head. A patch that Gi
 not give in full (a binary file, a file too big, 300 files or more) is unknown: Codex
 reviews it.
 
+A merge or rebase on main can also drop a change of the PR that main already landed
+(tangentswarm #790: platform#1081 dropped a test file that main got in the same form). Then
+the patch differs, but the new head adds nothing that Codex did not see. find() also carries
+when both of these hold:
+  - each hunk of the new patch (file, status, lines without the hunk header) is a hunk of the
+    old patch: the new head adds no hunk and changes none;
+  - each hunk that the new patch dropped is on main in the same place: all its lines
+    (context, removed and added, in order) are one contiguous run of a hunk of the same file
+    in main's diff since the old merge-base (compare old merge-base...base, three dots).
+Any other change, or a diff that GitHub does not give in full, gets a Codex review.
+
 On a carry the swarm posts one marker comment that names the head and the clean head, and
 logs a codex-carry event ("skipped: same patch"). The readers of a Codex result on the head
 (advance.codex_decision, tick.codex_status, tick.codex_reviewed_head, the watchdog) take the
@@ -25,6 +36,7 @@ the same read (carried()).
 import hashlib
 import json
 import re
+from collections import Counter
 
 MARK = '<!-- swarm-codex-carry'
 MARK_RE = re.compile(r'<!-- swarm-codex-carry\s*(\{.*?\})\s*-->', re.S)
@@ -37,9 +49,14 @@ def _login(node):
     return name[:-len('[bot]')] if name.endswith('[bot]') else name
 
 
-def body(head, frm, pid):
-    """The marker comment for head, carried from frm."""
+def body(head, frm, pid, landed=False):
+    """The marker comment for head, carried from frm. landed: the patch only dropped changes
+    that main already landed (tangentswarm #790)."""
     d = json.dumps({'head': head, 'from': frm, 'patch': pid})
+    if landed:
+        return (f"Codex review skipped for {head[:8]}: the PR's patch is the patch of {frm[:8]}, where Codex "
+                f"was clean, less changes that main already landed. The clean result carries forward "
+                f"(tangentswarm #790).\n\n{MARK} {d} -->")
     return (f"Codex review skipped for {head[:8]}: the PR's patch is the same as on {frm[:8]}, where Codex "
             f"was clean (only the base moved). The clean result carries forward (tangentswarm #162).\n\n"
             f"{MARK} {d} -->")
@@ -109,8 +126,41 @@ def normalize(files):
     return hashlib.sha256('\n'.join(sorted(parts)).encode()).hexdigest()
 
 
-def patch(repo, base, head, sh=None):
-    """The patch id of head against its merge-base with base (GitHub compare), or None."""
+def hunks(files):
+    """A Counter of the hunks of GitHub compare files, or None when a patch is not given in
+    full (as normalize). A hunk is (status, previous name, name, its lines without the
+    header); a pure rename is one hunk with no lines."""
+    if normalize(files) is None:
+        return None
+    out = Counter()
+    for f in files:
+        key = (f.get('status'), f.get('previous_filename') or '', f['filename'])
+        cur = None
+        for line in (f.get('patch') or '').split('\n'):
+            if line.startswith('@@'):
+                if cur is not None:
+                    out[key + (tuple(cur),)] += 1
+                cur = []
+            elif cur is not None:
+                cur.append(line)
+        if cur is not None:
+            out[key + (tuple(cur),)] += 1
+        elif not f.get('patch'):
+            out[key + ((),)] += 1
+    return out
+
+
+class Patch(str):
+    """A patch id (a str, so == compares ids) with the hunks and the merge-base it came from."""
+
+    def __new__(cls, pid, hunks=None, merge_base=None):
+        p = super().__new__(cls, pid)
+        p.hunks, p.merge_base = hunks, merge_base
+        return p
+
+
+def compare(repo, base, head, sh=None):
+    """The GitHub compare of base...head (a dict), or None."""
     from . import tick
     sh = sh or (lambda argv: tick.sh(argv))
     try:
@@ -120,7 +170,68 @@ def patch(repo, base, head, sh=None):
         d = json.loads(r.stdout or 'null')
     except Exception:
         return None
-    return normalize((d or {}).get('files')) if isinstance(d, dict) else None
+    return d if isinstance(d, dict) else None
+
+
+def patch(repo, base, head, sh=None):
+    """The patch id of head against its merge-base with base (GitHub compare), or None. It is
+    a Patch: it also has the hunks and the merge-base sha, for landed()."""
+    d = compare(repo, base, head, sh)
+    pid = normalize(d.get('files')) if d else None
+    if pid is None:
+        return None
+    return Patch(pid, hunks(d['files']), ((d.get('merge_base_commit') or {}).get('sha')) or None)
+
+
+def _hunk_lines(patch):
+    """The hunks of one file patch: a list of line lists, with no hunk headers."""
+    out, cur = [], None
+    for line in (patch or '').split('\n'):
+        if line.startswith('@@'):
+            cur = []
+            out.append(cur)
+        elif cur is not None:
+            cur.append(line)
+    return out
+
+
+def _runs(seq, lines):
+    """The number of non-overlapping places where seq is a contiguous run of lines."""
+    k, i, n = 0, 0, len(seq)
+    while n and i + n <= len(lines):
+        if lines[i:i + n] == seq:
+            k, i = k + 1, i + n
+        else:
+            i += 1
+    return k
+
+
+def landed(old, new, main_files):
+    """True when the new patch is the old one less hunks that main landed (tangentswarm #790):
+    each hunk of new is a hunk of old, at least one hunk was dropped, and each dropped hunk is
+    on main in the same place: all its lines (context, removed and added, in order) are one
+    contiguous run of a hunk of the same file in main_files (the compare of the old
+    merge-base...base). The same lines elsewhere in the file do not count (Codex on PR #800).
+    Pure."""
+    oh, nh = getattr(old, 'hunks', None), getattr(new, 'hunks', None)
+    if oh is None or nh is None or not isinstance(main_files, list):
+        return False
+    if any(nh[k] > oh[k] for k in nh):
+        return False  # the new head adds or changes a hunk
+    dropped = oh - nh
+    if not dropped:
+        return False
+    on_main = {}  # a file with no patch (or past GitHub's 300) shows nothing: its hunks need a review
+    for f in main_files:
+        if f.get('filename'):
+            on_main.setdefault(f['filename'], []).extend(_hunk_lines(f.get('patch')))
+    for (status, prev, name, lines), k in dropped.items():
+        seq = list(lines)
+        if not any(ln.startswith(('+', '-')) for ln in seq):
+            return False  # a dropped pure rename (or no change): no line shows it on main
+        if sum(_runs(seq, h) for h in on_main.get(name, [])) < k:
+            return False
+    return True
 
 
 def last_head(n, repo, store):
@@ -145,9 +256,13 @@ def last_head(n, repo, store):
     return best[1] if best else None
 
 
-def find(n, head, full, repo, store, patch_of=None):
+LANDED_WHY = 'only drops changes that main landed'
+
+
+def find(n, head, full, repo, store, patch_of=None, compare_of=None):
     """(from_head, patch id, why) when head can carry the clean result of the last reviewed
-    head, else (None, None, why)."""
+    head, else (None, None, why). compare_of(repo, base, head) is the GitHub compare (compare);
+    it is read only for a patch that differs, to see whether main landed the dropped hunks."""
     frm = last_head(n, repo, store)
     if not frm or frm == head:
         return None, None, 'no earlier reviewed head'
@@ -162,5 +277,10 @@ def find(n, head, full, repo, store, patch_of=None):
     if not old or not new:
         return None, None, 'patch unknown'
     if old != new:
+        mb = getattr(old, 'merge_base', None)
+        if mb and getattr(old, 'hunks', None) is not None and getattr(new, 'hunks', None) is not None:
+            main = (compare_of or compare)(repo, mb, base)
+            if main and landed(old, new, main.get('files')):
+                return frm, str(new), f"the patch of {frm[:8]}, where Codex was clean, {LANDED_WHY}"
         return None, None, f"the patch differs from {frm[:8]}"
-    return frm, new, f"same patch as {frm[:8]}, where Codex was clean"
+    return frm, str(new), f"same patch as {frm[:8]}, where Codex was clean"
