@@ -30,6 +30,27 @@ tangentswarm #737: when TEST_SLOT_STATE_FILE names a file, test-slot appends one
 when it starts to wait for a slot ({"ev": "wait", "id", "pid", "t"}) and one when it holds the
 slot ({"ev": "acquired", "id", "pid", "t"}). A caller (the local Staging runner) reads the exact
 wait and run times from it, without reading stderr. A write that fails is ignored.
+
+tangentswarm #738 (Staging waited up to 19 min for the slot behind worker jobs):
+  5. Priority. TEST_SLOT_PRIORITY=high (the local Staging runner, localtests.py) marks a waiter
+     as Staging. While it waits it keeps a priority hold: SLOT_DIR/priority-ID.want, locked with
+     flock for as long as the hold lives, so a crashed holder leaves an unlocked file that the
+     next reader removes. A normal waiter takes a slot only when more slots are free than there
+     are uncovered holds, so Staging gets the next released slot instead of a blind poll race.
+  6. A caller (localtests.run_once) can keep one hold across many test-slot runs and pass its
+     id in TEST_SLOT_HOLD. A job that runs with that id records it in its lease: a hold whose
+     job holds a slot is covered and does not block the other slots. Between two runs the hold
+     is uncovered, so a worker cannot take the slot from Staging between its groups.
+  7. Wait diagnostics. A caller that waits longer than TEST_SLOT_WAIT_LOG seconds (default 5)
+     logs each lease that holds a slot (pid or pane, command, age) and the priority holds it
+     yields to, again every minute, and the total wait when it gets a slot. The lease records
+     the wait in 'waited'.
+  8. Slot count (measured on tcode, 2026-12-20): 7.7G RAM, 4 CPUs, 4G swap with 2G in use.
+     swarm-workers.slice has MemoryMax 6.5G, the workers use about 3.1G of it (peak 5.6G).
+     A second slot at TEST_SLOT_MEMMAX 2G (4G of tests on top of 3.1G of workers) goes past the
+     slice max and brings back the methodology #217 OOM thrash; a smaller cap fails vitest and
+     mna. So TEST_SLOTS stays 1 and there is no dedicated Staging slot: priority (5, 6) gives
+     Staging the slot instead.
 """
 import contextlib
 import fcntl
@@ -51,6 +72,13 @@ DEFAULT_MAX = 1800
 TAG = "TEST_SLOT_LEASE"
 EXPIRED = 124
 STATE_FILE_ENV = "TEST_SLOT_STATE_FILE"
+PRIORITY_ENV = "TEST_SLOT_PRIORITY"  # 'high': a Staging waiter (#738)
+HOLD_ENV = "TEST_SLOT_HOLD"  # the id of a priority hold that a caller keeps across runs
+DEFAULT_WAIT_LOG = 5
+WAIT_LOG_REPEAT = 60
+POLL = 0.1
+PRIORITY_POLL = 0.02
+STALE_TMP = 60  # seconds before a leftover .priority-*.tmp file is removed
 
 
 def slot_dir():
@@ -64,6 +92,15 @@ def max_seconds(env=None):
     value = int(env.get("TEST_SLOT_MAX_SECONDS", str(DEFAULT_MAX)))
     if value < 1:
         raise ValueError("not positive")
+    return value
+
+
+def wait_log_seconds(env=None):
+    """TEST_SLOT_WAIT_LOG: log the slot holders after this many seconds of wait. Raises ValueError."""
+    env = os.environ if env is None else env
+    value = float(env.get("TEST_SLOT_WAIT_LOG", str(DEFAULT_WAIT_LOG)))
+    if value < 0:
+        raise ValueError("negative")
     return value
 
 
@@ -495,6 +532,128 @@ def report(event, token, env=None, now=None):
         pass
 
 
+# -- priority (#738) --------------------------------------------------------------------------
+
+def priority_path(cache, hold):
+    return Path(cache) / f"priority-{hold}.want"
+
+
+@contextlib.contextmanager
+def priority_hold(cache=None, hold=None, cmd=""):
+    """Keep a Staging priority hold while the block runs; yields its id. The file is locked
+    before it gets its name (temp file plus rename), so a reader never sees a live hold as
+    unlocked. On exit the file is removed before its lock goes."""
+    cache = slot_dir() if cache is None else Path(cache)
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    hold = hold or uuid.uuid4().hex
+    path = priority_path(cache, hold)
+    tmp = cache / f".priority-{hold}.tmp"
+    f = open(tmp, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(dict(hold=hold, pid=os.getpid(), started=time.time(), cmd=cmd[:300])))
+        f.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        f.close()
+        raise
+    try:
+        yield hold
+    finally:
+        path.unlink(missing_ok=True)
+        fcntl.flock(f, fcntl.LOCK_UN)
+        f.close()
+
+
+def _live(path):
+    """True while the holder of a priority file keeps its lock. An unlocked file (its holder
+    crashed) is removed. A missing file is not live."""
+    try:
+        f = open(path)
+    except OSError:
+        return False
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        path.unlink(missing_ok=True)
+        return False
+
+
+def hold_live(cache, hold):
+    return bool(hold) and _live(priority_path(cache, hold))
+
+
+def live_holds(cache):
+    """The ids of the live priority holds; removes the files of dead holders."""
+    cache = Path(cache)
+    for f in cache.glob(".priority-*.tmp"):
+        # A holder that died between open and rename. A young temp file can be a live holder
+        # between its open and its flock, so only an old one is touched.
+        try:
+            old = time.time() - f.stat().st_mtime > STALE_TMP
+        except OSError:
+            continue
+        if old:
+            _live(f)
+    return sorted(f.name[len("priority-"):-len(".want")] for f in cache.glob("priority-*.want") if _live(f))
+
+
+def waiting_holds(cache, rows=None):
+    """The live priority holds that no held slot covers: the Staging callers that want a slot
+    now. rows: the leases (default: read now)."""
+    holds = live_holds(cache)
+    if not holds:
+        return []
+    rows = leases(cache) if rows is None else rows
+    covered = {l.get("hold") for l in rows if l.get("held") and l.get("hold")}
+    return [h for h in holds if h not in covered]
+
+
+def acquire(cache, slots, reserve=0):
+    """Take one free slot lock and leave at least `reserve` other slots free for the priority
+    waiters. Returns (slot, file) or None. The extra locks taken to count free slots are
+    released before it returns."""
+    if reserve >= slots:
+        return None  # every slot is spoken for: do not even race the priority waiters for it
+    got = []
+    for slot in range(slots):
+        lock = open(Path(cache) / f"slot-{slot}.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            continue
+        got.append((slot, lock))
+        if len(got) > reserve:
+            break
+    keep = got[0] if len(got) > reserve else None
+    for item in got:
+        if item is not keep:
+            fcntl.flock(item[1], fcntl.LOCK_UN)
+            item[1].close()
+    return keep
+
+
+def report_wait(cache, waited, yielded, out=None):
+    """Log who holds the slots and which priority holds this caller yields to (#738)."""
+    now = time.time()
+    rows = [l for l in leases(cache) if l["held"]]
+    lines = [f"test-slot: waited {int(waited)} s for a slot"]
+    lines += [f"  {describe(l, now)} (pid {l.get('pid')}, since {time.strftime('%H:%M:%S', time.localtime(float(l.get('started') or now)))})"
+              for l in rows]
+    if not rows:
+        lines.append("  no lease file names the holder")
+    for hold in yielded:
+        d = _read(priority_path(cache, hold)) or {}
+        lines.append(f"  yielding to Staging priority hold {hold} (pid {d.get('pid')}, {(d.get('cmd') or '?')[:120]})")
+    print("\n".join(lines), file=sys.stderr if out is None else out, flush=True)
+
+
 # -- the wrapper ------------------------------------------------------------------------------
 
 def run_capped(command, env, lock_fd, memmax_text, memmax, unit, use_scope, max_s, kill=kill_job):
@@ -601,62 +760,84 @@ def main(argv=None, run=run_capped):
     except ValueError:
         print("test-slot: TEST_SLOT_MAX_SECONDS must be a positive integer", file=sys.stderr)
         return 2
+    try:
+        wait_log = wait_log_seconds()
+    except ValueError:
+        print("test-slot: TEST_SLOT_WAIT_LOG must be a number of seconds", file=sys.stderr)
+        return 2
+    high = os.environ.get(PRIORITY_ENV, "").lower() == "high"
+    parent_hold = (os.environ.get(HOLD_ENV) or None) if high else None
     cache = slot_dir()
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     notice = False
     token = uuid.uuid4().hex
     report("wait", token)
-    while True:
-        for slot in range(slots):
-            lock = open(cache / f"slot-{slot}.lock", "a")
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                lock.close()
-                continue
-            report("acquired", token)
-            # Inherit the lease: if the wrapper dies, its command still holds it.
-            unit = f"swarm-test-{uuid.uuid4().hex}"
-            try:
-                command = vitest_limits(argv)
-                env = dict(os.environ)
-                env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
-                if not shutil.which(command[0], path=env.get("PATH")):
-                    if "/" in command[0] and os.path.exists(command[0]):
-                        raise PermissionError()
-                    raise FileNotFoundError()
-                use_scope = (not env.get("TEST_SLOT_NO_SCOPE") and user_bus_ok(env)
-                             and scope_works(env, memmax_text))
-                write_lease(cache, dict(slot=slot, pid=os.getpid(), unit=unit, scope=use_scope,
-                                        pane=os.environ.get("TMUX_PANE") or None, cwd=os.getcwd(),
-                                        started=time.time(), max=max_s, cmd=" ".join(argv)[:300]))
-                status, killed, expired = run(command, env, lock.fileno(), memmax_text, memmax, unit,
-                                              use_scope, max_s)
-                if expired:
-                    print(f"test-slot: the job ran past the max of {max_s} s (TEST_SLOT_MAX_SECONDS); "
-                          "killed it and every process it started, and released the slot", file=sys.stderr, flush=True)
-                    return EXPIRED
-                if killed:
-                    print(f"test-slot: killed by memory cap {memmax_text}; run fewer files or --maxWorkers=1",
-                          file=sys.stderr, flush=True)
-                    return status if status != 0 else 137
-                return status
-            except FileNotFoundError:
-                print(f"test-slot: command not found: {argv[0]}", file=sys.stderr)
-                return 127
-            except PermissionError:
-                print(f"test-slot: command not executable: {argv[0]}", file=sys.stderr)
-                return 126
-            finally:
-                drop_lease(cache, slot, unit)
-                # Release the shared open-file-description lock even if a detached
-                # server inherited this fd. Closing only our copy leaves it leased forever.
-                fcntl.flock(lock, fcntl.LOCK_UN)
-                lock.close()
-        if not notice:
-            print(f"test-slot: waiting for one of {slots} test/browser slots", file=sys.stderr, flush=True)
-            notice = True
-        time.sleep(0.1)
+    own = contextlib.ExitStack()  # this waiter's own priority hold, while it waits
+    own_hold = None
+    t0 = time.monotonic()
+    next_log = wait_log
+    with own:
+        while True:
+            yielded = [] if high else waiting_holds(cache)
+            got = acquire(cache, slots, reserve=len(yielded))
+            if got is not None:
+                break
+            if high and own_hold is None and not hold_live(cache, parent_hold):
+                own_hold = own.enter_context(priority_hold(cache, cmd=" ".join(argv)))
+            if not notice:
+                print(f"test-slot: waiting for one of {slots} test/browser slots"
+                      + (" (Staging priority)" if high else ""), file=sys.stderr, flush=True)
+                notice = True
+            waited = time.monotonic() - t0
+            if waited >= next_log:
+                report_wait(cache, waited, yielded)
+                next_log = waited + WAIT_LOG_REPEAT
+            time.sleep(PRIORITY_POLL if high else POLL)
+        slot, lock = got
+        report("acquired", token)
+        waited = time.monotonic() - t0
+        if notice and waited >= wait_log:
+            print(f"test-slot: got slot {slot} after {int(waited)} s", file=sys.stderr, flush=True)
+        # Inherit the lease: if the wrapper dies, its command still holds it.
+        unit = f"swarm-test-{uuid.uuid4().hex}"
+        try:
+            command = vitest_limits(argv)
+            env = dict(os.environ)
+            env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+            if not shutil.which(command[0], path=env.get("PATH")):
+                if "/" in command[0] and os.path.exists(command[0]):
+                    raise PermissionError()
+                raise FileNotFoundError()
+            use_scope = (not env.get("TEST_SLOT_NO_SCOPE") and user_bus_ok(env)
+                         and scope_works(env, memmax_text))
+            write_lease(cache, dict(slot=slot, pid=os.getpid(), unit=unit, scope=use_scope,
+                                    pane=os.environ.get("TMUX_PANE") or None, cwd=os.getcwd(),
+                                    started=time.time(), max=max_s, cmd=" ".join(argv)[:300],
+                                    priority=high, hold=parent_hold, waited=round(waited, 1)))
+            own.close()  # the slot is ours: the own hold is done (a parent hold is now covered)
+            status, killed, expired = run(command, env, lock.fileno(), memmax_text, memmax, unit,
+                                          use_scope, max_s)
+            if expired:
+                print(f"test-slot: the job ran past the max of {max_s} s (TEST_SLOT_MAX_SECONDS); "
+                      "killed it and every process it started, and released the slot", file=sys.stderr, flush=True)
+                return EXPIRED
+            if killed:
+                print(f"test-slot: killed by memory cap {memmax_text}; run fewer files or --maxWorkers=1",
+                      file=sys.stderr, flush=True)
+                return status if status != 0 else 137
+            return status
+        except FileNotFoundError:
+            print(f"test-slot: command not found: {argv[0]}", file=sys.stderr)
+            return 127
+        except PermissionError:
+            print(f"test-slot: command not executable: {argv[0]}", file=sys.stderr)
+            return 126
+        finally:
+            drop_lease(cache, slot, unit)
+            # Release the shared open-file-description lock even if a detached
+            # server inherited this fd. Closing only our copy leaves it leased forever.
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
 
 
 def entry():
