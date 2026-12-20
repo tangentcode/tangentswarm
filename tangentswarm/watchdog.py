@@ -308,6 +308,29 @@ def place_results(staging, result=None):
     return seen, notes, held
 
 
+def released(left, staging, held, now, grace=None, repo=None):
+    """tangentswarm #733: the Staging PRs that the place does not hold and that it moved out of
+    Staging less than grace s ago (left: stagingplace.last_left, {pr, repo, to, at}). The
+    place moves a card only after its checks passed, so a board snapshot that still lists
+    such a PR in Staging is behind: it is no stall. A record of another repo (keyed by
+    repo, class 4), with no time or from the future, releases nothing."""
+    g = PROMOTE_GRACE if grace is None else grace
+    if not isinstance(left, dict) or left.get('repo') != (repo or REPO):
+        return set()
+    n, at = left.get('pr'), left.get('at')
+    try:
+        age = now - float(at)
+    except (TypeError, ValueError):
+        return set()
+    return {n} if n in staging and n not in (held or {}) and 0 <= age < g else set()
+
+
+def staging_prs(snap):
+    """The open PR numbers in the Staging column of a board snapshot."""
+    from . import boardcache
+    return [c['number'] for it, c in boardcache.open_prs(snap) if boardcache.col(it) == board.STAGING]
+
+
 # -- sweeps (item 6) -------------------------------------------------------------------------
 
 def issue_sweep(snap, hold=()):
@@ -375,7 +398,7 @@ class Watchdog:
     def __init__(self, g=None, promoter=None, dry=False, out=say, st=None, panes=None, alert=None,
                  wake=None, incident=None, move=None, kill=None, hung_sample=None, on_main=merge_on_main,
                  sitting=None, autosit=None, runs=None, colsweep=None, slot_sweep=None, place_result=None,
-                 scope_sweep=None, schedule=None, now=None):
+                 scope_sweep=None, schedule=None, now=None, place_left=None, recheck=None):
         from . import alerts, hung, panewatch
         self._g, self.promoter, self.dry, self.out = g, promoter, dry, out
         self.st = st or alerts.state()
@@ -394,6 +417,8 @@ class Watchdog:
         self.slot_sweep = slot_sweep  # tangentswarm #405: testslot.sweep; injectable for tests
         self.scope_sweep = scope_sweep  # tangentswarm #552: scopereap.sweep; injectable for tests
         self.place_result = place_result  # tangentswarm #477: stagingplace.held, or a fake
+        self.place_left = place_left  # tangentswarm #733: stagingplace.last_left, or a fake
+        self.recheck = recheck  # tangentswarm #733: a board read again before an alert, or a fake
         self.last_autosit = 0.0
         self.procs = {}
         self.stall_since = None
@@ -504,24 +529,52 @@ class Watchdog:
         cols = {}
         for it, c in boardcache.open_prs(snap):
             cols.setdefault(boardcache.col(it), []).append(c['number'])
-        staging = cols.get(board.STAGING, [])
-        seen, notes, held = place_results(staging, self.place_result)
-        left = {**notes, **{n: why for n, _, why in (getattr(self.promoter, 'left', None) or [])}}
-        text, self.stall_since = promote_stall(len(cols.get(board.HUMAN_REVIEW, [])),
-                                               staging, left, self.stall_since, now, seen=seen, held=held)
+        hr = len(cols.get(board.HUMAN_REVIEW, []))
+        text, staging, seen, held = self.stall_check(hr, cols.get(board.STAGING, []), now)
         if not text:
             return []
+        # tangentswarm #733: the snapshot can be up to SNAP_AGE s old, and it was taken before
+        # the panes and needs-input steps. Read the board (the cache that the place's own moves
+        # patch) and the place record again right before the alert (class 1): a PR that left
+        # Staging since the snapshot is no stall. A failed read keeps the first answer.
+        try:
+            fresh = self.recheck() if self.recheck else staging_prs(boardcache.snapshot(self.g['gql'], SNAP_AGE))
+        except Exception as e:
+            fresh = None
+            out = [f"promote: board not read again ({type(e).__name__}); the snapshot is used"]
+        else:
+            out = []
+        if fresh is not None:
+            text, staging, seen, held = self.stall_check(hr, list(fresh), now)
+            if not text:
+                return out
         # one alert per stall: a PR whose place record changed (or that a pass checked again)
         # and that stalls again later gets a new key (the start of its clock is in it)
         stuck = stalled(staging, self.stall_since, now, seen=seen, held=held)
         key = 'promote-stall:' + ','.join(f"{n}@{int(stuck[n])}" if (n in held or seen.get(n)) else str(n)
                                           for n in sorted(stuck))
         if self.dry:
-            return [f"would alert swarmbot: {text}"]
+            return out + [f"would alert swarmbot: {text}"]
         if self.alert(text, key=key, st=self.st):
             self.incident(key, 'Staging PRs do not move on', text)
-            return [f"alerted swarmbot: {text}"]
-        return []
+            return out + [f"alerted swarmbot: {text}"]
+        return out
+
+    def stall_check(self, hr, staging, now):
+        """(promote_stall text or None, the Staging PRs judged, seen, held). The place record is
+        read now. A PR that the place released within PROMOTE_GRACE (released) is not judged,
+        and its clock is dropped. Updates stall_since."""
+        from . import stagingplace
+        seen, notes, held = place_results(staging, self.place_result)
+        try:
+            last = (self.place_left or stagingplace.last_left)()
+        except Exception:  # a record read never stops the check
+            last = None
+        gone = released(last, staging, held, now)
+        staging = [n for n in staging if n not in gone]
+        left = {**notes, **{n: why for n, _, why in (getattr(self.promoter, 'left', None) or [])}}
+        text, self.stall_since = promote_stall(hr, staging, left, self.stall_since, now, seen=seen, held=held)
+        return text, staging, seen, held
 
     def hung_pass(self, now):
         from . import hung
