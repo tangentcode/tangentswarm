@@ -404,7 +404,8 @@ def places(b, cards, active=None):
     by = {}
     for c in cards:
         by.setdefault(c['col'] or 'No Status', []).append(c)
-    keys = [k for k in board.COLUMNS if k != board.STAGING or b.staging]
+    keys = [k for k in board.COLUMNS if (k != board.STAGING or b.staging)
+            and (k != board.MERGE_QUEUE or b.merge_queue)]  # tangentswarm #741: only where configured
     keys += sorted(k for k in by if k not in keys)
     out = []
     for k in keys:
@@ -448,7 +449,8 @@ def transitions(b):
     Review) by the human-review label only: the label to Human Review (no cap), else Ready.
     Only a human moves Human Review -> Ready (the approval); the owner bot merges from Ready
     or sends the PR back. Human Review has no limit."""
-    work = (board.AUTO_REVIEW, board.READY) + ((board.STAGING,) if b.staging else ())
+    work = (board.AUTO_REVIEW,) + ((board.MERGE_QUEUE,) if b.merge_queue else ()) + (board.READY,) \
+        + ((board.STAGING,) if b.staging else ())
     label = f"the PR or an issue it closes has the {board.HUMAN_REVIEW_LABEL} label"
     ts = [
         _t('new issue', ['(none)'], board.TRIAGE, 'swarm-webhook', 'a new issue whose card still has no Status after the grace period goes to Triage'),
@@ -477,7 +479,8 @@ def transitions(b):
            'a free slot starts a worker on the top Backlog issue (board.pick_key); its draft PR is In Progress'),
         _t('handoff', [board.IN_PROGRESS], board.AUTO_REVIEW, 'swarm-stop-hook / swarm-webhook',
            'a pushed head: the PR is marked ready, "@codex review" once per head'),
-        _t('needs input', [board.IN_PROGRESS, board.AUTO_REVIEW], board.NEEDS_INPUT, 'agent-report',
+        _t('needs input', [board.IN_PROGRESS, board.AUTO_REVIEW] + ([board.MERGE_QUEUE] if b.merge_queue else []),
+           board.NEEDS_INPUT, 'agent-report',
            'the worker asks a question or is blocked; the question goes on the ticket'),
         _t('answer', [board.NEEDS_INPUT], board.IN_PROGRESS, 'human',
            'a human answers on the ticket and moves the card; swarm-webhook relays the answer to the worker',
@@ -491,10 +494,14 @@ def transitions(b):
     gate = 'not a draft, mergeable, Codex clean on the exact head, CI green, no open question'
     if b.staging:  # the Staging place: one PR at a time (tangentswarm #211, #381)
         by = 'swarm-advance (Staging place)'
+        q = b.queue_col  # tangentswarm #741: Merge Queue, or Auto Review on a board without it
         ts += [
-            _t('MinBot pass', [board.AUTO_REVIEW], board.AUTO_REVIEW, 'swarm-advance --minbot',
-               f'{gate}: the PR waits in Auto Review for the Staging place on that head'),
-            _t('to Staging', [board.AUTO_REVIEW], board.STAGING, by,
+            _t('MinBot pass', [board.AUTO_REVIEW], q, 'swarm-advance --minbot',
+               f'{gate}: the PR waits in {q} for the Staging place on that head'),
+            *([_t('new head in Merge Queue', [board.MERGE_QUEUE], board.AUTO_REVIEW, 'swarm-webhook / ' + by,
+                  'a new head in Merge Queue: Codex and the MinBot check must see it')]
+              if b.merge_queue else []),
+            _t('to Staging', [q], board.STAGING, by,
                f'the Staging column is empty: the next waiting PR, first come first served: fast-track first, then the earliest '
                f'MinBot pass on its current head, then the lowest number; a PR '
                f'without the {board.HUMAN_REVIEW_LABEL} label also needs no other unlabeled PR in Staging '

@@ -1291,8 +1291,14 @@ be the behavior."). The old fill is gone: no pull from Ready into Staging, no
 leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
 `SWARM_STAGING_FLOOR`, `--floor`).
 
-- A PR that passes its MinBot check in Auto Review stays there and waits for the place on
-  that head. It does not move to Ready.
+- A PR that passes its MinBot check in Auto Review waits for the place on that head. It does
+  not move to Ready. tangentswarm #741: on a board with a `Merge Queue` option id in its
+  `options` table, the card moves to the Merge Queue column and waits there. Without the id it
+  stays in Auto Review, as before. Rollout: deploy the code first, then add the `Merge Queue`
+  Status option on the board, then put its id in the config. Each cascade pass also moves a
+  waiting Auto Review card to Merge Queue (a failed move, or a PR that waited before the
+  column existed), and moves a Merge Queue card that does not wait on its head back to Auto
+  Review. A new head in Merge Queue goes back to Auto Review (the webhook, and the place).
 - When the Staging column is empty, `swarm-advance --cascade` takes the next waiting PR in
   pick order. A PR without the `human-review` label enters only when no other unlabeled PR
   is in Staging or Ready.

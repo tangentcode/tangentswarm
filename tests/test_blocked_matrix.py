@@ -162,7 +162,7 @@ def test_next_step_of_a_closed_item_does_nothing(state):
 # tangentswarm #623: a lifted issue that an open PR already closes goes to Active, not Backlog
 # (platform #974 went Blocked -> Backlog while its PR #125 sat in Auto Review).
 # (issue column, PR column (None: no card), PR state, the PR is on the issue's board, expected)
-ACTIVE_COLS_OF_PR = (board.IN_PROGRESS, board.AUTO_REVIEW, board.NEEDS_INPUT, board.READY, board.STAGING,
+ACTIVE_COLS_OF_PR = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.NEEDS_INPUT, board.READY, board.STAGING,
                      'Staging', board.HUMAN_REVIEW, board.BLOCKED, 'Parked')
 LIFT_TO_ACTIVE_MATRIX = (
     [(icol, pcol, 'OPEN', True, board.ACTIVE) for icol in (board.BLOCKED, board.BACKLOG) for pcol in ACTIVE_COLS_OF_PR]

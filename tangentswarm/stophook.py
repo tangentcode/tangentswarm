@@ -383,7 +383,9 @@ def last_text(transcript):
 # The columns a question for Michal moves to Needs Input. Ready too (tangentswarm #168: platform
 # #643's worker asked from a speculative copy while its card was in Ready; the card stayed there
 # and the swarm kept moving it). Human Review and later are left alone.
-ASK_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY)
+# tangentswarm #741 (Codex on PR #742): Merge Queue too. Its PRs waited in Auto Review before; a
+# worker that asks while its PR waits for the Staging place must still put it on hold.
+ASK_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY)
 
 
 # The marks of one question's card move, next to its post marks in SEEN (Codex on #171). The

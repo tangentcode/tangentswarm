@@ -208,3 +208,22 @@ describe('the Petri net toggle on the page', () => {
     expect(main).toContain('boardsEl.innerHTML = note + (html')
   })
 })
+
+describe('Merge Queue (tangentswarm #741)', () => {
+  it('has a Merge Queue place between Auto Review and Staging, on the same spine', () => {
+    const at = (id: string) => PLACES.find((p) => p.id === id)!
+    expect(placeFor('Merge Queue')?.id).toBe('merge-queue')
+    expect(at('auto-review').y).toBeLessThan(at('merge-queue').y)
+    expect(at('merge-queue').y).toBeLessThan(at('staging').y)
+    expect(at('merge-queue').x).toBe(at('staging').x)
+  })
+  it('draws Auto Review -> Merge Queue -> Staging, and no arc that skips the queue', () => {
+    const arcs = ARCS.map(([a, b]) => `${a}>${b}`)
+    for (const a of ['auto-review>clean-post-check', 'clean-post-check>merge-queue', 'merge-queue>next-in-line',
+      'next-in-line>staging']) expect(arcs).toContain(a)
+    expect(arcs).not.toContain('clean-post-check>staging')
+    const step = (id: string) => STEPS.find((s) => s[0] === id)!
+    expect(step('clean-post-check')[2]).toBeLessThan(PLACES.find((p) => p.id === 'merge-queue')!.y)
+    expect(step('next-in-line')[2]).toBeGreaterThan(PLACES.find((p) => p.id === 'merge-queue')!.y)
+  })
+})

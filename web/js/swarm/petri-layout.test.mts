@@ -73,7 +73,7 @@ describe('rows', () => {
   it('draws the demo net top to bottom as in the mockup', () => {
     const r = rows(fixtureSnapshot())
     expect(Object.fromEntries(r)).toEqual({triage: 0, backlog: 1, 'worker-slot': 1, 'in-progress': 2, 'needs-input': 2,
-      'auto-review': 3, staging: 4, 'human-review': 5, ready: 6, done: 7, cancelled: 7})})
+      'auto-review': 3, 'merge-queue': 4, staging: 5, 'human-review': 6, ready: 7, done: 8, cancelled: 8})})
 
   it('puts the sources in the top row and the sinks in the bottom row', () => {
     for (const b of [fixtureSnapshot(), {places: places('a', 's', 'x', 'y', 'end', 'early'), cards: [],
@@ -109,7 +109,7 @@ describe('rows', () => {
 
   it('keeps the main line in lane 0 and spreads the other places of a row to the right', () => {
     const b = fixtureSnapshot(), l = lanes(b, rows(b))
-    for (const id of ['triage', 'backlog', 'in-progress', 'auto-review', 'staging', 'ready', 'done']) expect([id, l.get(id)]).toEqual([id, 0])
+    for (const id of ['triage', 'backlog', 'in-progress', 'auto-review', 'merge-queue', 'staging', 'ready', 'done']) expect([id, l.get(id)]).toEqual([id, 0])
     for (const id of ['worker-slot', 'needs-input', 'human-review', 'cancelled']) expect(l.get(id)).toBeGreaterThan(0)})})
 
 describe('portrait drawing', () => {
@@ -198,7 +198,7 @@ describe('demo fixture', () => {
   it('has every place and step of the staging-first flow, and no Inbox, Discuss or Active', () => {
     const s = fixtureSnapshot()
     expect(s.places.map(p => p.name).sort()).toEqual(['Auto Review', 'Backlog', 'Cancelled', 'Done', 'Human Review',
-      'In Progress', 'Needs Input', 'Ready', 'Staging', 'Triage', 'Worker slot'])
+      'In Progress', 'Merge Queue', 'Needs Input', 'Ready', 'Staging', 'Triage', 'Worker slot'])
     const arcs = s.transitions.map(x => `${x.id}: ${x.from.join('+')} -> ${x.to.join('+')}`)
     expect(arcs).toEqual([
       'approve: triage -> backlog',
@@ -208,7 +208,9 @@ describe('demo fixture', () => {
       'answer: needs-input -> in-progress',
       'mark-ready: in-progress -> auto-review',
       'codex-finding: auto-review -> in-progress',
-      'clean: auto-review -> staging',
+      'clean: auto-review -> merge-queue',
+      'next-in-line: merge-queue -> staging',
+      'new-head: merge-queue -> auto-review',
       'gate-fail: staging -> in-progress',
       'gate-pass: staging -> ready',
       'gate-pass-review: staging -> human-review',

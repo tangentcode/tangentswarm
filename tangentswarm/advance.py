@@ -1216,9 +1216,10 @@ class Advance:
         if gone:
             self.out(f"#{n} {why}: {gone} during the relay: not moved")
             return f"{why}: {gone}, not moved"
+        frm = p.get('col') if p.get('col') == board.MERGE_QUEUE else board.AUTO_REVIEW  # tangentswarm #741
         board.move_card(self.g, p['item'], board.IN_PROGRESS, n=n, repo=REPO)
-        moves.log_move(n, 'Auto Review', 'In Progress', head, note=f"swarm-advance: {why}"[:120])
-        self.out(f"NEEDS_REWORK #{n} {why}: Auto Review -> In Progress, draft")
+        moves.log_move(n, frm, 'In Progress', head, note=f"swarm-advance: {why}"[:120])
+        self.out(f"NEEDS_REWORK #{n} {why}: {frm} -> In Progress, draft")
         return f"{why}: sent back to rework"
 
     def full_check(self, n, place=False):
@@ -1342,8 +1343,38 @@ class Advance:
         from . import stagingplace
         if not self.dry:
             stagingplace.note_waiting(n, head)
-        self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: waits in Auto Review "
-                 "for the Staging place")
+        b = board.for_repo(REPO) or board.DEFAULT
+        if not b.merge_queue:
+            self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: waits in Auto Review "
+                     "for the Staging place")
+            return
+        self.to_queue(p, b)
+
+    def to_queue(self, p, b):
+        """tangentswarm #741: a PR that passed the MinBot check waits for the Staging place in
+        the Merge Queue column. The waiting record is written first (apply_pass); the card is
+        read again right before the move (AGENTS.md class 1). A move that fails or does not
+        happen is said, never fatal: the place's queue_sync moves the card on its next pass,
+        since the waiting record names its head."""
+        from . import moves
+        n, head = p['number'], p['head']
+        if self.dry:
+            return self.out(f"would MinBot-pass #{n} at {head[:8]}: {board.AUTO_REVIEW} -> {board.MERGE_QUEUE}, "
+                            "waits for the Staging place")
+        try:
+            now = board.pr_card(self.g['gql'], REPO, n, b) or {}
+            if now.get('state') != 'OPEN' or now.get('col') != board.AUTO_REVIEW or now.get('head') != head \
+                    or now.get('draft'):
+                return self.out(f"MinBot-pass #{n} at {head[:8]}: not moved to {board.MERGE_QUEUE}: it is in "
+                                f"{now.get('col')} at {(now.get('head') or '')[:8]} now")
+            board.move_card(self.g, now.get('item') or p['item'], board.MERGE_QUEUE, n=n, b=b, repo=REPO,
+                            frm=board.AUTO_REVIEW)
+        except Exception as e:
+            return self.out(f"MinBot-pass #{n} at {head[:8]}: waits for the Staging place; the move to "
+                            f"{board.MERGE_QUEUE} failed ({type(e).__name__}: {str(e)[:120]}): the place moves it")
+        moves.log_move(n, board.AUTO_REVIEW, board.MERGE_QUEUE, head, note='swarm-advance: MinBot pass')
+        self.out(f"MinBot-pass #{n} at {head[:8]}: {board.AUTO_REVIEW} -> {board.MERGE_QUEUE}, waits for the "
+                 "Staging place")
 
     # the step ----------------------------------------------------------------
     def step(self):
@@ -1429,8 +1460,10 @@ class Cascade(Advance):
         a conflict with main goes back to rework (Advance.back_to_rework). Each other one whose
         last MinBot check failed gets the check again when it changed since (retry_minbot,
         tangentswarm #185). One GraphQL read for all of them. A failure here never stops the
-        cascade."""
-        ar = cols.get(board.AUTO_REVIEW, [])
+        cascade. tangentswarm #741: the Merge Queue PRs too: they waited in Auto Review before,
+        and a conflict or a new Codex thread while they wait still sends them back."""
+        ar = list(cols.get(board.AUTO_REVIEW, [])) + [dict(p, col=board.MERGE_QUEUE)
+                                                       for p in cols.get(board.MERGE_QUEUE, [])]
         if not ar:
             return
         try:

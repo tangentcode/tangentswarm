@@ -5,8 +5,10 @@ The Staging column holds zero or one PR: the one the swarm puts on staging now. 
 column of tangentswarm #203 is folded into it.
 
 Entry (admit). A PR that passed the MinBot check in Auto Review does not move to Ready. It
-waits in Auto Review for the place, on that head (note_waiting). The place takes the next
-waiting PR only when the Staging column is empty:
+waits for the place, on that head (note_waiting): in the Merge Queue column on a board that has
+it (tangentswarm #741, board.Board.queue_col; Place.queue_sync keeps the column and the waiting
+records in step), else in Auto Review. The place takes the next waiting PR only when the
+Staging column is empty:
   - a PR with the `human-review` label (on the PR or on an issue it closes) may enter
     whenever the Staging column is empty;
   - a PR without the label (the AI path) enters only when no other PR without the label is
@@ -130,10 +132,11 @@ def destination(p, gql=None):
     return boards.review_route(gql, p)
 
 
-def admit(cols, waiting, active=None, gql=None, released=None):
+def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_REVIEW):
     """(card, why) of the next PR to take into the Staging place, or (None, why not).
-    cols: {column: [cards]}. waiting: {str(n): {head, since}} of the Auto Review PRs that
-    passed the MinBot check on that head. active: the active fast-track ticket
+    cols: {column: [cards]}. waiting: {str(n): {head, since}} of the PRs that passed the
+    MinBot check on that head. queue (tangentswarm #741): the column they wait in, Merge Queue
+    on a board that has it (board.Board.queue_col), else Auto Review. active: the active fast-track ticket
     (board.item_fast_track). Order: queue_key (first come first served, #673).
     released (tangentswarm #504): card -> why that Ready PR does not hold the place (the Ready
     sweep refuses it: readysweep.released), or ''. None: every Ready PR holds. A released
@@ -150,11 +153,11 @@ def admit(cols, waiting, active=None, gql=None, released=None):
         except Exception:
             why = ''
         (free if why else ai).append(p)
-    cands = [p for p in cols.get(board.AUTO_REVIEW) or []
+    cands = [p for p in cols.get(queue) or []
              if isinstance(p, dict) and not p.get('draft')
              and (waiting.get(str(p['number'])) or {}).get('head') == p.get('head')]
     if not cands:
-        return None, 'no Auto Review PR waits for the place'
+        return None, f'no {queue} PR waits for the place'
     held = []
     for p in sorted(cands, key=lambda q: queue_key(q, waiting, active)):
         if tagged(p, gql):
@@ -652,11 +655,15 @@ class Place:
         cols = {k: list(v or []) for k, v in cols.items()}
         self.cols, self.active = cols, active
         moved = []
-        ar = {str(p['number']) for p in cols.get(board.AUTO_REVIEW) or [] if isinstance(p, dict)}
+        q = self.staging_board().queue_col  # tangentswarm #741: Merge Queue, or Auto Review with no such column
+        ar = {str(p['number']) for c in (board.AUTO_REVIEW, board.MERGE_QUEUE)
+              for p in cols.get(c) or [] if isinstance(p, dict)}
         gone = [k for k in self.d['waiting'] if k not in ar]
-        for k in gone:  # a PR that left Auto Review waits no more
+        for k in gone:  # a PR that left Auto Review and Merge Queue waits no more
             self.d['waiting'].pop(k)
         self.retry_stalls()
+        if q == board.MERGE_QUEUE:
+            moved += self.queue_sync(cols)
         for _ in range(4):  # each failure frees the place; the next PR starts in the same pass
             st = [p for p in cols.get(board.STAGING) or [] if isinstance(p, dict)]
             if len(st) > 1:
@@ -673,7 +680,7 @@ class Place:
                 cols.setdefault(to, []).append(p)
                 continue
             self.d['current'] = None  # the place is empty
-            p, why = admit(cols, self.d['waiting'], active, self.g.get('gql'), released=self.released)
+            p, why = admit(cols, self.d['waiting'], active, self.g.get('gql'), released=self.released, queue=q)
             self.out(f"place: {why}")
             if p is None:
                 break
@@ -681,16 +688,102 @@ class Place:
             why = self.no_entry(p)
             if why:  # tangentswarm #467: it never takes the place; the next waiting PR may
                 self.d['waiting'].pop(str(p['number']), None)
-                cols[board.AUTO_REVIEW] = [q for q in cols.get(board.AUTO_REVIEW) or [] if _n(q) != p['number']]
+                cols[q] = [x for x in cols.get(q) or [] if _n(x) != p['number']]
                 if why != SKIP:
-                    moved.append((p['number'], self.send_back(p, why, frm=board.AUTO_REVIEW)))
+                    moved.append((p['number'], self.send_back(p, why, frm=q)))
+                elif q == board.MERGE_QUEUE:  # tangentswarm #741: a new head is reviewed in Auto Review
+                    to = self.unqueue(p, 'head moved in Merge Queue: Codex and the MinBot check must see the new head')
+                    if to:
+                        moved.append((p['number'], to))
                 continue
-            self.enter(p)
+            self.enter(p, q)
             moved.append((p['number'], board.STAGING))
-            cols[board.AUTO_REVIEW] = [q for q in cols.get(board.AUTO_REVIEW) or [] if _n(q) != p['number']]
+            cols[q] = [x for x in cols.get(q) or [] if _n(x) != p['number']]
             cols.setdefault(board.STAGING, []).append(dict(p, col=board.STAGING))
         self._save()
         return moved
+
+    def staging_board(self):
+        """The staging board of the place's repo (tangentswarm #741: does it have Merge Queue)."""
+        return board.for_repo(self.repo) or board.DEFAULT
+
+    def fresh(self, p, col):
+        """AGENTS.md class 1 (tangentswarm #741): True when card p is still in col at its head,
+        on a fresh read of the PR right before a queue move. A failed read is False: the next
+        pass tries again. g may carry a fake: place_card(repo, n) -> board.pr_card's dict."""
+        try:
+            read = self.g.get('place_card') or (lambda r, n: board.pr_card(self.g['gql'], r, n, self.staging_board()))
+            now = read(self.repo, p['number']) or {}
+        except Exception as e:
+            self.out(f"place: #{p['number']} not read before the {col} move: {type(e).__name__}: {str(e)[:120]}")
+            return False
+        if now.get('state', 'OPEN') != 'OPEN' or now.get('col') != col or now.get('head') != p.get('head') \
+                or now.get('draft'):
+            self.out(f"place: #{p['number']} changed since the board read (now {now.get('col')} at "
+                     f"{(now.get('head') or '')[:8]}): not moved; the next pass sees it")
+            return False
+        return True
+
+    def queue_sync(self, cols):
+        """tangentswarm #741: on a board with the Merge Queue column, the waiting PRs sit there.
+        (1) An Auto Review PR that waits on its head (a waiting record from the MinBot pass whose
+        own move failed, or from before the column existed) moves to Merge Queue. (2) A Merge
+        Queue PR that does not wait on its head (a new head, a record that is gone) moves back
+        to Auto Review, where Codex and the MinBot check see it again. Each move reads the card
+        again first (fresh); a failed move changes nothing and the next pass tries again.
+        Returns the moves [(n, to)]; cols is changed to match."""
+        moved = []
+        for p in [x for x in cols.get(board.AUTO_REVIEW) or [] if isinstance(x, dict)]:
+            rec = self.d['waiting'].get(str(p['number'])) or {}
+            if p.get('draft') or not p.get('head') or rec.get('head') != p.get('head'):
+                continue
+            if not self.fresh(p, board.AUTO_REVIEW):
+                continue
+            try:
+                self._move(p, board.MERGE_QUEUE, board.AUTO_REVIEW, 'passed the MinBot check: waits for the place')
+            except Exception as e:
+                self.out(f"place: #{p['number']} not moved to {board.MERGE_QUEUE}: {type(e).__name__}: {str(e)[:120]}")
+                continue
+            moved.append((p['number'], board.MERGE_QUEUE))
+            cols[board.AUTO_REVIEW] = [x for x in cols.get(board.AUTO_REVIEW) or [] if _n(x) != p['number']]
+            cols.setdefault(board.MERGE_QUEUE, []).append(dict(p, col=board.MERGE_QUEUE))
+        for p in [x for x in cols.get(board.MERGE_QUEUE) or [] if isinstance(x, dict)]:
+            rec = self.d['waiting'].get(str(p['number'])) or {}
+            if p.get('head') and rec.get('head') == p.get('head'):
+                continue
+            to = self.unqueue(p, 'it does not wait on its head (a new head, or no MinBot pass): '
+                                 'Codex and the MinBot check must see it')
+            if to:
+                moved.append((p['number'], to))
+                cols[board.MERGE_QUEUE] = [x for x in cols.get(board.MERGE_QUEUE) or [] if _n(x) != p['number']]
+                cols.setdefault(to, []).append(dict(p, col=to))
+        return moved
+
+    def unqueue(self, p, note):
+        """tangentswarm #741: Merge Queue card p goes back to Auto Review; its waiting record
+        goes only after the move went through. Returns Auto Review, or None (not moved).
+        The card is read again first, but only its column is checked: its head moved."""
+        try:
+            read = self.g.get('place_card') or (lambda r, n: board.pr_card(self.g['gql'], r, n, self.staging_board()))
+            now = read(self.repo, p['number']) or {}
+        except Exception as e:
+            self.out(f"place: #{p['number']} not read before the {board.AUTO_REVIEW} move: "
+                     f"{type(e).__name__}: {str(e)[:120]}")
+            return None
+        if now.get('state', 'OPEN') != 'OPEN' or now.get('col') != board.MERGE_QUEUE:
+            self.out(f"place: #{p['number']} is in {now.get('col')} now, not {board.MERGE_QUEUE}: not moved")
+            return None
+        rec = self.d['waiting'].get(str(p['number'])) or {}
+        if now.get('head') and rec.get('head') == now.get('head') and not now.get('draft'):
+            self.out(f"place: #{p['number']} waits on its head {now['head'][:8]} after all: stays in {board.MERGE_QUEUE}")
+            return None
+        try:
+            self._move(dict(p, head=now.get('head') or p.get('head')), board.AUTO_REVIEW, board.MERGE_QUEUE, note)
+        except Exception as e:
+            self.out(f"place: #{p['number']} not moved to {board.AUTO_REVIEW}: {type(e).__name__}: {str(e)[:120]}")
+            return None
+        self.d['waiting'].pop(str(p['number']), None)
+        return board.AUTO_REVIEW
 
     def released(self, p):
         """tangentswarm #504: why Ready card p does not hold the place (the Ready sweep refuses
@@ -759,9 +852,10 @@ class Place:
         who = (self.g.get('place_rest_pr', rest_pr)(self.repo, n) or {}).get('author')
         return None if noissue.exempt_author(who) else why
 
-    def enter(self, p):
+    def enter(self, p, frm=board.AUTO_REVIEW):
+        """frm (tangentswarm #741): the column p waits in, Merge Queue or Auto Review."""
         n = p['number']
-        self._move(p, board.STAGING, 'Auto Review', 'the place is free')
+        self._move(p, board.STAGING, frm, 'the place is free')
         self.d['waiting'].pop(str(n), None)
         self.d['current'] = {'pr': n, 'head': p['head'], 'step': 'tests', 'started': int(self.now())}
 

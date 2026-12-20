@@ -10,7 +10,7 @@ from tangentswarm import board, stophook
 from test_questioncard import LONG_ASK, OPTIONS, SUMMARY_706
 from test_stophook import G, run, transcript
 
-COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.READY, board.NEEDS_INPUT, board.HUMAN_REVIEW)
+COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.MERGE_QUEUE, board.READY, board.NEEDS_INPUT, board.HUMAN_REVIEW)
 ASKS = stophook.ASK_COLS
 TEXTS = {'summary': SUMMARY_706, 'long-ask': LONG_ASK, 'short-ask': OPTIONS}
 

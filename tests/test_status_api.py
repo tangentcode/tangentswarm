@@ -256,7 +256,8 @@ def test_swarms_and_places_nest_cards_with_counts(tmp_path):
     st, obj = e.get('/api/swarms/4/places')
     assert st == 200
     by = {p['key']: p for p in obj['places']}
-    assert [p['key'] for p in obj['places']] == list(board.COLUMNS)
+    # tangentswarm #741: no Merge Queue option id in the example config: no Merge Queue place
+    assert [p['key'] for p in obj['places']] == [c for c in board.COLUMNS if c != board.MERGE_QUEUE]
     assert by[board.STAGING]['name'] == 'Staging' and by[board.STAGING]['count'] == 1
     hr = by[board.HUMAN_REVIEW]
     assert hr['count'] == 2 and [c['number'] for c in hr['cards']] == [3, 2]   # fast-track first

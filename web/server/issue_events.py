@@ -222,7 +222,7 @@ def history(rows, refs, limit=LIMIT):
 # A column move gives the signal of its column, by the swarm (board move) or by hand (moved_to).
 #   ''       no signal: the event is a tick only
 WAIT_COLS = ('ready', 'human review', 'final review', 'needs input', 'blocked', 'backlog', 'triage',
-             'todo', 'waiting')
+             'todo', 'waiting', 'merge queue')  # tangentswarm #741: Merge Queue waits for the Staging place
 
 
 def _payload(e):
@@ -247,8 +247,8 @@ def _notes(r):
 
 def place_signal(line):
     """The signal of one 'place: ...' line of the Staging place."""
-    if ' -> Ready' in line or ' -> In Progress' in line or ' in Ready ' in line:
-        return 'wait'
+    if ' -> Ready' in line or ' -> In Progress' in line or ' in Ready ' in line or ' -> Merge Queue' in line:
+        return 'wait'  # tangentswarm #741: a PR in Merge Queue waits for the place
     if ' -> Pending' in line or 'tests started' in line:
         return 'tests'
     if (' -> Staging' in line or 'tests green' in line or 'merged into staging' in line or 'waits for staging to serve' in line
