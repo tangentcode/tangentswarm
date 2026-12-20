@@ -361,6 +361,16 @@ describe('the per-suite bars of the PR in Staging', () => {
     expect(mount(stagingCardHtml(place(), NOW, false)).querySelector('.mqm-suites')).toBeNull()
   })
 
+  it('no known local run says so without naming GitHub; a reused earlier pass is marked (Codex P2 on PR #801)', () => {
+    const none = mount(stagingCardHtml(place({current: {...place().current!, tests: {on: 'none'}}}), NOW, false))
+    expect(none.querySelector('.mqm-suite')).toBeNull()
+    expect(none.textContent).toContain('no local test run of this entry yet')
+    expect(none.textContent).not.toContain('GitHub')
+    const reused = mount(suitesHtml({...tests([suite('rs', 'passed', {completed: 4, total: 4, elapsed_s: 9})]), reused: true}, NOW))
+    expect(reused.textContent).toContain('(earlier run)')
+    expect(mount(suitesHtml(tests([suite('rs', 'passed')]), NOW)).textContent).not.toContain('earlier run')
+  })
+
   it('escapes suite names and keeps an unknown status gray', () => {
     const html = suitesHtml(tests([suite('<b>x</b>', 'weird')]), NOW)
     expect(html).not.toContain('<b>')

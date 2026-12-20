@@ -353,7 +353,54 @@ def test_read_place_adds_the_suites_of_the_local_run_of_the_head(capsys):
     cur = json.loads(capsys.readouterr().out)['places'][0]['current']
     assert cur['started'] == 90 and cur['tests']['on'] == 'local'
     assert [(x['name'], x['status']) for x in cur['tests']['suites']] == [('vitest', 'skipped'), ('rs', 'queued')]
-    # no local record (the GitHub path): the tests run on GitHub, no bars, no error
+    # no local record: no bars, no error, and no claim that GitHub runs the tests
     S.save({'current': {'pr': 4, 'head': H2, 'step': 'tests', 'started': 90}, 'waiting': {}})
     assert merge_queue.main(['read']) == 0
+    assert json.loads(capsys.readouterr().out)['places'][0]['current']['tests'] == {'on': 'none'}
+    # the place dispatched the GitHub workflows: the GitHub path
+    S.save({'current': {'pr': 4, 'head': H2, 'step': 'tests', 'started': 90, 'dispatched': True}, 'waiting': {}})
+    assert merge_queue.main(['read']) == 0
     assert json.loads(capsys.readouterr().out)['places'][0]['current']['tests'] == {'on': 'github'}
+
+
+# Codex P2 on PR #801: a runner that ends from outside (it died, timed out, or did not start)
+# must not leave its suites 'running' or 'queued' in the record. Each path that writes an end
+# status for the runner closes the suites.
+
+def _running_record(pid=4242):
+    s = P.plan(['a', 'b', 'c'], ['a', 'b'], None)
+    P.start(s[0], 100)
+    L.repo_dir(PTW).mkdir(parents=True, exist_ok=True)
+    L.write_state(PTW, H, {'repo': PTW, 'head': H, 'status': 'running', 'pid': pid, 'started': 100,
+                           'exec_started_at': 100, 'exec_clock': 1, 'suites': s})
+
+
+def test_a_dead_runner_closes_its_suites(monkeypatch):
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: False)
+    monkeypatch.setattr(L, 'end_run', lambda tag: ([], []))
+    _running_record()
+    assert L.verdict(PTW, H, now=200)[0] == 'error'
+    assert statuses(L.read_state(PTW, H)) == [('a', 'error'), ('b', 'canceled'), ('c', 'skipped')]
+
+
+def test_a_timed_out_runner_closes_its_suites(monkeypatch):
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: False if pid is None else True)
+    monkeypatch.setattr(L, 'end_run', lambda tag: ([], []))
+    monkeypatch.setattr(L.os, 'killpg', lambda *a: None)
+    monkeypatch.setattr(L.os, 'getpgid', lambda pid: pid)
+    _running_record()
+    now = 100 + L.timeout_s() + 60
+    kind, st = L.verdict(PTW, H, now=now)
+    assert kind == 'fail' and L.is_timeout(st)
+    assert statuses(L.read_state(PTW, H)) == [('a', 'error'), ('b', 'canceled'), ('c', 'skipped')]
+
+
+def test_the_page_settles_the_suites_of_an_ended_record_that_an_older_runner_left_open():
+    s = P.plan(['a', 'b'], ['a', 'b'], None)
+    P.start(s[0], 100)
+    cur = {'pr': 4, 'head': H, 'step': 'tests', 'started': 90}
+    tv = MQ.tests_view(cur, {'head': H, 'status': 'error', 'finished': 150, 'suites': s})
+    assert [x['status'] for x in tv['suites']] == ['error', 'canceled']
+    assert s[0]['status'] == 'running'   # a copy: the record is not changed by a read
+    tv = MQ.tests_view(cur, {'head': H, 'status': 'running', 'suites': s})
+    assert [x['status'] for x in tv['suites']] == ['running', 'queued']

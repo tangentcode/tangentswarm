@@ -85,25 +85,36 @@ def tests_view(cur, run):
     """tangentswarm #799: what the page shows of the tests of the PR in the place, from the
     place's current record and the local run record of its head (or None). Pure.
 
-    None: the place is empty. {'on': 'github'}: the tests run on GitHub (no local run of this
-    entry, the place dispatched GitHub workflows, or the local run timed out and the place fell
-    back to GitHub, #735): no suites. {'on': 'local', status, error, suites, summary}: the local
-    run of this head; suites is [] for a record of an older runner."""
+    None: the place is empty.
+    {'on': 'github'}: the tests run on GitHub: the place dispatched the GitHub workflows, or the
+    local run of this head timed out and the place fell back to GitHub (#735). No suites.
+    {'on': 'none'}: no local run of this entry is known (none yet, a record of another head, or
+    a failed or errored run of an earlier entry, which the place runs again). No suites; this
+    says nothing about GitHub (Codex P2 on PR #801).
+    {'on': 'local', status, error, suites, summary, reused}: the local run of this head; suites
+    is [] for a record of an older runner. reused: a pass of an earlier entry of the head, which
+    the place takes as it is (stagingplace step_tests_local, Codex P2 on PR #801).
+    The suites of an ended run never show 'running' or 'queued' (suiteprogress.settle): a
+    runner that died without its own end (#752) left them so."""
     if not isinstance(cur, dict) or not cur.get('pr'):
         return None
+    from . import localtests
+    if cur.get('dispatched'):
+        return {'on': 'github'}
     if not isinstance(run, dict) or run.get('head') != cur.get('head'):
+        return {'on': 'none'}
+    if localtests.is_timeout(run):
         return {'on': 'github'}
     entered = _int(cur.get('started'))
     fin = _int(run.get('finished'))
-    if entered and fin and fin < entered and run.get('status') != 'running':
-        return {'on': 'github'}  # a run of an earlier entry of this head
-    from . import localtests
-    if cur.get('dispatched') or localtests.is_timeout(run):
-        return {'on': 'github'}
+    status = run.get('status') or ''
+    reused = bool(entered and fin and fin < entered and status != 'running')
+    if reused and status != 'pass':
+        return {'on': 'none'}  # an earlier entry's failed or errored run: the place runs it again
     from . import suiteprogress
-    suites = [x for x in run.get('suites') or [] if isinstance(x, dict)]
-    return {'on': 'local', 'status': run.get('status') or '', 'error': run.get('error') or '',
-            'suites': suites, 'summary': suiteprogress.summary(suites)}
+    suites = suiteprogress.settle([x for x in run.get('suites') or [] if isinstance(x, dict)], status)
+    return {'on': 'local', 'status': status, 'error': run.get('error') or '',
+            'suites': suites, 'summary': suiteprogress.summary(suites), 'reused': reused}
 
 
 def derive(place, run=None, run_at=None):

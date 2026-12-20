@@ -15,8 +15,8 @@ the Staging board (tangentswarm.advance.REPO); the list keeps room for more. Eac
   current: the PR in Staging {pr, head, step, started, changed, note, title, tests} or null.
            started is the time the PR entered the place (the total time in Staging);
            changed is the time of its last step change. tests (#799) is
-           mergequeue.tests_view: {on: 'github'} or {on: 'local', status, error, suites,
-           summary}, with one entry per suite of the local run (suiteprogress),
+           mergequeue.tests_view: {on: 'github'}, {on: 'none'} or {on: 'local', status,
+           error, suites, summary, reused}, with one entry per suite of the local run (suiteprogress),
   waiting: the PRs that wait, in merge order {pr, head, since, canceled, fast_track, title,
            manual (in the manual order)},
   manual: the manual order is set, cancel: the open Cancel request or null.

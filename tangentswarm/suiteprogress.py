@@ -169,6 +169,24 @@ class Counter:
         return changed
 
 
+def settle(suites: list, run_status: str) -> list:
+    """The suites as the page shows them: a copy, in which the suites of a run that ended
+    (run_status not 'running') do not show 'running' or 'queued'. A runner that died or was
+    killed without its own end (#752) wrote no end of its suites; one that ends now is closed
+    there too (close). Pure."""
+    if run_status == 'running':
+        return list(suites)
+    out = []
+    for e in suites:
+        st = e.get('status')
+        if st == RUNNING:
+            e = dict(e, status=ERROR, phase=None)
+        elif st == QUEUED:
+            e = dict(e, status=CANCELED)
+        out.append(e)
+    return out
+
+
 def summary(suites) -> dict | None:
     """{done, total, failed, running}: the suites that ended / the suites that run in this run
     (not skipped). None when the record has no suites (an older runner, or the GitHub path)."""

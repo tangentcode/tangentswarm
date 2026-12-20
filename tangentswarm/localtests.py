@@ -420,6 +420,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
         end_run(st.get('run_tag'))  # #763: what its groups started dies with it
         st.update(status='error', finished=int(t),
                   error=f'local test runner (pid {pid}) exited unexpectedly')
+        suiteprogress.close(st.get('suites'), suiteprogress.ERROR, t)  # #799 (Codex P2 on PR #801)
         write_state(repo, head, st, state_dir)
         return 'error', st
     wait, exec_ = clocks(st, t)
@@ -437,6 +438,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
             error = f'{WAIT_TIMEOUT_ERROR} after {wait_limit // 60} min'
         st.update(status='fail', finished=int(t), timed_out=True, wait_timed_out=exec_ <= limit,
                   wait_s=round(wait, 1), exec_s=round(exec_, 1), error=error)
+        suiteprogress.close(st.get('suites'), suiteprogress.ERROR, t)  # #799: the kill ended them
         write_state(repo, head, st, state_dir)
         return 'fail', st
     return 'running', st
@@ -623,6 +625,7 @@ def start(repo: str, pr: int, head: str, branch: str = '',
         except Exception as e:  # record the outcome: no runner, so no 'running' record (#752: 'error')
             st.update(status='error', finished=int(time.time()),
                       error=f'local test runner did not start: {type(e).__name__}: {e}')
+            suiteprogress.close(st.get('suites'), suiteprogress.ERROR, time.time())  # #799
             write_state(repo, head, st, state_dir)
             return st
         st['pid'] = proc.pid

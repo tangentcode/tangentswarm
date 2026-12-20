@@ -27,8 +27,9 @@ export type Suite = {
   name: string; status: string; why?: string; started?: number | null; finished?: number | null;
   elapsed_s?: number | null; completed?: number; total?: number | null; failed?: number; phase?: string | null;
 };
-// on 'github': the tests run on GitHub (no local run, or the GitHub fallback): no bars
-export type Tests = { on: 'local' | 'github'; status?: string; error?: string; suites?: Suite[]; summary?: { done: number; total: number; failed: number; running?: string[] } | null };
+// on 'github': the tests run on GitHub (dispatched, or the #735 fallback); 'none': no local run
+// of this entry is known. Neither has bars. reused: a pass of an earlier entry of the head.
+export type Tests = { on: 'local' | 'github' | 'none'; status?: string; error?: string; suites?: Suite[]; summary?: { done: number; total: number; failed: number; running?: string[] } | null; reused?: boolean };
 // started: the time the PR entered Staging (the headline time); changed: its last step change
 export type Current = { pr: number; head: string; step?: string; started?: number; changed?: number; note?: string; title?: string; tests?: Tests | null };
 export type Waiting = { pr: number; head: string; since?: number; canceled?: number | null; fast_track?: boolean; human_review?: boolean; title?: string; manual?: boolean };
@@ -141,7 +142,9 @@ const SUITE_STATES = new Set(['skipped', 'queued', 'running', 'passed', 'failed'
 // '' when the tests run on GitHub or the local run records no suites (an older runner).
 export function suitesHtml(t: Tests | null | undefined, nowMs: number): string {
   if (!t || t.on !== 'local' || !t.suites || !t.suites.length) {
-    return t && t.on === 'github' ? '<div class="mqm-line small muted">tests run on GitHub: no per-suite progress</div>' : '';
+    if (t && t.on === 'github') return '<div class="mqm-line small muted">tests run on GitHub: no per-suite progress</div>';
+    if (t && t.on === 'none') return '<div class="mqm-line small muted">no local test run of this entry yet</div>';
+    return '';
   }
   const rows = t.suites.map((s) => {
     const b = suiteBar(s, nowMs);
@@ -155,7 +158,8 @@ export function suitesHtml(t: Tests | null | undefined, nowMs: number): string {
       + `<span class="mqm-snum">${esc(b.label)}</span></div>`;
   }).join('');
   const sm = t.summary;
-  const head = sm ? `<div class="mqm-line small"><span class="mqm-ssum">${esc(sm.done)}/${esc(sm.total)} suites</span>${sm.failed ? ` <span class="mqm-sfail">${esc(sm.failed)} failed</span>` : ''}</div>` : '';
+  const reused = t.reused ? ' <span class="muted" title="a pass of an earlier entry of this head, taken as it is">(earlier run)</span>' : '';
+  const head = sm ? `<div class="mqm-line small"><span class="mqm-ssum">${esc(sm.done)}/${esc(sm.total)} suites</span>${sm.failed ? ` <span class="mqm-sfail">${esc(sm.failed)} failed</span>` : ''}${reused}</div>` : '';
   return `${head}<div class="mqm-suites">${rows}</div>`;
 }
 

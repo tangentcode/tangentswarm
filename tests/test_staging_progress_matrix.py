@@ -5,8 +5,10 @@ web/server/merge_queue.py read_place for the modal's bars).
 Each row: the place's current record, the local run record of its head (or None), and what the
 page must show: nothing (the place is empty), the GitHub path with no bars, or the local run with
 its bars. The rows cover a local run that is planned, partly done, done, failed, canceled and
-legacy (no suites); the GitHub path (no record, a record of another head, a record of an earlier
-entry of the same head, the #735 timeout fallback, workflows dispatched)."""
+legacy (no suites), ended by a runner that died (its suites left running), and a pass of an
+earlier entry that the place reuses; no known local run (no record, a record of another head, a
+failed run of an earlier entry); the GitHub path (the #735 timeout fallback, workflows
+dispatched, with or without a local record) (Codex P2 x2 on PR #801)."""
 import pytest
 
 from tangentswarm import localtests as L
@@ -46,12 +48,20 @@ STATE_MATRIX = [
     ('local, runner error', CUR, run('error', finished=1500, suites=suites('error', 'canceled')), 'local',
      ['error', 'canceled'], {'done': 2, 'total': 2, 'failed': 1, 'running': []}),
     ('local, legacy record with no suites', CUR, run(), 'local', [], None),
-    ('github: no local record', CUR, None, 'github', None, None),
-    ('github: a record of another head', CUR, run(head=H2, suites=suites('passed')), 'github', None, None),
-    ('github: a record of an earlier entry', CUR, run('fail', finished=900, suites=suites('failed')), 'github', None, None),
+    ('local, the runner died: no suite shows running or queued', CUR,
+     run('error', finished=1500, suites=suites('passed', 'running', 'queued', 'skipped')), 'local',
+     ['passed', 'error', 'canceled', 'skipped'], {'done': 3, 'total': 3, 'failed': 1, 'running': []}),
+    ('local, a pass of an earlier entry that the place reuses', CUR,
+     run('pass', finished=900, suites=suites('passed', 'skipped')), 'local',
+     ['passed', 'skipped'], {'done': 1, 'total': 1, 'failed': 0, 'running': []}),
+    ('none: no local record', CUR, None, 'none', None, None),
+    ('none: a record of another head', CUR, run(head=H2, suites=suites('passed')), 'none', None, None),
+    ('none: a failed run of an earlier entry', CUR, run('fail', finished=900, suites=suites('failed')), 'none', None, None),
+    ('none: an errored run of an earlier entry', CUR, run('error', finished=900, suites=suites('error')), 'none', None, None),
     ('github: the local run timed out (#735)', CUR,
      run('fail', finished=1500, error=L.TIMEOUT_ERROR, suites=suites('error')), 'github', None, None),
     ('github: workflows dispatched', dict(CUR, dispatched=True), run(suites=suites('running')), 'github', None, None),
+    ('github: workflows dispatched, no local record', dict(CUR, dispatched=True), None, 'github', None, None),
 ]
 
 
@@ -62,11 +72,12 @@ def test_each_cell_of_the_state_matrix(name, cur, rec, on, bars, summary):
         assert tv is None
         return
     assert tv['on'] == on
-    if on == 'github':
-        assert tv == {'on': 'github'}
+    if on != 'local':
+        assert tv == {'on': on}
         return
     assert [s['status'] for s in tv['suites']] == bars
     assert tv['summary'] == summary
+    assert tv['reused'] == ('reuses' in name)
     # the header indicator agrees, and keeps the time of entry whatever the step
     st = MQ.derive({'current': cur}, rec, 1200)
     assert st['entered'] == cur['started']
