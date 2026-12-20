@@ -638,7 +638,7 @@ class ReadyMerge:
         if kind == 'fail':  # Codex on PR #677: a failed local run is rework, as a red GitHub run is (#531)
             self.red = [local_red(self.repo, head, st)]
             return f"Local Linux tests failed on {head[:8]}: {st.get('error') or st.get('failed_group') or 'failed'}"
-        if kind == 'error':  # tangentswarm #712: the runner's setup failed, not the PR: a wait, no rework
+        if kind == 'error':  # tangentswarm #712, #752: the runner's setup failed or it died, not the PR: a wait, no rework
             if not self.dry:
                 localtests.start(self.repo, pr.get('number') or self.n, head, pr.get('headRefName') or '')
             self.wait = True

@@ -359,6 +359,8 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
     if not st:
         return 'missing', None
     status = st.get('status')
+    if status == 'fail' and runner_gone(st):  # tangentswarm #752: a record written before the fix
+        return 'error', dict(st, status='error')
     if status in ('pass', 'fail', 'error'):
         return status, st
     if status != 'running':
@@ -366,11 +368,11 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
     t = time.time() if now is None else now
     pid = st.get('pid')
     limit = timeout_s()
-    if pid and not _pid_alive(pid):
-        st.update(status='fail', finished=int(t),
+    if pid and not _pid_alive(pid):  # tangentswarm #752: the host's fault, not the PR's
+        st.update(status='error', finished=int(t),
                   error=f'local test runner (pid {pid}) exited unexpectedly')
         write_state(repo, head, st, state_dir)
-        return 'fail', st
+        return 'error', st
     wait, exec_ = clocks(st, t)
     wait_limit = wait_timeout_s()
     if exec_ > limit or wait > wait_limit:
@@ -388,6 +390,22 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
         write_state(repo, head, st, state_dir)
         return 'fail', st
     return 'running', st
+
+
+# tangentswarm #752: the runner died, was interrupted or did not start. That says nothing about
+# the PR: the record is a runner error ('error', as #712), held and run again after
+# setup_retry_s(), never a test failure. A 'fail' record with such an error text was written
+# before #752: runner_gone() marks it, and _verdict() reads it as 'error'.
+RUNNER_GONE_RE = re.compile(r'^local test runner (\(pid \d+\) exited unexpectedly|was interrupted'
+                            r'|did not start\b)')
+
+
+def runner_gone(st: dict | None) -> bool:
+    """True when record st ended because its runner process died, was interrupted or did not
+    start (tangentswarm #752), not because a test failed or timed out."""
+    if not st or st.get('timed_out'):
+        return False
+    return bool(RUNNER_GONE_RE.match(str(st.get('error') or '')))
 
 
 TIMEOUT_ERROR = 'local tests timed out'
@@ -408,8 +426,9 @@ def is_timeout(st: dict | None) -> bool:
 def verdict(repo: str, head: str, state_dir: Path | None = None,
             now: float | None = None) -> tuple[str, dict | None]:
     """('pass' | 'fail' | 'error' | 'running' | 'missing', record). 'error' is a runner setup
-    error (tangentswarm #712): not the PR's fault, so no caller sends the PR back for it. A
-    running record whose runner died or ran too long becomes 'fail'. The check and that write
+    error (tangentswarm #712) or a runner that died, was interrupted or did not start (#752):
+    not the PR's fault, so no caller sends the PR back for it. A running record whose runner
+    died becomes 'error'; one that ran too long becomes 'fail'. The check and that write
     hold the state lock, so a runner that finishes at the same moment is not overwritten with
     a stale 'fail'."""
     with _state_lock(repo, state_dir):
@@ -502,8 +521,8 @@ def start(repo: str, pr: int, head: str, branch: str = '',
                 proc = (spawn or subprocess.Popen)(
                     cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT,
                     start_new_session=True, env=env)
-        except Exception as e:  # record the outcome: no runner, so no 'running' record
-            st.update(status='fail', finished=int(time.time()),
+        except Exception as e:  # record the outcome: no runner, so no 'running' record (#752: 'error')
+            st.update(status='error', finished=int(time.time()),
                       error=f'local test runner did not start: {type(e).__name__}: {e}')
             write_state(repo, head, st, state_dir)
             return st
@@ -987,8 +1006,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             st['wait_s'], st['exec_s'] = round(wait, 1), round(exec_, 1)
             st['load_after'] = load_after
             st['mem_after'] = mem_after
-            if st.get('status') == 'running':  # interrupted: never leave 'running' behind
-                st['status'] = 'fail'
+            if st.get('status') == 'running':  # interrupted: never leave 'running' behind (#752: 'error')
+                st['status'] = 'error'
                 st['error'] = st.get('error') or 'local test runner was interrupted'
             save()
             _append_tsv(st, d)

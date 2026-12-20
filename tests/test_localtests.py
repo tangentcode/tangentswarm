@@ -4,7 +4,8 @@ Self-check classes covered here (AGENTS.md):
   1 recheck state: verdict() and start() check the record under the state lock
     (test_verdict_does_not_overwrite_a_runner_that_finishes, test_start_*)
   2 lock the read-modify-write: set_override (test_two_writers_keep_both_switches)
-  3 record the outcome: a spawn or runner failure leaves 'fail', never 'running' or 'pass'
+  3 record the outcome: a spawn failure or a dead runner leaves 'error' (#752), never
+    'running' or 'pass'
   4 qualify keys by repo: run records and switches per owner/repo (test_*_by_repo)
   5 duplicate events: a second start() for the same head starts no second run
 """
@@ -235,12 +236,65 @@ def test_gate_rows_leaves_a_failed_other_row_and_a_passed_row5_alone():
     assert L.gate_rows(rows, PTW, H) == rows
 
 
-def test_a_dead_runner_is_a_failure(monkeypatch):
+def test_a_dead_runner_is_a_runner_error(monkeypatch):
+    """tangentswarm #752: a dead runner says nothing about the PR: 'error', not 'fail'."""
     L.write_state(PTW, H, rec(status='running', pid=99999999, started=1000))
     monkeypatch.setattr(L, '_pid_alive', lambda pid: False)
     kind, st = L.verdict(PTW, H, now=1010)
-    assert kind == 'fail' and 'exited unexpectedly' in st['error']
-    assert L.read_state(PTW, H)['status'] == 'fail'
+    assert kind == 'error' and 'exited unexpectedly' in st['error'] and st['finished'] == 1010
+    assert L.read_state(PTW, H)['status'] == 'error'  # written, not only returned
+
+
+@pytest.mark.parametrize('error', [
+    'local test runner (pid 4242) exited unexpectedly',
+    'local test runner was interrupted',
+    'local test runner did not start: OSError: no python',
+])
+def test_a_legacy_runner_death_fail_is_read_as_error_and_run_again(error):
+    """tangentswarm #752, edge case 3: a 'fail' record written before the fix for a runner that
+    died is read as 'error'. It finished long ago, so start() runs the head again at once."""
+    L.write_state(PTW, H, rec(status='fail', error=error, finished=int(time.time()) - L.setup_retry_s() - 1))
+    kind, st = L.verdict(PTW, H)
+    assert kind == 'error' and st['status'] == 'error' and st['error'] == error
+    assert L.read_state(PTW, H)['status'] == 'fail'  # a read changes no file
+    sp = Spawn()
+    assert L.start(PTW, 7, H, spawn=sp)['status'] == 'running' and len(sp.calls) == 1
+
+
+def test_a_fresh_runner_death_is_run_again_only_after_the_retry_time(cfg, monkeypatch):
+    """tangentswarm #752, edge case 2: the Staging step and the Ready merge call start() on each
+    pass. A runner that just died is not started again at once (no tight respawn loop); after
+    setup_retry_s() it is, once."""
+    cfg('[staging_tests]\nsetup_retry_minutes = 3\n')
+    monkeypatch.setattr(L, '_pid_alive', lambda pid: False)
+    L.write_state(PTW, H, rec(status='running', pid=4242, started=int(time.time()) - 60))
+    sp = Spawn()
+    assert L.start(PTW, 7, H, spawn=sp)['status'] == 'error' and sp.calls == []
+    assert L.start(PTW, 7, H, spawn=sp)['status'] == 'error' and sp.calls == []
+    st = L.read_state(PTW, H)
+    L.write_state(PTW, H, dict(st, finished=int(time.time()) - L.setup_retry_s() - 1))
+    assert L.start(PTW, 7, H, spawn=sp)['status'] == 'running' and len(sp.calls) == 1
+
+
+@pytest.mark.parametrize('st,want', [
+    ({'status': 'fail', 'error': 'local test runner (pid 4) exited unexpectedly'}, True),
+    ({'status': 'fail', 'error': 'local test runner was interrupted'}, True),
+    ({'status': 'fail', 'error': 'local test runner did not start: OSError: x'}, True),
+    ({'status': 'fail', 'error': 'vitest exited 1'}, False),
+    ({'status': 'fail', 'error': 'KeyboardInterrupt: '}, False),
+    ({'status': 'fail', 'timed_out': True, 'error': 'local test runner was interrupted'}, False),
+    ({'status': 'fail', 'error': 'local tests timed out after 30 min'}, False),
+    ({'status': 'fail', 'error': 'mna exited 101; local test runner (pid 4) exited unexpectedly'}, False),
+    (None, False),
+])
+def test_runner_gone(st, want):
+    assert L.runner_gone(st) is want
+
+
+def test_a_real_failure_stays_a_failure():
+    """The scope guard: only a runner death turns into 'error'."""
+    L.write_state(PTW, H, rec(status='fail', error='vitest exited 1', failed_group='vitest'))
+    assert L.verdict(PTW, H)[0] == 'fail'
 
 
 def test_a_run_past_the_configured_timeout_fails(cfg, monkeypatch):
@@ -306,11 +360,12 @@ def test_start_after_a_pass_starts_nothing():
     assert L.start(PTW, 7, H, spawn=sp)['status'] == 'pass' and sp.calls == []
 
 
-def test_a_spawn_failure_records_fail_not_running():
-    """Class 3: no runner started, so no 'running' record that waits for the timeout."""
+def test_a_spawn_failure_records_a_runner_error_not_running():
+    """Class 3: no runner started, so no 'running' record that waits for the timeout. The
+    host failed, not the PR (#752): 'error', held and tried again after setup_retry_s()."""
     st = L.start(PTW, 7, H, spawn=Spawn(fail=True))
-    assert st['status'] == 'fail' and 'did not start' in st['error']
-    assert L.verdict(PTW, H)[0] == 'fail'
+    assert st['status'] == 'error' and 'did not start' in st['error']
+    assert L.verdict(PTW, H)[0] == 'error'
 
 
 # ---------------------------------------------------------------- the runner
@@ -359,6 +414,18 @@ def test_a_runner_error_records_fail_not_running(monkeypatch, tmp_path):
     assert L.run_once(PTW, 7, H) == 1
     st = L.read_state(PTW, H)
     assert st['status'] == 'fail' and 'CalledProcessError' in st['error'] and st['current_group'] is None
+
+
+def test_an_interrupted_runner_records_a_runner_error(monkeypatch, tmp_path):
+    """tangentswarm #752: a runner stopped by an interrupt says nothing about the PR: 'error'."""
+    def stop(repo, head, branch, log):
+        raise KeyboardInterrupt
+    fake_runner(monkeypatch, tmp_path, [], prepare=stop)
+    with pytest.raises(KeyboardInterrupt):
+        L.run_once(PTW, 7, H)
+    st = L.read_state(PTW, H)
+    assert st['status'] == 'error' and st['error'] == 'local test runner was interrupted'
+    assert L.verdict(PTW, H)[0] == 'error'
 
 
 # ---------------------------------------------------------------- tangentswarm #712: the runner venv
