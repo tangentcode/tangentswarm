@@ -69,12 +69,17 @@ describe('the status page shell', () => {
     for (const id of ids) expect(app.querySelector(`#${id}`), id).not.toBeNull()
   })
 
-  // tangentswarm #629: the Table tab sits between Boards and Events, and its table is in the
-  // section of the Boards view, so it shares the board tabs, All boards, Swimlanes and Reload.
-  it('has a Table tab between Boards and Events, inside the boards section', () => {
+  // tangentswarm #629: the table of the Table tab is in the section of the Boards view, so it
+  // shares the board tabs, All boards, Swimlanes and Reload. tangentswarm #778: the view tabs are
+  // Table, Boards, Windows; the search box and Events stay after them.
+  it('has the view tabs Table, Boards, Windows, then Events; the table is inside the boards section', () => {
     const app = mount()
     const tabs = [...app.querySelectorAll('.views > .vtab')].map((b) => b.textContent)
-    expect(tabs.slice(0, 4)).toEqual(['Windows', 'Boards', 'Table', 'Events'])
+    expect(tabs.slice(0, 4)).toEqual(['Table', 'Boards', 'Windows', 'Events'])
+    expect([...app.querySelectorAll('.views > .vtab')].slice(0, 3).map((b) => (b as HTMLElement).dataset.view))
+      .toEqual(['table', 'boards', 'windows'])
+    expect([...app.querySelector('.views')!.children].map((e) => e.id || (e as HTMLElement).dataset.view))
+      .toEqual(['table', 'boards', 'windows', 'table-search', 'events-toggle'])
     const section = app.querySelector('#view-boards')!
     for (const id of ['table-view', 'board-tabs', 'swimlanes', 'boards-reload']) expect(section.querySelector(`#${id}`), id).not.toBeNull()
     expect(src('./main.ts')).toContain('showView(startView(location.hash))')
@@ -149,7 +154,9 @@ describe('the status page shell', () => {
     expect(end.className).toBe('head-end')
     expect([...end.children].map((e) => e.tagName.toLowerCase() + (e.id ? `#${e.id}` : `.${e.className}`)))
       .toEqual(['server-clock#uptime', 'form.logout'])
-    expect(header.firstElementChild!.querySelector('h1')!.textContent).toBe('Swarm status')
+    // tangentswarm #778: the header and the browser tab both say tangentswarm.
+    expect(header.firstElementChild!.querySelector('h1')!.textContent).toBe('tangentswarm')
+    expect(src('../index.html')).toContain('<title>tangentswarm</title>')
     const css = src('./style.css')
     expect(css).toMatch(/\.head-end\s*\{[^}]*margin-left:\s*auto/)
     expect(css).not.toMatch(/\.uptime\s*\{[^}]*position:\s*absolute/)
