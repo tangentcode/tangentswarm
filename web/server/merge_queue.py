@@ -12,7 +12,11 @@ Node server answers with: 400 a bad request, 404 no such place, 409 the queue ch
 read: {ok, places: [one per Staging place]}. Today the swarm runs one place, for the repo of
 the Staging board (tangentswarm.advance.REPO); the list keeps room for more. Each place:
   board, owner, name (the board's display name), repo, queue_col (Merge Queue or Auto Review),
-  current: the PR in Staging {pr, head, step, started, changed, note, title} or null,
+  current: the PR in Staging {pr, head, step, started, changed, note, title, tests} or null.
+           started is the time the PR entered the place (the total time in Staging);
+           changed is the time of its last step change. tests (#799) is
+           mergequeue.tests_view: {on: 'github'}, {on: 'none'} or {on: 'local', status,
+           error, suites, summary, reused}, with one entry per suite of the local run (suiteprogress),
   waiting: the PRs that wait, in merge order {pr, head, since, canceled, fast_track, title,
            manual (in the manual order)},
   manual: the manual order is set, cancel: the open Cancel request or null.
@@ -62,6 +66,20 @@ def _labels(node):
     return [n for n in names if n]
 
 
+def _tests(repo, cur):
+    """tangentswarm #799: the tests of the PR in the place (mergequeue.tests_view), from the
+    local run record of its head. A record that cannot be read counts as none."""
+    from tangentswarm import localtests, mergequeue
+    head = cur.get('head') or ''
+    run = None
+    if localtests.HEAD_RE.match(head):
+        try:
+            run = localtests.read_state(repo, head)
+        except (OSError, ValueError):
+            run = None
+    return mergequeue.tests_view(cur, run)
+
+
 def place_repos():
     """[(board, repo)] of each Staging place the swarm runs."""
     from tangentswarm import board
@@ -86,6 +104,7 @@ def read_place(b, repo):
         node = cards.get(cur['pr']) or {}
         out_cur = {k: cur.get(k) for k in ('pr', 'head', 'step', 'started', 'changed', 'note')}
         out_cur['title'] = node.get('title') or ''
+        out_cur['tests'] = _tests(repo, cur)
     waiting = []
     for k, rec in (d.get('waiting') or {}).items():
         try:

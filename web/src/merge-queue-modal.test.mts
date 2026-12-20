@@ -2,8 +2,8 @@
 import {describe, expect, it, vi} from 'vitest'
 import {SHELL_HTML} from './shell.ts'
 import {
-  columnHtml, confirmFor, createMergeQueue, dropAt, dropBefore, moveTo, MQ_API, MQ_CANCEL_API, MQ_ORDER_API,
-  runnerPane, tabBadge, tabsHtml, type Place,
+  columnHtml, confirmFor, createMergeQueue, dropAt, dropBefore, fmtDur, moveTo, MQ_API, MQ_CANCEL_API, MQ_ORDER_API,
+  runnerPane, stagingCardHtml, suiteBar, suitesHtml, tabBadge, tabsHtml, type Place, type Suite, type Tests,
 } from './merge-queue-modal.ts'
 
 const H = 'a'.repeat(40)
@@ -290,5 +290,97 @@ describe('the modal', () => {
     expect(app.querySelector('#mqm-column')!.textContent).toContain('Merging is empty.')
     expect(mq.state().sel).toBe(1)
     mq.close(); app.remove()
+  })
+})
+
+// tangentswarm #799: the total time in Staging and one bar per suite of the local run.
+describe('the per-suite bars of the PR in Staging', () => {
+  const S = NOW / 1000
+  const suite = (name: string, status: string, over: Partial<Suite> = {}): Suite =>
+    ({name, status, started: null, finished: null, elapsed_s: null, completed: 0, total: null, failed: 0, phase: null, ...over})
+  const tests = (suites: Suite[]): Tests => ({on: 'local', status: 'running', suites,
+    summary: {done: suites.filter((s) => ['passed', 'failed', 'error', 'canceled'].includes(s.status)).length,
+      total: suites.filter((s) => s.status !== 'skipped').length, failed: suites.filter((s) => s.status === 'failed').length}})
+  const mount = (html: string) => { const el = document.createElement('div'); el.innerHTML = html; return el }
+  const bar = (el: HTMLElement, name: string) => el.querySelector(`[data-suite="${name}"]`) as HTMLElement
+
+  it('the headline time counts from the Staging entry, not from the last step change', () => {
+    const el = mount(stagingCardHtml(place(), NOW, false))
+    expect(el.querySelector('.mqm-total')!.textContent).toBe('10m')   // started 600 s ago
+    expect(el.querySelector('.mqm-total .age-warm')).not.toBeNull()
+    expect(el.textContent).toContain('step tests')
+    expect(el.querySelector('.mqm-line.small .age-fresh')!.textContent).toBe('2m')   // the step age stays secondary
+  })
+
+  it('skipped suites are grayed out and say so; queued ones have an empty bar', () => {
+    const el = mount(suitesHtml(tests([suite('mna', 'skipped', {why: 'not affected'}), suite('rs', 'queued')]), NOW))
+    expect(bar(el, 'mna').classList.contains('mqm-s-skipped')).toBe(true)
+    expect(bar(el, 'mna').textContent).toContain('skipped')
+    expect(bar(el, 'mna').title).toContain('not affected')
+    expect((bar(el, 'rs').querySelector('.mqm-fill') as HTMLElement).style.width).toBe('0%')
+    expect(bar(el, 'rs').textContent).toContain('queued')
+  })
+
+  it('a running suite fills from completed/total and shows the count and its own time', () => {
+    const el = mount(suitesHtml(tests([suite('vitest', 'running', {started: S - 125, completed: 312, total: 508})]), NOW))
+    const b = bar(el, 'vitest')
+    expect(b.classList.contains('mqm-s-running')).toBe(true)
+    expect((b.querySelector('.mqm-fill') as HTMLElement).style.width).toBe('61%')
+    expect(b.querySelector('.mqm-snum')!.textContent).toBe('312/508 \u00b7 2m 05s')
+  })
+
+  it('a running suite with no total, or still compiling, has an indeterminate bar', () => {
+    expect(suiteBar(suite('rs', 'running', {started: S - 5, completed: 40}), NOW)).toEqual({fill: null, label: '40 \u00b7 5s'})
+    expect(suiteBar(suite('mna', 'running', {started: S - 30, phase: 'compiling'}), NOW)).toEqual({fill: null, label: 'compiling \u00b7 30s'})
+    const el = mount(suitesHtml(tests([suite('mna', 'running', {started: S - 30, phase: 'compiling'})]), NOW))
+    expect(el.querySelector('.mqm-fill.mqm-ind')).not.toBeNull()
+  })
+
+  it('a passed suite is a full bar with the count and duration; a failed one is red with the failing count', () => {
+    const el = mount(suitesHtml(tests([
+      suite('rs', 'passed', {completed: 40, total: 40, elapsed_s: 3725}),
+      suite('vitest', 'failed', {completed: 508, total: 508, failed: 3, elapsed_s: 90}),
+    ]), NOW))
+    expect((bar(el, 'rs').querySelector('.mqm-fill') as HTMLElement).style.width).toBe('100%')
+    expect(bar(el, 'rs').querySelector('.mqm-snum')!.textContent).toBe('40/40 \u00b7 1h 02m')
+    expect(bar(el, 'vitest').classList.contains('mqm-s-failed')).toBe(true)
+    expect(bar(el, 'vitest').querySelector('.mqm-snum')!.textContent).toBe('3 failed \u00b7 508/508 \u00b7 1m 30s')
+    expect(el.querySelector('.mqm-ssum')!.textContent).toBe('2/2 suites')
+    expect(el.querySelector('.mqm-sfail')!.textContent).toBe('1 failed')
+  })
+
+  it('the card draws the bars of its tests; the GitHub path and an older record draw none, without errors', () => {
+    const local = place({current: {...place().current!, tests: tests([suite('rs', 'queued'), suite('mna', 'skipped')])}})
+    expect(mount(stagingCardHtml(local, NOW, false)).querySelectorAll('.mqm-suite').length).toBe(2)
+    const gh = mount(stagingCardHtml(place({current: {...place().current!, tests: {on: 'github'}}}), NOW, false))
+    expect(gh.querySelector('.mqm-suite')).toBeNull()
+    expect(gh.textContent).toContain('tests run on GitHub')
+    expect(gh.querySelector('.mqm-total')!.textContent).toBe('10m')
+    expect(mount(stagingCardHtml(place({current: {...place().current!, tests: {on: 'local', suites: []}}}), NOW, false))
+      .querySelector('.mqm-suite')).toBeNull()
+    expect(mount(stagingCardHtml(place(), NOW, false)).querySelector('.mqm-suites')).toBeNull()
+  })
+
+  it('no known local run says so without naming GitHub; a reused earlier pass is marked (Codex P2 on PR #801)', () => {
+    const none = mount(stagingCardHtml(place({current: {...place().current!, tests: {on: 'none'}}}), NOW, false))
+    expect(none.querySelector('.mqm-suite')).toBeNull()
+    expect(none.textContent).toContain('no local test run of this entry yet')
+    expect(none.textContent).not.toContain('GitHub')
+    const reused = mount(suitesHtml({...tests([suite('rs', 'passed', {completed: 4, total: 4, elapsed_s: 9})]), reused: true}, NOW))
+    expect(reused.textContent).toContain('(earlier run)')
+    expect(mount(suitesHtml(tests([suite('rs', 'passed')]), NOW)).textContent).not.toContain('earlier run')
+  })
+
+  it('escapes suite names and keeps an unknown status gray', () => {
+    const html = suitesHtml(tests([suite('<b>x</b>', 'weird')]), NOW)
+    expect(html).not.toContain('<b>')
+    const el = mount(html)
+    expect(el.querySelector('b')).toBeNull()
+    expect(el.querySelector('.mqm-s-unknown')).not.toBeNull()
+  })
+
+  it('durations are short', () => {
+    expect([fmtDur(0), fmtDur(59), fmtDur(60), fmtDur(3599), fmtDur(3600), fmtDur(null), fmtDur(-1)])
+      .toEqual(['0s', '59s', '1m 00s', '59m 59s', '1h 00m', '', ''])
   })
 })

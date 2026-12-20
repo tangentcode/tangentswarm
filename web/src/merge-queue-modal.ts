@@ -22,7 +22,16 @@ export const PANE_API = '/status/api/pane';
 export const REFRESH_MS = 2000;
 export const RUNNER_WINDOW = 'merge-queue';
 
-export type Current = { pr: number; head: string; step?: string; started?: number; changed?: number; note?: string; title?: string };
+// tangentswarm #799: one suite of the local test run of the PR in Staging (tangentswarm.suiteprogress)
+export type Suite = {
+  name: string; status: string; why?: string; started?: number | null; finished?: number | null;
+  elapsed_s?: number | null; completed?: number; total?: number | null; failed?: number; phase?: string | null;
+};
+// on 'github': the tests run on GitHub (dispatched, or the #735 fallback); 'none': no local run
+// of this entry is known. Neither has bars. reused: a pass of an earlier entry of the head.
+export type Tests = { on: 'local' | 'github' | 'none'; status?: string; error?: string; suites?: Suite[]; summary?: { done: number; total: number; failed: number; running?: string[] } | null; reused?: boolean };
+// started: the time the PR entered Staging (the headline time); changed: its last step change
+export type Current = { pr: number; head: string; step?: string; started?: number; changed?: number; note?: string; title?: string; tests?: Tests | null };
 export type Waiting = { pr: number; head: string; since?: number; canceled?: number | null; fast_track?: boolean; human_review?: boolean; title?: string; manual?: boolean };
 export type Place = { board: number; owner: string; name: string; repo: string; queue_col: string; current: Current | null; waiting: Waiting[]; manual: boolean; cancel: { pr: number; head: string } | null };
 export type Win = { name?: string; pane?: string };
@@ -89,6 +98,71 @@ function age(sec: number | null | undefined, nowMs: number): string {
   return `<span class="age-${heatOf(ms)}" title="${esc(new Date(sec * 1000).toLocaleString())}">${esc(fmtAge(ms))}</span>`;
 }
 
+// A duration in seconds, short: '42s', '3m 05s', '1h 04m'.
+export function fmtDur(sec: number | null | undefined): string {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return '';
+  const t = Math.floor(sec);
+  if (t < 60) return `${t}s`;
+  const p2 = (n: number) => String(n).padStart(2, '0');
+  if (t < 3600) return `${Math.floor(t / 60)}m ${p2(t % 60)}s`;
+  return `${Math.floor(t / 3600)}h ${p2(Math.floor((t % 3600) / 60))}m`;
+}
+
+// The seconds suite s has run: elapsed_s once it ended, else from its start to now.
+export function suiteSecs(s: Suite, nowMs: number): number | null {
+  if (typeof s.elapsed_s === 'number') return s.elapsed_s;
+  if (s.status === 'running' && s.started) return Math.max(0, nowMs / 1000 - s.started);
+  return null;
+}
+
+// What one bar shows: the fill (0..1, or null for an indeterminate bar), and the label.
+export function suiteBar(s: Suite, nowMs: number): { fill: number | null; label: string } {
+  const done = s.completed || 0;
+  const total = typeof s.total === 'number' && s.total > 0 ? s.total : null;
+  const count = total !== null ? `${done}/${total}` : done ? `${done}` : '';
+  const time = fmtDur(suiteSecs(s, nowMs));
+  const join = (...xs: string[]) => xs.filter(Boolean).join(' \u00b7 ');
+  switch (s.status) {
+    case 'skipped': return { fill: 0, label: 'skipped' };
+    case 'queued': return { fill: 0, label: 'queued' };
+    case 'running':
+      if (s.phase === 'compiling' && !done) return { fill: null, label: join('compiling', time) };
+      return { fill: total !== null ? Math.min(1, done / total) : null, label: join(count, time) };
+    case 'passed': return { fill: 1, label: join(count, time) };
+    case 'failed': return { fill: 1, label: join(s.failed ? `${s.failed} failed` : 'failed', count, time) };
+    case 'error': return { fill: 1, label: join('error', time) };
+    case 'canceled': return { fill: 0, label: 'canceled' };
+    default: return { fill: 0, label: s.status || '?' };
+  }
+}
+
+const SUITE_STATES = new Set(['skipped', 'queued', 'running', 'passed', 'failed', 'error', 'canceled']);
+
+// The bars of the tests of the PR in Staging: one compact row per suite, skipped ones grayed out.
+// '' when the tests run on GitHub or the local run records no suites (an older runner).
+export function suitesHtml(t: Tests | null | undefined, nowMs: number): string {
+  if (!t || t.on !== 'local' || !t.suites || !t.suites.length) {
+    if (t && t.on === 'github') return '<div class="mqm-line small muted">tests run on GitHub: no per-suite progress</div>';
+    if (t && t.on === 'none') return '<div class="mqm-line small muted">no local test run of this entry yet</div>';
+    return '';
+  }
+  const rows = t.suites.map((s) => {
+    const b = suiteBar(s, nowMs);
+    const st = SUITE_STATES.has(s.status) ? s.status : 'unknown';
+    const fill = b.fill === null
+      ? '<span class="mqm-fill mqm-ind"></span>'
+      : `<span class="mqm-fill" style="width:${Math.round(b.fill * 100)}%"></span>`;
+    const tip = [s.name, s.status, s.why || '', s.phase && s.status === 'running' ? s.phase : ''].filter(Boolean).join(': ');
+    return `<div class="mqm-suite mqm-s-${st}" data-suite="${esc(s.name)}" title="${esc(tip)}">`
+      + `<span class="mqm-sname">${esc(s.name)}</span><span class="mqm-bar">${fill}</span>`
+      + `<span class="mqm-snum">${esc(b.label)}</span></div>`;
+  }).join('');
+  const sm = t.summary;
+  const reused = t.reused ? ' <span class="muted" title="a pass of an earlier entry of this head, taken as it is">(earlier run)</span>' : '';
+  const head = sm ? `<div class="mqm-line small"><span class="mqm-ssum">${esc(sm.done)}/${esc(sm.total)} suites</span>${sm.failed ? ` <span class="mqm-sfail">${esc(sm.failed)} failed</span>` : ''}${reused}</div>` : '';
+  return `${head}<div class="mqm-suites">${rows}</div>`;
+}
+
 function prLink(owner: string, repo: string, n: number): string {
   return `<a href="https://github.com/${esc(repo)}/pull/${esc(n)}" target="_blank" rel="noopener">#${esc(n)}</a>`;
 }
@@ -107,7 +181,7 @@ export function confirmFor(p: Place | null | undefined, t: CancelTarget | null |
 export function stagingCardHtml(p: Place, nowMs: number, confirm: boolean): string {
   const c = p.current;
   if (!c) return '<div class="mqm-empty muted">Merging is empty.</div>';
-  const since = c.changed || c.started;
+  const since = c.changed || c.started;   // the age of the step (a secondary line)
   const pending = p.cancel && p.cancel.pr === c.pr && p.cancel.head === c.head;
   const btn = pending
     ? '<span class="muted small">Cancel asked: the place acts on its next pass</span>'
@@ -117,9 +191,10 @@ export function stagingCardHtml(p: Place, nowMs: number, confirm: boolean): stri
         + '<button type="button" class="btn mqm-cancel-no">No</button></span>'
       : '<button type="button" class="btn mqm-cancel" title="stop this run, send the PR to the back of the queue, start the next PR">Cancel</button>';
   return `<div class="kcard kind-pr mqm-card mqm-staging" data-pr="${esc(c.pr)}" data-head="${esc(c.head)}">
-    <div class="mqm-line"><span class="mqm-tag">In Merging</span> ${prLink(p.owner, p.repo, c.pr)}</div>
+    <div class="mqm-line"><span class="mqm-tag">In Merging</span> ${prLink(p.owner, p.repo, c.pr)}<span class="mqm-total" title="the time since the PR entered Merging">${age(c.started, nowMs)}</span></div>
     <div class="mqm-title">${esc(c.title || '')}</div>
-    <div class="mqm-line small"><span title="${esc(c.note || '')}">${esc(c.step || '?')}</span> ${age(since, nowMs)}</div>
+    <div class="mqm-line small muted">step <span title="${esc(c.note || '')}">${esc(c.step || '?')}</span> ${age(since, nowMs)}</div>
+    ${suitesHtml(c.tests, nowMs)}
     <div class="mqm-actions">${btn}</div>
   </div>`;
 }

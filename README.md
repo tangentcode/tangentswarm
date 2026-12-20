@@ -1395,7 +1395,14 @@ to pass on the PR head. Each repo has one of two modes:
   (default 3) times in a row for one head; then it waits `setup_retry_minutes`. The runner
   runs in a transient systemd user scope of its own (`swarm-localtests-*`), so a restart of
   `swarm-promoted` does not kill an in-flight run (tangentswarm #772). A run record is kept per repo and head
-  (`~/.local/state/swarm-flow/local-tests/<owner>__<repo>/<head>.json`).
+  (`~/.local/state/swarm-flow/local-tests/<owner>__<repo>/<head>.json`). Its `suites` list
+  (tangentswarm #799, `tangentswarm/suiteprogress.py`) has one entry per suite of the repo
+  (the `suites` setting, or every group of `scripts/affected-tests`), saved when the plan is
+  made: `skipped` (with why: not affected, or not in `suites`), `queued`, `running`, `passed`,
+  `failed`, `error` or `canceled`, its own start, end and elapsed time, and the test counts
+  (`completed`, `total` when the output gives it, `failed`, and the `compiling` phase). The
+  runner reads a running group's new output every 2 seconds for its counts (vitest files and
+  summary, cargo `running N tests` and result lines, unittest `-v` result lines and `Ran N`).
 
 **Watch it: the merge-queue window (tangentswarm #779).** After each pass `swarm-promoted` makes
 the tmux window `agents:merge-queue` when it is gone (`tangentswarm/mergequeue.py`;
@@ -1407,8 +1414,14 @@ runs detached in its own scope. The window runs no Claude, its name has no ticke
 directory is `~/.local/state/swarm-flow`, so it counts in no slot and no park, stall, pane
 watch or merge cleanup treats it as a worker. On the status page, the **Merge Queue** button
 after **Events** opens the window in the live pane popup, and the indicator next to it shows
-what the runner does (`#1163 tests`, `2 waiting`, or a green check mark and `empty`) and the
-time since that changed, in the heat colors of the Table stopwatch.
+what the runner does (`#1163 tests 2/4 suites`, `2 waiting`, or a green check mark and `empty`)
+and a time in the heat colors of the Table stopwatch. For a PR in Staging the time is the total
+time since it entered Staging, which no step change resets; the color is the age of its last
+progress, so a run that stopped moving shows red (tangentswarm #799). The tooltip has the suites
+and the step age. The Merge Queue modal's pinned Staging card shows the same total time and one
+bar per suite of the local run: skipped grayed out, queued empty, running filled from
+`completed/total` (striped when the total is not known), passed green, failed red with the
+failing count. On the GitHub path it shows the time and the step, and no bars.
 
 The switch changes no GitHub workflow file, so it is reversible at any time. A GitHub run
 that was already dispatched for a head finishes as a GitHub run.
