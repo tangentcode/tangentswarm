@@ -23,6 +23,7 @@ Two parts:
 """
 import os
 import re
+from .runners import TEST_RULE  # tangentswarm #746
 
 RATIO = float(os.environ.get('SWARM_STACKED_RATIO', '3'))
 MIN_FOREIGN = int(os.environ.get('SWARM_STACKED_MIN', '10'))
@@ -110,7 +111,7 @@ def rework_text(repo, n, head, why, base='main'):
     return (f"Coordinator: #{n} cannot leave Auto Review: your head {head[:8]} is {why}. Reviewers and "
             f"Codex see all of those commits. Make the PR show only its own changes. Either put only your "
             f"own commits on origin/{base} (a new local branch from origin/{base}, then git cherry-pick each "
-            "commit you wrote, oldest first), run the tests, and push it to this branch with "
+            f"commit you wrote, oldest first). {TEST_RULE} Then push it to this branch with "
             "--force-with-lease. Or, when the PR really needs "
             f"that unmerged work, set its base to the branch of the PR it builds on "
             f"(gh api -X PATCH repos/{repo}/pulls/{n} -f base=<that branch>) and write 'Builds on #<that PR>' "

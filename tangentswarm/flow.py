@@ -40,6 +40,7 @@ import time
 from pathlib import Path
 
 from . import board, gatelock, gqlmeter, harmless, proc
+from .runners import TEST_RULE  # tangentswarm #746
 
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
@@ -284,11 +285,10 @@ def fix_text(n, branch, kind, why):
     if kind == 'tests':
         steps = ("git fetch origin; git merge origin/main (no rebase, no force-push); reproduce the failure "
                  f"({preview_branch(branch) if branch else 'your preview branch'} is future main + your head); "
-                 "fix the root cause; run the tests; ")
+                 "fix the root cause. ")
     else:
-        steps = ("git fetch origin; git merge origin/main (no rebase, no force-push); resolve the conflicts; "
-                 "run the tests; ")
-    return head + steps + "git push. Do not move the card. Report the new head and the test counts."
+        steps = ("git fetch origin; git merge origin/main (no rebase, no force-push); resolve the conflicts. ")
+    return head + steps + f"{TEST_RULE} Then git push. Do not move the card. Report the new head."
 
 
 def dispatch_tests(ref, workflows=None, repo=REPO):
@@ -452,7 +452,13 @@ def merge_main_text(n, reason):
     """The relay for a pulled PR that conflicts with origin/main."""
     return (f"Coordinator: #{n} left the Staging pull: {reason}. Merge origin/main into your branch "
             "(git fetch origin; git merge origin/main). Do not rebase and do not force-push. Resolve "
-            "the conflicts, run the tests, push, and report the new head and the test counts.")
+            f"the conflicts. {TEST_RULE} Then push, and report the new head.")
+
+
+def pull_fail_text(n, reason):
+    """The default relay of a PR that left the Staging pull (Flow.fail)."""
+    return (f"Coordinator: #{n} left the Staging pull: {reason}. Fix the root cause. {TEST_RULE} "
+            "Then push, and report the head commit.")
 
 
 def vn_text(n, branch, rec, col=None):
@@ -464,7 +470,7 @@ def vn_text(n, branch, rec, col=None):
     vn, files = rec['vbranch'], ', '.join(rec.get('files') or []) or 'files unknown'
     if rec.get('bad_tip'):
         return (f"Coordinator: #{n}: your {vn} tip {rec['bad_tip'][:8]} still has conflict markers (<<<<<<< or "
-                f">>>>>>>). Finish the merge on {vn} only: remove every marker, run the tests, commit, and git push "
+                f">>>>>>>). Finish the merge on {vn} only: remove every marker. {TEST_RULE} Then commit, and git push "
                 f"origin {vn}. Never change {branch}. No rebase, no force-push. Report the new {vn} tip.")
     name = 'Staging' if col == board.STAGING else col  # STAGING keeps the internal key "Pending"
     where = ('is next in Ready' if col in (None, board.READY) else
@@ -475,9 +481,8 @@ def vn_text(n, branch, rec, col=None):
             f"main, work or staging into {branch}, and do not change {branch}. "
             f"Steps: commit or stash nothing new on {branch}; git fetch origin; git switch -C {vn} origin/{vn} "
             f"(it holds future main now; drop any older local {vn}); git merge {rec['head']} (your head); "
-            "resolve the conflicts; run the tests; "
-            f"git push origin {vn}; then git switch {branch}. No rebase, no force-push. Report the {vn} tip and "
-            "the test counts.")
+            f"resolve the conflicts. {TEST_RULE} Then git push origin {vn}; then git switch {branch}. "
+            f"No rebase, no force-push. Report the {vn} tip.")
 
 
 def head_branch(n):
@@ -1470,8 +1475,7 @@ class Flow:
         (to_worker) and the move note says so. Nothing is held, so nothing behind it in Ready
         waits. Returns True when the card moved."""
         n = p['number']
-        text = text or (f"Coordinator: #{n} left the Staging pull: {reason}. Fix the root cause, push, and "
-                        "report the head commit and test counts.")
+        text = text or pull_fail_text(n, reason)
         if self.dry:
             self.change(f"#{n} -> In Progress (its worker gets the relay, or it waits for a Claude): {reason[:200]}")
             return False

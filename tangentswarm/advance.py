@@ -47,6 +47,7 @@ import time
 from pathlib import Path
 
 from . import board, codexsummary, gatelock, gqlmeter, proc, stacked
+from .runners import TEST_RULE  # tangentswarm #746
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
 REPO = 'tangentcode/platform'
@@ -891,8 +892,8 @@ def conflict_rework_text(n, head):
     """tangentswarm #102: the feedback for an Auto Review PR that conflicts with main."""
     return (f"Coordinator: #{n} cannot leave Auto Review: your head {head[:8]} conflicts with main "
             "(GitHub mergeable is CONFLICTING). Merge origin/main and resolve the conflicts "
-            "(git fetch origin; git merge origin/main). Do not rebase and do not force-push. Run the tests, "
-            "push, and report the new head and the test counts.")
+            "(git fetch origin; git merge origin/main). Do not rebase and do not force-push. "
+            f"{TEST_RULE} Then push, and report the new head.")
 
 
 def check_text(head, why):

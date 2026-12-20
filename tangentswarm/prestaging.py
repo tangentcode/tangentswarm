@@ -52,6 +52,7 @@ import urllib.request
 from pathlib import Path
 
 from . import board, gatelock
+from .runners import TEST_RULE  # tangentswarm #746
 
 HOME = Path.home()
 PRESTAGING_DIR = os.path.expanduser(os.environ.get('SWARM_PRESTAGING_DIR', str(HOME / 'ver' / 'platform-prestaging')))
@@ -157,6 +158,12 @@ def queue(cols, active=None):
         return sorted(ps, key=lambda p: board.pick_key(p, active))
     staging = order(board.STAGING)
     return order(board.HUMAN_REVIEW) + order(board.READY), (staging[0] if staging else None)
+
+
+def smoke_text(n, reason):
+    """The relay of a PR that the pre-staging smoke test rejects."""
+    return (f"Coordinator: #{n} left Staging: {reason}. Pre-staging is rebuilt without it, so it does not reach "
+            f"staging. Fix the root cause. {TEST_RULE} Then push, and report the head commit.")
 
 
 class Chain:
@@ -509,8 +516,7 @@ class Prestaging:
     def reject(self, p, why):
         n = p['number']
         reason = f"the pre-staging smoke test fails with it: {why}"
-        text = (f"Coordinator: #{n} left Staging: {reason}. Pre-staging is rebuilt without it, so it does not reach "
-                "staging. Fix the root cause, push, and report the head commit and test counts.")
+        text = smoke_text(n, reason)
         self.f.fail(p, reason, relay='smoke', text=text)
 
     def main_now(self, scratch):
