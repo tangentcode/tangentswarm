@@ -209,12 +209,12 @@ def test_a_worktree_that_is_gone_after_the_cursor_key_gets_no_enter(ver):
     assert p.keys == ['Down'] and res['refused'] is True and 'not a linked git worktree' in res['why']
 
 
-def test_a_replaced_prompt_fails_the_launch_and_sends_no_brief(ver):
+def test_a_replaced_prompt_fails_the_launch_and_sends_no_brief(ver, brief_path):
     p = Pane(ver)
     _swap(p, 'Down', workspace='/home/someone/project', cursor='yes')
     host = Host(p, ver / 'minbot.wt')
     with pytest.raises(RuntimeError, match='trust_prompt screen'):
-        launches.send_brief('%7', UNIT, '/b.md', host=host, alert=lambda *a, **k: True)
+        launches.send_brief('%7', UNIT, brief_path, host=host, alert=lambda *a, **k: True)
     assert p.keys == ['Down'] and host.told == []
 
 
@@ -292,13 +292,13 @@ class Host:
         self.told.append((pane, text))
 
 
-def test_a_launched_pane_on_the_2_1_346_trust_prompt_is_answered_and_gets_the_brief(ver):
+def test_a_launched_pane_on_the_2_1_346_trust_prompt_is_answered_and_gets_the_brief(ver, brief_path):
     """The acceptance test of #585: the prompt is answered and the brief is sent, with no person."""
     p = Pane(ver)
     host = Host(p, ver / 'minbot.wt')
-    launches.send_brief('%7', UNIT, '/b.md', host=host, alert=lambda *a, **k: pytest.fail('no alert'))
+    launches.send_brief('%7', UNIT, brief_path, host=host, alert=lambda *a, **k: pytest.fail('no alert'))
     assert p.keys == ['Down', 'Enter'] and p.state == 'ready'
-    assert host.told == [('%7', launches.brief_line('/b.md'))]
+    assert host.told == [('%7', launches.brief_line(brief_path))]
 
 
 def test_wait_ready_takes_the_worktree_of_the_launch_before_the_folder_of_the_pane(ver):
@@ -315,11 +315,11 @@ def test_the_answer_is_logged(ver):
     assert row['action'] == 'answered' and row['actor'] == '%7'
 
 
-def test_a_prompt_that_stays_is_a_failed_launch_with_its_name_and_one_alert(ver):
+def test_a_prompt_that_stays_is_a_failed_launch_with_its_name_and_one_alert(ver, brief_path):
     p = Pane(ver, stays=True)
     host, alerts_sent = Host(p, ver / 'minbot.wt'), []
     with pytest.raises(RuntimeError, match='trust_prompt screen') as e:
-        launches.send_brief('%7', UNIT, '/b.md', host=host, alert=lambda text, key: alerts_sent.append(key))
+        launches.send_brief('%7', UNIT, brief_path, host=host, alert=lambda text, key: alerts_sent.append(key))
     why = str(e.value)
     assert sp.trust_blocked(why) and "tried to answer Claude's trust prompt" in why
     assert stuck.screen_of(why).startswith('it is on the trust_prompt screen')  # the hint is still read

@@ -266,10 +266,10 @@ def test_the_watchdog_runs_the_reap_pass_each_minute(monkeypatch):
     assert calls == [1, 1]
 
 
-def test_every_brief_carries_the_driver_time_limit_rule():
+def test_every_brief_carries_the_driver_time_limit_rule(brief_path):
     from tangentswarm import launcher, launches
     from tangentswarm.gatechecks import DRIVER_RULE
     assert 'timeout -k' in DRIVER_RULE and 'test-slot' not in DRIVER_RULE   # a cloud worker has no test-slot
     assert DRIVER_RULE.isascii() and '\n' not in DRIVER_RULE
-    assert DRIVER_RULE in launches.brief_line('/b/552.md')
+    assert DRIVER_RULE in launches.brief_line(brief_path)
     assert DRIVER_RULE in launcher.brief_text(64, 'T', 'b', 93)

@@ -17,6 +17,8 @@ class PRWorld(World):
         kw.setdefault('remote', {BR})
         kw.setdefault('prs', {BR: (40, 'Docs for tangentswarm#472')})
         super().__init__(tmp_path, **kw)
+        # tangentswarm #818: a given brief is used only when it is an existing file
+        (tmp_path / 'rework.md').write_text('rework the PR')
         self.pr_state, self.pr_labels, self.col = pr_state, list(pr_labels), col
 
     def gql(self, q, owner=None, name=None, n=None, **kw):

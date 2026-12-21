@@ -179,6 +179,72 @@ def brief_dir():
 SPEC_MAX = 20000  # characters of the issue text kept in the brief
 
 
+# -- tangentswarm #818: a given brief that is message text, not a file -----------------------
+
+def looks_like_path(text):
+    """True when text reads as one absolute path (one line, no blanks): a brief file that is
+    gone, not message text."""
+    t = str(text or '')
+    return t.startswith('/') and not any(c.isspace() for c in t)
+
+
+def restart_brief_path(repo, pr, base=None):
+    """The restart brief of repo#pr: keyed by owner, repo and PR, so two repos never share one."""
+    owner, name = repo.split('/', 1)
+    return Path(base or brief_dir()) / f"restart-{owner}-{name}-{int(pr)}.md"
+
+
+def restart_brief_text(repo, pr, text, launch):
+    return (f"# Restart brief: {repo} PR #{int(pr)}\n\n"
+            "The swarm was asked to start you with the message below in place of a brief file.\n\n"
+            f"## The message\n\n{str(text).strip()}\n\n"
+            f"## Your launch brief\n\nYour launch brief is in {launch}. Read the whole file too, and "
+            "follow it, together with the message above. It names your branch, the PR, the tests "
+            "and how to report.\n")
+
+
+def pr_brief_path(repo, pr, base=None):
+    """The fallback brief of a PR launch with no launch brief: keyed by owner, repo and PR."""
+    owner, name = repo.split('/', 1)
+    return Path(base or brief_dir()) / f"pr-{owner}-{name}-{int(pr)}.md"
+
+
+def pr_brief_text(repo, pr, branch, wt, b=None):
+    """tangentswarm #818 (Codex on PR #819): the brief of a worker started on open PR repo#pr
+    when no launch brief of the PR is found. The PR is the task: it may close no issue, or name
+    its issue in another repo, so no issue number is made up from the PR number."""
+    from .gatechecks import AFTER_REPORT_RULE
+    b = b or board.for_repo(repo) or board.DEFAULT
+    return (
+        f"# {repo} PR #{int(pr)}: a worker start on the PR\n\n"
+        f"You are in {wt} on branch {branch}. The PR is #{int(pr)} (https://github.com/{repo}/pull/{int(pr)}). "
+        "You own it. No launch brief of this PR was found.\n\n"
+        f"1. The spec: read the PR, its commits, reviews and comments: gh pr view {int(pr)} --repo {repo} "
+        "--comments. When the PR body names an issue (in this repo or in another one, as OWNER/REPO#N), "
+        f"read that issue too. PR #{int(pr)} is a PR number, not an issue number.\n"
+        f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass.\n"
+        f"3. Commit and push. Rebase on {b.base_for(repo)} when the branch conflicts; never merge it in. "
+        f"Run `gh pr ready {int(pr)} -R {repo}`, then comment `@codex review` ONCE per head, then end your "
+        "turn: the swarm relays the Codex review to you and resumes you.\n"
+        "4. When Codex is clean on the current head, report done through the swarm MCP (handoff).\n\n"
+        f"{CLOSING_RULE}\n\n"
+        "Do not ask questions in the pane. Ask only through the swarm MCP needs_input tool. "
+        + AFTER_REPORT_RULE + "\n")
+
+
+def write_atomic(path, text):
+    """Write text to path through a temp file and a rename, so a reader never sees half a file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
 # tangentswarm #474 (methodology #350): the swarm merges only a PR that closes an issue, and it
 # starts a worker by the issue that a PR closes. Every worker brief says how to name the issue.
 CLOSING_RULE = ("Keep a closing link in the PR body, for example `Closes #N`, or the swarm cannot merge it. "
@@ -393,6 +459,7 @@ def send_brief_to(agent, pane, path, watch=None, tell=None, alert=None):
     """The brief line to a non-Claude agent once its prompt is blank (agents.watch_startup;
     swarm_parking.wait_ready knows Claude only)."""
     from . import agents, launches
+    line = launches.brief_line(path)  # tangentswarm #818: raises on a path that is not a brief file
     st = (watch or agents.watch_startup)(pane, agent, wait=120)
     if st['state'] != 'ready':
         blocked = st.get('blocked')
@@ -400,7 +467,7 @@ def send_brief_to(agent, pane, path, watch=None, tell=None, alert=None):
             launches.trust_alert(pane, f"{agent} is on the trust_prompt screen", f"{agent}:{pane}", alert)
         raise RuntimeError(f"{agent} in {pane} is {st['state']}"
                            + (f" ({st['blocked']})" if st.get('blocked') else '') + ": no brief line sent")
-    (tell or agents.tell_agent)(pane, launches.brief_line(path), agent=agent)
+    (tell or agents.tell_agent)(pane, line, agent=agent)
 
 
 def admit():
@@ -448,7 +515,9 @@ class P6Launcher:
         # tangentswarm #585: the read of a worker on the trust prompt, and the needs-input tell
         self._stuck, self._trust_tell = stuck, trust_tell
         self.notes = []
-        self.brief_file = Path(brief) if brief else None  # tangentswarm #250: the sweep's brief
+        # tangentswarm #250: the sweep's brief. Kept as given (tangentswarm #818: it may be
+        # message text, not a path); brief() checks it before it goes into the brief line.
+        self.brief_file = brief or None
         self.after = after or {}  # the merge whose pull asked for this launch (kept when it is held)
         self.by = by  # 'pull': the Backlog pull asked for it (tangentswarm #420; kept when it is held)
         # tangentswarm #465: the blockers a person overrode when he removed the `blocked` label
@@ -838,8 +907,33 @@ class P6Launcher:
 
     def brief(self, pr, branch):
         if self.brief_file:  # tangentswarm #250: the idle sweep starts the worker with its own brief
-            self.note(f"brief {self.brief_file} (given)")
-            return self.brief_file
+            return self.given_brief(pr, branch)
+        return self.launch_brief(pr, branch)
+
+    def given_brief(self, pr, branch):
+        """tangentswarm #818: the given brief, only when it is an absolute path to an existing
+        file. A path that is not there: the PR's launch brief. Message text (methodology #414:
+        Michal's answer was given as the brief): it goes into a restart brief file that also
+        names the launch brief, and the brief line points to that file. Never types the text."""
+        from . import launches
+        given = self.brief_file
+        ok = launches.brief_file(given)
+        if ok:
+            self.note(f"brief {ok} (given)")
+            return Path(ok)
+        text = str(given)
+        shown = text if len(text) <= 120 else text[:117] + '...'
+        launch = self.launch_brief(pr, branch)
+        if looks_like_path(text):
+            self.note(f"the given brief {shown!r} is not an existing file: the launch brief {launch} is used")
+            return launch
+        path = restart_brief_path(self.repo, pr, base=self.briefs)
+        write_atomic(path, restart_brief_text(self.repo, pr, text, launch))
+        self.note(f"the given brief is text, not a file ({shown!r}): it was written to {path}, "
+                  f"which names the launch brief {launch}")
+        return path
+
+    def launch_brief(self, pr, branch):
         path = (self.briefs or brief_dir()) / f"{self.window(pr, branch)}.md"
         if path.exists():
             self.note(f"brief {path} exists")
@@ -1268,6 +1362,22 @@ class P6PRLauncher(P6Launcher):
     def owns(self, pr, body):
         return int(pr) == self.n  # the branch's open PR is this PR, not another one
 
+    def launch_brief(self, pr, branch):
+        """tangentswarm #818 (Codex on PR #819): the PR's own launch brief when there is one (the
+        brief of its first start, maybe on another branch name), else a PR brief. Never the issue
+        brief: that would take the PR number for an issue and point at a spec that is not there."""
+        base = self.briefs or brief_dir()
+        own = Path(base) / f"{self.window(pr, branch)}.md"
+        found = [own] if own.is_file() else sorted(
+            p for p in Path(base).glob(f"{board.window_code(self.repo)}-{int(pr)}-*.md") if p.is_file())
+        if found:
+            self.note(f"brief {found[0]} exists")
+            return found[0]
+        path = pr_brief_path(self.repo, pr, base=base)
+        write_atomic(path, pr_brief_text(self.repo, pr, branch, self.worktree_path(branch), b=self.board))
+        self.note(f"wrote PR brief {path}")
+        return path
+
     def head_moved(self, node):
         branch = self.on_branch
         now = node.get('headRefName')
@@ -1312,14 +1422,14 @@ class P6PRLauncher(P6Launcher):
             wt = self.worktree(branch)
             self.made_branch, self.made_wt = branch, wt
             self.note(f"worktree {wt}")
-            self.note(f"brief {self.brief_file} (given)")
             why = self.gate()  # read again right before the start (Codex on PR #336)
             if why:
                 self.held(why)
             if self.stop_if_held(self.n, 'start'):
                 return
             self.runner(branch)
-            self.start(self.n, branch, wt, self.brief_file)
+            # tangentswarm #818: the given brief is checked; message text is never typed as its path
+            self.start(self.n, branch, wt, self.brief(self.n, branch))
             self.unmark_held(self.n)
         except (AtCap, Deferred):
             raise

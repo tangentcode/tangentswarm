@@ -68,7 +68,7 @@ class FakeTui:
     def ensure_prompt_is_empty(self):
         return self.empty
 
-    def send_text(self, text):
+    def send_text(self, text, **kw):
         self.sent.append(text)
 
     def new_conversation(self):

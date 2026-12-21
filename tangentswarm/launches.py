@@ -240,8 +240,24 @@ def start_scoped(branch, window=None, refuse=None, trust=None):
     return r.returncode, out
 
 
+def brief_file(path):
+    """tangentswarm #818: the path as a str when it is an absolute path to an existing file on
+    one line, else None. Message text (an answer, a note) is never a brief file."""
+    p = str(path or '')
+    if not p or '\n' in p or '\r' in p or not os.path.isabs(p):
+        return None
+    try:
+        return p if os.path.isfile(p) else None
+    except (OSError, ValueError):
+        return None
+
+
 def brief_line(path):
+    """The one line that points a new worker to its brief. tangentswarm #818: raises ValueError
+    when path is not an existing brief file, so no caller can put message text in its slot."""
     from .gatechecks import AFTER_REPORT_RULE, DRIVER_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    if brief_file(path) is None:
+        raise ValueError(f"not a brief file, so no brief line was sent: {str(path)[:120]!r}")
     return (f"Your brief is in {path}. Read the whole file first, then follow it. "
             "It names your branch, the issue, the tests and how to report. " + SCRATCH_RULE + " " + SHOTS_RULE
             + " " + STATUS_RULE + " " + DRIVER_RULE + " " + AFTER_REPORT_RULE)
@@ -287,13 +303,14 @@ def send_brief(pane, unit, path, host=None, alert=None):
     the brief. Raises when the prompt never came, so the caller keeps the brief for a retry.
     tangentswarm #549: a Claude on the trust prompt is one alert, too."""
     from . import swarm_parking as sp
+    line = brief_line(path)  # tangentswarm #818: raises on a path that is not a brief file
     host = host or sp.Host()
     ok, why = sp.wait_ready(host, pane, unit)
     if not ok:
         if sp.trust_blocked(why):
             trust_alert(pane, why, unit or pane, alert)
         raise RuntimeError(why)
-    host.tell(pane, brief_line(path))
+    host.tell(pane, line)
 
 
 def tell_brief(pane, path):

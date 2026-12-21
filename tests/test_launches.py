@@ -171,8 +171,8 @@ def test_launch_reports_a_failed_brief_but_counts_as_launched():
     assert what == 'launched' and 'no ready' in out['brief_error']
 
 
-def test_brief_line_is_one_line():
-    assert '\n' not in L.brief_line('/b/486.txt') and '/b/486.txt' in L.brief_line('/b/486.txt')
+def test_brief_line_is_one_line(brief_path):
+    assert '\n' not in L.brief_line(brief_path) and brief_path in L.brief_line(brief_path)
 
 
 def make_tick(prs, dry=True, data=None):
@@ -220,8 +220,8 @@ def test_shell_with_real_commits_or_no_brief_is_still_judgment(monkeypatch, tmp_
     assert 'Claude exited' in t.notes[0][1]
 
 
-def test_brief_line_tells_the_coder_to_use_absolute_image_urls():
-    line = L.brief_line('/b/486.txt')
+def test_brief_line_tells_the_coder_to_use_absolute_image_urls(brief_path):
+    line = L.brief_line(brief_path)
     assert 'absolute https URLs' in line and 'user-attachments' in line and 'swarm-shots' in line
     assert 'Never a relative file name' in line
 
@@ -287,8 +287,8 @@ def test_the_migration_reads_the_old_swarm_held_path(tmp_path, monkeypatch):
     assert L.old_held() == L.HOME / 'var' / 'swarm-held.json'
 
 
-def test_brief_line_carries_the_scratch_root_rule():
+def test_brief_line_carries_the_scratch_root_rule(brief_path):
     """#64: the one line every worker gets names the throwaway user / scratch root rule."""
     from tangentswarm.gatechecks import SCRATCH_RULE
-    line = L.brief_line('/b/486.txt')
+    line = L.brief_line(brief_path)
     assert SCRATCH_RULE in line and line.isascii() and '\n' not in line

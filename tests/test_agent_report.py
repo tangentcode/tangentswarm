@@ -600,7 +600,7 @@ def test_the_strict_park_waits_for_background_tasks_too(monkeypatch, tmp_path):
     assert parked == []
 
 
-def test_every_brief_forbids_watchers_and_runtime_after_the_report():
+def test_every_brief_forbids_watchers_and_runtime_after_the_report(brief_path):
     from tangentswarm import gatechecks, launches, p6launch
     rule = gatechecks.AFTER_REPORT_RULE
     for want in ('Do NOT start background tasks or polling loops', 'Do NOT file tickets yourself',
@@ -610,7 +610,7 @@ def test_every_brief_forbids_watchers_and_runtime_after_the_report():
     assert rule in launcher.brief_text(7, 'Fix', 'issue-7-fix', 12)
     assert rule in launcher.brief_text(7, 'Fix', 'issue-7-fix', 12, runner='cloud')
     assert rule in p6launch.brief_text('tangentcode/tangentswarm', 7, 'Fix', 'b', 12, '/w')
-    assert rule in launches.brief_line('/b.md')
+    assert rule in launches.brief_line(brief_path)
     assert rule.isascii()
 
 

@@ -52,7 +52,7 @@ def test_tell_agent_raises_when_not_submitted(monkeypatch):
 class StuckTui(FakeTui):
     """Reaches an empty prompt, but the text never leaves the box."""
 
-    def send_text(self, text):
+    def send_text(self, text, **kw):
         raise agents.SubmitError('pending', f'❯ {text}', 't: the text is still in the box')
 
     def new_conversation(self):

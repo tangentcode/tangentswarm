@@ -157,7 +157,7 @@ class TellWorker:
         self._reach_empty_prompt(w.id, tui)
         notice = (f" IMPORTANT: .sci/{guide} has just been updated with new instructions; please read it carefully."
                   if guide and self.guide_would_change(w.path, guide) else '')
-        self._submit(w.id, lambda: tui.send_text(message(notice)))
+        self._submit(w.id, lambda: tui.send_text(message(notice), blank_before=True))
         commit()
         self.log(f"{w.id}: handoff sent to {agent}.")
 
@@ -192,7 +192,7 @@ class TellWorker:
                + notice)
         if agent == 'claude' or 'codex' in agent:
             self._submit(w.id, tui.new_conversation)   # submit /new, wait 10s
-        self._submit(w.id, lambda: tui.send_text(msg))   # type the text, submit it, check it left the box
+        self._submit(w.id, lambda: tui.send_text(msg, blank_before=True))   # type the text, submit it, check it left the box
         self.finalize_assigned(w)
         self.log(f"{w.id}: handoff sent to {agent}.")
 
@@ -288,7 +288,7 @@ class TellWorker:
         if not tui.ensure_prompt_is_empty():
             self.fail(f"{mgr.id}: never reached empty prompt — no changes made; safe to retry.")
         self.log(f"{mgr.id}: sending {what} for {target_worker_id}...")
-        self._submit(mgr.id, lambda: tui.send_text(msg))
+        self._submit(mgr.id, lambda: tui.send_text(msg, blank_before=True))
         self.propagate_guide(mgr.path, guide)
         self.write_status(mgr, f'REVIEWING: {target_worker_id}')
         self.log(f"{mgr.id}: {what} sent for {target_worker_id}.")
