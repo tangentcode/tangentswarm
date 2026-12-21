@@ -203,6 +203,35 @@ def restart_brief_text(repo, pr, text, launch):
             "and how to report.\n")
 
 
+def pr_brief_path(repo, pr, base=None):
+    """The fallback brief of a PR launch with no launch brief: keyed by owner, repo and PR."""
+    owner, name = repo.split('/', 1)
+    return Path(base or brief_dir()) / f"pr-{owner}-{name}-{int(pr)}.md"
+
+
+def pr_brief_text(repo, pr, branch, wt, b=None):
+    """tangentswarm #818 (Codex on PR #819): the brief of a worker started on open PR repo#pr
+    when no launch brief of the PR is found. The PR is the task: it may close no issue, or name
+    its issue in another repo, so no issue number is made up from the PR number."""
+    from .gatechecks import AFTER_REPORT_RULE
+    b = b or board.for_repo(repo) or board.DEFAULT
+    return (
+        f"# {repo} PR #{int(pr)}: a worker start on the PR\n\n"
+        f"You are in {wt} on branch {branch}. The PR is #{int(pr)} (https://github.com/{repo}/pull/{int(pr)}). "
+        "You own it. No launch brief of this PR was found.\n\n"
+        f"1. The spec: read the PR, its commits, reviews and comments: gh pr view {int(pr)} --repo {repo} "
+        "--comments. When the PR body names an issue (in this repo or in another one, as OWNER/REPO#N), "
+        f"read that issue too. PR #{int(pr)} is a PR number, not an issue number.\n"
+        f"2. Checks: {b.checks_for(repo).rstrip('.')}. They must pass.\n"
+        f"3. Commit and push. Rebase on {b.base_for(repo)} when the branch conflicts; never merge it in. "
+        f"Run `gh pr ready {int(pr)} -R {repo}`, then comment `@codex review` ONCE per head, then end your "
+        "turn: the swarm relays the Codex review to you and resumes you.\n"
+        "4. When Codex is clean on the current head, report done through the swarm MCP (handoff).\n\n"
+        f"{CLOSING_RULE}\n\n"
+        "Do not ask questions in the pane. Ask only through the swarm MCP needs_input tool. "
+        + AFTER_REPORT_RULE + "\n")
+
+
 def write_atomic(path, text):
     """Write text to path through a temp file and a rename, so a reader never sees half a file."""
     path = Path(path)
@@ -1332,6 +1361,22 @@ class P6PRLauncher(P6Launcher):
 
     def owns(self, pr, body):
         return int(pr) == self.n  # the branch's open PR is this PR, not another one
+
+    def launch_brief(self, pr, branch):
+        """tangentswarm #818 (Codex on PR #819): the PR's own launch brief when there is one (the
+        brief of its first start, maybe on another branch name), else a PR brief. Never the issue
+        brief: that would take the PR number for an issue and point at a spec that is not there."""
+        base = self.briefs or brief_dir()
+        own = Path(base) / f"{self.window(pr, branch)}.md"
+        found = [own] if own.is_file() else sorted(
+            p for p in Path(base).glob(f"{board.window_code(self.repo)}-{int(pr)}-*.md") if p.is_file())
+        if found:
+            self.note(f"brief {found[0]} exists")
+            return found[0]
+        path = pr_brief_path(self.repo, pr, base=base)
+        write_atomic(path, pr_brief_text(self.repo, pr, branch, self.worktree_path(branch), b=self.board))
+        self.note(f"wrote PR brief {path}")
+        return path
 
     def head_moved(self, node):
         branch = self.on_branch

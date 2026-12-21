@@ -18,6 +18,7 @@ ANSWER = ("Michal lifted the discussion-only hold on #79 (2026-12-20 11:46 AM ET
           "headline-driven (press-release-driven) design in the methodology docs in this PR "
           "(#414, Fixes #79): ... Commit, push, and mark PR #414 ready for review.")
 MR = 'tangentcode/methodology'
+PR_BRIEF = 'pr-tangentcode-tangentswarm-40.md'  # the PR launch's fallback brief
 
 
 # -- brief_line: only an existing file goes in the {path} slot ------------------------------------
@@ -79,7 +80,7 @@ def test_a_pr_launch_given_answer_text_starts_with_a_restart_brief_file(tmp_path
     """The methodology #414 case: a PR launch whose brief is the answer."""
     w = PRWorld(tmp_path)
     notes = w.pr_launcher(brief=ANSWER).run()
-    _restart_checks(tmp_path, w, notes, TS, 40, f'swarm-40-{BR}.md')
+    _restart_checks(tmp_path, w, notes, TS, 40, PR_BRIEF)
     assert notes[-1].startswith('started Claude') and 'brief line sent' in notes[-1]
 
 
@@ -95,14 +96,14 @@ def test_a_queued_pr_launch_with_answer_text_reaches_the_launcher_and_gets_a_fil
         return made[-1]
     L.execute(req, launcher=make)
     assert made and made[0].brief_file == ANSWER
-    _restart_checks(tmp_path, w, made[0].notes, TS, 40, f'swarm-40-{BR}.md')
+    _restart_checks(tmp_path, w, made[0].notes, TS, 40, PR_BRIEF)
 
 
 def test_a_given_path_that_is_gone_falls_back_to_the_launch_brief(tmp_path):
     w = PRWorld(tmp_path)
     gone = tmp_path / 'gone.md'
     notes = w.pr_launcher(brief=str(gone)).run()
-    launch = tmp_path / 'briefs' / f'swarm-40-{BR}.md'
+    launch = tmp_path / 'briefs' / PR_BRIEF
     assert w.starts[-1][2] == str(launch) and launch.is_file()
     assert not L.restart_brief_path(TS, 40, base=tmp_path / 'briefs').exists()
     assert any('is not an existing file' in n for n in notes)
@@ -211,3 +212,41 @@ def test_box_pane_still_submits_a_line_that_shows(brief_path):
     pane = BoxPane()
     line = launches.brief_line(brief_path)
     assert tui(pane).send_text(line, blank_before=True)['submit_verified'] and pane.submitted == [line]
+
+
+# -- Codex on PR #819: the fallback of a PR launch is a PR brief, never an issue brief ----------------
+
+@pytest.mark.parametrize('given', [ANSWER, '/gone/brief.md'])
+def test_a_pr_launch_falls_back_to_a_pr_brief_not_an_issue_brief(tmp_path, given):
+    w = PRWorld(tmp_path)
+    w.pr_launcher(brief=given).run()
+    text = (tmp_path / 'briefs' / PR_BRIEF).read_text()
+    assert f'gh pr view 40 --repo {TS}' in text and 'gh issue view' not in text
+    assert 'issue #40' not in text and 'OWNER/REPO#N' in text
+    assert not (tmp_path / 'briefs' / f'swarm-40-{BR}.md').exists()  # no issue brief was written
+
+
+@pytest.mark.parametrize('name', [f'swarm-40-{BR}.md', 'swarm-40-an-older-branch-name.md'])
+def test_a_pr_launch_uses_the_prs_own_launch_brief_when_there_is_one(tmp_path, name):
+    """The methodology #414 case: the PR's first launch wrote its brief; the restart names it."""
+    w = PRWorld(tmp_path)
+    own = tmp_path / 'briefs' / name
+    own.parent.mkdir(parents=True, exist_ok=True)
+    own.write_text('the launch brief of PR #40')
+    w.pr_launcher(brief=ANSWER).run()
+    restart = L.restart_brief_path(TS, 40, base=tmp_path / 'briefs')
+    assert w.starts[-1][2] == str(restart) and str(own) in restart.read_text()
+    assert not (tmp_path / 'briefs' / PR_BRIEF).exists() and own.read_text() == 'the launch brief of PR #40'
+
+
+def test_the_launch_brief_of_another_pr_number_is_not_taken(tmp_path):
+    w = PRWorld(tmp_path)
+    other = tmp_path / 'briefs' / 'swarm-400-other.md'
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text('PR #400')
+    w.pr_launcher(brief='/gone/brief.md').run()
+    assert w.starts[-1][2] == str(tmp_path / 'briefs' / PR_BRIEF)
+
+
+def test_pr_briefs_of_the_same_number_in_two_repos_do_not_collide(tmp_path):
+    assert L.pr_brief_path(TS, 414, base=tmp_path) != L.pr_brief_path(MR, 414, base=tmp_path)
