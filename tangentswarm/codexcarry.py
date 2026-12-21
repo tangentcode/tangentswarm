@@ -30,12 +30,19 @@ Any other change, or a diff that GitHub does not give in full, gets a Codex revi
 A merge of main can also change the context lines around the PR's own lines, or split or join
 its hunks, when sibling PRs land changes near them (tangentswarm #822: platform#1106 had 10
 clean rounds on merge heads). Then neither rule above holds, but the PR's own change is the
-same. find() also carries when, for each file, the PR's own lines are the same: own() keeps
-the file (status, previous name, name) and its added and removed lines in order, and drops the
-context lines and the hunk headers. A merge that resolved a conflict in the PR's own lines
-changes them, so Codex reviews that head. landed() uses own() too: a file whose own lines
-are the same is not a changed or dropped hunk, so a merge that both lands some hunks on main
-and moves the context of others still carries.
+same. find() also carries when, for each file, the PR's own lines are the same and in the
+same place: own() keeps the file (status, previous name, name) and its added and removed lines
+in order, and drops the context lines and the hunk headers. placed() checks the place (Codex on
+PR #824: a worker can move an added line into another function with the same own lines): each
+run of own lines starts at a line of the base, and main's diff between the old and the new
+merge-base (compare old merge-base...new merge-base) maps that line to the base line where the
+run must start on the new head. A base line that main removed, a run at another line, a merge-
+base that did not move while the patch did, or a main diff that GitHub does not give in full:
+no carry. A merge that resolved a conflict in the PR's own lines changes them, so Codex reviews
+that head. The same patch (above) is checked for the place too: its id drops the hunk headers,
+so a hunk with the same context lines could also have moved. landed() leaves out the files
+that are the same and placed, so a merge that both lands some hunks on main and moves the
+context of others still carries.
 
 When no carry fires, find() says why with a short code (Why.code: one of MISS_CODES), and
 codexrounds logs it on the round row (detail "no_carry"), so the weekly review can count the
@@ -195,13 +202,149 @@ def own(files):
     return out
 
 
-class Patch(str):
-    """A patch id (a str, so == compares ids) with the hunks, the PR's own lines (own()) and
-    the merge-base it came from."""
+HEADER_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
 
-    def __new__(cls, pid, hunks=None, merge_base=None, own=None):
+
+def _headers(patch):
+    """[(old start, old count, new start, new count, lines)] of one file patch, or None when a
+    hunk header does not parse."""
+    out = []
+    for line in (patch or '').split('\n'):
+        if line.startswith('@@'):
+            m = HEADER_RE.match(line)
+            if not m:
+                return None
+            a, b, c, d = m.groups()
+            out.append((int(a), 1 if b is None else int(b), int(c), 1 if d is None else int(d), []))
+        elif out:
+            out[-1][4].append(line)
+    return out
+
+
+def _start(n, count):
+    """The first line a hunk side covers: a side with no lines starts after line n."""
+    return n if count else n + 1
+
+
+def runs(files):
+    """The runs of own lines of GitHub compare files, or None when a patch is not given in
+    full or a hunk header does not parse: {(status, previous name, name): [(base line, lines)]}.
+    A run is a block of added and removed lines with no context line in it; base line is the
+    line of the base (the merge-base) where it starts: its first removed line, or the line that
+    the added lines go before (Codex on PR #824)."""
+    if normalize(files) is None:
+        return None
+    out = {}
+    for f in files:
+        key = (f.get('status'), f.get('previous_filename') or '', f['filename'])
+        hs = _headers(f.get('patch'))
+        if hs is None:
+            return None
+        rs = []
+        for a, b, _c, _d, lines in hs:
+            old, cur = _start(a, b), None
+            for line in lines:
+                if line.startswith(('+', '-')) or (line.startswith('\\') and cur is not None):
+                    if cur is None:
+                        cur = (old, [])
+                        rs.append(cur)
+                    cur[1].append(line)
+                    if line.startswith('-'):
+                        old += 1
+                else:
+                    cur = None
+                    if not line.startswith('\\'):
+                        old += 1
+        out[key] = [(pos, tuple(ls)) for pos, ls in rs]
+    return out
+
+
+def _map_line(main_hunks, p):
+    """The line of the new base that line p of the old base is, through main's hunks of one
+    file (_headers), or None when main removed it."""
+    off = 0
+    for a, b, c, d, lines in main_hunks:
+        old, new = _start(a, b), _start(c, d)
+        if p < old:
+            break
+        for line in lines:
+            if line.startswith('\\'):
+                continue
+            if line.startswith('+'):
+                new += 1
+                continue
+            if old == p:
+                return None if line.startswith('-') else new
+            old += 1
+            if not line.startswith('-'):
+                new += 1
+        off = new - old
+    return p + off
+
+
+def placed(old, new, main_files):
+    """The files (own keys) whose own lines are the same in old and new and in the same place,
+    through main_files: the compare of the old merge-base...the new merge-base, or [] when the
+    merge-base did not move. A run of new must start at the line that main's diff maps the
+    run's old start to, or right after the line before it (main added lines at the same place);
+    each removed line must still be in the base, in order. A file of main with no patch shows
+    no mapping: its files are not placed. Pure (Codex on PR #824)."""
+    oo, no = getattr(old, 'own', None), getattr(new, 'own', None)
+    orr, nr = getattr(old, 'runs', None), getattr(new, 'runs', None)
+    if oo is None or no is None or orr is None or nr is None or not isinstance(main_files, list):
+        return set()
+    by_name, unknown = {}, set()
+    for f in main_files:
+        name = f.get('filename')
+        if not name:
+            continue
+        hs = _headers(f.get('patch')) if f.get('patch') is not None else None
+        if hs is None:
+            unknown.update({name, f.get('previous_filename') or name})
+        else:
+            by_name[name] = hs
+            if f.get('previous_filename'):
+                unknown.add(f['previous_filename'])  # main renamed it: the place is not known
+    out = set()
+    for k, v in oo.items():
+        if no.get(k) != v or k not in orr or k not in nr:
+            continue
+        base = k[1] or k[2]
+        if base in unknown or k[2] in unknown:
+            continue
+        mh = by_name.get(base, [])
+        ors, nrs = orr[k], nr[k]
+        if len(ors) != len(nrs):
+            continue
+        ok = True
+        for (op, ol), (np_, nl) in zip(ors, nrs):
+            if ol != nl:
+                ok = False
+                break
+            removed = sum(1 for x in ol if x.startswith('-'))
+            if removed:
+                want = [_map_line(mh, op + j) for j in range(removed)]
+                if None in want or want != [np_ + j for j in range(removed)]:
+                    ok = False
+                    break
+                continue
+            at = _map_line(mh, op)
+            before = _map_line(mh, op - 1) if op > 1 else 0
+            if np_ not in {at, None if before is None else before + 1}:
+                ok = False
+                break
+        if ok:
+            out.add(k)
+    return out
+
+
+class Patch(str):
+    """A patch id (a str, so == compares ids) with the hunks, the PR's own lines (own()), the
+    runs of own lines with their base lines (runs()) and the merge-base it came from."""
+
+    def __new__(cls, pid, hunks=None, merge_base=None, own=None, runs=None):
         p = super().__new__(cls, pid)
-        p.hunks, p.merge_base, p.own = hunks, merge_base, own
+        p.hunks, p.merge_base, p.own, p.runs = hunks, merge_base, own, runs
         return p
 
 
@@ -227,7 +370,7 @@ def patch(repo, base, head, sh=None):
     if pid is None:
         return None
     return Patch(pid, hunks(d['files']), ((d.get('merge_base_commit') or {}).get('sha')) or None,
-                 own(d['files']))
+                 own(d['files']), runs(d['files']))
 
 
 def _hunk_lines(patch):
@@ -253,20 +396,18 @@ def _runs(seq, lines):
     return k
 
 
-def landed(old, new, main_files):
+def landed(old, new, main_files, same=()):
     """True when the new patch is the old one less hunks that main landed (tangentswarm #790):
     each hunk of new is a hunk of old, at least one hunk was dropped, and each dropped hunk is
     on main in the same place: all its lines (context, removed and added, in order) are one
     contiguous run of a hunk of the same file in main_files (the compare of the old
     merge-base...base). The same lines elsewhere in the file do not count (Codex on PR #800).
-    A file whose own lines (own()) are the same in old and new is left out of both: only its
-    context moved (tangentswarm #822). Pure."""
+    same: the files (own keys) whose own lines are the same and in the same place (placed()):
+    they are left out of both, only their context moved (tangentswarm #822). Pure."""
     oh, nh = getattr(old, 'hunks', None), getattr(new, 'hunks', None)
     if oh is None or nh is None or not isinstance(main_files, list):
         return False
-    oo, no = getattr(old, 'own', None), getattr(new, 'own', None)
-    if oo is not None and no is not None:
-        same = {k for k, v in oo.items() if no.get(k) == v}
+    if same:
         oh = Counter({k: c for k, c in oh.items() if k[:3] not in same})
         nh = Counter({k: c for k, c in nh.items() if k[:3] not in same})
     if any(nh[k] > oh[k] for k in nh):
@@ -319,6 +460,7 @@ MISS_CODES = (
     'open-threads',        # an open Codex thread is left
     'patch-unknown',       # GitHub did not give a patch in full
     'own-lines-differ',    # the PR's own added or removed lines changed (a new, changed or dropped change)
+    'own-lines-moved',     # the own lines are the same, but not in the same place (Codex on PR #824)
     'main-unknown',        # own lines were only dropped, but main's diff could not be read
     'dropped-not-on-main', # own lines were only dropped, and main did not land them in the same place
 )
@@ -366,17 +508,34 @@ def find(n, head, full, repo, store, patch_of=None, compare_of=None):
     new = patch_of(repo, base, head) if old else None
     if not old or not new:
         return None, None, Why('patch unknown', 'patch-unknown')
-    if old == new:
-        return frm, str(new), Why(f"same patch as {frm[:8]}, where Codex was clean", 'carry')
+    compare_of = compare_of or compare
     oo, no = getattr(old, 'own', None), getattr(new, 'own', None)
-    if oo is not None and oo == no:
-        return frm, str(new), Why(f"{OWN_WHY} as on {frm[:8]}, where Codex was clean (main moved only "
-                                  'the context)', 'carry')
+    if oo is None or no is None:  # a patch with no own lines (a fake or an older caller): the id only
+        if old == new:
+            return frm, str(new), Why(f"same patch as {frm[:8]}, where Codex was clean", 'carry')
+        return None, None, Why(f"the patch differs from {frm[:8]} (own-lines-differ)", 'own-lines-differ')
+    mb, nmb = getattr(old, 'merge_base', None), getattr(new, 'merge_base', None)
+    same = set()
+    if any(no.get(k) == v for k, v in oo.items()):
+        # Codex on PR #824: the same own lines (and the same patch: it drops the hunk headers
+        # too) must also be in the same place. main's diff between the two merge-bases says
+        # where each base line went.
+        moved = None
+        if mb and nmb:
+            moved = [] if mb == nmb else ((compare_of(repo, mb, nmb) or {}).get('files'))
+        same = placed(old, new, moved)
+        if oo == no:
+            if same == set(oo):
+                if old == new:
+                    return frm, str(new), Why(f"same patch as {frm[:8]}, where Codex was clean", 'carry')
+                return frm, str(new), Why(f"{OWN_WHY} as on {frm[:8]}, where Codex was clean (main moved "
+                                          'only the context)', 'carry')
+            code = 'own-lines-moved' if isinstance(moved, list) else 'main-unknown'
+            return None, None, Why(f"the patch differs from {frm[:8]} ({code})", code)
     code = 'own-lines-differ'
-    mb = getattr(old, 'merge_base', None)
     if mb and getattr(old, 'hunks', None) is not None and getattr(new, 'hunks', None) is not None:
-        main = (compare_of or compare)(repo, mb, base)
-        if main and landed(old, new, main.get('files')):
+        main = compare_of(repo, mb, base)
+        if main and landed(old, new, main.get('files'), same):
             return frm, str(new), Why(f"the patch of {frm[:8]}, where Codex was clean, {LANDED_WHY}", 'carry')
         if only_dropped(old, new):
             code = 'dropped-not-on-main' if main else 'main-unknown'
