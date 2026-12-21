@@ -166,7 +166,7 @@ export function labelOut(r: { labels: string[] }, hidden: ReadonlySet<string>, s
   return solo ? !ls.includes(solo) : ls.some((l) => hidden.has(l));
 }
 
-// A click on a sortable head (ID, worker, stopwatch): sort by it, or reverse the order when it is the sort already.
+// A click on a sortable head (ID, hourglass, stopwatch, worker): sort by it, or reverse the order when it is the sort already.
 export function clickSort(o: TableOpts, sort: SortKey): TableOpts {
   return o.sort === sort ? { ...o, rev: !o.rev } : { ...o, sort, rev: false };
 }
@@ -813,6 +813,20 @@ export function ageCell(r: Row, touched: Touched | null | undefined, now: number
   return `<td class="t age age-${heatOf(age)} clickable" title="${esc(tip)}">${fmtAge(age)}</td>`;
 }
 
+// ---- the hourglass column (tangentswarm #812) -----------------------------------------------
+// The age of the ticket: the time since its creation (r.created), left of the stopwatch. It has
+// the heat colors of the stopwatch: a check mark for a done row, '-' when the creation is not known.
+export function createdCell(r: Row, now: number): string {
+  if (r.done) return '<td class="t cage age-done" title="done">\u2713</td>';
+  const c = Number(r.created);
+  if (!(Number.isFinite(c) && c > 0)) return '<td class="t cage age-none" title="creation time not known">-</td>';
+  const age = Math.max(0, now - c);
+  const tip = `created ${fmtAge(age)} ago (${new Date(c).toLocaleString()})`;
+  return `<td class="t cage age-${heatOf(age)}" title="${esc(tip)}">${esc(fmtAge(age))}</td>`;
+}
+
+export const CREATED_TIP = 'time since the ticket was created (green: fresh, yellow, orange, red: 2h or more; a check mark: done).';
+
 // ---- the event history popup (tangentswarm #664) -------------------------------------------
 // One event of /status/api/issue-events (issue_events.py history).
 export type HistEvent = {
@@ -898,6 +912,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
   // A row click opens its popover (#638): main.ts finds the row by data-key.
   return `<tr class="row clickable${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}" data-key="${esc(r.key)}"${dim}>${cells}`
     + `<td class="t id mono">${id}</td>`
+    + createdCell(r, now)
     + ageCell(r, touched, now)
     + `<td class="t wk">${rowIcon(r, workers)}</td>`
     + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${lone}${prs}</td></tr>`;
@@ -991,7 +1006,7 @@ export type WhyOf = (r: Row) => WhyState | undefined;
 export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now(), why?: WhyOf): string {
   if (t.query && !t.matches && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
   if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.labelRows && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
-  const n = t.columns.length + 4;
+  const n = t.columns.length + 5;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
   // A Ctrl-click or Cmd-click solos the column, or ends the solo (#666); so does a long press (#696).
@@ -1021,7 +1036,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
       t.labelRows ? `${t.labelRows} ${t.labelRows === 1 ? 'row is' : 'rows are'} hidden by the label filter${t.labelSolo ? ` (solo: ${esc(t.labelSolo)})` : ''}. Click a label pill above Ticket to change it.` : '',
     ].filter(Boolean).join(' ')}</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working"></span>', 'worker state (working first, then usage limit, idle, blocked or needs input, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working"></span>', 'worker state (working first, then usage limit, idle, blocked or needs input, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const AGE_TIP = 'time since the last real work or move on the issue or its PRs (green: fresh, yellow, orange, red: stuck for 2h or more; a check mark: done). Noise and skipped events do not count. Click a cell for its events.';
@@ -1033,6 +1048,6 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
   <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Pre-Merge, Merge Queue, Merging <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
   ${ICON_LEGEND}
-  <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events</span>
+  <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events; \u23f3 time since the ticket was created</span>
   <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column · click a label pill above Ticket to hide or show its rows; Ctrl-click it (long-press) to show only that label · Done shows only recent items</span>
 </div>`;

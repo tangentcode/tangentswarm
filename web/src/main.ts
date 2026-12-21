@@ -15,7 +15,7 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
+import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
 import { createWhyCache } from './why-cache.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
@@ -818,6 +818,10 @@ function tickAges() {
   for (const td of tableEl.querySelectorAll('tr[data-key] > td.age')) {
     const r = rowByKey(lastTable, td.parentElement.dataset.key);
     if (r) td.outerHTML = ageCell(r, touched, now);
+  }
+  for (const td of tableEl.querySelectorAll('tr[data-key] > td.cage')) {   // the hourglass (#812)
+    const r = rowByKey(lastTable, td.parentElement.dataset.key);
+    if (r) td.outerHTML = createdCell(r, now);
   }
 }
 setInterval(() => {

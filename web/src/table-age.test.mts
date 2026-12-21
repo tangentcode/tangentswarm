@@ -2,7 +2,7 @@
 // tangentswarm #664: the stopwatch column of the Table view (the time since the last real touch,
 // in a flow heat color) and the event history popup of a row.
 import {describe, expect, it} from 'vitest'
-import {AGE_TIP, HEAT, ageCell, buildTable, fmtAge, heatOf, historyHtml, lastTouch, latestRequest, rowKeys, rowEvents, tableHtml, tableRows, type HistEvent, type Row} from './table-view.ts'
+import {AGE_TIP, CREATED_TIP, HEAT, ageCell, buildTable, clickSort, createdCell, DEFAULT_OPTS, sortRows, fmtAge, heatOf, historyHtml, lastTouch, latestRequest, rowKeys, rowEvents, tableHtml, tableRows, type HistEvent, type Row} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const MIN = 60000
@@ -114,14 +114,14 @@ describe('the stopwatch column in the table', () => {
     expect(h).toMatch(/<th class="t age sortable" data-sort="age" title="sort by [^"]*">\u23f1<\/th>/)
     expect(h).toContain(`. ${AGE_TIP}">\u23f1</th>`)
     expect(h.match(/<td class="t age /g)).toHaveLength(2)
-    expect(h).toMatch(/<td class="t id mono">.*?<\/td><td class="t age age-slow clickable"[^>]*>40m<\/td><td class="t wk">/)
+    expect(h).toMatch(/<td class="t id mono">.*?<\/td><td class="t cage [^>]*>[^<]*<\/td><td class="t age age-slow clickable"[^>]*>40m<\/td><td class="t wk">/)
   })
 
   it('makes the lane and note rows span the new column too', () => {
     const b = board([issue(R, 1, 'In Progress')])
     const t = buildTable([b], 'all', true, {now: NOW})
     const h = tableHtml(t)
-    expect(h).toContain(`<td colspan="${t.columns.length + 4}">`)
+    expect(h).toContain(`<td colspan="${t.columns.length + 5}">`)   // + ID, hourglass (#812), stopwatch, worker, title
   })
 })
 
@@ -212,5 +212,87 @@ describe('board item keys (a Status move by hand, Codex P2)', () => {
       {ref: 'item:pvti_issue', t: s(NOW), touch: true}, {ref: 'item:PVTI_other', t: s(NOW), touch: true}]
     expect(rowEvents(r, evs).map((e) => e.ref)).toEqual(['item:PVTI_issue'])
     expect(historyHtml(r, evs, NOW)).toContain('<span class="href mono">card</span>')
+  })
+})
+
+// tangentswarm #812: the hourglass column, the age of the ticket (now - created), left of the stopwatch.
+describe('createdCell', () => {
+  const made = (ms: number) => ({created: new Date(NOW - ms).toISOString()})
+
+  it('shows the age since creation in the heat colors of the stopwatch', () => {
+    const cases: [number, string, string][] = [
+      [2 * MIN, 'fresh', '2m'], [20 * MIN, 'warm', '20m'], [HOUR, 'slow', '1h'], [3 * DAY, 'stuck', '3d'],
+    ]
+    for (const [ms, heat, txt] of cases) {
+      const r = rowOf([issue(R, 1, 'In Progress', made(ms))], 1)
+      expect(r.created).toBe(NOW - ms)
+      const c = createdCell(r, NOW)
+      expect(c, txt).toContain(`<td class="t cage age-${heat}" `)
+      expect(c).toContain(`>${txt}</td>`)
+      expect(heatOf(ms)).toBe(heat)
+    }
+  })
+
+  it('has a tooltip with the age and the creation time', () => {
+    const r = rowOf([issue(R, 1, 'In Progress', made(5 * HOUR))], 1)
+    const tip = `created 5h ago (${new Date(NOW - 5 * HOUR).toLocaleString()})`
+    expect(createdCell(r, NOW)).toContain(`title="${tip}"`)
+  })
+
+  it('shows - when the creation time is not known', () => {
+    const r = rowOf([issue(R, 1, 'In Progress')], 1)
+    for (const created of [0, NaN, -1]) expect(createdCell({...r, created}, NOW)).toBe('<td class="t cage age-none" title="creation time not known">-</td>')
+  })
+
+  it('shows a check mark on a done row, as the stopwatch does', () => {
+    const r = rowOf([issue(R, 2, 'Done', {state: 'CLOSED', closed: new Date(NOW - DAY).toISOString(), ...made(3 * DAY)})], 2)
+    expect(r.done).toBe(true)
+    expect(createdCell(r, NOW)).toBe('<td class="t cage age-done" title="done">\u2713</td>')
+  })
+
+  it('shows <1m for a creation time in the future, not a negative age', () => {
+    const r = rowOf([issue(R, 1, 'In Progress')], 1)
+    expect(createdCell({...r, created: NOW + HOUR}, NOW)).toContain('class="t cage age-fresh"')
+    expect(createdCell({...r, created: NOW + HOUR}, NOW)).toContain('>&lt;1m</td>')
+  })
+})
+
+describe('the hourglass column in the table', () => {
+  it('has an hourglass head that sorts by created, right before the stopwatch head', () => {
+    const b = board([issue(R, 1, 'In Progress')])
+    const h = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'age'}), undefined, null, {}, NOW)
+    expect(h).toMatch(/<th class="t cage sortable" data-sort="created" title="sort by [^"]*">\u23f3<\/th><th class="t age sortable/)
+    expect(h).toContain(`. ${CREATED_TIP}">\u23f3</th>`)
+  })
+
+  it('marks the hourglass head as the sort when the table sorts by created', () => {
+    const b = board([issue(R, 1, 'In Progress')])
+    const on = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'created'}), undefined, null, {}, NOW)
+    expect(on).toContain('<th class="t cage sortable on" data-sort="created"')
+    const rev = tableHtml(buildTable([b], 'all', false, {now: NOW, sort: 'created', rev: true}), undefined, null, {}, NOW)
+    expect(rev).toContain('<th class="t cage sortable on rev" data-sort="created"')
+  })
+
+  it('puts one hourglass cell per row between the ID and the stopwatch cells', () => {
+    const b = board([issue(R, 1, 'In Progress', {created: new Date(NOW - 3 * DAY).toISOString()}), issue(R, 2, 'Backlog')])
+    const h = tableHtml(buildTable([b], 'all', false, {now: NOW}), undefined, null, {[`${R}#1`]: s(NOW - 40 * MIN)}, NOW)
+    expect(h.match(/<td class="t cage /g)).toHaveLength(2)
+    expect(h).toMatch(/<td class="t id mono">[^]*?<\/td><td class="t cage age-stuck"[^>]*>3d<\/td><td class="t age age-slow clickable"/)
+  })
+
+  it('a click on the hourglass head sorts by created, and a second click reverses it', () => {
+    const o = clickSort({...DEFAULT_OPTS, sort: 'age'}, 'created')
+    expect(o).toMatchObject({sort: 'created', rev: false})
+    expect(clickSort(o, 'created')).toMatchObject({sort: 'created', rev: true})
+  })
+
+  it('sorts by created: the newest ticket first, and the oldest first when reversed', () => {
+    const cards = [issue(R, 1, 'In Progress', {created: new Date(NOW - DAY).toISOString()}),
+      issue(R, 2, 'In Progress', {created: new Date(NOW - HOUR).toISOString()}),
+      issue(R, 3, 'In Progress', {created: new Date(NOW - 3 * DAY).toISOString()})]
+    const rows = tableRows([board(cards)], () => true, 7, NOW)
+    const cols = board(cards).columns
+    expect(sortRows(rows, cols, 'created').map((r) => r.number)).toEqual([2, 1, 3])
+    expect(sortRows(rows, cols, 'created', true).map((r) => r.number)).toEqual([3, 1, 2])
   })
 })
