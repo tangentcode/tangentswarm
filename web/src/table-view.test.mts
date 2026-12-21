@@ -202,11 +202,11 @@ describe('the table HTML', () => {
     return {t, html: tableHtml(t)}
   }
 
-  it('puts the matrix columns first, with rotated labels, then the ID, the stopwatch, the worker icon and title', () => {
+  it('puts the matrix columns first, with rotated labels, then the ID, the hourglass, the stopwatch, the worker icon and title', () => {
     const {t, html: h} = html([P4, P6])
     const heads = [...h.matchAll(/<th class="([^"]*)"[^>]*>(?:<div class="rot">([^<]*)<\/div>|([^<]*)|<span class="wicon (w-working)"><\/span>)<\/th>/g)].map((m) => m[2] ?? m[3] ?? m[4])
     // '\u23f1': the stopwatch column (#664); the worker icon column (#639) has a working icon as its sort head (#717)
-    expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), 'ID', '\u23f1', 'w-working'])
+    expect(heads).toEqual([...t.columns.map((c) => colLabel(t, c)), 'ID', '\u23f3', '\u23f1', 'w-working'])   // '\u23f3': the hourglass column (#812)
     expect(h).toMatch(/<th class="t wk sortable" [^>]*><span class="wicon w-working"><\/span><\/th><th class="t ttl">/)
     expect(h).toMatch(/<th class="t ttl"><div class="tv-headbar">.*<div class="tv-controls">.*<\/div>Ticket<\/th><\/tr><\/thead>/)
     // each matrix head is above the next one, so a leaning label is not hidden under it
@@ -766,8 +766,8 @@ describe('the ID column (#638)', () => {
 
   it('has one ID head, a click on it sorts by ID, a second click reverses it', () => {
     const h = tableHtml(buildTable([imp], 'all', false, {now: NOW}))
-    // ID, and since #717 the stopwatch and the worker icon heads
-    expect(h.match(/data-sort="/g)).toHaveLength(3)
+    // ID, since #717 the stopwatch and the worker icon heads, and since #812 the hourglass head
+    expect(h.match(/data-sort="/g)).toHaveLength(4)
     expect(h.match(/data-sort="id"/g)).toHaveLength(1)
     expect(h).not.toMatch(/>#<\/th>|>Board<\/th>/)
     let o = clickSort({...DEFAULT_OPTS}, 'id')

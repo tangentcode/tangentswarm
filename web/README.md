@@ -160,6 +160,12 @@ write is the order and the Cancel of the Merge Queue modal (below, tangentswarm 
     and bot progress (check runs, workflow runs, statuses). An event row is given to an issue
     or PR only by its repo and its number; a row with no repo counts for none. The page reads
     the times again every 30 s and updates the age cells in place.
+  - The hourglass column (tangentswarm #812) is directly left of the stopwatch. It shows the
+    age of the ticket: the time since its card was created (`created`, the GitHub
+    `createdAt`), in the same format and heat colors as the stopwatch. A done row shows a
+    muted check mark, and a row with no known creation time shows `-`. The tooltip gives the
+    age and the creation time. A click on its head sorts by Created (newest first), and a
+    second click reverses the order. The cells update in place with the stopwatch cells.
   - A click on a stopwatch cell opens the event history of the row: the events of the issue
     and its linked PRs (and the Status moves of their board items), newest first, from
     `/status/api/issue-events?refs=owner/repo#n,item:<node id>,...`
@@ -521,7 +527,7 @@ must pass `Host`.
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),
-and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664),
+and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664; the hourglass column, #812),
 and `web/src/table-sort-heads.test.mts` (the worker and stopwatch sort heads, #717),
 and `web/src/table-labels.test.mts` (the label filter pills above Ticket: hide, solo, outline when off, kept across a reload, #719),
 and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675),
