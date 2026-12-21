@@ -178,7 +178,8 @@ const CANCELED = new Set(['canceled', 'cancelled']);
 // Staging, Merge Queue goes right after the last of Needs Input, Human Review and Ready. Names
 // match case-insensitively. The other columns keep their order. The Boards view keeps the order
 // of the boards. tangentswarm #795: Pre-Merge goes with it, right before Merge Queue, and
-// Staging is shown as Merging (both names count).
+// Staging is shown as Merging (both names count). tangentswarm #814: a Merging or Staging before
+// the last of Needs Input, Human Review and Ready does not count.
 const QUEUE_COLS = ['pre-merge', 'merge queue'];
 const MERGING = new Set(['merging', 'staging']);
 const BEFORE_MERGE_QUEUE = new Set(['needs input', 'human review', 'ready']);
@@ -187,11 +188,13 @@ export function tableColumnOrder(columns: string[]): string[] {
   const out = columns.filter((c) => !QUEUE_COLS.includes(low(c)));
   const mq = QUEUE_COLS.flatMap((q) => columns.filter((c) => low(c) === q));
   if (!mq.length) return columns.slice();
-  const staging = out.findIndex((c) => MERGING.has(low(c)));
-  let at = staging;
-  if (at < 0) {
-    for (let i = out.length - 1; i >= 0; i--) if (BEFORE_MERGE_QUEUE.has(low(out[i]))) { at = i + 1; break; }
-  }
+  // tangentswarm #814: all boards together can put a Staging before Human Review (Project 6)
+  // and a Merging after Ready (Project 4). Use only a Merging or Staging after the last of
+  // Needs Input, Human Review and Ready.
+  let after = -1;
+  for (let i = out.length - 1; i >= 0; i--) if (BEFORE_MERGE_QUEUE.has(low(out[i]))) { after = i + 1; break; }
+  const merging = out.findIndex((c, i) => i >= after && MERGING.has(low(c)));
+  const at = merging >= 0 ? merging : after;
   if (at < 0) return columns.slice();
   out.splice(at, 0, ...mq);
   return out;
