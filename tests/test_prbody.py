@@ -127,12 +127,12 @@ def test_the_empty_template_is_still_a_brief_only_body():
     assert qc.brief_only(filled()) is False
 
 
-def test_the_worker_brief_names_the_template_sections_and_drops_the_old_wording():
+def test_the_worker_brief_names_the_template_sections_and_drops_the_old_wording(brief_path):
     text = launcher.brief_text(1, 't', 'b', 2)
     assert P.RULE in text
     assert all(h in text for h in P.HEADINGS)
     assert 'how to see it' not in text.lower() and 'where-to-see' not in text.lower()
-    for t in (text, launches.brief_line('/b/1.txt'), flow.shots_text(7)):
+    for t in (text, launches.brief_line(brief_path), flow.shots_text(7)):
         assert 'where-to-see' not in t and 'Check it on staging' not in t
 
 

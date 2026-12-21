@@ -372,6 +372,14 @@ Sending to an agent always follows scialect's tell-worker sequence.
    a dialog that opens mid-send can't have an option picked. If the text never showed
    up, is still there after the retries, or the box never comes back blank, the send
    fails with the screen's last lines (`SubmitError`; MCP and the CLI report it).
+   A send that fails leaves no text of its own in the input box (tangentswarm #743, #818):
+   the box is cleared when it still holds the text, and, after a text that never showed up,
+   when step 1 saw a blank prompt and the box is the last thing on screen (no dialog).
+
+The brief line of a new worker ("Your brief is in PATH") takes only an absolute path to an
+existing file (`launches.brief_line` raises on anything else, tangentswarm #818). A Project 6
+launch that is given message text as its brief writes that text to
+`restart-<owner>-<repo>-<PR>.md` in the brief folder, with the PR's launch brief named in it.
 
 Handoffs are atomic. Swarm writes the worker state (`.sci/status-line` and the guides)
 only after it delivers the message.

@@ -87,6 +87,16 @@ def codex_reads(monkeypatch):
 
 
 @pytest.fixture
+def brief_path(tmp_path):
+    """tangentswarm #818: brief_line takes only an existing brief file. A real one, for tests
+    that only need a valid brief path."""
+    path = tmp_path / 'briefs' / 'b.md'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('the brief')
+    return str(path)
+
+
+@pytest.fixture
 def world(tmp_path):
     """The pre-merge scratch repo (premergeworld.make_world): (w, s, h, origin)."""
     from premergeworld import make_world

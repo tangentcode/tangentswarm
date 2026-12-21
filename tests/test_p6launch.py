@@ -669,13 +669,13 @@ def test_the_launch_row_names_the_agent():
     assert json.loads(row['body']) == {'agent': 'muse', 'issue': 98}
 
 
-def test_the_brief_line_waits_for_the_agents_blank_prompt():
+def test_the_brief_line_waits_for_the_agents_blank_prompt(brief_path):
     told = []
-    L.send_brief_to('muse', '%4', '/b.md', watch=lambda p, a, wait: {'state': 'ready'},
+    L.send_brief_to('muse', '%4', brief_path, watch=lambda p, a, wait: {'state': 'ready'},
                     tell=lambda p, text, agent: told.append((p, agent, text)))
-    assert told and told[0][:2] == ('%4', 'muse') and '/b.md' in told[0][2]
+    assert told and told[0][:2] == ('%4', 'muse') and brief_path in told[0][2]
     with pytest.raises(RuntimeError, match=r'muse in %4 is blocked \(trust\): no brief line sent'):
-        L.send_brief_to('muse', '%4', '/b.md', watch=lambda p, a, wait: {'state': 'blocked', 'blocked': 'trust'},
+        L.send_brief_to('muse', '%4', brief_path, watch=lambda p, a, wait: {'state': 'blocked', 'blocked': 'trust'},
                         tell=lambda *a, **k: told.append(a))
     assert len(told) == 1
 

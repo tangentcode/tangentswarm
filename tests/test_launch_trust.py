@@ -214,67 +214,67 @@ def test_a_trust_prompt_that_shows_after_a_first_blank_frame_fails_the_launch():
     assert ok is False and sp.trust_blocked(why) and host.sleeps == 1
 
 
-def test_send_brief_on_the_trust_prompt_raises_alerts_once_and_sends_nothing():
+def test_send_brief_on_the_trust_prompt_raises_alerts_once_and_sends_nothing(brief_path):
     host, alerts_sent = Host([TRUST_SCREEN]), []
 
     def alert(text, key):
         alerts_sent.append((text, key))
         return True
     with pytest.raises(RuntimeError, match='trust_prompt screen'):
-        launches.send_brief('%7', UNIT, '/b.md', host=host, alert=alert)
+        launches.send_brief('%7', UNIT, brief_path, host=host, alert=alert)
     assert host.told == []
     (text, key), = alerts_sent
     assert key == f'trust-prompt:{UNIT}' and '%7' in text and 'no brief' in text
 
 
-def test_the_trust_alert_goes_out_once_for_one_launch(monkeypatch):
+def test_the_trust_alert_goes_out_once_for_one_launch(monkeypatch, brief_path):
     from tangentswarm import alerts
     woke = []
     monkeypatch.setattr(alerts, 'wake_swarmbot', lambda why, key, **kw: woke.append(key))
     for _ in range(3):  # the start retry meets the same prompt again
         with pytest.raises(RuntimeError):
-            launches.send_brief('%7', UNIT, '/b.md', host=Host([TRUST_SCREEN]))
+            launches.send_brief('%7', UNIT, brief_path, host=Host([TRUST_SCREEN]))
     assert woke == [f'alert:trust-prompt:{UNIT}']
 
 
-def test_a_failed_alert_does_not_hide_the_failed_launch():
+def test_a_failed_alert_does_not_hide_the_failed_launch(brief_path):
     def boom(text, key):
         raise OSError('no route')
     with pytest.raises(RuntimeError, match='trust_prompt screen'):
-        launches.send_brief('%7', UNIT, '/b.md', host=Host([TRUST_SCREEN]), alert=boom)
+        launches.send_brief('%7', UNIT, brief_path, host=Host([TRUST_SCREEN]), alert=boom)
 
 
-def test_send_brief_with_another_failure_raises_with_no_trust_alert():
+def test_send_brief_with_another_failure_raises_with_no_trust_alert(brief_path):
     host, alerts_sent = Host(['working...'], agent=None), []
     host.shell_state = lambda pane: ('bash', '/wt', '$')
     with pytest.raises(RuntimeError, match='never left the shell'):
-        launches.send_brief('%7', UNIT, '/b.md', host=host, alert=lambda *a, **k: alerts_sent.append(a))
+        launches.send_brief('%7', UNIT, brief_path, host=host, alert=lambda *a, **k: alerts_sent.append(a))
     assert alerts_sent == [] and host.told == []
 
 
-def test_send_brief_sends_the_brief_line_to_a_ready_claude():
+def test_send_brief_sends_the_brief_line_to_a_ready_claude(brief_path):
     host = Host([READY_SCREEN])
-    launches.send_brief('%7', UNIT, '/b.md', host=host, alert=lambda *a, **k: pytest.fail('no alert'))
-    assert host.told == [('%7', launches.brief_line('/b.md'))]
+    launches.send_brief('%7', UNIT, brief_path, host=host, alert=lambda *a, **k: pytest.fail('no alert'))
+    assert host.told == [('%7', launches.brief_line(brief_path))]
 
 
-def test_swarm_launch_keeps_the_trust_block_as_the_brief_error():
+def test_swarm_launch_keeps_the_trust_block_as_the_brief_error(brief_path):
     def send(pane, unit, path):
         launches.send_brief(pane, unit, path, host=Host([TRUST_SCREEN]), alert=lambda *a, **k: True)
-    what, out = launches.launch('feat/x', brief='/b.md', start=lambda b, w: (0, {'pane': '%7', 'unit': UNIT}),
+    what, out = launches.launch('feat/x', brief=brief_path, start=lambda b, w: (0, {'pane': '%7', 'unit': UNIT}),
                                 send=send)
     assert what == 'launched' and sp.trust_blocked(out['brief_error'])  # the launcher keeps the brief for a retry
 
 
-def test_another_agent_on_the_trust_prompt_is_one_alert_and_no_brief():
+def test_another_agent_on_the_trust_prompt_is_one_alert_and_no_brief(brief_path):
     alerts_sent, told = [], []
     st = {'state': 'blocked', 'blocked': {'kind': 'trust_prompt', 'hint': 'h'}}
     with pytest.raises(RuntimeError, match='no brief line sent'):
-        L.send_brief_to('codex', '%4', '/b.md', watch=lambda p, a, wait: st, tell=lambda *a, **k: told.append(a),
+        L.send_brief_to('codex', '%4', brief_path, watch=lambda p, a, wait: st, tell=lambda *a, **k: told.append(a),
                         alert=lambda text, key: alerts_sent.append(key))
     assert alerts_sent == ['trust-prompt:codex:%4'] and told == []
     with pytest.raises(RuntimeError):  # another block is no trust alert
-        L.send_brief_to('codex', '%4', '/b.md', watch=lambda p, a, wait: {'state': 'blocked', 'blocked': {'kind': 'login'}},
+        L.send_brief_to('codex', '%4', brief_path, watch=lambda p, a, wait: {'state': 'blocked', 'blocked': {'kind': 'login'}},
                         alert=lambda text, key: pytest.fail('no trust alert'))
 
 

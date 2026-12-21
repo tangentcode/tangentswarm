@@ -656,7 +656,7 @@ class TuiAgent:
         self._sleep(PROBE_CLEANUP)
         return now_blank
 
-    def send_text(self, text, enter=True):
+    def send_text(self, text, enter=True, blank_before=False):
         """Type text literally and, with enter, submit it and check that it was submitted.
 
         1. Wait at least ENTER_DELAY, and until the text shows in the input box and the
@@ -669,8 +669,13 @@ class TuiAgent:
         3. Raise SubmitError if the text is still in the box at the end, or if the box
            never came back blank.
 
+        blank_before: the caller saw a blank prompt just before this send (tell_agent's
+        probe), so what the box holds after a not_typed send came from these keystrokes and
+        is cleared (tangentswarm #818).
+
         Returns {'enter_presses': n, 'submit_verified': bool}.
         """
+        self._blank_before = bool(blank_before)
         text = text.replace('\r\n', '\n').replace('\r', '\n')   # a CR is Enter: it would submit part-way
         if fingerprint(text):
             # Leading blank lines carry nothing, and Codex's box ends at the first blank
@@ -788,7 +793,39 @@ class TuiAgent:
         raise SubmitError('not_typed', screen,
                           f"{self.target}: the typed text never showed up in {self.name}'s input box "
                           f"within {TYPED_TIMEOUT:g}s (a dialog or menu may have taken the keystrokes), "
-                          "so Enter was not pressed" + self._drop_leftover(text), cleared=self._cleared)
+                          "so Enter was not pressed" + self._drop_not_typed(text), cleared=self._cleared)
+
+    def _drop_not_typed(self, text):
+        """tangentswarm #818: after a not_typed send, clear what our keystrokes left in the box,
+        so the next try finds an empty prompt (methodology #414: the line stayed in the box and
+        every retry found a prompt that was not empty). The box holds exactly the text: as
+        _drop_leftover. Else only when the prompt was blank before the send (blank_before) and
+        the box is the last thing on screen and holds text, or the box's top is above the screen
+        (a long line) and the text's tail shows above a footer. Never on a dialog."""
+        note = self._drop_leftover(text)
+        if self._cleared or not getattr(self, '_blank_before', False) or not self.clears:
+            return note
+        try:
+            screen = self.screen()
+        except Exception:
+            return note
+        span = box_is_last(screen, self.glyph, self.framed)
+        if span is not None:
+            if not span[2].strip() or self.detect(screen):
+                return note  # the box is blank: nothing was left
+            offscreen = False
+        else:
+            tail = _flat(text)[-FINGERPRINT_CHARS:]
+            if (input_box(screen, self.glyph, self.framed) is not None or not footer_only(screen)
+                    or not tail or tail not in _flat(screen)):
+                return note
+            offscreen = True
+        try:
+            self._cleared = bool(self.clear_input(offscreen=offscreen))
+        except Exception:
+            self._cleared = False
+        return ('; the leftover text was cleared from the input box' if self._cleared
+                else '; the leftover text could not be cleared from the input box')
 
     def new_conversation(self):
         """Send '/new' and submit it as send_text does, then wait 10s for the fresh session."""
@@ -1160,7 +1197,8 @@ def tell_agent(target, text, new_conversation=False, require_empty_prompt=True,
                             + (f"; {menu}" if menu else ''))
     if new_conversation:
         tui.new_conversation()
-    sent = tui.send_text(text)
+    # tangentswarm #818: the probe saw a blank prompt, so a failed send clears what it typed
+    sent = tui.send_text(text, blank_before=bool(require_empty_prompt))
     return {'target': target, 'pane_id': pane, 'agent': agent, 'sent_chars': len(text),
             'new_conversation': bool(new_conversation), **sent}
 

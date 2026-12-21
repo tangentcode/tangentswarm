@@ -409,10 +409,10 @@ def test_the_status_relay_names_the_text_and_the_rule():
     assert 'a60245158' in text and G.STATUS_RULE in text and text.isascii()
 
 
-def test_every_worker_instruction_carries_the_status_rule():
+def test_every_worker_instruction_carries_the_status_rule(brief_path):
     from tangentswarm import flow, launcher, launches
     assert G.STATUS_RULE.isascii() and '\n' not in G.STATUS_RULE
-    for text in (launches.brief_line('/b/1.txt'), launcher.brief_text(1, 't', 'b', 2), flow.shots_text(7)):
+    for text in (launches.brief_line(brief_path), launcher.brief_text(1, 't', 'b', 2), flow.shots_text(7)):
         assert G.STATUS_RULE in text
 
 
