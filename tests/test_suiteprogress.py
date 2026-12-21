@@ -146,8 +146,12 @@ class Group:
         return ' '.join(self.argv)
 
 
-def runner(monkeypatch, tmp_path, groups, table=None):
+def runner(monkeypatch, tmp_path, groups, table=None, parallel=1):
+    """parallel: the groups at once (#803). These tests describe the one-by-one runs, so 1;
+    test_two_groups_at_once_each_count_their_own_suite runs 2."""
     from types import SimpleNamespace
+    monkeypatch.setattr(L, 'parallel_groups', lambda: parallel)
+    monkeypatch.setattr(L, 'mem_available', lambda: L.parallel_mem_floor() + (1 << 30))
     wt = tmp_path / 'wt'
     wt.mkdir(exist_ok=True)
     mod = SimpleNamespace(changed=lambda base, w: ['x'], plan=lambda paths, w: (groups, []))
@@ -404,3 +408,20 @@ def test_the_page_settles_the_suites_of_an_ended_record_that_an_older_runner_lef
     assert s[0]['status'] == 'running'   # a copy: the record is not changed by a read
     tv = MQ.tests_view(cur, {'head': H, 'status': 'running', 'suites': s})
     assert [x['status'] for x in tv['suites']] == ['running', 'queued']
+
+
+def test_two_groups_at_once_each_count_their_own_suite(monkeypatch, tmp_path, cfg):
+    """tangentswarm #803: two groups run at once; each suite counts only its own tests (each
+    group writes its own output file), both end as passed, and no suite stays running."""
+    cfg('[staging_tests]\nsuites = { "tangentcode/platform" = ["rs", "ci"] }\n')
+    two = 'test_a (m.T.test_a) ... ok\\ntest_b (m.T.test_b) ... ok\\nRan 2 tests in 0.1s'
+    one = 'test_c (m.T.test_c) ... ok\\nRan 1 test in 0.1s'
+    runner(monkeypatch, tmp_path, [Group('rs', py(f'import time; time.sleep(0.3); print("{two}")')),
+                                   Group('ci', py(f'import time; time.sleep(0.3); print("{one}")'))],
+           parallel=2)
+    assert L.run_once(PTW, 7, H) == 0
+    st = L.read_state(PTW, H)
+    assert statuses(st) == [('rs', 'passed'), ('ci', 'passed')]
+    by = {s['name']: s for s in st['suites']}
+    assert any(g.get('parallel_with') for g in st['groups'])
+    assert (by['rs']['completed'], by['ci']['completed']) == (2, 1), by

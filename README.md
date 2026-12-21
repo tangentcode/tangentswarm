@@ -1380,7 +1380,7 @@ to pass on the PR head. Each repo has one of two modes:
 
 - `github` (the default): the place dispatches the GitHub test workflows, as above.
 - `local`: the place runs the repo's `scripts/affected-tests` on this host
-  (`tangentswarm/localtests.py`). The groups run one after the other in `~/bin/test-slot`, in
+  (`tangentswarm/localtests.py`). The groups run in `~/bin/test-slot` (up to 2 at once, below), in
   a detached worktree of the repo's own (`~/.local/state/swarm-flow/local-ci/<owner>__<repo>`),
   with `node_modules` installed by `npm ci` from the head's own lockfile (cached by its
   digest). Python tests use the runner's own venv, built from the repo's
@@ -1458,6 +1458,31 @@ session in the test homes under its `CARGO_TARGET_DIR/tmp` (found by the `TMPDIR
 driver and browser): one run at a time holds `runner.lock`, so such a session is a leftover.
 A process that will not die, or a group that fails on `session "..." is already running`
 for a session older than the group, is status `error` (run again later), not a PR failure.
+
+**Speed (tangentswarm #803).** The Staging groups run in test-slot's Staging slice, not in the
+workers' slice (test-slot, item "Staging jobs" below), and up to 2 groups of a run run at once.
+The `[staging_tests]` keys (one value for every repo; `config.example.toml`):
+
+- `vitest_workers` (default 2): the runner rewrites the `--maxWorkers=1 --no-file-parallelism`
+  that `scripts/affected-tests` puts on its vitest commands (the `vitest` and `api-docs` groups
+  and the flaky-file retry) to `--maxWorkers=2`, without `--no-file-parallelism`, and sets
+  `VITEST_MAX_WORKERS`/`VITEST_MAX_THREADS`. Worker vitest runs keep 1 worker.
+- `memmax` (default `3G`): the memory cap of each Staging test-slot job (`TEST_SLOT_MEMMAX`).
+- `parallel_groups` (default 2): the groups of one run at once; 1 runs them one after the
+  other, as before. The run's priority hold wants that many slots, and test-slot has a
+  Staging-only slot (`TEST_SLOT_STAGING_SLOTS`), so two worker jobs still never run together.
+- `parallel_mem_floor` (default `3G`): a second group starts only when `MemAvailable` is at
+  least this; else it waits for the running group. `mna` and `mna-diagram` never run at the
+  same time (they share `CARGO_TARGET_DIR` and its mna test homes).
+
+Each group has its own run tag, `<run tag>-<group>` (`group_tags` in the run record), and its
+own output file, which the runner adds to the run log when the group ends. The end of a group
+kills only the processes with its own tag, and the mna session cleanup before a group skips the
+sessions of a sibling group that runs. A dead or timed-out runner and a cancel end the run tag
+and every group tag. A failed group stops new groups from starting; a group that runs is let
+finish, and its result is recorded too (`parallel_with` names the groups it ran with). The log
+says which groups ran together, with `MemAvailable` at the start of each, and when a group
+waited for the memory floor.
 
 ### swarm-flow: the just-in-time flow
 
@@ -2035,6 +2060,32 @@ each in its own systemd scope with a memory cap (`TEST_SLOT_MEMMAX`, default 2G)
 - When `TEST_SLOT_STATE_FILE` names a file, test-slot appends one JSON line when it starts to
   wait for a slot (`{"ev": "wait", "id", "pid", "t"}`) and one when it holds the slot
   (`"ev": "acquired"`). The local Staging runner reads its wait time from it (#737).
+- Staging jobs (tangentswarm #803). A job with `TEST_SLOT_PRIORITY=high` (the local Staging
+  runner) runs in `swarm-staging.slice` (`deploy/swarm-staging.slice`: no CPU
+  quota, CPU and IO weight 200, 4.5G for all Staging jobs together) at normal priority: no
+  `nice 10`, no idle IO, no low weight. Its cap is the `TEST_SLOT_MEMMAX` that the runner sets
+  (3G), and a direct `vitest` command gets `--maxWorkers=$VITEST_MAX_WORKERS` (2) with file
+  parallelism on. A worker job stays in `swarm-workers.slice` with 2G, `nice 10`, idle IO and
+  `--maxWorkers=1 --no-file-parallelism`. `TEST_SLOT_STAGING_SLOTS` (default 1) more slots are
+  for Staging jobs only, so two Staging groups can run at once. A Staging job takes the shared
+  slot first, so while Staging runs one group no worker job runs. A Staging priority hold can
+  want more than one slot (`want` in its file): a worker yields one slot for each slot that a
+  live hold wants and has no held lease for.
+- Worker tests outside test-slot (a full `pytest` in a worker pane) run in
+  `swarm-workers.slice`, CPU weight 100, against the Staging slice's 200: while Staging runs,
+  the kernel gives Staging twice the CPU and IO share. (`swarm-staging.slice` and
+  `swarm-workers.slice` are siblings under `swarm.slice`.) The deploy's full `pytest`
+  (`tangentswarm.deploy`, in `app.slice`) is left as is: it competes with all of `swarm.slice`
+  at equal weight, it runs only at a deploy, and it has its own timeout.
+
+Install, once per host (a human does it at deploy):
+
+```sh
+ln -sf "$PWD/bin/test-slot" ~/bin/test-slot   # the current wrapper (priority, leases, sweep)
+cp deploy/swarm-staging.slice ~/.config/systemd/user/ && systemctl --user daemon-reload
+```
+
+Without the slice file, systemd makes the slice with no limits on the first Staging job.
 
 ### Processes of a dead worker (tangentswarm #552)
 
