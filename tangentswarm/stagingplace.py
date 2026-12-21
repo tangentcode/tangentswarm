@@ -622,6 +622,28 @@ def relayed_sigs(rec):
     return sigs + ([rec['sig']] if isinstance(rec.get('sig'), str) and rec['sig'] not in sigs else [])
 
 
+def staging_relay_queued(repo, n, path=None):
+    """tangentswarm #826: True when the Staging failure relay of PR n (relay-<n>-staging.md)
+    still waits in the revive queue: it was refused or cleared, so its worker never got it.
+    The revive queue (slots.json) holds platform workers only, keyed by the bare number
+    (class 4): a PR of another repo is never matched there."""
+    from . import flow, slots
+    if repo != flow.REPO:
+        return False
+    rec = (slots.load(path).get('queued') or {}).get(str(n)) or {}
+    return Path(str(rec.get('relay') or '')).name == f"relay-{n}-staging.md"
+
+
+def sent_back_head(repo, n, d=None):
+    """tangentswarm #826: the head on which the place last sent PR n (repo) back to In
+    Progress, or None. Legacy state: a place.json of an older version has no 'sent_back'; its
+    failure relay record ('relayed', written by every send-back) names the head."""
+    d = load() if d is None else d
+    key = f"{repo}#{n}"
+    rec = (d.get('sent_back') or {}).get(key) or (d.get('relayed') or {}).get(key) or {}
+    return rec.get('head') if isinstance(rec, dict) else None
+
+
 def log_relay(log, width=None):
     """The failing log for the worker's relay, or '': one line (a newline in a relay would
     submit a prompt of its own) with the last LOG_RELAY chars of the log, so the relay stays
@@ -1256,8 +1278,15 @@ class Place:
             moved = self.f.fail(dict(p, col=frm), reason, relay='staging', text=text)
         if moved and frm == board.STAGING:
             self.note_left(p, board.IN_PROGRESS)
-        if moved and not again:  # class 3: only a relay that went out (or waits for a Claude)
+        if moved:  # tangentswarm #826: the pane watcher leaves this head to its worker
+            self.note_sent_back(n, head)
+        # class 3 (tangentswarm #826): only a relay its Claude got. A relay that was refused,
+        # cleared from the input box or queued is not delivered: the next failure sends it again
+        if moved and not again and getattr(self.f, 'relay_state', 'sent') == 'sent':
             self.note_relayed(n, head, sig)
+        elif moved and not again:
+            self.out(f"place: #{n}: the failure report on {head[:8]} did not reach its worker yet: "
+                     "not recorded as delivered")
         for line in self.f.did[-1:]:
             self.out('place: ' + line)
         if mine:
@@ -1270,7 +1299,26 @@ class Place:
         """tangentswarm #744: True when the worker of PR n (this repo) already got the failure
         sig on head. A new head or a new reason is a new relay."""
         rec = (self.d.get('relayed') or {}).get(f"{self.repo}#{n}") or {}
-        return bool(head) and rec.get('head') == head and sig in relayed_sigs(rec)
+        if not (bool(head) and rec.get('head') == head and sig in relayed_sigs(rec)):
+            return False
+        # tangentswarm #826 (class 3, legacy state): a record of an older version (no 'delivered')
+        # was written also for a relay that only waited. While that relay still waits in the
+        # revive queue, its worker never got it: it is sent again
+        if not rec.get('delivered') and staging_relay_queued(self.repo, n):
+            self.out(f"place: #{n}: the failure report on {head[:8]} still waits in the revive queue: "
+                     "its worker never got it; sending it again")
+            return False
+        return True
+
+    def note_sent_back(self, n, head):
+        """tangentswarm #826: the place sent PR n (this repo) back to In Progress on head, keyed by
+        repo and PR (class 4). The pane watcher reads it (sent_back_head): a worker idle on that
+        head has a failure to fix, not a missed handoff. Records older than RELAY_KEEP s go."""
+        now = int(self.now())
+        recs = {k: v for k, v in (self.d.get('sent_back') or {}).items()
+                if isinstance(v, dict) and now - int(v.get('at') or 0) < RELAY_KEEP}
+        recs[f"{self.repo}#{n}"] = {'head': head, 'at': now}
+        self.d['sent_back'] = recs
 
     def note_relayed(self, n, head, sig):
         """tangentswarm #744: record the failure relay of PR n on head, keyed by repo and PR
@@ -1284,7 +1332,8 @@ class Place:
         old = recs.get(key) or {}
         sigs = relayed_sigs(old) if old.get('head') == head else []
         sigs = [x for x in sigs if x != sig] + [sig]
-        recs[key] = {'head': head, 'sigs': sigs[-RELAY_SIGS:], 'at': now}
+        # 'delivered' (tangentswarm #826): written only for a relay its Claude got
+        recs[key] = {'head': head, 'sigs': sigs[-RELAY_SIGS:], 'at': now, 'delivered': True}
         self.d['relayed'] = recs
 
     # -- the steps ------------------------------------------------------------------------

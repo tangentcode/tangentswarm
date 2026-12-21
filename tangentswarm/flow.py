@@ -1475,13 +1475,16 @@ class Flow:
         In Progress. Its Claude gets the relay now, or the relay waits for a Claude
         (to_worker) and the move note says so. Nothing is held, so nothing behind it in Ready
         waits. Returns True when the card moved. send=False (tangentswarm #744): its worker
-        already got this relay on this head; the card moves and nothing is sent again."""
+        already got this relay on this head; the card moves and nothing is sent again.
+        tangentswarm #826: self.relay_state says what became of the relay: 'sent' (its Claude
+        has it), 'waiting' (queued or refused: not delivered) or 'skipped' (send=False)."""
         n = p['number']
         text = text or pull_fail_text(n, reason)
         if self.dry:
             self.change(f"#{n} -> In Progress (its worker gets the relay, or it waits for a Claude): {reason[:200]}")
             return False
         drop_pull(n)
+        self.relay_state = 'skipped'  # tangentswarm #826: set below once the relay's fate is known
         if send:
             relay_path = RELAY_DIR / f"relay-{n}-{relay or 'gate'}.md"
             try:
@@ -1491,6 +1494,9 @@ class Flow:
             waiting, said = self.to_worker(p, text, relay_path)
         else:
             waiting, said = False, 'its worker already got this report on this head; not sent again'
+        # tangentswarm #826: 'sent' only when its Claude has the relay now; a relay that waits
+        # (queued, refused, cleared from the input box) never counts as delivered
+        self.relay_state = 'skipped' if not send else 'waiting' if waiting else 'sent'
         board.move_card(self.g, p['item'], board.IN_PROGRESS, n=n, repo=REPO)
         from . import moves
         moves.log_move(n, p.get('col') or '?', 'In Progress', p.get('head', ''),

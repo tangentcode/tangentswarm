@@ -1521,6 +1521,11 @@ def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None, now=No
         if dry:
             out(f"revive queue: would revive #{n} ({(rec.get('why') or '')[:80]})")
             continue
+        # tangentswarm #826 (class 1): read the entry again right before the revive. The pane
+        # watcher may have delivered it (and dropped it) since the queue was read
+        cur = load(path)['queued'].get(k)
+        if not cur or cur.get('text') != rec.get('text'):
+            continue
         lines = []
         rc = (revive_fn or revive)(n, rec.get('text') or '', out=lines.append, path=path)
         last = lines[-1] if lines else f'rc={rc}'
