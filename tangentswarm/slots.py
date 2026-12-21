@@ -128,6 +128,42 @@ def update(path=None):
             fcntl.flock(lk, fcntl.LOCK_UN)
 
 
+@contextlib.contextmanager
+def delivering(n, path=None):
+    """tangentswarm #826 (Codex on PR #827): the delivery claim of the queued revive of PR n.
+    Yields True when this caller holds it, False when another delivery of n runs now (it is
+    never waited for: that one sends the report). Every consumer of a queued entry (the
+    cascade's run_queued, the pane watcher's redelivery) re-reads the entry, revives and drops
+    it while it holds the claim, so one entry is delivered once. The lock file is its own, so
+    update() can run inside it. The claim is released on every path (class 6)."""
+    path = path or STATE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(f"{path.name}.deliver-{int(str(n).lstrip('#'))}.lock"), 'a') as lk:
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(lk, fcntl.LOCK_UN)
+
+
+def deliver_queued(n, check, send, path=None):
+    """tangentswarm #826 (Codex on PR #827): deliver the queued revive of PR n once. Under the
+    delivery claim (delivering): read the entry again, and when check(entry) holds, return
+    send(entry), else None. send drops the entry on success (revive does) before the claim is
+    released. None also when another delivery of n runs now."""
+    with delivering(n, path) as got:
+        if not got:
+            return None
+        rec = load(path)['queued'].get(str(int(str(n).lstrip('#'))))
+        if not rec or not check(rec):
+            return None
+        return send(rec)
+
+
 def et_now():
     from datetime import datetime
     try:
@@ -1521,8 +1557,15 @@ def run_queued(out=print, prs=None, dry=False, path=None, revive_fn=None, now=No
         if dry:
             out(f"revive queue: would revive #{n} ({(rec.get('why') or '')[:80]})")
             continue
+        # tangentswarm #826 (class 1; Codex on PR #827): the entry is read again, revived and
+        # dropped under its delivery claim. The pane watcher may have delivered it since the
+        # queue was read, or may deliver it now: then it is skipped
         lines = []
-        rc = (revive_fn or revive)(n, rec.get('text') or '', out=lines.append, path=path)
+        rc = deliver_queued(n, lambda cur: cur.get('text') == rec.get('text'),
+                            lambda cur: (revive_fn or revive)(n, cur.get('text') or '', out=lines.append, path=path),
+                            path=path)
+        if rc is None:
+            continue
         last = lines[-1] if lines else f'rc={rc}'
         from . import stuck  # tangentswarm #207: not ready for 10 min, or the /exit menu
         why = stuck.check(n, '' if rc == 0 else last)

@@ -27,7 +27,12 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             is handed off (card past In Progress, PR closed, no PR): /exit, the window and
             its shell stay; never while its PR holds the Staging place with an open worker
             job or its Claude has a test-slot run in flight (parking.hold_reason, #475)
-            card In Progress or draft with a clean, pushed head: the Stop hook missed it,
+            card In Progress or draft with a clean, pushed head that the Staging place sent
+            back (stagingplace.sent_back_head, tangentswarm #826): no handoff. A failure report
+            that still waits in the revive queue (refused or cleared) is delivered now
+            (slots.revive), tried again every REWORK_RETRY s; not delivered in HANDOFF_WAIT:
+            swarmbot. A delivered report: the fix is left to the worker
+            card In Progress or draft with any other clean, pushed head: the Stop hook missed it,
             so the pane watcher runs the handoff itself, right then (tangentswarm #120: mark
             ready, Auto Review, ask Codex, even for a head handed off before), and an
             incident ticket; a handoff that cannot finish in HANDOFF_WAIT goes to swarmbot
@@ -75,6 +80,7 @@ PANE_FMT = '\t'.join(['#{pane_id}', '#{window_index}', '#{window_name}', '#{pane
                       '#{pane_current_path}', '#{pane_dead}', '#{pane_pid}'])
 TRUST_RE = re.compile(r'Do you trust the files in this folder|trust this folder', re.I)
 HANDOFF_WAIT = int(os.environ.get('SWARM_HANDOFF_WAIT', '900'))  # s a missed handoff is retried before swarmbot gets it
+REWORK_RETRY = int(os.environ.get('SWARM_REWORK_RETRY', '300'))  # s between two tries of an undelivered failure report
 NUDGE_WAIT = int(os.environ.get('SWARM_NUDGE_WAIT', '600'))  # s after a nudge before an idle dirty worker goes to swarmbot
 BUSY_WAIT = int(os.environ.get('SWARM_BUSY_WAIT', '1800'))  # s an idle dirty worker with its own processes running is left alone
 REPORT_QUIET = int(os.environ.get('SWARM_REPORT_QUIET', '600'))  # s an agent's own report holds the watcher off
@@ -193,7 +199,12 @@ def decide(p, pr):
     if pr.get('col') == board.IN_PROGRESS or pr.get('draft'):
         if wt.get('head') != pr.get('head'):
             return [('nudge', f"local HEAD {(wt.get('head') or '?')[:8]} that is not the PR head")]
-        return [('handoff', f"card {pr.get('col')}{', draft' if pr.get('draft') else ''}")]
+        where = f"card {pr.get('col')}{', draft' if pr.get('draft') else ''}"
+        if pr.get('head') and pr.get('sent_back') == pr.get('head'):
+            # tangentswarm #826: the Staging place sent this head back for rework. Its worker has
+            # a failure to fix; a handoff would send the same failing head through Staging again
+            return [('rework', f"{where}: the Staging place sent head {pr['head'][:8]} back")]
+        return [('handoff', where)]
     return [('exit', f"card in {pr.get('col')}")]
 
 
@@ -270,7 +281,8 @@ class PaneWatch:
 
     def __init__(self, dry=False, sh=_sh, panes=None, cap=None, facts=worktree, is_claude=None, tell=None,
                  handoff=None, route=None, reported=None, wake=None, incident=None, st=None, shell_root=root_is_shell,
-                 report=None, transcript=None, spawn=None, park=None, held=None, procs=None, resume=None, trust=None):
+                 report=None, transcript=None, spawn=None, park=None, held=None, procs=None, resume=None, trust=None,
+                 sent_back=None, redeliver=None):
         from . import alerts
         self.dry, self.sh = dry, sh
         self.panes_fn = panes or (lambda: list_panes(self.sh))
@@ -286,6 +298,9 @@ class PaneWatch:
         self.trust = trust or self._trust
         self.transcript = transcript or transcript_of
         self.procs = procs or self._procs
+        self.sent_back = sent_back or self._sent_back
+        self.redeliver = redeliver or self._redeliver
+        self.reworked = {}  # once-key -> the time of the last try to deliver a failure report
         self.nudged = {}  # nudge once-key -> the time the nudge was sent (or first seen sent, after a restart)
         self.tries = {}  # once-key -> the time of the first try of a handoff that did not finish
         self.jobs = {}  # once-key -> the box of a handoff running in its own thread ({'res': ...} when done)
@@ -334,6 +349,31 @@ class PaneWatch:
         return 'queued as a needs-input report (question on the ticket, card to Needs Input, /exit)'
 
     @staticmethod
+    def _sent_back(n):
+        """tangentswarm #826: the head the Staging place sent PR n back on, or None."""
+        from . import stagingplace, stophook
+        return stagingplace.sent_back_head(stophook.REPO, n)
+
+    @staticmethod
+    def _redeliver(n):
+        """tangentswarm #826: (rc, last line) of a revive with the Staging failure report of PR n
+        that still waits in the revive queue (refused or cleared: its worker never got it), or
+        None when no such report waits. slots.revive takes the window's resume lock, keeps the
+        report queued on a refusal and drops it from the queue once it went through."""
+        from . import slots, stagingplace, stophook
+        if not stagingplace.staging_relay_queued(stophook.REPO, n):
+            return None
+        lines = []
+        # Codex on PR #827: under the delivery claim of the entry, so the cascade's queue run
+        # never sends the same report again (slots.deliver_queued re-reads the entry)
+        staging = f"relay-{n}-staging.md"
+        rc = slots.deliver_queued(n, lambda rec: Path(str(rec.get('relay') or '')).name == staging,
+                                  lambda rec: slots.revive(n, rec.get('text') or '', out=lines.append, queue=True))
+        if rc is None:
+            return None
+        return rc, (lines[-1] if lines else f'rc={rc}')
+
+    @staticmethod
     def _reported(n):
         from . import agent_report
         return agent_report.last_report(n, within=REPORT_QUIET) is not None
@@ -359,6 +399,8 @@ class PaneWatch:
                 p['wt'] = self.facts(p['path'])
             pr = prs.get((p['wt'] or {}).get('branch'))
             p['pr'] = pr['number'] if pr else None
+            if pr and (pr.get('col') == board.IN_PROGRESS or pr.get('draft')) and is_worker(p):
+                pr = dict(pr, sent_back=self.sent_back(pr['number']))  # read each pass (class 1)
             seen[p['id']] = p
             if pr and is_worker(p) and self.reported(pr['number']):
                 p['note'] = 'its agent reported recently: left to the report'
@@ -526,6 +568,8 @@ class PaneWatch:
             return f"{tag}{where}: asked in the pane (a bug): {note}"
         if action == 'handoff':
             return self.run_handoff(p, n, tag, where, detail, now)
+        if action == 'rework':
+            return self.rework(p, n, tag, where, detail, now)
         if action == 'park':
             return self.park_held(p, n, tag, where, detail)
         if action == 'nudge':
@@ -643,6 +687,45 @@ class PaneWatch:
         self.tries.pop(key, None)
         self.mark(key)  # Codex on PR #129: only after the escalation went through
         return f"{tag}{where}: the handoff did not finish in {HANDOFF_WAIT // 60} min ({log}): woke swarmbot"
+
+    def rework(self, p, n, tag, where, detail, now):
+        """tangentswarm #826 (platform #1227): a worker idle on a head that the Staging place
+        sent back to In Progress. No handoff: that would send the same failing head through
+        Staging again. When the failure report still waits in the revive queue (the send was
+        refused, or its text was cleared from the input box), it is delivered now; a refusal
+        is tried again every REWORK_RETRY s, and a report not delivered HANDOFF_WAIT s after the
+        first try goes to swarmbot once. A delivered report, or one that another delivery
+        sends now (Codex on PR #827: redeliver gives None): the fix is left to the worker."""
+        head = p['wt'].get('head') or ''
+        key = f"watch-rework:{n}@{head}"
+        told = f"watch-rework-stuck:{n}@{head}"
+        if self.seen(told):
+            return None
+        last = self.reworked.get(key)
+        if last is not None and now - last < REWORK_RETRY:
+            return None
+        res = self.redeliver(n)  # reads the revive queue right before the send (class 1)
+        if res is None:
+            self.reworked.pop(key, None)
+            self.tries.pop(key, None)
+            p['note'] = f"{detail}: its worker has the failure report; the fix is left to it"
+            return None
+        rc, said = res
+        if rc == 0:
+            self.reworked.pop(key, None)
+            self.tries.pop(key, None)
+            return f"{tag}{where}: idle, {detail}: delivered the failure report it never got ({said})"
+        self.reworked[key] = now
+        first = self.tries.setdefault(key, now)
+        if now - first < HANDOFF_WAIT:
+            return f"{tag}{where}: idle, {detail}: the failure report did not reach it ({said}): it stays queued"
+        self.stuck(p, n, where, f"idle on head {head[:8]}, which the Staging place sent back, and its failure "
+                   f"report did not reach it in {HANDOFF_WAIT // 60} min: {said}",
+                   'the pane watcher tried to deliver the failure report')
+        self.mark(told)  # only after the escalation went through
+        self.tries.pop(key, None)
+        self.reworked.pop(key, None)
+        return f"{tag}{where}: the failure report did not reach it in {HANDOFF_WAIT // 60} min ({said}): woke swarmbot"
 
     def park_held(self, p, n, tag, where, detail):
         """tangentswarm #404: a worker idle with a clean, pushed head on a held card (Deferred,
