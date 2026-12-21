@@ -331,9 +331,13 @@ def minbot_check(n):
 # "before I go on" asks only after a word that asks Michal in the same sentence ("confirm ...
 # before I go on"). Alone it is a status note: "I wait for the test run before I go on" is not a
 # question (tangentswarm #698, platform #1144).
+# "Question for Michal" asks only as a lead-in with a colon: "Question for Michal:", also bold
+# or as a heading ("**Questions for Michal**:", "## Question for Michal:"). A mention in prose
+# or in quotes ('the PR body still says "question for Michal"') is a status note, not an ask
+# (tangentswarm #808, platform #1072).
 WAITING_RE = __import__('re').compile(
     r'partial scope|waiting (?:for|on) (?:a |your |michal.s )?decision|needs? (?:a |your |michal.s )?decision|'
-    r'question for michal|'
+    r'(?<!["\'`\u201c\u2018])(?<!["\'`\u201c\u2018][*_])(?<!["\'`\u201c\u2018][*_]{2})\bquestions? for michal(?:\*\*|__|\*|_)?[ \t]*:|'
     r'(?:confirm|answer|decide|approve|tell me|let me know|your (?:ok|okay|go-ahead|answer|decision|input|approval)|'
     r'michal)[^.?!\n]{0,120}before i (?:go on|continue)', __import__('re').I)
 QUESTION_MARK = '<!-- swarm-needs-input -->'

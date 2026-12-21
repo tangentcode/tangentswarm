@@ -915,12 +915,41 @@ def test_a_status_note_with_before_i_go_on_is_not_a_question(wt, tmp_path, text)
     assert line is None and calls == []
 
 
+REPORT_1072 = ('Pushed 1b0b325ae. The screenshots are still missing: the shot run waits for test-slot. '
+               'The stale swarm summary at the top of the PR body still says "question for Michal".')
+
+
+@pytest.mark.parametrize('text', [
+    REPORT_1072,
+    "Pushed. The old PR body still says 'Question for Michal: keep the flag', which is stale.",
+    'Pushed. The summary still quotes "**Question for Michal:** keep the flag", which is stale.',
+    'Pushed. There is no question for Michal in this PR; the earlier one was answered.',
+    'Done. I removed the question for Michal from the PR body.',
+    'Pushed. The PR body still has a stale heading:\n\n## Question for Michal\n\nI fix it in the next push.',
+])
+def test_a_mention_of_question_for_michal_is_not_a_question(wt, tmp_path, text):
+    """tangentswarm #808, platform #1072: a status report that mentions or quotes "question for
+    Michal" does not ask, so the Stop hook posts nothing and does not move the card."""
+    assert not stophook.WAITING_RE.search(text)
+    t = transcript(tmp_path, text)
+    assert stophook.last_question(str(t)) is None and not stophook.looks_like_asking(text)
+    g = G(run(wt, 'rev-parse', 'HEAD'))
+    g['OPT'] = {'In Progress': 'x', 'Auto Review': 'y'}
+    g['project_id'], g['STATUS_FIELD'] = (lambda: 'PROJ'), 'FIELD'
+    calls = []
+    line = stophook.needs_input(wt, 'feat', str(t), g=g, sh=calls.append, merges=lambda c, h: True)
+    assert line is None and calls == []
+
+
 @pytest.mark.parametrize('text', [
     'Step 2 changes the API. Please confirm the new route name before I go on.',
     'Two ways to store the token. Let me know which one you want before I continue.',
     'I need your go-ahead to drop the old table before I go on.',
     'This is a question for Michal: keep the old flag.',
     'Step 2 needs your decision.',
+    'Pushed abc123.\n\n**Question for Michal:** keep the old flag.',
+    'Pushed abc123.\n\n**Questions for Michal**: keep the old flag.',
+    'Pushed abc123.\n\n## Question for Michal:\n\nI keep the old flag unless you say no.',
 ])
 def test_a_real_ask_still_goes_to_needs_input(wt, tmp_path, text):
     """tangentswarm #698: the tighter WAITING_RE still catches a worker that asks Michal."""
