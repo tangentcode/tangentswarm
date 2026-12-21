@@ -288,11 +288,14 @@ def placed(old, new, main_files):
     merge-base did not move. A run of new must start at the line that main's diff maps the
     run's old start to, or right after the line before it (main added lines at the same place);
     each removed line must still be in the base, in order. A file of main with no patch shows
-    no mapping: its files are not placed. Pure (Codex on PR #824)."""
+    no mapping: its files are not placed. A list of MAX_FILES files or more is capped by GitHub
+    (a file of main can be missing from it): no file is placed. Pure (Codex on PR #824)."""
     oo, no = getattr(old, 'own', None), getattr(new, 'own', None)
     orr, nr = getattr(old, 'runs', None), getattr(new, 'runs', None)
     if oo is None or no is None or orr is None or nr is None or not isinstance(main_files, list):
         return set()
+    if len(main_files) >= MAX_FILES:
+        return set()  # Codex on PR #824: a capped list can leave a file out; absent is not unchanged
     by_name, unknown = {}, set()
     for f in main_files:
         name = f.get('filename')

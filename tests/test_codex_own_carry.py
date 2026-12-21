@@ -310,3 +310,42 @@ def test_runs_give_the_base_line_of_each_run():
     assert CC.runs([TWO])[('modified', '', 'api/ts/app.mts')] == [(2, ('+one',)), (4, ('-old', '+two'))]
     assert CC.runs([TWO_SPLIT])[('modified', '', 'api/ts/app.mts')] == [(2, ('+one',)), (14, ('-old', '+two'))]
     assert CC.runs([dict(TWO, patch='@@ bad @@\n+x')]) is None
+
+
+# -- Codex on PR #824: a capped main diff is not evidence ---------------------------------
+
+def capped(*files):
+    """main's diff at GitHub's cap: other files fill it up, so a file can be missing."""
+    filler = [{'filename': f'gen/f{i}.py', 'status': 'modified', 'patch': '@@ -1 +1 @@\n-a\n+b'}
+              for i in range(CC.MAX_FILES - len(files))]
+    return list(files) + filler
+
+
+def test_a_capped_main_diff_between_merge_bases_gets_a_review():
+    # Codex's case: main moved sensitive() down, the worker moved the line to the old line
+    # number, and the file is not in main's capped list
+    same_line = dict(GUARD, patch='@@ -10,3 +10,4 @@\n def unrelated():\n+    authorize()\n     read()\n     log()')
+    res, _, _ = ask_landed([GUARD], [same_line], [], capped())
+    assert res['kind'] == 'ask' and rows(CR.CARRY) == [] and miss_code() == 'own-lines-moved'
+
+
+def test_a_capped_main_diff_also_stops_the_same_patch_carry():
+    res, _, _ = ask_landed([GUARD], [GUARD], [], capped())
+    assert res['kind'] == 'ask' and miss_code() == 'own-lines-moved'
+
+
+def test_a_capped_main_diff_with_the_file_in_it_still_gets_a_review():
+    res, _, _ = ask_landed([ROUTES], [ROUTES_MOVED], [], capped(ROUTES_MAIN))
+    assert res['kind'] == 'ask'
+
+
+def test_one_file_under_the_cap_still_carries():
+    filler = capped(ROUTES_MAIN)[:CC.MAX_FILES - 1]
+    res, _, _ = ask_landed([ROUTES], [ROUTES_MOVED], [], filler)
+    assert res['kind'] == 'carry'
+
+
+def test_placed_rejects_a_capped_list():
+    old = CC.Patch('o', own=CC.own([GUARD]), runs=CC.runs([GUARD]))
+    assert CC.placed(old, old, []) == set(CC.own([GUARD]))
+    assert CC.placed(old, old, capped()) == set()
