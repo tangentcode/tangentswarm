@@ -2146,7 +2146,7 @@ rounds came from four cases that the brief did not name. So:
   rework of open Codex threads) adds a "CLASS RULE" line: the P0/P1 titles of all Codex
   findings on the PR so far (open, resolved or outdated), so the worker fixes the whole class.
 - The swarm page API (`GET /api/swarms/N/places`) gives each PR card `codex_rounds` (its logged
-  rounds) and `codex_flag`. The flag is true at `SWARM_CODEX_ROUND_FLAG` rounds (5) or more:
+  rounds plus its `codex-retry` re-asks, tangentswarm #823) and `codex_flag`. The flag is true at `SWARM_CODEX_ROUND_FLAG` rounds (5) or more:
   the PR needs a brief review. The page shows the count on the card and lists the flagged PRs.
 
 One code path posts `@codex review`: `codexrounds.ask()` (tangentswarm #63). The tick, the
@@ -2154,7 +2154,11 @@ Stop hook, the worker MCP and the webhook all call it. It holds an interprocess 
 posts at most one ask per (repo, PR, head SHA). It skips a head that Codex already answered
 or is reviewing, and a head with a pending ask younger than `SWARM_CODEX_ASK_WAIT` (1800 s).
 It asks again only after a Codex "Something went wrong" reply or that timeout. A re-ask is
-a `codex-retry` row in the events DB, not a new round.
+a `codex-retry` row in the events DB, not a new round. When a worker posts its own
+`@codex review`, the round row is logged only when the result comes in (tangentswarm #273).
+That row is not a pending ask: the re-ask of an answered head after a draft is marked ready
+(tangentswarm #486) goes out right after `gh pr ready`, not `SWARM_CODEX_ASK_WAIT` s later
+(tangentswarm #823).
 
 A review that Codex could not complete ("We couldn't complete this review") is an edit of its
 review-state summary comment to `"status":"failed"` (tangentswarm #490). When the summary of

@@ -452,3 +452,91 @@ def test_a_tick_ask_rides_out_a_rate_limit_while_the_card_stays(monkeypatch):
     t.gh_sleep = slept.append
     t.ready_for_review(7, {'head': H, 'draft': False, 'item': 'ITEM', 'number': 7}, codex_pr())
     assert calls.count(ASK) == 2 and len(rows(CR.ROUND)) == 1 and slept == [ghretry.BACKOFF[0]]
+
+
+# -- tangentswarm #823: the re-ask after a draft is marked ready goes out at once ---------------
+
+WORKER = {'login': 'tangentstorm'}
+
+
+def _drafted(t0, worker_ask=True, answer=True):
+    """A head that a worker asked Codex about itself (on GitHub, not through ask()), and Codex
+    answered; result() logged the round at the answer (actor UNLOGGED, #273)."""
+    comments = []
+    if worker_ask:
+        comments.append({'author': WORKER, 'body': '@codex review', 'createdAt': iso(t0 - 700)})
+    if answer:
+        comments.append({'author': CODEX, 'body': f'Codex Review: Reviewed commit `{H[:10]}`',
+                         'createdAt': iso(t0 - 600)})
+        CR.result(7, H, 'clean', now=t0 - 5)  # logged a few seconds before the ready step
+    else:
+        CR.log_round(7, H, CR.UNLOGGED, now=t0 - 5)  # a legacy row with no answer in the read
+    return full(comments=comments, committed=t0 - 900)
+
+
+# (name, worker's own ask on GitHub, Codex answered, again, posted, kind or why)
+REASK_MATRIX = [
+    ('worker-ask-answered-again', True, True, True, True, 'retry'),
+    ('codex-auto-answered-again', False, True, True, True, 'retry'),
+    ('worker-ask-answered-not-again', True, True, False, False, 'Codex already answered this head'),
+    ('worker-ask-unanswered-again', True, False, True, False, 'still pending'),
+    ('worker-ask-unanswered-not-again', True, False, False, False, 'still pending'),
+]
+
+
+@pytest.mark.parametrize('name,worker_ask,answer,again,posted,want', REASK_MATRIX,
+                         ids=[r[0] for r in REASK_MATRIX])
+def test_the_round_logged_at_the_answer_is_not_a_pending_ask(name, worker_ask, answer, again, posted, want):
+    """Class 3 (legacy state: the UNLOGGED round row of #273). Before the fix, the ready step's
+    re-ask saw that row as an ask 0 min old and waited ASK_WAIT s."""
+    t0 = time.time()
+    pr = _drafted(t0, worker_ask, answer)
+    res, calls = ask(pr, now=t0, again=again)
+    assert res['posted'] is posted
+    assert (res['kind'] == want) if posted else (want in res['why'])
+    assert calls == ([ASK] if posted else [])
+    assert len(rows(CR.RETRY)) == (1 if posted else 0)
+
+
+def test_the_ready_reask_is_sent_once_then_pending_until_codex_answers():
+    """Classes 2 and 5: a second ready step (a duplicate run) waits for the answer of the
+    re-ask; the re-ask's own retry row is a pending ask."""
+    t0 = time.time()
+    pr = _drafted(t0)
+    assert ask(pr, now=t0, again=True)[0]['posted']
+    res, calls = ask(pr, now=t0 + CR.ASK_WAIT // 2, again=True)  # #321: read the wait
+    assert not res['posted'] and 'still pending' in res['why'] and calls == []
+    assert len(rows(CR.RETRY)) == 1
+
+
+def test_two_ready_steps_at_once_post_one_reask():
+    """Class 2 (concurrent callers): the ask lock serializes the decide-post-record."""
+    t0 = time.time()
+    pr = _drafted(t0)
+    calls, out = [], []
+    ts = [threading.Thread(target=lambda: out.append(CR.ask(7, H, 'test', pr, sh=calls.append, now=t0, again=True)))
+          for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert calls == [ASK] and sorted(r['posted'] for r in out) == [False, True]
+
+
+def test_a_logged_ask_by_the_swarm_still_counts_when_answered():
+    """Only the UNLOGGED rows are left out: a round that ask() logged keeps its ask time."""
+    t0 = time.time()
+    CR.log_round(7, H, 'worker-mcp', now=t0 - 30)
+    assert CR.asks_logged(7, H, answered=True) == [t0 - 30]
+    CR.result(7, H, 'clean', now=t0 - 5)  # a round is logged already: no UNLOGGED row
+    assert CR.asks_logged(7, H, answered=True) == [t0 - 30]
+
+
+def test_an_unlogged_row_of_another_repo_or_head_is_not_read():
+    """Class 4: the same PR number in another repo, and another head."""
+    t0 = time.time()
+    CR.log_round(7, H, CR.UNLOGGED, now=t0, repo='tangentcode/tangentswarm')
+    CR.log_round(7, 'b' * 40, CR.UNLOGGED, now=t0)
+    assert CR.asks_logged(7, H) == [] and CR.asks_logged(7, H, answered=True) == []
+    CR.log_round(7, H, CR.UNLOGGED, now=t0)
+    assert CR.asks_logged(7, H) == [t0] and CR.asks_logged(7, H, answered=True) == []

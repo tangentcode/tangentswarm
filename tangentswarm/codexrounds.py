@@ -120,10 +120,12 @@ def streak(n, repo=REPO, store=None, full=None):
 
 
 def round_counts(store=None):
-    """{(repo, PR): the number of logged rounds}, from one read (tangentswarm #583: the status page
-    shows it on each PR card). A row with no repo is a platform row, as in round_count."""
+    """{(repo, PR): the number of logged rounds and retries}, from one read (tangentswarm #583: the
+    status page shows it on each PR card; tangentswarm #823: a re-ask of the same head is a Codex
+    review too, so the codex-retry rows count). A row with no repo is a platform row, as in
+    round_count."""
     out = {}
-    for r in (store or _store()).rows("stage='event' AND event=?", (ROUND,)):
+    for r in (store or _store()).rows("stage='event' AND event IN (?, ?)", (ROUND, RETRY)):
         if r.get('pr') is None:
             continue
         key = (r.get('repo') or REPO, int(r['pr']))
@@ -314,11 +316,14 @@ def _ts(iso):
         return None
 
 
-def asks_logged(n, head, repo=REPO, store=None):
+def asks_logged(n, head, repo=REPO, store=None, answered=False):
     """The times of the logged asks (rounds, retries and carries) of PR n for head, oldest
     first. A row with no repo is a platform row (before tangentswarm #63). A carry counts as an
     ask: a second poster does not carry or ask again, and when the carry is not seen in a read
-    the ask comes as a retry after the wait."""
+    the ask comes as a retry after the wait. answered: Codex answered the head, so a round row
+    that result() logged at the answer (actor UNLOGGED, tangentswarm #273) is left out: its time
+    is the time of the answer, not of an ask, and that ask is not pending (tangentswarm #823:
+    the re-ask after a draft is marked ready waited ASK_WAIT s for it)."""
     out = []
     try:
         rows = (store or _store()).rows("stage='event' AND event IN (?, ?, ?) AND pr=?",
@@ -332,8 +337,11 @@ def asks_logged(n, head, repo=REPO, store=None):
             d = json.loads(r['body'] or '{}')
         except ValueError:
             continue
-        if d.get('head') == head:
-            out.append(r['received'])
+        if d.get('head') != head:
+            continue
+        if answered and r['event'] == ROUND and (r.get('actor') == UNLOGGED or d.get('by') == UNLOGGED):
+            continue
+        out.append(r['received'])
     return out
 
 
@@ -554,7 +562,9 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         now = time.time() if now is None else now
         key = once_key(n, head, repo)
         _merge_once_keys(state)  # another process may have asked meanwhile
-        logged = asks_logged(n, head, repo, store)
+        # tangentswarm #823: on a re-ask of an answered head, the round logged at the answer is
+        # not a pending ask (a worker's own "@codex review" is still seen on GitHub)
+        logged = asks_logged(n, head, repo, store, answered=again and answered(full))
         t = None if logged else _state_time(state, key)  # the key alone: an ask before #63
         times = logged + asks_on_github(full) + ([t] if t is not None else [])
         kind, why = decide(full, max(times) if times else None, now, wait, again=again,

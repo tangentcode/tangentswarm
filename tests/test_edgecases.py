@@ -120,6 +120,16 @@ def test_round_counts_are_keyed_by_repo(tmp_path):
     assert CR.round_counts(st)[(TS, 7)] == CR.round_count(7, TS, st)
 
 
+def test_round_counts_count_the_reasks(tmp_path):
+    """tangentswarm #823: a codex-retry row (a re-ask of the same head) counts on the status
+    page, keyed by repo as the rounds are (class 4)."""
+    st = eventdb.EventStore(str(tmp_path / 'e.sqlite'))
+    CR.log_round(7, 'a' * 40, 'test', repo=TS, store=st)
+    CR.log_retry(7, 'a' * 40, 'test', 'the worker says this head is done', repo=TS, store=st)
+    CR.log_retry(7, 'b' * 40, 'test', 'no Codex answer for 30 min', repo=CR.REPO, store=st)
+    assert CR.round_counts(st) == {(TS, 7): 2, (CR.REPO, 7): 1}
+
+
 def test_flagged_reads_the_configured_threshold(monkeypatch):
     monkeypatch.setattr(E, 'FLAG_AT', 4)
     assert not E.flagged(3) and E.flagged(4) and E.flagged(9) and not E.flagged(None)
