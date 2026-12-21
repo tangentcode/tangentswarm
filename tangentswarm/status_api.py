@@ -417,7 +417,7 @@ def places(b, cards, active=None):
 
 def with_rounds(cards, counts):
     """tangentswarm #583: copies of cards, each PR card with codex_rounds (its logged Codex review
-    rounds, from codexrounds.round_counts) and codex_flag (true at edgecases.FLAG_AT rounds or
+    rounds and re-asks of a head, from codexrounds.round_counts; tangentswarm #823) and codex_flag (true at edgecases.FLAG_AT rounds or
     more: the PR needs a brief review). Copies, so a kept board read is not changed."""
     from . import edgecases
     out = []
