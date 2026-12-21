@@ -503,3 +503,46 @@ def test_a_rate_limit_is_never_no_worker():
     assert flow.no_worker("refused: #759: not in the registry and gh has no PR #759")
     assert not flow.no_worker("RateLimited: GitHub rate limit after 4 tries: gh api repos/x: not in the registry")
     assert not flow.no_worker("refused: #759: not in the registry: API rate limit exceeded")
+
+
+# tangentswarm #810: platform #1205's file list changes backend .mts files outside api/
+# (auth/store/*.mts) and no web/ or app/ file.
+PR_1205_PATHS = [
+    'api/ts/app.mts', 'api/ts/auth/wd-key-rules.mts', 'api/ts/docs/guides.mts',
+    'api/ts/fs/upload-url.mts', 'api/ts/fs/wd-keys.mts', 'api/ts/fs/wd.mts',
+    'api/ts/ops/docs.mts', 'api/ts/ops/table.mts', 'api/ts/test/wd-keys.test.mjs',
+    'api/ts/test/webdav.test.mjs',
+    'auth/server.mjs', 'auth/store/core.mts', 'auth/store/postgres.mts',
+    'auth/store/sqlite.mts', 'auth/store/types.mts', 'auth/test-webdav-keys.mjs',
+    'auth/webdav-api.mjs',
+    'ref/api.md', 'ref/webdav.md',
+    'svc/mcp/test/guide.test.mts',
+    'tools/mna/ops.json', 'tools/mna/src/main.rs', 'tools/mna/src/wd.rs',
+]
+
+
+def test_a_backend_only_pr_needs_no_screenshots_810():
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert not ns(PR_1205_PATHS)
+    assert not ns(PR_1205_PATHS, body='no image here')
+
+
+@pytest.mark.parametrize('path', [
+    'auth/store/core.mts', 'auth/server.mjs', 'svc/mcp/x.ts', 'tools/x/a.js',
+    'src/server.tsx', 'lib/style.css', 'proto/x/index.html', 'icons/a.svg',
+    'app/build.py', 'app/README.md', 'web/README.md',
+])
+def test_a_file_outside_the_ui_folders_needs_no_screenshots_810(path):
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert not ns([path])
+
+
+@pytest.mark.parametrize('extra', ['web/js/ui-file-clerk.mts', 'web/index.html',
+                                   'web/img/logo.png', 'app/view.tsx', 'app/style.css'])
+def test_a_ui_file_next_to_backend_files_still_needs_screenshots_810(extra):
+    """7a still applies to a web/ or app/ UI change in the same PR, also with a code-only body."""
+    from tangentswarm.gatechecks import needs_screenshots as ns, body_problem
+    assert ns(PR_1205_PATHS + [extra])
+    assert ns(PR_1205_PATHS + [extra], body='This is code-only.')
+    why = body_problem(PR_1205_PATHS + [extra], 'body with no image')
+    assert why and 'no image' in why

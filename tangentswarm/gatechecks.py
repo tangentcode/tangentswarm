@@ -125,9 +125,11 @@ def shots_path(url, repo):
     return None
 
 
-UI_RE = re.compile(r'^web/|\.(css|html|mts|tsx?|jsx?|svg)$')
-NO_SHOTS_PREFIXES = ('api/', 'docs/', '.github/', 'scripts/', 'tests/', 'test/')
-CODE_ONLY_RE = re.compile(r'code[- ]only|tooling[- ]only|no deployable surface|nothing (?:to )?deploy', re.I)
+# tangentswarm #810 (platform #1205): only the UI folders count for 7a. Every file under web/
+# counts; under app/ only UI source (UI_EXT_RE). A backend .mts/.mjs/.ts/.js file in any other
+# folder (auth/, svc/, tools/, api/, ...) needs no screenshots.
+UI_PREFIXES = ('web/', 'app/')
+UI_EXT_RE = re.compile(r'\.(css|html|mts|tsx?|jsx?|svg)$')
 # tangentswarm #794 (platform #1189): files that only tests run need no screenshots, also
 # under web/: test files (*.test.*, *.spec.*), test runner config (vitest.*, jest.config.*,
 # playwright.config.*), files in a test-only folder, and named test-only helpers.
@@ -284,16 +286,16 @@ def check_status(n, body, repo, head='', dry=False, incident=None):
 
 
 def needs_screenshots(paths, body=''):
-    """True when condition 7a applies: the PR changes a visible UI file. api-only and
-    docs-only PRs (and tooling: .github/, scripts/, tests/) are exempt, and so is a body
-    that says code-only (Michal 2026-11-15: #519 was demoted for screenshots it did not
-    need a worker for). Test-only files (is_test_only: test files, test runner config and
-    test-only helpers, also under web/) never count (tangentswarm #794)."""
+    """True when condition 7a applies: the PR changes a visible UI file: a file under web/,
+    or a UI source file (UI_EXT_RE) under app/. A file in any other folder never counts,
+    also a backend .mts file (tangentswarm #810, platform #1205: auth/store/*.mts). body
+    does not change the result: a code-only body never exempts a web/ or app/ UI file, and
+    without one there is nothing to exempt (Michal 2026-11-15, #519). Test-only files
+    (is_test_only: test files, test runner config and test-only helpers, also under web/)
+    never count (tangentswarm #794)."""
     paths = [p for p in paths if not is_test_only(p)]
-    if CODE_ONLY_RE.search(body or '') and not any(p.startswith(('web/', 'app/')) for p in paths):
-        return False
-    return any(UI_RE.search(p) and not p.startswith(NO_SHOTS_PREFIXES) and not p.endswith('.md')
-               for p in paths)
+    return any(p.startswith(UI_PREFIXES) and not p.endswith('.md')
+               and (p.startswith('web/') or UI_EXT_RE.search(p)) for p in paths)
 
 
 def check_images(body, repo, exists):
