@@ -582,11 +582,14 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
             kind, why = 'skip', 'no earlier ask for this head to retry'
         if no_silent_retry and kind == 'retry' and why.startswith(SILENT_WHY):
             kind, why = 'skip', f"{why}: this head was asked once, so no new ask"
+        miss = None  # tangentswarm #822: why no carry fired, logged on the round row
         if kind == 'ask':
             from . import codexcarry
             frm, pid, cwhy = codexcarry.find(n, head, full, repo, store or _store(), patch_of, compare_of)
             if frm:
                 kind, why = 'carry', f"skipped: {cwhy}"
+            else:
+                miss = {'code': getattr(cwhy, 'code', None) or 'unknown', 'why': str(cwhy)}
         new_review = kind == 'ask' or (kind == 'retry' and answered(full))
         if new_review and streak(n, repo, store, full)[0] >= LIMIT:
             if dry:
@@ -616,26 +619,35 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
                     'why': f"{why}: no post: the card changed since the read"}
         if kind == 'carry':
             landed = codexcarry.LANDED_WHY in why
-            ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid, landed=landed), sleep=sleep, still=unchanged)
+            own = codexcarry.OWN_WHY in why
+            ghretry.comment(sh, repo, n, codexcarry.body(head, frm, pid, landed=landed, own=own), sleep=sleep,
+                            still=unchanged)
             state.mark(key)
-            log_carry(n, head, frm, pid, by, store=store, now=now, repo=repo, landed=landed)
+            log_carry(n, head, frm, pid, by, store=store, now=now, repo=repo, landed=landed, own=own)
             return {'posted': False, 'kind': kind, 'why': why, 'round': None}
         ghretry.comment(sh, repo, n, ASK, sleep=sleep, still=unchanged)
         state.mark(key)
         if kind == 'ask':
-            k = log_round(n, head, by, store=store, now=now, repo=repo)
+            k = log_round(n, head, by, store=store, now=now, repo=repo, miss=miss)
         else:
             k = log_retry(n, head, by, why, store=store, now=now, repo=repo)
         return {'posted': True, 'kind': kind, 'why': why, 'round': k}
 
 
-def log_round(n, head, by, store=None, now=None, repo=REPO):
-    """Log one "@codex review" request of PR n for head as the next round. Returns its number."""
+def log_round(n, head, by, store=None, now=None, repo=REPO, miss=None):
+    """Log one "@codex review" request of PR n for head as the next round. Returns its number.
+    miss: why the clean result of the last reviewed head did not carry ({'code', 'why'},
+    codexcarry.MISS_CODES), kept in the row detail as "no_carry" (tangentswarm #822)."""
     store = store or _store()
     k = len([r for r in rounds(n, store) if (r.get('repo') or REPO) == repo]) + 1
+    detail = {'head': head, 'round': k, 'by': by}
+    notes = [f"round {k} on {(head or '')[:8]}"]
+    if miss:
+        detail['no_carry'] = miss
+        notes.append(f"no carry: {miss.get('code')}: {miss.get('why')}")
     try:
         store.add_event('codex', ROUND, action=f"round {k}", pr=int(n), actor=by, repo=repo,
-                        notes=[f"round {k} on {(head or '')[:8]}"], detail={'head': head, 'round': k, 'by': by}, now=now)
+                        notes=notes, detail=detail, now=now)
     except Exception:
         pass
     return k
@@ -654,10 +666,11 @@ def log_retry(n, head, by, why, store=None, now=None, repo=REPO):
     return k
 
 
-def log_carry(n, head, frm, pid, by, store=None, now=None, repo=REPO, landed=False):
+def log_carry(n, head, frm, pid, by, store=None, now=None, repo=REPO, landed=False, own=False):
     """Log a carried clean result: head has the same patch as frm, or (landed) the patch of frm
-    less changes that main landed (tangentswarm #790). Not a round."""
-    what = 'main landed the rest of the patch' if landed else 'same patch'
+    less changes that main landed (tangentswarm #790), or (own) the same own added and removed
+    lines as frm, with other context (tangentswarm #822). Not a round."""
+    what = 'main landed the rest of the patch' if landed else 'same own lines' if own else 'same patch'
     try:
         (store or _store()).add_event('codex', CARRY, action=f"skipped: {what}", pr=int(n), actor=by, repo=repo,
                                       notes=[f"skipped: {what} on {(head or '')[:8]} as {(frm or '')[:8]}"],
