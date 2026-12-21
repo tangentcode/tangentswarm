@@ -760,7 +760,10 @@ class TuiAgent:
         if self.detect(screen):
             return True
         safe = footer_only(screen) if offscreen else box_is_last(screen, self.glyph, self.framed)
-        if not safe:
+        # tangentswarm #828 (Codex on PR #829): the screen read now, after the settle, decides.
+        # An agent that became busy meanwhile (the text was submitted) shows 'esc to interrupt'
+        # above the box, which the footer and box checks pass: a Ctrl-C would stop its work.
+        if not safe or _BUSY_RE.search(screen or ''):
             return False
         self._send_key(self.target, 'C-c')
         self._sleep(CLEAR_SETTLE)

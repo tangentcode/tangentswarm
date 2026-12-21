@@ -292,3 +292,43 @@ def test_a_clear_that_fails_leaves_the_relay_refused(wt, monkeypatch):
     st = slots.load()
     assert '7' not in st['rework'] and st['stuck']['7']['pane'] == '%1081'
     assert out[-1].startswith('refused: mn-7-b7:')
+
+
+# -- Codex on PR #829: the busy state is read again after the settle, before the Ctrl-C -----------
+
+SPIN = '✻ Working… (3s · esc to interrupt)'
+IDLE_BOX = '\n'.join(['● Done.', '', BAR, '❯ a leftover line', '  and its second line', BAR, FOOTER])
+BUSY_BOX = '\n'.join(['● Done.', '', SPIN, '', BAR, '❯ a leftover line', '  and its second line', BAR, FOOTER])
+BUSY_STUCK = '\n'.join(STUCK_TEXT[:-1] + [SPIN, BAR, FOOTER, '', ''])
+
+
+class TurnsBusy(Pane):
+    """Idle when read first; the text gets submitted during the settle (after Ctrl-U), so the
+    screen read after it shows the agent at work."""
+
+    def __init__(self, idle, busy):
+        super().__init__(idle)
+        self.busy = busy
+
+    def send_key(self, target, key):
+        super().send_key(target, key)
+        if key == 'C-u':
+            self.text = self.busy
+
+
+@pytest.mark.parametrize('idle, busy', [(IDLE_BOX, BUSY_BOX), (STUCK, BUSY_STUCK)], ids=['box-last', 'offscreen'])
+def test_an_agent_that_turns_busy_during_the_settle_gets_no_ctrl_c(idle, busy):
+    """Interleaving (class 1): the busy check before Ctrl-E Ctrl-U is stale after the settle."""
+    assert agents.box_is_last(busy) is not None or agents.footer_only(busy)   # the old checks pass
+    pane = TurnsBusy(idle, busy)
+    assert pane.tui().clear_leftover() is False
+    assert pane.keys == ['C-e', 'C-u']
+
+
+@pytest.mark.parametrize('offscreen, idle, busy', [(False, IDLE_BOX, BUSY_BOX), (True, STUCK, BUSY_STUCK)],
+                         ids=['box-last', 'offscreen'])
+def test_every_caller_of_clear_input_gets_the_recheck(offscreen, idle, busy):
+    """The neighbors: _drop_leftover, _drop_not_typed and parking.Ops.clear_input call
+    clear_input directly; the recheck sits there, so they get it too."""
+    pane = TurnsBusy(idle, busy)
+    assert pane.tui().clear_input(offscreen=offscreen) is False and 'C-c' not in pane.keys
