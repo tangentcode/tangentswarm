@@ -941,7 +941,7 @@ def tell_worker(n, text, sp=None, host=None, out=print, wake=None):
             return False
         pane = existing['pane']  # tangentswarm #168: a non-empty input is cleared once, then stuck
         why = clear_and_retry(n, pane, window, tell_attempt(host.tell, pane, one_line(text)),
-                              lambda: clear_input(host, pane), out)
+                              lambda: clear_claude_input(host, pane), out)
         if why:
             out(f"#{n}: not told: {why}")
             return False
@@ -969,6 +969,22 @@ def clear_input(host, pane):
     """Clear the typed text of pane's input line once: Ctrl-E (end of line), then Ctrl-U
     (delete to the line start), in bash readline and in Claude Code's input box."""
     host.run('tmux', 'send-keys', '-t', pane, 'C-e', 'C-u', check=False)
+
+
+def clear_claude_input(host, pane):
+    """tangentswarm #828: clear the input box of pane's Claude once, before a relay is sent
+    again. The host's TUI clear (Host.clear_agent_input: Ctrl-E Ctrl-U, then one Ctrl-C when
+    the box still holds text and only the footer sits below it) also clears a long one-line
+    relay whose box top is above the screen, which Ctrl-U alone left in the box. Without
+    that method, or when it fails, the keys of clear_input."""
+    clear = getattr(host, 'clear_agent_input', None)
+    if clear is not None:
+        try:
+            if clear(pane):
+                return
+        except Exception:
+            pass
+    clear_input(host, pane)
 
 
 def tell_attempt(send, pane, text):
@@ -1295,7 +1311,7 @@ def _tell_p6(parked, repo, n, branch, text, claudes, tell, wake, find_parked, cl
                 send, clear = tell, (clear or (lambda: None))
             else:
                 host = make_host(parking())
-                send, clear = host.tell, (clear or (lambda: clear_input(host, c['pane'])))
+                send, clear = host.tell, (clear or (lambda: clear_claude_input(host, c['pane'])))
             # tangentswarm #168: a non-empty input is cleared once; refused again: stuck, swarmbot told.
             # A stuck Claude (recover=True) gets one check with no clear, and is unstuck when it takes it.
             why = clear_and_retry(f"{repo}#{n}", c['pane'], c['pane'], tell_attempt(send, c['pane'], text), clear,
@@ -1655,7 +1671,7 @@ def _revive(n, text, dry=False, out=print, sp=None, host=None, claudes=None, pat
                     out(f"would send the feedback to the running Claude of #{n} in {existing['pane']}")
                     return 0
                 why = clear_and_retry(n, existing['pane'], window, tell_attempt(host.tell, existing['pane'], text),
-                                      lambda: clear_input(host, existing['pane']), out, path)
+                                      lambda: clear_claude_input(host, existing['pane']), out, path)
                 if why:
                     raise sp.Refused(f"{window}: {why}")
                 mark(existing['pane'])
