@@ -67,18 +67,27 @@ def background_tasks(screen):
     return ', '.join(found)
 
 
+def _is_glyph_line(line):
+    """tangentswarm #828: the line starts with the ❯ prompt glyph in column 0. Claude draws its
+    prompt there and indents the continuation lines of typed text, so a ❯ inside a typed text
+    (a quoted test log: '... | ❯ paint web/x.test.mts') is never the prompt."""
+    return line.startswith('❯')
+
+
 def _claude_input_region(lines):
     """Return (first, end) line indices of Claude Code's input box: from the ❯ line down to
     the lowest ─ bar, so multiline input's continuation lines count. Without two bars, only
-    the last ❯ line counts. None if there is no ❯ line."""
+    the last ❯ line counts. None if there is no ❯ line. Only a ❯ in column 0 is the prompt
+    (_is_glyph_line): when a long typed text pushes the box's top off the screen, the ❯ of
+    the text must not read as a blank prompt (tangentswarm #828)."""
     bars = _bar_lines(lines)
     if len(bars) < 2:
         for i in range(len(lines) - 1, -1, -1):
-            if '❯' in lines[i]:
+            if _is_glyph_line(lines[i]):
                 return i, i + 1
         return None
     for i in range(bars[-2] + 1, bars[-1]):
-        if '❯' in lines[i]:
+        if _is_glyph_line(lines[i]):
             return i, bars[-1]
     return None
 
@@ -255,6 +264,9 @@ def box_is_last(screen, glyph='❯', framed=True):
         return None
     return span
 
+
+# tangentswarm #828: an agent at work shows this; a Ctrl-C there would stop its work
+_BUSY_RE = re.compile(r'esc to interrupt|ctrl\+c to interrupt', re.I)
 
 # Long pastes collapse to a placeholder: Claude and Muse '[Pasted text #1 +40 lines]',
 # Codex '[Pasted Content 2048 chars]'.
@@ -748,11 +760,32 @@ class TuiAgent:
         if self.detect(screen):
             return True
         safe = footer_only(screen) if offscreen else box_is_last(screen, self.glyph, self.framed)
-        if not safe:
+        # tangentswarm #828 (Codex on PR #829): the screen read now, after the settle, decides.
+        # An agent that became busy meanwhile (the text was submitted) shows 'esc to interrupt'
+        # above the box, which the footer and box checks pass: a Ctrl-C would stop its work.
+        if not safe or _BUSY_RE.search(screen or ''):
             return False
         self._send_key(self.target, 'C-c')
         self._sleep(CLEAR_SETTLE)
         return bool(self.is_prompt_blank())
+
+    def clear_leftover(self):
+        """tangentswarm #828: clear a text that sits unsent in the input box, before a relay is
+        sent again (slots.clear_and_retry). True when the prompt reads blank after. Only on an
+        idle agent (no 'esc to interrupt' on screen), and only when nothing but the footer sits
+        below the box: the box is the last thing on screen (box_is_last), or its top is above
+        the screen (a long one-line relay wrapped past the screen's height) and no box shows
+        (footer_only). Never on a dialog. False when the TUI cannot clear (clears)."""
+        screen = self.screen()
+        if self.detect(screen):
+            return True
+        if not self.clears or _BUSY_RE.search(screen or ''):
+            return False
+        if box_is_last(screen, self.glyph, self.framed) is not None:
+            return bool(self.clear_input())
+        if input_box(screen, self.glyph, self.framed) is None and footer_only(screen):
+            return bool(self.clear_input(offscreen=True))
+        return False
 
     def _submit_state(self, screen, text, typed=None):
         """'pending' if the text is still in the input box, 'sent' if the box is blank,

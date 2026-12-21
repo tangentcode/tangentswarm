@@ -554,6 +554,11 @@ class Host:
     def tell(self, pane, text):
         self.agents.tell_agent(pane, text, require_empty_prompt=True)
 
+    def clear_agent_input(self, pane):
+        """tangentswarm #828: clear the unsent text in the input box of pane's Claude
+        (TuiAgent.clear_leftover). True when the prompt reads blank after."""
+        return self.agents.ClaudeTui(pane).clear_leftover()
+
     def new_shell(self, window, cwd):
         """A new agents window running an interactive bash in cwd. Returns its pane id."""
         r = self.run('tmux', 'new-window', '-d', '-P', '-F', '#{pane_id}', '-t', SESSION + ':',

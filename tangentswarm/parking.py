@@ -1392,7 +1392,9 @@ def _exit_locked(ops, pane, pid, repo, pr, why, path, lock=None, menu=False):
             return False, f"{pane}: not parked: {note}"
         # tangentswarm #335: the prompt was not empty (or a blocking screen), so /exit never went in
         refused = not menu and exit_refused(note)
-        end = ops.now() + EXIT_WAIT
+        # tangentswarm #828: a refused /exit typed nothing, so Claude does not end: no wait
+        # under the window's resume lock, which a queued revive needs
+        end = ops.now() + (0 if refused else EXIT_WAIT)
         while ops.alive(pid) and ops.now() < end:
             ops.sleep(1)
         if ops.alive(pid):

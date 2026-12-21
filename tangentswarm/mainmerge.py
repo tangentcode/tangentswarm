@@ -94,9 +94,19 @@ def find_pane(pr, list_panes=None):
     return None
 
 
-def clear_pane_input(pane):
-    """Ctrl-E, Ctrl-U: clear the typed line of pane's input (slots.clear_input, without a Host)."""
+def clear_pane_input(pane, tui=None):
+    """Clear the input box of pane's Claude (slots.clear_claude_input, without a Host): the TUI
+    clear first (tangentswarm #828: it also clears a long relay whose box top is above the
+    screen), else Ctrl-E, Ctrl-U."""
     from . import tmux
+    try:
+        if tui is None:
+            from .agents import ClaudeTui
+            tui = ClaudeTui(pane)
+        if tui.clear_leftover():
+            return
+    except Exception:
+        pass
     tmux.send_keys(pane, 'C-e', enter=False)
     tmux.send_keys(pane, 'C-u', enter=False)
 
