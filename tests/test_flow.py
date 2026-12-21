@@ -291,6 +291,7 @@ def test_a_test_only_pr_needs_no_screenshots_794():
     'web/js/a.test.mts', 'web/js/a.spec.ts', 'app/view.test.tsx', 'web/__tests__/a.mts',
     'web/js/__mocks__/net.mts', 'web/test-utils/clock.mts', 'proto/obs-sync/vitest.config.mts',
     'vitest.workspace.ts', 'jest.config.js', 'playwright.config.ts', 'web/tc/virtual-time.mts',
+    'web/js/obs/fake-obs.mts',
 ])
 def test_each_test_only_file_is_exempt_794(path):
     from tangentswarm.gatechecks import needs_screenshots as ns
@@ -300,7 +301,8 @@ def test_each_test_only_file_is_exempt_794(path):
 @pytest.mark.parametrize('extra', [
     'web/js/ui-file-clerk.mts', 'web/tc/Captions.mts', 'web/css/site.css', 'app/view.tsx',
     'web/tc/virtual-time-ui.mts', 'web/js/vitest-files.mts', 'web/latest.mts',
-    'web/js/testbed.mts', 'web/index.html',
+    'web/js/testbed.mts', 'web/index.html', 'web/js/obs/fake-obs-ui.mts',
+    'web/js/obs/obs-relay.mts', 'web/js/fake-data.mts',
 ])
 def test_a_real_ui_file_next_to_tests_still_needs_screenshots_794(extra):
     """7a still applies when the PR also changes a non-test UI source file, also with a
@@ -309,6 +311,26 @@ def test_a_real_ui_file_next_to_tests_still_needs_screenshots_794(extra):
     assert ns(PR_1189_PATHS + [extra])
     if extra.startswith(('web/', 'app/')):
         assert ns(PR_1189_PATHS + [extra], body='This is code-only.')
+
+
+# platform #1223 (tangentswarm #816): a proto/ change plus an OBS test and its fake.
+PR_1223_PATHS = [
+    'proto/punjabi-pronunciation/.gitignore', 'proto/punjabi-pronunciation/README.md',
+    'proto/punjabi-pronunciation/REPORT.md', 'proto/punjabi-pronunciation/manifest.tsv',
+    'proto/punjabi-pronunciation/pron.py', 'proto/punjabi-pronunciation/report.py',
+    'proto/punjabi-pronunciation/requirements.txt', 'proto/punjabi-pronunciation/run.py',
+    'proto/punjabi-pronunciation/setup.sh', 'proto/punjabi-pronunciation/test_pron.py',
+    'web/js/obs/fake-obs.mts', 'web/js/obs/obs-relay.test.mts',
+]
+
+
+def test_pr_1223_needs_no_screenshots_816():
+    from tangentswarm.gatechecks import needs_screenshots as ns, body_problem
+    assert not ns(PR_1223_PATHS)
+    why = body_problem(PR_1223_PATHS, 'body with no image')
+    assert why is None or 'no image' not in why
+    # A real OBS UI file in the same PR still needs screenshots.
+    assert ns(PR_1223_PATHS + ['web/js/obs/obs-relay.mts'])
 
 
 def test_body_problem_takes_the_test_only_exemption_794():

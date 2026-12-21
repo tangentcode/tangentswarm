@@ -140,6 +140,10 @@ TEST_DIR_RE = re.compile(r'(^|/)(__tests__|__mocks__|__fixtures__|test-utils|tes
 # is named here after a check by hand. Put a new helper here or in a test-only folder.
 TEST_HELPER_PATHS = frozenset({
     'web/tc/virtual-time.mts',  # platform #1189: only *.test.mts files import it
+    # tangentswarm #816 (platform #1223): only obs-relay, MnObsPlugin and ObsTrackParser
+    # *.test.mts files import it. No fake-* name rule: a fake-*.mts file can also feed a
+    # demo page, and a missed UI change costs more than one wrong screenshot request.
+    'web/js/obs/fake-obs.mts',
 })
 
 
