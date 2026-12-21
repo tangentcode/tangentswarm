@@ -37,7 +37,8 @@ def reads(table):
 def fakes(old_files, new_files, main_files):
     """patch_of and compare_of fakes for head A (old) and B (new), and the reads they got."""
     sh = reads({f'{MAIN}...{A}': cmp(old_files), f'{MAIN}...{B}': cmp(new_files, mb='e' * 40),
-                f'{MB_OLD}...{MAIN}': None if main_files is None else cmp(main_files)})
+                f'{MB_OLD}...{MAIN}': None if main_files is None else cmp(main_files),
+                f'{MB_OLD}...{"e" * 40}': cmp([])})  # main between the merge-bases: no file of the PR (#824)
 
     def patch_of(repo, base, head):
         return CC.patch(repo, base, head, sh=sh)
@@ -73,7 +74,7 @@ def test_the_same_patch_reads_no_main_compare():
     res, calls, sh = ask_landed([FIX], [FIX], [SERVE_ON_MAIN])
     assert res['kind'] == 'carry' and CC.LANDED_WHY not in res['why']
     assert rows(CR.CARRY)[0]['action'] == 'skipped: same patch'
-    assert not any(MB_OLD in g for g in sh.got)
+    assert not any(g.endswith(f'{MB_OLD}...{MAIN}') for g in sh.got)  # no read of main since the old merge-base
 
 
 def test_a_new_hunk_gets_a_review():
