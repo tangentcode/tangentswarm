@@ -363,9 +363,14 @@ class PaneWatch:
         from . import slots, stagingplace, stophook
         if not stagingplace.staging_relay_queued(stophook.REPO, n):
             return None
-        rec = slots.load()['queued'].get(str(n)) or {}
         lines = []
-        rc = slots.revive(n, rec.get('text') or '', out=lines.append, queue=True)
+        # Codex on PR #827: under the delivery claim of the entry, so the cascade's queue run
+        # never sends the same report again (slots.deliver_queued re-reads the entry)
+        staging = f"relay-{n}-staging.md"
+        rc = slots.deliver_queued(n, lambda rec: Path(str(rec.get('relay') or '')).name == staging,
+                                  lambda rec: slots.revive(n, rec.get('text') or '', out=lines.append, queue=True))
+        if rc is None:
+            return None
         return rc, (lines[-1] if lines else f'rc={rc}')
 
     @staticmethod
@@ -689,7 +694,8 @@ class PaneWatch:
         Staging again. When the failure report still waits in the revive queue (the send was
         refused, or its text was cleared from the input box), it is delivered now; a refusal
         is tried again every REWORK_RETRY s, and a report not delivered HANDOFF_WAIT s after the
-        first try goes to swarmbot once. A delivered report: the fix is left to the worker."""
+        first try goes to swarmbot once. A delivered report, or one that another delivery
+        sends now (Codex on PR #827: redeliver gives None): the fix is left to the worker."""
         head = p['wt'].get('head') or ''
         key = f"watch-rework:{n}@{head}"
         told = f"watch-rework-stuck:{n}@{head}"

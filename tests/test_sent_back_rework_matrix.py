@@ -369,3 +369,65 @@ def test_the_revive_queue_skips_an_entry_delivered_since_it_was_read(monkeypatch
         return 0
     assert slots.run_queued(out=lambda line: None, revive_fn=revive) == [6]
     assert sent == [6]
+
+
+def drop_on_success(log):
+    """A slots.revive that sends and, like the real one, drops the entry on success."""
+    def revive(n, text, out=print, queue=False, path=None, **kw):
+        log.append((n, text))
+        slots.unqueue(n)
+        return 0
+    return revive
+
+
+def test_the_pane_watcher_skips_a_report_the_queue_run_delivers_now(monkeypatch):
+    """Codex on PR #827 (class 1 and 2): the queue run passed its check and revives #7. The
+    pane watcher's redelivery in that window sends nothing: one entry, one delivery."""
+    queue_staging_relay(text='report seven')
+    sent, inner = [], []
+    w = PW.PaneWatch()
+    monkeypatch.setattr(slots, 'revive', drop_on_success(sent))
+
+    def revive_fn(n, text, out=print, path=None):
+        inner.append(w.redeliver(n))  # the pane watcher runs while the queue run holds the claim
+        return drop_on_success(sent)(n, text)
+    assert slots.run_queued(out=lambda line: None, revive_fn=revive_fn) == [7]
+    assert inner == [None] and sent == [(7, 'report seven')]
+    assert w.redeliver(7) is None and len(sent) == 1  # dropped: nothing left to send
+
+
+def test_the_queue_run_skips_a_report_the_pane_watcher_delivers_now(monkeypatch):
+    """Codex on PR #827, the other order: the pane watcher revives #7; the cascade's queue run
+    in that window skips it, and after it the entry is gone."""
+    queue_staging_relay(text='report seven')
+    sent, runs = [], []
+
+    def revive(n, text, out=print, queue=False, path=None, **kw):
+        runs.append(slots.run_queued(out=lambda line: None, revive_fn=drop_on_success(sent)))
+        return drop_on_success(sent)(n, text)
+    monkeypatch.setattr(slots, 'revive', revive)
+    assert PW.PaneWatch().redeliver(7) == (0, 'rc=0')
+    assert runs == [[]] and sent == [(7, 'report seven')]
+    assert slots.run_queued(out=lambda line: None, revive_fn=drop_on_success(sent)) == [] and len(sent) == 1
+
+
+def test_the_delivery_claim_is_released_when_the_send_fails():
+    """Class 6: a send that raises gives the claim back; the entry stays for the next try."""
+    queue_staging_relay(text='report seven')
+
+    def boom(rec):
+        raise RuntimeError('tmux gone')
+    with pytest.raises(RuntimeError):
+        slots.deliver_queued(7, lambda rec: True, boom)
+    assert slots.deliver_queued(7, lambda rec: True, lambda rec: 'sent') == 'sent'
+    assert '7' in slots.load()['queued']
+
+
+def test_the_delivery_claim_is_kept_by_pr():
+    """The claim of one PR never holds up the delivery of another."""
+    queue_staging_relay(n=8, text='report eight')
+    queue_staging_relay(n=7, text='report seven')
+    with slots.delivering(7) as got:
+        assert got
+        assert slots.deliver_queued(8, lambda rec: True, lambda rec: rec['text']) == 'report eight'
+        assert slots.deliver_queued(7, lambda rec: True, lambda rec: 'x') is None
