@@ -218,7 +218,7 @@ def relay_pane(monkeypatch):
     monkeypatch.setattr(tmux, 'send_keys_literal', lambda *a, **k: typed.append(a))
     monkeypatch.setattr(tmux, 'send_keys', lambda *a, **k: typed.append(a))
     sent = []
-    monkeypatch.setattr(agents.TuiAgent, 'send_text', lambda self, text, enter=True: sent.append(text) or {})
+    monkeypatch.setattr(agents.TuiAgent, 'send_text', lambda self, text, enter=True, blank_before=False: sent.append(text) or {})
     p.sent = sent
     return p
 
