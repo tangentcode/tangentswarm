@@ -1026,6 +1026,25 @@ under `## Steps to reproduce`. A failure names each missing heading. Headings an
 in a fenced code block, an HTML comment or the brief section do not count. There is no
 phrase list. The worker brief gets the rule as `prbody.RULE`.
 
+### No visible UI changes: no screenshots (tangentswarm #834)
+
+Standing rule (Michal, 2026-12-22): a PR with no visible UI changes never needs screenshots.
+Gate check 7a gets this from `gatechecks.needs_screenshots()`, which reads only the file paths.
+Only files under `web/` and UI source files under `app/` can count. Of those, these classes
+(`gatechecks.is_no_ui()`) never count:
+
+- test-only files: tests, test runner config, fixtures, fakes and golden files;
+- docs, scripts, build files and type declarations (`.md`, `.sql`, `.py`, `.d.ts`, ...);
+- data files (`.json`, `.csv`, ...), but not data that sets what a page shows (a site profile,
+  a theme, a menu, text);
+- protocol, server client and cache modules (`*-protocol.mts`, `*-api.mts`, `*-cache.mts`).
+
+Every other file there counts, and one such file is enough to need screenshots. The PR body never
+waives 7a. A path cannot show that a change to a general module (for example
+`web/tc/Xoxo.mts`) is not visible. Then the worker asks for the waiver as a question and does
+not make a screenshot only for the gate. Workers get this as `gatechecks.NO_UI_RULE`, in the brief
+and in the screenshot relay. Reviewers get it from the review guidelines in `AGENTS.md`.
+
 ### swarm-brief: the brief in the PR body
 
 The coordinator writes one brief per worker PR to `$SWARM_BRIEF_DIR/<PR>.txt`. A draft

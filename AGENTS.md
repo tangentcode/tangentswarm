@@ -90,6 +90,8 @@ For Codex and any other PR reviewer. The goal is a few findings that matter, not
 - Review the PR's changed lines and their direct effects. Don't flag code the PR didn't touch; mention pre-existing issues in at most one summary line as follow-up candidates.
 - On re-review, look only at what changed since the last reviewed commit. Never repeat a finding already posted on this PR, resolved or not.
 - Every finding needs `file:line` evidence and a concrete failure scenario (inputs, steps, what goes wrong). No guesses from a name.
+- Do not ask for screenshots on a PR with no visible UI changes (standing rule, #834). Gate check 7a
+  waives them by file path (`gatechecks.needs_screenshots`).
 - Severity: P0/P1 for real breakage, P2 for minor issues. At most 3 P2s per review.
 - Start the summary with the number of findings. When there is nothing to fix, say so plainly.
 - After 3 review rounds on a PR, only P0/P1 findings in lines the PR changed get acted on; the rest go to Michal as one line.

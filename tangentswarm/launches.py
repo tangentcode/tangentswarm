@@ -255,12 +255,12 @@ def brief_file(path):
 def brief_line(path):
     """The one line that points a new worker to its brief. tangentswarm #818: raises ValueError
     when path is not an existing brief file, so no caller can put message text in its slot."""
-    from .gatechecks import AFTER_REPORT_RULE, DRIVER_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    from .gatechecks import AFTER_REPORT_RULE, DRIVER_RULE, NO_UI_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     if brief_file(path) is None:
         raise ValueError(f"not a brief file, so no brief line was sent: {str(path)[:120]!r}")
     return (f"Your brief is in {path}. Read the whole file first, then follow it. "
             "It names your branch, the issue, the tests and how to report. " + SCRATCH_RULE + " " + SHOTS_RULE
-            + " " + STATUS_RULE + " " + DRIVER_RULE + " " + AFTER_REPORT_RULE)
+            + " " + NO_UI_RULE + " " + STATUS_RULE + " " + DRIVER_RULE + " " + AFTER_REPORT_RULE)
 
 
 def trust_alert(pane, why, key, alert=None):

@@ -358,11 +358,11 @@ RELAY_DIR = Path(os.environ.get('SWARM_RELAY_DIR', '/tmp'))  # relay-<N>-<kind>.
 
 
 def shots_text(n):
-    from .gatechecks import SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    from .gatechecks import NO_UI_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     # tangentswarm #795: the job comes in Pre-Merge, before staging serves the head: a local run
     return (f"Coordinator: #{n} needs screenshots before Human Review. Take them from a local run of the "
             f"real app, never an isolated component page (staging does not serve your head yet). "
-            f"{SCRATCH_RULE} {SHOTS_RULE} {STATUS_RULE} Do not change code; push only the PR body edit.")
+            f"{SCRATCH_RULE} {SHOTS_RULE} {NO_UI_RULE} {STATUS_RULE} Do not change code; push only the PR body edit.")
 
 
 def body_text(n, why):
@@ -381,8 +381,12 @@ def worker_job_list(n, why, status_job=None):
     job text of a status hold (Flow.status_hold), whose reason starts with STATUS_ROW."""
     shots = [w for w in why if w.startswith('7a')]
     body = [w for w in why if w.startswith(BODY_ROW)]
-    return (([('shots', shots_text(n))] if shots else []) + ([('body', body_text(n, body))] if body else [])
+    jobs = (([('shots', shots_text(n))] if shots else []) + ([('body', body_text(n, body))] if body else [])
             + ([('status', status_job)] if status_job and any(w.startswith(STATUS_ROW) for w in why) else []))
+    # tangentswarm #834: the jobs go in one relay of at most slots.FEEDBACK_MAX characters, so
+    # only the last job keeps STATUS_RULE, which each job text carries.
+    from .gatechecks import STATUS_RULE
+    return [(k, t.replace(STATUS_RULE + ' ', '')) for k, t in jobs[:-1]] + jobs[-1:]
 
 
 def body_blocked(d):
