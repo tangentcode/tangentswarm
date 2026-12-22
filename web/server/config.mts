@@ -3,6 +3,7 @@
 // run on another port for a test:
 //   SWARM_WEB_PYTHON   the python that has tangentswarm's dependencies (default: python3)
 //   STATUS_HOST, STATUS_PORT, STATUS_PARKED_DIR, STATUS_BOARDS_CACHE, SWARM_BOARD_SNAPSHOT
+//   STATUS_LOAD_HISTORY   the file of the load samples of the past hour (#854)
 //   STATUS_WEB_ROOT    the directory that holds the served version.json (#528)
 //   STATUS_SITE_PIN_FILE, STATUS_SITE_SECRET_FILE   the files of the cookie login (#554)
 import { spawnSync } from 'node:child_process';
@@ -20,6 +21,8 @@ export interface WebConfig {
   claudeProjects: string;
   boardSnapshot: string;
   boardsCache: string;
+  loadHistory: string;   // the file of the load samples (#854); '' = memory only
+  loadPerCpu: number;    // the load per core that holds worker starts; 0 = not known
   webRoot: string;
   sitePinFile: string;
   siteSecretFile: string;
@@ -48,6 +51,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spa
     claudeProjects: cfg.claude_projects,
     boardSnapshot: env.SWARM_BOARD_SNAPSHOT || cfg.board_snapshot,
     boardsCache: env.STATUS_BOARDS_CACHE || cfg.boards_cache,
+    loadHistory: env.STATUS_LOAD_HISTORY || cfg.load_history || '',
+    loadPerCpu: Number(cfg.load_per_cpu) || 0,
     webRoot: env.STATUS_WEB_ROOT || cfg.web_root || '',
     sitePinFile: env.STATUS_SITE_PIN_FILE || cfg.site_pin_file || '',
     siteSecretFile: env.STATUS_SITE_SECRET_FILE || cfg.site_secret_file || '',

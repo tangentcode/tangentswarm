@@ -30,6 +30,13 @@ move an issue card.
   - `merged` (the merged-PRs chart, below)
   - `merge-queue` (the Merge Queue modal, below)
   - `why?refs=owner/repo#n,...` (why a Table row waits, below)
+- The header shows the server time, one load number (the 1-minute load average) and a
+  sparkline of the past hour next to it (tangentswarm #854, `src/load-spark.ts`). The dashed
+  line is the load that holds worker starts: `SWARM_P6_LOAD_PER_CPU` (default 1.5) per CPU.
+  The number is red at or over it. The tooltip gives the range of the hour and the limit.
+  `server/load-history.mts` takes one sample a minute, also with no page open, and keeps one
+  hour. The samples are in `load-history.json` in the state directory (`[web] load_history`,
+  `STATUS_LOAD_HISTORY`), so a restart keeps them.
 - `/status/api/ws` is a WebSocket. While the page is open, the server pushes these, each only
   when it changed:
   - windows

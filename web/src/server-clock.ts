@@ -1,22 +1,32 @@
-// <server-clock>: the server time and load averages on one line, like `uptime`.
-// update(data) takes an /status/api/uptime answer ({now, tz, load}). Between answers the
-// clock runs on from the last server time with a local 1 s timer (no request).
+// <server-clock>: the server time, the 1-minute load average and its past hour as a sparkline
+// (tangentswarm #854, load-spark.ts), on one line.
+// update(data) takes an /status/api/uptime answer. Between answers the clock runs on from the
+// last server time with a local 1 s timer (no request).
 // The link attribute ("live" or "polling") colors the dot in front.
+import { loadTitle, sparkSamples, sparkSvg } from './load-spark.ts';
+
 export interface UptimeAnswer {
   ok: boolean;
   now: number;        // server time, epoch seconds
   tz?: string;        // server time zone (IANA)
-  load?: number[];    // 1, 5 and 15 min load averages
+  load?: number[];    // 1, 5 and 15 min load averages; only the first is shown
+  load_hold?: number | null;            // the load that holds worker starts
+  load_history?: [number, number][];    // [epoch s, 1 min load], the past hour
+  cpus?: number;
 }
 
-interface ClockState { offsetMs: number; tz: string; load: number[]; at: number }
+interface ClockState { offsetMs: number; tz: string; at: number }
 
 export class ServerClock extends HTMLElement {
   private state: ClockState | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private linkText = '';
+  private loadText = '1-minute load average';
+  private timeEl = document.createElement('span');
+  private loadEl = document.createElement('span');
 
   connectedCallback(): void {
-    if (!this.title) this.title = 'server time and load averages (1, 5, 15 min)';
+    this.setTitle();
     this.timer = setInterval(() => this.draw(), 1000);
   }
 
@@ -29,13 +39,33 @@ export class ServerClock extends HTMLElement {
   update(data: UptimeAnswer | null | undefined): void {
     if (!data || !data.ok || typeof data.now !== 'number') return;
     if (this.state && data.now < this.state.at) return;
-    this.state = { offsetMs: data.now * 1000 - Date.now(), tz: data.tz || 'UTC', load: data.load || [], at: data.now };
+    this.state = { offsetMs: data.now * 1000 - Date.now(), tz: data.tz || 'UTC', at: data.now };
+    this.drawLoad(data);
     this.draw();
   }
 
   set link(v: 'live' | 'polling') {
     this.setAttribute('link', v);
-    this.title = `server time and load averages (1, 5, 15 min) · ${v === 'live' ? 'live push' : 'polling, live push reconnecting'}`;
+    this.linkText = v === 'live' ? 'live push' : 'polling, live push reconnecting';
+    this.setTitle();
+  }
+
+  private setTitle(): void {
+    this.title = ['server time', this.loadText, this.linkText].filter(Boolean).join(' · ');
+  }
+
+  // The load part changes only with an answer, so the 1 s timer does not draw the SVG again.
+  private drawLoad(data: UptimeAnswer): void {
+    const load = data.load?.[0];
+    const known = typeof load === 'number' && Number.isFinite(load);
+    const hold = typeof data.load_hold === 'number' && data.load_hold > 0 ? data.load_hold : null;
+    const samples = sparkSamples(data.load_history, data.now);
+    // The line ends at the number that is shown, not at the last whole minute.
+    if (known && samples.length && samples[samples.length - 1][0] < data.now) samples.push([data.now, load]);
+    this.loadEl.className = known && hold !== null && load >= hold ? 'load over' : 'load';
+    this.loadEl.innerHTML = known ? ` · load <b>${load.toFixed(2)}</b>${sparkSvg(samples, data.now, hold)}` : '';
+    this.loadText = loadTitle(samples, hold, data.cpus);
+    this.setTitle();
   }
 
   draw(): void {
@@ -48,7 +78,8 @@ export class ServerClock extends HTMLElement {
     } catch {
       t = `${now.toISOString().slice(11, 19)} UTC`;
     }
-    this.textContent = `${t} · load ${s.load.map((x) => Number(x).toFixed(2)).join(' ')}`;
+    this.timeEl.textContent = t;
+    if (this.timeEl.parentNode !== this) this.replaceChildren(this.timeEl, this.loadEl);
   }
 }
 

@@ -66,6 +66,19 @@ def test_paths_expand_the_home_directory(webconfig):
     assert wc.settings()['claude_projects'] == os.path.expanduser('~/cp')
 
 
+def test_header_load_settings(webconfig, monkeypatch):
+    """tangentswarm #854: the limit is the one of the start gate; the samples are in the state directory."""
+    from tangentswarm import p6cap, paths
+    monkeypatch.setattr(p6cap, 'LOAD_PER_CPU', 2.25)
+    s = webconfig('[project]\nnumber = 4\n').settings()
+    assert s['load_per_cpu'] == 2.25
+    assert s['load_history'] == str(paths.state_dir() / 'web' / 'load-history.json')
+
+
+def test_load_history_file_comes_from_the_config(webconfig):
+    assert webconfig('[web]\nload_history = "~/lh.json"\n').settings()['load_history'] == os.path.expanduser('~/lh.json')
+
+
 def test_dump_config_prints_the_settings(tmp_path):
     cfg = tmp_path / 'config.toml'
     cfg.write_text('[web]\nport = 9124\n')

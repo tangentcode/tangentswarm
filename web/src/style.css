@@ -224,12 +224,18 @@ tr.row-parked td { opacity: 0.9; }
 .colrow { margin-top: 3px; }
 .badge.colbadge { background: none; color: var(--fg); border: 1px solid var(--muted); font-weight: 500; }
 
-/* server time and load averages, then Log out, at the far right of the header line (#663) */
+/* server time and load, then Log out, at the far right of the header line (#663) */
 .head-end { margin-left: auto; display: flex; align-items: baseline; gap: 12px; }
 .head-end form.logout { display: inline; }
 .uptime { display: inline-block; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
 .uptime::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; background: var(--muted); vertical-align: 1px; }
 .uptime[link="live"]::before { background: #2da44e; }
+/* one load number and its past hour (#854, load-spark.ts); the dashed line is the start limit */
+.uptime .load b { font-weight: 600; color: var(--fg); }
+.uptime .load.over b { color: var(--error); }
+.load-spark { margin-left: 6px; vertical-align: -3px; }
+.load-spark .ls-line { fill: none; stroke: var(--program); stroke-width: 1.2; stroke-linejoin: round; stroke-linecap: round; }
+.load-spark .ls-hold { stroke: var(--error); stroke-width: 1; stroke-dasharray: 3 2; opacity: 0.6; }
 
 /* usage strip at the very top (tangentswarm #434): tiny 0-100% bars, one per account */
 .usage-strip { display: block; padding: 3px 18px; border-bottom: 1px solid var(--line); font-size: 11px; }

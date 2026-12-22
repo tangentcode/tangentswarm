@@ -26,3 +26,13 @@ describe('loadConfig: the site login', () => {
     expect(() => loadConfig({}, run({...BASE, site_session_days: 'x'}))).toThrow(/site_session_days/)
   })
 })
+
+// tangentswarm #854
+describe('loadConfig: the header load', () => {
+  it('takes the sample file and the load per CPU from the config; the environment names another file', () => {
+    const cfg = {...BASE, load_history: '/lh', load_per_cpu: 2.5}
+    expect(loadConfig({}, run(cfg))).toMatchObject({loadHistory: '/lh', loadPerCpu: 2.5})
+    expect(loadConfig({STATUS_LOAD_HISTORY: '/other'}, run(cfg)).loadHistory).toBe('/other')
+    expect(loadConfig({}, run(BASE))).toMatchObject({loadHistory: '', loadPerCpu: 0})
+  })
+})
