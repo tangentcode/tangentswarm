@@ -7,7 +7,8 @@
 //
 // The text of each card is kept in sessionStorage, so a reload does not lose it. Each reply has
 // an id. A retry of the same text sends the same id, so the server posts it once. A changed text
-// is another reply and gets a new id.
+// is another reply and gets a new id. So does the same text for a newer question: a reply answers
+// one question (Codex on PR #833).
 import type { Mark, WhyQuestion } from './table-view.ts';
 
 export const REPLY_API = '/status/api/needs-input/reply';
@@ -18,11 +19,13 @@ export type Target = { repo: string; number: number; kind: 'pr' | 'issue'; colum
 // phase 'unmoved': the reply is posted, but the issue card did not move; Send tries only the move.
 export type Reply = {
   text: string; id: string; sent: string; to: string;
+  asked: number; // the question that id was made for
   phase: 'edit' | 'sending' | 'posted' | 'unmoved';
   note: string; login: boolean; url: string; moved: string;
-  at: number;    // the question that the posted reply answers
+  at: number;    // the question that the posted (or unmoved) reply answers
 };
-export type ReplyOf = (t: Target) => Reply;
+// questionAt: the question on screen. One that is newer than a posted reply opens an empty box.
+export type ReplyOf = (t: Target, questionAt?: number) => Reply;
 
 const esc = (s: unknown): string =>
   String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
@@ -46,11 +49,11 @@ export function replyTarget(marks: Mark[], q: WhyQuestion, columns: string[]): T
 // The box. The text itself is not in the HTML: main.ts sets it, so a draw does not lose the caret.
 export function replyHtml(t: Target | null, q: WhyQuestion, of: ReplyOf): string {
   if (!t) return '<div class="preply muted">More than one card of this row waits. Answer on GitHub.</div>';
-  const s = of(t);
+  const s = of(t, q.at);
   const name = `${t.kind === 'issue' ? 'issue ' : ''}#${t.number}`;
   const url = /^https:\/\/github\.com\//.test(s.url) ? s.url : '';
   const posted = `Posted on ${name}${url ? ` (<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">link</a>)` : ''}.`;
-  if (s.phase === 'posted' && q.at <= s.at) {
+  if (s.phase === 'posted') {
     const next = t.kind === 'pr' ? ' The swarm resumes the worker.' : s.moved ? ` Moved the card to ${esc(s.moved)}.` : '';
     return `<div class="preply" role="status">${posted}${next}</div>`;
   }
@@ -93,15 +96,20 @@ export function createReplies(o: RepliesOpts) {
   const changed = o.changed ?? (() => {});
   const all = new Map<string, Reply>();
 
-  function get(t: Target): Reply {
+  function get(t: Target, questionAt = 0): Reply {
     const k = targetKey(t);
     let s = all.get(k);
     if (!s) {
       let d: Record<string, unknown> = {};
       try { d = JSON.parse(o.store?.getItem(STORE + k) || '{}') || {}; } catch { /* no draft */ }
       const str = (x: unknown): string => (typeof x === 'string' ? x : '');
-      s = { text: str(d.text), id: str(d.id), sent: str(d.sent), to: str(d.to), phase: 'edit', note: '', login: false, url: '', moved: '', at: 0 };
+      s = { text: str(d.text), id: str(d.id), sent: str(d.sent), to: str(d.to), asked: Number(d.asked) || 0, phase: 'edit', note: '', login: false, url: '', moved: '', at: 0 };
       all.set(k, s);
+    }
+    if ((s.phase === 'posted' || s.phase === 'unmoved') && questionAt > s.at) {
+      const note = s.phase === 'unmoved' ? 'Your last reply is posted, but the card did not move: a new question came in.' : '';
+      Object.assign(s, { text: '', id: '', sent: '', to: '', asked: 0, phase: 'edit', note, login: false, url: '', moved: '' });
+      save(t, s);
     }
     if (s.to && s.phase === 'edit' && !t.columns.includes(s.to)) s.to = '';   // the column is gone from the board
     return s;
@@ -109,7 +117,7 @@ export function createReplies(o: RepliesOpts) {
   function save(t: Target, s: Reply): void {
     const k = STORE + targetKey(t);
     try {
-      if (s.text) o.store?.setItem(k, JSON.stringify({ text: s.text, id: s.id, sent: s.sent, to: s.to }));
+      if (s.text) o.store?.setItem(k, JSON.stringify({ text: s.text, id: s.id, sent: s.sent, to: s.to, asked: s.asked }));
       else o.store?.removeItem(k);
     } catch { /* no storage: the text lasts until the reload */ }
   }
@@ -123,13 +131,14 @@ export function createReplies(o: RepliesOpts) {
     save(t, s);
   }
 
-  async function send(t: Target, questionAt: number): Promise<void> {
-    const s = get(t);
+  async function send(t: Target, shownAt: number): Promise<void> {
+    const s = get(t, shownAt);
     if (s.phase === 'sending') return;
     const moveOnly = s.phase === 'unmoved';
+    const questionAt = moveOnly ? s.at : shownAt;   // the move belongs to the answered question
     const text = (moveOnly ? s.sent : s.text).trim();
     if (!text) { Object.assign(s, { note: 'Type a reply first.', login: false }); changed(); return; }
-    if (!s.id || s.sent !== text) Object.assign(s, { id: makeId(), sent: text });
+    if (!s.id || s.sent !== text || s.asked !== questionAt) Object.assign(s, { id: makeId(), sent: text, asked: questionAt });
     save(t, s);   // before the request: a reload in the middle retries with the same id
     Object.assign(s, { phase: 'sending', note: '', login: false });
     changed();

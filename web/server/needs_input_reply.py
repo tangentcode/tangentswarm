@@ -11,6 +11,9 @@ then runs this script with the request as one JSON object on stdin:
 It prints one JSON object. ok false carries an error and a status (the HTTP status).
 ok true: {"url", "repo", "number", "kind", "moved": column or null, "move_error": text or null}.
 
+A reply answers one question. The entry keeps the time of that question, and each action (the post,
+the move, a retry of the move) first checks that no newer question came (Codex on PR #833).
+
 One path (the GitHub comment): on a PR the script only posts the comment. swarm-webhook relays it
 to the worker and moves the card (answer_by_comment). An issue with no PR has no worker, so the
 script also moves its card when the request names a column.
@@ -141,16 +144,25 @@ def key_of(r):
     return f"{r['repo']}#{r['n']}:{r['id']}"
 
 
+def keep_question(r, at):
+    """A retry can name a newer question than the one its text answers: the older time counts."""
+    if isinstance(at, (int, float)):
+        r['question_at'] = min(r['question_at'], at)
+
+
 def claim(r, now):
     """(token, None) when this run may post, or (None, entry) when the reply is posted already."""
     token = uuid.uuid4().hex
     with _entries(now) as d:
         e = d.get(key_of(r))
         if e and e.get('state') == 'posted':
+            keep_question(r, e.get('question_at'))
             return None, dict(e)
         if e and now - float(e.get('at') or 0) < CLAIM_S:
             raise Refused(409, 'in progress: this reply is being posted now', code='in-progress')
-        d[key_of(r)] = {'state': 'posting', 'at': now, 'token': token}
+        if e:
+            keep_question(r, e.get('question_at'))
+        d[key_of(r)] = {'state': 'posting', 'at': now, 'token': token, 'question_at': r['question_at']}
     return token, None
 
 
@@ -163,7 +175,7 @@ def release(r, token, now):
 
 def record(r, url, now, moved=None):
     with _entries(now) as d:
-        d[key_of(r)] = {'state': 'posted', 'at': now, 'url': url, 'moved': moved}
+        d[key_of(r)] = {'state': 'posted', 'at': now, 'url': url, 'moved': moved, 'question_at': r['question_at']}
 
 
 # -- GitHub ----------------------------------------------------------------------------------
@@ -198,6 +210,15 @@ def option_of(card, to):
     return oid
 
 
+def check_question(r, comments):
+    """Refuse when a question newer than the answered one is there. GitHub's times and the page's
+    question_at both have whole seconds, so there is no tolerance."""
+    got = needsinput.pick_question([(f"{r['repo']}#{r['n']}", comments)])
+    asked = _epoch(got[0].get('createdAt')) if got else None
+    if asked is not None and asked > r['question_at']:
+        raise Refused(409, 'A new question came in. Read it first.', code='new-question')
+
+
 def check(r, card, comments):
     """Refuse the post when the question does not wait for this answer any more."""
     if card['kind'] != r['kind']:
@@ -205,10 +226,7 @@ def check(r, card, comments):
     if card['state'] != 'OPEN' or card['col'] != board.NEEDS_INPUT:
         where = f"in {card['name'] or 'no column'}" if card['state'] == 'OPEN' else str(card['state']).lower()
         raise Refused(409, f'Already answered: the card is {where}.', code='answered', column=card['name'])
-    got = needsinput.pick_question([(f"{r['repo']}#{r['n']}", comments)])
-    asked = _epoch(got[0].get('createdAt')) if got else None
-    if asked is not None and asked > r['question_at'] + 1:   # the page's time has whole seconds
-        raise Refused(409, 'A new question came in. Read it first.', code='new-question')
+    check_question(r, comments)
     if r['to']:
         option_of(card, r['to'])
 
@@ -253,9 +271,11 @@ def post(sh, r, now):
         comments = why_card.comments(sh, r['repo'], r['n'])
         hit = next((c for c in comments if marker(r['id']) in c['body']), None)
         if hit:
+            keep_question(r, _epoch(hit['createdAt']))   # a question after the reply is not answered
             return hit['url']
         body = compose(sh, r, now)
-        check(r, read_card(sh, r), comments)   # the last read before the post
+        card = read_card(sh, r)
+        check(r, card, why_card.comments(sh, r['repo'], r['n']))   # the last read before the post
     except Refused:
         raise
     except Exception as e:
@@ -269,12 +289,15 @@ def post(sh, r, now):
 
 
 def move(sh, r):
-    """Move the issue card out of Needs Input to r['to']. The card is read again first."""
+    """Move the issue card out of Needs Input to r['to']. The question and the card are read
+    again first: a newer question keeps the card in Needs Input."""
+    comments = why_card.comments(sh, r['repo'], r['n'])
     card = read_card(sh, r)
     if card['name'] == r['to']:
         return
     if card['col'] != board.NEEDS_INPUT:
         raise RuntimeError(f"the card is in {card['name'] or 'no column'} now")
+    check_question(r, comments)
     oid, b = option_of(card, r['to']), r['board']
     col = board.column({'name': r['to'], 'optionId': oid})
     live = copy.copy(b)    # the config can have no id for a column of the board (Deferred)

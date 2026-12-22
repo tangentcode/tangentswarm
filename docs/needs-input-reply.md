@@ -106,8 +106,11 @@ The server does not trust the page for the target. It reads the PR again
 
 ## Idempotency: retries and double clicks
 
-- The page makes one `id` (UUID) per reply text and sends it on every retry. A changed text is
-  another reply and gets a new `id`, so the server never takes the old text for the new one.
+- The page makes one `id` (UUID) per reply text and question, and sends it on every retry. A
+  changed text, or the same text for a newer question, is another reply and gets a new `id`.
+- The entry keeps the time of the question that the reply answers. The post, the move and each
+  retry of the move first check that no newer question came. A newer question keeps the issue
+  card in Needs Input, and the page shows an empty box for it.
   The Send button is off while a send runs.
 - The server holds a small file `status-replies.json` (state dir), keyed by
   `owner/repo#pr:id`, under an `fcntl` lock with an atomic write. The steps:

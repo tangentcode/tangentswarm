@@ -323,6 +323,69 @@ def test_ticket_columns_are_the_ones_where_an_open_issue_stays():
     assert [n for n in names if colsweep.takes_tickets(n)] == names[:7]
 
 
+# -- a reply answers one question (Codex on PR #833) -------------------------------------------
+
+Q2 = '2026-12-22T10:00:01Z'   # one second after the first question
+
+
+def newer(gh, at=Q2):
+    gh.comments.append(gh.comment(f'{QUESTION_MARK}\nC or D?', at))
+
+
+def test_a_question_one_second_newer_is_refused(nir):
+    gh = GitHub()
+    newer(gh)
+    assert ask(nir, gh)['code'] == 'new-question' and gh.posts == [] and entries() == {}
+    assert ask(nir, gh, question_at='2026-12-22T10:00:01.000Z')['ok']
+
+
+def test_a_question_that_comes_during_the_reads_is_refused(nir):
+    gh = GitHub()
+
+    def sh(argv):
+        if argv[:3] == ['gh', 'api', 'user']:
+            newer(gh)
+        return gh(argv)
+    assert ask(nir, sh)['code'] == 'new-question' and gh.posts == []
+
+
+@pytest.mark.parametrize('question_at', [ASKED, '2026-12-22T12:00:00Z'])  # a page that shows the new question
+def test_a_retried_move_is_refused_after_a_newer_question(nir, question_at):
+    gh = GitHub(kind='Issue')
+    gh.fail_move = 'HTTP 500'
+    assert ask(nir, gh, **issue(to='Backlog'))['move_error']
+    gh.fail_move = None
+    newer(gh, '2026-12-22T12:00:00Z')
+    for _ in range(2):
+        got = ask(nir, gh, **issue(to='Backlog', question_at=question_at))
+        assert got['ok'] and got['moved'] is None and 'new question' in got['move_error']
+    assert gh.moves == [] and gh.col == 'Needs Input' and len(gh.posts) == 1
+
+
+def test_the_first_move_is_refused_when_a_question_comes_after_the_post(nir):
+    gh = GitHub(kind='Issue')
+    gh.before_post = lambda: newer(gh)
+    got = ask(nir, gh, **issue(to='Backlog'))
+    assert got['ok'] and 'new question' in got['move_error'] and gh.moves == []
+
+
+def test_a_reply_found_by_its_marker_does_not_answer_a_later_question(nir):
+    gh = GitHub(kind='Issue')
+    gh.fail_post = 'after'
+    assert ask(nir, gh, **issue(to='Backlog'))['status'] == 502
+    gh.fail_post = None
+    newer(gh, '2026-12-22T12:00:00Z')
+    got = ask(nir, gh, **issue(to='Backlog', question_at='2026-12-22T12:00:00Z'))
+    assert got['ok'] and 'new question' in got['move_error'] and gh.moves == [] and len(gh.posts) == 1
+
+
+def test_a_dead_claim_keeps_its_question(nir):
+    nir.claim(nir.parse(req()), NOW)
+    gh = GitHub()
+    newer(gh)
+    assert ask(nir, gh, now=NOW + nir.CLAIM_S, question_at=Q2)['code'] == 'new-question' and gh.posts == []
+
+
 # -- the command -------------------------------------------------------------------------------
 
 def test_main_reads_stdin_and_prints_one_json_object(nir):
