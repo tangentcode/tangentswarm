@@ -57,13 +57,15 @@ class Hub:
         if it is None:
             return None
         b = board.for_repo(repo)
-        cards = [{'id': f'I{n}', 'project': {'id': b.id}, 'fieldValueByName': {'name': it['col']}}] \
+        cards = [{'id': f'I{n}', 'project': {'id': b.id},
+                  'fieldValueByName': {'name': it['col'], 'updatedAt': it.get('since')}}] \
             if it['col'] and b else []
         return {'__typename': it['kind'], 'state': it['state'], 'headRefOid': 'h' * 40,
                 'labels': {'nodes': [{'name': x} for x in it['labels']]},
                 'comments': {'nodes': list(it['comments'])},
                 'closingIssuesReferences': {'nodes': [
                     {'number': cn, 'repository': {'nameWithOwner': cr},
+                     'state': self.items.get((cr, cn), {}).get('state', 'OPEN'),
                      'labels': {'nodes': [{'name': x} for x in self.items.get((cr, cn), {}).get('labels', ())]}}
                     for cr, cn in it['closes']]},
                 'closedByPullRequestsReferences': {'nodes': [
@@ -88,6 +90,14 @@ class Hub:
             return {'repository': {'issue': {'closedByPullRequestsReferences': {'nodes': [
                 {'number': pn, 'state': p['state'], 'repository': {'nameWithOwner': pr}}
                 for (pr, pn), p in self.items.items() if (repo, v['n']) in p['closes']]}}}}
+        if 'organization(login' in q:  # tangentswarm #847: boards.ITEMS_Q, the open PRs of a board
+            b = next(b for b in board.BOARDS if b.number == v['n'] and b.owner == v['org'])
+            nodes = [{'id': f'I{n}', 'fieldValueByName': {'name': it['col']} if it['col'] else None,
+                      'content': dict(self.node(r, n), number=n, repository={'nameWithOwner': r}, isDraft=True)}
+                     for (r, n), it in self.items.items()
+                     if it['state'] == 'OPEN' and it['kind'] == 'PullRequest' and board.for_repo(r)
+                     and board.same_project(board.for_repo(r), b)]
+            return {'organization': {'projectV2': {'items': {'nodes': nodes, 'pageInfo': {'hasNextPage': False}}}}}
         if 'search(' in q:
             self.search = v['search']
             nodes = [dict(self.node(r, n), number=n, repository={'nameWithOwner': r})
@@ -143,11 +153,16 @@ class Hub:
 
 
 class Waker:
-    def __init__(self):
-        self.calls = []
+    """The fake wake. With a Hub it also takes a PR out of Blocked, as the real one (next_step)."""
+
+    def __init__(self, hub=None):
+        self.calls, self.hub = [], hub
 
     def __call__(self, repo, n, blockers, head, key):
         self.calls.append((repo, n, tuple(blockers), key))
+        it = self.hub.items[(repo, n)] if self.hub else {}
+        if it.get('kind') == 'PullRequest' and it.get('col') == board.BLOCKED:
+            it['col'] = board.IN_PROGRESS
         return 'woke the bot'
 
 

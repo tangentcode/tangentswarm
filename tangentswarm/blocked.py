@@ -51,6 +51,11 @@ that PR closes has the label any more (a lift, or a person took it off), the PR 
 and gets the lift's next step (Blocked -> In Progress, its worker resumed). A hand removal from
 an issue pokes a full sweep, so this comes at the next swarm-promoted pass.
 
+tangentswarm #847: no PR stays in Blocked without the label (unheld, after the follow in each
+sweep). A PR moved there by hand (from Needs Input, for example) with an open blocker is held
+the right way: its issue gets the link and the label, and the PR gets the label. One with no
+open blocker goes back to In Progress and its worker is resumed.
+
 The latest comment with a `Blocked by:` line names the current comment blockers. The lift is safe to
 run again: a lift comment already posted after the latest hold comment is not posted twice,
 and the label removal and the wake are tried again on the next pass until they are done.
@@ -70,15 +75,18 @@ LIFT_MARK = '<!-- swarm-blocked-lifted -->'
 BLOCKED_BY_RE = re.compile(r'^[ \t>*_`-]*Blocked by:[ \t]*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b', re.M | re.I)
 REF_RE = re.compile(r'^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$')
 SWEEP_EVERY = 300  # s between the daemon's sweeps
+# s a PR may sit in Blocked with no label before unheld() acts: a bot that makes a hold by hand
+# moves the card first and adds the label next. Below the sanity check's grace with SWEEP_EVERY.
+UNHELD_GRACE = 120
 
 _CARD = ('projectItems(first:20){nodes{id project{id} '
-         'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}')
+         'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId updatedAt}}}}')
 ITEM_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
  issueOrPullRequest(number:$n){__typename
   ...on Issue{state labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}} %s
    closedByPullRequestsReferences(first:20){nodes{number state repository{nameWithOwner} %s}}}
   ...on PullRequest{state author{__typename login} headRefOid headRefName url labels(first:50){nodes{name}} comments(last:100){nodes{id body createdAt}}
-   closingIssuesReferences(first:20){nodes{number title repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD, _CARD)
+   closingIssuesReferences(first:20){nodes{number title state repository{nameWithOwner} labels(first:50){nodes{name}}}} %s}}}}""" % (_CARD, _CARD, _CARD)
 
 SEARCH_Q = """query($search:String!,$after:String){search(query:$search,type:ISSUE,first:100,after:$after){
  pageInfo{hasNextPage endCursor} nodes{
@@ -602,6 +610,20 @@ def drop_wake(key):
     _wake_path(key).unlink(missing_ok=True)
 
 
+def wake_kept(repo, n):
+    """True when a kept wake of repo#n is on disk: a lift that is not finished yet."""
+    import json
+    d = wake_dir()
+    for path in d.glob('*.json') if d.is_dir() else []:
+        try:
+            x = json.loads(path.read_text())
+            if (x['repo'], int(x['n'])) == (repo, int(n)):
+                return True
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return False
+
+
 def send_wake(key, wake=None, gql=None):
     """Send the kept wake of key; it leaves the disk only when the wake returned (sent, or kept
     by the exception wake). An error leaves it for retry_wakes."""
@@ -663,7 +685,7 @@ def _retry_wake(gql, repo, n, key, wake, dry):
 NO_WAKE_COLS = ('In Progress', 'Needs Input')  # a PR here is still a worker's: no merge wake
 
 
-def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, resume=None):
+def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, resume=None, sh=None):
     """tangentswarm #431: what follows a lift, from a fresh read of the card (the label is off).
       - an issue in Blocked goes to Backlog; an issue in Backlog (or any other column) stays, and
         the pull picks it like any other unblocked Backlog card (its cached blocker read is
@@ -687,6 +709,11 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
         return f"{repo}#{n} is {((item or {}).get('state') or 'gone').lower()}: no next step"
     kind = 'pr' if item.get('__typename') == 'PullRequest' else 'issue'
     card, col = card_of(item, repo)
+    if key.startswith(UNHELD_KEY) and (col not in (board.BLOCKED, board.IN_PROGRESS) or is_blocked(_names(item))):
+        # tangentswarm #847: no hold was lifted, so a PR that moved on gets no merge wake
+        return f"{repo}#{n} is in {col or 'no column'} now or is held: left as it is"
+    if key.startswith(UNHELD_KEY):
+        return _return_unheld(repo, n, col, key, gql, sh or _sh, move or _move, resume or resume_worker)
     if kind == 'issue':
         N.forget(repo, n)
         prs = work_prs(item, repo) if col in (board.BLOCKED, board.BACKLOG) and may_be_active(item) else []
@@ -736,7 +763,7 @@ def resume_worker(repo, n, item, why, key, p4=None, p6=None):
     with alerts.once_lock(once):
         if alerts.done_now(st, once):
             return f"the worker of {repo}#{n} was resumed or started before"
-        text = resume_text(repo, n, why)
+        text = unheld_text(repo, n) if key.startswith(UNHELD_KEY) else resume_text(repo, n, why)
         if repo == slots.REPO:
             note = (p4 or _resume_p4)(int(n), item.get('headRefName') or '', text)
         elif board.is_flow_repo(repo):
@@ -899,6 +926,7 @@ def sweep(gql=None, sh=None, repos=None, blocker=None, wake=None, dry=False, out
             out(f"{r['state']}: {r['why']}")
     if not dry:  # tangentswarm #607: the PRs of a held issue follow its hold
         results += follow(gql=gql, sh=sh, repos=repos, wake=wake, out=out)
+        results += unheld(gql=gql, sh=sh, repos=repos, wake=wake, out=out)  # tangentswarm #847
     return results
 
 
@@ -1066,12 +1094,16 @@ def _follow_in_blocked(repo, n, item, issues, gql, sh):
     person moved it there, for example from Needs Input). It gets the follow comment and the
     label, with no move, so the sanity check counts it for its issue and the hold lifts with the
     issue (unfollow_pr). A PR that has the label is left alone."""
+    from . import board
     what = f"{repo}#{n}"
     if is_blocked(_names(item)):
         return _res('skip', f"{what} waits in Blocked with the {LABEL} label")
     at, lifted = follow_state(_comments(item))
     if at is None or lifted:
         sh(['gh', 'api', '-X', 'POST', f'repos/{repo}/issues/{n}/comments', '-f', f'body={follow_body(issues)}'])
+        now = read_item(gql, repo, n)  # Codex on PR #853: the card can move while the comment is posted
+        if now.get('state') != 'OPEN' or card_of(now, repo)[1] != board.BLOCKED or not _held_issues(now, repo):
+            return _res('skip', f"{what} left Blocked or its issue lost the {LABEL} label: no label")
     _label(sh, repo, n)
     now = read_item(gql, repo, n)
     if not is_blocked(_names(now)):
@@ -1154,6 +1186,255 @@ def _unfollow_pr(repo, n, gql, sh, wake):
     note = send_wake(key, wake, gql)
     _log('unfollow', repo, n, ['no issue it closes has the label', note])
     return _res('unfollowed', f"{what}: no issue it closes has the {LABEL} label; hold lifted; {note}")
+
+
+# -- tangentswarm #847: a PR in Blocked without the label ------------------------------------------
+
+UNHELD_KEY = 'blocked-unheld:'  # the wake keys of a PR that goes back to the flow
+
+
+def unheld_text(repo, n):
+    return (f"Coordinator: {repo}#{n} was in Blocked with no `{LABEL}` label and no open blocker, so the swarm "
+            "moved it back to In Progress. Go on with the work as your brief says. If you asked a question, read "
+            "the newest comments on the PR and its issue for the answer first. Ask again with needs_input only "
+            "when you still cannot go on without an answer.")
+
+
+def _since(item, repo):
+    """The time (GitHub's text) of the last Status change of the item's card, or ''."""
+    from . import board
+    b = board.for_repo(repo)
+    for it in ((item or {}).get('projectItems') or {}).get('nodes') or []:
+        if b is not None and (it.get('project') or {}).get('id') == b.id:
+            return (it.get('fieldValueByName') or {}).get('updatedAt') or ''
+    return ''
+
+
+def _too_new(stamp, now):
+    """True when stamp (GitHub's ISO time) is less than UNHELD_GRACE s old. No stamp: False."""
+    from datetime import datetime
+    try:
+        at = datetime.fromisoformat(stamp.replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return False
+    return now - at < UNHELD_GRACE
+
+
+def unheld(gql=None, sh=None, repos=None, wake=None, out=None, now=None):
+    """tangentswarm #847 (platform #1042, #1072, #1191): one pass over the open PRs in Blocked of
+    the swarm boards (never a board with a manager bot: it runs its own flow). Each one without
+    the label is held or goes back to the flow (unheld_pr). The list comes from the shared board
+    snapshot; each PR is read again under its lock. Returns [{'repo', 'n', 'state', 'why'}] of
+    the PRs it acted on or failed on. One failed board or PR never stops the rest."""
+    from . import board, boards
+    gql, sh = gql or _gql(), sh or _sh
+    repos = list(repos if repos is not None else board.all_repos())
+    results = []
+
+    def add(r, repo, n):
+        if r['state'] in ('followed', 'returned', 'error'):
+            r.update(repo=repo, n=n)
+            results.append(r)
+            if out:
+                out(f"{r['state']}: {r['why']}")
+    for b in board.BOARDS:
+        if b.manager or not any(x in repos for x in b.repos):
+            continue
+        try:
+            rows = boards.snapshot(gql, b).get(board.BLOCKED) or []
+        except Exception as e:
+            add(_res('error', f"Project {b.number}: its Blocked column could not be read ({type(e).__name__}: "
+                              f"{str(e)[:120]})"), None, None)
+            continue
+        for p in rows:
+            repo, n = p['repo'], int(p['number'])
+            if repo not in repos:
+                continue
+            try:
+                r = unheld_pr(repo, n, gql=gql, sh=sh, wake=wake, now=now)
+            except Exception as e:
+                r = _res('error', f"{repo}#{n}: {type(e).__name__}: {str(e)[:160]}")
+            add(r, repo, n)
+    return results
+
+
+def unheld_pr(repo, n, gql=None, sh=None, wake=None, now=None):
+    """The PR repo#n in Blocked without the label, under the item's lock and on a fresh read:
+      - an open blocker (_open_holds): each open issue it closes that the blocker holds gets the
+        native link and the label, then the PR gets the follow comment and the label, so the
+        hold lifts with the issue;
+      - no open blocker: the card goes to In Progress and its worker is resumed (next_step);
+      - a blocker that cannot be read: an error, and nothing changes.
+    Returns {'state', 'why'}: followed, returned, skip or error."""
+    from . import alerts
+    with alerts.once_lock(_lock_key(repo, n)):
+        return _unheld_pr(repo, int(n), gql or _gql(), sh or _sh, wake, time.time() if now is None else now)
+
+
+def _open_closes(item, repo):
+    """[(repo, n)] of the open issues that the PR item closes. A closed issue holds nothing."""
+    nodes = ((item or {}).get('closingIssuesReferences') or {}).get('nodes') or []
+    return _closes({'closingIssuesReferences': {'nodes': [
+        i for i in nodes if i and (i.get('state') or 'OPEN') == 'OPEN']}}, repo)
+
+
+def _open_holds(gql, sh, repo, n, item):
+    """(held, own): held = the open issues the PR closes that have the label or an open native
+    blocker; own = the open blockers of the PR itself (native, and those its hold comment names
+    when no lift came after it). An issue that the PR itself closes is no blocker: it closes
+    with the merge. Raises when a blocker cannot be read: unknown is not "no blocker"."""
+    from . import blockers as N
+    mine = _closes(item, repo) + [(repo, n)]
+    labeled = _held_issues(item, repo)
+
+    def native(r):
+        return [b for b, st in N.fetch_states(r[0], r[1], sh=sh).items() if st != 'CLOSED' and b not in mine]
+    held = [i for i in _open_closes(item, repo) if i in labeled or native(i)]
+    own = native((repo, n))
+    said, _, lifted = hold_state(_comments(item))
+    for b, st in blocker_states(gql, [] if lifted else said).items():
+        if st is None:
+            raise RuntimeError(f"the blocker {ref(b)} could not be read")
+        if st == 'OPEN' and b not in mine and b not in own:
+            own.append(b)
+    return held, own
+
+
+def _unheld_seen(item, repo):
+    """What a step of the unheld pass stands on, from one read of the PR: when it is not the same
+    on a later read, the step is not made."""
+    return (item.get('state'), card_of(item, repo), _since(item, repo), is_blocked(_names(item)), _current(item),
+            sorted(_open_closes(item, repo)), sorted(_held_issues(item, repo)))
+
+
+def _sits_unheld(item, repo, col):
+    """True when the item is an open PR in col without the label."""
+    return (bool(item) and item.get('__typename') == 'PullRequest' and item.get('state') == 'OPEN'
+            and card_of(item, repo)[1] == col and not is_blocked(_names(item)))
+
+
+def _held_now(gql, sh, repo, n, col):
+    """(item, held) for a step on the PR repo#n in col, or (item, None) when it is not an open PR
+    in col without the label, or changed during the reads. The PR is read, then its blockers, then
+    the PR again (Codex on PR #853): so the step follows a card read that is newer than the
+    blocker reads, and blocker reads that belong to that card."""
+    item = read_item(gql, repo, n)
+    if not _sits_unheld(item, repo, col):
+        return item, None
+    held = any(_open_holds(gql, sh, repo, n, item))
+    now = read_item(gql, repo, n)
+    if not _sits_unheld(now, repo, col) or _unheld_seen(now, repo) != _unheld_seen(item, repo):
+        return now, None
+    return now, held
+
+
+def _return_unheld(repo, n, col, key, gql, sh, move, resume):
+    """The next step of a PR that unheld_pr returns: Blocked -> In Progress, then its worker.
+    Codex on PR #853: the card and the blockers can change while the others are read, so both are
+    read again (_held_now) right before the move, and again after it, before the worker gets the
+    work. A blocker added before the move is seen by the second read: the card then goes back to
+    Blocked, and the next pass holds it with the label. A blocker added after the move is one
+    added to a PR in work. A card that someone moves is left where it is. A failed read raises:
+    before the move nothing changed; after it the kept wake runs this again from In Progress."""
+    from . import board
+    what = f"{repo}#{n}"
+    if col == board.BLOCKED:
+        now, held = _held_now(gql, sh, repo, n, col)
+        if held is None:
+            return f"{what} changed right before the move: left as it is"
+        if held:
+            return f"{what} stays in {col}: a blocker is open now; the next pass holds it"
+        move(repo, n, 'pr', card_of(now, repo)[0], board.IN_PROGRESS, col)
+    for _ in range(3):  # a new comment or closing link during the reads: look again
+        now, held = _held_now(gql, sh, repo, n, board.IN_PROGRESS)
+        if held is not None or not _sits_unheld(now, repo, board.IN_PROGRESS):
+            break
+    if held is None:
+        if _sits_unheld(now, repo, board.IN_PROGRESS):
+            raise RuntimeError(f"{what} changed before its worker was resumed; the next pass tries again")
+        return f"{what} is in {card_of(now, repo)[1] or 'no column'} now, closed or held: its worker is not resumed"
+    if held:
+        move(repo, n, 'pr', card_of(now, repo)[0], board.BLOCKED, board.IN_PROGRESS)
+        return f"{what} went back to Blocked: a blocker was added during the move; the next pass holds it"
+    note = resume(repo, n, now, 'it was in Blocked with no open blocker', key)
+    return f"moved {what} Blocked -> In Progress; {note}"
+
+
+def _unheld_pr(repo, n, gql, sh, wake, now):
+    from . import board
+    what = f"{repo}#{n}"
+
+    def sits(x):
+        return _sits_unheld(x, repo, board.BLOCKED)
+    item = read_item(gql, repo, n)
+    if not sits(item):
+        return _res('skip', f"{what} is not an open PR in Blocked without the {LABEL} label")
+    if _too_new(_since(item, repo), now):
+        return _res('skip', f"{what} came to Blocked less than {UNHELD_GRACE} s ago: its label may be on its way")
+    if wake_kept(repo, n):  # a lift took the label off and its move failed: retry_wakes() finishes it
+        return _res('skip', f"{what}: the next step of its lift is still due")
+    held, own = _open_holds(gql, sh, repo, n, item)
+    by = []
+    if own:
+        by = [b for b in blocker_issues(gql, own) if b not in _closes(item, repo)]
+        if by and not _open_closes(item, repo):
+            raise HoldError("an open blocker holds it, but it closes no open issue that can carry the hold: "
+                            "add a closing link")
+    fresh = read_item(gql, repo, n)  # the blocker reads take time: the card may have moved on
+    if not sits(fresh) or _unheld_seen(fresh, repo) != _unheld_seen(item, repo):
+        return _res('skip', f"{what} changed during the check; the next pass looks again")
+    if by:
+        held = _open_closes(fresh, repo)
+        for i in held:
+            if not sits(read_item(gql, repo, n)):
+                return _res('skip', f"{what} left Blocked or got the {LABEL} label during the hold")
+            link(sh, i, by)
+    if held:
+        return _hold_unheld(repo, n, held, gql, sh, sits)
+    # the blockers are read again right before the move and after it (_return_unheld)
+    key = f"{UNHELD_KEY}{what}:{_since(fresh, repo)}:{_current(fresh)[0]}"  # the id last: retry_wakes()
+    keep_wake(repo, n, [], fresh.get('headRefOid'), key)
+    try:
+        note = send_wake(key, wake, gql)
+    except Exception:
+        # not moved: the next pass decides again from the blockers as they are then. Moved: the
+        # kept wake stays, and retry_wakes() resumes the worker.
+        if card_of(read_item(gql, repo, n), repo)[1] == board.BLOCKED:
+            drop_wake(key)
+        raise
+    if not _sits_unheld(read_item(gql, repo, n), repo, board.IN_PROGRESS):  # it moved on, closed or is held
+        return _res('skip', f"{what}: not returned; {note}")
+    _log('unheld', repo, n, [f"in Blocked with no {LABEL} label and no open blocker", note])
+    return _res('returned', f"{what}: in Blocked with no {LABEL} label and no open blocker; {note}")
+
+
+def _hold_unheld(repo, n, held, gql, sh, sits):
+    """Label each issue of held (each has an open native blocker, or the label already), then the
+    PR as the follow does. An issue label that does not stick is an error: the PR gets none. The
+    links are read again right before the label: nothing lifts a label with no link."""
+    from . import blockers as N
+    left = _res('skip', f"{repo}#{n} left Blocked or got the {LABEL} label during the hold")
+    for i in held:
+        if is_blocked(_names(read_item(gql, i[0], i[1]))):
+            continue
+        ensure_label(i[0], sh)
+        if all(st == 'CLOSED' for st in N.fetch_states(i[0], i[1], sh=sh).values()):
+            return _res('error', f"{ref(i)} has no open blocker now; {repo}#{n} is not held; the next pass looks "
+                                 "again")
+        # Codex on PR #853: the cards are read after the links, right before the label
+        if read_item(gql, i[0], i[1]).get('state') != 'OPEN':
+            return _res('error', f"{ref(i)} is not open now; {repo}#{n} is not held; the next pass looks again")
+        pr = read_item(gql, repo, n)
+        if not sits(pr) or i not in _open_closes(pr, repo):
+            return left
+        _label(sh, i[0], i[1])
+        if not is_blocked(_names(read_item(gql, i[0], i[1]))):
+            return _res('error', f"{ref(i)}: the {LABEL} label is not on it; {repo}#{n} is not held; the next "
+                                 "pass tries again")
+    item = read_item(gql, repo, n)
+    if not sits(item):
+        return left
+    return _follow_in_blocked(repo, n, item, held, gql, sh)
 
 
 def poke_path():
