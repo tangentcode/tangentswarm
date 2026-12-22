@@ -156,6 +156,8 @@ def test_gql_takes_a_variable_named_q(monkeypatch):
 
 def test_the_blocked_sweep_runs_with_the_real_hookgate_gql(monkeypatch):
     from tangentswarm import blocked
-    monkeypatch.setattr(hg, 'gh', lambda *a, **k: '{"data": {"search": {"nodes": []}}}')
+    # the search of the held items, and the board read of tangentswarm #847
+    monkeypatch.setattr(hg, 'gh', lambda *a, **k: '{"data": {"search": {"nodes": []}, "organization": {"projectV2": '
+                        '{"items": {"nodes": [], "pageInfo": {"hasNextPage": false}}}}}}')
     assert blocked.sweep(gql=hg.gql, sh=lambda *a, **k: '', repos=['tangentcode/tangentswarm'],
                          wake=lambda *a, **k: None) == []

@@ -199,7 +199,7 @@ def test_removing_the_issue_label_returns_the_pr_to_the_normal_flow(mover):
 def test_the_lift_runs_once(mover):
     h = held_world(mover)
     h.items[(TS, 928)]['labels'] = []
-    w = Waker()
+    w = Waker(h)
     B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
     B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
     assert len(w.calls) == 1 and sum(B.FOLLOW_LIFT_MARK in b for b in h.bodies(TS, 120)) == 1
@@ -255,7 +255,7 @@ def test_a_failed_label_removal_is_no_lift_and_the_next_pass_finishes_it(mover):
             left[0] -= 1
             raise RuntimeError('502')
         return real(argv)
-    w = Waker()
+    w = Waker(h)
     rs = B.follow(gql=h.gql, sh=sh, repos=[TS], wake=w)
     assert [r['state'] for r in rs] == ['error'] and w.calls == [] and 'blocked' in h.items[(TS, 120)]['labels']
     B.sweep(gql=h.gql, sh=sh, repos=[TS], wake=w)
@@ -324,7 +324,7 @@ def test_a_held_issue_with_two_flow_prs_has_no_flow_pr_finding():
 def test_a_second_hold_after_a_lift_gets_its_own_comment_and_lift(mover):
     h = held_world(mover)
     h.items[(TS, 928)]['labels'] = []
-    w = Waker()
+    w = Waker(h)
     B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
     h.items[(TS, 120)]['col'] = board.IN_PROGRESS
     h.items[(TS, 928)]['labels'] = ['blocked']

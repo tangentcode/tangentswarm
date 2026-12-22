@@ -1679,6 +1679,14 @@ The board card shows the label, as it shows every label of the PR.
   moves it to Blocked, on a board with a Blocked column. When no issue that PR closes has the
   label any more, the PR loses it and goes back to In Progress with its worker resumed. The
   sanity rule `issue-not-active` skips an issue with the label.
+- No PR stays in Blocked without the label (tangentswarm #847). Each sweep also reads the open
+  PRs in Blocked of every board (not a board with `flow = "manager"`). A PR without the label
+  that came there at least `blocked.UNHELD_GRACE` seconds ago is held or returned. When it has
+  an open blocker (a native link of the PR or of an open issue it closes, or its own hold
+  comment), the issue gets the link and the label, and the PR gets the follow comment and the
+  label. When it has none, the PR goes to In Progress and its worker is resumed. A blocker that
+  cannot be read changes nothing: the next sweep tries again. So a Needs Input PR that someone
+  moves to Blocked by hand comes back to the flow before the sanity check reports its issue.
 - A card that waits only on unlanded tickets goes to Blocked, with native blocked-by links and
   the `blocked` label. The sanity check and swarm-colsweep leave an open `blocked` issue in
   Blocked (tangentswarm #432).
