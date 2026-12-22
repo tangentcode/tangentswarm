@@ -92,31 +92,42 @@ describe('timeSpans', () => {
 
 // tangentswarm #845: waiting on input and Blocked are phases of their own
 describe('the input and blocked phases', () => {
+  const mv = (m: number, phase: string): TimedEvent => ({...ev(m, phase), moved: true})
   for (const p of ['input', 'blocked']) {
     it(`${p}: lasts until the card moves, through a stop, a Codex result and a held resume`, () => {
-      expect(shape([ev(0, 'dev'), ev(10, p), ev(11, 'stop'), ev(20, 'wait?'), ev(30, 'held'), ev(40, 'wait'), ev(50, 'end')]))
+      expect(shape([ev(0, 'dev'), mv(10, p), ev(11, 'stop'), ev(20, 'wait'), ev(30, 'held'), mv(40, 'wait'), ev(50, 'end')]))
         .toEqual([['dev', 0, 10], [p, 10, 40], ['wait', 40, 50]])
       // a review or a worker that runs meanwhile shows, then the card still waits for the same
-      expect(shape([ev(0, p), ev(10, 'review'), ev(20, 'wait?'), ev(30, 'dev'), ev(40, 'stop'), ev(50, 'end')]))
+      expect(shape([mv(0, p), ev(10, 'review'), ev(20, 'wait'), ev(30, 'dev'), ev(40, 'stop'), ev(50, 'end')]))
         .toEqual([[p, 0, 10], ['review', 10, 20], [p, 20, 30], ['dev', 30, 40], [p, 40, 50]])
     })
 
-    it(`${p}: a move to In Progress or Auto Review ends it, in Waiting when no worker runs`, () => {
-      expect(shape([ev(0, p), ev(5, 'stop'), ev(10, 'dev?'), ev(20, 'dev'), ev(30, 'stop'), ev(40, 'end')]))
-        .toEqual([[p, 0, 10], ['wait', 10, 20], ['dev', 20, 30], ['wait', 30, 40]])
-      expect(shape([ev(0, p), ev(10, 'review?'), ev(20, 'review'), ev(30, 'wait?'), ev(40, 'end')]))
-        .toEqual([[p, 0, 10], ['wait', 10, 20], ['review', 20, 30], ['wait', 30, 40]])
-      expect(shape([ev(0, p), ev(10, 'dev?'), ev(20, 'end')])).toEqual([[p, 0, 10], ['dev', 10, 20]])
+    // Codex on PR #856: each signal that a column move can give also comes from an event that moves no card
+    it(`${p}: ready for review, a test run and a closed PR do not end it when the card does not move`, () => {
+      expect(shape([mv(0, p), ev(10, 'review?'), ev(20, 'end')])).toEqual([[p, 0, 20]])
+      expect(shape([mv(0, p), ev(10, 'review?'), ev(20, 'review'), ev(30, 'wait'), ev(40, 'held'), ev(50, 'end')]))
+        .toEqual([[p, 0, 20], ['review', 20, 30], [p, 30, 50]])
+      for (const sig of ['tests', 'ci']) {
+        expect(shape([mv(0, p), ev(10, sig), ev(20, 'wait'), ev(30, 'end')])).toEqual([[p, 0, 10], [sig, 10, 20], [p, 20, 30]])
+      }
+      expect(shape([mv(0, p), ev(10, 'end')], false, T0 + 30 * MIN)).toEqual([[p, 0, 30]])
     })
 
-    it(`${p}: the same move twice is one span, and a reopened item does not go back to it`, () => {
-      expect(shape([ev(0, p), ev(1, p), ev(10, 'end'), ev(20, 'wait?'), ev(30, 'end')])).toEqual([[p, 0, 10], ['wait', 10, 30]])
+    it(`${p}: a move to any other column ends it, in Waiting when nothing runs`, () => {
+      expect(shape([mv(0, p), ev(5, 'stop'), mv(10, 'dev?'), ev(20, 'dev'), ev(30, 'stop'), ev(40, 'end')]))
+        .toEqual([[p, 0, 10], ['wait', 10, 20], ['dev', 20, 30], ['wait', 30, 40]])
+      expect(shape([mv(0, p), mv(10, 'review?'), ev(20, 'review'), ev(30, 'wait'), ev(40, 'end')]))
+        .toEqual([[p, 0, 10], ['wait', 10, 20], ['review', 20, 30], ['wait', 30, 40]])
+      expect(shape([mv(0, p), mv(10, 'dev?'), ev(20, 'end')])).toEqual([[p, 0, 10], ['dev', 10, 20]])
+      expect(shape([mv(0, p), mv(10, 'tests'), ev(20, 'wait'), ev(30, 'end')])).toEqual([[p, 0, 10], ['tests', 10, 20], ['wait', 20, 30]])
+      expect(shape([mv(0, p), mv(10, ''), ev(20, 'end')])).toEqual([[p, 0, 10], ['wait', 10, 20]])   // a column with no signal
+      expect(shape([mv(0, p), mv(10, 'end')], false, T0 + 30 * MIN)).toEqual([[p, 0, 10], ['wait', 10, 30]])
+    })
+
+    it(`${p}: the same move twice is one span`, () => {
+      expect(shape([mv(0, p), mv(1, p), ev(10, 'end')])).toEqual([[p, 0, 10]])
     })
   }
-
-  it('without an input or Blocked column, a Codex result is plain waiting', () => {
-    expect(shape([ev(0, 'review'), ev(10, 'wait?'), ev(20, 'end')])).toEqual([['review', 0, 10], ['wait', 10, 20]])
-  })
 })
 
 describe('the colors of the phases (#845)', () => {

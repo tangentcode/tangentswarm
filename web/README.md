@@ -196,7 +196,7 @@ move an issue card.
     (the purple of Merging), Waiting on input (gold: Needs Input, Human Review, Triage, Discuss),
     Blocked (red) and Waiting on anything else (gray). `issue_events.py` gives each event a phase signal (`phase`): a worker start
     (the `worker-start` row of any launcher, or a launch row) or resume is dev, a Codex round is review, the place tests are tests, tests green to the gate
-    is CI, and Codex results, a held resume, Ready and the waiting columns are waiting. A card in an input column or in Blocked stays gold or red after a Codex result, a stop or a held resume, until it moves. Column
+    is CI, and Codex results, a held resume, Ready and the waiting columns are waiting. A card in an input column or in Blocked stays gold or red until a column move (`moved` on the event): ready for review, a test run, a Codex result, a stop, a held resume or a closed PR moves no card. Column
     moves are the fallback, by the swarm or by hand (the Status edit of the board item); an event with no signal is a tick only. Clock labels (in the display time zone) are above
     the bar, a tick and a dot mark each event, a block's tooltip gives its phase, times,
     duration, reason and event count, and the legend gives each phase's total and percent.

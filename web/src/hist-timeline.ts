@@ -13,7 +13,7 @@ export const PHASE_NAME: Record<Phase, string> = {
 };
 
 // The fields of an event that the timeline reads (a HistEvent of table-view.ts).
-export type TimedEvent = { t?: number; phase?: string; what?: string; response?: string };
+export type TimedEvent = { t?: number; phase?: string; moved?: boolean; what?: string; response?: string };
 
 export type Span = {
   phase: Phase; start: number; end: number;   // ms; end is the start of the next span
@@ -29,15 +29,15 @@ const reasonOf = (e: TimedEvent): string => String(e.response || e.what || '').r
 // The spans of the events (oldest first is not needed: they are sorted here). The signals:
 //   dev, review, tests, ci, input, blocked, wait   that phase starts
 //   dev?     In Progress or Active: dev, unless the worker is idle (tangentswarm #718)
-//   wait?    a Codex round ended: wait
 //   held     a resume is held: wait; the worker is idle until it starts (dev)
 //   stop     the worker stopped or was parked: dev ends (wait), any other phase stays; the
 //            worker is idle until it starts again (dev)
 // Idle: a column move (dev?) starts no worker, so it does not end the wait of a parked worker.
 //   review?  ready for review: review, when it ends dev
 //   end      merged, closed or Done: the bar ends here when the row is done
-// Hold (#845): a card in an input or Blocked column stays there until a column move. So after a
-// worker, a review or a held resume, wait means input or blocked again until the card moves.
+// Hold (#845): a card in an input or Blocked column stays there until a column move (moved). Ready
+// for review, a test run, a Codex result or a closed PR moves no card. So after a worker, a
+// review or a held resume, wait means input or blocked again until the card moves.
 // Anything else is a tick only. The bar starts at the first event, in wait (the time before a
 // worker starts). It ends at the last end signal of a done row, else at now. Adjacent spans of
 // one phase merge.
@@ -61,27 +61,21 @@ export function timeSpans(events: TimedEvent[], done: boolean, now: number): Spa
   const set = (t: number, p: Phase, e: TimedEvent) => { cur = p; marks.push([t, p, reasonOf(e)]); };
   for (const { e, t } of evs) {
     if (t > end) break;
+    if (e.moved) hold = e.phase === 'input' || e.phase === 'blocked' ? e.phase : 'wait';
     switch (e.phase) {
       case 'dev': idle = false; set(t, 'dev', e); break;
-      case 'dev?':
-        hold = 'wait';
-        if (!idle) set(t, 'dev', e);
-        else if (cur === 'input' || cur === 'blocked') set(t, 'wait', e);   // it left the column, no worker yet
-        break;
+      case 'dev?': if (!idle) set(t, 'dev', e); break;
       case 'held': idle = true; set(t, hold, e); break;
-      case 'wait?': set(t, hold, e); break;
       case 'stop': idle = true; if (cur === 'dev') set(t, hold, e); break;
       case 'review': set(t, 'review', e); break;
-      case 'review?':
-        hold = 'wait';
-        if (cur === 'dev') set(t, 'review', e);
-        else if (cur === 'input' || cur === 'blocked') set(t, 'wait', e);
-        break;
-      case 'input': case 'blocked': hold = e.phase; set(t, hold, e); break;
-      case 'tests': case 'ci': case 'wait': hold = 'wait'; set(t, e.phase, e); break;
-      case 'end': hold = 'wait'; if (t < end) set(t, 'wait', e); break;   // closed, then work went on
+      case 'review?': if (cur === 'dev') set(t, 'review', e); break;
+      case 'wait': set(t, hold, e); break;
+      case 'tests': case 'ci': case 'input': case 'blocked': set(t, e.phase, e); break;
+      case 'end': if (t < end) set(t, hold, e); break;   // closed, then work went on
       default: break;
     }
+    // the card left its input or Blocked column, and nothing else started
+    if (e.moved && hold === 'wait' && (cur === 'input' || cur === 'blocked')) set(t, 'wait', e);
   }
   const spans: Span[] = [];
   marks.forEach(([t, p, why], i) => {

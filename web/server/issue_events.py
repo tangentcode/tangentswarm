@@ -187,7 +187,7 @@ def touched_map(rows):
 
 def history(rows, refs, limit=LIMIT):
     """The events of refs from DB rows, oldest first, each as events_feed.event_json plus its
-    ref, whether it is a real touch and its phase signal. Skipped events are in the list too
+    ref, whether it is a real touch, its phase signal and whether it moved the card (moved). Skipped events are in the list too
     (touch false), so the page can say why a ticket did not move. A row with '_ref' (a row with
     no repo or a place line, given to a ref by read_history) belongs to that ref only, and is
     never a touch."""
@@ -199,7 +199,8 @@ def history(rows, refs, limit=LIMIT):
         if k not in want:
             continue
         j = events_feed.event_json(e)
-        j.update(ref=k, touch=False if given else touches(e), phase=phase_signal(e))
+        j.update(ref=k, touch=False if given else touches(e), phase=phase_signal(e),
+                 moved=column_move(e) is not None)
         if given:
             j['key'] = f"{j['key']}:{k}"   # one place line can go to two PRs
         out.append(j)
@@ -219,12 +220,13 @@ def history(rows, refs, limit=LIMIT):
 #   ci       the tests are green: staging merge, redeploy, the gate
 #   input    the card waits for a person (INPUT_COLS): gold on the page (tangentswarm #845)
 #   blocked  the card is in Blocked: red on the page (#845)
-#   wait     waiting on anything else: on the place, in Ready, in the backlog
-#   wait?    a Codex round ended: waiting, but it moves no card, so a card that is in an input or
-#            Blocked column still waits for that (#845)
+#   wait     waiting on anything else: on the place, in Ready, in the backlog, after a review
 #   end      merged, closed or Done
 # A column move gives the signal of its column, by the swarm (board move) or by hand (moved_to).
 #   ''       no signal: the event is a tick only
+# The same signal can come from an event that moves no card (ready for review, a test run, a
+# Codex result, a closed PR). So each event also says if it is a column move (moved, column_move):
+# only a move takes a card out of an input or Blocked column (#845, Codex on PR #856).
 INPUT_COLS = ('needs input', 'human review', 'triage', 'discuss')  # the gold columns of the Table (TONES, table-view.ts)
 BLOCKED_COLS = ('blocked', 'parked')  # Parked: the old name of Blocked (board.OLD_NAMES)
 WAIT_COLS = ('ready', 'final review', 'backlog', 'todo', 'waiting', 'merge queue', 'pre-merge')  # #741: Merge Queue waits for the place; #795: Pre-Merge
@@ -297,22 +299,40 @@ WORKER_STARTS = {('launcher', 'launch'): None, ('launcher', 'start'): None, ('p6
 def moved_to(e, name, action):
     """The column a card moved into by hand, from its webhook: a projects_v2_item edit of the
     Status field (changes.field_value.to.name), or an issues/status_changed with a 'to' status.
-    '' when the event is no such move."""
+    '' when the Status was cleared (to null). None when the event is no such move."""
     if not (name == 'projects_v2_item' and action == 'edited' or name == 'issues' and action == 'status_changed'):
-        return ''
+        return None
     ch = _payload(e).get('changes')
     if not isinstance(ch, dict):
-        return ''
+        return None
     if name == 'projects_v2_item':
         fv = ch.get('field_value')
         if not isinstance(fv, dict) or fv.get('field_name') != 'Status':
-            return ''
-        to = fv.get('to')
+            return None
+        ch = fv
     else:
-        st = ch.get('status')
-        to = st.get('to') if isinstance(st, dict) else None
+        ch = ch.get('status')
+    if not isinstance(ch, dict) or 'to' not in ch:
+        return None
+    to = ch['to']
     to = to.get('name') if isinstance(to, dict) else to
     return to if isinstance(to, str) else ''
+
+
+def column_move(e):
+    """The column that the event moved a card into, by the swarm or by hand ('' for no Status),
+    or None when it moved no card: another event, or a move that failed or was skipped."""
+    rows = e.get('rows') or []
+    r = rows[0] if rows else {}
+    if any(x.get('stage') in events_view.WEBHOOK_STAGES for x in rows):
+        if e.get('status') == 'failed' or e.get('sig_bad'):
+            return None
+        return moved_to(e, base_event(e), str(e.get('event') or '').partition('/')[2])
+    if r.get('source') != 'board' or r.get('event') != 'move' or r.get('error'):
+        return None
+    if 'skipped:' in str(r.get('decisions') or ''):   # board.move_card: the card is archived
+        return None
+    return str(r.get('action') or '')
 
 
 def phase_signal(e):
@@ -333,15 +353,14 @@ def phase_signal(e):
         if name == 'workflow_run' and action == 'requested':
             path = str((_payload(e).get('workflow_run') or {}).get('path') or '')
             return 'tests' if path.rsplit('/', 1)[-1] in TESTS else ''
-        col = moved_to(e, name, action)
-        return board_signal(col) if col else ''
+        return board_signal(column_move(e))
     if r.get('error'):
         return ''
     if src == 'cascade' and ev == 'place':
         sigs = [place_signal(n) for n in _notes(r)]
         return next((x for x in reversed(sigs) if x), '')
     if src == 'board' and ev == 'move':
-        return board_signal(act)
+        return board_signal(column_move(e))
     if ev == workeragent.START or (src, ev) in WORKER_STARTS and WORKER_STARTS[(src, ev)] in (None, act):
         return 'dev'
     # A cursor tell/cloud row is no signal (Codex on #676): cursor_workers.tell() writes it also when
@@ -355,7 +374,7 @@ def phase_signal(e):
     if src == 'codex' and ev == 'codex-round':
         return 'review'
     if src == 'codex' and ev == 'codex-result':
-        return 'wait?'
+        return 'wait'
     if src == 'readymerge' and act.startswith('merged'):
         return 'end'
     if src == 'gh' and ev == 'command' and act.startswith('pr ready') and not any('--undo' in n for n in _notes(r)):

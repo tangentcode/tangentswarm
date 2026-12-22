@@ -846,6 +846,7 @@ export type HistEvent = {
   t?: number; at?: string; ref?: string; what?: string; text?: string; url?: string;
   response?: string; status?: string; error?: string; touch?: boolean;
   phase?: string;   // its phase signal for the timeline (#675, hist-timeline.ts)
+  moved?: boolean;  // true: the event moved the card to another column (#845)
 };
 
 // The history popup asks the server for the events of one row. A later click (another row, or
