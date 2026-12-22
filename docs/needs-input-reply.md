@@ -159,7 +159,7 @@ through a fixed Python command (`needs_input_reply.py`), so the TS server has no
    server just before the post. An answer to an old question is refused (`question_at`),
    and the webhook ignores a comment older than the question (`older_than_question`).
 3. Legacy state: an older question comment with no "The question:" head is still found by
-   `pick_question` (#788). A Project 6 worker's question goes only to MethBot
+   `pick_question` (#788). A Project 6 worker's question went only to MethBot
    (`worker_mcp.p6_needs_input`) before #832: no question comment was posted and the card was not moved.
    Since #832 the question is also a comment on the PR (`worker_mcp.p6_log_question`); the card
    is still not moved. The box shows only on a row in Needs Input where #788 found a question
