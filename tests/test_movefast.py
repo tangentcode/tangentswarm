@@ -210,7 +210,7 @@ def test_a_merge_after_the_pass_started_waits_for_the_next_pass():
     moves.note_merge(1, received=50.0)
     assert moves.merge_clock([], upto=40.0, now=60.0) == []
     assert moves.merge_clock([7], upto=60.0, now=61.0)[0].split('\t')[2:5] == [
-        'merge #1', 'moved #7 Staging -> Human Review', 'event->move 11.0s']
+        'merge #1', 'moved #7 Merging -> Human Review', 'event->move 11.0s']
 
 
 # -- 4. one priority staging site ------------------------------------------------------------------
