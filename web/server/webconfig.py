@@ -148,7 +148,7 @@ def site_session_days():
 
 def settings():
     """What the Node server needs, as plain JSON values."""
-    from tangentswarm import boardcache, tmux_status
+    from tangentswarm import boardcache, p6cap, tmux_status
     return {
         'host': str(get('host', DEFAULT_HOST)),
         'port': int(get('port', DEFAULT_PORT)),
@@ -156,6 +156,9 @@ def settings():
         'claude_projects': path('claude_projects', '~/.claude/projects'),
         'board_snapshot': str(boardcache.PATH),
         'boards_cache': path('boards_cache', str(_paths.state_dir() / 'web' / 'boards-cache.json')),
+        # tangentswarm #854: the header load. The limit is the 1-minute load rule of the start gate.
+        'load_history': path('load_history', str(_paths.state_dir() / 'web' / 'load-history.json')),
+        'load_per_cpu': p6cap.LOAD_PER_CPU,
         'tmux_session': tmux_status.SESSION,
         'web_root': web_root(),
         'site_pin_file': site_pin_file(),

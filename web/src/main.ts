@@ -263,7 +263,7 @@ async function refreshLimits() {
   }
 }
 
-// ---- server time and load averages (header, upper right) ---------------------------------
+// ---- server time and load (header, upper right) -----------------------------------------
 const UPTIME_API = '/status/api/uptime';
 const uptimeEl = document.querySelector('#uptime');
 

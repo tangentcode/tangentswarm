@@ -37,7 +37,8 @@
 // GitHub budget). Read-only: no card moves.
 //
 // /status/api/uptime: server time, time zone and load averages (the numbers `uptime` shows),
-// read from the kernel through os.loadavg(); no command runs.
+// read from the kernel through os.loadavg(); no command runs. Also the past hour of the
+// 1-minute load and the load that holds worker starts (load-history.mts, #854).
 //
 // /status/api/ws: a WebSocket (RFC 6455, no library) that pushes the same JSON as the HTTP
 // endpoints while the page is open: windows, limits, uptime, the screen of the one pane the
@@ -78,6 +79,7 @@ import { MAX_REFS, parseRefs } from './issue-events.mts';
 import { answerStatus, MQ_MAX_BODY, MQ_READ, MQ_WRITES, refuseWrite, writeArgs } from './merge-queue-api.mts';
 import { NIR_MAX_BODY, NIR_REPLY, NIR_TIMEOUT_MS, replyInput } from './needs-input-api.mts';
 import { createWhy } from './why.mts';
+import { createLoadHistory, uptimeBody } from './load-history.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
 // from web/dist-server (npm run build:server), so resolve them from the parent of either.
@@ -1146,16 +1148,19 @@ async function getBoards(params, wait = true) {
 
 // ---- uptime -----------------------------------------------------------------------------------
 const SERVER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+const loadHistory = createLoadHistory({ file: CONFIG.loadHistory });
+loadHistory.start();
 function getUptime() {
   return {
     status: 200,
-    body: JSON.stringify({
-      ok: true,
+    body: uptimeBody({
       now: Date.now() / 1000,
       tz: SERVER_TZ,
-      load: os.loadavg().map((x) => Math.round(x * 100) / 100),
-      uptime_s: Math.round(os.uptime()),
+      load: os.loadavg(),
+      uptimeS: os.uptime(),
       cpus: os.cpus().length,
+      loadPerCpu: CONFIG.loadPerCpu,
+      history: loadHistory.history(),
     }),
   };
 }
