@@ -3643,10 +3643,23 @@ def held_behind(event, payload, delivery, received):
     return True
 
 
+def reload_boards():
+    """tangentswarm #851: take a changed board config before the next delivery, so a repo that
+    was just added to a board is not skipped as "not a swarm repo". Only the worker thread
+    calls it, between two deliveries."""
+    try:
+        said = board.reload()
+    except Exception as e:
+        said = f'config reload failed: {type(e).__name__}: {e}'
+    if said:
+        log(decision=said)
+
+
 def drain(ex_factory=Executor):
     """Handle the inbox files oldest first (one thread)."""
     for f in sorted(INBOX.glob('*.json')) if INBOX.is_dir() else []:
         delivery = f.stem
+        reload_boards()
         try:
             d = json.loads(f.read_text())
             delivery = d.get('delivery') or delivery
@@ -3790,6 +3803,7 @@ def serve(port=PORT, host='127.0.0.1'):
         while True:
             wake.wait(5)
             wake.clear()
+            reload_boards()  # also with no delivery: do_POST classifies with these boards too
             if time.time() - last_recover >= 60:  # also at start: deliveries lost in a crash
                 last_recover = time.time()
                 try:
