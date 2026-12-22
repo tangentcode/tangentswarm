@@ -92,7 +92,7 @@ export function createLoadHistory({
 
 export interface UptimeInput {
   now: number;
-  tz: string;
+  displayTimezone: string;   // the zone of all times on the page (#855)
   load: number[];
   uptimeS: number;
   cpus: number;
@@ -102,11 +102,11 @@ export interface UptimeInput {
 
 // The body of /status/api/uptime and of the "uptime" push. load keeps its three averages for
 // other readers; the page shows only the first. load_hold is the load that holds worker starts.
-export function uptimeBody({ now, tz, load, uptimeS, cpus, loadPerCpu, history }: UptimeInput): string {
+export function uptimeBody({ now, displayTimezone, load, uptimeS, cpus, loadPerCpu, history }: UptimeInput): string {
   return JSON.stringify({
     ok: true,
     now,
-    tz,
+    display_timezone: displayTimezone,
     load: load.map(round2),
     load_hold: loadPerCpu > 0 ? round2(loadPerCpu * (cpus || 1)) : null,
     load_history: history,

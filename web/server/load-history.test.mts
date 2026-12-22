@@ -123,11 +123,11 @@ describe('createLoadHistory', () => {
 })
 
 describe('uptimeBody', () => {
-  const base = {now: T0, tz: 'UTC', load: [1.234, 2, 3], uptimeS: 9.6, cpus: 4, history: [[T0 - 60, 1]] as [number, number][]}
+  const base = {now: T0, displayTimezone: 'UTC', load: [1.234, 2, 3], uptimeS: 9.6, cpus: 4, history: [[T0 - 60, 1]] as [number, number][]}
 
   it('has the samples, and the hold limit from the load per CPU', () => {
     expect(JSON.parse(uptimeBody({...base, loadPerCpu: 2.5}))).toEqual({
-      ok: true, now: T0, tz: 'UTC', load: [1.23, 2, 3], load_hold: 10, load_history: [[T0 - 60, 1]], uptime_s: 10, cpus: 4})
+      ok: true, now: T0, display_timezone: 'UTC', load: [1.23, 2, 3], load_hold: 10, load_history: [[T0 - 60, 1]], uptime_s: 10, cpus: 4})
   })
 
   it('gives no limit when it is not known', () => {

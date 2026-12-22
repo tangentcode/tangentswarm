@@ -3,19 +3,21 @@
 // update(data) takes an /status/api/uptime answer. Between answers the clock runs on from the
 // last server time with a local 1 s timer (no request).
 // The link attribute ("live" or "polling") colors the dot in front.
+// display_timezone of the answer is the zone of all times on the page (display-tz.ts, #855).
+import { fmtTime24, setDisplayTz, tzLabel } from './display-tz.ts';
 import { loadTitle, sparkSamples, sparkSvg } from './load-spark.ts';
 
 export interface UptimeAnswer {
   ok: boolean;
   now: number;        // server time, epoch seconds
-  tz?: string;        // server time zone (IANA)
+  display_timezone?: string;   // the zone of the times on the page (IANA)
   load?: number[];    // 1, 5 and 15 min load averages; only the first is shown
   load_hold?: number | null;            // the load that holds worker starts
   load_history?: [number, number][];    // [epoch s, 1 min load], the past hour
   cpus?: number;
 }
 
-interface ClockState { offsetMs: number; tz: string; at: number }
+interface ClockState { offsetMs: number; at: number }
 
 export class ServerClock extends HTMLElement {
   private state: ClockState | null = null;
@@ -39,7 +41,8 @@ export class ServerClock extends HTMLElement {
   update(data: UptimeAnswer | null | undefined): void {
     if (!data || !data.ok || typeof data.now !== 'number') return;
     if (this.state && data.now < this.state.at) return;
-    this.state = { offsetMs: data.now * 1000 - Date.now(), tz: data.tz || 'UTC', at: data.now };
+    this.state = { offsetMs: data.now * 1000 - Date.now(), at: data.now };
+    setDisplayTz(data.display_timezone);
     this.drawLoad(data);
     this.draw();
   }
@@ -71,14 +74,8 @@ export class ServerClock extends HTMLElement {
   draw(): void {
     const s = this.state;
     if (!s) return;
-    const now = new Date(Date.now() + s.offsetMs);
-    let t: string;
-    try {
-      t = now.toLocaleTimeString('en-GB', { timeZone: s.tz, timeZoneName: 'short' });
-    } catch {
-      t = `${now.toISOString().slice(11, 19)} UTC`;
-    }
-    this.timeEl.textContent = t;
+    const now = Date.now() + s.offsetMs;
+    this.timeEl.textContent = `${fmtTime24(now)} ${tzLabel(now)}`;
     if (this.timeEl.parentNode !== this) this.replaceChildren(this.timeEl, this.loadEl);
   }
 }

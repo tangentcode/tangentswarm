@@ -2818,7 +2818,8 @@ its routes. It refuses to bind a non-loopback address.
 
 Read (per swarm; `{b}` is the board number): `GET /api/swarms` (each board with its number,
 display `name`, `owner`, `repos`, `staging`, `flow` and `path`; the name is the `name` key of
-its `[[boards]]` entry, else its repo names), `/api/swarms/{b}/places`
+its `[[boards]]` entry, else its repo names; next to the boards, `display_timezone` is the
+`[web] display_timezone` of the config, #855), `/api/swarms/{b}/places`
 (each column with its open cards and a count), `/transitions` (the steps, who fires each,
 the rules and the limits; Human Review has none), `/events` (the events DB, each row
 handled, unhandled, pending, dropped or error; `?since=&limit=&source=&pr=`), `/messages`

@@ -13,6 +13,7 @@
 // which no step or group change resets; the heat still comes from since (the last progress),
 // so a run that stopped moving still shows red.
 // This file is plain data and strings, so it is tested in node.
+import { fmtStamp } from './display-tz.ts';
 import { fmtAge, heatOf } from './table-view.ts';
 
 export interface MergeQueue {
@@ -56,8 +57,8 @@ export function indicator(mq: MergeQueue | null | undefined, now: number): Indic
   const heat = ms === null || mq.state === 'empty' ? '' : heatOf(ms);
   const stepAge = ms === null ? '' : fmtAge(ms);
   const age = entered !== null ? fmtAge(Math.max(0, now - entered)) : stepAge;
-  const when = since === null ? '' : `; changed ${stepAge} ago (${new Date(since).toLocaleString()})`;
-  const inMerging = entered === null ? '' : `; in Merging ${age} (since ${new Date(entered).toLocaleString()})`;
+  const when = since === null ? '' : `; changed ${stepAge} ago (${fmtStamp(since)})`;
+  const inMerging = entered === null ? '' : `; in Merging ${age} (since ${fmtStamp(entered)})`;
   const title = `Merge Queue: ${mq.note || mq.text || mq.state}${inMerging}${when}`;
   return { icon, text: mq.text || mq.state, age, heat, title };
 }

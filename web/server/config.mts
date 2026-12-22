@@ -9,6 +9,7 @@
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { validTz } from '../src/display-tz.ts';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'server');  // also when bundled
 
@@ -27,6 +28,7 @@ export interface WebConfig {
   sitePinFile: string;
   siteSecretFile: string;
   siteSessionSec: number;
+  displayTimezone: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spawnSync = spawnSync): WebConfig {
@@ -57,5 +59,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spa
     sitePinFile: env.STATUS_SITE_PIN_FILE || cfg.site_pin_file || '',
     siteSecretFile: env.STATUS_SITE_SECRET_FILE || cfg.site_secret_file || '',
     siteSessionSec: Math.floor(days * 86400),
+    displayTimezone: validTz(cfg.display_timezone),   // New York for a name that Node does not know
   };
 }

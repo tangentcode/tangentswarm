@@ -4,14 +4,16 @@
 //
 // - Compact by default: one thin row under the usage strip with the total of the view.
 //   "Expand" makes it taller, with time labels, a y scale and a legend of each repo's total.
-// - "Day" and "Hour" pick the bar size. The bins are ET days and ET hours, like the rest of
-//   the page. A day bar of a DST day is 23 or 25 hours long.
+// - "Day" and "Hour" pick the bar size. The bins are days and hours of the display
+//   zone (display-tz.ts), like the rest of the page. A day bar of a DST day is 23 or 25 hours long.
 // - Zoom: the mouse wheel (or "+" and "-") zooms around the pointer, a drag pans, a
 //   double-click (or "Reset") goes back to the default window. A click on a day bar shows the
 //   hours of that day.
 // - Hover a bar: its time, its total and the count of each repo.
 // - The bar size and Expand are kept in localStorage (STORE_KEY). The zoom is not kept.
 // The pure functions below (binsOf, zoomView, panView, ...) are tested in merged-chart.test.mts.
+
+import { onDisplayTz, tzFormat, tzLabel, tzOffset } from './display-tz.ts';
 
 export type Unit = 'day' | 'hour';
 export interface Merge { repo: string; n: number; at: number }
@@ -20,7 +22,6 @@ export interface View { unit: Unit; from: number; to: number }   // epoch s, [fr
 export interface Bin { key: string; start: number; end: number; label: string; total: number; by: Record<string, number> }
 export interface Bounds { since: number; now: number }
 
-export const TZ = 'America/New_York';
 export const HOUR = 3600;
 export const DAY = 86400;
 export const STORE_KEY = 'swarm-status:merged-chart';
@@ -34,13 +35,10 @@ export const MAX_SPAN: Record<Unit, number> = { day: 90 * DAY, hour: 7 * DAY };
 export const PALETTE = ['#4e79a7', '#f28e2b', '#59a14f', '#e15759', '#76b7b2', '#edc948', '#b07aa1',
   '#ff9da7', '#9c755f', '#bab0ac', '#8cd17d', '#d37295'];
 
-const fmt = new Intl.DateTimeFormat('en-CA', {
-  timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23',
-});
-
-// 'YYYY-MM-DD' (day) or 'YYYY-MM-DD HH' (hour) of epoch s t, in ET.
-export function etKey(t: number, unit: Unit): string {
+// 'YYYY-MM-DD' (day) or 'YYYY-MM-DD HH' (hour) of epoch s t, in the display zone.
+export function zoneKey(t: number, unit: Unit): string {
   const p: Record<string, string> = {};
+  const fmt = tzFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
   for (const x of fmt.formatToParts(new Date(t * 1000))) p[x.type] = x.value;
   const d = `${p.year}-${p.month}-${p.day}`;
   return unit === 'day' ? d : `${d} ${p.hour}`;
@@ -54,21 +52,29 @@ export function keyLabel(key: string, unit: Unit): string {
   return unit === 'day' ? day : `${day} ${h}:00`;
 }
 
-// The start of the ET bin that holds t. Every ET hour starts on a full UTC hour (the offsets
-// of New York are whole hours), so the bin starts are found by steps of one hour.
-export function binStart(t: number, unit: Unit): number {
-  let s = Math.floor(t / HOUR) * HOUR;
-  if (unit === 'hour') return s;
-  const k = etKey(s, 'day');
-  for (let i = 0; i < 26 && etKey(s - HOUR, 'day') === k; i++) s -= HOUR;
+// The step that finds each bin start near t. In a zone with an offset of whole hours (New York)
+// every hour starts on a full UTC hour. In other zones (India, +5:30) it starts on a quarter.
+function stepAt(t: number): number {
+  const whole = (s: number) => tzOffset(s * 1000) % (HOUR * 1000) === 0;
+  return whole(t) && whole(t - 182 * DAY) ? HOUR : HOUR / 4;   // both sides of a DST change
+}
+
+// The start of the bin of the display zone that holds t.
+export function binStart(t: number, unit: Unit, step = stepAt(t)): number {
+  let s = Math.floor(t / step) * step;
+  if (unit === 'hour' && step === HOUR) return s;
+  const k = binId(s, unit, step);
+  while (binId(s - step, unit, step) === k) s -= step;
   return s;
 }
 
-// The identity of the bin that holds t. An hour bin is its UTC hour start: on the fall-back
-// day ET has two 01:00 hours, so the ET text is not unique and is only the label (Codex P2 on
-// PR #729). A day bin is its ET date: the 23 and 25 hour days are one bin each.
-export function binId(t: number, unit: Unit): string {
-  return unit === 'hour' ? String(Math.floor(t / HOUR) * HOUR) : etKey(t, 'day');
+// The identity of the bin that holds t. An hour bin is the UTC time of its start: on the
+// fall-back day New York has two 01:00 hours, so the local text is not unique and is only the
+// label (Codex P2 on PR #729). A day bin is its local date: the 23 and 25 hour days are one bin each.
+export function binId(t: number, unit: Unit, step = stepAt(t)): string {
+  if (unit === 'day') return zoneKey(t, 'day');
+  const off = step === HOUR ? 0 : tzOffset(t * 1000) / 1000;
+  return String(Math.floor((t + off) / HOUR) * HOUR - off);
 }
 
 // The bins of view, oldest first, each with the merges of its time by repo. The first bin
@@ -77,32 +83,31 @@ export function binsOf(merges: Merge[], view: View): Bin[] {
   const bins: Bin[] = [];
   const byKey = new Map<string, Bin>();
   const last = view.to - 1;
-  for (let t = binStart(view.from, view.unit); t <= last; t += HOUR) {
-    const key = binId(t, view.unit);
+  const step = stepAt(view.from);
+  for (let t = binStart(view.from, view.unit, step); t <= last; t += step) {
+    const key = binId(t, view.unit, step);
     if (byKey.has(key)) continue;
     const prev = bins[bins.length - 1];
     if (prev) prev.end = t;
-    let label = keyLabel(etKey(t, view.unit), view.unit);
-    // the second 01:00 of the fall-back day: the same ET text, so say which one it is
-    if (view.unit === 'hour' && etKey(t - HOUR, 'hour') === etKey(t, 'hour')) label += ' (2nd)';
+    let label = keyLabel(zoneKey(t, view.unit), view.unit);
+    // the second 01:00 of the fall-back day: the same local text, so say which one it is
+    if (view.unit === 'hour' && zoneKey(t - HOUR, 'hour') === zoneKey(t, 'hour')) label += ' (2nd)';
     const b: Bin = { key, start: t, end: t + HOUR, label, total: 0, by: {} };
     bins.push(b);
     byKey.set(key, b);
   }
   if (bins.length) {
     const tail = bins[bins.length - 1];
-    if (view.unit === 'day') {
-      let e = tail.start + HOUR;
-      while (etKey(e, 'day') === tail.key) e += HOUR;
-      tail.end = e;
-    }
+    let e = tail.start + step;
+    while (binId(e, view.unit, step) === tail.key) e += step;
+    tail.end = e;
   }
   if (!bins.length) return bins;
   const lo = bins[0].start;
   const hi = bins[bins.length - 1].end;
   for (const m of merges) {
     if (!(m.at >= lo && m.at < hi)) continue;
-    const b = byKey.get(binId(m.at, view.unit));
+    const b = byKey.get(binId(m.at, view.unit, step));
     if (!b) continue;
     b.total += 1;
     b.by[m.repo] = (b.by[m.repo] || 0) + 1;
@@ -156,7 +161,7 @@ export function panView(view: View, dt: number, bounds: Bounds): View {
   return fit({ unit: view.unit, from: view.from + dt, to: view.to + dt }, bounds);
 }
 
-// The hours of the ET day of a day bin.
+// The hours of the local day of a day bin.
 export function dayHours(bin: Bin, bounds: Bounds): View {
   const span = clampSpan(bin.end - bin.start, 'hour', bounds);
   return fit({ unit: 'hour', from: bin.start, to: bin.start + span }, bounds);
@@ -199,7 +204,7 @@ export function tipHtml(b: Bin, colors: Map<string, string>, names: string[]): s
   const rows = Object.entries(b.by).sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]))
     .map(([r, c]) => `<div class="mc-tiprow"><span class="mc-sw" style="background:${colors.get(r) || '#888'}"></span>`
       + `<span>${esc(shortRepo(r, names))}</span><span class="mc-n">${c}</span></div>`).join('');
-  return `<div class="mc-tiphead">${esc(b.label)}${b.total ? '' : ' (none)'}</div>${rows}`
+  return `<div class="mc-tiphead">${esc(`${b.label} ${tzLabel(b.start * 1000)}`)}${b.total ? '' : ' (none)'}</div>${rows}`
     + `<div class="mc-tiprow mc-tot"><span></span><span>total</span><span class="mc-n">${b.total}</span></div>`;
 }
 
@@ -237,6 +242,7 @@ export class MergedChart extends HTMLElement {
   private bins: Bin[] = [];
   private colors = new Map<string, string>();
   private error = '';
+  private offTz: (() => void) | null = null;
   private drag: { x: number; view: View; moved: boolean } | null = null;
 
   connectedCallback(): void {
@@ -250,6 +256,7 @@ export class MergedChart extends HTMLElement {
     this.addEventListener('mousemove', this.onMove);
     this.addEventListener('mouseleave', this.onLeave);
     document.addEventListener('mouseup', this.onUp);
+    this.offTz = onDisplayTz(() => this.render());
     if (!this.innerHTML) this.render();
   }
 
@@ -261,6 +268,8 @@ export class MergedChart extends HTMLElement {
     this.removeEventListener('mousemove', this.onMove);
     this.removeEventListener('mouseleave', this.onLeave);
     document.removeEventListener('mouseup', this.onUp);
+    this.offTz?.();
+    this.offTz = null;
   }
 
   private store(): Storage | null {
@@ -313,11 +322,12 @@ export class MergedChart extends HTMLElement {
   }
 
   render(): void {
+    const zone = esc(tzLabel());
     const head = (total: string) => `<div class="mc-row"><span class="mc-title" title="PRs merged to the default branch, by repo (from the stored webhooks)">merged</span>`
       + `<span class="mc-total">${total}</span><div class="mc-plot"></div>`
       + `<span class="mc-ctl">`
-      + `<button type="button" data-act="day" class="${this.unit === 'day' ? 'on' : ''}" title="one bar per ET day">Day</button>`
-      + `<button type="button" data-act="hour" class="${this.unit === 'hour' ? 'on' : ''}" title="one bar per ET hour">Hour</button>`
+      + `<button type="button" data-act="day" class="${this.unit === 'day' ? 'on' : ''}" title="one bar per ${zone} day">Day</button>`
+      + `<button type="button" data-act="hour" class="${this.unit === 'hour' ? 'on' : ''}" title="one bar per ${zone} hour">Hour</button>`
       + `<button type="button" data-act="in" title="zoom in (or the mouse wheel)">+</button>`
       + `<button type="button" data-act="out" title="zoom out">-</button>`
       + `<button type="button" data-act="reset" title="the default window (or a double-click)">Reset</button>`
@@ -353,7 +363,7 @@ export class MergedChart extends HTMLElement {
     return `<div class="mc-detail"><div class="mc-yax"><span>${peak}</span><span>0</span></div><div class="mc-big"></div></div>`
       + `<div class="mc-xax"><span>${esc(b[0]?.label || '')}</span><span>${esc(mid?.label || '')}</span><span>${esc(b[b.length - 1]?.label || '')}</span></div>`
       + `<div class="mc-legend">${legend || '<span class="muted">no merges in this window</span>'}</div>`
-      + `<div class="mc-hint muted">wheel: zoom, drag: pan, double-click: reset, click a day: its hours</div>`;
+      + `<div class="mc-hint muted">times in ${esc(tzLabel())}, wheel: zoom, drag: pan, double-click: reset, click a day: its hours</div>`;
   }
 
   // The place (0..1) of a pointer event in the bars, and the bin under it.

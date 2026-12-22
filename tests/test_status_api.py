@@ -219,6 +219,18 @@ def test_cli_issues_api_tokens_and_act_needs_a_subject(tmp_path, capsys):
 
 # -- reads -----------------------------------------------------------------------------------
 
+@pytest.mark.parametrize('toml, zone', [('[web]\ndisplay_timezone = "Europe/London"\n', 'Europe/London'),
+                                        ('[web]\n', 'America/New_York')])
+def test_swarms_gives_the_display_timezone(tmp_path, monkeypatch, toml, zone):
+    """tangentswarm #855: [web] display_timezone, or Eastern Time when it is not set."""
+    e = Env(tmp_path)
+    cfg = tmp_path / 'display-tz.toml'
+    cfg.write_text(toml)
+    monkeypatch.setenv('TANGENTSWARM_CONFIG', str(cfg))
+    st, obj = e.get('/api/swarms')
+    assert st == 200 and obj['display_timezone'] == zone
+
+
 def test_swarms_lists_each_board_with_a_display_name_for_the_switcher(tmp_path, monkeypatch):
     """tangentswarm #216: the page switcher labels each board; a [[boards]] name wins, else its repos."""
     named = board.Board(9, 'P9', 'F9', {}, ['tangentcode/a'], False, name='  Lab  ', flow='manager')

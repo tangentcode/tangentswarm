@@ -9,6 +9,7 @@
 // The runner window: `merge-queue-<repo name>` when each place has its own window, else the
 // window of the windows snapshot's merge_queue (tangentswarm #779, mergequeue.WINDOW, default
 // `merge-queue`). The header button and the status icon of #779 (merge-queue.ts) open this modal.
+import { fmtStamp, fmtTime } from './display-tz.ts';
 import { fmtAge, heatOf } from './table-view.ts';
 
 function esc(s: unknown): string {
@@ -95,7 +96,7 @@ export function runnerPane(p: Place, wins: Win[]): string | null {
 function age(sec: number | null | undefined, nowMs: number): string {
   if (!sec) return '';
   const ms = Math.max(0, nowMs - sec * 1000);
-  return `<span class="age-${heatOf(ms)}" title="${esc(new Date(sec * 1000).toLocaleString())}">${esc(fmtAge(ms))}</span>`;
+  return `<span class="age-${heatOf(ms)}" title="${esc(fmtStamp(sec * 1000))}">${esc(fmtAge(ms))}</span>`;
 }
 
 // A duration in seconds, short: '42s', '3m 05s', '1h 04m'.
@@ -296,7 +297,7 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
         target = null;
       }
       if (!busy) draw();
-      updated.textContent = new Date(now()).toLocaleTimeString();
+      updated.textContent = fmtTime(now());
       showError(writeErr);
     } catch (e: any) {
       if (s === seq) showError(`Could not load the queue: ${e.message}`);

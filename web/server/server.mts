@@ -36,7 +36,7 @@
 // cards, each with its short label (see the boards section below for its sources and its
 // GitHub budget). Read-only: no card moves.
 //
-// /status/api/uptime: server time, time zone and load averages (the numbers `uptime` shows),
+// /status/api/uptime: server time, display time zone and load averages (the numbers `uptime` shows),
 // read from the kernel through os.loadavg(); no command runs. Also the past hour of the
 // 1-minute load and the load that holds worker starts (load-history.mts, #854).
 //
@@ -1147,7 +1147,6 @@ async function getBoards(params, wait = true) {
 }
 
 // ---- uptime -----------------------------------------------------------------------------------
-const SERVER_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
 const loadHistory = createLoadHistory({ file: CONFIG.loadHistory });
 loadHistory.start();
 function getUptime() {
@@ -1155,7 +1154,7 @@ function getUptime() {
     status: 200,
     body: uptimeBody({
       now: Date.now() / 1000,
-      tz: SERVER_TZ,
+      displayTimezone: CONFIG.displayTimezone,
       load: os.loadavg(),
       uptimeS: os.uptime(),
       cpus: os.cpus().length,

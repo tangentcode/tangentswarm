@@ -234,6 +234,9 @@ hold_merge = ["tangentcode/minbot"]
 # web/ (the swarm status page server, web/server/server.mjs). Every key is optional.
 # host = "127.0.0.1"
 # port = 8781
+# The time zone of every time on the status page (an IANA name). The page shows its label (ET).
+# Unset, or not a time zone name: America/New_York (Eastern Time). Restart the server after a change.
+display_timezone = "America/New_York"
 # Saved screens of parked workers (<key>.meta and <key>.ansi). Unset: the directory the swarm
 # writes them to (parking.SCREENS: $SWARM_PARK_SCREENS, else ~/srv/parked-screens).
 # parked_dir = "~/srv/parked-screens"

@@ -1,7 +1,7 @@
 // The merged-PRs chart at the top of the status page (tangentswarm #723).
 import {describe, expect, it, beforeEach} from 'vitest'
 import {
-  binsOf, binStart, dayHours, defaultView, etKey, follow, isLive, panView, readPrefs, repoColors, shortRepo,
+  binsOf, binStart, dayHours, defaultView, zoneKey, follow, isLive, panView, readPrefs, repoColors, shortRepo,
   tipHtml, writePrefs, zoomView, barsSvg, DAY, HOUR, MAX_SPAN, MIN_SPAN, DEFAULT_SPAN, STORE_KEY,
   type Merge, type MergedChart, type View,
 } from './merged-chart.ts'
@@ -18,12 +18,12 @@ describe('ET bins', () => {
   it('keys a time by its ET day and ET hour, not by UTC', () => {
     // 2026-12-20 01:30 UTC is 2026-12-19 20:30 ET
     const t = Date.UTC(2026, 11, 20, 1, 30) / 1000
-    expect(etKey(t, 'day')).toBe('2026-12-19')
-    expect(etKey(t, 'hour')).toBe('2026-12-19 20')
+    expect(zoneKey(t, 'day')).toBe('2026-12-19')
+    expect(zoneKey(t, 'hour')).toBe('2026-12-19 20')
   })
 
   it('starts a day bin at ET midnight', () => {
-    expect(etKey(binStart(NOON, 'day'), 'hour')).toBe('2026-12-19 00')
+    expect(zoneKey(binStart(NOON, 'day'), 'hour')).toBe('2026-12-19 00')
     expect(binStart(NOON, 'day')).toBe(NOON - 12 * HOUR)
     expect(binStart(NOON + 1800, 'hour')).toBe(NOON)
   })

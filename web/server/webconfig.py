@@ -164,6 +164,7 @@ def settings():
         'site_pin_file': site_pin_file(),
         'site_secret_file': site_secret_file(),
         'site_session_days': site_session_days(),
+        'display_timezone': _config.display_timezone(),
     }
 
 
