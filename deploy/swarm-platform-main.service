@@ -1,0 +1,21 @@
+# swarm-platform-main: deploy platform main on tcode after a merge (tangentswarm #830), no AI
+# tokens and no GitHub Actions. The [deploy_on_merge] entry of tangentcode/platform starts it;
+# it has no timer. README, "swarm-platform-main", lists the host setup (sudoers, redeploy-entry.sh).
+# Install: cp deploy/swarm-platform-main.service ~/.config/systemd/user/
+#          && systemctl --user daemon-reload   (needs Michal's OK)
+# No NoNewPrivileges: it runs sudo. No MemoryMax: the vite builds run in this unit's cgroup.
+[Unit]
+Description=swarm-platform-main: deploy platform main (main, ceo-main, avo-main, auth) and check it (tangentswarm #830)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+Environment=PATH=%h/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.platformmain run
+Nice=5
+# five targets of at most 41 min each, and their checks
+TimeoutStartSec=4h
+TimeoutStopSec=90

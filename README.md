@@ -2604,6 +2604,46 @@ model call. Name its systemd unit in `config.toml`:
   repo, sha, source and result) are in the deploy state dir, keyed by owner/repo.
   `swarm-repo-deploy config` shows the parsed entries, `swarm-repo-deploy log` the last rows.
 
+### swarm-platform-main: deploy platform main with no GitHub Actions (tangentswarm #830)
+
+After each merge into `tangentcode/platform` `main`, `swarm-platform-main.service` deploys the
+head of `main` on tcode. It replaces the `main` jobs of platform's `redeploy.yml`. The order is
+`main`, `auth-minneron`, `ceo-main`, `auth-ceomatic`, `avo-main`. A failed target does not stop
+the later ones. After `main`, `ceo-main` and `avo-main` it runs `check-live-sha.sh` against the
+live `/build-sha.txt`, and for `avo-main` also `check-site-auth.sh`. Both scripts come from the
+deployed commit.
+
+- `[deploy_on_merge]` starts the unit (see swarm-repo-deploy): at the merge webhook, and in the
+  reconcile pass when a webhook was missed. A failed run is started again, at most
+  `SWARM_REPO_DEPLOY_TRIES` times. It does only the targets that are not ok yet.
+- A failure wakes swarmbot once, with the target and the cause.
+- `config check fail: ...` (platform #1228, for example `cannot run
+  api/ts/public-url-check.mts with the node of web-avo-api.service`) is reported as a HOST SETUP
+  FAULT. The same commit is not built again for it. Fix the host, then run
+  `swarm-platform-main run --force`.
+- `swarm-platform-main status` shows the last commit and the result of each target. The state is
+  `platform-main.json` in the deploy state dir. The full output is in
+  `journalctl --user -u swarm-platform-main`.
+
+Host setup, once, in this order (CornerBot owns root):
+
+1. Install `deploy/redeploy-entry.sh` from platform `main` as
+   `/usr/local/lib/platform-deploy/redeploy-entry.sh` (root:root, 0755).
+2. Add this sudoers line. It allows only the five main targets and a full sha:
+
+   ```text
+   memnar ALL=(michal) NOPASSWD: /usr/local/lib/platform-deploy/redeploy-entry.sh ^(main|ceo-main|avo-main|auth-minneron|auth-ceomatic) [0-9a-f]{40}$
+   ```
+
+3. Copy `deploy/swarm-platform-main.service` to `~/.config/systemd/user/` and run
+   `systemctl --user daemon-reload`.
+4. Add `"tangentcode/platform" = { unit = "swarm-platform-main.service" }` to
+   `[deploy_on_merge]` in `config.toml`. The next pass deploys the current head of `main`.
+5. After the first good run, set the repository variable `DEPLOY_VIA_WEBHOOK=true` on
+   `tangentcode/platform`. It makes every deploy job of `redeploy.yml` skip, so nothing deploys
+   twice if the workflow is enabled again. Do not set it before: with it, a manual run of the
+   workflow deploys nothing, and that run is the fallback until tcode deploys `main`.
+
 ### swarm-card-move: a card move that waits out a rate limit
 
 Every swarm card move goes through `tangentswarm.cardmove.retry` (tangentswarm #299):

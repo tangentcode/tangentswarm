@@ -61,7 +61,7 @@ PROPS = ('Id', 'UnitFileState', 'ActiveState', 'WorkingDirectory', 'Environment'
 OWNED = frozenset(f'{u}.service' for u in (
     'swarm-mcp-apikey', 'swarm-mcp-oauth', 'swarm-promoted', 'swarm-webhook',
     'swarm-api', 'swarm-park-idle', 'swarm-usage', 'swarm-mcp-http', 'swarm-cascade-after-ratelimit',
-    'swarm-board-store-check'))
+    'swarm-board-store-check', 'swarm-platform-main'))
 MARKER = 'x-tangentswarm'
 RUNNING = ('active', 'activating', 'reloading')
 
