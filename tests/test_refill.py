@@ -272,7 +272,7 @@ class Ex(W.Executor):
         self.order.append('pr_of')
         return 528
 
-    def comments_since_head(self, n, before=None, anyone=False):
+    def comments_since_head(self, n, before=None, anyone=False, answers=False, revisions=False):
         self.order.append(('comments', before, anyone))
         return list(getattr(self, 'said', []))
 

@@ -155,8 +155,13 @@ class Ex(W.Executor):
     def pr_full(self, n):
         return {'headRefOid': self.head}
 
-    def comments_since_head(self, n, before=None, anyone=False):
-        return [{'body': b} for b in self.said]
+    def author_read(self, n):
+        """The GitHub read only: the real comments_since_head runs on it (tangentswarm #862: a
+        fake of that method missed a new argument, and the reject relayed nothing)."""
+        return {'headRefOid': self.head,
+                'commits': {'nodes': [{'commit': {'committedDate': '2026-11-19T17:00:00Z'}}]},
+                'comments': {'nodes': [{'author': {'__typename': 'User', 'login': W.MICHAL}, 'body': b,
+                                        'createdAt': '2026-11-19T17:10:00Z'} for b in self.said]}}
 
 
 def reject_move():
@@ -177,6 +182,7 @@ def test_the_reject_relay_of_the_swarms_own_move_carries_its_reason():
     movewhy.note(W.Executor(g={}).repo, 6, H6, 'the swarm moved it Human Review -> In Progress: conflicts with main')
     ex = Ex()
     W.handle('projects_v2_item', reject_move(), ex=ex)
+    assert ex.errors == []
     (text,) = relayed(ex)
     assert 'conflicts with main' in text and 'no comment' not in text and 'Michal sent it back' not in text
 
@@ -187,5 +193,6 @@ def test_michals_comment_or_a_new_head_never_takes_the_swarms_reason(head, said,
     movewhy.note(W.Executor(g={}).repo, 6, H6, 'conflicts with main')
     ex = Ex(head=head, said=said)
     W.handle('projects_v2_item', reject_move(), ex=ex)
+    assert ex.errors == []
     (text,) = relayed(ex)
     assert 'Michal sent it back from Human Review' in text and want in text and 'conflicts with main' not in text
