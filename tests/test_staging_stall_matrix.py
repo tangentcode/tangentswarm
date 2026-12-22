@@ -1,4 +1,4 @@
-"""tangentswarm #477: the Staging stall incident does not fire while the Staging place does
+"""tangentswarm #477: the Staging stall incident does not fire while the Merging place does
 normal work (a test run, a staging deploy, a gate wait on a worker job).
 
 The watchdog reads the place record (stagingplace.held, place.json). A PR that the place holds
@@ -122,8 +122,8 @@ def test_a_place_with_no_change_for_the_limit_gives_one_incident_that_names_the_
     r.look(changed + limit() + 5 * MIN)  # the same stall: no second incident
     assert len(r.incidents) == 1
     key, title, text = r.incidents[0]
-    assert title == 'Staging PRs do not move on' and key == f'promote-stall:5@{changed}'
-    assert 'the Staging place waits for the test run on the head' in text
+    assert title == 'Merging PRs do not move on' and key == f'promote-stall:5@{changed}'
+    assert 'the Merging place waits for the test run on the head' in text
     assert 'tests still running: rs.yml, mna.yml' in text
     assert f"the step's limit is {S.TIMEOUT // MIN} min" in text
     assert 'fix: check the test runs on the head of #5' in text
@@ -173,7 +173,7 @@ def test_stall_matrix(staged, name, staging, r, at, alert, wait):
     rig.look(T0 + (WD.PROMOTE_GRACE if at == 'grace' else int(at * lim)))
     assert bool(rig.incidents) == alert
     if alert and wait:
-        assert f'the Staging place waits for {wait}' in rig.incidents[0][2]
+        assert f'the Merging place waits for {wait}' in rig.incidents[0][2]
     if alert and not r:
         assert 'no promote result' in rig.incidents[0][2] and rig.incidents[0][0] == 'promote-stall:5'
 

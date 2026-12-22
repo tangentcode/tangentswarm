@@ -38,7 +38,7 @@ REPORT_RULE = (
     "for done, needs_input(pr, question) for a question. If both are missing, push and stop: the "
     "Stop hook is the fallback.")
 
-# tangentswarm #746 (Michal 2026-12-20): worker test runs are ultra-targeted. Staging and the
+# tangentswarm #746 (Michal 2026-12-20): worker test runs are ultra-targeted. Merging and the
 # Merge Queue run the full checks, so the brief and every rework relay say this one line, and no
 # relay asks for test counts (a count makes a worker rerun whole groups).
 TEST_RULE = ("Run only the exact test files you add or change, through ~/bin/test-slot, never the "

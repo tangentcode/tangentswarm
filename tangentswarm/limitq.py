@@ -1,12 +1,12 @@
 """The promotes that a GitHub rate limit skipped (tangentswarm #520, platform #913).
 
-On 2026-12-13 platform #913 entered the Staging place at 1:33 PM ET while the GraphQL quota was
+On 2026-12-13 platform #913 entered the Merging place at 1:33 PM ET while the GraphQL quota was
 used up (reset 1:58 PM ET). Its place pass stopped on the limit, the promoter slept until the
 reset and did not drain the gate queue, and a promoter restart kept no record. #913 got its
 next pass at 1:59 PM ET, through one transient timer. Now each skipped pass is kept here, on
 disk, and the swarm-promoted daemon runs it again as soon as the limit is over:
 
-  note     the Staging place (stagingplace.Place.run) writes {repo, pr, head, at, retry_at,
+  note     the Merging place (stagingplace.Place.run) writes {repo, pr, head, at, retry_at,
            reset, tries, why} under the key "repo#pr" when a rate limit stops its pass. pr 0 is
            the pass itself (the limit hit before the place had a PR). A second note of the same
            PR keeps its first time and counts one more try.

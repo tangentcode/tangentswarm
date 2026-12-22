@@ -78,7 +78,8 @@ def test_the_reason_names_the_changed_board_flow_files():
     ('watchdog.py wakes too often', True),
     ('With Final Review full, the fill requests two pulls', True),
     ('Promote from Ready to Human Review', True),
-    ('The Staging cascade stalls', True),
+    ('The Merging cascade stalls', True),
+    ('The Staging cascade stalls', True),                    # the name before #795
     ('Open a pull request and mark it ready', False),        # "pull request" and a lowercase "ready"
     ('Mark the PR Ready when the pull request is green', False),
     ('Add a column to the swarm page', False),

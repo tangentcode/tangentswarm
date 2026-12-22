@@ -733,9 +733,9 @@ def rework_open(rw, pr, head):
 
 
 def park_ready(prs, cols, dry=False, out=print, claudes=None, park=None, path=None, table=None):
-    """(a) Park the Claude of each PR in Ready, Staging or Human Review: record its session
+    """(a) Park the Claude of each PR in Ready, Merging or Human Review: record its session
     id, then /exit it (swarm_parking.park_one parks only an idle Claude at an empty prompt).
-    MethBot 2026-11-15 4:13 AM ET: #531 and #532 sat in Staging with idle Claudes that held
+    MethBot 2026-11-15 4:13 AM ET: #531 and #532 sat in Merging with idle Claudes that held
     two of the cap slots, because park looked only at Ready. The tmux window, its shell, the
     branch and the worktree stay. A rework Claude keeps running only while the reason it was
     revived for is open (rework_open). Returns the parked PR numbers."""

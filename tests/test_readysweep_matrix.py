@@ -200,7 +200,7 @@ def only(path):
 
 
 def test_project_4_a_workflow_that_the_path_filters_skip_is_not_needed():
-    """Codex on PR #416: the Staging place never starts a workflow whose path filters skip
+    """Codex on PR #416: the Merging place never starts a workflow whose path filters skip
     every changed file, so the Ready merge must not wait for its run."""
     R.note_staged(PTW, 7, S, board.READY)
     skipped, kept = stagingplace.TESTS[0], stagingplace.TESTS[1:]
@@ -511,7 +511,7 @@ def test_project_4_and_project_6_are_swept_and_a_manager_board_is_not(monkeypatc
 
 @pytest.mark.parametrize('repo', [PTW, TS])
 def test_a_card_entering_ready_queues_the_plain_sweep_not_an_ai_wake(repo, monkeypatch):
-    """The webhook, the Staging place and the MinBot pass all call readywake.wake."""
+    """The webhook, the Merging place and the MinBot pass all call readywake.wake."""
     n = board.for_repo(repo).number
     monkeypatch.setattr(alerts, 'bot_post', lambda *a, **k: pytest.fail('no POST to an owner bot'))
     assert readywake.wake(n, repo, 7, S).startswith(f'Ready merge of board {n} queued')

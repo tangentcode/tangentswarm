@@ -21,7 +21,7 @@ The history adds two kinds of rows that have no repo (tangentswarm #675):
   the number (-R owner/repo, --repo owner/repo, owner/repo#n), or, when they name none, when the
   number has rows of exactly one repo in the last DAYS days. The same number in two repos: the
   row goes nowhere.
-- The Staging place lines of a global cascade row ("place: #N tests started on ..."). The place
+- The Merging place lines of a global cascade row ("place: #N tests started on ..."). The place
   serves one repo (advance.REPO), so a line goes to that repo's #N for each number it names.
   A run of "tests still running" lines of one PR shows once.
 - A park or resume row of parking with no number (written before tangentswarm #718): it goes to
@@ -246,12 +246,13 @@ def _notes(r):
 
 
 def place_signal(line):
-    """The signal of one 'place: ...' line of the Staging place."""
+    """The signal of one 'place: ...' line of the Merging place."""
     if ' -> Ready' in line or ' -> In Progress' in line or ' in Ready ' in line or ' -> Merge Queue' in line \
             or ' -> Pre-Merge' in line:
         return 'wait'  # tangentswarm #741: a PR in Merge Queue waits for the place; #795: Pre-Merge too
-    if ' -> Pending' in line or 'tests started' in line:
+    if ' -> Merging' in line or ' -> Pending' in line or 'tests started' in line:
         return 'tests'
+    # ' -> Staging', ' -> Pending' and 'the Staging place' are in rows from before tangentswarm #835
     if (' -> Staging' in line or 'tests green' in line or 'merged into staging' in line or 'waits for staging to serve' in line
             or 'gate waits' in line or 'Redeploy run' in line):
         return 'ci'
@@ -268,7 +269,7 @@ def board_signal(col):
         return 'review?'
     if c == 'pending':
         return 'tests'
-    if c == 'staging':
+    if c in ('merging', 'staging'):  # Staging: the name before tangentswarm #795
         return 'ci'
     if c == 'done':
         return 'end'
@@ -350,7 +351,8 @@ def phase_signal(e):
         return 'end'
     if src == 'gh' and ev == 'command' and act.startswith('pr ready') and not any('--undo' in n for n in _notes(r)):
         return 'review?'
-    if src == 'cascade' and ev == 'minbot-check' and any('waits for the Staging place' in n or 'Pre-Merge' in n
+    if src == 'cascade' and ev == 'minbot-check' and any('waits for the Merging place' in n or
+                                                          'waits for the Staging place' in n or 'Pre-Merge' in n
                                                           for n in _notes(r)):
         return 'wait'
     return ''
@@ -451,7 +453,7 @@ def window_rows(db, nums, want, since):
 
 
 def place_rows(db, nums, want, since):
-    """The Staging place lines of the global cascade rows in the window, as one row per PR of
+    """The Merging place lines of the global cascade rows in the window, as one row per PR of
     refs that a row names: source cascade, event place, its own lines only, '_ref' its ref.
     The place serves PLACE_REPO only. A run of 'tests still running' lines shows once."""
     mine = {n for n in nums if ref_of(PLACE_REPO, n) in want}

@@ -1,6 +1,6 @@
 """tangentswarm #452: a GitHub rate limit (the secondary burst limit, "unknown owner type") must
 not drop work. The Stop-hook handoff is kept in the spool and runs again after the limit
-clears; a draft conversion is kept in draftq and tried again; a rate-limited Staging place
+clears; a draft conversion is kept in draftq and tried again; a rate-limited Merging place
 ends the cascade pass with one rerun after the reset.
 
 STATE_MATRIX: the draft retry for each DRAFT_COLS column and the columns it must not touch, a
@@ -356,7 +356,7 @@ def test_the_daemon_runs_the_draft_retry_at_most_every_every_seconds():
     assert seen == [(P6, 3)]
 
 
-# -- the Staging place: a rate limit ends the pass with one rerun (B4, #443 on main) ------------
+# -- the Merging place: a rate limit ends the pass with one rerun (B4, #443 on main) ------------
 
 def test_a_rate_limited_place_ends_the_pass_for_run_locked(monkeypatch):
     a = advance.Cascade.__new__(advance.Cascade)

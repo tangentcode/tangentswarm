@@ -5,8 +5,8 @@ thread of the swarm-promoted daemon):
 
   - the pane watcher (tangentswarm.panewatch): capture, compare, classify, act
   - a new Needs Input card (any board) wakes swarmbot (item 4c; never MethBot: tangentswarm #19)
-  - Staging holds PRs with no promote result for PROMOTE_GRACE: one alert (a swarmbot wake)
-    with the Staging place's last note for each such PR and a suggested fix (item 4a;
+  - Merging holds PRs with no promote result for PROMOTE_GRACE: one alert (a swarmbot wake)
+    with the Merging place's last note for each such PR and a suggested fix (item 4a;
     tangentswarm #443: the clock restarts at each place pass that checked the PR). tangentswarm
     #477: a PR that the place holds is stalled only when its place record (step or note) did
     not change for the step's limit plus PROMOTE_GRACE; a test run, a staging deploy or a
@@ -203,7 +203,7 @@ def outage_update(st, found, now):
             "One alert for this outage; the next one comes after Codex answers again.")
 
 
-# -- Staging PRs that do not leave (item 4a) -------------------------------------------------
+# -- Merging PRs that do not leave (item 4a) -------------------------------------------------
 
 FIXES = [
     (r'has no gate pass|head moved', 'run hr-gate --apply {n} (the daemon slow path runs it once per head)'),
@@ -217,7 +217,7 @@ FIXES = [
      'check the test runs on the head of #{n} (gh run list): a hung or lost run holds the place'),
     (r'serve|deploy|staging', 'redeploy staging so it serves the head of #{n}'),
     (r'screenshot|template|7a|7b', 'the worker of #{n} adds the screenshots or fills in the PR body template'),
-    (r'not open', '#{n} is closed: move its card out of Staging'),
+    (r'not open', '#{n} is closed: move its card out of Merging'),
 ]
 
 
@@ -230,12 +230,12 @@ def fix_for(n, why):
 
 def promote_stall(hr, staging, left, since, now, grace=None, seen=None, held=None):
     """(text or None, since). hr: Human Review count (not used since tangentswarm #210: a
-    Staging PR leaves for Human Review or Ready, by its label, and neither has a target);
-    staging: Staging PR numbers; left: {n: why} from the last promote pass; since:
-    {n: when this check first saw n in Staging} (Codex on PR #233: a clock per PR, so a PR
+    Merging PR leaves for Human Review or Ready, by its label, and neither has a target);
+    staging: Merging PR numbers; left: {n: why} from the last promote pass; since:
+    {n: when this check first saw n in Merging} (Codex on PR #233: a clock per PR, so a PR
     that just arrived after its predecessors moved on is not reported as stalled); seen:
     {n: when the last promote pass checked n} (tangentswarm #443); held: {n: (what the place
-    waits for, since when, the step's limit)} of the PRs that the Staging place holds
+    waits for, since when, the step's limit)} of the PRs that the Merging place holds
     (stagingplace.wait_of, tangentswarm #477: a test run, a staging deploy or a gate wait is
     normal work, so such a PR is stalled only when its place record did not change for the
     step's limit plus grace). A PR that the place does not hold is stalled after grace with
@@ -252,19 +252,19 @@ def promote_stall(hr, staging, left, since, now, grace=None, seen=None, held=Non
         why = left.get(n) or 'no promote result (the gate lock was busy, or a GitHub limit)'
         if n in held:
             what, at, limit = held[n]
-            why = (f"the Staging place waits for {what}, with no change for {int((now - stuck[n]) // 60)} min "
+            why = (f"the Merging place waits for {what}, with no change for {int((now - stuck[n]) // 60)} min "
                    f"(the step's limit is {limit // 60} min): {left.get(n) or 'no note'}")
         elif seen.get(n):
             why = f"last promote pass {int((now - seen[n]) // 60)} min ago: {why}"
         fix = fix_for(n, left[n]) if n in left else 'check swarm-promoted (journalctl --user -u swarm-promoted)'
         rows.append(f"#{n}: {why} -> fix: {fix}")
-    return (f"Staging holds {len(stuck)} PR(s) that did not move on to Human Review or Ready, with no progress "
+    return (f"Merging holds {len(stuck)} PR(s) that did not move on to Human Review or Ready, with no progress "
             f"for {int((now - min(stuck.values())) // 60)} min: promote stalled. "
             + ' | '.join(rows)), since
 
 
 def stalled(staging, since, now, grace=None, seen=None, held=None):
-    """{n: the time its clock started} of the stalled Staging PRs (promote_stall). The clock
+    """{n: the time its clock started} of the stalled Merging PRs (promote_stall). The clock
     of a PR that the place holds starts at the last change of its place record; of another
     PR, at its last promote pass. A time from the place (place.json) is the clock and the
     alert key by itself: a watchdog restart does not start it again (Codex on PR #482: the
@@ -286,7 +286,7 @@ def stalled(staging, since, now, grace=None, seen=None, held=None):
 
 def place_results(staging, result=None):
     """({n: when the last promote pass checked n}, {n: its note}, {n: stagingplace.wait_of})
-    of the Staging PRs that the Staging place holds, from its record (stagingplace.held,
+    of the Merging PRs that the Merging place holds, from its record (stagingplace.held,
     tangentswarm #443, #477). Never raises."""
     from . import stagingplace
     if result is None:
@@ -309,10 +309,10 @@ def place_results(staging, result=None):
 
 
 def released(left, staging, held, now, grace=None, repo=None):
-    """tangentswarm #733: the Staging PRs that the place does not hold and that it moved out of
-    Staging less than grace s ago (left: stagingplace.last_left, {pr, repo, to, at}). The
+    """tangentswarm #733: the Merging PRs that the place does not hold and that it moved out of
+    Merging less than grace s ago (left: stagingplace.last_left, {pr, repo, to, at}). The
     place moves a card only after its checks passed, so a board snapshot that still lists
-    such a PR in Staging is behind: it is no stall. A record of another repo (keyed by
+    such a PR in Merging is behind: it is no stall. A record of another repo (keyed by
     repo, class 4), with no time or from the future, releases nothing."""
     g = PROMOTE_GRACE if grace is None else grace
     if not isinstance(left, dict) or left.get('repo') != (repo or REPO):
@@ -326,7 +326,7 @@ def released(left, staging, held, now, grace=None, repo=None):
 
 
 def staging_prs(snap):
-    """The open PR numbers in the Staging column of a board snapshot."""
+    """The open PR numbers in the Merging column of a board snapshot."""
     from . import boardcache
     return [c['number'] for it, c in boardcache.open_prs(snap) if boardcache.col(it) == board.STAGING]
 
@@ -536,7 +536,7 @@ class Watchdog:
         # tangentswarm #733: the snapshot can be up to SNAP_AGE s old, and it was taken before
         # the panes and needs-input steps. Read the board (the cache that the place's own moves
         # patch) and the place record again right before the alert (class 1): a PR that left
-        # Staging since the snapshot is no stall. A failed read keeps the first answer.
+        # Merging since the snapshot is no stall. A failed read keeps the first answer.
         try:
             fresh = self.recheck() if self.recheck else staging_prs(boardcache.snapshot(self.g['gql'], SNAP_AGE))
         except Exception as e:
@@ -556,12 +556,12 @@ class Watchdog:
         if self.dry:
             return out + [f"would alert swarmbot: {text}"]
         if self.alert(text, key=key, st=self.st):
-            self.incident(key, 'Staging PRs do not move on', text)
+            self.incident(key, 'Merging PRs do not move on', text)
             return out + [f"alerted swarmbot: {text}"]
         return out
 
     def stall_check(self, hr, staging, now):
-        """(promote_stall text or None, the Staging PRs judged, seen, held). The place record is
+        """(promote_stall text or None, the Merging PRs judged, seen, held). The place record is
         read now. A PR that the place released within PROMOTE_GRACE (released) is not judged,
         and its clock is dropped. Updates stall_since."""
         from . import stagingplace

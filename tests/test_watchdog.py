@@ -95,7 +95,7 @@ def test_an_empty_staging_is_not_an_alert_and_human_review_does_not_matter():
     Staging, and an empty Human Review is not an alert by itself."""
     assert WD.promote_stall(0, [], {}, None, T0) == (None, None)
     text, _ = WD.promote_stall(3, [5], {}, {5: T0 - 9999}, T0)
-    assert text.startswith('Staging holds 1 PR(s) that did not move on to Human Review or Ready')
+    assert text.startswith('Merging holds 1 PR(s) that did not move on to Human Review or Ready')
 
 
 def test_a_stalled_promote_alerts_after_the_grace_with_a_diagnosis_and_a_fix():
@@ -115,7 +115,7 @@ def test_staging_turnover_is_not_a_stall_each_pr_has_its_own_clock():
     text, since = WD.promote_stall(2, [7], {}, since, T0 + 1000, grace=600)  # #6 moved on, #7 arrived
     assert text is None and since == {7: T0 + 1000}
     text, since = WD.promote_stall(2, [7, 8], {}, since, T0 + 1601, grace=600)
-    assert text.startswith('Staging holds 1 PR(s)') and '#7:' in text and '#8' not in text
+    assert text.startswith('Merging holds 1 PR(s)') and '#7:' in text and '#8' not in text
 
 
 def test_the_watchdog_sends_the_promote_alert_once_per_staging_set(monkeypatch):
@@ -124,7 +124,7 @@ def test_the_watchdog_sends_the_promote_alert_once_per_staging_set(monkeypatch):
     r.w.promoter = type('P', (), {'left': [(5, 'h', 'human comment after the gate (bob)')], 'g': r.w.g})()
     r.w.promote_pass(_snap(r), T0)
     assert len(r.alerts) == 1 and 'answer the comment on #5' in r.alerts[0][0]
-    assert r.alerts[0][1] == 'promote-stall:5' and r.incidents == ['Staging PRs do not move on']
+    assert r.alerts[0][1] == 'promote-stall:5' and r.incidents == ['Merging PRs do not move on']
 
 
 # -- item 4d: hung processes ------------------------------------------------------------------

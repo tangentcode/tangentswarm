@@ -1,4 +1,4 @@
-"""tangentswarm #520 (platform #913): a PR that enters the Staging place during a GitHub rate
+"""tangentswarm #520 (platform #913): a PR that enters the Merging place during a GitHub rate
 limit does not wait for the reset with no record.
 
   - the place reads the entry and the tests step by REST when GraphQL is limited (rest_pr,
@@ -15,7 +15,7 @@ STATE_MATRIX (rule #243). Axes:
   - the PRs at the head of Ready: none, unlabeled, human-review, and both mixed orders;
   - Human Review: empty, partly full (1), full (3: no cap since #210);
   - the limit: none, GraphQL only (REST works), GraphQL and REST.
-Project 4 only: Project 6 has no Staging place (boardflow never builds a Place), so the changed
+Project 4 only: Project 6 has no Merging place (boardflow never builds a Place), so the changed
 code cannot run for it. The changed code reads no feature flag: SWARM_WATCH and
 SWARM_PRESTAGING do not change a cell (the place fakes its pre-staging push here).
 No knob is assumed: the limitq and gqlmeter values are read from the modules or set here.

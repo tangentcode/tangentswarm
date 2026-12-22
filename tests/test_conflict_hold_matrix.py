@@ -2,7 +2,7 @@
 
 tangentswarm #157 (platform #591): a merge to main (main_pass) rechecks Human Review, the
 Staging PR and the Ready PRs already on staging. tangentswarm #381: the promote fast path
-(head_check, merge_hold) is gone with the old fill; the Staging place moves the cards.
+(head_check, merge_hold) is gone with the old fill; the Merging place moves the cards.
 
 Axes:
   - Human Review column: empty, partly full (1), full (3: no cap since #210, so "full" is

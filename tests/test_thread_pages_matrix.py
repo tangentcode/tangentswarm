@@ -267,7 +267,7 @@ def test_a_check_that_raised_is_an_unfinished_check_too():
 
 @pytest.mark.parametrize('repo', [PTW, TS])
 def test_an_unfinished_check_holds_the_staging_place_as_a_wait(repo):
-    """One failed page read must not release the Staging place at once (tangentswarm #504)."""
+    """One failed page read must not release the Merging place at once (tangentswarm #504)."""
     R.note_staged(repo, 7, S, board.READY)
     w = world(repo, PAGE + 5, page_hook=_raise)
     run_sweep(w, lambda *a, **k: True, None)

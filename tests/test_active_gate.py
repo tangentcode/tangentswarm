@@ -96,6 +96,13 @@ def test_deferred_option_id(gate):
     assert gate.col_of({'optionId': '0837891f', 'name': 'Later'}) == 'Deferred'
 
 
+@pytest.mark.parametrize('name', ['Staging', 'Merging'])
+def test_the_merging_column_by_its_old_and_new_name(gate, name):
+    """tangentswarm #835: both names are the internal column "Pending", also in old events."""
+    assert gate.col_of({'optionId': 'unknown', 'name': name}) == 'Pending'
+    assert name in gate.STATUS_ALIASES['Pending']
+
+
 def test_all_linked_prs_deferred_moves_issue_to_deferred(gate, capsys):
     board(gate, {471: ('Active', issue(471, prs=[486]))}, {486: 'Deferred'})
     assert gate.main(['--sweep', '--demote']) == 1

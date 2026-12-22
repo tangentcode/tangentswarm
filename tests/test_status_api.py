@@ -267,7 +267,7 @@ def test_swarms_and_places_nest_cards_with_counts(tmp_path):
     assert by[board.READY]['count'] == 0    # another repo's PR is not this swarm's card
     st, obj = e.get('/api/swarms/6/places')
     by = {p['key']: p for p in obj['places']}
-    assert board.STAGING not in by       # no Staging place on a board without staging
+    assert board.STAGING not in by       # no Merging place on a board without staging
     assert [c['number'] for c in by[board.READY]['cards']] == [9] and by[board.TRIAGE]['count'] == 1
     assert e.get('/api/swarms/5/places')[0] == 404
     # board 6 reads are kept a short while; a human action reads it fresh
@@ -282,7 +282,7 @@ def test_transitions_name_rules_limits_and_human_actions(tmp_path, monkeypatch):
     e = Env(tmp_path)
     st, obj = e.get('/api/swarms/4/transitions')
     assert st == 200 and board.HUMAN_REVIEW not in obj['limits']  # tangentswarm #210: no cap
-    assert obj['limits'][board.STAGING]['max'] == 1  # the Staging place (tangentswarm #211, #381)
+    assert obj['limits'][board.STAGING]['max'] == 1  # the Merging place (tangentswarm #211, #381)
     names = {t['name']: t for t in obj['transitions']}
     assert 'pull' not in names and 'promote' not in names
     assert (names['to Human Review']['from'], names['to Ready']['from']) == ([board.STAGING], [board.STAGING])
@@ -297,7 +297,7 @@ def test_transitions_name_rules_limits_and_human_actions(tmp_path, monkeypatch):
     assert board.ACTIVE not in names['triage: active']['from']
     st, obj = e.get('/api/swarms/6/transitions')
     names = {t['name']: t for t in obj['transitions']}
-    assert 'pull' not in names and 'promote' not in names  # no staging site: the Staging step is skipped
+    assert 'pull' not in names and 'promote' not in names  # no staging site: the Merging step is skipped
     assert (names['to Human Review']['from'], names['to Ready']['from']) == ([board.AUTO_REVIEW], [board.AUTO_REVIEW])
     assert obj['limits'] == {}
 
@@ -311,7 +311,7 @@ def test_transitions_show_the_one_at_a_time_staging_route(tmp_path, monkeypatch)
     names = {t['name']: t for t in obj['transitions']}
     assert 'pull' not in names
     assert not [t for t in obj['transitions'] if t['from'] == [board.READY] and t['to'] == board.STAGING]
-    assert (names['to Staging']['from'], names['to Staging']['to']) == ([board.AUTO_REVIEW], board.STAGING)
+    assert (names['to Merging']['from'], names['to Merging']['to']) == ([board.AUTO_REVIEW], board.STAGING)
     assert names['MinBot pass']['to'] == board.AUTO_REVIEW   # it waits for the place, not in Ready
     assert (names['to Human Review']['from'], names['to Ready']['from']) == ([board.STAGING], [board.STAGING])
     assert 'human-review' in names['to Human Review']['rule'] and 'no cap' in names['to Human Review']['rule']

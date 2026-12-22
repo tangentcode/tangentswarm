@@ -108,7 +108,7 @@ export function statusKey(s: string | null | undefined): string {
   return String(s ?? '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
 }
 // Spellings that name the same column. Listed by hand: anything else is unmapped.
-// tangentswarm #795: the Staging column is shown as Merging (internal key Pending), with the same option id.
+// tangentswarm #795: the Merging column was shown as Staging (internal key Pending), with the same option id.
 const ALIASES: Record<string, string> = { canceled: 'cancelled', staging: 'merging', pending: 'merging' };
 const BY_KEY = new Map(PLACES.map((p) => [statusKey(p.column), p]));
 

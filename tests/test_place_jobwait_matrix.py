@@ -11,7 +11,7 @@ Axes:
 The Staging column is full (the place holds its one PR) in every cell: the gate step runs only
 then. Not reachable: an empty Staging column (no gate step runs), the Ready head and the Auto
 Review, Human Review and Final Review fill levels (the gate step reads none of them), Project 6
-(no Staging place), and feature flags (the change reads none). The knobs are set here with
+(no Merging place), and feature flags (the change reads none). The knobs are set here with
 monkeypatch, never the defaults."""
 import hashlib
 import itertools
@@ -89,7 +89,7 @@ def test_the_place_job_wait(monkeypatch, waits, waited, worker, labels):
     leaves, resend = expect(waits, waited, worker)
     if leaves:
         assert moved == [(5, board.IN_PROGRESS)] and S.load()['current'] is None
-        assert len(sent) == 1 and '#5 held the one-at-a-time Staging place for 120 min' in sent[0][0]
+        assert len(sent) == 1 and '#5 held the one-at-a-time Merging place for 120 min' in sent[0][0]
         assert f'Its worker is {worker}' in sent[0][0]
         job = 'fix the body' if waits == 'status' else 'screenshot'
         assert 'Do these jobs' in f.texts[0] and job in f.texts[0].lower()   # it leaves with its jobs
@@ -197,4 +197,4 @@ def test_a_failed_stall_notice_is_retried_after_the_pr_left_until_it_is_delivere
     place(g, f, [], now=T + 120).run({})                 # delivered: removed
     assert len(tries) == 3 and 'stall_retry' not in S.load()
     place(g, f, [], now=T + 180).run({})                 # duplicate pass: nothing sent again
-    assert len(tries) == 3 and '#5 held the one-at-a-time Staging place' not in ''.join(tries)
+    assert len(tries) == 3 and '#5 held the one-at-a-time Merging place' not in ''.join(tries)

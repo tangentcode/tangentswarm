@@ -23,7 +23,7 @@ outside hosts, so 7a no longer fetches other URLs: it fails them and names the t
 forms.
 
 Condition 6 (deployed + served). It was best-effort and always passed. For a PR that
-touches served files (web/, app/, api/), ENTRY (into Staging or Human Review, and the
+touches served files (web/, app/, api/), ENTRY (into Merging or Human Review, and the
 instant promote) now needs the static .deploy-sha to contain the head. A re-gate of a card
 already in Human Review (a merge-only re-gate) stays lenient. Entry also fails when
 origin/work itself is broken (work_problem): it holds conflict markers, or its latest
@@ -364,7 +364,7 @@ def check_images(body, repo, exists):
 MARKER_GREP = ['grep', '-l', '--all-match', '-e', '^<<<<<<< ', '-e', '^>>>>>>> ']  # git grep args
 
 
-# tangentswarm #602: the Staging place reads this text in a gate wait to rerun the failed Redeploy once
+# tangentswarm #602: the Merging place reads this text in a gate wait to rerun the failed Redeploy once
 REDEPLOY_FAILED = 'the latest work Redeploy run failed'
 REDEPLOY_RED = ('failure', 'timed_out', 'startup_failure')
 
@@ -593,7 +593,7 @@ def later_requests(pr):
     tangentswarm #441) and any comment with a swarm marker (swarm_marked, tangentswarm #500:
     the Codex carry-forward note, the needs-input question). [] when none, or when the read has no commit
     date (then hr-gate's own row decides). tangentswarm #136 (Codex on PR #138): Ready does
-    not prove it, so the fast Ready -> Staging move checks it from the fresh PR read."""
+    not prove it, so the fast Ready -> Merging move checks it from the fresh PR read."""
     from datetime import datetime
 
     def ts(s):

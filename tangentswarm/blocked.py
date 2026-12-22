@@ -8,7 +8,7 @@ The hold has two parts, always together:
     `Blocked by: owner/repo#N`
 
 The merge gates skip a `blocked` item: swarm-ready-merge and the Project 6 MERGE-READY merge
-(p6merge) refuse it, and the flow (Flow.columns: the hr-gate pull to Staging) leaves it out,
+(p6merge) refuse it, and the flow (Flow.columns: the hr-gate pull to Merging) leaves it out,
 as it does a parked PR.
 
 This module is plain code, no AI step:
@@ -189,8 +189,8 @@ def _closes(node, repo):
 
 # tangentswarm #623: the PR columns that make a lifted issue Active. Blocked too: a PR that
 # follows its issue's hold (tangentswarm #607) is still in Blocked when the issue is lifted.
-# The keys are board's (Pending is the Staging column); work_prs also takes their other names.
-# tangentswarm #741: Merge Queue (a PR that waits for the Staging place) is work too.
+# The keys are board's (Pending is the Merging column); work_prs also takes their other names.
+# tangentswarm #741: Merge Queue (a PR that waits for the Merging place) is work too.
 WORK_PR_COLS = ('In Progress', 'Auto Review', 'Pre-Merge', 'Merge Queue', 'Needs Input', 'Ready', 'Pending', 'Human Review',
                 'Blocked')
 
@@ -908,7 +908,7 @@ FOLLOW_MARK = '<!-- swarm-blocked-follow -->'
 FOLLOW_LIFT_MARK = '<!-- swarm-blocked-follow-lifted -->'
 # the flow columns a held issue's PR leaves for Blocked. Not Needs Input: there the PR waits for
 # an answer to its worker's question, and an answer must still reach it.
-# tangentswarm #741 (Codex on PR #742): Merge Queue too, or a held issue's PR could take the Staging place.
+# tangentswarm #741 (Codex on PR #742): Merge Queue too, or a held issue's PR could take the Merging place.
 FOLLOW_COLS = ('In Progress', 'Auto Review', 'Pre-Merge', 'Merge Queue', 'Ready', 'Pending', 'Human Review')
 
 

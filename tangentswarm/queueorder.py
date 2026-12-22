@@ -1,7 +1,7 @@
-"""The manual Merge Queue order and the Cancel request of the Staging place (tangentswarm #781).
+"""The manual Merge Queue order and the Cancel request of the Merging place (tangentswarm #781).
 
 The Merge Queue modal of the status page lets Michal reorder the PRs that wait for the
-Staging place, and cancel the PR that holds it. Both are kept here, in a file next to the
+Merging place, and cancel the PR that holds it. Both are kept here, in a file next to the
 place record (stagingplace.PATH, place.json): place-order.json.
 
     {"repos": {"<owner>/<repo>": {
@@ -9,7 +9,7 @@ place record (stagingplace.PATH, place.json): place-order.json.
         "set_at": 1766250000, "set_by": "site",
         "cancel": {"pr": 7, "head": "<sha>", "at": 1766250100, "by": "site"}}}}
 
-Why a file of its own: the Staging place reads place.json at the start of its pass and
+Why a file of its own: the Merging place reads place.json at the start of its pass and
 writes it at the end (stagingplace.Place, under the cascade lock). A write of the status
 page into place.json in that time would be lost. This file has its own lock (LOCK, flock),
 held across each read, change and write, and each write is atomic (temp file and rename).
@@ -25,10 +25,10 @@ fast-track (the approved default of #781). A PR that is not in the list (it came
 last reorder) goes after the listed ones, in the default order (fast-track first, then first
 come first served). A number in the list that does not wait any more is ignored.
 
-Cancel (Place.cancel): the PR in Staging goes back to the Merge Queue column (Auto Review on
+Cancel (Place.cancel): the PR in Merging goes back to the Merge Queue column (Auto Review on
 a board without it), at the back of the queue, marked canceled; its local test run is
 stopped; the next waiting PR starts in the same pass. The request names the PR and its head:
-the place acts only when the same PR is in Staging on the same head (AGENTS.md classes 1
+the place acts only when the same PR is in Merging on the same head (AGENTS.md classes 1
 and 5). A request that does not match is dropped. A request whose move fails stays, so the
 next pass tries again (class 3).
 """

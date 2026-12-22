@@ -196,9 +196,9 @@ def test_the_reason_is_the_minbot_check_now_and_what_the_re_check_does():
     green = lambda h, repo: [{'name': 'Linux', 'status': 'completed', 'conclusion': 'success'}]
     running = lambda h, repo: [{'name': 'Linux', 'status': 'in_progress', 'conclusion': None}]
     # platform #646 and #662: a clean Codex review and green CI, yet nothing moved them
-    # tangentswarm #411: under the Staging place a pass waits in Auto Review; it never says Ready
+    # tangentswarm #411: under the Merging place a pass waits in Auto Review; it never says Ready
     why = autosit.reason(Gql({}, details={646: details()}), pr(), runs=green)
-    assert why == ('MinBot check now: it passes; the PR stays in Auto Review and waits for its Staging turn, '
+    assert why == ('MinBot check now: it passes; the PR stays in Auto Review and waits for its Merging turn, '
                    'unless an hr-gate row (1, 2, 3 or 5) fails')
     assert 'Ready' not in why
     thread = {'isResolved': False, 'isOutdated': False,
@@ -228,7 +228,7 @@ def test_the_default_reason_reads_the_pr_and_goes_in_the_report(monkeypatch):
     r = Rig()
     autosit.run(Gql({4: [node(646, T0)]}, details={646: details()}), T0 + 5 * H, apply=True,
                 send=r.send, queue=r.queue, hours=4)
-    assert 'MinBot check now: it passes; the PR stays in Auto Review and waits for its Staging turn' in r.bodies[0]
+    assert 'MinBot check now: it passes; the PR stays in Auto Review and waits for its Merging turn' in r.bodies[0]
     assert 'moves it to Ready' not in r.bodies[0]  # tangentswarm #411: a platform pass waits for the place
 
 
@@ -284,7 +284,7 @@ def test_the_watchdog_runs_it_at_startup_and_then_every_half_hour():
 
 def test_a_pr_that_waits_for_the_staging_place_is_not_stuck(monkeypatch):
     """tangentswarm #211: a PR that passed its MinBot check on its head waits in Auto Review for
-    the Staging place. The timer logs it as waiting: no re-check, no report."""
+    the Merging place. The timer logs it as waiting: no re-check, no report."""
     from tangentswarm import stagingplace
     stagingplace.note_waiting(646, HEAD)
     g = Gql({4: [node(646, T0), node(662, T0)]})
@@ -292,7 +292,7 @@ def test_a_pr_that_waits_for_the_staging_place_is_not_stuck(monkeypatch):
     lines = r.run(g, T0 + 5 * H)
     assert r.queued == [['--minbot', '662']]
     assert '#646' not in r.bodies[0] and '#662' in r.bodies[0]
-    assert any(l.startswith('tangentcode/platform#646: waits for the Staging place') for l in lines)
+    assert any(l.startswith('tangentcode/platform#646: waits for the Merging place') for l in lines)
     stagingplace.save({'current': None, 'waiting': {}})  # it no longer waits: the same PR is a stall
     r = Rig()
     r.run(Gql({4: [node(646, T0)]}), T0 + 50 * H)

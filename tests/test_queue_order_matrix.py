@@ -1,5 +1,5 @@
 """State matrix of tangentswarm #781 (matrix rule #243): the manual Merge Queue order and Cancel
-of the Merge Queue modal, in the Staging place (stagingplace.queue_key, admit, Place.cancel).
+of the Merge Queue modal, in the Merging place (stagingplace.queue_key, admit, Place.cancel).
 
 Axes the change reads:
   - Staging: empty, or full (one PR, the place holds it; the Cancel target);
@@ -13,7 +13,7 @@ Axes the change reads:
     waits in Auto Review, as on a board with no staging site);
   - the Cancel request: none, matching, stale (other PR, other head, the place is empty).
 Human Review and Final Review: neither the order nor Cancel reads them. No feature flag is
-read by the change. Project 6 has no Staging place (no staging site): the place and the modal
+read by the change. Project 6 has no Merging place (no staging site): the place and the modal
 only run for the staging board's repo (advance.REPO), so no Project 6 cell is reachable; the
 pure order rule is the same function on every board.
 """

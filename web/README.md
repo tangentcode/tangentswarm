@@ -178,7 +178,7 @@ move an issue card.
     but no repo (cascade MinBot checks, `gh` and `minbot` commands, the launcher, slots, the
     stop hook) goes to `owner/repo#n` when its notes name that repo (`-R`, `--repo`,
     `owner/repo#n`), or else when the number has rows of only one repo in the last 14 days.
-    The same number in two repos: the row goes nowhere. The Staging place lines of the global
+    The same number in two repos: the row goes nowhere. The Merging place lines of the global
     cascade rows (`place: #N tests started ...`) go to each PR of the place repo that they name;
     a run of `tests still running` shows once. These rows never reset the stopwatch.
   - At the top of the history is a stacked bar of where the time went (#675,
@@ -562,9 +562,9 @@ Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests
 The **Merge Queue** button on the top line, right after **Events**, and its status icon
 (tangentswarm #779, `src/merge-queue.ts`) open a modal (`src/merge-queue-modal.ts`):
 
-- One tab across the top for each board that runs a Staging place. The tab shows the PR in
-  Staging and the count that waits, or `✓ empty`. A tab switch changes both sides.
-- Left: a column of cards in the Boards card shape. The PR in Staging is pinned at the top. It
+- One tab across the top for each board that runs a Merging place. The tab shows the PR in
+  Merging and the count that waits, or `✓ empty`. A tab switch changes both sides.
+- Left: a column of cards in the Boards card shape. The PR in Merging is pinned at the top. It
   is not draggable, and it shows the step and the time since the step changed. Its **Cancel**
   button asks for a confirm. Below it, the waiting PRs in merge order, with `fast-track`,
   `human-review` and `canceled` marks and the wait time. Drag a card, or use the hover buttons
@@ -576,19 +576,19 @@ The **Merge Queue** button on the top line, right after **Events**, and its stat
 
 Data and writes (`server/merge-queue-api.mts`, `server/merge_queue.py`, no GitHub call):
 
-- `GET /status/api/merge-queue`: the places, each with the PR in Staging and the waiting PRs in
+- `GET /status/api/merge-queue`: the places, each with the PR in Merging and the waiting PRs in
   merge order. Titles and labels come from the kept board snapshot. The modal reads it every 2 s
   while it is open, and at once after a write.
 - `POST /status/api/merge-queue/order` `{"repo", "order": [n, ...]}`: the manual order.
-- `POST /status/api/merge-queue/cancel` `{"repo", "pr", "head"}`: cancel the PR in Staging.
+- `POST /status/api/merge-queue/cancel` `{"repo", "pr", "head"}`: cancel the PR in Merging.
 - A write needs the login cookie of the site, the same origin and a JSON body. The script
   checks it again against the place record: an order may name only waiting PRs, and a Cancel
-  must name the PR in Staging on its head (else 409).
+  must name the PR in Merging on its head (else 409).
 
 The order and the Cancel request are kept in `place-order.json` next to the place record
-(`tangentswarm/queueorder.py`, keyed by repo, with its own lock). The Staging place reads them:
+(`tangentswarm/queueorder.py`, keyed by repo, with its own lock). The Merging place reads them:
 a PR in the manual order goes before every PR that is not in it, also before a fast-track PR
 (the manual order overrides fast-track). Cancel: on its next pass (the Cancel asks for one), the
-place moves the PR from Staging back to Merge Queue (Auto Review on a board without that column),
+place moves the PR from Merging back to Merge Queue (Auto Review on a board without that column),
 stops its local test run, marks it `canceled`, puts it at the back of the queue, and starts the
 next waiting PR. When no other PR waits, the canceled PR starts again.

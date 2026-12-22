@@ -1,4 +1,4 @@
-"""tangentswarm #738: Staging priority, holds across runs, and wait diagnostics of test-slot."""
+"""tangentswarm #738: Merging priority, holds across runs, and wait diagnostics of test-slot."""
 import fcntl
 import json
 import os
@@ -292,7 +292,7 @@ def test_the_wait_log_names_the_hold_a_worker_yields_to(fallback, monkeypatch, c
         monkeypatch.setattr(testslot.time, 'sleep', sleep)
         assert testslot.main(['true'], run=lambda *a: (0, False, False)) == 0
     err = capsys.readouterr().err
-    assert f'yielding to Staging priority hold {hold}' in err and 'platform#1171' in err
+    assert f'yielding to Merging priority hold {hold}' in err and 'platform#1171' in err
 
 
 def test_no_wait_log_before_the_threshold(fallback, monkeypatch, capsys):

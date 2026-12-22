@@ -1,11 +1,11 @@
-"""swarm-mainmerge: after main moves, recheck ONLY "merges cleanly with main" per Staging PR.
+"""swarm-mainmerge: after main moves, recheck ONLY "merges cleanly with main" per Merging PR.
 
-tangentswarm #210: a Ready PR that already went through Staging is on staging too (it waits
+tangentswarm #210: a Ready PR that already went through Merging is on staging too (it waits
 for the owner bot's merge), so it gets the same recheck; its card column is in its 'col'.
 
 A merge to main used to force full rechecks (hr-gate --sweep --demote, pending-promote),
-each several minutes under the serial lock. Nothing else a Staging PR passed at entry
-depends on main. So on a new main SHA, each Staging PR gets one local merge-tree probe
+each several minutes under the serial lock. Nothing else a Merging PR passed at entry
+depends on main. So on a new main SHA, each Merging PR gets one local merge-tree probe
 (no API call; cached per (main, head)). A PR that conflicts goes to In Progress and gets
 a merge-main relay (merge commit, no rebase). A clean PR is left alone.
 
@@ -138,11 +138,11 @@ def deliver(pr, text, find=find_pane, tell=None, clear=None):
 
 def recheck(staging, main, clean, move, say, details=None, dry=False, cache_path=None,
             send=deliver, now=None, give=None, repo=None):
-    """Relay a merge-main to each Staging PR that conflicts with the new main, and move it to
+    """Relay a merge-main to each Merging PR that conflicts with the new main, and move it to
     In Progress. give(pr, text, relay path) -> (ok, note) is the revive-capable handoff
     (Flow.hand_off): its Claude gets the relay now, or the relay waits for a Claude, and the
     card moves in both cases (tangentswarm #101: drop parking). Without give, send() to a
-    live pane only; when that fails, the card stays in Staging (NEEDS_WORKER) and nothing is
+    live pane only; when that fails, the card stays in Merging (NEEDS_WORKER) and nothing is
     held. Returns the PR numbers that conflict. repo (owner/name): the move's reason is
     recorded first (movewhy, tangentswarm #157), so the reject relay of a Human Review card
     carries it."""

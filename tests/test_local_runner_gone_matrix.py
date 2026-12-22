@@ -1,6 +1,6 @@
 """State matrix of tangentswarm #752 (matrix rule #243): a local Staging test runner that died,
 was interrupted or did not start is a runner error ('error', as #712), not a test failure. The
-Staging place and the Ready merge hold the PR and start the run again after setup_retry_s();
+Merging place and the Ready merge hold the PR and start the run again after setup_retry_s();
 nobody sends the PR back.
 
 Axes:
@@ -12,7 +12,7 @@ Axes:
     (past it: start() runs the head again);
   - the GitHub Actions run of the head: none and red (the local record decides; GitHub is
     never read or started for a runner error);
-  - the place: the Staging place tests step (stagingplace.Place.step_tests) and the Ready
+  - the place: the Merging place tests step (stagingplace.Place.step_tests) and the Ready
     merge CI check (readymerge.ReadyMerge.ci_problem);
   - the repo's mode: local by the override and local by config.toml (in github mode the local
     record is never read: test_staging_tests_mode_matrix covers that);
@@ -158,7 +158,7 @@ def test_ready_merge_ci_check(tmp_path, monkeypatch, spawn, mode, record, age, g
 
 
 def test_two_places_start_one_rerun(monkeypatch, spawn):
-    """Edge cases 2 and 4: the Staging step and the Ready merge both see an old runner-death
+    """Edge cases 2 and 4: the Merging step and the Ready merge both see an old runner-death
     record in one pass. The first start() runs the head again; the second finds it running."""
     set_record('legacy-exited', 'old', PTW, monkeypatch)
     assert L.verdict(PTW, H)[0] == 'error'

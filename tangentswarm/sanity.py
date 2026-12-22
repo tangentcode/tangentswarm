@@ -23,7 +23,7 @@ The checks (each one has a rule id; docs/sanity-check.md is the full list):
   open-pr-in-done        an open PR in Done (Done holds merged PRs)
   open-pr-in-canceled    an open PR in Canceled (Canceled holds closed PRs)
   not-draft              a ready PR in In Progress, Needs Input or Blocked (draft PRs only)
-  draft                  a draft PR in Auto Review, Ready, Staging or Human Review
+  draft                  a draft PR in Auto Review, Ready, Merging or Human Review
   no-live-claude         an In Progress PR with no live Claude in a worktree on its branch
                          (not one that waits for a Claude: unstarted or a queued revive, #101;
                          a Claude parked in ~/var/claude-parked.tsv counts as live, #261; so

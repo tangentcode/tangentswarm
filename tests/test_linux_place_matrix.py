@@ -13,7 +13,7 @@ Axes:
   - another hr-gate row (3, Codex) green or red, so a skip never hides another failure;
   - Staging: empty or held by another PR (the wait record does not depend on it).
 Project 4 only: advance.REPO is the platform repo. Project 6 has no staging site and no
-Staging place, so the MinBot step does not run there. No feature flag: the place is the only
+Merging place, so the MinBot step does not run there. No feature flag: the place is the only
 Staging behavior (tangentswarm #381).
 """
 import itertools
@@ -82,7 +82,7 @@ def test_row5_in_the_minbot_check(monkeypatch, events, row5, column, codex, stag
     if not passes and not ok5 and not (left and column == 'Auto Review'):
         assert '5 Linux CI: ' in '\n'.join(out)
     if not ok5 and left and column == 'Auto Review':
-        assert any(line.endswith('the Staging place runs them') for line in out)
+        assert any(line.endswith('the Merging place runs them') for line in out)
 
 
 @pytest.mark.parametrize('why', [ROW5[k][1] for k in ROW5 if not ROW5[k][0]])

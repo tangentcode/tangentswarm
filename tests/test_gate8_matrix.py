@@ -1,4 +1,4 @@
-"""State matrix of tangentswarm #441 (matrix rule #243): the Staging place's gate row 8 ("no
+"""State matrix of tangentswarm #441 (matrix rule #243): the Merging place's gate row 8 ("no
 later human request") never reads a Ready sweep note as Michal's request.
 
 The live hr-gate counts every tangentstorm comment after the head. Before #441 the Ready sweep
@@ -16,7 +16,7 @@ Axes:
     with Michal's request after them;
   - the head of Ready: empty, unlabeled, human-review (the place's gate step does not read it);
   - Human Review: empty, partly full, full (no cap since #210: the gate step does not read it).
-Project 4 only: the Staging place runs on the platform board. Project 6 has no staging site,
+Project 4 only: the Merging place runs on the platform board. Project 6 has no staging site,
 so no gate row 8 runs there. No feature flag is read by the changed code.
 """
 import itertools

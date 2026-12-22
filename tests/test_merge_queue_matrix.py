@@ -1,6 +1,6 @@
 """tangentswarm #741: the Merge Queue column, between Auto Review and Staging.
 
-A PR that passed the MinBot check waits for the Staging place in Merge Queue, on a board with a
+A PR that passed the MinBot check waits for the Merging place in Merge Queue, on a board with a
 staging site and an option id for the column. Without the id it waits in Auto Review, as before.
 The state matrix: the Staging column empty or full; the Ready head unlabeled or human-review;
 Merge Queue empty, partly full (one PR) and full (several PRs, fast-track and first come first
@@ -131,7 +131,7 @@ def test_the_pr_enters_staging_from_merge_queue(mq):
     g, f, out = G(), F(), []
     g['place_card'] = reader({MQ: [A5]})
     place(g, f, out).run({MQ: [A5]})
-    assert f"place: #5 {MQ} -> {ST}: the place is free" in out
+    assert f"place: #5 {MQ} -> Merging: the place is free" in out
     assert S.load()['waiting'] == {} and S.load()['current']['pr'] == 5
 
 
@@ -255,13 +255,13 @@ def test_a_minbot_pass_moves_the_card_to_merge_queue(monkeypatch, mq):
     adv, out, moves, d = adv_with(monkeypatch, lambda n: dict(state='OPEN', head=H, item='I7', col=AR))
     assert adv.minbot_pass({AR: [card(7)]}, details=d), adv.why
     assert moves == [('I7', MQ)] and S.waiting_on(7, H)
-    assert out[-1] == f"MinBot-pass #7 at {H[:8]}: {AR} -> {MQ}, waits for the Staging place"
+    assert out[-1] == f"MinBot-pass #7 at {H[:8]}: {AR} -> {MQ}, waits for the Merging place"
 
 
 def test_a_minbot_pass_without_the_column_keeps_the_card_in_auto_review(monkeypatch):
     adv, out, moves, d = adv_with(monkeypatch, lambda n: pytest.fail('no read without the column'))
     assert adv.minbot_pass({AR: [card(7)]}, details=d)
-    assert moves == [] and out[-1] == f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Staging place"
+    assert moves == [] and out[-1] == f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Merging place"
 
 
 @pytest.mark.parametrize('now', [
@@ -327,11 +327,11 @@ def test_the_transitions_go_auto_review_merge_queue_staging(monkeypatch):
     def steps(b):
         return {t['name']: (t['from'], t['to']) for t in status_api.transitions(b)['transitions']}
     off = steps(board.DEFAULT)
-    assert off['MinBot pass'] == ([AR], AR) and off['to Staging'] == ([AR], ST)
+    assert off['MinBot pass'] == ([AR], AR) and off['to Merging'] == ([AR], ST)
     assert 'new head in Merge Queue' not in off
     turn_on(monkeypatch)
     on = steps(board.DEFAULT)
-    assert on['MinBot pass'] == ([AR], MQ) and on['to Staging'] == ([MQ], ST)
+    assert on['MinBot pass'] == ([AR], MQ) and on['to Merging'] == ([MQ], ST)
     assert on['new head in Merge Queue'] == ([MQ], AR)
     assert MQ in on['back to work'][0]
     assert MQ in on['needs input'][0] and MQ not in off['needs input'][0]  # Codex on PR #742

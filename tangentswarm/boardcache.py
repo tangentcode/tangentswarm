@@ -32,7 +32,7 @@ a mover does not use (a new issue or card, a new PR, a body edit) marks the cach
 dirty: the movers (the promote fast path, the cascade's promote and fill) read with stale_ok
 and act on the cache at once; every other reader reads the board again as before. Issue and
 PR labels and milestones (the pick order) are followed from the event itself (op 'issue',
-op 'pr'). A card move the cache cannot follow is dirty only when it touches Ready, Staging
+op 'pr'). A card move the cache cannot follow is dirty only when it touches Ready, Merging
 or Human Review (FLIGHT).
 """
 import contextlib
@@ -332,7 +332,7 @@ def _apply(d, op):
 
 def _soft(d, op):
     """tangentswarm #136: True when an op the cache cannot follow touches only what the movers
-    do not read (they read the open PRs in Ready, Staging and Human Review: column, head,
+    do not read (they read the open PRs in Ready, Merging and Human Review: column, head,
     draft, labels, milestones). Such an op makes the cache stale, not dirty."""
     kind = op.get('op')
     if kind in ('stale', 'issue'):
@@ -409,7 +409,7 @@ def ops_for(event, p):
             return [{'op': 'item-gone', 'item': item.get('node_id')}]
         if action in ('created', 'converted'):  # tangentswarm #136: its Status move follows
             return [{'op': 'stale'}]
-        if action == 'restored':  # it comes back in its old column, maybe Staging
+        if action == 'restored':  # it comes back in its old column, maybe Merging
             return [{'op': 'dirty'}]
         return []
     if ((p.get('repository') or {}).get('full_name') or '') != REPO:
@@ -421,7 +421,7 @@ def ops_for(event, p):
             return []
         if action == 'closed':
             return [{'op': 'gone', 'kind': 'PullRequest', 'number': n}]
-        if action == 'opened':  # tangentswarm #136: a new PR is not in Ready, Staging or Human Review
+        if action == 'opened':  # tangentswarm #136: a new PR is not in Ready, Merging or Human Review
             return [{'op': 'stale'}]
         if action == 'reopened':
             return [{'op': 'dirty'}]

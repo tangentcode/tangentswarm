@@ -1,9 +1,9 @@
 """swarm-promoted: the refill daemon, with no LLM in the path.
 
 tangentswarm #211, #381 (Michal 2026-12-07: "I don't even want it to be a flag. I want this to
-be the behavior."): the Staging place (tangentswarm.stagingplace) is the only thing that moves
-a card into or out of Staging, one PR at a time. This daemon does not move cards: there is no
-fast path from Staging to Human Review, no re-gate of a leftover Staging head and no pull
+be the behavior."): the Merging place (tangentswarm.stagingplace) is the only thing that moves
+a card into or out of Merging, one PR at a time. This daemon does not move cards: there is no
+fast path from Merging to Human Review, no re-gate of a leftover Merging head and no pull
 from Ready. It only makes sure that the cascade, which runs the place, runs soon enough.
 
 A systemd user service. Every POLL seconds (or at once on SIGUSR1, which a webhook
@@ -12,7 +12,7 @@ receiver may send) it reads the Project 4 Status column of every PR from the boa
 SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
 
   1. When main moved (git ls-remote each poll, no API quota): recheck ONLY "merges
-     cleanly with main" for each Staging PR, each Ready PR already on staging and each
+     cleanly with main" for each Merging PR, each Ready PR already on staging and each
      Human Review PR (tangentswarm.mainmerge). A conflict goes to In Progress with a
      merge-main relay; a clean PR is left alone. Then a pre-staging run starts (#209).
   2. Queued gate requests: a caller that found the serial lock busy queued its command
@@ -39,7 +39,7 @@ SWARM_BOARD_SYNC seconds, 30 min, and logs what the events missed). Then:
   each_second that read GitHub (the Backlog pull, the held wakes, the Codex ask retries, the
   draft retries, the blocked sweep) do not run, so nothing is tried again every few seconds.
 
-  tangentswarm #520 (platform #913): a GitHub rate limit does not stop the Staging place. A
+  tangentswarm #520 (platform #913): a GitHub rate limit does not stop the Merging place. A
   promote pass that the limit skipped is kept on disk (tangentswarm.limitq). Every
   limitq.CHECK_EVERY s (limit_work) the daemon looks at it: when the limit is over (the reset
   time came and `gh api rate_limit` shows GraphQL points, or it shows them early) it queues the
@@ -128,7 +128,7 @@ _QUEUE_WINDOW = {'last': None}
 
 def keep_queue_window(ensure=None):
     """tangentswarm #779: make the merge-queue tmux window again when it is gone (it shows the
-    Staging place and its local test run live). Says only a change of the outcome, so a
+    Merging place and its local test run live). Says only a change of the outcome, so a
     missing session is not said on each pass. Never raises."""
     try:
         if ensure is None:
@@ -263,7 +263,7 @@ def staging_order(staging, details, queue, active=None):
 
 
 def staging_head(cols, queue):
-    """The Staging PR that goes next by queue order alone (no labels read)."""
+    """The Merging PR that goes next by queue order alone (no labels read)."""
     order = staging_order(cols.get(board.STAGING, []), {}, queue)
     return order[0] if order else None
 
@@ -331,7 +331,7 @@ class Promoter:
     def cascade_due(self, cols, main_moved, now=None):
         """Why to queue `swarm-advance --cascade` now, or None. tangentswarm #210: Human Review
         has no target, so its count queues nothing. A main move queues it, and so does the
-        Staging place backstop (a PR in the place or waiting for it) every stagingplace.EVERY s.
+        Merging place backstop (a PR in the place or waiting for it) every stagingplace.EVERY s.
         tangentswarm #709: the waiters backstop (waiters_due) every WAITERS_EVERY s."""
         now = time.time() if now is None else now
         self.last_hr = len(cols.get(board.HUMAN_REVIEW, []))
@@ -419,10 +419,10 @@ class Promoter:
             prev, self.last_deploy = self.last_deploy, key
         from . import stagingplace
         pulls = flow.load_pulls()
-        cur = stagingplace.occupant()  # tangentswarm #211: the PR in the Staging place waits on a deploy too
+        cur = stagingplace.occupant()  # tangentswarm #211: the PR in the Merging place waits on a deploy too
         if (not pulls and not cur) or key == prev:
             return None
-        names = ', '.join([f"#{d['pr']}" for d in pulls] + ([f"#{cur.get('pr')} in the Staging place"] if cur else []))
+        names = ', '.join([f"#{d['pr']}" for d in pulls] + ([f"#{cur.get('pr')} in the Merging place"] if cur else []))
         if prev is None:
             return f"pulls in flight ({names}): first .deploy-sha check"
         new = ', '.join(f"{k} {sha[:8] if sha else '-'}" for k, sha in key if (k, sha) not in prev)
@@ -569,7 +569,7 @@ class Promoter:
 
     def limit_work(self, now=None, probe=None):
         """tangentswarm #520: every limitq.CHECK_EVERY s, the promotes that a rate limit skipped
-        (limitq) and the Staging place during a limit. Returns 'retry' (the limit is over: the
+        (limitq) and the Merging place during a limit. Returns 'retry' (the limit is over: the
         cascade is queued, the pause ends), 'place' (the limit is on: a place-only pass is
         queued), or None.
 
@@ -1009,13 +1009,13 @@ class Promoter:
         return gatelock.drain(gatelock.run_held, say)
 
     def main_pass(self, cols, moved, main):
-        """Main moved: recheck only "merges cleanly with main" for the Staging PRs left, for
+        """Main moved: recheck only "merges cleanly with main" for the Merging PRs left, for
         the Ready PRs already on staging (tangentswarm #210: they wait there for their merge;
         a conflict with main would also block the future main of every later pull), and for
         every Human Review PR (tangentswarm #157, platform #591: Michal merges it, so a merge
         to main that makes it conflict sends it back to In Progress with a merge-main relay).
         A PR this pass moved on is checked in the column it went to, also when a lagging
-        read still shows it in Staging."""
+        read still shows it in Merging."""
         from . import fill, flow, mainmerge
         staged = fill.staged(cols, gate_times(self.log_text()))
         staging = [p if p['number'] not in moved else dict(p, col=boards.card_route(p))
@@ -1154,14 +1154,14 @@ class Promoter:
         if why:
             self.queue_cascade(why)
         if main_moved:
-            say(f"main is at {main[:8]} (was {(self.last_main or 'unknown')[:8]}): Staging merge recheck")
+            say(f"main is at {main[:8]} (was {(self.last_main or 'unknown')[:8]}): Merging recheck")
         # tangentswarm #411: due only; #754: a stale claim (its drainer died) also needs a drain
         return main, main_moved, gatelock.queued(now=time.time()) + gatelock.stale_claims()
 
     def once(self, retry=False):
         """One check. Returns 'idle', 'busy' or 'promoted'. A retry after busy goes straight
         to the lock. tangentswarm #116: the columns come from the event-fed board cache. The
-        Staging place moves the cards (tangentswarm #211, #381): this daemon only queues the
+        Merging place moves the cards (tangentswarm #211, #381): this daemon only queues the
         cascade, drains queued gate requests and rechecks against a new main."""
         main = main_moved = None
         waiting = gatelock.queued(now=time.time())

@@ -5,12 +5,12 @@ the owner bot.
   - the gate queue drain (gatelock.drain): a run that ends EXIT_BUSY (75: busy or a rate
     limit) or that fails to run is queued again with backoff, not dropped;
   - the cascade under a rate limit queues itself again for after the reset;
-  - the Staging place records the time and note of each pass that checked its PR
+  - the Merging place records the time and note of each pass that checked its PR
     (stagingplace.last_result), and the watchdog counts a stall from that time.
 
 State matrix (rule #243): the Staging column empty and full (the place holds one PR, its
 cap); its PR checked by a recent pass, by an old pass, or never; the board Project 4 (the
-only board with a Staging place; Project 6 has no Staging column, so the watchdog sees no
+only board with a Merging place; Project 6 has no Staging column, so the watchdog sees no
 card there); SWARM_WATCH on (the watchdog runs) and off (no watchdog thread, nothing to
 alert). PROMOTE_GRACE and the retry knobs are read or set here, never assumed.
 """
@@ -212,7 +212,7 @@ def test_a_rate_limited_cascade_queues_itself_for_after_the_reset(tmp_path, monk
     assert 'queued again for swarm-promoted' in out[-1]
 
 
-# -- the Staging place records each promote result ---------------------------------------------
+# -- the Merging place records each promote result ---------------------------------------------
 
 from test_stagingplace import F, G, H, card, ok, place  # noqa: E402
 

@@ -24,7 +24,7 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            one deduped log line and swarmbot is not woken
   ci       a completed check suite on the PR head: red -> relay to the worker, card In
            Progress (only with a worker); green -> minbot (Auto Review, or Ready: a fix in
-           place, tangentswarm #154) or cascade (Staging); red only from cancelled runs ->
+           place, tangentswarm #154) or cascade (Merging); red only from cancelled runs ->
            rerun each cancelled workflow run once per attempt, no relay, the card stays
            (tangentswarm #429)
   tip_ci   a completed run on a <branch>-vN pre-merge tip (no PR): the PR whose pre-merge
@@ -48,11 +48,11 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            back. It comments first, then moves; the comments since the head and before the
            move go to the worker. A move with no such comment is the swarm's own (it relays
            its own reason) and is not relayed again
-  merged   SIGUSR1 to swarm-promoted first (tangentswarm #67: Staging moves on at once),
+  merged   SIGUSR1 to swarm-promoted first (tangentswarm #67: Merging moves on at once),
            then the cascade, card Done, close each linked issue and its card Done, park the
            worker, active-gate sweeps
   closed   SIGUSR1 to swarm-promoted first, card Canceled; a close in Human Review or
-           Staging queues the cascade (tangentswarm #136: its slot refills at once)
+           Merging queues the cascade (tangentswarm #136: its slot refills at once)
   closed_issue  after 'closed' (tangentswarm #679): each open issue of this repo that the
            closed PR closes goes Active -> Backlog when no open PR closes it now
   issue_closed  an issue closed while its card is in an open column (any column but Done and
@@ -666,7 +666,7 @@ def _classify(event, p):
             return [Action('handoff', n, f"new head {(pr.get('head') or {}).get('sha', '')[:8]}",
                            dict(head=(pr.get('head') or {}).get('sha'), push=True))]
         if action == 'edited':
-            return [Action('edited', n, 'PR body edited (a Staging gate may pass now)')]
+            return [Action('edited', n, 'PR body edited (a Merging gate may pass now)')]
         return [Action('skip', pr=n, why=f'pull_request {action}')]
 
     if event == 'issues':
@@ -951,7 +951,7 @@ def _card_move(p, b, frm, to, node, wake, moved_at):
         # the card goes to Blocked (Executor.hold_blocked).
         return [Action('answered', 0, f'Michal answered the question (card to {to})',
                        dict(node=node, board=b.number, backlog=True))]
-    # tangentswarm #144: a card that leaves Human Review, Staging or Ready (or reaches one of
+    # tangentswarm #144: a card that leaves Human Review, Merging or Ready (or reaches one of
     # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
     fill_cols = (board.HUMAN_REVIEW, board.STAGING, board.READY)
     if frm in fill_cols or to in fill_cols or to == board.DONE:
@@ -1663,7 +1663,7 @@ class Executor:
     def minbot_answered(self, n, head, full):
         """tangentswarm #625 (platform #125, 2026-12-14): a PR that comes back to Auto Review on a
         head Codex already answered gets no new Codex receipt, and the receipt is what queues
-        its MinBot check. Without that check it never waits for the Staging place. So the
+        its MinBot check. Without that check it never waits for the Merging place. So the
         check of that head is queued here, the same as for a receipt. Nothing is queued when
         the read is of another head or a Codex review of the head is still running."""
         from . import codexrounds
@@ -1742,7 +1742,7 @@ class Executor:
         if col in (board.AUTO_REVIEW, board.READY):  # tangentswarm #154: a Ready fix in place too
             return self.minbot(a.pr)
         if col == board.STAGING:
-            return self.cascade(f'CI green on Staging #{a.pr}')
+            return self.cascade(f'CI green on Merging #{a.pr}')
         self.note(f"#{a.pr}: CI green; the card is in {col}: nothing to do")
 
     def rerun_cancelled(self, n, head, cancelled, col):
@@ -2135,7 +2135,7 @@ class Executor:
 
     def unlabel_approved(self, repo, n, at=''):
         """tangentswarm #472: a move from Human Review to Ready removes the human-review
-        label from PR n and from every issue it closes, so a later head routes Staging -> Ready
+        label from PR n and from every issue it closes, so a later head routes Merging -> Ready
         with no second Human Review stop. tangentswarm #487: whoever made the move (Michal or
         a bot). Only that move calls this (the approved path of do_ready); the swarm's own
         tools never make it (#210). at: the time of the move.
@@ -3058,11 +3058,11 @@ class Executor:
         return item, cur
 
     def do_edited(self, a):
-        """An edit of a PR's body or screenshots: a cascade. For a PR in Staging the cascade runs
-        the Staging place (tangentswarm #211, #381): only the place moves its PR out of Staging."""
+        """An edit of a PR's body or screenshots: a cascade. For a PR in Merging the cascade runs
+        the Merging place (tangentswarm #211, #381): only the place moves its PR out of Merging."""
         _, col = self.card(a.pr)
         if col == board.STAGING:
-            self.note(f"#{a.pr} in the Staging place was edited: the cascade runs the place")
+            self.note(f"#{a.pr} in the Merging place was edited: the cascade runs the place")
         return self.cascade(a.why)
 
     def do_p6merge(self, a):

@@ -450,7 +450,7 @@ def test_the_transitions_go_auto_review_pre_merge_merge_queue_merging(monkeypatc
     on = steps(board.DEFAULT)
     assert on['MinBot pass'] == ([AR], PM) and on['Pre-Merge pass'] == ([PM], MQ)
     assert on['Pre-Merge fail'] == ([PM], IP) and on['new head in Pre-Merge'] == ([PM], AR)
-    assert on['to Staging'] == ([MQ], ST)
+    assert on['to Merging'] == ([MQ], ST)
     assert PM in on['back to work'][0] and PM in on['needs input'][0]
 
 

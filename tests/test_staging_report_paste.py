@@ -49,8 +49,8 @@ STUCK_TEXT = [
 ]
 STUCK = '\n'.join(STUCK_TEXT + [BAR, FOOTER, '', ''])
 BLANK = '\n'.join(['● Done.', '', BAR, '❯ ', BAR, FOOTER])
-TYPED = '\n'.join(['● Done.', '', BAR, '❯ Coordinator: #1227 left the Staging place', BAR, FOOTER])
-RELAY = "Coordinator: #1227 left the Staging place: local tests on a0a0ab4c failed: ... | ❯ paint x.test.mts"
+TYPED = '\n'.join(['● Done.', '', BAR, '❯ Coordinator: #1227 left the Merging place', BAR, FOOTER])
+RELAY = "Coordinator: #1227 left the Merging place: local tests on a0a0ab4c failed: ... | ❯ paint x.test.mts"
 
 
 class Pane:

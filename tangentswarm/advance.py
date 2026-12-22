@@ -3,19 +3,19 @@
 The swarmbot loop ran flow-status, then decided by hand which card to move. This does
 the first useful step, nearest Human Review first:
 
-  1. promote   a Staging PR passes the cheap check (tangentswarm #210: it moves on by its
+  1. promote   a Merging PR passes the cheap check (tangentswarm #210: it moves on by its
                label, human-review to Human Review with no cap, else Ready)
                (tangentswarm.promoted fast path: gate pass at this head, open, not a
                draft, not stacked, no later human comment, staging serves the head,
                clean merge with main and each Human Review head): move it.
-  2. pull      a pull is running, or Staging is short and Ready has a PR: the swarm-flow
+  2. pull      a pull is running, or Merging is short and Ready has a PR: the swarm-flow
                pull step (one work merge, then hr-gate --apply on the pulled head, which
                checks the image URLs and the static .deploy-sha) or its advance.
   3. minbot    an Auto Review PR passes minbot_check (tangentswarm #154: the head Codex
                reviewed, not a draft, no open question for Michal, no conflict with main,
                no open Codex thread on the head, Codex clean on it, every CI job green)
                and hr-gate rows 1, 2, 3 and 5: the card stays in Auto Review and waits for
-               its Staging turn (the Staging place, tangentswarm #211, #381). hr-gate condition 4
+               its Merging turn (the Merging place, tangentswarm #211, #381). hr-gate condition 4
                runs the same minbot_check on the head itself, so no pass comment is posted
                and nothing waits on one. An Auto Review PR that stays only because of an
                open Codex thread on its head or a conflict with main goes back to rework
@@ -523,7 +523,7 @@ def ci_problem(runs):
     timed-out job is never green (platform #516: "Linux mna tests" failed at 10:17 PM ET and
     a MinBot pass at 10:20 PM ET still said "CI green (5 checks)"); a job still running is
     not green yet. Skipped and neutral jobs are fine here: the MinBot check does not start
-    the tests (with SWARM_STAGING_PLACE=1 the Staging place does, tangentswarm #211). hr-gate
+    the tests (with SWARM_STAGING_PLACE=1 the Merging place does, tangentswarm #211). hr-gate
     row 5 needs real Linux mna and rs runs, and a skipped one fails it (row_text, #203).
     tangentswarm #257: only the run of each check that counted_runs picks is read."""
     runs = counted_runs(runs)
@@ -663,7 +663,7 @@ MISSING_LINUX = re.compile(r'CI PR merged: missing Linux [a-z/]+ checks on this 
 def linux_left_to_place(why):
     """tangentswarm #412 (platform #758): True when hr-gate row 5 fails only because no real
     Linux mna or rs run is on the head: every Linux job it names was skipped (no `run-ci`
-    label, #203), or there is no Linux check at all. The Staging place runs those tests on
+    label, #203), or there is no Linux check at all. The Merging place runs those tests on
     the exact head (its step 1) and runs row 5 again at its gate (step 4), so the MinBot
     check in Auto Review does not wait for them. A red, cancelled or running Linux job, or
     other GitHub failures, still fail the row."""
@@ -898,7 +898,7 @@ def conflict_rework_text(n, head):
 
 def check_text(head, why):
     if why.startswith('it carries commits'):  # tangentswarm #174: a Ready card is held where it is
-        return f"This PR: {why}.\nIt is held back from Ready, Staging and Human Review (swarm-advance, mechanical)."
+        return f"This PR: {why}.\nIt is held back from Ready, Merging and Human Review (swarm-advance, mechanical)."
     return f"{why}.\nThe card stays out of Ready (swarm-advance, mechanical)."
 
 
@@ -921,7 +921,7 @@ class Advance:
         """The MinBot step on Auto Review: minbot_check (the same check as hr-gate condition
         4), then hr-gate rows 1, 2, 3 and 5. The addressed Codex threads (older heads, Codex
         clean on the head) are resolved before the hr-gate rows run (tangentswarm #185). A
-        pass keeps the card in Auto Review, where it waits for the Staging place (apply_pass,
+        pass keeps the card in Auto Review, where it waits for the Merging place (apply_pass,
         tangentswarm #211, #381); no comment is needed (tangentswarm #154). A conflict or
         an open Codex thread on the head sends the PR back to rework; a red job gets the
         "MinBot check" comment once per head. A failed check is recorded (note_failed), so
@@ -937,7 +937,7 @@ class Advance:
                  or stagingplace.premerge_on(p['number'], p.get('head'))]  # tangentswarm #795
         ar = [p for p in ar if p not in waits]
         if not ar:
-            self.why.append('Auto Review: ' + ', '.join(f"#{p['number']} waits for the Staging place"
+            self.why.append('Auto Review: ' + ', '.join(f"#{p['number']} waits for the Merging place"
                                                         for p in waits))
             return False
         details = self.details(ar) if details is None else details
@@ -998,7 +998,7 @@ class Advance:
     def minbot_one(self, n):
         """swarm-advance --minbot N (the Stop hook, tangentswarm #28; the webhook on a clean
         Codex result or green CI): the MinBot check of one PR. In Auto Review a pass keeps the
-        card there: it waits for its Staging turn (tangentswarm #211, #381). In Ready (a fix in place, tangentswarm #154) the card stays; a pass
+        card there: it waits for its Merging turn (tangentswarm #211, #381). In Ready (a fix in place, tangentswarm #154) the card stays; a pass
         resolves the addressed Codex threads and wakes the cascade, since hr-gate condition 4
         now runs the same check. Every run writes one minbot-check event row."""
         from .promoted import read_columns
@@ -1022,7 +1022,7 @@ class Advance:
             log('no pass', why)
             return 0
         then = ('the Pre-Merge checks run' if (board.for_repo(REPO) or board.DEFAULT).pre_merge
-                else 'waits for the Staging place')  # tangentswarm #795
+                else 'waits for the Merging place')  # tangentswarm #795
         log('pass', then)
         if not self.dry:  # Codex on PR #26: the place may take it now, not at the next tick
             flag_rerun(by=f'MinBot pass #{n}')
@@ -1122,7 +1122,7 @@ class Advance:
         MinBot check): retry the MinBot check of an Auto Review PR whose last check failed,
         once its state changed since (minbot_state: a new head, a new Codex result, a resolved
         or new thread). A PR with no failed check, or with nothing new, is left alone. A pass
-        keeps the card in Auto Review, where it waits for the Staging place, and flags one more
+        keeps the card in Auto Review, where it waits for the Merging place, and flags one more
         cascade pass, so the place can take it."""
         n = p['number']
         if was is None:
@@ -1168,7 +1168,7 @@ class Advance:
     def no_closing(self, p, d):
         """tangentswarm #467 (platform #783 held the one-at-a-time place in Ready for hours): an
         Auto Review PR that passed minbot_check but closes no issue goes back to rework, so it
-        never waits for the Staging place. Returns the skip note, or None when it closes one."""
+        never waits for the Merging place. Returns the skip note, or None when it closes one."""
         from . import readymerge
         why = readymerge.closing_problem(d)
         if not why:
@@ -1252,7 +1252,7 @@ class Advance:
 
     def full_check(self, n, place=False):
         """None if hr-gate conditions 1, 2, 3 and 5 pass on the head, else the failed rows.
-        place: the PR is in Auto Review and a pass makes it wait for the Staging place, which
+        place: the PR is in Auto Review and a pass makes it wait for the Merging place, which
         runs the Linux tests itself. Then a row 5 that fails only for skipped or absent Linux
         runs (linux_left_to_place) does not count (tangentswarm #412). A Ready PR has been
         through the place, so there row 5 counts in full."""
@@ -1264,7 +1264,7 @@ class Advance:
             if not name.startswith(MINBOT_ROWS) or ok:
                 continue
             if place and name.startswith(LINUX_ROW) and linux_left_to_place(why):
-                self.out(f"#{n} 5 Linux CI: {plain_linux_why(why)[:120]}; the Staging place runs them")
+                self.out(f"#{n} 5 Linux CI: {plain_linux_why(why)[:120]}; the Merging place runs them")
                 continue
             bad.append(row_text(name, why))
         return '; '.join(bad) if bad else None
@@ -1366,7 +1366,7 @@ class Advance:
     def apply_pass(self, p, d=None):
         """No pass comment (tangentswarm #154): hr-gate condition 4 runs minbot_check on the head
         itself. tangentswarm #211, #381: the card stays in Auto Review and waits for the
-        Staging place on this head. tangentswarm #795: on a board with Pre-Merge it goes there
+        Merging place on this head. tangentswarm #795: on a board with Pre-Merge it goes there
         (note_premerge), and only the Pre-Merge pass of the place puts it in the queue."""
         n, head = p['number'], p['head']
         from . import stagingplace
@@ -1378,12 +1378,12 @@ class Advance:
                 stagingplace.note_waiting(n, head)
         if not b.merge_queue:
             self.out(f"{'would ' if self.dry else ''}MinBot-pass #{n} at {head[:8]}: waits in Auto Review "
-                     "for the Staging place")
+                     "for the Merging place")
             return
         self.to_queue(p, b)
 
     def to_queue(self, p, b):
-        """tangentswarm #741: a PR that passed the MinBot check waits for the Staging place in
+        """tangentswarm #741: a PR that passed the MinBot check waits for the Merging place in
         the Merge Queue column. The waiting record is written first (apply_pass); the card is
         read again right before the move (AGENTS.md class 1). A move that fails or does not
         happen is said, never fatal: the place's queue_sync moves the card on its next pass,
@@ -1392,7 +1392,7 @@ class Advance:
         from . import moves
         n, head = p['number'], p['head']
         to = b.pass_col
-        then = 'the Pre-Merge checks run' if to == board.PRE_MERGE else 'waits for the Staging place'
+        then = 'the Pre-Merge checks run' if to == board.PRE_MERGE else 'waits for the Merging place'
         if self.dry:
             return self.out(f"would MinBot-pass #{n} at {head[:8]}: {board.AUTO_REVIEW} -> {to}, {then}")
         try:
@@ -1422,9 +1422,9 @@ class Advance:
 class Cascade(Advance):
     """swarm-advance --cascade: the whole just-in-time cascade in one serial run.
 
-      1. place     the Staging place (tangentswarm #211, stagingplace.Place): one PR at a time
-                   from Auto Review through Staging to Human Review or Ready, by its label. It
-                   is the only Staging behavior (tangentswarm #381): no pull, no promote.
+      1. place     the Merging place (tangentswarm #211, stagingplace.Place): one PR at a time
+                   from Auto Review through Merging to Human Review or Ready, by its label. It
+                   is the only Merging behavior (tangentswarm #381): no pull, no promote.
       fast-track   (tangentswarm #155) a PR whose closing issue has a fast-track label that
                    the PR lacks gets it (copy_fast_track).
       auto review  (tangentswarm #102) an Auto Review PR held by an open Codex thread on its
@@ -1742,7 +1742,7 @@ class Cascade(Advance):
                                   notes=[l for l in lines if not l.endswith('reading the board')][:80], error=error)
 
     def place(self):
-        """tangentswarm #211: one pass of the Staging place (stagingplace.Place) in place of the
+        """tangentswarm #211: one pass of the Merging place (stagingplace.Place) in place of the
         promote and the fill. A failure here never stops the cascade, but a rate limit or a busy
         lock does (tangentswarm #443): run_locked keeps the rerun flag and queues the rerun (after
         the reset), so the promote attempt is not dropped as "skipped". tangentswarm #520: the
@@ -1768,7 +1768,7 @@ class Cascade(Advance):
         return cols
 
     def _run(self, t0):
-        """The Staging place (tangentswarm #211, #381: the only Staging behavior), then the
+        """The Merging place (tangentswarm #211, #381: the only Merging behavior), then the
         rest of the cascade. There is no old fill: no pull, no hr-gate --apply, no promote."""
         self.place()
         _, cols = self.columns()
@@ -1917,7 +1917,7 @@ def keep_skipped(e, repo=None):
 
 
 def place_pass(dry_run=False, out=None, make=None):
-    """swarm-advance --place (tangentswarm #520): one pass of the Staging place and nothing else
+    """swarm-advance --place (tangentswarm #520): one pass of the Merging place and nothing else
     of the cascade. The daemon queues it while GitHub's GraphQL limit is on: the place works by
     REST where it can (the entry, the tests), and the rest of the cascade would only meet the
     limit again. The caller holds the serial lock. Returns 0."""
@@ -2059,10 +2059,10 @@ def _main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-advance', description=__doc__.split('\n', 1)[0])
     ap.add_argument('--dry-run', action='store_true', help='print what it would do; change nothing')
     ap.add_argument('--cascade', action='store_true',
-                    help='the whole cascade (the Staging place, START_CLAUDE) under the lock')
+                    help='the whole cascade (the Merging place, START_CLAUDE) under the lock')
     ap.add_argument('--if-flagged', action='store_true', help='--cascade: run only if the rerun flag is set')
     ap.add_argument('--place', action='store_true',
-                    help='one pass of the Staging place only, under the lock (tangentswarm #520: the '
+                    help='one pass of the Merging place only, under the lock (tangentswarm #520: the '
                          'daemon queues it while GitHub\'s GraphQL limit is on)')
     ap.add_argument('--minbot', type=int, metavar='N',
                     help='the MinBot check of one Auto Review PR, under the lock (the Stop hook)')
@@ -2075,7 +2075,7 @@ def _main(argv=None):
                     help='the plain Ready merge of board N under the lock (tangentswarm #414, no AI)')
     ap.add_argument('--ready-backfill', type=int, metavar='N',
                     help='once: record the staged head of each legacy Ready PR of board N that is already '
-                         'in the staging branch; send the rest back through Staging (tangentswarm #439)')
+                         'in the staging branch; send the rest back through Merging (tangentswarm #439)')
     a = ap.parse_args(argv)
     from . import eventdb
     eventdb.set_source('cascade')

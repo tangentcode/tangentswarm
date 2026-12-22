@@ -1,7 +1,7 @@
-"""flow-status: Human Review (no cap), conflict-sorted Staging, ready-next, the invariant.
+"""flow-status: Human Review (no cap), conflict-sorted Merging, ready-next, the invariant.
 
     flow-status            report Human Review (each PR checked against the others), the
-                           Staging (Pending) queue sorted by conflict count, the ready-next
+                           Merging (Pending) queue sorted by conflict count, the ready-next
                            candidate, In Progress, Auto Review, and whether the invariant
                            is OK or VIOLATED
 
@@ -22,7 +22,7 @@ tick paid it for 10 or more PRs. The report needs none of those fields. So:
   2. ONE git ls-remote reads main and every branch head (the preview tips too: <branch>-premerge,
      and any old <branch>-vN).
   3. The report is kept under a fingerprint of (board rows, the heads it depends on, the
-     Staging queue file, the active fast-track). An unchanged tick prints the kept report
+     Merging queue file, the active fast-track). An unchanged tick prints the kept report
      (one GraphQL query, one ls-remote, a few seconds). Only a change runs the git
      merge-tree checks, which hr-gate already keeps per head SHA.
 
@@ -40,7 +40,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import proc
+from . import board, proc
 
 GATE = os.environ.get('HR_GATE', os.path.expanduser('~/bin/hr-gate'))
 CACHE = Path(os.environ.get('SWARM_FLOW_STATUS_CACHE',
@@ -136,7 +136,7 @@ def report(g):
         pending = g['conflict_sorted_pending'](scratch, raw_pending, hr) if raw_pending else []
         npen = len(pending)
         refill = npen < target
-        say(f"Pending: {npen}/{target} (sorted by conflict count)" + ("  refill needed" if refill else ""))
+        say(f"{board.shown(board.STAGING)}: {npen}/{target} (sorted by conflict count)" + ("  refill needed" if refill else ""))
         if not pending:
             say("  (empty)")
         for r in pending:
@@ -211,7 +211,6 @@ def _read(path):
 
 
 def _active():
-    from . import board
     try:
         return board.active_fast_track()
     except Exception:

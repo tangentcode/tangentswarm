@@ -10,7 +10,7 @@ import { MQ_MODAL_HTML } from './merge-queue-modal.ts';
 // load and Log out at the far right. In the Table view the board tabs and #boards-tools move from
 // the boards bar into the table head (main.ts, placeBarItems), and the bar is hidden.
 // tangentswarm #779: Merge Queue, right after Events, opens the tmux window of the local Merge
-// Queue / Staging runner; #mq-status next to it says what the runner does (merge-queue.ts).
+// Queue / Merging runner; #mq-status next to it says what the runner does (merge-queue.ts).
 
 export const SHELL_HTML = `
   <usage-strip id="usage-strip" class="usage-strip"></usage-strip>

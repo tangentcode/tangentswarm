@@ -1,11 +1,11 @@
 """tangentswarm #475 (platform #864): a PR stuck on its worker's /exit menu held the
-one-at-a-time Staging place for 15 hours.
+one-at-a-time Merging place for 15 hours.
 
 1. ps gives the pid as a str, and livestate.procs() keys the process table by int: the /exit
    menu answer never fired and busy() saw no child process. The pid is an int now, and a live
    Claude that is not in the table is a bug: one alert, no retry loop.
 2. One park rule for every park path (parking.hold_reason): never park, and never type /exit
-   at, a worker whose PR holds the Staging place with an open worker job, or whose Claude has a
+   at, a worker whose PR holds the Merging place with an open worker job, or whose Claude has a
    test-slot run in flight. On the /exit menu it gets Esc ('Stay').
 4. The worker text names the tangentswarm MCP tools when report_status is missing (a session
    that swarm-resume brought back).
@@ -95,7 +95,7 @@ def test_a_gone_claude_missing_from_the_table_is_not_a_bug(tmp_path, monkeypatch
 def test_hold_reason_matches_the_place_by_repo_and_number_or_by_worktree(tmp_path):
     assert parking.hold_reason(PLATFORM, 864) is None    # the place waits on no job
     hold_place()
-    assert 'holds the Staging place' in parking.hold_reason(PLATFORM, 864)
+    assert 'holds the Merging place' in parking.hold_reason(PLATFORM, 864)
     assert 'shots, body' in parking.hold_reason(PLATFORM, '864')
     # class 4: the same number in another repo is another PR
     assert parking.hold_reason('tangentcode/methodology', 864) is None
@@ -124,11 +124,11 @@ def test_park_keeps_a_worker_whose_pr_waits_on_its_jobs_in_the_place(tmp_path):
     hold_place()
     ops = FakeOps(cwd=wt)
     ok, note = parking.park('%630', ops=ops, wait=600, settle=0, lock=open_lock)   # no pr: by its worktree
-    assert not ok and 'holds the Staging place' in note and ops.told == [] and ops.slept == []
+    assert not ok and 'holds the Merging place' in note and ops.told == [] and ops.slept == []
     ok, note = parking.park('%630', repo=PLATFORM, pr=864, ops=FakeOps(cwd=str(tmp_path)), settle=0,
                             lock=open_lock)
-    assert not ok and 'holds the Staging place' in note
-    assert 'holds the Staging place' in parking.busy(ops, '%630', 4100, raw='blank')
+    assert not ok and 'holds the Merging place' in note
+    assert 'holds the Merging place' in parking.busy(ops, '%630', 4100, raw='blank')
 
 
 def test_the_park_presses_esc_on_the_menu_of_a_place_job_worker_and_never_answers_it(tmp_path):
@@ -138,7 +138,7 @@ def test_the_park_presses_esc_on_the_menu_of_a_place_job_worker_and_never_answer
     ok, note = parking.park('%630', ops=ops, wait=0, settle=0, lock=open_lock)
     assert not ok and 'Esc' in note and ops.keys == []
     assert ('send-keys', '-t', '%630', 'Escape') in ops.calls
-    assert 'holds the Staging place' in parking.menu_problem(ops, '%630', 4100)
+    assert 'holds the Merging place' in parking.menu_problem(ops, '%630', 4100)
 
 
 def test_esc_reads_the_screen_again_and_sends_nothing_once_the_menu_is_gone():
@@ -161,17 +161,17 @@ def test_the_idle_backup_pass_presses_esc_for_a_place_job_worker(tmp_path, monke
                       park_fn=lambda pane, **k: parked.append(pane) or (True, 'parked'), sample=0)
     assert parked == []
     assert any(c[:1] == ('send-keys',) and c[-1] == 'Escape' for c in ops.calls)
-    assert any('holds the Staging place' in line for line in out)
+    assert any('holds the Merging place' in line for line in out)
 
 
 def test_the_pane_watcher_sends_no_exit_to_a_held_worker():
     told = []
     w = pw.PaneWatch(tell=lambda pane, text: told.append(text), shell_root=lambda pid: True,
-                     held=lambda p, n: 'its PR tangentcode/platform#864 holds the Staging place' if n == 864 else None,
+                     held=lambda p, n: 'its PR tangentcode/platform#864 holds the Merging place' if n == 864 else None,
                      st=_St())
     p = dict(id='%630', window='w864', pane_pid='100', pr=864)
     line = w.exit(p, '#864 ', '%630 w864', 'card in Staging')
-    assert told == [] and 'not closed' in line and 'holds the Staging place' in line
+    assert told == [] and 'not closed' in line and 'holds the Merging place' in line
     assert w.exit(p, '#864 ', '%630 w864', 'card in Staging') is None     # one line per spell
     w.exit(dict(p, pr=865), '#865 ', '%631 w865', 'card in Ready')
     assert told == ['/exit']
@@ -182,7 +182,7 @@ def test_the_pane_watcher_default_rule_reads_the_place_and_test_slot(monkeypatch
     hold_place()
     monkeypatch.setattr(livestate, 'procs', lambda: {})
     p = dict(id='%630', window='w864', pane_pid='100', path='/nowhere')
-    assert 'holds the Staging place' in pw.PaneWatch._held(p, 864)
+    assert 'holds the Merging place' in pw.PaneWatch._held(p, 864)
     assert pw.PaneWatch._held(p, 865) is None
     monkeypatch.setattr(livestate, 'procs', lambda: {100: dict(ppid=1, comm='bash', cmd='bash'),
                                                      101: dict(ppid=100, comm='test-slot', cmd='test-slot x')})
@@ -212,7 +212,7 @@ def test_the_flow_park_keeps_a_place_job_worker(monkeypatch):
     got = slots.park_ready(prs, cols, out=out.append, claudes=claudes,
                            park=lambda c, o: parked.append(c['pr']) or None)
     assert parked == [865] and got == [865]
-    assert any('#864' in line and 'holds the Staging place' in line for line in out)
+    assert any('#864' in line and 'holds the Merging place' in line for line in out)
 
 
 # -- 4. a resumed worker is told which tools it has ---------------------------------------------

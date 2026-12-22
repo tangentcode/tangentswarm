@@ -1,7 +1,7 @@
 """tangentswarm #157 (platform #591): a PR that conflicts with main never reaches Human Review.
 
 (tangentswarm #381: Flow.stage and the promote fast path are gone with the old fill; the
-Staging place moves the cards. The rest stays:)
+Merging place moves the cards. The rest stays:)
 3. A merge to main rechecks every Human Review PR too (main_pass); a conflicting one goes
    to In Progress with a merge-main relay.
 4. The reject relay of a move the swarm made itself carries the swarm's reason (movewhy).

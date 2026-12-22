@@ -478,20 +478,20 @@ function workersChanged() {
 }
 
 // ---- the Merge Queue button and indicator (#779) --------------------------------------------
-// The status of the local Merge Queue / Staging runner comes with each windows snapshot
+// The status of the local Merge Queue / Merging runner comes with each windows snapshot
 // (merge_queue). The indicator is painted on each snapshot and on an age tick; the button (or
 // the indicator) opens the runner's tmux window in this modal, and follows it to a new pane.
 const MQ_TICK_MS = 30000;
 const mqOpenEl = document.querySelector('#mq-open');
 const mqStatusEl = document.querySelector('#mq-status');
-const MQ_LABEL = 'Merge Queue (local Merging runner)';  // tangentswarm #795: Staging is shown as Merging
+const MQ_LABEL = 'Merge Queue (local Merging runner)';
 const mqNow = () => (last && last.merge_queue) || null;
 
 function paintMq() {
   const mq = mqNow();
   const at = Date.now();
   mqStatusEl.innerHTML = indicatorHtml(mq, at);
-  // #799: the tooltip has the detail: the suites, the total time in Staging and the step age
+  // #799: the tooltip has the detail: the suites, the total time in Merging and the step age
   const s = indicator(mq, at);
   const tip = s && mqStatusEl.querySelector('.mq-text') ? `${s.title}. Click to see its screen.` : '';
   mqStatusEl.title = tip;

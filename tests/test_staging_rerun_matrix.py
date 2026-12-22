@@ -1,4 +1,4 @@
-"""State matrix of tangentswarm #755 (matrix rule #243): a PR that enters the Staging place
+"""State matrix of tangentswarm #755 (matrix rule #243): a PR that enters the Merging place
 again on a head whose local test run failed before that entry gets one new run for the entry,
 not the old failure again. A run of this entry that fails sends the PR back as before.
 
@@ -11,8 +11,8 @@ Axes:
     'started' (written before the field existed: no rerun, the old behavior);
   - dry run: on and off;
   - the TESTS flag of the place (stagingplace.TESTS): workflows named and none.
-The board: Project 4 (tangentcode/platform, the Staging place). Project 6 (tangentswarm,
-methodology) has no Staging place, so this step never runs there. Columns empty, partly full
+The board: Project 4 (tangentcode/platform, the Merging place). Project 6 (tangentswarm,
+methodology) has no Merging place, so this step never runs there. Columns empty, partly full
 or full do not reach this code: the tests step runs for the one PR in the place. The
 human-review label does not reach it.
 """

@@ -9,7 +9,7 @@ Axes:
     execution or whose wait for runner.lock and test slots is past its limit, a real failure ('vitest exited 1'), a runner
     setup error (#712), and a pass;
   - the GitHub Actions run of the head: none, in flight, green, red;
-  - the place: the Staging place tests step (stagingplace.Place.step_tests), the Staging gate
+  - the place: the Merging place tests step (stagingplace.Place.step_tests), the Staging gate
     (step_gate: hr-gate row 5) and the Ready merge CI check (readymerge.ReadyMerge.ci_problem);
   - the repo's mode: local by the override and local by config.toml (in github mode the local
     record is never read: test_staging_tests_mode_matrix covers that);

@@ -1,5 +1,5 @@
 """tangentswarm #761: a draft that a dead local test runner sent back from Staging before #752
-goes back to Auto Review (marked ready), so the Staging place runs its tests again. Its worker
+goes back to Auto Review (marked ready), so the Merging place runs its tests again. Its worker
 is not revived. Every board read, gh call and move is a fake: no network in these tests."""
 import pytest
 

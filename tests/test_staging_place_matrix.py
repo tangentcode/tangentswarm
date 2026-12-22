@@ -1,4 +1,4 @@
-"""State matrix of tangentswarm #381 (matrix rule #243): the Staging place is the only Staging
+"""State matrix of tangentswarm #381 (matrix rule #243): the Merging place is the only Staging
 behavior. There is no flag and no old fill, so in every cell of the board:
 
   - swarm-promoted (Promoter.once) moves no card: no fast path from Staging to Human Review
@@ -124,7 +124,7 @@ def test_a_minbot_pass_waits_for_the_place(monkeypatch, moves, auto, staging, re
     adv.apply_pass(p)
     assert moves == []  # never Auto Review -> Ready
     assert stagingplace.waiting_on(9, p['head']) is not None
-    assert out == [f"MinBot-pass #9 at {p['head'][:8]}: waits in Auto Review for the Staging place"]
+    assert out == [f"MinBot-pass #9 at {p['head'][:8]}: waits in Auto Review for the Merging place"]
 
 
 @pytest.mark.parametrize('env', ENV)

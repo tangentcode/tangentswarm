@@ -173,7 +173,7 @@ def run(g, dry=False):
 
 def waits(n=7, head=H):
     """tangentswarm #211, #381: a MinBot pass leaves the card in Auto Review, waiting for the
-    Staging place on that head."""
+    Merging place on that head."""
     from tangentswarm import stagingplace
     return stagingplace.waiting_on(n, head) is not None
 
@@ -187,7 +187,7 @@ def test_minbot_pass_waits_for_the_staging_place_with_no_comment(board_read):
     g = Gate(cols, details={7: codex_pr()})
     out, calls = run(g)
     assert calls == [] and g.moves == [] and waits()
-    assert out == [f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Staging place"]
+    assert out == [f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Merging place"]
     from tangentswarm import readywake
     assert readywake.CALLS == []  # no Ready move, so no Ready wake
 
@@ -201,7 +201,7 @@ def test_a_pr_that_waits_for_the_place_is_not_checked_again(board_read):
     run(g)
     out, calls = run(g)
     assert g.moves == [] and calls == []
-    assert out == ['nothing to do: Auto Review: #7 waits for the Staging place']
+    assert out == ['nothing to do: Auto Review: #7 waits for the Merging place']
 
 
 def test_minbot_pass_dry_run_moves_nothing(board_read):
@@ -227,7 +227,7 @@ def test_minbot_pass_refuses_a_failed_gate_row(board_read):
 def test_minbot_pass_says_in_plain_words_that_skipped_linux_tests_are_not_a_pass(board_read):
     """tangentswarm #203 (platform #662, event 43078): only skipped Linux runs on the head.
     The note names the skipped jobs and says that no real run happened, not "CI green".
-    tangentswarm #412 (platform #758): in Auto Review the Staging place runs the Linux tests,
+    tangentswarm #412 (platform #758): in Auto Review the Merging place runs the Linux tests,
     so the PR waits for the place on its head; the note still says that no real run happened."""
     cols = {board.HUMAN_REVIEW: [1, 2], board.STAGING: [],
             board.AUTO_REVIEW: [dict(number=7, head=H, item='I7')]}
@@ -238,13 +238,13 @@ def test_minbot_pass_says_in_plain_words_that_skipped_linux_tests_are_not_a_pass
     out, calls = run(g)
     assert calls == [] and g.moves == [] and waits()
     assert out[0] == ('#7 5 Linux CI: Linux tests skipped, not a pass: Linux rs tests, Linux mna tests '
-                      '(no real run on this head); the Staging place runs them')
+                      '(no real run on this head); the Merging place runs them')
     assert all('CI green' not in line for line in out)
-    assert out[-1] == f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Staging place"
+    assert out[-1] == f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Merging place"
 
 
 def test_skipped_linux_tests_still_fail_the_minbot_check_in_ready(monkeypatch, events):
-    """tangentswarm #412: a Ready PR has been through the Staging place, so skipped Linux runs
+    """tangentswarm #412: a Ready PR has been through the Merging place, so skipped Linux runs
     on its head are not a pass there (tangentswarm #203). The note says so in plain words."""
     why = 'Linux GitHub Linux rs tests=skipped, Linux mna tests=skipped'
     rows = [r if not r[0].startswith('5 ') else ('5 CI green (Linux)', False, why) for r in GOOD_ROWS]
@@ -690,7 +690,7 @@ def test_a_minbot_pass_from_green_ci_queues_a_cascade(board_read, monkeypatch):
     out, calls = [], []
     adv = A.Advance(g=Gate(cols, details={7: codex_pr()}), out=out.append, minbot=lambda *a: calls.append(a))
     adv.minbot_one(7)
-    assert queued == [1] and A.RERUN.exists() and 'waits for the Staging place: cascade queued' in out[-1]
+    assert queued == [1] and A.RERUN.exists() and 'waits for the Merging place: cascade queued' in out[-1]
 
 
 # --- tangentswarm #154: one MinBot check for the MinBot step and hr-gate condition 4 ---
@@ -1023,7 +1023,7 @@ def test_old_head_threads_and_a_clean_newer_head_receipt_pass_minbot(board_read)
     out, calls = run(g)
     assert g.mutations == ['T1', 'T2'] and g.moves == [] and waits()
     assert out == ['#7 resolved 2 addressed Codex thread(s) from an older head',
-                   f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Staging place"]
+                   f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Merging place"]
     assert A.load_failed() == {}
 
 

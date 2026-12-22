@@ -14,7 +14,7 @@ default 4) has stalled. For each stalled PR the run does three things:
   1. Re-check: it queues `swarm-advance --minbot N` (with `--repo R` off the platform repo)
      for the swarm-promoted daemon, which runs it under the serial lock. That is the MinBot
      step. On the platform board a pass does not move the card: it stays in Auto Review and
-     waits for its Staging turn (the Staging place, tangentswarm #211, #381); an open Codex
+     waits for its Merging turn (the Merging place, tangentswarm #211, #381); an open Codex
      thread on the head or a conflict with main sends the PR back to rework (tangentswarm
      #102). On a board without staging a pass moves the card to Ready, or to Human Review
      when it has the human-review label (tangentswarm #210). It is queued on every run while
@@ -25,7 +25,7 @@ default 4) has stalled. For each stalled PR the run does three things:
      the stall webhook (sitting.deliver: the stall URL, else a swarmbot wake). Each report is
      also an events DB row of kind 'auto-review-sitting'.
 
-Waiting is not stuck (tangentswarm #211): with the Staging place on, a platform PR that passed
+Waiting is not stuck (tangentswarm #211): with the Merging place on, a platform PR that passed
 its MinBot check on its current head waits in Auto Review for the place. It gets no re-check
 and no report, only a log line that says it waits.
 
@@ -117,9 +117,9 @@ NEXT = {
 }
 
 
-# tangentswarm #411: what a pass of the re-check does. Under the Staging place (#211, #381) a
-# platform pass does not move the card to Ready: it waits in Auto Review for its Staging turn.
-PASS_PLATFORM = ("MinBot check now: it passes; the PR stays in Auto Review and waits for its Staging "
+# tangentswarm #411: what a pass of the re-check does. Under the Merging place (#211, #381) a
+# platform pass does not move the card to Ready: it waits in Auto Review for its Merging turn.
+PASS_PLATFORM = ("MinBot check now: it passes; the PR stays in Auto Review and waits for its Merging "
                  "turn, unless an hr-gate row (1, 2, 3 or 5) fails")
 PASS_NO_STAGING = ("MinBot check now: it passes; the re-check moves it to Ready "
                    "(to Human Review when it has the human-review label)")
@@ -190,7 +190,7 @@ def track_heads(prs, heads, now, read):
 
 def waits_for_place(p):
     """tangentswarm #211: the waiting record if PR p passed its MinBot check on its head and
-    waits in Auto Review for the Staging place (it is not stuck), else None."""
+    waits in Auto Review for the Merging place (it is not stuck), else None."""
     from . import stagingplace
     from .advance import REPO
     if p['repo'] != REPO:
@@ -201,7 +201,7 @@ def waits_for_place(p):
 def run(gql, now, apply=False, send=None, queue=None, why=None, hours=None, path=None, waits=None):
     """One run: read, re-check, find the reasons, report. Returns the lines to log.
     send(body, k, now) -> (delivered, note); queue(args) -> note; why(p) -> reason text;
-    waits(p) -> the Staging place record of a PR that waits for the place (not a stall).
+    waits(p) -> the Merging place record of a PR that waits for the place (not a stall).
     A dry run reads the state but saves nothing."""
     failed, prs, read = {}, [], set()
     for b in board.BOARDS:
@@ -220,7 +220,7 @@ def run(gql, now, apply=False, send=None, queue=None, why=None, hours=None, path
         found = stalled(prs, now, hours)
         for p in [p for p in found if (waits or waits_for_place)(p)]:  # tangentswarm #211
             found.remove(p)
-            lines.append(f"{p['repo']}#{p['number']}: waits for the Staging place on {p['head'][:8]} "
+            lines.append(f"{p['repo']}#{p['number']}: waits for the Merging place on {p['head'][:8]} "
                          f"({sitting.age(now - p['since'])} in Auto Review): not stuck, no re-check")
         for p in found:
             ref = f"{p['repo']}#{p['number']}"
