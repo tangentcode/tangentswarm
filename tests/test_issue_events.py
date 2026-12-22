@@ -456,7 +456,7 @@ def item_move_to(st, delivery, to, now, field='Status', sig_ok=True):
          reason=None if sig_ok else 'bad signature', handled=sig_ok)
 
 
-@pytest.mark.parametrize('to,want', [('In Progress', 'dev?'), ('Blocked', 'wait'), ('Done', 'end'), ('Auto Review', 'review?'),
+@pytest.mark.parametrize('to,want', [('In Progress', 'dev?'), ('Blocked', 'blocked'), ('Needs Input', 'input'), ('Done', 'end'), ('Auto Review', 'review?'),
                                      ('Staging', 'ci'), ('Merging', 'ci'), ('Some New Column', '')])
 def test_a_move_by_hand_on_the_board_gives_the_signal_of_its_column(ie, tmp_path, to, want):
     """Codex P2 on #676: a projects_v2_item Status edit (a move by hand) names its column in
@@ -480,7 +480,7 @@ def test_an_edit_of_another_field_or_a_bad_signature_is_no_phase_change(ie, tmp_
 
 @pytest.mark.parametrize('changes,want', [({'status': {'from': {'name': 'Todo'}, 'to': {'name': 'Done'}}}, 'end'),
                                           ({'status': {'from': {'name': 'Todo'}}}, ''),
-                                          ({'status': {'to': 'Blocked'}}, 'wait'),
+                                          ({'status': {'to': 'Blocked'}}, 'blocked'),
                                           (None, '')])
 def test_an_issue_status_change_with_a_to_status_is_a_phase_change(ie, tmp_path, changes, want):
     st = eventdb.EventStore(tmp_path / 'e.sqlite')
@@ -496,3 +496,38 @@ def test_a_cursor_follow_up_that_failed_into_the_queue_keeps_the_wait(ie, tmp_pa
     st.add_event('cursor', 'tell', action='refused', pr=1, repo=PL, error='CursorError: busy', now=NOW - 20)
     st.add_event('cursor', 'tell', action='cloud', pr=1, repo=PL, now=NOW - 19)
     assert [e['phase'] for e in ie.history(rows(st), [f'{PL}#1'])] == ['wait', '', '']
+
+
+# ---- tangentswarm #845 (Codex on PR #856): moved is true for a real column move only ----------
+
+def ready_for_review(st):
+    p = {'action': 'ready_for_review', 'repository': {'full_name': PL}, 'pull_request': {'number': 1}, 'sender': {'login': 'u'}}
+    st.add_received('r', 'pull_request', p, {}, json.dumps(p).encode(), True, decisions=['skip'], now=NOW)
+
+
+@pytest.mark.parametrize('make,want', [
+    (lambda st, ie: st.add_event('board', 'move', action='Auto Review', pr=1, repo=PL, now=NOW), ('review?', True)),
+    (lambda st, ie: st.add_event('board', 'move', action='Some New Column', pr=1, repo=PL, now=NOW), ('', True)),
+    (lambda st, ie: ready_for_review(st), ('review?', False)),
+    (lambda st, ie: st.add_event('gh', 'command', action='pr ready 1', pr=1, repo=PL, notes=['gh pr ready 1'], now=NOW), ('review?', False)),
+    (lambda st, ie: workflow(st, PL, 1, ie.TESTS[0], 'requested', NOW), ('tests', False)),
+    (lambda st, ie: st.add_event('codex', 'codex-result', action='clean', pr=1, repo=PL, now=NOW), ('wait', False)),
+    (lambda st, ie: st.add_event('readymerge', 'ready-merge', action='merged', pr=1, repo=PL, now=NOW), ('end', False)),
+    # a move that failed or was skipped moved no card, and says nothing about its column
+    (lambda st, ie: st.add_event('board', 'move', action='Blocked', pr=1, repo=PL, error='boom', now=NOW), ('', False)),
+    (lambda st, ie: st.add_event('board', 'move', action='Blocked', pr=1, repo=PL, decisions=['skipped: archived'], now=NOW), ('', False)),
+])
+def test_only_a_real_column_move_is_moved(ie, tmp_path, make, want):
+    db = tmp_path / 'e.sqlite'
+    make(eventdb.EventStore(db), ie)
+    assert [(e['phase'], e['moved']) for e in history_of(ie, db, [f'{PL}#1'])] == [want]
+
+
+@pytest.mark.parametrize('to,want', [({'name': 'Auto Review'}, ('review?', True)), ({'name': 'Blocked'}, ('blocked', True)),
+                                     (None, ('', True))])   # None: the Status was cleared
+def test_a_move_by_hand_is_moved(ie, to, want):
+    e = {'event': 'projects_v2_item/edited', 'rows': [{'stage': 'received', 'body': json.dumps(
+        {'changes': {'field_value': {'field_name': 'Status', 'to': to}}})}]}
+    assert (ie.phase_signal(e), ie.column_move(e) is not None) == want
+    assert ie.column_move(dict(e, sig_bad=True)) is None
+    assert ie.column_move(dict(e, status='failed')) is None

@@ -1,6 +1,7 @@
 // @vitest-environment node
 // tangentswarm #675: the time breakdown bar at the top of the event history popup: the spans
 // from the phase signals, the totals, the click filter and the HTML.
+import {readFileSync} from 'node:fs'
 import {describe, expect, it} from 'vitest'
 import {PHASES, clickFilter, clockMarks, filterEvents, fmtClock, fmtDur, phaseTotals, selected, spanAt, timeSpans, timelineHtml, type TimedEvent} from './hist-timeline.ts'
 import {historyHtml, tableRows, type HistEvent, type Row} from './table-view.ts'
@@ -89,6 +90,79 @@ describe('timeSpans', () => {
   })
 })
 
+// tangentswarm #845: waiting on input and Blocked are phases of their own
+describe('the input and blocked phases', () => {
+  const mv = (m: number, phase: string): TimedEvent => ({...ev(m, phase), moved: true})
+  for (const p of ['input', 'blocked']) {
+    it(`${p}: lasts until the card moves, through a stop, a Codex result and a held resume`, () => {
+      expect(shape([ev(0, 'dev'), mv(10, p), ev(11, 'stop'), ev(20, 'wait'), ev(30, 'held'), mv(40, 'wait'), ev(50, 'end')]))
+        .toEqual([['dev', 0, 10], [p, 10, 40], ['wait', 40, 50]])
+      // a review or a worker that runs meanwhile shows, then the card still waits for the same
+      expect(shape([mv(0, p), ev(10, 'review'), ev(20, 'wait'), ev(30, 'dev'), ev(40, 'stop'), ev(50, 'end')]))
+        .toEqual([[p, 0, 10], ['review', 10, 20], [p, 20, 30], ['dev', 30, 40], [p, 40, 50]])
+    })
+
+    // Codex on PR #856: each signal that a column move can give also comes from an event that moves no card
+    it(`${p}: ready for review, a test run and a closed PR do not end it when the card does not move`, () => {
+      expect(shape([mv(0, p), ev(10, 'review?'), ev(20, 'end')])).toEqual([[p, 0, 20]])
+      expect(shape([mv(0, p), ev(10, 'review?'), ev(20, 'review'), ev(30, 'wait'), ev(40, 'held'), ev(50, 'end')]))
+        .toEqual([[p, 0, 20], ['review', 20, 30], [p, 30, 50]])
+      for (const sig of ['tests', 'ci']) {
+        expect(shape([mv(0, p), ev(10, sig), ev(20, 'wait'), ev(30, 'end')])).toEqual([[p, 0, 10], [sig, 10, 20], [p, 20, 30]])
+      }
+      expect(shape([mv(0, p), ev(10, 'end')], false, T0 + 30 * MIN)).toEqual([[p, 0, 30]])
+    })
+
+    it(`${p}: a move to any other column ends it, in Waiting when nothing runs`, () => {
+      expect(shape([mv(0, p), ev(5, 'stop'), mv(10, 'dev?'), ev(20, 'dev'), ev(30, 'stop'), ev(40, 'end')]))
+        .toEqual([[p, 0, 10], ['wait', 10, 20], ['dev', 20, 30], ['wait', 30, 40]])
+      expect(shape([mv(0, p), mv(10, 'review?'), ev(20, 'review'), ev(30, 'wait'), ev(40, 'end')]))
+        .toEqual([[p, 0, 10], ['wait', 10, 20], ['review', 20, 30], ['wait', 30, 40]])
+      expect(shape([mv(0, p), mv(10, 'dev?'), ev(20, 'end')])).toEqual([[p, 0, 10], ['dev', 10, 20]])
+      expect(shape([mv(0, p), mv(10, 'tests'), ev(20, 'wait'), ev(30, 'end')])).toEqual([[p, 0, 10], ['tests', 10, 20], ['wait', 20, 30]])
+      expect(shape([mv(0, p), mv(10, ''), ev(20, 'end')])).toEqual([[p, 0, 10], ['wait', 10, 20]])   // a column with no signal
+      expect(shape([mv(0, p), mv(10, 'end')], false, T0 + 30 * MIN)).toEqual([[p, 0, 10], ['wait', 10, 30]])
+    })
+
+    it(`${p}: the same move twice is one span`, () => {
+      expect(shape([mv(0, p), mv(1, p), ev(10, 'end')])).toEqual([[p, 0, 10]])
+    })
+  }
+})
+
+describe('the colors of the phases (#845)', () => {
+  const css = readFileSync(new URL('./style.css', import.meta.url), 'utf8')
+  // the value of a declaration, with one var(--x) looked up in :root
+  const color = (selector: string, prop: string): string => {
+    const at = css.indexOf(`${selector} {`)
+    expect(at, selector).toBeGreaterThan(-1)
+    const v = new RegExp(`${prop}: ([^;]+);`).exec(css.slice(at, css.indexOf('}', at)))![1]
+    const name = /^var\((--[a-z]+)\)$/.exec(v)
+    return name ? new RegExp(`${name[1]}: ([^;]+);`).exec(css)![1] : v
+  }
+  const ph = (p: string) => color(`.tv-hist .ph-${p}`, '--ph')
+  const tone = (t: string) => color(`.sq[data-tone="${t}"]`, '--mk')
+
+  it('are the colors of the board: green, gold, red, gray and the purple of Merging', () => {
+    expect(ph('dev')).toBe(tone('active'))
+    expect(ph('input')).toBe(tone('human'))
+    expect(ph('blocked')).toBe(tone('blocked'))
+    for (const p of ['review', 'tests', 'ci']) expect(ph(p)).toBe(tone('queue'))
+    expect([ph('dev'), ph('input'), ph('blocked'), ph('wait'), ph('ci')]).toEqual(['#3fb950', '#d29922', '#f85149', '#6e7681', '#a371f7'])
+  })
+
+  it('every phase has a block and a pill of its class', () => {
+    const evs = [...PHASES.map((p, i) => ev(i * 10, p)), ev(PHASES.length * 10, 'end')]
+    const h = timelineHtml(timeSpans(evs, true, 0), evs, null, true)
+    for (const p of PHASES) {
+      expect(h).toContain(`tl-block ph-${p}"`)
+      expect(h).toContain(`tl-pill ph-${p}"`)
+    }
+    expect(h).toContain('Waiting on input 10m')
+    expect(h).toContain('Blocked 10m')
+  })
+})
+
 describe('spanAt, totals and the filter', () => {
   const evs = [ev(0, 'wait'), ev(10, 'dev'), ev(20, 'wait'), ev(25), ev(30, 'dev'), ev(40, 'end'), ev(45)]
   const spans = timeSpans(evs, true, 0)
@@ -102,7 +176,7 @@ describe('spanAt, totals and the filter', () => {
 
   it('sums the time of each phase', () => {
     const tot = phaseTotals(spans)
-    expect(tot).toEqual({dev: 20 * MIN, review: 0, tests: 0, ci: 0, wait: 20 * MIN})
+    expect(tot).toEqual({dev: 20 * MIN, review: 0, tests: 0, ci: 0, input: 0, blocked: 0, wait: 20 * MIN})
     expect(Object.keys(tot).sort()).toEqual([...PHASES].sort())
   })
 
@@ -150,12 +224,12 @@ describe('timelineHtml', () => {
   const evs = [ev(0, 'wait'), ev(10, 'dev', '<b>launch</b>'), ev(40, 'review'), ev(50, 'end')]
   const spans = timeSpans(evs, true, 0)
 
-  it('draws a block per span, a tick per event and five legend pills with time and percent', () => {
+  it('draws a block per span, a tick per event and seven legend pills with time and percent', () => {
     const h = timelineHtml(spans, evs, null, true)
     expect(h.match(/class="tl-block /g)).toHaveLength(3)
     expect(h).toContain('data-phase="dev" data-span="1"')
     expect(h.match(/<i style=/g)).toHaveLength(evs.length * 2)   // the ticks on the bar and the dots under it
-    expect(h.match(/class="tl-pill /g)).toHaveLength(5)
+    expect(h.match(/class="tl-pill /g)).toHaveLength(7)
     expect(h).toContain('Active dev 30m 60%')
     expect(h).toContain('Waiting 10m 20%')
     expect(h).toMatch(/tl-pill ph-tests none/)
