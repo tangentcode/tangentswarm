@@ -10,6 +10,7 @@
   --shell: #6e7681;
   --program: #58a6ff;
   --error: #f85149;
+  --merging: #a371f7;
 }
 * { box-sizing: border-box; }
 body {
@@ -360,13 +361,16 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-hist .hresp { color: var(--muted); }
 .tv-hist .htext { color: var(--muted); font-size: 12px; margin-left: 4.5em; overflow-wrap: anywhere; }
 .tv-hist a { color: var(--fg); }
-/* the time breakdown at the top of the event history popup (#675): one stacked bar of five
-   phases, event ticks, a legend of clickable pills and the filter line */
-.tv-hist .ph-dev { --ph: #3fb950; }
-.tv-hist .ph-review { --ph: #a371f7; }
-.tv-hist .ph-tests { --ph: #d29922; }
-.tv-hist .ph-ci { --ph: #58a6ff; }
-.tv-hist .ph-wait { --ph: #6e7681; }
+/* the time breakdown at the top of the event history popup (#675): one stacked bar of seven
+   phases, event ticks, a legend of clickable pills and the filter line. The colors are those of
+   the board (#845): review, tests and CI have the purple of Merging */
+.tv-hist .ph-dev { --ph: var(--working); }
+.tv-hist .ph-review { --ph: var(--merging); }
+.tv-hist .ph-tests { --ph: var(--merging); }
+.tv-hist .ph-ci { --ph: var(--merging); }
+.tv-hist .ph-input { --ph: var(--idle); }
+.tv-hist .ph-blocked { --ph: var(--error); }
+.tv-hist .ph-wait { --ph: var(--shell); }
 .tv-timeline { margin: 2px 0 8px; }
 .tv-timeline .tl-head { font-size: 12px; margin-bottom: 2px; }
 .tv-timeline .tl-clock { position: relative; height: 14px; font-size: 11px; color: var(--muted); }
@@ -466,7 +470,7 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .sq[data-tone="review"] { --mk: var(--program); }
 .sq[data-tone="human"] { --mk: var(--idle); }
 .sq[data-tone="blocked"] { --mk: var(--error); }
-.sq[data-tone="queue"] { --mk: #a371f7; }
+.sq[data-tone="queue"] { --mk: var(--merging); }
 .sq[data-tone="done"] { --mk: var(--shell); }
 .sq.issue { background: var(--mk); border-radius: 2px; }
 .sq.pr { background: var(--mk); transform: rotate(45deg) scale(0.78); border-radius: 2px; }

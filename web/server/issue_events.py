@@ -217,12 +217,17 @@ def history(rows, refs, limit=LIMIT):
 #   review?  the PR is ready for review: review, when it ends dev
 #   tests    the staging tests of the PR run
 #   ci       the tests are green: staging merge, redeploy, the gate
-#   wait     waiting: on the place, on a person, in Ready, after a review
+#   input    the card waits for a person (INPUT_COLS): gold on the page (tangentswarm #845)
+#   blocked  the card is in Blocked: red on the page (#845)
+#   wait     waiting on anything else: on the place, in Ready, in the backlog
+#   wait?    a Codex round ended: waiting, but it moves no card, so a card that is in an input or
+#            Blocked column still waits for that (#845)
 #   end      merged, closed or Done
 # A column move gives the signal of its column, by the swarm (board move) or by hand (moved_to).
 #   ''       no signal: the event is a tick only
-WAIT_COLS = ('ready', 'human review', 'final review', 'needs input', 'blocked', 'backlog', 'triage',
-             'todo', 'waiting', 'merge queue', 'pre-merge')  # #741: Merge Queue waits for the place; #795: Pre-Merge
+INPUT_COLS = ('needs input', 'human review', 'triage', 'discuss')  # the gold columns of the Table (TONES, table-view.ts)
+BLOCKED_COLS = ('blocked', 'parked')  # Parked: the old name of Blocked (board.OLD_NAMES)
+WAIT_COLS = ('ready', 'final review', 'backlog', 'todo', 'waiting', 'merge queue', 'pre-merge')  # #741: Merge Queue waits for the place; #795: Pre-Merge
 
 
 def _payload(e):
@@ -273,6 +278,10 @@ def board_signal(col):
         return 'ci'
     if c == 'done':
         return 'end'
+    if c in INPUT_COLS:
+        return 'input'
+    if c in BLOCKED_COLS:
+        return 'blocked'
     return 'wait' if c in WAIT_COLS else ''
 
 
@@ -346,7 +355,7 @@ def phase_signal(e):
     if src == 'codex' and ev == 'codex-round':
         return 'review'
     if src == 'codex' and ev == 'codex-result':
-        return 'wait'
+        return 'wait?'
     if src == 'readymerge' and act.startswith('merged'):
         return 'end'
     if src == 'gh' and ev == 'command' and act.startswith('pr ready') and not any('--undo' in n for n in _notes(r)):

@@ -388,8 +388,8 @@ def workflow(st, repo, n, path, action, now):
     (lambda st, ie: st.add_event('slots', 'resume', action='held', pr=1, repo=PL, now=NOW), 'held'),
     (lambda st, ie: st.add_event('stop-hook', 'stop', pr=1, repo=PL, now=NOW), 'stop'),
     (lambda st, ie: st.add_event('codex', 'codex-round', action='round 1', pr=1, repo=PL, now=NOW), 'review'),
-    (lambda st, ie: st.add_event('codex', 'codex-result', action='clean', pr=1, repo=PL, now=NOW), 'wait'),
-    (lambda st, ie: st.add_event('codex', 'codex-result', action='findings', pr=1, repo=PL, now=NOW), 'wait'),
+    (lambda st, ie: st.add_event('codex', 'codex-result', action='clean', pr=1, repo=PL, now=NOW), 'wait?'),
+    (lambda st, ie: st.add_event('codex', 'codex-result', action='findings', pr=1, repo=PL, now=NOW), 'wait?'),
     (lambda st, ie: st.add_event('gh', 'command', action='pr ready 1', pr=1, repo=PL, notes=['gh pr ready 1'], now=NOW), 'review?'),
     (lambda st, ie: st.add_event('gh', 'command', action='pr ready 1', pr=1, repo=PL, notes=['gh pr ready 1 --undo'], now=NOW), ''),
     (lambda st, ie: st.add_event('readymerge', 'ready-merge', action='merged', pr=1, repo=PL, now=NOW), 'end'),
@@ -456,7 +456,7 @@ def item_move_to(st, delivery, to, now, field='Status', sig_ok=True):
          reason=None if sig_ok else 'bad signature', handled=sig_ok)
 
 
-@pytest.mark.parametrize('to,want', [('In Progress', 'dev?'), ('Blocked', 'wait'), ('Done', 'end'), ('Auto Review', 'review?'),
+@pytest.mark.parametrize('to,want', [('In Progress', 'dev?'), ('Blocked', 'blocked'), ('Needs Input', 'input'), ('Done', 'end'), ('Auto Review', 'review?'),
                                      ('Staging', 'ci'), ('Merging', 'ci'), ('Some New Column', '')])
 def test_a_move_by_hand_on_the_board_gives_the_signal_of_its_column(ie, tmp_path, to, want):
     """Codex P2 on #676: a projects_v2_item Status edit (a move by hand) names its column in
@@ -480,7 +480,7 @@ def test_an_edit_of_another_field_or_a_bad_signature_is_no_phase_change(ie, tmp_
 
 @pytest.mark.parametrize('changes,want', [({'status': {'from': {'name': 'Todo'}, 'to': {'name': 'Done'}}}, 'end'),
                                           ({'status': {'from': {'name': 'Todo'}}}, ''),
-                                          ({'status': {'to': 'Blocked'}}, 'wait'),
+                                          ({'status': {'to': 'Blocked'}}, 'blocked'),
                                           (None, '')])
 def test_an_issue_status_change_with_a_to_status_is_a_phase_change(ie, tmp_path, changes, want):
     st = eventdb.EventStore(tmp_path / 'e.sqlite')
@@ -495,4 +495,4 @@ def test_a_cursor_follow_up_that_failed_into_the_queue_keeps_the_wait(ie, tmp_pa
     st.add_event('codex', 'codex-result', action='findings', pr=1, repo=PL, now=NOW - 30)
     st.add_event('cursor', 'tell', action='refused', pr=1, repo=PL, error='CursorError: busy', now=NOW - 20)
     st.add_event('cursor', 'tell', action='cloud', pr=1, repo=PL, now=NOW - 19)
-    assert [e['phase'] for e in ie.history(rows(st), [f'{PL}#1'])] == ['wait', '', '']
+    assert [e['phase'] for e in ie.history(rows(st), [f'{PL}#1'])] == ['wait?', '', '']

@@ -1,14 +1,15 @@
 // The time breakdown of the event history popup (tangentswarm #675): one stacked bar of where
-// the time of a Table row went, from its first event to its merge or Done (or to now), in five
+// the time of a Table row went, from its first event to its merge or Done (or to now), in seven
 // phases. issue_events.py gives each event a phase signal; timeSpans() turns them into spans.
 // A click on a block or a legend pill filters the event list to that phase or that one span.
 
 import { tzFormat, tzLabel, tzOffset } from './display-tz.ts';
 
-export type Phase = 'dev' | 'review' | 'tests' | 'ci' | 'wait';
-export const PHASES: Phase[] = ['dev', 'review', 'tests', 'ci', 'wait'];
+export type Phase = 'dev' | 'review' | 'tests' | 'ci' | 'input' | 'blocked' | 'wait';
+export const PHASES: Phase[] = ['dev', 'review', 'tests', 'ci', 'input', 'blocked', 'wait'];
 export const PHASE_NAME: Record<Phase, string> = {
-  dev: 'Active dev', review: 'Review', tests: 'Tests', ci: 'CI', wait: 'Waiting',
+  dev: 'Active dev', review: 'Review', tests: 'Tests', ci: 'CI',
+  input: 'Waiting on input', blocked: 'Blocked', wait: 'Waiting',
 };
 
 // The fields of an event that the timeline reads (a HistEvent of table-view.ts).
@@ -26,14 +27,17 @@ export type HistFilter = { phase: Phase; span?: number } | null;
 const reasonOf = (e: TimedEvent): string => String(e.response || e.what || '').replace(/\s+/g, ' ').trim().slice(0, 90);
 
 // The spans of the events (oldest first is not needed: they are sorted here). The signals:
-//   dev, review, tests, ci, wait   that phase starts
+//   dev, review, tests, ci, input, blocked, wait   that phase starts
 //   dev?     In Progress or Active: dev, unless the worker is idle (tangentswarm #718)
+//   wait?    a Codex round ended: wait
 //   held     a resume is held: wait; the worker is idle until it starts (dev)
 //   stop     the worker stopped or was parked: dev ends (wait), any other phase stays; the
 //            worker is idle until it starts again (dev)
 // Idle: a column move (dev?) starts no worker, so it does not end the wait of a parked worker.
 //   review?  ready for review: review, when it ends dev
 //   end      merged, closed or Done: the bar ends here when the row is done
+// Hold (#845): a card in an input or Blocked column stays there until a column move. So after a
+// worker, a review or a held resume, wait means input or blocked again until the card moves.
 // Anything else is a tick only. The bar starts at the first event, in wait (the time before a
 // worker starts). It ends at the last end signal of a done row, else at now. Adjacent spans of
 // one phase merge.
@@ -53,18 +57,29 @@ export function timeSpans(events: TimedEvent[], done: boolean, now: number): Spa
   const marks: [number, Phase, string][] = [[start, 'wait', 'before the work started']];
   let cur = 'wait' as Phase;
   let idle = false;   // a held resume, a stop or a park since the last worker start
+  let hold = 'wait' as Phase;   // input or blocked while the card is in such a column (#845)
   const set = (t: number, p: Phase, e: TimedEvent) => { cur = p; marks.push([t, p, reasonOf(e)]); };
   for (const { e, t } of evs) {
     if (t > end) break;
     switch (e.phase) {
       case 'dev': idle = false; set(t, 'dev', e); break;
-      case 'dev?': if (!idle) set(t, 'dev', e); break;
-      case 'held': idle = true; set(t, 'wait', e); break;
-      case 'stop': idle = true; if (cur === 'dev') set(t, 'wait', e); break;
+      case 'dev?':
+        hold = 'wait';
+        if (!idle) set(t, 'dev', e);
+        else if (cur === 'input' || cur === 'blocked') set(t, 'wait', e);   // it left the column, no worker yet
+        break;
+      case 'held': idle = true; set(t, hold, e); break;
+      case 'wait?': set(t, hold, e); break;
+      case 'stop': idle = true; if (cur === 'dev') set(t, hold, e); break;
       case 'review': set(t, 'review', e); break;
-      case 'review?': if (cur === 'dev') set(t, 'review', e); break;
-      case 'tests': case 'ci': case 'wait': set(t, e.phase as Phase, e); break;
-      case 'end': if (t < end) set(t, 'wait', e); break;   // closed, then work went on
+      case 'review?':
+        hold = 'wait';
+        if (cur === 'dev') set(t, 'review', e);
+        else if (cur === 'input' || cur === 'blocked') set(t, 'wait', e);
+        break;
+      case 'input': case 'blocked': hold = e.phase; set(t, hold, e); break;
+      case 'tests': case 'ci': case 'wait': hold = 'wait'; set(t, e.phase, e); break;
+      case 'end': hold = 'wait'; if (t < end) set(t, 'wait', e); break;   // closed, then work went on
       default: break;
     }
   }
@@ -97,7 +112,7 @@ export function spanAt(spans: Span[], t: number): Span | null {
 
 // The total time of each phase in ms.
 export function phaseTotals(spans: Span[]): Record<Phase, number> {
-  const out = { dev: 0, review: 0, tests: 0, ci: 0, wait: 0 } as Record<Phase, number>;
+  const out = { dev: 0, review: 0, tests: 0, ci: 0, input: 0, blocked: 0, wait: 0 } as Record<Phase, number>;
   for (const s of spans) out[s.phase] += s.end - s.start;
   return out;
 }
