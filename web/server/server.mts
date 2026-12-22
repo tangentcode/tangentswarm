@@ -7,6 +7,8 @@
 // /status/api/merge-queue/cancel, take a POST too: login cookie, same origin, JSON
 // (merge-queue-api.mts). They change only the order and the Cancel request of the Staging place
 // (tangentswarm.queueorder); the place itself moves the cards.
+// tangentswarm #832: /status/api/needs-input/reply takes a POST with the same checks. It posts
+// Michal's reply to a Needs Input question on GitHub (needs-input-api.mts, needs_input_reply.py).
 // It runs fixed commands only. The two dumps run under the swarm venv python with no arguments:
 //   dump_status.py  reads the tmux windows the same way `swarm-tmux-status` does
 //   dump_limits.py  reads AI-account and GitHub token limits (see its docstring)
@@ -74,6 +76,7 @@ import { liveColumn, liveColumns } from './column-names.mts';
 import { closedByOf, closesOf } from './card-closes.mts';
 import { MAX_REFS, parseRefs } from './issue-events.mts';
 import { answerStatus, MQ_MAX_BODY, MQ_READ, MQ_WRITES, refuseWrite, writeArgs } from './merge-queue-api.mts';
+import { NIR_MAX_BODY, NIR_REPLY, NIR_TIMEOUT_MS, replyInput } from './needs-input-api.mts';
 import { createWhy } from './why.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
@@ -99,12 +102,17 @@ const ROUTES = new Set([
   '/status/api/why',
 ]);
 
-function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = []) {
+// input: the text for the command's stdin (none: no stdin).
+function runDump(script = DUMP, timeoutMs = DUMP_TIMEOUT_MS, args: string[] = [], input: string | null = null) {
   return new Promise((resolve) => {
     const child = spawn(PYTHON, [script, ...args], {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'],
       env: { ...process.env },
     });
+    if (input !== null) {
+      child.stdin.on('error', () => { /* it ended before it read all: its exit tells */ });
+      child.stdin.end(input);
+    }
     let out = '';
     let err = '';
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
@@ -1104,6 +1112,9 @@ async function getBoards(params, wait = true) {
       const w = c.repo && c.number ? workers.get(`${c.repo.toLowerCase()}#${c.number}`) : null;
       if (w) c.worker = w;
     }
+    // #832: the columns of this board that accept a ticket, from its live options
+    const ticketColumns = b.swarm && Array.isArray(cfg.no_ticket_columns)
+      ? options.filter((o) => !cfg.no_ticket_columns.includes(o)) : [];
     const columns = inboxColumns(options, cards);   // #671
     return {
       number: b.number,
@@ -1116,6 +1127,7 @@ async function getBoards(params, wait = true) {
       title: (g && g.title) || b.name || `Project ${b.number}`,
       url: (g && g.url) || b.url || '',
       columns,
+      ticket_columns: ticketColumns,
       cards,
       fetched_at: hit.at ? Math.round(hit.at / 1000) : null,
       snapshot_at: snapshotAt,
@@ -1194,6 +1206,27 @@ function readJsonBody(req, max) {
   });
 }
 
+// ---- the reply to a Needs Input question (tangentswarm #832, needs-input-api.mts) ----------
+const NEEDS_INPUT_REPLY = path.join(HERE, 'needs_input_reply.py');
+let replies = 0;   // at most a few run at a time; the script serializes one reply by its claim
+async function writeReply(req) {
+  const no = refuseWrite(req, !!siteAuth.session(req.headers.cookie));
+  if (no) { req.resume(); return jsonReply(no.status, { ok: false, error: no.error }); }
+  const text = await readJsonBody(req, NIR_MAX_BODY);
+  if (text === null) return jsonReply(413, { ok: false, error: 'body too large' });
+  const input = replyInput(text);
+  if ('error' in input) return jsonReply(input.status, { ok: false, error: input.error });
+  if (replies >= 4) return jsonReply(503, { ok: false, error: 'busy: try again' });
+  replies += 1;
+  try {
+    const r = await runDump(NEEDS_INPUT_REPLY, NIR_TIMEOUT_MS, [], input.json) as { body: string };
+    getWhy.drop(input.ref);   // the popover reads the question again
+    return { status: answerStatus(r.body), body: r.body };
+  } finally {
+    replies -= 1;
+  }
+}
+
 let mqWrites = 0;   // at most a few writes run at a time; the script serializes them by its lock
 async function writeMergeQueue(req, p) {
   const no = refuseWrite(req, !!siteAuth.session(req.headers.cookie));
@@ -1261,12 +1294,12 @@ const server = http.createServer(async (req, res) => {
   }
   const url = new URL(req.url, 'http://localhost');
   const p = url.pathname.replace(/\/+$/, '') || '/';
-  if (MQ_WRITES.has(p)) {   // tangentswarm #781: the only POSTs under /status/api/
+  if (MQ_WRITES.has(p) || p === NIR_REPLY) {   // tangentswarm #781, #832: the only POSTs under /status/api/
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST');
       return send(res, 405, JSON.stringify({ ok: false, error: 'POST only' }), req.method);
     }
-    const r = await writeMergeQueue(req, p);
+    const r = p === NIR_REPLY ? await writeReply(req) : await writeMergeQueue(req, p);
     return send(res, r.status, r.body, req.method);
   }
   if (req.method !== 'GET' && req.method !== 'HEAD') {

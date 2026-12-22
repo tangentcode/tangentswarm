@@ -11,12 +11,15 @@ esbuild bundles it to `dist-server/server.mjs`, because Node 20 does not run `.m
 ## Status page
 
 The status page shows the swarm's tmux windows, parked workers, account limits (as small bars
-at the top) and the project boards. It never sends keys, moves cards or writes to GitHub. Its one
-write is the order and the Cancel of the Merge Queue modal (below, tangentswarm #781).
+at the top) and the project boards. It never sends keys. It has two
+writes: the order and the Cancel of the Merge Queue modal (below, tangentswarm #781), and the
+reply to a Needs Input question (below, tangentswarm #832), which posts a GitHub comment and can
+move an issue card.
 
 - `server/server.mts` is the Node 20 API. It listens on `127.0.0.1:8781`. It also serves the
   login of the site (`/site-login`, `/site-logout` and `/site-auth/gate`, see "Login" below);
-  those and the two Merge Queue writes (below) are the only paths that take a `POST`. Under
+  those, the two Merge Queue writes and the Needs Input reply (below) are the only paths that take
+  a `POST`. Under
   `/status/api/` it serves `GET`/`HEAD`:
   - `windows`, `limits`, `uptime`, `health`
   - `pane?id=%NNN`
@@ -240,6 +243,21 @@ write is the order and the Cancel of the Merge Queue modal (below, tangentswarm 
     - Once the answer is loaded, the tooltip of a mark in Needs Input or Blocked adds a
       one-line preview (the first 120 characters of the question, or "blocked by
       platform#806"). A hover never waits for a read. Other rows and marks do not change.
+  - The reply box (tangentswarm #832, `docs/needs-input-reply.md`, `src/needs-input-reply.ts`,
+    `server/needs-input-api.mts`, `server/needs_input_reply.py`): a text box and one Send button
+    under the question of a row in Needs Input. A Blocked row has none.
+    - Send posts the text as a comment on the PR that waits. swarm-webhook then gives it to the
+      worker and moves the card to In Progress.
+    - A question on an issue with no PR also has a menu: "Leave as-is", or a column of that board
+      that accepts tickets (its live columns without those of `colsweep.NO_TICKET_COLS`). The
+      server posts first, then moves the card. A failed move can be tried again alone.
+    - `POST /status/api/needs-input/reply` `{"repo", "pr" or "issue", "question_at", "text", "id",
+      "to"}` has the same checks as the Merge Queue writes. The script reads the card and the
+      question again, and answers 409 when the card left Needs Input or a new question came.
+    - One reply is posted once: `status-replies.json` in the state directory keeps each `id`, and
+      the comment ends with `<!-- status-reply id=... -->`. The text stays in the box (and in
+      `sessionStorage`) until it is posted.
+    - Each result is a `status-reply` row of the events DB (source `status-page`).
   - Search (#634): the search box in the top nav line (shown with the Table view) filters the
     rows on each key. It matches the ID (board label and number, as `imp-2`), the number
     (`#2`, `repo#2`), the title, the labels, and the number and title of each linked PR. Every

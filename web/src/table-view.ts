@@ -5,6 +5,7 @@
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
 import { boardKeyOf, boardTag, columnOfStatus, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
+import { replyHtml, replyTarget, type ReplyOf } from './needs-input-reply.ts';
 import { PHASE_NAME, filterEvents, spanAt, timeSpans, timelineHtml, type HistFilter } from './hist-timeline.ts';
 
 export type Mark = {
@@ -22,6 +23,7 @@ export type Row = {
   key: string;                // board key + repo#number (or card id): unique in the table
   board: Tag;
   boardColumns: string[];     // the columns of the row's board: the others are hatched
+  ticketColumns: string[];    // the columns of the row's board that accept a ticket (#832)
   kind: 'issue' | 'pr' | 'note';
   repo: string;
   number: number | null;
@@ -249,6 +251,7 @@ function rowOf(b: Board, c: TCard, i: number, done: boolean): Row {
     key: `${boardKeyOf(b)}:${ref || c.id || `item-${i}`}`,
     board: boardTag(b),
     boardColumns: (b.columns || []).slice(),
+    ticketColumns: (b.ticket_columns || []).slice(),
     kind: kindOf(c),
     repo: c.repo || '',
     number: c.number ?? null,
@@ -706,8 +709,12 @@ function questionHtml(q: WhyQuestion, head: string, now: number): string {
   return `<div class="pwhy-h">${esc(head)} ${q.blocker ? 'reported' : 'asked'} ${whenHtml(q.at, now)}${where}${answered}</div>`
     + `<div class="pwhy-text">${esc(q.text)}</div>`;
 }
-// The section under the popover's list: '' for a row that does not wait.
-export function whyHtml(r: Row, st: WhyState | undefined, now: number = Date.now()): string {
+// The cards of a row that are in Needs Input: only they take a reply (#832), never a Blocked one.
+export const inputMarks = (r: Row): Mark[] =>
+  (r.done || r.gone ? [] : r.marks.filter((m) => !m.offboard && isNeedsInput(m.column)));
+// The section under the popover's list: '' for a row that does not wait. reply: the state of the
+// reply box of a card (#832); with none, no box.
+export function whyHtml(r: Row, st: WhyState | undefined, now: number = Date.now(), reply?: ReplyOf): string {
   const wt = rowWaits(r);
   if (!wt.input && !wt.blocked) return '';
   if (!st || st === 'loading') return '<div class="pwhy muted">Reading why it waits...</div>';
@@ -717,6 +724,7 @@ export function whyHtml(r: Row, st: WhyState | undefined, now: number = Date.now
   if (wt.input) {
     parts.push(q ? questionHtml(q, q.blocker ? 'Needs Input: the blocker' : 'Needs Input: the question', now)
       : '<div class="pwhy-h">Needs Input: no question found</div>');
+    if (q && reply) parts.push(replyHtml(replyTarget(inputMarks(r), q, r.ticketColumns), q, reply));
   }
   if (wt.blocked) {
     const b = st.blocked;
@@ -925,7 +933,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
 // each, with its column, draft state, ID and title, each a link to GitHub. A PR in two columns
 // (on two boards) is one item with both columns.
 // why: the row's answer of /status/api/why (#788): a row that waits shows it under the list.
-export function popoverHtml(r: Row, why?: WhyState, now: number = Date.now()): string {
+export function popoverHtml(r: Row, why?: WhyState, now: number = Date.now(), reply?: ReplyOf): string {
   type Item = { m: Mark; columns: string[] };
   const items: Item[] = [];
   for (const m of r.marks) {
@@ -946,7 +954,7 @@ export function popoverHtml(r: Row, why?: WhyState, now: number = Date.now()): s
   };
   const head = r.noIssue === 'none' ? '<div class="phead muted">no linked issue</div>'
     : r.noIssue === 'hidden' ? '<div class="phead muted">its issues are not shown here</div>' : '';
-  return `<div class="tv-pop" role="dialog" data-key="${esc(r.key)}"><button type="button" class="pclose" title="close" aria-label="close">\u00d7</button>${head}<ul>${items.map(li).join('')}</ul>${whyHtml(r, why, now)}</div>`;
+  return `<div class="tv-pop" role="dialog" data-key="${esc(r.key)}"><button type="button" class="pclose" title="close" aria-label="close">\u00d7</button>${head}<ul>${items.map(li).join('')}</ul>${whyHtml(r, why, now, reply)}</div>`;
 }
 
 // The row of a key in a table, for the popover.

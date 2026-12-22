@@ -15,8 +15,9 @@ import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
+import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, inputMarks, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
 import { createWhyCache } from './why-cache.ts';
+import { createReplies, replyTarget } from './needs-input-reply.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
@@ -747,8 +748,19 @@ popHost.id = 'tv-pop-host';
 document.body.append(popHost);
 function drawPop() {
   const r = tablePop && lastTable && boardsMode === 'table' && !tableEl.hidden ? rowByKey(lastTable, tablePop.key) : null;
-  if (!r) { tablePop = null; popHost.innerHTML = ''; return; }
-  popHost.innerHTML = popoverHtml(r, whyCache.get(whyKey(r)));
+  if (!r) { tablePop = null; popHtml = ''; popHost.innerHTML = ''; return; }
+  // The same HTML is not set again, and the caret is put back (#832): a push must not disturb
+  // a reply that is being typed.
+  const html = popoverHtml(r, whyCache.get(whyKey(r)), Date.now(), replies.get);
+  if (html !== popHtml) {
+    const old = popHost.querySelector('.preply-text');
+    const caret = old && old === document.activeElement ? [old.selectionStart, old.selectionEnd, old.scrollTop] : null;
+    popHost.innerHTML = popHtml = html;
+    const box = popHost.querySelector('.preply-text');
+    const t = box && popReply();
+    if (t) box.value = replies.get(t.target).text;
+    if (box && caret) { box.focus({ preventScroll: true }); box.setSelectionRange(caret[0], caret[1]); box.scrollTop = caret[2]; }
+  }
   const el = popHost.firstElementChild;
   const tr = tableEl.querySelector(`tr[data-key="${CSS.escape(tablePop.key)}"]`);
   if (!tr) { closePop(); return; }
@@ -758,6 +770,28 @@ function drawPop() {
   el.style.top = `${tr.getBoundingClientRect().bottom + window.scrollY + 2}px`;
 }
 function closePop() { tablePop = null; drawPop(); }
+// The reply box of the open popover (#832, needs-input-reply.ts). A plain fetch, not apiFetch: a
+// 401 shows a sign-in link and keeps the text, it does not leave the page.
+let popHtml = '';
+const replies = createReplies({
+  fetch: (url, init) => fetch(url, init),
+  store: (() => { try { return sessionStorage; } catch { return null; } })(),
+  changed: () => drawPop(),
+  settled: (t) => {   // read the question again: it can be answered now, or there is a new one
+    const ref = `${t.repo}#${t.number}`.toLowerCase();
+    for (const g of (lastTable ? lastTable.groups : [])) {
+      for (const r of g.rows) if (whyKey(r).split(',').includes(ref)) { whyCache.reload(whyKey(r)); return; }
+    }
+  },
+});
+// The card and the question of the open popover's box, or null.
+function popReply() {
+  const r = tablePop && lastTable ? rowByKey(lastTable, tablePop.key) : null;
+  const why = r && whyCache.get(whyKey(r));
+  const q = why && typeof why === 'object' && 'question' in why ? why.question : null;
+  const target = q && replyTarget(inputMarks(r), q, r.ticketColumns);
+  return target ? { target, at: q.at } : null;
+}
 // Why a row waits (#788): the Needs Input question or the Blocked reason, from /status/api/why.
 // The popover of a waiting row asks for it at once; the other waiting rows of the table are
 // read one at a time in the background, so their tooltips get a preview. A new answer draws
@@ -1203,7 +1237,17 @@ tableEl.addEventListener('click', (e) => {
 wireLongPress(tableEl, 'th[data-col]', (th) => { tableSolo = clickSolo(tableSolo, th.dataset.col); renderBoards(); });
 // A long press on a label pill solos the label, or ends the solo, like a Ctrl-click (#719).
 wireLongPress(tableEl, '[data-label]', (el) => setTableOpts(soloLabel(tableOpts, el.dataset.label)));
-popHost.addEventListener('click', (e) => { if (e.target.closest('.pclose')) closePop(); });
+popHost.addEventListener('click', (e) => {
+  if (e.target.closest('.pclose')) { closePop(); return; }
+  const t = e.target.closest('.preply-send') && popReply();
+  if (t) replies.send(t.target, t.at);
+});
+popHost.addEventListener('input', (e) => {
+  const t = popReply();
+  if (!t) return;
+  if (e.target.matches('.preply-text')) replies.edit(t.target, { text: e.target.value });
+  else if (e.target.matches('.preply-to')) replies.edit(t.target, { to: e.target.value });
+});
 // A click outside the popover and the table, or Escape, closes it. The path of the event, not
 // contains(): a click on a head draws the table again, so its target is no longer in the page.
 document.addEventListener('click', (e) => {

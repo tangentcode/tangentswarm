@@ -182,6 +182,8 @@ def test_dump_boards_prints_the_names_and_the_labels(tmp_path):
     assert out['ok'] is True
     assert out['labels']['tangentcode/77'] == 'new'
     assert all('name' in b and 'owner' in b for b in out['boards'])
+    assert {'Human Review', 'Merging', 'Done'} <= set(out['no_ticket_columns'])  # tangentswarm #832
+    assert 'Backlog' not in out['no_ticket_columns']
 
 
 # ---- tangentswarm #770: the ticket prefix of a repo (mb for minbot) ------------------------

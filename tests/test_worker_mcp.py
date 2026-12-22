@@ -157,6 +157,8 @@ def test_project6_needs_input_wakes_methbot_with_the_question(p6, monkeypatch):
     head = run(p6, 'rev-parse', 'HEAD')
     monkeypatch.setattr(W, 'p6_pr', lambda repo, branch, sh=None: (71, head))
     monkeypatch.setattr(agent_report, 'accept', lambda *a, **k: pytest.fail('no platform report'))
+    logged = []  # tangentswarm #832: the comment on the PR (its own tests are below)
+    monkeypatch.setattr(W, 'p6_log_question', lambda repo, n, q, sh=None: logged.append((repo, n, q)))
     posts = []
     monkeypatch.setattr(alerts, 'methbot_post', posts.append)
     r = spool.execute({'op': 'needs_input', 'cwd': str(p6), 'pr': 71, 'question': 'Which flag?'})
@@ -165,6 +167,7 @@ def test_project6_needs_input_wakes_methbot_with_the_question(p6, monkeypatch):
     assert posts[0]['repo'] == 'tangentcode/tangentswarm' and 'head' not in posts[0]
     wrong = spool.execute({'op': 'needs_input', 'cwd': str(p6), 'pr': 70, 'question': 'Which flag?'})
     assert wrong['posted'] is False and 'not your PR' in wrong['why'] and len(posts) == 1
+    assert logged == [('tangentcode/tangentswarm', 71, 'Which flag?')]
 
 
 def test_a_platform_needs_input_or_done_never_posts_to_methbot(wt, monkeypatch):  # noqa: F811
@@ -268,7 +271,43 @@ def test_a_project6_needs_input_with_no_question_is_an_exception_not_a_park(p6, 
     assert r['posted'] is False and 'asks nothing' in r['error'] and r['owner_told'] is True
     assert [s['kind'] for s in sent] == ['exception'] and sent[0]['head'] == head and sent[0]['pr'] == 71
     assert sent[0]['key'].startswith('no-question:') and 'Handed off' in sent[0]['reason']
-    W.p6_needs_input(p6, 'tangentcode/tangentswarm', 71, 'Which flag?', tell=tell)
+    W.p6_needs_input(p6, 'tangentcode/tangentswarm', 71, 'Which flag?', tell=tell, log=lambda *a: None)
     assert [s['kind'] for s in sent] == ['exception', 'needs-input']
     wrong = W.p6_needs_input(p6, 'tangentcode/tangentswarm', 70, 'Done.', tell=tell)
     assert 'not your PR' in wrong['why'] and len(sent) == 2  # the PR check still comes first
+
+
+# -- tangentswarm #832: a Project 6 question is also a comment on the PR -----------------------
+
+def test_a_project6_question_is_logged_on_the_pr_once_and_methbot_is_told(p6, monkeypatch):
+    from tangentswarm import ghretry
+    from tangentswarm.stophook import QUESTION_MARK
+    head = run(p6, 'rev-parse', 'HEAD')
+    sent, posts, fail = [], [], [True]
+    tell = lambda kind, repo, pr, **k: sent.append((kind, repo, pr, k['question'])) or True
+    monkeypatch.setattr(W, 'p6_pr', lambda repo, branch, sh=None: (71, head))
+
+    def sh(argv):
+        if fail[0]:
+            raise RuntimeError('HTTP 500')
+        posts.append(argv)
+        return 'url'
+    ask = lambda q='Which flag?', repo='tangentcode/tangentswarm': W.p6_needs_input(p6, repo, 71, q, sh=sh, tell=tell)
+    r = ask()  # a failed comment never stops the wake, and it is told
+    assert r['posted'] is True and 'HTTP 500' in r['comment_failed'] and len(sent) == 1
+    fail[0] = False
+    for _ in range(2):  # the failed post is tried again; the second call posts nothing
+        assert 'comment_failed' not in ask()
+    assert len(posts) == 1 and posts[0][4] == 'repos/tangentcode/tangentswarm/issues/71/comments'
+    body = ghretry.comment_body(posts[0])
+    assert QUESTION_MARK in body and '**The question:**\n\n> Which flag?' in body
+    ask('Which port?')
+    ask(repo='tangentcode/methodology')  # the same number and question on another repo
+    assert len(posts) == 3 and 'methodology' in posts[2][4]
+
+
+def test_a_project6_status_report_is_not_logged_as_a_question(p6, monkeypatch):
+    monkeypatch.setattr(W, 'p6_pr', lambda repo, branch, sh=None: (71, run(p6, 'rev-parse', 'HEAD')))
+    r = W.p6_needs_input(p6, 'tangentcode/tangentswarm', 71, 'Done. Handed off.', tell=lambda *a, **k: True,
+                         log=lambda *a: pytest.fail('no comment for text with no question'))
+    assert r['posted'] is False

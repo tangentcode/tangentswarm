@@ -185,4 +185,19 @@ describe('the page cache of /status/api/why (#788)', () => {
     expect(started).toEqual(['a', 'c'])
     expect(changed).toHaveBeenCalled()
   })
+  it('reload reads a fresh key again and keeps the old answer shown (#832)', async () => {
+    const res: ((w: Why) => void)[] = []
+    const c = createWhyCache({fetchWhy: () => new Promise<Why>((r) => { res.push(r) })})
+    const first = c.load('k')
+    void c.reload('k')                                // while a read runs: once more after it
+    res[0](ok('old')); await first; await flush()
+    expect(res).toHaveLength(2)
+    expect((c.get('k') as Why).question!.text).toBe('old')
+    res[1](ok('new')); await flush()
+    expect((c.get('k') as Why).question!.text).toBe('new')
+    const p = c.reload('k')
+    expect(res).toHaveLength(3)
+    res[2](ok('newer')); await p
+    expect((c.get('k') as Why).question!.text).toBe('newer')
+  })
 })

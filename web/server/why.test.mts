@@ -63,3 +63,22 @@ describe('createWhy', () => {
     expect((await again).status).toBe(200)
   })
 })
+
+describe('drop (#832)', () => {
+  it('a reply makes the next ask read again, also when a read runs; other keys stay', async () => {
+    let n = 0
+    const waits: (() => void)[] = []
+    const get = createWhy(() => new Promise((res) => { const i = ++n; waits.push(() => res({status: 200, body: String(i)})) }))
+    const old = get('a/b#1,a/b#2'); const other = get('a/b#11')
+    get.drop('A/B#1')                       // while the read runs
+    const next = get('a/b#1,a/b#2')
+    waits.forEach((w) => w())
+    expect([(await old).body, (await other).body, (await next).body]).toEqual(['1', '2', '3'])
+    expect((await get('a/b#1,a/b#2')).body).toBe('3')    // the old read did not replace it
+    get.drop('a/b#1')
+    const again = get('a/b#2,a/b#1')
+    waits[3]()
+    expect((await again).body).toBe('4')
+    expect((await get('a/b#11')).body).toBe('2')
+  })
+})

@@ -405,6 +405,16 @@ def quote(text, limit=QUOTE_MAX):
     return '\n'.join('> ' + line for line in lines)
 
 
+def bot_body(mark, repo, n, text, bot):
+    """The PR comment for a question of a worker on a board with no worker relay (Project 6,
+    tangentswarm #832). The board's bot has the question too, and the card is not moved."""
+    return '\n\n'.join([
+        mark, f"**Question from the worker on {repo}#{n}** ({bot} has this question too; the card was not moved).",
+        f"**The question:**\n\n{quote(text)}",
+        f"To answer: reply in a comment here. {bot} reads the comments of this PR. When the card is in Needs "
+        "Input, the reply box of the status page sends your answer to the worker."])
+
+
 def body(mark, n, text, pr=None, issues=(), conflict=False, kind='question', how=''):
     """The stand-alone comment for a question (kind 'question') or a blocker (kind 'blocker')."""
     head = 'Question from the worker' if kind == 'question' else 'The worker is blocked'
