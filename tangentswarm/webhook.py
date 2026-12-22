@@ -330,9 +330,32 @@ def answer_said(c, repo):
     return michal_said(c) or owner_bot_said(c, repo)
 
 
+# tangentswarm #832: the last line of a reply that the status page posted for Michal
+# (web/server/needs_input_reply.py). It is not a swarm marker: ours() must not match it.
+STATUS_REPLY_RE = re.compile(r'\s*<!-- status-reply id=[0-9A-Za-z-]+ -->\s*$')
+
+
+def said_text(body):
+    """body without the marker of a status page reply."""
+    return STATUS_REPLY_RE.sub('', body or '')
+
+
+def p6_status_reply(repo, c, n):
+    """tangentswarm #832: the relay of Michal's reply from the status page on a PR of a repo with
+    no worker relay (no_relay_skip: a plain comment is only logged there). The page posts it only
+    while the card is in Needs Input, and do_relay reads the column again. None for any other
+    comment, author or repo (platform relays every comment of his)."""
+    if repo == REPO or not board.is_flow_repo(repo) or not STATUS_REPLY_RE.search(c.get('body') or '') \
+            or not michal_said(c) or worker_status(c.get('body')):
+        return None
+    return [Action('relay', n, f"Michal's status page reply on {repo}#{n}",
+                   dict(author=MICHAL, body=said_text(c.get('body'))[:2000], url=c.get('html_url'),
+                        created=c.get('created_at'), status_reply=True))]
+
+
 def answer_text(body):
     """The words of an answer: no relay wrapper, no markdown emphasis, one case, one space."""
-    b = RELAY_WRAPPER_RE.sub('', (body or '').strip(), count=1)
+    b = RELAY_WRAPPER_RE.sub('', said_text(body).strip(), count=1)
     return ' '.join(re.sub(r'[*_`]', '', b).lower().split())
 
 
@@ -509,6 +532,9 @@ def _classify(event, p):
         merge = p6_merge_ready(repo, c.get('user'), body, n) if is_pr else None
         if merge:
             return merge
+        reply = p6_status_reply(repo, c, n) if is_pr else None
+        if reply:
+            return reply
         if minbot_relay(c.get('user'), body):  # tangentswarm #249: Michal's words, posted by minbot
             skip = no_relay_skip(repo, {'login': MICHAL}, body, n)
             if skip:
@@ -1921,6 +1947,8 @@ class Executor:
         answerer = a.args.get('author') == MICHAL or a.args.get('owner_bot')  # tangentswarm #450
         if col == board.NEEDS_INPUT and answerer and not worker_status(a.args.get('body')):
             return self.answer_by_comment(a, item)
+        if a.args.get('status_reply'):  # tangentswarm #832: an answer only while the card is in Needs Input
+            return self.note(f"#{a.pr}: status page reply while in {col}: no relay")
         if answerer and self.answered_with(a.pr, a.args.get('body')):
             # tangentswarm #249: the same answer came on the issue first and revived the worker
             return self.note(f"#{a.pr}: comment while in {col}: the same answer was relayed already")
@@ -2350,7 +2378,7 @@ class Executor:
             self.draft(n)
             # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
             cs = self.comments_since_head(n, answers=True)  # tangentswarm #450
-            said = ' | '.join(' '.join((c.get('body') or '').split())[:600]
+            said = ' | '.join(' '.join(said_text(c.get('body')).split())[:600]
                               for c in cs + self.issue_answers(n)) or '(see the issue)'
             return f"Coordinator: #{n}: Michal answered: {said} Build it, then push."
         ok, note = self.deliver_answer(n, text)
@@ -2448,7 +2476,7 @@ class Executor:
         stale = self.older_than_question(n, a.args.get('created'))
         if stale:
             return self.note(stale)
-        said = ' '.join((a.args.get('body') or '').split())[:600]
+        said = ' '.join(said_text(a.args.get('body')).split())[:600]
         who = f"the owner bot {a.args.get('author')}" if a.args.get('owner_bot') else 'Michal'  # tangentswarm #450
         ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: {who} answered ({a.args.get('url')}): "
                                                   f"{said} Build it, then push.", body=a.args.get('body'))

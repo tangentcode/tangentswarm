@@ -488,6 +488,11 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-pop .pwhy-by li { padding: 1px 0; }
 .tv-pop .pwhen, .tv-pop .pans { font-weight: normal; color: var(--muted); }
 .tv-pop .pwhy-err { font-size: 11px; margin-top: 4px; }
+.tv-pop .preply { margin-top: 6px; font-size: 12px; }
+.tv-pop .preply a { text-decoration: underline; }
+.tv-pop .preply-text { display: block; width: 100%; box-sizing: border-box; resize: vertical; font: inherit; font-size: 13px; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 4px 6px; }
+.tv-pop .preply-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.tv-pop .preply-note { color: var(--idle); overflow-wrap: anywhere; }
 .tv-pop .pclose { position: absolute; top: 2px; right: 4px; background: none; border: none; color: var(--muted); font-size: 16px; cursor: pointer; }
 /* the "All boards" .lane rule above is a flex box: the lane head row of the table is tv-lane */
 .tv-table a.tnum { text-decoration: none; }

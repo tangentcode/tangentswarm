@@ -34,7 +34,7 @@ export function createWhy(run: (refs: string[]) => Promise<Reply>,
   const now = opts.now ?? Date.now;
   const cache = new Map<string, { at: number; reply: Reply }>();
   const runs = new Map<string, Promise<Reply>>();
-  return function get(q: string | null | undefined): Promise<Reply> {
+  function get(q: string | null | undefined): Promise<Reply> {
     const refs = parseWhyRefs(q);
     if (!refs) return Promise.resolve({ status: 400, body: JSON.stringify({ ok: false, error: `refs must be 1 to ${WHY_MAX_REFS} owner/repo#n, comma separated` }) });
     const k = refs.join(',');
@@ -45,15 +45,22 @@ export function createWhy(run: (refs: string[]) => Promise<Reply>,
     if (runs.size >= busy) return Promise.resolve({ status: 503, body: JSON.stringify({ ok: false, error: 'busy: try again' }) });
     const started = now();
     const p = run(refs).then((reply) => {
-      if (reply.status === 200) {
+      if (reply.status === 200 && runs.get(k) === p) {   // not dropped while it ran
         cache.delete(k);
         cache.set(k, { at: started, reply });
         while (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value as string);
       }
       return reply;
     }, (e) => ({ status: 500, body: JSON.stringify({ ok: false, error: String(e?.message || e) }) }))
-      .finally(() => runs.delete(k));
+      .finally(() => { if (runs.get(k) === p) runs.delete(k); });
     runs.set(k, p);
     return p;
+  }
+  // A write changed the card ref (tangentswarm #832): the next ask of each key with it reads
+  // again, and a read that runs now does not keep its answer.
+  get.drop = (ref: string): void => {
+    const r = ref.toLowerCase();
+    for (const m of [cache, runs]) for (const k of [...m.keys()]) if (k.split(',').includes(r)) m.delete(k);
   };
+  return get;
 }

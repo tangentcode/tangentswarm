@@ -66,6 +66,9 @@ ISSUE_COLS = (board.INBOX, board.TRIAGE, board.DISCUSS, board.BACKLOG, board.ACT
 PR_FLOW_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY, board.STAGING,
                 board.HUMAN_REVIEW)
 HOLD_ISSUE_COLS = (board.BLOCKED,)  # an open issue here was put on hold: Triage
+# tangentswarm #832: the columns where an open issue does not stay (decide): the pull-request
+# columns, Done, Blocked (its label puts it there, not a hand move), and Needs Input.
+NO_TICKET_COLS = PR_FLOW_COLS + (board.DONE,) + HOLD_ISSUE_COLS + (board.NEEDS_INPUT,)
 BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an open issue in Blocked with this label is held there
 PLATFORM = 'tangentcode/platform'
 
@@ -118,6 +121,12 @@ def read_cards(gql, b):
 def read_card(gql, item, b):
     """The card of project item id item, read again now, or None (gone)."""
     return card_of(((gql(ITEM_Q, id=item) or {}).get('node')), b)
+
+
+def takes_tickets(name):
+    """True when the column with the Status name `name` accepts an open issue that leaves Needs
+    Input (tangentswarm #832). Any column that the swarm does not know accepts it."""
+    return bool(name) and name not in board.event_names(*NO_TICKET_COLS)
 
 
 def _open_issue_target(c):

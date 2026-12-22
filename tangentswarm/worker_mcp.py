@@ -31,7 +31,8 @@ Project 6 worktrees (tangentswarm #19): a worker in ~/ver/tangentswarm.<slug> or
 (tangentswarm #220: ~/ver/<repo name>.<slug> of any board that runs the swarm flow).
 For it, handoff ("done") verifies, merges and cleans up on the server with no AI (p6merge,
 tangentswarm #89; a failed check is one MethBot exception per PR and head), and needs_input
-wakes MethBot (alerts.tell_methbot, once per question) and logs an events DB row. worker_status and request_review serve platform worktrees only.
+wakes MethBot (alerts.tell_methbot, once per question), posts the question on the PR
+(tangentswarm #832) and logs an events DB row. worker_status and request_review serve platform worktrees only.
 
 Install (user scope, every Claude on the host):
     claude mcp add --scope user tangentswarm -- ~/bin/swarm-worker-mcp
@@ -152,10 +153,34 @@ def p6_done(wt, repo, sh=None, merge=None):
                 + ('; MethBot has the exception' if res.get('methbot') else ''))
 
 
-def p6_needs_input(wt, repo, pr, question, sh=None, tell=None):
+def p6_log_question(repo, n, question, sh=None, st=None):
+    """tangentswarm #832: log a Project 6 worker's question as a comment on its PR, once per
+    repo, PR and question. None when the comment is there, else why it is not. Never raises:
+    the owner bot must get the question also when GitHub refuses the comment. The once-key is
+    marked only after the post, so the worker's next call tries a failed post again."""
+    from . import alerts, ghretry, questioncard, stophook
+    try:
+        if sh is None:
+            from . import tick
+            sh = lambda argv: tick.sh(argv, check=True)  # noqa: E731
+        st = st or alerts.state()
+        once = f"p6-question:{repo}#{int(n)}:{hash_of(question)}"
+        with alerts.once_lock(once):
+            if alerts.done_now(st, once):
+                return None
+            bot = (alerts.coordinator_bot(repo) or {}).get('name') or 'The board bot'
+            ghretry.comment(sh, repo, n, questioncard.bot_body(stophook.QUESTION_MARK, repo, n, question, bot))
+            st.mark(once)
+        return None
+    except Exception as e:
+        return f"{type(e).__name__}: {str(e)[:200]}"
+
+
+def p6_needs_input(wt, repo, pr, question, sh=None, tell=None, log=None):
     """needs_input in a Project 6 worktree: the PR must be the worktree's own open PR; then
     MethBot is woken with the question (tangentswarm #19). Text with no question in it is
-    refused, and MethBot gets an exception for it instead (tangentswarm #442)."""
+    refused, and MethBot gets an exception for it instead (tangentswarm #442). The question is
+    also a comment on the PR (tangentswarm #832, p6_log_question), so Michal can see it."""
     from . import alerts, questioncard, stophook
     question = (question or '').strip()
     if not question:
@@ -171,12 +196,14 @@ def p6_needs_input(wt, repo, pr, question, sh=None, tell=None):
             'exception', repo, found[0], head=found[1], key=f"no-question:{hash_of(question)}",
             reason=f"the worker called needs_input with no question (refused; nothing parked): {question}")
         return no_question(sent is True or sent == 'already sent')
+    failed = (log or p6_log_question)(repo, found[0], question, sh)
+    note = {'comment_failed': failed} if failed else {}
     sent = (tell or alerts.tell_owner_bot)('needs-input', repo, found[0], question=question)
     if sent is True or sent == 'already sent':
-        return {'posted': True, 'pr': found[0], 'repo': repo,
+        return {'posted': True, 'pr': found[0], 'repo': repo, **note,
                 'next': 'MethBot has the question; end your turn now and run nothing after it (no background '
                         'task, polling loop or watcher): the answer resumes you'}
-    return {'posted': False, 'pr': found[0], 'repo': repo, 'why': f"MethBot not woken: {sent}"}
+    return {'posted': False, 'pr': found[0], 'repo': repo, **note, 'why': f"MethBot not woken: {sent}"}
 
 
 def gate():

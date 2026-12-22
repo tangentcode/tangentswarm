@@ -1,6 +1,6 @@
 # Reply to Needs Input from the status page (design)
 
-Status: design, for Michal to review (tangentswarm #789). Nothing here is built.
+Status: built in tangentswarm #832, with Michal's decisions on #789 (see "Decisions" at the end).
 It builds on #788 (PR #793): the Table row popover shows the newest Needs Input question,
 its comment link, and "answered since".
 
@@ -26,7 +26,7 @@ Why the comment is enough today (`tangentswarm/webhook.py`):
 - `do_issue_comment` -> `answer_on_issue`: an answer on the issue reaches the open PR
   that closes it, if that PR is in Needs Input.
 - A question on an issue with no PR: Michal's card move wakes the owner bot for a TRIAGE
-  handoff (`do_answered`). See open question 3.
+  handoff (`do_answered`). See decision 3.
 - Every webhook delivery and every action is a row in the events DB (`eventdb`).
 
 So the five routes of the issue map like this:
@@ -52,7 +52,7 @@ The owner bot (MinBot on the platform board, MethBot on Project 6) is woken when
 comes into Needs Input (`needsinput.route`), and it escalates to Michal after 15 minutes.
 When Michal answers, the bot does not need the answer: the worker has it and the card is
 back in flow. The bot sees the card move like any other. A "tell the bot too" choice is a
-possible later addition, as an opt-in checkbox (open question 2).
+possible later addition, as an opt-in checkbox (decision 2).
 
 ## Who posts, and how the write is checked
 
@@ -74,9 +74,9 @@ Two rules follow:
   ("Michal (...):") is needed, because the author is already tangentstorm.
 
 If the deploy ever runs the page with another token (for example the minbot app), the page
-must post the relay form `Michal (<ET time>, status page): <text>`, which `minbot_relay`
+posts the relay form `Michal (<ET time>, status page): <text>`, which `minbot_relay`
 already takes as his words (#249). The server picks the form from the login of its token
-(`GET /user`, cached), so the comment is always read as Michal's answer.
+(`GET /user`, read before each post), so the comment is always read as Michal's answer.
 
 ### Authentication and CSRF
 
@@ -91,10 +91,13 @@ The same rules as the Merge Queue writes (#781, `merge-queue-api.mts` `refuseWri
 The request body:
 
     {"repo": "tangentcode/platform", "pr": 1081, "question_at": "<ISO time of the question>",
-     "text": "...", "id": "<uuid made by the page when the box opens>"}
+     "text": "...", "id": "<uuid made by the page for this text>"}
+
+A question on an issue with no PR has `"issue": 12` in place of `pr`, and an optional
+`"to": "<column>"`.
 
 The server does not trust the page for the target. It reads the PR again
-(Python helper, REST only, as `why_card.py` does) and refuses the write when:
+(`needs_input_reply.py`: REST for the comments, one GraphQL read for the card's column) and refuses the write when:
 
 - the repo is not one of the boards the page shows (`409 not a swarm repo`);
 - the card is no longer in Needs Input (`409 answered already`, with the column);
@@ -103,7 +106,8 @@ The server does not trust the page for the target. It reads the PR again
 
 ## Idempotency: retries and double clicks
 
-- The page makes one `id` (UUID) per open of the reply box and sends it on every retry.
+- The page makes one `id` (UUID) per reply text and sends it on every retry. A changed text is
+  another reply and gets a new `id`, so the server never takes the old text for the new one.
   The Send button is off while a send runs.
 - The server holds a small file `status-replies.json` (state dir), keyed by
   `owner/repo#pr:id`, under an `fcntl` lock with an atomic write. The steps:
@@ -112,8 +116,8 @@ The server does not trust the page for the target. It reads the PR again
      Else write `posting`.
   2. Post the comment. Then write `posted` with the comment URL.
   3. If the post fails: remove the entry (the claim is given back), answer 502.
-- A post that timed out can have reached GitHub. Before a retry posts, the server lists the
-  PR's newest comments and looks for the marker `id=<uuid>`. If it is there, it records
+- A post that timed out can have reached GitHub. Before each post, the server lists the
+  PR's comments and looks for the marker `id=<uuid>`. If it is there, it records
   `posted` and does not post again.
 - Even if two comments went out, the webhook claim per question relays only one, and
   `answer_hash` drops the same text on the issue.
@@ -156,13 +160,14 @@ through a fixed Python command (`needs_input_reply.py`), so the TS server has no
    and the webhook ignores a comment older than the question (`older_than_question`).
 3. Legacy state: an older question comment with no "The question:" head is still found by
    `pick_question` (#788). A Project 6 worker's question goes only to MethBot
-   (`worker_mcp.p6_needs_input`): no question comment is posted and the card is not moved.
-   So the box shows only on a row where #788 found a question comment; a Project 6 row
-   with no such comment gets no box (open question 5).
+   (`worker_mcp.p6_needs_input`) before #832: no question comment was posted and the card was not moved.
+   Since #832 the question is also a comment on the PR (`worker_mcp.p6_log_question`); the card
+   is still not moved. The box shows only on a row in Needs Input where #788 found a question
+   comment (decision 5).
 4. Concurrent callers: two tabs or two clicks share the `id` file under one lock; two
    different ids on one question can both post, but the webhook claim relays one.
 
-## Tests (when built)
+## Tests
 
 - `refuseWrite`-style checks: no cookie, other Origin, no Origin, wrong Content-Type, big body.
 - The body check: bad repo, bad PR, empty and long text, bad `id`.
@@ -174,17 +179,17 @@ through a fixed Python command (`needs_input_reply.py`), so the TS server has no
 - The event row is written only after a good post.
 - Popover: the states above, text kept on failure, button off while sending.
 
-## Open questions for Michal
+## Decisions (Michal, 2026-12-22, on #789)
 
-1. Is one Send that posts on the PR enough for the first version? (Recommended: yes.)
-2. Do you want an opt-in "also tell the board's manager bot" checkbox later? It would send
-   a short note to the owner bot's hook with the comment link, never the worker relay.
-3. A question on an issue with no PR: post on the issue and also move the card to
-   Backlog / In Progress from the page? Today only your card move starts the TRIAGE
-   handoff there. (Recommended: post on the issue only in the first version, and show
-   "move the card to start it" in the popover.)
-4. Should the box also appear for Blocked rows? (Recommended: no; a blocker is lifted
-   by the blocking ticket, not by a reply.)
-5. Project 6: a worker's question goes only to MethBot, not to the PR. Should the box
-   also show there, as a PR comment that MethBot and the webhook pick up? (Recommended:
-   not in the first version; MethBot already asks you when it cannot answer.)
+1. One Send button that posts on the PR is the first version.
+2. The opt-in "also tell the board's manager bot" checkbox comes in a later version.
+3. A question on an issue with no PR: a menu with "Leave as-is" and every column of that board
+   that accepts tickets. The list comes from the live columns of the board, without the ones where
+   an open issue does not stay (`colsweep.NO_TICKET_COLS`: the pull-request columns, Done, Blocked
+   and Needs Input). The server posts the comment first, then moves the card. If the move fails,
+   the page says so, and the next Send tries only the move.
+4. No box on Blocked rows.
+5. Project 6: a worker's question is also a comment on its PR. MethBot still gets it, and the
+   card is not moved. So the reply box shows when the card is in Needs Input (MethBot or Michal
+   moved it there). swarm-webhook only logs a plain comment of Michal on a Project 6 PR (#76), but
+   it relays a comment with the `status-reply` marker to the worker (`webhook.p6_status_reply`).

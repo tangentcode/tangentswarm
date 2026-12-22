@@ -11,6 +11,7 @@ export type Board = {
   title?: string;     // the full name
   owner?: string;
   columns?: string[];
+  ticket_columns?: string[];  // the live columns that accept a ticket (#832)
   cards?: Card[];
   prefixes?: Record<string, string>;  // owner/repo (lower case) -> the ticket prefix of its rows (#770)
   [k: string]: unknown;

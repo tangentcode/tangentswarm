@@ -2208,6 +2208,7 @@ MethBot gets POSTs only for the Project 6 repos (`tangentcode/tangentswarm`,
 `~/.config/tangentswarm/methbot-alert-url` with the bearer key in `methbot-alert-key`.
 `needs_input` from a worker in `~/ver/<repo name>.<slug>` (for example `~/ver/minbot.<slug>`) sends
 `{"source":"swarm","kind":"needs-input","repo":...,"pr":N,"question":...,"at":ET time}`.
+The question is also a comment on the PR, once per question (tangentswarm #832).
 
 That worker's `handoff` (done, clean and pushed, the head shown on its open PR) has no AI
 on the success path (`tangentswarm.p6merge`, tangentswarm #89). The worker's

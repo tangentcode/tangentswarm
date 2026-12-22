@@ -2472,3 +2472,41 @@ def test_a_failed_question_read_relays_and_moves_nothing():
     ex._g['gql'] = gql
     _run(ex, _dated(MINBOT_ANSWER, MINBOT, True, '2026-12-08T20:30:00Z'))
     assert ex.relays == [] and ex.calls == [] and ex.errors
+
+
+# -- tangentswarm #832: a reply from the status page --------------------------------------------
+
+REPLY = 'Take B.\n\n<!-- status-reply id=11111111-2222-4333-8444-555555555555 -->'
+
+
+@pytest.mark.parametrize('repo', P6)
+def test_a_status_page_reply_on_a_project_6_pr_reaches_the_worker(repo, monkeypatch):
+    monkeypatch.setattr(W.Executor, 'to_worker', lambda self, n, text: (self.relays.append((n, text)) or (True, 'sent')))
+    acts, ex = run_all('issue_comment', comment(repo, REPLY), col=board.NEEDS_INPUT)
+    assert [(a.kind, a.args['repo']) for a in acts] == [('relay', repo)]
+    assert len(ex.relays) == 1 and 'Take B. Build it' in ex.relays[0][1] and 'status-reply' not in ex.relays[0][1]
+
+
+def test_a_late_status_page_reply_is_not_relayed_out_of_needs_input():
+    acts, ex = run_all('issue_comment', comment(P6[0], REPLY), col=board.IN_PROGRESS)
+    assert [a.kind for a in acts] == ['relay'] and ex.relays == [] and ex.wakes == []
+    assert any('status page reply while in' in d for d in ex.done)
+
+
+@pytest.mark.parametrize('payload', [
+    comment(P6[0], REPLY, is_pr=False), comment(P6[0], 'BLOCKED ' + REPLY), comment(P6[0], REPLY + '\nmore text')])
+def test_other_project_6_comments_stay_log_only(payload):
+    assert [a.kind for a in W.classify('issue_comment', payload)] == ['log-only']
+
+
+def test_the_marker_of_another_author_is_not_a_status_page_reply():
+    acts = W.classify('issue_comment', comment(P6[0], REPLY, user={'login': 'someone'}))
+    assert not any(a.args.get('status_reply') for a in acts)
+
+
+def test_the_status_page_marker_is_not_part_of_the_answer():
+    assert W.answer_hash(REPLY) == W.answer_hash('Take B.')
+    assert W.answer_hash('Michal (2026-12-22 5:00 AM ET, status page): ' + REPLY) == W.answer_hash('Take B.')
+    ex = _answer_fake()
+    ex.run(_michal_says(REPLY))
+    assert 'Take B. Build it' in ex.relays[0][1]
