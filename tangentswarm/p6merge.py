@@ -811,7 +811,9 @@ class P6Merge:
 
     # -- after the merge ----------------------------------------------------------------------
     def card(self, n, repo=None):
-        """The item id of PR or issue n of repo (default: this PR's repo) on its board, or None."""
+        """The item id of PR or issue n of repo (default: this PR's repo) on its board, or None.
+        tangentswarm #851: a repo of another owner than the board's is also looked up in the
+        project's own items (boards.content_item), as board.pr_card does."""
         repo = repo or self.repo
         b = board.for_repo(repo)
         owner, name = repo.split('/')
@@ -820,7 +822,8 @@ class P6Merge:
         for it in (node.get('projectItems') or {}).get('nodes') or []:
             if b is not None and ((it.get('project') or {}).get('id')) == b.id:
                 return it['id']
-        return None
+        from . import boards
+        return boards.content_item(self.gql, b, repo, n)[0] if boards.cross_owner(b, repo) else None
 
     def to_done(self, n, what, repo=None):
         repo = repo or self.repo

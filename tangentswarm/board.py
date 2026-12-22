@@ -323,16 +323,66 @@ def _project_boards(d, options):
 
 
 # Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.
-_P4 = dict(_config.get('project', default={}) or {})
-_P4.setdefault('number', 4)
-_P4.setdefault('repos', ['tangentcode/platform'])
-_P4.setdefault('window_code', 'mn')
-_P4_BOARDS = _project_boards(_P4, OPTION)
-DEFAULT = _P4_BOARDS[0]
-BOARDS = _P4_BOARDS + [_board(b, _options(b.get('options')), False)
-                       for b in _config.get('boards', default=[]) or []]
+def _config_boards(cfg):
+    """Every board of the config cfg, the [project] entry's first."""
+    p4 = dict(cfg.get('project') or {})
+    p4.setdefault('number', 4)
+    p4.setdefault('repos', ['tangentcode/platform'])
+    p4.setdefault('window_code', 'mn')
+    return _project_boards(p4, _options(p4.get('options'))) + [
+        _board(b, _options(b.get('options')), False) for b in cfg.get('boards') or []]
+
+
+def _by_id(boards):
+    return {v: k for b in boards for k, v in b.option.items() if v}  # option ids are unique per board
+
+
+BOARDS = _config_boards(_config.load())
+DEFAULT = BOARDS[0]
 REPOS = tuple(r for b in BOARDS for r in b.repos)
-BY_ID = {v: k for b in BOARDS for k, v in b.option.items() if v}  # option ids are unique per board
+BY_ID = _by_id(BOARDS)
+_refused = None  # the error of the last config that reload() refused: told once
+SETTLING, REFUSED = 'settling', 'refused'
+reload_waits = None  # why the boards are older than the config file now: SETTLING, REFUSED or None
+
+
+def reload():
+    """tangentswarm #851: read the boards again when the config file changed, so a long-lived
+    process knows a repo that was added to a board after it started. Returns a line for the
+    log, or None when nothing changed. Call it between two units of work, from one thread: a
+    Board that a caller holds is not changed. A config that cannot be read, or that has a bad
+    board or no [project] id, is refused: the old boards stay, and it is told once.
+    reload_waits says after each call if the file has a config that is not in use yet.
+    Values that another module read at its import stay until a restart."""
+    global BOARDS, DEFAULT, REPOS, BY_ID, OPTION, PROJECT_ID, STATUS_FIELD, _refused, reload_waits
+    try:
+        got = _config.changed()
+        if not got:
+            _refused = reload_waits = None
+            return None
+        cfg, stamp = got
+        if PROJECT_ID and not (cfg.get('project') or {}).get('id'):
+            raise ValueError('no [project] id')
+        boards = _config_boards(cfg)
+    except _config.Settling:
+        reload_waits = SETTLING
+        return None
+    except Exception as e:
+        reload_waits = REFUSED
+        why = f"{type(e).__name__}: {str(e)[:200]}"
+        if why == _refused:
+            return None
+        _refused = why
+        return f"config reload refused, the old boards stay: {why}"
+    old = set(all_repos())
+    _config.keep(cfg, stamp)
+    BOARDS, DEFAULT, BY_ID, _refused = boards, boards[0], _by_id(boards), None
+    reload_waits = None
+    REPOS = tuple(r for b in boards for r in b.repos)
+    OPTION, PROJECT_ID, STATUS_FIELD = DEFAULT.option, DEFAULT.id, DEFAULT.status_field
+    new = set(all_repos())
+    return 'config reloaded' + ''.join(f"; {what}: {', '.join(sorted(rs))}" for what, rs in
+                                       (('new repos', new - old), ('removed repos', old - new)) if rs)
 
 
 def for_repo(repo):
@@ -1083,7 +1133,9 @@ PR_CARD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$own
 def pr_card(gql, repo, n, b=None):
     """tangentswarm #266: a fresh read of PR n of repo, right before a draft or a move:
     {state, draft, head, item, col} with the card on board b (default: the repo's board), or
-    None when the PR is not found. It reads the PR's own projectItems, never the cache."""
+    None when the PR is not found. It reads the PR's own projectItems, never the cache. When
+    the repo's owner is not the board's, GitHub can leave the card out of them (tangentswarm
+    #544, #851): the card is then read from the project's own items (boards.content_item)."""
     b = b or for_repo(repo) or DEFAULT
     owner, name = repo.split('/')
     d = gql(PR_CARD_Q, owner=owner, name=name, n=int(n))
@@ -1095,6 +1147,10 @@ def pr_card(gql, repo, n, b=None):
         if ((it.get('project') or {}).get('id')) == b.id:
             item, col = it['id'], column(it.get('fieldValueByName'))
             break
+    if not item:
+        from . import boards
+        if boards.cross_owner(b, repo):
+            item, col = boards.content_item(gql, b, repo, n)
     return dict(state=pr.get('state'), draft=bool(pr.get('isDraft')), head=pr.get('headRefOid') or '',
                 item=item, col=col)
 

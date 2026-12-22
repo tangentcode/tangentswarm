@@ -344,11 +344,29 @@ def label_write(n, op, names, repo=REPO):
     return None if r.returncode == 0 else ((r.stderr or r.stdout or '').strip()[:200] or f'rc={r.returncode}')
 
 
+def _label_names(n, repo):
+    """The names of the labels on PR n of repo, lower case, or None when they cannot be read."""
+    try:
+        r = proc.sh('gh', 'api', f'repos/{repo}/issues/{int(n)}/labels?per_page=100', check=False, who='swarm-flow')
+        return None if r.returncode else {str(x['name']).lower() for x in json.loads(r.stdout)}
+    except Exception:
+        return None
+
+
 def drop_premerge_labels(n, repo=REPO):
     """Remove merge-ready and pre-merging from PR n of repo, one write each. A label the PR
-    does not carry is not an error. Returns the errors, as 'name: error' lines."""
-    errs = []
-    for name in (MERGE_READY, PRE_MERGING):
+    does not carry is not an error. Returns the errors, as 'name: error' lines.
+
+    tangentswarm #851: only a board with staging uses these labels, and minbot may have no label
+    access on a repo of another board (HTTP 403 "Resource not accessible by integration" on
+    tangentforks/bdd-benchmark#2). There the PR's labels are read first, and only a label that
+    is on the PR is removed. When the read fails, both removals are tried, as before."""
+    errs, names = [], (MERGE_READY, PRE_MERGING)
+    b = board.for_repo(repo)
+    if b is not None and not b.staging:
+        have = _label_names(n, repo)
+        names = [x for x in names if have is None or x in have]
+    for name in names:
         err = label_write(n, 'remove', [name], repo=repo)
         if err and 'not found' not in err.lower() and '404' not in err \
                 and not harmless.reason(err, ['label', 'remove']):

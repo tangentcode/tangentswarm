@@ -3643,13 +3643,52 @@ def held_behind(event, payload, delivery, received):
     return True
 
 
+def reload_boards():
+    """tangentswarm #851: take a changed board config before the next delivery, so a repo that
+    was just added to a board is not skipped as "not a swarm repo". Only the worker thread
+    calls it, between two deliveries."""
+    try:
+        said = board.reload()
+    except Exception as e:
+        said = f'config reload failed: {type(e).__name__}: {e}'
+    if said:
+        log(decision=said)
+
+
+REFUSED_HOLD = 86400.0  # s: a delivery waits this long for a refused config to be corrected
+
+
+def _off_board(event, payload):
+    """True when the delivery names a repo or a project that is on no board now."""
+    if event == 'projects_v2_item':
+        node = (payload.get('projects_v2_item') or {}).get('project_node_id')
+        return bool(node) and board.for_project(node) is None
+    repo = (payload.get('repository') or {}).get('full_name')
+    return bool(repo) and board.for_repo(repo) is None
+
+
 def drain(ex_factory=Executor):
-    """Handle the inbox files oldest first (one thread)."""
+    """Handle the inbox files oldest first (one thread).
+
+    Codex on PR #861: no delivery is judged with boards that are older than the config file.
+    While a new file settles (config.SETTLE), every delivery stays in the inbox, in order.
+    While the file is refused or gone, which can last, only a delivery of a repo or project
+    that is on no board waits, for up to REFUSED_HOLD s: the new file may add it. After one
+    delivery waits, this pass does not reload, so a later one of its repo cannot overtake it."""
+    waits = False
     for f in sorted(INBOX.glob('*.json')) if INBOX.is_dir() else []:
         delivery = f.stem
+        if not waits:
+            reload_boards()
+        if board.reload_waits == board.SETTLING:
+            return
         try:
             d = json.loads(f.read_text())
             delivery = d.get('delivery') or delivery
+            if board.reload_waits == board.REFUSED and _off_board(d['event'], d['payload']) \
+                    and time.time() - float(d.get('received') or 0) < REFUSED_HOLD:
+                waits = True
+                continue
             if not held_behind(d['event'], d['payload'], delivery, d.get('received')):
                 handle(d['event'], d['payload'], delivery, ex_factory(), received=d.get('received'), hold=True)
         except OSError as e:  # the hold could not be written: the inbox file stays for the next pass
@@ -3790,6 +3829,7 @@ def serve(port=PORT, host='127.0.0.1'):
         while True:
             wake.wait(5)
             wake.clear()
+            reload_boards()  # also with no delivery: do_POST classifies with these boards too
             if time.time() - last_recover >= 60:  # also at start: deliveries lost in a crash
                 last_recover = time.time()
                 try:
