@@ -85,7 +85,7 @@ runner_retry_max = 3
 # waits for runner.lock or a test slot does not count (tangentswarm #737).
 timeout_minutes = 30
 # A local run that waits longer than this in all for runner.lock and test slots is stopped
-# and fails. Both timeouts send the head to GitHub Actions (tangentswarm #735).
+# and fails. Both timeouts are local failures: no GitHub Actions run starts (tangentswarm #837).
 wait_timeout_minutes = 180
 # tangentswarm #803: the speed of local Staging tests. One value for every repo (host limits).
 # The groups run in test-slot's Staging slice (deploy/swarm-staging.slice) at normal

@@ -1454,8 +1454,9 @@ setup_retry_minutes, runner_retry_minutes, runner_retry_max) are in `config.exam
 `runner.lock` (another local run) or for a test slot (`test-slot`) does not count. That wait has
 its own cap, `wait_timeout_minutes` (default 180). The run record keeps `wait_s` and `exec_s`,
 and each group keeps `duration_s`, `wait_s` and `exec_s`; the runner log prints both. A run
-that hits either limit fails with "local tests timed out ..." (the error names the limit), and
-the head falls back to GitHub Actions (#735).
+that hits either limit fails with "local tests timed out ..." (the error names the limit). That is
+a local failure like any other: the PR goes back with this reason and the end of the log, and no
+GitHub Actions run starts (#837). When the PR enters Staging again, its tests run here again.
 
 Nothing a run starts may outlive it (#763). Each group carries `SWARM_LOCALTESTS_RUN=<run tag>`
 in its environment (the tag is in the run record). When a group ends, on pass, fail or error,

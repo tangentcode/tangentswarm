@@ -7,7 +7,7 @@ page must show: nothing (the place is empty), the GitHub path with no bars, or t
 its bars. The rows cover a local run that is planned, partly done, done, failed, canceled and
 legacy (no suites), ended by a runner that died (its suites left running), and a pass of an
 earlier entry that the place reuses; no known local run (no record, a record of another head, a
-failed run of an earlier entry); the GitHub path (the #735 timeout fallback, workflows
+failed run of an earlier entry); a local run that timed out (local, #837); the GitHub path (workflows
 dispatched, with or without a local record) (Codex P2 x2 on PR #801)."""
 import pytest
 
@@ -58,8 +58,11 @@ STATE_MATRIX = [
     ('none: a record of another head', CUR, run(head=H2, suites=suites('passed')), 'none', None, None),
     ('none: a failed run of an earlier entry', CUR, run('fail', finished=900, suites=suites('failed')), 'none', None, None),
     ('none: an errored run of an earlier entry', CUR, run('error', finished=900, suites=suites('error')), 'none', None, None),
-    ('github: the local run timed out (#735)', CUR,
-     run('fail', finished=1500, error=L.TIMEOUT_ERROR, suites=suites('error')), 'github', None, None),
+    ('local, timed out (#837)', CUR,
+     run('fail', finished=1500, error=L.TIMEOUT_ERROR, suites=suites('error')), 'local',
+     ['error'], {'done': 1, 'total': 1, 'failed': 1, 'running': []}),
+    ('none: a timeout of an earlier entry', CUR,
+     run('fail', finished=900, error=L.TIMEOUT_ERROR, suites=suites('error')), 'none', None, None),
     ('github: workflows dispatched', dict(CUR, dispatched=True), run(suites=suites('running')), 'github', None, None),
     ('github: workflows dispatched, no local record', dict(CUR, dispatched=True), None, 'github', None, None),
 ]

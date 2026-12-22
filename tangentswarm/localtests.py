@@ -625,25 +625,24 @@ def runner_gone(st: dict | None) -> bool:
 
 
 TIMEOUT_ERROR = 'local tests timed out'
-# tangentswarm #737: it starts with TIMEOUT_ERROR, so is_timeout() is True and the head falls
-# back to GitHub Actions (#735) as for an execution timeout.
+# tangentswarm #737: it starts with TIMEOUT_ERROR, so is_timeout() is True as for an execution timeout.
 WAIT_TIMEOUT_ERROR = f'{TIMEOUT_ERROR} waiting for runner.lock or a test slot'
-GITHUB_FALLBACK = 'github-fallback'  # a step result: use the GitHub Actions path for this head (#735)
 
 
 def is_timeout(st: dict | None) -> bool:
-    """True when record st is a failed local run that hit timeout_s() (tangentswarm #735). A
-    record written before #735 has no timed_out flag: its error text marks it."""
+    """True when record st is a failed local run that hit timeout_s() or wait_timeout_s().
+    It is a local failure like any other: no caller starts GitHub Actions for it (tangentswarm
+    #837). An old record has no timed_out flag: its error text marks it."""
     if not st or st.get('status') != 'fail':
         return False
     return bool(st.get('timed_out')) or str(st.get('error') or '').startswith(TIMEOUT_ERROR)
 
 
 def stale_fail(st: dict | None, before: float | None) -> bool:
-    """tangentswarm #755: True when record st is a failed run (not a timeout: #735 sends those to
-    GitHub Actions) that finished before time before, so a new Staging entry at that time runs
-    the tests again on the same head instead of reusing the old failure."""
-    if not st or st.get('status') != 'fail' or is_timeout(st) or before is None:
+    """tangentswarm #755: True when record st is a failed run (a timeout too, #837) that
+    finished before time before, so a new Staging entry at that time runs the tests again on
+    the same head instead of reusing the old failure."""
+    if not st or st.get('status') != 'fail' or before is None:
         return False
     fin = st.get('finished')
     return isinstance(fin, (int, float)) and fin < before

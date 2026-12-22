@@ -86,8 +86,7 @@ def tests_view(cur, run):
     place's current record and the local run record of its head (or None). Pure.
 
     None: the place is empty.
-    {'on': 'github'}: the tests run on GitHub: the place dispatched the GitHub workflows, or the
-    local run of this head timed out and the place fell back to GitHub (#735). No suites.
+    {'on': 'github'}: the tests run on GitHub: the place dispatched the GitHub workflows. No suites.
     {'on': 'none'}: no local run of this entry is known (none yet, a record of another head, or
     a failed or errored run of an earlier entry, which the place runs again). No suites; this
     says nothing about GitHub (Codex P2 on PR #801).
@@ -98,13 +97,10 @@ def tests_view(cur, run):
     runner that died without its own end (#752) left them so."""
     if not isinstance(cur, dict) or not cur.get('pr'):
         return None
-    from . import localtests
     if cur.get('dispatched'):
         return {'on': 'github'}
     if not isinstance(run, dict) or run.get('head') != cur.get('head'):
         return {'on': 'none'}
-    if localtests.is_timeout(run):
-        return {'on': 'github'}
     entered = _int(cur.get('started'))
     fin = _int(run.get('finished'))
     status = run.get('status') or ''

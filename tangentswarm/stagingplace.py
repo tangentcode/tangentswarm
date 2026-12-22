@@ -1405,9 +1405,7 @@ class Place:
             return 'next'
         from . import localtests
         if localtests.is_local(self.repo) and not rec.get('dispatched'):
-            res = self.step_tests_local(p, rec)
-            if res != localtests.GITHUB_FALLBACK:
-                return res
+            return self.step_tests_local(p, rec)
         try:
             want = self.applying(n, head)
             runs = self.g.get('place_runs', head_runs)(self.repo, head, want)
@@ -1485,7 +1483,7 @@ class Place:
                 return 'hold'
             # Codex on PR #760: start() found a record that another caller wrote after our read
             # (a pass, a timeout, a failure or error of this entry). Read the verdict again and
-            # take it through the same branches as a first read: a timeout falls back to GitHub.
+            # take it through the same branches as a first read.
             kind, st = localtests.verdict(self.repo, head)
             if kind == 'fail' and localtests.stale_fail(st, entered):  # not expected: never replay it
                 self.out(f"place: #{n} local tests on {head[:8]}: the rerun did not start; the next pass tries again")
@@ -1494,11 +1492,7 @@ class Place:
             self.out(f"place: #{n} local tests green on {head[:8]}: {localtests.summary(st)}")
             rec['step'] = 'deploy'
             return 'next'
-        if kind == 'fail' and localtests.is_timeout(st):  # tangentswarm #735: GitHub Actions for this head only
-            self.out(f"place: #{n} local tests timed out on {head[:8]} ({st.get('error') or '?'}): "
-                     "GitHub Actions run the tests of this head")
-            return localtests.GITHUB_FALLBACK
-        if kind == 'fail':
+        if kind == 'fail':  # a timeout too: never GitHub Actions (tangentswarm #837)
             why = f"local tests on {head[:8]} failed: {st.get('error') or st.get('failed_group') or 'failed'}"
             return 'fail', why, None, localtests.fail_log(st)
         if kind == 'error':  # tangentswarm #712, #752: the runner's setup failed or it died, not the PR: hold

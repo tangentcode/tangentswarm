@@ -27,7 +27,7 @@ export type Suite = {
   name: string; status: string; why?: string; started?: number | null; finished?: number | null;
   elapsed_s?: number | null; completed?: number; total?: number | null; failed?: number; phase?: string | null;
 };
-// on 'github': the tests run on GitHub (dispatched, or the #735 fallback); 'none': no local run
+// on 'github': the tests run on GitHub (dispatched); 'none': no local run
 // of this entry is known. Neither has bars. reused: a pass of an earlier entry of the head.
 export type Tests = { on: 'local' | 'github' | 'none'; status?: string; error?: string; suites?: Suite[]; summary?: { done: number; total: number; failed: number; running?: string[] } | null; reused?: boolean };
 // started: the time the PR entered Staging (the headline time); changed: its last step change
