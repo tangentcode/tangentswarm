@@ -599,9 +599,7 @@ class ReadyMerge:
             return why
         from . import flow, localtests, stagingplace
         if localtests.is_local(self.repo):
-            why = self.ci_problem_local(pr, head)
-            if why != localtests.GITHUB_FALLBACK:
-                return why
+            return self.ci_problem_local(pr, head)
         try:
             want = self.applying(pr, head)
             runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs, full=True)))(
@@ -626,15 +624,31 @@ class ReadyMerge:
                     + ', '.join([f"{w} has no run" for w in missing] + [f"{w} still runs" for w in running]))
         return None
 
+    def github_green(self, pr, head):
+        """True when every Linux test workflow that applies to pr has a successful GitHub run on
+        head, or none applies. It only reads; a failed read is False."""
+        from . import flow
+        try:
+            want = self.applying(pr, head)
+            if not want:
+                return True
+            runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs, full=True)))(
+                head, self.repo, want)
+            by = {r.get('name'): r for r in runs or []}
+            return all(w in by and by[w].get('status') == 'completed' and by[w].get('conclusion') in LINUX_OK
+                       for w in want)
+        except Exception:
+            return False
+
     def ci_problem_local(self, pr, head):
-        from . import flow, localtests
+        from . import localtests
         kind, st = localtests.verdict(self.repo, head)
         if kind == 'pass':
             return None
-        if kind == 'fail' and localtests.is_timeout(st):  # tangentswarm #735: GitHub Actions for this head only
-            self.note(f"local tests timed out on {head[:8]} ({st.get('error') or '?'}): "
-                      "GitHub Actions run the tests of this head")
-            return localtests.GITHUB_FALLBACK
+        if kind == 'fail' and localtests.is_timeout(st) and self.github_green(pr, head):
+            # tangentswarm #837: Staging passed this head on the GitHub runs that the removed #735
+            # fallback had started. Only a read: a timeout never starts GitHub Actions.
+            return None
         if kind == 'fail':  # Codex on PR #677: a failed local run is rework, as a red GitHub run is (#531)
             self.red = [local_red(self.repo, head, st)]
             return f"Local Linux tests failed on {head[:8]}: {st.get('error') or st.get('failed_group') or 'failed'}"
@@ -646,17 +660,8 @@ class ReadyMerge:
         if kind == 'running':
             self.wait = True
             return f"Local Linux tests on {head[:8]} are still running"
-        try:
-            want = self.applying(pr, head)
-            if not want:
-                return None
-            runs = (self._runs or (lambda h, repo, wfs: flow.tip_runs(h, repo=repo, workflows=wfs, full=True)))(
-                head, self.repo, want)
-            by = {r.get('name'): r for r in runs or []}
-            if all(w in by and by[w].get('status') == 'completed' and by[w].get('conclusion') in LINUX_OK for w in want):
-                return None
-        except Exception:
-            pass
+        if self.github_green(pr, head):
+            return None
         if not self.dry:
             localtests.start(self.repo, pr.get('number') or self.n, head, pr.get('headRefName') or '')
         self.wait = True

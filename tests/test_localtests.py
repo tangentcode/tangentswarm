@@ -876,13 +876,14 @@ def test_start_reruns_a_failed_run_from_before_the_entry_once():
     assert len(sp.calls) == 1
 
 
-def test_start_does_not_rerun_a_timeout_or_another_repo():
-    """A timeout goes to GitHub Actions (#735), not a rerun. Class 4: a failed record of
-    another repo with the same head is not this repo's."""
+def test_start_reruns_a_stale_timeout_and_not_another_repo():
+    """A timeout from before the entry runs again here, as any failure (#837). Class 4: a failed
+    record of another repo with the same head is not this repo's."""
     L.write_state(PTW, H, failed(1000, timed_out=True, error=f'{L.TIMEOUT_ERROR} after 30 min'))
     L.write_state(MNV, H, failed(1000, repo=MNV))
     sp = Spawn()
-    assert L.start(PTW, 7, H, spawn=sp, rerun_before=2000)['status'] == 'fail' and sp.calls == []
+    assert L.start(PTW, 7, H, spawn=sp, rerun_before=500)['status'] == 'fail' and sp.calls == []
+    assert L.start(PTW, 7, H, spawn=sp, rerun_before=2000)['status'] == 'running' and len(sp.calls) == 1
     assert L.read_state(MNV, H)['status'] == 'fail'
 
 
@@ -900,7 +901,7 @@ def test_a_rerun_whose_spawn_fails_records_a_runner_error():
     ({'status': 'fail', 'finished': 1000}, 2000, True),
     ({'status': 'fail', 'finished': 3000}, 2000, False),
     ({'status': 'fail'}, 2000, False),  # no finish time: not known to be older
-    ({'status': 'fail', 'finished': 1000, 'timed_out': True}, 2000, False),
+    ({'status': 'fail', 'finished': 1000, 'timed_out': True}, 2000, True),  # #837
     ({'status': 'pass', 'finished': 1000}, 2000, False),
     ({'status': 'error', 'finished': 1000}, 2000, False),
 ])

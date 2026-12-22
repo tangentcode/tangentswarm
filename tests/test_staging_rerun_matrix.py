@@ -5,7 +5,7 @@ not the old failure again. A run of this entry that fails sends the PR back as b
 Axes:
   - the local run record of the head: a failure that finished before the entry ('stale'),
     a failure that finished after it (the run of this entry: 'fresh'), a timeout before the
-    entry (#735: GitHub Actions, no rerun), a pass, a running run, no record, and a runner
+    entry (#837: a new local run, as for any failure), a pass, a running run, no record, and a runner
     or host error (#712, #752, #755: held);
   - the place record: written by enter() (it has 'started') and a legacy record with no
     'started' (written before the field existed: no rerun, the old behavior);
@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from tangentswarm import localtests as L, stagingplace as S
-from test_local_timeout_fallback_matrix import set_mode
+from test_local_timeout_matrix import set_mode
 
 PTW, MNV = 'tangentcode/platform', 'tangentcode/minavo.app'
 H = '5cdae05c' * 5
@@ -100,14 +100,17 @@ def test_staging_tests_step(tmp_path, monkeypatch, spawn, record, prec, dry, tes
     monkeypatch.setattr(L, 'setup_retry_s', lambda: 600)  # the 'error' record is inside it
     set_record(record)
     pl, logs = place(dry)
+    dispatched = []
+    pl.g['place_dispatch'] = lambda repo, branch, wfs: dispatched.append(wfs) or []
     rec = place_rec(prec)
     res = pl.step_tests({'number': 7, 'head': H, 'branch': 'feat'}, rec)
     st = L.read_state(PTW, H)
 
+    assert dispatched == [] and 'dispatched' not in rec  # #837: never GitHub Actions
     if tests == 'off':  # no tests: the record is never read
         assert res == 'next' and rec['step'] == 'deploy' and spawn.calls == []
         return
-    rerun = record == 'stale-fail' and prec == 'entered'
+    rerun = record in ('stale-fail', 'stale-timeout') and prec == 'entered'
     if rerun and dry:
         assert res == 'hold' and spawn.calls == [] and st['status'] == 'fail'
         assert any('would run the local tests again' in x for x in logs)
@@ -117,9 +120,8 @@ def test_staging_tests_step(tmp_path, monkeypatch, spawn, record, prec, dry, tes
         assert any('run again' in x for x in logs)
     elif record in ('stale-fail', 'fresh-fail'):  # this entry's own failure, or a legacy record
         assert res[0] == 'fail' and 'vitest exited 1' in res[1] and spawn.calls == []
-    elif record == 'stale-timeout':  # #735: GitHub Actions for this head, no local rerun
-        assert spawn.calls == [] and st['status'] == 'fail' and res == 'hold'
-        assert ('dispatched' in rec) is not dry  # a dry run starts nothing
+    elif record == 'stale-timeout':  # a legacy place record: the local failure, no rerun
+        assert res[0] == 'fail' and L.TIMEOUT_ERROR in res[1] and spawn.calls == []
     elif record == 'pass':
         assert res == 'next' and rec['step'] == 'deploy' and spawn.calls == []
     elif record == 'missing':
@@ -160,9 +162,9 @@ def test_the_rerun_of_this_entry_that_fails_sends_the_pr_back(tmp_path, monkeypa
 RACES = {
     'fail-after-entry': ({'started': ENTRY + 5, 'finished': ENTRY + 50, 'error': 'rs exited 2'}, 'fail'),
     'timeout-after-entry': ({'started': ENTRY + 5, 'finished': ENTRY + 50, 'timed_out': True,
-                             'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'github'),
+                             'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'fail'),
     'timeout-before-entry': ({'timed_out': True,
-                              'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'github'),
+                              'error': f'{L.TIMEOUT_ERROR} after 30 min of test execution'}, 'rerun'),
     'pass': ({'status': 'pass', 'finished': ENTRY + 50, 'error': None, 'failed_group': None}, 'next'),
     'error': ({'status': 'error', 'finished': int(time.time()), 'error': 'runner host error: x'}, 'hold'),
     'legacy-runner-gone': ({'finished': ENTRY + 50, 'error': 'local test runner was interrupted'}, 'hold'),
@@ -176,8 +178,9 @@ def test_a_record_written_by_another_caller_before_start_is_read_as_a_first_read
         tmp_path, monkeypatch, race):
     """Edge case 2 (Codex on PR #760): the place read a stale failure, but before its start()
     another caller wrote a newer record. start() keeps it and starts nothing, and the place
-    takes it through the normal branches: a timeout falls back to GitHub Actions (#735), a pass
-    goes on, a failure of this entry sends the PR back, an error or a run holds."""
+    takes it through the normal branches: a pass goes on, a failure or timeout of this entry
+    sends the PR back, an error or a run holds. A timeout from before this entry is stale too:
+    start() runs the tests again (#837)."""
     set_mode('local-override', PTW, tmp_path, monkeypatch)
     monkeypatch.setattr(L, 'setup_retry_s', lambda: 600)
     monkeypatch.setattr(L, 'runner_retry_s', lambda: 600)  # #772: the quick retry of a dead runner
@@ -193,11 +196,9 @@ def test_a_record_written_by_another_caller_before_start_is_read_as_a_first_read
     pl, _ = place()
     rec = place_rec('entered')
     res = pl.step_tests_local({'number': 7, 'head': H, 'branch': 'feat'}, rec)
-    assert sp.calls == []
+    assert len(sp.calls) == (1 if want == 'rerun' else 0)
     if want == 'fail':
-        assert res[0] == 'fail' and 'rs exited 2' in res[1]
-    elif want == 'github':
-        assert res == L.GITHUB_FALLBACK
+        assert res[0] == 'fail' and fields['error'] in res[1]
     elif want == 'next':
         assert res == 'next' and rec['step'] == 'deploy'
     else:

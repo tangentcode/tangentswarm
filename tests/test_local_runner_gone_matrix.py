@@ -27,7 +27,7 @@ import time
 import pytest
 
 from tangentswarm import board, localtests as L, readymerge as R, stagingplace as S
-from test_local_timeout_fallback_matrix import gh_run, set_mode
+from test_local_timeout_matrix import gh_run, set_mode
 
 PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
 H = '7abcdef0' * 5
