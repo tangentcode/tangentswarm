@@ -65,6 +65,7 @@ the other agents use their prompt detector, `is_busy` and `pane_blocked`.
 - the model is off, not configured, or the call fails (network, HTTP error, timeout,
   bad response body);
 - the screen text is stale (see below);
+- the redaction can be incomplete (see "Compact, redacted text");
 - the top probability is below its threshold;
 - the model selects `other` (no label fits the screen);
 - the provider gives an option that is not in the request.
@@ -73,16 +74,16 @@ the other agents use their prompt detector, `is_busy` and `pane_blocked`.
 
 A ghost suggestion is grey/dim text that the agent draws in the input box. It is not
 typed input. Before text goes to the model, the classifier takes the escape-coded
-capture and uses `claude_prompt(raw)` (or `input_view`) to remove the suggestion. The
+capture and uses `claude_prompt(raw)` to find the suggestion and remove it, after the
+redaction. It does not use `input_view` for this: that blanks dim text on the whole screen. The
 model never sees ghost text as input. If the suggestion cannot be told apart from input,
 the existing rule applies: treat it as input, so the result errs toward "not ready".
 
 ## Stale output
 
 - Each request carries the screen hash and the capture time.
-- If the capture is older than `max_age_s` (default 60, the pane
-  capture interval), the
-  classifier gives `unknown` and makes no call.
+- If the capture is older than `max_age_s` (default 60, the pane capture interval), the classifier
+  gives `unknown` and makes no call.
 - A cached model answer is valid only for the same screen hash. When the hash changes,
   the old answer is dropped. An old `ready` never stands for a new screen.
 - Unchanged-text suppression: if the hash equals the hash of the last call for that pane,
@@ -90,15 +91,40 @@ the existing rule applies: treat it as input, so the result errs toward "not rea
 
 ## Compact, redacted text
 
-1. Take the last N lines (default 40) of the capture, after ghost removal.
-2. Strip ANSI escapes and trailing blanks. Collapse runs of blank lines.
-3. Redact before the text leaves the process: API key shapes (`sk-...`, `ghp_...`,
-   `github_pat_...`, `xox[bap]-...`, `AKIA...`), `Authorization:` and `Bearer ...`
-   values, `KEY=value` / `TOKEN=value` / `SECRET=value` / `PASSWORD=value` pairs, private
-   key blocks, and email addresses. Each match becomes `[REDACTED:<kind>]`.
-4. Cap the result at `max_chars` (default 4000).
-5. Logs and events record only the hash, the length, and the redaction counts. They
+Rule: find the secrets in the FULL capture first. Only then remove or cut text. A step that
+cuts text before the redaction can remove the part that makes a secret recognizable (for
+example the `BEGIN` line of a private key) and leave the rest.
+
+1. Take the full capture. Strip the ANSI escapes, but keep each character's position, so
+   that step 4 can still find the ghost text.
+2. Find the secrets in this plain text:
+   - API key shapes (`sk-...`, `ghp_...`, `github_pat_...`, `xox[bap]-...`, `AKIA...`);
+   - `Authorization:` and `Bearer ...` values;
+   - values after a name that contains KEY, TOKEN, SECRET or PASSWORD, in any case, with
+     `=` or `:`, quoted or not;
+   - passwords in URLs (`scheme://user:password@host`), and email addresses;
+   - private key blocks, from the `BEGIN` line to the `END` line;
+   - any other unbroken run of 40 or more base64 or hex characters. This also removes full
+     commit hashes, which the model does not need.
+3. Replace each match with `[REDACTED:<kind>]`. If the redaction can be incomplete, withhold
+   the screen (see below).
+4. Remove the ghost suggestion. A match that overlaps ghost text is replaced as a whole.
+5. Remove trailing blanks. Collapse runs of blank lines.
+6. Take the last `max_lines` lines (default 40), then the last `max_chars` characters
+   (default 4000). These cuts can now only shorten text that is already redacted.
+7. Logs and events record only the hash, the length, and the redaction counts. They
    never record the text.
+
+Withhold the screen when a secret can be there only in part. The result is `unknown` with
+reason `redaction_incomplete`, and there is no call. The cases are:
+- a private key `BEGIN` line with no `END` line after it, or an `END` line with no `BEGIN`
+  line before it (the top of the capture, or a scroll in the agent, cut the block);
+- two or more lines in a row that hold only base64 characters, 40 or more on each line,
+  outside a complete block (the middle of a key, with both markers cut off);
+- a secret that is split over lines. An agent wraps long text itself and indents the next
+  line, so a token can continue there. Run step 2 again on a copy with the line breaks and
+  the indents removed. If that finds a secret that step 2 did not find in full, withhold;
+- an error in the redaction code.
 
 ## Provider contract (candidate: TypeSafe AI "Jev")
 
@@ -248,6 +274,7 @@ In `config.toml` (new `[readiness]` table; all off by default):
 
 Per provider and per day, in the event DB:
 - `requests`, `errors` (by kind), `suppressed_unchanged`, `suppressed_stale`,
+  `suppressed_redaction`,
   `deterministic_answered`.
 - `input_tokens`, `output_tokens`: from `usage`, labeled `provider`.
 - `cost_usd`: from the provider when it gives one, labeled `provider`. The TypeSafe route
@@ -260,7 +287,7 @@ Per provider and per day, in the event DB:
     {
       "label": "ready" | "question_pending" | "busy" | "unknown",
       "source": "deterministic" | "model" | "cache" | "none",
-      "reason": "<short code>",       # e.g. stale, below_threshold, http_429, no_credentials
+      "reason": "<short code>",       # e.g. stale, redaction_incomplete, below_threshold, http_429, no_credentials
       "probability": 0.91 | null,
       "confidence": 0.88 | null,
       "screen_hash": "<panewatch.screen_hash>",
@@ -291,6 +318,11 @@ Tests to write when implementation is authorized:
 | uncertainty           | low top probability: `unknown`; no confidence in the answer: `confidence` is null |
 | provider errors       | 400, 401, 422, 429, 529, timeout, connection error, bad JSON: `unknown`, error counter up |
 | redaction             | keys, tokens, emails in the screen: absent from the provider input and from logs |
+| redaction before cuts | private key whose `BEGIN` line is above the last `max_lines` lines, and one that crosses the `max_chars` limit: no key text in the provider input |
+| incomplete key block  | `BEGIN` with no `END`, `END` with no `BEGIN`, and key lines with no marker: `unknown`, reason `redaction_incomplete`, no call |
+| wrapped secret        | a token split over two lines, with and without an indent: `redaction_incomplete`, no call |
+| styled secret         | a token with ANSI escapes or dim characters inside it: no part of it in the provider input |
+| redaction error       | the redaction code raises: `redaction_incomplete`, no call, and no screen text in the logged error |
 | no secret logging     | capture logs with a fake key in env: the key does not appear anywhere |
 | advisory only         | the classifier has no path to push, merge, dispatch, restart, or type; `panewatch` does not read its label |
 | off by default        | `model_fallback = false`: no provider is built |
