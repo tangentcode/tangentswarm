@@ -333,6 +333,8 @@ tangentswarm/
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
   localtests.py    swarm-staging-tests: local or GitHub Merging tests, per repo
+  scheduledci.py   swarm-scheduled-ci: the nightly and weekly dictation runs of platform main (#839)
+  dictationci.py   the steps of the dictation run: mna, Piper, an STT service, the drive (#839)
   testpg.py        run one command against a throwaway Postgres server (the auth-postgres group, #838)
   mergequeue.py    the merge-queue tmux window: the Merging place and its local test run, live, and the header status (#779)
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
@@ -1499,7 +1501,8 @@ uses the host's own Postgres on port 5432. The host needs the Postgres 17 server
 does not start, or that dies during the tests, is status `error` (run again later), not a PR
 failure. `auth` has no tracked lockfile, so its packages come from `npm install`, kept per
 `package.json` and Node version in `local-test-deps`; remove `auth-unlocked-*` there to get newer
-packages. The runner tests PR heads merged onto main; it does not run on a push to main.
+packages. The runner tests PR heads merged onto main; it does not run on a push to main. The nightly run of
+main (swarm-scheduled-ci) has both groups too.
 
 **Speed (tangentswarm #803).** The Merging groups run in test-slot's Merging slice, not in the
 workers' slice (test-slot, item "Merging jobs" below), and up to 2 groups of a run run at once.
@@ -2678,6 +2681,55 @@ Host setup, once, in this order (CornerBot owns root):
    `tangentcode/platform`. It makes every deploy job of `redeploy.yml` skip, so nothing deploys
    twice if the workflow is enabled again. Do not set it before: with it, a manual run of the
    workflow deploys nothing, and that run is the fallback until tcode deploys `main`.
+
+### swarm-scheduled-ci: the nightly and weekly runs of platform main (tangentswarm #839)
+
+Two systemd user timers on tcode replace the `schedule:` runs of the GitHub workflows of
+`tangentcode/platform`. They use no GitHub Actions minutes and no model calls.
+
+| Timer | When (ET) | What | Replaces |
+| --- | --- | --- | --- |
+| `swarm-nightly-main.timer` | each night, 2:17 AM | every suite of `main` | `web.yml`, `rs.yml`, `mna.yml` |
+| `swarm-weekly-dictation.timer` | Monday, 4:43 AM | the long dictated take drive | `dictation.yml` |
+
+Both run the head of `origin/main` with the local Merging runner (see swarm-staging-tests): the
+same worktree, packages, test-slot jobs and `runner.lock`. A Merging run that starts during a
+scheduled run waits for it, and a scheduled run waits for a Merging run.
+
+- **Nightly.** It runs every suite in the `suites` setting, not only the affected ones, and a red
+  suite does not stop the others. It adds what the workflows do beyond the Merging suites: the
+  API docs build, `dist/gs` for the render tests of `rs`, the release build of `mna`, and the
+  start of the front door from a production install (`front-door`). A skipped test in `rs` or
+  `ptw-ref` fails the suite. The manual Windows job of `mna.yml` stays on GitHub.
+- **Dictation** (`tangentswarm/dictationci.py`). It builds `mna`, starts an STT service from the
+  tested commit on a free port, and runs `tools/mna/drives/dictation_long_take.py`. It does not
+  use the `minavo-stt` service of the host. Piper, the STT packages and the models are kept in
+  `~/.local/state/swarm-flow/local-test-deps`. The evidence of the last run is in
+  `~/.local/state/swarm-flow/scheduled-ci/dictation-mna`.
+- **Alerts.** A run that does not pass sends one alert, on the channel of failed workflow runs
+  (`runalerts.send_notice`: the stall webhook, else a swarmbot wake). It names the red suites, the
+  commit and the log. This includes a setup error, a timeout, a stopped run and a `main` that
+  cannot be fetched. An alert that is not delivered is kept in `scheduled-ci/alerts.json`, and the
+  next run of either job sends it. A run that a reboot cut off is reported by the next run.
+- **Limits.** `[scheduled_ci] nightly_minutes` (120) and `dictation_minutes` (75) count test
+  execution. The wait for the lock and the slots has `[staging_tests] wait_timeout_minutes`.
+
+```sh
+swarm-scheduled-ci status                    # the last result of each job
+swarm-scheduled-ci run nightly               # run it now, and wait for the result
+systemctl --user start --no-block swarm-nightly-main.service   # the same, from the unit
+```
+
+Host setup, once:
+
+```sh
+cp deploy/swarm-nightly-main.* deploy/swarm-weekly-dictation.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now swarm-nightly-main.timer swarm-weekly-dictation.timer
+```
+
+After the first good run of each job, remove the `schedule:` triggers from the four workflows of
+`tangentcode/platform`. `workflow_dispatch` stays.
 
 ### swarm-card-move: a card move that waits out a rate limit
 

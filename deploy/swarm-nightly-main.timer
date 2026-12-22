@@ -1,0 +1,11 @@
+# Every night: the full suites of platform main (tangentswarm #839). See swarm-nightly-main.service.
+[Unit]
+Description=Nightly: the full test suites of platform main
+
+[Timer]
+OnCalendar=*-*-* 02:17:00 America/New_York
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

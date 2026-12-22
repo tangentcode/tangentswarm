@@ -312,6 +312,13 @@ def timeout_s() -> int:
     return int(float(v) * 60)
 
 
+def limit_s(st: dict | None) -> int:
+    """The limit on the test execution of run record st: its own limit_s (a scheduled run,
+    tangentswarm #839, takes longer than a Merging run), else timeout_s()."""
+    v = (st or {}).get('limit_s')
+    return int(v) if isinstance(v, (int, float)) and v > 0 else timeout_s()
+
+
 def wait_timeout_s() -> int:
     v = config.get('staging_tests', 'wait_timeout_minutes', default=DEFAULT_WAIT_TIMEOUT_MINUTES)
     return int(float(v) * 60)
@@ -598,7 +605,7 @@ def _verdict(repo: str, head: str, state_dir: Path | None, now: float | None):
         return 'missing', None
     t = time.time() if now is None else now
     pid = st.get('pid')
-    limit = timeout_s()
+    limit = limit_s(st)
     if pid and not _pid_alive(pid):  # tangentswarm #752: the host's fault, not the PR's
         end_all(st)  # #763: what its groups started dies with it
         st.update(status='error', finished=int(t),
@@ -757,7 +764,8 @@ def gate_rows(rows: list, repo: str, head: str, state_dir: Path | None = None) -
 
 
 def start(repo: str, pr: int, head: str, branch: str = '',
-          state_dir: Path | None = None, spawn=None, rerun_before: float | None = None) -> dict:
+          state_dir: Path | None = None, spawn=None, rerun_before: float | None = None,
+          job: str = '', limit: int | None = None) -> dict:
     """Start a detached local test run for (repo, head), unless one runs or has finished.
     The check and the spawn hold the state lock: two callers (the Merging step and the Ready
     merge) start one run, not two. A run that ended in a setup error (tangentswarm #712) is
@@ -765,16 +773,20 @@ def start(repo: str, pr: int, head: str, branch: str = '',
     rerun_before (tangentswarm #755): a failed run is started again when it finished before this
     time (the PR entered the Merging place again after it). The check is made under the lock
     on the record as it is now, so two callers with the same time start one new run, and a
-    run that finished after that time is kept."""
+    run that finished after that time is kept.
+    job (tangentswarm #839): a scheduled run (scheduledci.JOBS), with a state_dir of its own and
+    limit seconds of test execution. It runs again on a head that has a finished record."""
     d = repo_dir(repo, state_dir)
     d.mkdir(parents=True, exist_ok=True)
     with _state_lock(repo, state_dir):
         kind, cur = _verdict(repo, head, state_dir, None)
-        if kind in ('running', 'pass') and cur:
+        if kind == 'running' and cur:
             return cur
-        if kind == 'fail' and cur and not stale_fail(cur, rerun_before):
+        if kind == 'pass' and cur and not job:
             return cur
-        if kind == 'error' and cur and time.time() - (cur.get('finished') or 0) < retry_after_s(cur):
+        if kind == 'fail' and cur and not job and not stale_fail(cur, rerun_before):
+            return cur
+        if not job and kind == 'error' and cur and time.time() - (cur.get('finished') or 0) < retry_after_s(cur):
             return cur
         stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
         log_path = d / f'{head[:8]}-{stamp}.log'
@@ -786,13 +798,15 @@ def start(repo: str, pr: int, head: str, branch: str = '',
             # tangentswarm #772: the dead runners in a row before this run (retry_after_s)
             'gone_retries': _gone_retries(cur) + 1 if kind == 'error' and runner_gone(cur) else 0,
         }
+        if job:
+            st.update(job=job, limit_s=limit)
         write_state(repo, head, st, state_dir)
         cmd = [
             sys.executable, '-m', 'tangentswarm.localtests', 'run',
             '--repo', repo, '--pr', str(pr), '--head', head,
             '--branch', branch or '', '--log', str(log_path),
             '--state-dir', str(state_dir or STATE_DIR),
-        ]
+        ] + (['--job', job] if job else [])
         env = dict(os.environ)
         src_root = str(Path(__file__).resolve().parent.parent)  # this tangentswarm checkout
         pp = env.get('PYTHONPATH', '')
@@ -1549,7 +1563,8 @@ def _run_group(g, argv: list, env: dict, cwd: Path, out_path: Path, slot: list, 
 
 
 def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, slot: list,
-                run_tag: str, workers: int, limit: int, floor: int, running: dict, lock=None):
+                run_tag: str, workers: int, limit: int, floor: int, running: dict, lock=None,
+                keep_going: bool = False):
     """tangentswarm #803: run the groups, up to limit at once. A second group starts only when
     MemAvailable is at least floor, and never next to a group it excludes (EXCLUSIVE). After
     a failure or an error no new group starts; the groups that run are let finish, and their
@@ -1557,7 +1572,8 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
     caller ends them if it is interrupted). Returns (failed group, error, the first exception
     to raise). #799: each group's suite entry (st['suites']) starts, counts its tests from the
     group's own output file (Progress) and ends with the group. lock: one lock for each change
-    of st and each save, shared with the Progress threads."""
+    of st and each save, shared with the Progress threads. keep_going (tangentswarm #839): a
+    failed group does not stop the later ones; an exception (the runner's or the host's) does."""
     lock = lock or threading.RLock()
     progress: dict = {}  # name -> its Progress, while the group runs
     pending = list(groups)
@@ -1680,7 +1696,7 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
               f"load={ld} | {mm} ---", file=log_fp, flush=True)
         if rc == 0:
             return
-        stop = True
+        stop = stop or not keep_going
         host = suiteprogress.ERROR  # #799: a failure that is the host's, not the PR's
         if name == 'vitest' and vitest_rpc_timeout_only(text):
             suiteprogress.end(suite, host, t1)
@@ -1759,12 +1775,17 @@ def stop_groups(threads, cancel: threading.Event, limit: float | None = None, en
 
 
 def run_once(repo: str, pr: int, head: str, branch: str = '',
-             log_path: str | None = None, state_dir: Path | None = None) -> int:
+             log_path: str | None = None, state_dir: Path | None = None, job: str = '') -> int:
+    """One run in this process. job (tangentswarm #839): a scheduled run of main: its groups come
+    from scheduledci, a failed group does not stop the others, and no cascade is woken."""
     d = repo_dir(repo, state_dir)
     d.mkdir(parents=True, exist_ok=True)
     lp = Path(log_path) if log_path else d / f"{head[:8]}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.log"
     # One runner at a time on this host, for every repo: the tests must not starve the swarm.
-    lock_path = (state_dir or STATE_DIR) / 'runner.lock'
+    # A scheduled run (#839) has its own state_dir, but the same worktree, cargo target and mna
+    # test homes as the Merging runs: it takes their lock.
+    lock_path = (STATE_DIR if job else state_dir or STATE_DIR) / 'runner.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     # tangentswarm #737: the test-slot calls of this run (npm ci, pip, the groups) append their
     # wait and acquire times here; one file per run, so an older run of the head counts nothing.
     events = lp.with_name(lp.stem + '.slot.jsonl')
@@ -1831,14 +1852,24 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 env_base['MN_TEST_PY'] = str(venv_py)
 
             mod = _load_affected_tests(wt)
-            paths = mod.changed('origin/main', wt)
-            groups, notes = mod.plan(paths, wt)
-            groups, skipped = pick_groups(repo, add_postgres_groups(repo, groups))
+            if job:
+                from . import scheduledci
+                paths, notes, skipped = [], [], []
+                groups = scheduledci.groups(job, repo, mod, wt, log_fp)
+                # test-slot's own limit for one job must not be shorter than the run's
+                env_base['TEST_SLOT_MAX_SECONDS'] = str(limit_s(st))
+            else:
+                paths = mod.changed('origin/main', wt)
+                groups, notes = mod.plan(paths, wt)
+                groups, skipped = pick_groups(repo, add_postgres_groups(repo, groups))
             st['changed_paths'] = len(paths)
             st['notes'] = list(notes)
             # #799: every suite of the repo, with the selected ones queued, saved with the plan
-            configured = suites(repo)
-            order = [*configured, *skipped] if configured is not None else all_suites(mod)
+            configured = suites(repo) if not job else None
+            if job:
+                order = [g.name for g in groups]
+            else:
+                order = [*configured, *skipped] if configured is not None else all_suites(mod)
             st['suites'] = suiteprogress.plan(order, [g.name for g in groups], configured)
             save()
             print(f"changed_paths={len(paths)} selected={[g.name for g in groups]}", file=log_fp, flush=True)
@@ -1864,7 +1895,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 env_base = slot_env(env_base, hold)
             failed_group, error, first_exc = _run_groups(
                 groups, st, save, log_fp, lp, wt, env_base, slot, run_tag, workers, limit, floor,
-                running, st_lock)
+                running, st_lock, keep_going=bool(job))
             if first_exc is not None:
                 raise first_exc
             st['failed_group'] = failed_group
@@ -1904,7 +1935,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                   f"| load_after={load_after} | {mem_after} ===", file=log_fp, flush=True)
             fcntl.flock(lf, fcntl.LOCK_UN)
 
-    _wake_cascade(repo, pr, st['status'])
+    if not job:
+        _wake_cascade(repo, pr, st['status'])
     return 0 if st['status'] == 'pass' else 1
 
 
@@ -1934,9 +1966,10 @@ def main(argv=None) -> int:
         ap.add_argument('--branch', default='')
         ap.add_argument('--log', default='')
         ap.add_argument('--state-dir', default='')
+        ap.add_argument('--job', default='')
         a = ap.parse_args(argv[1:])
         return run_once(a.repo, a.pr, a.head, a.branch, a.log or None,
-                        Path(a.state_dir) if a.state_dir else None)
+                        Path(a.state_dir) if a.state_dir else None, a.job)
     ap = argparse.ArgumentParser(prog='swarm-staging-tests', description=__doc__.split('\n')[0])
     ap.add_argument('repo', nargs='?', help='owner/repo')
     ap.add_argument('action', nargs='?', choices=(*MODES, 'config', 'status'),
