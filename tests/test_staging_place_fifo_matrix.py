@@ -1,4 +1,4 @@
-"""State matrix of tangentswarm #673 (matrix rule #243): the Staging place admits the waiting
+"""State matrix of tangentswarm #673 (matrix rule #243): the Merging place admits the waiting
 Auto Review PRs first come first served (stagingplace.queue_key): fast-track first, then the
 earliest since of the waiting record, then the lowest number.
 

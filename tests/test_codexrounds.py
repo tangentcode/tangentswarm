@@ -52,7 +52,7 @@ def test_an_edit_of_a_staging_pr_runs_the_cascade_not_hr_gate():
     p = {'action': 'edited', 'repository': {'full_name': W.REPO}, 'sender': {'login': 'bob'},
          'pull_request': {'number': 7, 'draft': False, 'base': {'ref': 'main'}}}
     assert [a.kind for a in W.classify('pull_request', p)] == ['edited']
-    ex = Fake(col=board.STAGING)  # tangentswarm #381: only the Staging place moves its PR out
+    ex = Fake(col=board.STAGING)  # tangentswarm #381: only the Merging place moves its PR out
     ex.run(W.Action('edited', 7, 'PR body edited'))
     assert ex.queued == [] and ex.cascades == [1]
     ex = Fake(col=board.READY)

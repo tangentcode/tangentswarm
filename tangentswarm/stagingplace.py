@@ -1,18 +1,19 @@
-"""The Staging place (tangentswarm #211, Michal 2026-12-05 3:02 PM ET: "it just does one at a
-time"). The methodology rule is "The Staging place".
+"""The Merging place (tangentswarm #211, Michal 2026-12-05 3:02 PM ET: "it just does one at a
+time"). The methodology rule is "The Staging place" (its old name: the column was
+shown as Staging before tangentswarm #795).
 
-The Staging column holds zero or one PR: the one the swarm puts on staging now. The CI
+The Merging column holds zero or one PR: the one the swarm puts on staging now. The CI
 column of tangentswarm #203 is folded into it.
 
 Entry (admit). A PR that passed the MinBot check in Auto Review does not move to Ready. It
 waits for the place, on that head (note_waiting): in the Merge Queue column on a board that has
 it (tangentswarm #741, board.Board.queue_col; Place.queue_sync keeps the column and the waiting
 records in step), else in Auto Review. The place takes the next waiting PR only when the
-Staging column is empty:
+Merging column is empty:
   - a PR with the `human-review` label (on the PR or on an issue it closes) may enter
-    whenever the Staging column is empty;
+    whenever the Merging column is empty;
   - a PR without the label (the AI path) enters only when no other PR without the label is
-    in Staging or Ready. It leaves Ready by being merged to main or sent back; only then
+    in Merging or Ready. It leaves Ready by being merged to main or sent back; only then
     does the next one start. No pooling. tangentswarm #504: a Ready PR that the Ready sweep
     refuses (a judgment, or a wait of readysweep.HOLD_WAIT s; readysweep.released) does not
     hold the place: the next one starts, and the refused PR waits in Ready for its fix.
@@ -24,9 +25,9 @@ since and goes to the back. A PR with the label does not wait for a PR without i
 tangentswarm #781: a manual order set in the Merge Queue modal of the status page
 (queueorder.order_of) goes first: a listed PR goes before every PR that is not listed, in the
 list's order, even before a fast-track PR. Cancel in that modal (Place.cancel) sends the PR in
-Staging back to the queue, at the back, marked canceled, and the next PR starts.
+Merging back to the queue, at the back, marked canceled, and the next PR starts.
 
-The steps for the one PR in Staging, under the shared lock, one check per cascade pass (no
+The steps for the one PR in Merging, under the shared lock, one check per cascade pass (no
 waits in the lock):
   1. tests   The Linux test workflows (TESTS) on the exact head: a manual run (gh workflow
              run on the PR branch), judged by the head SHA of the run. A workflow whose
@@ -60,7 +61,7 @@ MinBot check sends it back to its worker before it waits; the place reads the PR
 entry (no_entry) and in the gate step, and sends such a PR back to In Progress. The next
 waiting PR may enter in the same pass. tangentswarm #576: a Dependabot PR needs no closing
 issue (Place.closing_problem reads the author by REST, because hr-gate's fetch has none).
-A new head in Staging sends the card back to Auto Review (Codex and the MinBot check must see
+A new head in Merging sends the card back to Auto Review (Codex and the MinBot check must see
 the new head). When the PR leaves, the next waiting PR starts in the same pass.
 
 Pre-Merge (tangentswarm #795, Michal 2026-12-20 2:55 PM ET: "a lot of these checks could be done
@@ -87,7 +88,7 @@ The gate step needs GraphQL (hr-gate's rows). A pass that a rate limit stops sav
 and its PR is kept in the skipped-promote queue (tangentswarm.limitq), on disk: the daemon runs
 the pass again as soon as the limit is over. A pass that ran to its end clears the queue.
 
-The place is the only Staging behavior (tangentswarm #381, Michal 2026-12-07: "I don't even
+The place is the only Merging behavior (tangentswarm #381, Michal 2026-12-07: "I don't even
 want it to be a flag. I want this to be the behavior."). There is no switch and no old fill.
 """
 import hashlib
@@ -158,7 +159,7 @@ def destination(p, gql=None):
 
 
 def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_REVIEW, order=None):
-    """(card, why) of the next PR to take into the Staging place, or (None, why not).
+    """(card, why) of the next PR to take into the Merging place, or (None, why not).
     cols: {column: [cards]}. waiting: {str(n): {head, since}} of the PRs that passed the
     MinBot check on that head. queue (tangentswarm #741): the column they wait in, Merge Queue
     on a board that has it (board.Board.queue_col), else Auto Review. active: the active fast-track ticket
@@ -169,7 +170,7 @@ def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_
     or None."""
     st = cols.get(board.STAGING) or []
     if st:
-        return None, 'the Staging place holds ' + ', '.join(f"#{_n(p)}" for p in st)
+        return None, 'the Merging place holds ' + ', '.join(f"#{_n(p)}" for p in st)
     ai, free = [], []
     for p in cols.get(board.READY) or []:
         if not isinstance(p, dict) or tagged(p, gql):
@@ -192,7 +193,7 @@ def admit(cols, waiting, active=None, gql=None, released=None, queue=board.AUTO_
             return p, (f"#{p['number']} takes the AI path: " + ', '.join(f"#{q['number']}" for q in free)
                        + ' in Ready do(es) not hold the place (the Ready sweep refuses it)')
         if not ai:
-            return p, f"#{p['number']} takes the AI path: no other PR without the label is in Staging or Ready"
+            return p, f"#{p['number']} takes the AI path: no other PR without the label is in Merging or Ready"
         held.append(p['number'])
     return None, (', '.join(f"#{n}" for n in held) + ' wait(s) for '
                   + ', '.join(f"#{p['number']}" for p in ai) + ' in Ready to merge to main or go back')
@@ -421,8 +422,8 @@ def held(n):
 
 def last_left():
     """tangentswarm #733: {pr, repo, to, at} of the last PR that the place moved out of
-    Staging, or None. The watchdog does not report a PR that the place released within
-    PROMOTE_GRACE: a board snapshot can still list it in Staging."""
+    Merging, or None. The watchdog does not report a PR that the place released within
+    PROMOTE_GRACE: a board snapshot can still list it in Merging."""
     rec = load().get('left')
     return rec if isinstance(rec, dict) else None
 
@@ -448,9 +449,9 @@ def backstop():
     d = load()
     cur = d['current']
     if cur:
-        return f"the Staging place holds #{cur.get('pr')} (step {cur.get('step', '?')})"
+        return f"the Merging place holds #{cur.get('pr')} (step {cur.get('step', '?')})"
     if d['waiting']:
-        return ', '.join(f"#{k}" for k in sorted(d['waiting'], key=int)) + ' wait(s) for the Staging place'
+        return ', '.join(f"#{k}" for k in sorted(d['waiting'], key=int)) + ' wait(s) for the Merging place'
     if d['premerge']:  # tangentswarm #795: the Pre-Merge checks need a later pass
         return ', '.join(f"#{k}" for k in sorted(d['premerge'], key=int)) + ' run(s) the Pre-Merge checks'
     return None
@@ -623,7 +624,7 @@ def relayed_sigs(rec):
 
 
 def staging_relay_queued(repo, n, path=None):
-    """tangentswarm #826: True when the Staging failure relay of PR n (relay-<n>-staging.md)
+    """tangentswarm #826: True when the Merging failure relay of PR n (relay-<n>-staging.md)
     still waits in the revive queue: it was refused or cleared, so its worker never got it.
     The revive queue (slots.json) holds platform workers only, keyed by the bare number
     (class 4): a PR of another repo is never matched there."""
@@ -679,13 +680,13 @@ def dispatch(repo, branch, workflows):
 def comment(repo, n, head, body):
     """One PR comment as minbot (the swarm's GitHub App)."""
     from .advance import MINBOT
-    r = proc.sh(MINBOT, '--apply', 'evidence', str(n), '--repo', repo, '--title', 'Staging place',
+    r = proc.sh(MINBOT, '--apply', 'evidence', str(n), '--repo', repo, '--title', 'Merging place',
                 '--commit', head, '--body', body, check=False, who='swarm-place')
     return None if r.returncode == 0 else ((r.stderr or r.stdout or '').strip()[:200] or f'rc={r.returncode}')
 
 
 def send_back_text(n, left, reason):
-    """The default relay of a PR that the Staging place sends back (Place.send_back)."""
+    """The default relay of a PR that the Merging place sends back (Place.send_back)."""
     return (f"Coordinator: #{n} {left}: {reason}. Fix the root cause. {TEST_RULE} Then push, and "
             "report the head commit.")
 
@@ -693,7 +694,7 @@ def send_back_text(n, left, reason):
 # -- the driver ---------------------------------------------------------------------------
 
 class Place:
-    """One pass of the Staging place in the cascade. g: the hr-gate namespace (gql, fetch,
+    """One pass of the Merging place in the cascade. g: the hr-gate namespace (gql, fetch,
     evaluate, list_hr_prs, ScratchRepo); f: a flow.Flow for the staging merge, the served
     check and the worker relays. g may also carry fakes: place_runs, place_dispatch,
     place_doc, place_job, place_log, place_comment, place_smoke."""
@@ -715,7 +716,7 @@ class Place:
             save(self.d)
 
     def run(self, cols, active=None):
-        """Advance the PR in Staging; when it leaves, take the next one in. Returns the moves
+        """Advance the PR in Merging; when it leaves, take the next one in. Returns the moves
         [(n, to)] of this pass. tangentswarm #520: a pass that a rate limit stops saves its
         progress and is kept in the skipped-promote queue (limitq.note) before the error goes
         up; a pass that ran to its end drops the entries of this repo (limitq.done)."""
@@ -783,7 +784,7 @@ class Place:
         for _ in range(4):  # each failure frees the place; the next PR starts in the same pass
             st = [p for p in cols.get(board.STAGING) or [] if isinstance(p, dict)]
             if len(st) > 1:
-                self.out(f"place: VIOLATED: Staging holds {len(st)} cards ("
+                self.out(f"place: VIOLATED: Merging holds {len(st)} cards ("
                          + ', '.join(f"#{p['number']}" for p in st) + "); no new PR enters until one leaves")
                 st = sorted(st, key=lambda q: board.pick_key(q, active))[:1]
             if st:
@@ -899,7 +900,7 @@ class Place:
         (queueorder.cancel_of). The request names a PR and its head. It is acted on only when
         that PR holds the place on that head, on the board read and on a fresh read of the card
         (AGENTS.md classes 1 and 5); a request that does not match is dropped. Then: the card
-        goes from Staging back to the queue column q (Merge Queue, or Auto Review), its local
+        goes from Merging back to the queue column q (Merge Queue, or Auto Review), its local
         test run stops (localtests.cancel), its waiting record gets a new since and the mark
         canceled, and the manual order puts it at the back (queueorder.finish_cancel). The place
         is free, so the loop of _pass starts the next waiting PR in the same pass. A failed move
@@ -919,7 +920,7 @@ class Place:
                 queueorder.drop_cancel(self.repo, req)
             return []
         if self.dry:
-            self.out(f"place: would cancel #{n} in Staging: back to {q}, at the back of the queue")
+            self.out(f"place: would cancel #{n} in Merging: back to {q}, at the back of the queue")
             return []
         if not self.fresh(p, board.STAGING):
             return []  # the request stays: the next pass reads the card again
@@ -953,11 +954,11 @@ class Place:
         cols[board.STAGING] = [x for x in cols.get(board.STAGING) or [] if _n(x) != n]
         cols.setdefault(q, []).append(dict(p, col=q))
         self._save()  # the place is free and the PR waits: keep it if a later step of the pass fails
-        self.out(f"place: #{n} canceled in Staging: it waits at the back of {q}; the next PR may start")
+        self.out(f"place: #{n} canceled in Merging: it waits at the back of {q}; the next PR may start")
         return [(n, q)]
 
     def cancel_pending(self, p):
-        """tangentswarm #781 (Codex P1 on PR #784): True when an open Cancel request names Staging
+        """tangentswarm #781 (Codex P1 on PR #784): True when an open Cancel request names Merging
         card p on its head, read right before the step runs (class 1). Such a request was not
         done in this pass (its fresh read or its move failed, or it came during the pass): the
         PR must not take a step toward Ready or Human Review. It holds until the Cancel is done
@@ -1155,15 +1156,19 @@ class Place:
 
     # -- moves ----------------------------------------------------------------------------
     def _move(self, p, to, frm, note):
-        """frm: the column the card leaves (board.move_card refuses Human Review -> Ready)."""
+        """frm: the column the card leaves, by its internal key: board.move_card refuses Human
+        Review -> Ready, and its retry after a rate limit compares frm with the key it reads
+        (tangentswarm #835: a shown name here never matches, so the retry gave up). The notes
+        and the move log have the shown names (board.shown)."""
         from . import moves
+        left, into = board.shown(frm), board.shown(to)
         n, head = p['number'], p.get('head') or ''
         if self.dry:
-            self.out(f"place: would move #{n} {frm} -> {to}: {note}")
+            self.out(f"place: would move #{n} {left} -> {into}: {note}")
             return
         board.move_card(self.g, p['item'], to, n=n, repo=self.repo, frm=frm)
-        moves.log_move(n, frm, to, head, note=f"Staging place: {note}"[:120])
-        self.out(f"place: #{n} {frm} -> {to}: {note}")
+        moves.log_move(n, left, into, head, note=f"Merging place: {note}"[:120])
+        self.out(f"place: #{n} {left} -> {into}: {note}")
 
     def no_entry(self, p):
         """tangentswarm #467 (platform #783): why the admitted PR p may not take the place, on a
@@ -1223,7 +1228,7 @@ class Place:
         (readymerge.note_staged, tangentswarm #212; Codex on PR #389: the removed fast path
         wrote it, and with no record the owner bot's merge refuses "has no staged head"). It is
         written only after the move went through: a failed move raises first."""
-        self._move(p, to, 'Staging', note)
+        self._move(p, to, board.STAGING, note)
         self.d['current'] = None
         self.note_left(p, to)
         if to in (board.READY, board.HUMAN_REVIEW) and not self.dry:
@@ -1234,7 +1239,7 @@ class Place:
             self.out(readywake.wake(board.DEFAULT.number, self.repo, p['number'], p['head']))
 
     def note_left(self, p, to):
-        """tangentswarm #733: the card of p left Staging for to (the move went through: class 3).
+        """tangentswarm #733: the card of p left Merging for to (the move went through: class 3).
         The watchdog reads it (last_left). A dry run moved nothing, so it keeps nothing."""
         if not self.dry:
             self.d['left'] = {'pr': p['number'], 'repo': self.repo, 'to': to, 'at': int(self.now())}
@@ -1251,8 +1256,8 @@ class Place:
         (relayed_before). The same failure on the same head moves the card and posts the
         comment, but its worker does not get the same report again."""
         n, head = p['number'], p.get('head') or ''
-        left = ('left the Staging place' if frm == board.STAGING else
-                'did not pass the Pre-Merge checks' if frm == board.PRE_MERGE else 'may not enter the Staging place')
+        left = ('left the Merging place' if frm == board.STAGING else
+                'did not pass the Pre-Merge checks' if frm == board.PRE_MERGE else 'may not enter the Merging place')
         text = text or send_back_text(n, left, reason)
         mine = frm == board.STAGING  # tangentswarm #795: only a PR in the place frees it
         if log:
@@ -1265,7 +1270,7 @@ class Place:
         err = self.g.get('place_comment', comment)(self.repo, n, head,
                                                     f"{reason}.\n" + (f"{log_block(log)}\n" if log else '')
                                                     + "The card goes back to In Progress ("
-                                                    + ('Pre-Merge' if frm == board.PRE_MERGE else 'Staging place')
+                                                    + ('Pre-Merge' if frm == board.PRE_MERGE else 'Merging place')
                                                     + ", mechanical).")
         if err:
             self.out(f"place: #{n} comment not posted: {err}")
@@ -1338,7 +1343,7 @@ class Place:
 
     # -- the steps ------------------------------------------------------------------------
     def work(self, p):
-        """One check of the PR in Staging. Returns the column it left for, or None (it holds)."""
+        """One check of the PR in Merging. Returns the column it left for, or None (it holds)."""
         n, head = p['number'], p.get('head') or ''
         self.last_line, self.no_result = '', False
         p = dict(p, branch=self.branch(p))  # Codex on PR #235: a board card has no branch
@@ -1347,7 +1352,7 @@ class Place:
             rec = self.d['current'] = {'pr': n, 'head': head, 'step': 'tests', 'started': int(self.now())}
         if rec.get('head') != head:
             self.d['waiting'].pop(str(n), None)
-            self.leave(p, board.AUTO_REVIEW, f"head moved in Staging ({rec['head'][:8]} -> {head[:8]}): "
+            self.leave(p, board.AUTO_REVIEW, f"head moved in Merging ({rec['head'][:8]} -> {head[:8]}): "
                                              "Codex and the MinBot check must see the new head")
             return board.AUTO_REVIEW
         for _ in range(4):
@@ -1366,7 +1371,7 @@ class Place:
         return None
 
     def checked(self, rec):
-        """tangentswarm #443: the promote result of this pass. A PR in Staging whose record
+        """tangentswarm #443: the promote result of this pass. A PR in Merging whose record
         has no recent 'checked' time had no promote pass (the lock was busy, a rate limit hit,
         a queued run was lost): the watchdog wakes the owner bot (watchdog.promote_stall)."""
         note = self.last_line[:200] if self.last_line else rec.get('note')
@@ -1571,7 +1576,7 @@ class Place:
         work = self.f.fetch_work(scratch)
         merged = self.f.work_commit(scratch, work, tree, [head],
                                     f"Staging: {WORK} = main + Human Review + Ready + #{n}\n\n"
-                                    f"Staging place (tangentswarm #211), head {head}.")
+                                    f"Merging place (tangentswarm #211), head {head}.")
         if merged is None:
             return None, f"the pre-staging tree of {head[:8]} has a conflict marker"
         if not self.dry and not self.f.push_work(scratch, merged, f"#{n}"):  # Codex on PR #235
@@ -1620,7 +1625,7 @@ class Place:
         if now != rec['head']:  # Codex on PR #235: the card read can lag a push
             self.d['waiting'].pop(str(n), None)
             self.leave(dict(p, head=now), board.AUTO_REVIEW,
-                       f"head moved in Staging ({rec['head'][:8]} -> {now[:8]}): Codex and the "
+                       f"head moved in Merging ({rec['head'][:8]} -> {now[:8]}): Codex and the "
                        "MinBot check must see the new head")
             return board.AUTO_REVIEW
         why = self.closing_problem(full, n)  # tangentswarm #576: a failed author read raises
@@ -1825,7 +1830,7 @@ class Place:
         reason = (f"the gate waited {waited // 60} min on worker jobs only ({waits}) with no new head and "
                   f"no PR body change; its worker is {st}")
         text = (f"#{n} " + (f"was in Pre-Merge for {held} min" if pre else
-                            f"held the one-at-a-time Staging place for {held} min")
+                            f"held the one-at-a-time Merging place for {held} min")
                 + f". It waited {waited // 60} min on "
                 f"its worker's jobs only ({waits}), with no new head and no PR body change. Its worker is "
                 f"{st}. The swarm sends #{n} back to In Progress with its jobs"
@@ -1837,7 +1842,7 @@ class Place:
                 rec['stall_told'] = sig
             else:  # Codex on PR #481: the place lets the PR go, so the retry lives outside it
                 self.d.setdefault('stall_retry', {})[k] = {'text': text, 'pr': n, 'repo': self.repo}
-        relay = (f"Coordinator: #{n} " + ('did not pass the Pre-Merge checks' if pre else 'left the Staging place')
+        relay = (f"Coordinator: #{n} " + ('did not pass the Pre-Merge checks' if pre else 'left the Merging place')
                  + f": {reason}. Do these jobs, edit the PR body "
                  "(and push if you change code), then report done.\n\n" + '\n\n'.join(t for _, t in jobs_now))
         return 'fail', reason, relay

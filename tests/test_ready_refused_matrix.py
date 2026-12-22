@@ -1,7 +1,7 @@
-"""tangentswarm #504 (platform #458 held the Staging place 10 hours over one outdated Codex
+"""tangentswarm #504 (platform #458 held the Merging place 10 hours over one outdated Codex
 thread, and nobody was woken):
 
-  1. a Ready PR that the Ready sweep refuses does not hold the Staging place (the refusal
+  1. a Ready PR that the Ready sweep refuses does not hold the Merging place (the refusal
      store of readysweep, read by stagingplace.admit through Place.released);
   2. an outdated Codex thread passes when the head's clean Codex result is carried from a head
      with the same patch (readymerge.passed_outdated), and the sweep resolves it;
@@ -192,7 +192,7 @@ def test_a_failed_store_write_never_stops_the_sweep(monkeypatch):
     assert readysweep.released(PTW, 7, HS) == ''
 
 
-# -- the Staging place: the state matrix ------------------------------------------------------
+# -- the Merging place: the state matrix ------------------------------------------------------
 
 def _refuse(kind):
     """Write the refusal of Ready #7 (head H7) for one cell. The admission runs at T0."""

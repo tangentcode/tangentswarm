@@ -277,7 +277,7 @@ def test_a_legacy_runner_death_fail_is_read_as_error_and_run_again(error):
 
 
 def test_a_fresh_runner_death_is_run_again_only_after_the_retry_time(cfg, monkeypatch):
-    """tangentswarm #752, edge case 2: the Staging step and the Ready merge call start() on each
+    """tangentswarm #752, edge case 2: the Merging step and the Ready merge call start() on each
     pass. A runner that just died is not started again at once (no tight respawn loop); after
     setup_retry_s() it is, once."""
     cfg('[staging_tests]\nsetup_retry_minutes = 3\n')
@@ -357,7 +357,7 @@ class Spawn:
 
 
 def test_start_runs_once_per_repo_and_head():
-    """Classes 1 and 5: a second start (the Ready merge after the Staging step, or a duplicate
+    """Classes 1 and 5: a second start (the Ready merge after the Merging step, or a duplicate
     pass) finds the running record and starts nothing."""
     sp = Spawn()
     st = L.start(PTW, 7, H, 'feat', spawn=sp)
@@ -738,7 +738,7 @@ def test_a_continued_include_line_is_hashed_and_builds(monkeypatch, wt_reqs, tmp
         assert L._runner_venv(PTW, wt_reqs, reqs, log) != v1
 
 
-# ---------------------------------------------------------------- Staging priority (#738)
+# ---------------------------------------------------------------- Merging priority (#738)
 
 def fake_test_slot(tmp_path):
     """A test-slot that runs its command: the hold logic is in run_once and the env it passes."""
@@ -752,7 +752,7 @@ def fake_test_slot(tmp_path):
 
 
 def test_the_runner_keeps_one_priority_hold_across_its_groups(monkeypatch, tmp_path):
-    """Every group runs with Staging priority under the same live hold; it is gone after."""
+    """Every group runs with Merging priority under the same live hold; it is gone after."""
     from tangentswarm import testslot
     out, probe = fake_test_slot(tmp_path)
     fake_runner(monkeypatch, tmp_path, [Group('vitest', probe), Group('mna', probe)])

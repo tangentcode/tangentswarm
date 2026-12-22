@@ -1,4 +1,4 @@
-"""tangentswarm #799: the per-suite progress of a local Staging test run.
+"""tangentswarm #799: the per-suite progress of a local Merging test run.
 
 The local runner (localtests.run_once) keeps one entry per suite in its run record, under
 'suites'. The Merge Queue modal draws one bar per entry (web/server/merge_queue.py read_place,

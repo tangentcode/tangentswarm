@@ -11,7 +11,7 @@ Axes:
     than the cap, and the cap;
   - its age: inside runner_retry_s(), between runner_retry_s() and setup_retry_s(), and past
     setup_retry_s();
-  - the board: Project 4 (tangentcode/platform, through the Staging place tests step) and
+  - the board: Project 4 (tangentcode/platform, through the Merging place tests step) and
     Project 6 (tangentcode/tangentswarm, through start(), as the Ready merge calls it).
 Columns empty, partly full or full do not reach this code: start() and the tests step run for
 one PR. The human-review label does not reach it. No feature flag is read here.
@@ -107,7 +107,7 @@ def test_runner_death_retry_matrix(knobs, monkeypatch, record, prior, age, repo)
     set_record(record, prior, age, repo, monkeypatch)
     sp = Spawn()
     logs = []
-    if repo == PTW:  # Project 4: the Staging place tests step holds the PR and calls start()
+    if repo == PTW:  # Project 4: the Merging place tests step holds the PR and calls start()
         monkeypatch.setattr(S, 'TESTS', (WF,))
         monkeypatch.setattr(L, 'mode', lambda r, **k: 'local')
         real = L.start
@@ -182,7 +182,7 @@ def test_a_spawn_failure_is_a_death_and_is_retried_quickly(knobs, monkeypatch):
 
 
 def test_two_passes_after_the_retry_time_start_one_run(knobs, monkeypatch):
-    """Classes 1 and 5: the Staging step and the Ready merge both call start() after the
+    """Classes 1 and 5: the Merging step and the Ready merge both call start() after the
     retry time; the lock and the recheck give one run, and its count is set once."""
     set_record('legacy-exited', 'none', 'between', PTW, monkeypatch)
     sp = Spawn()

@@ -184,7 +184,7 @@ def ms_to_s(v):
 
 
 def merge_queue(rows):
-    """tangentswarm #779: the status of the local Merge Queue / Staging runner for the header
+    """tangentswarm #779: the status of the local Merge Queue / Merging runner for the header
     indicator (mergequeue.status), and the pane of its tmux window for the live modal: '' when
     the window is not there (the modal says so). Read-only. Never raises."""
     st = mergequeue.status()

@@ -1,8 +1,8 @@
-"""tangentswarm #531: CI runs once, when a PR takes the Staging place, and red CI is rework.
+"""tangentswarm #531: CI runs once, when a PR takes the Merging place, and red CI is rework.
 
 The rules under test:
   - a test run that failed on the reviewed head sends the PR back to In Progress, from the
-    Staging place and from the plain Ready merge, with the end of the failing log. It is never
+    Merging place and from the plain Ready merge, with the end of the failing log. It is never
     a question for the board owner bot or for Michal. A cancelled or skipped run is no pass,
     and it is no test failure: it stays in Ready as before.
   - a workflow with no pull_request trigger is judged by its push path filters, so the place
@@ -313,7 +313,7 @@ def test_the_same_pr_number_in_two_repos_is_sent_back_only_where_it_failed():
     assert b.m(7, log=logs()).run()['state'] == 'merged' and b.ex.moves == []
 
 
-# -- the Staging place: a red run leaves with the failing log ----------------------------------------
+# -- the Merging place: a red run leaves with the failing log ----------------------------------------
 
 def red_place(log, **kw):
     a = card(5)
@@ -334,8 +334,8 @@ def test_a_red_run_in_staging_leaves_with_the_failing_log_in_the_comment_and_the
     assert moved == [(5, board.IN_PROGRESS)] and seen == [(PTW, 9)]
     (n, body), = g.comments
     assert n == 5 and 'Linux mna tests' in body and LOG in body and body.index(LOG) > body.index(URL)
-    assert body.rstrip().endswith('The card goes back to In Progress (Staging place, mechanical).')
-    assert LOG in relays[0] and 'mna.yml' in relays[0] and relays[0].startswith('Coordinator: #5 left the Staging place')
+    assert body.rstrip().endswith('The card goes back to In Progress (Merging place, mechanical).')
+    assert LOG in relays[0] and 'mna.yml' in relays[0] and relays[0].startswith('Coordinator: #5 left the Merging place')
     assert '\n' not in relays[0]  # a newline in a relay would submit a prompt of its own
     assert '\n' not in f.failed[0][1]  # the reason of the move log stays one line
     assert P.load()['current'] is None  # the place is free

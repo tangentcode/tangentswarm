@@ -9,11 +9,11 @@ cornerbot" below).
 Platform PR #476 reached Human Review with screenshots from a local Vite page that
 rendered the component outside the app. The feature did not work in the real app.
 Screenshots and a feature check must come from a deploy of the real app, BEFORE the PR
-enters Ready. Staging -> Human Review must stay instant: it gets no new step.
+enters Ready. Merging -> Human Review must stay instant: it gets no new step.
 
 ## Where the gate sits
 
-    In Progress -> Auto Review -> [minbot pass] -> [PREVIEW] -> Ready -> Staging -> Human Review
+    In Progress -> Auto Review -> [minbot pass] -> [PREVIEW] -> Ready -> Merging -> Human Review
                                                      new          unchanged from here on
 
 - The minbot pass (Codex clean, not a draft, merges onto main, Linux CI green) stays as it
@@ -21,7 +21,7 @@ enters Ready. Staging -> Human Review must stay instant: it gets no new step.
   Auto Review and goes into the preview queue. Only a preview pass moves it to Ready.
 - No new board column. While the preview runs, the card stays in Auto Review. The state
   is in the preview state file and in one PR comment.
-- Promote (Staging -> Human Review), the fill (Ready -> Staging) and hr-gate condition 6
+- Promote (Merging -> Human Review), the fill (Ready -> Merging) and hr-gate condition 6
   do not change. They never wait on the preview lane.
 
 A PR needs a preview when it changes UI files (hr-gate UI_RE) and the body does not mark
@@ -109,7 +109,7 @@ are required.
 
 ## Rules kept
 
-- Staging -> Human Review: no change, no wait.
+- Merging -> Human Review: no change, no wait.
 - No GraphQL in the lane loop. It reads the shared board snapshot. The comment, the body
   edit and the card move use one request each.
 - The lane never touches work or main. It never commits PR code. The preview branches
@@ -123,7 +123,7 @@ are required.
 2. `swarm-preview [--dry-run] [PR]`: one step, its own lock, exit 75 on a rate limit.
 3. The minbot step: a UI PR goes to the preview queue instead of Ready.
 4. Daemon: start `swarm-preview` when the queue is not empty and the lane is free.
-5. Live proof on one real UI PR, end to end, while the Staging -> Human Review path is
+5. Live proof on one real UI PR, end to end, while the Merging -> Human Review path is
    watched for any delay.
 6. Then (separate change) hr-gate 7a asks for the preview pass.
 

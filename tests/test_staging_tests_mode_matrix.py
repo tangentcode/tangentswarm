@@ -6,8 +6,8 @@ Axes:
     config.toml, and local asked for but with no scripts/affected-tests (stays github);
   - the local run record of the head: missing, running, pass, fail, error (a runner setup
     error, tangentswarm #712: a hold, never a send-back);
-  - a GitHub run already dispatched for this head by the Staging place (in flight) or not;
-  - the place: the Staging place tests step (stagingplace.Place.step_tests) and the Ready
+  - a GitHub run already dispatched for this head by the Merging place (in flight) or not;
+  - the place: the Merging place tests step (stagingplace.Place.step_tests) and the Ready
     merge CI check (readymerge.ReadyMerge.ci_problem);
   - the board: Project 4 (tangentcode/platform, staged) and Project 6 (tangentcode/tangentswarm,
     no staging: the Ready merge reads its required checks and never the switch).

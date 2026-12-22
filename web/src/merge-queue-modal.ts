@@ -1,5 +1,5 @@
-// The Merge Queue modal (tangentswarm #781): one tab per board that runs a Staging place, a
-// Boards-style card column on the left (the PR in Staging pinned at the top, with Cancel; the
+// The Merge Queue modal (tangentswarm #781): one tab per board that runs a Merging place, a
+// Boards-style card column on the left (the PR in Merging pinned at the top, with Cancel; the
 // waiting PRs below in merge order, which drag-and-drop and the hover buttons reorder), and the
 // live tmux pane of the merge queue runner on the right (the #pane-modal look).
 //
@@ -22,7 +22,7 @@ export const PANE_API = '/status/api/pane';
 export const REFRESH_MS = 2000;
 export const RUNNER_WINDOW = 'merge-queue';
 
-// tangentswarm #799: one suite of the local test run of the PR in Staging (tangentswarm.suiteprogress)
+// tangentswarm #799: one suite of the local test run of the PR in Merging (tangentswarm.suiteprogress)
 export type Suite = {
   name: string; status: string; why?: string; started?: number | null; finished?: number | null;
   elapsed_s?: number | null; completed?: number; total?: number | null; failed?: number; phase?: string | null;
@@ -30,7 +30,7 @@ export type Suite = {
 // on 'github': the tests run on GitHub (dispatched); 'none': no local run
 // of this entry is known. Neither has bars. reused: a pass of an earlier entry of the head.
 export type Tests = { on: 'local' | 'github' | 'none'; status?: string; error?: string; suites?: Suite[]; summary?: { done: number; total: number; failed: number; running?: string[] } | null; reused?: boolean };
-// started: the time the PR entered Staging (the headline time); changed: its last step change
+// started: the time the PR entered Merging (the headline time); changed: its last step change
 export type Current = { pr: number; head: string; step?: string; started?: number; changed?: number; note?: string; title?: string; tests?: Tests | null };
 export type Waiting = { pr: number; head: string; since?: number; canceled?: number | null; fast_track?: boolean; human_review?: boolean; title?: string; manual?: boolean };
 export type Place = { board: number; owner: string; name: string; repo: string; queue_col: string; current: Current | null; waiting: Waiting[]; manual: boolean; cancel: { pr: number; head: string } | null };
@@ -71,8 +71,8 @@ const midY = (el: HTMLElement) => { const r = el.getBoundingClientRect(); return
 
 export const same = (a: number[], b: number[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
-// The badge of a board tab: the PR in Staging and the count that waits, or a check mark and
-// "empty" when nothing is in Staging and nothing waits (the OK state, not a warning).
+// The badge of a board tab: the PR in Merging and the count that waits, or a check mark and
+// "empty" when nothing is in Merging and nothing waits (the OK state, not a warning).
 export function tabBadge(p: Place): { text: string; cls: string } {
   const n = p.waiting.length;
   if (!p.current && !n) return { text: '\u2713 empty', cls: 'mqm-ok' };
@@ -138,7 +138,7 @@ export function suiteBar(s: Suite, nowMs: number): { fill: number | null; label:
 
 const SUITE_STATES = new Set(['skipped', 'queued', 'running', 'passed', 'failed', 'error', 'canceled']);
 
-// The bars of the tests of the PR in Staging: one compact row per suite, skipped ones grayed out.
+// The bars of the tests of the PR in Merging: one compact row per suite, skipped ones grayed out.
 // '' when the tests run on GitHub or the local run records no suites (an older runner).
 export function suitesHtml(t: Tests | null | undefined, nowMs: number): string {
   if (!t || t.on !== 'local' || !t.suites || !t.suites.length) {
@@ -177,7 +177,7 @@ export function confirmFor(p: Place | null | undefined, t: CancelTarget | null |
   return !!(t && c && p!.repo === t.repo && c.pr === t.pr && c.head === t.head);
 }
 
-// The pinned card of the PR in Staging. confirm: the inline Cancel confirm is open for it.
+// The pinned card of the PR in Merging. confirm: the inline Cancel confirm is open for it.
 export function stagingCardHtml(p: Place, nowMs: number, confirm: boolean): string {
   const c = p.current;
   if (!c) return '<div class="mqm-empty muted">Merging is empty.</div>';
@@ -279,7 +279,7 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
   function draw() {
     tabs.innerHTML = tabsHtml(places, sel);
     const p = place();
-    col.innerHTML = p ? columnHtml(p, now(), confirmFor(p, target)) : '<div class="mqm-empty muted">No board runs a Staging place.</div>';
+    col.innerHTML = p ? columnHtml(p, now(), confirmFor(p, target)) : '<div class="mqm-empty muted">No board runs a Merging place.</div>';
   }
 
   async function load() {
@@ -292,7 +292,7 @@ export function createMergeQueue(root: HTMLElement, deps: Deps) {
       places = d.places || [];
       if (sel >= places.length) sel = 0;
       if (target && !confirmFor(place(), target)) {   // the place changed: never retarget the confirm
-        writeErr = `#${target.pr} does not hold the Staging place on ${target.head.slice(0, 8)} any more: Cancel dismissed`;
+        writeErr = `#${target.pr} does not hold the Merging place on ${target.head.slice(0, 8)} any more: Cancel dismissed`;
         target = null;
       }
       if (!busy) draw();

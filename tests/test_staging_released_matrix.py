@@ -1,5 +1,5 @@
 """tangentswarm #733 (methodology #417, platform #1143): the Staging stall incident does not fire
-for a PR that the Staging place moved on seconds ago.
+for a PR that the Merging place moved on seconds ago.
 
 The watchdog judges a board snapshot that can be SNAP_AGE s old, taken before the panes and
 needs-input steps. So:
@@ -130,7 +130,7 @@ def test_a_pr_in_staging_with_no_place_record_and_no_result_is_reported_past_the
     r.look(T0 + WD.PROMOTE_GRACE)
     assert len(r.incidents) == 1
     key, title, text = r.incidents[0]
-    assert key == 'promote-stall:5' and title == 'Staging PRs do not move on' and 'no promote result' in text
+    assert key == 'promote-stall:5' and title == 'Merging PRs do not move on' and 'no promote result' in text
 
 
 def test_a_released_pr_still_in_staging_past_the_grace_is_reported(board_box):

@@ -3,7 +3,7 @@ test counts. Staging and the Merge Queue run the full checks, so a worker runs o
 test files it adds or changes, through ~/bin/test-slot (runners.TEST_RULE).
 
 State matrix (AGENTS.md, #243): the change is the relay text only. A row is one relay that a
-board-flow path sends: the Staging place send-back (from Staging and refused at entry from
+board-flow path sends: the Merging place send-back (from Staging and refused at entry from
 Auto Review), the Staging pull fail, the pre-staging smoke reject, the conflict relays and the
 Ready fix-in-place relay; each for a local worker and a cloud agent (Project 4 and Project 6
 workers get the same text). Column fill, the head of Ready and feature flags do not change the

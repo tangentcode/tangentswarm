@@ -14,7 +14,7 @@ H = 'a' * 40
 
 def waits(n, head):
     """tangentswarm #211, #381: a MinBot pass leaves the card in Auto Review, waiting for the
-    Staging place on that head."""
+    Merging place on that head."""
     from tangentswarm import stagingplace
     return stagingplace.waiting_on(n, head) is not None
 
@@ -269,7 +269,7 @@ def test_an_auto_review_pr_that_carries_another_open_pr_is_held_and_the_hold_nam
     (call,) = world['evidence']
     body = call[call.index('--body') + 1]
     assert call[call.index('--title') + 1] == 'MinBot check' and '#611 has to land first' in body
-    assert 'held back from Ready, Staging and Human Review' in body
+    assert 'held back from Ready, Merging and Human Review' in body
     world['adv']().minbot_one(613)  # once per head
     assert len(world['evidence']) == 1
 

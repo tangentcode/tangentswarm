@@ -1,6 +1,6 @@
 """tangentswarm #779: the state matrix of the Merge Queue indicator and its tmux window.
 
-The change reads the Staging place (Staging column, cap 1) and its waiting list (the Merge
+The change reads the Merging place (Staging column, cap 1) and its waiting list (the Merge
 Queue column), the local run record of the PR in the place, and the window flag. It never moves
 a card. The cells it can reach:
 - Staging: empty, or full (the place holds one PR, in each step);

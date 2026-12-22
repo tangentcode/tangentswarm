@@ -3,7 +3,7 @@ the pane watcher, and its worker gets the failure report.
 
 1. A failure report that did not reach the worker (refused, cleared from the input box,
    queued) is not recorded as delivered: the next failure on the same head sends it again.
-2. The pane watcher does not hand off a head that the Staging place sent back. A report
+2. The pane watcher does not hand off a head that the Merging place sent back. A report
    that still waits in the revive queue is delivered; a delivered one leaves the fix to
    the worker.
 
@@ -57,7 +57,7 @@ def card(n=7, head=H):
     return dict(number=n, head=head, item=f'I{n}', branch=f'b{n}')
 
 
-# -- 1. the Staging place: record only a delivered report ---------------------------------
+# -- 1. the Merging place: record only a delivered report ---------------------------------
 
 @pytest.mark.parametrize('frm,repo,outcome', STATE_MATRIX)
 def test_a_report_is_recorded_only_when_it_reached_the_worker(frm, repo, outcome):
@@ -259,7 +259,7 @@ IP = dict(number=7, col=board.IN_PROGRESS, draft=True, head=H)
 def test_the_platform_1227_sequence(worker, monkeypatch):
     """Handoff, the Staging tests fail, the send to the worker is refused, and the pane watcher
     runs while the worker is idle on the same head: no handoff, the report is delivered."""
-    # the Staging place sends #7 back; its relay is refused and waits in the revive queue
+    # the Merging place sends #7 back; its relay is refused and waits in the revive queue
     f = F(['waiting'])
     place(f).send_back(card(), REASON)
     queue_staging_relay(text=f.sent[0][1])

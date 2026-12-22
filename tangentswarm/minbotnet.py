@@ -7,7 +7,7 @@ PR sat in Auto Review for 4 h, until the Auto Review sitting check (autosit, #20
 The cascade's auto review step (advance.Cascade.auto_review) calls check() for each open,
 ready platform PR in Auto Review that is Codex clean on its head and has no MinBot result
 for that head: no failed MinBot check recorded for the head (advance.load_failed) and no
-pass that waits for the Staging place on it (stagingplace.waiting_on). The first pass that
+pass that waits for the Merging place on it (stagingplace.waiting_on). The first pass that
 sees such a PR only notes when it saw it. When it is still so LOST_AFTER s later (env
 SWARM_MINBOT_LOST_AFTER, default 600: other queued checks ran in 1 to 6 minutes), check()
 queues the MinBot check again, at most once every LOST_AFTER s for the same head. A new head
@@ -75,7 +75,7 @@ def _update(change):
 
 def unchecked(n, head, failed, waiting_on):
     """True when PR n has no MinBot result for head: no failed check recorded for that head
-    (failed: advance.load_failed()) and no pass that waits for the Staging place on it."""
+    (failed: advance.load_failed()) and no pass that waits for the Merging place on it."""
     was = failed.get(str(n))
     if was is not None and was.get('head') == head:
         return False

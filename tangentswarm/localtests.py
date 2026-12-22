@@ -1,12 +1,12 @@
-"""swarm-staging-tests: run a repo's Staging tests on this host or on GitHub, per repo (PR #677).
+"""swarm-staging-tests: run a repo's Merging tests on this host or on GitHub, per repo (PR #677).
 
-The Merging step (the Staging place) and the Ready merge of a staged repo need its Linux tests
+The Merging step (the Merging place) and the Ready merge of a staged repo need its Linux tests
 to pass on the PR head. A local run tests the head merged onto the current origin/main
 (merge_main, tangentswarm #795). "github" (the default) dispatches the GitHub workflows, as
 before. "local" runs the repo's scripts/affected-tests here instead, in ~/bin/test-slot, in a
 detached worktree of its own. No GitHub workflow file changes: switch back to "github" at any time.
 
-tangentswarm #803: the groups run in the Staging slice of test-slot (normal priority, a 3G cap,
+tangentswarm #803: the groups run in the Merging slice of test-slot (normal priority, a 3G cap,
 2 vitest workers; [staging_tests] memmax, vitest_workers), and up to 2 groups run at once
 ([staging_tests] parallel_groups; 1 runs them one after the other, as before). A second group
 starts only when MemAvailable is at least [staging_tests] parallel_mem_floor (default 3G), and
@@ -71,15 +71,15 @@ DEFAULT_TIMEOUT_MINUTES = 30
 # runner.lock or a test slot counts toward this separate, generous cap instead.
 DEFAULT_WAIT_TIMEOUT_MINUTES = 180
 SLOT_STATE_ENV = 'TEST_SLOT_STATE_FILE'  # tangentswarm.testslot.STATE_FILE_ENV
-# The scripts/affected-tests groups that GitHub Staging runs (web.yml, rs.yml, mna.yml) for
+# The scripts/affected-tests groups that GitHub Merging runs (web.yml, rs.yml, mna.yml) for
 # a repo with no [staging_tests] suites entry. A repo not named here runs every group.
 # tangentswarm #806: mna-app (platform#1188) runs the app-driving serve and verify tests, as
 # mna.yml does; scripts/affected-tests picks it only when the app code changes.
-# api-ts stays out: GitHub Staging does not run it, and its npm test did not end in 10 min here.
+# api-ts stays out: GitHub Merging does not run it, and its npm test did not end in 10 min here.
 DEFAULT_SUITES = {
     'tangentcode/platform': ('vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-app', 'mna-diagram'),
 }
-# tangentswarm #712: the Python packages the GitHub Staging jobs install (rs.yml: playwright,
+# tangentswarm #712: the Python packages the GitHub Merging jobs install (rs.yml: playwright,
 # lxml, numpy, pillow, requests, chess; its CI contract step: pyyaml; mna.yml: api/requirements.txt),
 # for a repo with no [staging_tests] python_requirements entry. An entry "-r PATH" names a
 # requirements file of the repo, read at the tested head. The runner builds its own venv from
@@ -92,16 +92,16 @@ DEFAULT_PY_REQUIREMENTS = {
 # A run that ends in a runner setup error (status 'error') is started again after this.
 DEFAULT_SETUP_RETRY_MINUTES = 30
 # tangentswarm #772: a run whose runner died, was interrupted or did not start (runner_gone) is
-# started again after this, not after setup_retry_minutes: the single Staging slot must not idle
+# started again after this, not after setup_retry_minutes: the single Merging slot must not idle
 # for 30 min after a restart of swarm-promoted. Only DEFAULT_RUNNER_RETRY_MAX such quick retries
 # in a row; after that a death waits setup_retry_minutes, as a setup error.
 DEFAULT_RUNNER_RETRY_MINUTES = 2
 DEFAULT_RUNNER_RETRY_MAX = 3
 RUNNER_UNIT_PREFIX = 'swarm-localtests-'
 HEAD_RE = re.compile(r'^[0-9a-f]{7,64}$')
-# tangentswarm #803: the Staging speedups. Each is a [staging_tests] key in config.toml.
-DEFAULT_VITEST_WORKERS = 2  # vitest_workers: --maxWorkers of a Staging vitest run
-DEFAULT_MEMMAX = '3G'  # memmax: the memory cap of one Staging test-slot job
+# tangentswarm #803: the Merging speedups. Each is a [staging_tests] key in config.toml.
+DEFAULT_VITEST_WORKERS = 2  # vitest_workers: --maxWorkers of a Merging vitest run
+DEFAULT_MEMMAX = '3G'  # memmax: the memory cap of one Merging test-slot job
 DEFAULT_PARALLEL_GROUPS = 2  # parallel_groups: the groups of one run at once (1: one by one)
 DEFAULT_PARALLEL_MEM_FLOOR = '3G'  # parallel_mem_floor: MemAvailable to start a second group
 # Groups that must never run at the same time: mna and mna-diagram share CARGO_TARGET_DIR and
@@ -110,7 +110,7 @@ EXCLUSIVE = (frozenset({'mna', 'mna-diagram'}),)
 
 
 def vitest_workers() -> int:
-    """tangentswarm #803: the vitest workers of a Staging run ([staging_tests] vitest_workers)."""
+    """tangentswarm #803: the vitest workers of a Merging run ([staging_tests] vitest_workers)."""
     v = config.get('staging_tests', 'vitest_workers', default=DEFAULT_VITEST_WORKERS)
     try:
         return max(1, int(v))
@@ -119,7 +119,7 @@ def vitest_workers() -> int:
 
 
 def memmax() -> str:
-    """tangentswarm #803: the memory cap of one Staging test-slot job ([staging_tests] memmax)."""
+    """tangentswarm #803: the memory cap of one Merging test-slot job ([staging_tests] memmax)."""
     v = str(config.get('staging_tests', 'memmax', default=DEFAULT_MEMMAX))
     try:
         testslot.parse_size(v)
@@ -165,7 +165,7 @@ def exclusive(name: str, running) -> bool:
 
 
 def staging_argv(argv, workers: int) -> list:
-    """tangentswarm #803: argv of a Staging group with its vitest limits rewritten for workers:
+    """tangentswarm #803: argv of a Merging group with its vitest limits rewritten for workers:
     each --maxWorkers flag (--maxWorkers=N or --maxWorkers N) gets workers, and with more than
     one worker the --no-file-parallelism flags go. scripts/affected-tests puts --maxWorkers=1
     --no-file-parallelism on its vitest commands; an argv without those flags stays as it is."""
@@ -188,16 +188,16 @@ def staging_argv(argv, workers: int) -> list:
 
 
 def retry_argv(files, workers: int) -> list:
-    """The serial-retry command of flaky vitest files, with the Staging vitest workers (#803)."""
+    """The serial-retry command of flaky vitest files, with the Merging vitest workers (#803)."""
     return staging_argv(['npx', 'vitest', 'run', '--maxWorkers=1', '--no-file-parallelism', *files],
                         workers)
 
 
 def slot_env(base: dict | None = None, hold: str | None = None) -> dict:
-    """The environment of a test-slot run of the Staging runner: Staging priority (#738), so
+    """The environment of a test-slot run of the Merging runner: Merging priority (#738), so
     test-slot gives it the next free slot ahead of worker jobs; hold: the id of the priority
-    hold that run_once keeps across its groups. tangentswarm #803: the Staging memory cap and
-    vitest workers too; test-slot runs it in the Staging slice at normal priority."""
+    hold that run_once keeps across its groups. tangentswarm #803: the Merging memory cap and
+    vitest workers too; test-slot runs it in the Merging slice at normal priority."""
     env = dict(os.environ if base is None else base)
     env[testslot.PRIORITY_ENV] = 'high'
     env['TEST_SLOT_MEMMAX'] = memmax()
@@ -640,7 +640,7 @@ def is_timeout(st: dict | None) -> bool:
 
 def stale_fail(st: dict | None, before: float | None) -> bool:
     """tangentswarm #755: True when record st is a failed run (a timeout too, #837) that
-    finished before time before, so a new Staging entry at that time runs the tests again on
+    finished before time before, so a new Merging entry at that time runs the tests again on
     the same head instead of reusing the old failure."""
     if not st or st.get('status') != 'fail' or before is None:
         return False
@@ -666,7 +666,7 @@ CANCELED = 'canceled'  # tangentswarm #781: a run stopped by Cancel in the Merge
 def cancel(repo: str, head: str, why: str = '', state_dir: Path | None = None,
            now: float | None = None, kill=None) -> dict | None:
     """tangentswarm #781: stop the running local test run of (repo, head): Cancel in the Merge
-    Queue modal took its PR out of the Staging place. The kill and the write hold the state
+    Queue modal took its PR out of the Merging place. The kill and the write hold the state
     lock, so a runner that finishes at the same moment is not mixed with the cancel. The record
     gets status CANCELED, which verdict() reads as 'missing': the next entry of the PR starts a
     new run, and no caller reads the stop as a test failure. The runner does not write over it
@@ -740,11 +740,11 @@ def gate_rows(rows: list, repo: str, head: str, state_dir: Path | None = None) -
 def start(repo: str, pr: int, head: str, branch: str = '',
           state_dir: Path | None = None, spawn=None, rerun_before: float | None = None) -> dict:
     """Start a detached local test run for (repo, head), unless one runs or has finished.
-    The check and the spawn hold the state lock: two callers (the Staging step and the Ready
+    The check and the spawn hold the state lock: two callers (the Merging step and the Ready
     merge) start one run, not two. A run that ended in a setup error (tangentswarm #712) is
     started again only setup_retry_s() after it finished: the fix is on the host, not in the PR.
     rerun_before (tangentswarm #755): a failed run is started again when it finished before this
-    time (the PR entered the Staging place again after it). The check is made under the lock
+    time (the PR entered the Merging place again after it). The check is made under the lock
     on the record as it is now, so two callers with the same time start one new run, and a
     run that finished after that time is kept."""
     d = repo_dir(repo, state_dir)
@@ -1707,7 +1707,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 return
             write_state(repo, head, st, state_dir)
 
-    holds = contextlib.ExitStack()  # the Staging priority hold of the group loop (#738)
+    holds = contextlib.ExitStack()  # the Merging priority hold of the group loop (#738)
     running: dict = {}  # #803: the groups that run now, name -> their run tag
     # The prepare steps (npm ci, pip) call test-slot with os.environ, the groups with env_base.
     with _env(SLOT_STATE_ENV, str(events)), open(lock_path, 'w') as lf, open(lp, 'a') as log_fp:
@@ -1756,8 +1756,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             limit = parallel_groups()
             floor = parallel_mem_floor()
             if slot:
-                # tangentswarm #738: one Staging priority hold across every group of this pass, so
-                # no worker job takes the slot between two groups. Each group runs with Staging
+                # tangentswarm #738: one Merging priority hold across every group of this pass, so
+                # no worker job takes the slot between two groups. Each group runs with Merging
                 # priority and names the hold, so test-slot counts the hold as covered while a
                 # group holds the slot. The finally below releases the hold on every path.
                 # #803: the hold wants a slot for each group that may run at once.

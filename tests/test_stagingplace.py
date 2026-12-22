@@ -1,4 +1,4 @@
-"""tangentswarm #211: the Staging place holds zero or one PR; one at a time on the AI path."""
+"""tangentswarm #211: the Merging place holds zero or one PR; one at a time on the AI path."""
 import pytest
 
 from tangentswarm import advance as A
@@ -351,10 +351,10 @@ def test_a_minbot_pass_waits_in_auto_review_for_the_place(monkeypatch):
     monkeypatch.setattr(A, 'check_runs', lambda head, repo=None: [])
     assert adv.minbot_pass({board.AUTO_REVIEW: [p]}, details={7: d}), adv.why
     assert S.waiting_on(7, H) and not any(x[0] == 'MOVE' for x in out if isinstance(x, tuple))
-    assert out[-1] == f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Staging place"
+    assert out[-1] == f"MinBot-pass #7 at {H[:8]}: waits in Auto Review for the Merging place"
     # the next pass does not check it again
     assert not adv.minbot_pass({board.AUTO_REVIEW: [p]}, details={})
-    assert 'waits for the Staging place' in adv.why[-1]
+    assert 'waits for the Merging place' in adv.why[-1]
 
 
 def test_the_auto_review_timer_tells_waiting_from_stuck():
@@ -527,11 +527,11 @@ def test_the_daemon_runs_the_cascade_again_while_the_place_holds_or_a_pr_waits()
     hr = {board.HUMAN_REVIEW: [{'number': 1}]}
     assert p.cascade_due(hr, False, now=0) is None  # the place is empty and nothing waits
     S.note_waiting(6, H2)
-    assert p.cascade_due(hr, False, now=S.EVERY) == '#6 wait(s) for the Staging place'
+    assert p.cascade_due(hr, False, now=S.EVERY) == '#6 wait(s) for the Merging place'
     S.save({'waiting': {}, 'current': {'pr': 5, 'head': H, 'step': 'served'}})
     p.queue_cascade('x', now=100)
     assert p.cascade_due(hr, False, now=100 + S.EVERY - 1) is None  # not before EVERY
-    assert p.cascade_due(hr, False, now=100 + S.EVERY) == 'the Staging place holds #5 (step served)'
+    assert p.cascade_due(hr, False, now=100 + S.EVERY) == 'the Merging place holds #5 (step served)'
 
 
 def test_a_staging_deploy_queues_the_cascade_for_the_pr_in_the_place(monkeypatch):
@@ -543,7 +543,7 @@ def test_a_staging_deploy_queues_the_cascade_for_the_pr_in_the_place(monkeypatch
     assert p.deploy_due() is None  # the same .deploy-sha as last time
     sites['work'] = 'b' * 40
     assert p.deploy_due() == ('a staging .deploy-sha changed (work bbbbbbbb) with pulls in flight '
-                              '(#5 in the Staging place)')
+                              '(#5 in the Merging place)')
 
 
 def test_the_served_check_gets_the_deploy_time():

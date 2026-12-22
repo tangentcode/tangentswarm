@@ -5,21 +5,21 @@ Columns (matched by option id, see tangentswarm.board):
                 They get no merge, no gate and no GitHub check. They wait in the shared pick
                 order (board.pick_key, tangentswarm #65): fast-track by the lowest number,
                 then the soonest milestone due date, then the lowest number. A Ready PR that
-                already went through Staging at its head waits there for the owner bot's
+                already went through Merging at its head waits there for the owner bot's
                 merge (tangentswarm #210); a main move rechecks it (fill.staged).
-  Staging       zero or one PR (internal key "Pending"): the one in the Staging place
+  Merging       zero or one PR (internal key "Pending"): the one in the Merging place
                 (tangentswarm #211): tests, pre-staging, served check and gate on its head.
   Human Review  the human-review PRs that are on staging (tangentswarm #210: no cap).
-                A gated Staging PR leaves by its label (board.after_staging): human-review
+                A gated Merging PR leaves by its label (board.after_staging): human-review
                 to Human Review, else Ready. Only Michal moves Human Review -> Ready.
 
 tangentswarm #381 (Michal 2026-12-07: "I don't even want it to be a flag. I want this to be
-the behavior."): the Staging place (tangentswarm.stagingplace) is the only Staging behavior.
+the behavior."): the Merging place (tangentswarm.stagingplace) is the only Merging behavior.
 `swarm-flow step` does no pull, no hr-gate --apply and no promote. This module keeps the
 helpers that the place, pre-staging and the webhook use: the work merge and push, the
 pre-merge of one PR onto its preview branch (premerge_one), the worker relays and jobs.
 
-    swarm-flow step [--dry-run]     says that the Staging place moves the cards; nothing else
+    swarm-flow step [--dry-run]     says that the Merging place moves the cards; nothing else
     swarm-flow event NAME < JSON    run a step only for a Status change or a merge
     swarm-flow status               the columns
     swarm-flow merge-work N SHA [--label B] [--dry-run]
@@ -376,8 +376,8 @@ def body_text(n, why):
 def worker_job_list(n, why, status_job=None):
     """[(kind, text)]: the worker jobs of PR n for the gate wait reasons why, one per kind,
     in one relay (Flow.worker_jobs). Every WORKER_JOB_ROWS row has its job here, since such a
-    wait never times out (Codex on PR #235: the Staging place dropped the 7b body job and held
-    the only slot for ever). The Staging place uses it. status_job: the
+    wait never times out (Codex on PR #235: the Merging place dropped the 7b body job and held
+    the only slot for ever). The Merging place uses it. status_job: the
     job text of a status hold (Flow.status_hold), whose reason starts with STATUS_ROW."""
     shots = [w for w in why if w.startswith('7a')]
     body = [w for w in why if w.startswith(BODY_ROW)]
@@ -395,7 +395,7 @@ def clear_held():
     """tangentswarm #101 (Michal 2026-11-17 8:49 AM ET: drop parking): held.json is retired.
     The daemon calls this once at start. It deletes the file and returns the PR numbers it
     held. Nothing else is needed: the next main check (Ready) and the main recheck at daemon
-    start (Staging) find each conflict again and send it to In Progress."""
+    start (Merging) find each conflict again and send it to In Progress."""
     try:
         d = json.loads(HELD.read_text())
     except FileNotFoundError:
@@ -451,14 +451,14 @@ def gate_verdict(rows):
 
 def merge_main_text(n, reason):
     """The relay for a pulled PR that conflicts with origin/main."""
-    return (f"Coordinator: #{n} left the Staging pull: {reason}. Merge origin/main into your branch "
+    return (f"Coordinator: #{n} left the Merging pull: {reason}. Merge origin/main into your branch "
             "(git fetch origin; git merge origin/main). Do not rebase and do not force-push. Resolve "
             f"the conflicts. {TEST_RULE} Then push, and report the new head.")
 
 
 def pull_fail_text(n, reason):
-    """The default relay of a PR that left the Staging pull (Flow.fail)."""
-    return (f"Coordinator: #{n} left the Staging pull: {reason}. Fix the root cause. {TEST_RULE} "
+    """The default relay of a PR that left the Merging pull (Flow.fail)."""
+    return (f"Coordinator: #{n} left the Merging pull: {reason}. Fix the root cause. {TEST_RULE} "
             "Then push, and report the head commit.")
 
 
@@ -467,7 +467,7 @@ def vn_text(n, branch, rec, col=None):
     branch only; the PR's own branch stays as it is (clean against main). tangentswarm #172:
     the preview branch has one fixed name and each rebuild resets it, so the worker resets
     a local copy to origin (git switch -C), never a new name. col: the card's column; a Human
-    Review or Staging PR is told where it is (tangentswarm #209)."""
+    Review or Merging PR is told where it is (tangentswarm #209)."""
     vn, files = rec['vbranch'], ', '.join(rec.get('files') or []) or 'files unknown'
     if rec.get('bad_tip'):
         return (f"Coordinator: #{n}: your {vn} tip {rec['bad_tip'][:8]} still has conflict markers (<<<<<<< or "
@@ -718,7 +718,7 @@ class Flow:
         if git(scratch, 'merge-base', '--is-ancestor', tip, work, check=False).returncode == 0:
             return work, 'already in work'
         why = []
-        merged = merge_commit(scratch, work, tip, f"Merge #{n} ({label}) into {WORK} for Staging\n\n"
+        merged = merge_commit(scratch, work, tip, f"Merge #{n} ({label}) into {WORK} for Merging\n\n"
                                                   f"swarm-flow, tip {tip}.", why=why)
         if merged is None:
             return None, f"{label} {tip[:8]} does not merge cleanly into {WORK} {work[:8]}: {why[0]}"
@@ -959,7 +959,7 @@ class Flow:
         """tangentswarm #146: a Ready PR with a pre-merged tip carries merge-ready only when its
         tests pass on the tip (tip_tests); while they run or fail it carries pre-merging
         (Michal 2026-11-18 2:18 PM ET: the tag shows "that something is happening to affect
-        that ticket"). A queued Staging or Human Review PR is not tested here. Returns tip."""
+        that ticket"). A queued Merging or Human Review PR is not tested here. Returns tip."""
         why = self.tip_tests(p, tip) if p.get('col', board.READY) == board.READY else None
         self.set_labels(p, PRE_MERGING if why else MERGE_READY)
         return tip
@@ -1245,7 +1245,7 @@ class Flow:
                       f"pre-merge relay for {rec['vbranch']}")
             return False
         # tangentswarm #151: the preview branch is for a Ready PR only. tangentswarm #209 (Michal,
-        # through MethBot on PR #229): pre-staging also gives it to Human Review and Staging PRs
+        # through MethBot on PR #229): pre-staging also gives it to Human Review and Merging PRs
         # (vn_cols), so they stay current with main and keep their place
         if p.get('col') and p['col'] not in self.vn_cols:
             self.note(f"#{n} is in {p['col']}, not Ready: no pre-merge relay for {rec['vbranch']}")
@@ -1265,7 +1265,7 @@ class Flow:
             pass
         rc, said = self.give_worker(n, text, priority=True)
         if rc != 0 and said.startswith(STUCK) and p.get('col', board.READY) != board.READY:
-            # tangentswarm #209: a Human Review or Staging PR keeps its place: the relay waits for
+            # tangentswarm #209: a Human Review or Merging PR keeps its place: the relay waits for
             # a Claude in the revive queue, and the card is not moved
             slots.queue_revive(n, text, why=said, branch=pr_branch(p), relay=str(relay_path))
             rc, said = 0, f"its worker is stuck; the relay waits for a Claude ({said[:120]}); the card stays in {p['col']}"
@@ -1347,7 +1347,7 @@ class Flow:
         newest job would drop the others. The relay goes through to_worker: a Claude that
         cannot take it now gets a queued revive, and a gone worktree gets a worker start
         with the relay as its brief. A refusal never just repeats every pass. again
-        (tangentswarm #475): send them even when they were sent for this head (the Staging
+        (tangentswarm #475): send them even when they were sent for this head (the Merging
         place resumes a parked or stalled worker with its jobs; the place keeps its own
         once-mark for that, so this is not every pass)."""
         from . import tick
@@ -1510,10 +1510,10 @@ class Flow:
 
     # -- the step ---------------------------------------------------------------
     def step(self):
-        """swarm-flow step: the Staging place (tangentswarm #211, #381) is the only Staging
+        """swarm-flow step: the Merging place (tangentswarm #211, #381) is the only Merging
         behavior, and the cascade runs it. There is no pull, no hr-gate --apply and no
         promote here any more."""
-        self.out('the Staging place moves the cards (swarm-advance --cascade): no pull, no hr-gate --apply, no promote')
+        self.out('the Merging place moves the cards (swarm-advance --cascade): no pull, no hr-gate --apply, no promote')
         return 0
 
     def status(self):

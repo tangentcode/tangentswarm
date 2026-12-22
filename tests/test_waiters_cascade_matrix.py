@@ -7,7 +7,7 @@ through the same rerun flag and gate queue as every other cascade request.
 
 State matrix (the cells this change can reach): the revive queue empty, one, several, only
 backing off, mixed; the held starts empty and not empty; the last cascade recent and old; the
-Staging place empty and holding a PR; old or broken slots.json records. The board columns
+Merging place empty and holding a PR; old or broken slots.json records. The board columns
 (Auto Review, Ready, Human Review, Final Review, Staging) are not read by this trigger, the
 board (Project 4 or 6) is not read either (slots.json keys only), and it reads no feature flag.
 """
@@ -73,8 +73,8 @@ STATE_MATRIX = [
     ('held start, recent cascade', [], [8], None, 0.5, None),
     ('revives and starts', [fresh(5), fresh(6)], [8], None, 2,
      '2 queued revive(s) and 1 held worker start(s) wait for the cascade'),
-    ('the place holds a PR too', [fresh(5)], [], 'the Staging place holds #9 (step tests)', 2,
-     'the Staging place holds #9 (step tests)'),
+    ('the place holds a PR too', [fresh(5)], [], 'the Merging place holds #9 (step tests)', 2,
+     'the Merging place holds #9 (step tests)'),
     ('legacy record that is not a dict', [(5, 'old text')], [], None, 2, None),
 ]
 

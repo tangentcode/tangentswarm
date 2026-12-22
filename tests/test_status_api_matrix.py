@@ -1,6 +1,6 @@
 """tangentswarm #334: the state matrix of status_api.transitions(). The steps and limits depend
 only on the board (Project 4 with a staging site, Project 6 without), never on column contents,
-so each row is one board. tangentswarm #381: the Staging place is the only Staging behavior, so
+so each row is one board. tangentswarm #381: the Merging place is the only Staging behavior, so
 there is no flag axis any more."""
 import pytest
 

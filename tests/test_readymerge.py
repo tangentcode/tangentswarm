@@ -92,7 +92,7 @@ def test_a_head_that_changed_after_staging_goes_back_to_in_progress_not_to_main(
     R.note_staged(PTW, 7, S, board.READY)
     m = make([pr(head=now)], head=bot)
     res = m.run()
-    assert res['state'] == 'sent-back' and 'head changed after the Staging step' in res['why']
+    assert res['state'] == 'sent-back' and 'head changed after the Merging step' in res['why']
     # the comment first, then the move: swarm-webhook's sendback (#210) relays it to the worker
     assert [c[:3] for c in m.calls] == [['gh', 'pr', 'comment']] and 'head changed' in m.calls[0][-1]
     assert m.ex.moves == [(7, 'I7', board.IN_PROGRESS)] and m.ex.relays == []
@@ -119,7 +119,7 @@ def test_a_closed_pr_is_left_alone():
 
 
 def test_a_pr_routed_to_human_review_needs_an_approval_at_this_head():
-    """Rule 2: the route recorded at the Staging step decides it (board.after_staging), not a
+    """Rule 2: the route recorded at the Merging step decides it (board.after_staging), not a
     second label read, so the merge and the routing always agree (Codex on PR #236)."""
     R.note_staged(PTW, 7, S, board.HUMAN_REVIEW)
     m = make([pr()])

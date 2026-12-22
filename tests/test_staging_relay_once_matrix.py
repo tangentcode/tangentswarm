@@ -1,4 +1,4 @@
-"""tangentswarm #744: the Staging place sends a worker a failure report once per head and
+"""tangentswarm #744: the Merging place sends a worker a failure report once per head and
 reason. The same failure on the same head moves the card, but the worker does not get the
 same report again. A new head or a new reason is a new report.
 

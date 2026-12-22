@@ -5,7 +5,7 @@
 // The one exception is the login of the site (below): /site-login and /site-logout take a POST.
 // tangentswarm #781: the Merge Queue modal's two writes, /status/api/merge-queue/order and
 // /status/api/merge-queue/cancel, take a POST too: login cookie, same origin, JSON
-// (merge-queue-api.mts). They change only the order and the Cancel request of the Staging place
+// (merge-queue-api.mts). They change only the order and the Cancel request of the Merging place
 // (tangentswarm.queueorder); the place itself moves the cards.
 // tangentswarm #832: /status/api/needs-input/reply takes a POST with the same checks. It posts
 // Michal's reply to a Needs Input question on GitHub (needs-input-api.mts, needs_input_reply.py).
@@ -1172,7 +1172,7 @@ async function feedReply(feed) {
 }
 
 // ---- the Merge Queue modal (tangentswarm #781, merge-queue-api.mts) -----------------------
-// GET: the Staging place and its ordered queue (merge_queue.py read, no GitHub call), cached
+// GET: the Merging place and its ordered queue (merge_queue.py read, no GitHub call), cached
 // for a short time. POST order / cancel: merge_queue.py writes them (its own lock, atomic);
 // a write drops the cache, so the next read shows it.
 const MERGE_QUEUE = path.join(HERE, 'merge_queue.py');

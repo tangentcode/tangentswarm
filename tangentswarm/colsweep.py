@@ -7,7 +7,7 @@ with flow = "manager": its manager bot runs its own flow, tangentswarm #220) and
 such card in a valid column. The column groups are the ones of tangentswarm.sanity:
 
   issue columns   Inbox, Triage, Discuss, Backlog, Active
-  PR columns      In Progress, Auto Review, Ready, Staging, Human Review
+  PR columns      In Progress, Auto Review, Ready, Merging, Human Review
   both            Needs Input (tangentswarm.questioncard), Done, Canceled, Blocked (an item
                   with the `blocked` label; tangentswarm #432)
 

@@ -53,8 +53,8 @@ queued launches, and what the memory and the load admit), so the sweep fills eve
 A platform pick starts at most MAX_STARTS per sweep (the cascade's start retry starts it).
 
 tangentswarm #761: before the picks, a draft in In Progress or Needs Input that a dead local
-test runner sent back from Staging before #752 (requeue_gone) is marked ready and moved to
-Auto Review, so the Staging place runs its tests again; its worker is not revived.
+test runner sent back from Merging before #752 (requeue_gone) is marked ready and moved to
+Auto Review, so the Merging place runs its tests again; its worker is not revived.
 
 Before the picks, the sweep fixes each ready (not draft) PR in In Progress, Needs Input or
 Blocked (board.DRAFT_COLS; tangentswarm #266, the sanity rule not-draft). It reads the PR and
@@ -776,7 +776,7 @@ def gone_record(c, state_dir=None):
 
 
 def gone_bounce(c, log=None):
-    """True when the last logged move of card c into In Progress at its head is a Staging
+    """True when the last logged move of card c into In Progress at its head is a Merging
     send-back for a dead runner ("local tests on <head> failed: local test runner ... exited
     unexpectedly"). A later bounce on the same head for another reason (a conflict, a Codex
     thread, a closing link) is the worker's work: False."""
@@ -805,16 +805,16 @@ def requeue_card(c, item, frm, dry=False):
 def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, record=None, bounce=None,
                  ready=None, mover=None, draft=None, asker=None):
     """tangentswarm #761: before #752, a dead local test runner on a PR's head was a test
-    failure, and the Staging place sent the PR back to In Progress as a draft. #752 holds such
-    a PR in Staging, but the PRs it sent back before stay drafts: the idle sweep revives their
+    failure, and the Merging place sent the PR back to In Progress as a draft. #752 holds such
+    a PR in Merging, but the PRs it sent back before stay drafts: the idle sweep revives their
     worker, and the worker asks Michal. This pass sends them back to the tests instead.
 
     A card qualifies when it is an open draft in In Progress or Needs Input, no Claude runs on
     its branch, the local test record of its head is a dead-runner failure (gone_record), and
-    its last move into In Progress at that head was the Staging send-back for it (gone_bounce).
+    its last move into In Progress at that head was the Merging send-back for it (gone_bounce).
     Then, after a fresh read of the card and the record (class 1): the PR is marked ready,
     the card moves to Auto Review, and Codex is asked for the head (as fix_ready's advance; a
-    head Codex already answered gets its MinBot check, #625), so the Staging place runs the
+    head Codex already answered gets its MinBot check, #625), so the Merging place runs the
     tests again under #752. Its worker is not revived. Each step is told after it worked
     (class 3): a failed mark changes nothing; a failed move makes the PR a draft again
     (class 6); a failed Codex ask goes in d['asks'], which fix_ready tries again. Once per
@@ -847,7 +847,7 @@ def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, re
         if (_name(c['repo']), c['branch']) in live_now or (None, c['branch']) in live_now:
             out(f"sweep: {key}: a dead local test runner sent it back, but a Claude runs on its branch: left to it")
             continue
-        why = f"a dead local test runner sent head {c['head'][:8]} back from Staging (tangentswarm #761)"
+        why = f"a dead local test runner sent head {c['head'][:8]} back from Merging (tangentswarm #761)"
         if dry:
             out(f"sweep: would mark {key} ready and move it {c['col']} -> Auto Review: {why}")
             continue
@@ -894,7 +894,7 @@ def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, re
         c['col'], c['draft'] = board.AUTO_REVIEW, False  # never a worker pick for it now
         done_heads[key] = {'head': c['head'], 'at': time.time()}
         done.append(key)
-        out(f"sweep: REQUEUE {key} {frm} -> Auto Review, marked ready: {why}; the Staging place runs the "
+        out(f"sweep: REQUEUE {key} {frm} -> Auto Review, marked ready: {why}; the Merging place runs the "
             f"tests again ({'; '.join(notes or [])})")
         try:
             asker(c)
@@ -918,7 +918,7 @@ SETTLE_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owne
 
 def settle_text(key, head):
     return (f"{SETTLE_MARK}\nThe swarm moved {key} back to Auto Review at head {head[:8]}: a dead local "
-            "test runner sent it back from Staging, not a worker question (tangentswarm #761). The "
+            "test runner sent it back from Merging, not a worker question (tangentswarm #761). The "
             "Needs Input question above is moot, so it no longer holds the PR (tangentswarm #798). "
             "A new question after this comment holds it again.")
 

@@ -109,7 +109,7 @@ def test_minbot_repo_passes_a_clean_pr_without_the_label_to_ready(monkeypatch):
     assert adv.minbots == [] and moved[0] == ('I47', board.READY)  # no pass comment (tangentswarm #154)
     from tangentswarm import readywake  # tangentswarm #208: the cascade's backup wake, same args as the webhook's
     assert readywake.CALLS == [['6', TS, '47', head]]
-    from tangentswarm import readymerge  # tangentswarm #212: no staging site: this pass is the Staging step
+    from tangentswarm import readymerge  # tangentswarm #212: no staging site: this pass is the Merging step
     assert {k: readymerge.staged(TS, 47)[k] for k in ('head', 'to')} == {'head': 'h' * 40, 'to': board.READY}
     d['mergeable'] = 'CONFLICTING'
     assert not boardflow.minbot_repo(adv, 47, TS) and 'conflicts with main' in adv.lines[-1]

@@ -587,7 +587,7 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .badge.mqm-hr { background: none; color: var(--fg); border: 1px solid var(--muted); }
 .badge.mqm-canceled { background: var(--error); color: #fff; }
 .mqm-empty { padding: 4px; }
-/* the per-suite bars of the PR in Staging (tangentswarm #799): one compact row per suite */
+/* the per-suite bars of the PR in Merging (tangentswarm #799): one compact row per suite */
 .mqm-total { margin-left: auto; font-weight: 600; }
 .mqm-suites { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; font-size: 11px; }
 .mqm-suite { display: grid; grid-template-columns: minmax(0, 7em) 1fr auto; align-items: center; gap: 6px; }

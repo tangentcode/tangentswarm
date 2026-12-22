@@ -1,6 +1,6 @@
-"""tangentswarm #779: watch the local Merge Queue / Staging runner.
+"""tangentswarm #779: watch the local Merge Queue / Merging runner.
 
-The Staging place (stagingplace.py, #211) and its local test runner (localtests.py) run with
+The Merging place (stagingplace.py, #211) and its local test runner (localtests.py) run with
 no terminal: the place runs in swarm-promoted, and the runner is a detached process in its own
 systemd scope (#772). This module gives them a place to watch, and a status to show:
 
@@ -19,7 +19,7 @@ systemd scope (#772). This module gives them a place to watch, and a status to s
   (web/server/dump_status.py): the state ('empty', 'running', 'waiting'), a short text, the
   full note, and the time of the last change of the state or of the run's progress.
 
-There is one Staging place (one repo, advance.REPO), so there is one runner and one window.
+There is one Merging place (one repo, advance.REPO), so there is one runner and one window.
 Set SWARM_MERGE_QUEUE_WINDOW to '' to make no window.
 """
 import argparse
@@ -139,7 +139,7 @@ def derive(place, run=None, run_at=None):
         since = _latest(cur.get('changed') or cur.get('checked') or cur.get('started'), run_at if run else None)
         status = (run or {}).get('status') or ''
         icon = 'error' if step == 'tests' and status in ('fail', 'error') else 'working'
-        note = str(cur.get('note') or f"#{cur['pr']} in the Staging place, step {step}")
+        note = str(cur.get('note') or f"#{cur['pr']} in the Merging place, step {step}")
         if run and step == 'tests':
             note += f" (local run: {status or '?'}, group {run.get('current_group') or '?'})"
         tv = tests_view(cur, run) or {}
@@ -156,8 +156,8 @@ def derive(place, run=None, run_at=None):
         newest = _latest(*((waiting[k] or {}).get('since') for k in nums if isinstance(waiting[k], dict)))
         since = _latest(newest, left.get('at'))
         return dict(out, state='waiting', icon='idle', text=f"{len(nums)} waiting",
-                    note=f"the Staging place is empty; waiting: {', '.join('#' + k for k in nums)}", since=since)
-    note = 'the Staging place is empty and no PR waits in the Merge Queue'
+                    note=f"the Merging place is empty; waiting: {', '.join('#' + k for k in nums)}", since=since)
+    note = 'the Merging place is empty and no PR waits in the Merge Queue'
     if left.get('pr'):
         note += f"; the last PR to leave was #{left['pr']}" + (f" (to {left['to']})" if left.get('to') else '')
     return dict(out, state='empty', icon='ok', text='empty', note=note, since=_int(left.get('at')))

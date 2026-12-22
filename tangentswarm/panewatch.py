@@ -25,9 +25,9 @@ Actions on a worker pane (~/ver/platform.<slug>, not a coordinator window):
             (parking.park); no handoff and no incident
             card in Needs Input (dirty work is fine: --resume brings it back), or the work
             is handed off (card past In Progress, PR closed, no PR): /exit, the window and
-            its shell stay; never while its PR holds the Staging place with an open worker
+            its shell stay; never while its PR holds the Merging place with an open worker
             job or its Claude has a test-slot run in flight (parking.hold_reason, #475)
-            card In Progress or draft with a clean, pushed head that the Staging place sent
+            card In Progress or draft with a clean, pushed head that the Merging place sent
             back (stagingplace.sent_back_head, tangentswarm #826): no handoff. A failure report
             that still waits in the revive queue (refused or cleared) is delivered now
             (slots.revive), tried again every REWORK_RETRY s; not delivered in HANDOFF_WAIT:
@@ -201,9 +201,9 @@ def decide(p, pr):
             return [('nudge', f"local HEAD {(wt.get('head') or '?')[:8]} that is not the PR head")]
         where = f"card {pr.get('col')}{', draft' if pr.get('draft') else ''}"
         if pr.get('head') and pr.get('sent_back') == pr.get('head'):
-            # tangentswarm #826: the Staging place sent this head back for rework. Its worker has
-            # a failure to fix; a handoff would send the same failing head through Staging again
-            return [('rework', f"{where}: the Staging place sent head {pr['head'][:8]} back")]
+            # tangentswarm #826: the Merging place sent this head back for rework. Its worker has
+            # a failure to fix; a handoff would send the same failing head through Merging again
+            return [('rework', f"{where}: the Merging place sent head {pr['head'][:8]} back")]
         return [('handoff', where)]
     return [('exit', f"card in {pr.get('col')}")]
 
@@ -350,13 +350,13 @@ class PaneWatch:
 
     @staticmethod
     def _sent_back(n):
-        """tangentswarm #826: the head the Staging place sent PR n back on, or None."""
+        """tangentswarm #826: the head the Merging place sent PR n back on, or None."""
         from . import stagingplace, stophook
         return stagingplace.sent_back_head(stophook.REPO, n)
 
     @staticmethod
     def _redeliver(n):
-        """tangentswarm #826: (rc, last line) of a revive with the Staging failure report of PR n
+        """tangentswarm #826: (rc, last line) of a revive with the Merging failure report of PR n
         that still waits in the revive queue (refused or cleared: its worker never got it), or
         None when no such report waits. slots.revive takes the window's resume lock, keeps the
         report queued on a refusal and drops it from the queue once it went through."""
@@ -689,9 +689,9 @@ class PaneWatch:
         return f"{tag}{where}: the handoff did not finish in {HANDOFF_WAIT // 60} min ({log}): woke swarmbot"
 
     def rework(self, p, n, tag, where, detail, now):
-        """tangentswarm #826 (platform #1227): a worker idle on a head that the Staging place
+        """tangentswarm #826 (platform #1227): a worker idle on a head that the Merging place
         sent back to In Progress. No handoff: that would send the same failing head through
-        Staging again. When the failure report still waits in the revive queue (the send was
+        Merging again. When the failure report still waits in the revive queue (the send was
         refused, or its text was cleared from the input box), it is delivered now; a refusal
         is tried again every REWORK_RETRY s, and a report not delivered HANDOFF_WAIT s after the
         first try goes to swarmbot once. A delivered report, or one that another delivery
@@ -719,7 +719,7 @@ class PaneWatch:
         first = self.tries.setdefault(key, now)
         if now - first < HANDOFF_WAIT:
             return f"{tag}{where}: idle, {detail}: the failure report did not reach it ({said}): it stays queued"
-        self.stuck(p, n, where, f"idle on head {head[:8]}, which the Staging place sent back, and its failure "
+        self.stuck(p, n, where, f"idle on head {head[:8]}, which the Merging place sent back, and its failure "
                    f"report did not reach it in {HANDOFF_WAIT // 60} min: {said}",
                    'the pane watcher tried to deliver the failure report')
         self.mark(told)  # only after the escalation went through
@@ -778,7 +778,7 @@ class PaneWatch:
     @staticmethod
     def _held(p, n):
         """tangentswarm #475: the one park rule (parking.hold_reason): why this worker must
-        keep running (its PR holds the Staging place with an open worker job, or its Claude has
+        keep running (its PR holds the Merging place with an open worker job, or its Claude has
         a test-slot run in flight), or None."""
         from . import livestate, parking, stophook
         return parking.hold_reason(stophook.REPO, n, cwd=p.get('path'), table=livestate.procs(),

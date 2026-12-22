@@ -7,7 +7,7 @@ State matrix (the cells this change can reach):
   column       Auto Review (the net acts), Merge Queue (it passed: never), empty Auto Review
   Codex        clean on the head, findings, pending (no result)
   MinBot       no result, a failed check on the head, a failed check on an older head, a pass
-               that waits for the Staging place on the head
+               that waits for the Merging place on the head
   time         first seen, seen less than LOST_AFTER ago, more; queued less than LOST_AFTER ago
   head         the same, a new head since the last pass
   outcome      the queue write works, it fails (no record of a queue: the next pass tries again)

@@ -11,7 +11,7 @@ from test_parking import BLANK, IdleOps, worktree
 
 pytestmark = pytest.mark.usefixtures('swarm_made_trees')
 
-COORD = ('Coordinator: #1098 left the Staging place: local tests on 0123abcd failed: '
+COORD = ('Coordinator: #1098 left the Merging place: local tests on 0123abcd failed: '
          'FAILED tests/test_x.py::test_y - AssertionError')
 BAR = '─' * 40
 

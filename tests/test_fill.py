@@ -1,5 +1,5 @@
 """tangentswarm #144: what is left of the one fill routine. tangentswarm #381: the old fill
-(fill.plan, the pull and the promote) is gone; the Staging place moves the cards. No network:
+(fill.plan, the pull and the promote) is gone; the Merging place moves the cards. No network:
 the board and the gate are fakes."""
 import pytest
 

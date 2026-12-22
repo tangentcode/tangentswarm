@@ -67,7 +67,7 @@ def test_every_read_that_feeds_the_check_asks_for_the_author():
         assert noissue.AUTHOR_FIELD in q.replace('{{', '{').replace('}}', '}')
 
 
-# -- the Staging place (Project 4): entry and the gate step ---------------------------------------
+# -- the Merging place (Project 4): entry and the gate step ---------------------------------------
 
 def rest(authors, fails=()):
     """The place's REST read of the author. authors: {PR: author}; a PR not named is a person's."""
@@ -107,7 +107,7 @@ def test_place_entry_matrix(cell, cols, waiting, no_link, authors, entered, back
     g['fetch'], g['place_rest_pr'] = fetcher(no_link), rest(authors)
     for n in waiting:
         S.note_waiting(n, H)
-    if ST in cols:  # the PR in Staging holds at the tests step
+    if ST in cols:  # the PR in Merging holds at the tests step
         g['place_runs'] = lambda repo, head, wfs: {w: {'status': 'in_progress'} for w in wfs}
     place(g, f, out).run(dict(cols))
     assert [x[0] for x in f.failed] == back

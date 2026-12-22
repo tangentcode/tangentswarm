@@ -1,10 +1,10 @@
 """The move log: every column move with a time stamp, so wait times from Ready to Human
-Review can be compared (for example Staging floor 1 against floor 2; Michal 2026-11-14
+Review can be compared (for example Merging floor 1 against floor 2; Michal 2026-11-14
 7:16 PM ET).
 
   moves.log   one tab-separated line per move:
               utc time, ET time, #PR, from, to, head, seconds since first seen in Ready
-              (empty if never seen), Staging floor, note
+              (empty if never seen), Merging floor, note
   ready-seen  {PR: utc epoch} the first time a PR was seen in Ready. The swarm-promoted
               daemon reads the columns every 30 s (promoted.read_columns), so this is the
               Ready entry time to within a poll.
@@ -132,7 +132,7 @@ def note_merge(n, received=None, merged_at=None, path=None, now=None):
         pass
 
 
-def merge_clock(moved, frm='Staging', to='Human Review', path=None, log=None, now=None, upto=None):
+def merge_clock(moved, frm='Merging', to='Human Review', path=None, log=None, now=None, upto=None):
     """tangentswarm #116: close the merge clocks this pass answers. moved: the PRs the pass
     moved (frm -> to). Each merge received at or before `upto` (the pass start; default now)
     gets one line in CLOCK_LOG: the seconds from the event to the move (and from GitHub's

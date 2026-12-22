@@ -1,6 +1,6 @@
 // The Merge Queue button and its status indicator on the top header line (tangentswarm #779).
 //
-// The local Merge Queue / Staging runner shows its live output in one tmux window of the swarm
+// The local Merge Queue / Merging runner shows its live output in one tmux window of the swarm
 // (tangentswarm/mergequeue.py, default name 'merge-queue'). The button opens that window in the
 // live pane modal (main.ts, #pane-modal, /status/api/pane). Next to it, the indicator says what
 // the runner does and how long ago that changed: the worker icon colors (.wicon) for the icon,
@@ -8,8 +8,8 @@
 //
 // The data is `merge_queue` of the windows snapshot (web/server/dump_status.py):
 //   {state: 'empty'|'running'|'waiting'|'unknown', icon, text, note, since (unix s), pane, window,
-//    entered (unix s: when the PR in Staging entered it), suites ({done, total, failed} or null)}
-// tangentswarm #799: for a PR in Staging the age is the total time in Staging (from entered),
+//    entered (unix s: when the PR in Merging entered it), suites ({done, total, failed} or null)}
+// tangentswarm #799: for a PR in Merging the age is the total time in Merging (from entered),
 // which no step or group change resets; the heat still comes from since (the last progress),
 // so a run that stopped moving still shows red.
 // This file is plain data and strings, so it is tested in node.
@@ -57,8 +57,8 @@ export function indicator(mq: MergeQueue | null | undefined, now: number): Indic
   const stepAge = ms === null ? '' : fmtAge(ms);
   const age = entered !== null ? fmtAge(Math.max(0, now - entered)) : stepAge;
   const when = since === null ? '' : `; changed ${stepAge} ago (${new Date(since).toLocaleString()})`;
-  const inStaging = entered === null ? '' : `; in Merging ${age} (since ${new Date(entered).toLocaleString()})`;
-  const title = `Merge Queue: ${mq.note || mq.text || mq.state}${inStaging}${when}`;
+  const inMerging = entered === null ? '' : `; in Merging ${age} (since ${new Date(entered).toLocaleString()})`;
+  const title = `Merge Queue: ${mq.note || mq.text || mq.state}${inMerging}${when}`;
   return { icon, text: mq.text || mq.state, age, heat, title };
 }
 

@@ -10,9 +10,9 @@ then calls this tool:
 The merge, on a fresh read, in this order:
   1. The PR's card is in Ready on its board, and the PR is open. Else no change.
   2. The staged record: the head and the route (Ready or Human Review, board.after_staging)
-     that the swarm recorded when the card left the Staging step (note_staged). No record:
+     that the swarm recorded when the card left the Merging step (note_staged). No record:
      the PR was never on staging, so no change.
-  3. The head changed since the Staging step (the PR head, or the --head the bot reviewed, is
+  3. The head changed since the Merging step (the PR head, or the --head the bot reviewed, is
      not the staged head): the card goes back to In Progress (see the send-back).
   4. A PR that went to Human Review after staging needs a move of its card from Human Review
      to Ready at that head (note_approved, from the webhook). Whoever made the move counts
@@ -27,13 +27,13 @@ The merge, on a fresh read, in this order:
      MERGED at that head. It never waits on any other PR in Ready or Human Review.
   7. After the merge: the head branch is deleted (a branch of this repo only, never main). The
      merge event does the rest, as for every merge: swarm-webhook closes the issues, moves the
-     cards to Done, runs the cascade (so the next PR may enter Staging) and the worker cleanup
+     cards to Done, runs the cascade (so the next PR may enter Merging) and the worker cleanup
      (mergecleanup: the worker's window closes and its worktree is retired). For a Project 6
      repo this tool also runs that cleanup itself (p6merge, once per PR and head).
 
 The plain sweep (tangentswarm #414, swarm-advance --ready-sweep, readysweep): the swarm itself
 merges each Ready PR with this class and no AI (plain=True). Then a head that changed after
-the Staging step is no send-back: the PR stays in Ready with the reason. Step 5 also needs, on
+the Merging step is no send-back: the PR stays in Ready with the reason. Step 5 also needs, on
 the same read: the closing link (the PR closes at least one issue), no unresolved review
 thread, and CI passed on the head (plain_problem). Every review thread is read (tangentswarm
 #516: read follows the earlier pages of a PR with more than 100, p6merge.all_threads); only a
@@ -45,7 +45,7 @@ and replies with a note that points to the receipt. A thread that is not outdate
 real run of each Linux test workflow (stagingplace.TESTS: rs.yml, mna.yml and web.yml) that applies
 concluded success on the head; a skipped or cancelled run is no pass. A workflow whose
 pull_request path filters skip every changed file does not apply (stagingplace.applies, as
-the Staging place decides it). An applicable workflow with no run on the head is started once
+the Merging place decides it). An applicable workflow with no run on the head is started once
 per head (dispatch). CI on a board without staging
 (Project 6): every required check on the head passed (p6merge.ci_problem); a workflow whose
 path filters exclude every changed file makes no check on the head, so it is not applicable.
@@ -62,7 +62,7 @@ test failure: that PR stays in Ready with the reason.
 tangentswarm #467 (platform #783 held Ready for hours with no closing link): in the plain sweep,
 a refusal that the worker can fix (no closing link, or no state-matrix test: self.fixable) is a
 send-back too, after a fresh read of the card and the PR shows the same head and the same kind
-of reason. So the PR gives up the place, and the next one can enter Staging.
+of reason. So the PR gives up the place, and the next one can enter Merging.
 tangentswarm #576: a Dependabot PR needs no closing link (noissue.exempt): closing_problem
 passes it, and every other check here is the same as for any PR.
 
@@ -75,7 +75,7 @@ worker at all gets one. No PR comment is needed for it. The conflict is read bef
 plain checks: a head that conflicts cannot merge, whatever they say. On the platform board
 the merge-to-main pass (promoted.main_pass) sends such a PR back, as before.
 
-Every swarm move out of Staging calls note_staged: the Staging place's pass on Project 4
+Every swarm move out of Merging calls note_staged: the Merging place's pass on Project 4
 (stagingplace.Place.leave, tangentswarm #381; the old promoted fast path is gone); on a board without a staging site (Project 6), the MinBot pass that
 routes the card is that step.
 """
@@ -252,13 +252,13 @@ def _rec(kind, repo, n):
 
 
 def note_staged(repo, n, head, to, now=None):
-    """The swarm moved PR n out of the Staging step at head, to column to (board.READY, or
+    """The swarm moved PR n out of the Merging step at head, to column to (board.READY, or
     board.HUMAN_REVIEW for a human-review PR: board.after_staging decided it)."""
     _note('staged', repo, n, head, now, to=to)
 
 
 def staged(repo, n):
-    """{head, to, at} of the last move out of Staging, or {}."""
+    """{head, to, at} of the last move out of Merging, or {}."""
     return _rec('staged', repo, n)
 
 
@@ -388,8 +388,8 @@ class ReadyMerge:
             seen = self.head if self.head and self.head != staged_at else now
             if self.plain:  # tangentswarm #414: the reviewed head is not the head: it stays in Ready
                 return self.result('refused', f"{self.repo}#{self.n} head {seen[:8]} is not the reviewed head "
-                                              f"{staged_at[:8]} (the MinBot pass or Staging receipt): it stays in Ready")
-            return self.send_back(item, f"the head changed after the Staging step (staged {staged_at[:8]}, "
+                                              f"{staged_at[:8]} (the MinBot pass or Merging receipt): it stays in Ready")
+            return self.send_back(item, f"the head changed after the Merging step (staged {staged_at[:8]}, "
                                         f"now {seen[:8]}): it goes back to In Progress, not to {self.base()}")
         # Rule 2: the route the swarm took decides it, not a second label read (the two reads
         # could disagree, Codex on PR #236). A PR sent to Human Review needs a move from Human Review to Ready.
@@ -475,7 +475,7 @@ class ReadyMerge:
     def applying(self, pr, head):
         """The Linux test workflows (stagingplace.TESTS) that apply to this PR: those whose
         pull_request path filters do not skip every changed file (stagingplace.applies, the
-        same rule the Staging place uses; Codex on PR #416: a skipped workflow is never
+        same rule the Merging place uses; Codex on PR #416: a skipped workflow is never
         started, so it must not be waited for). A file list that is cut, or none, applies all."""
         from . import stagingplace
         files = pr.get('files') or {}
@@ -646,7 +646,7 @@ class ReadyMerge:
         if kind == 'pass':
             return None
         if kind == 'fail' and localtests.is_timeout(st) and self.github_green(pr, head):
-            # tangentswarm #837: Staging passed this head on the GitHub runs that the removed #735
+            # tangentswarm #837: Merging passed this head on the GitHub runs that the removed #735
             # fallback had started. Only a read: a timeout never starts GitHub Actions.
             return None
         if kind == 'fail':  # Codex on PR #677: a failed local run is rework, as a red GitHub run is (#531)

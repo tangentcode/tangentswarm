@@ -7,7 +7,7 @@ the REST check, hr-gate and flow-status. This gate runs before any REST call:
   1. Map SHA to a PR with a cached board snapshot (one GraphQL query, refreshed only
      when older than SNAPSHOT_TTL or when the SHA is not a known head).
   2. Skip a closed PR, a draft PR, and a card outside GATE_COLS (In Progress and Ready
-     included), except the one PR that swarm-flow is pulling into Staging.
+     included), except the one PR that swarm-flow is pulling into Merging.
   3. Debounce per PR head: a head whose CI was already seen complete is skipped for
      DONE_DEBOUNCE seconds; repeated events while CI still runs are collapsed to one
      REST check per BUSY_DEBOUNCE seconds.
@@ -44,7 +44,7 @@ MAX_WAIT = int(os.environ.get('SWARM_HOOK_MAX_WAIT', '3900'))
 
 
 def pulled():
-    """The PRs that swarm-flow is pulling into Staging (they sit in Ready until they pass)."""
+    """The PRs that swarm-flow is pulling into Merging (they sit in Ready until they pass)."""
     from . import flow
     return flow.pulled_prs()
 

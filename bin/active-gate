@@ -199,14 +199,14 @@ def sh(*a, check=True):
 
 # tangentswarm #690: e3fa7392 is "Blocked" (it was "Parked", #432): the status page reads these
 # names from the board snapshot. Columns are matched by option id, never by name: the board renames columns (Pending is
-# now shown as Staging, same option id d0ab725e). Every GraphQL result is normalized so a
+# now shown as Merging, it was Staging, same option id d0ab725e). Every GraphQL result is normalized so a
 # status value with a known optionId carries the internal name this script uses.
 STATUS_BY_ID = {"c45b1427": "Inbox", "d810494e": "Triage", "3eb5de64": "Discuss", "949e361c": "Backlog",
                 "b78fd213": "Active", "99f45c3f": "In Progress", "d5518338": "Auto Review",
                 "a98589f0": "Needs Input", "432e495b": "Ready", "d0ab725e": "Pending",
                 "3dbcefec": "Human Review", "ded16603": "Done", "4f9967fe": "Canceled", "e3fa7392": "Blocked"}
 # Timeline status-change events carry the column name at the time of the event.
-STATUS_ALIASES = {"Pending": {"Approved", "Staging"}}
+STATUS_ALIASES = {"Pending": {"Approved", "Staging", "Merging"}}
 
 def canon_status(x):
     if isinstance(x, dict):

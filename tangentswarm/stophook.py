@@ -51,7 +51,7 @@ The handoff (run), only for a worker worktree ~/ver/platform.<slug>:
      (platform #541, 2026-11-15). It is never marked ready.
   6. Codex already clean on the head: `swarm-advance --minbot N` (the MinBot check: CI
      green, mergeable, not a draft; on the platform board a pass keeps the card in Auto
-     Review, where it waits for its Staging turn; on a board without staging it moves the
+     Review, where it waits for its Merging turn; on a board without staging it moves the
      card to Ready or Human Review; a busy lock queues it for swarm-promoted). Else post "@codex review" once per head through
      codexrounds.ask(), the one guarded poster (tangentswarm #63).
 Each run writes one line to LOG, for example:
@@ -388,7 +388,7 @@ def last_text(transcript):
 # #643's worker asked from a speculative copy while its card was in Ready; the card stayed there
 # and the swarm kept moving it). Human Review and later are left alone.
 # tangentswarm #741 (Codex on PR #742): Merge Queue too. Its PRs waited in Auto Review before; a
-# worker that asks while its PR waits for the Staging place must still put it on hold.
+# worker that asks while its PR waits for the Merging place must still put it on hold.
 ASK_COLS = (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY)
 
 

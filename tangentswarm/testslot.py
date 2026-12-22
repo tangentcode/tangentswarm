@@ -28,19 +28,19 @@ slot for 7.5 hours):
 
 tangentswarm #737: when TEST_SLOT_STATE_FILE names a file, test-slot appends one JSON line to it
 when it starts to wait for a slot ({"ev": "wait", "id", "pid", "t"}) and one when it holds the
-slot ({"ev": "acquired", "id", "pid", "t"}). A caller (the local Staging runner) reads the exact
+slot ({"ev": "acquired", "id", "pid", "t"}). A caller (the local Merging runner) reads the exact
 wait and run times from it, without reading stderr. A write that fails is ignored.
 
-tangentswarm #738 (Staging waited up to 19 min for the slot behind worker jobs):
-  5. Priority. TEST_SLOT_PRIORITY=high (the local Staging runner, localtests.py) marks a waiter
-     as Staging. While it waits it keeps a priority hold: SLOT_DIR/priority-ID.want, locked with
+tangentswarm #738 (Merging waited up to 19 min for the slot behind worker jobs):
+  5. Priority. TEST_SLOT_PRIORITY=high (the local Merging runner, localtests.py) marks a waiter
+     as Merging. While it waits it keeps a priority hold: SLOT_DIR/priority-ID.want, locked with
      flock for as long as the hold lives, so a crashed holder leaves an unlocked file that the
      next reader removes. A normal waiter takes a slot only when more slots are free than there
-     are uncovered holds, so Staging gets the next released slot instead of a blind poll race.
+     are uncovered holds, so Merging gets the next released slot instead of a blind poll race.
   6. A caller (localtests.run_once) can keep one hold across many test-slot runs and pass its
      id in TEST_SLOT_HOLD. A job that runs with that id records it in its lease: a hold whose
      job holds a slot is covered and does not block the other slots. Between two runs the hold
-     is uncovered, so a worker cannot take the slot from Staging between its groups.
+     is uncovered, so a worker cannot take the slot from Merging between its groups.
   7. Wait diagnostics. A caller that waits longer than TEST_SLOT_WAIT_LOG seconds (default 5)
      logs each lease that holds a slot (pid or pane, command, age) and the priority holds it
      yields to, again every minute, and the total wait when it gets a slot. The lease records
@@ -49,22 +49,22 @@ tangentswarm #738 (Staging waited up to 19 min for the slot behind worker jobs):
      swarm-workers.slice has MemoryMax 6.5G, the workers use about 3.1G of it (peak 5.6G).
      A second slot at TEST_SLOT_MEMMAX 2G (4G of tests on top of 3.1G of workers) goes past the
      slice max and brings back the methodology #217 OOM thrash; a smaller cap fails vitest and
-     mna. So TEST_SLOTS stays 1 and there is no dedicated Staging slot: priority (5, 6) gives
-     Staging the slot instead.
+     mna. So TEST_SLOTS stays 1 and there is no dedicated Merging slot: priority (5, 6) gives
+     Merging the slot instead.
 
-tangentswarm #803 (Staging tests were "ridiculously slow" in the worker slice):
-  9. Staging jobs (TEST_SLOT_PRIORITY=high) run in their own slice, STAGING_SLICE
+tangentswarm #803 (Merging tests were "ridiculously slow" in the worker slice):
+  9. Merging jobs (TEST_SLOT_PRIORITY=high) run in their own slice, STAGING_SLICE
      (deploy/swarm-staging.slice), outside the 2.5-core CPUQuota of swarm-workers.slice,
      at normal CPU and IO priority (no nice 10, no idle IO, no low weight). The caller sets their
      memory cap (localtests.slot_env: TEST_SLOT_MEMMAX, default 3G) and their vitest workers
      (VITEST_MAX_WORKERS, default 2): vitest_limits() adds --maxWorkers=N and no
      --no-file-parallelism when N > 1. Worker jobs stay as they are: swarm-workers.slice, 2G,
      nice 10, idle IO, one vitest worker.
- 10. Staging has its own slots on top of the shared ones: TEST_SLOT_STAGING_SLOTS (default 1)
-     more slot locks that only a Staging caller takes, so two Staging groups can run at once
-     while two worker jobs still never do (TEST_SLOTS stays 1). A Staging caller takes the
-     shared slots first, so a worker job does not run while Staging runs one group.
- 11. A priority hold can want more than one slot ('want' in its file, default 1): a Staging run
+ 10. Merging has its own slots on top of the shared ones: TEST_SLOT_STAGING_SLOTS (default 1)
+     more slot locks that only a Merging caller takes, so two Merging groups can run at once
+     while two worker jobs still never do (TEST_SLOTS stays 1). A Merging caller takes the
+     shared slots first, so a worker job does not run while Merging runs one group.
+ 11. A priority hold can want more than one slot ('want' in its file, default 1): a Merging run
      that runs 2 groups at once keeps a hold that wants 2. A worker yields one slot for each
      slot that a live hold wants and no held lease of that hold covers. A hold file written
      before #803 has no 'want': it wants 1, as before.
@@ -84,15 +84,15 @@ import time
 import uuid
 
 SLICE = "swarm-workers.slice"
-STAGING_SLICE = "swarm-staging.slice"  # #803: Staging jobs (deploy/swarm-staging.slice)
-STAGING_SLOTS_ENV = "TEST_SLOT_STAGING_SLOTS"  # #803: the slots only Staging takes (default 1)
+STAGING_SLICE = "swarm-staging.slice"  # #803: Merging jobs (deploy/swarm-staging.slice)
+STAGING_SLOTS_ENV = "TEST_SLOT_STAGING_SLOTS"  # #803: the slots only Merging takes (default 1)
 DEFAULT_STAGING_SLOTS = 1
 SIZE_UNITS = {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}
 DEFAULT_MAX = 1800
 TAG = "TEST_SLOT_LEASE"
 EXPIRED = 124
 STATE_FILE_ENV = "TEST_SLOT_STATE_FILE"
-PRIORITY_ENV = "TEST_SLOT_PRIORITY"  # 'high': a Staging waiter (#738)
+PRIORITY_ENV = "TEST_SLOT_PRIORITY"  # 'high': a Merging waiter (#738)
 HOLD_ENV = "TEST_SLOT_HOLD"  # the id of a priority hold that a caller keeps across runs
 DEFAULT_WAIT_LOG = 5
 WAIT_LOG_REPEAT = 60
@@ -136,7 +136,7 @@ def parse_size(text):
 
 
 def staging_slots(env=None):
-    """TEST_SLOT_STAGING_SLOTS: the slots that only a Staging caller takes (#803). Raises ValueError."""
+    """TEST_SLOT_STAGING_SLOTS: the slots that only a Merging caller takes (#803). Raises ValueError."""
     env = os.environ if env is None else env
     value = int(env.get(STAGING_SLOTS_ENV, str(DEFAULT_STAGING_SLOTS)))
     if value < 0:
@@ -145,12 +145,12 @@ def staging_slots(env=None):
 
 
 def is_staging(env):
-    """True for a Staging caller: TEST_SLOT_PRIORITY=high (localtests.slot_env, #738, #803)."""
+    """True for a Merging caller: TEST_SLOT_PRIORITY=high (localtests.slot_env, #738, #803)."""
     return (env.get(PRIORITY_ENV) or "").lower() == "high"
 
 
 def vitest_workers(env):
-    """The vitest workers of one job (#803): VITEST_MAX_WORKERS for a Staging caller (default 1),
+    """The vitest workers of one job (#803): VITEST_MAX_WORKERS for a Merging caller (default 1),
     always 1 for a worker job."""
     if not is_staging(env):
         return 1
@@ -161,7 +161,7 @@ def vitest_workers(env):
 
 
 def vitest_limits(command, workers=1):
-    """Limit Vitest's internal pool as well as the host-wide slot count. workers > 1 (a Staging
+    """Limit Vitest's internal pool as well as the host-wide slot count. workers > 1 (a Merging
     job, #803): --maxWorkers=workers and file parallelism stays on."""
     command = list(command)
     binary = Path(command[0]).name if command else ""
@@ -203,7 +203,7 @@ NO_FILE_PARALLELISM = ("--no-file-parallelism", "--fileParallelism=false", "--fi
 
 def job_profile(env):
     """(slice, command prefix, scope properties) of one job (#803). A worker job: the worker
-    slice, nice 10, idle IO, low CPU and IO weight. A Staging job: the Staging slice at normal
+    slice, nice 10, idle IO, low CPU and IO weight. A Merging job: the Merging slice at normal
     priority, so it wins CPU over the workers."""
     if is_staging(env):
         return STAGING_SLICE, [], []
@@ -290,7 +290,7 @@ def tree_rss(root):
 def tagged(unit, proc=Path("/proc"), tag=TAG):
     """The pids whose environment carries TEST_SLOT_LEASE=unit: the job's processes, also the
     ones that daemonized and left its process tree (#405). tag names another variable: the
-    local Staging runner tags its own runs (tangentswarm #763)."""
+    local Merging runner tags its own runs (tangentswarm #763)."""
     want = f"{tag}={unit}".encode()
     me = os.getpid()
     out = []
@@ -604,10 +604,10 @@ def priority_path(cache, hold):
 
 @contextlib.contextmanager
 def priority_hold(cache=None, hold=None, cmd="", want=1):
-    """Keep a Staging priority hold while the block runs; yields its id. The file is locked
+    """Keep a Merging priority hold while the block runs; yields its id. The file is locked
     before it gets its name (temp file plus rename), so a reader never sees a live hold as
     unlocked. On exit the file is removed before its lock goes. want: the slots the hold wants
-    at once (#803: the parallel groups of a Staging run)."""
+    at once (#803: the parallel groups of a Merging run)."""
     cache = slot_dir() if cache is None else Path(cache)
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     hold = hold or uuid.uuid4().hex
@@ -680,7 +680,7 @@ def hold_want(cache, hold):
 
 
 def waiting_holds(cache, rows=None):
-    """The slots that live priority holds want and no held slot covers: the Staging callers that
+    """The slots that live priority holds want and no held slot covers: the Merging callers that
     want a slot now. A hold id is listed once for each slot it still wants (#803: a hold of a
     run with 2 parallel groups that holds one slot is listed once). rows: the leases (default:
     read now)."""
@@ -734,7 +734,7 @@ def report_wait(cache, waited, yielded, out=None):
         lines.append("  no lease file names the holder")
     for hold in dict.fromkeys(yielded):
         d = _read(priority_path(cache, hold)) or {}
-        lines.append(f"  yielding to Staging priority hold {hold} (pid {d.get('pid')}, {(d.get('cmd') or '?')[:120]})")
+        lines.append(f"  yielding to Merging priority hold {hold} (pid {d.get('pid')}, {(d.get('cmd') or '?')[:120]})")
     print("\n".join(lines), file=sys.stderr if out is None else out, flush=True)
 
 
@@ -856,7 +856,7 @@ def main(argv=None, run=run_capped):
         print(f"test-slot: {STAGING_SLOTS_ENV} must be a non-negative integer", file=sys.stderr)
         return 2
     high = is_staging(os.environ)
-    pool = slots + extra if high else slots  # #803: only Staging takes the Staging slots
+    pool = slots + extra if high else slots  # #803: only Merging takes the Merging slots
     parent_hold = (os.environ.get(HOLD_ENV) or None) if high else None
     cache = slot_dir()
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -872,9 +872,9 @@ def main(argv=None, run=run_capped):
             yielded = [] if high else waiting_holds(cache)
             got = acquire(cache, pool, reserve=len(yielded))
             if got is not None and not high:
-                # Read the holds again now that the lock is ours (Codex on PR #740): a Staging
+                # Read the holds again now that the lock is ours (Codex on PR #740): a Merging
                 # group can drop its lease and unlock between the read above and acquire, which
-                # uncovers its hold. A Staging job drops its lease before it unlocks, so this read
+                # uncovers its hold. A Merging job drops its lease before it unlocks, so this read
                 # sees every hold that the lock we took was freed for.
                 now = waiting_holds(cache)
                 if len(now) > len(yielded):
@@ -887,7 +887,7 @@ def main(argv=None, run=run_capped):
                 own_hold = own.enter_context(priority_hold(cache, cmd=" ".join(argv)))
             if not notice:
                 print(f"test-slot: waiting for one of {pool} test/browser slots"
-                      + (" (Staging priority)" if high else ""), file=sys.stderr, flush=True)
+                      + (" (Merging priority)" if high else ""), file=sys.stderr, flush=True)
                 notice = True
             waited = time.monotonic() - t0
             if waited >= next_log:

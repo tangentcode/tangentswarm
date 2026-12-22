@@ -32,7 +32,7 @@ staging = true
 # check runs the checks that need no staging deploy in Pre-Merge, many PRs at once, and enters
 # Merge Queue only when they all pass. Add the Status option on the board first, then its id here.
 # "Pre-Merge" = "opt-pre-merge"
-# tangentswarm #741: optional. With it, a PR that passed the MinBot check waits for the Staging
+# tangentswarm #741: optional. With it, a PR that passed the MinBot check waits for the Merging
 # place in Merge Queue; without it, it waits in Auto Review. Add the Status option on the board
 # first, then its id here.
 # "Merge Queue" = "opt-merge-queue"
@@ -49,7 +49,7 @@ staging = true
 sites = { work = "work.example.test", minavo = "minavo.example.test" }
 
 [staging_tests]
-# PR #677: where the Linux tests of a staged repo run before Staging and the Ready merge.
+# PR #677: where the Linux tests of a staged repo run before Merging and the Ready merge.
 # mode: "github" (the default: dispatch the GitHub workflows) or "local" (run the repo's
 # scripts/affected-tests on this host). One table keyed by owner/repo. A repo not named here
 # uses "github". `swarm-staging-tests REPO local|github` overrides this table without an
@@ -64,7 +64,7 @@ sites = { work = "work.example.test", minavo = "minavo.example.test" }
 # venv = { "tangentcode/platform" = "~/ver/platform/.venv" }
 # python_requirements: the pip install arguments of the runner's own venv; "-r PATH" is a
 # requirements file of the repo at the tested head. Default for tangentcode/platform: what its
-# GitHub Staging jobs install (api/requirements*.txt, playwright, lxml, numpy, pillow, requests,
+# GitHub Merging jobs install (api/requirements*.txt, playwright, lxml, numpy, pillow, requests,
 # chess, pyyaml). The venv is kept in ~/.local/state/swarm-flow/local-test-deps, one per digest.
 # python_requirements = { "tangentcode/platform" = ["-r api/requirements.txt", "numpy"] }
 # python: the Python that builds that venv (default python3).
@@ -77,7 +77,7 @@ setup_retry_minutes = 30
 # waits setup_retry_minutes (tangentswarm #772).
 runner_retry_minutes = 2
 runner_retry_max = 3
-# suites: the scripts/affected-tests groups to run (the ones GitHub Staging runs). Default
+# suites: the scripts/affected-tests groups to run (the ones GitHub Merging runs). Default
 # for tangentcode/platform: vitest, api-docs, rs, ptw-ref, ci, mna, mna-diagram; other repos
 # run every group.
 # suites = { "tangentcode/platform" = ["vitest", "rs", "mna"] }
@@ -87,10 +87,10 @@ timeout_minutes = 30
 # A local run that waits longer than this in all for runner.lock and test slots is stopped
 # and fails. Both timeouts are local failures: no GitHub Actions run starts (tangentswarm #837).
 wait_timeout_minutes = 180
-# tangentswarm #803: the speed of local Staging tests. One value for every repo (host limits).
-# The groups run in test-slot's Staging slice (deploy/swarm-staging.slice) at normal
-# priority. vitest_workers: --maxWorkers of a Staging vitest run (the vitest and api-docs groups
-# and the flaky-file retry; worker runs keep 1). memmax: the memory cap of one Staging job.
+# tangentswarm #803: the speed of local Merging tests. One value for every repo (host limits).
+# The groups run in test-slot's Merging slice (deploy/swarm-staging.slice) at normal
+# priority. vitest_workers: --maxWorkers of a Merging vitest run (the vitest and api-docs groups
+# and the flaky-file retry; worker runs keep 1). memmax: the memory cap of one Merging job.
 # parallel_groups: the groups of one run at once (1: one after the other, as before #803).
 # parallel_mem_floor: a second group starts only when MemAvailable is at least this.
 vitest_workers = 2
@@ -140,7 +140,7 @@ escalate_after = 900
 # "tangentcode/platform" = { name = "MinBot", url_file = "~/.config/tangentswarm/minbot-wake-url", key_file = "~/.config/tangentswarm/minbot-wake-key" }
 
 [[boards]]
-# More boards that run the same flow (tangentswarm #45). No staging site: the Staging step
+# More boards that run the same flow (tangentswarm #45). No staging site: the Merging step
 # is skipped, and the MinBot pass sends a human-review PR to Human Review and any other PR
 # to Ready (tangentswarm #210).
 number = 6

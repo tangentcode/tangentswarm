@@ -6,7 +6,7 @@ no re-checks of a Ready PR.
 2. An event that touches only what the movers do not read makes the board cache stale, not
    dirty: the movers use it at once; the other readers read the board as before. Issue and PR
    labels and milestones are followed from the event.
-3. (gone with the old fill, tangentswarm #381: the Staging place moves the cards.)
+3. (gone with the old fill, tangentswarm #381: the Merging place moves the cards.)
 4. A push to work starts the ptw staging deploy at once; a deploy end queues the cascade at
    once and starts the deploy again when work moved past what it built.
 """
@@ -426,7 +426,7 @@ def test_the_start_is_exactly_the_allowed_sudo_line():
     # tangentswarm #618: the tcode receiver's reconcile unit, never ptw-staging-deploy
     assert seen == [('sudo', '-n', '/usr/bin/systemctl', 'start', '--no-block', 'deploy-hook-reconcile.service')]
     assert ok == 'started deploy-hook-reconcile (work abc)'
-    assert stagingdeploy.SITE == 'ptw'  # the Staging place still waits on PTW's .deploy-sha
+    assert stagingdeploy.SITE == 'ptw'  # the Merging place still waits on PTW's .deploy-sha
 
 
 def test_a_failed_start_never_raises_and_says_the_timer_deploys(monkeypatch):

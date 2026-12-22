@@ -267,7 +267,7 @@ Run the suite with `~/.venvs/swarm-tmux/bin/python -m pytest`. Tests use no netw
 fakes in `tests/`.
 
 **No test may hardcode a configuration value** (Michal, 2026-12-07, tangentswarm #321). The
-Project 6 worker cap, the Claude caps, the memory floors, the slot counts, the Staging target and
+Project 6 worker cap, the Claude caps, the memory floors, the slot counts, the Merging target and
 the timeouts are config (`SWARM_*` settings, read at import). A test reads the configured value
 (for example `p6cap.LIVE_TARGET - 2` for "two free slots"), or sets it with
 `monkeypatch.setattr(...)` and asserts on what it set. A config change on the host must never
@@ -332,8 +332,8 @@ tangentswarm/
   testslot.py      test-slot: the host's test/browser slot, its leases and their sweep (bin/test-slot)
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
-  localtests.py    swarm-staging-tests: local or GitHub Staging tests, per repo
-  mergequeue.py    the merge-queue tmux window: the Staging place and its local test run, live, and the header status (#779)
+  localtests.py    swarm-staging-tests: local or GitHub Merging tests, per repo
+  mergequeue.py    the merge-queue tmux window: the Merging place and its local test run, live, and the header status (#779)
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
 
@@ -987,7 +987,7 @@ idle-dirty, asking, input, menu, exited). It then does the safe mechanical moves
   Deferred; an issue with no linked PR stays needs-launch. The live copy is `~/bin/active-gate`.
   A human installs a new version with `cp bin/active-gate ~/bin/active-gate` (or
   `ln -sf "$PWD/bin/active-gate" ~/bin/active-gate` from the live checkout).
-- Ready PRs are never gated by the tick. The Staging place (see below) moves the cards.
+- Ready PRs are never gated by the tick. The Merging place (see below) moves the cards.
 
 Candidates in the priority milestone (`ptw 15`; override with
 `SWARM_PRIORITY_MILESTONES`) go first, then FIFO.
@@ -1196,7 +1196,7 @@ remove `cursor_hold` from `slots.json`.
 
 ### Where finished work goes: the human-review label (tangentswarm #210)
 
-Michal decided this on 2026-12-05. After the Staging step, the `human-review` label alone
+Michal decided this on 2026-12-05. After the Merging step, the `human-review` label alone
 picks the next column (`board.after_staging`):
 
 - The PR, or an issue it closes, has `human-review`: **Human Review**. There is no cap and
@@ -1208,25 +1208,25 @@ picks the next column (`board.after_staging`):
   The webhook does not check the sender. The approval removes the label (tangentswarm #472): on a move from Human Review to Ready,
   swarm-webhook takes `human-review` off the PR and off every issue it closes, in any
   repo (`boards.drop_review_label`), and logs it in its `done` list. A later head (a merge
-  from main, a Codex fix) then routes Staging -> Ready like any unlabeled PR, with no second
+  from main, a Codex fix) then routes Merging -> Ready like any unlabeled PR, with no second
   Human Review stop. A swarm move into Ready removes nothing. A removal that did not take is
   an error of the delivery; the label stays and the PR comes back to Human Review.
 - No label: **Ready**. The card's entry wakes the board owner bot (tangentswarm #208),
   which merges it to main or sends it back.
 
 A board without a staging site (Project 6 and the boards in `[[boards]]` with no `staging`)
-skips the Staging step: the MinBot pass routes the card from Auto Review by the same rule.
+skips the Merging step: the MinBot pass routes the card from Auto Review by the same rule.
 There is no automatic Ready -> Human Review move on any board.
 
 Every PR in Human Review must merge cleanly with every other one (tangentswarm #178, now
-for all of them). On Project 4 the Staging place builds pre-staging from main, every Human
+for all of them). On Project 4 the Merging place builds pre-staging from main, every Human
 Review and Ready head and the PR in the place; a conflict of that PR sends it to In Progress.
 
 A Ready -> In Progress move is the board owner bot sending the PR back. It comments first,
 then moves. swarm-webhook relays the comments since the head and before the move to the
 worker. A reject from Human Review relays only the comments before the move too.
 
-A Ready PR that already passed Staging at its head is on staging and waits for its merge
+A Ready PR that already passed Merging at its head is on staging and waits for its merge
 (`fill.staged`); a merge to main rechecks it against the new main. The live `~/bin/hr-gate`
 and `~/bin/pending-promote` are not in this repo; the swarm runs neither for a card move.
 
@@ -1265,7 +1265,7 @@ window_code = { "tangentcode/platform" = "mn", "tangentcode/minavo.app" = "mnv" 
 ### Dependabot PRs need no closing link (tangentswarm #576)
 
 The closing-link rule: a PR must close at least one issue, or the swarm does not merge it. The
-MinBot check sends such a PR back to its worker, the Staging place does not let it in, and the
+MinBot check sends such a PR back to its worker, the Merging place does not let it in, and the
 plain Ready merge sends it back (tangentswarm #467).
 
 A Dependabot bump is the one exemption (`tangentswarm/noissue.py`). It has no issue, and
@@ -1277,7 +1277,7 @@ not stay. tangentstorm/b4#81 and nine older bumps were held for ever.
   count: anybody can set those. A PR by a person, or by another bot, with no closing link
   is still held.
 - Only the closing-link check is passed. Every other step is the normal flow: CI, the Codex
-  round, the MinBot review, the Staging place, the route by the `human-review` label and the
+  round, the MinBot review, the Merging place, the route by the `human-review` label and the
   merge script. A Dependabot PR with a conflict, red CI or an open review thread is handled
   as any other PR.
 - The readers of the closing issues take "no closing issue" as "nothing to block and nothing
@@ -1287,17 +1287,17 @@ not stay. tangentstorm/b4#81 and nine older bumps were held for ever.
   edit its body. The sanity check has no `flow-pr-active-count` finding for it.
 - A worker brief for such a PR (the idle sweep, a lifted hold, a rework start) does not ask
   for a closing line. It says that the PR needs none.
-- The Staging place reads the PR with hr-gate, and that read has no author. So for a PR with
+- The Merging place reads the PR with hr-gate, and that read has no author. So for a PR with
   no closing link the place reads the author with one REST call before it refuses the PR.
   When that read fails, no PR is refused: the next read decides.
 
-### The Staging place: one PR at a time (tangentswarm #211, #381)
+### The Merging place: one PR at a time (tangentswarm #211, #381)
 
-The Staging place (`tangentswarm/stagingplace.py`) is the only Staging behavior. There is no
+The Merging place (`tangentswarm/stagingplace.py`) is the only Merging behavior. There is no
 flag (tangentswarm #381, Michal 2026-12-07: "I don't even want it to be a flag. I want this to
-be the behavior."). The old fill is gone: no pull from Ready into Staging, no
-`hr-gate --apply` of a pulled PR, no fast path from Staging to Human Review, no re-gate of a
-leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
+be the behavior."). The old fill is gone: no pull from Ready into Merging, no
+`hr-gate --apply` of a pulled PR, no fast path from Merging to Human Review, no re-gate of a
+leftover Merging head, and no Merging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
 `SWARM_STAGING_FLOOR`, `--floor`).
 
 - A PR that passes its MinBot check in Auto Review waits for the place on that head. It does
@@ -1331,11 +1331,11 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   (`localtests.merge_main`; a conflict sends the PR back), the pre-staging deploy and its
   served check, and the full gate again (row 8, row 9, a new head, a draft and the closing
   link can change while a PR waits).
-- When the Staging column is empty, `swarm-advance --cascade` takes the next waiting PR in
+- When the Merging column is empty, `swarm-advance --cascade` takes the next waiting PR in
   pick order. A PR without the `human-review` label enters only when no other unlabeled PR
-  is in Staging or Ready.
+  is in Merging or Ready.
 - The manual order (tangentswarm #781). The Merge Queue modal of the status page
-  (`web/README.md`) can reorder the waiting PRs and cancel the PR in Staging. Both are kept in
+  (`web/README.md`) can reorder the waiting PRs and cancel the PR in Merging. Both are kept in
   `place-order.json` next to `place.json` (`tangentswarm/queueorder.py`, keyed by repo, with
   its own lock, so a write of the page is never lost to a place pass). A PR in the manual order
   goes before every PR that is not in it, also before a fast-track PR. A PR that waits no more
@@ -1344,7 +1344,7 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   drops the request otherwise. It moves the card back to the queue column, stops the local
   test run (`localtests.cancel`), marks the PR `canceled` at the back of the queue, and starts
   the next waiting PR in the same pass. A failed move keeps the request for the next pass.
-- In Staging (shown as Merging): the tests on the head (local tests: merged onto main), the
+- In Merging: the tests on the head (local tests: merged onto main), the
   pre-staging deploy, the served check and hr-gate's rows. A pass moves the card by its label: Human Review or Ready. A new head goes back to
   Auto Review; a red test or a conflict goes to In Progress.
 - CI runs once per head, here (tangentswarm #531). A push to a PR branch starts no test run:
@@ -1381,9 +1381,9 @@ leftover Staging head, and no Staging floor (`fill.plan`, `SWARM_PROMOTE_PULL`,
   every kept pass again. A pass that ran to its end clears the queue; an entry is given up
   after `SWARM_LIMITQ_MAX_AGE` s (the backstop above still runs the pass).
 
-### swarm-staging-tests: local or GitHub Staging tests, per repo (PR #677)
+### swarm-staging-tests: local or GitHub Merging tests, per repo (PR #677)
 
-The tests step of the Staging place and the Ready merge of a staged repo need the Linux tests
+The tests step of the Merging place and the Ready merge of a staged repo need the Linux tests
 to pass on the PR head. Each repo has one of two modes:
 
 - `github` (the default): the place dispatches the GitHub test workflows, as above.
@@ -1392,7 +1392,7 @@ to pass on the PR head. Each repo has one of two modes:
   a detached worktree of the repo's own (`~/.local/state/swarm-flow/local-ci/<owner>__<repo>`),
   with `node_modules` installed by `npm ci` from the head's own lockfile (cached by its
   digest). Python tests use the runner's own venv, built from the repo's
-  `python_requirements` (for tangentcode/platform: what its GitHub Staging jobs install) and
+  `python_requirements` (for tangentcode/platform: what its GitHub Merging jobs install) and
   cached by their digest; it never borrows a worker tree's venv (tangentswarm #712). A red
   vitest file gets one serial retry. One local run at a time on the host, for every repo. A
   pass satisfies hr-gate row 5. A runner setup error (a venv that cannot be built, or a test
@@ -1423,10 +1423,10 @@ directory is `~/.local/state/swarm-flow`, so it counts in no slot and no park, s
 watch or merge cleanup treats it as a worker. On the status page, the **Merge Queue** button
 after **Events** opens the window in the live pane popup, and the indicator next to it shows
 what the runner does (`#1163 tests 2/4 suites`, `2 waiting`, or a green check mark and `empty`)
-and a time in the heat colors of the Table stopwatch. For a PR in Staging the time is the total
-time since it entered Staging, which no step change resets; the color is the age of its last
+and a time in the heat colors of the Table stopwatch. For a PR in Merging the time is the total
+time since it entered Merging, which no step change resets; the color is the age of its last
 progress, so a run that stopped moving shows red (tangentswarm #799). The tooltip has the suites
-and the step age. The Merge Queue modal's pinned Staging card shows the same total time and one
+and the step age. The Merge Queue modal's pinned Merging card shows the same total time and one
 bar per suite of the local run: skipped grayed out, queued empty, running filled from
 `completed/total` (striped when the total is not known), passed green, failed red with the
 failing count. On the GitHub path it shows the time and the step, and no bars.
@@ -1456,7 +1456,7 @@ its own cap, `wait_timeout_minutes` (default 180). The run record keeps `wait_s`
 and each group keeps `duration_s`, `wait_s` and `exec_s`; the runner log prints both. A run
 that hits either limit fails with "local tests timed out ..." (the error names the limit). That is
 a local failure like any other: the PR goes back with this reason and the end of the log, and no
-GitHub Actions run starts (#837). When the PR enters Staging again, its tests run here again.
+GitHub Actions run starts (#837). When the PR enters Merging again, its tests run here again.
 
 Nothing a run starts may outlive it (#763). Each group carries `SWARM_LOCALTESTS_RUN=<run tag>`
 in its environment (the tag is in the run record). When a group ends, on pass, fail or error,
@@ -1468,18 +1468,18 @@ driver and browser): one run at a time holds `runner.lock`, so such a session is
 A process that will not die, or a group that fails on `session "..." is already running`
 for a session older than the group, is status `error` (run again later), not a PR failure.
 
-**Speed (tangentswarm #803).** The Staging groups run in test-slot's Staging slice, not in the
-workers' slice (test-slot, item "Staging jobs" below), and up to 2 groups of a run run at once.
+**Speed (tangentswarm #803).** The Merging groups run in test-slot's Merging slice, not in the
+workers' slice (test-slot, item "Merging jobs" below), and up to 2 groups of a run run at once.
 The `[staging_tests]` keys (one value for every repo; `config.example.toml`):
 
 - `vitest_workers` (default 2): the runner rewrites the `--maxWorkers=1 --no-file-parallelism`
   that `scripts/affected-tests` puts on its vitest commands (the `vitest` and `api-docs` groups
   and the flaky-file retry) to `--maxWorkers=2`, without `--no-file-parallelism`, and sets
   `VITEST_MAX_WORKERS`/`VITEST_MAX_THREADS`. Worker vitest runs keep 1 worker.
-- `memmax` (default `3G`): the memory cap of each Staging test-slot job (`TEST_SLOT_MEMMAX`).
+- `memmax` (default `3G`): the memory cap of each Merging test-slot job (`TEST_SLOT_MEMMAX`).
 - `parallel_groups` (default 2): the groups of one run at once; 1 runs them one after the
   other, as before. The run's priority hold wants that many slots, and test-slot has a
-  Staging-only slot (`TEST_SLOT_STAGING_SLOTS`), so two worker jobs still never run together.
+  Merging-only slot (`TEST_SLOT_STAGING_SLOTS`), so two worker jobs still never run together.
 - `parallel_mem_floor` (default `3G`): a second group starts only when `MemAvailable` is at
   least this; else it waits for the running group. `mna` and `mna-diagram` never run at the
   same time (they share `CARGO_TARGET_DIR` and its mna test homes).
@@ -1501,14 +1501,14 @@ waited for the memory floor.
 (`tangentswarm.board`).
 
 ```sh
-swarm-flow step [--dry-run]   # says that the Staging place moves the cards; nothing else
+swarm-flow step [--dry-run]   # says that the Merging place moves the cards; nothing else
 swarm-flow event NAME < JSON  # from the GitHub hook: steps only on a Status change or a merge
-swarm-flow status             # Human Review, Staging, Ready
+swarm-flow status             # Human Review, Merging, Ready
 swarm-flow merge-work N SHA   # merge one tip into work under the lock (clean merges only)
 ```
 
 `swarm-flow step` does no pull, no `hr-gate --apply` and no promote (tangentswarm #381): the
-Staging place does that work, one PR at a time.
+Merging place does that work, one PR at a time.
 
 Pre-staging (`tangentswarm/prestaging.py`, tangentswarm #209) still builds each PR's
 pre-merge on its ONE preview branch, `<branch>-premerge` (tangentswarm #172, Michal
@@ -1524,8 +1524,8 @@ open question for Michal on the PR or its linked issue, no conflict with main, n
 unmerged work (tangentswarm #164, below), no open Codex thread on the head, Codex clean on the head, and every CI job on the head green. Three
 places run it: the MinBot step (`swarm-advance --minbot N`, for a card in Auto Review or in
 Ready) and hr-gate condition 4 (`gatechecks.minbot_pass` on the current head), which the
-Staging place runs. No "MinBot pass" comment is posted, and nothing waits on one. In Auto
-Review a pass leaves the card there, waiting for the Staging place on that head, and
+Merging place runs. No "MinBot pass" comment is posted, and nothing waits on one. In Auto
+Review a pass leaves the card there, waiting for the Merging place on that head, and
 resolves the addressed Codex threads; a conflict, a stacked PR or an open thread on the head sends it back to rework. In Ready a pass
 only resolves the addressed threads and queues the cascade. Green CI on a Ready head queues
 the check. Every run writes one `minbot-check` event row.
@@ -1544,7 +1544,7 @@ the MinBot step and hr-gate condition 4.
   that share work, the one first in one order for all open PRs owns it (`advance.land_order`):
   fewer commits first (so a PR whose branch another PR merged lands first), then the lower
   number. One order means the holds can never make a cycle. The other PRs are held back
-  from Ready, Staging and Human Review. The reason names the PR that has to land first; in
+  from Ready, Merging and Human Review. The reason names the PR that has to land first; in
   Auto Review and Ready it is also a "MinBot check" comment, once per head. The failed-check
   record of a held Auto Review PR names the PRs it waits on, so the cascade retries it when
   one of them merges or closes (a close without a merge wakes the cascade for it).
@@ -1573,7 +1573,7 @@ Two rules (`tangentswarm/stacked.py`):
 **Stall notices.** The notice channel is a JSON POST `{source, kind: "stall", pr, text, at}`
 to the URL in `~/.config/tangentswarm/stall-url` (`SWARM_STALL_URL_FILE`; optional bearer
 key in `stall-key`, `SWARM_STALL_KEY_FILE`). With no URL, swarmbot is woken instead.
-(tangentswarm #381: the old fill's "the top Ready PR blocks the flow into Staging" notice is
+(tangentswarm #381: the old fill's "the top Ready PR blocks the flow into Merging" notice is
 gone with the fill.)
 
 - **Checks that GitHub could not start** (tangentswarm #163). When the newest run of a
@@ -1600,7 +1600,7 @@ gone with the fill.)
 
 There is no parking (tangentswarm #101, Michal 2026-11-17: this replaces the Nov 15 rule
 never to move a card into a column with no worker). A conflicting PR out of Ready (the
-Staging main recheck, or an Auto Review rework) always goes to In Progress. Its
+Merging main recheck, or an Auto Review rework) always goes to In Progress. Its
 Claude gets the relay now, or the relay waits for a Claude: a queued revive (`queued` in
 slots.json) or, with no worktree, a worker start with the relay as its brief (`unstarted`).
 The cascade runs both in the shared pick order when a worker slot or memory frees. Nothing
@@ -1726,13 +1726,13 @@ swarm-advance --ready-sweep N             # one sweep of board N's Ready column,
 swarm-advance --ready-sweep N --dry-run   # say what it would do; change nothing
 ```
 
-A card's move to Ready (the webhook, the Staging place, the MinBot pass) queues one sweep of
+A card's move to Ready (the webhook, the Merging place, the MinBot pass) queues one sweep of
 its board in the gate queue. swarm-promoted also queues one for each board every
 `SWARM_READY_SWEEP_EVERY` seconds (default 300). The sweep takes the Ready PRs one at a
 time, top first, and reads each card and PR again. It merges a PR only when all of these
 are true on one fresh read:
 
-1. The head is the reviewed head (the MinBot pass or Staging record). A PR routed to Human
+1. The head is the reviewed head (the MinBot pass or Merging record). A PR routed to Human
    Review needs a move from Human Review to Ready at that head.
 2. GitHub says MERGEABLE against main. On a board without staging (Project 6 and the other
    swarm boards), a head that GitHub says CONFLICTING is rework, not a judgment (tangentswarm
@@ -1743,7 +1743,7 @@ are true on one fresh read:
    the platform board the merge-to-main pass sends such a PR back.
 3. CI passed on the head. Project 4: real Linux `rs.yml`, `mna.yml` and `web.yml` runs concluded
    success (`SWARM_STAGING_TESTS`); a skipped or cancelled run is no pass. A workflow whose
-   path filters skip every changed file does not apply, as in the Staging place. An
+   path filters skip every changed file does not apply, as in the Merging place. An
    applicable workflow with no run on the head is started once per head. Project 6: every
    required check passed; a path-filtered workflow that made no check is not applicable.
    A test run that failed (`failure` or `timed_out`; on Project 6 a required check that
@@ -1764,10 +1764,10 @@ moves the PR and issue cards to Done and cleans up the worker window and worktre
 
 A PR that fails a check stays in Ready. The sweep writes one events DB row and one
 `Ready check: ...` PR comment per PR, head and reason. The comment goes out as minbot
-(tangentcode-minbot[bot]) and ends with the `<!-- swarm-ready-check -->` marker. The Staging
+(tangentcode-minbot[bot]) and ends with the `<!-- swarm-ready-check -->` marker. The Merging
 gate's row 8 ("no later human request") and the relays skip it, and also skip a one-line
 `Ready check: ` note that tangentstorm posted before the marker (tangentswarm #441). The
-Staging place corrects a row 8 that the live hr-gate failed only on such notes
+Merging place corrects a row 8 that the live hr-gate failed only on such notes
 (`gatechecks.row8`). Row 8 also skips every comment that carries a swarm marker
 (`<!-- swarm-... -->`), for example the Codex carry-forward note and the needs-input
 question, also when it is posted as tangentstorm (tangentswarm #500). A reason that needs judgment (not CI
@@ -1814,7 +1814,7 @@ cursor, shows another head, or needs more than 50 older pages). The reason then 
 
 A check that cannot finish (such a page, or a check that raised) is not a judgment of the
 PR. The board's exception bot still gets it as one exception, and the text says "could not
-finish its check". For the Staging place it counts as a wait. The swarmbot fallback is
+finish its check". For the Merging place it counts as a wait. The swarmbot fallback is
 posted at once, so its result is known. When neither the bot nor swarmbot can be woken, the
 sweep writes one line to its log (`cascade.log`):
 
@@ -1827,11 +1827,11 @@ sweep sends the bot's wake again. The swarmbot wake goes again after 30 minutes
 (`webhook.WAKE_DEDUPE`). On Project 4 the fix for that line is to put the URL of minbot's
 wake hook in `~/.config/minbot/exception-wake.url`.
 
-**A refused PR does not hold the Staging place (tangentswarm #504).** Platform #458 sat in
+**A refused PR does not hold the Merging place (tangentswarm #504).** Platform #458 sat in
 Ready for 10 hours over one outdated Codex thread, and two PRs waited in Auto Review behind
 it. Now each sweep writes the refusal of each Ready PR to
 `~/.local/state/swarm-flow/ready-refused.json` (`SWARM_READY_REFUSED`), by repo and PR, with
-the head. The Staging place takes the next PR when the refusal of the Ready PR names its
+the head. The Merging place takes the next PR when the refusal of the Ready PR names its
 current head, the sweep wrote it in the last 3 sweep periods (at least 15 minutes), and it is
 a judgment, or a wait (CI still running, GitHub's UNKNOWN, a `blocked` hold, a check that
 raised) that lasted `SWARM_READY_HOLD_WAIT` s (default 1800). The refused PR stays in Ready
@@ -1856,15 +1856,15 @@ PR again right before each step. A head that is already in the staging branch (`
 the head or ahead of it, by GitHub's compare) gets its staged record, so the next sweep can
 merge it. A `human-review` PR that Michal did not approve at that head goes to Human Review
 for his move to Ready. Any other PR goes back to Auto Review: the MinBot pass queues it for
-the Staging place, which takes one PR at a time. A compare that fails changes nothing, and
+the Merging place, which takes one PR at a time. A compare that fails changes nothing, and
 the next run tries again. A board without staging (Project 6) has nothing to backfill.
 
 ### Fast-track (methodology#60)
 
-First keep the flow moving (the Staging place takes one PR at a time, tangentswarm #381;
+First keep the flow moving (the Merging place takes one PR at a time, tangentswarm #381;
 Human Review has no target since tangentswarm #210). Within that, a PR
 labeled `fast-track` or `high priority` (on the PR or on an issue it closes) jumps the
-queue at every step: pane order in swarm-tick, the Ready head, and the next free Staging
+queue at every step: pane order in swarm-tick, the Ready head, and the next free Merging
 place (the place's pick order puts it first; it never stops a run that is going). The serial lock
 and every gate still apply. `tangentswarm.board.priority_rank()` is the rule; the live
 hr-gate's queue order uses the same one.
@@ -1919,17 +1919,17 @@ reserve, so the swarm does not spend tokens on it during the week. Both Backlog 
 ### swarm-promoted: the refill daemon
 
 A systemd user service with no LLM in the path. It moves no card (tangentswarm #381: the
-Staging place does that). Every 30 seconds (or at once on `SIGUSR1`, for example from a
+Merging place does that). Every 30 seconds (or at once on `SIGUSR1`, for example from a
 webhook receiver after a merge) it reads the Status of every open PR from the board cache.
 When main moved or a gate request is queued, it takes the serial lock (retrying every 5
 seconds while busy) and:
 
-1. **Main moved:** rechecks "merges cleanly with main" for the Staging PR, the Ready PRs
+1. **Main moved:** rechecks "merges cleanly with main" for the Merging PR, the Ready PRs
    already on staging and every Human Review PR (`tangentswarm.mainmerge`), then starts a
    pre-staging run (tangentswarm #209).
 2. **Queued gate requests:** runs each command that a busy caller queued.
 
-It queues `swarm-advance --cascade` when main moves, and as a backstop while the Staging
+It queues `swarm-advance --cascade` when main moves, and as a backstop while the Merging
 place holds a PR or a PR waits for it.
 
 Every second it also reads the new lines of the relay's GitHub event log
@@ -2041,7 +2041,7 @@ did not change for a minute has finished or stopped. It then acts on a worker pa
 - a menu, a frozen busy screen, or a trust dialog that stays: swarmbot diagnoses
 
 It also wakes swarmbot (an `alert` row in the events DB) for a new Needs Input card on any
-board, a Codex outage (one alert per outage) and Staging PRs that do not move on to Human Review or Ready
+board, a Codex outage (one alert per outage) and Merging PRs that do not move on to Human Review or Ready
 (with the reason and a suggested fix). These never go to MethBot (tangentswarm #19). It kills hung test runs in
 worker worktrees and wakes swarmbot with the process and the pane capture. Every hour it
 sweeps issue cards with no PR back to Backlog and moves Done PRs whose head is not on main
@@ -2068,21 +2068,21 @@ each in its own systemd scope with a memory cap (`TEST_SLOT_MEMMAX`, default 2G)
   pane is gone.
 - When `TEST_SLOT_STATE_FILE` names a file, test-slot appends one JSON line when it starts to
   wait for a slot (`{"ev": "wait", "id", "pid", "t"}`) and one when it holds the slot
-  (`"ev": "acquired"`). The local Staging runner reads its wait time from it (#737).
-- Staging jobs (tangentswarm #803). A job with `TEST_SLOT_PRIORITY=high` (the local Staging
+  (`"ev": "acquired"`). The local Merging runner reads its wait time from it (#737).
+- Merging jobs (tangentswarm #803). A job with `TEST_SLOT_PRIORITY=high` (the local Merging
   runner) runs in `swarm-staging.slice` (`deploy/swarm-staging.slice`: no CPU
-  quota, CPU and IO weight 200, 4.5G for all Staging jobs together) at normal priority: no
+  quota, CPU and IO weight 200, 4.5G for all Merging jobs together) at normal priority: no
   `nice 10`, no idle IO, no low weight. Its cap is the `TEST_SLOT_MEMMAX` that the runner sets
   (3G), and a direct `vitest` command gets `--maxWorkers=$VITEST_MAX_WORKERS` (2) with file
   parallelism on. A worker job stays in `swarm-workers.slice` with 2G, `nice 10`, idle IO and
   `--maxWorkers=1 --no-file-parallelism`. `TEST_SLOT_STAGING_SLOTS` (default 1) more slots are
-  for Staging jobs only, so two Staging groups can run at once. A Staging job takes the shared
-  slot first, so while Staging runs one group no worker job runs. A Staging priority hold can
+  for Merging jobs only, so two Merging groups can run at once. A Merging job takes the shared
+  slot first, so while Merging runs one group no worker job runs. A Merging priority hold can
   want more than one slot (`want` in its file): a worker yields one slot for each slot that a
   live hold wants and has no held lease for.
 - Worker tests outside test-slot (a full `pytest` in a worker pane) run in
-  `swarm-workers.slice`, CPU weight 100, against the Staging slice's 200: while Staging runs,
-  the kernel gives Staging twice the CPU and IO share. (`swarm-staging.slice` and
+  `swarm-workers.slice`, CPU weight 100, against the Merging slice's 200: while Merging runs,
+  the kernel gives Merging twice the CPU and IO share. (`swarm-staging.slice` and
   `swarm-workers.slice` are siblings under `swarm.slice`.) The deploy's full `pytest`
   (`tangentswarm.deploy`, in `app.slice`) is left as is: it competes with all of `swarm.slice`
   at equal weight, it runs only at a deploy, and it has its own timeout.
@@ -2094,7 +2094,7 @@ ln -sf "$PWD/bin/test-slot" ~/bin/test-slot   # the current wrapper (priority, l
 cp deploy/swarm-staging.slice ~/.config/systemd/user/ && systemctl --user daemon-reload
 ```
 
-Without the slice file, systemd makes the slice with no limits on the first Staging job.
+Without the slice file, systemd makes the slice with no limits on the first Merging job.
 
 ### Processes of a dead worker (tangentswarm #552)
 

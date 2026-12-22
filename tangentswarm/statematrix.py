@@ -23,7 +23,8 @@ PACKAGE = 'tangentswarm/'
 MATRIX_TEST_RE = re.compile(r'(^|/)tests/test_[^/]*matrix[^/]*\.py$')
 _FILE_RE = re.compile(r'\b(' + '|'.join(re.escape(f[:-3]) for f in BOARD_FLOW_FILES) + r')\.py\b')
 # the column names as the board writes them (capitals), so "ready" in "mark it ready" does not count
-_COLUMN_RE = re.compile(r'\b(Auto Review|Ready|Human Review|Final Review|Staging)\b')
+# (Staging: the name of Merging before #795, in older issue texts)
+_COLUMN_RE = re.compile(r'\b(Auto Review|Ready|Human Review|Final Review|Merging|Staging)\b')
 _FLOW_RE = re.compile(r'\b(fill|fills|filled|promot\w*|pull(?:s|ed)?(?!\s+requests?\b)|cascade\w*|backfill\w*)\b',
                       re.I)
 
@@ -84,7 +85,7 @@ most Codex rounds, because each round found one more column or label combination
 combinations first, and test each one before you mark the PR ready.
 
 The matrix:
-- each column: Auto Review, Ready, Human Review, Final Review and Staging: empty, partly
+- each column: Auto Review, Ready, Human Review, Final Review and Merging: empty, partly
   full, and full (at its cap or target);
 - the PRs at the head of Ready: unlabeled, `human-review`, and mixed orders of the two;
 - the board: Project 4 (platform, with a staging site) and Project 6 (tangentswarm and

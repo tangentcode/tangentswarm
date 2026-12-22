@@ -15,13 +15,13 @@ gets every alert (the judgment exceptions of this sweep too).
 Triggers (all go through the gate queue, so one sweep runs at a time with the other board
 moves, and a request while one runs waits for the next drain):
   - readywake.wake: the card's move to Ready (the webhook's projects_v2_item event, and the
-    swarm's own moves to Ready: the Staging place and the MinBot pass). It queues
+    swarm's own moves to Ready: the Merging place and the MinBot pass). It queues
     `swarm-advance --ready-sweep N` (one queue file per board: a second request is the same).
   - swarm-promoted: every SWEEP_EVERY s, for each swept board (the periodic fallback).
 
 One sweep: the Ready PRs of the board, one at a time, top first. For each, readymerge.ReadyMerge
 with plain=True reads the card and the PR again and checks, on one fresh read:
-  1. the head equals the reviewed head (the staged record: the MinBot pass or the Staging
+  1. the head equals the reviewed head (the staged record: the MinBot pass or the Merging
      place's pass); a PR routed to Human Review needs a move from Human Review to Ready at that head
      (whoever made it, tangentswarm #487);
   2. GitHub says MERGEABLE (UNKNOWN is read again a few times), base main, not a draft;
@@ -52,9 +52,9 @@ the sweep does not refuse the same conflicting head again. On the platform board
 merge-to-main pass (promoted.main_pass) sends such a PR back.
 
 tangentswarm #504 (platform #458 held the place 10 hours over one outdated thread): a PR that
-the sweep refuses does not hold the Staging place. Each sweep writes the refusal of each Ready
+the sweep refuses does not hold the Merging place. Each sweep writes the refusal of each Ready
 PR to the refusal store (note_refused: repo, PR, head, reason, wait or judgment, first and last
-time), and drops the record of a PR that is merged, sent back or gone. The Staging place
+time), and drops the record of a PR that is merged, sent back or gone. The Merging place
 (stagingplace.admit) reads released(): a Ready PR does not hold the place when its refusal at
 its current head is fresh (a sweep wrote it in the last fresh_for() s) and is a judgment, or is
 a wait that lasted HOLD_WAIT s. So the next PR enters, and the refused PR waits in Ready for
@@ -76,7 +76,7 @@ tangentswarm #516 (platform #116 held Ready for hours with 105 review threads, a
 told): the sweep reads every review thread (p6merge.all_threads follows the earlier pages).
 A check that cannot finish (a thread page that cannot be read, a check that raised) is no
 judgment of the PR: the board owner bot still gets it as one exception, and the text says
-"could not finish its check". For the Staging place it counts as a wait. When neither the
+"could not finish its check". For the Merging place it counts as a wait. When neither the
 owner bot nor swarmbot can be woken, the sweep writes one line "WAKE FAILED: ... NOBODY WAS
 WOKEN ..." and one 'ready-wake-failed' events DB row, and marks nothing. The next sweep sends
 the owner bot's wake again; the swarmbot wake goes again after webhook.WAKE_DEDUPE s
@@ -91,7 +91,7 @@ For each Ready PR of board N (a board with staging) with no staged record, on a 
 of the card and the PR: a head that is already in the staging branch (work) gets its staged
 record (readymerge.note_staged, with its review route), so the next sweep can merge it. A
 human-review PR with no approval at that head goes to Human Review for its move to Ready.
-Any other PR goes back to Auto Review: the MinBot pass queues it for the Staging place, which
+Any other PR goes back to Auto Review: the MinBot pass queues it for the Merging place, which
 takes one PR at a time.
 """
 import contextlib
@@ -106,14 +106,14 @@ from . import board
 
 SWEEP_EVERY = int(os.environ.get('SWARM_READY_SWEEP_EVERY', '300'))  # s between periodic sweeps
 NOTE_PREFIX = 'Ready check: '
-# tangentswarm #441: the note's machine marker. The Staging gate's row 8 ("no later human
+# tangentswarm #441: the note's machine marker. The Merging gate's row 8 ("no later human
 # request") and the relays skip a comment with it (is_note). The note is one line, so the
 # marker ends that line; GitHub does not show an HTML comment.
 NOTE_MARK = '<!-- swarm-ready-check -->'
 
 
 # tangentswarm #504: a refusal that only waits (CI still runs, GitHub's UNKNOWN, a `blocked`
-# hold, a check that raised) holds the Staging place this long; then the next PR may enter.
+# hold, a check that raised) holds the Merging place this long; then the next PR may enter.
 HOLD_WAIT = int(os.environ.get('SWARM_READY_HOLD_WAIT', str(30 * 60)))
 
 
@@ -192,7 +192,7 @@ def prune_refused(repos, keep):
 
 
 def released(repo, n, head, now=None):
-    """tangentswarm #504: why Ready PR repo#n at head does not hold the Staging place, or ''.
+    """tangentswarm #504: why Ready PR repo#n at head does not hold the Merging place, or ''.
     Its refusal record must name this head (a new head is judged again first) and be fresh
     (fresh_for); it is a judgment, or a wait that lasted HOLD_WAIT s. Never raises: an
     unreadable store releases nothing."""
@@ -587,7 +587,7 @@ class Backfill:
             return 'dry', f"would move it to Auto Review: {head[:8]} is not in the staging branch"
         self.move(c, board.AUTO_REVIEW)
         return 'sent-back', (f"{head[:8]} is not in the staging branch: it goes back to Auto Review; the "
-                             "MinBot pass queues it for the Staging place (one PR at a time)")
+                             "MinBot pass queues it for the Merging place (one PR at a time)")
 
     @staticmethod
     def changed(p, col, c):

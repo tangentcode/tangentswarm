@@ -29,7 +29,7 @@ READY, STAGING, HUMAN_REVIEW = 'Ready', 'Pending', 'Human Review'  # STAGING kee
 DONE, CANCELED, BLOCKED = 'Done', 'Canceled', 'Blocked'
 OLD_NAMES = {'Parked': BLOCKED}
 # tangentswarm #741 (Michal 2026-12-20 1:16 AM ET): the Merge Queue column, between Auto Review
-# and Staging. It holds the PRs that passed the MinBot check and wait for the Staging place.
+# and Merging. It holds the PRs that passed the MinBot check and wait for the Merging place.
 # It is optional: a board with no option id for it keeps them in Auto Review (Board.merge_queue).
 MERGE_QUEUE = 'Merge Queue'
 # tangentswarm #795 (Michal 2026-12-20 2:55 PM ET): the Pre-Merge column, between Auto Review and
@@ -211,14 +211,14 @@ class Board:
 
     @property
     def merge_queue(self):
-        """tangentswarm #741: True when the PRs that wait for this board's Staging place sit in
+        """tangentswarm #741: True when the PRs that wait for this board's Merging place sit in
         the Merge Queue column: the board has a staging site and an option id for the column.
         Else they wait in Auto Review, as before (queue_col)."""
         return self.staging and bool(self.option.get(MERGE_QUEUE))
 
     @property
     def queue_col(self):
-        """The column of the PRs that wait for the Staging place (tangentswarm #741)."""
+        """The column of the PRs that wait for the Merging place (tangentswarm #741)."""
         return MERGE_QUEUE if self.merge_queue else AUTO_REVIEW
 
     @property
@@ -686,7 +686,7 @@ def ft_candidates(items):
 
 def _ft_released(items):
     # Codex on PR #26: an issue card stays in Active while its PR moves on, so the issue was
-    # still a candidate after its PR reached Human Review. A ticket whose PR is past Staging
+    # still a candidate after its PR reached Human Review. A ticket whose PR is past Merging
     # (Human Review) is released, with the issues that PR closes.
     released = set()
     for it in items:
@@ -837,7 +837,7 @@ def ft_tell(send, path=None):
 
 def pick_key(item, active=None):
     """The ONE pick order of the swarm (tangentswarm #35, Michal 2026-11-15 6:09 PM ET): every
-    picker (launch, fill Ready -> Staging, promote Staging -> Human Review, the MinBot check,
+    picker (launch, fill Ready -> Merging, promote Merging -> Human Review, the MinBot check,
     swarm-tick) sorts by this key. A pure function of {number, ft, labels, closes, due,
     milestone}:
       (1) fast-track first, by the lowest number (tangentswarm #65, Michal 2026-11-16 3:17 PM
@@ -891,7 +891,7 @@ def cross_board_key(item, active=None):
     return board_tier(item, active), pick_key(item, active)
 
 
-# tangentswarm #210 (Michal 2026-12-05 2:54, 3:02 and 3:18 PM ET): after Staging, finished
+# tangentswarm #210 (Michal 2026-12-05 2:54, 3:02 and 3:18 PM ET): after Merging, finished
 # work is routed by this ONE label and nothing else. A PR with it (or with an issue it closes
 # that has it: "If the issue has the label and the PR does not, treat the PR as tagged") goes
 # to Human Review, with no cap and no slot count. Michal approves it by moving its card to
@@ -913,7 +913,7 @@ def item_human_review(item):
 
 
 def after_staging(item):
-    """tangentswarm #210: the column a finished PR goes to after the Staging step (or after
+    """tangentswarm #210: the column a finished PR goes to after the Merging step (or after
     the MinBot pass on a board without staging): Human Review with the label, else Ready."""
     return HUMAN_REVIEW if item_human_review(item) else READY
 
@@ -1106,7 +1106,7 @@ def _only_repo(b):
 
 def make_draft(n, repo, sh=None):
     """Convert PR n of repo to a draft (tangentswarm #95: the pull sent platform #447 from
-    Staging to In Progress and left it ready for review; the sanity check flagged it).
+    Merging to In Progress and left it ready for review; the sanity check flagged it).
     gh does nothing for a PR that is a draft already. Never raises: the card has moved,
     and a failed conversion is a logged event that the sanity check reports (tangentswarm #452:
     one that failed on a rate limit is also kept in draftq and tried again after the reset). Returns

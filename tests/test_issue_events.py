@@ -266,15 +266,16 @@ def history_of(ie, db, refs):
     return run_json(ie, ['history', *refs], db)['events']
 
 
-def test_a_swarm_row_with_no_repo_goes_to_the_one_repo_of_its_number(ie, tmp_path):
+@pytest.mark.parametrize('place', ['Merging place', 'Staging place'])  # tangentswarm #835: old rows too
+def test_a_swarm_row_with_no_repo_goes_to_the_one_repo_of_its_number(ie, tmp_path, place):
     db = tmp_path / 'e.sqlite'
     st = eventdb.EventStore(db)
     st.add_event('board', 'move', action='Auto Review', pr=1095, repo=PL, now=NOW - 900)
-    st.add_event('cascade', 'minbot-check', action='no pass', pr=1095, notes=['Auto Review: #1095 waits for the Staging place'],
+    st.add_event('cascade', 'minbot-check', action='no pass', pr=1095, notes=[f'Auto Review: #1095 waits for the {place}'],
                  now=NOW - 600)
     hist = history_of(ie, db, [f'{PL}#1095'])
     assert [(e['ref'], e['touch'], e['phase']) for e in hist] == [(f'{PL}#1095', True, 'review?'), (f'{PL}#1095', False, 'wait')]
-    assert 'waits for the Staging place' in hist[1]['response']
+    assert f'waits for the {place}' in hist[1]['response']
     # the stopwatch is not reset by it: the touched map keeps the board move
     assert run_json(ie, ['touched'], db)['touched'] == {f'{PL}#1095': NOW - 900}
 
@@ -432,6 +433,10 @@ def test_the_test_workflows_are_the_configured_ones(ie, tmp_path, monkeypatch):
     ('place: #1 waits for the rerun of the work Redeploy run 5 on abc', 'ci'),
     ('place: #1 Pending -> Staging: tests green', 'ci'),
     ('place: #1 Staging -> Ready: tests, staging and the gate pass on abc', 'wait'),
+    # tangentswarm #835: the lines say Merging; the older rows above still get their signal
+    ('place: #1 Merge Queue -> Merging: the place is free', 'tests'),
+    ('place: #1 Merging -> Ready: tests, staging and the gate pass on abc', 'wait'),
+    ('place: #1 takes the AI path: no other PR without the label is in Merging or Ready', ''),
     ('place: #1 Auto Review -> Merge Queue: passed the MinBot check: waits for the place', 'wait'),  # #741
     ('place: #1 Merge Queue -> Pending: the place is free', 'tests'),
     ('place: did: #1 -> In Progress: the test run x on abc ended failure', 'wait'),
@@ -452,7 +457,7 @@ def item_move_to(st, delivery, to, now, field='Status', sig_ok=True):
 
 
 @pytest.mark.parametrize('to,want', [('In Progress', 'dev?'), ('Blocked', 'wait'), ('Done', 'end'), ('Auto Review', 'review?'),
-                                     ('Staging', 'ci'), ('Some New Column', '')])
+                                     ('Staging', 'ci'), ('Merging', 'ci'), ('Some New Column', '')])
 def test_a_move_by_hand_on_the_board_gives_the_signal_of_its_column(ie, tmp_path, to, want):
     """Codex P2 on #676: a projects_v2_item Status edit (a move by hand) names its column in
     changes.field_value.to.name; it is a phase change like a swarm move."""

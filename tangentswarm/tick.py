@@ -30,8 +30,8 @@ bot holding it together by hand. Each pass:
   4b. Each flow-column PR that does not belong to exactly one Active issue: flag it to Needs
      Input, retarget it to its refiled issue, reopen its closed issue, link the issue its Refs
      line, title or branch names, or file one (tangentswarm #264, #407, tangentswarm.oneactive).
-  5. Runs one swarm-flow step (tangentswarm.flow): move each gated Staging PR on by its
-     label (Human Review or Ready, tangentswarm #210), and pull one Ready PR into Staging.
+  5. Runs one swarm-flow step (tangentswarm.flow): move each gated Merging PR on by its
+     label (Human Review or Ready, tangentswarm #210), and pull one Ready PR into Merging.
   6. Closes every tmux window in session `agents` that belongs to a MERGED or CLOSED
      PR (the numbered name, a legacy name without the number, or a pane in that
      branch's worktree), except a window whose foreground command is claude or node,
@@ -922,7 +922,7 @@ class Tick:
 
     # step 5: the just-in-time flow (methodology#56) --------------------------
     def flow_pass(self):
-        """Promote into Human Review and pull one Ready PR into Staging (swarm-flow step)."""
+        """Promote into Human Review and pull one Ready PR into Merging (swarm-flow step)."""
         f = flow.Flow(dry_run=self.dry, out=lambda line: None, g=self.g)
         try:
             if self.dry:

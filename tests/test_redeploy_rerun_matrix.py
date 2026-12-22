@@ -1,4 +1,4 @@
-"""State matrix of tangentswarm #602 (matrix rule #243): the Staging place reruns a failed work
+"""State matrix of tangentswarm #602 (matrix rule #243): the Merging place reruns a failed work
 Redeploy run once, and sends the card back at once when the rerun fails too (not after the
 90-minute gate TIMEOUT).
 

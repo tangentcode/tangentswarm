@@ -1,11 +1,11 @@
 """tangentswarm #467 (platform #783): a PR without a closing link never holds the place.
 
 Platform #783 sat in Ready for hours: each Ready sweep refused it (no closing link), and the
-one-at-a-time Staging place kept 11 Auto Review PRs waiting behind it. Now:
+one-at-a-time Merging place kept 11 Auto Review PRs waiting behind it. Now:
   - the MinBot check (Project 4: Advance.minbot_pass; Project 6: boardflow.minbot_repo) sends
     a PR that closes no issue back to its worker, so it never waits for the place or goes to
     Ready;
-  - the Staging place reads the PR again at entry (Place.no_entry) and in the gate step, and
+  - the Merging place reads the PR again at entry (Place.no_entry) and in the gate step, and
     sends such a PR back to In Progress; the next waiting PR enters in the same pass;
   - the plain Ready sweep sends back a PR refused for a reason its worker can fix (no closing
     link, no state-matrix test), after a fresh read of the card and the PR.
@@ -81,7 +81,7 @@ def test_place_entry_matrix(cell, cols, waiting, no_link, moved, fails, entered,
     g['fetch'], g['place_rest_pr'] = fetcher(no_link, moved, fails), by_a_person
     for n in waiting:
         S.note_waiting(n, H)
-    if ST in cols:  # the PR in Staging holds at the tests step
+    if ST in cols:  # the PR in Merging holds at the tests step
         g['place_runs'] = lambda repo, head, wfs: {w: {'status': 'in_progress'} for w in wfs}
     pl = place(g, f, out)
     pl.run(dict(cols))
@@ -358,7 +358,7 @@ def test_the_same_number_in_two_repos_is_sent_back_in_its_own_repo():
 
 
 def test_a_sent_back_pr_frees_the_place_for_the_next_ai_path_pr():
-    """The issue's own case: once the Ready PR with no link is sent back, the Staging place
+    """The issue's own case: once the Ready PR with no link is sent back, the Merging place
     admits the next unlabeled PR that waits in Auto Review."""
     R.note_staged(PTW, 7, SN, RD)
     w = ReadyWorld([ready_pr(7, closes=False)])

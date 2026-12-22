@@ -16,7 +16,7 @@ does nothing when the served .deploy-sha is origin/work already, so an extra sta
 
 tangentswarm #618 (Michal, 2026-12-14: all staging sites should deploy the same way): the start
 is now deploy-hook-reconcile.service, the tcode deploy receiver's reconcile unit. It deploys every
-staging site that is behind origin/work, PTW first (tangentcode/platform#972). The Staging place
+staging site that is behind origin/work, PTW first (tangentcode/platform#972). The Merging place
 still waits on PTW's .deploy-sha (SITE). cornerbot adds the memnar sudoers line:
 
     sudo -n /usr/bin/systemctl start --no-block deploy-hook-reconcile.service
@@ -32,7 +32,7 @@ from . import proc
 
 UNIT = 'deploy-hook-reconcile.service'  # tangentswarm #618: the tcode receiver, every staging site
 ARGV = ('sudo', '-n', '/usr/bin/systemctl', 'start', '--no-block', UNIT)
-SITE = 'ptw'  # the hr-gate SITES key the Staging place waits on (the receiver deploys it first)
+SITE = 'ptw'  # the hr-gate SITES key the Merging place waits on (the receiver deploys it first)
 TIMEOUT = 20
 
 

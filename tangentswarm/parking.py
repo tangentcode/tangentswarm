@@ -896,7 +896,7 @@ def hold_reason(repo=None, pr=None, cwd=None, table=None, root=None):
     """tangentswarm #475: the one park rule of every park path (the watch, the Stop hook and
     close, the idle sweep, the flow's park). Why the worker must not be parked or get /exit
     now, or None:
-      - its PR holds the Staging place with an open worker job (stagingplace.job_holder),
+      - its PR holds the Merging place with an open worker job (stagingplace.job_holder),
         found by repo and PR number, or by the repo and branch of its worktree cwd (a path,
         or a function that returns it);
       - table and root given: its Claude (root: the Claude pid or the pane's shell) still has
@@ -915,7 +915,7 @@ def hold_reason(repo=None, pr=None, cwd=None, table=None, root=None):
             r, b = where
             mine = b == h['branch'] and _same_repo(r, h['repo'])
         if mine:
-            what = 'holds the Staging place' if h['where'] == 'place' else 'is in Pre-Merge'
+            what = 'holds the Merging place' if h['where'] == 'place' else 'is in Pre-Merge'
             return f"its PR {h['repo']}#{h['pr']} {what} with an open worker job ({', '.join(h['jobs'])})"
     if table is not None and root:
         runs = test_slot_runs(table, root)
@@ -928,7 +928,7 @@ INPUT_NOT_EMPTY = 'the input box is not empty (typed or pasted text, a menu or a
 
 
 def busy(ops, pane, pid, raw=None, table=None):
-    """Why the Claude (pid) in pane must not be parked now, or None: its PR holds the Staging
+    """Why the Claude (pid) in pane must not be parked now, or None: its PR holds the Merging
     place with an open worker job (hold_reason, tangentswarm #475), a child process other than
     MCP servers (a tool, a test, a shell), work on screen, text in the input box, a dialog."""
     held = hold_reason(cwd=lambda: ops.cwd_of(pid))
@@ -1266,7 +1266,7 @@ def menu_problem(ops, pane, pid, raw=None, table=None):
     """tangentswarm #366: why the /exit menu of pane must not be answered now, or None: the
     screen is not the menu any more, the menu has no 'Exit and stop tasks' line, or Claude
     still runs work that is not a watcher while its worktree is dirty or not pushed
-    (exitmenu.problem; tangentswarm #406), or its PR holds the Staging place with an open
+    (exitmenu.problem; tangentswarm #406), or its PR holds the Merging place with an open
     worker job (hold_reason, tangentswarm #475: the worker must keep running)."""
     raw = ops.raw(pane) if raw is None else raw
     if not exitmenu.on_menu(ops.plain(raw)):

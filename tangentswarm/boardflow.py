@@ -9,7 +9,7 @@
                 A pass routes the card by its label (tangentswarm #210, board.after_staging):
                 human-review on the PR or an issue it closes: Human Review, with no cap;
                 no label: Ready, where the board owner bot merges it. The board has no
-                staging site, so the Staging step is skipped.
+                staging site, so the Merging step is skipped.
 
 There is no automatic Ready -> Human Review move and no Human Review target any more
 (tangentswarm #210: the old promote filled Human Review to two from Ready). A PR leaves
@@ -217,7 +217,7 @@ def minbot_repo(adv, n, repo, card=None, seen=None, details=None):
         _say(adv, f"would MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}")
         return True
     board.move_card(adv.g, card['item'], to, n=n, b=b, frm=board.AUTO_REVIEW)  # no pass comment (#154)
-    from . import readymerge  # tangentswarm #212: no staging site: this pass is the Staging step
+    from . import readymerge  # tangentswarm #212: no staging site: this pass is the Merging step
     readymerge.note_staged(repo, n, card['head'], to)
     _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}"
          + (' (human-review: Michal tests it and moves it to Ready)' if to == board.HUMAN_REVIEW else ''))

@@ -199,7 +199,7 @@ def test_full_staging_pulls_nothing_and_touches_no_ready_pr(monkeypatch):
 
 
 def place_jobs(f, g, n=7):
-    """One gate wait of PR n in the Staging place: the worker jobs that stagingplace gives
+    """One gate wait of PR n in the Merging place: the worker jobs that stagingplace gives
     Flow.worker_jobs (gate_verdict, status_hold, worker_job_list). tangentswarm #381: the old
     pull's Flow.advance is gone; the place is the only caller."""
     p = card(n, RD)
@@ -500,7 +500,7 @@ BODY_ROWS = [('7b PR body template', False, "missing heading '## Steps to reprod
 def test_a_body_template_wait_is_a_worker_job_with_an_alert(monkeypatch, tick_state, tmp_path):
     """tangentswarm #149: platform #574 waited 61 min and #695 8 h on 7b, and nothing asked the
     worker to fix the body. Now the worker gets the job at once (once per head), and after
-    BODY_ALERT_AFTER s Michal gets one alert (the Staging place calls body_alert, #381)."""
+    BODY_ALERT_AFTER s Michal gets one alert (the Merging place calls body_alert, #381)."""
     from tangentswarm import alerts
     monkeypatch.setattr(flow, 'RELAY_DIR', tmp_path)
     sent = told(monkeypatch)

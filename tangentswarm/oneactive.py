@@ -43,8 +43,8 @@ moved and no comment is posted, so the next pass judges the PR again.
 
 Left alone (another rule's job): a PR whose open issue sits in Inbox, Triage, Discuss or
 Backlog (active-gate --promote-missing moves it to Active), and a PR whose issues all carry
-the work2 label. A PR in Needs Input, Staging or Human Review gets the comment only: it is
-not moved (Needs Input is where it goes; Staging and Human Review are the flight slots).
+the work2 label. A PR in Needs Input, Merging or Human Review gets the comment only: it is
+not moved (Needs Input is where it goes; Merging and Human Review are the flight slots).
 
 A closed issue's own card leaves Active in two places: swarm-webhook issue_closed (Done, or
 Canceled when not planned) and active-gate --sweep --demote.

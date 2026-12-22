@@ -1,8 +1,8 @@
 """The conflict map: git merge-tree answers kept per commit SHA (Michal 2026-11-14 7:16 PM ET).
 
 Whether two commits merge cleanly depends only on the two commits, so the answer for a SHA
-pair never changes. Each Staging pull checked every Ready PR against main, work and every
-Human Review and Staging head with a fresh git merge-tree, which made one cascade run take
+pair never changes. Each Merging pull checked every Ready PR against main, work and every
+Human Review and Merging head with a fresh git merge-tree, which made one cascade run take
 30 s to 75 s. Now each answer is kept:
 
   pair   'p:<sha>:<sha>' (sorted)       True = merges cleanly

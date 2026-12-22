@@ -8,7 +8,7 @@ and on a second port (#121, 1:59 PM ET).
 
   1. Pre-staging. A separate checkout (PRESTAGING_DIR) and port (PORT). Its commit is
      main + every Human Review PR + every open Ready PR + the ONE candidate (the first
-     Staging PR in the pick order), merged in that order (compose). A merge with a
+     Merging PR in the pick order), merged in that order (compose). A merge with a
      conflict or a conflict marker is refused (flow.merge_commit): that PR is left out,
      never half-merged.
   2. Smoke test (smoke). The commit is checked out in pre-staging, built (BUILD) and
@@ -152,7 +152,7 @@ def keep_smoke(tree, ok, why, now=None, path=None):
 
 def queue(cols, active=None):
     """(base, candidate): the Human Review PRs, then the open Ready PRs (no drafts), each in
-    the pick order; the candidate is the first Staging PR in the pick order (or None)."""
+    the pick order; the candidate is the first Merging PR in the pick order (or None)."""
     def order(key):
         ps = [p for p in cols.get(key, []) if p.get('state', 'OPEN') == 'OPEN' and not p.get('draft')]
         return sorted(ps, key=lambda p: board.pick_key(p, active))
@@ -162,7 +162,7 @@ def queue(cols, active=None):
 
 def smoke_text(n, reason):
     """The relay of a PR that the pre-staging smoke test rejects."""
-    return (f"Coordinator: #{n} left Staging: {reason}. Pre-staging is rebuilt without it, so it does not reach "
+    return (f"Coordinator: #{n} left Merging: {reason}. Pre-staging is rebuilt without it, so it does not reach "
             f"staging. Fix the root cause. {TEST_RULE} Then push, and report the head commit.")
 
 
@@ -472,7 +472,7 @@ def confirm(sha, read, wait=None, sleep=time.sleep, clock=time.monotonic):
 class Prestaging:
     def __init__(self, f, smoke=None, out=print, dry_run=False, read=None, wait=None):
         self.f, self.out, self.dry = f, out, dry_run
-        # Michal (through MethBot on PR #229): a Human Review or Staging PR that conflicts gets its
+        # Michal (through MethBot on PR #229): a Human Review or Merging PR that conflicts gets its
         # preview-branch relay too (rules 4 and 5), and keeps its place
         f.vn_cols = (board.READY, board.HUMAN_REVIEW, board.STAGING)
         self.smoke = smoke or Smoke()

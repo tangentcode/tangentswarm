@@ -1,5 +1,5 @@
 """swarm-promoted: the refill daemon. tangentswarm #381: it moves no card (no fast path, no
-re-gate, no pull); the Staging place does that. These tests cover its board read, the lock, the
+re-gate, no pull); the Merging place does that. These tests cover its board read, the lock, the
 cascade triggers and the deploy watch."""
 import pytest
 

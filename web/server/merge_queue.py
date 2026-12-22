@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The Merge Queue modal of the status page (tangentswarm #781): read the Staging place and its
+"""The Merge Queue modal of the status page (tangentswarm #781): read the Merging place and its
 ordered queue, set the manual order, ask for a Cancel. No GitHub call.
 
     merge_queue.py read
@@ -9,11 +9,11 @@ ordered queue, set the manual order, ask for a Cancel. No GitHub call.
 It prints one JSON object. ok false carries an error and a status (the HTTP status that the
 Node server answers with: 400 a bad request, 404 no such place, 409 the queue changed).
 
-read: {ok, places: [one per Staging place]}. Today the swarm runs one place, for the repo of
-the Staging board (tangentswarm.advance.REPO); the list keeps room for more. Each place:
+read: {ok, places: [one per Merging place]}. Today the swarm runs one place, for the repo of
+the Merging board (tangentswarm.advance.REPO); the list keeps room for more. Each place:
   board, owner, name (the board's display name), repo, queue_col (Merge Queue or Auto Review),
-  current: the PR in Staging {pr, head, step, started, changed, note, title, tests} or null.
-           started is the time the PR entered the place (the total time in Staging);
+  current: the PR in Merging {pr, head, step, started, changed, note, title, tests} or null.
+           started is the time the PR entered the place (the total time in Merging);
            changed is the time of its last step change. tests (#799) is
            mergequeue.tests_view: {on: 'github'}, {on: 'none'} or {on: 'local', status,
            error, suites, summary, reused}, with one entry per suite of the local run (suiteprogress),
@@ -25,7 +25,7 @@ GitHub; a PR that is not in it has no title.
 
 order and cancel write tangentswarm.queueorder (its own lock; atomic writes). Both check the
 request against the place record as it is now (AGENTS.md class 1): an order may name only PRs
-that wait; a Cancel must name the PR in Staging and its head. A Cancel then asks for a cascade
+that wait; a Cancel must name the PR in Merging and its head. A Cancel then asks for a cascade
 pass (advance.flag_rerun and queue_cascade), so the place acts on it soon; the place reads it
 again before it acts.
 """
@@ -81,7 +81,7 @@ def _tests(repo, cur):
 
 
 def place_repos():
-    """[(board, repo)] of each Staging place the swarm runs."""
+    """[(board, repo)] of each Merging place the swarm runs."""
     from tangentswarm import board
     from tangentswarm.advance import REPO
     return [(board.for_repo(REPO) or board.DEFAULT, REPO)]
@@ -135,7 +135,7 @@ def _place_of(repo):
     for b, r in place_repos():
         if r == repo:
             return b
-    raise Refused(404, f'no Staging place runs for {repo}')
+    raise Refused(404, f'no Merging place runs for {repo}')
 
 
 def order(repo, numbers, by):
@@ -163,7 +163,7 @@ def cancel(repo, pr, head, by):
         raise Refused(400, f'not a PR number: {pr!r}') from None
     cur = stagingplace.load().get('current') or {}
     if cur.get('pr') != n or cur.get('head') != head:
-        raise Refused(409, f'#{n} does not hold the Staging place on {head[:8]} any more; reload')
+        raise Refused(409, f'#{n} does not hold the Merging place on {head[:8]} any more; reload')
     try:
         req = queueorder.request_cancel(repo, n, head, by=by)
     except ValueError as e:
