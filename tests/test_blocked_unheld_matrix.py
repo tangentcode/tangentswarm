@@ -35,7 +35,8 @@ def world(repo=TS, col=board.BLOCKED, issue_labels=(), pr_labels=(), comments=()
 class Flow:
     """The real next step with a fake card move and a fake worker resume."""
 
-    def __init__(self, h, move_fail=0, resume_fail=0):
+    def __init__(self, h, move_fail=0, resume_fail=0, sh=None):
+        self.sh = sh or h.sh
         self.h, self.move, self.resumed, self.resume_fail = h, Mover(h, move_fail), [], resume_fail
 
     def resume(self, repo, n, item, why, key):
@@ -46,7 +47,7 @@ class Flow:
         return 'resumed'
 
     def __call__(self, repo, n, blockers, head, key):
-        return B.next_step(repo, n, blockers, head, key, gql=self.h.gql, move=self.move, resume=self.resume,
+        return B.next_step(repo, n, blockers, head, key, gql=self.h.gql, move=self.move, resume=self.resume, sh=self.sh,
                            owner=lambda *a: pytest.fail('a merge wake'))
 
 
@@ -241,6 +242,93 @@ def test_a_card_that_moves_on_right_before_the_move_is_not_reported_as_returned(
         return w(*a)
     assert unheld(h, wake) == [] and w.move.calls == w.resumed == []
     assert h.items[(TS, 120)]['col'] == board.NEEDS_INPUT and not B.wake_kept(TS, 120)
+
+
+def on_dep_read(h, k, change):
+    """An sh that makes change() once, right before the k-th read of native blockers."""
+    seen = [0]
+
+    def sh(argv):
+        if '/dependencies/' in argv[-1]:
+            if seen[0] == k:
+                change()
+            seen[0] += 1
+        return h.sh(argv)
+    return sh, seen
+
+
+def settles_held(h, w, resumed=()):
+    """The next passes hold the PR with the label, and no (more) worker starts."""
+    for _ in range(2):
+        B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    pr = h.items[(TS, 120)]
+    assert pr['col'] == board.BLOCKED and pr['labels'] == h.items[(TS, 928)]['labels'] == ['blocked']
+    assert w.resumed == list(resumed) and not B.wake_kept(TS, 120)
+
+
+# Codex on PR #853: three checks (the decision, before the move, after it), each reads the issue
+# and then the PR. A blocker added before any read but the last (after the move) is seen.
+# A hold comment is read with the PR itself, so it is seen up to the read of the PR after the move.
+@pytest.mark.parametrize('holds,k', [(native_issue, k) for k in range(5)] + [(said_open, k) for k in range(4)])
+def test_a_blocker_added_during_any_blocker_read_starts_no_worker(holds, k):
+    h = world()
+    sh, seen = on_dep_read(h, k, lambda: holds(h, TS))
+    w = Flow(h, sh=sh)
+    rs = B.unheld(gql=h.gql, sh=sh, repos=[TS], wake=w, now=NOW)
+    assert 'returned' not in [r['state'] for r in rs]
+    assert seen[0] > k and w.resumed == []
+    settles_held(h, Flow(h))
+
+
+@pytest.mark.parametrize('holds', [native_issue, native_pr, said_open])
+def test_a_blocker_added_right_before_the_move_takes_the_card_back(holds):
+    h = world()
+    w = Flow(h)
+    real = w.move
+
+    def move(*a):
+        if a[4] == board.IN_PROGRESS:
+            holds(h, TS)
+        return real(*a)
+    w.move = move
+    assert unheld(h, w) == [] and w.resumed == []
+    assert [c[3] for c in real.calls] == [board.IN_PROGRESS, board.BLOCKED]
+    settles_held(h, w)
+
+
+def test_a_failed_read_or_move_back_after_the_move_is_finished_by_the_next_pass():
+    h = world()
+    w = Flow(h)
+    real, fail = w.move, [1]
+
+    def move(*a):
+        if a[4] == board.IN_PROGRESS:
+            native_issue(h, TS)
+        elif fail[0]:
+            fail[0] -= 1
+            raise RuntimeError('move back boom')
+        return real(*a)
+    w.move = move
+    assert states(unheld(h, w)) == [(TS, 120, 'error')] and B.wake_kept(TS, 120) and w.resumed == []
+    settles_held(h, w)
+
+
+def test_a_blocker_added_before_a_retried_resume_starts_no_worker():
+    h = world()
+    w = Flow(h, resume_fail=1)
+    unheld(h, w)
+    native_issue(h, TS)
+    settles_held(h, w)
+
+
+# the neighbor in the hold: the link goes away before the issue gets the label
+def test_a_link_removed_before_the_label_leaves_no_label_that_nothing_lifts():
+    h = world()
+    native_issue(h, TS)
+    sh, seen = on_dep_read(h, 2, h.deps.clear)
+    assert states(B.unheld(gql=h.gql, sh=sh, repos=[TS], wake=Flow(h), now=NOW)) == [(TS, 120, 'error')]
+    assert seen[0] == 3 and h.items[(TS, 928)]['labels'] == h.items[(TS, 120)]['labels'] == []
+    assert states(unheld(h, Flow(h))) == [(TS, 120, 'returned')]
 
 
 # class 3 and 6: unknown is not "no blocker", and a failed step is no success
