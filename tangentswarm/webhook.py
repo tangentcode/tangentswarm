@@ -387,9 +387,13 @@ def comment_relayed(repo, c):
 
 
 SENDBACK_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
-  pullRequest(number:$n){commits(last:1){nodes{commit{committedDate}}}
+  pullRequest(number:$n){headRefOid commits(last:1){nodes{commit{committedDate}}}
   comments(last:40){nodes{author{__typename login} body createdAt}}
-  reviews(last:20){nodes{author{__typename login} body state submittedAt}}}}}"""
+  reviews(last:20){nodes{author{__typename login} body state submittedAt commit{oid}}}}}}"""
+# tangentswarm #844: the moves of the PR's card, oldest first
+MOVES_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  pullRequest(number:$n){timelineItems(last:50,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{
+    ...on ProjectV2ItemStatusChangedEvent{createdAt actor{login} previousStatus status project{id}}}}}}}"""
 
 
 SWARM_MARK = '<!-- swarm-'  # tangentswarm #651: every marker the swarm puts in its own comments
@@ -420,13 +424,33 @@ REVISION_RE = re.compile(
     r"|needs?\s+(?:(?:some|a few|more)\s+)?(?:revisions?|changes|rework|work)"
     r"|send(?:ing)?\s+(?:it|this|(?:the|this)\s+pr)\s+back"
     r"|not\s+(?:yet\s+)?approved)\b", re.I)
-# A match does not count when its clause says before it that nothing is asked or it is done ...
-REVISION_NOT_RE = re.compile(r"\b(?:no|not|never|without|zero|nothing|if|unless|whether|any|"
-                             r"addressed|made|did|done|applied|fixed|pushed)\b|n['\u2019]t\b", re.I)
-# ... or right after it that it is done
-REVISION_DONE_RE = re.compile(r"\s*(?:by\s+\w+\s+)?(?:(?:is|are|were|was|have been|has been)\s+)?(?:now\s+|all\s+)?"
-                              r"(?:done|made|in|applied|addressed|fixed|pushed|complete)\b", re.I)
 PR_NOT_APPROVED_RE = re.compile(r"\bthis (?:pr|pull request) is not (?:yet )?approved\b", re.I)
+# The clause a match is in starts after one of these. Each guard below reads only the words
+# that belong to the match, never the rest of the line (Codex on PR #852).
+CLAUSE_RE = re.compile(r"[.,;:!?()\u2013\u2014]|\s-+\s|\b(?:and|but|so|because|until)\b", re.I)
+# No request: the words right before the match deny it or make it a condition ...
+REVISION_NOT_RE = re.compile(r"(?:\b(?:no|not|never|without|zero|nothing|if|unless|whether|any)|n['\u2019]t)"
+                             r"(?:\s+[\w'\u2019]+){0,3}\s*$", re.I)
+# ... or say that the revisions are done ("addressed the changes requested") ...
+REVISION_DID_RE = re.compile(r"\b(?:addressed|made|did|done|applied|fixed|pushed|implemented)\s+"
+                             r"(?:(?:all|the|of|these|those|his|your|michal['\u2019]s)\s+)*$", re.I)
+# ... or the words right after it do ("... are in 2941967d", but not "... in section 3")
+REVISION_DONE_RE = re.compile(
+    r"\s*(?:by\s+\w+\s*)?(?:"
+    r"(?:(?:is|are|were|was|have been|has been)\s+)?(?:now\s+|all\s+)?(?:done|made|applied|addressed|fixed|pushed|complete)\b"
+    r"|(?:is|are|were|was)\s+(?:now\s+|all\s+)?in\s*(?:$|[.,;!]|(?:commit\s+)?[0-9a-f]{7,40}\b)"
+    r"|\s*[:-]\s*(?:all\s+)?(?:done|made|applied|addressed|fixed|pushed|complete)\s*(?:$|[.,;!]|in\b)"
+    r"|by\s+codex\b)", re.I)
+# A question whether revisions are needed: the match ends in "?", or its clause starts as one
+QUESTION_RE = re.compile(r"\s*(?:are|is|was|were|do|does|did|should|what|which|why|who|when|how)\b", re.I)
+
+
+def _asks(line, m):
+    """True when the match m in line asks for revisions: not denied, not done, no question."""
+    before, after = CLAUSE_RE.split(line[:m.start()])[-1], line[m.end():]
+    question = QUESTION_RE.match(before) or re.match(r'\s*\?', after)
+    return not (question or REVISION_NOT_RE.search(before) or REVISION_DID_RE.search(before)
+                or REVISION_DONE_RE.match(after))
 
 
 def revision_request(body):
@@ -438,15 +462,8 @@ def revision_request(body):
         return False
     lines = [re.sub(r'[*_`]', '', l).strip() for l in (body or '').splitlines()]
     lines = [l for l in lines if l and not l.startswith('>')]
-    if any(PR_NOT_APPROVED_RE.search(l) for l in lines):
-        return True
-    for m in REVISION_RE.finditer(lines[0] if lines else ''):
-        before = re.split(r'[.,;:!?()\u2013\u2014]|\s-+\s', lines[0][:m.start()])[-1]
-        after = lines[0][m.end():]
-        asks = re.match(r'[^.!?]*\?', after)  # "changes requested?" is a question
-        if not (REVISION_NOT_RE.search(before) or REVISION_DONE_RE.match(after) or asks):
-            return True
-    return False
+    return any(_asks(l, m) for l in lines for m in PR_NOT_APPROVED_RE.finditer(l)) or \
+        any(_asks(l, m) for l in lines[:1] for m in REVISION_RE.finditer(l))
 
 
 def revision_said(c, repo):
@@ -468,7 +485,8 @@ def revision_action(repo, c, n):
     who = bare_login(c.get('user'))
     return [Action('relay', n, f"{who} requests revisions on {repo}#{n}",
                    dict(author=who, body=(c.get('body') or '')[:2000], url=c.get('html_url'),
-                        created=c.get('created_at') or c.get('submitted_at'), revision=True, in_review=True))]
+                        created=c.get('created_at') or c.get('submitted_at'), commit=c.get('commit_id'),
+                        revision=True, in_review=True))]
 
 
 def no_relay_skip(repo, user, body, n):
@@ -657,7 +675,8 @@ def _classify(event, p):
         if (r.get('body') or '').strip():
             return [Action('relay', n, f"review by {login(r.get('user'))}",
                            dict(author=login(r.get('user')), body=(r.get('body') or '')[:2000], url=r.get('html_url'),
-                                **(dict(created=r.get('submitted_at'), revision=True) if ask else {})))]
+                                **(dict(created=r.get('submitted_at'), commit=r.get('commit_id'), revision=True)
+                                   if ask else {})))]
         return [Action('skip', pr=n, why='review with no body (inline comments come with it)')]
 
     if event in ('check_suite', 'workflow_run'):
@@ -2016,18 +2035,30 @@ class Executor:
         its card to In Progress. It sends nothing itself: the move's own event is a reject
         (do_reject), which relays the comments since the head, resumes or starts the worker and
         queues the cascade, as for Michal's hand move. So the worker gets the request once.
-        False when the card is not in Human Review: the relay rules of the other columns apply.
+        False when the card is not in Human Review: the relay rules of the other columns apply,
+        unless it was there when the request was made (left_review: a replay, a late delivery).
         Each read is fresh, never the board cache (AGENTS.md class 1), and an old request moves
-        nothing (class 5): one older than the head is answered by that head. One older than the
+        nothing (class 5): one older than the head is answered by that head. A review of an
+        older commit (submitted late, so its time says nothing) wakes swarmbot. One older than the
         card's entry into Human Review may be a late delivery of a request that was handled, or
         one that no one handled: swarmbot is woken to look, and the card stays."""
         n, made = a.pr, a.args.get('created')
         item, col = self.card_direct(n)
         if not item or col != board.HUMAN_REVIEW:
-            return False
+            gone = None if a.args.get('in_review') else self.left_review(n, made)
+            if gone:
+                self.note(f"#{n}: revisions requested in {board.HUMAN_REVIEW}, but {gone}: no second relay")
+            return bool(gone)
         if self.stale(n, True, 'revisions requested'):
             return True
-        head_at = ((self.author_read(n).get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate')
+        full = self.author_read(n)
+        head, seen = full.get('headRefOid') or '', a.args.get('commit')
+        if seen and head and seen != head:
+            self.wake(n, f"#{n}: revisions requested in a review of {seen[:8]} ({a.args.get('url')}), but the head is "
+                         f"{head[:8]} now: not moved; check if the request is still open",
+                      key=f"revision:{n}:{a.args.get('url')}")
+            return True
+        head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate')
         if made and head_at and not _later(made, head_at):
             self.note(f"#{n}: the revision request of {made} is older than the head ({head_at}): not moved")
             return True
@@ -2042,6 +2073,29 @@ class Executor:
             self.note(f"#{n}: {a.args.get('author')} requested revisions in {board.HUMAN_REVIEW}: sent back; the card "
                       "move relays the request to the worker")
         return True
+
+    def left_review(self, n, made):
+        """Why a request made at the ISO time made, while the card of PR n was in Human Review,
+        needs no relay now that the card left; or None (Codex on PR #852). Read from GitHub's
+        record of the card's moves, so it also holds when our own move raised after GitHub made
+        it. The first move after made decides: to In Progress with Michal's login (his, or the
+        swarm's own) is a reject, which relays the request; to Ready is a newer approval. A
+        move by a bot relays nothing, so the request is still to be relayed."""
+        if not made:
+            return None
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](MOVES_Q, owner=owner, name=name, n=int(n))
+        pr = ((d or {}).get('repository') or {}).get('pullRequest') or {}
+        for m in (pr.get('timelineItems') or {}).get('nodes') or []:
+            if (m.get('project') or {}).get('id') != self.board_.id or _later(made, m.get('createdAt')):
+                continue
+            if board.column({'name': m.get('previousStatus')}) != board.HUMAN_REVIEW:
+                return None
+            to = board.column({'name': m.get('status')})
+            if to == board.IN_PROGRESS and login(m.get('actor')) == MICHAL:
+                return f"the card went to {to} at {m.get('createdAt')}: that move relays the request"
+            return f"the card was approved at {m.get('createdAt')}" if to == board.READY else None
+        return None
 
     def do_relay(self, a):
         if a.args.get('revision') and self.send_back_revision(a):
@@ -2157,8 +2211,11 @@ class Executor:
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
         said = (full.get('comments') or {}).get('nodes') or []
         if revisions:
-            said = sorted(said + [dict(r, createdAt=r.get('submittedAt'),
-                                       body=r.get('body') or '(changes requested: see the inline comments)')
+            def text(r):  # a review of an older commit says so: its points may be fixed already
+                oid = (r.get('commit') or {}).get('oid')
+                old = f"(review of the older commit {oid[:8]}) " if oid and oid != full.get('headRefOid', oid) else ''
+                return old + (r.get('body') or '(changes requested: see the inline comments)')
+            said = sorted(said + [dict(r, createdAt=r.get('submittedAt'), body=text(r))
                                   for r in (full.get('reviews') or {}).get('nodes') or []
                                   if (r.get('body') or '').strip() or r.get('state') == 'CHANGES_REQUESTED'],
                           key=lambda c: c.get('createdAt') or '')

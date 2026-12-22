@@ -34,7 +34,7 @@ def world(repo, col=HR, worker=True, state='OPEN', head_at=HEAD_AT, entered=ENTE
     ex.pr = {'number': 73, 'state': state, 'headRefOid': 'a' * 40, 'headRefName': 'fix-x',
              'commits': {'nodes': [{'commit': {'committedDate': head_at}}]},
              'reviewThreads': {'nodes': []}, 'comments': {'nodes': list(comments)}, 'reviews': {'nodes': list(reviews)}}
-    ex.full, ex.entered = ex.pr, entered
+    ex.full, ex.entered, ex.card_moves = ex.pr, entered, []
 
     def gql(q, **v):
         status = {'name': ex.col, 'optionId': board.OPTION.get(ex.col), 'updatedAt': ex.entered}
@@ -42,6 +42,10 @@ def world(repo, col=HR, worker=True, state='OPEN', head_at=HEAD_AT, entered=ENTE
             return {'node': {'fieldValueByName': status}}
         if 'node(id:' in q:
             return {'node': {'__typename': 'PullRequest', 'number': 73, 'repository': {'nameWithOwner': repo}}}
+        if q == W.MOVES_Q:
+            return {'repository': {'pullRequest': {'timelineItems': {'nodes': [
+                {'createdAt': at, 'actor': {'login': who}, 'previousStatus': frm, 'status': to, 'project': {'id': pid or b.id}}
+                for at, who, frm, to, pid in ex.card_moves]}}}}
         node = dict(ex.pr, projectItems={'nodes': [{'id': 'ITEM', 'project': {'id': b.id}, 'fieldValueByName': status}]})
         return {'repository': {'p': node, 'pullRequest': node, 'issueOrPullRequest': node, 's': node}}
     ex._g['gql'] = gql
@@ -58,12 +62,12 @@ def world(repo, col=HR, worker=True, state='OPEN', head_at=HEAD_AT, entered=ENTE
     return ex
 
 
-def ask(repo, who, body=ASK, how='comment', state='commented', at=ASKED, draft=False):
+def ask(repo, who, body=ASK, how='comment', state='commented', at=ASKED, draft=False, commit='a' * 40):
     base = {'repository': {'full_name': repo}}
     if how == 'review':
         return W.classify('pull_request_review', dict(
             base, action='submitted', pull_request={'number': 73, 'draft': draft},
-            review={'user': who, 'body': body, 'state': state, 'html_url': 'u', 'submitted_at': at}))
+            review={'user': who, 'body': body, 'state': state, 'html_url': 'u', 'submitted_at': at, 'commit_id': commit}))
     return W.classify('issue_comment', dict(base, action='created', issue={'number': 73, 'pull_request': {}},
                                             comment={'user': who, 'body': body, 'html_url': 'u', 'created_at': at}))
 
@@ -195,6 +199,70 @@ def test_a_review_on_a_draft_is_still_skipped():
     assert [a.kind for a in ask(P4, MICHAL, how='review', draft=True)] == ['skip']
 
 
+# -- Codex on PR #852: an obsolete review, and a request whose card left Human Review ---------
+
+@pytest.mark.parametrize('repo, who', [(P4, MICHAL), (P4, MINBOT), (TS, MICHAL)])
+@pytest.mark.parametrize('state', ['commented', 'changes_requested'])
+def test_a_review_of_an_older_commit_wakes_and_moves_nothing(repo, who, state):
+    """The review was started on b..., and submitted after a... reached Human Review."""
+    ex = run(world(repo), ask(repo, who, how='review', state=state, commit='b' * 40))
+    assert ex.moves == [] and ex.relays == [] and len(ex.wakes) == 1
+
+
+def test_a_reject_names_a_review_of_an_older_commit():
+    me = {'__typename': 'User', 'login': W.MICHAL}
+    ex = world(P4, col=IP, reviews=[
+        {'author': me, 'body': f'point {c}', 'state': 'COMMENTED', 'submittedAt': ASKED, 'commit': {'oid': c * 40}}
+        for c in 'ab'])
+    run(ex, [W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number, at=MOVED))])
+    (_, text), = ex.relays
+    assert 'older commit bbbbbbbb) point b' in text and 'aaaaaaaa) point a' not in text and 'point a' in text
+
+
+# (cell, column now, the card's moves, relays of the ordinary path)
+LEFT = [
+    ('our move or his hand move: the reject relays it', IP, [(MOVED, W.MICHAL, HR, IP, None)], 0),
+    ('sent back, then on to auto review', board.AUTO_REVIEW,
+     [(MOVED, W.MICHAL, HR, IP, None), ('2026-12-22T14:00:00Z', W.MICHAL, IP, board.AUTO_REVIEW, None)], 0),
+    ('approved after the request', board.READY, [(MOVED, W.MICHAL, HR, board.READY, None)], 0),
+    ('a bot moved it: no reject, so the relay', IP, [(MOVED, 'tangentcode-minbot', HR, IP, None)], 1),
+    ('it was in auto review when he asked', IP, [(MOVED, W.MICHAL, board.AUTO_REVIEW, IP, None)], 1),
+    ('it left human review before he asked', IP, [(ENTERED, W.MICHAL, HR, IP, None)], 1),
+    ('a move on another project does not count', IP, [(MOVED, W.MICHAL, HR, IP, 'PVT_other')], 1),
+    ('no moves read', IP, [], 1),
+]
+
+
+@pytest.mark.parametrize('how', ['comment', 'review'])
+@pytest.mark.parametrize('cell,col,moves,relays', LEFT, ids=[r[0] for r in LEFT])
+def test_a_late_request_is_relayed_once_matrix(cell, col, moves, relays, how):
+    ex = world(P4, col)
+    ex.card_moves = moves
+    run(ex, ask(P4, MICHAL, how=how))
+    assert len(ex.relays) == relays
+
+
+def test_a_move_that_timed_out_after_the_write_gives_one_relay():
+    """GitHub made the move, then the call failed. The delivery is held and run again."""
+    ex = world(P4, comments=[{'author': {'__typename': 'User', 'login': W.MICHAL}, 'body': ASK, 'createdAt': ASKED}])
+    good = ex.sh
+
+    def late(argv):
+        good(argv)
+        if 'item-edit' in argv:
+            ex.card_moves = [(MOVED, W.MICHAL, HR, IP, None)]
+            raise TimeoutError('timed out')
+    ex.sh = late
+    for a in ask(P4, MICHAL):
+        ex.run(a)
+    assert ex.col == IP
+    ex.sh, ex.limited, ex.errors = good, None, []
+    run(ex, ask(P4, MICHAL))
+    assert ex.relays == []
+    run(ex, [W.Action('reject', 0, 'x', dict(node='PR_x', board=board.DEFAULT.number, at=MOVED))])
+    assert len(ex.relays) == 1
+
+
 # -- the words --------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('body, asks', [
@@ -208,6 +276,24 @@ def test_a_review_on_a_draft_is_still_skipped():
     ('This needs changes: the title is wrong', True),
     ('Send it back, the title is wrong', True),
     ('Michal: two points.\n\nThis PR is not approved yet.', True),
+    ('Revisions requested: can you fix the title?', True),
+    ('Revisions requested, can you fix the title?', True),
+    ('Could you please revise section 3?', True),
+    ('Is it late? Revisions requested.', True),
+    ('Changes requested in section 3', True),
+    ('Changes are needed in the title', True),
+    ('This is not ready and needs changes', True),
+    ('The choice made here needs changes', True),
+    ('The no-op case needs changes', True),
+    ('What changes are needed here?', False),
+    ('Does this need changes, or is it fine?', False),
+    ('Is it true that this PR is not approved?', False),
+    ('If this PR is not approved by Friday, tell me.', False),
+    ('This PR is not approved by Codex yet', False),
+    ('Pushed all the changes requested', False),
+    ('Revisions requested by Michal: done.', False),
+    ('The revisions requested are in.', False),
+    ("This doesn't need changes", False),
     ('Yes, these changes are fine.', False),
     ('Michal: approved, no changes needed.', False),
     ("Michal: I don't request changes", False),
