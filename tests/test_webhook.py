@@ -1753,6 +1753,15 @@ def test_a_michal_comment_in_human_review_still_does_not_move_the_card():
     assert ex.relays == [] and ex.calls == [] and 'waiting for Michal' in ex.done[0]
 
 
+def test_a_revision_request_in_human_review_moves_the_card_and_relays_nothing_itself():
+    """tangentswarm #844: the move's own event relays it (tests/test_revision_request_matrix.py)."""
+    ex = _answer_fake(col=board.HUMAN_REVIEW)
+    for a in W.classify('issue_comment', comment('tangentcode/platform', 'Revisions requested: use ET.', n=541)):
+        ex.run(a)
+    assert ex.errors == [] and ex.relays == [] and board.DRAFTED == [(541, W.REPO)]
+    assert ex.calls[-1][-1] == board.OPTION[board.IN_PROGRESS]
+
+
 def test_a_tangentstorm_comment_on_needs_input_classifies_as_a_relay():
     acts = W.classify('issue_comment', comment('tangentcode/platform', 'Option B', n=541))
     assert [(a.kind, a.args['author']) for a in acts] == [('relay', W.MICHAL)]

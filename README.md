@@ -1246,6 +1246,15 @@ A Ready -> In Progress move is the board owner bot sending the PR back. It comme
 then moves. swarm-webhook relays the comments since the head and before the move to the
 worker. A reject from Human Review relays only the comments before the move too.
 
+A revision request on a PR in Human Review also sends it back (tangentswarm #844). It is a
+comment or review by Michal, or by the board owner bot for him, whose first line asks for
+revisions ("revisions requested", "please revise", "not approved"), that says "this PR is not
+approved", or a review with the state "changes requested" (`webhook.revision_request`).
+swarm-webhook moves the card to In Progress. That move is then a reject, so the worker gets the
+comments and is resumed or started. Any other comment leaves the card in Human Review. A
+request older than the head moves nothing. A request older than the card's entry into Human
+Review moves nothing and wakes swarmbot. This works on every board that runs the swarm flow.
+
 A Ready PR that already passed Merging at its head is on staging and waits for its merge
 (`fill.staged`); a merge to main rechecks it against the new main. The live `~/bin/hr-gate`
 and `~/bin/pending-promote` are not in this repo; the swarm runs neither for a card move.

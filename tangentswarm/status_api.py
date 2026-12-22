@@ -542,6 +542,9 @@ def transitions(b):
            True),
         _t('reject', [board.HUMAN_REVIEW], board.IN_PROGRESS, 'human',
            "a human sends the PR back; swarm-webhook relays the comments since the head", True),
+        _t('revisions requested', [board.HUMAN_REVIEW], board.IN_PROGRESS, 'swarm-webhook',
+           'a comment or review of the human, or of the board owner bot for them, asks for revisions; '
+           'then as a reject'),
         _t('send back', [board.READY], board.IN_PROGRESS, 'board owner bot',
            "the owner bot comments, then moves the card; swarm-webhook relays the comments since the head"),
         _t('merged', [board.READY], board.DONE, 'board owner bot / swarm-webhook',
