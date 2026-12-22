@@ -104,6 +104,32 @@ describe('chips', () => {
   })
 })
 
+describe('Triage and Discuss are gold (tangentswarm #843)', () => {
+  it('draws the Triage place in the colors of Needs Input and Human Review', () => {
+    const view = document.createElement('div')
+    drawBoards(view, fakeGs().gs, [{key: 'o/6', cards: [card('Triage', 1)]}], () => '')
+    const colors = (id: string) => ['fc', 'sc'].map((a) => view.querySelector(`#${id}`)!.getAttribute(a))
+    expect(colors('triage')).toEqual(colors('human-review'))
+    expect(colors('triage')).toEqual(colors('needs-input'))
+    expect(colors('triage')).not.toEqual(colors('backlog'))
+  })
+  it('gives Discuss, which has no place in the net, the human tone in the unmapped list', () => {
+    const view = document.createElement('div')
+    const tones = (columns: string[], cards: PCard[]) => {
+      view.innerHTML = unmappedHtml(mapBoard({columns, cards}))
+      return [...view.querySelectorAll<HTMLElement>('.punmapped-row')].map((r) => [r.querySelector('.pstatus')!.textContent, r.dataset.tone])
+    }
+    expect(tones(['Discuss', 'Todo'], [card('Discuss', 1), card('Todo', 2)])).toEqual([['Discuss', 'human'], ['Todo', undefined]])
+    expect(tones([], [card(' discuss ', 1)])).toEqual([[' discuss ', 'human']])
+  })
+  it('uses the colors of the human places for the Discuss chips', () => {
+    const view = document.createElement('div')
+    drawBoards(view, fakeGs().gs, [{key: 'o/6', cards: []}], () => '')
+    const [fc, sc] = ['fc', 'sc'].map((a) => view.querySelector('#human-review')!.getAttribute(a))
+    expect(src('./style.css')).toContain(`.punmapped-row[data-tone="human"] .pchip { background: ${fc}; border-color: ${sc}; }`)
+  })
+})
+
 describe('gsLoader', () => {
   it('imports the pinned hosted URL once and is ready with the GS API', async () => {
     const {gs} = fakeGs()

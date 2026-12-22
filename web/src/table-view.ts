@@ -606,12 +606,13 @@ export type MarkCue = (m: Mark) => { tip: string } | null;
 
 // The color of a mark (#782): one scheme for issues and PRs, by the mark's column.
 // active: green, review: blue, human: gold, blocked: red, queue: purple, done: dim.
-// Any other column (Inbox, Triage, Backlog, Deferred, Discuss, Ready, ...) has no tone: muted.
+// Triage and Discuss wait for a person too: gold (#843).
+// Any other column (Inbox, Backlog, Deferred, Ready, ...) has no tone: muted.
 export type MarkTone = 'active' | 'review' | 'human' | 'blocked' | 'queue' | 'done' | '';
 const TONES: Record<string, MarkTone> = {
   'in progress': 'active', 'active': 'active',
   'auto review': 'review',
-  'needs input': 'human', 'human review': 'human',
+  'needs input': 'human', 'human review': 'human', 'triage': 'human', 'discuss': 'human',
   'blocked': 'blocked',
   'pre-merge': 'queue', 'merge queue': 'queue', 'staging': 'queue', 'merging': 'queue',  // #795
   'done': 'done', 'canceled': 'done', 'cancelled': 'done',
@@ -1057,7 +1058,7 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k"><span class="sq pr" data-tone="active"></span> pull request (one per linked PR)</span>
   <span class="k"><span class="sq pr draft" data-tone="active"></span> draft PR</span>
   <span class="k"><span class="sq pr offboard"></span> PR on no loaded board</span>
-  <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Pre-Merge, Merge Queue, Merging <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
+  <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Triage, Discuss, Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Pre-Merge, Merge Queue, Merging <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
   ${ICON_LEGEND}
   <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events; \u23f3 time since the ticket was created</span>
   <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column · click a label pill above Ticket to hide or show its rows; Ctrl-click it (long-press) to show only that label · Done shows only recent items</span>

@@ -45,6 +45,8 @@ describe('markTone (#782)', () => {
     expect(tone('Auto Review')).toBe('review')
     expect(tone('Needs Input')).toBe('human')
     expect(tone('Human Review')).toBe('human')
+    expect(tone('Triage')).toBe('human')    // #843
+    expect(tone('Discuss')).toBe('human')
     expect(tone('Blocked')).toBe('blocked')
     expect(tone('Merge Queue')).toBe('queue')
     expect(tone('Staging')).toBe('queue')
@@ -59,7 +61,7 @@ describe('markTone (#782)', () => {
   })
 
   it('gives the other columns, an empty column and an unknown column no tone', () => {
-    for (const c of ['Inbox', 'Triage', 'Backlog', 'Deferred', 'Discuss', 'Ready', 'Worker slot', '', 'Something New'])
+    for (const c of ['Inbox', 'Backlog', 'Deferred', 'Ready', 'Worker slot', '', 'Something New'])
       expect(tone(c)).toBe('')
   })
 
@@ -95,6 +97,16 @@ describe('the Table view marks have the tone of their column (#782)', () => {
     const r5 = row(5)
     expect(r5).toMatch(/class="sq issue" data-tone="human"/)
     expect(r5).toMatch(/class="sq pr" data-tone="human"/)
+  })
+
+  it('draws a ticket in Triage or Discuss gold, and its legend says so (#843)', () => {
+    const b: Board = {...B, columns: ['Triage', 'Discuss', 'Backlog'], cards: [issue(1, 'Triage'), issue(2, 'Discuss'), issue(3, 'Backlog')]}
+    const out = tableHtml(buildTable([b], 'all', false, {now: NOW, hidden: []}))
+    const square = (n: number) => out.split('<tr').find((x) => x.includes(`app#${n}`) && x.includes('class="sq'))!
+    expect(square(1)).toMatch(/class="sq issue" data-tone="human"/)
+    expect(square(2)).toMatch(/class="sq issue" data-tone="human"/)
+    expect(square(3)).toMatch(/class="sq issue" title=/)
+    expect(LEGEND_HTML).toContain('data-tone="human"></span> Triage, Discuss, Needs Input, Human Review <')
   })
 
   it('keeps the hollow draft diamond and gives it the tone of its column', () => {

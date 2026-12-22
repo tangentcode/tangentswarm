@@ -131,7 +131,7 @@ move an issue card.
     labels at an angle. The columns are the shared columns of the loaded boards
     (`board-lanes.ts`), kept to the ones the shown boards have or a square uses. A column that
     the board of a row does not have is hatched on that row.
-  - The issue has a green square in its column. Each PR that closes the issue has a blue
+  - The issue has a square in its column. Each PR that closes the issue has a
     diamond in the PR's own column (a hollow diamond for a draft). The link comes from the
     `closes` list of a PR card (`closingIssuesReferences`, `server/card-closes.mts`), by
     `owner/repo#n`, on any loaded board. The issue side links too (#631): each issue card has
@@ -139,6 +139,8 @@ move an issue card.
     of that list that is on no loaded board is a dashed diamond in the issue's own column.
     A PR that closes no shown issue has its own row. It says "no linked issue" when it closes
     no issue, and "issue not shown" when its issues are not in the table.
+  - The color of a square or diamond comes from its column (tangentswarm #782, #843): gold for
+    Triage, Discuss, Needs Input and Human Review. The legend lists every color.
   - The ID column (tangentswarm #638) names each row by the short tag of its board and its
     number, for example `meth-634`, `imp-2` or `mn-913`. The tooltip names the board and the
     repository. The row has no issue or PR badge; the "N PRs" count is at the end.
