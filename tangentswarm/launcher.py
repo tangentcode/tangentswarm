@@ -376,11 +376,14 @@ class Launcher:
         if cloud:
             if self.dry:
                 return f"would start a Cursor cloud agent on {branch}"
-            from . import cursor_workers
+            from . import cursor_workers, startfail
             note = (self._cloud or cursor_workers.start)(pr, branch, issue, str(path) if path else None)
-            url = (cursor_workers.record(pr) or {}).get('url')
+            agent = cursor_workers.record(pr) or {}
+            url = agent.get('url')
             if url and issue is not None:  # tangentswarm #189: the agent's page in Worker
                 note = f"{note}; {self.runner_cards(issue, pr, cloud=True, worker=url)}"
+            if agent and agent.get('status') not in cursor_workers.ENDED:  # not a hold or a model question
+                startfail.started(REPO, pr)
             return note
         if self.dry:
             return f"would start the worker: swarm-start-scoped {branch}, then send the brief line"
@@ -390,13 +393,16 @@ class Launcher:
             return (f"worker held (memory): the cascade starts it when memory frees "
                     f"({detail.get('window') if isinstance(detail, dict) else ''})")
         if what == 'refused':
-            raise RuntimeError(f"swarm-start-scoped refused: {str(detail)[-300:]}")
+            e = RuntimeError(f"swarm-start-scoped refused: {str(detail)[-300:]}")
+            e.refused = str(detail.get('refused') or detail) if isinstance(detail, dict) else str(detail)
+            raise e  # tangentswarm #868: the wake has the whole text (start_failed)
         pane = detail.get('pane') if isinstance(detail, dict) else None
         cmd = self.pane_command(pane) if pane else None
         if cmd not in ('claude', 'node'):
             raise RuntimeError(f"no claude runs in {pane or 'the window'} after the start (it runs {cmd or 'nothing'})")
-        from . import workeragent
+        from . import startfail, workeragent
         workeragent.log_start(pr, REPO, 'claude', source='launcher')  # the worker runs from now
+        startfail.started(REPO, pr)  # tangentswarm #868: the next failure wakes swarmbot again
         if detail.get('brief_error'):
             slots.brief_pending(pr, pane, detail.get('unit'), path, branch=branch, issue=issue)
             return (f"worker launched in {detail.get('window')} ({pane}, claude runs); brief not sent: "
@@ -452,9 +458,14 @@ class Launcher:
                                                **({'cloud': True} if cloud else {}),
                                                **({'on': list(on)} if on else {}))  # a setup retry needs it
             slots.launch_done(n)
-        path, notes = self.setup(n, title, branch, pr, cloud=cloud, on=on)
-        steps += notes
-        steps.append(self.start(branch, pr, path, issue=n, cloud=cloud))
+        try:
+            path, notes = self.setup(n, title, branch, pr, cloud=cloud, on=on)
+            steps += notes
+            steps.append(self.start(branch, pr, path, issue=n, cloud=cloud))
+        except Exception as e:
+            if not self.dry:
+                start_failed(pr, branch, e)
+            raise
         return steps
 
     def setup(self, n, title, branch, pr, cloud=False, on=None):
@@ -541,6 +552,13 @@ def runnerfield_window(pr, branch):
     return runnerfield.tmux_worker(f"{board.window_code(REPO) or 'mn'}-{int(pr)}-{branch.replace('/', '-')}")
 
 
+def start_failed(pr, branch, e):
+    """tangentswarm #868: a failed worker start of PR pr counts toward one swarmbot wake
+    (startfail.failed), with the whole refusal text of swarm-start-scoped. Never raises."""
+    from . import startfail
+    return startfail.failed(REPO, pr, branch, getattr(e, 'refused', None) or f'{type(e).__name__}: {e}')
+
+
 def execute_start(req):
     """The spool op 'start' (daemon side): {pr}: start the worker of an unstarted launch."""
     from . import slots
@@ -555,6 +573,7 @@ def execute_start(req):
         slots.unstarted_retry(pr)
         eventdb.log_event('start', source='launcher', pr=pr, actor=rec.get('branch'),
                           error=f'{type(e).__name__}: {str(e)[:300]}')
+        start_failed(pr, rec.get('branch'), e)
         raise
     eventdb.log_event('start', source='launcher', pr=pr, actor=rec.get('branch'), notes=[note])  # tangentswarm #32
     from .stophook import say

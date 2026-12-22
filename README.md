@@ -1097,6 +1097,16 @@ unstarted record. A row with no PR gets the open PR of its branch. A row it cann
 move, or an unreadable file, stays and is reported at each daemon start; the file goes
 only when it is empty.
 
+A worker start that fails wakes swarmbot (`kind: "exception"`, tangentswarm #868,
+`tangentswarm/startfail.py`). The wake names the repo, the PRs and the whole error. A
+`WorktreeError` (for example uncommitted files in `~/ver/platform`) wakes at the first
+failure. Any other error wakes after `SWARM_START_FAIL_N` (3) failed starts of one PR in a
+row. One error that stops many PRs is one wake, and it is sent again only after
+`SWARM_START_FAIL_REMIND` (6 hours) while it lasts. When a worker of one of those PRs
+starts, the alert is cleared, so the next failure wakes again. The state is
+`~/.local/state/swarm-flow/start-fail.json`. A wake that was not delivered is tried again at
+the next failed start.
+
 ```sh
 swarm-launch BRANCH [WINDOW] --pr N --brief FILE   # start now; exit 3 on a memory hold
 swarm-launch --memory                              # print the live worker memory
