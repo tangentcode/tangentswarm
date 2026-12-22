@@ -106,6 +106,8 @@ parallel_mem_floor = "3G"
 # remote (for git ls-remote), deploy_sha (the host's .deploy-sha file). The unit must be
 # idempotent. `swarm-repo-deploy config` shows what is parsed.
 # "tangentcode/implish" = { unit = "deploy-hook-reconcile.service", scope = "system" }
+# tangentswarm #830: platform main (README, "swarm-platform-main", has the host setup)
+# "tangentcode/platform" = { unit = "swarm-platform-main.service" }
 
 [webhook]
 # swarm-webhook HMAC secrets (any one may match). "~" is the home directory.

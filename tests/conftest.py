@@ -277,6 +277,13 @@ def isolated_state(tmp_path, monkeypatch):
     def no_repo_deploy_run(argv, timeout=None):
         raise AssertionError(f'a test ran a real repo deploy command: {argv}')
     monkeypatch.setattr(repodeploy, '_run', no_repo_deploy_run)
+    from tangentswarm import platformmain  # tangentswarm #830: never a real production deploy
+
+    def no_platform_main_run(argv, **kw):
+        raise AssertionError(f'a test ran a real platform main command: {argv}')
+    monkeypatch.setattr(platformmain, 'REAL_RUN_CMD', platformmain.run_cmd, raising=False)
+    monkeypatch.setattr(platformmain, 'run_cmd', no_platform_main_run)
+    monkeypatch.setattr(platformmain, 'git_cmd', no_platform_main_run)
     monkeypatch.setenv('SWARM_FLOW_LIVE', str(tmp_path / 'no-flow-live'))
     # tangentswarm #401: never the real nginx root or a real sudo systemctl restart in a test
     monkeypatch.setenv('SWARM_WEB_ROOT', str(tmp_path / 'web-root' / 'dist-root'))
