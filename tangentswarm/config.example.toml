@@ -101,6 +101,14 @@ memmax = "3G"
 parallel_groups = 2
 parallel_mem_floor = "3G"
 
+[scheduled_ci]
+# tangentswarm #839: the nightly and the weekly dictation run of platform main (swarm-scheduled-ci).
+# The limit on the test execution of each job, in minutes. The wait for runner.lock and test slots
+# has the limit [staging_tests] wait_timeout_minutes. A Merging run waits while a job runs, so keep
+# each limit below wait_timeout_minutes.
+nightly_minutes = 120
+dictation_minutes = 75
+
 [deploy_on_merge]
 # tangentswarm #689: optional. After a merge into its branch (default main), swarm-webhook starts
 # the repo's systemd unit with --no-block, and swarm-promoted's reconcile pass catches a missed

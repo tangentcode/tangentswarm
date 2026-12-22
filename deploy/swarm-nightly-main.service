@@ -1,0 +1,21 @@
+# swarm-nightly-main: a scheduled CI run of platform main on tcode, with no GitHub Actions
+# (tangentswarm #839). swarm-nightly-main.timer starts it. README, "swarm-scheduled-ci".
+# Install: cp deploy/swarm-nightly-main.service deploy/swarm-nightly-main.timer ~/.config/systemd/user/
+#          && systemctl --user daemon-reload && systemctl --user enable --now swarm-nightly-main.timer
+#          (needs Michal's OK)
+# This process only waits: the tests run in a scope of their own and in test-slot. It enforces the
+# limits ([scheduled_ci] in config.toml), so systemd has none. At a stop it ends the run and sends
+# the alert; TimeoutStopSec leaves time for the retries of that POST.
+[Unit]
+Description=swarm-scheduled-ci nightly: platform main on tcode (tangentswarm #839)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ver/tangentswarm.flow-live
+Environment=PYTHONPATH=%h/ver/tangentswarm.flow-live
+Environment=PATH=%h/bin:%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.venvs/swarm-tmux/bin/python -m tangentswarm.scheduledci run nightly
+TimeoutStartSec=infinity
+TimeoutStopSec=300

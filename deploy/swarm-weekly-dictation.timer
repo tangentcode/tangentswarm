@@ -1,0 +1,12 @@
+# Every Monday, after the nightly run: the dictation drive of platform (tangentswarm #839).
+# See swarm-weekly-dictation.service.
+[Unit]
+Description=Weekly: the dictation check of platform main
+
+[Timer]
+OnCalendar=Mon *-*-* 04:43:00 America/New_York
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
