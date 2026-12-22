@@ -78,9 +78,12 @@ setup_retry_minutes = 30
 runner_retry_minutes = 2
 runner_retry_max = 3
 # suites: the scripts/affected-tests groups to run (the ones GitHub Merging runs). Default
-# for tangentcode/platform: vitest, api-docs, rs, ptw-ref, ci, mna, mna-diagram; other repos
-# run every group.
+# for tangentcode/platform: vitest, api-docs, rs, ptw-ref, ci, mna, mna-app, mna-diagram, auth,
+# auth-postgres; other repos run every group. auth-postgres is the auth group on a throwaway
+# Postgres 17 server that the runner starts and stops (tangentswarm #838).
 # suites = { "tangentcode/platform" = ["vitest", "rs", "mna"] }
+# postgres_bin: the directory of initdb and postgres for that server (one value for the host).
+# postgres_bin = "/usr/lib/postgresql/17/bin"
 # A local run whose test execution takes longer than this is stopped and fails. The time it
 # waits for runner.lock or a test slot does not count (tangentswarm #737).
 timeout_minutes = 30

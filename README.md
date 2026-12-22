@@ -333,6 +333,7 @@ tangentswarm/
   scopereap.py     kill the processes a dead worker left in its scope in swarm-workers.slice (#552)
   cirunner.py      swarm-ci-runner: the self-hosted CI runner rules, run check and job hook
   localtests.py    swarm-staging-tests: local or GitHub Merging tests, per repo
+  testpg.py        run one command against a throwaway Postgres server (the auth-postgres group, #838)
   mergequeue.py    the merge-queue tmux window: the Merging place and its local test run, live, and the header status (#779)
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
@@ -1466,7 +1467,7 @@ The mode of a repo is the first of: the switch above (the file
 `[staging_tests] mode` table in config.toml, the prototype file
 `~/.local/state/swarm-flow/test-mode` (tangentcode/platform only), and `github`. A repo whose
 checkout has no `scripts/affected-tests` stays on `github`. The other `[staging_tests]` keys
-(checkout, venv, python_requirements, python, suites, timeout_minutes, wait_timeout_minutes,
+(checkout, venv, python_requirements, python, suites, postgres_bin, timeout_minutes, wait_timeout_minutes,
 setup_retry_minutes, runner_retry_minutes, runner_retry_max) are in `config.example.toml`.
 
 `timeout_minutes` (default 30) counts only test execution (#737). The time a run waits for
@@ -1486,6 +1487,19 @@ session in the test homes under its `CARGO_TARGET_DIR/tmp` (found by the `TMPDIR
 driver and browser): one run at a time holds `runner.lock`, so such a session is a leftover.
 A process that will not die, or a group that fails on `session "..." is already running`
 for a session older than the group, is status `error` (run again later), not a PR failure.
+
+**The auth suites (tangentswarm #838).** For tangentcode/platform the runner runs the `auth` group
+of `scripts/affected-tests` two times, as the two jobs of `auth.yml` do: `auth` on SQLite, and
+`auth-postgres` on Postgres 17. A `suites` setting names each of them on its own.
+`auth-postgres` runs under `tangentswarm/testpg.py`: it makes a new cluster in
+`~/.local/state/swarm-flow/local-pg`, starts it on a free port of 127.0.0.1 with a random
+password, sets `AUTH_TEST_DB`, runs `npm test`, stops the server and removes the cluster. It never
+uses the host's own Postgres on port 5432. The host needs the Postgres 17 server programs
+(`postgres_bin`, default `/usr/lib/postgresql/17/bin`) and the `en_US.UTF-8` locale. A server that
+does not start, or that dies during the tests, is status `error` (run again later), not a PR
+failure. `auth` has no tracked lockfile, so its packages come from `npm install`, kept per
+`package.json` and Node version in `local-test-deps`; remove `auth-unlocked-*` there to get newer
+packages. The runner tests PR heads merged onto main; it does not run on a push to main.
 
 **Speed (tangentswarm #803).** The Merging groups run in test-slot's Merging slice, not in the
 workers' slice (test-slot, item "Merging jobs" below), and up to 2 groups of a run run at once.
