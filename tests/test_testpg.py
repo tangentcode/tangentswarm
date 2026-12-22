@@ -20,7 +20,7 @@ import time
 import pytest
 
 from tangentswarm import localtests as L, suiteprogress, testpg
-from test_localtests_parallel import Group, cfg, runner  # noqa: F401 - cfg is a fixture
+from test_localtests_parallel import Group, runner
 
 PTW, TS = 'tangentcode/platform', 'tangentcode/tangentswarm'
 H = 'cafebabe' * 5
@@ -193,7 +193,7 @@ def test_a_real_postgres_17_server(tmp_path):
 
 # -- the groups of the runner -----------------------------------------------------------------
 
-def test_platform_auth_runs_on_both_backends(cfg):  # noqa: F811
+def test_platform_auth_runs_on_both_backends(cfg):
     cfg('[staging_tests]\npostgres_bin = "/x/pg/bin"\n')
     g = Group('auth', ['npm', 'test'], 'auth')
     out = L.add_postgres_groups(PTW, [Group('ci', ['x']), g, Group('mcp', ['y'])])
