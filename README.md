@@ -2989,9 +2989,11 @@ the repo. `tangentswarm/config.example.toml` shows the shape.
 and every 5 seconds, it checks the file. When the file changed, it takes the new `[project]`
 and `[[boards]]` entries and logs `config reloaded; new repos: ...`. So a repo that you add to
 a board needs no restart of swarm-webhook. It waits until the file is 2 seconds old
-(`config.SETTLE`), because a newer file can be half written. It refuses a file that it cannot
-read, a bad board entry, or a `[project]` with no `id`: the old boards stay, and the log says
-why. A value that another module reads at import still needs a restart. The other daemons
+(`config.SETTLE`), because a newer file can be half written. The deliveries stay in the inbox
+until then. It refuses a file that it cannot read, a bad board entry, or a `[project]` with no
+`id`: the old boards stay, and the log says why. A missing file is the same. While the file is
+refused, a delivery of a repo or project that is on no board waits in the inbox for up to one
+day (`webhook.REFUSED_HOLD`), and it runs when you correct the file. A value that another module reads at import still needs a restart. The other daemons
 (swarm-promoted, the MCP servers) also need a restart to see a new repo.
 
 **A card of another owner's repo (tangentswarm #544, #851).** GitHub can leave the card out of

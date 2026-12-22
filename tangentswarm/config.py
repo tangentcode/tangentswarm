@@ -40,20 +40,30 @@ def _stamp(p):
     return st.st_mtime_ns, st.st_size, st.st_ino
 
 
+class Settling(Exception):
+    """The config file is new, but it may be half written: read it a moment later."""
+
+
 def changed(now=time.time):
     """tangentswarm #851: (data, stamp) of the config file when it is not the one in the cache,
-    else None. The cache is not touched: the caller checks data, then calls keep(). None also
-    when nothing was loaded yet, when the file is gone (the placeholders never replace a real
-    config) and while it changed less than SETTLE s ago. A file that is not TOML raises."""
+    else None (None also when nothing was loaded yet). The cache is not touched: the caller
+    checks data, then calls keep(). A new file that is not used yet is never None, so the
+    caller can wait for it: Settling while it changed less than SETTLE s ago or during the
+    read, FileNotFoundError when the loaded file is gone (an editor may be replacing it; the
+    placeholders never replace a real config), and the TOML error of a bad file."""
     p = path()
     stamp = _stamp(p)
-    if p not in _cache or stamp is None or stamp == _stamps.get(p):
+    if p not in _cache or stamp == _stamps.get(p):
         return None
+    if stamp is None:
+        raise FileNotFoundError(f'{p.name} is gone')
     if 0 <= now() - stamp[0] / 1e9 < SETTLE:
-        return None
+        raise Settling(p.name)
     with open(p, 'rb') as f:
         data = tomllib.load(f)
-    return (data, stamp) if _stamp(p) == stamp else None  # it changed during the read: next time
+    if _stamp(p) != stamp:
+        raise Settling(p.name)
+    return data, stamp
 
 
 def keep(data, stamp):

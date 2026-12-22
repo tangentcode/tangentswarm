@@ -98,7 +98,7 @@ def cfg(tmp_path, monkeypatch):
     monkeypatch.setenv('TANGENTSWARM_CONFIG', str(p))
     monkeypatch.setattr(config, '_cache', {})
     monkeypatch.setattr(config, '_stamps', {})
-    for k in ('BOARDS', 'DEFAULT', 'REPOS', 'BY_ID', 'OPTION', 'PROJECT_ID', 'STATUS_FIELD', '_refused'):
+    for k in ('BOARDS', 'DEFAULT', 'REPOS', 'BY_ID', 'OPTION', 'PROJECT_ID', 'STATUS_FIELD', '_refused', 'reload_waits'):
         monkeypatch.setattr(board, k, getattr(board, k))  # put back after the test
     write(toml([OWN]))
     config.load()
@@ -128,14 +128,95 @@ def test_a_bad_config_keeps_the_old_boards_and_is_told_once(cfg, bad):
     assert board.reload() and board.for_repo(FORK)
 
 
-def test_a_file_that_may_be_half_written_waits_and_a_gone_file_is_ignored(cfg):
+def test_a_file_that_may_be_half_written_waits_and_a_gone_file_keeps_the_boards(cfg):
     old = board.BOARDS
     cfg(toml([OWN, FORK]), age=0)
-    assert board.reload() is None and board.BOARDS is old
+    assert board.reload() is None and board.BOARDS is old and board.reload_waits == board.SETTLING
     cfg(toml([OWN, FORK]))
-    assert board.reload()
+    assert board.reload() and board.reload_waits is None
     cfg.path.unlink()
-    assert board.reload() is None and board.for_repo(FORK)
+    assert 'refused' in board.reload() and board.for_repo(FORK) and board.reload_waits == board.REFUSED
+
+
+def test_a_file_that_changes_during_the_read_is_not_taken(cfg, monkeypatch):
+    cfg(toml([OWN, FORK]))
+    real = config.tomllib.load
+
+    def load(f):
+        data = real(f)
+        cfg(toml([OWN]))
+        return data
+    monkeypatch.setattr(config.tomllib, 'load', load)
+    assert board.reload() is None and board.reload_waits == board.SETTLING and board.for_repo(FORK) is None
+
+
+@pytest.fixture
+def inbox(tmp_path, monkeypatch):
+    """run() drains the inbox and returns the deliveries handled in that pass; on_handle runs
+    in each."""
+    monkeypatch.setattr(W, 'INBOX', tmp_path / 'inbox')
+    monkeypatch.setattr(W, 'held_behind', lambda *a: False)
+    seen = []
+
+    def handle(event, payload, delivery, ex, **kw):
+        assert not W._off_board(event, payload) or run.off_board_ok
+        seen.append(delivery)
+        run.on_handle()
+
+    def run():
+        seen.clear()
+        W.drain(ex_factory=lambda: None)
+        return list(seen)
+    run.on_handle, run.off_board_ok = (lambda: None), False
+    monkeypatch.setattr(W, 'handle', handle)
+    return run
+
+
+def put(delivery, repo):
+    W.enqueue('issues', delivery, {'repository': {'full_name': repo}})
+
+
+def test_deliveries_wait_in_order_while_a_new_config_settles(cfg, inbox):
+    """Codex on PR #861: an event right after the repo was added was judged with the old boards
+    and lost. A move on a new project (no repo in the payload) waits too."""
+    cfg(toml([OWN, FORK]).replace('PVT_9', 'PVT_new'), age=0)
+    put('new', FORK)
+    put('old', OWN)
+    W.enqueue('projects_v2_item', 'move', {'projects_v2_item': {'project_node_id': 'PVT_new'}})
+    assert inbox() == [] and len(list(W.INBOX.glob('*.json'))) == 3
+    os.utime(cfg.path, (1e9, 1e9))  # settled
+    assert inbox() == ['new', 'old', 'move'] and not list(W.INBOX.glob('*.json'))
+
+
+@pytest.mark.parametrize('broken', ['bad', 'gone'])
+def test_a_new_repo_waits_for_a_refused_config_and_the_others_go_on(cfg, inbox, broken):
+    cfg('[project\n')
+    if broken == 'gone':
+        cfg.path.unlink()
+    put('new1', FORK)
+    W.enqueue('projects_v2_item', 'move', {'projects_v2_item': {'project_node_id': 'PVT_new'}})
+    put('old', OWN)
+    put('new2', FORK)
+    # the file is corrected in the middle of the pass: new2 must not overtake new1
+    inbox.on_handle = lambda: cfg(toml([OWN, FORK]).replace('PVT_9', 'PVT_new'))
+    assert inbox() == ['old']
+    inbox.on_handle = lambda: None
+    assert inbox() == ['new1', 'move', 'new2']
+
+
+def test_a_refused_config_does_not_hold_a_delivery_for_ever(cfg, inbox, monkeypatch):
+    cfg('[project\n')
+    put('new', FORK)
+    assert inbox() == []
+    monkeypatch.setattr(W, 'REFUSED_HOLD', 0)
+    inbox.off_board_ok = True
+    assert inbox() == ['new']
+
+
+def test_an_off_board_repo_does_not_wait_when_the_config_is_in_use(cfg, inbox):
+    put('other', FORK)
+    inbox.off_board_ok = True
+    assert inbox() == ['other']
 
 
 def test_the_webhook_takes_the_new_repo_before_its_next_delivery(cfg, tmp_path, monkeypatch):

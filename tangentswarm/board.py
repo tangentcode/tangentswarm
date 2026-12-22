@@ -342,6 +342,8 @@ DEFAULT = BOARDS[0]
 REPOS = tuple(r for b in BOARDS for r in b.repos)
 BY_ID = _by_id(BOARDS)
 _refused = None  # the error of the last config that reload() refused: told once
+SETTLING, REFUSED = 'settling', 'refused'
+reload_waits = None  # why the boards are older than the config file now: SETTLING, REFUSED or None
 
 
 def reload():
@@ -350,17 +352,23 @@ def reload():
     log, or None when nothing changed. Call it between two units of work, from one thread: a
     Board that a caller holds is not changed. A config that cannot be read, or that has a bad
     board or no [project] id, is refused: the old boards stay, and it is told once.
+    reload_waits says after each call if the file has a config that is not in use yet.
     Values that another module read at its import stay until a restart."""
-    global BOARDS, DEFAULT, REPOS, BY_ID, OPTION, PROJECT_ID, STATUS_FIELD, _refused
+    global BOARDS, DEFAULT, REPOS, BY_ID, OPTION, PROJECT_ID, STATUS_FIELD, _refused, reload_waits
     try:
         got = _config.changed()
         if not got:
+            _refused = reload_waits = None
             return None
         cfg, stamp = got
         if PROJECT_ID and not (cfg.get('project') or {}).get('id'):
             raise ValueError('no [project] id')
         boards = _config_boards(cfg)
+    except _config.Settling:
+        reload_waits = SETTLING
+        return None
     except Exception as e:
+        reload_waits = REFUSED
         why = f"{type(e).__name__}: {str(e)[:200]}"
         if why == _refused:
             return None
@@ -369,6 +377,7 @@ def reload():
     old = set(all_repos())
     _config.keep(cfg, stamp)
     BOARDS, DEFAULT, BY_ID, _refused = boards, boards[0], _by_id(boards), None
+    reload_waits = None
     REPOS = tuple(r for b in boards for r in b.repos)
     OPTION, PROJECT_ID, STATUS_FIELD = DEFAULT.option, DEFAULT.id, DEFAULT.status_field
     new = set(all_repos())
