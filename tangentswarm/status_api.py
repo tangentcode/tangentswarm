@@ -112,7 +112,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import auth as A
-from . import board, eventdb, intake, paths
+from . import board, config, eventdb, intake, paths
 from . import usage as U
 
 DEFAULT_PORT = int(os.environ.get('SWARM_API_PORT', '8779'))
@@ -800,7 +800,7 @@ def _whoami(ctx, who, qs, body):
 
 @route('GET', r'/api/swarms')
 def _swarms(ctx, who, qs, body):
-    return {'swarms': swarms()}
+    return {'swarms': swarms(), 'display_timezone': config.display_timezone()}   # #855
 
 
 @route('GET', r'/api/swarms/(?P<b>\d+)/places')

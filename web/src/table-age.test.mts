@@ -2,6 +2,7 @@
 // tangentswarm #664: the stopwatch column of the Table view (the time since the last real touch,
 // in a flow heat color) and the event history popup of a row.
 import {describe, expect, it} from 'vitest'
+import {fmtStamp} from './display-tz.ts'
 import {AGE_TIP, CREATED_TIP, HEAT, ageCell, buildTable, clickSort, createdCell, DEFAULT_OPTS, sortRows, fmtAge, heatOf, historyHtml, lastTouch, latestRequest, rowKeys, rowEvents, tableHtml, tableRows, type HistEvent, type Row} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
@@ -235,7 +236,7 @@ describe('createdCell', () => {
 
   it('has a tooltip with the age and the creation time', () => {
     const r = rowOf([issue(R, 1, 'In Progress', made(5 * HOUR))], 1)
-    const tip = `created 5h ago (${new Date(NOW - 5 * HOUR).toLocaleString()})`
+    const tip = `created 5h ago (${fmtStamp(NOW - 5 * HOUR)})`
     expect(createdCell(r, NOW)).toContain(`title="${tip}"`)
   })
 

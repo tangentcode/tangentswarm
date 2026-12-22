@@ -8,12 +8,14 @@ goes to stderr once, so a missing file shows instead of failing in silence.
 import os
 import sys
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10: the tomli backport (a dependency there only)
     import tomli as tomllib
 
+DEFAULT_DISPLAY_TIMEZONE = 'America/New_York'  # tangentswarm #855
 EXAMPLE = Path(__file__).resolve().parent / 'config.example.toml'  # package data: in the wheel too
 _cache = {}
 
@@ -45,6 +47,22 @@ def get(*keys, default=None):
             return default
         d = d[k]
     return d
+
+
+def display_timezone():
+    """The IANA time zone of the times on the status page: [web] display_timezone (#855).
+
+    Unset or empty: DEFAULT_DISPLAY_TIMEZONE. A name that is not a time zone also gives the
+    default, with a warning on stderr, so a typo does not stop the page."""
+    v = get('web', 'display_timezone')
+    if v is None or v == '':
+        return DEFAULT_DISPLAY_TIMEZONE
+    try:
+        return ZoneInfo(v.strip()).key
+    except (AttributeError, ValueError, OSError, ZoneInfoNotFoundError):
+        print(f'tangentswarm: [web] display_timezone {v!r} is not a time zone: using '
+              f'{DEFAULT_DISPLAY_TIMEZONE}', file=sys.stderr)
+        return DEFAULT_DISPLAY_TIMEZONE
 
 
 def files(*keys):

@@ -196,7 +196,7 @@ move an issue card.
     Waiting (gray). `issue_events.py` gives each event a phase signal (`phase`): a worker start
     (the `worker-start` row of any launcher, or a launch row) or resume is dev, a Codex round is review, the place tests are tests, tests green to the gate
     is CI, and Codex results, a held resume, Ready and the waiting columns are waiting. Column
-    moves are the fallback, by the swarm or by hand (the Status edit of the board item); an event with no signal is a tick only. Clock labels (ET) are above
+    moves are the fallback, by the swarm or by hand (the Status edit of the board item); an event with no signal is a tick only. Clock labels (in the display time zone) are above
     the bar, a tick and a dot mark each event, a block's tooltip gives its phase, times,
     duration, reason and event count, and the legend gives each phase's total and percent.
     A click on a block or a legend pill limits the list to that span or phase, and a filter line
@@ -299,10 +299,18 @@ move an issue card.
   "unknown". A click on a bar opens its detail. The strip is the only place that shows the
   limits: the page has no limits side panel (tangentswarm #548). When the limits do not load
   and there are no bars yet, the strip shows the error.
+- The display time zone (tangentswarm #855, `src/display-tz.ts`). Every time on the page is in
+  one zone, with its label (`ET`): the header clock, the events panel, the tooltips and popovers,
+  the time bar of the history and the bins of the merged-PRs chart. The zone is
+  `[web] display_timezone` in the config, an IANA name. The default is `America/New_York`. A
+  name that is not a time zone gives the default, and `dump_config.py` writes a warning. The
+  server reads the config once at start, so restart it after a change. The uptime answer gives
+  the zone to the page (`display_timezone`), and the page draws its times again when it changes.
+  `swarm-api` gives the same value in `GET /api/swarms`.
 - The merged-PRs chart (tangentswarm #723, `src/merged-chart.ts`) is a thin row under the usage
   strip: a stacked bar chart of the PRs merged to the default branch, one color per repo, and
   the total of the shown window ("545 in 14d").
-  - Day and Hour pick the bar size. The bars are ET days and ET hours. The default window is
+  - Day and Hour pick the bar size. The bars are days and hours of the display time zone. The default window is
     the last 14 days (Day) or the last 48 hours (Hour).
     On the fall-back day the two 01:00 hours are two bars (the second says "(2nd)"), and the
     day bar is 25 hours long. The spring-forward day has no 02:00 bar.
@@ -345,7 +353,7 @@ move an issue card.
   of the tmux session). The Events button in the header opens it as a split view at the bottom
   of the page (drag its top edge to resize). Its Pop out button opens it alone in a pop-up
   window (`?panel=events`). It has one screen:
-  - One row per swarm event of today (ET), newest at the bottom, with the same merged rows
+  - One row per swarm event of today (the ET day of the events DB, whatever the display time zone), newest at the bottom, with the same merged rows
     as the terminal view. Every event is in the list (tangentswarm #584), also an event that
     the swarm took no action on: a new issue, a new comment, a review, a push.
   - A row has three parts: the time, what happened, and what the swarm did about it.
@@ -549,7 +557,7 @@ must pass `Host`.
 ### Tests
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
-`web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`,
+`web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`, `web/src/display-tz.test.mts`,
 `web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639), `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)

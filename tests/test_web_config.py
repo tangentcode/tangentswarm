@@ -462,3 +462,28 @@ def test_the_windows_snapshot_gives_the_merge_queue_status_and_window_pane(dump_
     assert ds.merge_queue(rows[:1])['pane'] == ''
     monkeypatch.setattr(mergequeue, 'WINDOW', '')
     assert ds.merge_queue(rows)['pane'] == ''
+
+
+# ---- tangentswarm #855: the display time zone of the status page --------------------------
+
+def test_display_timezone_comes_from_the_config(webconfig):
+    wc = webconfig('[web]\ndisplay_timezone = "Europe/London"\n')
+    assert wc.settings()['display_timezone'] == 'Europe/London'
+
+
+@pytest.mark.parametrize('toml', ['[project]\nnumber = 4\n', '[web]\ndisplay_timezone = ""\n'])
+def test_display_timezone_defaults_to_eastern_time(webconfig, capsys, toml):
+    assert webconfig(toml).settings()['display_timezone'] == 'America/New_York'
+    assert 'display_timezone' not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('value', ['"Mars/Olympus"', '"../etc/passwd"', '"America"', '" "', '5'])
+def test_a_bad_display_timezone_falls_back_with_a_warning(webconfig, capsys, value):
+    assert webconfig(f'[web]\ndisplay_timezone = {value}\n').settings()['display_timezone'] == 'America/New_York'
+    assert 'display_timezone' in capsys.readouterr().err
+
+
+def test_the_example_config_sets_eastern_time():
+    from tangentswarm import config
+    with open(config.EXAMPLE, 'rb') as f:
+        assert config.tomllib.load(f)['web']['display_timezone'] == 'America/New_York'

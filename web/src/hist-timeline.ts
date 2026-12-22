@@ -3,6 +3,8 @@
 // phases. issue_events.py gives each event a phase signal; timeSpans() turns them into spans.
 // A click on a block or a legend pill filters the event list to that phase or that one span.
 
+import { tzFormat, tzLabel, tzOffset } from './display-tz.ts';
+
 export type Phase = 'dev' | 'review' | 'tests' | 'ci' | 'wait';
 export const PHASES: Phase[] = ['dev', 'review', 'tests', 'ci', 'wait'];
 export const PHASE_NAME: Record<Phase, string> = {
@@ -137,27 +139,22 @@ export function fmtDur(ms: number): string {
   return h % 24 ? `${Math.floor(h / 24)}d ${h % 24}h` : `${Math.floor(h / 24)}d`;
 }
 
-const ET = 'America/New_York';
-// A clock time in ET: 4:15 PM; with the day when the bar is longer than a day: Dec 17 4:15 PM.
+// A clock time in the display zone (display-tz.ts): 4:15 PM; with the day when the bar is longer than a day: Dec 17 4:15 PM.
 export function fmtClock(ms: number, withDay = false): string {
-  const o: Intl.DateTimeFormatOptions = { timeZone: ET, hour: 'numeric', minute: '2-digit' };
+  const o: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' };
   if (withDay) Object.assign(o, { month: 'short', day: 'numeric' });
-  return new Date(ms).toLocaleString('en-US', o).replace(',', '');
+  return tzFormat('en-US', o).format(new Date(ms)).replace(',', '');
 }
 
-const etDay = (ms: number): string => new Date(ms).toLocaleDateString('en-US', { timeZone: ET });
+const dayOf = (ms: number): string => tzFormat('en-US', { year: 'numeric', month: 'numeric', day: 'numeric' }).format(new Date(ms));
 
-// The clock marks between start and end: at most about 5, on round ET times.
+// The clock marks between start and end: at most about 5, on round times of the display zone.
 const STEPS = [15, 30, 60, 120, 180, 360, 720, 1440, 2880, 10080].map((m) => m * 60000);
 export function clockMarks(start: number, end: number): number[] {
   const len = end - start;
   if (!(len > 0)) return [];
   const step = STEPS.find((s) => len / s <= 5) || STEPS[STEPS.length - 1];
-  // the ET offset (whole hours here), so day marks fall on ET midnight
-  const p = new Intl.DateTimeFormat('en-US', { timeZone: ET, hour12: false, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric' })
-    .formatToParts(new Date(start)).reduce((a, x) => ({ ...a, [x.type]: x.value }), {} as Record<string, string>);
-  const asUtc = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute);
-  const off = asUtc - Math.floor(start / 60000) * 60000;
+  const off = tzOffset(start);   // so day marks fall on midnight of the display zone
   const out: number[] = [];
   let t = Math.ceil((start + off) / step) * step - off;
   for (; t < end && out.length < 12; t += step) if (t > start) out.push(t);
@@ -175,13 +172,13 @@ export function timelineHtml(spans: Span[], events: TimedEvent[], f: HistFilter,
   const start = spans[0].start;
   const end = spans[spans.length - 1].end;
   const len = Math.max(1, end - start);
-  const withDay = etDay(start) !== etDay(end);
+  const withDay = dayOf(start) !== dayOf(end);
   const x = (t: number) => Math.min(100, Math.max(0, ((t - start) / len) * 100));
   const sel = selected(spans, f);
   const blocks = spans.map((s, i) => {
     const on = !!f && sel.includes(s);
     const cls = `tl-block ph-${s.phase}${f ? (on ? ' on' : ' dim') : ''}${f && f.span === i ? ' one' : ''}`;
-    const tip = `${PHASE_NAME[s.phase]} \u00b7 ${fmtClock(s.start, withDay)} - ${fmtClock(s.end, withDay)} \u00b7 ${fmtDur(s.end - s.start)}`
+    const tip = `${PHASE_NAME[s.phase]} \u00b7 ${fmtClock(s.start, withDay)} - ${fmtClock(s.end, withDay)} ${tzLabel(s.end)} \u00b7 ${fmtDur(s.end - s.start)}`
       + (s.reasons.length ? `\n${s.reasons[0]}${s.reasons.length > 1 ? `; later: ${s.reasons[s.reasons.length - 1]}` : ''}` : '')
       + `\n${s.events} ${s.events === 1 ? 'event' : 'events'}`;
     return `<button type="button" class="${cls}" data-phase="${s.phase}" data-span="${i}" style="left:${x(s.start).toFixed(3)}%;width:${(x(s.end) - x(s.start)).toFixed(3)}%" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`;
@@ -205,8 +202,8 @@ export function timelineHtml(spans: Span[], events: TimedEvent[], f: HistFilter,
       ? `Showing ${PHASE_NAME[f.phase]} only \u00b7 ${sel.length} ${sel.length === 1 ? 'span' : 'spans'}, ${fmtDur(total)}`
       : `Showing one ${PHASE_NAME[f.phase]} span \u00b7 ${fmtDur(total)}`;
     const when = sel.slice(0, 6).map((s) => `${fmtClock(s.start, withDay)}-${fmtClock(s.end, withDay)}`).join(', ') + (sel.length > 6 ? ', ...' : '');
-    line = `<div class="tl-filter"><span>${esc(what)}${when ? ` \u00b7 ${esc(when)}` : ''}</span><button type="button" class="tl-clear" title="show all the events (Escape)">\u00d7 clear filter</button></div>`;
+    line = `<div class="tl-filter"><span>${esc(what)}${when ? ` \u00b7 ${esc(when)} ${esc(tzLabel(end))}` : ''}</span><button type="button" class="tl-clear" title="show all the events (Escape)">\u00d7 clear filter</button></div>`;
   }
-  const head = `<div class="tl-head">Where the time went <span class="muted">${esc(fmtDur(end - start))}${done ? '' : ' so far'}</span></div>`;
+  const head = `<div class="tl-head">Where the time went <span class="muted">${esc(fmtDur(end - start))}${done ? '' : ' so far'} \u00b7 times in ${esc(tzLabel(end))}</span></div>`;
   return `<div class="tv-timeline">${head}${labels}<div class="tl-bar">${blocks}<div class="tl-ticks">${ticks}</div></div><div class="tl-dots">${ticks}</div><div class="tl-legend">${pills}</div>${line}</div>`;
 }

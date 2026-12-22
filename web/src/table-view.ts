@@ -6,6 +6,7 @@
 import { boardKeyOf, boardTag, columnOfStatus, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
 import { replyHtml, replyTarget, type ReplyOf } from './needs-input-reply.ts';
+import { fmtStamp } from './display-tz.ts';
 import { PHASE_NAME, filterEvents, spanAt, timeSpans, timelineHtml, type HistFilter } from './hist-timeline.ts';
 
 export type Mark = {
@@ -699,7 +700,7 @@ export function whyTip(st: WhyState | undefined, column: string): string {
   return '';
 }
 const whenHtml = (at: number, now: number): string =>
-  (at > 0 ? `<span class="pwhen" title="${esc(new Date(at * 1000).toISOString())}">${esc(fmtAge(now - at * 1000))} ago</span>` : '');
+  (at > 0 ? `<span class="pwhen" title="${esc(fmtStamp(at * 1000))}">${esc(fmtAge(now - at * 1000))} ago</span>` : '');
 const linkHtml = (url: string | undefined, text: string): string => {
   const href = safeUrl(url || '');
   return href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : esc(text);
@@ -821,7 +822,7 @@ export function ageCell(r: Row, touched: Touched | null | undefined, now: number
   const t = lastTouch(r, touched);
   if (!t) return `<td class="t age age-none clickable" title="${esc(touched ? 'no real touch in the events of the last 14 days: click for its events' : 'loading the touch times')}">-</td>`;
   const age = Math.max(0, now - t);
-  const tip = `last real touch ${fmtAge(age)} ago (${new Date(t).toLocaleString()}): click for its events`;
+  const tip = `last real touch ${fmtAge(age)} ago (${fmtStamp(t)}): click for its events`;
   return `<td class="t age age-${heatOf(age)} clickable" title="${esc(tip)}">${fmtAge(age)}</td>`;
 }
 
@@ -833,7 +834,7 @@ export function createdCell(r: Row, now: number): string {
   const c = Number(r.created);
   if (!(Number.isFinite(c) && c > 0)) return '<td class="t cage age-none" title="creation time not known">-</td>';
   const age = Math.max(0, now - c);
-  const tip = `created ${fmtAge(age)} ago (${new Date(c).toLocaleString()})`;
+  const tip = `created ${fmtAge(age)} ago (${fmtStamp(c)})`;
   return `<td class="t cage age-${heatOf(age)}" title="${esc(tip)}">${esc(fmtAge(age))}</td>`;
 }
 
@@ -896,7 +897,7 @@ export function historyHtml(r: Row, state: 'loading' | { error: string } | HistE
         const what = href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(e.what || e.status || '-')}</a>` : esc(e.what || e.status || '-');
         const resp = e.error ? `<span class="reason">${esc(e.error)}</span>` : e.response ? `<span class="hresp">${esc(e.response)}</span>` : '';
         const text = e.text ? `<div class="htext">${esc(e.text)}</div>` : '';
-        return `<li class="hitem${e.touch ? '' : ' noise'}" title="${esc(`${e.at || ''}${e.touch ? '' : ' - does not reset the stopwatch'}`)}">${sq}<span class="hwhen mono">${esc(when)}</span><span class="href mono">${esc(String(e.ref || '').startsWith('item:') ? 'card' : shortRef({ repo: String(e.ref || '').split('#')[0], number: Number(String(e.ref || '').split('#')[1]) || null }))}</span>${what} ${resp}${text}</li>`;
+        return `<li class="hitem${e.touch ? '' : ' noise'}" title="${esc(`${t ? fmtStamp(t) : e.at || ''}${e.touch ? '' : ' - does not reset the stopwatch'}`)}">${sq}<span class="hwhen mono">${esc(when)}</span><span class="href mono">${esc(String(e.ref || '').startsWith('item:') ? 'card' : shortRef({ repo: String(e.ref || '').split('#')[0], number: Number(String(e.ref || '').split('#')[1]) || null }))}</span>${what} ${resp}${text}</li>`;
       }).join('')}</ul>`;
     body = timelineHtml(spans, all, f, !!r.done) + list;
   }

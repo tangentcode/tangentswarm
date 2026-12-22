@@ -36,3 +36,15 @@ describe('loadConfig: the header load', () => {
     expect(loadConfig({}, run(BASE))).toMatchObject({loadHistory: '', loadPerCpu: 0})
   })
 })
+
+// tangentswarm #855: the time zone that the uptime answer gives to the page.
+describe('loadConfig: the display time zone', () => {
+  it('takes the zone of the config', () => {
+    expect(loadConfig({}, run({...BASE, display_timezone: 'Europe/London'})).displayTimezone).toBe('Europe/London')
+  })
+
+  it('is Eastern Time when the zone is missing or unknown', () => {
+    expect(loadConfig({}, run(BASE)).displayTimezone).toBe('America/New_York')
+    expect(loadConfig({}, run({...BASE, display_timezone: 'Mars/Olympus'})).displayTimezone).toBe('America/New_York')
+  })
+})

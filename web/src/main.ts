@@ -5,6 +5,7 @@ import './merged-chart.ts';
 import './swarm-events.ts';
 import { SHELL_HTML } from './shell.ts';
 import { checkVersionFile, createBuildWatch, pageSha } from './build-watch.ts';
+import { fmtDayTime, fmtStamp, fmtTime, onDisplayTz } from './display-tz.ts';
 import { agentsLine, capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
@@ -77,7 +78,7 @@ function ago(unixS, nowS) {
 
 function clock(unixS) {
   if (!unixS) return '';
-  return new Date(unixS * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  return fmtDayTime(unixS * 1000);
 }
 
 // Job 4: the board column (Project status) of the worker's card, from the cached board data.
@@ -166,7 +167,7 @@ function render(data) {
   capacityEl.textContent = cap.text;
   capacityEl.className = `capacity ${cap.cls}`;
   agentsActiveEl.textContent = agentsLine(data.capacity);   // the Table view status line (#663)
-  updatedEl.textContent = `tmux session ${data.session} · updated ${new Date(data.generated_at * 1000).toLocaleTimeString()}`;
+  updatedEl.textContent = `tmux session ${data.session} · updated ${fmtTime(data.generated_at * 1000)}`;
 
   let windows = [...(data.windows || [])];
   if (onlyClaude.checked) windows = windows.filter((w) => w.state === 'working' || w.state === 'idle' || w.state === 'limit');
@@ -360,14 +361,13 @@ function showScreen(v, data, first) {
     if (atBottom) el.scrollTop = el.scrollHeight;
     showError('');
     paneUpdatedEl.textContent = s.mode === 'pane'
-      ? `${s.id} · ${new Date(data.generated_at * 1000).toLocaleTimeString()}${data.truncated ? ' · truncated' : ''}`
+      ? `${s.id} · ${fmtTime(data.generated_at * 1000)}${data.truncated ? ' · truncated' : ''}`
       : `saved screen${data.parked_at ? ` · parked ${clock(data.parked_at)}` : ''}${data.truncated ? ' · newest part only' : ''}`;
   }
 }
 
 function fmtTs(ts) {
-  const t = Date.parse(ts || '');
-  return Number.isFinite(t) ? new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' }) : '';
+  return fmtStamp(Date.parse(ts || ''));
 }
 
 function entryHtml(e) {
@@ -1087,8 +1087,8 @@ function renderBoards() {
   const many = all || shown.length > 1;   // the shared layouts: swimlanes, or one set of columns
   swimlanesWrapEl.hidden = !many;
   swimlanesEl.checked = swimlanes;
-  const paused = d.paused_until ? ` · GitHub board reads paused until ${new Date(d.paused_until * 1000).toLocaleTimeString()}` : '';
-  const loaded = `loaded ${new Date(d.generated_at * 1000).toLocaleTimeString()} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
+  const paused = d.paused_until ? ` · GitHub board reads paused until ${fmtTime(d.paused_until * 1000)}` : '';
+  const loaded = `loaded ${fmtTime(d.generated_at * 1000)} · server cache ${Math.round(d.ttl_s / 60)} min${paused}`;
   if (boardsMode === 'table') {
     showEmptyEl.checked = tableOpts.showEmpty;
     const t = buildTable(d.boards, pick, swimlanes, { ...tableOpts, query: tableQuery, solo: tableSolo, workers: workersNow(), touched });
@@ -1345,6 +1345,16 @@ function closeEvents() {
 }
 
 eventsToggleEl.addEventListener('click', () => (eventsEl ? closeEvents() : openEvents()));
+
+// The display time zone changed (#855): it came after the first draw, or the server has a new
+// config. Draw the times on screen again. The elements draw themselves, and an open pane or the
+// Merge Queue modal is drawn again on its next refresh.
+onDisplayTz(() => {
+  if (last) render(last);
+  if (boardsData) renderBoards();
+  drawHist();
+  loadTranscript('reload');   // only when a transcript is open
+});
 
 // The Merge Queue modal (tangentswarm #781, merge-queue.ts). The runner pane is found in the
 // windows snapshot that the page already keeps (last).

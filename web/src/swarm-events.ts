@@ -27,13 +27,14 @@
 // It sends the events "panel-close" and "popout"; the page decides what they do. With the
 // no-popout attribute (the pop-up window itself) there is no Pop out button.
 
+import { fmtStamp, fmtTime24, onDisplayTz, tzLabel } from './display-tz.ts';
 import { apiFetch } from './site-login.ts';
 
 export interface EventRow {
   key: string;
   t: number;          // epoch s
   at: string;         // ISO time, ET
-  time: string;       // HH:MM:SS, ET
+  time: string;       // HH:MM:SS, ET: shown only when t is not known
   status: string;     // handled, queued, failed, skipped, or '' for a server action
   event: string;
   where: string;
@@ -163,6 +164,12 @@ function whatCell(e: EventRow): [string, string] {
   return [what + (e.text ? `: <span class="txt">${esc(e.text)}</span>` : ''), e.what + (e.text ? `: ${e.text}` : '')];
 }
 
+// The time cell: the time of day in the display zone (display-tz.ts), and the full time as its tip.
+function timeCell(e: EventRow): string {
+  const ms = (Number(e.t) || 0) * 1000;
+  return ms > 0 ? `<td class="tm" title="${esc(fmtStamp(ms))}">${esc(fmtTime24(ms))}</td>` : `<td class="tm">${esc(e.time)}</td>`;
+}
+
 export function eventRowHtml(e: EventRow): string {
   const cls = ['ev'];
   if (e.sig_bad) cls.push('sigbad');
@@ -175,7 +182,7 @@ export function eventRowHtml(e: EventRow): string {
   if (e.sig_bad) { tail += ' <span class="sig">SIGNATURE FAILED</span>'; full += ' SIGNATURE FAILED'; }
   else if (e.error) { tail += ` <span class="err">ERROR: ${esc(e.error)}</span>`; full += `  ERROR: ${e.error}`; }
   return `<tr class="${cls.join(' ')}" data-t="${Number(e.t) || 0}" data-key="${esc(e.key)}">`
-    + `<td class="tm">${esc(e.time)}</td><td class="what" title="${esc(whatPlain)}">${what}</td>`
+    + `${timeCell(e)}<td class="what" title="${esc(whatPlain)}">${what}</td>`
     + `<td class="out" title="${esc(full.trim())}">${tail}</td></tr>`;
 }
 
@@ -190,7 +197,7 @@ export function groupRowHtml(g: EventRow[]): string {
   const last = g[g.length - 1];
   const what = `${g.length} bot noise events: ${kinds}`;
   return `<tr class="ev noise group" data-t="${Number(last.t) || 0}" data-key="${esc(g[0].key)}+${g.length}">`
-    + `<td class="tm">${esc(last.time)}</td><td class="what" title="${esc(what)}">${esc(what)}</td>`
+    + `${timeCell(last)}<td class="what" title="${esc(what)}">${esc(what)}</td>`
     + `<td class="out">no action (key s shows each)</td></tr>`;
 }
 
@@ -249,6 +256,7 @@ export class SwarmEvents extends HTMLElement {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private pollSeq = 0;
   private resizeWatch: ResizeObserver | null = null;
+  private offTz: (() => void) | null = null;
 
   constructor() {
     super();
@@ -290,6 +298,7 @@ export class SwarmEvents extends HTMLElement {
     this.autoPref = readAutoScroll(pageStore());
     this.paused = false;
     this.redrawTimer = setInterval(() => this.reshade(), REDRAW_MS);
+    this.offTz = onDisplayTz(() => this.draw());
     // A smaller panel hides the last rows with no scroll event: go to the end again.
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeWatch = new ResizeObserver(() => { if (this.following) this.toBottom(); });
@@ -303,6 +312,8 @@ export class SwarmEvents extends HTMLElement {
     this.active = false;
     if (this.redrawTimer) clearInterval(this.redrawTimer);
     this.redrawTimer = null;
+    this.offTz?.();
+    this.offTz = null;
     if (this.resizeWatch) this.resizeWatch.disconnect();
     this.resizeWatch = null;
     this.sync();
@@ -476,7 +487,7 @@ export class SwarmEvents extends HTMLElement {
     const items = listItems(a, this.skips);
     body.innerHTML = items.length
       ? '<table class="evt"><colgroup><col class="c8"><col class="cwhat"><col></colgroup>'
-        + `<thead><tr><th>time</th><th>what happened</th><th>swarm</th></tr></thead>`
+        + `<thead><tr><th>${esc(`time ${tzLabel()}`)}</th><th>what happened</th><th>swarm</th></tr></thead>`
         + `<tbody>${items.map(itemHtml).join('')}</tbody></table>`
       : `<div class="empty">${esc(a.note || 'No events today yet.')}</div>`;
     foot.textContent = `${footerText(a, this.skips)}    key: s ${this.skips ? 'collapse' : 'show'} bot noise`;

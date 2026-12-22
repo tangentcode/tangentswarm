@@ -7,6 +7,7 @@
 // a second click, or Escape anywhere on the page, closes it.
 // The strip is the only place that shows the limits (tangentswarm #548), so it also shows a
 // failed load: fail(why) writes the error while there are no bars. Bars on screen stay.
+import { onDisplayTz, tzFormat, tzLabel } from './display-tz.ts';
 import { barOf, type Bar, type LimitAccount } from './usage-bars.ts';
 
 export interface LimitsAnswer {
@@ -19,11 +20,10 @@ function esc(s: unknown): string {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
 }
 
-function etTime(epochS: number | null | undefined): string {
+function resetTime(epochS: number | null | undefined): string {
   if (!epochS) return '';
-  return `${new Date(epochS * 1000).toLocaleString('en-US', {
-    timeZone: 'America/New_York', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
-  })} ET`;
+  const ms = epochS * 1000;
+  return `${tzFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(ms))} ${tzLabel(ms)}`;
 }
 
 // The width of a fill is built from a number only, never from the answer's text.
@@ -45,29 +45,33 @@ export function detailHtml(a: LimitAccount): string {
     const rem = w.remaining === null || w.remaining === undefined ? 'unknown'
       : w.unit === '%' ? `${w.remaining}% left` : `${w.remaining}${w.limit ? ` / ${w.limit}` : ''} ${w.unit || ''} left`;
     return `<div class="udw"><span>${esc(w.label)}</span><span>${esc(rem)}</span>`
-      + `<span class="muted">${w.reset_at ? `resets ${esc(etTime(w.reset_at))}` : ''}</span></div>`;
+      + `<span class="muted">${w.reset_at ? `resets ${esc(resetTime(w.reset_at))}` : ''}</span></div>`;
   }).join('');
   return `<div class="udhead"><strong>${esc(a.name)}</strong>${a.plan ? ` <span class="muted">plan ${esc(a.plan)}</span>` : ''}`
     + `${a.api ? ` <span class="muted small">${esc(a.api)}</span>` : ''}</div>`
     + `${a.reason ? `<div class="reason small">${esc(a.reason)}</div>` : ''}`
     + (ws || '<div class="muted small">no window with a number</div>')
-    + `<div class="muted small">source: ${esc(a.source || 'none')}${a.as_of ? ` · as of ${esc(etTime(a.as_of))}` : ''}</div>`;
+    + `<div class="muted small">source: ${esc(a.source || 'none')}${a.as_of ? ` · as of ${esc(resetTime(a.as_of))}` : ''}</div>`;
 }
 
 export class UsageStrip extends HTMLElement {
   private accounts: LimitAccount[] = [];
   private openName: string | null = null;
   private at = 0;
+  private offTz: (() => void) | null = null;
 
   connectedCallback(): void {
     this.addEventListener('click', this.onClick);
     document.addEventListener('keydown', this.onKey);
+    this.offTz = onDisplayTz(() => { if (this.accounts.length) this.draw(); });
     if (!this.innerHTML) this.innerHTML = '<div class="ubars"><span class="muted small">limits loading…</span></div>';
   }
 
   disconnectedCallback(): void {
     this.removeEventListener('click', this.onClick);
     document.removeEventListener('keydown', this.onKey);
+    this.offTz?.();
+    this.offTz = null;
   }
 
   // Keep the newest answer only: an HTTP answer can arrive after a newer push.
