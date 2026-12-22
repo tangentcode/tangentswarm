@@ -2,7 +2,7 @@
 
 Status: specification. Issue #12. Nothing here is built.
 This document does not authorize code, token retrieval, paid API calls, or polling.
-Section "Open questions" lists what the maintainer must confirm before any live work.
+The section "Open questions" lists what the maintainer must confirm before any live work.
 
 ## Why
 
@@ -24,27 +24,38 @@ cases, a low-cost model can give a second, advisory opinion from the screen text
 
 These exist today and stay the source of truth:
 
-- `tangentswarm/agents.py`: `claude_prompt_blank`, `codex_prompt_blank`,
-  `gemini_prompt_blank`, `muse_prompt_blank`, `grok_prompt_blank`, and `claude_prompt(raw)`.
-  `claude_prompt` reads an escape-coded capture and separates a dim/grey ghost
-  suggestion (`suggestion`) from typed input (`input`). `pane_blocked` finds dialogs.
-- `tangentswarm/tick.py`: `classify_screen(screen, prompt_blank)` gives `working`,
-  `menu`, `input`, `asking` or `idle`. `question_line(screen)` finds a pending question.
+- `tangentswarm/agents.py`: `PROMPT_DETECTORS` has one blank-prompt check for each of
+  claude, codex, gemini, muse and grok. `claude_prompt(raw)` reads an escape-coded capture
+  and separates a dim/grey ghost suggestion (`suggestion`) from typed input (`input`). It
+  gives `None` when there is no input box. `pane_blocked` finds dialogs.
+- `tangentswarm/panewatch.py`: `classify(screen, blank, claude, unchanged_s)` gives
+  `shell`, `new`, `working`, `frozen`, `limit`, `resume`, `dialog`, `menu`, `input`,
+  `asking` or `idle` for a Claude pane. `asked(screen)` finds a pending question.
+  `screen_hash(screen)` and `compare` find an unchanged screen. `PaneWatch` makes one
+  capture of each pane per minute.
 - `tangentswarm/tmux_status.py`: `is_busy(screen)` reads only the status area.
-- `tangentswarm/livestate.py`: `PaneWatch` keeps a hash of each pane screen and the time
-  it last changed.
 
-The classifier calls the model only when the deterministic result is "no answer". The
-design defines "no answer" as: no prompt detector for the agent, or `classify_screen`
-gives a class that does not map to a readiness label (see the mapping below).
+`panewatch.PaneWatch` also ACTS on its classes (it can press Enter, run the handoff, or
+send /exit). The readiness classifier must not feed it. A model label is never an input to
+`panewatch.classify` or `panewatch.decide`.
 
-| Deterministic result          | Readiness label     | Model call? |
-|-------------------------------|---------------------|-------------|
-| `working` / `is_busy`         | `busy`              | no          |
-| `menu`, `asking`, blocked     | `question_pending`  | no          |
-| `idle` with a blank prompt    | `ready`             | no          |
-| `input` (real typed text)     | `busy`              | no          |
-| no detector, or no match      | (none)              | yes, if allowed |
+| Deterministic result                     | Readiness label    | Model call?     |
+|------------------------------------------|--------------------|-----------------|
+| `working` / `is_busy`                    | `busy`             | no              |
+| `limit` (waits for its usage reset)      | `busy`             | no              |
+| `menu`, `dialog`, `resume`, `asking`, blocked | `question_pending` | no         |
+| `idle` with a blank prompt               | `ready`            | no              |
+| `input`, and an input box was found      | `busy`             | no              |
+| `shell`, `new`, `frozen`                 | `unknown`          | no              |
+| `input`, but no input box was found      | (none)             | yes, if allowed |
+| no prompt detector for the agent         | (none)             | yes, if allowed |
+| codex, gemini, muse, grok: not busy, not blocked, prompt not blank | (none) | yes, if allowed |
+
+The "no input box" row is important. `classify` gives `input` for every Claude screen
+whose prompt is not blank, and a screen with no input box also counts as not blank. So the
+classifier must also check `claude_prompt(raw) is None`. Without that check, an unfamiliar
+layout becomes `busy` and the model never sees it. `classify` is for Claude screens only:
+the other agents use their prompt detector, `is_busy` and `pane_blocked`.
 
 ## Labels
 
@@ -54,8 +65,9 @@ gives a class that does not map to a readiness label (see the mapping below).
 - the model is off, not configured, or the call fails (network, HTTP error, timeout,
   bad response body);
 - the screen text is stale (see below);
-- the top probability or the confidence is below its threshold;
-- the provider gives a label that is not one of the three model labels.
+- the top probability is below its threshold;
+- the model selects `other` (no label fits the screen);
+- the provider gives an option that is not in the request.
 
 ## Ghost autocomplete
 
@@ -68,7 +80,8 @@ the existing rule applies: treat it as input, so the result errs toward "not rea
 ## Stale output
 
 - Each request carries the screen hash and the capture time.
-- If the capture is older than `max_age_s` (default: the PaneWatch capture interval), the
+- If the capture is older than `max_age_s` (default 60, the pane
+  capture interval), the
   classifier gives `unknown` and makes no call.
 - A cached model answer is valid only for the same screen hash. When the hash changes,
   the old answer is dropped. An old `ready` never stands for a new screen.
@@ -87,113 +100,129 @@ the existing rule applies: treat it as input, so the result errs toward "not rea
 5. Logs and events record only the hash, the length, and the redaction counts. They
    never record the text.
 
-## Candidate provider contract (from public docs, NOT confirmed)
+## Provider contract (candidate: TypeSafe AI "Jev")
 
-No project note names the JEV provider. Public docs describe a product named "Jev" by
-TypeSafe AI (typesafe.ai), a "System One" decision model that returns typed answers with
-probabilities. It fits the issue (low cost, text in, probabilities out). The maintainer
-must confirm that this is the intended JEV (open question 1).
+No project note names the JEV provider. The product that fits the issue is "Jev" by
+TypeSafe AI, a decision model: text in, typed answers with probabilities out, low cost.
+The contract below is confirmed from the official TypeSafe docs. That this product is the
+JEV of the issue is NOT confirmed (open question 1).
 
-Sources, read 2026-11-17 (third-party pages and gateway docs; docs.typesafe.ai was not
-read directly):
-- AIMLAPI reference: https://docs.aimlapi.com/api-references/decision-models/typesafe/jev
-- OpenRouter blog: https://openrouter.ai/blog/insights/what-is-jev/
-- https://flaviocopes.com/jev/ and https://flaviocopes.com/jev-confidence/
-- https://opentweet.io/jev/choice-score-noul
+Official sources, read 2026-12-22. No API call was made.
+- API and OpenAPI schema: https://docs.typesafe.ai/api/system-one
+- Models, price, limits, aliases: https://docs.typesafe.ai/models
+- Probability and confidence: https://docs.typesafe.ai/confidence
+- Errors: https://docs.typesafe.ai/api/errors
+- Known weak points: https://docs.typesafe.ai/model-jaggedness
+- Data handling: https://docs.typesafe.ai/legal
 
-### Routes
+### Endpoint and authentication
 
-| Route       | Endpoint                                     | Auth header                    | Key env var (SDK)   |
-|-------------|----------------------------------------------|--------------------------------|---------------------|
-| TypeSafe    | `POST https://api.typesafe.ai/v1/systemone`  | `Authorization: Bearer <key>`  | `TYPESAFE_API_KEY`  |
-| OpenRouter  | `POST https://openrouter.ai/api/alpha/decisions` | `Authorization: Bearer <key>` | `OPENROUTER_API_KEY` |
-| AIMLAPI     | `POST https://api.aimlapi.com/v1/decisions`  | `Authorization: Bearer <key>`  | (none named)        |
+- `POST https://api.typesafe.ai/v1/systemone`. The processing region can change between
+  requests. `https://api.us.typesafe.ai` processes in the US only, at 1.1 times the price.
+- Header `Authorization: Bearer <key>`. The docs name the env var `TYPESAFE_API_KEY`.
+  Keys come from https://console.typesafe.ai/keys.
+- This is not an OpenAI-compatible chat API. The body has no `messages`.
 
-This is not an OpenAI-compatible chat API. The body is not `messages`.
+Gateways also offer the model: OpenRouter (`POST https://openrouter.ai/api/alpha/decisions`,
+`OPENROUTER_API_KEY`) and AIMLAPI (`POST https://api.aimlapi.com/v1/decisions`). These two
+routes come from the gateways' own pages, read 2026-11-17. The rest of this section is for
+the TypeSafe route. A gateway route needs its own check before use.
 
-### Request (shape common to the routes)
+### Request
 
     {
-      "model": "<model id>",
+      "model": "jev-1.16.0",
       "state": "<compact redacted screen text>",
       "questions": {
         "readiness": {
           "type": "choice",
-          "instructions": "Is this terminal agent waiting for a new task, waiting for an answer to a question, or still working?",
+          "instructions": "`state` is the text on the screen of a terminal coding agent. What is the agent doing now?",
           "criteria": {
-            "ready": "The input prompt is empty and the agent waits for a new instruction.",
-            "question_pending": "The agent asks the user a question or shows a menu or a permission dialog.",
-            "busy": "The agent is working, or the input box holds typed text."
+            "busy": "The agent is working, or its input box holds typed text.",
+            "question_pending": "The agent waits for an answer: it asks a question, or shows a menu or a permission dialog.",
+            "other": "None of the other options fits, or the screen does not show a coding agent.",
+            "ready": "The agent finished its work, asks nothing, and its input box is empty."
           }
         }
       }
     }
 
-- `questions` keys are local IDs and are not sent to the model as text.
-- Limits (stated): about 64k tokens per request by default. No per-string limit is stated.
+- A Choice always selects one of its options. `other` lets the model say that no label
+  fits. It maps to `unknown`.
+- The model leans toward the first option. `ready` is last, so this bias errs toward
+  "not ready".
+- Screen text is untrusted. The docs say that text written to steer the model can change
+  the answer. This is one more reason that the result is advisory only.
+- Limits: 64k tokens per request, 32k tokens for the state plus one question, 32 MiB per
+  body. The 4000-character cap is far below them.
 
 ### Response
 
     {
-      "model": "<resolved model id>",
+      "model": "jev-1.16.0",
       "answers": {
         "readiness": {
           "type": "choice",
           "choice": "ready",
-          "probabilities": {"ready": 0.91, "question_pending": 0.06, "busy": 0.03},
-          "confidence": 0.86
+          "probabilities": {"busy": 0.03, "question_pending": 0.05, "other": 0.01, "ready": 0.91},
+          "confidence": 0.88
         }
       },
-      "usage": {"input_tokens": 512, "output_tokens": 4}
+      "usage": {"input_tokens": 512, "output_tokens": 12}
     }
 
-(Values above are illustrative. The field names are from the sources.)
+(The values are examples. The field names are from the official schema.)
 
-- `probabilities`: one number per option. They sum to 1. The sources say they are
-  calibrated in aggregate, not per answer.
-- `confidence`: 0 to 1, given only for `choice` and `score`. Sources disagree on its
-  meaning: AIMLAPI calls it "calibrated confidence"; OpenRouter and others say it is
-  derived from the shape of `probabilities`. The formula is not published.
-- `usage`: `input_tokens`, `output_tokens` on all routes. OpenRouter adds `usage.cost`.
-  AIMLAPI adds `meta.usage.usd_spent` and `meta.usage.credits_used`.
+- `probabilities`: one number per option. The probability of the selected option is the
+  estimate that this option is correct.
+- `confidence`: 0 to 1. It is computed from `probabilities`. For a Choice with `n` options
+  it is `(p_max - 1/n) / (1 - 1/n)`. With a fixed `n` it carries no information that the
+  top probability does not carry.
+- `usage`: `input_tokens` and `output_tokens`. The TypeSafe route gives no cost field.
 
-### Model IDs (stated)
+### Models
 
-- TypeSafe: `jev-latest` (floating), `jev-1.14.0`, `jev-1.13.0`, `jev-preview`.
-- OpenRouter: `typesafe/jev-1.14`, `typesafe/jev-1.13`, `~typesafe/jev-latest`.
-- AIMLAPI: `typesafe/jev`, `typesafe/jev-1.14`, `typesafe/jev-1.13`.
+| Model ID     | Notes |
+|--------------|-------|
+| `jev-1.16.0` | Released 2026-12-16. Long-term support until at least 2028-12-16, with 12 months' notice before it retires. Better resistance to prompt injection. |
+| `jev-1.14.0` | `jev-latest` points here. |
+| `jev-1.13.0` | Older. |
 
-The design pins a versioned ID, never a floating alias, so the thresholds stay valid.
+The design pins `jev-1.16.0`. It never uses an alias (`jev-latest`, `jev-preview`): an
+alias can move, and the docs say that probabilities can shift between versions. Test the
+threshold again before a change of version.
 
-### Errors (stated for the TypeSafe route only)
+### Errors
 
-401 bad or missing key, 422 validation error, 429 rate limit, 529 overload. The error
-body format is not stated. Every error and every non-2xx status gives `unknown`. The
-classifier does not retry inside a tick. The next changed screen can try again, after a
-backoff for 429 and 529.
+400 (bad body, or `max_tokens_exceeded`), 401 (bad or missing key), 413 (body too large),
+415 (bad encoding), 422 (validation error), 429 (rate limit), 529 (overload). The body is
+JSON. Every error and every non-2xx status gives `unknown`. The classifier does not retry
+inside a tick. After 429 or 529 it waits (exponential backoff, or the `retry-after` header
+when there is one) before the next call for any pane. After 401 it makes no more calls
+until the configuration changes. Error bodies are not logged: a 422 body can name the
+field that failed, and may repeat screen text.
 
-### Cost and access (stated, to be confirmed)
+### Cost and data
 
-- Price on TypeSafe and OpenRouter: USD 0.042 per million input tokens, output free.
-  A 1000-token screen costs about USD 0.000042.
-- Access to the TypeSafe route: new sign-ups were paused on 2026-09-22 (per one source).
-  OpenRouter needs only an OpenRouter key.
-- Data: TypeSafe says it does not train on requests; zero retention is for enterprise
-  customers. Retention on the gateways is not stated.
+- USD 0.042 per million input tokens. Output is free. `jev-1.16.0` costs half of that
+  through 2026-12-31. A 1000-token screen costs about USD 0.000042.
+- Rate limits are per organization, in tokens and requests per second. The console shows
+  the numbers. The docs do not.
+- TypeSafe says that it does not train on requests or responses. Its data processing
+  agreement sets the retention. Zero retention is for enterprise customers. So redaction
+  must be complete before the text leaves the host.
 
 ## Decision rule
 
-Given `probabilities` and `confidence` from a `choice` answer:
+    p = probabilities[choice]
+    label = choice if choice != "other" and p >= min_probability else "unknown"
 
-    top = max(probabilities)
-    if top >= min_probability and (confidence is None or confidence >= min_confidence):
-        label = choice
-    else:
-        label = unknown
-
-Defaults: `min_probability = 0.85`, `min_confidence = 0.70`. Both are configurable. If
-the provider gives no `confidence`, only `min_probability` applies, and the result says
-`confidence: null` (not supported), never a made-up number.
+- `min_probability` is configurable. The default is 0.85. This is a careful first value,
+  not a measured one. Tune it on labeled screens before anyone relies on the result.
+- There is no confidence threshold. For this question it would only be a second name for
+  the same limit: with 4 options, `p = 0.85` is always `confidence = 0.80`.
+- The result still reports `confidence` as the provider gave it. If the provider gives
+  none, it is `null`, never a made-up number.
 
 ## Configuration
 
@@ -201,12 +230,11 @@ In `config.toml` (new `[readiness]` table; all off by default):
 
     [readiness]
     model_fallback = false          # the only switch that allows provider calls
-    provider = "mock"               # "mock" | "typesafe" | "openrouter" | "aimlapi"
-    endpoint = ""                   # empty: the route default above
-    model = ""                      # a pinned version, required for a live provider
+    provider = "mock"               # "mock" | "typesafe"
+    endpoint = "https://api.typesafe.ai/v1/systemone"
+    model = "jev-1.16.0"            # a pinned version, never an alias
     api_key_env = "TYPESAFE_API_KEY"  # the NAME of the env var, never the key
     min_probability = 0.85
-    min_confidence = 0.70
     max_age_s = 60
     max_lines = 40
     max_chars = 4000
@@ -222,8 +250,9 @@ Per provider and per day, in the event DB:
 - `requests`, `errors` (by kind), `suppressed_unchanged`, `suppressed_stale`,
   `deterministic_answered`.
 - `input_tokens`, `output_tokens`: from `usage`, labeled `provider`.
-- `cost_usd`: from the provider when it gives one (`usage.cost`, `meta.usage.usd_spent`),
-  labeled `provider`. Else an estimate from the configured price, labeled `estimate`.
+- `cost_usd`: from the provider when it gives one, labeled `provider`. The TypeSafe route
+  gives none, so the cost is an estimate from `input_tokens` and a configured price,
+  labeled `estimate`.
   If neither is possible, `unavailable`. A missing metric is never shown as zero.
 
 ## Result record
@@ -233,8 +262,8 @@ Per provider and per day, in the event DB:
       "source": "deterministic" | "model" | "cache" | "none",
       "reason": "<short code>",       # e.g. stale, below_threshold, http_429, no_credentials
       "probability": 0.91 | null,
-      "confidence": 0.86 | null,
-      "screen_hash": "<sha1>",
+      "confidence": 0.88 | null,
+      "screen_hash": "<panewatch.screen_hash>",
       "model": "<resolved id>" | null,
       "advisory": true
     }
@@ -253,22 +282,24 @@ Tests to write when implementation is authorized:
 | question pending      | dialog / question line: deterministic `question_pending`, no call |
 | ghost autocomplete    | dim suggestion in an empty box: `ready`; the ghost text is not in the provider input |
 | typed input           | real text in the box: `busy` |
+| no input box          | Claude screen with no input box: the model is asked; it is not `busy` by default |
+| usage limit           | usage-limit screen: deterministic `busy`, no call |
+| no label fits         | the provider selects `other`: `unknown` |
 | stale output          | old capture: `unknown`, reason `stale`, no call; old cached `ready` is not reused for a new hash |
 | unchanged text        | same hash twice: one provider call |
 | thresholds            | same response, two configs: label vs `unknown` |
-| uncertainty           | low top probability or low confidence: `unknown` |
-| provider errors       | 401, 422, 429, 529, timeout, connection error, bad JSON: `unknown`, error counter up |
+| uncertainty           | low top probability: `unknown`; no confidence in the answer: `confidence` is null |
+| provider errors       | 400, 401, 422, 429, 529, timeout, connection error, bad JSON: `unknown`, error counter up |
 | redaction             | keys, tokens, emails in the screen: absent from the provider input and from logs |
 | no secret logging     | capture logs with a fake key in env: the key does not appear anywhere |
-| advisory only         | the classifier has no path to push, merge, dispatch, restart, or type |
+| advisory only         | the classifier has no path to push, merge, dispatch, restart, or type; `panewatch` does not read its label |
 | off by default        | `model_fallback = false`: no provider is built |
 
 ## Open questions (for the maintainer)
 
-1. Is "JEV" the TypeSafe AI "Jev" decision model? If not, which provider and docs?
-2. Which route: TypeSafe direct, OpenRouter, or AIMLAPI? Do you have an account and key
-   on it? (TypeSafe direct paused new sign-ups on 2026-09-22, per one source.)
-3. Which env var holds the key on this host? The design reads only the name from config.
-4. Which pinned model: `jev-1.13.0` or `jev-1.14.0` (or the gateway form)?
-5. May the next PR build the mock provider, the classifier, and the tests above, with
-   `model_fallback = false` by default and no live calls?
+1. Is "JEV" the TypeSafe AI "Jev" model? If not, which provider and docs?
+2. May redacted screen text go to that provider? Its standard terms are not zero retention.
+3. Is there a key for the TypeSafe route? The design reads the key from the env var that
+   `api_key_env` names (`TYPESAFE_API_KEY` by default).
+4. May a later PR build the mock provider, the classifier and the tests above, off by
+   default and with no live calls? Issue #12 authorizes the specification only.
