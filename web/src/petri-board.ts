@@ -194,10 +194,13 @@ export function overlayHtml(m: Mapped, max = MAX_CHIPS): string {
   }).join('');
 }
 
+// Statuses with no place in the net that wait for a person: gold, as the human places (#843).
+const HUMAN_UNMAPPED = new Set(['discuss']);
+
 export function unmappedHtml(m: Mapped, max = MAX_CHIPS): string {
   if (!m.unmapped.length) return '';
   const rows = m.unmapped.map((u) =>
-    `<div class="punmapped-row"><span class="pstatus">${esc(u.status)}</span> <span class="kcount">${u.cards.length}</span> ${chipsHtml(u.cards, max)}</div>`).join('');
+    `<div class="punmapped-row"${HUMAN_UNMAPPED.has(statusKey(u.status)) ? ' data-tone="human"' : ''}><span class="pstatus">${esc(u.status)}</span> <span class="kcount">${u.cards.length}</span> ${chipsHtml(u.cards, max)}</div>`).join('');
   return `<div class="punmapped" title="Board statuses with no place in the Petri net">
     <div class="small muted">Unmapped statuses (no place in the net):</div>${rows}</div>`;
 }

@@ -453,7 +453,7 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .tv-table th.col.col-hover .rot { background-color: #222838; border-radius: 3px; }
 .tv-table tr.clickable { cursor: pointer; }
 /* A mark's color comes from its column (#782, markTone in table-view.ts): the same for issues and
-   PRs. A mark with no tone (Inbox, Triage, Backlog, Ready, ..., or a PR on no loaded board) is
+   PRs. A mark with no tone (Inbox, Backlog, Ready, ..., or a PR on no loaded board) is
    muted. Every tone reads on the even, odd and hovered cells. */
 .sq { --mk: var(--muted); display: inline-block; width: 12px; height: 12px; vertical-align: middle; margin: 1px; }
 .sq[data-tone="active"] { --mk: var(--working); }
@@ -557,6 +557,9 @@ table.tv-table { width: 100%; border-collapse: separate; border-spacing: 0; tabl
 .punmapped { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .punmapped-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .punmapped .pstatus { font-weight: 600; }
+/* a status with no place that waits for a person (Discuss, #843): the gold of the human places */
+.punmapped-row[data-tone="human"] .pstatus { color: var(--idle); }
+.punmapped-row[data-tone="human"] .pchip { background: #fff1d6; border-color: #c77700; }
 
 /* the Merge Queue modal (tangentswarm #781, merge-queue.ts) */
 .mqm-box { height: 96vh; height: 96dvh; }
