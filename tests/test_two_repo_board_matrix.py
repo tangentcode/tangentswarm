@@ -23,8 +23,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tangentswarm import alerts, board, boardcache, boardflow, boards, boardstore, codexrounds, p6launch, p6merge
-from tangentswarm import promoted, readysweep, readywake, resume_resolve, sitting, slots, status_api
+from tangentswarm import alerts, board, boardcache, boardflow, boards, boardstore, codexrounds, config
+from tangentswarm import p6launch, p6merge, promoted, readysweep, readywake, resume_resolve, sitting, slots, status_api
 from tangentswarm import swarm_parking as sp
 from tangentswarm import webhook as W
 
@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def entry(**kw):
     """The [project] entry of the example config with both repos."""
-    d = dict(board._P4, repos=[PLAT, MINAVO], window_code={PLAT: 'mn', MINAVO: 'mnv'})
+    d = dict(config.get('project'), repos=[PLAT, MINAVO], window_code={PLAT: 'mn', MINAVO: 'mnv'})
     d.update(kw)
     return d
 
@@ -59,13 +59,13 @@ def part(monkeypatch):
 # -- the config entry: one repos list, two parts -------------------------------------------------
 
 def test_the_entry_with_no_repos_key_is_the_platform_staging_board_alone():
-    assert board._P4_BOARDS == [board.DEFAULT]
+    assert [b for b in board.BOARDS if b.id == board.DEFAULT.id] == [board.DEFAULT]
     assert board.DEFAULT.repos == (PLAT,) and board.DEFAULT.staging and not board.DEFAULT.swarm_flow
     assert board.DEFAULT.window_for(PLAT) == 'mn'
-    d = {k: v for k, v in board._P4.items() if k != 'repos'}
-    d.setdefault('repos', [PLAT])  # the module's own default
-    (only,) = board._project_boards(d, board.OPTION)
-    assert only.repos == (PLAT,) and only.staging
+    d = {k: v for k, v in config.get('project').items() if k not in ('number', 'repos', 'window_code')}
+    (only,) = board._config_boards({'project': d})  # the module's own defaults
+    assert only.repos == (PLAT,) and only.staging and not only.swarm_flow
+    assert only.number == 4 and only.window_for(PLAT) == 'mn'
 
 
 def test_a_second_repo_makes_a_flow_part_and_platform_stays_as_it_was():
