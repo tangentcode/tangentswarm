@@ -293,6 +293,8 @@ def test_transitions_name_rules_limits_and_human_actions(tmp_path, monkeypatch):
             'approve'} <= human
     approve = [t for t in obj['transitions'] if t['from'] == [board.HUMAN_REVIEW] and t['to'] == board.READY]
     assert [t['by'] for t in approve] == ['human']  # no tool moves Human Review -> Ready
+    asked = names['revisions requested']  # tangentswarm #844
+    assert (asked['from'], asked['to'], asked['human']) == ([board.HUMAN_REVIEW], board.IN_PROGRESS, False)
     assert names['triage: active']['action'].endswith('{"action": "active"}')
     assert board.ACTIVE not in names['triage: active']['from']
     st, obj = e.get('/api/swarms/6/transitions')

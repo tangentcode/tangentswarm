@@ -33,6 +33,9 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            ready, "@codex review" once per head, card Auto Review, cascade. A new head of a
            Ready PR fixed in place (tangentswarm #146) keeps the card in Ready
   relay    a human comment on a PR in work: relay it to the worker, card In Progress
+           A comment or review of Michal, or of the board owner bot for him, that asks for revisions
+           while the card is in Human Review (revision_request, tangentswarm #844) moves the card
+           to In Progress; that move is then a reject (below). Any other comment there waits
   issue_comment   Michal's comment (or minbot's relay of his words) on an issue whose open
            PR is in Needs Input: his answer, as on the PR (tangentswarm #249)
   reject / answered   Michal's card moves (Human Review -> In Progress, Needs Input -> In
@@ -384,8 +387,13 @@ def comment_relayed(repo, c):
 
 
 SENDBACK_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
-  pullRequest(number:$n){commits(last:1){nodes{commit{committedDate}}}
-  comments(last:40){nodes{author{__typename login} body createdAt}}}}}"""
+  pullRequest(number:$n){headRefOid commits(last:1){nodes{commit{committedDate}}}
+  comments(last:40){nodes{author{__typename login} body createdAt}}
+  reviews(last:20){nodes{author{__typename login} body state submittedAt commit{oid}}}}}}"""
+# tangentswarm #844: the moves of the PR's card, oldest first
+MOVES_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
+  pullRequest(number:$n){timelineItems(last:50,itemTypes:[PROJECT_V2_ITEM_STATUS_CHANGED_EVENT]){nodes{
+    ...on ProjectV2ItemStatusChangedEvent{createdAt actor{login} previousStatus status project{id}}}}}}}"""
 
 
 SWARM_MARK = '<!-- swarm-'  # tangentswarm #651: every marker the swarm puts in its own comments
@@ -406,6 +414,79 @@ def worker_status(body):
     first = next((l.strip() for l in (body or '').splitlines() if l.strip()), '')
     first = first.lstrip('*_`#> ')
     return next((m for m in WORKER_STATUS if first.upper().startswith(m)), None)
+
+
+# tangentswarm #844 (platform PR #1159): the words that ask for revisions of a PR.
+REVISION_RE = re.compile(
+    r"\b(?:(?:revisions?|changes?|rework)\s+(?:(?:is|are|was|were)\s+)?(?:requested|required|needed)"
+    r"|(?<!\bthe )(?<!\ball )(?<!\bhis )(?<!\byour )request(?:s|ed|ing)?\s+(?:(?:some|a few|these|the following|more)\s+)?(?:revisions?|changes)"
+    r"|please\s+(?:revise|rework|redo)"
+    r"|needs?\s+(?:(?:some|a few|more)\s+)?(?:revisions?|changes|rework|work)"
+    r"|send(?:ing)?\s+(?:it|this|(?:the|this)\s+pr)\s+back"
+    r"|not\s+(?:yet\s+)?approved)\b", re.I)
+PR_NOT_APPROVED_RE = re.compile(r"\bthis (?:pr|pull request) is not (?:yet )?approved\b", re.I)
+# The clause a match is in starts after one of these. Each guard below reads only the words
+# that belong to the match, never the rest of the line (Codex on PR #852).
+CLAUSE_RE = re.compile(r"[.,;:!?()\u2013\u2014]|\s-+\s|\b(?:and|but|so|because|until)\b", re.I)
+# No request: the words right before the match deny it or make it a condition ...
+REVISION_NOT_RE = re.compile(r"(?:\b(?:no|not|never|without|zero|nothing|if|unless|whether|any)|n['\u2019]t)"
+                             r"(?:\s+[\w'\u2019]+){0,3}\s*$", re.I)
+# ... or say that the revisions are done ("addressed the changes requested") ...
+REVISION_DID_RE = re.compile(r"\b(?:addressed|made|did|done|applied|fixed|pushed|implemented)\s+"
+                             r"(?:(?:all|the|of|these|those|his|your|michal['\u2019]s)\s+)*$", re.I)
+# ... or the words right after it do ("... are in 2941967d", but not "... in section 3")
+REVISION_DONE_RE = re.compile(
+    r"\s*(?:by\s+\w+\s*)?(?:"
+    r"(?:(?:is|are|were|was|have been|has been)\s+)?(?:now\s+|all\s+)?(?:done|made|applied|addressed|fixed|pushed|complete)\b"
+    r"|(?:is|are|were|was)\s+(?:now\s+|all\s+)?in\s*(?:$|[.,;!]|(?:commit\s+)?[0-9a-f]{7,40}\b)"
+    r"|\s*[:-]\s*(?:all\s+)?(?:done|made|applied|addressed|fixed|pushed|complete)\s*(?:$|[.,;!]|in\b)"
+    r"|by\s+codex\b)", re.I)
+# A question whether revisions are needed: the match ends in "?", or its clause starts as one
+QUESTION_RE = re.compile(r"\s*(?:are|is|was|were|do|does|did|should|what|which|why|who|when|how)\b", re.I)
+
+
+def _asks(line, m):
+    """True when the match m in line asks for revisions: not denied, not done, no question."""
+    before, after = CLAUSE_RE.split(line[:m.start()])[-1], line[m.end():]
+    question = QUESTION_RE.match(before) or re.match(r'\s*\?', after)
+    return not (question or REVISION_NOT_RE.search(before) or REVISION_DID_RE.search(before)
+                or REVISION_DONE_RE.match(after))
+
+
+def revision_request(body):
+    """tangentswarm #844: True when the text asks for revisions of the PR: its first line says so
+    (REVISION_RE), or any line says "this PR is not approved". Quoted lines do not count. Only
+    clear words count: a worker comments with Michal's login too, and a plain comment on a Human
+    Review PR ("yes, these changes are fine") must leave the card there."""
+    if ours(body) or worker_status(body):
+        return False
+    lines = [re.sub(r'[*_`]', '', l).strip() for l in (body or '').splitlines()]
+    lines = [l for l in lines if l and not l.startswith('>')]
+    return any(_asks(l, m) for l in lines for m in PR_NOT_APPROVED_RE.finditer(l)) or \
+        any(_asks(l, m) for l in lines[:1] for m in REVISION_RE.finditer(l))
+
+
+def revision_said(c, repo):
+    """tangentswarm #844: True when comment or review c (GraphQL author or REST user) asks for
+    revisions as Michal or for him: his own words, minbot's relay of them, or the text of the
+    owner bot of repo's board. A review with the state "changes requested" asks by itself."""
+    user, body = c.get('author') or c.get('user'), c.get('body')
+    if ours(body) or not (login(user) == MICHAL or is_minbot_app(user) or is_owner_bot(user, repo)):
+        return False
+    return (c.get('state') or '').upper() == 'CHANGES_REQUESTED' or revision_request(body)
+
+
+def revision_action(repo, c, n):
+    """tangentswarm #844: the relay of a revision request (revision_said) that no other rule
+    relays (a Project 6 repo, an owner bot comment or review). in_review: it acts only while the
+    card is in Human Review. None for any other comment or review."""
+    if not (repo == REPO or board.is_flow_repo(repo)) or not revision_said(c, repo):
+        return None
+    who = bare_login(c.get('user'))
+    return [Action('relay', n, f"{who} requests revisions on {repo}#{n}",
+                   dict(author=who, body=(c.get('body') or '')[:2000], url=c.get('html_url'),
+                        created=c.get('created_at') or c.get('submitted_at'), commit=c.get('commit_id'),
+                        revision=True, in_review=True))]
 
 
 def no_relay_skip(repo, user, body, n):
@@ -535,18 +616,20 @@ def _classify(event, p):
         reply = p6_status_reply(repo, c, n) if is_pr else None
         if reply:
             return reply
+        ask = revision_action(repo, c, n) if is_pr else None  # tangentswarm #844
+        rev = dict(revision=True) if ask else {}
         if minbot_relay(c.get('user'), body):  # tangentswarm #249: Michal's words, posted by minbot
             skip = no_relay_skip(repo, {'login': MICHAL}, body, n)
             if skip:
-                return skip
+                return ask or skip
             args = dict(author=MICHAL, body=body[:2000], url=c.get('html_url'), via=login(c.get('user')),
-                        created=c.get('created_at'))
+                        created=c.get('created_at'), **rev)
             return [Action('relay' if is_pr else 'issue_comment', n,
                            f"minbot relays Michal's words on {'PR' if is_pr else 'issue'} #{n}", args)]
         if owner_bot_said(c, repo):  # tangentswarm #450: the board owner bot's own answer
             who = bare_login(c.get('user'))
             args = dict(author=who, body=body[:2000], url=c.get('html_url'), owner_bot=True,
-                        created=c.get('created_at'))
+                        created=c.get('created_at'), **rev)
             return [Action('relay' if is_pr else 'issue_comment', n,
                            f"owner bot {who} comments on {'PR' if is_pr else 'issue'} #{n}", args)]
         if ours(body):
@@ -554,19 +637,19 @@ def _classify(event, p):
         if is_owner_bot(c.get('user'), repo):
             # tangentswarm #521: no swarm marker, so it is the owner bot's comment, not the
             # swarm's; with no answer line (owner_bot_said above) it answers no question
-            return [Action('skip', pr=n, why=f"owner bot {bare_login(c.get('user'))} comment with no "
-                                             'answer line (its first line does not say "answer")')]
+            return ask or [Action('skip', pr=n, why=f"owner bot {bare_login(c.get('user'))} comment with no "
+                                                    'answer line (its first line does not say "answer")')]
         if is_bot_self(c.get('user')):
-            return [Action('skip', pr=n, why='the swarm\'s own comment')]
+            return ask or [Action('skip', pr=n, why='the swarm\'s own comment')]
         if login(c.get('user')).endswith('[bot]'):
             return [Action('skip', pr=n, why=f"bot comment by {login(c.get('user'))}")]
         skip = no_relay_skip(repo, c.get('user'), body, n)
         if skip:
-            return skip
+            return ask or skip
         if is_pr:
             return [Action('relay', n, f"comment by {login(c.get('user'))} on PR #{n}",
                            dict(author=login(c.get('user')), body=body[:2000], url=c.get('html_url'),
-                                created=c.get('created_at')))]
+                                created=c.get('created_at'), **rev))]
         return [Action('issue_comment', n, f"comment by {login(c.get('user'))} on issue #{n}",
                        dict(author=login(c.get('user')), body=body[:2000], url=c.get('html_url'),
                             created=c.get('created_at')))]
@@ -579,16 +662,21 @@ def _classify(event, p):
         if is_codex(r.get('user'), r.get('body')):
             return [Action('codex', n, f"Codex review on {(r.get('commit_id') or '')[:8]}",
                            dict(commit=r.get('commit_id')))]
+        ask = None if pr.get('draft') else revision_action(repo, r, n)  # tangentswarm #844
         if is_bot_self(r.get('user')):
-            return [Action('skip', pr=n, why='MinBot review')]
+            return ask or [Action('skip', pr=n, why='MinBot review')]
         if pr.get('draft'):
             return [Action('skip', pr=n, why='review on a draft PR')]
         skip = no_relay_skip(repo, r.get('user'), r.get('body'), n)
         if skip:
-            return skip
+            return ask or skip
+        if ask and not ((r.get('body') or '').strip() and login(r.get('user')) == MICHAL):
+            return ask  # no text to relay in another column, or the owner bot's review
         if (r.get('body') or '').strip():
             return [Action('relay', n, f"review by {login(r.get('user'))}",
-                           dict(author=login(r.get('user')), body=(r.get('body') or '')[:2000], url=r.get('html_url')))]
+                           dict(author=login(r.get('user')), body=(r.get('body') or '')[:2000], url=r.get('html_url'),
+                                **(dict(created=r.get('submitted_at'), commit=r.get('commit_id'), revision=True)
+                                   if ask else {})))]
         return [Action('skip', pr=n, why='review with no body (inline comments come with it)')]
 
     if event in ('check_suite', 'workflow_run'):
@@ -1942,7 +2030,78 @@ class Executor:
         if col in (board.PRE_MERGE, board.MERGE_QUEUE, board.READY, board.STAGING, board.HUMAN_REVIEW):  # #741, #795
             self.cascade(f'#{a.pr} left {col} with a new head')
 
+    def send_back_revision(self, a):
+        """tangentswarm #844 (platform PR #1159): a revision request on a PR in Human Review moves
+        its card to In Progress. It sends nothing itself: the move's own event is a reject
+        (do_reject), which relays the comments since the head, resumes or starts the worker and
+        queues the cascade, as for Michal's hand move. So the worker gets the request once.
+        False when the card is not in Human Review: the relay rules of the other columns apply,
+        unless it was there when the request was made (left_review: a replay, a late delivery).
+        Each read is fresh, never the board cache (AGENTS.md class 1), and an old request moves
+        nothing (class 5): one older than the head is answered by that head. A review of an
+        older commit (submitted late, so its time says nothing) wakes swarmbot. One older than the
+        card's entry into Human Review may be a late delivery of a request that was handled, or
+        one that no one handled: swarmbot is woken to look, and the card stays."""
+        n, made = a.pr, a.args.get('created')
+        item, col = self.card_direct(n)
+        if not item or col != board.HUMAN_REVIEW:
+            gone = None if a.args.get('in_review') else self.left_review(n, made)
+            if gone:
+                self.note(f"#{n}: revisions requested in {board.HUMAN_REVIEW}, but {gone}: no second relay")
+            return bool(gone)
+        if self.stale(n, True, 'revisions requested'):
+            return True
+        full = self.author_read(n)
+        head, seen = full.get('headRefOid') or '', a.args.get('commit')
+        if seen and head and seen != head:
+            self.wake(n, f"#{n}: revisions requested in a review of {seen[:8]} ({a.args.get('url')}), but the head is "
+                         f"{head[:8]} now: not moved; check if the request is still open",
+                      key=f"revision:{n}:{a.args.get('url')}")
+            return True
+        head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate')
+        if made and head_at and not _later(made, head_at):
+            self.note(f"#{n}: the revision request of {made} is older than the head ({head_at}): not moved")
+            return True
+        # GitHub leaves a cross-owner card out of the PR's own items: no move time to compare there
+        moved = None if not made or boards.cross_owner(self.board_, self.repo) else \
+            self.move_superseded(self.repo, n, made, board.HUMAN_REVIEW)
+        if moved:
+            self.wake(n, f"#{n}: revisions requested at {made} ({a.args.get('url')}), but {moved}: not moved; "
+                         "check if the request is still open", key=f"revision:{n}:{a.args.get('url')}")
+            return True
+        if self.move(n, item, board.IN_PROGRESS, frm=board.HUMAN_REVIEW):
+            self.note(f"#{n}: {a.args.get('author')} requested revisions in {board.HUMAN_REVIEW}: sent back; the card "
+                      "move relays the request to the worker")
+        return True
+
+    def left_review(self, n, made):
+        """Why a request made at the ISO time made, while the card of PR n was in Human Review,
+        needs no relay now that the card left; or None (Codex on PR #852). Read from GitHub's
+        record of the card's moves, so it also holds when our own move raised after GitHub made
+        it. The first move after made decides: to In Progress with Michal's login (his, or the
+        swarm's own) is a reject, which relays the request; to Ready is a newer approval. A
+        move by a bot relays nothing, so the request is still to be relayed."""
+        if not made:
+            return None
+        owner, name = self.repo.split('/')
+        d = self.g['gql'](MOVES_Q, owner=owner, name=name, n=int(n))
+        pr = ((d or {}).get('repository') or {}).get('pullRequest') or {}
+        for m in (pr.get('timelineItems') or {}).get('nodes') or []:
+            if (m.get('project') or {}).get('id') != self.board_.id or _later(made, m.get('createdAt')):
+                continue
+            if board.column({'name': m.get('previousStatus')}) != board.HUMAN_REVIEW:
+                return None
+            to = board.column({'name': m.get('status')})
+            if to == board.IN_PROGRESS and login(m.get('actor')) == MICHAL:
+                return f"the card went to {to} at {m.get('createdAt')}: that move relays the request"
+            return f"the card was approved at {m.get('createdAt')}" if to == board.READY else None
+        return None
+
     def do_relay(self, a):
+        if a.args.get('revision') and self.send_back_revision(a):
+            return
+        if a.args.get('in_review'):
+            return self.note(f"#{a.pr}: revisions requested while not in {board.HUMAN_REVIEW}: no relay")
         item, col = self.card(a.pr)
         answerer = a.args.get('author') == MICHAL or a.args.get('owner_bot')  # tangentswarm #450
         if col == board.NEEDS_INPUT and answerer and not worker_status(a.args.get('body')):
@@ -2038,7 +2197,7 @@ class Executor:
         from . import advance
         return advance.codex_details(self.g['gql'], n, self.repo)
 
-    def comments_since_head(self, n, before=None, anyone=False, answers=False):
+    def comments_since_head(self, n, before=None, anyone=False, answers=False, revisions=False):
         """Michal's comments on PR n after its head commit (anyone: every author but the swarm's
         own text and Codex). before: an ISO time (the card move); tangentswarm #210: only the
         comments posted before the move reach the worker. Both read the comments with
@@ -2046,13 +2205,27 @@ class Executor:
         (Codex on PR #233), and the platform read (hr-gate fetch) does not give the type.
         Michal's comments need it too: a minbot relay of his words counts only with the
         author type Bot (tangentswarm #249; Codex on PR #303). answers (tangentswarm #450):
-        the board owner bot's answers count too (answer_said)."""
+        the board owner bot's answers count too (answer_said). revisions (tangentswarm #844): the
+        owner bot's revision requests count too (revision_said), and so do the reviews."""
         full = self.author_read(n)
         head_at = ((full.get('commits') or {}).get('nodes') or [{}])[0].get('commit', {}).get('committedDate', '')
-        return [c for c in (full.get('comments') or {}).get('nodes') or []
-                if ((answer_said(c, self.repo) if answers else michal_said(c)) if not anyone
-                    else bare_login(c.get('author')) not in NOT_REVIEWERS)
-                and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))
+        said = (full.get('comments') or {}).get('nodes') or []
+        if revisions:
+            def text(r):  # a review of an older commit says so: its points may be fixed already
+                oid = (r.get('commit') or {}).get('oid')
+                old = f"(review of the older commit {oid[:8]}) " if oid and oid != full.get('headRefOid', oid) else ''
+                return old + (r.get('body') or '(changes requested: see the inline comments)')
+            said = sorted(said + [dict(r, createdAt=r.get('submittedAt'), body=text(r))
+                                  for r in (full.get('reviews') or {}).get('nodes') or []
+                                  if (r.get('body') or '').strip() or r.get('state') == 'CHANGES_REQUESTED'],
+                          key=lambda c: c.get('createdAt') or '')
+
+        def counts(c):
+            if anyone:
+                return bare_login(c.get('author')) not in NOT_REVIEWERS
+            return (answer_said(c, self.repo) if answers else michal_said(c)) or \
+                (revisions and revision_said(c, self.repo))
+        return [c for c in said if counts(c) and (c.get('createdAt') or '') > head_at and not ours(c.get('body'))
                 and (not before or (c.get('createdAt') or '') <= before)]
 
     def author_read(self, n):
@@ -2202,8 +2375,12 @@ class Executor:
         self.note_sendback(n, 'reject', a)
         self.draft(n)
         # tangentswarm #105: a Project 6 PR goes to its live worker too (to_worker, #99)
-        cs = self.comments_since_head(n, before=a.args.get('at'))
-        said = ' | '.join(' '.join((c.get('body') or '').split())[:400] for c in cs)
+        cs = self.comments_since_head(n, before=a.args.get('at'), revisions=True)
+        bodies = [' '.join((c.get('body') or '').split()) for c in cs]
+        said = ' | '.join(b[:400] for b in bodies)
+        if any(len(b) > 400 for b in bodies):  # tangentswarm #844: the six decisions on #1159 were longer
+            said += (f" [the relay keeps only the start: read each whole comment and review on the PR: "
+                     f"gh pr view {n} -R {self.repo} --comments]")
         why = None if said else self.swarm_reason(n)
         if why:
             text = (f"Coordinator: #{n}: it is back in In Progress from Human Review: {why}. "
