@@ -59,6 +59,12 @@ SHOTS_RULE = ("Screenshots in the PR body must be absolute https URLs that rende
               f"or push it to the {SHOTS_BRANCH} branch and use https://github.com/<owner>/<repo>/blob/"
               f"{SHOTS_BRANCH}/<path>?raw=true. Never a relative file name such as ![x](shot.png), and never "
               "an outside image host such as imgur: hr-gate fails both.")
+# tangentswarm #834 (Michal 2026-12-22): a PR with no visible UI changes never needs screenshots.
+# Every worker gets this with SHOTS_RULE, also in the screenshot relay. Keep it one line, and
+# short: all worker jobs go in one relay of at most slots.FEEDBACK_MAX characters.
+NO_UI_RULE = ("A PR with no visible UI changes needs no screenshots: the gate waives them by file path "
+              "(gatechecks.needs_screenshots). If it still asks and no user can see a change, add no "
+              "image: ask for the waiver as a question that names the files.")
 # Methodology #88 / tangentswarm #64: a verification worker wrote into the human's real staging
 # tree (methodology #87). Every brief that sends a worker to staging carries this rule.
 SCRATCH_RULE = ("A worker that does verification or takes screenshots must use a throwaway user or a "
@@ -135,7 +141,11 @@ UI_EXT_RE = re.compile(r'\.(css|html|mts|tsx?|jsx?|svg)$')
 # playwright.config.*), files in a test-only folder, and named test-only helpers.
 TEST_FILE_RE = re.compile(r'(^|/)[^/]+\.(test|spec)\.[^/]+$')
 TEST_CONFIG_RE = re.compile(r'(^|/)(vitest|jest|playwright)(\.[^/]+)?\.(mts|cts|ts|mjs|cjs|js|json)$')
-TEST_DIR_RE = re.compile(r'(^|/)(__tests__|__mocks__|__fixtures__|test-utils|test-helpers)/')
+TEST_DIR_RE = re.compile(r'(^|/)(__tests__|__mocks__|__fixtures__|fixtures|testdata|test-utils|test-helpers)/')
+# tangentswarm #834: test helper names (join-fixture.mts, doc-commands.fakes.mts, test-shims.mts)
+# and recorded test output (p13-panel.golden.json). A fake-* prefix is not one (see below).
+TEST_NAME_RE = re.compile(r'(^|/)([^/]+[-.](fixtures?|fakes|mocks)|test-(shims?|helpers?|utils?))\.(mts|cts|tsx?|mjs|cjs|jsx?)$'
+                          r'|\.golden\.json$')
 # Helpers that only test files import. A path cannot show what imports a file, so each one
 # is named here after a check by hand. Put a new helper here or in a test-only folder.
 TEST_HELPER_PATHS = frozenset({
@@ -150,7 +160,31 @@ TEST_HELPER_PATHS = frozenset({
 def is_test_only(path):
     """True when path is a file that only tests run (tangentswarm #794)."""
     return bool(path in TEST_HELPER_PATHS or TEST_FILE_RE.search(path)
-                or TEST_CONFIG_RE.search(path) or TEST_DIR_RE.search(path))
+                or TEST_CONFIG_RE.search(path) or TEST_DIR_RE.search(path)
+                or TEST_NAME_RE.search(path))
+
+
+# tangentswarm #834: file classes under web/ and app/ that draw nothing. A class is here only when
+# the path alone proves it. Any other file still counts: a missed UI change costs more than one
+# wrong screenshot request. So *-types.mts is not here (platform web/js/ptw/ptw-types.mts holds
+# the row colors), and neither is a drawing (.gsd) or an outline (.avo) that a page shows.
+NO_UI_EXT_RE = re.compile(r'(\.(md|org|txt|sql|py|sh|rs|toml|ya?ml|lock|map)|\.d\.[mc]?ts|(^|/)\.gitignore)$')
+# Data files, but not data that sets what a page shows (site-profiles.json, a theme, a menu, text).
+DATA_RE = re.compile(r'\.(json|jsonl|csv|tsv)$')
+UI_DATA_RE = re.compile(r'(site|profile|theme|palette|colou?r|style|menu|layout|locale|i18n|lang|strings|messages'
+                        r'|manifest|help)', re.I)
+# Protocol, server client and cache modules, by the last word of the name: drive-protocol.mts,
+# vc-api.mts, rs-cache.mts, WebAudioCache.mts.
+NO_UI_MODULE_RE = re.compile(r'(^|/)(([^/]+[-.])?(protocol|api|cache)|[^/]*[a-z0-9](Protocol|Api|Cache))\.(mts|cts|ts|mjs|cjs|js)$')
+
+
+def is_no_ui(path):
+    """True when the path alone shows that a file under web/ or app/ has no visible UI
+    (tangentswarm #834): a test-only file, a doc, script or build file, a data file, or a
+    protocol, server client or cache module."""
+    if is_test_only(path) or NO_UI_EXT_RE.search(path) or NO_UI_MODULE_RE.search(path):
+        return True
+    return bool(DATA_RE.search(path) and not UI_DATA_RE.search(path))
 
 
 def template_problem(body):
@@ -294,11 +328,11 @@ def needs_screenshots(paths, body=''):
     or a UI source file (UI_EXT_RE) under app/. A file in any other folder never counts,
     also a backend .mts file (tangentswarm #810, platform #1205: auth/store/*.mts). body
     does not change the result: a code-only body never exempts a web/ or app/ UI file, and
-    without one there is nothing to exempt (Michal 2026-11-15, #519). Test-only files
-    (is_test_only: test files, test runner config and test-only helpers, also under web/)
-    never count (tangentswarm #794)."""
-    paths = [p for p in paths if not is_test_only(p)]
-    return any(p.startswith(UI_PREFIXES) and not p.endswith('.md')
+    without one there is nothing to exempt (Michal 2026-11-15, #519). Files with no visible
+    UI (is_no_ui: test-only files, docs, data, protocol modules, also under web/) never count
+    (tangentswarm #794, #834), so a PR with only such files is waived with no override. One
+    file that can be visible UI is enough to need screenshots."""
+    return any(p.startswith(UI_PREFIXES) and not is_no_ui(p)
                and (p.startswith('web/') or UI_EXT_RE.search(p)) for p in paths)
 
 

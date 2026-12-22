@@ -333,6 +333,66 @@ def test_pr_1223_needs_no_screenshots_816():
     assert ns(PR_1223_PATHS + ['web/js/obs/obs-relay.mts'])
 
 
+# tangentswarm #834: files under web/ and app/ with no visible UI, by class (platform file names).
+NO_UI_PATHS = [
+    'web/tc/join-fixture.mts', 'web/js/doc-commands.fakes.mts', 'web/tc/dictation-fakes.mts',
+    'web/tc/test-shims.mts', 'web/gs/shapes/fixtures/svg-parity.svg', 'web/js/ptw/p13-panel.golden.json',
+    'web/ap/pileup-methods.sql', 'web/gs/README-gs.org', 'web/tc/.gitignore', 'web/js/env.d.ts',
+    'web/tc/avo-mcp-edits.json', 'web/js/ptw/music-cases.json', 'web/jp/package.json',
+    'web/tc/drive-protocol.mts', 'web/js/fs/vc-api.mts', 'web/js/db/sdb-api.mts', 'web/tc/rs-cache.mts',
+    'web/tc/WebAudioCache.mts', 'app/talk/talk-api.mts', 'app/talk/fixtures/a.html',
+]
+
+
+@pytest.mark.parametrize('path', NO_UI_PATHS)
+def test_a_file_with_no_visible_ui_needs_no_screenshots_834(path):
+    from tangentswarm.gatechecks import needs_screenshots as ns
+    assert not ns([path])
+
+
+@pytest.mark.parametrize('path', [
+    'web/js/site/site-profiles.json', 'web/js/ptw/ptw-types.mts', 'web/js/ptw/ptw-theme.mts',
+    'web/theme.json', 'web/tc/help/help-catalog.mts', 'web/ui/ui.css', 'web/ui/ui.html', 'web/ap/term.htm',
+    'web/ui/mag.svg', 'web/gs/fonts/PressStart2P.ttf', 'web/scene.gsd', 'web/tc/Captions.mts',
+    'web/tc/api-panel.mts', 'web/js/ui-cache-view.mts', 'web/tc/fixture-picker.mts', 'web/js/vc-api.tsx',
+    'app/avo/protocol.html', 'app/talk/talk.mts',
+])
+def test_a_file_that_can_be_visible_ui_still_needs_screenshots_834(path):
+    """Alone, and next to files of every waived class; the body never waives it."""
+    from tangentswarm.gatechecks import needs_screenshots as ns, body_problem
+    assert ns([path]) and ns(NO_UI_PATHS + [path])
+    assert ns([path], body='No visible UI changes.')
+    assert 'no image' in body_problem(NO_UI_PATHS + [path], 'body with no image')
+
+
+def test_body_problem_waives_a_pr_with_no_visible_ui_834():
+    from tangentswarm.gatechecks import body_problem
+    assert 'no image' not in (body_problem(NO_UI_PATHS, 'body with no image') or '')
+
+
+def test_worker_texts_carry_the_no_ui_waiver_834(tmp_path):
+    """The brief (local and cloud), the brief line and the screenshot relay give the same rule."""
+    from tangentswarm import launches
+    from tangentswarm.gatechecks import NO_UI_RULE
+    from tangentswarm.launcher import brief_text
+    brief = tmp_path / 'b.md'
+    brief.write_text('x')
+    texts = [flow.shots_text(7), launches.brief_line(str(brief))]
+    texts += [brief_text(5, 't', 'b', 7, runner=r) for r in ('local', 'cloud')]
+    assert all(NO_UI_RULE in t for t in texts)
+    assert NO_UI_RULE.isascii() and '\n' not in NO_UI_RULE
+
+
+def test_the_longest_worker_jobs_relay_fits_the_revive_limit_834():
+    """slots.one_line refuses a longer text, and then the worker never gets its jobs."""
+    from tangentswarm import slots
+    from tangentswarm.gatechecks import NO_UI_RULE, STATUS_RULE, status_text
+    jobs = flow.worker_job_list(99999, ['7a x', '7b ' + 'y' * 400, 'body: z'], status_text(99999, ['a' * 200] * 6))
+    assert [k for k, _ in jobs] == ['shots', 'body', 'status']
+    text = slots.one_line('\n\n'.join(t for _, t in jobs))
+    assert text.count(STATUS_RULE) == 1 and NO_UI_RULE in text
+
+
 def test_body_problem_takes_the_test_only_exemption_794():
     """The promotion fast path (body_problem) uses the same rule as hr-gate's 7a row."""
     from tangentswarm.gatechecks import body_problem

@@ -82,7 +82,7 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
     the runner lines of runners.SWAPS changed (runner='cloud'). on: (PR, branch) that the PR
     builds on (tangentswarm #164), or None."""
     from . import edgecases
-    from .gatechecks import AFTER_REPORT_RULE, DRIVER_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
+    from .gatechecks import AFTER_REPORT_RULE, DRIVER_RULE, NO_UI_RULE, SCRATCH_RULE, SHOTS_RULE, STATUS_RULE
     BODY_RULE = prbody.RULE
     base = on[1] if on else 'main'
     cut = (f"cut from origin/{base}, the branch of PR #{on[0]}, which this PR builds on" if on
@@ -105,7 +105,7 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
         f"below; just commit and push to {branch}. Do not rebase and do not "
         f"force-push. {updaterule.MERGE_RULE} Keep comments sparse; every new code file starts with a 1-2 line file-purpose "
         f"header. {runners.TEST_RULE} Fix the root cause and cover the neighbor cases. A UI change needs screenshots "
-        f"from staging or a local run of the real app, never an isolated component page. {SCRATCH_RULE} {SHOTS_RULE} {DRIVER_RULE} "
+        f"from staging or a local run of the real app, never an isolated component page. {SCRATCH_RULE} {SHOTS_RULE} {NO_UI_RULE} {DRIVER_RULE} "
         "Before your final push, stop every dev server, watcher and background test run you started "
         "(kill the pids you started): the handoff does not run while one is left in your worktree. "
         "Before your final push, review your own diff against the edge-case checklist below, and fix what "
