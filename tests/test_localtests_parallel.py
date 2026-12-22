@@ -24,21 +24,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from tangentswarm import config, localtests as L, testslot
+from tangentswarm import localtests as L, testslot
 
 PTW = 'tangentcode/platform'
 H = 'cafebabe' * 5
-
-
-@pytest.fixture
-def cfg(tmp_path, monkeypatch):
-    def write(text):
-        p = tmp_path / f'config-{len(list(tmp_path.glob("config-*.toml")))}.toml'
-        p.write_text(text)
-        monkeypatch.setenv('TANGENTSWARM_CONFIG', str(p))
-        config._cache.pop(p, None)
-        return p
-    return write
 
 
 class Group:

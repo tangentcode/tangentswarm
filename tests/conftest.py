@@ -97,6 +97,20 @@ def brief_path(tmp_path):
 
 
 @pytest.fixture
+def cfg(tmp_path, monkeypatch):
+    """cfg(text) writes a private infra config and makes it the one that tangentswarm.config reads."""
+    from tangentswarm import config
+
+    def write(text):
+        p = tmp_path / f'config-{len(list(tmp_path.glob("config-*.toml")))}.toml'
+        p.write_text(text)
+        monkeypatch.setenv('TANGENTSWARM_CONFIG', str(p))
+        config._cache.pop(p, None)
+        return p
+    return write
+
+
+@pytest.fixture
 def world(tmp_path):
     """The pre-merge scratch repo (premergeworld.make_world): (w, s, h, origin)."""
     from premergeworld import make_world
