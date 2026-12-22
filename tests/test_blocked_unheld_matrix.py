@@ -321,6 +321,73 @@ def test_a_blocker_added_before_a_retried_resume_starts_no_worker():
     settles_held(h, w)
 
 
+# Codex on PR #853: a person moves, closes or holds the PR while blockers are read. The return
+# reads them three times (issue, PR each), so k covers every read, also the last one.
+MOVES = [dict(col=board.NEEDS_INPUT), dict(col=board.CANCELED), dict(state='CLOSED'), dict(labels=['blocked'])]
+
+
+@pytest.mark.parametrize('k', range(6))
+@pytest.mark.parametrize('to', MOVES)
+def test_a_card_changed_during_any_blocker_read_of_the_return_is_left_as_it_is(k, to):
+    h = world()
+    pr, after = h.items[(TS, 120)], {}
+
+    def change():
+        pr.update({a: list(v) if isinstance(v, list) else v for a, v in to.items()})
+        after.update(col=pr['col'], state=pr['state'], labels=list(pr['labels']))
+    sh, seen = on_dep_read(h, k, change)
+    w = Flow(h, sh=sh)
+    assert B.unheld(gql=h.gql, sh=sh, repos=[TS], wake=w, now=NOW) == []
+    assert after and {a: pr[a] for a in after} == after and w.resumed == []
+    assert len(w.move.calls) == (1 if k >= 4 else 0) and not B.wake_kept(TS, 120)
+
+
+def test_a_card_that_leaves_after_the_move_is_not_taken_back_to_blocked():
+    h = world()
+
+    def change():
+        native_issue(h, TS)
+        h.items[(TS, 120)]['col'] = board.NEEDS_INPUT
+    sh, _ = on_dep_read(h, 4, change)
+    w = Flow(h, sh=sh)
+    B.unheld(gql=h.gql, sh=sh, repos=[TS], wake=w, now=NOW)
+    assert h.items[(TS, 120)]['col'] == board.NEEDS_INPUT and len(w.move.calls) == 1 and w.resumed == []
+
+
+def test_a_comment_during_the_last_check_is_looked_at_again_and_the_worker_starts_once():
+    h = world()
+    sh, _ = on_dep_read(h, 5, lambda: said_closed(h, TS))
+    w = Flow(h, sh=sh)
+    assert states(B.unheld(gql=h.gql, sh=sh, repos=[TS], wake=w, now=NOW)) == [(TS, 120, 'returned')]
+    B.sweep(gql=h.gql, sh=h.sh, repos=[TS], wake=w)
+    assert h.items[(TS, 120)]['col'] == board.IN_PROGRESS and w.resumed == [(TS, 120)]
+
+
+# the same in the hold path: no label goes on a PR that left Blocked, at any blocker read or write
+@pytest.mark.parametrize('holds', [native_issue, native_pr])
+@pytest.mark.parametrize('to', [dict(col=board.NEEDS_INPUT), dict(state='CLOSED')])
+def test_a_card_changed_during_the_hold_gets_no_label(holds, to):
+    def run(k):
+        h = world()
+        holds(h, TS)
+        calls = [0]
+
+        def sh(argv):
+            if argv[-1] == 'labels[]=blocked' and '/120/' in argv[4]:
+                return h.sh(argv)  # the PR label itself: the step that must not run after a change
+            if calls[0] == k:
+                h.items[(TS, 120)].update(to)
+            calls[0] += 1
+            return h.sh(argv)
+        B.unheld(gql=h.gql, sh=sh, repos=[TS], wake=Flow(h), now=NOW)
+        return h, calls[0]
+    _, n = run(-1)
+    assert n >= 5
+    for k in range(n):
+        h, _ = run(k)
+        assert h.items[(TS, 120)]['labels'] == [], k
+
+
 # the neighbor in the hold: the link goes away before the issue gets the label
 def test_a_link_removed_before_the_label_leaves_no_label_that_nothing_lifts():
     h = world()
