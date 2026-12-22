@@ -4,10 +4,11 @@ write goes to methlab.FakeGitHub, and an unknown one is an error."""
 import json
 import subprocess
 import urllib.request
+from types import SimpleNamespace
 
 import pytest
 
-from tangentswarm import board, eventdb, methlab, sanity, webhook as W
+from tangentswarm import board, eventdb, flow, methlab, sanity, webhook as W
 
 P6 = 'tangentcode/tangentswarm'
 PLATFORM = W.REPO
@@ -15,8 +16,17 @@ PLATFORM = W.REPO
 
 @pytest.fixture(autouse=True)
 def real_drafts(monkeypatch):
-    """conftest stubs make_draft; here the real one runs, and its gh call goes to the fake."""
-    monkeypatch.setattr(board, 'make_draft', board.REAL_MAKE_DRAFT)
+    """conftest stubs make_draft; here the real one runs, and its gh calls go to the fake.
+    tangentswarm #864: its label read (flow._label_names) runs proc.sh, not the injected sh, so
+    flow gets a proc whose sh is the fake's. With no sh, the call stays on the real path, where
+    tests/realcalls.py refuses it."""
+    def make_draft(n, repo, sh=None):
+        with monkeypatch.context() as m:
+            if sh:
+                m.setattr(flow, 'proc', SimpleNamespace(
+                    sh=lambda *argv, **kw: subprocess.CompletedProcess(argv, 0, sh(list(argv)), '')))
+            return board.REAL_MAKE_DRAFT(n, repo, sh)
+    monkeypatch.setattr(board, 'make_draft', make_draft)
 
 
 def lab(repo=P6, worker=True):
@@ -108,6 +118,25 @@ def test_michal_sends_a_pr_back_from_human_review_with_his_comment():
     # tangentswarm #219: back in In Progress resumes its parked worker session first
     assert step(f, f.move(9, board.IN_PROGRESS)) == ['unpark', 'cascade', 'reject']
     assert f.pr(9)['isDraft'] and 'please rename it' in f.relays[-1][1]
+    assert f.errors() == []
+
+
+def test_a_draft_on_project_6_reads_the_labels_of_the_fake_pr():
+    """tangentswarm #864: the label read of make_draft goes to the fake, and only a pre-merge label
+    that the fake PR carries is removed. The same number in another repo does not count."""
+    f = lab()
+    f.deliver(f.open_pr(9, draft=False))
+    f.open_pr(9, repo=PLATFORM)
+    f.pr(9, PLATFORM)['labels'] = [flow.PRE_MERGING]
+    read = ('sh', ['gh', 'api', f'repos/{P6}/issues/9/labels?per_page=100'])
+    f.cards[(P6, 9)]['col'] = board.HUMAN_REVIEW
+    f.deliver(f.move(9, board.IN_PROGRESS))
+    assert f.pr(9)['isDraft'] and read in f.calls and flow.LABELS_WRITTEN == []
+    f.pr(9)['labels'] = ['bug', flow.MERGE_READY]
+    assert board.make_draft(9, P6, f.sh)
+    assert flow.LABELS_WRITTEN == [(9, 'remove', [flow.MERGE_READY])]
+    with pytest.raises(methlab.FakeGitHubError):
+        f.sh(['gh', 'api', f'repos/{P6}/issues/404/labels?per_page=100'])
     assert f.errors() == []
 
 

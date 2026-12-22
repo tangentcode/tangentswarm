@@ -419,6 +419,13 @@ class FakeGitHub:
                 raise FakeGitHubError(f'meth lab: HTTP 404: no label {name} on {key}')
             item['labels'] = [x for x in item['labels'] if x != name]
             return ''
+        lab = re.fullmatch(r'repos/([^/]+/[^/]+)/issues/(\d+)/labels\?per_page=100', argv[2]) if len(argv) == 3 else None
+        if argv[:2] == ['gh', 'api'] and lab:  # tangentswarm #864: the label read (flow._label_names)
+            key = (lab.group(1), int(lab.group(2)))
+            item = self.prs.get(key) or self.issues.get(key)
+            if item is None:
+                raise FakeGitHubError(f'meth lab: HTTP 404: no PR or issue {key}')
+            return json.dumps([{'name': x} for x in item.get('labels') or ()])
         if argv[:2] == ['gh', 'api'] and any('matching-refs' in a or '/pulls?' in a for a in argv):
             return '[]'
         if argv and not argv[0].startswith('gh') and os.path.basename(argv[0]) in ('active-gate', 'swarm-label-sync'):
