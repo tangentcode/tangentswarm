@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -52,6 +53,7 @@ import uuid
 
 from . import config
 from . import suiteprogress
+from . import testpg
 from . import testslot
 
 MODES = ('local', 'github')
@@ -66,6 +68,9 @@ DEPS_DIR = STATE_ROOT / 'local-test-deps'  # keyed by the lockfile digest, share
 TEST_SLOT = Path.home() / 'bin/test-slot'
 RUNNER_SCRIPT = 'scripts/affected-tests'
 NESTED_PACKAGES = ('svc/mcp', 'api/ts')
+# tangentswarm #838: packages with no tracked package-lock.json. Their node_modules come from npm
+# install, as in auth.yml, and only when a group that runs in them is selected (_use_unlocked).
+UNLOCKED_PACKAGES = ('auth',)
 DEFAULT_TIMEOUT_MINUTES = 30
 # tangentswarm #737: timeout_minutes counts only test execution. The time a run waits for
 # runner.lock or a test slot counts toward this separate, generous cap instead.
@@ -76,8 +81,16 @@ SLOT_STATE_ENV = 'TEST_SLOT_STATE_FILE'  # tangentswarm.testslot.STATE_FILE_ENV
 # tangentswarm #806: mna-app (platform#1188) runs the app-driving serve and verify tests, as
 # mna.yml does; scripts/affected-tests picks it only when the app code changes.
 # api-ts stays out: GitHub Merging does not run it, and its npm test did not end in 10 min here.
+# tangentswarm #838: auth and auth-postgres are the two jobs of auth.yml.
 DEFAULT_SUITES = {
-    'tangentcode/platform': ('vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-app', 'mna-diagram'),
+    'tangentcode/platform': ('vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-app', 'mna-diagram',
+                             'auth', 'auth-postgres'),
+}
+# tangentswarm #838: the groups that run a second time on Postgres: group -> (the name of the
+# Postgres group, the variable that gets the server's URL). The server is a throwaway one
+# (tangentswarm/testpg.py), never the host's own.
+POSTGRES_GROUPS = {
+    'tangentcode/platform': {'auth': ('auth-postgres', 'AUTH_TEST_DB')},
 }
 # tangentswarm #712: the Python packages the GitHub Merging jobs install (rs.yml: playwright,
 # lxml, numpy, pillow, requests, chess; its CI contract step: pyyaml; mna.yml: api/requirements.txt),
@@ -251,6 +264,12 @@ def py_requirements(repo: str) -> tuple:
     if isinstance(v, str):
         v = [v]
     return tuple(str(x) for x in v or ())
+
+
+def postgres_bin() -> Path:
+    """tangentswarm #838: the directory of initdb and postgres ([staging_tests] postgres_bin)."""
+    v = config.get('staging_tests', 'postgres_bin', default=testpg.DEFAULT_BIN)
+    return Path(os.path.expanduser(str(v)))
 
 
 def setup_retry_s() -> int:
@@ -886,8 +905,11 @@ def _link_lockfile_modules(pkg: Path, wt: Path, sub: str, log_fp) -> None:
             subprocess.run(([str(TEST_SLOT)] if TEST_SLOT.exists() else []) + argv, env=slot_env(),
                            cwd=cache, stdout=log_fp, stderr=subprocess.STDOUT, check=True)
             marker.write_text(digest + '\n')  # only after npm ci succeeded
-    nm = pkg / 'node_modules'
-    target = cache / 'node_modules'
+    _link_modules(pkg / 'node_modules', cache / 'node_modules')
+
+
+def _link_modules(nm: Path, target: Path) -> None:
+    """Make nm a link to target. A link to another install is replaced, a real directory never."""
     if nm.is_symlink() or nm.exists():
         if nm.is_symlink() and nm.resolve() == target.resolve():
             return
@@ -896,6 +918,42 @@ def _link_lockfile_modules(pkg: Path, wt: Path, sub: str, log_fp) -> None:
         else:
             raise RuntimeError(f'{nm} is a real directory; not replacing it')
     nm.symlink_to(target)
+
+
+def _use_unlocked(wt: Path, groups, log_fp) -> None:
+    """tangentswarm #838: node_modules for the selected groups that run in UNLOCKED_PACKAGES. A
+    package whose lockfile is tracked by now gets npm ci from it, as the nested packages do."""
+    for sub in UNLOCKED_PACKAGES:
+        if any(g.cwd == sub for g in groups):
+            if (wt / sub / 'package-lock.json').exists():
+                _link_lockfile_modules(wt / sub, wt, sub, log_fp)
+            else:
+                _link_unlocked_modules(wt / sub, sub, log_fp)
+
+
+def _link_unlocked_modules(pkg: Path, sub: str, log_fp) -> None:
+    """Point pkg/node_modules at a cached npm install of its package.json. The key has the Node
+    version too: a native module (better-sqlite3) fits only the Node that installed it. A
+    failed install is a SetupError, and it leaves no marker, so the next run installs again."""
+    try:
+        node = subprocess.run(['node', '--version'], capture_output=True, text=True, check=True).stdout.strip()
+        digest = hashlib.sha256(node.encode() + b'\0' + (pkg / 'package.json').read_bytes()).hexdigest()[:16]
+        name = f"{sub.replace('/', '-')}-unlocked-{digest}"
+        cache = DEPS_DIR / name
+        marker = cache / '.installed'
+        with _flock(DEPS_DIR / f'.{name}.lock'):  # one npm install per digest at a time
+            if not marker.exists():
+                shutil.rmtree(cache, ignore_errors=True)  # an install that failed halfway
+                cache.mkdir(parents=True)
+                shutil.copy(pkg / 'package.json', cache / 'package.json')
+                print(f'local tests: npm install for {sub}/package.json {digest}', file=log_fp, flush=True)
+                subprocess.run(([str(TEST_SLOT)] if TEST_SLOT.exists() else [])
+                               + ['npm', 'install', '--no-audit', '--no-fund'], env=slot_env(), cwd=cache,
+                               stdout=log_fp, stderr=subprocess.STDOUT, check=True)
+                marker.write_text(digest + '\n')  # only after npm install succeeded
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise SetupError(f'the npm packages of {sub} could not be installed: {type(e).__name__}: {e}') from e
+    _link_modules(pkg / 'node_modules', cache / 'node_modules')
 
 
 def _base_python() -> str:
@@ -1044,7 +1102,7 @@ def _prepare_worktree(repo: str, head: str, branch: str, log_fp) -> Path:
         subprocess.run(['git', '-C', str(wt), 'checkout', '--detach', '--force', head],
                        stdout=log_fp, stderr=subprocess.STDOUT, check=True)
         excl = []
-        for p in ('node_modules', '.venv', *(f'{s}/node_modules' for s in NESTED_PACKAGES)):
+        for p in ('node_modules', '.venv', *(f'{s}/node_modules' for s in NESTED_PACKAGES + UNLOCKED_PACKAGES)):
             excl += ['-e', p]
         subprocess.run(['git', '-C', str(wt), 'clean', '-fd', *excl],
                        stdout=log_fp, stderr=subprocess.STDOUT, check=True)
@@ -1102,6 +1160,38 @@ def pick_groups(repo: str, groups: list) -> tuple[list, list]:
     if want is None:
         return list(groups), []
     return [g for g in groups if g.name in want], [g.name for g in groups if g.name not in want]
+
+
+def add_postgres_groups(repo: str, groups: list) -> list:
+    """tangentswarm #838: groups with a Postgres copy after each group of POSTGRES_GROUPS. The
+    copy runs the same command under testpg.py. The first group gets an empty variable, so it
+    runs on SQLite whatever the runner's own environment has. A repo whose
+    scripts/affected-tests makes the Postgres group itself keeps its own groups."""
+    table = POSTGRES_GROUPS.get(repo, {})
+    names = {g.name for g in groups}
+    out = []
+    for g in groups:
+        name, var = table.get(g.name, (None, None))
+        if name is None or name in names:
+            out.append(g)
+            continue
+        lite, pg = copy.copy(g), copy.copy(g)
+        lite.env = {**g.env, var: ''}
+        pg.name = name
+        pg.argv = [sys.executable, '-I', str(Path(testpg.__file__).resolve()), '--bin', str(postgres_bin()),
+                   '--root', str(STATE_ROOT / 'local-pg'), '--env', var, '--', *g.argv]
+        out += [lite, pg]
+    return out
+
+
+def postgres_group(repo: str, name: str) -> bool:
+    return any(name == pg for pg, _var in POSTGRES_GROUPS.get(repo, {}).values())
+
+
+def postgres_setup_error(text: str) -> str | None:
+    """The reason of testpg.py when its server failed, from the output of a Postgres group."""
+    lines = [x for x in text.splitlines() if x.startswith(testpg.SETUP_MARK)]
+    return lines[-1][len(testpg.SETUP_MARK):] if lines else None
 
 
 def _append_tsv(st: dict, d: Path) -> None:
@@ -1598,6 +1688,12 @@ def _run_groups(groups, st, save, log_fp, lp: Path, wt: Path, env_base: dict, sl
                 f"vitest exited {rc} with every test passed and only "
                 'the vitest worker RPC timeout (Timeout calling "onTaskUpdate")')
             return
+        pg_error = postgres_setup_error(text) if (
+            rc == testpg.SETUP_EXIT and postgres_group(st.get('repo') or '', name)) else None
+        if pg_error:  # tangentswarm #838: the throwaway server failed, not a test
+            suiteprogress.end(suite, host, t1)
+            first_exc = first_exc or HostError(f'{name}: the test Postgres server failed: {pg_error}')
+            return
         stale = leftover_session(text, t0, i['cleared'])
         if stale is not None:
             suiteprogress.end(suite, host, t1)
@@ -1737,7 +1833,7 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
             mod = _load_affected_tests(wt)
             paths = mod.changed('origin/main', wt)
             groups, notes = mod.plan(paths, wt)
-            groups, skipped = pick_groups(repo, groups)
+            groups, skipped = pick_groups(repo, add_postgres_groups(repo, groups))
             st['changed_paths'] = len(paths)
             st['notes'] = list(notes)
             # #799: every suite of the repo, with the selected ones queued, saved with the plan
@@ -1750,6 +1846,8 @@ def run_once(repo: str, pr: int, head: str, branch: str = '',
                 print(f"  skipped groups not in [staging_tests] suites: {skipped}", file=log_fp, flush=True)
             for note in notes:
                 print(f"  note: {note}", file=log_fp, flush=True)
+
+            _use_unlocked(wt, groups, log_fp)
 
             slot = [str(TEST_SLOT)] if TEST_SLOT.exists() else []
             workers = vitest_workers()

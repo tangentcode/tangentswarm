@@ -155,13 +155,14 @@ def test_suites_and_timeout_come_from_config(cfg):
 
 def test_platform_default_suites_run_mna_app(cfg):
     """tangentswarm #806: with no [staging_tests] suites entry, platform runs mna-app (#1188)
-    with the other GitHub Staging groups; api-ts and other groups are still skipped and logged."""
+    with the other GitHub Staging groups, and both auth groups (#838); api-ts is still skipped
+    and logged."""
     cfg('[staging_tests]\n')
     assert 'mna-app' in L.suites(PTW)
-    names = ('vitest', 'mna', 'mna-app', 'mna-diagram', 'api-ts', 'auth')
+    names = ('vitest', 'mna', 'mna-app', 'mna-diagram', 'api-ts', 'auth', 'auth-postgres')
     run, skipped = L.pick_groups(PTW, [SimpleNamespace(name=n) for n in names])
-    assert [g.name for g in run] == ['vitest', 'mna', 'mna-app', 'mna-diagram']
-    assert skipped == ['api-ts', 'auth']
+    assert [g.name for g in run] == ['vitest', 'mna', 'mna-app', 'mna-diagram', 'auth', 'auth-postgres']
+    assert skipped == ['api-ts']
     # A configured suites entry still wins over the default.
     cfg('[staging_tests]\nsuites = { "tangentcode/platform" = ["mna"] }\n')
     run, skipped = L.pick_groups(PTW, [SimpleNamespace(name=n) for n in names])
