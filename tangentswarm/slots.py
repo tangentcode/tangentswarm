@@ -14,9 +14,10 @@ Of the usual 5 to 8 running Claudes:
                slot, then send the feedback as one line.
   (c) signal   START_CLAUDE while fewer than NEW_SLOTS new-work Claudes run and Backlog issues
                without a PR exist (up to NEW_SLOTS_SHORT while Ready is short). The picker
-               (backlog_issues) takes only the Backlog column, never Blocked, Triage or the
-               NEVER_START list (#377 is held). Order: launch_key, a pure sort (fast-track
-               label, then the nearest milestone due date, then the lowest number).
+               (backlog_issues) takes only the Backlog column, never Blocked or Triage, and
+               never an issue with the label "triage" (no ticket number is held in
+               code, tangentswarm #873). Order: launch_key, a pure sort (fast-track label,
+               then the nearest milestone due date, then the lowest number).
                A slow-track issue waits in reserve until slow-track pickup is on, and then
                comes last (slowtrack, tangentswarm #218).
 
@@ -62,11 +63,6 @@ WORKTREE_PARENT = Path(os.environ.get('SWARM_WORKTREE_PARENT', str(HOME / 'ver')
 NEW_SLOTS = int(os.environ.get('SWARM_NEW_SLOTS', '3'))              # new-work Claudes to keep running
 NEW_SLOTS_SHORT = int(os.environ.get('SWARM_NEW_SLOTS_SHORT', '4'))  # ... while Ready is short
 REWORK_SLOTS = int(os.environ.get('SWARM_REWORK_SLOTS', '3'))
-# The launch picker never names these (the swarmbot handoff: parked items and held #377).
-# Blocked cards are also skipped by column.
-NEVER_START = {int(x) for x in os.environ.get(
-    'SWARM_NEVER_START', '21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,'
-    '110,116,117,120,125,202,203,204,344,350,377').split(',') if x.strip().isdigit()}
 LAUNCH_GRACE = int(os.environ.get('SWARM_LAUNCH_GRACE', '2700'))  # s: a named issue is not named again
 LAUNCHING_TTL = int(os.environ.get('SWARM_LAUNCHING_TTL', '1800'))  # s: a queued launch, until its PR exists
 MAX_CLAUDES = int(os.environ.get('SWARM_MAX_CLAUDES', '10'))  # every live Claude on the host
@@ -343,7 +339,7 @@ def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launchi
     """The launch picker (Michal 2026-11-15 12:16 AM ET: START_CLAUDE named Parked #344 while
     Backlog held the approved issues). Open platform issues in the BACKLOG column (by option
     id; so never Triage, Inbox, Discuss, Active or Blocked) that no open PR closes, without the
-    label "triage", not in NEVER_START, and not named by START_CLAUDE in the last
+    label "triage", and not named by START_CLAUDE in the last
     LAUNCH_GRACE s (named: {number: time}; its Claude has no PR yet). Sorted by launch_key.
     A slow-track issue is left out unless slow-track pickup is on (slow, default
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218).
@@ -356,7 +352,7 @@ def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launchi
     out = []
     for it, c in boardcache.open_issues(snap):
         n = c['number']
-        if boardcache.col(it) != board.BACKLOG or n in taken or n in NEVER_START or n in recent:
+        if boardcache.col(it) != board.BACKLOG or n in taken or n in recent:
             continue
         labels = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
         if 'triage' in {l.lower() for l in labels}:
@@ -1821,8 +1817,7 @@ def board_now():
     from . import tick
     from .promoted import BIN
     g = runpy.run_path(str(BIN / 'hr-gate'), run_name='swarm_slots')
-    prs = {n: p for n, p in tick.board_prs_open({'gql': g['gql'], 'PARKED': g.get('PARKED', set())}).items()
-           if not p['parked']}
+    prs = tick.board_prs_open({'gql': g['gql']})
     cols = {}
     for p in prs.values():
         cols.setdefault(p['col'], []).append(p)

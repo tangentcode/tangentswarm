@@ -23,8 +23,7 @@ class Refused(Exception):
 
 def make_sp(top, rows=()):
     """The parts of swarm_parking that resolve uses, with the same meaning."""
-    sp = types.SimpleNamespace(Refused=Refused, ALIASES={'311': 'timeline-track-labels'},
-                               PLATFORM=top / 'platform', rows=list(rows))
+    sp = types.SimpleNamespace(Refused=Refused, PLATFORM=top / 'platform', rows=list(rows))
     sp.read_registry = lambda: [dict(r) for r in sp.rows]
     sp.branch_slug = lambda b: (b or '').replace('/', '-')
 
@@ -210,8 +209,9 @@ def test_registry_row_wins_and_pr_rows_in_two_repos_are_refused(tmp_path):
     b = {'window': 'swarm-192-b', 'worktree': str(tmp_path / 'tangentswarm.b'), 'branch': 'b', 'pr': '192'}
     sp = make_sp(tmp_path, [a])
     assert rr.resolve(host, '192', sp)[:3] == ('mn-192-a', a['worktree'], 'a')
-    assert rr.resolve(host, '#311', make_sp(tmp_path, [dict(a, window='timeline-track-labels')]))[0] \
-        == 'timeline-track-labels'
+    # tangentswarm #873: '#N' is always the PR number, never an alias of one old window
+    c = dict(a, window='mn-311-c', pr='311')
+    assert rr.resolve(host, '#311', make_sp(tmp_path, [dict(a, window='timeline-track-labels'), c]))[0] == 'mn-311-c'
     sp.rows.append(b)
     with pytest.raises(Refused, match='more than one repo'):
         rr.resolve(host, '192', sp)

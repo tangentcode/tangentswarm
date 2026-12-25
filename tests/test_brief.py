@@ -132,10 +132,10 @@ def pr(n, col='In Progress', body='Fixes #1', **kw):
 
 
 def test_tick_brief_pass_writes_missing_and_notes_no_file(briefs, monkeypatch):
-    for n in (1, 2, 5, 6):
+    for n in (1, 2, 5):
         (briefs / f'{n}.txt').write_text(BRIEF)
     prs = {1: pr(1), 2: pr(2, col='Auto Review'), 3: pr(3), 4: pr(4, body=brief.with_brief('x', BRIEF)),
-           5: pr(5, col='Pending'), 6: dict(pr(6), parked=True)}
+           5: pr(5, col='Pending')}
     t = make_tick(prs)
     t.brief_pass()
     assert t.did == ['would: #1 write the brief into the PR body', 'would: #2 write the brief into the PR body']

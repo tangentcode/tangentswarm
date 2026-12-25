@@ -108,7 +108,7 @@ def gql(q, /, **v):  # positional-only: a GraphQL variable named $q must not cla
 def fetch_board():
     """{number: {col, draft, head, state}} for the board's PRs, from one paged GraphQL query."""
     from . import tick
-    prs = tick.board_prs({'gql': gql, 'PARKED': set()})
+    prs = tick.board_prs({'gql': gql})
     return {str(n): dict(col=p['col'], draft=p['draft'], head=p['head'], state=p['state']) for n, p in prs.items()}
 
 

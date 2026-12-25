@@ -80,7 +80,7 @@ def cascade(monkeypatch, board_nodes, live, dry=False):
     c = object.__new__(A.Cascade)  # only the parts copy_fast_track reads
     c.dry, c.lines = dry, []
     c.out = c.lines.append
-    c.prs = tick.board_prs_open({'gql': gql(board_nodes), 'PARKED': set()}, max_age=0)
+    c.prs = tick.board_prs_open({'gql': gql(board_nodes)}, max_age=0)
     return c
 
 

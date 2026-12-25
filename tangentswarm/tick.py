@@ -85,7 +85,6 @@ PRIORITY_MILESTONES = {m.strip().lower() for m in
                        os.environ.get('SWARM_PRIORITY_MILESTONES', 'ptw 15').split(',') if m.strip()}
 WORKING_COLS = ('In Progress', 'Auto Review')
 LATER_COLS = ('Pending', 'Human Review', 'Done', 'Canceled')
-EXTRA_PARKED = {202, 344, 350}
 SHELLS = {'bash', 'sh', 'zsh', 'fish', 'dash'}
 STUCK_MINUTES = 20
 SETTLE = 1.5
@@ -468,8 +467,7 @@ def board_prs_open(g, max_age=None, stale_ok=False):
                                 col=boardcache.col(it), item=it['id'], closes=nums, labels=names, own_labels=boardcache._names(c),
                                 close_labels=[l for i in cl for l in boardcache._names(i)],
                                 due=boardcache.pr_due(c)[0], milestone=boardcache.pr_due(c)[1],
-                                ft=ft, rank=board.priority_rank(ft, milestone_rank(miles) == 0),
-                                parked=c['number'] in g['PARKED'] | EXTRA_PARKED)
+                                ft=ft, rank=board.priority_rank(ft, milestone_rank(miles) == 0))
     return out
 
 
@@ -494,8 +492,7 @@ def board_prs(g):
                                     branch=c['headRefName'], head=c['headRefOid'], title=c['title'],
                                     body=c.get('body') or '', col=col, item=it['id'], closes=nums, labels=names, own_labels=boardcache._names(c),
                                     due=due, milestone=milestone, ft=ft,
-                                    rank=board.priority_rank(ft, milestone_rank(miles) == 0),
-                                    parked=c['number'] in g['PARKED'] | EXTRA_PARKED)
+                                    rank=board.priority_rank(ft, milestone_rank(miles) == 0))
         if not data['pageInfo']['hasNextPage']:
             return out
         cursor = data['pageInfo']['endCursor']
@@ -659,7 +656,7 @@ class Tick:
     # step 1b: every working PR carries its brief ---------------------------
     def brief_pass(self):
         working = {n: pr for n, pr in self.prs.items()
-                   if pr['state'] == 'OPEN' and not pr['parked'] and pr['col'] in WORKING_COLS}
+                   if pr['state'] == 'OPEN' and pr['col'] in WORKING_COLS}
         for n, has_file in brief.missing_briefs(working):
             if not has_file:
                 self.note(n, None, f"{working[n]['col']} with no brief in the PR body and no brief file "
@@ -679,7 +676,7 @@ class Tick:
     # step 2 + pane judgment -------------------------------------------------
     def panes_pass(self, scratch):
         for n, pr in sorted(self.prs.items(), key=lambda kv: board.pick_key(kv[1])):
-            if pr['state'] != 'OPEN' or pr['parked'] or pr['col'] not in WORKING_COLS:
+            if pr['state'] != 'OPEN' or pr['col'] not in WORKING_COLS:
                 continue
             mine = [p for p in self.panes if p['pr'] == n]
             claudes = [p for p in mine if p['claude']]
@@ -832,7 +829,7 @@ class Tick:
     def hr_pass(self, scratch):
         cands = []
         for n, pr in self.prs.items():
-            if pr['state'] != 'OPEN' or pr['parked'] or pr['draft'] or pr['col'] not in WORKING_COLS:
+            if pr['state'] != 'OPEN' or pr['draft'] or pr['col'] not in WORKING_COLS:
                 continue
             full = self.g['fetch'](n)
             if codex_status(full)[0] != 'clean':
@@ -881,7 +878,7 @@ class Tick:
                 if col != 'Active':
                     continue
                 ev = a['evaluate_item'](it)
-                if ev['ok'] or ev['parked'] or ev['kind'] == 'unassigned':
+                if ev['ok'] or ev['kind'] == 'unassigned':
                     continue
                 dest = a['demote_status'](ev['kind'])
                 if dest and dest != col:
@@ -891,7 +888,7 @@ class Tick:
             rc, out = self.tool(argv)
             cur = None
             for line in out.splitlines():
-                m = re.match(r'^(?:PARKED )?#(\d+) ', line)
+                m = re.match(r'^(?:PARKED )?#(\d+) ', line)  # PARKED: an installed copy from before #873
                 if m:
                     cur = m.group(1)
                 if '-> moved to' in line and cur:

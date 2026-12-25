@@ -5,8 +5,8 @@ tangentswarm.swarm_parking (until #214 the untracked ~/bin/swarm_parking.py) kee
     def resolve(host, key):
         return resume_resolve.resolve(host, key, sys.modules[__name__])
 
-The key is a window name, a PR number, `<repo>#<N>` (or `owner/repo#N`), a branch slug or
-an alias. The registry (~/var/swarm-parked.tsv) is read first. When it has no row, the
+The key is a window name, a PR number, `<repo>#<N>` (or `owner/repo#N`) or a branch
+slug. The registry (~/var/swarm-parked.tsv) is read first. When it has no row, the
 worktree is found by repo: `git worktree list` runs in every managed repo under the top
 directory (~/ver), so a tangentswarm, methodology or other worker is found by its real
 worktree. There is no ~/ver/platform.<slug> guess.
@@ -15,7 +15,7 @@ PR numbers and branch names are not unique across repos. A key that matches work
 more than one repo is refused (name the repo as <repo>#<N>), never guessed. A live window
 whose shell is in another repo's worktree is never picked for this one.
 
-`sp` is the swarm_parking module: its registry, aliases, window-name helpers and Refused.
+`sp` is the swarm_parking module: its registry, window-name helpers and Refused.
 `host` needs panes() and git(path, *args); gh runs through host.run(*argv, check=False).
 """
 import json
@@ -249,8 +249,6 @@ def resolve(host, key, sp, top=None):
     """(window, worktree, branch, registry row or None) for key. Raises sp.Refused."""
     top = Path(top or sp.PLATFORM.parent)
     k = key.lstrip('#')
-    if k in sp.ALIASES:
-        key = k = sp.ALIASES[k]
     want_repo, num = split_repo_key(k)
     panes = host.panes()
     got = _from_registry(host, sp, key, num, want_repo, panes, top)

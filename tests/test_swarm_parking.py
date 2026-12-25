@@ -757,7 +757,7 @@ class Resume(Base):
         self.assertEqual(host.launched, [])
         self.assertEqual(len(sp.read_registry()), 1)
 
-    def test_resolve_without_registry_via_pr_alias_and_window(self):
+    def test_resolve_without_registry_via_pr_and_window(self):
         # tangentswarm #251/#305: resolve() is a shim over tangentswarm.resume_resolve. With no
         # registry row it finds the worktree in every repo under the top directory (git
         # worktree list per repo, gh per repo), never by a platform.<slug> guess. A temp top
@@ -775,7 +775,9 @@ class Resume(Base):
                 ('tangentcode/tangentswarm', '303'): 'needs-input-answer-posted'})
         mn = str(top / 'platform.mn-thing')
         self.assertEqual(sp.resolve(host, '325')[:3], ('mn-325-mn-thing', mn, 'mn/thing'))
-        self.assertEqual(sp.resolve(host, '#311')[0], 'timeline-track-labels')
+        self.assertEqual(sp.resolve(host, 'timeline-track-labels')[0], 'timeline-track-labels')
+        with self.assertRaises(sp.Refused):   # tangentswarm #873: no PR number is an alias in code
+            sp.resolve(host, '#311')
         self.assertEqual(sp.resolve(host, 'ptw-tutorial-story')[2], 'ptw-tutorial-story')
         # a tangentswarm worker is found in its own repo, by PR key and by window name
         ts = str(top / 'tangentswarm.needs-input-answer-posted')

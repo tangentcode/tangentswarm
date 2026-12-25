@@ -43,9 +43,6 @@ retired, Michal 2026-11-14 7:23 PM ET). Issues with the `work2` label stay in In
 are never promoted to Active, and if found in Active they are demoted
 back to Inbox. Their PRs do not count.
 
-Parked items are never demoted or promoted: #110, #116, #120, #125, #202,
-#203, #204, #117, #21-#38, #344.
-
 Read-only unless --demote or --promote-missing is set. Idempotent.
 Every --demote/--promote decision is appended to ~/.local/state/active-gate.log.
 Exit 0 = all pass, 1 = some fail, 2 = usage/tool error.
@@ -68,7 +65,6 @@ OPT = {
     "Done": "ded16603", "Blocked": "e3fa7392", "Canceled": "4f9967fe",
     "Deferred": "0837891f",
 }
-PARKED = {110, 116, 120, 125, 202, 203, 204, 117, 344} | set(range(21, 39))
 BY_OPT = {v: k for k, v in OPT.items()}
 
 
@@ -441,13 +437,12 @@ def eval_issue(issue, pr_board=None):
     return rows, allok, kind
 
 
-def show(n, title, typ, col, rows, parked=False, kind=None):
+def show(n, title, typ, col, rows, kind=None):
     allok = all(ok for _, ok, _ in rows)
-    flag = "PARKED " if parked else ""
-    print(f"{flag}#{n} {typ} {title[:60]}  card={col}")
+    print(f"#{n} {typ} {title[:60]}  card={col}")
     for name, ok, why in rows:
         print(f"  {'PASS' if ok else 'FAIL'}  {name:<36} {why}")
-    if not allok and kind in ("unlinked", "pending") and not parked:
+    if not allok and kind in ("unlinked", "pending"):
         print("  => needs-launch (no linked PR; leave in Active)\n")
     else:
         print(f"  => {'ALL PASS' if allok else 'BLOCKED: ' + str(sum(not ok for _, ok, _ in rows)) + ' failing'}\n")
@@ -516,12 +511,11 @@ def pr_board_from_items(items):
 
 def evaluate_item(item, pr_board=None):
     typ, num, title, state, _nid, item_id, col = classify_item(item)
-    parked = isinstance(num, int) and num in PARKED
     if typ == "Issue":
         issue = fetch_issue(num)
         rows, ok, kind = eval_issue(issue, pr_board)
         return dict(typ=typ, number=num, title=title, col=col, item_id=item_id,
-                    rows=rows, ok=ok, kind=kind, parked=parked, issue=issue)
+                    rows=rows, ok=ok, kind=kind, issue=issue)
     if typ == "PullRequest":
         rows = [
             ("open issue", False, f"card is a pull request #{num} (state={state})"),
@@ -530,14 +524,14 @@ def evaluate_item(item, pr_board=None):
         ]
         kind = "pr"
         return dict(typ=typ, number=num, title=title, col=col, item_id=item_id,
-                    rows=rows, ok=False, kind=kind, parked=parked, issue=None)
+                    rows=rows, ok=False, kind=kind, issue=None)
     rows = [
         ("open issue", False, f"card is a {typ}, not an open issue"),
         ("assigned to the swarm", False, "n/a"),
         ("open sub-issues or linked open PR", False, "n/a"),
     ]
     return dict(typ=typ, number=num or 0, title=title, col=col, item_id=item_id,
-                rows=rows, ok=False, kind="draft", parked=parked, issue=None)
+                rows=rows, ok=False, kind="draft", issue=None)
 
 
 def _board():
@@ -632,9 +626,6 @@ def main(argv):
                 if state == "OPEN" and (col in PRE_ACTIVE_COLS or col in assigned_cols):
                     want.add(num)
         for n in sorted(want):
-            if n in PARKED:
-                print(f"  #{n:<4} parked; leaving in place")
-                continue
             issue = fetch_issue(n)
             rows, ok, kind = eval_issue(issue, pr_board)
             item_id, col = card_of(issue)
@@ -716,16 +707,12 @@ def main(argv):
         for p in ((ev.get("issue") or {}).get("closedByPullRequestsReferences") or {}).get("nodes") or []:
             if p["state"] == "OPEN" and p["number"] not in linked:
                 linked.append(p["number"])
-        ok = show(ev["number"], ev["title"], ev["typ"], ev["col"], ev["rows"], ev["parked"], ev["kind"])
+        ok = show(ev["number"], ev["title"], ev["typ"], ev["col"], ev["rows"], ev["kind"])
         if not ok:
             rc = 1
         if not demote:
             continue
         if ev["ok"]:
-            continue
-        if ev["parked"]:
-            print(f"        parked; leaving in {ev['col']}")
-            log("demote", ev["number"], "SKIP-PARKED", ev["kind"])
             continue
         if ev["kind"] in ("unlinked", "pending"):
             print(f"        needs-launch (no linked PR; leaving in {ev['col']})")
