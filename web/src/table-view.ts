@@ -7,6 +7,7 @@ import { boardKeyOf, boardTag, columnOfStatus, idPrefix, sharedColumns, type Boa
 import { ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
 import { replyHtml, replyTarget, type ReplyOf } from './needs-input-reply.ts';
 import { fmtStamp } from './display-tz.ts';
+import { labelClass, labelHtml, mergeLabels } from './label-pill.ts';
 import { PHASE_NAME, filterEvents, spanAt, timeSpans, timelineHtml, type HistFilter } from './hist-timeline.ts';
 
 export type Mark = {
@@ -30,7 +31,7 @@ export type Row = {
   number: number | null;
   title: string;
   url: string;
-  labels: string[];
+  labels: string[];           // all labels of its card, and of the PRs on the row (#871)
   column: string;             // the column of the row's own card
   marks: Mark[];
   items: string[];            // the board item ids of the row's card and its linked PR cards (#664)
@@ -345,6 +346,7 @@ export function tableRows(boards: Board[], shown: (boardKey: string) => boolean 
     const moved = ms(c.moved);
     for (const r of targets) {
       link(r, m, pr || String(c.id || ''));
+      if (Array.isArray(c.labels)) r.labels = mergeLabels(r.labels, c.labels);   // the PR has no row of its own (#871)
       if (c.id && !r.items.includes(String(c.id))) r.items.push(String(c.id));
       r.moved = Math.max(r.moved, moved);
       r.recent = Math.max(r.recent, moved, ms(c.updated));
@@ -918,7 +920,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
   const id = href
     ? `<a class="tnum" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(tip)}">${esc(rowId(r))}</a>`
     : `<span class="tnum" title="${esc(tip)}">${esc(rowId(r))}</span>`;
-  const labels = r.labels.map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
+  const labels = r.labels.map(labelHtml).join('');
   const prs = r.kind !== 'pr' && r.prs ? `<span class="lbl">${r.prs} PR${r.prs > 1 ? 's' : ''}</span>` : '';
     const dim = r.dim ? ` title="${esc(`normally filtered out: ${r.dim}`)}"` : '';
   const lone = r.noIssue === 'none' ? '<span class="lbl lone">no linked issue</span>'
@@ -1007,7 +1009,7 @@ export function labelPillsHtml(t: Table): string {
       ? `${p.name}: only the rows with this label show. Click, Ctrl-click or long-press to end the solo`
       : `${p.name}: ${t.labelSolo ? 'click to end the solo' : `click to ${p.off ? 'show' : 'hide'} the rows with this label`}; `
         + 'Ctrl-click (long-press on a phone) to show only this label';
-    return `<button type="button" class="lbl lbl-${esc(p.name)} tv-lpill${p.off ? ' off' : ''}${p.solo ? ' solo' : ''}"`
+    return `<button type="button" class="${labelClass(p.name)} tv-lpill${p.off ? ' off' : ''}${p.solo ? ' solo' : ''}"`
       + ` data-label="${esc(p.name)}" aria-pressed="${p.off ? 'false' : 'true'}" title="${esc(tip)}">${esc(p.name)}${p.n ? ` (${p.n})` : ''}</button>`;
   }).join('');
   return `<div class="tv-labels" role="group" aria-label="label filter">${pills}</div>`;

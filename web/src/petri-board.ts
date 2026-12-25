@@ -142,7 +142,7 @@ export function mapBoard(b: PBoard): Mapped {
 // ---- chips ----
 
 export interface Mark { cls: string; text: string; title: string }
-export interface Chip { ref: string; title: string; href: string; marks: Mark[] }
+export interface Chip { ref: string; title: string; href: string; marks: Mark[]; labels?: string[] }
 
 const safeUrl = (u: unknown): string => (/^https:\/\/github\.com\//.test(String(u || '')) ? String(u) : '');
 
@@ -158,7 +158,7 @@ export function chipOf(c: PCard): Chip {
     const state = w.kind === 'live' ? (w.state || 'live') : w.kind === 'found' ? 'parked' : w.kind;
     marks.push({ cls: `pm-w ${state}`, text: 'W', title: `worker: ${state}${w.window ? ` (${w.window})` : ''}` });
   }
-  return { ref: c.number ? `${repo}#${c.number}` : 'draft', title: c.title || '(no title)', href: safeUrl(c.url), marks };
+  return { ref: c.number ? `${repo}#${c.number}` : 'draft', title: c.title || '(no title)', href: safeUrl(c.url), marks, ...(labels.length ? { labels } : {}) };
 }
 
 function esc(s: unknown): string {
@@ -167,7 +167,8 @@ function esc(s: unknown): string {
 
 export function chipHtml(ch: Chip): string {
   const marks = ch.marks.map((m) => `<span class="pmark ${esc(m.cls)}" title="${esc(m.title)}">${esc(m.text)}</span>`).join('');
-  const tip = esc(`${ch.ref}: ${ch.title}`);
+  // A chip has no room for pills: the hover lists every label (#871).
+  const tip = esc(`${ch.ref}: ${ch.title}${ch.labels?.length ? `\nLabels: ${ch.labels.join(', ')}` : ''}`);
   const ref = ch.href
     ? `<a class="pref" href="${esc(ch.href)}" target="_blank" rel="noopener noreferrer" title="${tip}">${esc(ch.ref)}</a>`
     : `<span class="pref" title="${tip}">${esc(ch.ref)}</span>`;
