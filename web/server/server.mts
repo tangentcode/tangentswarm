@@ -75,6 +75,7 @@ import { createSiteAuth } from './site-auth.mts';
 import { workerIndex } from './worker-index.mts';
 import { liveColumn, liveColumns } from './column-names.mts';
 import { closedByOf, closesOf } from './card-closes.mts';
+import { CACHE_LABELS, expireFiltered, labelsOf } from './card-labels.mts';
 import { MAX_REFS, parseRefs } from './issue-events.mts';
 import { answerStatus, MQ_MAX_BODY, MQ_READ, MQ_WRITES, refuseWrite, writeArgs } from './merge-queue-api.mts';
 import { NIR_MAX_BODY, NIR_REPLY, NIR_TIMEOUT_MS, replyInput } from './needs-input-api.mts';
@@ -786,16 +787,15 @@ const BOARDS_TTL_MS = Math.max(300000, Number(process.env.STATUS_BOARDS_TTL_MS |
 const BOARDS_CACHE = CONFIG.boardsCache;
 const P4_SNAPSHOT = CONFIG.boardSnapshot;
 const BOARD_MAX_PAGES = 30;
-const BOARD_LABELS = new Set(['fast-track', 'human-review', 'slow-track', 'blocked']);
 const OWNER_RE = /^[A-Za-z0-9-]{1,39}$/;
 
 // The fields of one project item: the same for a board read and an item read (#642).
 const ITEM_FIELDS = `id updatedAt
    fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name}}
    content{__typename
-    ...on Issue{number title url state createdAt updatedAt closedAt repository{nameWithOwner} labels(first:10){nodes{name}}
+    ...on Issue{number title url state createdAt updatedAt closedAt repository{nameWithOwner} labels(first:100){nodes{name}}
      closedByPullRequestsReferences(first:5, includeClosedPrs:false){nodes{number title url isDraft repository{nameWithOwner}}}}
-    ...on PullRequest{number title url state isDraft createdAt updatedAt closedAt mergedAt repository{nameWithOwner} labels(first:10){nodes{name}}
+    ...on PullRequest{number title url state isDraft createdAt updatedAt closedAt mergedAt repository{nameWithOwner} labels(first:100){nodes{name}}
      closingIssuesReferences(first:5){nodes{number repository{nameWithOwner}}}}
     ...on DraftIssue{title}}`;
 
@@ -827,7 +827,9 @@ const boardEntry = boards.entry;
 
 (function loadBoardsCache() {
   try {
-    boards.load(JSON.parse(fs.readFileSync(BOARDS_CACHE, 'utf8')));
+    const saved = JSON.parse(fs.readFileSync(BOARDS_CACHE, 'utf8'));
+    boards.load(saved);
+    expireFiltered(saved, boards.expire);   // a cache of an older server has only some labels (#871)
   } catch { /* no cache yet */ }
 }());
 
@@ -835,7 +837,7 @@ function saveBoardsCache(list, cursor) {
   try {
     fs.mkdirSync(path.dirname(BOARDS_CACHE), { recursive: true });
     const tmp = `${BOARDS_CACHE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ boards: list, events_after: cursor }));
+    fs.writeFileSync(tmp, JSON.stringify({ boards: list, events_after: cursor, labels: CACHE_LABELS }));
     fs.renameSync(tmp, BOARDS_CACHE);   // atomic: a reader sees the old or the new file
   } catch (e) {
     console.error(`boards cache write: ${e.message}`);
@@ -847,7 +849,6 @@ const str = (v) => (typeof v === 'string' ? v : '');
 function cardOf(it) {
   const c = it.content || {};
   const status = (it.fieldValueByName && it.fieldValueByName.name) || '';
-  const labels = ((c.labels && c.labels.nodes) || []).map((l) => l.name).filter((n) => BOARD_LABELS.has(n));
   const kind = c.__typename === 'PullRequest' ? 'pr' : c.__typename === 'Issue' ? 'issue' : 'draft';
   return {
     id: it.id || '',
@@ -859,7 +860,7 @@ function cardOf(it) {
     url: /^https:\/\/github\.com\//.test(c.url || '') ? c.url : '',
     state: c.state || '',
     draft: !!c.isDraft,
-    labels,
+    labels: labelsOf(c),   // every GitHub label (#871)
     closes: closesOf(c),   // the issues a PR closes, "owner/repo#n" (the Table view, #629)
     closedBy: closedByOf(c),   // the open PRs that close an issue (the Table view, #631)
     // ISO times for the sorts and the Done window of the Table view (#631). "moved" is the

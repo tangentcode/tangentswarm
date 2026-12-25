@@ -10,6 +10,7 @@ import { agentsLine, capacityLine } from './capacity.ts';
 import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
+import { labelHtml } from './label-pill.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
@@ -983,7 +984,7 @@ function cardHtml(c, tag = null) {
   const icon = !ended && ticket ? iconHtml([ticket], `Worker: ${ref} ${c.title || ''}`.trim(), isNeedsInput(c.status), workersNow()) : '';
   const badge = workerBadge(c.worker);
   const worker = badge ? `<span class="badge ${esc(badge.cls)}" title="${esc(badge.title)}">${esc(badge.label)}</span>` : '';
-  const labels = (c.labels || []).map((l) => `<span class="lbl lbl-${esc(l)}">${esc(l)}</span>`).join('');
+  const labels = (c.labels || []).map(labelHtml).join('');
   const cue = cues.get(cueKey(c));
   return `<div class="kcard kind-${esc(c.kind)}${cue ? ' moved' : ''}"${cue ? ` title="${esc(cueTip(cue))}"` : ''}>
     <div class="kref">${tag ? `<span class="btag" title="${esc(tag.name)}">${esc(tag.label)}</span> ` : ''}<span class="mono">${esc(ref)}</span> <span class="kkind">${esc(kind)}</span>${closed}${worker ? ` ${worker}` : ''}${icon ? ` ${icon}` : ''}</div>

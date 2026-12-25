@@ -71,3 +71,10 @@ def test_read_details_reads_an_unchanged_pr_once():
     B.invalidate()
     P.read_details(gql, [7])
     assert len(reads) == 2
+
+
+def test_the_board_query_asks_for_every_label_of_an_item():
+    """#871: the status page takes a card's labels from this snapshot, so a cut list hides some.
+    GitHub allows 100 labels on an issue or PR."""
+    own = [f.split('closingIssuesReferences')[0] for f in (B.PR_FIELDS, B.ISSUE_FIELDS)]
+    assert all('labels(first:100)' in f for f in own)

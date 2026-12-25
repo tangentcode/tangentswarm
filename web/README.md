@@ -222,6 +222,10 @@ move an issue card.
     how many are hidden. Deferred and Discuss are hidden by default.
   - A column with no item is left out by default (tangentswarm #665). The "Show empty
     columns" toggle, next to Swimlanes and shown only in the Table view, shows all columns.
+  - Labels (tangentswarm #871): a row shows every GitHub label of its issue and of the PRs on
+    the row. The cards of the Boards view show every label too, and a Petri net chip lists them
+    in its tooltip. There is no allowlist. `fast-track`, `human-review`, `slow-track` and
+    `blocked` have their own color; any other label is a plain pill (`web/src/label-pill.ts`).
   - Label filter (tangentswarm #719): the head above Ticket has one pill for each label of the
     rows of the picked boards, under the board tabs. A click on a pill hides the rows with that
     label (also when they have other labels), and a second click shows them. A hidden label is
@@ -566,6 +570,7 @@ must pass `Host`.
 and `web/src/table-age.test.mts` and `web/server/issue-events.test.mts` (the stopwatch column, its heat colors and the event history popup, #664; the hourglass column, #812),
 and `web/src/table-sort-heads.test.mts` (the worker and stopwatch sort heads, #717),
 and `web/src/table-labels.test.mts` (the label filter pills above Ticket: hide, solo, outline when off, kept across a reload, #719),
+and `web/server/card-labels.test.mts` and `web/src/label-pill.test.mts` (every GitHub label shows, with no allowlist, #871),
 and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popup and its filter, #675),
 and `web/src/merged-chart.test.mts` (the merged-PRs chart, #723),
 and `web/src/table-why.test.mts` and `web/server/why.test.mts` (why a row waits: the popover section, the tooltip preview and the two caches, #788),
