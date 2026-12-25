@@ -67,7 +67,7 @@ def test_the_picker_takes_only_backlog_issues():
         (490, board.BACKLOG, {'milestone': 'MVP', 'due': '2026-12-15T00:00:00Z'}),
         (377, board.BACKLOG),                                  # held
         (350, board.BACKLOG),                                  # parked by the handoff list
-        (420, board.BACKLOG, {'labels': ['parked']}),
+        (420, board.BACKLOG, {'labels': ['parked']}),           # #870: this label means nothing
         (421, board.BACKLOG, {'labels': ['Triage']}),
         (430, board.TRIAGE), (431, board.BLOCKED), (432, board.INBOX), (433, board.DISCUSS),
         (434, board.BACKLOG),                                  # an open PR closes it
@@ -75,7 +75,7 @@ def test_the_picker_takes_only_backlog_issues():
         (507, board.BACKLOG, {'labels': ['fast-track']})]),
         'prs': [pr_node(90, [434])]}
     got = slots.backlog_issues(snap, active_ft=None, prs={}, now=0)
-    assert [i['number'] for i in got] == [507, 505, 490, 412, 499]
+    assert [i['number'] for i in got] == [507, 505, 490, 412, 420, 499]
     ft = [i['number'] for i in slots.backlog_issues(snap, active_ft=499, prs={}, now=0)]
     assert ft[:2] == [499, 507]  # both fast-track: the lower number first
 

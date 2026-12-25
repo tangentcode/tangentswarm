@@ -28,6 +28,24 @@ def test_board_prs_uses_option_ids():
     assert prs[5]['col'] == 'Pending'
 
 
+def test_a_parked_label_does_not_park_a_pr():
+    """tangentswarm #870: only the handoff list (PARKED, EXTRA_PARKED) sets `parked` on a board
+    PR, in both board reads. The GitHub label `parked` means nothing."""
+    from boardfake import gql
+    def item(n):
+        return {'id': f'I{n}', 'fieldValueByName': {'name': 'Ready', 'optionId': board.OPTION[board.READY]},
+                'content': {'__typename': 'PullRequest', 'number': n, 'state': 'OPEN', 'isDraft': False,
+                            'headRefName': 'b', 'headRefOid': 'h', 'title': 't', 'body': '',
+                            'repository': {'nameWithOwner': tick.REPO}, 'milestone': None,
+                            'labels': {'nodes': [{'name': 'parked'}]}, 'closingIssuesReferences': {'nodes': []}}}
+    items = [item(5), item(6)]
+    page = {'organization': {'projectV2': {'items': {'nodes': items,
+                                                     'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}}
+    for prs in (tick.board_prs({'gql': lambda q, c=None: page, 'PARKED': {6}}),
+                tick.board_prs_open({'gql': gql(items), 'PARKED': {6}}, max_age=0)):
+        assert {n: p['parked'] for n, p in prs.items()} == {5: False, 6: True}
+
+
 def test_fast_track_labels():
     for l in ('fast-track', 'Fast Track', 'fasttrack', 'high priority', 'High-Priority', 'priority: high'):
         assert board.is_fast_track([l]), l

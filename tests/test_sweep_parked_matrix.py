@@ -60,7 +60,7 @@ def test_the_stuck_platform_prs_are_picked_for_a_resume():
     (dict(quiet=IDLE / 2), []),                       # active less than the idle time ago
     (dict(quiet=IDLE), ['parked']),
     (dict(labels=('blocked',)), []),                  # an intentional hold
-    (dict(labels=('parked',)), []),
+    (dict(labels=('parked',)), ['parked']),           # #870: the GitHub label is no hold
     (dict(draft=True, reviews=0), ['parked']),        # a draft: still one resume, not a new worker
     (dict(mergeable='CONFLICTING'), ['parked']),
 ])

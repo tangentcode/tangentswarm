@@ -29,7 +29,7 @@ the gap), or missing. `tests/test_mcp_gaps_doc.py` checks that each tool named h
 |---|---|---|
 | Create, edit, retitle, close (with reason) | `gh issue create/edit/close`, REST `gh api` when GraphQL is rate limited | missing |
 | Comment, including machine hold comments (`<!-- swarm-blocked-label -->` with `Blocked by:` lines) | `gh issue comment` | missing. `needs_input` and `report_status` post only a worker's question on its own PR and issue. |
-| Labels: fast-track, slow-track, blocked, parked, human-review | `gh issue/pr edit --add-label/--remove-label` | missing |
+| Labels: fast-track, slow-track, blocked, human-review | `gh issue/pr edit --add-label/--remove-label` | missing |
 | Native blocked-by links | `gh api -X POST repos/R/issues/N/dependencies/blocked_by -F issue_id=...` | missing |
 | Dedupe and close incidents against their cause ticket | search, comment and close by hand | missing |
 

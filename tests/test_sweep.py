@@ -83,9 +83,14 @@ def test_the_deferred_column_name_from_the_board_read_is_held():
     assert col == board.DEFERRED and picks([card(1, col=col)]) == []
 
 
-@pytest.mark.parametrize('label', ['blocked', 'parked'])
-def test_a_hold_label_is_never_touched(label):
-    assert picks([card(1, labels=(label,))]) == []
+def test_a_hold_label_is_never_touched():
+    assert picks([card(1, labels=('blocked',))]) == []
+
+
+def test_a_parked_label_is_no_hold():
+    """tangentswarm #870: the GitHub label `parked` means nothing to the swarm."""
+    assert picks([card(1, labels=('parked',))]) == [(1, 'draft')]
+    assert picks([card(1, labels=('parked', 'blocked'))]) == []
 
 
 # -- the live facts -----------------------------------------------------------------------------

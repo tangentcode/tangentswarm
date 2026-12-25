@@ -63,7 +63,7 @@ NEW_SLOTS = int(os.environ.get('SWARM_NEW_SLOTS', '3'))              # new-work 
 NEW_SLOTS_SHORT = int(os.environ.get('SWARM_NEW_SLOTS_SHORT', '4'))  # ... while Ready is short
 REWORK_SLOTS = int(os.environ.get('SWARM_REWORK_SLOTS', '3'))
 # The launch picker never names these (the swarmbot handoff: parked items and held #377).
-# Parked cards are also skipped by column (Parked) and by the label "parked".
+# Blocked cards are also skipped by column.
 NEVER_START = {int(x) for x in os.environ.get(
     'SWARM_NEVER_START', '21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,'
     '110,116,117,120,125,202,203,204,344,350,377').split(',') if x.strip().isdigit()}
@@ -343,7 +343,7 @@ def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launchi
     """The launch picker (Michal 2026-11-15 12:16 AM ET: START_CLAUDE named Parked #344 while
     Backlog held the approved issues). Open platform issues in the BACKLOG column (by option
     id; so never Triage, Inbox, Discuss, Active or Blocked) that no open PR closes, without the
-    label "parked" or "triage", not in NEVER_START, and not named by START_CLAUDE in the last
+    label "triage", not in NEVER_START, and not named by START_CLAUDE in the last
     LAUNCH_GRACE s (named: {number: time}; its Claude has no PR yet). Sorted by launch_key.
     A slow-track issue is left out unless slow-track pickup is on (slow, default
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218).
@@ -359,7 +359,7 @@ def backlog_issues(snap, active_ft=None, prs=None, named=None, now=None, launchi
         if boardcache.col(it) != board.BACKLOG or n in taken or n in NEVER_START or n in recent:
             continue
         labels = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
-        if {'parked', 'triage'} & {l.lower() for l in labels}:
+        if 'triage' in {l.lower() for l in labels}:
             continue
         m = c.get('milestone') or {}
         out.append(dict(number=n, title=c.get('title') or '', labels=labels, milestone=m.get('title'),

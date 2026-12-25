@@ -459,7 +459,6 @@ def board_prs_open(g, max_age=None, stale_ok=False):
     for it, c in boardcache.open_prs(snap):
         cl = boardcache.closes(c)
         miles = [(c.get('milestone') or {}).get('title')] + [(i.get('milestone') or {}).get('title') for i in cl]
-        labels = {l['name'] for l in ((c.get('labels') or {}).get('nodes') or [])}
         nums = [i.get('number') for i in cl]
         names = boardcache.pr_labels(c)  # tangentswarm #65: its own and its closing issues' labels
         ft = board.is_fast_track(names) or board.is_active_fast_track(c['number'], nums, active)
@@ -470,7 +469,7 @@ def board_prs_open(g, max_age=None, stale_ok=False):
                                 close_labels=[l for i in cl for l in boardcache._names(i)],
                                 due=boardcache.pr_due(c)[0], milestone=boardcache.pr_due(c)[1],
                                 ft=ft, rank=board.priority_rank(ft, milestone_rank(miles) == 0),
-                                parked=c['number'] in g['PARKED'] | EXTRA_PARKED or 'parked' in labels)
+                                parked=c['number'] in g['PARKED'] | EXTRA_PARKED)
     return out
 
 
@@ -488,7 +487,6 @@ def board_prs(g):
             cl = boardcache.closes(c)  # this repo's issues only, as in board_prs_open
             nums = [i.get('number') for i in cl]
             miles = [(c.get('milestone') or {}).get('title')] + [(i.get('milestone') or {}).get('title') for i in cl]
-            labels = {l['name'] for l in c['labels']['nodes']}
             names = boardcache.pr_labels(c)  # tangentswarm #65: its own and its closing issues' labels
             ft = board.is_fast_track(names) or board.is_active_fast_track(c['number'], nums, active)
             due, milestone = boardcache.pr_due(c)
@@ -497,7 +495,7 @@ def board_prs(g):
                                     body=c.get('body') or '', col=col, item=it['id'], closes=nums, labels=names, own_labels=boardcache._names(c),
                                     due=due, milestone=milestone, ft=ft,
                                     rank=board.priority_rank(ft, milestone_rank(miles) == 0),
-                                    parked=c['number'] in g['PARKED'] | EXTRA_PARKED or 'parked' in labels)
+                                    parked=c['number'] in g['PARKED'] | EXTRA_PARKED)
         if not data['pageInfo']['hasNextPage']:
             return out
         cursor = data['pageInfo']['endCursor']

@@ -187,12 +187,19 @@ def test_a_retry_of_a_pr_in_a_hold_column_makes_and_starts_nothing(tmp_path, col
     assert L.held() == {}  # not a fail: no retry of a held PR
 
 
-@pytest.mark.parametrize('label', ['blocked', 'Parked'])
+@pytest.mark.parametrize('label', ['blocked', 'Blocked'])
 def test_a_retry_of_a_pr_with_a_hold_label_makes_and_starts_nothing(tmp_path, label):
     w = held_world(tmp_path, [], labels=(label,))
     notes = w.launcher(fails=1).run()
     assert w.worktrees == [] and w.moves() == [] and w.starts == []
     assert f'it has the label {label.lower()}' in notes[-1]
+
+
+def test_a_retry_of_a_pr_with_a_parked_label_starts_its_worker(tmp_path):
+    """tangentswarm #870: the GitHub label `parked` is no hold."""
+    w = held_world(tmp_path, [], labels=('parked',))
+    w.launcher(fails=1).run()
+    assert len(w.starts) == 1
 
 
 def test_a_hold_set_during_the_steps_stops_the_card_move(tmp_path):
