@@ -75,6 +75,10 @@ STATUS_RULE = ("Never write in the PR body where the PR stands: not whether it i
                "whether it is on staging, and not which commit a site serves. The board column shows that. "
                "The '## Steps to reproduce' section lists only the steps to reproduce the problem and see "
                "the fix, never whether it is deployed. The swarm removes such text and logs an incident.")
+# tangentswarm #878: the worker of #876 saw its PR become a draft in Needs Input and marked it ready.
+# Part of AFTER_REPORT_RULE, so every brief and start line carries it.
+WAITING_RULE = ("While your PR's card is in Needs Input or Blocked, never mark the PR ready (`gh pr ready`): "
+                "the swarm made it a draft on purpose. Leave it a draft until the swarm resumes you.")
 # tangentswarm #307 (Michal 2026-12-07): workers ran their own Codex watchers, and the /exit after
 # their report stopped on Claude's 'Background work is running' menu. Every brief carries this.
 AFTER_REPORT_RULE = ("Do NOT start background tasks or polling loops (sleep loops, Monitor, watchers) to "
@@ -84,7 +88,7 @@ AFTER_REPORT_RULE = ("Do NOT start background tasks or polling loops (sleep loop
                      "Absolute rule: nothing of yours may run after you report done or file your question. "
                      "No background tasks, no polling loops, no watchers. Stop every one you started "
                      "before you report, so you exit with zero background processes. Any runtime after "
-                     "the report is forbidden.")
+                     "the report is forbidden. " + WAITING_RULE)
 # tangentswarm #552: five '.mna-tmp/drive.sh avo 5400' runs outlived their 5400 s limit and their
 # worker by 5 hours. Every brief carries this. Keep it one line, with no local-only tool in it
 # (a cloud worker gets it too).

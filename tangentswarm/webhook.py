@@ -31,7 +31,8 @@ SQLite event log (eventdb: a 'received' row before the reply, a 'handled' row af
            record or pull has it gets a cascade (tangentswarm #149)
   handoff  a new head on a non-draft PR in In Progress or past it (or ready_for_review): mark
            ready, "@codex review" once per head, card Auto Review, cascade. A new head of a
-           Ready PR fixed in place (tangentswarm #146) keeps the card in Ready
+           Ready PR fixed in place (tangentswarm #146) keeps the card in Ready. A card in Needs
+           Input or Blocked is not moved: its PR becomes a draft again (tangentswarm #878)
   relay    a human comment on a PR in work: relay it to the worker, card In Progress
            A comment or review of Michal, or of the board owner bot for him, that asks for revisions
            while the card is in Human Review (revision_request, tangentswarm #844) moves the card
@@ -1320,6 +1321,39 @@ class Executor:
             return self.note(f"{self.repo}#{n}: the card is in {now['col']} now: no draft")
         self.draft(n)
 
+    HELD_COLS = (board.NEEDS_INPUT, board.BLOCKED)  # the PR waits: a ready mark there is no handoff
+
+    def redraft(self, n):
+        """tangentswarm #878: PR n is ready while its card waits in Needs Input or Blocked (the
+        worker of #876 ran `gh pr ready` after the swarm made it a draft). Make it a draft again
+        now, not at the next sweep. The PR and its card are read again first: a late or repeated
+        event changes nothing. They are read once more after it (draftq.undo_if_moved): a card
+        that went on to a ready column meanwhile (an answer and a handoff, sweep.requeue_gone)
+        gets its PR marked ready again."""
+        name = f"{self.repo}#{n}"
+        if self.dry:
+            return self.note(f"would convert {name} to a draft if it is ready")
+
+        def read(repo, num):
+            return board.pr_card(self.g['gql'], repo, num, self.board_)
+        now = read(self.repo, n)
+        if not now or now['state'] != 'OPEN':
+            return self.note(f"{name}: not open: no draft")
+        if now['draft']:
+            return self.note(f"{name}: a draft already")
+        if now['col'] not in self.HELD_COLS:
+            return self.note(f"{name}: the card is in {now['col']} now: no draft")
+        ok = board.make_draft(n, self.repo, self._sh)
+        if not ok:
+            # the PR may be a draft all the same (only the label removal failed): go on to the read
+            self.note(f"{name}: the draft conversion failed (see the event log)")
+        else:
+            self.note(f"{name} was marked ready in {now['col']}: a draft again")
+        from . import draftq
+        draftq.undo_if_moved(self.repo, n, read,
+                             lambda repo, num: self._sh(['gh', 'pr', 'ready', str(num), '-R', repo]), self.note,
+                             keep=not ok)  # a rate-limited conversion that draftq holds stays held
+
     held_launch = None  # tangentswarm #647: colsweep.hold_test() when None; tests set a fake
 
     def do_issue_col(self, a):
@@ -2001,7 +2035,10 @@ class Executor:
                 self.note(f"#{a.pr} had no card: added to Project {self.board_.number} (item {item}, "
                           f"{col or 'no Status'})")
         if col in (board.NEEDS_INPUT, board.DONE, board.CANCELED, board.BLOCKED):
-            return self.note(f"#{a.pr}: card in {col}: not moved")
+            self.note(f"#{a.pr}: card in {col}: not moved")
+            if col in self.HELD_COLS:
+                self.redraft(a.pr)
+            return
         full = ghretry.retry(lambda: self.pr_full(a.pr), self.gh_sleep)
         head = full.get('headRefOid')
         if col == board.IN_PROGRESS and a.args.get('push') and full.get('isDraft'):

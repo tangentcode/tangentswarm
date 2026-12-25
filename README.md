@@ -2459,7 +2459,9 @@ Progress whose head no Codex result names is done work: the card goes to Auto Re
 Codex is asked for the head. Every other one becomes a draft. A draft in In Progress with no
 worker is then picked as above. A move into one of these columns makes the PR a draft too:
 `board.move_card` for the swarm's own moves, and the webhook `draft` action for a move by
-anyone else.
+anyone else. A PR that is marked ready, or gets a push while it is ready, when its card is in
+Needs Input or Blocked becomes a draft again at once (tangentswarm #878, the webhook `handoff`
+action). The worker briefs say not to mark it ready there.
 
 ```sh
 swarm-sweep             # dry run: what the sweep would start now
