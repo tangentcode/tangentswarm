@@ -170,12 +170,21 @@ def test_a_dead_runner_record_with_a_later_bounce_for_another_reason_is_left_to_
 
 
 @pytest.mark.parametrize('c', [card(draft=False), card(col=board.AUTO_REVIEW), card(col=board.BLOCKED),
-                               card(labels=('parked',))])
+                               card(labels=('blocked',))])
 def test_only_a_draft_in_in_progress_or_needs_input_with_no_hold_label_is_requeued(c):
     record()
     bounce()
     f = Fake()
     assert requeue([c], f)[0] == [] and f.readied == []
+
+
+def test_a_draft_with_a_parked_label_is_requeued():
+    """tangentswarm #870: the GitHub label `parked` is no hold."""
+    record()
+    bounce()
+    f = Fake()
+    assert requeue([card(labels=('parked',))], f)[0] == requeue([card()], Fake())[0] != []
+    assert f.readied
 
 
 def test_a_live_claude_on_its_branch_keeps_it():

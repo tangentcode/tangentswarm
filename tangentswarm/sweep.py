@@ -16,7 +16,7 @@ and for each one only when ALL of these are true:
     slots.waiting; a queued or running Project 6 launch, p6launch.in_flight)
   - nothing happened on the PR for IDLE_HOURS (its updatedAt)
   - the card is not in a hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Needs
-    Input, Triage; tangentswarm #404), Done or Canceled, and has no blocked or parked label
+    Input, Triage; tangentswarm #404), Done or Canceled, and has no blocked label
     (an intentional hold, tangentswarm #245)
 
 tangentswarm #547: a parked worker is not a live worker. Platform #735, #736, #782, #821 and
@@ -92,7 +92,7 @@ MAX_STARTS = int(os.environ.get('SWARM_SWEEP_MAX_STARTS', '2'))  # platform work
 MAX_TRIES = int(os.environ.get('SWARM_SWEEP_MAX_TRIES', '3'))  # starts per PR head
 WAIT_MAX_HOURS = float(os.environ.get('SWARM_SWEEP_WAIT_MAX_HOURS', '24'))  # tangentswarm #610: a wait past it is a fault
 HOLD_COLS = board.HOLD_COLS + (board.DONE, board.CANCELED)  # tangentswarm #404: Deferred, Discuss, Triage too
-HOLD_LABELS = {'blocked', 'parked'}
+HOLD_LABELS = {'blocked'}
 PLATFORM = 'tangentcode/platform'
 PARKED = 'parked'  # the rule of pick_parked (tangentswarm #547)
 
