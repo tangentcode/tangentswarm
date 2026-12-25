@@ -64,7 +64,10 @@ ENTER_DELAY = 0.5
 # Repo codes are per git repository, not per product: [window_codes] "owner/repo" = "code". They
 # win over the window_code of the repo's board, and name the repos that are on no board.
 REPO_CODES = {k: str(v) for k, v in localcfg.table('window_codes').items()}
-PATH_STEM_CODES = {k.split('/')[-1]: v for k, v in REPO_CODES.items()}
+# directory name -> code. A name that two owners have with different codes is not here: the origin
+# URL of the worktree decides then (code_for_path).
+PATH_STEM_CODES = {k.split('/')[-1]: v for k, v in REPO_CODES.items()
+                   if not any(o.split('/')[-1] == k.split('/')[-1] and c != v for o, c in REPO_CODES.items())}
 WINDOW_NAME_RE = re.compile(r'^([a-z][a-z0-9]*)-(\d+)-(.+)$')
 VN_RE = re.compile(r'^(.*)-v(\d+)$')
 

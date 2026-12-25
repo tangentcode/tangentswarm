@@ -57,7 +57,7 @@ def applies(b):
     """True when board b runs this intake: the platform board (board.DEFAULT, Project 4), the
     board that minbot manages."""
     from . import board
-    return b is not None and b.number == board.DEFAULT.number
+    return board.is_project(b, board.DEFAULT)
 
 
 def sections(body):

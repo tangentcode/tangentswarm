@@ -11,7 +11,7 @@
 # repos of the boards are read again while they run).
 
 # The number of the board whose tickets get a free worker slot first (tangentswarm #355). Not
-# set: no board goes first. A key with no [table] must stay above the first [table].
+# set: no board goes first. When two owners have a board with this number, write "owner/number". A key with no [table] must stay above the first [table].
 methodology_board = 6
 
 [human]
@@ -52,7 +52,8 @@ login = "methbot"
 
 [incidents]
 # repo: where the swarm files its incident tickets (default: the repo of this software).
-# project: the board number of the tickets (default: the board that has the repo).
+# project: the board of the tickets, "owner/number", or the number of a board that has the repo or
+# belongs to its owner (default: the board that has the repo).
 repo = "tangentcode/methodology"
 
 # [start_hold]

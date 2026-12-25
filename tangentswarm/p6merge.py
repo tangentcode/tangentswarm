@@ -1120,7 +1120,7 @@ def cross_board_backlog(gql, boards, out=print, read=None, slow=None):
         try:
             issues += read(gql, b)
         except Exception as e:
-            if b.number == board.METHODOLOGY_BOARD:
+            if board.is_methodology(b):
                 raise
             out(f"Backlog pull: board {b.number} not read ({type(e).__name__}: {str(e)[:160]}); "
                 "its issues wait for the next pull")

@@ -1960,7 +1960,7 @@ ONE pull; before, the board listed first in config.toml took every free slot. Th
 launches (`p6launch.retry_held`) start in the same order. When the methodology board
 cannot be read, nothing is pulled in that pass; another board that cannot be read is
 skipped with one line. Slow-track tickets still come after all others. The board number is
-`methodology_board` in config.toml (not set: no board goes first).
+`methodology_board` in config.toml, a number or `"owner/number"` (not set: no board goes first).
 
 ### Slow-track (tangentswarm #218)
 

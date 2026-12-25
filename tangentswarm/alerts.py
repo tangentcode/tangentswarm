@@ -41,11 +41,15 @@ INCIDENT_REPO = localcfg.text('incidents', 'repo') or localcfg.SWARM_REPO
 
 
 def incident_project():
-    """The project number (a string) of the incident tickets: [incidents] project, else the board
-    of INCIDENT_REPO, or '' when that repo is on no board."""
+    """The project of the incident tickets as "owner/number": [incidents] project, else the board
+    of INCIDENT_REPO, or '' when that repo is on no board. Never a bare number: two owners can
+    have the same one (Codex on PR #876)."""
     from . import board
-    b = board.for_repo(INCIDENT_REPO)
-    return localcfg.text('incidents', 'project') or (str(b.number) if b else '')
+    ref = localcfg.text('incidents', 'project') or board.for_repo(INCIDENT_REPO)
+    if not ref:
+        return ''
+    owner, n = board.split_ref(ref, INCIDENT_REPO)
+    return f'{owner}/{n}'
 
 
 # [default_owner_bot] name: the bot of a "swarm" flow board that names no owner_bot. '': no bot.
@@ -191,7 +195,7 @@ def _builtin_minbot(b):
     """minbot at minbot_wake_files ('builtin': True) for the platform board (Project 4) that no
     manager bot runs, else None. The caller checks first that the board has no owner bot."""
     from . import board
-    if b is None or b.number != board.DEFAULT.number or b.manager:
+    if not board.is_project(b, board.DEFAULT) or b.manager:
         return None
     url, key = minbot_wake_files()
     return {'name': 'minbot', 'board': b.number, 'url_file': url, 'key_file': key, 'default': False,
@@ -252,7 +256,7 @@ def owner_bot_logins(repo):
             if x:
                 out[x] = False
         return out
-    if b.number == board.DEFAULT.number:
+    if board.is_project(b, board.DEFAULT):
         return {MINBOT_LOGIN: True}
     bot = owner_bot(repo)
     if bot and bot.get('default'):
@@ -272,7 +276,7 @@ def owner_bot_answer_key_file(number):
     f = (b.owner_bot or {}).get('answer_key_file')
     if f:
         return Path(os.path.expanduser(str(f)))
-    if b.number == board.DEFAULT.number:
+    if board.is_project(b, board.DEFAULT):
         return MINBOT_ANSWER_KEY_FILE
     if b.swarm_flow and not b.owner_bot:
         return METHBOT_ANSWER_KEY_FILE
@@ -473,7 +477,8 @@ def _created(st, once):
 def project_add(url, sh, project=None):
     """Add the issue at url to the project by node ids (addProjectV2ItemById): no owner-type
     lookup, which GitHub rate-limits as 'unknown owner type' (tangentswarm #333). Adding an
-    item that is already there is a no-op."""
+    item that is already there is a no-op. project: a Board, "owner/number", or the number of a
+    project of the issue's repo (board.split_ref); not set: incident_project()."""
     from . import board
     project = project or incident_project()
     if not project:  # [incidents] repo is on no board: the ticket is filed, on no project
@@ -481,15 +486,16 @@ def project_add(url, sh, project=None):
     m = url.rstrip('/').split('/')
     repo, n = f"{m[-4]}/{m[-3]}", m[-1]
     content = sh(['gh', 'api', f'repos/{repo}/issues/{n}', '--jq', '.node_id']).strip()
-    b = board.by_number(project)
+    owner, number = board.split_ref(project, repo)
+    b = project if isinstance(project, board.Board) else board.by_ref(f'{owner}/{number}')
     pid = b.id if b and b.id else None
     if not pid:
         q = ('query($o:String!,$n:Int!){repositoryOwner(login:$o){'
              '... on Organization{projectV2(number:$n){id}} ... on User{projectV2(number:$n){id}}}}')
-        pid = sh(['gh', 'api', 'graphql', '-f', f'query={q}', '-f', f'o={board.owner_of(project)}',
-                  '-F', f'n={project}', '--jq', '.data.repositoryOwner.projectV2.id']).strip()
+        pid = sh(['gh', 'api', 'graphql', '-f', f'query={q}', '-f', f'o={owner}',
+                  '-F', f'n={number}', '--jq', '.data.repositoryOwner.projectV2.id']).strip()
     if not content or not pid:
-        raise RuntimeError(f"no node id for {url} or project {project}")
+        raise RuntimeError(f"no node id for {url} or project {owner}/{number}")
     m = 'mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}'
     try:
         sh(['gh', 'api', 'graphql', '-f', f'query={m}', '-f', f'p={pid}', '-f', f'c={content}'])

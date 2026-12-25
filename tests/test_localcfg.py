@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from tangentswarm import config, localcfg
+from tangentswarm import board, config, localcfg
 
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / 'tangentswarm'
@@ -107,7 +107,7 @@ print(json.dumps(dict(
     assert got['protected'] == ['main', 'release'] and got['other'] == ['main']
     assert got['human'][0] == 'robin-h' and "Robin's explicit" in got['human'][1]
     assert got['bots'] == ['acme-gate', 'AcmeBot'] and got['logins'] == {'acme-bot': True}
-    assert got['incidents'] == ['acme/process', '12'] and got['hold'] == ['acme/shop', 'acme/api']
+    assert got['incidents'] == ['acme/process', 'acme/12'] and got['hold'] == ['acme/shop', 'acme/api']
     assert 'shop.keepme' in got['keep'] and 'tangentswarm.flow-live' in got['keep']
     assert got['skip'] == ['prover'] and got['park'] == ['prover*'] and got['code'] == 'sh'
     assert got['tree'] == '/work/trees/shop.a-b' and got['clone'] == '/work/trees/shop'
@@ -133,6 +133,82 @@ print(json.dumps(dict(
     assert got['incidents'] == ['', ''] and got['skip'] is False
     assert got['missing'] == ['[human] name', '[human] login']
     assert got['main'] == 2   # platform main is not reported as deployed
+
+
+# Codex on PR #876: a project number is not unique. Here two owners have a board 11 and a repo "process".
+SAME_NUMBER = '''
+methodology_board = "other/11"
+[human]
+name = "Robin"
+login = "robin-h"
+[minbot]
+login = "acme-gate"
+[default_owner_bot]
+name = "AcmeBot"
+login = "acme-bot"
+[incidents]
+repo = "other/process"
+%s
+[window_codes]
+"acme/process" = "ap"
+"other/process" = "op"
+"acme/shop" = "sh"
+[project]
+number = 11
+id = "PVT_shop"
+repos = ["acme/shop"]
+[[boards]]
+number = 11
+owner = "other"
+id = "PVT_process"
+status_field = "F_b"
+repos = ["other/process"]
+staging = false
+'''
+
+
+@pytest.mark.parametrize('project, want, pid', [
+    ('', 'other/11', 'PVT_process'),
+    ('project = 11', 'other/11', 'PVT_process'),
+    ('project = "Other/11"', 'Other/11', 'PVT_process'),
+    ('project = "acme/11"', 'acme/11', 'PVT_shop'),
+    ('project = 7', 'other/7', 'asked:other/7'),
+    ('project = "third/11"', 'third/11', 'asked:third/11')])
+def test_two_owners_with_the_same_project_number_do_not_collide(tmp_path, project, want, pid):
+    got = run(tmp_path, SAME_NUMBER % project, '''
+from types import SimpleNamespace
+from tangentswarm import alerts, board, intake, oneactive, swarm_parking
+def adds(call):
+    out = []
+    def sh(argv):
+        f = dict(a.split('=', 1) for a in argv if a[:2] in ('o=', 'n=', 'p=', 'c='))
+        if 'p' in f:
+            out.append(f['p'])
+        return f"asked:{f['o']}/{f['n']}" if 'o' in f else 'I_1'
+    call(sh)
+    return out
+url = 'https://github.com/other/process/issues/5'
+shop, process = board.for_repo('acme/shop'), board.for_repo('other/process')
+print(json.dumps(dict(
+    where=alerts.incident_project(), add=adds(lambda sh: alerts.project_add(url, sh)),
+    one=adds(lambda sh: oneactive.Fixer._project_add(SimpleNamespace(repo='other/process', b=process, sh=sh), 5)),
+    bot=[alerts.owner_bot_logins(r) for r in ('acme/shop', 'other/process')],
+    minbot=[bool(alerts._builtin_minbot(b)) for b in (shop, process)], intake=[intake.applies(b) for b in (shop, process)],
+    tier=[board.board_tier({'repo': r}) for r in ('acme/shop', 'other/process')],
+    codes=[swarm_parking.repo_code(r) for r in ('acme/process', 'other/process')], stems=swarm_parking.PATH_STEM_CODES)))
+''')
+    assert got['where'] == want and got['add'] == [pid]
+    assert got['one'] == ['PVT_process']
+    assert got['bot'] == [{'acme-gate': True}, {'acme-bot': True}]
+    assert got['minbot'] == [True, False] and got['intake'] == [True, False]
+    assert got['tier'] == [2, 0]
+    assert got['codes'] == ['ap', 'op'] and got['stems'] == {'shop': 'sh'}
+
+
+@pytest.mark.parametrize('ref', ['x', 'acme/', '/11', 'a/b/11', '-1'])
+def test_a_wrong_project_reference_raises(ref):
+    with pytest.raises(ValueError):
+        board.split_ref(ref)
 
 
 @pytest.mark.parametrize('module', ['webhook', 'promoted'])

@@ -471,6 +471,35 @@ def owner_of(number):
     return b.owner if b else DEFAULT_OWNER
 
 
+def split_ref(ref, repo=None):
+    """(owner, number) of a project. ref is a Board, "owner/number", or a bare number. A project
+    number is not unique across owners (Codex on PR #876), so a bare number needs a rule. With repo:
+    the board that has repo when its number matches, else the project of repo's owner. With no
+    repo: the first configured board with the number. A wrong ref raises ValueError."""
+    if isinstance(ref, Board):
+        return ref.owner, int(ref.number)
+    owner, slash, n = str(ref).strip().rpartition('/')
+    if not n.isdigit() or (slash and (not owner or '/' in owner)):
+        raise ValueError(f'a project must be a number or "owner/number" (got {ref!r})')
+    if owner:
+        return owner, int(n)
+    if repo:
+        b = for_repo(repo)
+        return (b.owner if b and str(b.number) == n else repo.split('/')[0]), int(n)
+    return owner_of(n), int(n)
+
+
+def by_ref(ref, repo=None):
+    """The first configured board of the project that split_ref names, or None."""
+    return next((b for b in BOARDS if is_project(b, ref, repo)), None)
+
+
+def is_project(b, ref, repo=None):
+    """True when board b is (a part of) the project that split_ref names: owner and number."""
+    owner, n = split_ref(ref, repo)
+    return b is not None and str(b.number) == str(n) and str(b.owner).lower() == owner.lower()
+
+
 def flow_repos():
     """The repos of the boards that run the swarm flow without staging (Board.swarm_flow),
     read at call time (tests replace BOARDS)."""
@@ -922,8 +951,15 @@ def item_fast_track(item, active=None):
 # worker slots. A free slot goes to (1) a ticket of the methodology board (Project 6), then
 # (2) a fast-track ticket of another board, then (3) a regular ticket of another board.
 # A methodology ticket is not fast-track by this rule: it is first because of its board.
-# methodology_board in the config; not set: 0, and no board goes first.
-METHODOLOGY_BOARD = int(_config.get('methodology_board', default=0) or 0)
+# methodology_board in the config, a number or "owner/number"; not set: 0, and no board goes first.
+METHODOLOGY_BOARD = _config.get('methodology_board', default=0) or 0
+if METHODOLOGY_BOARD:
+    split_ref(METHODOLOGY_BOARD)  # a wrong value stops the start
+
+
+def is_methodology(b):
+    """True when b is the methodology board."""
+    return bool(METHODOLOGY_BOARD) and is_project(b, METHODOLOGY_BOARD)
 
 
 def board_tier(item, active=None):
@@ -932,7 +968,7 @@ def board_tier(item, active=None):
     (item_fast_track), 2 for every other item. An item with no known repo is not on the
     methodology board."""
     b = for_repo(item.get('repo')) if item.get('repo') else None
-    if b is not None and b.number == METHODOLOGY_BOARD:
+    if is_methodology(b):
         return 0
     return 1 if item_fast_track(item, active) else 2
 
