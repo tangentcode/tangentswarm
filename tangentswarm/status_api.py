@@ -111,7 +111,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import auth as A
+from . import auth as A, localcfg
 from . import board, config, eventdb, intake, paths
 from . import usage as U
 
@@ -461,9 +461,9 @@ def transitions(b):
         _t('issue closed: not planned', [board.TRIAGE, board.DISCUSS], board.CANCELED, 'swarm-webhook',
            'an issue closed as not planned leaves Triage and Discuss (off the board if it has no Canceled)'),
         *([_t('intake: auto-approve', ['(none)', board.TRIAGE], board.BACKLOG, 'swarm-webhook',
-              f'tangentswarm #649: a ticket that Claude Code filed under Michal\'s name and that matches the '
+              f'tangentswarm #649: a ticket that Claude Code filed under {localcfg.HUMAN}\'s name and that matches the '
               f'platform issue template (and has a mockup, if it is a feature) skips Triage; '
-              f'a {board.HUMAN_REVIEW_LABEL} issue stays for Michal')]
+              f'a {board.HUMAN_REVIEW_LABEL} issue stays for {localcfg.HUMAN}')]
           if intake.applies(b) else []),
         _t('new PR', ['(none)'], board.IN_PROGRESS, 'swarm-webhook',
            'a new draft PR gets its card in In Progress (a ready PR: Auto Review)'),
@@ -472,7 +472,7 @@ def transitions(b):
         frm = [c for c in TRIAGE_FROM if c != to]
         rule = ('approve: the card goes to Backlog, where the launcher takes work' if action == 'approve'
                 else f'a human moves the card to {to}')
-        rule += (f'; a {board.HUMAN_REVIEW_LABEL} issue leaves Triage only by Michal\'s own move '
+        rule += (f'; a {board.HUMAN_REVIEW_LABEL} issue leaves Triage only by {localcfg.HUMAN}\'s own move '
                  '(tangentswarm #220)')
         ts.append(_t(f'triage: {action}', frm, to, 'human', rule, True,
                      f'POST /api/swarms/{b.number}/cards/{{n}}/triage {{"action": "{action}"}}'))

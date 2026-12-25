@@ -37,7 +37,7 @@ import uuid
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import gitahead, resume_resolve, resumedialog
+from . import gitahead, localcfg, resume_resolve, resumedialog
 
 HOME = Path.home()
 VAR = Path(os.environ.get('SWARM_PARK_VAR', HOME / 'var'))
@@ -45,11 +45,11 @@ REGISTRY = VAR / 'swarm-parked.tsv'
 LOCKS = VAR / 'swarm-locks'
 SESSION = 'agents'
 SLICE = 'swarm-workers.slice'
-RUNTIME_DIR = '/run/user/1002'
-PLATFORM = HOME / 'ver' / 'platform'
+RUNTIME_DIR = f'/run/user/{os.getuid()}'
+PLATFORM = localcfg.MAIN_CLONE
 CLAUDE = HOME / '.npm-global' / 'bin' / 'claude'
 SLOT_DIR = HOME / '.cache' / 'test-slot'
-RESERVED = {'ptw-tutorial-story'}
+RESERVED = set(localcfg.words('parking', 'reserved_windows'))  # windows that are never parked
 FIELDS = ['window', 'pane', 'session', 'worktree', 'branch', 'pr', 'head', 'parked_at']
 MB = 1024 ** 2
 PRESSURE_FLOOR_MB = 700
@@ -61,20 +61,13 @@ SHELL_NAMES = {'bash'}
 SHELL_WAIT = 15.0
 ENTER_DELAY = 0.5
 
-# Repo codes are per git repository, not per product. platform always uses mn.
-REPO_CODES = {
-    'tangentcode/platform': 'mn',
-    'tangentcode/methodology': 'meth',
-    'tangentcode/tangentswarm': 'swarm',
-    'tangentstorm/tangentswarm': 'swarm',
-    'tangentcode/mn-workflow': 'mnwf',
-}
-PATH_STEM_CODES = {
-    'platform': 'mn',
-    'methodology': 'meth',
-    'tangentswarm': 'swarm',
-    'mn-workflow': 'mnwf',
-}
+# Repo codes are per git repository, not per product: [window_codes] "owner/repo" = "code". They
+# win over the window_code of the repo's board, and name the repos that are on no board.
+REPO_CODES = {k: str(v) for k, v in localcfg.table('window_codes').items()}
+# directory name -> code. A name that two owners have with different codes is not here: the origin
+# URL of the worktree decides then (code_for_path).
+PATH_STEM_CODES = {k.split('/')[-1]: v for k, v in REPO_CODES.items()
+                   if not any(o.split('/')[-1] == k.split('/')[-1] and c != v for o, c in REPO_CODES.items())}
 WINDOW_NAME_RE = re.compile(r'^([a-z][a-z0-9]*)-(\d+)-(.+)$')
 VN_RE = re.compile(r'^(.*)-v(\d+)$')
 
@@ -141,10 +134,11 @@ def code_for_path(path, host=None):
 
 def canonical_window_name(path, branch, pr, host=None):
     """code-PR-branch, or the branch slug when there is no PR number yet."""
+    from . import board
     slug = branch_slug(branch)
     if not pr:
         return slug
-    code = code_for_path(path, host) or 'mn'
+    code = code_for_path(path, host) or board.window_code(localcfg.MAIN_REPO)
     return f'{code}-{int(pr)}-{slug}'
 
 

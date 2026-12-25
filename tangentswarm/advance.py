@@ -46,11 +46,11 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, codexsummary, gatelock, gqlmeter, proc, stacked
+from . import board, codexsummary, gatelock, gqlmeter, localcfg, proc, stacked
 from .runners import TEST_RULE  # tangentswarm #746
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
-REPO = 'tangentcode/platform'
+REPO = localcfg.MAIN_REPO
 CODEX = 'chatgpt-codex-connector'
 MINBOT = os.environ.get('SWARM_MINBOT', 'minbot')
 MINBOT_ROWS = ('1 ', '2 ', '3 ', '5 ')  # not draft, mergeable, Codex clean, Linux CI
@@ -340,7 +340,7 @@ def addressed_threads(pr):
     return [t['id'] for t in _open_codex_threads(pr) if t.get('id') and _thread_commit(t) not in (head, None)]
 
 
-OPEN_QUESTION_RE = re.compile(r'(?im)^\s*(?:#+\s*|\*\*)?(?:open\s+)?questions?\s+for\s+michal')
+OPEN_QUESTION_RE = re.compile(r'(?im)^\s*(?:#+\s*|\*\*)?(?:open\s+)?questions?\s+for\s+' + localcfg.HUMAN_RE)
 
 
 def open_question(pr, repo=None):
@@ -353,11 +353,11 @@ def open_question(pr, repo=None):
     owner bot whose answer counts too."""
     from .stophook import QUESTION_MARK
     if OPEN_QUESTION_RE.search(pr.get('body') or ''):
-        return 'the PR body has an open question for Michal'
+        return f'the PR body has an open question for {localcfg.HUMAN}'
     for i in ((pr.get('closingIssuesReferences') or {}).get('nodes') or []):
         last = ((i.get('comments') or {}).get('nodes') or [{}])[-1]
         if QUESTION_MARK in (last.get('body') or '') and not answered_on_pr(pr, last.get('createdAt'), repo):
-            return f"issue #{i.get('number')} has an unanswered question for Michal"
+            return f"issue #{i.get('number')} has an unanswered question for {localcfg.HUMAN}"
     return None
 
 
@@ -397,7 +397,7 @@ def question_answered(pr, repo=None):
     from .webhook import answer_said, worker_status
     repo = repo or REPO
     if OPEN_QUESTION_RE.search(pr.get('body') or ''):
-        return False, 'the PR body has an open question for Michal'
+        return False, f'the PR body has an open question for {localcfg.HUMAN}'
     cs = _pr_and_issue_comments(pr)
     asked = latest_question(pr)
     if not asked:
@@ -1319,7 +1319,7 @@ class Advance:
         from . import startupfail
         repo, n, head = p.get('repo') or REPO, p['number'], p['head']
         if self.dry:
-            return self.out(f"#{n}: would tell Michal that GitHub could not start the checks on {head[:8]}")
+            return self.out(f"#{n}: would tell {localcfg.HUMAN} that GitHub could not start the checks on {head[:8]}")
         try:
             failed = startupfail.failed_to_start(startupfail.head_runs(head, repo), head)
             self.out(f"#{n}: {startupfail.tell_once(repo, n, head, failed)}")
@@ -1650,7 +1650,7 @@ class Cascade(Advance):
             self.launch(pick)
         if cloud:
             self.out(f"START_CURSOR n={len(cloud)} issues={','.join('#' + str(i['number']) for i in cloud)}: "
-                     f"fast-track with no tcode slot ({why_none or 'cap used'}); {facts}")
+                     f"fast-track with no {localcfg.HOST} slot ({why_none or 'cap used'}); {facts}")
             self.launch(cloud, cloud=True)
         if n or cloud:
             return

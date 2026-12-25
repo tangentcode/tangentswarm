@@ -145,7 +145,7 @@ def test_suites_and_timeout_come_from_config(cfg):
     cfg('[staging_tests]\ntimeout_minutes = 7\nsuites = { "tangentcode/minavo.app" = ["vitest"] }\n')
     assert L.timeout_s() == 7 * 60
     assert L.suites(MNV) == ('vitest',)
-    assert L.suites(PTW) == L.DEFAULT_SUITES[PTW]
+    assert L.suites(PTW) is None  # a repo that the table does not name runs every group
     assert L.suites(TS) is None
     groups = [SimpleNamespace(name=n) for n in ('vitest', 'api-unit')]
     run, skipped = L.pick_groups(MNV, groups)
@@ -153,17 +153,16 @@ def test_suites_and_timeout_come_from_config(cfg):
     assert L.pick_groups(TS, groups)[1] == []
 
 
-def test_platform_default_suites_run_mna_app(cfg):
-    """tangentswarm #806: with no [staging_tests] suites entry, platform runs mna-app (#1188)
-    with the other GitHub Staging groups, and both auth groups (#838); api-ts is still skipped
-    and logged."""
-    cfg('[staging_tests]\n')
+def test_platform_suites_run_mna_app(cfg):
+    """tangentswarm #806: the suites entry of the example config runs mna-app (#1188) with the
+    other GitHub Staging groups, and both auth groups (#838); api-ts is still skipped and
+    logged. tangentswarm #874: the list is in the config, not in the code."""
     assert 'mna-app' in L.suites(PTW)
     names = ('vitest', 'mna', 'mna-app', 'mna-diagram', 'api-ts', 'auth', 'auth-postgres')
     run, skipped = L.pick_groups(PTW, [SimpleNamespace(name=n) for n in names])
     assert [g.name for g in run] == ['vitest', 'mna', 'mna-app', 'mna-diagram', 'auth', 'auth-postgres']
     assert skipped == ['api-ts']
-    # A configured suites entry still wins over the default.
+    # Another suites entry replaces it.
     cfg('[staging_tests]\nsuites = { "tangentcode/platform" = ["mna"] }\n')
     run, skipped = L.pick_groups(PTW, [SimpleNamespace(name=n) for n in names])
     assert [g.name for g in run] == ['mna'] and 'mna-app' in skipped

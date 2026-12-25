@@ -44,7 +44,9 @@ import shutil
 import time
 from pathlib import Path
 
-DEFAULT_ROOT = '~/ver/swarm-status-page/dist-root'
+from . import localcfg
+
+DEFAULT_ROOT = localcfg.WORKTREES_TEXT + '/swarm-status-page/dist-root'
 DEFAULT_RESTART = 'sudo -n systemctl restart swarm-status-page'
 RELEASE_RE = re.compile(r'^[0-9a-f]{12}-\d+$')
 

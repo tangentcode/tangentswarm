@@ -53,9 +53,9 @@ together, so CI cannot starve the swarm Claudes.
 Environment: SWARM_CI_RUNNER_LABELS (default "self-hosted linux tcode"), SWARM_CI_RUNNERS
 (default 2), SWARM_CI_RUNNER_NAME (the runner name prefix, default "tcode"),
 SWARM_CI_RUNNER_HOME (default ~/actions-runner), SWARM_CI_REPOS (the repos `check` reads
-by default), SWARM_CI_ORG (default tangentcode), SWARM_CI_MOVED (the workflows that move,
-"owner/repo=a.yml,b.yml ..."; default "tangentcode/platform=rs.yml,mna.yml,web.yml"; a repo
-that is not named moves every workflow).
+by default), SWARM_CI_ORG (default: the owner of [project]), SWARM_CI_MOVED (the workflows that move,
+"owner/repo=a.yml,b.yml ..."; a repo that is not named moves every
+workflow). Each has a key in [ci_runner] of config.toml, which the variable overrides.
 """
 import argparse
 import json
@@ -65,16 +65,17 @@ import shutil
 import sys
 from pathlib import Path
 
-LABELS = tuple(os.environ.get('SWARM_CI_RUNNER_LABELS', 'self-hosted linux tcode').lower().split())
+from . import localcfg
+
+LABELS = tuple(x.lower() for x in localcfg.env_words(
+    'SWARM_CI_RUNNER_LABELS', 'ci_runner', 'labels', default=('self-hosted', 'linux', localcfg.HOST)))
 RUNNERS = int(os.environ.get('SWARM_CI_RUNNERS', '2'))
-NAME = os.environ.get('SWARM_CI_RUNNER_NAME', 'tcode')
-ORG = os.environ.get('SWARM_CI_ORG', 'tangentcode')
+NAME = localcfg.env_or('SWARM_CI_RUNNER_NAME', 'ci_runner', 'name', default=localcfg.HOST)
+ORG = localcfg.env_or('SWARM_CI_ORG', 'ci_runner', 'org', default=localcfg.OWNER)
 RUNNER_HOME = Path(os.environ.get('SWARM_CI_RUNNER_HOME', str(Path.home() / 'actions-runner')))
-REPOS = tuple(os.environ.get('SWARM_CI_REPOS', 'tangentcode/platform tangentcode/methodology '
-                                               'tangentcode/tangentswarm tangentcode/minbot').split())
+REPOS = localcfg.env_words('SWARM_CI_REPOS', 'ci_runner', 'repos')
 MOVED = {repo: frozenset(x for x in files.split(',') if x) for repo, _, files in (
-    item.partition('=') for item in os.environ.get(
-        'SWARM_CI_MOVED', 'tangentcode/platform=rs.yml,mna.yml,web.yml').split())}
+    item.partition('=') for item in localcfg.env_words('SWARM_CI_MOVED', 'ci_runner', 'moved'))}
 SELF_HOSTED = 'self-hosted'
 UNSAFE_TRIGGER = 'pull_request_target'
 NIGHTLY = 'schedule'
@@ -238,7 +239,7 @@ def workflow_problems(doc, labels=None, move=True, inherited=(), known=None):
                 missing = [x for x in want if x not in labels_]
                 if unsafe:
                     text = (f'a {UNSAFE_TRIGGER} workflow must not use a self-hosted runner '
-                            f'({", ".join(labels_)}): it can run code from a pull request as memnar on tcode')
+                            f'({", ".join(labels_)}): it can run code from a pull request as this user on {NAME}')
                 elif missing:
                     text = f'the self-hosted job does not name the label {", ".join(missing)}: use {asked}'
                 else:
@@ -410,7 +411,7 @@ def verify_run(repo, run_id, gh=None, labels=None, name=None):
             lines.append(f'hosted {title}: {runner} (GitHub-hosted, not Linux: billed)')
         else:
             lines.append(f'FAIL  {title}: ran on "{runner or "?"}" (group "{j.get("runner_group_name") or "?"}", '
-                         f'labels {", ".join(str(x) for x in j.get("labels") or []) or "none"}), not on tcode')
+                         f'labels {", ".join(str(x) for x in j.get("labels") or []) or "none"}), not on {NAME}')
             code = max(code, 1)
     if code == 2:
         return code, lines
@@ -523,7 +524,7 @@ def main(argv=None, gh=None, out=print):
         code, lines = verify_run(a.repo, a.run_id, gh)
         for line in lines:
             out(line)
-        out({0: f'PASS: {a.repo} run {a.run_id} ran on tcode with no billed minutes',
+        out({0: f'PASS: {a.repo} run {a.run_id} ran on {NAME} with no billed minutes',
              1: f'FAIL: {a.repo} run {a.run_id}',
              2: f'NO VERDICT: {a.repo} run {a.run_id} is not finished or was not read'}[code])
         return code

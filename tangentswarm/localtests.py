@@ -52,6 +52,7 @@ import time
 import uuid
 
 from . import config
+from . import localcfg
 from . import suiteprogress
 from . import testpg
 from . import testslot
@@ -61,7 +62,7 @@ DEFAULT_MODE = 'github'
 STATE_ROOT = Path.home() / '.local/state/swarm-flow'
 OVERRIDES = STATE_ROOT / 'staging-tests.json'
 LEGACY_MODE_FILE = STATE_ROOT / 'test-mode'  # the prototype's switch (platform only)
-LEGACY_MODE_REPO = 'tangentcode/platform'
+LEGACY_MODE_REPO = localcfg.MAIN_REPO
 STATE_DIR = STATE_ROOT / 'local-tests'  # <STATE_DIR>/<owner>__<repo>/<head>.json
 WORKTREE_ROOT = STATE_ROOT / 'local-ci'  # <WORKTREE_ROOT>/<owner>__<repo>
 DEPS_DIR = STATE_ROOT / 'local-test-deps'  # keyed by the lockfile digest, shared by repos
@@ -76,32 +77,6 @@ DEFAULT_TIMEOUT_MINUTES = 30
 # runner.lock or a test slot counts toward this separate, generous cap instead.
 DEFAULT_WAIT_TIMEOUT_MINUTES = 180
 SLOT_STATE_ENV = 'TEST_SLOT_STATE_FILE'  # tangentswarm.testslot.STATE_FILE_ENV
-# The scripts/affected-tests groups that GitHub Merging runs (web.yml, rs.yml, mna.yml) for
-# a repo with no [staging_tests] suites entry. A repo not named here runs every group.
-# tangentswarm #806: mna-app (platform#1188) runs the app-driving serve and verify tests, as
-# mna.yml does; scripts/affected-tests picks it only when the app code changes.
-# api-ts stays out: GitHub Merging does not run it, and its npm test did not end in 10 min here.
-# tangentswarm #838: auth and auth-postgres are the two jobs of auth.yml.
-DEFAULT_SUITES = {
-    'tangentcode/platform': ('vitest', 'api-docs', 'rs', 'ptw-ref', 'ci', 'mna', 'mna-app', 'mna-diagram',
-                             'auth', 'auth-postgres'),
-}
-# tangentswarm #838: the groups that run a second time on Postgres: group -> (the name of the
-# Postgres group, the variable that gets the server's URL). The server is a throwaway one
-# (tangentswarm/testpg.py), never the host's own.
-POSTGRES_GROUPS = {
-    'tangentcode/platform': {'auth': ('auth-postgres', 'AUTH_TEST_DB')},
-}
-# tangentswarm #712: the Python packages the GitHub Merging jobs install (rs.yml: playwright,
-# lxml, numpy, pillow, requests, chess; its CI contract step: pyyaml; mna.yml: api/requirements.txt),
-# for a repo with no [staging_tests] python_requirements entry. An entry "-r PATH" names a
-# requirements file of the repo, read at the tested head. The runner builds its own venv from
-# them; it never borrows the venv of a worker tree.
-DEFAULT_PY_REQUIREMENTS = {
-    'tangentcode/platform': ('-r api/requirements.txt', '-r api/requirements-test.txt',
-                             'playwright==1.64.*', 'lxml', 'numpy', 'pillow', 'requests', 'chess',
-                             'pyyaml'),
-}
 # A run that ends in a runner setup error (status 'error') is started again after this.
 DEFAULT_SETUP_RETRY_MINUTES = 30
 # tangentswarm #772: a run whose runner died, was interrupted or did not start (runner_gone) is
@@ -244,7 +219,7 @@ def _per_repo(key, repo, default=None):
 def checkout(repo: str) -> Path:
     """The plain clone the local runner fetches into (default ~/ver/<repo name>)."""
     v = _per_repo('checkout', repo)
-    return Path(os.path.expanduser(str(v))) if v else Path.home() / 'ver' / repo.split('/')[-1]
+    return Path(os.path.expanduser(str(v))) if v else localcfg.worktrees() / repo.split('/')[-1]
 
 
 def worktree(repo: str) -> Path:
@@ -253,17 +228,29 @@ def worktree(repo: str) -> Path:
 
 def suites(repo: str):
     """The groups to run (a tuple), or None for every group scripts/affected-tests picks."""
-    v = _per_repo('suites', repo, DEFAULT_SUITES.get(repo))
+    v = _per_repo('suites', repo)
     return tuple(v) if v is not None else None
 
 
 def py_requirements(repo: str) -> tuple:
     """The pip install arguments of the runner venv ("-r PATH" for a requirements file of the
     repo), or () when the repo has none: then the runner uses <checkout>/.venv when it exists."""
-    v = _per_repo('python_requirements', repo, DEFAULT_PY_REQUIREMENTS.get(repo))
+    v = _per_repo('python_requirements', repo)
     if isinstance(v, str):
         v = [v]
     return tuple(str(x) for x in v or ())
+
+
+def postgres_groups(repo: str) -> dict:
+    """tangentswarm #838: the groups that run a second time on Postgres ([staging_tests]
+    postgres_groups): {group: (the name of the Postgres group, the variable that gets the
+    server's URL)}. The server is a throwaway one (testpg.py), never the host's own."""
+    out = {}
+    for name, v in localcfg.table('staging_tests', 'postgres_groups').get(repo, {}).items():
+        if not isinstance(v, (list, tuple)) or len(v) != 2 or not all(isinstance(x, str) and x for x in v):
+            raise SetupError(f'[staging_tests] postgres_groups {name} must be [group name, variable] (got {v!r})')
+        out[name] = (v[0], v[1])
+    return out
 
 
 def postgres_bin() -> Path:
@@ -1177,11 +1164,11 @@ def pick_groups(repo: str, groups: list) -> tuple[list, list]:
 
 
 def add_postgres_groups(repo: str, groups: list) -> list:
-    """tangentswarm #838: groups with a Postgres copy after each group of POSTGRES_GROUPS. The
+    """tangentswarm #838: groups with a Postgres copy after each group of postgres_groups(). The
     copy runs the same command under testpg.py. The first group gets an empty variable, so it
     runs on SQLite whatever the runner's own environment has. A repo whose
     scripts/affected-tests makes the Postgres group itself keeps its own groups."""
-    table = POSTGRES_GROUPS.get(repo, {})
+    table = postgres_groups(repo)
     names = {g.name for g in groups}
     out = []
     for g in groups:
@@ -1199,7 +1186,7 @@ def add_postgres_groups(repo: str, groups: list) -> list:
 
 
 def postgres_group(repo: str, name: str) -> bool:
-    return any(name == pg for pg, _var in POSTGRES_GROUPS.get(repo, {}).values())
+    return any(name == pg for pg, _var in postgres_groups(repo).values())
 
 
 def postgres_setup_error(text: str) -> str | None:

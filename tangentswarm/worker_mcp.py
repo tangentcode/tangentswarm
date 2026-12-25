@@ -48,22 +48,23 @@ from pathlib import Path
 
 import anyio
 
-from . import __version__
+from . import __version__, localcfg
 
 from mcp.server.mcpserver import MCPServer as _Server
 from mcp.server.mcpserver.exceptions import ToolError
 
-INSTRUCTIONS = """Tools about your own swarm worktree and its pull request. Call worker_status
+INSTRUCTIONS = f"""Tools about your own swarm worktree and its pull request. Call worker_status
 to see your PR, card, Codex and CI state. When your work is committed and pushed, call
 handoff: it marks the PR ready, asks Codex for a review and moves the card to Auto Review
 (the same as the Stop hook). request_review only posts "@codex review" for your head.
-In a tangentswarm or methodology worktree (Project 6), handoff reports done (the swarm
-verifies and merges the PR) and needs_input sends the question to MethBot; worker_status and request_review are platform-only there.
-Never ask Michal a question in your pane: call needs_input(pr, question), then end your turn.
+In a worktree of a board without staging, handoff reports done (the swarm
+verifies and merges the PR) and needs_input sends the question to the board's owner bot; worker_status and
+request_review work only for {localcfg.MAIN_REPO}.
+Never ask {localcfg.HUMAN} a question in your pane: call needs_input(pr, question), then end your turn.
 Never start background tasks, polling loops or watchers to wait for a Codex review or CI: the
 swarm tells you and resumes you. Nothing of yours may run after handoff or needs_input."""
 
-REPO = 'tangentcode/platform'
+REPO = localcfg.MAIN_REPO
 _G = {}
 
 
@@ -74,8 +75,8 @@ def worktree():
     r = subprocess.run(['git', '-C', start, 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
     top = Path((r.stdout or '').strip() or start)
     if r.returncode or not (slots.is_platform_worktree(top) or project6_repo(top)):
-        raise ToolError(f"not a worker worktree: {top} (only ~/ver/platform.<slug> and ~/ver/<repo>.<slug> "
-                        "worktrees of a swarm-flow board's repos, such as tangentswarm and methodology, have a PR here)")
+        raise ToolError(f"not a worker worktree: {top} (only {localcfg.MAIN_CLONE}.<slug> and "
+                        f"{localcfg.WORKTREES}/<repo>.<slug> worktrees of a swarm-flow board's repos have a PR here)")
     return top
 
 
@@ -150,7 +151,7 @@ def p6_done(wt, repo, sh=None, merge=None):
                     next='The PR is ready and Codex is asked. End your turn now and run nothing after it: the '
                          'swarm parks you, and Codex findings wake you with the text.')
     return dict(out, why=f"{repo}#{n} not merged at {head[:8]}: {res.get('why')}"
-                + ('; MethBot has the exception' if res.get('methbot') else ''))
+                + ('; the owner bot has the exception' if res.get('methbot') else ''))
 
 
 def p6_log_question(repo, n, question, sh=None, st=None):
@@ -201,9 +202,9 @@ def p6_needs_input(wt, repo, pr, question, sh=None, tell=None, log=None):
     sent = (tell or alerts.tell_owner_bot)('needs-input', repo, found[0], question=question)
     if sent is True or sent == 'already sent':
         return {'posted': True, 'pr': found[0], 'repo': repo, **note,
-                'next': 'MethBot has the question; end your turn now and run nothing after it (no background '
+                'next': 'The owner bot has the question; end your turn now and run nothing after it (no background '
                         'task, polling loop or watcher): the answer resumes you'}
-    return {'posted': False, 'pr': found[0], 'repo': repo, **note, 'why': f"MethBot not woken: {sent}"}
+    return {'posted': False, 'pr': found[0], 'repo': repo, **note, 'why': f"owner bot not woken: {sent}"}
 
 
 def gate():
@@ -338,7 +339,7 @@ def do_needs_input(wt, pr, question, accept=None, window_of=None, g=None, ask_an
     ok, lines = (ask_anyway or agent_report.ask_anyway)(g, wt, n, issues, item, question, out.get('error'))
     return dict(out, posted=bool(ok), pr=n, fallback=lines,
                 next='the question is on the ticket and the card is in Needs Input; end your turn' if ok else
-                'this question was asked before and Michal has answered it (the card left Needs Input): '
+                f'this question was asked before and {localcfg.HUMAN} has answered it (the card left Needs Input): '
                 'read the answer on the PR or the issue and go on' if ok is None else
                 'the question could not be posted; swarmbot has it; end your turn')
 

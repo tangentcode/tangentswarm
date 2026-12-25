@@ -2,19 +2,147 @@
 # This file ships in the package (tangentswarm/config.example.toml).
 # Copy to ~/.config/tangentswarm/config.toml (or $TANGENTSWARM_CONFIG) and fill in the real
 # values. The real file is never committed. The tests run with this example file.
+#
+# Every detail of one installation is here, not in the code (tangentswarm #874): repositories,
+# GitHub logins, bot accounts, hosts, sites and local paths. tangentswarm/localcfg.py reads them.
+# A key that is not set gives an empty list or a neutral word, never the value of another
+# installation. swarm-webhook and swarm-promoted do not start without [project] number,
+# [project] repos, [human] name and [human] login. Restart the services after a change (only the
+# repos of the boards are read again while they run).
+
+# The number of the board whose tickets get a free worker slot first (tangentswarm #355). Not
+# set: no board goes first. When two owners have a board with this number, write "owner/number". A key with no [table] must stay above the first [table].
+methodology_board = 6
+
+[human]
+# The maintainer. name: how the messages, the briefs and the questions name them; a bot comment
+# that starts with this name is their relayed words. login: their GitHub login. The swarm posts
+# through gh with the same account. Both are required.
+name = "Michal"
+login = "tangentstorm"
+
+[host]
+# name: the short name of this host in messages (default: the host name). worktrees: the
+# directory of the clones (<repo name>) and the worker trees (<repo name>.<slug>).
+name = "tcode"
+# worktrees = "~/ver"
+
+# [swarm]
+# repo: the repo of this software, which the swarm deploys after a merge (default: the board
+# repo named tangentswarm). live_checkout: the checkout that the services run from.
+# repo = "tangentcode/tangentswarm"
+# live_checkout = "~/ver/tangentswarm.flow-live"
+
+[minbot]
+# The GitHub App of minbot: its login without "[bot]". Not set: no account is minbot. The files
+# are optional; the values below are the defaults.
+login = "tangentcode-minbot"
+# wake_url_file = "~/.config/minbot/exception-wake.url"
+# wake_key_file = "~/.config/minbot/final-review-webhook.secret"
+# answer_key_file = "~/.config/tangentswarm/minbot-answer-key"
+
+[default_owner_bot]
+# The owner bot of a "swarm" flow board that has no owner_bot key. No name: such a board wakes no
+# bot. login: its GitHub App. The files are optional; the values below are the defaults.
+name = "MethBot"
+login = "methbot"
+# url_file = "~/.config/tangentswarm/methbot-alert-url"
+# key_file = "~/.config/tangentswarm/methbot-alert-key"
+# answer_key_file = "~/.config/tangentswarm/methbot-answer-key"
+
+[incidents]
+# repo: where the swarm files its incident tickets (default: the repo of this software).
+# project: the board of the tickets, "owner/number", or the number of a board that has the repo or
+# belongs to its owner (default: the board that has the repo).
+repo = "tangentcode/methodology"
+
+# [start_hold]
+# The repos whose worker starts the start hold file stops (default: the staged repo).
+# repos = ["tangentcode/platform"]
+
+[cleanup]
+# Worktrees that a merge cleanup never removes: keep has directory names, skip_prefixes has the
+# starts of names (for example the trees of a bot outside the swarm). The live checkout is
+# always kept. $SWARM_CLEANUP_KEEP (a colon list) replaces keep.
+keep = ["tangentswarm.swarm-tick", "tangentswarm.agent-dashboard"]
+skip_prefixes = ["leannyc", "lean-nyc"]
+
+[parking]
+# Claudes that the swarm never parks: tmux sessions and working directories, as globs.
+# reserved_windows: windows that swarm-park refuses.
+never_sessions = ["leannyc*"]
+never_cwds = ["*/lean-nyc.explainer-*"]
+reserved_windows = ["ptw-tutorial-story"]
+
+[window_codes]
+# The short code in the names of worker windows (<code>-<PR>-<branch>) for swarm-park and
+# swarm-resume, by repo. A repo that is not here uses the window_code of its board. Name also the
+# repos that are on no board. Letters and digits only.
+"tangentcode/platform" = "mn"
+"tangentcode/methodology" = "meth"
+"tangentcode/tangentswarm" = "swarm"
+"tangentstorm/tangentswarm" = "swarm"
+"tangentcode/mn-workflow" = "mnwf"
+
+[premerge]
+# The workflows that run on a preview branch before its merge ($SWARM_PREMERGE_TESTS). Empty: none.
+tests = ["rs.yml", "mna.yml", "web.yml"]
+
+[cursor]
+# An issue with one of these labels never goes to a cloud worker ($SWARM_CURSOR_LOCAL_LABELS).
+local_labels = ["local-worker", "needs-staging", "needs-tcode", "ptw-video"]
+
+[ci_runner]
+# The self-hosted GitHub Actions runners (swarm-ci-runner). Default name: [host] name; org: the
+# owner of [project]; labels: self-hosted, linux and [host] name. repos: the repos that `check`
+# reads. moved: "owner/repo=a.yml,b.yml", the workflows that must run on them (a repo that is not
+# named moves every workflow). Each has a SWARM_CI_* variable that replaces it.
+repos = ["tangentcode/platform", "tangentcode/methodology", "tangentcode/tangentswarm", "tangentcode/minbot"]
+moved = ["tangentcode/platform=rs.yml,mna.yml,web.yml"]
+
+[prestaging]
+# The pre-staging smoke test (off by default: SWARM_PRESTAGING=1). start is required for it. Each
+# key has a SWARM_PRESTAGING_* variable that replaces it. dir: its clone (default
+# <worktrees>/<repo name>-prestaging). host_lock: a lock file that other builds on the host take.
+app = "avo"
+start = "python3 api/tcode-server.py --port {port}"
+pages = ["/", "/login=200"]
+host_lock = "/run/lock/platform-redeploy.lock"
+
+[platform_main]
+# swarm-platform-main: deploy main of the staged repo. entry: the deploy script of the host, which
+# sudo runs as user with a target and a sha. targets: in run order; each check is a script of
+# the repo and its arguments ({sha}: the deployed sha). It does not run when one of them is not set.
+entry = "/usr/local/lib/platform-deploy/redeploy-entry.sh"
+user = "deployer"
+targets = [
+  { name = "main", checks = [["check-live-sha.sh", "https://make.example.test/build-sha.txt", "{sha}"]] },
+  { name = "auth-minneron" },
+  { name = "ceo-main", checks = [["check-live-sha.sh", "https://ceo.example.test/build-sha.txt", "{sha}"]] },
+  { name = "auth-ceomatic" },
+  { name = "avo-main", checks = [["check-live-sha.sh", "https://avo.example.test/build-sha.txt", "{sha}"], ["check-site-auth.sh", "https://avo.example.test", "https://auth.example.test"]] },
+]
 
 [project]
-# GitHub Projects v2 node ids of the board (gh project view N --owner ORG --format json).
+# GitHub Projects v2 number and node ids of the board (gh project view N --owner ORG --format json).
+# owner: the GitHub owner of the project (default: the owner of the staged repo). It is also the
+# default owner of each [[boards]] entry.
 number = 4
 id = "PVT_example"
 status_field = "PVTSSF_example"
 repos = ["tangentcode/platform"]
 staging = true
-# tangentswarm #594: more repos on this project. The staging cascade serves tangentcode/platform
-# only; every other repo here runs the flow of a board without staging (the no-AI launch into
+window_code = "mn"
+# The branches that are never a PR head and never a worker branch, per repo (tangentswarm #563).
+# Not set: main. The base branch and the default branch are always added.
+protected = { "tangentcode/platform" = ["main", "work", "deploy", "pages-site", "pr-screenshots", "parked", "swarm-shots"] }
+# PRs with one of these milestones go first in their column ($SWARM_PRIORITY_MILESTONES).
+priority_milestones = ["ptw 15"]
+# tangentswarm #594: more repos on this project. The staging cascade serves one repo, the staged
+# repo: the first name of a staging list, else the first of repos. Every other repo here runs the flow of a board without staging (the no-AI launch into
 # ~/ver/<repo name>.<slug>, the MinBot pass, the plain Ready merge) on the same project.
-# staging = true stages tangentcode/platform; a list names the staged repos. One window_code
-# string (default "mn") is the staged repos' code; give the other repos a code with no dot.
+# staging = true stages the first of repos; a list names the staged repos. One window_code
+# string (default: the repo name) is the staged repos' code; give the other repos a code with no dot.
 # repos = ["tangentcode/platform", "tangentcode/minavo.app"]
 # window_code = { "tangentcode/platform" = "mn", "tangentcode/minavo.app" = "mnv" }
 # checks = { "tangentcode/minavo.app" = "the repo's own checks (see its README); they must pass" }
@@ -47,6 +175,16 @@ staging = true
 [staging]
 # The staging sites that must serve a PR's head (key = host).
 sites = { work = "work.example.test", minavo = "minavo.example.test" }
+# priority: a word in a milestone title -> the site its PRs wait for first. priority_default: the
+# site of every other PR (not set: the PR waits for every site).
+priority = { PTW = "ptw" }
+priority_default = "ptw"
+# deploy_unit: the systemd unit that deploys the staging sites; the swarm starts it after a push
+# (not set: only the unit's own timer does). deploy_site: the site that the Merging place waits
+# for (default: the first of sites). deploy_sha: its .deploy-sha file, used when hr-gate names none.
+deploy_unit = "deploy-hook-reconcile.service"
+deploy_site = "ptw"
+# deploy_sha = "/srv/work.example.test/.deploy-sha"
 
 [staging_tests]
 # PR #677: where the Linux tests of a staged repo run before Merging and the Ready merge.
@@ -63,10 +201,8 @@ sites = { work = "work.example.test", minavo = "minavo.example.test" }
 # venv of a worker tree.
 # venv = { "tangentcode/platform" = "~/ver/platform/.venv" }
 # python_requirements: the pip install arguments of the runner's own venv; "-r PATH" is a
-# requirements file of the repo at the tested head. Default for tangentcode/platform: what its
-# GitHub Merging jobs install (api/requirements*.txt, playwright, lxml, numpy, pillow, requests,
-# chess, pyyaml). The venv is kept in ~/.local/state/swarm-flow/local-test-deps, one per digest.
-# python_requirements = { "tangentcode/platform" = ["-r api/requirements.txt", "numpy"] }
+# requirements file of the repo at the tested head. Give what its GitHub Merging jobs install. The venv is kept in ~/.local/state/swarm-flow/local-test-deps, one per digest.
+python_requirements = { "tangentcode/platform" = ["-r api/requirements.txt", "-r api/requirements-test.txt", "playwright==1.64.*", "lxml", "numpy", "pillow", "requests", "chess", "pyyaml"] }
 # python: the Python that builds that venv (default python3).
 # A run that ends in a runner setup error (a venv that cannot be built, a test package the venv
 # lacks) holds the PR, sends nothing back, and is tried again after this many minutes.
@@ -77,11 +213,13 @@ setup_retry_minutes = 30
 # waits setup_retry_minutes (tangentswarm #772).
 runner_retry_minutes = 2
 runner_retry_max = 3
-# suites: the scripts/affected-tests groups to run (the ones GitHub Merging runs). Default
-# for tangentcode/platform: vitest, api-docs, rs, ptw-ref, ci, mna, mna-app, mna-diagram, auth,
-# auth-postgres; other repos run every group. auth-postgres is the auth group on a throwaway
-# Postgres 17 server that the runner starts and stops (tangentswarm #838).
-# suites = { "tangentcode/platform" = ["vitest", "rs", "mna"] }
+# suites: the scripts/affected-tests groups to run (the ones GitHub Merging runs). A repo that is
+# not named runs every group.
+suites = { "tangentcode/platform" = ["vitest", "api-docs", "rs", "ptw-ref", "ci", "mna", "mna-app", "mna-diagram", "auth", "auth-postgres"] }
+# postgres_groups: a group that runs a second time on a throwaway Postgres 17 server, which the
+# runner starts and stops (tangentswarm #838): group = [name of the Postgres group, variable that
+# gets the URL of the server].
+postgres_groups = { "tangentcode/platform" = { auth = ["auth-postgres", "AUTH_TEST_DB"] } }
 # postgres_bin: the directory of initdb and postgres for that server (one value for the host).
 # postgres_bin = "/usr/lib/postgresql/17/bin"
 # A local run whose test execution takes longer than this is stopped and fails. The time it
@@ -160,7 +298,7 @@ status_field = "PVTSSF_example6"
 repos = ["tangentcode/tangentswarm", "tangentcode/methodology", "tangentcode/minbot"]
 staging = false
 # tangentswarm #220: a new board needs only its [[boards]] entry. The keys below are optional.
-# owner: the GitHub owner of the project (default "tangentcode"). Its repos may be under
+# owner: the GitHub owner of the project (default: the owner of [project]). Its repos may be under
 # other owners (tangentstorm/b4 on a tangentcode board): project calls use this owner.
 owner = "tangentcode"
 # flow: "swarm" (default: the MinBot pass, the MERGE-READY merge, the Backlog pull and the
@@ -174,9 +312,8 @@ checks = { "tangentcode/tangentswarm" = "the full suite: ~/.venvs/swarm-tmux/bin
 # base = "main"                     # the base branch: one string, or one per repo
 # protected (tangentswarm #563): the branch names that are never a PR head (the handoff refuses
 # them) and never a worker branch: one list for every repo, or one list per repo. Default:
-# ["main"]; tangentcode/platform keeps its own list (main, work, deploy, pages-site,
-# pr-screenshots, parked, swarm-shots). The base branch and the repo's default branch are
-# always added. So a branch named work is an ordinary branch on every repo but platform.
+# ["main"]. The base branch and the repo's default branch are always added. So a branch named
+# work is an ordinary branch on a repo whose list does not have it.
 # protected = { "tangentcode/tangentswarm" = ["main", "release"] }
 # hold_merge (tangentswarm #356): the repos whose PRs no tool merges (p6merge on a done report
 # or MERGE-READY, and swarm-ready-merge): the merge is refused and the owner bot gets the
@@ -185,7 +322,7 @@ checks = { "tangentcode/tangentswarm" = "the full suite: ~/.venvs/swarm-tmux/bin
 hold_merge = ["tangentcode/minbot"]
 # owner_bot: woken for an exception, a worker's question and a card that enters Ready. The
 # files are read at call time; the key goes as a bearer key and is never printed. With no
-# owner_bot, a "swarm" board wakes MethBot (methbot-alert-url, methbot-alert-key) and a
+# owner_bot, a "swarm" board wakes the bot of [default_owner_bot] and a
 # "manager" board wakes nobody (swarmbot gets the alert).
 # tangentswarm #450: "login" (the bot's GitHub login: its answer to a Needs Input question
 # counts as Michal's) and "answer_key_file" (the bearer key of its swarm-api answer route
@@ -252,13 +389,11 @@ display_timezone = "America/New_York"
 # site_secret_file = "~/.config/tangentswarm/site-session-secret"
 # site_session_days = 30                            # a cookie lasts this long after its last refresh
 # The Boards view shows every open project of the owners of the [[boards]] above (read from
-# GitHub), each under a short label. The labels of tangentcode are built in
-# (webconfig.DEFAULT_BOARD_LABELS). Add or replace one here, keyed "owner/number". A board
-# with no label shows a slug of its GitHub title.
+# GitHub), each under a short label, keyed "owner/number". A board with no label shows a slug of
+# its GitHub title.
 # board_labels = { "tangentcode/4" = "mn", "tangentcode/6" = "meth" }
 # The ID prefix of the rows of a repo in the Table view (tangentswarm #770), keyed "owner/repo".
-# A repo with no prefix uses the label of its board. Built in: tangentcode/minbot = "mb"
-# (webconfig.DEFAULT_REPO_PREFIXES). An empty value removes a built-in prefix.
+# A repo with no prefix uses the label of its board.
 # repo_prefixes = { "tangentcode/minbot" = "mb" }
 # events_db = "~/.local/state/swarm-flow/events.sqlite"  # the events panel (default: $SWARM_EVENTS_DB or eventdb.PATH)
 # Account limits (the usage strip). Commands without a path are looked up on PATH. The strip

@@ -92,7 +92,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import blockers, board, covered, gqlmeter, p6cap, runnerfield, stacked, workeragent
+from . import blockers, board, covered, gqlmeter, localcfg, p6cap, runnerfield, stacked, workeragent
 from .worktrees import CheckedOutElsewhere
 
 INCOMPLETE_TRIES = int(os.environ.get('SWARM_P6_INCOMPLETE_TRIES', '3'))  # fails of one launch kept again
@@ -493,7 +493,7 @@ class P6Launcher:
         twins = board.same_name(repo)
         if twins:  # Codex on PR #276: ~/ver/<name> and ~/ver/<name>.<slug> would be another repo's too
             raise ValueError(f"{repo} has the same name as {', '.join(twins)}: its clone and worker trees "
-                             f"(~/ver/{repo.split('/')[1]}.<slug>) cannot be told apart, so no no-AI launch")
+                             f"({localcfg.WORKTREES}/{repo.split('/')[1]}.<slug>) cannot be told apart, so no no-AI launch")
         self.pr_repo = pr_repo or repo  # where the PR is asked for; run() refuses another repo
         self.repo, self.n, self.title = repo, int(n), (title or '').strip() or f"Issue #{n}"
         self.name = repo.split('/')[1]
@@ -1323,7 +1323,7 @@ class P6Launcher:
             sent = tell_kept(x, tell=self._park_tell)
         except Exception as e:  # the park is done; tell_kept keeps it for retry_pending
             sent = f"{type(e).__name__}: {str(e)[:160]}"
-        self.note(f"MethBot exception launch:{self.repo}#{self.n}: {sent}")
+        self.note(f"owner bot exception launch:{self.repo}#{self.n}: {sent}")
         raise Parked(reason) from err
 
     def incomplete(self, err):

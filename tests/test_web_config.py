@@ -163,25 +163,21 @@ def test_dump_config_gives_the_node_server_the_parking_directory(tmp_path):
 
 # ---- tangentswarm #512: the short label of each board on the Boards grid -------------------
 
-def test_board_labels_default_to_the_org_labels(webconfig):
-    wc = webconfig('[project]\nnumber = 4\n')
-    assert wc.board_labels() == wc.DEFAULT_BOARD_LABELS
-    assert wc.board_labels() is not wc.DEFAULT_BOARD_LABELS          # a copy: a caller cannot change the defaults
+def test_the_code_has_no_board_label_of_its_own(webconfig):
+    assert webconfig('[project]\nnumber = 4\n').board_labels() == {}  # tangentswarm #874
 
 
-def test_board_labels_from_the_config_add_replace_and_remove(webconfig):
+def test_board_labels_come_from_the_config(webconfig):
     wc = webconfig('[web]\nboard_labels = { "TangentCode/4" = "plat", "other-org/4" = "theirs", "tangentcode/9" = "" }\n')
     labels = wc.board_labels()
-    assert labels['tangentcode/4'] == 'plat'                         # replaced, key in any letter case
+    assert labels['tangentcode/4'] == 'plat'                         # key in any letter case
     assert labels['other-org/4'] == 'theirs'                         # the same number of another owner: its own label
-    assert 'tangentcode/9' not in labels                             # an empty label removes the default
-    kept = {k: v for k, v in wc.DEFAULT_BOARD_LABELS.items() if k not in ('tangentcode/4', 'tangentcode/9')}
-    assert kept and all(labels[k] == v for k, v in kept.items())
+    assert set(labels) == {'tangentcode/4', 'other-org/4'}           # an empty label is no label
 
 
 def test_board_labels_ignore_a_value_that_is_no_table(webconfig):
     wc = webconfig('[web]\nboard_labels = "mn"\n')
-    assert wc.board_labels() == wc.DEFAULT_BOARD_LABELS
+    assert wc.board_labels() == {}
 
 
 def test_dump_boards_prints_the_names_and_the_labels(tmp_path):
@@ -201,29 +197,26 @@ def test_dump_boards_prints_the_names_and_the_labels(tmp_path):
 
 # ---- tangentswarm #770: the ticket prefix of a repo (mb for minbot) ------------------------
 
-def test_repo_prefixes_default_to_mb_for_minbot(webconfig):
-    wc = webconfig('[project]\nnumber = 4\n')
-    assert wc.repo_prefixes() == wc.DEFAULT_REPO_PREFIXES
-    assert wc.repo_prefixes()['tangentcode/minbot'] == 'mb'
-    assert wc.repo_prefixes() is not wc.DEFAULT_REPO_PREFIXES        # a copy
+def test_the_code_has_no_repo_prefix_of_its_own(webconfig):
+    assert webconfig('[project]\nnumber = 4\n').repo_prefixes() == {}  # tangentswarm #874
 
 
-def test_repo_prefixes_from_the_config_add_replace_and_remove(webconfig):
+def test_repo_prefixes_come_from_the_config(webconfig):
     wc = webconfig('[web]\nrepo_prefixes = { "TangentCode/Foo" = " fo ", "other-org/minbot" = "omb" }\n')
     prefixes = wc.repo_prefixes()
     assert prefixes['tangentcode/foo'] == 'fo'                       # added, key lower case, value trimmed
     assert prefixes['other-org/minbot'] == 'omb'                     # the same repo name of another owner: its own
-    assert prefixes['tangentcode/minbot'] == 'mb'                    # the default stays
+    assert set(prefixes) == {'tangentcode/foo', 'other-org/minbot'}
 
 
-def test_repo_prefixes_an_empty_prefix_removes_the_default(webconfig):
+def test_an_empty_repo_prefix_is_no_prefix(webconfig):
     wc = webconfig('[web]\nrepo_prefixes = { "tangentcode/minbot" = "" }\n')
     assert 'tangentcode/minbot' not in wc.repo_prefixes()
 
 
 def test_repo_prefixes_ignore_a_value_that_is_no_table(webconfig):
     wc = webconfig('[web]\nrepo_prefixes = "mb"\n')
-    assert wc.repo_prefixes() == wc.DEFAULT_REPO_PREFIXES            # a value that is no table is ignored
+    assert wc.repo_prefixes() == {}            # a value that is no table is ignored
 
 
 def test_dump_boards_prints_the_repo_prefixes(tmp_path):
@@ -235,7 +228,7 @@ def test_dump_boards_prints_the_repo_prefixes(tmp_path):
                        capture_output=True, text=True, timeout=60)
     out = json.loads(r.stdout)
     assert out['ok'] is True
-    assert out['prefixes'] == {'tangentcode/minbot': 'mb', 'tangentcode/foo': 'fo'}
+    assert out['prefixes'] == {'tangentcode/foo': 'fo'}
 
 
 # ---- the start capacity in the windows snapshot (tangentswarm #553) --------------------------

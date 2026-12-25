@@ -89,7 +89,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board
+from . import board, localcfg
 
 GRACE = int(os.environ.get('SANITY_GRACE', '600'))
 # tangentswarm #286: a PR that left Needs Input waits for its resume; this long it is not stuck
@@ -311,7 +311,8 @@ def parked_claudes(path=None, info=git_info):
 
 # -- Needs Input exits and the start hold (tangentswarm #286) ---------------------------------
 
-HOLD_REPOS = ('tangentcode/platform',)  # the start hold holds platform starts only; Project 6 runs
+# The start hold holds the starts of these repos only ([start_hold] repos; default: the staged repo).
+HOLD_REPOS = localcfg.words('start_hold', 'repos', default=(board.PLATFORM_REPO,))
 
 
 def start_hold_path():
@@ -544,7 +545,7 @@ def _active_rules(cards, hold_issues):
         if c['col'] == board.NEEDS_INPUT:
             got = sorted(open_by_issue.get(k, []))
             fix = (f"its PR ({', '.join(f'#{n}' for n in got)}) goes in Needs Input and the issue in Active" if got
-                   else 'with no PR it goes in Triage (a simple question for Michal) or Discuss')
+                   else f'with no PR it goes in Triage (a simple question for {localcfg.HUMAN}) or Discuss')
             out.append(finding('issue-in-needs-input', f"issue {c['repo']}#{c['n']} is in Needs Input; {fix}",
                                c['repo'], c['n'], board_no=c['board']))
         elif (c['col'] in ISSUE_COLS and c['col'] != board.ACTIVE and WORK2 not in c['labels']
@@ -712,13 +713,13 @@ def report(findings, now, apply=False, alert=None, incident=None, path=None, gra
         if tell:
             filed = f" Incident ticket: {got}." if got and str(got).startswith('http') else ''
             text = (f"Sanity check (tangentswarm #43): {len(tell)} new finding(s): "
-                    + ' | '.join(f['text'] for f in tell) + f'. One incident ticket for this pass on Project 6.{filed}')
+                    + ' | '.join(f['text'] for f in tell) + f'. One incident ticket for this pass.{filed}')
             key = 'sanity:' + hashlib.sha1('|'.join(f"{f['key']}@{recs[f['key']]['first']}" for f in tell)
                                            .encode()).hexdigest()[:16]
             if not apply:
                 lines.append(f"would tell swarmbot: {text}")
             else:
-                alert(text, key, pr=next((f['n'] for f in tell if f['repo'] == 'tangentcode/platform'), None))
+                alert(text, key, pr=next((f['n'] for f in tell if f['repo'] == board.PLATFORM_REPO), None))
                 for f in tell:
                     recs[f['key']]['told'] = True
                 lines.append(f"told swarmbot: {text}")

@@ -30,7 +30,9 @@ with no Status, is classified. The intake runs only on the board that minbot man
 import re
 from collections import namedtuple
 
-MICHAL = 'tangentstorm'
+from . import localcfg
+
+MICHAL = localcfg.HUMAN_LOGIN
 TYPES = ('Feature', 'Bug', 'Task')
 # the template's sections, in its order. Approach is the maintainer's to fill in: only its
 # heading is needed. Every other section needs text besides the template's HTML comments.
@@ -55,7 +57,7 @@ def applies(b):
     """True when board b runs this intake: the platform board (board.DEFAULT, Project 4), the
     board that minbot manages."""
     from . import board
-    return b is not None and b.number == board.DEFAULT.number
+    return board.is_project(b, board.DEFAULT)
 
 
 def sections(body):
@@ -105,7 +107,7 @@ def labels(issue):
 
 def by_michal(issue):
     """True when the issue author is Michal's own login (by hand or by Claude Code)."""
-    return ((issue.get('author') or {}).get('login') or '') == MICHAL
+    return localcfg.is_human((issue.get('author') or {}).get('login'))
 
 
 def by_claude_code_for_michal(issue):
@@ -143,8 +145,8 @@ def classify(issue):
         return Verdict(1, f'filed by Claude Code under {MICHAL} and it matches the platform issue template')
     if is_bug(issue):
         return Verdict(3, 'a clearly identified bug report')
-    who = ('Claude Code under Michal\'s name, but it' if mine else
-           f'Michal ({MICHAL}) by hand, and it' if michal else 'another requester, and it')
+    who = (f'Claude Code under {localcfg.HUMAN}\'s name, but it' if mine else
+           f'{localcfg.HUMAN} ({MICHAL}) by hand, and it' if michal else 'another requester, and it')
     return Verdict(2, f"filed by {who} does not match the platform issue template"
                       + (f" (it lacks {'; '.join(gaps)})" if gaps else ''), michal=michal)
 
@@ -154,19 +156,19 @@ REWRITE = ("Rewrite it into the platform issue template (.github/ISSUE_TEMPLATE/
            "missing.")
 # another requester's ticket: it waits in Triage for Michal (rules 2 and 4)
 TELL = {
-    2: (REWRITE + " Post the rewrite to Michal as a suggestion. It waits in Triage for his approval "
+    2: (REWRITE + f" Post the rewrite to {localcfg.HUMAN} as a suggestion. It waits in Triage for his approval "
         "before any build."),
-    3: ("It is a clearly identified bug report: you may fix it directly, without waiting for Michal "
+    3: (f"It is a clearly identified bug report: you may fix it directly, without waiting for {localcfg.HUMAN} "
         "(approve it into Backlog)."),
-    4: ("It is a feature request with no mockup: make the mockup, then wait for Michal's explicit "
-        "go-ahead. Do not move it to Backlog: Michal has the final say on adding features."),
+    4: (f"It is a feature request with no mockup: make the mockup, then wait for {localcfg.HUMAN}'s explicit "
+        f"go-ahead. Do not move it to Backlog: {localcfg.HUMAN} has the final say on adding features."),
 }
 # tangentswarm #653: a ticket of Michal's own login does not wait in Triage for his approval
 TELL_MICHAL = {
-    2: (f"Michal ({MICHAL}) filed it: it does not wait in Triage for his approval. " + REWRITE
+    2: (f"{localcfg.HUMAN} ({MICHAL}) filed it: it does not wait in Triage for his approval. " + REWRITE
         + " Then move it to Backlog."),
-    4: (f"It is a feature request of Michal's ({MICHAL}) with no mockup: make the mockup if you know "
-        "how. Then decide yourself whether you need Michal's approval. Most of the time, move it to "
+    4: (f"It is a feature request of {localcfg.HUMAN}'s ({MICHAL}) with no mockup: make the mockup if you know "
+        f"how. Then decide yourself whether you need {localcfg.HUMAN}'s approval. Most of the time, move it to "
         "Backlog without waiting for him; keep it in Triage only when you really need his call."),
 }
 

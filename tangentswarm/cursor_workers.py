@@ -47,7 +47,7 @@ import subprocess
 import sys
 import time
 
-from . import board, cursor_api, runners, slots
+from . import board, cursor_api, localcfg, runners, slots
 
 REPO = slots.REPO
 REPO_URL = f'https://github.com/{REPO}'
@@ -55,8 +55,9 @@ MAX_AGENTS = int(os.environ.get('SWARM_CURSOR_MAX', '2'))  # live cloud workers 
 POLL_EVERY = int(os.environ.get('SWARM_CURSOR_POLL', '60'))  # s between status polls
 MODEL = os.environ.get('SWARM_CURSOR_MODEL') or None
 MODEL_PREFIX = 'model:'  # tangentswarm #256: as workeragent.LABEL_PREFIX ('agent:')
-LOCAL_LABELS = {l.strip().lower() for l in os.environ.get(
-    'SWARM_CURSOR_LOCAL_LABELS', 'local-worker,needs-staging,needs-tcode,ptw-video').split(',') if l.strip()}
+LOCAL_LABELS = {l.strip().lower() for l in (
+    os.environ['SWARM_CURSOR_LOCAL_LABELS'].split(',') if 'SWARM_CURSOR_LOCAL_LABELS' in os.environ
+    else localcfg.words('cursor', 'local_labels', default=('local-worker', 'needs-staging'))) if l.strip()}
 LIVE = ('CREATING', 'RUNNING')
 # Codex on #195: a poll hands off a finished run outside the worker lock (the handoff runs
 # MinBot, whose subprocess may relay to this agent). Meanwhile the record is HANDING and a
@@ -242,7 +243,7 @@ def stophook_needs_input(branch, question):
     return stophook.needs_input(None, branch, None, question=question)
 
 
-ASKED_RE = re.compile(r'Moved the card to Needs Input|already handed to Michal')
+ASKED_RE = re.compile(r'Moved the card to Needs Input|already handed to ' + localcfg.HUMAN_RE)
 
 
 def _ask_model(pr, branch, q, ask=None, path=None):
@@ -293,7 +294,7 @@ def billing_refused(pr, branch, error, path=None, now=None, alert=None):
         key = f"cursor-billing:{REPO}@{int(float(h['at']))}"
     _event('start', action='cloud', pr=pr, error=f"BillingError: {error[:300]}")
     note = (f"cloud worker of #{pr} not started: Cursor refused it for billing ({error[:200]}). "
-            + (f"It falls back to a local Claude worker on tcode: the start retry starts it on {branch}."
+            + (f"It falls back to a local Claude worker on {localcfg.HOST}: the start retry starts it on {branch}."
                if moved else "No cloud start record was left to change."))
     if send:
         text = (f"Cursor refused a cloud worker start for billing on {REPO}: {error[:300]}. "
@@ -396,7 +397,7 @@ def _ended(n, rec, path, dry=False):
         _event('cloud', action='retired', pr=n, actor=rec.get('agent'),
                notes=[f"{len(rec.get('undelivered') or [])} undelivered follow-up(s)"])
     return (f"#{n}: its Cursor agent {rec.get('agent')} ended ({rec.get('status')}): not told; "
-            "the worker is gone (no surviving worktree on tcode): a new worker must start")
+            "the worker is gone (no surviving worktree on {localcfg.HOST}): a new worker must start")
 
 
 def _send(n, rec, new, client, path):
@@ -460,7 +461,7 @@ def finish(n, rec, a, client, hand=None, ask=None, head_of=None):
     q = question_of(last_message(client, rec['agent']), a.get('summary'))
     if q:
         return (ask or (lambda b, q: stophook.needs_input(None, b, None, question=q)))(branch, q) or \
-            f"#{n}: the cloud worker asks: {q[:160]} (already handed to Michal)"
+            f"#{n}: the cloud worker asks: {q[:160]} (already handed to {localcfg.HUMAN})"
     head = (head_of or branch_head)(branch)
     if head and head == rec.get('start_head') and not rec.get('sent'):
         return f"#{n}: the cloud worker finished with no new commit on {branch}: no handoff"

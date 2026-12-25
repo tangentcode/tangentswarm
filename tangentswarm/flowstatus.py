@@ -45,7 +45,7 @@ from . import board, proc
 GATE = os.environ.get('HR_GATE', os.path.expanduser('~/bin/hr-gate'))
 CACHE = Path(os.environ.get('SWARM_FLOW_STATUS_CACHE',
                             str(Path.home() / '.cache' / 'swarm-flow-status.json')))
-REPO = 'tangentcode/platform'
+REPO = board.PLATFORM_REPO
 COLUMNS = ('Human Review', 'Pending', 'In Progress', 'Auto Review')  # hr-gate's internal names
 
 # The board comes from the shared snapshot (boardcache): open items only, filtered on the

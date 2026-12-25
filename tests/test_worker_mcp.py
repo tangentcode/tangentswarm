@@ -112,7 +112,7 @@ def test_project6_done_that_fails_a_check_says_why(p6):
     merge = lambda *a, **k: {'merged': False, 'why': 'the PR is a draft', 'methbot': True}  # noqa: E731
     r = W.p6_done(p6, 'tangentcode/tangentswarm', sh=gh_prs(head), merge=merge)
     assert r['done'] is False and r['pr'] == 71
-    assert r['why'] == f'tangentcode/tangentswarm#71 not merged at {head[:8]}: the PR is a draft; MethBot has the exception'
+    assert r['why'] == f'tangentcode/tangentswarm#71 not merged at {head[:8]}: the PR is a draft; the owner bot has the exception'
 
 
 def test_project6_done_that_only_waits_for_review_says_end_your_turn(p6):

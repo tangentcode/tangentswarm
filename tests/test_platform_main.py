@@ -72,10 +72,10 @@ def test_a_run_deploys_every_target_in_order_and_checks_the_live_sha():
     assert h.go() == 0
     assert h.deploys == [(t, SHA_A) for t in ORDER]
     live = f'{SHA_A}:check-live-sha.sh'  # the scripts of the deployed commit
-    assert h.checks == [(live, 'https://make.minneron.com/build-sha.txt', SHA_A),
-                        (live, 'https://web.ceomatic.com/build-sha.txt', SHA_A),
-                        (live, 'https://web.minavo.app/build-sha.txt', SHA_A),
-                        (f'{SHA_A}:check-site-auth.sh', 'https://web.minavo.app', 'https://auth.minavo.app')]
+    assert h.checks == [(live, 'https://make.example.test/build-sha.txt', SHA_A),
+                        (live, 'https://ceo.example.test/build-sha.txt', SHA_A),
+                        (live, 'https://avo.example.test/build-sha.txt', SHA_A),
+                        (f'{SHA_A}:check-site-auth.sh', 'https://avo.example.test', 'https://auth.example.test')]
     assert results() == dict.fromkeys(ORDER, 'ok') and not h.reports
 
 
@@ -99,8 +99,8 @@ def test_a_failed_target_does_not_stop_the_rest_and_only_it_is_tried_again():
     assert h.go() == 0 and h.deployed() == ['main']
 
 
-@pytest.mark.parametrize('bad', [('check-live-sha.sh', 'https://web.minavo.app/build-sha.txt'),
-                                 ('check-site-auth.sh', 'https://web.minavo.app')])
+@pytest.mark.parametrize('bad', [('check-live-sha.sh', 'https://avo.example.test/build-sha.txt'),
+                                 ('check-site-auth.sh', 'https://avo.example.test')])
 def test_a_failed_check_is_a_failed_target(bad):
     """Class 3: the redeploy ended well, but the live site is wrong: no success is recorded."""
     h = Host()

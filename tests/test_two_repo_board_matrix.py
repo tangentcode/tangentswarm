@@ -58,14 +58,17 @@ def part(monkeypatch):
 
 # -- the config entry: one repos list, two parts -------------------------------------------------
 
-def test_the_entry_with_no_repos_key_is_the_platform_staging_board_alone():
+def test_the_entry_with_one_repo_is_the_staging_board_alone():
     assert [b for b in board.BOARDS if b.id == board.DEFAULT.id] == [board.DEFAULT]
     assert board.DEFAULT.repos == (PLAT,) and board.DEFAULT.staging and not board.DEFAULT.swarm_flow
     assert board.DEFAULT.window_for(PLAT) == 'mn'
-    d = {k: v for k, v in config.get('project').items() if k not in ('number', 'repos', 'window_code')}
-    (only,) = board._config_boards({'project': d})  # the module's own defaults
+    d = {k: v for k, v in config.get('project').items() if k not in ('number', 'window_code')}
+    (only,) = board._config_boards({'project': d})  # tangentswarm #874: no number and no code of one installation
     assert only.repos == (PLAT,) and only.staging and not only.swarm_flow
-    assert only.number == 4 and only.window_for(PLAT) == 'mn'
+    assert only.number == 0 and only.window_for(PLAT) == 'platform'
+    d.pop('repos')
+    (empty,) = board._config_boards({'project': d})
+    assert empty.repos == ()
 
 
 def test_a_second_repo_makes_a_flow_part_and_platform_stays_as_it_was():
@@ -741,7 +744,7 @@ def test_a_config_file_with_both_repos_loads_as_two_parts_and_the_board_dump_has
     import subprocess
     import sys
     text = (ROOT / 'tangentswarm' / 'config.example.toml').read_text()
-    one = 'repos = ["tangentcode/platform"]\nstaging = true\n'
+    one = 'repos = ["tangentcode/platform"]\nstaging = true\nwindow_code = "mn"\n'
     assert text.count(one) == 1
     cfg = tmp_path / 'config.toml'
     cfg.write_text(text.replace(one, f'repos = ["{PLAT}", "{MINAVO}"]\nstaging = true\n'

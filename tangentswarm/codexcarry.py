@@ -59,9 +59,11 @@ import json
 import re
 from collections import Counter
 
+from . import localcfg
+
 MARK = '<!-- swarm-codex-carry'
 MARK_RE = re.compile(r'<!-- swarm-codex-carry\s*(\{.*?\})\s*-->', re.S)
-AUTHORS = ('tangentstorm', 'tangentcode-minbot')  # the swarm's gh identities
+AUTHORS = (localcfg.HUMAN_LOGIN, localcfg.MINBOT_LOGIN)  # the swarm's gh identities
 MAX_FILES = 300  # GitHub compare lists at most 300 files
 
 
@@ -92,7 +94,7 @@ def marks(pr):
     """[{head, from, patch}] of the swarm's carry markers in the read, oldest first."""
     out = []
     for c in ((pr.get('comments') or {}).get('nodes')) or []:
-        if _login(c) not in AUTHORS:
+        if _login(c).lower() not in AUTHORS:
             continue
         m = MARK_RE.search(c.get('body') or '')
         if not m:

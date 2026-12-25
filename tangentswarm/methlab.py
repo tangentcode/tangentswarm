@@ -43,11 +43,11 @@ import sys
 import urllib.parse
 from pathlib import Path
 
-from . import board, codexrounds, config, donelabels, webhook as W
+from . import board, codexrounds, config, donelabels, localcfg, webhook as W
 
 MICHAL = W.MICHAL
 CODEX_USER = 'chatgpt-codex-connector[bot]'
-SWARM_USER = 'tangentstorm'  # the swarm posts through gh as Michal's account
+SWARM_USER = W.MICHAL  # the swarm posts through gh as Michal's account
 
 
 class FakeGitHubError(RuntimeError):
@@ -57,7 +57,7 @@ class FakeGitHubError(RuntimeError):
 class FakeGitHub:
     """An in-memory GitHub for the swarm flow. repo: the default repository of the steps."""
 
-    def __init__(self, repo='tangentcode/tangentswarm', worker=True):
+    def __init__(self, repo=localcfg.SWARM_REPO, worker=True):
         self.repo = repo
         self.worker = worker          # a live worker takes each relay
         self.prs = {}                 # (repo, n) -> PR dict (the CODEX_FIELDS shape)

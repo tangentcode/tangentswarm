@@ -26,7 +26,9 @@ import threading
 import time
 from pathlib import Path
 
-REPO = 'tangentcode/platform'
+from . import localcfg
+
+REPO = localcfg.MAIN_REPO
 SEEN_FILE = 'needs-input-seen.json'
 PRUNE_AFTER = float(os.environ.get('SWARM_NEEDS_INPUT_PRUNE', str(14 * 86400)))
 
@@ -458,7 +460,7 @@ def _wake(st, e, repo, n, title, read, post, owner_of, t):
     qid = _qid(raw) if raw else 'no-question'
     if bot is None:
         e.update(woken=e['since'], qid=qid, owner=None)
-        return [f"{repo}#{n} is in Needs Input: {repo} has no owner bot; Michal gets it after "
+        return [f"{repo}#{n} is in Needs Input: {repo} has no owner bot; {localcfg.HUMAN} gets it after "
                 f"{escalate_after() // 60} min"]
     once = f"needs-input-owner:{repo}#{n}:{qid}"
     sent = False
@@ -506,10 +508,10 @@ def _escalate(st, e, repo, n, read, escalate, owner_of, t):
         return [f"{repo}#{n}: the Needs Input question has an answer: no escalation"]
     mins = int((t - (e['failed'] if failed else e['woken'])) // 60)
     who = e.get('owner')
-    text = (f"For Michal: {repo}#{n} has been in Needs Input {mins} min"
+    text = (f"For {localcfg.HUMAN}: {repo}#{n} has been in Needs Input {mins} min"
             + (f" and nobody was woken: {e.get('failed_why') or 'the wake failed'}" if failed
                else f" and {who} has not answered" if who else f" ({repo} has no owner bot)")
             + f": {_url(repo, n)}" + (f"\n{q['text'][:1500]}" if q and q.get('text') else ''))
     escalate(text, key=f"needs-input-escalate:{repo}#{n}:{e.get('qid')}", pr=n, st=st)
     e['escalated'] = t  # alert() marks its own once-key; a repeat is a no-op there
-    return [f"escalated to Michal: {repo}#{n} unanswered in Needs Input for {mins} min"]
+    return [f"escalated to {localcfg.HUMAN}: {repo}#{n} unanswered in Needs Input for {mins} min"]

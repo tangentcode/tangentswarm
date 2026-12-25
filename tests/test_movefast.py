@@ -215,7 +215,8 @@ def test_a_merge_after_the_pass_started_waits_for_the_next_pass():
 
 # -- 4. one priority staging site ------------------------------------------------------------------
 
-CFG = {'sites': {'ptw': 'ptw.example', 'work': 'work.example', 'minavo': 'minavo.example'}}
+CFG = {'sites': {'ptw': 'ptw.example', 'work': 'work.example', 'minavo': 'minavo.example'},
+       'priority': {'PTW': 'ptw'}, 'priority_default': 'ptw'}
 
 
 def test_the_milestone_picks_the_priority_site_and_the_default_is_ptw():

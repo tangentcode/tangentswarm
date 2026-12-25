@@ -24,7 +24,7 @@ def test_board_prs_uses_option_ids():
                         'labels': {'nodes': []}, 'closingIssuesReferences': {'nodes': []}}}
     page = {'organization': {'projectV2': {'items': {'nodes': [item],
                                                      'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}}
-    prs = tick.board_prs({'gql': lambda q, c=None: page})
+    prs = tick.board_prs({'gql': lambda q, org, n, c=None: page})
     assert prs[5]['col'] == 'Pending'
 
 
@@ -42,7 +42,7 @@ def test_no_number_and_no_label_parks_a_board_pr():
     items = [item(5), item(202)]
     page = {'organization': {'projectV2': {'items': {'nodes': items,
                                                      'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}}
-    for prs in (tick.board_prs({'gql': lambda q, c=None: page, 'PARKED': {5}}),
+    for prs in (tick.board_prs({'gql': lambda q, org, n, c=None: page, 'PARKED': {5}}),
                 tick.board_prs_open({'gql': gql(items), 'PARKED': {5}}, max_age=0)):
         assert set(prs) == {5, 202}
         assert not any('parked' in p for p in prs.values())
@@ -70,7 +70,7 @@ def test_board_prs_fast_track_from_a_closing_issue_label_or_the_active_ticket(tm
                                                                'labels': {'nodes': [{'name': 'fast-track'}]}}]}}}
     page = {'organization': {'projectV2': {'items': {'nodes': [item],
                                                      'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}}
-    g = {'gql': lambda q, c=None: page}
+    g = {'gql': lambda q, org, n, c=None: page}
     p = tick.board_prs(g)[9]
     assert p['rank'] == board.FAST_TRACK and p['ft']  # labeled through #488, not the active one
     assert 'fast-track' in p['labels']
@@ -159,5 +159,5 @@ def test_board_prs_ignores_another_repos_closing_issue():
     page = {'organization': {'projectV2': {'items': {'nodes': [item],
                                                      'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}}
     board.FT_STATE.write_text('{"active": 490}')
-    pr = tick.board_prs({'gql': lambda q, c=None: page})[9]
+    pr = tick.board_prs({'gql': lambda q, org, n, c=None: page})[9]
     assert (pr['due'], pr['milestone'], pr['closes'], pr['ft']) == ('2026-12-01', 'MVP', [], False)

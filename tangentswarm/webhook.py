@@ -125,7 +125,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import board, boards, config, eventdb
+from . import board, boards, config, eventdb, localcfg
 
 HOME = Path.home()
 STATE = HOME / '.local' / 'state' / 'swarm-flow'
@@ -137,8 +137,8 @@ SECRET_FILES = ([Path(p) for p in os.environ['SWARM_WEBHOOK_SECRETS'].split(':')
 WAKE_URL_FILE = Path(os.environ.get('SWARM_WAKE_URL_FILE', str(HOME / '.config' / 'tangentswarm' / 'swarmbot-wake-url')))
 WAKE_KEY_FILE = Path(os.environ.get('SWARM_WAKE_KEY_FILE', str(HOME / '.config' / 'tangentswarm' / 'swarmbot-wake-key')))
 PORT = int(os.environ.get('SWARM_WEBHOOK_PORT', '8772'))
-REPO = 'tangentcode/platform'
-MICHAL = 'tangentstorm'
+REPO = localcfg.MAIN_REPO
+MICHAL = localcfg.HUMAN_LOGIN  # the maintainer's login, in lower case
 CODEX = 'chatgpt-codex-connector'
 WAKE_EVERY = 60          # s between two wakes
 WAKE_DEDUPE = 1800       # s: the same exception key wakes once
@@ -260,15 +260,15 @@ NOT_REVIEWERS = {'chatgpt-codex-connector', 'github-actions', 'codecov'}
 
 # tangentswarm #249: minbot relays Michal's words on GitHub as itself ("Michal (2026-12-05
 # 1:13 PM ET): ...", "Michal chose option 1 ..."): the first line starts with his name.
-MINBOT_RELAY_RE = re.compile(r'^[\W_]*michal\b', re.I)
+MINBOT_RELAY_RE = re.compile(rf'^[\W_]*{localcfg.HUMAN_RE}\b', re.I)
 # The relay wrapper in front of his own words: "Michal (2026-12-05 1:13 PM ET): ", "**Michal:** ",
 # "Michal said: ". answer_hash drops it, so a relayed copy and his own copy have one hash.
-RELAY_WRAPPER_RE = re.compile(r'^[\W_]*michal\b[*_\s]*(?:\([^)\n]*\))?[*_\s]*'
+RELAY_WRAPPER_RE = re.compile(rf'^[\W_]*{localcfg.HUMAN_RE}\b[*_\s]*(?:\([^)\n]*\))?[*_\s]*'
                               r'(?:(?:said|wrote|answered|chose)\b)?[*_\s]*:[*_\s]*', re.I)
 # The minbot GitHub App: REST and webhooks give "tangentcode-minbot[bot]" (no user login can
 # have brackets); GraphQL gives the bare login, so there the author type must be Bot too
 # (Codex on PR #303: a user whose login only contains "minbot" is not minbot).
-MINBOT_APP = 'tangentcode-minbot'
+MINBOT_APP = localcfg.MINBOT_LOGIN
 
 
 def is_minbot_app(user):
@@ -295,7 +295,8 @@ def michal_said(c):
 # tangentswarm #521: the bot may name itself in front of the word: "Board-owner answer: option 2."
 # (platform #919), "MinBot's answer: A.", "The board owner bot's answer: B.".
 OWNER_BOT_ANSWER_RE = re.compile(
-    r"^[\W_]*(?:(?:the|my|our|board|owner|bot|minbot|methbot)(?:['\u2019]s)?[\W_]+){0,5}answer\b", re.I)
+    r"^[\W_]*(?:(?:the|my|our|board|owner|bot|minbot|"
+    + re.escape(localcfg.text('default_owner_bot', 'name', default='bot')) + r")(?:['\u2019]s)?[\W_]+){0,5}answer\b", re.I)
 
 
 def is_owner_bot(user, repo):
@@ -351,7 +352,7 @@ def p6_status_reply(repo, c, n):
     if repo == REPO or not board.is_flow_repo(repo) or not STATUS_REPLY_RE.search(c.get('body') or '') \
             or not michal_said(c) or worker_status(c.get('body')):
         return None
-    return [Action('relay', n, f"Michal's status page reply on {repo}#{n}",
+    return [Action('relay', n, f"{localcfg.HUMAN}'s status page reply on {repo}#{n}",
                    dict(author=MICHAL, body=said_text(c.get('body'))[:2000], url=c.get('html_url'),
                         created=c.get('created_at'), status_reply=True))]
 
@@ -433,7 +434,7 @@ REVISION_NOT_RE = re.compile(r"(?:\b(?:no|not|never|without|zero|nothing|if|unle
                              r"(?:\s+[\w'\u2019]+){0,3}\s*$", re.I)
 # ... or say that the revisions are done ("addressed the changes requested") ...
 REVISION_DID_RE = re.compile(r"\b(?:addressed|made|did|done|applied|fixed|pushed|implemented)\s+"
-                             r"(?:(?:all|the|of|these|those|his|your|michal['\u2019]s)\s+)*$", re.I)
+                             r"(?:(?:all|the|of|these|those|his|your|" + localcfg.HUMAN_RE + r"['\u2019]s)\s+)*$", re.I)
 # ... or the words right after it do ("... are in 2941967d", but not "... in section 3")
 REVISION_DONE_RE = re.compile(
     r"\s*(?:by\s+\w+\s*)?(?:"
@@ -497,7 +498,7 @@ def no_relay_skip(repo, user, body, n):
     if repo == REPO or login(user) != MICHAL:
         return None
     m = worker_status(body)
-    why = f'worker status comment ({m})' if m else "Michal's comment on a Project 6 repo: MethBot reads it"
+    why = f'worker status comment ({m})' if m else f"{localcfg.HUMAN}'s comment on a repo of a board without staging: its owner bot reads it"
     return [Action('log-only', n, why)]
 
 
@@ -592,7 +593,7 @@ def _classify(event, p):
                 return dep
         return [Action('skip', why=f'not a swarm repo ({repo or "no repo"})')]
     if log_only(event):
-        return [Action('log-only', why=f'{event}: logged only (Michal 2026-11-15 1:55 PM ET)')]
+        return [Action('log-only', why=f'{event}: logged only')]
     if event in ('check_run', 'status', 'workflow_job', 'create', 'delete'):
         return [Action('skip', why=f'{event}: not handled (STEP 0)')]
 
@@ -625,7 +626,7 @@ def _classify(event, p):
             args = dict(author=MICHAL, body=body[:2000], url=c.get('html_url'), via=login(c.get('user')),
                         created=c.get('created_at'), **rev)
             return [Action('relay' if is_pr else 'issue_comment', n,
-                           f"minbot relays Michal's words on {'PR' if is_pr else 'issue'} #{n}", args)]
+                           f"minbot relays {localcfg.HUMAN}'s words on {'PR' if is_pr else 'issue'} #{n}", args)]
         if owner_bot_said(c, repo):  # tangentswarm #450: the board owner bot's own answer
             who = bare_login(c.get('user'))
             args = dict(author=who, body=body[:2000], url=c.get('html_url'), owner_bot=True,
@@ -1026,18 +1027,18 @@ def _card_move(p, b, frm, to, node, wake, moved_at):
     if frm == board.HUMAN_REVIEW and to == board.IN_PROGRESS:
         # tangentswarm #135: the refill first (as for a merge, #67/#116), then the slow relay
         return [Action('cascade', 0, 'Human Review has a free slot', dict(board=b.number, freed=True)),
-                Action('reject', 0, 'Michal sent the PR back from Human Review',
+                Action('reject', 0, f'{localcfg.HUMAN} sent the PR back from Human Review',
                        dict(node=node, board=b.number, at=moved_at))]
     if frm == board.NEEDS_INPUT and to in ANSWER_COLS:
         # tangentswarm #176: also Needs Input -> Active (then -> In Progress): one revive, here
-        return [Action('answered', 0, f'Michal answered the question (card to {to})', dict(node=node, board=b.number))]
+        return [Action('answered', 0, f'{localcfg.HUMAN} answered the question (card to {to})', dict(node=node, board=b.number))]
     if frm == board.NEEDS_INPUT and to == board.BACKLOG:
         # tangentswarm #203 (platform #657, Michal 2026-12-04 3:34 PM ET: "It should be unblocked
         # now", card to Backlog): also an answer. A PR's worker is resumed and its card goes to
         # In Progress; an issue with no PR stays in Backlog for the fill (do_answered).
         # tangentswarm #432: not on a card that waits on unlanded tickets: that is a hold, and
         # the card goes to Blocked (Executor.hold_blocked).
-        return [Action('answered', 0, f'Michal answered the question (card to {to})',
+        return [Action('answered', 0, f'{localcfg.HUMAN} answered the question (card to {to})',
                        dict(node=node, board=b.number, backlog=True))]
     # tangentswarm #144: a card that leaves Human Review, Merging or Ready (or reaches one of
     # them by hand) changes what the one fill routine (tangentswarm.fill) needs: run it.
@@ -1915,7 +1916,7 @@ class Executor:
         True. False when every workflow's newest run started: the usual CI path decides."""
         from . import startupfail
         if self.dry:
-            self.note(f"#{n}: a startup_failure on {head[:8]}: would read its runs and tell Michal once")
+            self.note(f"#{n}: a startup_failure on {head[:8]}: would read its runs and tell {localcfg.HUMAN} once")
             return True
         try:
             failed, note = startupfail.check(self.repo, n, head, read=self.workflow_runs)
@@ -2112,11 +2113,11 @@ class Executor:
             # tangentswarm #249: the same answer came on the issue first and revived the worker
             return self.note(f"#{a.pr}: comment while in {col}: the same answer was relayed already")
         if a.args.get('via'):  # a minbot relay out of Needs Input: as before, not relayed
-            return self.note(f"#{a.pr}: minbot relay of Michal's words while in {col}: no relay")
+            return self.note(f"#{a.pr}: minbot relay of {localcfg.HUMAN}'s words while in {col}: no relay")
         if a.args.get('owner_bot'):  # tangentswarm #450: an answer only while the card is in Needs Input
             return self.note(f"#{a.pr}: owner bot comment while in {col}: no relay")
         if col in (board.HUMAN_REVIEW, board.NEEDS_INPUT):
-            return self.note(f"#{a.pr}: comment while in {col}: waiting for Michal's card move")
+            return self.note(f"#{a.pr}: comment while in {col}: waiting for {localcfg.HUMAN}'s card move")
         if col not in (board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.READY,
                        board.STAGING):
             return self.note(f"#{a.pr}: comment while in {col}: no relay")
@@ -2131,7 +2132,7 @@ class Executor:
         if a.args.get('owner_bot'):
             return self.note(f"issue #{a.pr}: owner bot comment: no Needs Input PR")
         if a.args.get('via'):  # a minbot relay that answers no question: as before, not acted on
-            return self.note(f"issue #{a.pr}: minbot relay of Michal's words: no Needs Input PR")
+            return self.note(f"issue #{a.pr}: minbot relay of {localcfg.HUMAN}'s words: no Needs Input PR")
         item, col = self.card(a.pr)
         if col in (board.TRIAGE, board.BACKLOG, board.INBOX):
             return self.wake(a.pr, f"TRIAGE handoff: {a.args.get('author')} commented on issue #{a.pr} "
@@ -2386,14 +2387,14 @@ class Executor:
             text = (f"Coordinator: #{n}: it is back in In Progress from Human Review: {why}. "
                     f"{self.root_cause()}{self.codex_passed(n)}")
         else:
-            text = (f"Coordinator: #{n}: Michal sent it back from Human Review: {said or '(no comment: see the PR)'} "
+            text = (f"Coordinator: #{n}: {localcfg.HUMAN} sent it back from Human Review: {said or '(no comment: see the PR)'} "
                     f"{self.root_cause()}{self.codex_passed(n)}")
         ok, note = self.to_worker(n, text)
         if not ok:
-            if self.start_worker(n, 'reject', text, 'from Human Review', a, 'Michal'):
+            if self.start_worker(n, 'reject', text, 'from Human Review', a, localcfg.HUMAN):
                 return
             return self.wake(n, f"#{n} rejected; no worker could take it ({note})", key=f'reject:{n}')
-        self.note(f"#{n}: Michal's rejection relayed ({note})")
+        self.note(f"#{n}: {localcfg.HUMAN}'s rejection relayed ({note})")
 
     def start_worker(self, n, kind, text, why, a, by):
         """tangentswarm #691 (methodology #409): the relay of a send-back to In Progress found
@@ -2557,7 +2558,7 @@ class Executor:
             cs = self.comments_since_head(n, answers=True)  # tangentswarm #450
             said = ' | '.join(' '.join(said_text(c.get('body')).split())[:600]
                               for c in cs + self.issue_answers(n)) or '(see the issue)'
-            return f"Coordinator: #{n}: Michal answered: {said} Build it, then push."
+            return f"Coordinator: #{n}: {localcfg.HUMAN} answered: {said} Build it, then push."
         ok, note = self.deliver_answer(n, text)
         if ok is None:  # tangentswarm #176: his comment (or a first move) revived it already
             self.note(f"#{n}: the answer was relayed already: no second revive")
@@ -2566,7 +2567,7 @@ class Executor:
             return
         if not ok:
             return self.wake(n, f"#{n} answered; no worker could take it ({note})", key=f'answered:{n}')
-        self.note(f"#{n}: Michal's answer relayed ({note})")
+        self.note(f"#{n}: {localcfg.HUMAN}'s answer relayed ({note})")
         if backlog:
             self.backlog_to_work(n)
 
@@ -2654,7 +2655,7 @@ class Executor:
         if stale:
             return self.note(stale)
         said = ' '.join(said_text(a.args.get('body')).split())[:600]
-        who = f"the owner bot {a.args.get('author')}" if a.args.get('owner_bot') else 'Michal'  # tangentswarm #450
+        who = f"the owner bot {a.args.get('author')}" if a.args.get('owner_bot') else localcfg.HUMAN  # tangentswarm #450
         ok, note = self.deliver_answer(n, lambda: f"Coordinator: #{n}: {who} answered ({a.args.get('url')}): "
                                                   f"{said} Build it, then push.", body=a.args.get('body'))
         if ok is None:
@@ -2671,7 +2672,7 @@ class Executor:
         else:
             self.move(n, item, board.IN_PROGRESS, frm=board.NEEDS_INPUT)
         self.note(f"#{n}: the owner bot's comment relayed as its answer ({note})" if a.args.get('owner_bot')
-                  else f"#{n}: Michal's comment relayed as his answer ({note})")
+                  else f"#{n}: {localcfg.HUMAN}'s comment relayed as his answer ({note})")
 
     def older_than_question(self, n, created):
         """tangentswarm #450: why a comment made at created (ISO) does not answer PR n's newest
@@ -2710,7 +2711,7 @@ class Executor:
         n = self.pr_of(a.args['node'])
         if n:
             self.release_answer(n)
-        self.note(f"#{n or '?'}: in {board.NEEDS_INPUT}: waiting for Michal's answer")
+        self.note(f"#{n or '?'}: in {board.NEEDS_INPUT}: waiting for {localcfg.HUMAN}'s answer")
 
     def _answer_key(self, n):
         return answer_key(self.repo, n)
@@ -3170,7 +3171,7 @@ class Executor:
             return self.note(f"{self.repo}#{n}: not open: no triage wake")
         from . import boards
         if boards.issue_tagged(issue):
-            return self.note(f"{self.repo}#{n}: {board.HUMAN_REVIEW_LABEL} issue: Michal triages it, no manager wake")
+            return self.note(f"{self.repo}#{n}: {board.HUMAN_REVIEW_LABEL} issue: {localcfg.HUMAN} triages it, no manager wake")
         item, col = self.card_direct(n)
         if col != board.TRIAGE:
             return self.note(f"{self.repo}#{n}: the card is in {col or 'no column'} now: no triage wake")
@@ -3899,6 +3900,7 @@ def main(argv=None):
         for act in classify(d['event'], d['payload']):
             print(json.dumps(act.as_dict()))
         return 0
+    localcfg.require('swarm-webhook')
     serve(a.port)
     return 0
 

@@ -442,7 +442,7 @@ class Fixer:
 
     def _project_add(self, k):
         from . import alerts
-        alerts.project_add(f"https://github.com/{self.repo}/issues/{k}", self.sh, project=self.b.number)
+        alerts.project_add(f"https://github.com/{self.repo}/issues/{k}", self.sh, project=self.b)
 
     def say(self, line):
         self.out(f"{self.repo}#{line}")

@@ -994,7 +994,7 @@ idle-dirty, asking, input, menu, exited). It then does the safe mechanical moves
   `ln -sf "$PWD/bin/active-gate" ~/bin/active-gate` from the live checkout).
 - Ready PRs are never gated by the tick. The Merging place (see below) moves the cards.
 
-Candidates in the priority milestone (`ptw 15`; override with
+Candidates in a priority milestone (`[project] priority_milestones`; override with
 `SWARM_PRIORITY_MILESTONES`) go first, then FIFO.
 
 Everything else is printed as one line per item that needs judgment, in the form
@@ -1960,7 +1960,7 @@ ONE pull; before, the board listed first in config.toml took every free slot. Th
 launches (`p6launch.retry_held`) start in the same order. When the methodology board
 cannot be read, nothing is pulled in that pass; another board that cannot be read is
 skipped with one line. Slow-track tickets still come after all others. The board number is
-`methodology_board` in config.toml (default 6).
+`methodology_board` in config.toml, a number or `"owner/number"` (not set: no board goes first).
 
 ### Slow-track (tangentswarm #218)
 
@@ -2366,8 +2366,8 @@ The merge event starts it (swarm-webhook `cleanup` for platform, p6merge for Pro
   untracked file is never deleted.
 - Every 15 minutes swarm-promoted also sweeps `~/ver`: a worktree whose latest PR merged or
   closed, and that no open PR uses, gets the same cleanup. A worktree with no PR is left.
-- Never removed: `tangentswarm.flow-live`, `tangentswarm.swarm-tick`, `tangentswarm.agent-dashboard`
-  (`SWARM_CLEANUP_KEEP`), and proofbot's `leannyc` / `lean-nyc` trees.
+- Never removed: the live checkout, the directories of `[cleanup] keep` (`SWARM_CLEANUP_KEEP`)
+  and the names that start with one of `[cleanup] skip_prefixes` in config.toml.
 - Never removed on a swarm-flow board (tangentswarm #538): a tree that the swarm did not make,
   such as a tree made by hand with `git worktree add` (`~/ver/implish.rtl-eval`). The swarm
   marks each tree it makes (`worktrees.ensure_worktree`), and each tree it starts a worker in
@@ -2996,6 +2996,14 @@ open in tmux:
 
 Private ids, hosts and secret paths are in `~/.config/tangentswarm/config.toml`, never in
 the repo. `tangentswarm/config.example.toml` shows the shape.
+
+**The code names no repo, login, host, bot account or local path of one installation
+(tangentswarm #874).** They are in config.toml, and `tangentswarm/localcfg.py` reads them once, at
+the start of a process. `config.example.toml` documents each key. A key that is not set gives an
+empty list or a neutral word. swarm-webhook and swarm-promoted do not start (exit status 2) when
+`[project] number`, `[project] repos`, `[human] name` or `[human] login` is not set.
+`tests/test_localcfg.py` fails when a string in the code names a detail of this installation: add a
+key to the config instead.
 
 **swarm-webhook reads a changed config.toml again (tangentswarm #851).** Before each delivery,
 and every 5 seconds, it checks the file. When the file changed, it takes the new `[project]`

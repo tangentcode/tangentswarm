@@ -39,14 +39,14 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, gatelock, gqlmeter, harmless, proc
+from . import board, gatelock, gqlmeter, harmless, localcfg, proc
 from .runners import TEST_RULE  # tangentswarm #746
 
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
 STATE = Path(os.environ.get('SWARM_FLOW_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'pull.json')))
 LOG = STATE.with_name('flow.log')
-REPO = 'tangentcode/platform'
+REPO = localcfg.MAIN_REPO
 PULL_TIMEOUT = int(os.environ.get('SWARM_PULL_TIMEOUT', str(90 * 60)))
 WORK = 'work'
 # tangentswarm #146 (Michal 2026-11-18 2:16 PM ET): after every merge the top Ready PR is updated
@@ -54,7 +54,7 @@ WORK = 'work'
 # a preview branch has no pull request, so no CI starts by itself). Empty: no tip tests.
 # tangentswarm #494: web.yml is in the list. With rs and mna only, 16 platform PRs merged on
 # Dec 11, 2026 while the web workflow on main failed.
-PREMERGE_TESTS = tuple(os.environ.get('SWARM_PREMERGE_TESTS', 'rs.yml mna.yml web.yml').split())
+PREMERGE_TESTS = localcfg.env_words('SWARM_PREMERGE_TESTS', 'premerge', 'tests')
 PRE_MERGING, MERGE_READY = 'pre-merging', 'merge-ready'
 # A wait reason that is a job for the PR's worker, not a timeout (screenshots; status text in
 # the body, tangentswarm #130).

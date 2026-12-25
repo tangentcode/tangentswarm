@@ -29,7 +29,7 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Callable, Literal
 
-from . import tmux, trust
+from . import localcfg, tmux, trust
 
 AgentName = Literal['claude', 'muse', 'grok', 'gemini', 'codex']
 
@@ -145,7 +145,7 @@ WINDOW_RE = re.compile(r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
 
 
 def agent_root():
-    return os.path.realpath(os.path.expanduser(os.environ.get('TANGENTSWARM_AGENT_ROOT', '~/ver')))
+    return os.path.realpath(os.path.expanduser(os.environ.get('TANGENTSWARM_AGENT_ROOT') or str(localcfg.worktrees())))
 
 
 def validate_cwd(cwd):
