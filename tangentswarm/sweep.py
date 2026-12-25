@@ -890,6 +890,10 @@ def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, re
                          if after else 'the read after it failed')
                 out(f"sweep: {key}: {fail}; the card or PR changed ({state}): no rollback, no requeue")
                 continue
+        # tangentswarm #878: swarm-webhook makes a PR that is ready in Needs Input a draft again. It
+        # may have done so between the ready mark and the move: then mark it ready once more
+        from . import draftq
+        draftq.undo_if_moved(c['repo'], c['n'], lambda repo, n: reread(c), lambda repo, n: ready(c), out)
         frm = c['col']
         c['col'], c['draft'] = board.AUTO_REVIEW, False  # never a worker pick for it now
         done_heads[key] = {'head': c['head'], 'at': time.time()}

@@ -61,7 +61,9 @@ In a tangentswarm or methodology worktree (Project 6), handoff reports done (the
 verifies and merges the PR) and needs_input sends the question to MethBot; worker_status and request_review are platform-only there.
 Never ask Michal a question in your pane: call needs_input(pr, question), then end your turn.
 Never start background tasks, polling loops or watchers to wait for a Codex review or CI: the
-swarm tells you and resumes you. Nothing of yours may run after handoff or needs_input."""
+swarm tells you and resumes you. Nothing of yours may run after handoff or needs_input.
+While your card is in Needs Input or Blocked, never mark the PR ready (gh pr ready): the swarm
+made it a draft on purpose. Leave it a draft until the swarm resumes you."""
 
 REPO = 'tangentcode/platform'
 _G = {}
