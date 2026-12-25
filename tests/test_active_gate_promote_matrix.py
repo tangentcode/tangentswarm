@@ -1,7 +1,7 @@
 """bin/active-gate --promote-missing: issues in Inbox, Triage and Discuss (tangentswarm #612).
 
 An open issue in Inbox, Triage, Discuss or Backlog with an open linked PR in a flow column
-goes to Active. The exceptions stay: work2 issues, parked items, Deferred-only PRs, and a
+goes to Active. The exceptions stay: work2 issues, Deferred-only PRs, and a
 human-review issue in Triage (board.triage_hold, tangentswarm #220). No network: the fixture
 of test_active_gate stubs every GitHub read and write.
 """
@@ -83,14 +83,14 @@ def test_promote_missing_matrix(gate, col, pr_col, labels, moved):
     assert gate.moves == ([(f'ITEM{ISSUE}', 'Active')] if moved else [])
 
 
-@pytest.mark.parametrize('col', ['Inbox', 'Triage', 'Discuss'])
-def test_parked_issue_in_a_pre_active_column_is_untouched(gate, capsys, col):
+@pytest.mark.parametrize('num', [21, 110, 344])
+@pytest.mark.parametrize('col', ['Inbox', 'Triage', 'Discuss', 'Backlog'])
+def test_no_number_and_no_label_parks_an_issue_before_active(gate, col, num):
+    """tangentswarm #870, #873: the old parked numbers and the label `parked` hold nothing."""
     gate._labels = lambda: ColLabels()
-    parked = sorted(gate.PARKED)[0]
-    board(gate, {parked: (col, issue(parked, col=col, prs=[PR]))}, {PR: 'In Progress'})
+    board(gate, {num: (col, issue(num, col=col, prs=[PR], labels=('parked',)))}, {PR: 'In Progress'})
     gate.main(['--promote-missing'])
-    assert gate.moves == []
-    assert 'parked; leaving in place' in capsys.readouterr().out
+    assert gate.moves == [(f'ITEM{num}', 'Active')]
 
 
 @pytest.mark.parametrize('col', ['Inbox', 'Triage', 'Discuss'])

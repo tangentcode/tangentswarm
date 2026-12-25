@@ -376,7 +376,7 @@ class G(dict):
         super().__init__()
         self.moves, self.logged, self.tools, self.fetched, self.fresh = [], [], [], [], {}
         self.update(move=lambda item, col: self.moves.append((item, col)), OPT={ST: 'x', HR: 'y'},
-                    log=lambda *a: self.logged.append(a), gql=None, PARKED=set(),
+                    log=lambda *a: self.logged.append(a), gql=None,
                     fetch=lambda n, refresh=False: self.fetched.append(refresh) or {
                         'number': n, 'body': body, 'files': {'nodes': [{'path': f} for f in files]},
                         'state': 'OPEN', 'isDraft': False, 'headRefOid': f'{n:040d}',

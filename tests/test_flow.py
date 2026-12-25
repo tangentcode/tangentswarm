@@ -177,7 +177,7 @@ class FakeG(dict):
                     move=lambda item, col: self.moves.append((item, col)), origin_url=lambda: 'origin',
                     queue_from_board_or_file=lambda: [], fetch=lambda n, refresh=False: {'number': n},
                     list_hr_prs=lambda refresh=False: [], evaluate=lambda pr, **k: (self.rows, None),
-                    gql=None, PARKED=set())
+                    gql=None)
 
 
 def make_flow(prs, dry=True, **kw):

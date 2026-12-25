@@ -163,11 +163,18 @@ def test_deferred_pr_with_open_sub_issue_stays_active(gate):
     assert gate.moves == []
 
 
-def test_parked_issue_with_deferred_pr_is_untouched(gate, capsys):
-    board(gate, {344: ('Active', issue(344, prs=[486]))}, {486: 'Deferred'})
+@pytest.mark.parametrize('num', [21, 38, 110, 344])
+def test_no_number_and_no_label_parks_an_active_issue(gate, num):
+    """tangentswarm #870, #873: the old parked numbers and the label `parked` hold nothing."""
+    board(gate, {num: ('Active', issue(num, prs=[486], labels=('parked',)))}, {486: 'Deferred'})
     gate.main(['--sweep', '--demote'])
-    assert gate.moves == []
-    assert 'parked; leaving in Active' in capsys.readouterr().out
+    assert gate.moves == [(f'ITEM{num}', 'Deferred')]
+
+
+def test_an_old_parked_pr_card_in_active_goes_to_in_progress(gate):
+    board(gate, {}, {120: 'Active'})
+    gate.main(['--sweep', '--demote'])
+    assert gate.moves == [('PRITEM120', 'In Progress')]
 
 
 def test_sweep_without_demote_moves_nothing(gate):

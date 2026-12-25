@@ -987,7 +987,9 @@ idle-dirty, asking, input, menu, exited). It then does the safe mechanical moves
 - `active-gate --sweep --demote` and `active-gate --promote-missing` run as they are.
   The source of `active-gate` is `bin/active-gate` in this repo (tangentswarm #140). An
   Active issue whose linked open PRs are all in Deferred, with no open sub-issue, moves to
-  Deferred; an issue with no linked PR stays needs-launch. The live copy is `~/bin/active-gate`.
+  Deferred; an issue with no linked PR stays needs-launch. No ticket
+  number and no `parked` label holds a card (tangentswarm #870, #873). The live copy is
+  `~/bin/active-gate`.
   A human installs a new version with `cp bin/active-gate ~/bin/active-gate` (or
   `ln -sf "$PWD/bin/active-gate" ~/bin/active-gate` from the live checkout).
 - Ready PRs are never gated by the tick. The Merging place (see below) moves the cards.
@@ -1695,7 +1697,7 @@ a line names the current blockers. The label description points readers to that 
 The board card shows the label, as it shows every label of the PR.
 
 - `swarm-ready-merge` and the Project 6 MERGE-READY merge refuse a `blocked` PR.
-- The flow leaves a `blocked` PR out of its columns, as it does a parked one.
+- The flow leaves a `blocked` PR out of its columns.
 - The PR of a held issue waits with it (tangentswarm #607). Each sweep gives an open PR in a
   flow column (not Needs Input) whose issue has the label a follow comment and the label, and
   moves it to Blocked, on a board with a Blocked column. When no issue that PR closes has the

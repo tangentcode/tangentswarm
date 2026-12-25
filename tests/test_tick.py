@@ -1,4 +1,6 @@
 """swarm-tick pure helpers: screen classes, PR matching, priority order, Codex state, gate reasons."""
+import pytest
+
 from tangentswarm import tick
 
 BAR = '─' * 60
@@ -311,8 +313,9 @@ def test_menu_and_dirty_and_exited_are_judgment():
         assert t.did == [] and want in t.notes[0][1], (want, t.notes)
 
 
-def test_parked_pr_is_left_alone():
-    t = make_tick({7: dict(PR, parked=True)}, [pane('finished')], pr())
+@pytest.mark.parametrize('col', tick.LATER_COLS)
+def test_a_pr_past_the_working_columns_is_left_alone(col):
+    t = make_tick({7: dict(PR, col=col)}, [pane('finished')], pr())
     t.panes_pass(FakeScratch())
     assert t.did == [] and t.notes == []
 

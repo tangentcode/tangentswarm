@@ -50,7 +50,6 @@ PLATFORM = HOME / 'ver' / 'platform'
 CLAUDE = HOME / '.npm-global' / 'bin' / 'claude'
 SLOT_DIR = HOME / '.cache' / 'test-slot'
 RESERVED = {'ptw-tutorial-story'}
-ALIASES = {'311': 'timeline-track-labels'}
 FIELDS = ['window', 'pane', 'session', 'worktree', 'branch', 'pr', 'head', 'parked_at']
 MB = 1024 ** 2
 PRESSURE_FLOOR_MB = 700
@@ -840,7 +839,7 @@ def read_message(path):
 
 def resolve(host, key):
     """Return (window, worktree, branch, entry or None) for a window name, PR number,
-    <repo>#<N> key, branch slug or alias. tangentswarm #251/#305: the lookup lives in
+    <repo>#<N> key, or branch slug. tangentswarm #251/#305: the lookup lives in
     tangentswarm.resume_resolve (it finds worktrees in every repo under ~/ver)."""
     return resume_resolve.resolve(host, key, sys.modules[__name__])
 
@@ -980,7 +979,7 @@ def resume_main(argv=None, host=None, log=print):
         'swarm-workers.slice scope, typed into the window\'s persistent bash shell in the '
         'agents tmux session (an idle shell is reused; a busy or wrong-directory one is refused).')
     ap.add_argument('target', nargs='?', help='window name, PR number (324 or #324), <repo>#<N> or '
-                    '<owner>/<repo>#<N> (tangentswarm#173, methodology#12, minbot#7), branch slug, or 311')
+                    '<owner>/<repo>#<N> (tangentswarm#173, methodology#12, minbot#7) or branch slug')
     ap.add_argument('message_file', nargs='?', help='one-line message to submit once the prompt is ready')
     ap.add_argument('--list', action='store_true', help='print parked entries')
     ap.add_argument('--force', action='store_true', help='launch even with under 400 MB of headroom')

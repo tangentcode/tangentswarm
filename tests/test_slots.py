@@ -65,8 +65,6 @@ def test_the_picker_takes_only_backlog_issues():
         (499, board.BACKLOG), (412, board.BACKLOG),
         (505, board.BACKLOG, {'milestone': 'ptw 15', 'due': '2026-11-20T00:00:00Z'}),
         (490, board.BACKLOG, {'milestone': 'MVP', 'due': '2026-12-15T00:00:00Z'}),
-        (377, board.BACKLOG),                                  # held
-        (350, board.BACKLOG),                                  # parked by the handoff list
         (420, board.BACKLOG, {'labels': ['parked']}),           # #870: this label means nothing
         (421, board.BACKLOG, {'labels': ['Triage']}),
         (430, board.TRIAGE), (431, board.BLOCKED), (432, board.INBOX), (433, board.DISCUSS),
@@ -78,6 +76,15 @@ def test_the_picker_takes_only_backlog_issues():
     assert [i['number'] for i in got] == [507, 505, 490, 412, 420, 499]
     ft = [i['number'] for i in slots.backlog_issues(snap, active_ft=499, prs={}, now=0)]
     assert ft[:2] == [499, 507]  # both fast-track: the lower number first
+
+
+def test_the_picker_holds_no_issue_by_number_or_parked_label():
+    """tangentswarm #873: no ticket number is held in code (and #870: no `parked` label)."""
+    nums = [21, 38, 110, 350, 377, 412, 413]
+    assert not hasattr(slots, 'NEVER_START')
+    snap = {'issues': issue_nodes([(n, board.BACKLOG) for n in nums[:-1]]
+                                  + [(413, board.BACKLOG, {'labels': ['Parked']})]), 'prs': []}
+    assert [i['number'] for i in slots.backlog_issues(snap, prs={}, now=0)] == nums
 
 
 def test_a_named_issue_is_not_named_again_until_the_grace_ends(tmp_path):
