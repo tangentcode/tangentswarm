@@ -12,7 +12,7 @@ import re
 import time
 from pathlib import Path
 
-from . import config as _config
+from . import config as _config, localcfg
 
 PROJECT_ID = _config.get('project', 'id')  # private: ~/.config/tangentswarm/config.toml
 STATUS_FIELD = _config.get('project', 'status_field')
@@ -65,7 +65,7 @@ DEFERRED = 'Deferred'
 HOLD_COLS = (DEFERRED, BLOCKED, DISCUSS, NEEDS_INPUT, TRIAGE)
 
 
-DEFAULT_OWNER = 'tangentcode'  # the GitHub org that owns a board with no owner key
+DEFAULT_OWNER = localcfg.OWNER  # the GitHub owner of a board with no owner key ([project] owner)
 FLOW_SWARM, FLOW_MANAGER = 'swarm', 'manager'  # tangentswarm #220: who runs a board's flow
 FLOWS = (FLOW_SWARM, FLOW_MANAGER)
 MERGE_SCRIPT, MERGE_BOT = 'script', 'bot'  # tangentswarm #539: who merges a board's Ready column
@@ -75,8 +75,8 @@ DEFAULT_CHECKS = "the repo's own checks (see its README); they must pass"
 # the platform one (work is its integration branch; the others are its deploy and asset
 # branches). On every other repo the default is main plus the repo's default branch, so a
 # branch named work is an ordinary branch there (tanco PR #9 sat as a draft).
-PLATFORM_REPO = 'tangentcode/platform'
-PLATFORM_PROTECTED = frozenset({'main', 'work', 'deploy', 'pages-site', 'pr-screenshots', 'parked', 'swarm-shots'})
+# tangentswarm #874: the platform list is [project] protected in the config (PLATFORM_PROTECTED).
+PLATFORM_REPO = localcfg.MAIN_REPO
 DEFAULT_PROTECTED = frozenset({'main'})
 
 
@@ -97,6 +97,10 @@ def _protected(value, repos, number):
     if isinstance(value, dict):
         return {str(k): names(v) for k, v in value.items()}
     return {r: names(value) for r in repos}
+
+
+PLATFORM_PROTECTED = (_protected(_config.get('project', 'protected'), [PLATFORM_REPO], 'project')
+                      .get(PLATFORM_REPO, DEFAULT_PROTECTED))
 
 
 def _per_repo(value, repos):
@@ -322,13 +326,11 @@ def _project_boards(d, options):
     return [main, part]
 
 
-# Project 4's worker windows are mn-<PR>-<slug> (swarm-start-scoped names them): its default code.
 def _config_boards(cfg):
     """Every board of the config cfg, the [project] entry's first."""
     p4 = dict(cfg.get('project') or {})
-    p4.setdefault('number', 4)
-    p4.setdefault('repos', ['tangentcode/platform'])
-    p4.setdefault('window_code', 'mn')
+    p4.setdefault('number', 0)  # not set: the daemons refuse to start (localcfg.require)
+    p4.setdefault('repos', [])
     return _project_boards(p4, _options(p4.get('options'))) + [
         _board(b, _options(b.get('options')), False) for b in cfg.get('boards') or []]
 
@@ -920,7 +922,8 @@ def item_fast_track(item, active=None):
 # worker slots. A free slot goes to (1) a ticket of the methodology board (Project 6), then
 # (2) a fast-track ticket of another board, then (3) a regular ticket of another board.
 # A methodology ticket is not fast-track by this rule: it is first because of its board.
-METHODOLOGY_BOARD = int(_config.get('methodology_board', default=6) or 6)
+# methodology_board in the config; not set: 0, and no board goes first.
+METHODOLOGY_BOARD = int(_config.get('methodology_board', default=0) or 0)
 
 
 def board_tier(item, active=None):
@@ -998,8 +1001,8 @@ def triage_hold(card, to, actor=None):
     human-review PR waits in Human Review instead (#210)."""
     from .webhook import MICHAL
     if (card.get('kind') == 'issue' and card.get('col') == TRIAGE and to != TRIAGE
-            and item_human_review({'labels': card.get('labels') or ()}) and actor != MICHAL):
-        return (f"refused: #{card.get('number', '?')} is a {HUMAN_REVIEW_LABEL} issue in Triage: only Michal "
+            and item_human_review({'labels': card.get('labels') or ()}) and (actor or '').lower() != MICHAL):
+        return (f"refused: #{card.get('number', '?')} is a {HUMAN_REVIEW_LABEL} issue in Triage: only {localcfg.HUMAN} "
                 "moves it out of Triage (tangentswarm #220)")
     return None
 

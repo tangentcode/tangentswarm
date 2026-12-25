@@ -27,13 +27,29 @@ import os
 import time
 from pathlib import Path
 
+from . import localcfg
+
 HOME = Path.home()
 CONF = HOME / '.config' / 'tangentswarm'
-ALERT_URL_FILE = Path(os.environ.get('SWARM_ALERT_URL_FILE', str(CONF / 'methbot-alert-url')))
-ALERT_KEY_FILE = Path(os.environ.get('SWARM_ALERT_KEY_FILE', str(CONF / 'methbot-alert-key')))
+ALERT_URL_FILE = Path(os.environ.get('SWARM_ALERT_URL_FILE', str(
+    localcfg.path('default_owner_bot', 'url_file', default=CONF / 'methbot-alert-url'))))
+ALERT_KEY_FILE = Path(os.environ.get('SWARM_ALERT_KEY_FILE', str(
+    localcfg.path('default_owner_bot', 'key_file', default=CONF / 'methbot-alert-key'))))
 STATE = Path(os.environ.get('SWARM_WATCH_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'watch.json')))
-INCIDENT_REPO = 'tangentcode/methodology'
-INCIDENT_PROJECT = '6'
+# [incidents] repo: where the incident tickets go. Not set: the swarm's own repo.
+INCIDENT_REPO = localcfg.text('incidents', 'repo') or localcfg.SWARM_REPO
+
+
+def incident_project():
+    """The project number (a string) of the incident tickets: [incidents] project, else the board
+    of INCIDENT_REPO, or '' when that repo is on no board."""
+    from . import board
+    b = board.for_repo(INCIDENT_REPO)
+    return localcfg.text('incidents', 'project') or (str(b.number) if b else '')
+
+
+# [default_owner_bot] name: the bot of a "swarm" flow board that names no owner_bot. '': no bot.
+DEFAULT_BOT = localcfg.text('default_owner_bot', 'name')
 INCIDENTS_PER_HOUR = int(os.environ.get('SWARM_INCIDENTS_PER_HOUR', '6'))
 METHBOT_KINDS = ('done', 'needs-input', 'exception', 'pull', 'triage')
 
@@ -118,8 +134,9 @@ def owner_bot(repo):
     # tangentswarm #594: the flow part of the platform project (minavo.app on Project 4) has the
     # bots of the platform board, never MethBot: no owner bot here, and minbot as its
     # coordinator and exception bot (_builtin_minbot goes by the project number)
-    if b.swarm_flow and not (b is not board.DEFAULT and board.same_project(b, board.DEFAULT)):
-        return {'name': 'MethBot', 'board': b.number, 'url_file': ALERT_URL_FILE, 'key_file': ALERT_KEY_FILE,
+    if b.swarm_flow and not (b is not board.DEFAULT and board.same_project(b, board.DEFAULT)) \
+            and DEFAULT_BOT:
+        return {'name': DEFAULT_BOT, 'board': b.number, 'url_file': ALERT_URL_FILE, 'key_file': ALERT_KEY_FILE,
                 'default': True}
     return None
 
@@ -144,8 +161,10 @@ def minbot_wake_files():
     """tangentswarm #504: (URL file, key file) of minbot's exception wake hook, read at call
     time. The defaults are the files the README names for Project 4's exception_bot."""
     conf = Path.home() / '.config' / 'minbot'
-    return (Path(os.environ.get('SWARM_MINBOT_WAKE_URL_FILE') or conf / 'exception-wake.url'),
-            Path(os.environ.get('SWARM_MINBOT_WAKE_KEY_FILE') or conf / 'final-review-webhook.secret'))
+    return (Path(os.environ.get('SWARM_MINBOT_WAKE_URL_FILE') or
+                 localcfg.path('minbot', 'wake_url_file', default=conf / 'exception-wake.url')),
+            Path(os.environ.get('SWARM_MINBOT_WAKE_KEY_FILE') or
+                 localcfg.path('minbot', 'wake_key_file', default=conf / 'final-review-webhook.secret')))
 
 
 def exception_bot(repo):
@@ -204,10 +223,13 @@ def coordinator_bot(repo):
 
 # tangentswarm #450: the GitHub logins of the default owner bots. Both are GitHub Apps, so
 # only an author of type Bot (GraphQL) or with the "[bot]" suffix (REST) is the bot.
-MINBOT_LOGIN = 'tangentcode-minbot'   # the platform board's owner bot (webhook.MINBOT_APP)
-METHBOT_LOGIN = 'methbot'             # MethBot, the default owner bot of a "swarm" flow board
-MINBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_MINBOT_ANSWER_KEY_FILE', str(CONF / 'minbot-answer-key')))
-METHBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_METHBOT_ANSWER_KEY_FILE', str(CONF / 'methbot-answer-key')))
+MINBOT_LOGIN = localcfg.MINBOT_LOGIN   # the platform board's owner bot (webhook.MINBOT_APP)
+# the default owner bot of a "swarm" flow board
+METHBOT_LOGIN = localcfg.text('default_owner_bot', 'login', default=localcfg.NO_LOGIN).lower()
+MINBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_MINBOT_ANSWER_KEY_FILE', str(
+    localcfg.path('minbot', 'answer_key_file', default=CONF / 'minbot-answer-key'))))
+METHBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_METHBOT_ANSWER_KEY_FILE', str(
+    localcfg.path('default_owner_bot', 'answer_key_file', default=CONF / 'methbot-answer-key'))))
 
 
 def owner_bot_logins(repo):
@@ -293,7 +315,7 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
     default the board's coordinator bot (coordinator_bot, tangentswarm #519: the owner bot,
     else minbot on Project 4 with a wake URL)."""
     if kind not in METHBOT_KINDS:
-        return f"not a MethBot event: {kind!r}"
+        return f"not an owner bot event: {kind!r}"
     bot = bot or coordinator_bot(repo)
     if bot is None:
         return f"{repo or 'no repo'} has no board owner bot: no bot is woken"
@@ -453,7 +475,9 @@ def project_add(url, sh, project=None):
     lookup, which GitHub rate-limits as 'unknown owner type' (tangentswarm #333). Adding an
     item that is already there is a no-op."""
     from . import board
-    project = project or INCIDENT_PROJECT
+    project = project or incident_project()
+    if not project:  # [incidents] repo is on no board: the ticket is filed, on no project
+        return
     m = url.rstrip('/').split('/')
     repo, n = f"{m[-4]}/{m[-3]}", m[-1]
     content = sh(['gh', 'api', f'repos/{repo}/issues/{n}', '--jq', '.node_id']).strip()

@@ -57,6 +57,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import deploy, localcfg
+
 HOME = Path.home()
 STORE = Path(os.environ.get('SWARM_MERGE_CLEANUP_STORE',
                             str(HOME / '.local' / 'state' / 'swarm-flow' / 'merge-cleanup.json')))
@@ -71,9 +73,11 @@ DROPPABLE = tuple(x for x in os.environ.get('SWARM_CLEANUP_DROPPABLE', '.browser
 EXIT_WAIT = 20  # s for the processes of the closed windows to end
 # Michal 2026-12-01 (#118): never removed by any cleanup. flow-live is the live checkout of the
 # swarm services; ~/bin/swarm-tick still points at swarm-tick; agent-dashboard has work and no PR.
-KEEP = tuple(x for x in os.environ.get(
-    'SWARM_CLEANUP_KEEP', 'tangentswarm.flow-live:tangentswarm.swarm-tick:tangentswarm.agent-dashboard').split(':') if x)
-SKIP_PREFIXES = ('leannyc', 'lean-nyc')  # proofbot's trees
+# The live checkout is always kept; [cleanup] keep names the others ($SWARM_CLEANUP_KEEP, a colon list).
+KEEP = (os.path.basename(deploy.live_path()),
+        *([x for x in os.environ['SWARM_CLEANUP_KEEP'].split(':') if x] if 'SWARM_CLEANUP_KEEP' in os.environ
+          else localcfg.words('cleanup', 'keep')))
+SKIP_PREFIXES = localcfg.words('cleanup', 'skip_prefixes')  # the trees of a bot outside the swarm
 SHELLS = ('bash', 'zsh', 'sh', 'dash', 'fish')
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 

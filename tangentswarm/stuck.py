@@ -28,10 +28,12 @@ import re
 import time
 from pathlib import Path
 
+from . import localcfg
+
 STUCK_AFTER = int(os.environ.get('SWARM_STUCK_AFTER', '600'))  # s of not-ready relays
 # tangentswarm #707: a worker still stuck this long after the last alert is reported again
 STUCK_REALERT = int(os.environ.get('SWARM_STUCK_REALERT', '14400'))
-REPO = 'tangentcode/platform'  # the callers (Flow.give_worker, slots.run_queued) relay to platform PRs
+REPO = localcfg.MAIN_REPO  # the callers (Flow.give_worker, slots.run_queued) relay to platform PRs
 
 # the AgentNotReady family (agents.py), as give_worker and revive report it
 NOT_READY = ('not ready:', 'AgentNotReady', 'AgentBlocked', 'never reached an empty prompt',

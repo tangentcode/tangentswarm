@@ -43,7 +43,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import board
+from . import board, localcfg
 
 PATH = Path(os.environ.get('SWARM_BOARD_SNAPSHOT', str(Path.home() / '.cache' / 'swarm-board-snapshot.json')))
 DETAILS = Path(os.environ.get('SWARM_BOARD_DETAILS', str(Path.home() / '.cache' / 'swarm-pr-details.json')))
@@ -53,7 +53,7 @@ SYNC_EVERY = float(os.environ.get('SWARM_BOARD_SYNC', '1800'))
 MAX_AGE = float(os.environ.get('SWARM_BOARD_MAX_AGE', str(SYNC_EVERY)))
 SYNC_LOG = Path(os.environ.get('SWARM_BOARD_SYNC_LOG',
                                str(Path.home() / '.local' / 'state' / 'swarm-flow' / 'board-sync.log')))
-REPO = 'tangentcode/platform'
+REPO = localcfg.MAIN_REPO
 
 STATUS = '{...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
 PR_FIELDS = """number state title isDraft author{__typename login} headRefName headRefOid updatedAt body repository{nameWithOwner}
@@ -78,7 +78,8 @@ def query(*parts):
     """One request for the given parts (PRS, ISSUES); each has its own cursor variable."""
     vars_ = ','.join(f'${p[5]}:String' for p in parts)
     body = ' '.join(_items(*p) for p in parts)
-    return f'query({vars_}){{organization(login:"tangentcode"){{projectV2(number:4){{{body}}}}}}}'
+    b = board.DEFAULT
+    return f'query({vars_}){{organization(login:"{b.owner}"){{projectV2(number:{b.number}){{{body}}}}}}}'
 
 
 def fetch(gql):

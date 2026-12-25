@@ -68,7 +68,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import board, brief, codexcarry, codexsummary, flow, gatelock, gitahead, usagelimit
+from . import board, brief, codexcarry, codexsummary, flow, gatelock, gitahead, localcfg, usagelimit
 
 ET = ZoneInfo('America/New_York')
 HOME = Path.home()
@@ -77,12 +77,13 @@ STATE_DIR = Path(os.environ.get('SWARM_TICK_STATE', str(HOME / '.local' / 'state
 LOCK = HOME / '.cache' / 'swarm-tick.lock'
 MN_STATE = HOME / '.local' / 'state' / 'mn-workflow' / 'state.json'
 PARK_REGISTRY = HOME / 'var' / 'swarm-parked.tsv'
-PLATFORM_GIT = HOME / 'ver' / 'platform'
-REPO = 'tangentcode/platform'
+PLATFORM_GIT = localcfg.MAIN_CLONE
+REPO = localcfg.MAIN_REPO
 SESSION = os.environ.get('SWARM_TICK_SESSION', 'agents')
 CODEX = 'chatgpt-codex-connector'
 PRIORITY_MILESTONES = {m.strip().lower() for m in
-                       os.environ.get('SWARM_PRIORITY_MILESTONES', 'ptw 15').split(',') if m.strip()}
+                       (os.environ['SWARM_PRIORITY_MILESTONES'].split(',') if 'SWARM_PRIORITY_MILESTONES' in os.environ
+                        else localcfg.words('project', 'priority_milestones')) if m.strip()}
 WORKING_COLS = ('In Progress', 'Auto Review')
 LATER_COLS = ('Pending', 'Human Review', 'Done', 'Canceled')
 SHELLS = {'bash', 'sh', 'zsh', 'fish', 'dash'}
@@ -125,7 +126,7 @@ def last_message(screen):
 
 
 ASK_RE = re.compile(r'\?\s*$|decision needed|^\W*you:|do you want|should i\b|would you like|'
-                    r'waiting (?:on|for) (?:you|michal)|^not done\b|\bstill owed\b|\bblocked (?:on|by)\b', re.I)
+                    r'waiting (?:on|for) (?:you|' + localcfg.HUMAN_RE + r')|^not done\b|\bstill owed\b|\bblocked (?:on|by)\b', re.I)
 
 
 def question_line(screen):
@@ -334,7 +335,7 @@ ROW_REASONS = {
     '7a': 'screenshots missing or do not render: use absolute https image URLs (user-attachments or '
           'the swarm-shots branch), never a relative file name or an outside image host',
     '7b': 'PR body does not match the template (tangentswarm.prbody)',
-    '8 ': 'Michal commented after the head',
+    '8 ': f'{localcfg.HUMAN} commented after the head',
 }
 
 
@@ -438,7 +439,7 @@ def parked_windows():
 # ---------------------------------------------------------------------------
 # board
 
-BOARD_Q = """query($c:String){organization(login:"tangentcode"){projectV2(number:4){items(first:100, after:$c){
+BOARD_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){items(first:100, after:$c){
  pageInfo{hasNextPage endCursor}
  nodes{id fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   content{__typename
@@ -476,7 +477,8 @@ def board_prs(g):
     out, cursor = {}, None
     active = board.active_fast_track()  # the ONE active fast-track ticket (kept by swarm-promoted)
     while True:
-        data = g['gql'](BOARD_Q, c=cursor)['organization']['projectV2']['items']
+        data = g['gql'](BOARD_Q, org=board.DEFAULT.owner, n=board.DEFAULT.number,
+                        c=cursor)['organization']['projectV2']['items']
         for it in data['nodes']:
             c = it.get('content') or {}
             if c.get('__typename') != 'PullRequest' or (c.get('repository') or {}).get('nameWithOwner') != REPO:
@@ -851,7 +853,7 @@ class Tick:
                     self.note(n, pane, 'Codex clean; ' + reason)
                 continue
             from .gatechecks import check_status  # tangentswarm #130: hold; the body is never edited
-            ok, why = check_status(n, full.get('body') or '', self.g.get('REPO', 'tangentcode/platform'),
+            ok, why = check_status(n, full.get('body') or '', self.g.get('REPO', REPO),
                                    head=self.prs[n].get('head') or '', dry=self.dry)
             if not ok:
                 self.note(n, pane, 'Codex clean; ' + why + ': the worker removes it')

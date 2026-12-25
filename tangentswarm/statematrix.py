@@ -15,10 +15,12 @@ Three parts use this module:
 """
 import re
 
+from . import localcfg
+
 # the files of the fill, promotion, staging and review columns (#243)
 BOARD_FLOW_FILES = ('fill.py', 'promoted.py', 'boardflow.py', 'stagingplace.py', 'prestaging.py',
                     'watchdog.py', 'readymerge.py')
-REPO = 'tangentcode/tangentswarm'  # the only repo with these files
+REPO = localcfg.SWARM_REPO  # the only repo with these files
 PACKAGE = 'tangentswarm/'
 MATRIX_TEST_RE = re.compile(r'(^|/)tests/test_[^/]*matrix[^/]*\.py$')
 _FILE_RE = re.compile(r'\b(' + '|'.join(re.escape(f[:-3]) for f in BOARD_FLOW_FILES) + r')\.py\b')

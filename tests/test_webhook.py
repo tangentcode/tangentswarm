@@ -1000,7 +1000,7 @@ def test_worker_status_comment_on_project_6_is_log_only_with_no_wake(repo, body,
 @pytest.mark.parametrize('is_pr', [True, False])
 def test_michals_plain_comment_on_project_6_is_log_only_with_no_wake(repo, is_pr):
     acts, ex = run_all('issue_comment', comment(repo, 'Please also cover rejects.', is_pr=is_pr), col=board.TRIAGE)
-    assert [a.kind for a in acts] == ['log-only'] and 'MethBot reads it' in acts[0].why
+    assert [a.kind for a in acts] == ['log-only'] and 'owner bot reads it' in acts[0].why
     assert ex.wakes == [] and ex.relays == []
 
 

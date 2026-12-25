@@ -80,14 +80,14 @@ import re
 import time
 from pathlib import Path
 
-from . import alerts, board, p6cap, stacked, statematrix
+from . import alerts, board, localcfg, p6cap, stacked, statematrix
 
 # tangentswarm #220: the repos are those of every board that runs the swarm flow
 # (board.flow_repos(), read at call time); a "manager" board's bot merges its own PRs.
 # tangentswarm #285: the worker cap (LIVE_TARGET) is in p6cap.
 MERGEABLE_TRIES = 3     # reads of an UNKNOWN mergeable before it fails
 MERGEABLE_WAIT = 3.0    # s between those reads
-WORKER_LOGIN = 'tangentstorm'  # the workers' gh identity (webhook.MICHAL)
+WORKER_LOGIN = localcfg.HUMAN_LOGIN  # the workers' gh identity (webhook.MICHAL)
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 MERGE_READY_RE = re.compile(r'^\s*MERGE-READY\s+([0-9a-f]{40})\b')
 CI_OK = ('SUCCESS', 'NEUTRAL', 'SKIPPED')
@@ -212,7 +212,7 @@ def unresolved_threads(pr):
             continue
         cs = (t.get('comments') or {}).get('nodes') or []
         # Codex on PR #90: only the worker's own login (its gh identity) is a worker reply
-        replied = any(_login(c) == WORKER_LOGIN for c in cs[1:])
+        replied = any(_login(c).lower() == WORKER_LOGIN for c in cs[1:])
         if t.get('isOutdated') and replied:
             continue
         out.append(t.get('id') or '?')
@@ -233,7 +233,7 @@ def named_fix(replies, oids, orig):
     when orig is still on the branch."""
     at = oids.index(orig) if orig in oids else -1
     for c in replies:
-        if _login(c) != WORKER_LOGIN:
+        if _login(c).lower() != WORKER_LOGIN:
             continue
         for word in SHA_WORD_RE.findall(c.get('body') or ''):
             hits = [i for i, o in enumerate(oids) if o and o.startswith(word)]
@@ -494,7 +494,7 @@ class P6Merge:
             if not elsewhere and self.held():
                 # tangentswarm #356: Michal merges this repo's PRs by hand; his merge event
                 # comes back here as 'merged' (elsewhere) and runs the cleanup
-                why = [f"{self.repo} has hold_merge: the swarm never merges its PRs; Michal merges by hand"] + why
+                why = [f"{self.repo} has hold_merge: the swarm never merges its PRs; {localcfg.HUMAN} merges by hand"] + why
             if why and not elsewhere:
                 if self.trigger == 'done' and only_waits(pr, self.head, why, self.repo):
                     return self.hold(pr, why)  # tangentswarm #270: it only waits for review
@@ -796,10 +796,10 @@ class P6Merge:
             for x in pending:
                 sent = self.tell(x['kind'], self.repo, self.n, head=self.head, reason=x['reason'], key=x.get('key', ''))
                 if sent is True or sent == 'already sent':
-                    self.note(f"MethBot {x['kind']} sent")
+                    self.note(f"owner bot {x['kind']} sent")
                 else:
                     left.append(x)
-                    self.note(f"MethBot {x['kind']} not sent: {sent}; it is sent again on the next report")
+                    self.note(f"owner bot {x['kind']} not sent: {sent}; it is sent again on the next report")
             if left:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix('.tmp')

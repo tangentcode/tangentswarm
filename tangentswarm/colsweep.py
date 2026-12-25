@@ -70,7 +70,7 @@ HOLD_ISSUE_COLS = (board.BLOCKED,)  # an open issue here was put on hold: Triage
 # columns, Done, Blocked (its label puts it there, not a hand move), and Needs Input.
 NO_TICKET_COLS = PR_FLOW_COLS + (board.DONE,) + HOLD_ISSUE_COLS + (board.NEEDS_INPUT,)
 BLOCKED_LABEL = 'blocked'  # tangentswarm #432: an open issue in Blocked with this label is held there
-PLATFORM = 'tangentcode/platform'
+PLATFORM = board.PLATFORM_REPO
 
 _CONTENT = """content{__typename
    ...on Issue{number state stateReason url repository{nameWithOwner} labels(first:20){nodes{name}}

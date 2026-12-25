@@ -51,6 +51,8 @@ opened. The swarm never edits a PR body (Michal via MethBot on PR #133, option A
 """
 import re
 
+from . import localcfg
+
 SHOTS_BRANCH = 'swarm-shots'
 
 # The one rule every coder gets (launch line, gate relays). Keep it one line.
@@ -404,10 +406,6 @@ def check_served(paths, entering, static_sha, has_head, err=None, tips=(), conta
     return (False, why) if entering else (True, 'lenient re-gate: ' + why)
 
 
-PRIORITY_DEFAULT = 'ptw'           # site key; [staging] priority_default overrides it
-PRIORITY_MILESTONES = {'PTW': 'ptw'}  # milestone word -> site key; [staging] priority overrides it
-
-
 def _milestone_match(word, title):
     return re.search(r'(?<![A-Za-z0-9])' + re.escape(word) + r'(?![A-Za-z0-9])', title or '', re.I) is not None
 
@@ -416,16 +414,16 @@ def priority_site(milestones=(), cfg=None):
     """The site key of a PR's priority staging site (tangentswarm #116). milestones: the
     titles of the PR's milestone and of the issues it closes. The first title that holds a
     configured milestone word (case-insensitive, a whole word) picks its site; else the
-    configured default."""
+    configured default ([staging] priority_default), or None: then every site is checked."""
     if cfg is None:
         from . import config
         cfg = config.get('staging', default={}) or {}
-    table = cfg.get('priority') if isinstance(cfg.get('priority'), dict) else PRIORITY_MILESTONES
+    table = cfg.get('priority') if isinstance(cfg.get('priority'), dict) else {}
     for title in milestones or ():
         for word, key in table.items():
             if _milestone_match(word, title):
                 return key
-    return cfg.get('priority_default') or PRIORITY_DEFAULT
+    return cfg.get('priority_default') or None
 
 
 def priority_host(milestones=(), cfg=None):
@@ -486,7 +484,7 @@ def check_served_sites(paths, entering, sites, has_head, tips=(), contains=None,
 # the plain parent of a stacked tip) is not the head Codex reviewed, so for it the old
 # comment ("### MinBot pass" with "Commit: `<sha>`", or "### MinBot pass on <sha>") is
 # still read; the MinBot step posts no new ones.
-MINBOT_LOGIN = 'tangentcode-minbot'
+MINBOT_LOGIN = localcfg.MINBOT_LOGIN
 _PASS_TITLE = re.compile(r'^\s*###\s*MinBot pass\b')
 _HEX = re.compile(r'\b[0-9a-f]{8,40}\b')
 
@@ -503,7 +501,7 @@ def minbot_pass(comments, shas, pr=None, gql=None, check=None):
         if head and sha == head:
             return (check or head_check)(pr, head, label, gql=gql)
     for c in reversed(list(comments or [])):
-        login = ((c.get('author') or {}).get('login') or '').replace('[bot]', '')
+        login = ((c.get('author') or {}).get('login') or '').replace('[bot]', '').lower()
         body = c.get('body') or ''
         if login != MINBOT_LOGIN or not _PASS_TITLE.match(body):
             continue
@@ -573,7 +571,7 @@ def head_check(pr, head, label='head', gql=None):
     return True, advance.minbot_facts(head)
 
 
-HUMAN = 'tangentstorm'
+HUMAN = localcfg.HUMAN_LOGIN
 # tangentswarm #500: a comment with a swarm marker (<!-- swarm-... -->) is the swarm's own,
 # also when it goes out under the tangentstorm login: the Codex carry-forward note
 # (<!-- swarm-codex-carry {...} -->, #162), the needs-input question (<!-- swarm-needs-input -->)
@@ -603,7 +601,7 @@ def later_requests(pr):
             return None
 
     def human(node):
-        return ((node or {}).get('author') or {}).get('login') == HUMAN
+        return localcfg.is_human(((node or {}).get('author') or {}).get('login'))
 
     def codex_only(body):
         from .readysweep import is_note  # tangentswarm #441: the Ready sweep's own note

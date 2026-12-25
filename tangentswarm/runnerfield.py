@@ -49,7 +49,7 @@ SET_TEXT_M = """mutation($p:ID!,$i:ID!,$f:ID!,$t:String!){updateProjectV2ItemFie
 
 CREATE_RUNNER_M = """mutation($p:ID!){createProjectV2Field(input:{projectId:$p,dataType:SINGLE_SELECT,
  name:"Runner",singleSelectOptions:[
-  {name:"tmux",color:GRAY,description:"A local worker in a tmux window on tcode (empty means tmux)"},
+  {name:"tmux",color:GRAY,description:"A local worker in a tmux window (empty means tmux)"},
   {name:"cursor-cloud",color:BLUE,description:"A Cursor cloud agent"}]}){projectV2Field{
  ...on ProjectV2SingleSelectField{id}}}}"""
 

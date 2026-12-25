@@ -33,12 +33,12 @@ import json
 import os
 import sys
 
-from . import board, proc
+from . import board, localcfg, proc
 
-REPO = 'tangentcode/platform'
+REPO = localcfg.MAIN_REPO
 MINBOT = os.environ.get('SWARM_MINBOT', 'minbot')
 RETIRED = {'minbot-passed', 'swarm'}  # bot-made labels: never copied, never written
-BOT_LOGINS = {'tangentcode-minbot', 'github-actions', 'chatgpt-codex-connector'}
+BOT_LOGINS = {localcfg.MINBOT_LOGIN, 'github-actions', 'chatgpt-codex-connector'}
 # Active, In Progress and every later column: the swarm owns the issue (option ids only).
 ASSIGNED_COLS = (board.ACTIVE, board.IN_PROGRESS, board.AUTO_REVIEW, board.PRE_MERGE, board.MERGE_QUEUE, board.NEEDS_INPUT, board.READY,
                  board.STAGING, board.HUMAN_REVIEW)

@@ -59,7 +59,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import exitmenu
+from . import exitmenu, localcfg
 from .exitmenu import NOT_IN_TABLE
 from .registry import as_pid
 
@@ -107,9 +107,10 @@ CLEARED_PASTES = Path(os.environ.get('SWARM_PARK_CLEARED_PASTES', str(STATE_DIR 
 SAMPLE = 5.0                                                    # s of the backup's CPU sample
 CPU_MAX = 3.0                                                   # % of one core over SAMPLE
 CPU_SINCE_MAX = 1.0                                             # % of one core since the last pass
-NEVER_PIDS = {int(x) for x in os.environ.get('SWARM_PARK_NEVER_PIDS', '1303870,1341397').split(',') if x.isdigit()}
-NEVER_SESSIONS = ('leannyc*',)                                  # proofbot
-NEVER_CWDS = ('*/lean-nyc.explainer-*',)
+NEVER_PIDS = {int(x) for x in os.environ.get('SWARM_PARK_NEVER_PIDS', '').split(',') if x.isdigit()}
+# the sessions and directories (globs) of Claudes that the swarm never parks
+NEVER_SESSIONS = localcfg.words('parking', 'never_sessions')
+NEVER_CWDS = localcfg.words('parking', 'never_cwds')
 MCP_RE = re.compile(r'mcp', re.I)
 DIALOG_RE = re.compile(r'(do you want to|esc to cancel|enter to select|press enter to|\(y/n\)|\[y/n\]|'
                        r'allow once|always allow|trust the files|esc to interrupt|ctrl\+c to)', re.I)

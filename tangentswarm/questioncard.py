@@ -28,7 +28,7 @@ questions on it ... it should not be a needs input without a lot of clarificatio
 """
 import re
 
-from . import brief, prbody
+from . import brief, localcfg, prbody
 
 SUMMARY_MARK = '<!-- swarm-summary -->'
 INFO_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n)'
@@ -47,11 +47,11 @@ HOW = ('Ask a question that stands on its own: what this PR is for, the choice i
 ASK_RE = re.compile(
     r"\b(?:should\s+(?:i|we|it|this)|which\s+(?:one|option|way|of)|whether|do\s+you\s+want|would\s+you|"
     r"(?:can|could|may)\s+(?:i|we|you)|please\s+(?:decide|confirm|choose|pick|approve|advise|tell\s+me|answer)|"
-    r"let\s+me\s+know|(?:need|needs|want|waiting\s+(?:for|on))\s+(?:a\s+|your\s+|michal.s\s+)?"
+    r"let\s+me\s+know|(?:need|needs|want|waiting\s+(?:for|on))\s+(?:a\s+|your\s+|" + localcfg.HUMAN_RE + r".s\s+)?"
     r"(?:decision|answer|choice|approval|go-ahead|ok)|your\s+call|(?:decide|choose)\s+(?:between|which|whether)|"
     r"options?\s*(?:\(?[a-c1-3]\)|:)|i\s+(?:pick|recommend|prefer|suggest|lean)|my\s+(?:pick|choice|recommendation))",
     re.I)
-NO_QUESTION = ('needs_input is for a question only Michal can answer, and this text asks nothing (it reads '
+NO_QUESTION = (f'needs_input is for a question only {localcfg.HUMAN} can answer, and this text asks nothing (it reads '
                'as a status report or a handoff note). When your work is done, report it with handoff '
                '(done) instead. When you do need a decision, ask it: the choice, the options and your pick.')
 
@@ -83,7 +83,7 @@ STILL_WAITS_RE = re.compile(r"\b(?:until|unless|before|once)\b", re.I)
 # #456): "your decision", "you decide", "please confirm", "Michal".
 ADDRESSED_RE = re.compile(
     r"\byour\s+(?:decision|answer|call|choice|approval|go-ahead|ok|pick)\b|"
-    r"\byou\s+(?:decide|choose|pick|confirm|approve)\b|\bmichal\b|"
+    r"\byou\s+(?:decide|choose|pick|confirm|approve)\b|\b" + localcfg.HUMAN_RE + r"\b|"
     r"\bplease\s+(?:decide|confirm|choose|pick|approve|advise|answer)\b", re.I)
 
 
@@ -450,7 +450,7 @@ def brief_only(pr_body):
 
 
 def summary(n, pr, issues, kind='question'):
-    return (f"{SUMMARY_MARK}\n## Summary\n\n{purpose(n, pr, issues)} The worker has a {kind} for Michal "
+    return (f"{SUMMARY_MARK}\n## Summary\n\n{purpose(n, pr, issues)} The worker has a {kind} for {localcfg.HUMAN} "
             "before it can finish: see the Needs Input comment on this PR. The worker's brief is below.\n")
 
 

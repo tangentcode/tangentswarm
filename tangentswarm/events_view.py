@@ -36,7 +36,7 @@ import time
 import tty as _tty
 from datetime import datetime
 
-from . import agents_view, eventdb, livestate
+from . import agents_view, eventdb, livestate, localcfg
 
 RED, BOLD, RESET = '\033[31m', '\033[1m', '\033[0m'
 SIG_BAD = '\033[1;37;41m'  # white on red: a signature failure
@@ -44,7 +44,7 @@ CLEAR = '\033[H\033[2J'
 FRESH_SECONDS = 120        # rows this young are bright
 GRAY_START, GRAY_END = 250, 238  # 256-color grays: one step darker per minute after FRESH_SECONDS
 HIDDEN = {'skip', 'log-only'}
-PLATFORM = 'tangentcode/platform'
+PLATFORM = localcfg.MAIN_REPO
 
 
 def since_iso(since, now=None):
@@ -79,7 +79,7 @@ WORDS = [  # (regex on an executor line, plain words or None to drop it); the fi
     (r'swarmbot wake queued', 'swarmbot wake queued'),
     (r'exception already sent', None),
     (r'^#(\d+) relayed to its worker', r'relayed to #\1 worker'),
-    (r"^#(\d+): Michal's answer relayed", r'answer relayed to #\1'),
+    (rf"^#(\d+): {localcfg.HUMAN_RE}'s answer relayed", r'answer relayed to #\1'),
     (r'^#(\d+) merged:', r'#\1 merged; card Done; issues closed'),
     (r'posted "@codex review"', 'asked Codex'),
     (r'^skip', None),
