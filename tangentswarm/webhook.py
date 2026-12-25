@@ -1343,14 +1343,16 @@ class Executor:
             return self.note(f"{name}: a draft already")
         if now['col'] not in self.HELD_COLS:
             return self.note(f"{name}: the card is in {now['col']} now: no draft")
-        if not board.make_draft(n, self.repo, self._sh):
+        ok = board.make_draft(n, self.repo, self._sh)
+        if not ok:
             # the PR may be a draft all the same (only the label removal failed): go on to the read
             self.note(f"{name}: the draft conversion failed (see the event log)")
         else:
             self.note(f"{name} was marked ready in {now['col']}: a draft again")
         from . import draftq
         draftq.undo_if_moved(self.repo, n, read,
-                             lambda repo, num: self._sh(['gh', 'pr', 'ready', str(num), '-R', repo]), self.note)
+                             lambda repo, num: self._sh(['gh', 'pr', 'ready', str(num), '-R', repo]), self.note,
+                             keep=not ok)  # a rate-limited conversion that draftq holds stays held
 
     held_launch = None  # tangentswarm #647: colsweep.hold_test() when None; tests set a fake
 

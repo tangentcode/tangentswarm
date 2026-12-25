@@ -828,6 +828,14 @@ def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, re
     mover = mover or (lambda c, item, frm: requeue_card(c, item, frm, dry=dry))
     draft = draft or (lambda c: board.make_draft(c['n'], c['repo']))
     asker = asker or (lambda c: ask_review(c, dry=dry))
+
+    def reready(c):
+        """tangentswarm #878: swarm-webhook makes a PR that is ready in Needs Input a draft again. It
+        may have done so between the ready mark and the move: then mark it ready once more. A
+        failed read or ready mark is kept in draftq (Codex on PR #879): no later sweep fixes a
+        draft in Auto Review, but swarm-promoted tries it again."""
+        from . import draftq
+        draftq.undo_if_moved(c['repo'], c['n'], lambda repo, n: reread(c), lambda repo, n: ready(c), out)
     done_heads = d.setdefault('gone', {})
     asks = d.setdefault('asks', {})
     done = []
@@ -889,11 +897,10 @@ def requeue_gone(cards, gql, d, dry=False, out=print, live=None, reread=None, re
                 state = (f"now {after.get('col')} at {(after.get('head') or '')[:8]}, {after.get('state')}"
                          if after else 'the read after it failed')
                 out(f"sweep: {key}: {fail}; the card or PR changed ({state}): no rollback, no requeue")
+                if not after or after.get('col') == board.AUTO_REVIEW:
+                    reready(c)  # the move may have reached GitHub
                 continue
-        # tangentswarm #878: swarm-webhook makes a PR that is ready in Needs Input a draft again. It
-        # may have done so between the ready mark and the move: then mark it ready once more
-        from . import draftq
-        draftq.undo_if_moved(c['repo'], c['n'], lambda repo, n: reread(c), lambda repo, n: ready(c), out)
+        reready(c)
         frm = c['col']
         c['col'], c['draft'] = board.AUTO_REVIEW, False  # never a worker pick for it now
         done_heads[key] = {'head': c['head'], 'at': time.time()}

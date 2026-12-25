@@ -70,14 +70,17 @@ def key(repo, n):
     return f"{repo}#{int(n)}"
 
 
-def hold(repo, n, due, why='', now=time.time, action='draft'):
+def hold(repo, n, due, why='', now=time.time, action='draft', keep=False):
     """Keep (or keep again) the draft conversion of PR repo#n, due at epoch due. action 'ready'
     (tangentswarm #486, Codex on PR #489): instead a `gh pr ready` that undoes a conversion whose
-    card left the draft columns meanwhile (undo_if_moved) and failed."""
+    card left the draft columns meanwhile (undo_if_moved) and failed. keep: an entry that is there
+    already stays as it is (read under the same lock)."""
     with lock():
         d = load()
         k = key(repo, n)
         old = d.get(k) or {}
+        if keep and old:
+            return old
         d[k] = dict(repo=repo, n=int(n), at=old['at'] if old.get('at') is not None else now(), due=due, tries=int(old.get('tries') or 0) + 1,
                     why=str(why)[:200], token=time.time_ns(), action=action)
         _save(d)
@@ -123,16 +126,21 @@ def mark_ready(repo, n):
     tick.sh(['gh', 'pr', 'ready', str(int(n)), '-R', repo], check=True)
 
 
-def undo_if_moved(repo, n, card, ready, out):
+def undo_if_moved(repo, n, card, ready, out, keep=False):
     """tangentswarm #486: PR repo#n was just made a draft. Read its card again; when it left
     board.DRAFT_COLS meanwhile (open, a draft, in another column), mark it ready again. Returns
-    'draft' (it stays a draft: still in a draft column, or the read failed) or 'readied'."""
-    from . import board
+    'draft' (it stays a draft: still in a draft column, or the read failed) or 'readied'.
+    Codex on PR #879: a failed read is kept as a 'ready' entry too, and retry_due reads the card
+    again: it marks the PR ready, or drops the entry when that is not needed. keep: the
+    conversion may have failed and be held itself; that entry is not replaced then."""
+    from . import board, gqlmeter
     k = key(repo, n)
     try:
         now_ = card(repo, n)
     except Exception as err:
-        out(f"draft retry: {k}: the read after the conversion failed: {type(err).__name__}: {str(err)[:120]}")
+        due = gqlmeter.retry_at(err) if gqlmeter.limited(err) else time.time() + gqlmeter.SECONDARY_WAIT
+        hold(repo, n, due, why=str(err), action='ready', keep=keep)
+        out(f"draft retry: {k}: the read after the conversion failed: {type(err).__name__}: {str(err)[:120]}: kept")
         return 'draft'
     if not now_ or now_.get('state') != 'OPEN' or not now_.get('draft') or not now_.get('item') \
             or now_.get('col') in board.DRAFT_COLS:
@@ -141,7 +149,6 @@ def undo_if_moved(repo, n, card, ready, out):
         ready(repo, n)
     except Exception as err:
         # Codex on PR #489: kept as a 'ready' entry, tried again until it works or is not needed
-        from . import gqlmeter
         due = gqlmeter.retry_at(err) if gqlmeter.limited(err) else time.time() + gqlmeter.SECONDARY_WAIT
         hold(repo, n, due, why=str(err), action='ready')
         out(f"draft retry: {k}: its card moved to {now_.get('col')} during the conversion, "
@@ -213,7 +220,7 @@ def _retry_due(card, draft, now, out, ready):
         after = load().get(k)
         if after is None:  # board._draft made it a draft; a later step (the label removal) failed
             out(f"draft retry: DRAFT {k}: a draft now, but a later step failed (see the event log)")
-            done.append((k, 'draft'))
+            done.append((k, undo_if_moved(repo, n, card, ready, out)))  # Codex on PR #879: as below
             continue
         if after.get('token') == token:  # not held again by a rate limit: another error
             hold(repo, n, t + gqlmeter.SECONDARY_WAIT, why='the conversion failed (see the event log)', now=now)

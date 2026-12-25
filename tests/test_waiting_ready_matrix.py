@@ -3,7 +3,7 @@ which undid the swarm's draft. The webhook makes such a PR a draft again at once
 texts forbid the step. Fakes only: no network."""
 import pytest
 
-from tangentswarm import board, draftq, gatechecks, launches, p6launch, webhook as W, worker_mcp
+from tangentswarm import board, draftq, gatechecks, gqlmeter, launches, p6launch, webhook as W, worker_mcp
 from test_sweep_gone import Fake as GoneFake, HEAD, bounce, card, record, requeue
 
 PLATFORM = 'tangentcode/platform'
@@ -147,6 +147,80 @@ def test_the_requeue_of_a_needs_input_draft_survives_the_webhook(drafted):
     done, _, _ = requeue([card(col=board.NEEDS_INPUT)], f)
     assert done == [f'{PLATFORM}#1179'] and f.drafted == []
     assert f.readied == [(PLATFORM, 1179)] * (2 if drafted else 1)
+
+
+# -- Codex on PR #879: a failed read after the conversion or the move is tried again -------------
+
+def retry(card_now, ready=None):
+    """One due pass of swarm-promoted: (outcomes, the PRs marked ready)."""
+    made = []
+    late = max(e['due'] for e in draftq.load().values()) + 1
+    got = draftq.retry_due(lambda r, n: card_now, lambda r, n: pytest.fail('no conversion'), now=lambda: late,
+                           out=lambda line: None, ready=lambda r, n: made.append((r, n)))
+    return got, made
+
+
+def pr_now(col, draft=True):
+    return dict(state='OPEN', draft=draft, head=HEAD, item='I1', col=col)
+
+
+@pytest.mark.parametrize('move_ok', [True, False])
+@pytest.mark.parametrize('now, made', [(pr_now(board.AUTO_REVIEW), 1), (pr_now(board.AUTO_REVIEW, draft=False), 0),
+                                       (pr_now(board.NEEDS_INPUT), 0)])
+def test_a_failed_read_after_the_requeue_move_is_tried_again(move_ok, now, made):
+    """Also when the move raised: it may have reached GitHub."""
+    record()
+    bounce()
+
+    class F(GoneFake):
+        def reread(self, c):
+            if self.moved:
+                raise RuntimeError('read: timeout')
+            return super().reread(c)
+    requeue([card(col=board.NEEDS_INPUT)], F(move_ok=move_ok))
+    assert draftq.load()[f'{PLATFORM}#1179']['action'] == 'ready'
+    assert retry(now)[1] == [(PLATFORM, 1179)] * made
+    assert draftq.load() == {}
+
+
+def test_a_failed_read_after_the_webhook_conversion_is_tried_again(monkeypatch):
+    w = World(monkeypatch)
+
+    def broken(q, **v):
+        raise RuntimeError('read: timeout')
+    w.on_draft = lambda: w.ex._g.update(gql=broken)
+    w.deliver()
+    assert retry(pr_now(board.AUTO_REVIEW)) == ([(f'{TS}#876', 'readied')], [(TS, 876)])
+
+
+def test_a_failed_read_does_not_replace_a_held_conversion(monkeypatch):
+    """The conversion and the read hit the same rate limit: the conversion must still be retried."""
+    monkeypatch.setattr(gqlmeter, 'reset_time', lambda *a, **k: 200.0)
+    w = World(monkeypatch)
+    w.draft_ok = False
+
+    def broken(q, **v):
+        raise RuntimeError('API rate limit exceeded')
+
+    def limited():
+        draftq.hold(TS, 876, 100.0)
+        w.ex._g.update(gql=broken)
+    w.on_draft = limited
+    w.deliver()
+    assert draftq.load()[f'{TS}#876']['action'] == 'draft'
+
+
+def test_the_daemon_retry_restores_a_moved_card_when_only_the_labels_failed():
+    """make_draft is False but the PR is a draft (board._draft dropped the entry)."""
+    draftq.hold(TS, 876, 100.0, now=lambda: 90.0)
+    reads, made = [pr_now(board.NEEDS_INPUT, draft=False), pr_now(board.AUTO_REVIEW)], []
+
+    def convert(r, n):
+        draftq.drop(r, n, draftq.token(r, n))
+        return False
+    got = draftq.retry_due(lambda r, n: reads.pop(0), convert, now=lambda: 101.0, out=lambda line: None,
+                           ready=lambda r, n: made.append((r, n)))
+    assert got == [(f'{TS}#876', 'readied')] and made == [(TS, 876)]
 
 
 def test_every_worker_text_forbids_the_ready_mark_while_it_waits(tmp_path):
