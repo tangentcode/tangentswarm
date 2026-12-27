@@ -28,7 +28,7 @@ questions on it ... it should not be a needs input without a lot of clarificatio
 """
 import re
 
-from . import brief, localcfg, prbody
+from . import brief, localcfg, negation, prbody
 
 SUMMARY_MARK = '<!-- swarm-summary -->'
 INFO_Q = ('query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n)'
@@ -43,14 +43,14 @@ HOW = ('Ask a question that stands on its own: what this PR is for, the choice i
 
 
 # The words of a question that has no "?": an ask in the imperative, a named decision, or the
-# worker's pick between options (HOW: "the options ... and your pick").
-ASK_RE = re.compile(
+# worker's pick between options (HOW: "the options ... and your pick"). "I do not need a decision"
+# asks nothing (tangentswarm #886: the group verb can be negated).
+ASK_RE = negation.Asks(
     r"\b(?:should\s+(?:i|we|it|this)|which\s+(?:one|option|way|of)|whether|do\s+you\s+want|would\s+you|"
     r"(?:can|could|may)\s+(?:i|we|you)|please\s+(?:decide|confirm|choose|pick|approve|advise|tell\s+me|answer)|"
-    r"let\s+me\s+know|(?:need|needs|want|waiting\s+(?:for|on))\s+(?:a\s+|your\s+|" + localcfg.HUMAN_RE + r".s\s+)?"
-    r"(?:decision|answer|choice|approval|go-ahead|ok)|your\s+call|(?:decide|choose)\s+(?:between|which|whether)|"
-    r"options?\s*(?:\(?[a-c1-3]\)|:)|i\s+(?:pick|recommend|prefer|suggest|lean)|my\s+(?:pick|choice|recommendation))",
-    re.I)
+    r"let\s+me\s+know|(?P<verb>(?:need|needs|want|waiting\s+(?:for|on))\s+(?:a\s+|your\s+|" + localcfg.HUMAN_RE + r".s\s+)?"
+    r"(?:decision|answer|choice|approval|go-ahead|ok))|your\s+call|(?:decide|choose)\s+(?:between|which|whether)|"
+    r"options?\s*(?:\(?[a-c1-3]\)|:)|i\s+(?:pick|recommend|prefer|suggest|lean)|my\s+(?:pick|choice|recommendation))")
 NO_QUESTION = (f'needs_input is for a question only {localcfg.HUMAN} can answer, and this text asks nothing (it reads '
                'as a status report or a handoff note). When your work is done, report it with handoff '
                '(done) instead. When you do need a decision, ask it: the choice, the options and your pick.')
@@ -338,7 +338,7 @@ def question_part(text, waiting=None, limit=QUESTION_MAX):
     rest = join(kept) if len(kept) < len(bs) else (text or '').strip()
     lines = [l for l in rest.splitlines() if l.strip()]
     if not lines or not (lines[-1].strip().rstrip('*_` ').endswith('?') or
-                         (waiting and waiting.search(rest[-600:]))):
+                         (waiting and waiting.search(rest, max(0, len(rest) - 600)))):
         return None
     if len(rest) <= limit:
         return rest

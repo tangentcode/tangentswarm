@@ -68,7 +68,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, localcfg
+from . import board, localcfg, negation
 
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get('SWARM_FLOW_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'pull.json'))).parent
@@ -332,12 +332,14 @@ def minbot_check(n):
 # or as a heading ("**Questions for Michal**:", "## Question for Michal:"). A mention in prose
 # or in quotes ('the PR body still says "question for Michal"') is a status note, not an ask
 # (tangentswarm #808, platform #1072).
-WAITING_RE = __import__('re').compile(
-    r'partial scope|waiting (?:for|on) (?:a |your |' + localcfg.HUMAN_RE + r'.s )?decision|'
-    r'needs? (?:a |your |' + localcfg.HUMAN_RE + r'.s )?decision|'
+# A negated ask ("I do not need a decision from Michal") is a status note (tangentswarm #886): the
+# group verb can be negated.
+WAITING_RE = negation.Asks(
+    r'partial scope|(?P<verb>waiting (?:for|on) (?:a |your |' + localcfg.HUMAN_RE + r'.s )?decision|'
+    r'needs? (?:a |your |' + localcfg.HUMAN_RE + r'.s )?decision)|'
     r'(?<!["\'`\u201c\u2018])(?<!["\'`\u201c\u2018][*_])(?<!["\'`\u201c\u2018][*_]{2})\bquestions? for ' + localcfg.HUMAN_RE + r'(?:\*\*|__|\*|_)?[ \t]*:|'
     r'(?:confirm|answer|decide|approve|tell me|let me know|your (?:ok|okay|go-ahead|answer|decision|input|approval)|'
-    + localcfg.HUMAN_RE + r')[^.?!\n]{0,120}before i (?:go on|continue)', __import__('re').I)
+    + localcfg.HUMAN_RE + r')[^.?!\n]{0,120}before i (?:go on|continue)')
 QUESTION_MARK = '<!-- swarm-needs-input -->'
 
 
@@ -355,7 +357,7 @@ def looks_like_asking(text):
     """True when text, read whole, ends in "?" or holds waiting words at its end: the old test
     for a question, before follow-up parts were dropped (tangentswarm #463). A text that passes
     this but has no question part is a status report for the owner bot (#449)."""
-    return bool(text) and (ends_in_question(text) or bool(WAITING_RE.search(text[-600:])))
+    return bool(text) and (ends_in_question(text) or bool(WAITING_RE.search(text, max(0, len(text) - 600))))
 
 
 def last_text(transcript):

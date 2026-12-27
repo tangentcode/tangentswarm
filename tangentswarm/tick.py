@@ -68,7 +68,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import board, brief, codexcarry, codexsummary, flow, gatelock, gitahead, localcfg, usagelimit
+from . import board, brief, codexcarry, codexsummary, flow, gatelock, gitahead, localcfg, negation, usagelimit
 
 ET = ZoneInfo('America/New_York')
 HOME = Path.home()
@@ -125,15 +125,20 @@ def last_message(screen):
     return body[starts[-1]:] if starts else body[-12:]
 
 
-ASK_RE = re.compile(r'\?\s*$|decision needed|^\W*you:|do you want|should i\b|would you like|'
-                    r'waiting (?:on|for) (?:you|' + localcfg.HUMAN_RE + r')|^not done\b|\bstill owed\b|\bblocked (?:on|by)\b', re.I)
+# "no decision needed" and "not waiting on Michal" ask nothing (tangentswarm #886).
+ASK_RE = negation.Asks(r'\?\s*$|(?P<noun>decision needed)|^\W*you:|do you want|should i\b|would you like|^not done\b|'
+                       r'(?P<verb>waiting (?:on|for) (?:you|' + localcfg.HUMAN_RE + r')|\bstill owed\b|'
+                       r'\bblocked (?:on|by)\b)')
 
 
 def question_line(screen):
     """The line where Claude's last message asks for a decision or an action, else None."""
+    prev = ''
     for line in last_message(screen):
-        if ASK_RE.search(line):
+        # a line that starts with a small letter is the wrapped rest of the line before it
+        if ASK_RE.search(line, before=prev + ' ' if line[:1].islower() else ''):
             return line.lstrip('●- ').strip()
+        prev = line
     return None
 
 
