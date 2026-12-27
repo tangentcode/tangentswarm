@@ -194,7 +194,10 @@ def test_a_real_postgres_17_server(tmp_path):
 # -- the groups of the runner -----------------------------------------------------------------
 
 def test_platform_auth_runs_on_both_backends(cfg):
-    cfg('[staging_tests]\npostgres_bin = "/x/pg/bin"\n')
+    # cfg() replaces the whole config, so it must name every setting that this test needs (#880)
+    cfg('[staging_tests]\npostgres_bin = "/x/pg/bin"\n'
+        f'suites = {{ "{PTW}" = ["ci", "auth", "auth-postgres"] }}\n'
+        f'postgres_groups = {{ "{PTW}" = {{ auth = ["auth-postgres", "AUTH_TEST_DB"] }} }}\n')
     g = Group('auth', ['npm', 'test'], 'auth')
     out = L.add_postgres_groups(PTW, [Group('ci', ['x']), g, Group('mcp', ['y'])])
     assert [x.name for x in out] == ['ci', 'auth', 'auth-postgres', 'mcp']
