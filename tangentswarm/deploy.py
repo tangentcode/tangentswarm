@@ -68,7 +68,9 @@ import uuid
 from pathlib import Path
 from xml.etree import ElementTree
 
-REPO = 'tangentcode/tangentswarm'
+from . import localcfg
+
+REPO = localcfg.SWARM_REPO
 UNITS = ('swarm-mcp-apikey', 'swarm-mcp-oauth', 'swarm-promoted', 'swarm-webhook')
 SETTLE = int(os.environ.get('SWARM_DEPLOY_SETTLE', '10'))       # s after a restart before the checks
 TEST_TIMEOUT = int(os.environ.get('SWARM_DEPLOY_TEST_TIMEOUT', '900'))  # s for the whole suite (#470)
@@ -87,7 +89,7 @@ FORWARD = ('SWARM_', 'TANGENTSWARM_')  # env prefixes the deploy unit gets from 
 
 def live_path():
     return os.path.realpath(os.path.expanduser(
-        os.environ.get('SWARM_FLOW_LIVE') or '~/ver/tangentswarm.flow-live'))
+        os.environ.get('SWARM_FLOW_LIVE') or str(localcfg.live_checkout())))
 
 
 def state_dir():

@@ -93,7 +93,7 @@ MAX_TRIES = int(os.environ.get('SWARM_SWEEP_MAX_TRIES', '3'))  # starts per PR h
 WAIT_MAX_HOURS = float(os.environ.get('SWARM_SWEEP_WAIT_MAX_HOURS', '24'))  # tangentswarm #610: a wait past it is a fault
 HOLD_COLS = board.HOLD_COLS + (board.DONE, board.CANCELED)  # tangentswarm #404: Deferred, Discuss, Triage too
 HOLD_LABELS = {'blocked'}
-PLATFORM = 'tangentcode/platform'
+PLATFORM = board.PLATFORM_REPO
 PARKED = 'parked'  # the rule of pick_parked (tangentswarm #547)
 
 ITEMS_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
@@ -173,8 +173,8 @@ def _name(repo):
 
 def window_code(repo):
     """The tmux window code of a repo's workers: mn-<PR>-..., swarm-<PR>-..., meth-<PR>-...
-    (tangentswarm #220: the board's window_code; 'mn' for a repo on no board)."""
-    return board.window_code(repo) or 'mn'
+    (tangentswarm #220: the board's window_code; the staged repo's code for a repo on no board)."""
+    return board.window_code(repo) or board.window_code(PLATFORM)
 
 
 def pick(cards, live, parked, waiting, now, idle=None):

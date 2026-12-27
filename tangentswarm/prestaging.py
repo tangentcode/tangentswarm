@@ -51,27 +51,29 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import board, gatelock
+from . import board, gatelock, localcfg
 from .runners import TEST_RULE  # tangentswarm #746
 
 HOME = Path.home()
-PRESTAGING_DIR = os.path.expanduser(os.environ.get('SWARM_PRESTAGING_DIR', str(HOME / 'ver' / 'platform-prestaging')))
+PRESTAGING_DIR = os.path.expanduser(os.environ.get('SWARM_PRESTAGING_DIR', str(
+    localcfg.path('prestaging', 'dir', default=localcfg.WORKTREES / f'{localcfg.MAIN_NAME}-prestaging'))))
 PORT = int(os.environ.get('SWARM_PRESTAGING_PORT', '6893'))  # staging's ptw-api is 6793
-APP = os.environ.get('SWARM_PRESTAGING_APP', 'avo')
-BUILD = os.environ.get('SWARM_PRESTAGING_BUILD', 'npx vite build')
-START = os.environ.get('SWARM_PRESTAGING_START', 'python3 api/tcode-server.py --port {port}')
+APP = localcfg.env_or('SWARM_PRESTAGING_APP', 'prestaging', 'app')
+BUILD = localcfg.env_or('SWARM_PRESTAGING_BUILD', 'prestaging', 'build', default='npx vite build')
+START = localcfg.env_or('SWARM_PRESTAGING_START', 'prestaging', 'start')
 # "PATH" answers below 400 (a redirect counts); "PATH=CODE" answers exactly CODE
-PAGES = tuple(os.environ.get('SWARM_PRESTAGING_PAGES', '/ /login=200').split())
+PAGES = localcfg.env_words('SWARM_PRESTAGING_PAGES', 'prestaging', 'pages', default=('/',))
 BUILD_TIMEOUT = int(os.environ.get('SWARM_PRESTAGING_BUILD_TIMEOUT', '900'))
 START_TIMEOUT = int(os.environ.get('SWARM_PRESTAGING_START_TIMEOUT', '60'))
 MAX_LOAD = float(os.environ.get('SWARM_PRESTAGING_MAX_LOAD', '6'))  # #121: keep an eye on tcode's load
 MAX_BUILDS = int(os.environ.get('SWARM_PRESTAGING_MAX_BUILDS', '6'))  # smoke tests per run
 DEPLOY_WAIT = int(os.environ.get('SWARM_PRESTAGING_DEPLOY_WAIT', '1800'))  # s for the served .deploy-sha
-HOST_LOCK = os.environ.get('SWARM_PRESTAGING_HOST_LOCK', '/run/lock/platform-redeploy.lock')  # one vite build at a time
 STATE = Path(os.environ.get('SWARM_PRESTAGING_STATE',
                             str(HOME / '.local' / 'state' / 'swarm-flow' / 'prestaging.json')))
 DATA = Path(os.environ.get('SWARM_PRESTAGING_DATA', str(STATE.with_name('prestaging-data'))))
 LOCK = STATE.with_name('prestaging.lock')
+HOST_LOCK = localcfg.env_or('SWARM_PRESTAGING_HOST_LOCK', 'prestaging', 'host_lock',
+                            default=str(STATE.with_name('prestaging-host.lock')))  # one vite build at a time
 SMOKE_LOCK = STATE.with_name('prestaging-smoke.lock')  # the one checkout, build output and port
 PENDING = STATE.with_name('prestaging.pending')  # a run was asked for: holds the time it is due
 DEFER = int(os.environ.get('SWARM_PRESTAGING_DEFER', '300'))  # s before a put-off run is tried again
@@ -83,7 +85,7 @@ FAIL_TTL = int(os.environ.get('SWARM_PRESTAGING_FAIL_TTL', '1800'))  # s a faile
 
 
 def enabled():
-    return os.environ.get('SWARM_PRESTAGING', '0') == '1'
+    return os.environ.get('SWARM_PRESTAGING', '0') == '1' and bool(START)
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +325,7 @@ class Smoke:
                 return kept['ok'], kept['why'] or 'passed before'
             load = self.load()
             if load > MAX_LOAD:  # not a result: nothing is kept, the next run tries again
-                return None, f"tcode load {load:.1f} is over {MAX_LOAD:g}: no build now"
+                return None, f"{localcfg.HOST} load {load:.1f} is over {MAX_LOAD:g}: no build now"
             try:
                 why = self.checkout(scratch, sha) or self.build_and_check()
             except Deferred as e:  # not a result: nothing is kept, the run is put off
@@ -444,7 +446,7 @@ def site_sha_file(g=None):
     sites = (g or {}).get('SITES') if hasattr(g or {}, 'get') else None
     if sites and stagingdeploy.SITE in sites:
         return sites[stagingdeploy.SITE][1]
-    return '/web/serve/work.pawntakesworld.com/.deploy-sha'
+    return localcfg.text('staging', 'deploy_sha')
 
 
 def read_served(path):
@@ -715,7 +717,7 @@ def kick(why, run=None):
     Returns a note line; never raises."""
     if not enabled():
         return None
-    live = os.path.realpath(os.path.expanduser(os.environ.get('SWARM_FLOW_LIVE') or '~/ver/tangentswarm.flow-live'))
+    live = os.path.realpath(os.path.expanduser(os.environ.get('SWARM_FLOW_LIVE') or str(localcfg.live_checkout())))
     env = gatelock.detached_env(os.environ)  # Codex on PR #229: the unit holds no lock of its caller
     env.update(PYTHONPATH=live, PATH=os.environ.get('PATH', '/usr/bin:/bin'))
     unit = f"{UNIT_PREFIX}{int(time.time())}"

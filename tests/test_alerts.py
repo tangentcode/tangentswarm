@@ -57,7 +57,7 @@ def test_methbot_is_only_for_project_6_and_its_two_events():
                                                          post=sent.append)
     assert 'has no board owner bot' in alerts.tell_methbot('needs-input', 'tangentcode/platform', 1, question='q?',
                                                          post=sent.append)
-    assert 'not a MethBot event' in alerts.tell_methbot('blocked', 'tangentcode/tangentswarm', 1, post=sent.append)
+    assert 'not an owner bot event' in alerts.tell_methbot('blocked', 'tangentcode/tangentswarm', 1, post=sent.append)
     assert 'full head sha' in alerts.tell_methbot('done', 'tangentcode/tangentswarm', 1, head='abc',
                                                   post=sent.append)
     assert 'question' in alerts.tell_methbot('needs-input', 'tangentcode/tangentswarm', 1, question=' ',

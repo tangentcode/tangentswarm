@@ -36,9 +36,9 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, localtests
+from . import config, localcfg, localtests
 
-REPO = 'tangentcode/platform'
+REPO = localcfg.MAIN_REPO
 JOBS = {'nightly': 'nightly main check', 'dictation': 'weekly dictation check'}
 DEFAULT_MINUTES = {'nightly': 120, 'dictation': 75}  # [scheduled_ci] <job>_minutes
 POLL_S = 10
@@ -182,7 +182,7 @@ def failure(job: str, st: dict | None) -> str:
     if err and not any(err == r for r in red):
         red.append(err)
     kind = 'failed' if st.get('status') == 'fail' else 'did not finish'
-    return (f"The {JOBS[job]} of {REPO} on tcode {kind} at {sha}: {'; '.join(red) or 'no result was recorded'}."
+    return (f"The {JOBS[job]} of {REPO} on {localcfg.HOST} {kind} at {sha}: {'; '.join(red) or 'no result was recorded'}."
             + (f" Log: {st['log']}" if st.get('log') else ''))
 
 
@@ -255,7 +255,7 @@ class Run:
         except Exception as e:
             sha, err = None, f'{type(e).__name__}: {e}'
         if err:
-            self.alert(f'The {JOBS[self.job]} of {REPO} on tcode did not start: {err}', f'head:{int(time.time())}')
+            self.alert(f'The {JOBS[self.job]} of {REPO} on {localcfg.HOST} did not start: {err}', f'head:{int(time.time())}')
             return 1
         localtests._atomic_write(self.marker, json.dumps({'head': sha, 'at': int(time.time())}))
         try:

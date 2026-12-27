@@ -67,7 +67,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import board, resumedialog, trustprompt, usagelimit
+from . import board, localcfg, resumedialog, trustprompt, usagelimit
 
 HOME = Path.home()
 SESSION = os.environ.get('SWARM_TICK_SESSION', 'agents')
@@ -90,7 +90,7 @@ INCIDENT_RETRY = int(os.environ.get('SWARM_PANE_INCIDENT_RETRY', '300'))  # s be
 INCIDENT_BODY_MAX = 60000  # GitHub takes at most 65536 characters in an issue body
 INCIDENT_MAX_FINDINGS = 20  # findings in one incident; the rest wait in the queue for the next one
 NUDGE = ("Coordinator: #{n}: you stopped with {bits} in your worktree. Commit and push your work. "
-         "If you need a decision from Michal, call the needs_input tool of the tangentswarm MCP server "
+         f"If you need a decision from {localcfg.HUMAN}, call the needs_input tool of the tangentswarm MCP server "
          "instead of asking here.")
 
 

@@ -28,11 +28,14 @@ SWARM_STAGING_DEPLOY_START=0 turns the start off (the timer alone, as before).
 """
 import os
 
-from . import proc
+from . import localcfg, proc
 
-UNIT = 'deploy-hook-reconcile.service'  # tangentswarm #618: the tcode receiver, every staging site
+# tangentswarm #618: the receiver on the host, every staging site ([staging] deploy_unit; '': no start)
+UNIT = localcfg.text('staging', 'deploy_unit')
 ARGV = ('sudo', '-n', '/usr/bin/systemctl', 'start', '--no-block', UNIT)
-SITE = 'ptw'  # the hr-gate SITES key the Merging place waits on (the receiver deploys it first)
+# [staging] deploy_site, else the first of [staging] sites: the hr-gate SITES key the Merging place
+# waits on (the receiver deploys it first)
+SITE = localcfg.text('staging', 'deploy_site') or next(iter(localcfg.table('staging', 'sites')), '')
 TIMEOUT = 20
 
 
@@ -45,6 +48,8 @@ def start(why='', sh=None):
     Never raises: the timer is the backup."""
     if not enabled():
         return f"staging deploy start is off (SWARM_STAGING_DEPLOY_START=0); the timer deploys ({why})"
+    if not UNIT:
+        return f"no staging deploy start: [staging] deploy_unit is not set; the timer deploys ({why})"
     try:
         r = (sh or proc.sh)(*ARGV, check=False, timeout=TIMEOUT, who='staging-deploy')
     except Exception as e:
@@ -52,4 +57,4 @@ def start(why='', sh=None):
     if r.returncode:
         err = ' '.join(((r.stderr or '') + (r.stdout or '')).split())[:160]
         return f"staging deploy start failed: rc={r.returncode} {err}; the timer deploys ({why})"
-    return f"started deploy-hook-reconcile ({why})"
+    return f"started {UNIT.removesuffix('.service')} ({why})"

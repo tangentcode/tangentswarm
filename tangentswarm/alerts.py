@@ -27,13 +27,33 @@ import os
 import time
 from pathlib import Path
 
+from . import localcfg
+
 HOME = Path.home()
 CONF = HOME / '.config' / 'tangentswarm'
-ALERT_URL_FILE = Path(os.environ.get('SWARM_ALERT_URL_FILE', str(CONF / 'methbot-alert-url')))
-ALERT_KEY_FILE = Path(os.environ.get('SWARM_ALERT_KEY_FILE', str(CONF / 'methbot-alert-key')))
+ALERT_URL_FILE = Path(os.environ.get('SWARM_ALERT_URL_FILE', str(
+    localcfg.path('default_owner_bot', 'url_file', default=CONF / 'methbot-alert-url'))))
+ALERT_KEY_FILE = Path(os.environ.get('SWARM_ALERT_KEY_FILE', str(
+    localcfg.path('default_owner_bot', 'key_file', default=CONF / 'methbot-alert-key'))))
 STATE = Path(os.environ.get('SWARM_WATCH_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'watch.json')))
-INCIDENT_REPO = 'tangentcode/methodology'
-INCIDENT_PROJECT = '6'
+# [incidents] repo: where the incident tickets go. Not set: the swarm's own repo.
+INCIDENT_REPO = localcfg.text('incidents', 'repo') or localcfg.SWARM_REPO
+
+
+def incident_project():
+    """The project of the incident tickets as "owner/number": [incidents] project, else the board
+    of INCIDENT_REPO, or '' when that repo is on no board. Never a bare number: two owners can
+    have the same one (Codex on PR #876)."""
+    from . import board
+    ref = localcfg.text('incidents', 'project') or board.for_repo(INCIDENT_REPO)
+    if not ref:
+        return ''
+    owner, n = board.split_ref(ref, INCIDENT_REPO)
+    return f'{owner}/{n}'
+
+
+# [default_owner_bot] name: the bot of a "swarm" flow board that names no owner_bot. '': no bot.
+DEFAULT_BOT = localcfg.text('default_owner_bot', 'name')
 INCIDENTS_PER_HOUR = int(os.environ.get('SWARM_INCIDENTS_PER_HOUR', '6'))
 METHBOT_KINDS = ('done', 'needs-input', 'exception', 'pull', 'triage')
 
@@ -118,8 +138,9 @@ def owner_bot(repo):
     # tangentswarm #594: the flow part of the platform project (minavo.app on Project 4) has the
     # bots of the platform board, never MethBot: no owner bot here, and minbot as its
     # coordinator and exception bot (_builtin_minbot goes by the project number)
-    if b.swarm_flow and not (b is not board.DEFAULT and board.same_project(b, board.DEFAULT)):
-        return {'name': 'MethBot', 'board': b.number, 'url_file': ALERT_URL_FILE, 'key_file': ALERT_KEY_FILE,
+    if b.swarm_flow and not (b is not board.DEFAULT and board.same_project(b, board.DEFAULT)) \
+            and DEFAULT_BOT:
+        return {'name': DEFAULT_BOT, 'board': b.number, 'url_file': ALERT_URL_FILE, 'key_file': ALERT_KEY_FILE,
                 'default': True}
     return None
 
@@ -144,8 +165,10 @@ def minbot_wake_files():
     """tangentswarm #504: (URL file, key file) of minbot's exception wake hook, read at call
     time. The defaults are the files the README names for Project 4's exception_bot."""
     conf = Path.home() / '.config' / 'minbot'
-    return (Path(os.environ.get('SWARM_MINBOT_WAKE_URL_FILE') or conf / 'exception-wake.url'),
-            Path(os.environ.get('SWARM_MINBOT_WAKE_KEY_FILE') or conf / 'final-review-webhook.secret'))
+    return (Path(os.environ.get('SWARM_MINBOT_WAKE_URL_FILE') or
+                 localcfg.path('minbot', 'wake_url_file', default=conf / 'exception-wake.url')),
+            Path(os.environ.get('SWARM_MINBOT_WAKE_KEY_FILE') or
+                 localcfg.path('minbot', 'wake_key_file', default=conf / 'final-review-webhook.secret')))
 
 
 def exception_bot(repo):
@@ -172,7 +195,7 @@ def _builtin_minbot(b):
     """minbot at minbot_wake_files ('builtin': True) for the platform board (Project 4) that no
     manager bot runs, else None. The caller checks first that the board has no owner bot."""
     from . import board
-    if b is None or b.number != board.DEFAULT.number or b.manager:
+    if not board.is_project(b, board.DEFAULT) or b.manager:
         return None
     url, key = minbot_wake_files()
     return {'name': 'minbot', 'board': b.number, 'url_file': url, 'key_file': key, 'default': False,
@@ -204,10 +227,13 @@ def coordinator_bot(repo):
 
 # tangentswarm #450: the GitHub logins of the default owner bots. Both are GitHub Apps, so
 # only an author of type Bot (GraphQL) or with the "[bot]" suffix (REST) is the bot.
-MINBOT_LOGIN = 'tangentcode-minbot'   # the platform board's owner bot (webhook.MINBOT_APP)
-METHBOT_LOGIN = 'methbot'             # MethBot, the default owner bot of a "swarm" flow board
-MINBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_MINBOT_ANSWER_KEY_FILE', str(CONF / 'minbot-answer-key')))
-METHBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_METHBOT_ANSWER_KEY_FILE', str(CONF / 'methbot-answer-key')))
+MINBOT_LOGIN = localcfg.MINBOT_LOGIN   # the platform board's owner bot (webhook.MINBOT_APP)
+# the default owner bot of a "swarm" flow board
+METHBOT_LOGIN = localcfg.text('default_owner_bot', 'login', default=localcfg.NO_LOGIN).lower()
+MINBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_MINBOT_ANSWER_KEY_FILE', str(
+    localcfg.path('minbot', 'answer_key_file', default=CONF / 'minbot-answer-key'))))
+METHBOT_ANSWER_KEY_FILE = Path(os.environ.get('SWARM_METHBOT_ANSWER_KEY_FILE', str(
+    localcfg.path('default_owner_bot', 'answer_key_file', default=CONF / 'methbot-answer-key'))))
 
 
 def owner_bot_logins(repo):
@@ -230,7 +256,7 @@ def owner_bot_logins(repo):
             if x:
                 out[x] = False
         return out
-    if b.number == board.DEFAULT.number:
+    if board.is_project(b, board.DEFAULT):
         return {MINBOT_LOGIN: True}
     bot = owner_bot(repo)
     if bot and bot.get('default'):
@@ -250,7 +276,7 @@ def owner_bot_answer_key_file(number):
     f = (b.owner_bot or {}).get('answer_key_file')
     if f:
         return Path(os.path.expanduser(str(f)))
-    if b.number == board.DEFAULT.number:
+    if board.is_project(b, board.DEFAULT):
         return MINBOT_ANSWER_KEY_FILE
     if b.swarm_flow and not b.owner_bot:
         return METHBOT_ANSWER_KEY_FILE
@@ -293,7 +319,7 @@ def tell_methbot(kind, repo, pr, head=None, question=None, st=None, post=None, n
     default the board's coordinator bot (coordinator_bot, tangentswarm #519: the owner bot,
     else minbot on Project 4 with a wake URL)."""
     if kind not in METHBOT_KINDS:
-        return f"not a MethBot event: {kind!r}"
+        return f"not an owner bot event: {kind!r}"
     bot = bot or coordinator_bot(repo)
     if bot is None:
         return f"{repo or 'no repo'} has no board owner bot: no bot is woken"
@@ -451,21 +477,25 @@ def _created(st, once):
 def project_add(url, sh, project=None):
     """Add the issue at url to the project by node ids (addProjectV2ItemById): no owner-type
     lookup, which GitHub rate-limits as 'unknown owner type' (tangentswarm #333). Adding an
-    item that is already there is a no-op."""
+    item that is already there is a no-op. project: a Board, "owner/number", or the number of a
+    project of the issue's repo (board.split_ref); not set: incident_project()."""
     from . import board
-    project = project or INCIDENT_PROJECT
+    project = project or incident_project()
+    if not project:  # [incidents] repo is on no board: the ticket is filed, on no project
+        return
     m = url.rstrip('/').split('/')
     repo, n = f"{m[-4]}/{m[-3]}", m[-1]
     content = sh(['gh', 'api', f'repos/{repo}/issues/{n}', '--jq', '.node_id']).strip()
-    b = board.by_number(project)
+    owner, number = board.split_ref(project, repo)
+    b = project if isinstance(project, board.Board) else board.by_ref(f'{owner}/{number}')
     pid = b.id if b and b.id else None
     if not pid:
         q = ('query($o:String!,$n:Int!){repositoryOwner(login:$o){'
              '... on Organization{projectV2(number:$n){id}} ... on User{projectV2(number:$n){id}}}}')
-        pid = sh(['gh', 'api', 'graphql', '-f', f'query={q}', '-f', f'o={board.owner_of(project)}',
-                  '-F', f'n={project}', '--jq', '.data.repositoryOwner.projectV2.id']).strip()
+        pid = sh(['gh', 'api', 'graphql', '-f', f'query={q}', '-f', f'o={owner}',
+                  '-F', f'n={number}', '--jq', '.data.repositoryOwner.projectV2.id']).strip()
     if not content or not pid:
-        raise RuntimeError(f"no node id for {url} or project {project}")
+        raise RuntimeError(f"no node id for {url} or project {owner}/{number}")
     m = 'mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}'
     try:
         sh(['gh', 'api', 'graphql', '-f', f'query={m}', '-f', f'p={pid}', '-f', f'c={content}'])

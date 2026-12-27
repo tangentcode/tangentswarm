@@ -43,7 +43,9 @@ import sys
 import time
 from datetime import datetime
 
-REPO = 'tangentcode/platform'
+from . import localcfg
+
+REPO = localcfg.MAIN_REPO
 ROUND = 'codex-round'
 RETRY = 'codex-retry'
 RESULT = 'codex-result'
@@ -224,7 +226,7 @@ def github_needs_input(n, branch, question):
         return f"#{n}: no branch is known, so the question has no PR to go on"
     from . import stophook
     line = stophook.needs_input(None, branch, None, question=question) or ''
-    if 'Moved the card to Needs Input' in line or 'already handed to Michal' in line:
+    if 'Moved the card to Needs Input' in line or f'already handed to {localcfg.HUMAN}' in line:
         return True
     return line or f"no open PR on the board has the branch {branch}"
 

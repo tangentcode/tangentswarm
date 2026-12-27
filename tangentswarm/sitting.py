@@ -49,7 +49,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board, boards
+from . import board, boards, localcfg
 from . import config as _config
 
 WATCH_COLS = (board.NEEDS_INPUT, board.TRIAGE, board.DISCUSS, board.HUMAN_REVIEW)
@@ -151,7 +151,7 @@ def line(c, now):
     if c['level'] == ANSWERED:
         a = c['answer']
         when = alerts.et_stamp(ts(a.get('createdAt')) or now, '%Y-%m-%d %I:%M %p ET')
-        head += f" Michal answered on {when}; the swarm missed his answer. {a.get('url') or ''}".rstrip()
+        head += f" {localcfg.HUMAN} answered on {when}; the swarm missed his answer. {a.get('url') or ''}".rstrip()
     return f"{head} {c['url']}"
 
 
@@ -160,7 +160,7 @@ def text(new, now, hours=None):
     h = HOURS if hours is None else hours
     missed = sum(1 for c in new if c['level'] == ANSWERED)
     top = f"{len(new)} card(s) sit in Needs Input, Triage, Discuss or Human Review longer than {h:g} h"
-    top += f"; {missed} with an answer from Michal that the swarm missed" if missed else ''
+    top += f"; {missed} with an answer from {localcfg.HUMAN} that the swarm missed" if missed else ''
     return '\n'.join([top + ' (tangentswarm #182):'] + [line(c, now) for c in new])
 
 

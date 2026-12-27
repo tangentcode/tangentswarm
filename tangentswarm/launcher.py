@@ -46,11 +46,11 @@ import re
 import subprocess
 from pathlib import Path
 
-from . import board, prbody, runners, stacked, updaterule, workeragent
+from . import board, localcfg, prbody, runners, stacked, updaterule, workeragent
 from .runners import REPORT_RULE  # tangentswarm #53; it lives in runners (#190)
 
-REPO = 'tangentcode/platform'
-GIT = Path.home() / 'ver' / 'platform'
+REPO = localcfg.MAIN_REPO
+GIT = localcfg.MAIN_CLONE
 
 
 STOP = {'a', 'an', 'the', 'on', 'of', 'to', 'in', 'for', 'and', 'or', 'with', 'is', 'are', 'be', 'should',
@@ -92,10 +92,10 @@ def brief_text(n, title, branch, pr, runner=runners.LOCAL, on=None):
     return runners.for_runner((
         f"Task #{n}: {title}\n\n"
         f"Read the issue first, with its comments: gh issue view {n} --comments --repo {REPO}. "
-        "Follow the issue as written. If it leaves a real choice open that only Michal can make, "
+        f"Follow the issue as written. If it leaves a real choice open that only {localcfg.HUMAN} can make, "
         f"call report_status(state='needs-input', pr={pr}, window=<your window>, question='<the "
         "question>') (or needs_input(pr, question) of the tangentswarm MCP server) and end your turn; do "
-        "not guess. Never ask Michal in your pane. The question goes on your PR and must stand on its own: "
+        f"not guess. Never ask {localcfg.HUMAN} in your pane. The question goes on your PR and must stand on its own: "
         "what the PR is for, the choice in plain English, the options with what each one changes, and your "
         "pick; never only 'see the issue'.\n\n"
         f"{REPORT_RULE.format(pr=pr)}\n\n"
@@ -549,7 +549,7 @@ def runnerfield_window(pr, branch):
     """The Worker text of a platform worker: swarm-start-scoped's window <code>-<PR>-<branch>
     (/ in the branch becomes -) in the agents session."""
     from . import runnerfield
-    return runnerfield.tmux_worker(f"{board.window_code(REPO) or 'mn'}-{int(pr)}-{branch.replace('/', '-')}")
+    return runnerfield.tmux_worker(f"{board.window_code(REPO)}-{int(pr)}-{branch.replace('/', '-')}")
 
 
 def start_failed(pr, branch, e):

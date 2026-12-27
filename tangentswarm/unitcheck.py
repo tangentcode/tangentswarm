@@ -52,6 +52,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import localcfg
+
 PATTERN = 'swarm*.service'
 SKIP_STATES = ('disabled', 'masked', 'masked-runtime', 'bad', 'not-found')
 PROPS = ('Id', 'UnitFileState', 'ActiveState', 'WorkingDirectory', 'Environment', 'ExecStart', 'MainPID',
@@ -73,7 +75,7 @@ def transient(props, state=None):
 
 def live_path():
     return os.path.realpath(os.path.expanduser(
-        os.environ.get('SWARM_FLOW_LIVE') or '~/ver/tangentswarm.flow-live'))
+        os.environ.get('SWARM_FLOW_LIVE') or str(localcfg.live_checkout())))
 
 
 def systemctl(*args):
@@ -342,7 +344,7 @@ def check(run=systemctl, live=None, has=has_pkg, proc=Path('/proc'), units=None)
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-unit-check', description=__doc__.split('\n', 1)[0])
     ap.add_argument('--json', action='store_true', help='print the results as JSON')
-    ap.add_argument('--live', help='the flow-live checkout (default: $SWARM_FLOW_LIVE or ~/ver/tangentswarm.flow-live)')
+    ap.add_argument('--live', help='the flow-live checkout (default: $SWARM_FLOW_LIVE or [swarm] live_checkout)')
     ap.add_argument('units', nargs='*', help='check these units instead of every swarm*.service unit')
     a = ap.parse_args(argv)
     try:

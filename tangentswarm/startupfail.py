@@ -16,6 +16,8 @@ So:
 import json
 from datetime import datetime
 
+from . import localcfg
+
 STARTUP_FAILURE = 'startup_failure'
 
 
@@ -100,12 +102,12 @@ def tell_once(repo, pr, head, failed, runs=None, send=None, st=None):
     st = st or alerts.state()
     with alerts.once_lock(once):
         if alerts.done_now(st, once):
-            return f'Michal was already told about the startup failure on {head[:8]}'
+            return f'{localcfg.HUMAN} was already told about the startup failure on {head[:8]}'
         ok, note = (send or send_notice)(notice(repo, pr, head, failed, runs), once, pr=int(pr))
         if not ok:
             return f'the startup-failure notice was not delivered ({note}); the next pass tries again'
         st.mark(once)
-    return f'told Michal: GitHub could not start the checks on {head[:8]} ({note})'
+    return f'told {localcfg.HUMAN}: GitHub could not start the checks on {head[:8]} ({note})'
 
 
 def check(repo, pr, head, read=None, send=None):

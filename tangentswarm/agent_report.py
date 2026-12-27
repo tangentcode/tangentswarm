@@ -42,7 +42,7 @@ import re
 import time
 from pathlib import Path
 
-from . import questioncard
+from . import localcfg, questioncard
 
 STATES = ('done', 'needs-input', 'blocked', 'working')
 ALIASES = {'needs_input': 'needs-input', 'question': 'needs-input', 'input': 'needs-input',
@@ -185,7 +185,7 @@ def accept(state, pr, window, message=None, question=None, agent=None, principal
     nxt = {'done': 'end your turn now: once you are idle the swarm hands off the PR and closes this Claude '
                    'with /exit (the window stays)' + stop,
            'needs-input': 'end your turn now: the question goes on the ticket, the card moves to Needs Input, '
-                          'and this Claude is closed until Michal answers; the answer resumes you' + stop,
+                          f'and this Claude is closed until {localcfg.HUMAN} answers; the answer resumes you' + stop,
            'blocked': 'the blocker goes on the ticket and the card moves to Needs Input; wait for a reply'}
     return dict(ok=True, state=rep['state'], pr=rep['pr'], event=row, queued=q.get('queued'), next=nxt[rep['state']])
 

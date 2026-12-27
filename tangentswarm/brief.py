@@ -29,8 +29,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import localcfg
+
 BRIEF_DIR = Path(os.environ.get('SWARM_BRIEF_DIR', str(Path.home() / 'var' / 'briefs')))
-REPO = os.environ.get('SWARM_BRIEF_REPO', 'tangentcode/platform')
+REPO = os.environ.get('SWARM_BRIEF_REPO') or localcfg.MAIN_REPO
 START = '<!-- swarm-brief:start -->'
 END = '<!-- swarm-brief:end -->'
 SECTION_RE = re.compile(re.escape(START) + r'.*?' + re.escape(END) + r'\n?', re.S)

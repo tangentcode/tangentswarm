@@ -60,14 +60,14 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board, boards, gatelock
+from . import board, boards, gatelock, localcfg
 
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
 POLL = int(os.environ.get('SWARM_PROMOTE_POLL', '30'))
 STOP_LOG = Path.home() / '.local' / 'state' / 'swarm-flow' / 'stop-hook.log'
 RETRY = int(os.environ.get('SWARM_PROMOTE_RETRY', '5'))
-REPO = 'tangentcode/platform'
+REPO = board.PLATFORM_REPO
 BOARD_EVERY = int(os.environ.get('SWARM_BOARD_EVERY', '300'))  # s between passes of a board without staging (#45)
 DEPLOY_LAG = int(os.environ.get('SWARM_DEPLOY_LAG', '600'))  # s before a staging deploy lag wakes swarmbot (#37)
 LAG_EVERY = 60  # s between deploy-lag checks
@@ -467,7 +467,7 @@ class Promoter:
             work = (work_sha or self.work_sha)()
             if work and ptw != work and work != self.redeployed and not first:
                 self.redeployed = work
-                note = (start or stagingdeploy.start)(f"ptw serves {(ptw or '-')[:8]}, origin work is {work[:8]}")
+                note = (start or stagingdeploy.start)(f"{stagingdeploy.SITE} serves {(ptw or '-')[:8]}, origin work is {work[:8]}")
                 say(note)
                 out.append(note)
         return out
@@ -693,7 +693,7 @@ class Promoter:
         try:
             sent, left = (retry or p6launch.retry_pending)()
             if sent or left:
-                say(f"p6launch: {sent} kept MethBot exception(s) sent, {left} still kept")
+                say(f"p6launch: {sent} kept owner bot exception(s) sent, {left} still kept")
         except Exception as e:
             say(f"p6launch retry: {type(e).__name__}: {e}")
 
@@ -1292,6 +1292,7 @@ def main(argv=None):
     ap.add_argument('--once', action='store_true')
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args(argv)
+    localcfg.require('swarm-promoted')
     from . import eventdb
     eventdb.set_source('daemon')
     if not a.dry_run:

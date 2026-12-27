@@ -31,14 +31,16 @@ import os
 import subprocess
 from pathlib import Path
 
+from . import localcfg
+
 HOME = Path.home()
 EVENTS = Path(os.environ.get('SWARM_GITHUB_EVENTS', str(HOME / 'relay' / 'github-events.jsonl')))
 STATE_DIR = Path(os.environ.get('SWARM_FLOW_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'pull.json'))).parent
 OFFSET = Path(os.environ.get('SWARM_EVENTS_OFFSET', str(STATE_DIR / 'events.offset')))
-REPO = 'tangentcode/platform'
+REPO = localcfg.MAIN_REPO
 CODEX = 'chatgpt-codex-connector'
 MN_UNIT = os.environ.get('SWARM_MN_UNIT', 'mn-workflow.service')
-MN_CONFIG = Path(os.environ.get('SWARM_MN_CONFIG', str(HOME / 'ver' / 'mn-workflow' / 'config.json')))
+MN_CONFIG = Path(os.environ.get('SWARM_MN_CONFIG', str(localcfg.WORKTREES / 'mn-workflow' / 'config.json')))
 MN_PENDING = Path(os.environ.get('SWARM_MN_PENDING', str(STATE_DIR / 'mn-pending')))
 REVIEW_ACTIONS = ('submitted', None, '')  # an old record without "action" is a submit
 
@@ -128,7 +130,7 @@ def mn_repos(path=None):
 
 
 def _short(repo):
-    return 'platform' if repo == REPO else repo
+    return localcfg.MAIN_NAME if repo == REPO else repo
 
 
 def actions(rec, repos=None):
@@ -154,12 +156,12 @@ def actions(rec, repos=None):
         return []
     if ev == 'pull_request' and rec.get('action') == 'edited' and rec.get('pr'):
         n = rec['pr']
-        why = f"pull_request edited on platform#{n} (a body edit: screenshots?)"
+        why = f"pull_request edited on {_short(repo)}#{n} (a body edit: screenshots?)"
         return [('gate', n, why), ('minbot', n, why)]
     if ev == 'issue_comment' and rec.get('is_pr') and is_codex(rec.get('commenter')) and rec.get('issue') \
             and rec.get('action') in ('created', None, ''):  # an edited comment is no new result
         n = rec['issue']
-        why = f"Codex comment on platform#{n}"
+        why = f"Codex comment on {_short(repo)}#{n}"
         return ([('mn', n, why)] if mn_ok else []) + [('minbot', n, why)]
     return []
 

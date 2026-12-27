@@ -42,19 +42,28 @@ import tempfile
 import time
 from pathlib import Path
 
-REPO = 'tangentcode/platform'
-ENTRY = '/usr/local/lib/platform-deploy/redeploy-entry.sh'
-DEPLOY_USER = 'michal'
-AVO, AVO_AUTH = 'https://web.minavo.app', 'https://auth.minavo.app'
-# (target, [(check script, arguments; SHA is the deployed sha)]) in run order
+from . import config, localcfg
+
+REPO = localcfg.MAIN_REPO
+ENTRY = localcfg.text('platform_main', 'entry')       # the deploy script of the host
+DEPLOY_USER = localcfg.text('platform_main', 'user')  # sudo runs it as this user
 SHA = '{sha}'
-TARGETS = (
-    ('main', (('check-live-sha.sh', 'https://make.minneron.com/build-sha.txt', SHA),)),
-    ('auth-minneron', ()),
-    ('ceo-main', (('check-live-sha.sh', 'https://web.ceomatic.com/build-sha.txt', SHA),)),
-    ('auth-ceomatic', ()),
-    ('avo-main', (('check-live-sha.sh', f'{AVO}/build-sha.txt', SHA), ('check-site-auth.sh', AVO, AVO_AUTH))),
-)
+
+
+def targets():
+    """[platform_main] targets: ((target, ((check script, *arguments), ...)), ...) in run order.
+    An argument {sha} is the deployed sha. A wrong shape raises: a target must not lose its check."""
+    out = []
+    for t in config.get('platform_main', 'targets', default=[]) or []:
+        checks = t.get('checks', []) if isinstance(t, dict) else None
+        if not isinstance(checks, list) or not isinstance(t.get('name'), str) or not t['name'] or not all(
+                isinstance(c, list) and c and all(isinstance(x, str) for x in c) for c in checks):
+            raise ValueError(f'[platform_main] targets: each needs a name and a list of checks (got {t!r})')
+        out.append((t['name'], tuple(tuple(c) for c in checks)))
+    return tuple(out)
+
+
+TARGETS = targets()
 DEPLOY_TIMEOUT = int(os.environ.get('SWARM_PLATFORM_MAIN_TIMEOUT', '2400'))  # s; the entry stops itself first
 CHECK_TIMEOUT = int(os.environ.get('SWARM_PLATFORM_MAIN_CHECK_TIMEOUT', '300'))
 KILL_GRACE = 60  # s from SIGTERM (sudo passes it on; redeploy.sh restores the docroot) to SIGKILL
@@ -256,6 +265,10 @@ def main(argv=None):
     ap.add_argument('--force', action='store_true', help='deploy every target again, also the ok ones')
     a = ap.parse_args(argv)
     if a.cmd == 'run':
+        lost = [k for k, v in (('entry', ENTRY), ('user', DEPLOY_USER), ('targets', TARGETS)) if not v]
+        if lost:  # never a green run that deployed nothing
+            print(f"swarm-platform-main: [platform_main] {', '.join(lost)} not set in {config.path()}", file=sys.stderr)
+            return 2
         return Runner().run(force=a.force)
     st = read_state()
     if not st:

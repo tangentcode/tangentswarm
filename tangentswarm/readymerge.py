@@ -88,7 +88,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, statematrix
+from . import board, localcfg, statematrix
 
 MERGEABLE_TRIES = 3
 MERGEABLE_WAIT = 3.0
@@ -377,7 +377,7 @@ class ReadyMerge:
             return self.send_back(item, self.why_back)
         if self.b.holds_merge(self.repo):  # tangentswarm #356: Michal merges this repo by hand
             self.wait = True
-            return self.result('refused', f"{self.repo} has hold_merge: no tool merges its PRs; Michal merges "
+            return self.result('refused', f"{self.repo} has hold_merge: no tool merges its PRs; {localcfg.HUMAN} merges "
                                           f"#{self.n} by hand: it stays in Ready")
         rec = staged(self.repo, self.n)
         staged_at = rec.get('head')

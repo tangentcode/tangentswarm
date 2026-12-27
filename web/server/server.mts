@@ -1050,10 +1050,12 @@ function boardColumnIndex() {
   if (colMemo && colMemo.key === key) return colMemo.index;
   const index = columnIndex(boardCache, swarmKeys);   // 'owner/repo#n' (lower case) -> {status, board}
   // #690: the snapshot names a column by the swarm's name ("Parked", "Pending"): show the live one
-  const p4Key = swarmKeys.find((k) => k.endsWith('/4')) || boardKey('tangentcode', 4);
+  // The snapshot is of the first configured board, the [project] entry (#874).
+  const p4Key = swarmKeys[0] || '';
+  const p4Number = Number(p4Key.split('/')[1]) || 0;
   const p4Options = ((boardCache.get(p4Key) || {}).board || {}).options;
   for (const c of (p4 && p4.cards) || []) {
-    if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: liveColumn(c.status, p4Options), board: 4 });
+    if (c.repo && c.number && c.status) index.set(`${c.repo.toLowerCase()}#${c.number}`, { status: liveColumn(c.status, p4Options), board: p4Number });
   }
   colMemo = { key, index };
   return index;

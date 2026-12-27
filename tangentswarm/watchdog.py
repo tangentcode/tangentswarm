@@ -48,11 +48,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import board
+from . import board, localcfg
 
 HOME = Path.home()
-REPO = 'tangentcode/platform'
-PLATFORM_GIT = HOME / 'ver' / 'platform'
+REPO = localcfg.MAIN_REPO
+PLATFORM_GIT = localcfg.MAIN_CLONE
 CODEX_EVERY = int(os.environ.get('SWARM_CODEX_CHECK', '300'))
 CODEX_SILENT = int(os.environ.get('SWARM_CODEX_SILENT', '1800'))
 SWEEP_EVERY = int(os.environ.get('SWARM_SWEEP_EVERY', '3600'))
@@ -128,7 +128,8 @@ def _ts(iso):
 
 # -- Codex outage (item 3) -----------------------------------------------------------------
 
-CODEX_Q = ('query{{repository(owner:"tangentcode",name:"platform"){{p: pullRequest(number:{n}){{headRefOid '
+CODEX_Q = (f'query{{{{repository(owner:"{localcfg.MAIN_OWNER}",name:"{localcfg.MAIN_NAME}"){{{{'
+           'p: pullRequest(number:{n}){{headRefOid '
            'comments(last:40){{nodes{{author{{login}} body createdAt}}}} '
            'reviews(last:20){{nodes{{author{{login}} submittedAt commit{{oid}}}}}}}}}}}}')
 

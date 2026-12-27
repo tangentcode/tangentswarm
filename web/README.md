@@ -76,9 +76,8 @@ move an issue card.
   project shows up with no code change. When that read fails, the last list stays; with no
   list, the page shows the configured boards.
   - Each board has a short label on the grid (`mn`, `meth`, `imp`, `tcode`, `bex`). The full
-    name is the tooltip. The labels of tangentcode are built in
-    (`webconfig.DEFAULT_BOARD_LABELS`); `[web] board_labels` in the config adds or replaces
-    one, keyed `"owner/number"`. A board with no label shows a slug of its GitHub title.
+    name is the tooltip. The labels are `[web] board_labels`
+    in the config, keyed `"owner/number"`. A board with no label shows a slug of its GitHub title.
   - A board that the swarm does not run is marked "read-only". The whole page is read-only.
   - The board tabs (tangentswarm #637, `src/board-pick.ts`). A plain click shows only that
     board, or All boards. A Ctrl-click (Cmd-click on macOS) adds the board to the selection
@@ -152,9 +151,8 @@ move an issue card.
     number, for example `meth-634`, `imp-2` or `mn-913`. The tooltip names the board and the
     repository. The row has no issue or PR badge; the "N PRs" count is at the end.
     A repo can have its own prefix (tangentswarm #770): `tangentcode/minbot` rows are `mb-5`,
-    `mb-8`, while the other repos of Project 6 keep `meth-`. The prefixes are built in
-    (`webconfig.DEFAULT_REPO_PREFIXES`); `[web] repo_prefixes` in the config adds or replaces
-    one, keyed `"owner/repo"`, and an empty value removes one. The sort, the search and the
+    `mb-8`, while the other repos of Project 6 keep `meth-`. The prefixes are `[web] repo_prefixes`
+    in the config, keyed `"owner/repo"`. The sort, the search and the
     row popover use the same ID. The board label on the Boards grid does not change.
   - The stopwatch column (tangentswarm #664) is a narrow column after the ID. It shows the time
     since the last real touch of the issue or of a linked PR, at most 3 characters (`<1m`,

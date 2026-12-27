@@ -32,22 +32,12 @@ SITE_PIN_FILE = 'site-login-pin'            # in the config directory, mode 0600
 SITE_SECRET_FILE = 'site-session-secret'    # in the config directory, mode 0600
 
 # The short label of each board on the Boards grid, keyed "owner/number" (a project number is
-# not unique across owners). Michal's labels (tangentswarm #512, 2026-12-13). [web] board_labels
-# adds to them or replaces them; a board with no label shows a slug of its GitHub title.
-DEFAULT_BOARD_LABELS = {
-    'tangentcode/4': 'mn',
-    'tangentcode/5': 'imp',
-    'tangentcode/6': 'meth',
-    'tangentcode/8': 'tcode',
-    'tangentcode/9': 'bex',
-}
+# not unique across owners), is [web] board_labels (tangentswarm #512, #874). A board with no
+# label shows a slug of its GitHub title.
 
 # The ticket prefix of a repo, keyed "owner/repo" (tangentswarm #770, Michal 2026-12-20). The
 # Table view ID of a row of such a repo is this prefix and its number (mb-5), not the label of
-# its board (meth-5). [web] repo_prefixes adds to them or replaces them; an empty entry removes one.
-DEFAULT_REPO_PREFIXES = {
-    'tangentcode/minbot': 'mb',
-}
+# its board (meth-5). They are [web] repo_prefixes; an empty entry is no prefix.
 
 # The short title of each bar of the usage strip, keyed by account (tangentswarm #661,
 # Michal 2026-12-17). [web] bar_labels replaces any of them; an empty or unknown entry is ignored.
@@ -85,34 +75,22 @@ def parked_dir():
     return path('parked_dir', str(parking.SCREENS))
 
 
-def board_labels():
-    """{"owner/number": label}: DEFAULT_BOARD_LABELS, then the [web] board_labels table on top.
+def _labels(key):
+    """The [web] table key as {lower-case name: label}, with no empty label. {} for no table."""
+    table = _config.get('web', key, default=None)
+    out = {str(k).strip().lower(): v.strip() for k, v in (table.items() if isinstance(table, dict) else ())
+           if isinstance(v, str)}
+    return {k: v for k, v in out.items() if v}
 
-    Keys are lower case. An empty label in the config removes the default one."""
-    out = dict(DEFAULT_BOARD_LABELS)
-    table = _config.get('web', 'board_labels', default=None)
-    for k, v in (table.items() if isinstance(table, dict) else ()):
-        key, label = str(k).strip().lower(), str(v).strip() if isinstance(v, str) else ''
-        if label:
-            out[key] = label
-        else:
-            out.pop(key, None)
-    return out
+
+def board_labels():
+    """{"owner/number": label}: [web] board_labels. Keys are lower case."""
+    return _labels('board_labels')
 
 
 def repo_prefixes():
-    """{"owner/repo": prefix}: DEFAULT_REPO_PREFIXES, then the [web] repo_prefixes table on top.
-
-    Keys are lower case. An empty prefix in the config removes the default one."""
-    out = dict(DEFAULT_REPO_PREFIXES)
-    table = _config.get('web', 'repo_prefixes', default=None)
-    for k, v in (table.items() if isinstance(table, dict) else ()):
-        key, prefix = str(k).strip().lower(), str(v).strip() if isinstance(v, str) else ''
-        if prefix:
-            out[key] = prefix
-        else:
-            out.pop(key, None)
-    return out
+    """{"owner/repo": prefix}: [web] repo_prefixes. Keys are lower case."""
+    return _labels('repo_prefixes')
 
 
 def web_root():

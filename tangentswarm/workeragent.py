@@ -30,7 +30,7 @@ import sys
 import time
 from datetime import datetime
 
-from . import board
+from . import board, localcfg
 
 LABEL_PREFIX = 'agent:'
 DEFAULT = 'claude'
@@ -117,7 +117,7 @@ def problems(agent, installed=_installed, verified=_verified, mcp=has_swarm_mcp)
                    "so the brief line and tell-agent cannot know when its prompt is empty")
     if installed(agent) and not mcp(agent):
         out.append(f"needs_input and handoff: {agent} has no tangentswarm MCP server (`{agent} mcp list`), "
-                   "so it cannot ask Michal or report done")
+                   f"so it cannot ask {localcfg.HUMAN} or report done")
     out += [c.format(agent=agent) for c in CLAUDE_ONLY]
     return out
 
@@ -168,7 +168,7 @@ def _rows_of(pr, repo, rows):
             d = json.loads(r.get('body') or '{}')
             ok = d.get('board') == b.number and len(b.repos) == 1
         else:
-            ok = (rrepo or 'tangentcode/platform') == repo
+            ok = (rrepo or board.PLATFORM_REPO) == repo
         if ok:
             out.append(r)
     return out

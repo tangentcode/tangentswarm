@@ -52,14 +52,14 @@ import threading
 import time
 from pathlib import Path
 
-from . import board
+from . import board, localcfg
 
 HOME = Path.home()
-REPO = 'tangentcode/platform'
+REPO = localcfg.MAIN_REPO
 STATE = Path(os.environ.get('SWARM_SLOTS_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'slots.json')))
 SESSIONS = Path(os.environ.get('SWARM_CLAUDE_SESSIONS', str(HOME / '.claude' / 'sessions')))
 PROJECTS = Path(os.environ.get('SWARM_CLAUDE_PROJECTS', str(HOME / '.claude' / 'projects')))
-WORKTREE_PARENT = Path(os.environ.get('SWARM_WORKTREE_PARENT', str(HOME / 'ver')))
+WORKTREE_PARENT = Path(os.environ.get('SWARM_WORKTREE_PARENT', str(localcfg.WORKTREES)))
 NEW_SLOTS = int(os.environ.get('SWARM_NEW_SLOTS', '3'))              # new-work Claudes to keep running
 NEW_SLOTS_SHORT = int(os.environ.get('SWARM_NEW_SLOTS_SHORT', '4'))  # ... while Ready is short
 REWORK_SLOTS = int(os.environ.get('SWARM_REWORK_SLOTS', '3'))
@@ -174,7 +174,7 @@ def et_now():
 def is_platform_worktree(cwd):
     """A worker worktree ~/ver/platform.<slug> (the main checkout ~/ver/platform is not one)."""
     p = Path(cwd or '')
-    return p.parent == WORKTREE_PARENT and p.name.startswith('platform.')
+    return p.parent == WORKTREE_PARENT and p.name.startswith(localcfg.MAIN_TREE_PREFIX)
 
 
 def _alive(pid):
@@ -573,7 +573,7 @@ def _tmux_modules(src=None):
     return [importlib.import_module(f'{TMUX_PKG}.{m}') for m in ('agents', 'registry', 'tmux')]
 
 
-PLATFORM_REPO = 'tangentcode/platform'  # the repo rest_pr_branch reads (platform workers only)
+PLATFORM_REPO = localcfg.MAIN_REPO  # the repo rest_pr_branch reads (platform workers only)
 
 
 def make_host(sp):
@@ -905,7 +905,7 @@ def _folder_worktree(host, n):
     branch = host.pr_branch(str(n))
     if not branch:
         return 'GitHub has no PR'
-    wt = WORKTREE_PARENT / ('platform.' + branch_slug(branch))
+    wt = WORKTREE_PARENT / (localcfg.MAIN_TREE_PREFIX + branch_slug(branch))
     return (str(wt), branch) if wt.is_dir() else f"no folder {wt}"
 
 

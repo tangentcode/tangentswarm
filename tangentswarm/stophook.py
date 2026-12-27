@@ -68,14 +68,14 @@ import sys
 import time
 from pathlib import Path
 
-from . import board
+from . import board, localcfg
 
 HOME = Path.home()
 STATE_DIR = Path(os.environ.get('SWARM_FLOW_STATE', str(HOME / '.local' / 'state' / 'swarm-flow' / 'pull.json'))).parent
 LOG = Path(os.environ.get('SWARM_STOP_HOOK_LOG', str(STATE_DIR / 'stop-hook.log')))
 SEEN = Path(os.environ.get('SWARM_STOP_HOOK_SEEN', str(STATE_DIR / 'stop-hook-seen.json')))
 LOCKS = Path(os.environ.get('SWARM_STOP_HOOK_LOCKS', str(Path.home() / '.cache' / 'swarm-stop-hook-locks')))
-REPO = 'tangentcode/platform'
+REPO = board.PLATFORM_REPO
 HANDED = 'handed:'  # SEEN key prefix: this head's last run ended in a handoff
 HEAD_TRIES, HEAD_WAIT = 4, 5  # GitHub may show the new head a few seconds after the push
 
@@ -199,9 +199,6 @@ def pushed_head(cwd):
     return branch, head
 
 
-WORKTREE_PREFIXES = ('platform.', 'tangentswarm.', 'methodology.')
-
-
 def branch_slug(branch):
     """A branch as a worktree folder or window names it: '/' becomes '-' (swarm_parking.branch_slug)."""
     return (branch or '').replace('/', '-')
@@ -209,9 +206,9 @@ def branch_slug(branch):
 
 def worktree_prefixes():
     """'<repo name>.' of every repo whose workers have ~/ver/<repo name>.<slug> trees: the
-    fixed ones and every board repo, read at call time (tangentswarm #364, Codex on #385: a
+    board repos, read at call time (tangentswarm #364, Codex on #385: a
     minbot worker on a -vN copy was not found by its folder)."""
-    return tuple(dict.fromkeys(WORKTREE_PREFIXES + tuple(f"{board._name(r)}." for r in board.all_repos())))
+    return tuple(dict.fromkeys(f"{board._name(r)}." for r in board.all_repos()))
 
 
 def folder_slug(cwd):
@@ -336,10 +333,11 @@ def minbot_check(n):
 # or in quotes ('the PR body still says "question for Michal"') is a status note, not an ask
 # (tangentswarm #808, platform #1072).
 WAITING_RE = __import__('re').compile(
-    r'partial scope|waiting (?:for|on) (?:a |your |michal.s )?decision|needs? (?:a |your |michal.s )?decision|'
-    r'(?<!["\'`\u201c\u2018])(?<!["\'`\u201c\u2018][*_])(?<!["\'`\u201c\u2018][*_]{2})\bquestions? for michal(?:\*\*|__|\*|_)?[ \t]*:|'
+    r'partial scope|waiting (?:for|on) (?:a |your |' + localcfg.HUMAN_RE + r'.s )?decision|'
+    r'needs? (?:a |your |' + localcfg.HUMAN_RE + r'.s )?decision|'
+    r'(?<!["\'`\u201c\u2018])(?<!["\'`\u201c\u2018][*_])(?<!["\'`\u201c\u2018][*_]{2})\bquestions? for ' + localcfg.HUMAN_RE + r'(?:\*\*|__|\*|_)?[ \t]*:|'
     r'(?:confirm|answer|decide|approve|tell me|let me know|your (?:ok|okay|go-ahead|answer|decision|input|approval)|'
-    r'michal)[^.?!\n]{0,120}before i (?:go on|continue)', __import__('re').I)
+    + localcfg.HUMAN_RE + r')[^.?!\n]{0,120}before i (?:go on|continue)', __import__('re').I)
 QUESTION_MARK = '<!-- swarm-needs-input -->'
 
 
@@ -451,7 +449,7 @@ def needs_input(cwd, branch, transcript, g=None, dry=False, out=None, sh=None, m
     every = qc.targets(n, issues)
     todo = [t for t in every if not seen(key + t[2])]
     if not todo:
-        return say(f"{branch}: the question was already handed to Michal: no handoff", out)
+        return say(f"{branch}: the question was already handed to {localcfg.HUMAN}: no handoff", out)
     if answered(key, col):  # Codex on #171: a post retry after the answer never moves the card back
         return say(f"#{n}: the question went to Needs Input before and the card is now in {col} "
                    "(answered): not moved again, not posted again", out)
@@ -520,10 +518,10 @@ def not_asked(n, col, q, why, dry, out):
 
 
 GONE_ON = ':go-on'  # tangentswarm #762: the worker was told to go on with this own-step question
-GO_ON = ("#{n}: your last text asks only about your own next step: {q} That is not a question for Michal "
-         "(Needs Input is only for a real question for Michal). Do not ask it: do the step yourself. Run "
+GO_ON = (f"#{{n}}: your last text asks only about your own next step: {{q}} That is not a question for {localcfg.HUMAN} "
+         f"(Needs Input is only for a real question for {localcfg.HUMAN}). Do not ask it: do the step yourself. Run "
          "tests in the foreground, so that nothing of yours runs after your turn. Then push and call "
-         "handoff. Ask with needs_input only when Michal must decide or approve something.")
+         f"handoff. Ask with needs_input only when {localcfg.HUMAN} must decide or approve something.")
 
 
 def own_step(n, col, key, q, dry, out, tell, force, outcome):
@@ -1045,7 +1043,7 @@ def install(worktree, command=None):
 
 def worktrees():
     from . import slots
-    return sorted(p for p in slots.WORKTREE_PARENT.glob('platform.*') if p.is_dir())
+    return sorted(p for p in slots.WORKTREE_PARENT.glob(localcfg.MAIN_TREE_PREFIX + '*') if p.is_dir())
 
 
 # -- the hook ----------------------------------------------------------------------------

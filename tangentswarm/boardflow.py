@@ -27,7 +27,7 @@ Run as `swarm-advance --minbot N --repo OWNER/NAME` and `swarm-advance --promote
 """
 import hashlib
 
-from . import board, boards
+from . import board, boards, localcfg
 
 
 def _say(adv, line):
@@ -220,7 +220,7 @@ def minbot_repo(adv, n, repo, card=None, seen=None, details=None):
     from . import readymerge  # tangentswarm #212: no staging site: this pass is the Merging step
     readymerge.note_staged(repo, n, card['head'], to)
     _say(adv, f"MinBot-pass {repo}#{n} at {head[:8]}: Auto Review -> {to}"
-         + (' (human-review: Michal tests it and moves it to Ready)' if to == board.HUMAN_REVIEW else ''))
+         + (f' (human-review: {localcfg.HUMAN} tests it and moves it to Ready)' if to == board.HUMAN_REVIEW else ''))
     if to == board.READY:
         from . import readywake  # tangentswarm #208: a backup of the webhook's wake (once per head)
         _say(adv, readywake.wake(b.number, repo, n, head))

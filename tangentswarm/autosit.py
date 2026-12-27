@@ -48,7 +48,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, sitting
+from . import board, localcfg, sitting
 from . import config as _config
 
 HOURS = float(_config.get('sitting', 'auto_review_hours', default=4))
@@ -110,10 +110,10 @@ def recheck_args(p):
 NEXT = {
     'conflict': 'the re-check sends it back to rework',
     'threads': 'the re-check sends it back to rework',
-    'question': 'it waits for an answer from Michal',
+    'question': f'it waits for an answer from {localcfg.HUMAN}',
     'draft': 'it is a draft; its worker must mark it ready',
     'head': 'its head moved; the re-check uses the new head',
-    'startup': 'Michal is told; the checks must be started again on GitHub',
+    'startup': f'{localcfg.HUMAN} is told; the checks must be started again on GitHub',
 }
 
 

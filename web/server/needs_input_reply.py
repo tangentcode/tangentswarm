@@ -42,7 +42,7 @@ from datetime import datetime
 
 import webconfig  # noqa: F401  (puts the tangentswarm package on sys.path)
 import why_card
-from tangentswarm import board, boardcache, colsweep, eventdb, ghretry, needsinput, paths, webhook
+from tangentswarm import board, boardcache, colsweep, eventdb, ghretry, localcfg, needsinput, paths, webhook
 
 MAX_TEXT = 4000
 CLAIM_S = 60          # s a 'posting' claim holds
@@ -247,11 +247,11 @@ def compose(sh, r, now):
     text = r['text']
     if login.lower() != webhook.MICHAL:
         stamp = datetime.fromtimestamp(now, eventdb.ET).strftime('%Y-%m-%d %-I:%M %p ET')
-        text = f'Michal ({stamp}, status page): {text}'
+        text = f'{localcfg.HUMAN} ({stamp}, status page): {text}'
     body = f"{text}\n\n{marker(r['id'])}"
     user = {'login': login}
     if login.lower() != webhook.MICHAL and not webhook.is_minbot_app(user):
-        raise Refused(500, f"the server's GitHub login {login} cannot answer for Michal")
+        raise Refused(500, f"the server's GitHub login {login} cannot answer for {localcfg.HUMAN}")
     if not webhook.michal_said({'user': user, 'body': body}) or webhook.worker_status(text) \
             or webhook.is_codex(user, body):
         raise Refused(400, 'The swarm reads this text as its own status text, not as your answer. Change the '

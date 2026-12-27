@@ -23,6 +23,8 @@ import sys
 import time
 from pathlib import Path
 
+from . import localcfg
+
 HOME = Path.home()
 BIN = Path(os.environ.get('SWARM_TICK_BIN', str(HOME / 'bin')))
 SLICE = os.environ.get('SWARM_SLICE', 'swarm-workers.slice')
@@ -209,7 +211,7 @@ def clean_env(env=None):
 
 def worktree_of(branch):
     """The worktree path that swarm-start-scoped uses for branch."""
-    return HOME / 'ver' / ('platform.' + branch.replace('/', '-'))
+    return localcfg.WORKTREES / (localcfg.MAIN_TREE_PREFIX + branch.replace('/', '-'))
 
 
 def claude_live(branch, refuse=None):
@@ -330,14 +332,14 @@ def start_window(branch, pr, host=None):
     <code>-<PR>-<branch> name: swarm-start-scoped then reuses that window or refuses."""
     from . import board, swarm_parking as sp
     wt = worktree_of(branch)
-    want = f"{board.window_code('tangentcode/platform') or 'mn'}-{int(pr)}-{sp.branch_slug(branch)}"
+    want = f"{board.window_code(PLATFORM)}-{int(pr)}-{sp.branch_slug(branch)}"
     try:
         return sp.worktree_window(host or sp.Host(), wt, want)
     except Exception:
         return want
 
 
-PLATFORM = 'tangentcode/platform'  # the repo of swarm-launch's workers (worktree_of, start_window)
+PLATFORM = localcfg.MAIN_REPO  # the repo of swarm-launch's workers (worktree_of, start_window)
 
 
 def launch(branch, window=None, pr=None, brief=None, start=start_scoped, send=send_brief, window_of=start_window,

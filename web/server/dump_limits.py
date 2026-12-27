@@ -278,7 +278,7 @@ def anthropic_api_key():
 
 
 # ---------------------------------------------------------------- Grok, Muse (swarm-usage rows)
-USAGE_ROWS = (("Grok", "Grok (Grok Bot account)", "xAI Grok subscription, pushed by a MethBot routine"),
+USAGE_ROWS = (("Grok", "Grok (Grok Bot account)", "xAI Grok subscription, pushed by a bot routine"),
               ("Muse", "Muse (muse CLI)", "Muse subscription (`muse usage --json`)"))
 
 
