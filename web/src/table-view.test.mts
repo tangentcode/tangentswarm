@@ -923,61 +923,100 @@ describe('the column solo (#666)', () => {
   const opts = {now: NOW}
   const dimOf = (t: ReturnType<typeof buildTable>) => Object.fromEntries(rowsOf(t).map((r) => [`${r.board.label}-${r.number}`, r.dim || '']))
 
-  it('toggles: a Ctrl-click solos a column, a second one on it ends the solo, another column moves it', () => {
-    expect(clickSolo('', 'Active')).toBe('Active')
-    expect(clickSolo('Active', 'Active')).toBe('')
-    expect(clickSolo('active', 'Active')).toBe('')
-    expect(clickSolo('Active', 'Triage')).toBe('Triage')
+  it('toggles: a Ctrl-click adds a column, a second one on it takes it out, the last one out ends the solo (#882)', () => {
+    expect(clickSolo([], 'Active')).toEqual(['Active'])
+    expect(clickSolo(['Active'], 'Active')).toEqual([])
+    expect(clickSolo(['active'], 'Active')).toEqual([])
+    const one = ['Active']
+    expect(clickSolo(one, 'Triage')).toEqual(['Active', 'Triage'])
+    expect(one).toEqual(['Active'])                              // the old list is not changed
+    expect(clickSolo(['Active', 'Triage', 'Done'], 'triage')).toEqual(['Active', 'Done'])
+  })
+
+  it('shows the union of the soloed columns, each row once (#882)', () => {
+    const t = buildTable([b], 'all', false, {...opts, solo: ['Auto Review', 'Triage']})
+    expect(nums(t).sort()).toEqual([1, 2, 9])
+    expect(t.solo).toEqual(['Triage', 'Auto Review'])            // in table order, not click order
+    expect(t.soloRows).toBe(3)
+    // #2 has a mark in both columns: one row
+    expect(nums(buildTable([b], 'all', false, {...opts, solo: ['Active', 'Auto Review']}))).toEqual([2])
+    // the same column twice, in another case, is one column
+    expect(buildTable([b], 'all', false, {...opts, solo: ['Triage', 'triage', ' ']}).solo).toEqual(['Triage'])
+  })
+
+  it('the union shows the rows that the filters hide dimmed, and a search narrows it (#882)', () => {
+    const t = buildTable([b, other], 'tangentcode/4', false, {...opts, solo: ['Triage', 'Deferred']})
+    expect(dimOf(t)).toEqual({'mn-1': '', 'mn-9': '', 'mn-4': 'only in hidden columns: Deferred', 'imp-2': 'on board imp, which is not picked'})
+    expect(nums(buildTable([b], 'all', false, {...opts, solo: ['Triage', 'Active'], query: 'search'}))).toEqual([2])
+  })
+
+  it('marks each soloed head and names all of them in the note (#882)', () => {
+    const h = tableHtml(buildTable([b], 'all', false, {...opts, solo: ['Active', 'Triage']}))
+    const heads = [...h.matchAll(/<th class="col([^"]*)"[^>]*data-col="([^"]*)" title="([^"]*)"/g)]
+    expect(heads.filter((m) => m[1].includes(' solo')).map((m) => m[2])).toEqual(['Triage', 'Active'])
+    for (const m of heads) expect(m[3]).toContain(m[1].includes(' solo') ? 'to take it out of the focus' : 'to add this column to the focus')
+    expect(h).toContain('Focus: Triage, Active. 3 rows')
+    expect((h.match(/class="tv-unsolo"/g) || []).length).toBe(1)
+    expect(h.replace(/class="[^"]*"/g, '')).not.toMatch(/solo/i)   // the page text says "focus"
+  })
+
+  it('keeps a soloed column that no board has any more in the note, so the button can clear it (#882)', () => {
+    const t = buildTable([b], 'all', false, {...opts, solo: ['Gone', 'Triage']})
+    expect(t.solo).toEqual(['Triage', 'Gone'])
+    expect(nums(t).sort()).toEqual([1, 9])
+    const h = tableHtml(buildTable([b], 'all', false, {...opts, solo: ['Gone']}))
+    expect(h).toContain('Focus: Gone. 0 rows')
+    expect(h).toContain('class="tv-unsolo"')
   })
 
   it('keeps only the rows with a mark in the soloed column, the PR marks included', () => {
-    const t = buildTable([b], 'all', false, {...opts, solo: 'Auto Review'})
+    const t = buildTable([b], 'all', false, {...opts, solo: ['Auto Review']})
     expect(nums(t)).toEqual([2])                                 // the issue row of the PR in Auto Review
-    expect(t.solo).toBe('Auto Review')
+    expect(t.solo).toEqual(['Auto Review'])
     expect(t.soloRows).toBe(1)
     expect(t.dimmed).toBe(0)
-    expect(nums(buildTable([b], 'all', false, {...opts, solo: 'Triage'})).sort()).toEqual([1, 9])
+    expect(nums(buildTable([b], 'all', false, {...opts, solo: ['Triage']})).sort()).toEqual([1, 9])
   })
 
   it('shows dimmed the rows of the column that the filters hide: the board pick and hidden columns', () => {
-    const t = buildTable([b, other], 'tangentcode/4', false, {...opts, solo: 'Triage'})
+    const t = buildTable([b, other], 'tangentcode/4', false, {...opts, solo: ['Triage']})
     expect(dimOf(t)).toEqual({'mn-1': '', 'mn-9': '', 'imp-2': 'on board imp, which is not picked'})
     expect(t.dimmed).toBe(1)
     expect(t.issues).toBe(1)                                     // the counts are of the lit rows
-    const h = buildTable([b], 'all', false, {...opts, solo: 'Deferred'})
+    const h = buildTable([b], 'all', false, {...opts, solo: ['Deferred']})
     expect(dimOf(h)).toEqual({'mn-4': 'only in hidden columns: Deferred'})
   })
 
   it('shows dimmed the Done items before the Done window, and lit the ones in it', () => {
-    const t = buildTable([b], 'all', false, {...opts, solo: 'Done'})
+    const t = buildTable([b], 'all', false, {...opts, solo: ['Done']})
     expect(dimOf(t)).toEqual({'mn-5': 'closed before the Done window', 'mn-8': ''})
   })
 
   it('draws the dimmed rows with the dim class of the search, marks the soloed head and tells how to end it', () => {
-    const h = tableHtml(buildTable([b, other], 'tangentcode/4', false, {...opts, solo: 'triage'}))
+    const h = tableHtml(buildTable([b, other], 'tangentcode/4', false, {...opts, solo: ['triage']}))
     expect(h).toMatch(/<tr class="row clickable dim" data-key="[^"]+#2" title="normally filtered out: on board imp, which is not picked">/)
-    expect(h).toMatch(/<th class="col solo" [^>]*data-col="Triage" title="[^"]*Ctrl-click or Escape to end the solo"/)
+    expect(h).toMatch(/<th class="col solo" [^>]*data-col="Triage" title="[^"]*Ctrl-click or Escape to end the focus"/)
     expect((h.match(/<th class="col[^"]* solo"/g) || []).length).toBe(1)          // only the soloed head
-    expect(h).toContain('Solo: Triage. 3 rows; 1 dimmed')
+    expect(h).toContain('Focus: Triage. 3 rows; 1 dimmed')
     expect(h).toContain('class="tv-unsolo"')
   })
 
   it('keeps the heads when the soloed column has no row, so a Ctrl-click can end it', () => {
-    const h = tableHtml(buildTable([b], 'all', false, {...opts, solo: 'Active', query: 'zzz'}))
+    const h = tableHtml(buildTable([b], 'all', false, {...opts, solo: ['Active'], query: 'zzz'}))
     expect(h).toContain('data-col="Active"')
-    expect(h).toContain('Solo: Active. 0 rows match "zzz"')
+    expect(h).toContain('Focus: Active. 0 rows match "zzz"')
   })
 
   it('keeps only the rows that match both the solo and the search', () => {
-    const t = buildTable([b, other], 'all', false, {...opts, solo: 'Triage', query: 'login'})
+    const t = buildTable([b, other], 'all', false, {...opts, solo: ['Triage'], query: 'login'})
     expect(nums(t)).toEqual([1])
   })
 
   it('gives back exactly the prior view when the solo ends', () => {
     for (const [pick, lanes, o] of [['all', true, {}], ['tangentcode/4', false, {hidden: ['triage'], sort: 'id' as const}]] as const) {
       const before = buildTable([b, other], pick, lanes, {...opts, ...o})
-      buildTable([b, other], pick, lanes, {...opts, ...o, solo: 'Triage'})
-      for (const s of ['', '  ', undefined]) {
+      buildTable([b, other], pick, lanes, {...opts, ...o, solo: ['Triage']})
+      for (const s of [[], ['  '], undefined]) {
         const after = buildTable([b, other], pick, lanes, {...opts, ...o, solo: s})
         expect(after).toEqual(before)
         expect(tableHtml(after)).toBe(tableHtml(before))
@@ -988,7 +1027,7 @@ describe('the column solo (#666)', () => {
   it('never stores the solo', () => {
     const m = new Map<string, string>()
     const s = {getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => { m.set(k, v) }}
-    writeTableOpts(s, {...DEFAULT_OPTS, solo: 'Triage'})
+    writeTableOpts(s, {...DEFAULT_OPTS, solo: ['Triage']})
     expect(m.get(TABLE_KEY)).not.toContain('Triage')
   })
 })
@@ -1036,9 +1075,9 @@ describe('empty columns (#665)', () => {
   })
 
   it('keeps the head of a soloed empty column, so a Ctrl-click can end the solo', () => {
-    const t = buildTable([B], 'all', false, {solo: 'Backlog'})
+    const t = buildTable([B], 'all', false, {solo: ['Backlog']})
     expect(t.columns).toContain('Backlog')
-    expect(t.solo).toBe('Backlog')
+    expect(t.solo).toEqual(['Backlog'])
     expect(tableHtml(t)).toMatch(/<th class="col[^"]* solo"[^>]*data-col="Backlog"/)
     expect(t.columns).not.toContain('Active')
   })

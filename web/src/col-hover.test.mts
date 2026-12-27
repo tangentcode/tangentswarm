@@ -119,14 +119,14 @@ describe('wireColHover', () => {
     wireColHover(root)
     hover(head(root, 'Active'))
     expect(head(root, 'Active').className.split(' ')).toEqual(expect.arrayContaining(['col', 'odd', 'off', HOVER_CLASS]))
-    root.innerHTML = tableHtml(buildTable([board(['Triage', 'Active', 'Review']) as any], 'all', false, {...DEFAULT_OPTS, solo: 'Review'}))
+    root.innerHTML = tableHtml(buildTable([board(['Triage', 'Active', 'Review']) as any], 'all', false, {...DEFAULT_OPTS, solo: ['Review']}))
     markCol(root, 'Review')
     expect(head(root, 'Review').className.split(' ')).toEqual(expect.arrayContaining(['col', 'solo', HOVER_CLASS]))
   })
 
   it('does not change a head click (hide), a Ctrl-click (solo), a long press or a row click', () => {
     const root = mount()
-    const st = {solo: '', opts: {...DEFAULT_OPTS, hidden: []} as TableOpts, row: ''}
+    const st = {solo: [] as string[], opts: {...DEFAULT_OPTS, hidden: []} as TableOpts, row: ''}
     wireColHover(root)
     wireLongPress(root, 'th[data-col]', (th) => { st.solo = clickSolo(st.solo, th.dataset.col!) })
     root.addEventListener('click', (e) => {   // the same order as main.ts
@@ -141,7 +141,7 @@ describe('wireColHover', () => {
     rot.click()
     expect(st.opts.hidden).toEqual(['active'])
     rot.dispatchEvent(new MouseEvent('click', {bubbles: true, ctrlKey: true}))
-    expect(st.solo).toBe('Active')
+    expect(st.solo).toEqual(['Active'])
     const cell = cellsOf(root, 'Triage')[0]
     hover(cell)
     cell.click()

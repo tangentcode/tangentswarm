@@ -1,6 +1,6 @@
 // tangentswarm #696: a long press on a touch screen. A phone has no Ctrl key, so a long press on
-// a Table column label does what a Ctrl-click does on a desktop (#666): it solos the column, or
-// ends the solo.
+// a Table column label does what a Ctrl-click does on a desktop (#666): it adds the column to
+// the solo, or takes it out (#882).
 //
 // Rules:
 // - Only a touch or pen press starts the timer. A mouse keeps its plain click and Ctrl-click.

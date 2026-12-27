@@ -218,6 +218,11 @@ move an issue card.
   - A click on a column label hides the rows whose marks are all in that column, and a second
     click shows them. A hidden column has a struck-out label, and a line under the rows says
     how many are hidden. Deferred and Discuss are hidden by default.
+  - A Ctrl-click or Cmd-click on a column label (a long press on a phone) puts the column in
+    focus: only the rows with a mark in it show (tangentswarm #666). The same on more labels adds
+    their columns, and the table shows the union (tangentswarm #882). The same on a label in
+    focus takes it out. Escape or the "End focus" button clears all of them. The rows that the
+    filters normally hide show dimmed. The column focus is not stored.
   - A column with no item is left out by default (tangentswarm #665). The "Show empty
     columns" toggle, next to Swimlanes and shown only in the Table view, shows all columns.
   - Labels (tangentswarm #871): a row shows every GitHub label of its issue and of the PRs on
@@ -227,12 +232,12 @@ move an issue card.
   - Label filter (tangentswarm #719): the head above Ticket has one pill for each label of the
     rows of the picked boards, under the board tabs. A click on a pill hides the rows with that
     label (also when they have other labels), and a second click shows them. A hidden label is
-    a hollow outline. A Ctrl-click or Cmd-click (a long press on a phone) solos the label: only
+    a hollow outline. A Ctrl-click or Cmd-click (a long press on a phone) puts the label in focus: only
     its rows show, and the other pills are outlines. A row with no label always shows, except
-    during a solo. A Ctrl-click on the soloed pill, or a plain click on any pill, ends the solo.
+    during a focus. A Ctrl-click on the pill in focus, or a plain click on any pill, ends the focus.
     A search finds the rows that the label filter hides, dimmed.
   - The sort, the hidden columns, the Done window, "Show empty columns" and the label filter
-    (hidden labels and the label solo) are kept in localStorage (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
+    (hidden labels and the label focus) are kept in localStorage (`swarm-status:table-view`). The sticky head is opaque, so no square shows through it.
   - A click on a row opens a small popover (tangentswarm #638). It lists the issue and each of
     its PRs, with the column, the draft state, the ID and the title, each a link to GitHub. A
     second click on the row, Escape, or a click outside closes it. A click on the ID opens the

@@ -112,15 +112,16 @@ describe('the status page shell', () => {
     expect(main).not.toMatch(/writeTableOpts\([^)]*tableQuery/)
   })
 
-  // tangentswarm #666: a Ctrl-click or Cmd-click on a column label solos it; a plain click still
-  // hides its rows. Escape and the End solo button end it. The solo is never stored.
+  // tangentswarm #666: a Ctrl-click or Cmd-click on a column label solos it, and more
+  // labels add their columns (#882); a plain click still
+  // hides its rows. Escape and the End focus button clear all of them. The solo is never stored.
   it('solos a column on Ctrl-click or Cmd-click and ends it on Escape', () => {
     const main = src('./main.ts')
     expect(main).toContain("if (col && (e.ctrlKey || e.metaKey)) { tableSolo = clickSolo(tableSolo, col.dataset.col); renderBoards(); return; }")
     expect(main).toContain('if (col) { setTableOpts(toggleHidden(tableOpts, col.dataset.col)); return; }')
     expect(main.indexOf('e.ctrlKey || e.metaKey)) { tableSolo')).toBeLessThan(main.indexOf('if (col) { setTableOpts(toggleHidden'))
-    expect(main).toContain("if (e.target.closest('.tv-unsolo')) { tableSolo = ''; renderBoards(); return; }")
-    expect(main).toMatch(/if \(e\.key !== 'Escape' \|\| !tableSolo[\s\S]*?tableSolo = '';\s*renderBoards\(\);\s*\}, true\);/)
+    expect(main).toContain("if (e.target.closest('.tv-unsolo')) { tableSolo = []; renderBoards(); return; }")
+    expect(main).toMatch(/if \(e\.key !== 'Escape' \|\| !tableSolo\.length[\s\S]*?tableSolo = \[\];\s*renderBoards\(\);\s*\}, true\);/)
     expect(main).not.toMatch(/writeTableOpts\([^)]*tableSolo/)
   })
 

@@ -738,7 +738,7 @@ const tableSearchEl = document.querySelector('#table-search');
 // The "?" button at the far right of the boards bar: the help key of the Table view (#657).
 const tableHelp = wireTableHelp(app);
 let tableQuery = '';   // the search box (#634): only in memory, so a clear gives the prior view
-let tableSolo = '';    // the soloed column (#666): only in memory, like the search
+let tableSolo: string[] = [];   // the soloed columns (#666, #882): only in memory, like the search
 // The row popover (#638): the key of the open row and the page x of the click. It is drawn again
 // from the new table on each draw, so a push keeps it current, under its row also after a new
 // sort; it closes when its row is gone.
@@ -1213,8 +1213,8 @@ boardsEl.addEventListener('click', (e) => {
 // on the ID head sorts by it (#631, #638).
 tableEl.addEventListener('click', (e) => {
   if (iconClick(e)) return;   // the worker icon (#639): the worker popup, not the row popover
-  // Ctrl-click or Cmd-click on a column label: solo it, or end the solo (#666).
-  if (e.target.closest('.tv-unsolo')) { tableSolo = ''; renderBoards(); return; }
+  // Ctrl-click or Cmd-click on a column label: add it to the solo, or take it out (#666, #882).
+  if (e.target.closest('.tv-unsolo')) { tableSolo = []; renderBoards(); return; }
   const col = e.target.closest('th[data-col]');
   if (col && (e.ctrlKey || e.metaKey)) { tableSolo = clickSolo(tableSolo, col.dataset.col); renderBoards(); return; }
   if (col) { setTableOpts(toggleHidden(tableOpts, col.dataset.col)); return; }
@@ -1233,7 +1233,7 @@ tableEl.addEventListener('click', (e) => {
   if (popRow) whyCache.load(whyKey(popRow));   // a row that waits (#788): read why, unless fresh
   drawPop();
 });
-// A long press on a column label on a phone solos it, or ends the solo, like a Ctrl-click (#696).
+// A long press on a column label on a phone adds it to the solo, or takes it out, like a Ctrl-click (#696, #882).
 // The click that follows the long press is stopped, so it does not also hide the rows.
 wireLongPress(tableEl, 'th[data-col]', (th) => { tableSolo = clickSolo(tableSolo, th.dataset.col); renderBoards(); });
 // A long press on a label pill solos the label, or ends the solo, like a Ctrl-click (#719).
@@ -1267,9 +1267,9 @@ document.addEventListener('keydown', (e) => {
 // (#664), the worker pane, the help key or a search box with text. In the capture phase, so it
 // sees their state before their own Escape listeners close them.
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || !tableSolo || boardsMode !== 'table') return;
+  if (e.key !== 'Escape' || !tableSolo.length || boardsMode !== 'table') return;
   if (tablePop || hist.key || view || tableHelp.isOpen || (e.target === tableSearchEl && tableSearchEl.value)) return;
-  tableSolo = '';
+  tableSolo = [];
   renderBoards();
 }, true);
 // The Done window and Sort by menus are in the table head (#633): the table is drawn again on
