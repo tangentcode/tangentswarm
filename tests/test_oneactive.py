@@ -997,3 +997,87 @@ def test_a_rollback_in_the_middle_of_the_body_keeps_both_sides(filed):
     _taken_on_read(w, 3, then=lambda: w.pr.update(body=w.pr['body'] + 'Tail line.\n'))
     w.fixer().check(783)
     assert w.pr['body'] == 'Refs #743\nTail line.\n'
+
+
+# -- tangentswarm #884: the refile target is closed by another open PR ----------------------------
+
+def _world884(filed, col=board.IN_PROGRESS, others=(1329,), draft=True, target_col=board.ACTIVE):
+    """platform #1328 closes #456, closed as not planned with "Duplicate of #457" and taken off the
+    board. #457 is open, and PR #1329 closes it."""
+    old = iss(456, col=None, state='CLOSED', reason='NOT_PLANNED', events=[said('Duplicate of #457')])
+    return World407(pr(n=1328, col=col, closes=[old], body='Fixes #456', draft=draft),
+                    [old, taken(iss(457, col=target_col), *others)], filed)
+
+
+def _body(c):
+    return c[c.index('--body') + 1]
+
+
+@pytest.mark.parametrize('target_col', [board.ACTIVE, board.BACKLOG])
+def test_a_refile_target_another_open_pr_closes_goes_to_needs_input_with_the_reason(filed, target_col):
+    w = _world884(filed, draft=False, target_col=target_col)
+    v = w.fixer().check(1328)
+    assert v['kind'] == 'needs_input' and not v['incomplete']
+    assert w.moves == [(1328, board.NEEDS_INPUT, 'pr')] and w.drafts == [1328]
+    (c,) = w.comments()
+    assert '#1329' in _body(c) and 'If #456 is not a duplicate of #457, reopen it' in _body(c)
+    assert '<!-- swarm-needs-input -->' in _body(c) and 'Add a "Fixes #N" line' not in _body(c)
+    # the body is not edited, and the issue is not reopened: a person decides
+    assert w.pr['body'] == 'Fixes #456' and w.issues[456]['state'] == 'CLOSED'
+    # Class 5: a second pass or a duplicate event does nothing again
+    assert w.fixer().check(1328)['done_before'] and len(w.comments()) == 1 and len(w.moves) == 1
+
+
+@pytest.mark.parametrize('others,repo', [((), REPO), ((1328,), REPO), ((1329,), 'tangentcode/tangentswarm')])
+def test_a_refile_target_no_other_pr_of_this_repo_closes_is_still_retargeted(filed, others, repo):
+    """Free, closed by this PR itself, or closed by a PR of another repo with its own numbers (class 4)."""
+    w = _world884(filed)
+    taken(w.issues[457], *others, repo=repo)
+    v = w.fixer().check(1328)
+    assert v['kind'] == 'retarget' and not v['incomplete'] and 'Fixes #457' in w.pr['body']
+
+
+def test_the_wrongly_closed_issue_goes_to_active_after_a_person_reopens_it(filed):
+    """The way out that the comment names: #456 is reopened and has no card."""
+    w = _world884(filed)
+    w.fixer().check(1328)
+    w.sh(['gh', 'issue', 'reopen', '456', '-R', REPO])
+    v = w.fixer().check(1328)
+    assert v['kind'] == 'fixes' and v['new'] == 456 and not v['incomplete']
+    assert w.added == [456] and w.moves[-1] == (456, board.ACTIVE, 'issue')
+    assert w.fixer().check(1328)['kind'] == 'ok'
+
+
+def test_a_refile_target_taken_after_the_verdict_goes_to_needs_input_next_pass(filed):
+    """Class 1: #457 is free at the verdict and taken in claim(): nothing is written. The next
+    pass says why, it does not try the same retarget again."""
+    w = _world884(filed, others=())
+    reads = []
+
+    def on_read(n):
+        reads.append(n)
+        if len(reads) == 2:  # the read in claim, before the link
+            taken(w.issues[457], 1329)
+    w.on_read = on_read
+    v = w.fixer().check(1328)
+    assert v['kind'] == 'retarget' and v['incomplete'] and w.calls == [] and w.moves == []
+    v = w.fixer().check(1328)
+    assert v['kind'] == 'needs_input' and w.moves == [(1328, board.NEEDS_INPUT, 'pr')] and len(w.comments()) == 1
+
+
+def test_a_failed_comment_for_a_taken_refile_target_is_posted_next_pass(filed):
+    """Class 3: the move worked and the comment failed: the next pass posts it, with no second move."""
+    w = _world884(filed)
+    real, failed = w.sh, []
+
+    def sh(argv):
+        if argv[:3] == ['gh', 'pr', 'comment'] and not failed:
+            failed.append(1)
+            raise RuntimeError('comment failed')
+        return real(argv)
+    w.sh = sh
+    with pytest.raises(RuntimeError):
+        w.fixer().check(1328)
+    assert w.comments() == []
+    w.fixer().check(1328)
+    assert w.moves == [(1328, board.NEEDS_INPUT, 'pr')] and len(w.comments()) == 1

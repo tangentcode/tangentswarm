@@ -13,7 +13,10 @@ reports a PR that does not (flow-pr-active-count). This module fixes it:
                "replaced by #N", "superseded by #N" or "duplicate of #N"). When the new issue
                is open, in this repo and on this board in an issue column, the PR is
                retargeted: a "Fixes #N" line is added to its body and the new issue's card
-               moves to Active.
+               moves to Active. When another open PR closes the new issue already, the PR goes
+               to Needs Input (tangentswarm #884: platform #1328, its issue #456 closed as a
+               duplicate of #457 by mistake). The comment names that PR and the two ways out:
+               reopen the closed issue (the next pass moves it to Active), or close the PR.
   zero, closed  every issue the PR closes is closed, none was refiled or closed as a duplicate,
                and no other open PR closes it (tangentswarm #407: platform #789, its issue
                closed by hand). The issue is reopened and its card moves to Active (it is
@@ -232,8 +235,9 @@ def branch_issue(branch):
 
 def judge(pr, b, repo, launched=None, issue_reader=None):
     """The verdict for PR pr (read_pr's node) on board b: a dict with 'kind' in ok, skip, two,
-    retarget, fixes, needs_input, and 'why'. two: keep, extra (issue numbers); retarget:
-    old, new, item, col; fixes: new, item, col. launched: the issue the launch record names.
+    retarget, fixes, reopen, file, needs_input, and 'why'. two: keep, extra (issue numbers); retarget:
+    old, new, item, col; fixes: new, item, col; needs_input: 'ask' when the comment needs its own
+    question. launched: the issue the launch record names.
     issue_reader(repo, n) -> issue node (read_issue)."""
     item, col = card(pr, b)
     if (pr or {}).get('state') != 'OPEN':
@@ -287,7 +291,19 @@ def judge(pr, b, repo, launched=None, issue_reader=None):
             if trepo != repo:
                 return dict(kind='needs_input', why=f"its issue {shown} is closed and was refiled as {trepo}#{tn}, "
                                                     f"in another repo")
-            got = _usable(reader(trepo, tn), b, tn)
+            target = reader(trepo, tn)
+            got = _usable(target, b, tn)
+            other = taken_by(target, repo, pr.get('number')) if got.get('ok') else []
+            if other:
+                # tangentswarm #884: claim() refuses this target on every pass. Only a person can
+                # say if the duplicate mark is right, so the closed issue is not reopened here.
+                dups = ', '.join(f'#{k}' for k in sorted(i['number'] for i in mine if refile_target(i, repo)))
+                return dict(kind='needs_input',
+                            why=f"its issue {shown} is closed and was refiled as #{tn}, but #{tn} is closed by "
+                                f"another open PR ({', '.join(f'#{o}' for o in other)})",
+                            ask=f"If {dups} is not a duplicate of #{tn}, reopen it: the swarm then moves it to "
+                                f"Active, and you move this PR's card back to In Progress. If it is a duplicate, "
+                                f"close this PR.")
             if got.get('ok'):
                 return dict(kind='retarget', old=olds, new=tn, item=got['item'], col=got['col'],
                             why=f"its issue {shown} is closed and was refiled as #{tn}")
@@ -500,10 +516,11 @@ class Fixer:
                      question=True)
 
     def do_needs_input(self, n, pr, v):
+        ask = v.get('ask') or ('Add a "Fixes #N" line for the issue it does, then move the card back to '
+                               'In Progress.')
         self.to_needs_input(n, pr, v)
         self.comment(n, pr, v, f"This PR has no Active issue: {v['why']}. A PR in a flow column belongs to "
-                               f"exactly one Active issue (tangentswarm #264). Add a \"Fixes #N\" line for the "
-                               f"issue it does, then move the card back to In Progress.", question=True)
+                               f"exactly one Active issue (tangentswarm #264). {ask}", question=True)
 
     def do_retarget(self, n, pr, v):
         old = ', '.join(f'#{i}' for i in v['old'])
