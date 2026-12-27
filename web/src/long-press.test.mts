@@ -15,7 +15,7 @@ function setup() {
     <th class="col" data-col="Triage"><div class="rot">Triage</div></th>
     <th data-sort="id">ID</th></tr></thead></table></div>`
   const root = document.querySelector('#table-view') as HTMLElement
-  const st = {solo: '', opts: {...DEFAULT_OPTS, hidden: []} as TableOpts, redraws: 0}
+  const st = {solo: [] as string[], opts: {...DEFAULT_OPTS, hidden: []} as TableOpts, redraws: 0}
   const redraw = () => {   // main.ts draws the table again: the old heads leave the page
     st.redraws++
     root.innerHTML = root.innerHTML
@@ -58,25 +58,28 @@ describe('a long press on a column label (#696)', () => {
   it('solos the column, and a second long press on it ends the solo', () => {
     const {st, head} = setup()
     tap(() => head('Active'), LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('Active')
+    expect(st.solo).toEqual(['Active'])
     tap(() => head('Active'), LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
   })
 
-  it('moves the solo to another column', () => {
+  it('adds another column to the solo, and a long press on one of them takes only it out (#882)', () => {
     const {st, head} = setup()
     tap(() => head('Active'), LONG_PRESS_MS + 10)
     tap(() => head('Triage'), LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('Triage')
+    expect(st.solo).toEqual(['Active', 'Triage'])
+    expect(st.opts.hidden).toEqual([])
+    tap(() => head('Active'), LONG_PRESS_MS + 10)
+    expect(st.solo).toEqual(['Triage'])
   })
 
   it('fires while the finger is still down, not at the lift', () => {
     const {st, head} = setup()
     ptr(head('Active'), 'pointerdown', {pointerId: 99, clientX: 5, clientY: 5})
     vi.advanceTimersByTime(LONG_PRESS_MS - 1)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
     vi.advanceTimersByTime(2)
-    expect(st.solo).toBe('Active')
+    expect(st.solo).toEqual(['Active'])
   })
 
   it('stops the click after it, so the rows of the column are not also hidden', () => {
@@ -122,7 +125,7 @@ describe('what cancels a long press (#696)', () => {
     const {st, head} = setup()
     tap(() => head('Active'), LONG_PRESS_MS - 100)
     vi.advanceTimersByTime(LONG_PRESS_MS * 2)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
     expect(st.opts.hidden).toEqual(['active'])
   })
 
@@ -132,7 +135,7 @@ describe('what cancels a long press (#696)', () => {
     ptr(head('Active'), 'pointerdown', {pointerId, clientX: 50, clientY: 50})
     ptr(head('Active'), 'pointermove', {pointerId, clientX: 50, clientY: 50 + MOVE_PX + 1})
     vi.advanceTimersByTime(LONG_PRESS_MS * 2)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
   })
 
   it('not a small move inside the limit', () => {
@@ -141,7 +144,7 @@ describe('what cancels a long press (#696)', () => {
     ptr(head('Active'), 'pointerdown', {pointerId, clientX: 50, clientY: 50})
     ptr(head('Active'), 'pointermove', {pointerId, clientX: 50 + MOVE_PX - 2, clientY: 50})
     vi.advanceTimersByTime(LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('Active')
+    expect(st.solo).toEqual(['Active'])
   })
 
   it('a pointercancel (the browser took the touch for a scroll)', () => {
@@ -150,7 +153,7 @@ describe('what cancels a long press (#696)', () => {
     ptr(head('Active'), 'pointerdown', {pointerId, clientX: 50, clientY: 50})
     ptr(head('Active'), 'pointercancel', {pointerId})
     vi.advanceTimersByTime(LONG_PRESS_MS * 2)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
   })
 
   it('a second finger (a pinch)', () => {
@@ -158,7 +161,7 @@ describe('what cancels a long press (#696)', () => {
     ptr(head('Active'), 'pointerdown', {pointerId: 1, clientX: 50, clientY: 50})
     ptr(head('Triage'), 'pointerdown', {pointerId: 2, clientX: 90, clientY: 50})
     vi.advanceTimersByTime(LONG_PRESS_MS * 2)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
   })
 
   it('a second finger outside the table (#697 review)', () => {
@@ -168,7 +171,7 @@ describe('what cancels a long press (#696)', () => {
     ptr(head('Active'), 'pointerdown', {pointerId: 51, clientX: 50, clientY: 50})
     ptr(out, 'pointerdown', {pointerId: 52, clientX: 300, clientY: 300})
     vi.advanceTimersByTime(LONG_PRESS_MS * 2)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
   })
 
   it('a press that starts outside the table never solos, and a later press on a label still works', () => {
@@ -176,9 +179,9 @@ describe('what cancels a long press (#696)', () => {
     const out = document.createElement('div')
     document.body.appendChild(out)
     tap(() => out, LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
     tap(() => head('Active'), LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('Active')
+    expect(st.solo).toEqual(['Active'])
   })
 
   it('stops listening after dispose, on the table and on the document', () => {
@@ -186,7 +189,7 @@ describe('what cancels a long press (#696)', () => {
     lp!.dispose()
     lp = null
     tap(() => head('Active'), LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
     expect(st.opts.hidden).toEqual(['active'])                       // the plain click still works
   })
 
@@ -196,7 +199,7 @@ describe('what cancels a long press (#696)', () => {
     ptr(head('Active'), 'pointermove', {pointerId: 8, clientX: 500, clientY: 500})
     ptr(head('Active'), 'pointerup', {pointerId: 8})
     vi.advanceTimersByTime(LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('Active')
+    expect(st.solo).toEqual(['Active'])
   })
 
   it('a lift that is lost (sent to a label that left the page) does not block the next press', () => {
@@ -205,9 +208,9 @@ describe('what cancels a long press (#696)', () => {
     ptr(old, 'pointerdown', {pointerId: 31, clientX: 5, clientY: 5})
     vi.advanceTimersByTime(LONG_PRESS_MS + 10)                       // fires and draws the table again
     ptr(old, 'pointerup', {pointerId: 31})                           // old is out of the page: lost
-    expect(st.solo).toBe('Active')
+    expect(st.solo).toEqual(['Active'])
     tap(() => head('Active'), LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
   })
 
   it('a move after the label was drawn again still cancels the press', () => {
@@ -216,13 +219,13 @@ describe('what cancels a long press (#696)', () => {
     root.innerHTML = root.innerHTML                                  // a push draws the table again
     ptr(head('Active'), 'pointermove', {pointerId: 41, clientX: 50, clientY: 50 + MOVE_PX + 5})
     vi.advanceTimersByTime(LONG_PRESS_MS * 2)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
   })
 
   it('a press outside a column label never solos', () => {
     const {st, root} = setup()
     tap(() => root.querySelector('th[data-sort]')!, LONG_PRESS_MS + 10)
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
   })
 })
 
@@ -230,16 +233,16 @@ describe('the mouse keeps its clicks (#666, #696)', () => {
   it('a long mouse press is a plain click: it hides the rows', () => {
     const {st, head} = setup()
     tap(() => head('Active'), LONG_PRESS_MS * 2, {pointerType: 'mouse'})
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
     expect(st.opts.hidden).toEqual(['active'])
   })
 
   it('a Ctrl-click or Cmd-click still solos, and a plain click still hides', () => {
     const {st, head} = setup()
     click(head('Active'), {ctrlKey: true})
-    expect(st.solo).toBe('Active')
+    expect(st.solo).toEqual(['Active'])
     click(head('Active'), {metaKey: true})
-    expect(st.solo).toBe('')
+    expect(st.solo).toEqual([])
     click(head('Triage'))
     expect(st.opts.hidden).toEqual(['triage'])
   })
@@ -248,7 +251,7 @@ describe('the mouse keeps its clicks (#666, #696)', () => {
     const {st, head} = setup()
     tap(() => head('Active'), LONG_PRESS_MS + 10)
     click(head('Triage'), {ctrlKey: true})
-    expect(st.solo).toBe('Triage')
+    expect(st.solo).toEqual(['Active', 'Triage'])
   })
 })
 
@@ -259,11 +262,11 @@ describe('the wiring of the page (#696)', () => {
   })
 
   it('the help of the Table view and the label tips tell about the long press', () => {
-    expect(LEGEND_HTML).toContain('Ctrl-click a column label (long-press on a phone) to show only that column')
+    expect(LEGEND_HTML).toContain('Ctrl-click a column label (long-press on a phone) to show only that column, and more labels to add their columns')
     const tv = src('./table-view.ts')
-    expect(tv).toContain("'Long-press, Ctrl-click or Escape to end the solo'")
+    expect(tv).toContain("'Long-press, Ctrl-click or Escape to end the focus'")
     expect(tv).toContain("'Ctrl-click (long-press on a phone) to show only this column'")
-    expect(tv).toContain('(or Ctrl-click or long-press the label again, or press Escape)')
+    expect(tv).toContain('Ctrl-click or long-press a column label to add it or take it out.')
   })
 
   it('the column labels stop the text selection and the touch callout', () => {

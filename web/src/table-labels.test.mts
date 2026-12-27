@@ -69,12 +69,12 @@ describe('the label filter rules (#719)', () => {
     const r2 = t.groups[0].rows.find((r) => r.number === 2)!
     expect(r2.dim).toBe('hidden label: slow-track')
     const s = buildTable([B], 'all', false, opts({labelSolo: 'blocked', query: 'issue'}))
-    expect(s.groups[0].rows.find((r) => r.number === 1)!.dim).toBe('the label blocked is soloed')
+    expect(s.groups[0].rows.find((r) => r.number === 1)!.dim).toBe('the label blocked is in focus')
   })
 
   it('a column solo and a label solo together keep only the rows of both', () => {
     const b = board('tangentcode/6', 'meth', [issue(1, ['blocked'], {status: 'Triage'}), issue(2, ['blocked']), issue(3, [])])
-    const t = buildTable([b], 'all', false, opts({solo: 'Active', labelSolo: 'blocked'}))
+    const t = buildTable([b], 'all', false, opts({solo: ['Active'], labelSolo: 'blocked'}))
     expect(lit(t)).toEqual([2])
   })
 })
@@ -103,7 +103,7 @@ describe('the pills (#719)', () => {
     const h = tableHtml(t)
     expect(h).toContain('data-label="old"')
     expect(h).not.toContain('No open items')
-    expect(h).toContain('5 rows are hidden by the label filter (solo: old)')
+    expect(h).toContain('5 rows are hidden by the label filter (focus: old)')
   })
 
   it('draws an off pill as a hollow outline, and the pills sit in the head above Ticket', () => {

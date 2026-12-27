@@ -56,7 +56,7 @@ export type Table = {
   query: string;              // the search text (#634); '' when there is no search
   matches: number;            // the rows that match the search
   dimmed: number;             // the matches that the filters hide: they show dimmed
-  solo: string;               // the soloed column (#666); '' when no column is soloed
+  solo: string[];             // the soloed columns (#666, #882), in table order; [] when none
   soloRows: number;           // the rows that the solo shows, the dimmed ones included
   labels: LabelPill[];        // the label filter pills above Ticket (#719)
   labelSolo: string;          // the soloed label (#719), as the pill shows it; '' when none
@@ -91,7 +91,7 @@ export type TableOpts = {
   labelSolo: string;          // lower-case label: only its rows show (#719); '' for none
   now?: number;               // ms, for tests; else Date.now()
   query?: string;             // the search box (#634): never stored
-  solo?: string;              // the soloed column (#666): never stored
+  solo?: string[];            // the soloed columns (#666, #882): never stored
   workers?: Index | null;     // the worker index, for the worker sort (#717): never stored
   touched?: Touched | null;   // the touch times, for the age sort (#717): never stored
 };
@@ -139,10 +139,13 @@ export function toggleHidden(o: TableOpts, column: string): TableOpts {
   return { ...o, hidden };
 }
 
-// A Ctrl-click or Cmd-click on a column label (#666): solo that column, or end the solo when it
-// is the soloed column already. The result is the new solo column ('' for none).
-export function clickSolo(solo: string, column: string): string {
-  return solo && solo.toLowerCase() === column.toLowerCase() ? '' : column;
+// A Ctrl-click or Cmd-click on a column label (#666): add that column to the solo, or take it out
+// when it is soloed already (#882). The table shows the union of the soloed columns. The result
+// is the new list ([] ends the solo); the old list is not changed. The page text says "focus".
+export function clickSolo(solo: readonly string[], column: string): string[] {
+  const k = column.toLowerCase();
+  const rest = solo.filter((c) => c.toLowerCase() !== k);
+  return rest.length < solo.length ? rest : [...solo, column];
 }
 
 // ---- the label filter (tangentswarm #719) --------------------------------------------------
@@ -460,10 +463,10 @@ export function matchRow(r: Row, query: string): boolean {
 // filters hide: rows only in hidden columns, rows of the boards not picked, and canceled or
 // closed cards (all Done items, at any age). Those show dimmed ("dim" says why). With no
 // query the table is the same as with no search.
-// A solo (opts.solo, #666) keeps only the rows with a mark in the soloed column. Like the
-// search, it also finds the rows of that column that the filters hide (the Done window, the
-// hidden columns, the board pick), and shows them dimmed. A search and a solo together keep
-// only the rows that match both.
+// A solo (opts.solo, #666) keeps only the rows with a mark in a soloed column: the union when
+// more than one is soloed (#882). Like the search, it also finds the rows of those columns that
+// the filters hide (the Done window, the hidden columns, the board pick), and shows them dimmed.
+// A search and a solo together keep only the rows that match both.
 export function buildTable(boards: Board[], pick: string | string[], lanes: boolean, opts: Partial<TableOpts> = {}): Table {
   const o = { ...DEFAULT_OPTS, ...opts };
   const all = pick === 'all';
@@ -473,11 +476,11 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const now = o.now ?? Date.now();
   const rows = tableRows(boards, onScreen, o.doneDays, now).filter((r) => onScreen(r.board.key));
   const query = (o.query || '').trim();
-  const solo = (o.solo || '').trim();
-  const soloK = solo.toLowerCase();
-  const inSolo = (r: Row): boolean => !soloK || r.marks.some((m) => m.column.toLowerCase() === soloK);
+  // Lower-case name -> the name as given, so a column counts once in any case.
+  const soloed = new Map((o.solo || []).map((c) => c.trim()).filter(Boolean).map((c) => [c.toLowerCase(), c]));
+  const inSolo = (r: Row): boolean => !soloed.size || r.marks.some((m) => soloed.has(m.column.toLowerCase()));
   const want = (r: Row): boolean => inSolo(r) && (!query || matchRow(r, query));
-  const filtering = !!(query || soloK);
+  const filtering = !!(query || soloed.size);
   const hiddenSet = new Set(o.hidden.map((x) => x.toLowerCase()));
   // The search finds the rows that the filters hide: the rows of all boards and all cards
   // (wide), minus the rows of the normal view. A row of the normal view keeps its own form.
@@ -505,11 +508,11 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column)) columns.push(m.column);
   // Show empty columns off (#665): a column with no mark on any row is left out. The rows of a
   // hidden (struck-out) column and the search's extra rows count, so their marks still show.
-  // The soloed column (#666) always stays, so a Ctrl-click on its head can end the solo.
+  // A soloed column (#666) always stays, so a Ctrl-click on its head can take it out of the solo.
   if (!o.showEmpty) {
     const marked = new Set<string>();
     for (const r of all2) for (const m of r.marks) marked.add(m.column);
-    const keep = (c: string): boolean => marked.has(c) || (!!soloK && c.toLowerCase() === soloK);
+    const keep = (c: string): boolean => marked.has(c) || soloed.has(c.toLowerCase());
     for (let i = columns.length - 1; i >= 0; i--) if (!keep(columns[i])) columns.splice(i, 1);
   }
   const only = columns.filter((c) => shownBoards.some((b) => !(b.columns || []).includes(c)));
@@ -520,7 +523,7 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const labelSoloK = (o.labelSolo || '').trim().toLowerCase();
   const isLabelOut = (r: Row): boolean => labelOut(r, hidLabels, labelSoloK);
   const labelWhy = (r: Row): string => (labelSoloK
-    ? `the label ${labelSoloK} is soloed`
+    ? `the label ${labelSoloK} is in focus`
     : `hidden label: ${r.labels.filter((l) => hidLabels.has(l.toLowerCase())).join(', ')}`);
   const visible = rows.filter((r) => !isHid(r) && !isLabelOut(r));
   let shown = visible;
@@ -565,6 +568,10 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const labels: LabelPill[] = [...pillN.entries()]
     .map(([k, p]) => ({ name: p.name, n: p.n, solo: k === labelSoloK, off: labelSoloK ? k !== labelSoloK : hidLabels.has(k) }))
     .sort((a, b) => natural(a.name, b.name));
+  // The soloed columns in table order, then the ones that no board has any more.
+  const soloCols = columns.filter((c) => soloed.has(c.toLowerCase()));
+  const drawn = new Set(soloCols.map((c) => c.toLowerCase()));
+  for (const [k, c] of soloed) if (!drawn.has(k)) soloCols.push(c);
   const prKeys = new Set<string>();
   for (const r of lit) for (const m of r.marks) if (m.kind === 'pr') prKeys.add(refOf(m.repo, m.number) || `${r.key}:pr`);
   return {
@@ -582,8 +589,8 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
     query,
     matches: query ? shown.length : 0,
     dimmed: shown.length - lit.length,
-    solo: soloK ? (columns.find((c) => c.toLowerCase() === soloK) || solo) : '',
-    soloRows: soloK ? shown.length : 0,
+    solo: soloCols,
+    soloRows: soloed.size ? shown.length : 0,
     labels,
     labelSolo: labelSoloK ? (labels.find((p) => p.solo)?.name || labelSoloK) : '',
     labelRows: rows.filter((r) => !isHid(r) && isLabelOut(r)).length,
@@ -1006,8 +1013,8 @@ export function labelPillsHtml(t: Table): string {
   if (!labels.length) return '';
   const pills = labels.map((p) => {
     const tip = p.solo
-      ? `${p.name}: only the rows with this label show. Click, Ctrl-click or long-press to end the solo`
-      : `${p.name}: ${t.labelSolo ? 'click to end the solo' : `click to ${p.off ? 'show' : 'hide'} the rows with this label`}; `
+      ? `${p.name}: only the rows with this label show. Click, Ctrl-click or long-press to end the focus`
+      : `${p.name}: ${t.labelSolo ? 'click to end the focus' : `click to ${p.off ? 'show' : 'hide'} the rows with this label`}; `
         + 'Ctrl-click (long-press on a phone) to show only this label';
     return `<button type="button" class="${labelClass(p.name)} tv-lpill${p.off ? ' off' : ''}${p.solo ? ' solo' : ''}"`
       + ` data-label="${esc(p.name)}" aria-pressed="${p.off ? 'false' : 'true'}" title="${esc(tip)}">${esc(p.name)}${p.n ? ` (${p.n})` : ''}</button>`;
@@ -1020,17 +1027,22 @@ export function labelPillsHtml(t: Table): string {
 // why: the loaded /status/api/why answer of a row (#788), for the tooltips of its marks.
 export type WhyOf = (r: Row) => WhyState | undefined;
 export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null, touched: Touched | null = null, now: number = Date.now(), why?: WhyOf): string {
-  if (t.query && !t.matches && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
-  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.labelRows && !t.solo) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
+  if (t.query && !t.matches && !t.solo.length) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No ticket matches "${esc(t.query)}".</div></div>`;
+  if (!t.groups.some((g) => g.rows.length) && !t.hiddenRows && !t.labelRows && !t.solo.length) return `<div class="tv-empty">${headbarHtml(t)}<div class="muted pad">No open items.</div></div>`;
   const n = t.columns.length + 5;
   // An earlier head is above a later one: its label leans right, over the next heads.
   // A click on a head hides the rows whose marks are all in its column, or shows them again.
-  // A Ctrl-click or Cmd-click solos the column, or ends the solo (#666); so does a long press (#696).
+  // A Ctrl-click or Cmd-click adds the column to the solo, or takes it out (#666, #882); so does a
+  // long press (#696).
+  const soloKeys = new Set(t.solo.map((c) => c.toLowerCase()));
   const heads = t.columns.map((c, i) => {
     const off = t.hidden.includes(c);
-    const soloed = !!t.solo && t.solo.toLowerCase() === c.toLowerCase();
+    const soloed = soloKeys.has(c.toLowerCase());
     const tip = `${c}: click to ${off ? 'show' : 'hide'} the rows that are only in this column; `
-      + (soloed ? 'Long-press, Ctrl-click or Escape to end the solo' : 'Ctrl-click (long-press on a phone) to show only this column');
+      + (!soloKeys.size ? 'Ctrl-click (long-press on a phone) to show only this column'
+        : !soloed ? 'Ctrl-click (long-press on a phone) to add this column to the focus'
+        : soloKeys.size > 1 ? 'Long-press or Ctrl-click to take it out of the focus, Escape to end the focus'
+        : 'Long-press, Ctrl-click or Escape to end the focus');
     return `<th class="col${i % 2 ? ' odd' : ''}${t.only.includes(c) ? ' only' : ''}${off ? ' off' : ''}${soloed ? ' solo' : ''}" style="z-index:${3 + t.columns.length - i}" data-ci="${i}" data-col="${esc(c)}" title="${esc(tip)}"><div class="rot">${esc(colLabel(t, c))}</div></th>`;
   }).join('');
   const body = t.groups.map((g) => {
@@ -1039,17 +1051,17 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
       : '';
     return head + g.rows.map((r) => rowHtml(r, t, cue, workers, touched, now, why)).join('');
   }).join('');
-  const soloNote = t.solo
-    ? `<tr class="tv-hidden tv-solo"><td colspan="${n}">Solo: ${esc(t.solo)}. ${t.soloRows} ${t.soloRows === 1 ? 'row' : 'rows'}${t.query ? ` match "${esc(t.query)}"` : ''}`
+  const soloNote = t.solo.length
+    ? `<tr class="tv-hidden tv-solo"><td colspan="${n}">Focus: ${esc(t.solo.join(', '))}. ${t.soloRows} ${t.soloRows === 1 ? 'row' : 'rows'}${t.query ? ` match "${esc(t.query)}"` : ''}`
       + `${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. `
-      + `<button type="button" class="tv-unsolo">End solo</button> (or Ctrl-click or long-press the label again, or press Escape).</td></tr>`
+      + `<button type="button" class="tv-unsolo">End focus</button> (or press Escape). Ctrl-click or long-press a column label to add it or take it out.</td></tr>`
     : '';
   const note = soloNote ? soloNote : t.query
     ? `<tr class="tv-hidden"><td colspan="${n}">${t.matches} ${t.matches === 1 ? 'row matches' : 'rows match'} "${esc(t.query)}"${t.dimmed ? `; ${t.dimmed} dimmed: the filters normally hide ${t.dimmed === 1 ? 'it' : 'them'}` : ''}. Clear the search to see the normal view.</td></tr>`
     : t.hiddenRows || t.labelRows
     ? `<tr class="tv-hidden"><td colspan="${n}">${[
       t.hiddenRows ? `${t.hiddenRows} ${t.hiddenRows === 1 ? 'row is' : 'rows are'} hidden: only in ${esc(t.hidden.join(', '))}. Click a struck-out column label to show them.` : '',
-      t.labelRows ? `${t.labelRows} ${t.labelRows === 1 ? 'row is' : 'rows are'} hidden by the label filter${t.labelSolo ? ` (solo: ${esc(t.labelSolo)})` : ''}. Click a label pill above Ticket to change it.` : '',
+      t.labelRows ? `${t.labelRows} ${t.labelRows === 1 ? 'row is' : 'rows are'} hidden by the label filter${t.labelSolo ? ` (focus: ${esc(t.labelSolo)})` : ''}. Click a label pill above Ticket to change it.` : '',
     ].filter(Boolean).join(' ')}</td></tr>`
     : '';
   return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working"></span>', 'worker state (working first, then usage limit, idle, blocked or needs input, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
@@ -1065,5 +1077,5 @@ export const LEGEND_HTML = `<div class="legend">
   <span class="k tones">color, by column: <span class="sq issue" data-tone="active"></span> In Progress, Active <span class="sq issue" data-tone="review"></span> Auto Review <span class="sq issue" data-tone="human"></span> Triage, Discuss, Needs Input, Human Review <span class="sq issue" data-tone="blocked"></span> Blocked <span class="sq issue" data-tone="queue"></span> Pre-Merge, Merge Queue, Merging <span class="sq issue"></span> other <span class="sq issue" data-tone="done"></span> Done</span>
   ${ICON_LEGEND}
   <span class="k"><span class="age age-fresh">5m</span><span class="age age-warm">20m</span><span class="age age-slow">1h</span><span class="age age-stuck">3h</span> \u23f1 time since the last real touch: click it for the events; \u23f3 time since the ticket was created</span>
-  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column · click a label pill above Ticket to hide or show its rows; Ctrl-click it (long-press) to show only that label · Done shows only recent items</span>
+  <span class="k">hover a square for its number and column · click a row for its issue and PRs · a column the board does not have is hatched · click a column label to hide or show the rows only in it · Ctrl-click a column label (long-press on a phone) to show only that column, and more labels to add their columns · click a label pill above Ticket to hide or show its rows; Ctrl-click it (long-press) to show only that label · Done shows only recent items</span>
 </div>`;
