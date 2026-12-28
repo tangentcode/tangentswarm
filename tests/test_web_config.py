@@ -373,6 +373,59 @@ def test_the_snapshot_gives_found_session_only_for_a_window_with_no_claude(dump_
     assert rows == {1: SID_NEW, 2: '', 3: ''}   # a transcript only; Claude runs; neither
 
 
+
+# ---- tangentswarm #896: the transcript that the worker popup offers ---------------------------
+
+def test_transcript_of_takes_the_recorded_session_then_the_newest(dump_status, tmp_path):
+    projects, wt = tmp_path / 'projects', tmp_path / 'ver' / 'platform.a_b'
+    (wt / '.git').mkdir(parents=True)
+    (wt / 'src').mkdir()
+    ds = dump_status(f'[web]\nclaude_projects = "{projects}"\n')
+    assert ds.transcript_of(str(wt), SID_OLD) == ('', '')         # recorded, but there is no file
+    d = transcripts(projects, wt, SID_OLD, SID_NEW)
+    assert ds.transcript_of(str(wt), SID_OLD) == (str(wt), SID_OLD)
+    assert ds.transcript_of(str(wt / 'src'), SID_OLD) == (str(wt), SID_OLD)
+    assert ds.transcript_of(str(wt / 'src')) == (str(wt), SID_NEW)
+    assert ds.transcript_of('/elsewhere', SID_OLD, cwd=str(wt)) == (str(wt), SID_OLD)
+    (d / f'{SID_OLD}.jsonl').unlink()
+    assert ds.transcript_of(str(wt), SID_OLD) == (str(wt), SID_NEW)
+    assert ds.transcript_of(str(wt), '../x') == (str(wt), SID_NEW)   # not a session id
+    assert ds.transcript_of('') == ('', '') and ds.transcript_of(None) == ('', '')
+
+
+def test_transcript_of_a_deleted_worktree_never_uses_the_checkout_above_it(dump_status, tmp_path):
+    projects, top = tmp_path / 'projects', tmp_path / 'home'
+    (top / '.git').mkdir(parents=True)
+    gone = top / 'ver' / 'platform.gone'
+    ds = dump_status(f'[web]\nclaude_projects = "{projects}"\n')
+    transcripts(projects, top, SID_NEW)
+    assert ds.transcript_of(str(gone)) == ('', '')
+    transcripts(projects, gone, SID_OLD)
+    assert ds.transcript_of(str(gone), SID_OLD) == (str(gone), SID_OLD)
+
+
+def test_the_snapshot_gives_the_transcript_of_live_exited_and_parked_workers(dump_status, tmp_path, monkeypatch):
+    from types import SimpleNamespace as W
+    projects, screens = tmp_path / 'projects', tmp_path / 'screens'
+    ds = dump_status(f'[web]\nclaude_projects = "{projects}"\n', screens=screens)
+    wt = tmp_path / 'ver' / 'platform.x'
+    (wt / '.git').mkdir(parents=True)
+    transcripts(projects, wt, SID_OLD, SID_NEW)
+    screens.mkdir(exist_ok=True)
+    (screens / 'k1.meta').write_text(f'window=w\nworktree={wt}\nsession={SID_OLD}\n')
+
+    def win(i, cls):
+        return W(index=i, name=f'w{i}', ticket='', cls=cls, command='bash', branch='b', path=str(wt),
+                 activity='', idle_s=None, pr=None, draft=False, card='', panes=1, pane=f'%{i}', pid=0)
+    monkeypatch.setattr(ds.tmux_status, 'read_windows', lambda session: [win(1, 'idle'), win(2, 'shell')])
+    monkeypatch.setattr(ds, 'window_activity', lambda session: {})
+    monkeypatch.setattr(ds, 'claude_records', lambda windows: {1: {'sessionId': SID_OLD, 'cwd': str(wt)}})
+    monkeypatch.setattr(ds, 'start_capacity', lambda host=None: {'free': 0, 'why': ''})
+    snap = ds.snapshot('agents')
+    assert [r['transcript_session'] for r in snap['windows']] == [SID_OLD, SID_NEW]
+    assert [(r['transcript_cwd'], r['transcript_session']) for r in snap['parked']] == [(str(wt), SID_OLD)]
+
+
 # ---- tangentswarm #661: the short title of each bar of the usage strip ----------------------
 
 def test_bar_labels_default_to_minbot_and_talk(webconfig):

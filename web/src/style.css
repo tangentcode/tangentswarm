@@ -101,6 +101,12 @@ body.modal-open { overflow: hidden; }
 }
 .modal-head { flex: none; display: flex; align-items: baseline; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .modal-title { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the Live / Transcript toggle of the worker popup (#896) */
+.pane-tabs { flex: none; display: flex; gap: 4px; }
+/* the title and the long session text of a transcript share the space that is left */
+#pane-title { flex: 1 1 auto; }
+#pane-reload { flex: none; }
+#pane-updated { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modal-close { background: none; border: 0; color: var(--muted); font-size: 20px; cursor: pointer; line-height: 1; }
 .modal-close:hover { color: var(--fg); }
 .term {

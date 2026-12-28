@@ -14,6 +14,7 @@ export const STATE_MAX_AGE_MS = 120000;
 
 // worker (#639): the worker popup of a ticket; its id is the refs of the ticket and its PRs.
 // It finds its worker again after the reload.
+// transcript: only from a page of a build before #896 (view-tabs.ts fromLegacy reads it).
 export const VIEW_MODES = ['pane', 'parked', 'transcript', 'worker'] as const;
 
 export interface OpenView {
@@ -21,6 +22,7 @@ export interface OpenView {
   id: string;
   query?: string;
   label?: string;
+  tab?: 'screen' | 'transcript';   // the user's choice of the Live / Transcript toggle (#896)
 }
 
 export interface PageState {
@@ -46,6 +48,7 @@ function cleanView(v: any): OpenView | null {
   const out: OpenView = { mode: v.mode, id: v.id };
   if (text(v.query)) out.query = v.query;
   if (text(v.label)) out.label = v.label;
+  if (v.tab === 'screen' || v.tab === 'transcript') out.tab = v.tab;
   return out;
 }
 

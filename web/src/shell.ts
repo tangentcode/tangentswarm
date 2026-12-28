@@ -97,6 +97,10 @@ export const SHELL_HTML = `
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="pane-title">
       <div class="modal-head">
         <div id="pane-title" class="modal-title"></div>
+        <div id="pane-tabs" class="pane-tabs" role="group" aria-label="Show the screen or the transcript" hidden>
+          <button type="button" class="vtab" data-tab="screen" aria-pressed="true">Live</button>
+          <button type="button" class="vtab" data-tab="transcript" aria-pressed="false">Transcript</button>
+        </div>
         <span id="pane-updated" class="muted small"></span>
         <button id="pane-reload" type="button" class="btn" hidden>Reload</button>
         <button id="pane-close" type="button" class="modal-close" aria-label="Close">×</button>
