@@ -19,7 +19,7 @@ PR_FIELDS = """number state isDraft headRefName headRefOid mergeable updatedAt
    repository{nameWithOwner} milestone{title dueOn} labels(first:15){pageInfo{hasNextPage} nodes{name}}
    closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number updatedAt repository{nameWithOwner} milestone{title dueOn}
     labels(first:10){pageInfo{hasNextPage} nodes{name}}}}"""
-ITEM_FIELDS = """id updatedAt
+ITEM_FIELDS = """id updatedAt isArchived
   %s
   content{__typename ...on PullRequest{%s}}""" % (STATUS_FIELD, PR_FIELDS)
 # tangentswarm #536: the server filters the items. A board holds every card it ever had (Project 6:
@@ -77,7 +77,10 @@ def content_item(gql, b, repo, n):
 
 
 def _card(it, b):
-    """(column key, card dict) of board item it, or None when it is not an open PR of b's repos."""
+    """(column key, card dict) of board item it, or None when it is not an open PR of b's repos.
+    An archived item is no card: it is not on the board, but a read of the item still gives it."""
+    if (it or {}).get('isArchived'):
+        return None
     c = (it or {}).get('content') or {}
     repo = (c.get('repository') or {}).get('nameWithOwner')
     if c.get('__typename') != 'PullRequest' or c.get('state') != 'OPEN' or repo not in b.repos:
@@ -384,7 +387,7 @@ def follow(gql, b, recs, ops, kind, fields=None):
     for item, node in nodes.items():
         c = (node or {}).get('content') or {}
         if c.get('__typename') == kind and c.get('state') == 'OPEN' and not node.get('isArchived'):
-            recs[item] = node
+            recs[item] = boardfold.placed(node, recs.get(item))
         else:
             recs.pop(item, None)
     return recs

@@ -465,3 +465,93 @@ def test_a_delivery_of_an_unknown_form_reads_the_board(monkeypatch):
     assert boards.note_event(*col_ev('I40', AR, RD, 5)) == [B6]
     view(hub)
     assert hub.boards == 2
+
+
+# -- an archived item is no card (Codex on PR #913) -------------------------------------------
+
+def archived(node):
+    return dict(node, isArchived=True)
+
+
+def test_a_late_event_does_not_bring_an_archived_pr_or_issue_back():
+    """GitHub still gives an archived item to a read of the item, and says so only when asked."""
+    hub = Hub(pr(40, AR), pr(41, RD), issue(7, BL), issue(8, BL))
+    view(hub)
+    M.cached_backlog(hub, B6)
+    boards.note_event(*item_ev('I40', 'archived', 9))
+    boards.note_event(*item_ev('S7', 'archived', 9, 'Issue'))
+    hub.nodes['I40'], hub.nodes['S7'] = archived(pr(40, AR, t=9)), archived(issue(7, BL, t=9))
+    assert view(hub) == {RD: [41]} and [i['number'] for i in M.cached_backlog(hub, B6)] == [8]
+    boards.note_event(*col_ev('I40', IP, AR, 5))
+    boards.note_event(*col_ev('S7', board.TRIAGE, BL, 5, 'Issue'))
+    assert view(hub) == {RD: [41]} and [i['number'] for i in M.cached_backlog(hub, B6)] == [8]
+    assert hub.items == ['I40', 'S7'] and hub.boards == 2
+
+
+def test_every_read_of_an_item_asks_for_the_archive_state_and_refuses_an_archived_one():
+    for q in (boards.ITEMS_Q, boards.ITEM_Q, boards.PR_ITEM_Q, M.ISSUES_Q):
+        assert 'isArchived' in q
+    hub = Hub(archived(pr(40, AR)), pr(41, AR))
+    assert boards.item_card(hub, B6, 'I40') == (None, None)
+    got = boards.item_cards(hub, B6, ['I40', 'I41'])
+    assert got['I40'] == (None, None) and got['I41'][0] == AR
+    assert boards.pr_item(hub, B6, TS, 40) == (None, None)
+    assert view(hub) == {AR: [41]}
+    assert M.backlog_issues(Hub(archived(issue(7, BL)), issue(8, BL)), B6)[0]['number'] == 8
+
+
+# -- the board order (Codex on PR #913) -------------------------------------------------------
+
+def order_ev(n, after, t):
+    return item_ev(f'I{n}', 'reordered', t, previous_projects_v2_item_node_id={
+        'from': None, 'to': after and f'I{after}'})
+
+
+# (cell, the reorders as they arrive (card, after, second), GitHub's order, board reads)
+ORDER_ROWS = [
+    ('in order', [(43, None, 5), (41, 42, 6)], [43, 42, 41], 0),
+    ('the same card, the older one late', [(43, None, 9), (43, 42, 5)], [43, 41, 42], 1),
+    ('another card, the older one late', [(43, None, 9), (42, None, 5)], [43, 42, 41], 1),
+    ('two in one second', [(43, None, 5), (42, None, 5)], [43, 42, 41], 1),
+    ('the same event twice', [(43, None, 5), (43, None, 5)], [43, 41, 42], 0),
+]
+
+
+@pytest.mark.parametrize('cell,events,want,reads', ORDER_ROWS, ids=[r[0] for r in ORDER_ROWS])
+def test_reorder_matrix(cell, events, want, reads):
+    hub = Hub(pr(41, RD), pr(42, RD), pr(43, RD))
+    view(hub)
+    hub.nodes = {f'I{n}': pr(n, RD, t=9) for n in want}  # what a board read finds after the events
+    for e in events:
+        boards.note_event(*order_ev(*e))
+        if not reads:
+            view(hub)  # each event in its own fold: the stamps are kept in the file
+    assert view(hub) == {RD: want} and hub.boards == 1 + reads and hub.items == []
+
+
+def test_a_late_reorder_in_a_later_fold_is_seen_as_late():
+    hub = Hub(pr(41, RD), pr(42, RD), pr(43, RD))
+    view(hub)
+    boards.note_event(*order_ev(43, None, 9))
+    assert view(hub) == {RD: [43, 41, 42]}
+    hub.nodes = {f'I{n}': pr(n, RD, t=9) for n in (43, 41, 42)}
+    boards.note_event(*order_ev(43, 42, 5))
+    assert view(hub) == {RD: [43, 41, 42]} and hub.boards == 2
+
+
+def test_a_reorder_from_before_the_board_read_changes_nothing():
+    hub = Hub(pr(43, RD, t=9), pr(41, RD), pr(42, RD))
+    view(hub)
+    boards.note_event(*order_ev(43, 42, 5))
+    assert view(hub) == {RD: [43, 41, 42]} and hub.boards == 1
+
+
+def test_a_read_of_one_card_does_not_hide_its_reorder():
+    """The read of the card is newer than the reorder, but it does not say the place."""
+    hub = Hub(pr(41, RD), pr(42, RD))
+    view(hub)
+    hub.nodes['I42'] = pr(42, RD, t=9)
+    boards.note_event(*pr_ev(42, 'edited', 9, extra={'changes': {'body': {'from': 'x'}}}))
+    view(hub)
+    boards.note_event(*order_ev(42, None, 5))
+    assert view(hub) == {RD: [42, 41]} and hub.items == ['I42'] and hub.boards == 1

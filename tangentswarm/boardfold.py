@@ -9,7 +9,8 @@ file and no GitHub access.
 An item (a "rec") is the GraphQL project item as the board read gave it:
 {'id', 'updatedAt', 'fieldValueByName', 'content'}, and what the fold adds: 'st' (field -> the
 GitHub time of the newest event applied), 'own' (the column is from a swarm move whose webhook
-did not come yet) and 'cg' (the generation of the last column event of the item).
+did not come yet), 'cg' (the generation of the last column event of the item), and 'seen' and
+'ordered' (its place in the board order: see _order).
 
 Rules:
 
@@ -221,10 +222,8 @@ def fold(recs, ops, kind):
                     else:
                         rec['fieldValueByName'], rec['own'] = op['to'], True
             elif what == 'order':
-                if op['after'] and op['after'] not in recs:
-                    return False, [], []  # after an item that is not kept (closed, or another kind)
-                if op['after'] != item:
-                    _reorder(recs, item, op['after'])
+                if not _order(recs, item, op):
+                    return False, [], []
             continue
         if what.startswith('issue') and kind == PR:
             if what == 'issue' and 'title' not in op['set']:  # a PR card has no issue title
@@ -254,6 +253,44 @@ def fold(recs, ops, kind):
                 c['mergeable'] = 'UNKNOWN'  # GitHub computes it again for a new head
     # an item that left after it was named is still read: the read is the newer truth
     return True, items, prs
+
+
+def _seen(rec):
+    """The GitHub time up to which the place of rec in the order is known from a board read."""
+    return rec['seen'] if 'seen' in rec else rec.get('updatedAt')
+
+
+def placed(node, old):
+    """node, an item read alone, with what the kept rec old knows of its place in the order: a
+    read of one item does not say its place."""
+    out = dict(node, seen=_seen(old) if old else None)
+    if old and old.get('ordered'):
+        out['ordered'] = old['ordered']
+    return out
+
+
+def _order(recs, item, op):
+    """Apply one reorder. False: read the board. A place is relative to the other items, so the
+    reorders of ALL items have one order: one that is older than a reorder already applied (or of
+    the same second, with another result) cannot be put in afterwards."""
+    rec, after, at = recs[item], op['after'], op['at']
+    seen = _seen(rec)
+    if seen and at < seen:
+        return True  # the board read has it
+    if after and after not in recs:
+        return False  # after an item that is not kept (closed, or another kind)
+    newest = max((r['ordered'] for r in recs.values() if r.get('ordered')), default='')
+    keys = list(recs)
+    k = keys.index(item)
+    if at >= newest and after == (keys[k - 1] if k else None):
+        rec['ordered'] = at  # it is there already
+        return True
+    if at <= newest or at == seen:
+        return False
+    if after != item:
+        _reorder(recs, item, after)
+    rec['ordered'] = at
+    return True
 
 
 def _reorder(recs, item, after):

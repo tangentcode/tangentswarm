@@ -1160,7 +1160,7 @@ live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one 
 
 
 # one board item with its issue: the same fields in the board read and in a one-item read (#902)
-ISSUE_FIELDS = """ updatedAt
+ISSUE_FIELDS = """ updatedAt isArchived
   fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
   content{__typename ...on Issue{number state title updatedAt repository{nameWithOwner}
    milestone{title dueOn} labels(first:15){nodes{name}}}}"""
@@ -1227,7 +1227,7 @@ def _backlog_rows(recs, b, slow):
     for it in recs.values():
         c = it.get('content') or {}
         repo = (c.get('repository') or {}).get('nameWithOwner')
-        if c.get('__typename') != 'Issue' or c.get('state') != 'OPEN' or repo not in b.repos:
+        if it.get('isArchived') or c.get('__typename') != 'Issue' or c.get('state') != 'OPEN' or repo not in b.repos:
             continue
         if board.column(it.get('fieldValueByName')) != board.BACKLOG:
             continue
