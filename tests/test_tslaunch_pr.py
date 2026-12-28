@@ -92,6 +92,16 @@ def test_a_full_cap_keeps_it_as_a_pr_launch(tmp_path):
     assert w.starts == []
 
 
+def test_a_deferred_retry_goes_back_to_the_held_queue_as_a_pr_launch(tmp_path):
+    """tangentswarm #920: retry_held queued it (held_at), then admission holds the start."""
+    w = PRWorld(tmp_path, admit=(False, 'slice full'))
+    with pytest.raises(L.Deferred, match='slice full'):
+        w.pr_launcher(held_at=7.0).run()
+    a, kw = w.held
+    assert a[:2] == (TS, 40) and kw['kind'] == L.PR and kw['at'] == 7.0
+    assert kw['brief'] == tmp_path / 'rework.md' and w.starts == []
+
+
 def test_the_held_queue_and_the_spool_keep_the_kind(tmp_path, monkeypatch):
     path = tmp_path / 'held.json'
     L.hold(TS, 40, 'PR #40', brief='/b.md', why='cap', path=path, kind=L.PR)

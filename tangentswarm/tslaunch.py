@@ -41,7 +41,9 @@ and the pull picks it once its blockers are closed.
 Each step is safe to run again: an existing branch, open PR, card, brief, worktree or window
 is reused. A window that already runs an agent, or a worktree with a live Claude, starts
 nothing. Memory admission (launches.admits) is checked first: when it holds, nothing is
-made and the issue stays in Backlog (Deferred). A failed or deferred launch that came from
+made and the issue stays in Backlog (Deferred). When retry_held queued the launch, it goes back
+to the held queue with its first place (tangentswarm #920): the issue of a held first start is
+Active, so no pull would launch it again. A failed or deferred launch that came from
 a pull is one MethBot exception (once per merge and issue), so a person can follow it.
 
 The worker cap (tangentswarm #285, p6cap): run() is the one launch function of every path
@@ -174,7 +176,8 @@ class Parked(Exception):
 
 
 class Deferred(Exception):
-    """Memory admission holds the start: nothing was made, and the issue stays in Backlog."""
+    """Memory or CPU admission holds the start: nothing was made. The issue stays in Backlog, or
+    a launch from the held queue goes back there (tangentswarm #920)."""
 
 
 class AtCap(Exception):
@@ -1114,7 +1117,8 @@ class TSLauncher:
 
     # -- the run ----------------------------------------------------------------------------
     def run(self):
-        """Launch the issue. Returns the notes; raises Deferred (nothing made) or the failed
+        """Launch the issue. Returns the notes; raises Deferred (nothing made; a launch that
+        retry_held queued goes back to the held queue, tangentswarm #920) or the failed
         step's error (the steps before it stay, and a run again goes on from there)."""
         from . import alerts
         if self.pr_repo != self.repo:  # no read needed: refused before anything is made
@@ -1122,7 +1126,13 @@ class TSLauncher:
         with alerts.once_lock(f"tslaunch:{self.repo}#{self.n}"):  # never two launches of one issue at once
             try:
                 self.launch()
-            except (AtCap, Deferred, Parked, blockers.Blocked, covered.Covered):
+            except Deferred as e:
+                if self.held_at:  # tangentswarm #920: retry_held took its record off the held queue
+                    self.keep(e)
+                    self.mark_held(e)
+                    self.note(f"{self.repo}#{self.n} is back in the held queue ({e})")
+                raise
+            except (AtCap, Parked, blockers.Blocked, covered.Covered):
                 raise
             except Exception as e:
                 if rate_limited(e):  # tangentswarm #409: kept, and run again after the reset
@@ -1157,7 +1167,8 @@ class TSLauncher:
         ok, why = (self._admit or admit)()
         if not ok:
             raise Deferred(f"memory or CPU admission holds the start ({why}); "
-                           f"{self.repo}#{self.n} stays in Backlog")
+                           f"{self.repo}#{self.n} "
+                           + ("goes back to the held queue" if self.held_at else "stays in Backlog"))
         # tangentswarm #285: the cap check and the start under one lock, so two launches
         # (or a launch and a resume) cannot both see a free slot and both start
         with (self._slot or p6cap.slot)() as got:
@@ -1196,9 +1207,9 @@ class TSLauncher:
 
     def keep(self, why, **kw):
         """Write this launch's held record: the one place that does it (the cap hold, the rate
-        hold, the launch incomplete), so every field of the launch is kept the same way. by is
-        kept too (tangentswarm #420, Codex on PR #433): a held pull launch that fails later must
-        still tell MethBot. kw: fails, not_before."""
+        hold, the launch incomplete, a deferred retry), so every field of the launch is kept the
+        same way. by is kept too (tangentswarm #420, Codex on PR #433): a held pull launch that
+        fails later must still tell MethBot. kw: fails, not_before."""
         kw.setdefault('fails', self.fails)
         if self.by:
             kw['by'] = self.by
@@ -1905,7 +1916,7 @@ def held_pr(repo, pr, path=None, flying=None):
     """The held record of PR repo#pr while its launch still waits to run again, or None: a PR
     whose first start is held waits for its worker (sanity, unpark). Codex on PR #398: the
     mark alone does not say a retry is pending. A run again that failed after retry_held took
-    it off the held queue (no worker after the start, a deferred admission, a failed step)
+    it off the held queue (no worker after the last try of the start, a failed step)
     leaves the mark with no retry. So a mark counts only while its issue is in the held queue
     or in the spool (in_flight); else sanity flags the PR and the unpark wakes it as before.
     flying: the in-flight {(repo, issue)} (tests; None reads it now)."""

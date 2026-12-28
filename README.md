@@ -2408,7 +2408,9 @@ Under one lock, held across the check and the start:
   (`tslaunch-held.json`), and swarm-promoted queues it again when a slot is free. The held
   queue drains in the shared pick order (`board.pick_key`: fast-track first), with the hold
   time only as the tiebreak (tangentswarm #311). The labels and milestone are read again just
-  before the order is used. A held launch counts as in flight for the pull.
+  before the order is used. A held launch counts as in flight for the pull. A held launch that
+  is queued again and then deferred by memory or CPU admission goes back to the held queue in
+  its first place (tangentswarm #920).
   `tslaunch` was named `p6launch` before tangentswarm #905. The first read takes over the old
   `p6launch-*` state files (`tslaunch.state_file`), and a spool request with the old op still runs.
 - a resume of a parked Project 6 worker at the cap is held, and the held wakes retry it.
