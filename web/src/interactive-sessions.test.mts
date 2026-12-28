@@ -125,6 +125,30 @@ describe('a new snapshot', () => {
     expect(sessionsStale(t, snap([]))).toBe(true)
     expect(sessionsStale(t, snap([user('a', 'working', '%1', onPr(5))]))).toBe(true)
   })
+  it('draws again when new activity changes the order of a sort by time, and only then', () => {
+    const at = (a: number, c: number) => snap([user('a', 'working', '%1', {last_activity_at: a}), user('c', 'working', '%2', {last_activity_at: c})])
+    for (const sort of ['recent', 'furthest'] as const) for (const rev of [false, true]) for (const lanes of [false, true]) {
+      const boards = [...b, board(2, [])]
+      const t = build(boards, at(100, 200), {sort, rev}, 'all', lanes)
+      expect(sessions(t)).toEqual(rev ? ['a', 'c'] : ['c', 'a'])
+      expect(sessionsStale(t, at(150, 250))).toBe(false)    // newer times, the same order
+      expect(sessionsStale(t, at(300, 200))).toBe(true)
+      expect(sessions(build(boards, at(300, 200), {sort, rev}, 'all', lanes))).toEqual(rev ? ['c', 'a'] : ['a', 'c'])
+    }
+    for (const sort of ['created', 'id', 'age', 'worker'] as const) {
+      const t = build(b, at(100, 200), {sort})
+      expect(sessionsStale(t, at(300, 200))).toBe(false)    // the time is no part of these sorts
+      expect(sessions(build(b, at(300, 200), {sort}))).toEqual(sessions(t))
+    }
+  })
+  it('draws again when a session moves past a ticket row', () => {
+    const cards = [board(1, [card(5, 'In Progress', {updated: '2026-12-28T11:00:00Z'})])]
+    const s = (iso: string) => snap([user('a', 'working', '%1', {last_activity_at: Date.parse(iso) / 1000})])
+    const t = build(cards, s('2026-12-28T10:00:00Z'), {sort: 'recent'})
+    expect(rows(t).map((r) => r.kind)).toEqual(['issue', 'session'])
+    expect(sessionsStale(t, s('2026-12-28T11:30:00Z'))).toBe(true)
+    expect(sessionsStale(t, s('2026-12-28T10:30:00Z'))).toBe(false)
+  })
   it('paints the icon of a session row in place', () => {
     const el = {dataset: {wrefs: 'window:%1'}, className: '', title: '', setAttribute() {}}
     paintIcons({querySelectorAll: () => [el]} as unknown as ParentNode, snap([user('a', 'shell', '%1')]))

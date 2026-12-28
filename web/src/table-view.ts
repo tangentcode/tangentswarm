@@ -440,10 +440,17 @@ export function sessionRows(tickets: Row[], workers: Index | null | undefined): 
   return out;
 }
 const sessionSig = (rows: Row[]): string => JSON.stringify(rows.map((r) => [r.key, r.title, r.repo, r.session?.branch]));
-// Whether a new windows snapshot adds, drops or changes a session row: then main.ts draws the
-// table again. The state of a session is not a part: paintIcons paints it in place.
-export const sessionsStale = (t: Table, workers: Index | null | undefined): boolean =>
-  sessionSig(sessionRows(t.ticketRows, workers)) !== t.sessions;
+// Whether a new windows snapshot adds, drops or changes a session row, or its activity times
+// change the order of the table: then main.ts draws the table again. The state of a session is
+// not a part: paintIcons paints it in place, and sortStale checks the worker sort.
+export function sessionsStale(t: Table, workers: Index | null | undefined): boolean {
+  const rows = sessionRows(t.ticketRows, workers);
+  if (sessionSig(rows) !== t.sessions) return true;
+  if (!rows.length || (t.sort !== 'recent' && t.sort !== 'furthest')) return false;   // the sorts by time of move
+  const fresh = new Map(rows.map((r) => [r.key, r]));
+  return t.groups.some((g) => sortRows(g.rows.map((r) => fresh.get(r.key) || r), t.columns, t.sort, t.rev)
+    .some((r, i) => r.key !== g.rows[i].key));
+}
 
 // ---- search (tangentswarm #634) ------------------------------------------------------------
 // The text that the search box matches: the ID (ID prefix and number, as "imp-2" or "mb-5"), the
