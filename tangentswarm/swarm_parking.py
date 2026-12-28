@@ -408,7 +408,8 @@ class Host:
         self.env = dict(os.environ, XDG_RUNTIME_DIR=RUNTIME_DIR)
 
     def run(self, *argv, cwd=None, check=True):
-        r = subprocess.run(argv, cwd=cwd, env=self.env, capture_output=True, text=True)
+        from . import gqlmeter
+        r = gqlmeter.run(argv, cwd=cwd, env=self.env, capture_output=True, text=True)  # tangentswarm #903
         if check and r.returncode:
             raise RuntimeError(f"{shlex.join(argv)}: {r.stderr.strip() or r.returncode}")
         return r

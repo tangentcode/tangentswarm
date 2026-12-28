@@ -30,7 +30,7 @@ import sys
 import time
 from datetime import datetime
 
-from . import board, localcfg
+from . import board, gqlmeter, localcfg
 
 LABEL_PREFIX = 'agent:'
 DEFAULT = 'claude'
@@ -238,7 +238,7 @@ def report(prs, rows):
             for a in order]
 
 
-def fetch_prs(repos, days, now=None, run=subprocess.run):
+def fetch_prs(repos, days, now=None, run=gqlmeter.run):
     """[(repo, PR dict)] of the PRs created in the last days days (gh pr list)."""
     now = time.time() if now is None else now
     since = datetime.fromtimestamp(now - days * 86400).strftime('%Y-%m-%d')

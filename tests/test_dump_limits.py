@@ -220,3 +220,22 @@ def test_a_bad_web_accounts_table_is_an_error(load, table, err):
     dl = load(table + '\n')
     with pytest.raises(ValueError, match=err):
         dl.bar_accounts()
+
+
+def test_a_used_up_counter_that_rate_limit_hides_is_shown(load, tmp_path, monkeypatch):
+    """tangentswarm #903: `gh api rate_limit` shows the healthy counter; gql.log shows the other one."""
+    dl = load(f'gh = "{missing(tmp_path, "gh")}"\n')
+    now = int(dl.time.time())
+    iso = lambda t: dl.datetime.fromtimestamp(t, dl.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')  # noqa: E731
+    row = lambda left, reset, who: '\t'.join([iso(now), 'swarm-web', 'boards', '1', str(left), iso(reset), '1', '', who])  # noqa: E731
+    (tmp_path / 'gql.log').write_text('\n'.join([
+        row(0, now + 300, 'user'), row(3950, now + 2700, 'user'), row(0, now - 60, 'user'), row(70, now + 900, 'minbot')]) + '\n')
+    out = json.dumps({'resources': {'core': {'remaining': 4000, 'limit': 5000, 'reset': now + 60},
+                                    'graphql': {'remaining': 3942, 'limit': 5000, 'reset': now + 2700}}})
+    monkeypatch.setattr(dl.gqlmeter, 'LOG', tmp_path / 'gql.log')
+    monkeypatch.setattr(dl, 'GQL_LOG', str(tmp_path / 'gql.log'))
+    monkeypatch.setattr(dl, 'run', lambda cmd, timeout=20: (0, out, ''))
+    (a,) = dl.bar_accounts()
+    gql = [(w['remaining'], w['limit'], w['reset_at'], w['blocked']) for w in a['windows'] if w['key'] == 'graphql']
+    assert gql == [(3942, 5000, now + 2700, False), (0, 5000, now + 300, True)] and a['blocked'] is True
+    assert list(dl.gql_log_buckets()) == [iso(now + 900)]  # the minbot fallback skips the gh login's lines

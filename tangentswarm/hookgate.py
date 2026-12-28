@@ -80,11 +80,12 @@ def locked_json(path):
 def gh(*args, input=None, timeout=120, sleep=time.sleep):
     """A gh read (GraphQL query, rate_limit). tangentswarm #205: a timeout kills and reaps the
     whole process group, and is tried again after each proc.READ_BACKOFF delay."""
-    from . import proc
+    from . import gqlmeter, proc
+    argv = gqlmeter.prepare(['gh', *args])  # tangentswarm #903: a query also asks for its cost
     waits = list(proc.READ_BACKOFF)
     while True:
         try:
-            r = proc.run_group(['gh', *args], capture_output=True, text=True, input=input, timeout=timeout)
+            r = proc.run_group(argv, capture_output=True, text=True, input=input, timeout=timeout)
             break
         except subprocess.TimeoutExpired:
             if not waits:
@@ -92,6 +93,7 @@ def gh(*args, input=None, timeout=120, sleep=time.sleep):
             print(f"swarm-hookgate: gh {' '.join(args[:2])} timed out after {timeout}s; trying again in "
                   f"{waits[0]}s", file=sys.stderr, flush=True)
             sleep(waits.pop(0))
+    gqlmeter.meter(argv, r)
     if r.returncode:
         raise RuntimeError(f"gh {' '.join(args[:2])}...: {(r.stderr or r.stdout).strip()[:200]}")
     return r.stdout

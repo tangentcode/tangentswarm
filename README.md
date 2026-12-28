@@ -2072,7 +2072,8 @@ line too, and its loops that read GitHub (the Backlog pull, the held wakes, the 
 retries, the draft retries, the blocked sweep, the watchdog pass) do not run until the pause
 ends. The pause ends `SWARM_GH_PAUSE_SLACK` s (default 5) after the reset, and never later than
 `SWARM_GH_PAUSE_MAX` s (default 3900) after its start. It ends earlier when `swarm-promoted`
-sees GraphQL points in `gh api rate_limit` for a skipped promote. REST calls are not paused:
+sees GraphQL points in `gh api rate_limit` for a skipped promote, and `gql.log` shows no used-up
+counter. REST calls are not paused:
 REST has its own quota. Show the pause with `python -m tangentswarm.ghpause`, and end it by hand
 with `python -m tangentswarm.ghpause --clear`.
 
@@ -2098,6 +2099,23 @@ the card column with one small query.
 `python -m tangentswarm.gqlmeter --since 60 --budget` prints the GraphQL points an hour of
 the window and exits 1 when the rate is over `SWARM_GQL_BUDGET` (default 1500, the
 steady-state target; `--budget N` sets another limit).
+
+**Who spends the gh login's points (tangentswarm #903).** `gql.log` also holds the GraphQL calls
+that the swarm makes with the gh login of the user (tangentstorm), not with the App. The last
+field of a line is the credential: `minbot` or `user`. A line with no such field is older and
+counts as `minbot`. `python -m tangentswarm.gqlmeter --since 60 --who user` gives the points per
+program. The budget check counts the `minbot` lines only, or the `user` lines with `--who user`.
+No GitHub call is added: each `gh api graphql` query of the swarm also asks for its own
+`rateLimit`, and the web server logs its board queries as `swarm-web`. GitHub gives no cost for a
+mutation or for `gh pr`, `gh issue` and `gh project`: these calls are counted, with
+"(cost unknown)" in the name. Calls that a worker or a person types in a shell are not in the log.
+
+GitHub can keep more than one GraphQL counter for one credential, each with its own reset time.
+`gh api rate_limit` shows only one of them. The swarm reads each counter from the `rateLimit` of
+the answers in `gql.log`, and the `gqlmeter` report and the limits on the status page list them.
+A counter with no points counts as used up until its own reset, also when
+`gh api rate_limit` shows points: the pause, the retry of a skipped promote and the incident
+backoff wait for that reset.
 
 **Priority staging site (tangentswarm #116).** Each PR has one priority staging site. A
 milestone word picks it (`[staging] priority = { PTW = "ptw" }` in the config, the

@@ -149,7 +149,8 @@ def issue_text(n, sh=None):
 
 
 def _gh(argv):
-    r = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    from . import gqlmeter
+    r = gqlmeter.run(argv, capture_output=True, text=True, timeout=120)
     if r.returncode:
         raise RuntimeError(f"{' '.join(argv[:3])}: {(r.stderr or r.stdout).strip()[:200]}")
     return (r.stdout or '').strip()

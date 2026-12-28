@@ -439,8 +439,14 @@ def back_off(until, why=''):
             fcntl.flock(lk, fcntl.LOCK_UN)
 
 
-def _reset(sh):
-    """Epoch seconds of the GraphQL quota reset from `gh api rate_limit` (a REST read), or None."""
+def _reset(sh, now=None):
+    """Epoch seconds of the GraphQL quota reset, or None: of the gh login's used-up counter when the
+    log shows one (tangentswarm #903: the incident writes use the gh login, and `gh api
+    rate_limit` can show another counter), else from `gh api rate_limit` (a REST read)."""
+    from . import gqlmeter
+    out = gqlmeter.used_up(gqlmeter.USER, now)
+    if out:
+        return out
     try:
         return float(json.loads(sh(['gh', 'api', 'rate_limit']))['resources']['graphql']['reset'])
     except Exception:
@@ -534,7 +540,7 @@ def _incident(once, key, title, what, why, fix, prevent, st, sh, now):
         project_add(url, sh)
     except Exception as e:
         if gqlmeter.is_rate_limit(str(e)):
-            reset = _reset(sh)
+            reset = _reset(sh, t)
             until = reset if reset and reset > t else t + BACKOFF
             back_off(until, f"{type(e).__name__}: {e}")
             record('incident-limited', f"{title}: {type(e).__name__}: {e}; waits until {gqlmeter.when(until)}"[:500],

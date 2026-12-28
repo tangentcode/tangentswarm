@@ -143,11 +143,12 @@ def old_held():
 
 def pr_of_branch(branch):
     """The open launch PR whose head is branch, or None (gh failed or no such PR)."""
+    from . import gqlmeter
     from .launcher import REPO
     try:
-        r = subprocess.run(['gh', 'pr', 'list', '-R', REPO, '--head', branch, '--state', 'open',
-                            '--json', 'number', '--jq', '.[0].number'],
-                           capture_output=True, text=True, timeout=60)
+        r = gqlmeter.run(['gh', 'pr', 'list', '-R', REPO, '--head', branch, '--state', 'open',
+                          '--json', 'number', '--jq', '.[0].number'],
+                         capture_output=True, text=True, timeout=60)
         out = r.stdout.strip()
         return int(out) if r.returncode == 0 and out.isdigit() else None
     except (OSError, subprocess.TimeoutExpired):

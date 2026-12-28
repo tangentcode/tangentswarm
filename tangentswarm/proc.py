@@ -158,6 +158,8 @@ def read_json(*a, who='hr-gate', timeout=None, sleep=None, backoff=None, run=Non
 
 
 def sh(*a, check=True, timeout=None, env=None, who='hr-gate', run=run_group):
+    from . import gqlmeter
+    a = tuple(gqlmeter.prepare(a))  # tangentswarm #903: a query also asks for its cost
     t = timeout or SH_TIMEOUT
     try:
         r = run(a, capture_output=True, text=True, timeout=t, env=env)
@@ -169,6 +171,7 @@ def sh(*a, check=True, timeout=None, env=None, who='hr-gate', run=run_group):
             raise RuntimeError(msg)
         return subprocess.CompletedProcess(a, TIMED_OUT, '', msg)
     _log(a, r.returncode, who, r.stderr or r.stdout)
+    gqlmeter.meter(a, r, env)
     if check and r.returncode:
         raise RuntimeError(f"{' '.join(a[:3])}...: {(r.stderr or '').strip()[:200]}")
     return r
