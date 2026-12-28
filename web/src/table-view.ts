@@ -3,7 +3,7 @@
 // its column, and each PR that closes it has a blue diamond in the PR's own column. A PR that
 // closes no shown issue has its own row with only its diamond. Canceled items are left out, and
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
-import { boardKeyOf, boardTag, columnOfStatus, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
+import { boardKeyOf, boardTag, columnOfStatus, columnOrder, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
 import { ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
 import { replyHtml, replyTarget, type ReplyOf } from './needs-input-reply.ts';
 import { fmtStamp } from './display-tz.ts';
@@ -180,32 +180,6 @@ export function clickSort(o: TableOpts, sort: SortKey): TableOpts {
 
 const CANCELED = new Set(['canceled', 'cancelled']);
 
-// The Table's column order (tangentswarm #776): Merge Queue right before Merging, so it comes
-// after Needs Input, Human Review and Ready. The boards' Status options put it earlier. Without
-// Merging, Merge Queue goes right after the last of Needs Input, Human Review and Ready. Names
-// match case-insensitively. The other columns keep their order. The Boards view keeps the order
-// of the boards. tangentswarm #795: Pre-Merge goes with it, right before Merge Queue, and
-// Merging was shown as Staging (both names count). tangentswarm #814: a Merging or Staging before
-// the last of Needs Input, Human Review and Ready does not count.
-const QUEUE_COLS = ['pre-merge', 'merge queue'];
-const MERGING = new Set(['merging', 'staging']);
-const BEFORE_MERGE_QUEUE = new Set(['needs input', 'human review', 'ready']);
-export function tableColumnOrder(columns: string[]): string[] {
-  const low = (c: string): string => c.trim().toLowerCase();
-  const out = columns.filter((c) => !QUEUE_COLS.includes(low(c)));
-  const mq = QUEUE_COLS.flatMap((q) => columns.filter((c) => low(c) === q));
-  if (!mq.length) return columns.slice();
-  // tangentswarm #814: all boards together can put a Merging before Human Review (Project 6)
-  // and a Merging after Ready (Project 4). Use only a Merging or Staging after the last of
-  // Needs Input, Human Review and Ready.
-  let after = -1;
-  for (let i = out.length - 1; i >= 0; i--) if (BEFORE_MERGE_QUEUE.has(low(out[i]))) { after = i + 1; break; }
-  const merging = out.findIndex((c, i) => i >= after && MERGING.has(low(c)));
-  const at = merging >= 0 ? merging : after;
-  if (at < 0) return columns.slice();
-  out.splice(at, 0, ...mq);
-  return out;
-}
 const DONE = new Set(['done', ...CANCELED]);
 
 type LinkedPr = { ref?: string; title?: string; url?: string; draft?: boolean };
@@ -500,7 +474,10 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   for (const b of shownBoards) for (const c of b.columns || []) used.add(c);
   for (const r of all2) for (const m of r.marks) used.add(m.column);
   const isDone = (c: string): boolean => c.toLowerCase() === 'done';
-  const shared = tableColumnOrder(sharedColumns(boards)).filter((c) => !CANCELED.has(c.toLowerCase()) && used.has(c));
+  // Done goes last before the order is made, so a column that only a card has (sharedColumns puts
+  // it after Done) also gets its place (#892).
+  const cols = sharedColumns(boards).filter((c) => !CANCELED.has(c.toLowerCase()));
+  const shared = columnOrder([...cols.filter((c) => !isDone(c)), ...cols.filter(isDone)]).filter((c) => used.has(c));
   const columns = shared.filter((c) => !isDone(c));
   // A mark in a column that no board lists (a card status the server did not add) still shows.
   for (const r of all2) for (const m of r.marks) if (!columns.includes(m.column) && !isDone(m.column)) columns.push(m.column);

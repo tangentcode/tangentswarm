@@ -89,6 +89,11 @@ move an issue card.
   - "All boards", and a selection of more than one board, has a Swimlanes toggle (`src/board-lanes.ts`). On: each board is one lane
     across shared status columns. Off: all cards share one set of columns, and each card
     shows the label of its board. The browser keeps the toggle state (`localStorage`).
+  - The Boards and Table views show the columns in the order of the PR lifecycle (`columnOrder` in
+    `src/board-lanes.ts`, tangentswarm #892): Human Review, Pre-Merge, Merge Queue, Merging, Ready,
+    Done. The order of the GitHub Status options does not matter for Pre-Merge, Merge Queue and
+    Ready. The other columns keep the order of the board. On a board with no Merging and no queue
+    column, Ready also keeps its place.
 - Live board changes (tangentswarm #642, `server/board-events.mts`, `server/board_events.py`).
   The board cache does not wait for its TTL to show a change:
   - `board_events.py` follows the swarm events DB, the same DB as the events list. It runs

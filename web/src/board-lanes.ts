@@ -75,9 +75,49 @@ export function sharedColumns(boards: Board[]): string[] {
   return out;
 }
 
+// The column order of the Table and Boards views (tangentswarm #776, #795, #892). It is the
+// lifecycle of a PR: ... Needs Input, Human Review, Pre-Merge, Merge Queue, Merging, Ready, Done.
+// The Status options of the boards put Pre-Merge and Merge Queue earlier, and Ready before
+// Merging. Only these three columns move; the other columns keep their order.
+// - Pre-Merge and Merge Queue go right before the first Merging after the last of Needs Input and
+//   Human Review (#814: all boards together can have a Merging before Human Review too). With no
+//   such Merging, they go right after the last of Needs Input and Human Review.
+// - Ready goes right after the last of all these columns. A board with no Merging and no queue
+//   column keeps its Ready where it is.
+// Names match case-insensitively. Staging and Pending are older names of Merging. Columns after
+// Done or Canceled are not used as a place to put a column.
+const QUEUE_COLS = ['pre-merge', 'merge queue'];
+const MERGING = new Set(['merging', 'staging', 'pending']);
+const BEFORE_QUEUE = new Set(['needs input', 'human review']);
+const ENDED = new Set(['done', 'canceled', 'cancelled']);
+export function columnOrder(columns: string[]): string[] {
+  const low = (c: string): string => c.trim().toLowerCase();
+  const isReady = (c: string): boolean => low(c) === 'ready';
+  const lastOf = (cols: string[], names: Set<string>): number => cols.reduce((at, c, i) => (names.has(low(c)) ? i : at), -1);
+  const end = columns.findIndex((c) => ENDED.has(low(c)));
+  const live = end < 0 ? columns.slice() : columns.slice(0, end);
+  const rest = end < 0 ? [] : columns.slice(end);
+
+  const queue = QUEUE_COLS.flatMap((q) => live.filter((c) => low(c) === q));
+  let out = live.filter((c) => !QUEUE_COLS.includes(low(c)));
+  if (queue.length) {
+    const after = lastOf(out, BEFORE_QUEUE) + 1;   // 0: none of them
+    const merging = out.findIndex((c, i) => i >= after && MERGING.has(low(c)));
+    // no column to place them by: they stay where they are
+    if (merging < 0 && !after) out = live.slice();
+    else out.splice(merging >= 0 ? merging : after, 0, ...queue);
+  }
+  const ready = out.filter(isReady);
+  if (ready.length && (queue.length || lastOf(out, MERGING) >= 0)) {
+    out = out.filter((c) => !isReady(c));
+    out.splice(lastOf(out, new Set([...BEFORE_QUEUE, ...QUEUE_COLS, ...MERGING])) + 1, 0, ...ready);
+  }
+  return [...out, ...rest];
+}
+
 // The lanes: for each board its cards per shared column, in the order the board gave them.
 export function shared(boards: Board[]): Shared {
-  const columns = sharedColumns(boards);
+  const columns = columnOrder(sharedColumns(boards));
   const index = new Map(columns.map((c, i) => [c, i]));
   const counts = columns.map(() => 0);
   const lanes = boards.map((board) => {
