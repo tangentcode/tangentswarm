@@ -96,18 +96,22 @@ export function pickBoards<T extends {key: string; number: number}>(boards: T[],
 export function createProjectLists(opts: {
   fetchProjects: (owner: string) => Promise<Project[]>
   ttlMs: number
+  retryMs?: number   // the wait after a failed read (default: the TTL)
   now?: () => number
   log?: (msg: string) => void
 }) {
   const now = opts.now || Date.now
+  const retryMs = opts.retryMs ?? opts.ttlMs
   const cache = new Map<string, {at: number; tried: number; projects: Project[] | null}>()
   const inflight = new Map<string, Promise<void>>()
 
-  function refresh(owner: string): Promise<void> {
+  // gapMs: a read on demand (#901): read when the last read or attempt is older, and wait for it.
+  function refresh(owner: string, gapMs?: number): Promise<void> {
     const key = owner.toLowerCase()
     const hit = cache.get(key)
-    // a failed read is tried again after the TTL too: no call per page load while GitHub is down
-    const fresh = hit && now() - Math.max(hit.at, hit.tried) < opts.ttlMs
+    // a failed read is tried again after retryMs: no call per page load while GitHub is down
+    const keep = gapMs ?? (hit && hit.tried > hit.at ? retryMs : opts.ttlMs)
+    const fresh = hit && now() - Math.max(hit.at, hit.tried) < keep
     if (!fresh && !inflight.has(key)) {
       const pr = opts.fetchProjects(owner)
         .then((projects) => { cache.set(key, {at: now(), tried: now(), projects}) })
@@ -120,15 +124,15 @@ export function createProjectLists(opts: {
       inflight.set(key, pr)
     }
     // first read ever: wait for it; afterwards serve the list and refresh in the background
-    return hit ? Promise.resolve() : inflight.get(key) || Promise.resolve()
+    return hit && gapMs === undefined ? Promise.resolve() : inflight.get(key) || Promise.resolve()
   }
 
   // Every known project of the owners, after the first read of each.
-  async function list(owners: string[]): Promise<Project[]> {
+  async function list(owners: string[], gapMs?: number): Promise<Project[]> {
     const first = new Map<string, string>()   // lower case -> the first spelling given
     for (const o of owners) if (OWNER_RE.test(o || '') && !first.has(o.toLowerCase())) first.set(o.toLowerCase(), o)
     const uniq = [...first.values()]
-    await Promise.all(uniq.map(refresh))
+    await Promise.all(uniq.map((o) => refresh(o, gapMs)))
     return uniq.flatMap((o) => (cache.get(o.toLowerCase()) || {projects: null}).projects || [])
   }
 
