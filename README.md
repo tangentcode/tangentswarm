@@ -339,6 +339,7 @@ tangentswarm/
   dictationci.py   the steps of the dictation run: mna, Piper, an STT service, the drive (#839)
   testpg.py        run one command against a throwaway Postgres server (the auth-postgres group, #838)
   mergequeue.py    the merge-queue tmux window: the Merging place and its local test run, live, and the header status (#779)
+  launchstatus.py  the launcher status at the top of the status page: start headroom, held launches (#904)
   cloud/           Claude Code cloud sessions  (scialect browser/sessions/server/client/...)
 ```
 
@@ -2413,6 +2414,8 @@ Under one lock, held across the check and the start:
   its first place (tangentswarm #920).
   `tslaunch` was named `p6launch` before tangentswarm #905. The first read takes over the old
   `p6launch-*` state files (`tslaunch.state_file`), and a spool request with the old op still runs.
+  The top of the status page shows the headroom and the held launches (`launchstatus`,
+  tangentswarm #904).
 - a resume of a parked Project 6 worker at the cap is held, and the held wakes retry it.
 - `start_agent` (swarm-mcp, `swarm -c start-agent`) in a Project 6 repo at the cap is refused.
 

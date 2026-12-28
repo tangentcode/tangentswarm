@@ -117,7 +117,10 @@ def dump_status(monkeypatch, tmp_path):
         import webconfig as wc
         importlib.reload(wc)
         import dump_status as ds
-        return importlib.reload(ds)
+        ds = importlib.reload(ds)
+        # tangentswarm #904: never the real tmux and host (tests/test_launchstatus.py tests it)
+        monkeypatch.setattr(ds.launchstatus, 'status', lambda: {'headroom': None, 'held': [], 'error': ''})
+        return ds
     return load
 
 
@@ -263,6 +266,17 @@ def test_start_capacity_says_unknown_when_the_host_cannot_be_read(dump_status, m
     monkeypatch.setattr(livestate, 'host', boom)
     assert ds.start_capacity() == {'free': None, 'why': 'OSError: no /proc', 'claudes': None, 'max_claudes': None,
                                    'working': None}
+
+
+def test_the_windows_snapshot_carries_the_launcher_status(dump_status, monkeypatch):
+    from tangentswarm import livestate, tmux_status
+    ds = dump_status('[project]\nnumber = 4\n')
+    monkeypatch.setattr(tmux_status, 'read_windows', lambda session: [])
+    monkeypatch.setattr(ds, 'window_activity', lambda session: {})
+    monkeypatch.setattr(livestate, 'host', lambda: _host(ds, 1))
+    want = {'headroom': {'free': 2, 'why': ''}, 'held': [], 'error': ''}
+    monkeypatch.setattr(ds.launchstatus, 'status', lambda: want)
+    assert ds.snapshot('swarm-test')['launcher'] == want
 
 
 def test_the_windows_snapshot_carries_the_start_capacity(dump_status, monkeypatch):
