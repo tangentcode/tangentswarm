@@ -20,7 +20,9 @@ _ADV = (r"(?:yet|currently|actually|really|still|now|even|also|any\s+longer|any\
         r"to|be|been|have|seem|appear|expect)")
 _THINK = r"(?:\s+(?:think|believe)(?:\s+that)?\s+(?:i|we|it|this|you|(?:this|the)\s+\w+)(?:\s+(?:will|would|do|does))?)?"
 # A word that does not start a new clause ("Neither option works so I need a decision" asks).
-_WORD = (r"(?!(?:and|but|so|or|then|because|since|as|if|when|while|until|unless|before|after|which|that|i|we|you)\b)"
+_WORD = (r"(?!(?:and|but|so|or|then|because|since|as|if|when|while|until|unless|before|after|which|that|i|we|you|"
+         r"though|although|whereas|however|yet|once|where|whose|except|besides|meanwhile|instead|otherwise|"
+         r"thus|hence|therefore|plus|despite)\b)"
          r"[\w#][\w#'\u2019/.-]*(?<!\.)")
 _FEW = r"(?:\s+" + _WORD + r")"
 _OR = r"(?:" + _NOT + r"|\bno|\bnothing)" + _FEW + r"{1,8}\s+or"
@@ -41,11 +43,15 @@ _EMPHASIS_RE = re.compile(r"[*_`]+")
 # A line break that ends the sentence: before an empty line, a list item, or a capital letter
 # ("Blockers: none" / "Need a decision on the port."). Before a small letter the line only wraps.
 _BREAK_RE = re.compile(r"\n(?=[ \t]*(?:\n|[^a-z\s]))")
-# Where the clause of a negated ask ends. The words up to there are negated too: "I do not need a
-# decision on whether ...", "... from Michal before I go on".
-_CLAUSE_END_RE = re.compile(
-    r"[.?!;:](?=[\s*_`)\"']|$)|,|\s(?:-+|\u2013|\u2014)\s|\u2014|\n(?=[ \t]*(?:\n|[^a-z\s]))|"
-    r"\b(?:but|and|so|because|although|however|unless|until)\b")
+# The words after a negated ask that belong to it: "(a decision) or approval", "on the port from
+# Michal (before I go on)", "on whether ...". Only these are skipped with it. Every later ask is
+# judged by its own negation, whatever word joins it ("while the API needs your decision", Codex
+# on #887): a list of the words that end a clause is never complete, and a gap in it loses an ask.
+_ABOUT = r"\s+(?:on|about|for|regarding|as\s+to)"
+_OBJECT_RE = re.compile(
+    r"(?:\s+or\s+(?:an?\s+|your\s+)?(?:decision|answer|choice|approval|go-ahead|ok|input)\b)?"
+    r"(?:(?:" + _ABOUT + _FEW + r"{1,6}?)?\s+from\s+\w+)?"
+    r"(?:" + _ABOUT + r"\s+(?:whether|which\s+(?:one|option|way|of))\b)?", re.I)
 _REACH = 200  # how far back a negation can stand
 
 
@@ -76,6 +82,5 @@ class Asks:
         while m := self.re.search(text, pos):
             if not negated(m, before):
                 return m
-            end = _CLAUSE_END_RE.search(text, m.end())
-            pos = end.start() if end else len(text)
+            pos = _OBJECT_RE.match(text, m.end()).end()
         return None

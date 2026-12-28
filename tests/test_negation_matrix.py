@@ -41,6 +41,9 @@ NEGATED = [
     'The fix does not change the API or need a decision.',
     'I do not need a decision on whether to keep the flag.',
     'I do not need a decision from Michal before I go on.',
+    'I do not need a decision or approval from Michal before I go on.',
+    'I do not need a decision on the port from Michal before I go on.',
+    'I do not need a decision on the tests while the API does not need a decision.',
 ]
 REAL = [
     'I need a decision from Michal',
@@ -63,6 +66,12 @@ REAL = [
     'Open questions: none\n\nWaiting on your decision.',
     '- blockers: none\n- need a decision on the port',
 ]
+# Codex on #887: a real ask after a negated one counts, whatever joins the two.
+JOINS = ['while', 'whereas', 'though', 'although', 'but', 'and', 'yet', 'since', 'because', 'as', 'when', 'once', 'if',
+         'except that', 'even though', 'now that', 'given that', 'whilst', '-', '(', ',', ';', '.', '']
+REAL += [f'I do not need a decision on the tests {j} the API needs your decision.' for j in JOINS]
+REAL += [f'I do not need a decision {j} Step 2 needs your decision.' for j in JOINS]
+REAL += [f'Neither works {j} API needs your decision.' for j in ('though', 'whereas', 'while', 'yet', 'once')]
 PAD = 'The build is green and the docs are done. ' * 40
 
 
@@ -102,6 +111,16 @@ def test_a_real_ask_still_asks(text):
         assert stophook.WAITING_RE.search(t) and stophook.looks_like_asking(t)
         assert qc.question_part(t, stophook.WAITING_RE)
         assert not qc.asks_nothing(t)
+
+
+@pytest.mark.parametrize('join', JOINS)
+def test_the_other_asks_after_a_negated_one(join):
+    lead = f'I do not need a decision on the tests {join} '
+    assert stophook.WAITING_RE.search(lead + 'Michal must confirm the API before I go on.')
+    for ask in ('please confirm the port.', 'let me know the port.', 'I recommend port 80.', 'I need your approval.'):
+        assert not qc.asks_nothing(lead + ask)
+    assert tick.question_line(screen(f'No decision needed on the tests {join} waiting on Michal for the API.'))
+    assert tick.question_line(screen(f'I am not blocked by CI {join} I am waiting on Michal.'))
 
 
 @pytest.mark.parametrize('word', ['answer', 'choice', 'approval', 'go-ahead', 'ok'])
