@@ -31,9 +31,14 @@ Events folded (update()), in events-row order, each one under its own stamp:
 A change older than the card's stamp for that field is ignored (an out-of-order or
 duplicate delivery), and a delivery GitHub sent twice (reason 'duplicate') is never read.
 
-A board is seeded once from a GitHub read (seed): that is the start state. After the seed,
-only events change it. The check reads GitHub again and lists every difference. A card that
+A board is seeded from a GitHub read (seed): that is the start state. After the seed, only
+events change it. The check reads GitHub again and lists every difference. A card that
 changed while the read ran (SKEW) is not a difference: the read may have seen either side.
+
+tangentswarm #902: swarm-promoted keeps the store (keep): it makes the file, seeds each board
+once, folds the new events every KEEP_EVERY s, and once per RECONCILE_EVERY s runs the check of
+each board. A board that differs is seeded again, after the difference is recorded. A reader
+opens the store with current(), which folds the newest events first.
 """
 import argparse
 import json
@@ -48,6 +53,9 @@ from . import board, eventdb
 
 SKEW = float(os.environ.get('SWARM_BOARD_STORE_SKEW', '10'))  # seconds of clock skew around a GitHub read
 BATCH = 5000
+KEEP_EVERY = float(os.environ.get('SWARM_BOARD_STORE_EVERY', '60'))  # s between two folds; 0: the store is not kept
+RECONCILE_EVERY = float(os.environ.get('SWARM_BOARD_STORE_RECONCILE', '86400'))  # s between two GitHub reads of a board
+RETRY_EVERY = float(os.environ.get('SWARM_BOARD_STORE_RETRY', '1800'))  # s before a failed GitHub read is tried again
 KINDS = ('PullRequest', 'Issue')
 
 # the events rows the store folds (see the module doc)
@@ -501,6 +509,72 @@ def check(store, events, gql, b, now=time.time, log=True):
         except Exception:
             pass
     return res
+
+
+# -- keep the store (tangentswarm #902) ------------------------------------------------------
+
+def _start(store, events):
+    """The place of the events cursor before the first fold. A new store starts at the newest
+    row: the seed reads every item, so the old rows say nothing new. A cursor past the newest
+    row is of another events DB: the events between are lost (a gap), so every board is seeded
+    again."""
+    with store.tx():
+        hi, cur = events.max_id(), store.meta('cursor')
+        if cur is not None and int(cur) <= hi:
+            return
+        store.set_meta('cursor', hi)
+        store.db.execute("DELETE FROM meta WHERE key LIKE 'seeded:%'")
+
+
+def keep(store, events, gql, now=time.time, out=print, failed=None):
+    """One pass: fold the new events, then the GitHub reads that are due: the seed of a board
+    that has none, and the check of a board whose last read is RECONCILE_EVERY s old. A board
+    that differs is seeded again: its check row, with every difference, is written first.
+    failed ({board number: time}) holds the failed reads: each is tried again after RETRY_EVERY
+    s. One failed board does not stop the others; a rate limit ends the pass. Returns
+    [(board number, 'seeded' | 'match' | 'reseeded' | 'failed')]."""
+    from . import gqlmeter
+    failed = {} if failed is None else failed
+    _start(store, events)
+    update(store, events)
+    done = []
+    for b in store.boards:
+        n, t = b.number, now()
+        if t - failed.get(n, float('-inf')) < RETRY_EVERY:
+            continue
+        seeded, last = store.seeded(n), store.last_check(n)
+        try:
+            if seeded is None or (last and not last['match'] and last['at'] > seeded):
+                # no seed, or the last check differed and its new seed did not go through
+                out(f"board store: board {n} seeded with {seed(store, events, gql, b, now)} open cards")
+                done.append((n, 'seeded'))
+            elif t - max(seeded, (last or {}).get('at') or 0) >= RECONCILE_EVERY:
+                res = check(store, events, gql, b, now)
+                out(f"board store: {say(res)}")
+                if not res['match']:
+                    seed(store, events, gql, b, now)
+                done.append((n, 'match' if res['match'] else 'reseeded'))
+            failed.pop(n, None)
+        except Exception as e:
+            failed[n] = t
+            done.append((n, 'failed'))
+            out(f"board store: board {n} not read: {type(e).__name__}: {str(e)[:160]}")
+            if gqlmeter.limited(e):
+                break
+    return done
+
+
+def current(path=None, events=None, boards=None):
+    """The store for a reader, with the newest events folded in and no GitHub read. A board
+    whose store.seeded(number) is None is not in it yet. Raises NotSeeded when there is no store."""
+    path = str(path or default_path())
+    if path != ':memory:' and not os.path.exists(path):
+        raise NotSeeded(f"no board store at {path}: swarm-promoted makes it")
+    store = Store(path, boards)
+    if store.meta('cursor') is None:  # made, but its first pass did not start
+        raise NotSeeded(f"the board store at {path} has no start yet")
+    update(store, events or eventdb.store())
+    return store
 
 
 def say(res):

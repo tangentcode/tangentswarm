@@ -437,3 +437,126 @@ def test_a_create_older_than_a_removal_does_not_bring_the_card_back(ev, st):
     item(ev, 'I1', 'created', T + 5)
     boardstore.update(st, ev)
     assert st.card('I1')['gone'] == 1
+
+
+# -- tangentswarm #902: swarm-promoted keeps the store ----------------------------------------
+
+DAY = boardstore.RECONCILE_EVERY
+
+
+def keep(st, ev, gql, t, failed=None):
+    return boardstore.keep(st, ev, gql, now=lambda: t, out=lambda line: None, failed=failed)
+
+
+@pytest.fixture
+def one(tmp_path):
+    """A store of one board."""
+    return boardstore.Store(str(tmp_path / 'one.sqlite'), boards=[B4])
+
+
+def test_keep_seeds_a_new_store_once_and_then_only_folds(ev, one):
+    item(ev, 'I1', 'edited', T - 50, to=board.BACKLOG, content='CI1')  # before the store: the seed has it
+    gql = gh_board(board4(('I1', board.READY, 1)))
+    assert keep(one, ev, gql, T) == [(4, 'seeded')] and one.card('I1')['place'] == board.READY
+    assert one.view(4)['moves'] == []  # the old rows were not folded
+    reads = len(gql.calls)
+    item(ev, 'I1', 'edited', T + 60, to=board.STAGING, frm=board.READY, content='CI1')
+    assert keep(one, ev, gql, T + 100) == [] and len(gql.calls) == reads  # no GitHub read
+    assert one.card('I1')['place'] == board.STAGING
+
+
+def test_keep_checks_once_per_period_and_seeds_a_board_that_differs(ev, one):
+    keep(one, ev, gh_board(board4(('I1', board.READY, 1))), T)
+    same = gh_board(board4(('I1', board.READY, 1)))
+    assert keep(one, ev, same, T + DAY - 1) == []
+    assert keep(one, ev, same, T + DAY) == [(4, 'match')]
+    lost = gh_board(board4(('I1', board.DONE, 1)))  # a move whose webhook never came
+    assert keep(one, ev, lost, T + DAY + 10) == []
+    assert keep(one, ev, lost, T + 2 * DAY) == [(4, 'reseeded')]
+    assert one.last_check(4)['match'] == 0 and 'in Ready in the store' in one.last_check(4)['first']
+    assert one.card('I1')['place'] == board.DONE
+
+
+def test_a_failed_seed_after_a_difference_is_tried_again(ev, one):
+    """Class 3: the check row is written, but the board is not repaired yet."""
+    keep(one, ev, gh_board(board4(('I1', board.READY, 1))), T)
+    lost, n = gh_board(board4(('I1', board.DONE, 1))), [0]
+
+    def gql(q, c=None):
+        n[0] += 1
+        if n[0] == 2:
+            raise RuntimeError('502')
+        return lost(q, c)
+    failed = {}
+    assert keep(one, ev, gql, T + DAY, failed) == [(4, 'failed')] and one.card('I1')['place'] == board.READY
+    assert keep(one, ev, gql, T + DAY + 1, failed) == []  # not at once
+    assert keep(one, ev, gql, T + DAY + boardstore.RETRY_EVERY, failed) == [(4, 'seeded')]
+    assert one.card('I1')['place'] == board.DONE and failed == {}
+
+
+def test_one_failed_board_does_not_stop_the_others_and_a_rate_limit_does(ev, tmp_path):
+    from tangentswarm import gqlmeter
+    two = boardstore.Store(str(tmp_path / 'two.sqlite'), boards=[B4, B6])
+
+    def fails(e):
+        def gql(q, c=None):
+            if f'number:{B4.number})' in q:
+                raise e
+            return gh_board([])(q, c)
+        return gql
+    assert keep(two, ev, fails(gqlmeter.RateLimited('API rate limit exceeded')), T) == [(4, 'failed')]
+    assert keep(two, ev, fails(RuntimeError('502')), T) == [(4, 'failed'), (6, 'seeded')]
+    assert two.seeded(4) is None
+
+
+def test_a_new_events_db_seeds_every_board_again(ev, one, tmp_path):
+    for k in range(3):
+        item(ev, 'I1', 'edited', T + k, to=board.BACKLOG)
+    keep(one, ev, gh_board(board4(('I1', board.READY, 1))), T)
+    other = eventdb.EventStore(str(tmp_path / 'other.sqlite'))
+    assert keep(one, other, gh_board(board4(('I1', board.DONE, 1))), T + 10) == [(4, 'seeded')]
+    assert one.card('I1')['place'] == board.DONE
+
+
+def test_a_reader_gets_the_newest_events_with_no_github_read(ev, one, tmp_path):
+    with pytest.raises(boardstore.NotSeeded):
+        boardstore.current(tmp_path / 'none.sqlite', ev)
+    assert not (tmp_path / 'none.sqlite').exists()
+    with pytest.raises(boardstore.NotSeeded):
+        boardstore.current(one.path, ev, [B4])
+    keep(one, ev, gh_board(board4(('I1', board.READY, 1))), T)
+    item(ev, 'I1', 'edited', T + 60, to=board.STAGING, frm=board.READY, content='CI1')
+    assert boardstore.current(one.path, ev, [B4]).card('I1')['place'] == board.STAGING
+
+
+def test_the_daemon_runs_one_pass_at_a_time_every_keep_every_s(monkeypatch):
+    from tangentswarm import promoted
+    monkeypatch.setattr(promoted, '_STORE', {'thread': None, 'at': 0.0, 'failed': {}})
+    monkeypatch.setattr(boardstore, 'KEEP_EVERY', 50.0)
+    go, runs = threading.Event(), []
+
+    def slow():
+        runs.append(1)
+        go.wait(5)
+        raise RuntimeError('never kills the daemon')
+    t = promoted.keep_board_store('gql', now=1000.0, keep=slow)
+    assert promoted.keep_board_store('gql', now=2000.0, keep=slow) is None  # the first still runs
+    go.set()
+    t.join(5)
+    assert promoted.keep_board_store('gql', now=1049.0, keep=slow) is None
+    promoted.keep_board_store('gql', now=1050.0, keep=slow).join(5)
+    assert len(runs) == 2
+    monkeypatch.setattr(boardstore, 'KEEP_EVERY', 0.0)
+    assert promoted.keep_board_store('gql', now=9000.0, keep=slow) is None
+    assert promoted.keep_board_store(None, now=9000.0, keep=slow) is None
+
+
+def test_the_daemon_pass_makes_and_seeds_the_store(ev, tmp_path, monkeypatch):
+    from tangentswarm import promoted
+    monkeypatch.setenv('SWARM_BOARD_STORE', str(tmp_path / 'made.sqlite'))
+    monkeypatch.setattr(promoted, '_STORE', {'thread': None, 'at': 0.0, 'failed': {}})
+    monkeypatch.setattr(boardstore, 'KEEP_EVERY', 50.0)
+    monkeypatch.setattr(eventdb, 'store', lambda: ev)
+    promoted.keep_board_store(gh_board([]), now=1000.0).join(20)
+    got = boardstore.current(events=ev)
+    assert all(got.seeded(b.number) for b in got.boards)

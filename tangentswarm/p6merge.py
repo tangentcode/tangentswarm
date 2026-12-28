@@ -74,6 +74,7 @@ the PR and head, so the done report and the comment cannot both merge. A MethBot
 the merge (a cleanup exception) that fails stays in a pending file of the PR and
 head; the next done report or MERGE-READY comment of that head sends it, with no new merge.
 """
+import copy
 import json
 import os
 import re
@@ -1158,46 +1159,46 @@ def pull_all(gql, why='', out=print, boards=None, read=None, **kw):
 live_workers = p6cap.live_workers  # tangentswarm #285: moved to p6cap, the one cap check
 
 
+# one board item with its issue: the same fields in the board read and in a one-item read (#902)
+ISSUE_FIELDS = """ updatedAt
+  fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
+  content{__typename ...on Issue{number state title updatedAt repository{nameWithOwner}
+   milestone{title dueOn} labels(first:15){nodes{name}}}}"""
 ISSUES_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
  items(first:100, after:$c, query:"is:issue is:open"){pageInfo{hasNextPage endCursor} nodes{id
-  fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
-  content{__typename ...on Issue{number state title repository{nameWithOwner}
-   milestone{title dueOn} labels(first:15){nodes{name}}}}}}}}}"""
+%s}}}}}""" % ISSUE_FIELDS
 
 
 # tangentswarm #568 (Michal 2026-12-13 7:50 PM ET): the Backlog pull runs at each park, worker
 # exit and fall in the live count, so swarm-promoted read every board's Backlog (#b81e9, one
-# point a board) every 15 s or so. One board's Backlog is kept for BACKLOG_TTL s, while the board
-# snapshot's generation (boards.invalidate: the webhook's issues, pull_request and
-# projects_v2_item deliveries of the board, and each move of the swarm) is the same, so a new
-# issue, a card moved to Backlog or a merge is seen at the next pull.
-BACKLOG_TTL = float(os.environ.get('SWARM_P6_BACKLOG_TTL', '60'))
-_BACKLOG = {}  # (gql, owner, number, slow) -> (at, generation, issues)
-
-
-def _board_gen(b):
-    from . import boards
-    try:
-        return boards._gen(boards._read_snap(boards.snap_path(b)))
-    except Exception:
-        return None
+# point a board) every 15 s or so. One board's open issues are kept for BACKLOG_TTL s.
+# tangentswarm #902: the events and the swarm's moves are folded into them from the journal of
+# the board's file (boards.note_event), so a new issue, a card moved to Backlog or a close is
+# seen at the next pull with no board read; a new card is read alone (about 1 point).
+BACKLOG_TTL = float(os.environ.get('SWARM_P6_BACKLOG_TTL', '1800'))
+_BACKLOG = {}  # (gql, owner, number, slow) -> (at, generation, open issue items)
 
 
 def cached_backlog(gql, b, slow=None, now=time.time):
-    """backlog_issues(gql, b), kept for BACKLOG_TTL s while no event or move invalidated board
-    b (its snapshot generation). A failed read raises and keeps nothing."""
+    """backlog_issues(gql, b), kept for BACKLOG_TTL s with the events and moves of board b
+    folded in (tangentswarm #902). A failed read raises and keeps nothing new."""
+    from . import boardfold, boards
     if slow is None:  # Codex on PR #579: the effective setting is part of the key
         from . import slowtrack
         slow = slowtrack.enabled()
     key = (gql, b.owner, b.number, bool(slow))
-    gen, t = _board_gen(b), now()
-    hit = _BACKLOG.get(key)
-    if BACKLOG_TTL > 0 and hit and gen is not None and hit[1] == gen and 0 <= t - hit[0] < BACKLOG_TTL:
-        return [dict(i) for i in hit[2]]
-    got = backlog_issues(gql, b, slow=slow)
-    if gen is not None and _board_gen(b) == gen:  # no event during the read
-        _BACKLOG[key] = (t, gen, [dict(i) for i in got])
-    return got
+    d, t = boards._read_snap(boards.snap_path(b)), now()
+    gen, hit = boards._gen(d), _BACKLOG.get(key)
+    if BACKLOG_TTL > 0 and hit and 0 <= t - hit[0] < BACKLOG_TTL:
+        recs, ops = hit[2], boards.since(d, hit[1])
+        if ops:
+            recs = boards.follow(gql, b, copy.deepcopy(recs), ops, boardfold.ISSUE, 'id' + ISSUE_FIELDS)
+        if ops is not None and recs is not None:
+            _BACKLOG[key] = (hit[0], gen, recs)
+            return _backlog_rows(recs, b, slow)
+    recs = _issue_recs(gql, b)
+    _BACKLOG[key] = (t, gen, recs)  # gen is from before the read: the next pull folds what came since
+    return _backlog_rows(recs, b, slow)
 
 
 def backlog_issues(gql, b, org=None, slow=None):
@@ -1206,24 +1207,34 @@ def backlog_issues(gql, b, org=None, slow=None):
     number). Only Backlog: an issue in Triage (a ticket made from a proposal) is never pulled.
     A slow-track issue is left out unless slow-track pickup is on (slow, default
     slowtrack.enabled()); then it comes after every other issue (tangentswarm #218)."""
-    out, cursor = [], None
+    return _backlog_rows(_issue_recs(gql, b, org), b, slow)
+
+
+def _issue_recs(gql, b, org=None):
+    """{item id: item node} of the open issues on board b, one read of the board."""
+    recs, cursor = {}, None
     while True:
         d = gql(ISSUES_Q, org=org or b.owner, n=b.number, c=cursor)
         items = d['organization']['projectV2']['items']
-        for it in items['nodes']:
-            c = it.get('content') or {}
-            repo = (c.get('repository') or {}).get('nameWithOwner')
-            if c.get('__typename') != 'Issue' or c.get('state') != 'OPEN' or repo not in b.repos:
-                continue
-            if board.column(it.get('fieldValueByName')) != board.BACKLOG:
-                continue
-            names = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
-            due, ms = board.soonest_due([c.get('milestone') or {}])
-            out.append(dict(number=c['number'], repo=repo, title=c.get('title') or '', item=it['id'],
-                            labels=names, ft=board.is_fast_track(names), due=due, milestone=ms))
+        recs.update((it['id'], it) for it in items['nodes'])
         if not items['pageInfo']['hasNextPage']:
-            break
+            return recs
         cursor = items['pageInfo']['endCursor']
+
+
+def _backlog_rows(recs, b, slow):
+    out = []
+    for it in recs.values():
+        c = it.get('content') or {}
+        repo = (c.get('repository') or {}).get('nameWithOwner')
+        if c.get('__typename') != 'Issue' or c.get('state') != 'OPEN' or repo not in b.repos:
+            continue
+        if board.column(it.get('fieldValueByName')) != board.BACKLOG:
+            continue
+        names = [l['name'] for l in (c.get('labels') or {}).get('nodes') or []]
+        due, ms = board.soonest_due([c.get('milestone') or {}])
+        out.append(dict(number=c['number'], repo=repo, title=c.get('title') or '', item=it['id'],
+                        labels=names, ft=board.is_fast_track(names), due=due, milestone=ms))
     from . import slowtrack
     return slowtrack.order(out, lambda i: board.pick_key(i, None), slow)
 

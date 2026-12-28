@@ -142,6 +142,39 @@ def keep_queue_window(ensure=None):
     return got
 
 
+_STORE = {'thread': None, 'at': 0.0, 'failed': {}}
+
+
+def keep_board_store(gql, now=None, keep=None):
+    """tangentswarm #902: every boardstore.KEEP_EVERY s, one pass of the event-built board store
+    (boardstore.keep) in its own thread: the seed of a board reads GitHub, and the fold of many
+    events takes time. One pass at a time. Never raises. Returns the thread, or None."""
+    import threading
+    from . import boardstore
+    now = time.time() if now is None else now
+    t = _STORE['thread']
+    if gql is None or boardstore.KEEP_EVERY <= 0 or now - _STORE['at'] < boardstore.KEEP_EVERY \
+            or (t is not None and t.is_alive()):
+        return None
+    _STORE['at'] = now
+
+    def run():
+        try:
+            if keep:
+                return keep()
+            from . import eventdb
+            store = boardstore.Store()
+            try:
+                boardstore.keep(store, eventdb.store(), gql, out=say, failed=_STORE['failed'])
+            finally:
+                store.db.close()
+        except Exception as e:
+            say(f"board store: {type(e).__name__}: {str(e)[:200]}")
+    t = _STORE['thread'] = threading.Thread(target=run, name='board-store', daemon=True)
+    t.start()
+    return t
+
+
 def tell_stalls(tell=None, ft_state=None, start=None):
     """tangentswarm #201, Codex on PR #224: send the queued fast-track stall notices in their own
     thread, so a slow or failing webhook never delays a refill or holds the serial lock. At most
@@ -1284,6 +1317,7 @@ def run(p, poll=POLL, retry=RETRY, sleep=time.sleep):
         if not getattr(p, 'dry', False):
             tell_stalls()  # after the pass, outside the lock, in its own thread (tangentswarm #201)
             keep_queue_window()
+            keep_board_store((getattr(p, 'g', None) or {}).get('gql'))
         pause = limited or (retry if what == 'busy' else poll)
         if not limited:
             wake['over'] = False  # a "limit over" from before is not for a later pause

@@ -12,14 +12,14 @@ import re
 import time
 from pathlib import Path
 
-from . import board
+from . import board, boardfold
 
 STATUS_FIELD = 'fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}'
-PR_FIELDS = """number state isDraft headRefName headRefOid mergeable
+PR_FIELDS = """number state isDraft headRefName headRefOid mergeable updatedAt
    repository{nameWithOwner} milestone{title dueOn} labels(first:15){pageInfo{hasNextPage} nodes{name}}
-   closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number repository{nameWithOwner} milestone{title dueOn}
+   closingIssuesReferences(first:5){pageInfo{hasNextPage} nodes{number updatedAt repository{nameWithOwner} milestone{title dueOn}
     labels(first:10){pageInfo{hasNextPage} nodes{name}}}}"""
-ITEM_FIELDS = """id
+ITEM_FIELDS = """id updatedAt
   %s
   content{__typename ...on PullRequest{%s}}""" % (STATUS_FIELD, PR_FIELDS)
 # tangentswarm #536: the server filters the items. A board holds every card it ever had (Project 6:
@@ -109,11 +109,21 @@ def item_cards(gql, b, items):
     items = list(dict.fromkeys(i for i in items if i))
     if not items:
         return {}
+    got = _aliased(gql, items, ITEM_FIELDS)
+    if got is None:
+        return {item: item_card(gql, b, item) for item in items}
+    return {item: _card(got[item], b) or (None, None) for item in items}
+
+
+def _aliased(gql, items, fields):
+    """{item id: its node or None} of the board items, read now with ONE query (an alias for
+    each item). None when there is only one item, or when the query fails (not on a rate limit,
+    which is raised) or is not answered whole: the caller reads each item alone."""
     got = None
     if len(items) > 1:
         from . import gqlmeter
         vars_ = ','.join(f'$i{k}:ID!' for k in range(len(items)))
-        parts = ' '.join(f'c{k}: node(id:$i{k}){{...on ProjectV2Item{{{ITEM_FIELDS}}}}}' for k in range(len(items)))
+        parts = ' '.join(f'c{k}: node(id:$i{k}){{...on ProjectV2Item{{{fields}}}}}' for k in range(len(items)))
         try:
             got = gql(f'query({vars_}){{{parts}}}', **{f'i{k}': item for k, item in enumerate(items)})
         except Exception as e:
@@ -122,9 +132,19 @@ def item_cards(gql, b, items):
             got = None
         if not isinstance(got, dict) or any(f'c{k}' not in got for k in range(len(items))):
             got = None
+    return None if got is None else {item: got[f'c{k}'] for k, item in enumerate(items)}
+
+
+def item_nodes(gql, items, fields=None):
+    """{item id: its node or None}: the board items read now, as the board read gives them
+    (tangentswarm #902: the cards that an event named, in place of a board read)."""
+    items = list(dict.fromkeys(items))
+    fields = fields or ITEM_FIELDS
+    got = _aliased(gql, items, fields)
     if got is None:
-        return {item: item_card(gql, b, item) for item in items}
-    return {item: _card(got.get(f'c{k}'), b) or (None, None) for k, item in enumerate(items)}
+        q = "query($id:ID!){node(id:$id){...on ProjectV2Item{" + fields + "}}}"
+        got = {item: (gql(q, id=item) or {}).get('node') for item in items}
+    return got
 
 
 # tangentswarm #558: one PR's card, found from the PR itself (about 1 point). The --minbot N
@@ -132,7 +152,7 @@ def item_cards(gql, b, items):
 PR_ITEMS = 20  # project items of one PR in the read: a PR is on one or two boards
 PR_ITEM_Q = ("""query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){
  %s
- projectItems(first:%d){pageInfo{hasNextPage} nodes{id isArchived project{id} %s}}}}}"""
+ projectItems(first:%d){pageInfo{hasNextPage} nodes{id updatedAt isArchived project{id} %s}}}}}"""
              % (PR_FIELDS, PR_ITEMS, STATUS_FIELD))
 
 
@@ -141,38 +161,59 @@ def pr_item(gql, b, repo, n):
     items: no board read. (None, None) when the PR is gone, is not open, or has no card on b
     (an archived card is no card). When the PR has more project items than one page and b's
     is not among them, the board is read (a fresh read, kept as the snapshot)."""
+    node, cut = _pr_node(gql, b, repo, n)
+    if cut:
+        return next(((col, p) for col, rows in snapshot(gql, b, max_age=0).items() for p in rows
+                     if p['number'] == int(n) and p['repo'] == repo), (None, None))
+    return _card(node, b) or (None, None)
+
+
+def _pr_node(gql, b, repo, n):
+    """(the board item node of PR n of repo on board b or None, True when b's item may be on a
+    page that was not read)."""
     owner, name = repo.split('/', 1)
     pr = ((gql(PR_ITEM_Q, owner=owner, name=name, n=int(n)) or {}).get('repository') or {}).get('pullRequest')
     if not pr:
-        return None, None
+        return None, False
     items = pr.get('projectItems') or {}
     for it in items.get('nodes') or []:
         if it and ((it.get('project') or {}).get('id')) == b.id:
             if it.get('isArchived'):
-                return None, None
-            got = _card({'id': it['id'], 'fieldValueByName': it.get('fieldValueByName'),
-                         'content': dict(pr, __typename='PullRequest')}, b)
-            return got or (None, None)
-    if _cut(items):
-        return next(((col, p) for col, rows in snapshot(gql, b, max_age=0).items() for p in rows
-                     if p['number'] == int(n) and p['repo'] == repo), (None, None))
-    return None, None
+                return None, False
+            content = {k: v for k, v in pr.items() if k != 'projectItems'}
+            return {'id': it['id'], 'updatedAt': it.get('updatedAt'), 'fieldValueByName': it.get('fieldValueByName'),
+                    'content': dict(content, __typename='PullRequest')}, False
+    return None, _cut(items)
+
+
+class Cols(dict):
+    """The answer of open_prs: {column key: [card]}. recs has the item node of each card, in
+    board order ({item id: node}): the events are folded into it (tangentswarm #902)."""
+    recs = None
 
 
 def open_prs(gql, b, org=None):
     """{column key: [{number, repo, head, branch, item, draft, mergeable, closes, due, milestone}]} of
     the OPEN pull requests of board b's repos."""
-    cols, cursor = {}, None
+    recs, cursor = {}, None
     while True:
         d = gql(ITEMS_Q, org=org or b.owner, n=b.number, c=cursor)
         items = d['organization']['projectV2']['items']
         for it in items['nodes']:
-            got = _card(it, b)
-            if got:
-                cols.setdefault(got[0], []).append(got[1])
+            if _card(it, b):
+                recs[it['id']] = it
         if not items['pageInfo']['hasNextPage']:
-            return cols
+            return _cols(recs, b)
         cursor = items['pageInfo']['endCursor']
+
+
+def _cols(recs, b):
+    cols = Cols()
+    for it in recs.values():
+        col, card = _card(it, b)
+        cols.setdefault(col, []).append(card)
+    cols.recs = recs
+    return cols
 
 
 # -- the shared snapshot of a board (tangentswarm #558) --------------------------------------
@@ -183,10 +224,16 @@ def open_prs(gql, b, org=None):
 #
 # snapshot() keeps the answer of open_prs in one file for each board (SNAP_DIR), shared by
 # swarm-advance, swarm-promoted and the webhook. A reader takes the file while it is younger
-# than SNAP_TTL seconds. invalidate() makes the next reader read the board again: the webhook
-# calls it for each projects_v2_item, pull_request and issues delivery of the board
-# (note_event), and board.move_card calls it after each move of the swarm. So the file is
-# current when the events arrive, and SNAP_TTL only bounds the age when one is lost.
+# than SNAP_TTL seconds.
+#
+# tangentswarm #902: the events keep the file current. The webhook adds each projects_v2_item,
+# pull_request and issues delivery of the board to the journal of the file (note_event), and
+# board.move_card adds each move of the swarm (moved). A reader folds the operations after the
+# place of the kept cards (base) into them (boardfold), and reads alone each card that an
+# event only names. The whole board is read again only when:
+#   - the kept answer is older than SNAP_TTL (the periodic reconciliation), or there is none;
+#   - an operation cannot be placed (boardfold DIRTY), or the journal lost some (a gap);
+#   - invalidate() was called: a move of the swarm failed, so its result is not known.
 #
 # The snapshot gives the LIST of cards. A mover still reads its own card again right before it
 # acts (item_card, pr_item: about 1 point), so a stale file never moves a card.
@@ -194,11 +241,15 @@ def open_prs(gql, b, org=None):
 #   AGENTS.md class 2  one flock (a .lock file beside the snapshot) across each read-change-write;
 #                      the write is a temp file and a rename.
 #   AGENTS.md class 4  the file name holds the project owner and number.
-#   AGENTS.md class 5  the file holds a generation. invalidate() adds one. A reader that began
-#                      its board read before an invalidate does not store its (old) answer.
+#   AGENTS.md class 5  the file holds a generation: each operation adds one and carries it.
+#                      An answer is kept with the generation from before its read, so the
+#                      operations that came during the read are folded into it. The order of
+#                      two events is GitHub's time, per field (boardfold).
 
 SNAP_DIR = Path(os.environ.get('SWARM_BOARDS_SNAPSHOT_DIR', str(Path.home() / '.cache' / 'swarm-boards')))
-SNAP_TTL = float(os.environ.get('SWARM_BOARDS_TTL', '300'))  # s; 0: no snapshot, every call reads the board
+SNAP_TTL = float(os.environ.get('SWARM_BOARDS_TTL', '1800'))  # s; 0: no snapshot, every call reads the board
+JOURNAL = 500    # operations kept in a board's file; a reader further behind reads the board
+READ_ALONE = 50  # more cards to read alone than this: one board read costs less
 
 
 def snap_path(b, org=None):
@@ -259,8 +310,8 @@ def _gen(d):
 
 def snapshot(gql, b, org=None, max_age=None, now=time.time):
     """open_prs(gql, b) from the shared snapshot of board b: the kept answer while it is
-    younger than max_age seconds (default SNAP_TTL) and no invalidate() came after it; else
-    one board read, which is kept for the next reader. max_age=0 always reads the board. Use
+    younger than max_age seconds (default SNAP_TTL), with the events after it folded in
+    (tangentswarm #902); else one board read, which is kept for the next reader. max_age=0 always reads the board. Use
     it for the list of cards; read a card again (item_card) right before a move.
 
     A failed board read raises and keeps nothing. A snapshot file that cannot be read or
@@ -278,19 +329,92 @@ def snapshot(gql, b, org=None, max_age=None, now=time.time):
     at, kept = d.get('at'), _unpack(d.get('cols'))
     if ttl > 0 and isinstance(at, (int, float)) and kept is not None and 0 <= now() - at < ttl \
             and (d.get('repos') == sorted(whole.repos) or (whole is b and d.get('repos') is None)):
-        return _own(kept, b)
+        got = _follow(gql, b, whole, path, d, kept)
+        if got is not None:
+            return _own(got, b)
+        d = _read_snap(path)
     gen, t0 = _gen(d), now()
-    packed = json.loads(json.dumps(_pack(read())))
+    got = read()
+    packed, recs = json.loads(json.dumps([_pack(got), getattr(got, 'recs', None)]))
     cols = _unpack(packed)  # the same keys and types as a kept answer
     try:
         with _locked(path):
             cur = _read_snap(path)
             newer = isinstance(cur.get('at'), (int, float)) and cur['at'] > t0
-            if _gen(cur) == gen and not newer:  # no event came during the read; no later read is kept
-                _write_snap(path, {'gen': gen, 'at': t0, 'cols': packed, 'repos': sorted(whole.repos)})
+            late = since(cur, gen)  # what came during the read: the next reader folds it in
+            if late is not None and boardfold.DIRTY['op'] not in [o['op'] for o in late] and not newer:
+                _write_snap(path, {'gen': _gen(cur), 'base': gen, 'at': t0, 'cols': packed, 'recs': recs,
+                                   'repos': sorted(whole.repos), 'journal': cur.get('journal') or []})
     except OSError:
         pass
     return _own(cols, b)
+
+
+def since(d, gen):
+    """The operations of file d after generation gen, oldest first; None when some are lost."""
+    ops = [o for o in d.get('journal') or [] if isinstance(o, dict) and o.get('g', 0) > gen]
+    return ops if len(ops) == _gen(d) - gen else None
+
+
+def _base(d):
+    """The generation the kept cards of d hold. A file from before #902 has no base: its cards
+    were valid at its generation, less the operations that were added since."""
+    return d['base'] if isinstance(d.get('base'), int) else _gen(d) - len(d.get('journal') or [])
+
+
+def follow(gql, b, recs, ops, kind, fields=None):
+    """Fold ops into recs (boardfold.fold), and read alone what the events only name. Returns
+    recs, or None when the board must be read. A rate limit is raised."""
+    ok, items, prs = boardfold.fold(recs, ops, kind)
+    if not ok or len(items) + len(prs) > READ_ALONE:
+        return None
+    from . import gqlmeter
+    try:
+        nodes = item_nodes(gql, items, fields) if items else {}
+        for repo, n in prs:
+            node, cut = _pr_node(gql, b, repo, n)
+            if cut:
+                return None
+            if node:
+                nodes[node['id']] = node
+    except Exception as e:
+        if gqlmeter.limited(e):
+            raise
+        return None  # e.g. GitHub does not know the item now: the board read says what is there
+    for item, node in nodes.items():
+        c = (node or {}).get('content') or {}
+        if c.get('__typename') == kind and c.get('state') == 'OPEN' and not node.get('isArchived'):
+            recs[item] = node
+        else:
+            recs.pop(item, None)
+    return recs
+
+
+def _follow(gql, b, whole, path, d, kept):
+    """The cards of file d with the operations after them folded in, kept for the next reader
+    (cols, or None: read the board)."""
+    ops = since(d, _base(d))
+    if ops is None:
+        return None
+    if not ops:
+        return kept
+    recs = d.get('recs')
+    if not isinstance(recs, dict):
+        return None
+    recs = follow(gql, b, recs, ops, boardfold.PR)
+    if recs is None:
+        return None
+    recs = {item: rec for item, rec in recs.items() if _card(rec, whole)}
+    packed = json.loads(json.dumps(_pack(_cols(recs, whole))))
+    try:
+        with _locked(path):
+            cur = _read_snap(path)
+            # another reader kept a newer answer, or an invalidate() came: leave the file
+            if cur.get('at') == d.get('at') and _base(cur) < _gen(d) <= _gen(cur):
+                _write_snap(path, dict(cur, cols=packed, recs=recs, base=_gen(d)))
+    except OSError:
+        pass
+    return _unpack(packed)
 
 
 class _Whole:
@@ -328,17 +452,51 @@ def invalidate(b, org=None):
     path = snap_path(b, org)
     try:
         with _locked(path):
-            _write_snap(path, {'gen': _gen(_read_snap(path)) + 1, 'at': None, 'cols': None})
+            d = _add(_read_snap(path), [boardfold.DIRTY])
+            _write_snap(path, {'gen': d['gen'], 'at': None, 'cols': None, 'journal': d['journal']})
         return True
     except OSError:
         return False
+
+
+def _add(d, ops):
+    """File d with ops at the end of its journal, each with its own generation."""
+    gen, base = _gen(d), _base(d)
+    new = [dict(op, g=gen + i) for i, op in enumerate(ops, 1)]
+    return dict(d, gen=gen + len(new), base=base, journal=((d.get('journal') or []) + new)[-JOURNAL:])
+
+
+def record(b, ops, only=None):
+    """Add ops to the journal of board b's file: the next reader folds them in. only(recs):
+    False skips the board. Returns True when they were written (as invalidate())."""
+    path = snap_path(b)
+    try:
+        with _locked(path):
+            d = _read_snap(path)
+            if only and not only(d.get('recs') or {}):
+                return False
+            _write_snap(path, _add(d, ops))
+        return True
+    except OSError:
+        return False
+
+
+def generation(b):
+    """The generation of board b's file: read it before a move, for moved()."""
+    return _gen(_read_snap(snap_path(b)))
+
+
+def moved(b, item, col, since):
+    """tangentswarm #902: the swarm moved card item to col, and GitHub took the move. The next
+    reader sees it with no read. since: generation(b) from before the move was sent."""
+    return record(b, [boardfold.own_move(item, {'name': col, 'optionId': b.option.get(col)}, since)])
 
 
 SNAP_EVENTS = ('pull_request', 'issues')  # a head, a label, a draft state, a milestone, a close: card data
 
 
 def event_boards(event, p):
-    """The boards whose snapshot delivery (event, p) makes old: the board of a
+    """The boards whose snapshot delivery (event, p) changes: the board of a
     projects_v2_item (by its project node id), and the board of the repo of a pull_request or
     issues delivery."""
     if event == 'projects_v2_item':  # one file a project: its first part names it (tangentswarm #594)
@@ -351,9 +509,27 @@ def event_boards(event, p):
 
 
 def note_event(event, p):
-    """The webhook's arrival step: invalidate the snapshot of each board the delivery touches.
-    Returns the boards that were marked. Never raises."""
-    return [b for b in event_boards(event, p) if invalidate(b)]
+    """The webhook's arrival step (tangentswarm #902): add the delivery to the journal of each
+    board it touches, so the next reader folds it in with no board read. A label or milestone
+    of an issue also goes to each other board with a PR that closes the issue. Returns the
+    boards whose file changed. Never raises."""
+    out = []
+    for b in event_boards(event, p):
+        try:
+            ops = boardfold.ops_for(event, p, b)
+        except Exception:  # a delivery of a form we do not know
+            ops = [boardfold.DIRTY]
+        if boardfold.DIRTY in ops:
+            if invalidate(b):
+                out.append(b)
+            continue
+        if ops and record(b, ops):
+            out.append(b)
+        for op in ops:
+            if op['op'] == 'issue' and 'title' not in op['set']:
+                out += [x for x in board.projects() if not board.same_project(x, b) and snap_path(x).exists()
+                        and record(x, [op], only=lambda recs: boardfold.closes(recs, op))]
+    return out
 
 
 # -- the review route (tangentswarm #242) ----------------------------------------------------
