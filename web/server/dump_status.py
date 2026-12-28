@@ -19,7 +19,7 @@ import sys
 import time
 
 import webconfig  # noqa: E402  (puts the tangentswarm checkout on sys.path)
-from tangentswarm import livestate, mergequeue, tmux_status  # noqa: E402
+from tangentswarm import livestate, mergequeue, slots, tmux_status  # noqa: E402
 
 SESSION_RE = re.compile(r'^[A-Za-z0-9_.-]+$')
 PARKED_DIR = os.environ.get('STATUS_PARKED_DIR') or webconfig.parked_dir() or ''
@@ -226,8 +226,19 @@ def transcript_of(path, session='', cwd=''):
     return '', ''
 
 
+def is_interactive(name, cls, found, utility):
+    """Whether a window is an interactive session (tangentswarm #895): Michal works there with a
+    Claude, and the swarm did not start it. Its name is not that of a swarm worker
+    (code-nnn-branch, slots.WORKER_WINDOW, or a ticket name), it is no utility window, and a
+    Claude runs in it now or ran in its worktree (found: its found_session)."""
+    if name in utility or slots.WORKER_WINDOW.match(name) or tmux_status.ticket(name):
+        return False
+    return cls in tmux_status.CLAUDE_CLASSES or bool(found)
+
+
 def snapshot(session):
     now = time.time()
+    utility = webconfig.utility_windows()
     windows = tmux_status.read_windows(session)
     activity = window_activity(session)
     records = claude_records(windows)
@@ -245,6 +256,8 @@ def snapshot(session):
         except Exception:
             repo = None
         cwd, sid = transcript_of(w.path, rec.get('sessionId') or '', rec.get('cwd') or '')
+        # tangentswarm #592: no Claude runs here, but the worktree has a transcript: resumable
+        found = '' if w.cls in tmux_status.CLAUDE_CLASSES else found_session(w.path)
         rows.append({
             'index': w.index,
             'name': w.name,
@@ -265,8 +278,8 @@ def snapshot(session):
             'panes': w.panes,
             'pane': w.pane or '',                # tmux pane id (%NNN) the row reports on
             'repo': repo or '',                  # origin owner/name of the worktree
-            # tangentswarm #592: no Claude runs here, but the worktree has a transcript: resumable
-            'found_session': '' if w.cls in tmux_status.CLAUDE_CLASSES else found_session(w.path),
+            'found_session': found,
+            'interactive': is_interactive(w.name, w.cls, found, utility),   # #895: user-driven
             'transcript_cwd': cwd,               # #896: the transcript of the popup, see transcript_of
             'transcript_session': sid,
         })

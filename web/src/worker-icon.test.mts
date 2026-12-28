@@ -102,9 +102,17 @@ describe('icon glyph', () => {
     expect([1, 3, 4, 5].map((n) => glyph(iconState(idx, [ref(n)], true).cls))).toEqual(Array(4).fill('error ring'))
   })
 
+  it('is blue for an interactive session: a disk while its agent runs, else a ring (#895)', () => {
+    const idx = workersOf(snap([
+      win('a', 'idle', '%1', tk(1), {interactive: true}),
+      win('b', 'shell', '%2', tk(2), {interactive: true, found_session: '0123abcd-0123-4567-89ab-0123456789ab'}),
+    ]))
+    expect([1, 2].map((n) => glyph(iconState(idx, [ref(n)]).cls))).toEqual(['interactive disk', 'interactive ring'])
+  })
+
   it('has a legend with each shape', () => {
-    const shapes = [...ICON_LEGEND.matchAll(/class="wicon w-(\w+)"/g)].map((m) => shape(m[1]))
-    expect(shapes).toEqual(['disk', 'disk', 'disk', 'ring', 'ring', 'x'])
+    const shapes = [...ICON_LEGEND.matchAll(/class="wicon w-([\w-]+)"/g)].map((m) => shape(m[1]))
+    expect(shapes).toEqual(['disk', 'disk', 'disk', 'ring', 'ring', 'x', 'disk', 'ring'])   // the last two: interactive (#895)
     expect(ICON_LEGEND).toContain('never started')
   })
 })

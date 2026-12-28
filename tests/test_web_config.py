@@ -374,6 +374,56 @@ def test_the_snapshot_gives_found_session_only_for_a_window_with_no_claude(dump_
 
 
 
+# ---- tangentswarm #895: the interactive windows of the Table view ------------------------------
+
+@pytest.mark.parametrize('name,cls,found,want', [
+    ('dol-cert-caller', 'shell', SID_NEW, True),        # a Claude ran in its worktree
+    ('dol-cert-caller', 'working', '', True),
+    ('dol-cert-caller', 'blocked', '', True),
+    ('dol-cert-caller', 'limit', '', True),
+    ('dol-cert-caller', 'shell', '', False),            # no Claude ran there
+    ('events', 'program', '', False),
+    ('claude-swarm-shells', 'shell', SID_NEW, False),   # a utility window, also with a transcript
+    ('merge-queue-x', 'working', '', False),            # the configured Merge Queue window
+    ('mn-883-avo-explore', 'working', '', False),       # swarm workers
+    ('b4-gd-7-board', 'working', '', False),            # a window code with a hyphen
+    ('mn-883', 'idle', '', False),                      # a ticket name with no branch
+])
+def test_is_interactive(dump_status, monkeypatch, name, cls, found, want):
+    ds = dump_status('[project]\nnumber = 4\n')
+    monkeypatch.setattr(ds.mergequeue, 'WINDOW', 'merge-queue-x')
+    assert ds.is_interactive(name, cls, found, ds.webconfig.utility_windows()) is want
+
+
+@pytest.mark.parametrize('value,want', [
+    ('["events", " ", 5]', {'events'}), ('[]', set()), ('"events"', None)])   # no list: the defaults
+def test_utility_windows_come_from_the_config(webconfig, monkeypatch, value, want):
+    from tangentswarm import mergequeue
+    monkeypatch.setattr(mergequeue, 'WINDOW', 'mq-x')
+    wc = webconfig(f'[web]\nutility_windows = {value}\n')
+    assert wc.utility_windows() == (set(wc.DEFAULT_UTILITY_WINDOWS) if want is None else want) | {'mq-x'}
+
+
+def test_the_snapshot_marks_the_interactive_windows(dump_status, tmp_path, monkeypatch):
+    from types import SimpleNamespace as W
+    projects = tmp_path / 'projects'
+    ds = dump_status(f'[web]\nclaude_projects = "{projects}"\nutility_windows = ["tools"]\n', screens=tmp_path / 'screens')
+    wt = tmp_path / 'ver' / 'dol'
+    (wt / '.git').mkdir(parents=True)
+    transcripts(projects, wt, SID_NEW)
+
+    def win(i, name, cls):
+        return W(index=i, name=name, ticket=ds.tmux_status.ticket(name), cls=cls, command='bash', branch='b', path=str(wt),
+                 activity='', idle_s=None, pr=None, draft=False, card='', panes=1, pane=f'%{i}', pid=0)
+    monkeypatch.setattr(ds.tmux_status, 'read_windows', lambda session: [
+        win(1, 'dol-cert-caller', 'shell'), win(2, 'tools', 'shell'), win(3, 'mn-3-x', 'idle')])
+    monkeypatch.setattr(ds, 'window_activity', lambda session: {})
+    monkeypatch.setattr(ds, 'claude_records', lambda windows: {})
+    monkeypatch.setattr(ds, 'start_capacity', lambda host=None: {'free': 0, 'why': ''})
+    assert {r['name']: r['interactive'] for r in ds.snapshot('agents')['windows']} == {
+        'dol-cert-caller': True, 'tools': False, 'mn-3-x': False}
+
+
 # ---- tangentswarm #896: the transcript that the worker popup offers ---------------------------
 
 def test_transcript_of_takes_the_recorded_session_then_the_newest(dump_status, tmp_path):

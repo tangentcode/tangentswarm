@@ -11,13 +11,14 @@ import { saveState, takeState } from './page-state.ts';
 import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { labelHtml } from './label-pill.ts';
+import { WINDOW_PREFIX } from '../server/worker-index.mts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, columnOrder, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, historyHtml, inputMarks, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
+import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, sessionsStale, historyHtml, inputMarks, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
 import { createWhyCache } from './why-cache.ts';
 import { createReplies, replyTarget } from './needs-input-reply.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
@@ -489,6 +490,7 @@ function tabsChanged() {
 }
 
 function noWorkerText(v) {
+  if (String(v.id).startsWith(WINDOW_PREFIX)) return 'This tmux window is not open any more.';   // #895
   return `No worker yet for ${(v.label || '').replace(/^Worker: /, '') || 'this ticket'}.\n\n`
     + 'No Claude runs for it and no parked session is recorded. This popup shows the live screen of\n'
     + 'its worker as soon as the swarm starts one.';
@@ -876,10 +878,12 @@ async function loadTouched() {
   finally { touchedLoading = false; }
 }
 // The worker and age sorts (#717): a new windows snapshot or new touch times can change the
-// order. Draw the table again only when they do.
+// order, and a snapshot can add or drop an interactive session (#895). Draw the table again
+// only when they do.
 function resortTable() {
   if (!lastTable || boardsMode !== 'table' || tableEl.hidden) return;
-  if (sortStale(lastTable, { workers: workersNow(), touched })) renderBoards();
+  const workers = workersNow();
+  if (sortStale(lastTable, { workers, touched }) || sessionsStale(lastTable, workers)) renderBoards();
 }
 function touchedStale() { return Date.now() - touchedAt >= TOUCHED_MS; }
 // Draw the age cells again from the current table and touch times.
@@ -1264,7 +1268,7 @@ tableEl.addEventListener('click', (e) => {
   if (head) { setTableOpts(clickSort(tableOpts, head.dataset.sort)); return; }
   if (e.target.closest('a')) return;
   const tr = e.target.closest('tr[data-key]');
-  if (!tr) return;
+  if (!tr || tr.classList.contains('session')) return;   // an interactive session (#895) has no popover and no events
   if (e.target.closest('td.age')) { closePop(); openHist(tr.dataset.key); return; }   // the stopwatch (#664)
   tablePop = tablePop && tablePop.key === tr.dataset.key ? null : { key: tr.dataset.key, x: e.pageX };
   const popRow = tablePop && lastTable ? rowByKey(lastTable, tablePop.key) : null;

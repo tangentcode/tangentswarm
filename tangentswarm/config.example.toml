@@ -395,6 +395,9 @@ display_timezone = "America/New_York"
 # The ID prefix of the rows of a repo in the Table view (tangentswarm #770), keyed "owner/repo".
 # A repo with no prefix uses the label of its board.
 # repo_prefixes = { "tangentcode/minbot" = "mb" }
+# The tmux windows that are no agent (tangentswarm #895): the Table view does not show them as an
+# interactive session. The Merge Queue window is always left out.
+# utility_windows = ["claude-swarm-shells"]
 # events_db = "~/.local/state/swarm-flow/events.sqlite"  # the events panel (default: $SWARM_EVENTS_DB or eventdb.PATH)
 # Account limits (the usage strip). Commands without a path are looked up on PATH. The strip
 # shows only the accounts that are configured on this host (tangentswarm #659). A configured
