@@ -58,6 +58,7 @@
 // The /status prefix is handled here, so nginx can proxy_pass without a rewrite:
 //   location ^~ /status/api/ { proxy_pass http://127.0.0.1:8781; }
 import http from 'node:http';
+import { projectName, transcriptRef } from './transcript-ref.mts';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -642,7 +643,7 @@ async function getParkedScreen(key) {
 function projectDir(worktree) {
   if (!worktree || !worktree.startsWith('/')) return null;
   if (!path.isAbsolute(PROJECTS_DIR || '')) return null;
-  const dir = path.join(PROJECTS_DIR, worktree.replace(/[/.]/g, '-'));
+  const dir = path.join(PROJECTS_DIR, projectName(worktree));
   return path.dirname(dir) === PROJECTS_DIR ? dir : null;
 }
 
@@ -731,13 +732,13 @@ async function getTranscript(params) {
     if (!PARKED_KEY_RE.test(key)) return jsonReply(400, { ok: false, error: 'bad key' });
     const row = (data.parked || []).find((r) => r.key === key);
     if (!row) return jsonReply(404, { ok: false, error: 'unknown parked session' });
-    ({ worktree, session } = row);
+    ({ worktree, session } = transcriptRef(row));
     label = row.name;
   } else if (pane) {
     if (!PANE_ID_RE.test(pane)) return jsonReply(400, { ok: false, error: 'bad pane id' });
     const row = (data.windows || []).find((w) => w.pane === pane);
     if (!row) return jsonReply(404, { ok: false, error: 'unknown pane' });
-    worktree = row.worktree;
+    ({ worktree, session } = transcriptRef(row));
     label = row.name;
   } else {
     return jsonReply(400, { ok: false, error: 'parked or pane is required' });

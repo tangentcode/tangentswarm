@@ -298,6 +298,15 @@ move an issue card.
     "No worker yet". The popup changes to the live screen as soon as a worker starts, and to the
     saved screen when the worker parks. Like the whole page, the popup is read-only: it sends no
     keys. The popup stays open across a reload for a new build.
+  - The Live / Transcript toggle (tangentswarm #896, `src/view-tabs.ts`) is in the head of the
+    popup, from every view, when the worker has a Claude transcript. It switches between the
+    screen and the paged transcript (`/status/api/transcript`). The screen side is named "Live"
+    while Claude runs in the pane, else "Screen". With no choice, the popup opens on the
+    transcript for a parked worker and for a window at a shell prompt, and on the screen for all
+    others, and it follows the window when that changes. A click on the toggle, or on "Load
+    older", keeps that side. `dump_status.py` gives the transcript of each row
+    (`transcript_cwd`, `transcript_session`): the recorded session when its file exists, else the
+    newest transcript of the worktree.
 - `server/dump_*.py` are fixed, read-only Python readers that the server runs with no
   arguments. They import `tangentswarm` from `$TANGENTSWARM_SRC`, or else from this checkout.
 - The usage strip (`src/usage-strip.ts`, bar math in `src/usage-bars.ts`) is a row of tiny
@@ -578,6 +587,7 @@ and `web/src/hist-timeline.test.mts` (the time breakdown bar of the history popu
 and `web/src/merged-chart.test.mts` (the merged-PRs chart, #723),
 and `web/src/table-why.test.mts` and `web/server/why.test.mts` (why a row waits: the popover section, the tooltip preview and the two caches, #788),
 and `web/server/column-names.test.mts` (a card in the swarm's "Parked" or "Pending" column shows in the live "Blocked" or "Merging" column, #690; a board whose option is still named "Staging" shows that name, #795).
+`web/src/view-tabs.test.mts` and `web/server/transcript-ref.test.mts` test the Live / Transcript toggle of the worker popup (#896).
 `pytest tests/test_events_feed.py` tests the events panel feed. `pytest tests/test_why_card.py` tests the reader of why a row waits (#788). `pytest tests/test_issue_events.py` tests the stopwatch touch times and the event history (#664), the rows with no repo, the place lines and the phase signals (#675); `pytest tests/test_issue_events_matrix.py` tests the phase signal of a move into each column on Project 4 and Project 6. `pytest tests/test_merged_prs.py` tests the merge counts of the merged-PRs chart (#723). `pytest tests/test_board_events.py` tests the board change feed (#642). `pytest tests/test_web_config.py` also tests the start capacity of `dump_status.py`. `pytest tests/test_usage_push.py` tests the Grok push and the
 Grok and Muse rows of `dump_limits.py`. `pytest tests/test_dump_limits.py` tests which accounts `dump_limits.py` shows (#659). `pytest tests/test_web_config.py` tests the `[web]` config reader and the bar titles of `dump_limits.py`.
 `pytest tests/test_site_login.py` tests the PIN file writer, the login keys of `[web]` and the nginx blocks.

@@ -21,6 +21,7 @@ import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, cli
 import { createWhyCache } from './why-cache.ts';
 import { createReplies, replyTarget } from './needs-input-reply.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
+import { fromLegacy, nextTab, pickTab, toggleState, transcriptQuery } from './view-tabs.ts';
 import { clickFilter } from './hist-timeline.ts';
 import { wireTableHelp } from './table-help.ts';
 import { wireLongPress } from './long-press.ts';
@@ -146,11 +147,11 @@ function renderParked(rows, nowS) {
   parkedRowsEl.innerHTML = rows.map((r) => {
     const when = r.parked_at ? ago(r.parked_at, nowS) : '';
     return `
-      <tr class="row-parked${r.has_screen ? ' clickable' : ''}" data-parked="${esc(r.key)}" data-label="${esc(rowLabel(r))}" title="${r.has_screen ? 'Show the saved screen' : ''}">
+      <tr class="row-parked${r.has_screen || r.transcript_session ? ' clickable' : ''}" data-parked="${esc(r.key)}" data-label="${esc(rowLabel(r))}" title="${r.transcript_session ? 'Show the transcript' : r.has_screen ? 'Show the saved screen' : ''}">
         <td class="name">${ticketCell(r)}</td>
         <td class="state"><span class="badge parked">parked</span>${columnBadge(r)}${when ? ` <span class="muted small" title="${esc(clock(r.parked_at))}">${esc(when)}</span>` : ''}
           ${r.session ? `<div class="branch-sm mono">${esc(r.session)}</div>` : ''}</td>
-        <td>${r.session ? `<button type="button" class="btn tbtn" data-tparked="${esc(r.key)}">Transcript</button>` : ''}</td>
+        <td>${r.transcript_session ? `<button type="button" class="btn tbtn" data-tparked="${esc(r.key)}">Transcript</button>` : ''}</td>
       </tr>`;
   }).join('');
 }
@@ -187,7 +188,7 @@ function render(data) {
       <tr class="row-${esc(w.state)}${pane ? ' clickable' : ''}" data-pane="${esc(pane)}" data-label="${esc(rowLabel(w))}" title="${pane ? 'Show this tmux pane' : ''}">
         <td class="num muted">${esc(w.index)}</td>
         <td class="name">${ticketCell(w)}</td>
-        <td class="state">${stateBadge(w)}${columnBadge(w)}${pane && (w.state === 'working' || w.state === 'idle') && w.worktree
+        <td class="state">${stateBadge(w)}${columnBadge(w)}${pane && w.transcript_session
           ? `<div><button type="button" class="btn tbtn" data-tpane="${esc(pane)}">Transcript</button></div>` : ''}</td>
         <td class="activity"><div class="line">${esc(w.last_activity)}</div>${when ? `<div class="muted small" title="${esc(clock(w.last_activity_at))}">${esc(when)}</div>` : ''}</td>
       </tr>`;
@@ -306,7 +307,10 @@ const paneErrorEl = document.querySelector('#pane-error');
 const paneScreenEl = document.querySelector('#pane-screen');
 const transcriptEl = document.querySelector('#transcript');
 const reloadBtn = document.querySelector('#pane-reload');
-let view = null;       // {mode: 'pane'|'parked'|'transcript'|'worker', id, query, label, target}
+const paneTabsEl = document.querySelector('#pane-tabs');
+// {mode: 'pane'|'parked'|'worker'|'mq', id, label, target, tab, shown}. tab: the user's choice of
+// the Live / Transcript toggle, if any; shown: the side on screen (view-tabs.ts, #896).
+let view = null;
 let viewSeq = 0;       // bumps on each open, so late answers for an old view are dropped
 let paneTimer = null;
 let tState = null;     // transcript paging: {start, total, session}
@@ -331,7 +335,8 @@ function screenOf(v) {
   if (v.mode === 'worker' || v.mode === 'mq') return v.target || null;
   return v.mode === 'pane' || v.mode === 'parked' ? { mode: v.mode, id: v.id } : null;
 }
-const paneOf = (v) => { const s = screenOf(v); return s && s.mode === 'pane' ? s.id : null; };
+// The pane to refresh: none while the transcript is on screen.
+const paneOf = (v) => { if (v && v.shown === 'transcript') return null; const s = screenOf(v); return s && s.mode === 'pane' ? s.id : null; };
 
 async function loadScreen(first) {
   const v = view;
@@ -396,8 +401,8 @@ async function loadTranscript(mode) {
   // mode: 'open' (newest page, scroll to bottom), 'older' (prepend a page), 'reload'
   const v = view;
   const seq = viewSeq;
-  if (!v || v.mode !== 'transcript') return;
-  const params = new URLSearchParams(v.query);
+  if (!v || v.shown !== 'transcript') return;
+  const params = new URLSearchParams(transcriptQuery(screenOf(v)));
   params.set('limit', String(TRANSCRIPT_PAGE));
   if (mode === 'older' && tState) params.set('before', String(tState.start));
   try {
@@ -429,9 +434,12 @@ async function loadTranscript(mode) {
 
 function openView(v) {
   viewSeq += 1;
+  v = fromLegacy(v);
   // A worker view finds its worker now (#639): the pane, the parked screen, or none yet.
   if (v.mode === 'worker') v = { ...v, target: retarget(workersNow(), v.id, null).target };
   if (v.mode === 'mq') v = { ...v, target: mqTarget(mqNow()) };   // #779: the merge-queue window
+  // the Merge Queue runner is no worker: it has no transcript side
+  v = { ...v, shown: v.mode === 'mq' ? 'screen' : pickTab(v.tab, last, screenOf(v)) };
   view = v;
   tState = null;
   clearInterval(paneTimer);
@@ -439,7 +447,8 @@ function openView(v) {
   paneTitleEl.textContent = v.label || v.id;
   paneUpdatedEl.textContent = '';
   showError('');
-  const isT = v.mode === 'transcript';
+  const isT = v.shown === 'transcript';
+  paintTabs();
   paneScreenEl.hidden = isT;
   transcriptEl.hidden = !isT;
   reloadBtn.hidden = !isT;
@@ -459,6 +468,26 @@ function openView(v) {
   modalHist.opened();   // one Back entry for the modal; a retarget of an open modal adds none (#655)
 }
 
+// The Live / Transcript toggle in the head of the popup (#896).
+function paintTabs() {
+  const t = toggleState(view.shown, last, view.mode === 'mq' ? null : screenOf(view));
+  paneTabsEl.hidden = t.hidden;
+  for (const b of paneTabsEl.querySelectorAll('button')) {
+    const on = b.dataset.tab === view.shown;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+    if (b.dataset.tab === 'screen') b.textContent = t.screen;
+  }
+}
+
+// A new snapshot: the toggle comes or goes, and a popup with no choice of the user follows its
+// window (the transcript after /exit, the live screen when Claude runs again).
+function tabsChanged() {
+  if (!view || view.mode === 'mq') return;
+  if (nextTab(view.tab, view.shown, last, screenOf(view)) !== view.shown) openView(view);
+  else paintTabs();
+}
+
 function noWorkerText(v) {
   return `No worker yet for ${(v.label || '').replace(/^Worker: /, '') || 'this ticket'}.\n\n`
     + 'No Claude runs for it and no parked session is recorded. This popup shows the live screen of\n'
@@ -472,10 +501,11 @@ function workersChanged() {
   // by id, not the consts of the Boards view below: a snapshot can come before they are set
   for (const id of ['#table-view', '#boards']) { const el = document.querySelector(id); if (el) paintIcons(el, idx); }
   resortTable();
-  if (!view || view.mode !== 'worker') return;
+  if (!view || view.mode !== 'worker') { tabsChanged(); return; }
   const r = retarget(idx, view.id, view.target || null);
-  if (r.changed) openView({ mode: 'worker', id: view.id, label: view.label });
+  if (r.changed) openView(view);   // it keeps the user's choice of the toggle
   else if (!r.target) paneUpdatedEl.textContent = 'no worker yet';
+  else tabsChanged();
 }
 
 // ---- the Merge Queue button and indicator (#779) --------------------------------------------
@@ -554,9 +584,9 @@ function rowClick(e) {
   const tb = e.target.closest('button[data-tpane], button[data-tparked]');
   if (tb) {
     const tr = tb.closest('tr');
-    const label = `Transcript: ${(tr && tr.dataset.label) || ''}`;
-    if (tb.dataset.tpane) openView({ mode: 'transcript', id: tb.dataset.tpane, query: `pane=${encodeURIComponent(tb.dataset.tpane)}`, label });
-    else openView({ mode: 'transcript', id: tb.dataset.tparked, query: `parked=${encodeURIComponent(tb.dataset.tparked)}`, label });
+    const label = (tr && tr.dataset.label) || '';
+    if (tb.dataset.tpane) openView({ mode: 'pane', id: tb.dataset.tpane, tab: 'transcript', label });
+    else openView({ mode: 'parked', id: tb.dataset.tparked, tab: 'transcript', label: `${label} (parked)` });
     return;
   }
   if (window.getSelection && String(window.getSelection())) return;   // text selection
@@ -571,8 +601,14 @@ parkedRowsEl.addEventListener('click', rowClick);
 transcriptEl.addEventListener('click', (e) => {
   if (e.target.closest('#t-older')) {
     e.target.disabled = true;
+    view.tab = 'transcript';   // it is being read: a new snapshot must not switch the side
     loadTranscript('older');
   }
+});
+paneTabsEl.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-tab]');
+  if (b && view && b.dataset.tab !== view.shown) openView({ ...view, tab: b.dataset.tab });
+  else if (b && view) view.tab = b.dataset.tab;
 });
 reloadBtn.addEventListener('click', () => loadTranscript('reload'));
 document.querySelector('#pane-close').addEventListener('click', closePane);

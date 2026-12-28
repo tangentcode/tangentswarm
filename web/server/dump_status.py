@@ -97,6 +97,7 @@ def parked_sessions():
             parked_at = int(datetime.fromisoformat(meta.get('parked', '')).timestamp())
         except ValueError:
             pass
+        cwd, sid = transcript_of(worktree, session if UUID_RE.match(session) else '')
         rows.append({
             'key': key,
             'name': meta.get('window', ''),
@@ -108,6 +109,8 @@ def parked_sessions():
             'repo': repo or '',
             'branch': branch or '',
             'has_screen': os.path.isfile(os.path.join(PARKED_DIR, key + '.ansi')),
+            'transcript_cwd': cwd,               # #896: see transcript_of
+            'transcript_session': sid,
         })
     rows.sort(key=lambda r: (r['parked_at'] or 0, r['key']), reverse=True)
     return rows
@@ -192,6 +195,37 @@ def merge_queue(rows):
     return dict(st, window=mergequeue.WINDOW, pane=pane)
 
 
+def transcript_of(path, session='', cwd=''):
+    """(directory, session id) of the Claude transcript that the status page can show for a
+    worker, or ('', '') when there is none (tangentswarm #896). session is the recorded one (the
+    running Claude, or the parked row) and cwd is where that Claude started; the recorded session
+    wins while its file exists. Without it, the newest transcript of the worktree of path is used
+    (found_session). The transcript is in the project directory of the returned directory.
+    Read-only. Never raises."""
+    projects = projects_dir()
+    if not projects:
+        return '', ''
+    dirs = [str(d) for d in (cwd, path) if d]
+    root = ''
+    # A deleted worktree has no root of its own: the walk up could find another checkout.
+    if path and os.path.isdir(str(path)):
+        try:
+            from tangentswarm import sanity
+            root = sanity.worktree_root(str(path)) or ''
+        except Exception:
+            root = ''
+        dirs += [root] if root else []
+    if UUID_RE.match(session or ''):
+        for d in dirs:
+            if os.path.isfile(os.path.join(projects, re.sub(r'[^A-Za-z0-9]', '-', d), session + '.jsonl')):
+                return d, session
+    if path and os.path.isdir(str(path)):
+        sid = found_session(path, projects)
+        if sid:
+            return root or str(path), sid
+    return '', ''
+
+
 def snapshot(session):
     now = time.time()
     windows = tmux_status.read_windows(session)
@@ -210,6 +244,7 @@ def snapshot(session):
             repo = livestate.git_of(w.path)[0] if w.path else None
         except Exception:
             repo = None
+        cwd, sid = transcript_of(w.path, rec.get('sessionId') or '', rec.get('cwd') or '')
         rows.append({
             'index': w.index,
             'name': w.name,
@@ -232,6 +267,8 @@ def snapshot(session):
             'repo': repo or '',                  # origin owner/name of the worktree
             # tangentswarm #592: no Claude runs here, but the worktree has a transcript: resumable
             'found_session': '' if w.cls in tmux_status.CLAUDE_CLASSES else found_session(w.path),
+            'transcript_cwd': cwd,               # #896: the transcript of the popup, see transcript_of
+            'transcript_session': sid,
         })
     counts = {c: sum(1 for r in rows if r['state'] == c) for c in tmux_status.CLASSES}
     return {
