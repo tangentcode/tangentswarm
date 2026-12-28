@@ -11,6 +11,9 @@
 //     of a move that came after the read was asked for (out of order, #642).
 //   - invalidate(key) marks a board dirty: the next entry() reads it again and waits for the
 //     read, so a reload never shows a board that an event said is out of date.
+// GitHub reads are few (tangentswarm #901): the TTL is slow, a board that another local copy
+// keeps current (`current`, the Project 4 snapshot) is not read on the TTL at all, a failed
+// read is not tried again before `retryAt`, and refresh() is the read on demand (Reload).
 import {liveColumn} from './column-names.mts'
 
 export const boardKey = (owner: unknown, number: unknown): string =>
@@ -19,7 +22,11 @@ export const boardKey = (owner: unknown, number: unknown): string =>
 export type Card = {id?: string; status?: string; repo?: string; number?: number | null; moved?: string; [k: string]: unknown}
 export type Board = {number: number; owner: string; cards?: Card[]; [k: string]: unknown}
 // dirty: when an event marked the board out of date (now()); cleared by a read that started later
-export type Entry = {at?: number; board?: Board; error: string; dirty?: number}
+// expired: when a change was lost (a failed item read): read again in the background, whatever
+// the TTL says. tried: when the last failed read ended. retryAt: no read by itself before this.
+export type Entry = {at?: number; board?: Board; error: string; dirty?: number; expired?: number; tried?: number; retryAt?: number}
+// stale: the board was dirty or expired when it was saved, so a restart must read it again
+export type Saved = {number: number; owner: string; at: number; board: Board; stale?: boolean}
 export type BoardRef = {owner: string; number: number}
 // One refetched project item: card null when the item is gone (deleted, archived, not found).
 export type ItemRead = {id: string; board?: BoardRef | null; card: Card | null}
@@ -28,11 +35,17 @@ export function createBoardStore(opts: {
   fetchBoard: (b: BoardRef) => Promise<Board>
   ttlMs: number
   now?: () => number
-  save?: (persisted: {number: number; owner: string; at: number; board: Board}[], cursor: number | null) => void
+  retryMs?: number                          // the wait after a failed read (default: the TTL)
+  refreshGapMs?: number                     // refresh() reads a board at most once in this time
+  pausedUntil?: () => number                // the rate-limit reset (ms), 0 when not paused
+  current?: (b: BoardRef) => boolean        // true: a local copy covers this board, no TTL read
+  save?: (persisted: Saved[], cursor: number | null) => void
   log?: (msg: string) => void
   onChange?: () => void
 }) {
   const now = opts.now || Date.now
+  const retryMs = opts.retryMs ?? opts.ttlMs
+  const pausedUntil = opts.pausedUntil || (() => 0)
   const cache = new Map<string, Entry>()
   const inflight = new Map<string, Promise<void>>()
   const touched = new Map<string, number>()   // card id -> when a patch last changed it (now())
@@ -53,27 +66,27 @@ export function createBoardStore(opts: {
         const cards = Array.isArray(b.board.cards)
           ? b.board.cards.map((c: Card) => (c && c.status ? {...c, status: liveColumn(c.status, opts)} : c))
           : b.board.cards
-        cache.set(boardKey(owner, b.number), {at: b.at, board: {...b.board, cards}, error: ''})
+        cache.set(boardKey(owner, b.number), {at: b.at, board: {...b.board, cards}, error: '', ...(b.stale ? {expired: now()} : {})})
       }
     }
     const c = raw && raw.events_after
     if (Number.isInteger(c)) cursor = c as number
   }
 
-  function persisted() {
+  function persisted(): Saved[] {
     return [...cache.values()]
       .filter((v) => v.board)
-      .map((v) => ({number: v.board!.number, owner: v.board!.owner, at: v.at as number, board: v.board!}))
+      .map((v) => ({number: v.board!.number, owner: v.board!.owner, at: v.at as number, board: v.board!,
+        ...(v.dirty !== undefined || v.expired !== undefined ? {stale: true} : {})}))
   }
 
   const save = () => { if (opts.save) opts.save(persisted(), cursor) }
   const changed = () => { rev += 1; save(); if (opts.onChange) opts.onChange() }
 
-  function entry(b: BoardRef): Promise<void> {
+  // Read a board from GitHub, one flight per board.
+  function read(b: BoardRef): void {
     const key = boardKey(b.owner, b.number)
-    const hit = cache.get(key)
-    const fresh = hit && hit.board && hit.dirty === undefined && now() - (hit.at || 0) < opts.ttlMs
-    if (!fresh && !inflight.has(key)) {
+    if (!inflight.has(key)) {
       const started = now()
       const pr = opts.fetchBoard(b)
         .then((board) => {
@@ -97,20 +110,45 @@ export function createBoardStore(opts: {
             board = {...board, cards: kept}
           }
           const d = old && old.dirty !== undefined && old.dirty > started ? old.dirty : undefined
-          cache.set(key, {at: now(), board, error: '', dirty: d})
+          const x = old && old.expired !== undefined && old.expired > started ? old.expired : undefined
+          cache.set(key, {at: now(), board, error: '', dirty: d, expired: x})
           changed()
         })
         .catch((e: Error) => {
           const old = cache.get(key) || {error: ''}
-          cache.set(key, {...old, error: e.message, dirty: undefined})   // never wait on a failing read
+          // Never wait on a failing read, but keep the mark: a dirty board is still out of date.
+          // #901: the failed attempt counts, so the next boards read does not try again at once.
+          const t = now()
+          cache.set(key, {...old, error: e.message, dirty: undefined, expired: old.expired ?? old.dirty,
+            tried: t, retryAt: Math.max(t + retryMs, pausedUntil())})
           if (opts.log) opts.log(`board ${key}: ${e.message}`)
         })
         .finally(() => { inflight.delete(key) })
       inflight.set(key, pr)
     }
+  }
+
+  function entry(b: BoardRef): Promise<void> {
+    const key = boardKey(b.owner, b.number)
+    const hit = cache.get(key)
+    const due = !hit || !hit.board || hit.dirty !== undefined || hit.expired !== undefined
+      || (now() - (hit.at || 0) >= opts.ttlMs && !(opts.current && opts.current(b)))
+    const held = !!hit && hit.retryAt !== undefined && now() < hit.retryAt
+    if (due && !held) read(b)
     // first read ever, or a board an event marked out of date: wait for it; otherwise serve
     // the cache and refresh in the background
     return hit && hit.board && hit.dirty === undefined ? Promise.resolve() : inflight.get(key) || Promise.resolve()
+  }
+
+  // Read a board on demand (the Reload button), in the background: onChange tells when it is
+  // in. Not during a rate-limit pause, and not within refreshGapMs of the last read or attempt.
+  function refresh(b: BoardRef): boolean {
+    const key = boardKey(b.owner, b.number)
+    const hit = cache.get(key)
+    const last = hit ? Math.max(hit.at || 0, hit.tried || 0) : -Infinity
+    if (inflight.has(key) || now() < pausedUntil() || now() - last < (opts.refreshGapMs || 0)) return false
+    read(b)
+    return true
   }
 
   const get = (b: BoardRef): Entry | undefined => cache.get(boardKey(b.owner, b.number))
@@ -122,9 +160,10 @@ export function createBoardStore(opts: {
   }
 
   // Mark a board old, so the next entry() refreshes it in the background (a failed item read).
+  // It is a mark, not an old `at`: a board with a current local copy is read again too (#901).
   function expire(key: string): void {
     const e = cache.get(key)
-    if (e) e.at = Math.min(e.at || 0, now() - opts.ttlMs)
+    if (e) e.expired = now()
   }
 
   // Every cached card of a project item id, with its board key.
@@ -247,7 +286,7 @@ export function createBoardStore(opts: {
   }
 
   return {
-    entry, get, load, persisted, cache, invalidate, expire, itemsOf, applyMove, applyItems, removeItem, setCursor,
+    entry, refresh, get, load, persisted, cache, invalidate, expire, itemsOf, applyMove, applyItems, removeItem, setCursor,
     get cursor() { return cursor },
     get rev() { return rev },
   }

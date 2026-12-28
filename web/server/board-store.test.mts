@@ -279,3 +279,207 @@ describe('board store patches (#642)', () => {
     expect(again.cursor).toBe(42)
   })
 })
+
+// ---- few GitHub reads (tangentswarm #901) --------------------------------------------------------
+const TTL = 60000
+const RETRY = 7000
+const GAP = 3000
+const ONE = {owner: 'org-one', number: 6}
+const TWO = {owner: 'org-two', number: 6}
+
+function quiet(extra: any = {}) {
+  const c = {t: 1_000_000, fail: '' as string, paused: 0, current: false, reads: [] as string[], logs: [] as string[], saved: [] as any[]}
+  const s = createBoardStore({
+    ttlMs: TTL, retryMs: RETRY, refreshGapMs: GAP, now: () => c.t,
+    pausedUntil: () => c.paused,
+    current: (b) => c.current && b.owner === 'org-one',
+    log: (m) => c.logs.push(m),
+    save: (list) => { c.saved = JSON.parse(JSON.stringify(list)) },
+    fetchBoard: async (b) => {
+      c.reads.push(`${b.owner}/${b.number}`)
+      if (c.fail) throw new Error(c.fail)
+      return board(b.owner, b.number, 'new')
+    },
+    ...extra,
+  })
+  const load = (...refs: {owner: string; number: number}[]) =>
+    s.load({boards: refs.map((b) => ({...b, at: c.t, board: board(b.owner, b.number, 'old')}))})
+  const settle = () => new Promise((r) => setTimeout(r, 0))
+  const entry = async (b: {owner: string; number: number}) => { await s.entry(b); await settle() }
+  return {c, s, load, entry, settle}
+}
+
+describe('a failed board read backs off (#901)', () => {
+  it('is not tried again on every boards read, and is tried again after the wait', async () => {
+    const x = quiet()
+    x.load(ONE)
+    x.c.t += TTL
+    x.c.fail = 'HTTP 502'
+    for (let i = 0; i < 5; i += 1) await x.entry(ONE)
+    expect(x.c.reads.length).toBe(1)
+    expect(x.c.logs.length).toBe(1)
+    expect(x.s.get(ONE)).toMatchObject({error: 'HTTP 502', board: {title: 'old'}})
+    x.c.t += RETRY - 1
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(1)
+    x.c.t += 1
+    x.c.fail = ''
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(2)
+    expect(x.s.get(ONE)).toMatchObject({error: '', board: {title: 'new'}})
+    expect(x.s.get(ONE)!.retryAt).toBeUndefined()
+  })
+
+  it('also waits when the board was never read, and does not hold the page up', async () => {
+    const x = quiet()
+    x.c.fail = 'HTTP 502'
+    for (let i = 0; i < 3; i += 1) await x.entry(ONE)
+    expect(x.c.reads.length).toBe(1)
+    expect(x.s.get(ONE)!.error).toBe('HTTP 502')
+  })
+
+  it('waits for the rate-limit reset when that is later than the normal wait', async () => {
+    const x = quiet()
+    x.load(ONE)
+    x.c.t += TTL
+    x.c.fail = 'rate limit'
+    x.c.paused = x.c.t + 5 * RETRY
+    await x.entry(ONE)
+    x.c.t = x.c.paused - 1
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(1)
+    x.c.t += 1
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(2)
+  })
+
+  it('keeps the wait of one owner apart from the same number of another owner (class 4)', async () => {
+    const x = quiet()
+    x.load(ONE)
+    x.c.t += TTL
+    x.c.fail = 'HTTP 502'
+    await x.entry(ONE)
+    x.c.fail = ''
+    await x.entry(TWO)
+    expect(x.c.reads).toEqual(['org-one/6', 'org-two/6'])
+    expect(x.s.get(TWO)!.board!.title).toBe('new')
+  })
+
+  it('an event during the wait starts no read, and the board is still read after it (classes 3 and 5)', async () => {
+    const x = quiet()
+    x.load(ONE)
+    x.s.invalidate()
+    x.c.fail = 'HTTP 502'
+    await x.entry(ONE)
+    x.s.invalidate()
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(1)
+    x.c.t += RETRY
+    x.c.fail = ''
+    await x.entry(ONE)
+    expect(x.s.get(ONE)!.board!.title).toBe('new')
+  })
+
+  it('a dirty board whose read failed is still out of date, before its TTL (class 3)', async () => {
+    const x = quiet()
+    x.load(ONE)
+    x.s.invalidate()
+    x.c.fail = 'HTTP 502'
+    await x.entry(ONE)
+    x.c.fail = ''
+    x.c.t += RETRY
+    expect(RETRY).toBeLessThan(TTL)
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(2)
+  })
+})
+
+describe('a board that a local copy keeps current (#901)', () => {
+  it('is not read on the TTL, and is read again when the copy is not current', async () => {
+    const x = quiet()
+    x.load(ONE, TWO)
+    x.c.current = true
+    x.c.t += 10 * TTL
+    await x.entry(ONE)
+    await x.entry(TWO)
+    expect(x.c.reads).toEqual(['org-two/6'])   // only the board with no local copy
+    x.c.current = false
+    await x.entry(ONE)
+    expect(x.c.reads).toEqual(['org-two/6', 'org-one/6'])
+  })
+
+  it('is read when it was never read, when an event was lost and when it is dirty', async () => {
+    const x = quiet()
+    x.c.current = true
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(1)
+    x.c.t += 1
+    x.s.expire('org-one/6')
+    x.c.t += 1
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(2)
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(2)           // the read cleared the mark
+    x.s.invalidate()
+    x.c.t += 1
+    await x.entry(ONE)
+    expect(x.c.reads.length).toBe(3)
+  })
+
+  it('an item lost while the board is read keeps the board expired (class 5)', async () => {
+    const x = live()
+    x.s.expire('org-one/6')
+    x.s.entry(ONE)
+    x.tick(5)
+    x.s.expire('org-one/6')
+    x.fetches[0].resolve({...ONE, cards: []})
+    await new Promise((r) => setTimeout(r, 0))
+    x.s.entry(ONE)
+    expect(x.fetches.length).toBe(2)
+  })
+
+  it('keeps the out-of-date mark across a restart, and loads a cache with no mark', async () => {
+    const x = quiet()
+    x.load(ONE, TWO)
+    x.s.expire('org-one/6')
+    x.s.setCursor(7)                           // the save that the board events make
+    expect(x.c.saved.map((b) => !!b.stale)).toEqual([true, false])
+    const y = quiet()
+    y.c.current = true
+    y.s.load({boards: x.c.saved})
+    await y.entry(ONE)
+    await y.entry(TWO)
+    expect(y.c.reads).toEqual(['org-one/6'])
+  })
+})
+
+describe('refresh(): a read on demand (#901)', () => {
+  it('reads a fresh board, but not twice within the gap, also after a failure', async () => {
+    const x = quiet()
+    x.load(ONE)
+    x.c.current = true
+    expect(x.s.refresh(ONE)).toBe(false)       // just read
+    x.c.t += GAP
+    x.c.fail = 'HTTP 502'
+    expect(x.s.refresh(ONE)).toBe(true)
+    expect(x.s.refresh(ONE)).toBe(false)       // one flight
+    await x.settle()
+    expect(x.s.refresh(ONE)).toBe(false)       // the failed attempt counts
+    x.c.t += GAP
+    x.c.fail = ''
+    expect(x.s.refresh(ONE)).toBe(true)
+    await x.settle()
+    expect(x.s.get(ONE)).toMatchObject({error: '', board: {title: 'new'}})
+    expect(x.c.reads.length).toBe(2)
+  })
+
+  it('reads nothing during a rate-limit pause', async () => {
+    const x = quiet()
+    x.load(ONE)
+    x.c.t += GAP
+    x.c.paused = x.c.t + 1
+    expect(x.s.refresh(ONE)).toBe(false)
+    x.c.t += 1
+    expect(x.s.refresh(ONE)).toBe(true)
+  })
+})

@@ -143,6 +143,34 @@ describe('createProjectLists', () => {
     expect((await l.list(['org'])).map((p) => p.number)).toEqual([2])   // the new list after the read
   })
 
+  it('tries a failed read again after retryMs, not after the slow TTL (#901)', async () => {
+    let n = 0
+    const clock = {t: 10_000}
+    const l = createProjectLists({ttlMs: 9000, retryMs: 500, now: () => clock.t,
+      fetchProjects: async (o) => { n += 1; if (n === 1) throw new Error('GitHub is down'); return [{owner: o, number: 5}] }})
+    await l.list(['org'])
+    clock.t += 499
+    await l.list(['org'])
+    expect(n).toBe(1)
+    clock.t += 1
+    await l.list(['org'])
+    expect(n).toBe(2)
+    clock.t += 501
+    await l.list(['org'])
+    expect(n).toBe(2)   // a good read is kept for the TTL
+  })
+
+  it('reads on demand before the TTL, waits for it, and at most once in the gap (#901)', async () => {
+    let n = 0
+    const {l, clock} = lists(async (o) => { n += 1; return [{owner: o, number: n}] }, 9000)
+    await l.list(['org'])
+    clock.t += 99
+    expect((await l.list(['org'], 100)).map((p) => p.number)).toEqual([1])
+    clock.t += 1
+    expect((await l.list(['org'], 100)).map((p) => p.number)).toEqual([2])
+    expect(n).toBe(2)
+  })
+
   it('keeps the last good list when a read fails, and does not read again before the TTL', async () => {
     let n = 0
     const {l, clock} = lists(async (o) => {

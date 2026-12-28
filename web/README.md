@@ -110,8 +110,21 @@ move an issue card.
     it shows the newest cache. The WebSocket push does not wait: each change pushes again. The server saves its place in the events DB with the board cache. After
     a restart it applies the events of the time it did not run. When it cannot (no place, or
     more than 20000 rows), it reads every board again, and the next boards read waits for it.
-  - The TTL read (`STATUS_BOARDS_TTL_MS`, 15 min) stays as the fallback for missed events. A
+  - The TTL read (`STATUS_BOARDS_TTL_MS`, 6 h) stays as the fallback for missed events. A
     failed item read makes its board old, so the next boards read refreshes it.
+  - The board reads use the GraphQL quota of the `gh` login, which other tools share, so they
+    are few (tangentswarm #901). The service cannot use the minbot App: `minbot` needs sudo,
+    and the unit sets `NoNewPrivileges`.
+    - The board of the swarm's snapshot (`boardcache.PATH`, Project 4) is not read on the TTL
+      while the last sync of the snapshot is less than 2 h old
+      (`STATUS_BOARD_SNAPSHOT_MAX_AGE_MS`, `server/board-local.mts`). The first read, a lost
+      event and the Reload button still read it.
+    - After a failed read, a board is not read again by itself for 15 min
+      (`STATUS_BOARDS_RETRY_MS`), or until the rate-limit reset when that is later. The old
+      cards and the error show in that time.
+    - The Reload button (`?refresh=1`) reads the boards from GitHub in the background, each at
+      most once in 5 min (`STATUS_BOARDS_REFRESH_GAP_MS`), and not during a rate-limit pause.
+      The new cards come with the WebSocket push.
   - A card that the last push moved or added flashes for a short time: the card slides in
     on the Boards view, and its square or diamond glows on the Table view (`src/move-cue.ts`).
     The tooltip says the move ("moved Backlog -> Active").
@@ -575,7 +588,7 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`, `web/src/display-tz.test.mts`,
-`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639), `web/server/board-store.test.mts`, `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
+`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639), `web/server/board-store.test.mts`, `web/server/board-local.test.mts` (few GitHub reads, #901), `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),

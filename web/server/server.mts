@@ -68,6 +68,7 @@ import readline from 'node:readline';
 import { createPushHub } from './ws.mts';
 import { readVersion } from './version.mts';
 import { createFeed } from './feed.mts';
+import { snapshotCovers } from './board-local.mts';
 import { boardKey, createBoardStore } from './board-store.mts';
 import { createBoardEvents } from './board-events.mts';
 import { columnIndex, createProjectLists, inboxColumns, mergeBoards, pickBoards, swarmKeysOf } from './board-list.mts';
@@ -773,18 +774,26 @@ async function getTranscript(params) {
 // short label ([web] board_labels, webconfig.py) and its GitHub title as the full name.
 // Sources of the cards, cheapest first:
 //   1. Project 4's own snapshot (tangentswarm.boardcache.PATH). The
-//      swarm keeps it current from webhook events, but it holds only OPEN items.
+//      swarm keeps it current from webhook events, but it holds only OPEN items. While it is
+//      current, its board is not read on the TTL (#901, board-local.mts).
 //   2. One paginated ProjectV2 items query per board (100 items a page), with the gh token.
 //      The answer is cached in memory and on disk (BOARDS_CACHE) for BOARDS_TTL_MS, so a
 //      restart does not read the boards again. The query also reads rateLimit{cost}.
 //      A rate-limit answer pauses all board queries until the reset; the old cache is kept.
+//      The quota is shared with every tool of that login, so the TTL is slow (6 h, #901). A
+//      failed read is not tried again for BOARDS_RETRY_MS, or until the reset when that is
+//      later. The Reload button (?refresh=1) reads at most once in BOARDS_REFRESH_GAP_MS.
 //   3. The board events (#642, board-events.mts): a swarm move or a Status webhook patches the
 //      cached card at once; other webhooks read only the changed items. The TTL read is the
 //      fallback for missed events.
 // The browser reads /status/api/boards only when the Boards view is opened or its Reload
 // button is pressed: no polling. There is no mutation anywhere: no card moves.
 const BOARDS_SCRIPT = path.join(HERE, 'dump_boards.py');
-const BOARDS_TTL_MS = Math.max(300000, Number(process.env.STATUS_BOARDS_TTL_MS || 900000));
+const BOARDS_TTL_MS = Math.max(300000, Number(process.env.STATUS_BOARDS_TTL_MS || 21600000));
+const BOARDS_RETRY_MS = Math.max(60000, Number(process.env.STATUS_BOARDS_RETRY_MS || 900000));
+const BOARDS_REFRESH_GAP_MS = Math.max(60000, Number(process.env.STATUS_BOARDS_REFRESH_GAP_MS || 300000));
+// The swarm syncs its snapshot every 30 min (boardcache.SYNC_EVERY): older than this, it is not current.
+const P4_MAX_AGE_MS = Math.max(300000, Number(process.env.STATUS_BOARD_SNAPSHOT_MAX_AGE_MS || 7200000));
 const BOARDS_CACHE = CONFIG.boardsCache;
 const P4_SNAPSHOT = CONFIG.boardSnapshot;
 const BOARD_MAX_PAGES = 30;
@@ -819,6 +828,10 @@ let pushBoards = () => {};
 const boards = createBoardStore({
   fetchBoard: (b) => fetchBoard(b),
   ttlMs: BOARDS_TTL_MS,
+  retryMs: BOARDS_RETRY_MS,
+  refreshGapMs: BOARDS_REFRESH_GAP_MS,
+  pausedUntil: () => gqlPausedUntil,
+  current: (b) => snapshotCovers(boardKey(b.owner, b.number), swarmKeys[0], readP4Snapshot(), Date.now(), P4_MAX_AGE_MS),
   save: saveBoardsCache,
   log: (m) => console.error(m),
   onChange: () => pushBoards(),   // a board change goes to the open pages now (#642)
@@ -905,14 +918,15 @@ async function fetchProjects(owner) {
 const projectLists = createProjectLists({
   fetchProjects,
   ttlMs: BOARDS_TTL_MS,
+  retryMs: BOARDS_RETRY_MS,
   log: (m) => console.error(m),
 });
 
 // Every board to show, from the config dump and the project lists of its owners.
-async function listedBoards(cfg) {
+async function listedBoards(cfg, gapMs = undefined) {
   const configured = (cfg.boards || []).filter((b) => Number.isInteger(b.number) && OWNER_RE.test(b.owner || ''));
   swarmKeys = swarmKeysOf(configured);
-  const projects = await projectLists.list(configured.map((b) => b.owner));
+  const projects = await projectLists.list(configured.map((b) => b.owner), gapMs);
   return mergeBoards(configured, projects, cfg.labels || {}, cfg.prefixes || {});
 }
 
@@ -1039,6 +1053,7 @@ function readP4Snapshot() {
 let colMemo = null;  // {key, index}
 let swarmKeys = [];  // owner/number of the configured boards, in config order
 function boardColumnIndex() {
+  boardEvents.touch();   // #901: the TTL read is slow, so the events must run for this reader too
   getBoardList().then((list) => {
     let cfg = {};
     try { cfg = JSON.parse(list.body); } catch { /* no config: no refresh */ }
@@ -1081,11 +1096,13 @@ async function getBoards(params, wait = true) {
   let cfg;
   try { cfg = JSON.parse(list.body); } catch { cfg = {}; }
   if (!cfg.ok) return jsonReply(503, { ok: false, error: cfg.error || 'cannot read the board config' });
-  const pick = pickBoards(await listedBoards(cfg), params.get('board'));
+  const onDemand = params.get('refresh') === '1';   // the Reload button (#901)
+  const pick = pickBoards(await listedBoards(cfg, onDemand ? BOARDS_REFRESH_GAP_MS : undefined), params.get('board'));
   if (!pick.length) return jsonReply(404, { ok: false, error: 'unknown board' });
   // the newest events first (#642): a reload shows the cards that the events changed
   boardEvents.touch();
   if (wait) await boardEvents.settled(BOARD_SETTLE_MS);
+  if (onDemand) for (const b of pick) boards.refresh(b);   // in the background: a push brings the result
   await Promise.all(pick.map(boardEntry));
   const snap = await getSnapshot();
   let windows = {};
@@ -1099,7 +1116,7 @@ async function getBoards(params, wait = true) {
     let snapshotAt = null;
     // #690: the live Status options; the configured columns (internal keys) only without a read
     const options = g && g.options.length ? g.options : liveColumns(b.columns);
-    if (b.number === 4 && p4) {
+    if (p4 && boardKey(b.owner, b.number) === swarmKeys[0]) {   // the board of the snapshot (#874)
       // the event-patched snapshot is newer than our query for the open items it holds
       const byId = new Map(cards.map((c) => [c.id, c]));
       for (const snap of p4.cards) {

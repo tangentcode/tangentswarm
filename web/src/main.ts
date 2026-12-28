@@ -1168,12 +1168,14 @@ function renderBoards() {
   boardsStatusEl.title = '';
 }
 
-async function loadBoards() {
+// refresh: the Reload button. The server also reads the boards from GitHub, at most once in 5
+// min each, and pushes the result (#901).
+async function loadBoards(refresh = false) {
   if (boardsLoading) return;
   boardsLoading = true;
   boardsStatusEl.textContent = 'loading…';
   try {
-    const res = await apiFetch(BOARDS_API, { cache: 'no-store' });
+    const res = await apiFetch(refresh ? `${BOARDS_API}?refresh=1` : BOARDS_API, { cache: 'no-store' });
     const data = await res.json();
     if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
     showBoardsData(data);
@@ -1334,7 +1336,7 @@ petriEl.addEventListener('change', () => {
   renderBoards();
 });
 showEmptyEl.addEventListener('change', () => setTableOpts({ ...tableOpts, showEmpty: showEmptyEl.checked }));
-document.querySelector('#boards-reload').addEventListener('click', loadBoards);
+document.querySelector('#boards-reload').addEventListener('click', () => loadBoards(true));
 showView(startView(location.hash));   // no hash: the Table (#655)
 
 // ---- events panel (#508): <swarm-events> in a split view at the bottom, or in its own window ----
