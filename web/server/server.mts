@@ -82,6 +82,7 @@ import { MAX_REFS, parseRefs } from './issue-events.mts';
 import { answerStatus, MQ_MAX_BODY, MQ_READ, MQ_WRITES, refuseWrite, writeArgs } from './merge-queue-api.mts';
 import { NIR_MAX_BODY, NIR_REPLY, NIR_TIMEOUT_MS, replyInput } from './needs-input-api.mts';
 import { createWhy } from './why.mts';
+import { logGql, usedUp } from './gql-log.mts';
 import { createLoadHistory, uptimeBody } from './load-history.mts';
 
 // The Python readers live in web/server. This file runs from web/server (vitest) or bundled
@@ -930,7 +931,10 @@ async function listedBoards(cfg, gapMs = undefined) {
   return mergeBoards(configured, projects, cfg.labels || {}, cfg.prefixes || {});
 }
 
+const QUERY_NAMES = new Map([[BOARD_Q, 'boards'], [ITEMS_Q, 'board-items'], [PROJECTS_Q, 'project-list']]);
+
 async function gqlPost(token, variables, query = BOARD_Q) {
+  const name = QUERY_NAMES.get(query) || 'query';
   const res = await fetch(`${GH_API}/graphql`, {
     method: 'POST',
     headers: {
@@ -947,6 +951,7 @@ async function gqlPost(token, variables, query = BOARD_Q) {
   const limited = res.status === 429 || (res.status === 403 && /rate limit/i.test(text))
     || (body.errors || []).some((e) => e.type === 'RATE_LIMITED' || /rate limit/i.test(e.message || ''));
   if (limited) {
+    logGql(CONFIG.gqlLog, name, usedUp(res.headers));   // #903: the used-up counter, by its own reset
     const reset = Number(res.headers.get('x-ratelimit-reset'));
     const retry = Number(res.headers.get('retry-after'));
     let until = Date.now() + 120000;
@@ -955,6 +960,7 @@ async function gqlPost(token, variables, query = BOARD_Q) {
     gqlPausedUntil = Math.max(gqlPausedUntil, until);
     throw new Error(`GitHub GraphQL rate limit: board queries paused until ${new Date(gqlPausedUntil).toISOString()}`);
   }
+  logGql(CONFIG.gqlLog, name, body.data && body.data.rateLimit);
   if (!res.ok) throw new Error(`GitHub GraphQL HTTP ${res.status}`);
   if (body.errors && body.errors.length && !body.data) throw new Error(`GitHub GraphQL: ${body.errors[0].message}`);
   return body.data;

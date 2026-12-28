@@ -34,7 +34,6 @@ import fcntl
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import uuid
@@ -42,7 +41,7 @@ from datetime import datetime
 
 import webconfig  # noqa: F401  (puts the tangentswarm package on sys.path)
 import why_card
-from tangentswarm import board, boardcache, colsweep, eventdb, ghretry, localcfg, needsinput, paths, webhook
+from tangentswarm import board, boardcache, colsweep, eventdb, ghretry, gqlmeter, localcfg, needsinput, paths, webhook
 
 MAX_TEXT = 4000
 CLAIM_S = 60          # s a 'posting' claim holds
@@ -67,7 +66,7 @@ class Refused(Exception):
 
 def gh(argv):
     """stdout of one gh call; raises on a failure. No retry: a page waits for this."""
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=GH_TIMEOUT)
+    p = gqlmeter.run(argv, capture_output=True, text=True, timeout=GH_TIMEOUT)
     if p.returncode:
         raise RuntimeError((p.stderr or p.stdout or f"exit {p.returncode}").strip()[:300])
     return p.stdout

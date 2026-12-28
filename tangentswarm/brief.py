@@ -79,7 +79,8 @@ def missing_briefs(prs):
 
 
 def _gh(*args, input=None):
-    r = subprocess.run(['gh', *args], capture_output=True, text=True, input=input, timeout=120)
+    from . import gqlmeter
+    r = gqlmeter.run(['gh', *args], capture_output=True, text=True, input=input, timeout=120)
     if r.returncode:
         raise RuntimeError(f"gh {' '.join(args[:3])}...: {(r.stderr or r.stdout).strip()[:200]}")
     return r.stdout

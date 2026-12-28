@@ -7,10 +7,9 @@ only, not an MCP tool, because the PR-AWAIT step merges a pull request with
 """
 import random
 import re
-import subprocess
 import sys
 
-from . import local_status
+from . import gqlmeter, local_status
 from .tell_worker import TellWorker, TellWorkerError
 from .workers import load_workers, read_status_line, write_status_line
 
@@ -77,11 +76,11 @@ def propose(cdir=None):
     def pr_merge(w):
         def run():
             print(f"Checking PR checks for {w.id}...")
-            chk = subprocess.run(['gh', 'pr', 'checks'], cwd=w.path, capture_output=True, text=True)
+            chk = gqlmeter.run(['gh', 'pr', 'checks'], cwd=w.path, capture_output=True, text=True)
             if chk.returncode == 0:
                 print(chk.stdout)
                 print('\n✅ CI passed! Merging PR...')
-                mr = subprocess.run(['gh', 'pr', 'merge', '--merge', '--delete-branch'], cwd=w.path)
+                mr = gqlmeter.run(['gh', 'pr', 'merge', '--merge', '--delete-branch'], cwd=w.path)
                 if mr.returncode == 0:
                     print('Setting status to MERGED.')
                     write_status_line(w, 'MERGED: integrated successfully')

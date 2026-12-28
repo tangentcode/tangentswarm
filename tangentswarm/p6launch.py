@@ -2143,8 +2143,8 @@ def main(argv=None):
     ap.add_argument('title', nargs='?', default='')
     ap.add_argument('--pr-repo', help="the repo of the PR (default: the issue's; another repo is refused)")
     a = ap.parse_args(argv)
-    title = a.title or subprocess.run(['gh', 'issue', 'view', str(a.issue), '-R', a.repo, '--json', 'title',
-                                       '--jq', '.title'], capture_output=True, text=True, timeout=60).stdout.strip()
+    title = a.title or gqlmeter.run(['gh', 'issue', 'view', str(a.issue), '-R', a.repo, '--json', 'title',
+                                     '--jq', '.title'], capture_output=True, text=True, timeout=60).stdout.strip()
     try:
         for line in P6Launcher(a.repo, a.issue, title, pr_repo=a.pr_repo).run():
             print(line)

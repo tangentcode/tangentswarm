@@ -27,6 +27,15 @@ describe('loadConfig: the site login', () => {
   })
 })
 
+// tangentswarm #903
+describe('loadConfig: the GraphQL log', () => {
+  it('takes the file from the config; the environment names another file', () => {
+    expect(loadConfig({}, run({...BASE, gql_log: '/g'})).gqlLog).toBe('/g')
+    expect(loadConfig({SWARM_GQL_LOG: '/other'}, run({...BASE, gql_log: '/g'})).gqlLog).toBe('/other')
+    expect(loadConfig({}, run(BASE)).gqlLog).toBe('')
+  })
+})
+
 // tangentswarm #854
 describe('loadConfig: the header load', () => {
   it('takes the sample file and the load per CPU from the config; the environment names another file', () => {

@@ -191,6 +191,18 @@ def gh_windows(data):
     return ws
 
 
+def with_counters(ws, who):
+    """tangentswarm #903: GitHub can keep more than one GraphQL counter for a credential, and
+    `gh api rate_limit` shows one. Add a window for each other counter that the answers in the
+    swarm gql.log show and that is not reset yet, so a used-up counter is not hidden."""
+    shown_ = next((w for w in ws if w.get("key") == "graphql"), {})
+    for reset, left in sorted(gqlmeter.counters(who).items()):
+        if reset != shown_.get("reset_at"):
+            ws.append(dict(window("GraphQL (other counter)", left, shown_.get("limit"), "calls", reset,
+                                  note="points left, last logged in swarm gql.log"), key="graphql"))
+    return ws
+
+
 def github_user():
     name, api, src = "GitHub: %s" % GH_LABEL, "GitHub REST / GraphQL quota", "`gh api rate_limit` (free)"
     code, out, err = run([GH, "api", "rate_limit"], timeout=20)
@@ -198,11 +210,12 @@ def github_user():
         data = json.loads(out)
     except ValueError:
         return account(name, api, src, "unknown", reason="gh api rate_limit failed (exit %d)" % code)
-    return account(name, api, src, "ok", gh_windows(data))
+    return account(name, api, src, "ok", with_counters(gh_windows(data), gqlmeter.USER))
 
 
 def gql_log_buckets(max_bytes=3_000_000):
-    """{resetAt iso: (last line time iso, last remaining)} from the tail of the swarm gql.log."""
+    """{resetAt iso: (last line time iso, last remaining)} from the tail of the swarm gql.log, without
+    the lines of the gh login (tangentswarm #903)."""
     try:
         size = os.path.getsize(GQL_LOG)
         with open(GQL_LOG, "rb") as f:
@@ -213,7 +226,7 @@ def gql_log_buckets(max_bytes=3_000_000):
     out = {}
     for line in text.splitlines():
         p = line.split("\t")
-        if len(p) < 6 or not p[4].isdigit():
+        if len(p) < 6 or not p[4].isdigit() or gqlmeter.line_who(p) == gqlmeter.USER:
             continue
         out[p[5]] = (p[0], int(p[4]))
     return out
@@ -226,14 +239,14 @@ def github_minbot(user_acct):
     src = "`sudo -n -u <minbot_user> <minbot> api rate_limit` (free)"
     code, out, err = run([SUDO, "-n", "-u", MINBOT_USER, MINBOT, "api", "rate_limit"], timeout=20)
     try:
-        return account(name, api, src, "ok", gh_windows(json.loads(out)))
+        return account(name, api, src, "ok", with_counters(gh_windows(json.loads(out)), gqlmeter.MINBOT))
     except ValueError:
         pass
     why = "sudo refused" if ("no new privileges" in err or "password" in err) else "exit %d" % code
     buckets = gql_log_buckets()
     user_resets = set()
     for w in user_acct.get("windows") or []:
-        if w["label"] == "GraphQL" and w.get("reset_at"):
+        if w.get("key") == "graphql" and w.get("reset_at"):
             user_resets.add(datetime.fromtimestamp(w["reset_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     now = time.time()
     cands = []

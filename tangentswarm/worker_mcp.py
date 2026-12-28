@@ -48,7 +48,7 @@ from pathlib import Path
 
 import anyio
 
-from . import __version__, localcfg
+from . import __version__, gqlmeter, localcfg
 
 from mcp.server.mcpserver import MCPServer as _Server
 from mcp.server.mcpserver.exceptions import ToolError
@@ -216,7 +216,7 @@ def gate():
     return _G['g']
 
 
-def checks(n, run=subprocess.run):
+def checks(n, run=gqlmeter.run):
     """[(name, bucket)] of the PR's CI checks (gh pr checks; bucket: pass, fail, pending,
     skipping, cancel)."""
     r = run(['gh', 'pr', 'checks', str(n), '-R', REPO, '--json', 'name,bucket'],

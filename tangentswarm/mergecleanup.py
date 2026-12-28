@@ -173,9 +173,9 @@ def _exit(c, out):
 
 def _open_prs(repo, branch):
     """The numbers of the open PRs of repo whose head is branch (in repo, not a fork)."""
-    import subprocess
-    r = subprocess.run(['gh', 'pr', 'list', '-R', repo, '--head', branch, '--state', 'open', '--json',
-                        'number,isCrossRepository'], capture_output=True, text=True, timeout=60)
+    from . import gqlmeter
+    r = gqlmeter.run(['gh', 'pr', 'list', '-R', repo, '--head', branch, '--state', 'open', '--json',
+                      'number,isCrossRepository'], capture_output=True, text=True, timeout=60)
     if r.returncode:
         raise RuntimeError(f"gh pr list {repo} --head {branch}: {(r.stderr or '').strip()[:200]}")
     return [p['number'] for p in json.loads(r.stdout or '[]') if not p.get('isCrossRepository')]
@@ -500,10 +500,10 @@ def retry(repo, n, force=False, **kw):
 
 def _gh_prs(repo):
     """{branch: [pr]} of every PR of repo whose head is in repo (gh, one call)."""
-    import subprocess
-    r = subprocess.run(['gh', 'pr', 'list', '-R', repo, '--state', 'all', '--limit', '3000', '--json',
-                        'number,state,headRefName,headRefOid,isCrossRepository'],
-                       capture_output=True, text=True, timeout=180)
+    from . import gqlmeter
+    r = gqlmeter.run(['gh', 'pr', 'list', '-R', repo, '--state', 'all', '--limit', '3000', '--json',
+                      'number,state,headRefName,headRefOid,isCrossRepository'],
+                     capture_output=True, text=True, timeout=180)
     if r.returncode:
         raise RuntimeError(f"gh pr list {repo}: {(r.stderr or '').strip()[:200]}")
     out = {}

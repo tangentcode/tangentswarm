@@ -43,10 +43,9 @@ import json
 import os
 import time
 import re
-import subprocess
 from pathlib import Path
 
-from . import board, localcfg, prbody, runners, stacked, updaterule, workeragent
+from . import board, gqlmeter, localcfg, prbody, runners, stacked, updaterule, workeragent
 from .runners import REPORT_RULE  # tangentswarm #53; it lives in runners (#190)
 
 REPO = localcfg.MAIN_REPO
@@ -148,7 +147,7 @@ def brief_lock(path):
 
 
 class Launcher:
-    def __init__(self, g=None, dry=False, out=print, run=subprocess.run, git_dir=None, launch=None, cloud=None,
+    def __init__(self, g=None, dry=False, out=print, run=gqlmeter.run, git_dir=None, launch=None, cloud=None,
                  live=None, find_pane=None):
         self.dry, self.out, self.run = dry, out, run
         self._g = g

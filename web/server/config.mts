@@ -22,6 +22,7 @@ export interface WebConfig {
   claudeProjects: string;
   boardSnapshot: string;
   boardsCache: string;
+  gqlLog: string;        // the swarm gql.log (#903); '' = no log
   loadHistory: string;   // the file of the load samples (#854); '' = memory only
   loadPerCpu: number;    // the load per core that holds worker starts; 0 = not known
   webRoot: string;
@@ -53,6 +54,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, run: typeof spa
     claudeProjects: cfg.claude_projects,
     boardSnapshot: env.SWARM_BOARD_SNAPSHOT || cfg.board_snapshot,
     boardsCache: env.STATUS_BOARDS_CACHE || cfg.boards_cache,
+    gqlLog: env.SWARM_GQL_LOG || cfg.gql_log || '',
     loadHistory: env.STATUS_LOAD_HISTORY || cfg.load_history || '',
     loadPerCpu: Number(cfg.load_per_cpu) || 0,
     webRoot: env.STATUS_WEB_ROOT || cfg.web_root || '',

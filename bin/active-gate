@@ -186,7 +186,13 @@ query($n:Int!){
 
 
 def sh(*a, check=True):
-    r = subprocess.run(a, capture_output=True, text=True)
+    run = subprocess.run
+    if a[0] == "gh":  # tangentswarm #903: the GraphQL points of the gh login go to gql.log
+        try:
+            run = _ts("gqlmeter").run
+        except Exception:  # no such module or function in SWARM_HOOK_SRC: the call runs unmetered
+            pass
+    r = run(a, capture_output=True, text=True)
     if check and r.returncode:
         err = (r.stderr or r.stdout or "").strip()[:300]
         raise RuntimeError(f"{' '.join(a[:4])}...: {err}")
