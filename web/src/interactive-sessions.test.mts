@@ -24,12 +24,12 @@ const rows = (t: Table): Row[] => t.groups.flatMap((g) => g.rows)
 const sessions = (t: Table): string[] => rows(t).filter((r) => r.kind === 'session').map((r) => r.title)
 const ref = (n: number) => `${R}#${n}`
 
-describe('the blue icon', () => {
+describe('the icon of a session', () => {
   it('is a disk while the agent runs and a ring when none runs', () => {
     const idx = snap([user('a', 'working', '%1'), user('b', 'idle', '%2'), user('c', 'blocked', '%3'), user('d', 'limit', '%4'), user('e', 'shell', '%5')])
     expect([1, 2, 3, 4, 5].map((n) => iconState(idx, [`window:%${n}`]).cls)).toEqual(['user', 'user', 'user', 'user', 'user-off'])
   })
-  it('shows on a ticket row through the PR of its branch; Needs Input stays red with no agent', () => {
+  it('shows on a ticket row through the PR of its branch; Needs Input shows with no agent', () => {
     expect(iconState(snap([user('a', 'working', '%1', onPr(5))]), [ref(5)], true).cls).toBe('user')
     expect(iconState(snap([user('a', 'shell', '%1', onPr(5))]), [ref(5)]).cls).toBe('user-off')
     expect(iconState(snap([user('a', 'shell', '%1', onPr(5))]), [ref(5)], true).cls).toBe('input')
@@ -54,7 +54,7 @@ describe('the outer join', () => {
     expect(sessions(t)).toEqual(['dol-cert-caller'])
     const html = tableHtml(t, undefined, idx, null, NOW)
     expect(html).toContain('dol-cert-caller')
-    expect(html).toContain('class="wicon w-user-off" data-wrefs="window:%612"')
+    expect(html).toContain('class="wicon w-user-off" data-wrefs="window:%612" data-wlabel=')   // no data-tone: blue (#917)
     expect(retarget(idx, 'window:%612', null).target).toEqual({mode: 'pane', id: '%612'})
     expect(t.shown).toBe(1)    // the counts are of tickets
     expect(t.issues).toBe(1)

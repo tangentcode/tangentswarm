@@ -302,23 +302,32 @@ move an issue card.
     shown. Those rows are dimmed, and their tooltip says why they are normally
     hidden. Escape or an empty box gives back the prior view. The search text is not stored.
   - The worker icon (tangentswarm #639, `src/worker-icon.ts`): each row that is not done has
-    a small icon after its ID. The color is the status of the swarm worker of the ticket. The
-    shape is the life of its agent (#894). A disk is a live agent: working (green), idle
-    (yellow), waits for its usage limit (yellow, dashed edge) or blocked on a menu (red). A ring
-    is an agent that ran before and does not run now: parked (gray), in Needs Input (red) or a
-    window with no Claude (red). A gray X is a ticket that never had an agent. A dashed gray ring
-    shows until the windows snapshot is loaded. The worker of a row is the best one of the issue and its linked PRs, from the windows
+    a small icon after its ID. The shape is the life of the agent of the
+    ticket (#894). A disk is a live agent: working, idle, blocked on a menu, or waiting for its
+    usage limit (dashed edge). A ring is an agent that ran before and does not run now: parked, in
+    Needs Input, or a window with no Claude. A small, thin gray X is a ticket that never had an
+    agent. A dashed gray ring shows until the windows snapshot is loaded. The tooltip says the
+    exact state.
+    The color of a disk or a ring is the workflow status of the ticket (#917), in the colors of
+    the squares (`src/status-tone.ts`): green for In Progress and Active, blue for Auto Review,
+    gold for Needs Input, Human Review, Triage and Discuss, red for Blocked, purple for Pre-Merge,
+    Merge Queue and Merging, and gray for the others. It is the status of the PR when the ticket
+    has an open PR on a loaded board, else the status of the ticket. With more than one such PR,
+    the first of this order counts: waits for a person, blocked, active, in review, merge stages,
+    others. The worker of a row is the best one of the issue and its linked PRs, from the windows
     snapshot, through the same index as the worker badge of the board cards
     (`server/worker-index.mts`). The icons are painted again on each windows push. Done rows and
     the canceled or closed rows that only the search shows have no icon. Each open board card has
     the same icon.
   - Interactive sessions (tangentswarm #895): a tmux window where Michal works with a Claude himself
-    is blue: a disk while the agent runs, a ring when the window is open and no agent runs.
+    has its own icon: a disk while the agent runs, a ring when the window is open and no agent runs.
+    It is blue when the window has no ticket.
     `dump_status.py` marks such a window (`interactive`): its name is not a worker name
     (`code-nnn-branch`) or a ticket name, it is not in `[web] utility_windows` and is not the
     Merge Queue window, and a Claude runs in it or ran in its worktree. The Table view is an outer
     join of the tickets and these windows. When the PR of the window's branch is on a ticket row,
-    the icon of that row is blue, unless the row has a swarm worker of the same or a higher rank.
+    the icon of that row shows the session, in the status color of the ticket (#917), unless the row
+    has a swarm worker of the same or a higher rank.
     Each other interactive window has its own row (ID `tmux`), for each board pick, and in its own
     lane with Swimlanes on. A click on its icon opens the popup.
   - A click on the icon opens the worker popup of the Windows view: the same modal, the same
@@ -604,7 +613,7 @@ must pass `Host`.
 
 `npm test` at the repo root runs `web/**/*.test.mts` with vitest, including
 `web/server/ws.test.mts`, `web/server/site-auth.test.mts`, `web/src/site-login.test.mts`, `web/server/version.test.mts`, `web/src/build-watch.test.mts`, `web/src/page-state.test.mts`, `web/server/feed.test.mts`, `web/src/server-clock.test.mts`, `web/src/display-tz.test.mts`,
-`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639), `web/src/interactive-sessions.test.mts` (interactive sessions, #895), `web/server/board-store.test.mts`, `web/server/board-local.test.mts` (few GitHub reads, #901), `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
+`web/src/swarm-events.test.mts`, `web/src/table-view.test.mts`, `web/src/board-pick.test.mts` (the board tab selection, #637), `web/src/worker-icon.test.mts` (the worker icon, #639, and its status color, #917), `web/src/interactive-sessions.test.mts` (interactive sessions, #895), `web/server/board-store.test.mts`, `web/server/board-local.test.mts` (few GitHub reads, #901), `web/server/board-events.test.mts`, `web/src/move-cue.test.mts`, `web/server/card-closes.test.mts`, `web/src/capacity.test.mts`, `web/src/usage-bars.test.mts` (the bar math and the strip)
 `web/src/boards-fit.test.mts` (the boards area fits the window, so its horizontal scrollbar stays on screen, #627)
 `web/src/modal-history.test.mts` (the Table is the start view, Back closes the pane modal, and the modal fits a phone screen, #655)
 `web/src/table-help.test.mts` (the help key of the Table view is in a popover on the "?" button of the boards bar, #657),

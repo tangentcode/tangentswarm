@@ -24,8 +24,9 @@ describe('the Merge Queue indicator', () => {
     const s = indicator(mq, NOW)!
     expect([s.icon, s.text, s.age, s.heat]).toEqual(['working', '#1163 tests', '2m', 'fresh'])
     expect(s.title).toContain('place: #1163 local tests still running')
-    expect(indicatorHtml(mq, NOW)).toContain('class="wicon w-working"')
-    expect(indicatorHtml({...mq, icon: 'error'}, NOW)).toContain('w-error')
+    expect(indicatorHtml(mq, NOW)).toContain('class="wicon w-working" data-tone="queue"')   // the purple of Merging (#917)
+    // a failed run is not a workflow status: it stays red, with no tone
+    expect(indicatorHtml({...mq, icon: 'error'}, NOW)).toContain('class="wicon w-error" aria-hidden')
   })
 
   it('colors the age with the Table heat: fresh, warm, slow, stuck', () => {
@@ -43,7 +44,7 @@ describe('the Merge Queue indicator', () => {
     const mq = {state: 'waiting', icon: 'idle', text: '2 waiting', since: S - 3 * 3600}
     const s = indicator(mq, NOW)!
     expect([s.icon, s.text, s.heat]).toEqual(['idle', '2 waiting', 'stuck'])
-    expect(indicatorHtml(mq, NOW)).toContain('w-idle')
+    expect(indicatorHtml(mq, NOW)).toContain('class="wicon w-idle" data-tone="queue"')   // the Merge Queue column (#917)
   })
 
   it('shows nothing for an older server, and no age when no change time is known', () => {

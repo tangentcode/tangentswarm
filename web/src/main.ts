@@ -12,13 +12,14 @@ import { apiFetch } from './site-login.ts';
 import { workerBadge } from './worker-badge.ts';
 import { labelHtml } from './label-pill.ts';
 import { WINDOW_PREFIX } from '../server/worker-index.mts';
+import { effectiveStatus } from './status-tone.ts';
 import { iconHtml, iconRefs, isNeedsInput, paintIcons, refOf, retarget, workersOf } from './worker-icon.ts';
 import { indicator, indicatorHtml, missingText, mqTarget } from './merge-queue.ts';
 import { fitBoards, watchBoardsFit } from './boards-fit.ts';
 import { ALL_PICK, clickPick, isAll, normalizePick, pickHas, startPick, tabOn, writePickParam } from './board-pick.ts';
 import { boardKeyOf, boardLabel, boardName, columnOrder, merged, readSwimlanes, shared, writeSwimlanes } from './board-lanes.ts';
 import { createCues, cueKey, cueTip } from './move-cue.ts';
-import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, sessionsStale, historyHtml, inputMarks, latestRequest, popoverHtml, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
+import { ageCell, createdCell, buildTable, sortStale, clickLabel, clickSolo, clickSort, sessionsStale, historyHtml, inputMarks, latestRequest, popoverHtml, prStatuses, readTableOpts, rowByKey, rowKeys, soloLabel, TABLE_KEY, tableHtml, toggleHidden, whyKey, writeTableOpts } from './table-view.ts';
 import { createWhyCache } from './why-cache.ts';
 import { createReplies, replyTarget } from './needs-input-reply.ts';
 import { createModalHistory, startView, viewHash } from './modal-history.ts';
@@ -1009,6 +1010,7 @@ function isOpen(board, col) {
 const cues = createCues();
 const markCue = (m) => { const c = cues.get(cueKey(m)); return c ? { tip: cueTip(c) } : null; };
 
+let prStatusOf = new Map();   // issue ref -> the statuses of its open PRs (#917), of boardsData
 function cardHtml(c, tag = null) {
   const repo = (c.repo || '').split('/').pop();
   const ref = c.number ? `${repo}#${c.number}` : 'draft';
@@ -1021,7 +1023,10 @@ function cardHtml(c, tag = null) {
   // The worker icon (#639): on each open card, not on a closed, Done or Canceled one.
   const ended = (c.state && c.state !== 'OPEN') || /^(done|canceled)$/i.test(c.status || '');
   const ticket = refOf(c.repo, c.number);
-  const icon = !ended && ticket ? iconHtml([ticket], `Worker: ${ref} ${c.title || ''}`.trim(), isNeedsInput(c.status), workersNow()) : '';
+  // Its color (#917): the status of the ticket's PR, else of the card itself.
+  const prs = prStatusOf.get(ticket) || [];
+  const status = effectiveStatus(c.status || '', prs);
+  const icon = !ended && ticket ? iconHtml([ticket], `Worker: ${ref} ${c.title || ''}`.trim(), [c.status, ...prs].some(isNeedsInput), workersNow(), status) : '';
   const badge = workerBadge(c.worker);
   const worker = badge ? `<span class="badge ${esc(badge.cls)}" title="${esc(badge.title)}">${esc(badge.label)}</span>` : '';
   const labels = (c.labels || []).map(labelHtml).join('');
@@ -1202,6 +1207,7 @@ function showBoardsData(data) {
   boardsErrorEl.hidden = true;
   cues.update(boardsData, data);
   boardsData = data;
+  prStatusOf = prStatuses(data.boards);
   renderBoards();
 }
 
