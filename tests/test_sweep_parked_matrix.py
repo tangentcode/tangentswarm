@@ -153,7 +153,7 @@ def test_a_project_6_card_with_no_session_to_resume_gets_a_worker_start(briefs):
     started = []
     ok, note = sweep.resume(card(547, repo=TS), briefs / 'b.md', 'why', can_resume=lambda c: False,
                             revive_p6=lambda *a, **k: pytest.fail('a resume with no session'),
-                            starter=lambda c, path: (started.append((c['n'], path)) or (True, 'p6launch queued')))
+                            starter=lambda c, path: (started.append((c['n'], path)) or (True, 'tslaunch queued')))
     assert ok and started == [(547, briefs / 'b.md')] and 'cannot be resumed' in note
 
 

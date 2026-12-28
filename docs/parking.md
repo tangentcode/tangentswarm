@@ -118,7 +118,7 @@ row of a worktree tells its state. The first record, `~/var/claude-parked.tsv`, 
 ## The slice memory parker
 
 `tangentswarm/swarm_parking.py` (until #214 the untracked `~/bin/swarm_parking.py`) holds the
-tmux, /exit and launch mechanics that `slots`, `parking`, `launches` and `p6launch` use, and
+tmux, /exit and launch mechanics that `slots`, `parking`, `launches` and `tslaunch` use, and
 the memory parker of swarm-workers.slice:
 
     bin/swarm-park-slice --if-pressure [--need MB]   park longest-idle workers until there is room

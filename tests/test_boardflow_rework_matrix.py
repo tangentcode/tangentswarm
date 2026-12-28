@@ -14,7 +14,7 @@ took the relay. The board pass reads no feature flag, so there is no flag axis h
 """
 import pytest
 
-from tangentswarm import advance as A, board, boardflow, boards, p6launch, parking, slots, tick
+from tangentswarm import advance as A, board, boardflow, boards, tslaunch, parking, slots, tick
 from test_advance import head_thread
 from test_boardflow_matrix import Gql, node
 from test_boards import B6, TS, gate_cols
@@ -58,7 +58,7 @@ class World:
         # tangentswarm #474: a PR with no worker gets one, keyed by the PR; a taken relay means a worker
         self.launched = []
         monkeypatch.setattr(boardflow, 'has_worker', lambda repo, n, branch: self.take)
-        monkeypatch.setattr(p6launch, 'queue_pr', lambda repo, n, title, brief, **kw:
+        monkeypatch.setattr(tslaunch, 'queue_pr', lambda repo, n, title, brief, **kw:
                             self.launched.append((repo, n, brief)))
 
     def tell(self, repo, n, branch, text, keep=False):

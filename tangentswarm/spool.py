@@ -21,9 +21,10 @@ worker MCP tools) gets a result file, which the worker side waits for.
                   a handoff of it is done). Given up HOLD_MAX s after the first request.
 
 ops: stophook (the Stop hook; no answer), handoff, status, request_review, needs_input (worker MCP),
-report (an agent's report_status from swarm-agent, tangentswarm #53; no answer), p6launch (a
+report (an agent's report_status from swarm-agent, tangentswarm #53; no answer), tslaunch (a
 Project 6 Backlog launch queued by the pull, tangentswarm #98; no answer), park (park or resume a
 Project 6 worker session when its card moves, tangentswarm #219; no answer).
+tslaunch was named p6launch before tangentswarm #905: a request with the old name still works.
 """
 import json
 import os
@@ -33,11 +34,17 @@ import time
 from pathlib import Path
 
 SPOOL = Path(os.environ.get('SWARM_HANDOFF_SPOOL', str(Path.home() / '.cache' / 'swarm-handoff-spool')))
-OPS = ('stophook', 'handoff', 'status', 'request_review', 'launch', 'start', 'report', 'needs_input', 'p6launch', 'park')
+OPS = ('stophook', 'handoff', 'status', 'request_review', 'launch', 'start', 'report', 'needs_input', 'tslaunch', 'park')
+OLD_OPS = {'p6launch': 'tslaunch'}  # tangentswarm #905: queued before the rename, or by an old caller
 WAIT = int(os.environ.get('SWARM_SPOOL_WAIT', '120'))  # s a worker MCP tool waits for its answer
 MAX_AGE = 3600  # s: an unclaimed request or an unread answer older than this is dropped
 NO_DAEMON = ("no answer from the swarm-promoted daemon in {wait}s; it runs the GitHub calls outside "
              "swarm-workers.slice. Check it with: systemctl --user status swarm-promoted")
+
+
+def op_name(op):
+    """The present name of a spool op."""
+    return OLD_OPS.get(op, op)
 
 
 def _write(path, data):
@@ -50,6 +57,7 @@ def _write(path, data):
 def submit(op, cwd, transcript=None, wait=0, spool=None, sleep=time.sleep, clock=time.monotonic, **extra):
     """Queue one request. wait > 0: wait up to that many seconds for the answer and return
     it; else return {'queued': id}."""
+    op = op_name(op)
     if op not in OPS:
         raise ValueError(f'unknown spool op {op!r}')
     spool = spool or SPOOL
@@ -155,7 +163,7 @@ def in_flight(ops=('launch', 'start'), spool=None):
             d = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
-        if d.get('op') in ops:
+        if op_name(d.get('op')) in ops:
             out.append(d)
     return out
 
@@ -208,7 +216,7 @@ def _hook_command():
 def execute(req):
     """Run one request (daemon side, outside the slice). Returns the answer dict."""
     from . import stophook, worker_mcp
-    op, cwd = req.get('op'), Path(req.get('cwd') or '')
+    op, cwd = op_name(req.get('op')), Path(req.get('cwd') or '')
     if op == 'stophook':
         return {'ok': True, 'log': stophook.run(cwd, transcript=req.get('transcript'))}
     if op == 'handoff':
@@ -225,9 +233,9 @@ def execute(req):
     if op == 'start':
         from . import launcher
         return launcher.execute_start(req)
-    if op == 'p6launch':
-        from . import p6launch
-        return p6launch.execute(req)
+    if op == 'tslaunch':
+        from . import tslaunch
+        return tslaunch.execute(req)
     if op == 'park':
         from . import parking
         return parking.execute(req)
@@ -244,6 +252,7 @@ def serve(run_path):
     run_path = Path(run_path)
     try:
         req = json.loads(run_path.read_text())
+        req['op'] = op_name(req.get('op'))
     except (OSError, ValueError) as e:
         print(f'spool: unreadable request {run_path.name}: {e}', file=sys.stderr)
         run_path.unlink(missing_ok=True)
@@ -258,13 +267,13 @@ def serve(run_path):
             kept = hold(run_path, req, e)  # tangentswarm #452, #751: not dropped; runs again later
             if not kept:
                 out['error'] += f'; not kept: older than {HOLD_MAX}s'
-    if req.get('op') in ('stophook', 'launch', 'start', 'report', 'p6launch', 'park'):
+    if req.get('op') in ('stophook', 'launch', 'start', 'report', 'tslaunch', 'park'):
         if kept:
             out['error'] += f'; {kept}'
         if not out.get('ok'):
             from .stophook import say
             what = (f"launch #{req.get('issue')}" if req.get('op') == 'launch' else
-                    f"p6launch {req.get('repo')}#{req.get('issue')}" if req.get('op') == 'p6launch' else
+                    f"tslaunch {req.get('repo')}#{req.get('issue')}" if req.get('op') == 'tslaunch' else
                     f"start #{req.get('pr')}" if req.get('op') == 'start' else
                     f"report #{req.get('pr')} {req.get('state')}" if req.get('op') == 'report' else
                     f"{req.get('mode')} {req.get('repo')}#{req.get('pr')}" if req.get('op') == 'park' else

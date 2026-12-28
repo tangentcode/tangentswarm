@@ -6,7 +6,7 @@ whole work branch seven times, and no reader could tell what the PR changed.
 
 Two parts:
 
-1. The launchers (launcher.Launcher, p6launch.P6Launcher). An issue whose body has a line
+1. The launchers (launcher.Launcher, tslaunch.TSLauncher). An issue whose body has a line
    "Builds on #X" (or "Depends on #X"), where #X is an open PR of the same repo, is launched
    on X's branch: the start commit goes on origin/<X's branch>, the draft PR targets that
    branch, and the PR body says "Builds on #X" with a link that compares against that branch.
@@ -32,7 +32,7 @@ MIN_FOREIGN = int(os.environ.get('SWARM_STACKED_MIN', '10'))
 FIELDS = ("stackCommits: commits(last:100){totalCount nodes{commit{oid messageHeadline "
           "parents(first:1){nodes{oid}}}}} changedFiles")
 
-# launcher.Launcher.branch: "Start #N"; p6launch.P6Launcher.start_message: "Start work on <name> #N"
+# launcher.Launcher.branch: "Start #N"; tslaunch.TSLauncher.start_message: "Start work on <name> #N"
 START_RE = re.compile(r'^Start (?:work on \S+ )?#\d+\s*$')
 # "Builds on #12", "Depends on tangentcode/platform#12", at the start of a line of the issue body
 BUILDS_ON_RE = re.compile(r'(?im)^[\s>*-]*(?:builds|built|depends)\s+on\s+(?:([\w.-]+/[\w.-]+))?#(\d+)\b')

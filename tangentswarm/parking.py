@@ -458,18 +458,18 @@ def pr_head(repo, n):
 
 
 def tell_coordinator(repo, n, key, reason, head_fn=None, tell=None):
-    """(ok, note): one MethBot exception for PR repo#n (p6launch.tell_kept: kept on disk until
+    """(ok, note): one MethBot exception for PR repo#n (tslaunch.tell_kept: kept on disk until
     the POST goes through, once per repo, PR, head and key). Codex on PR #392: a head sha that
-    cannot be read now is read again by p6launch.retry_pending (resolve_head), so the tell is
+    cannot be read now is read again by tslaunch.retry_pending (resolve_head), so the tell is
     kept, not lost. ok is True once it is sent or kept on disk."""
     from . import alerts
     bot = alerts.coordinator_bot(repo)  # tangentswarm #519: minbot on Project 4, not only an owner bot
     if bot is None:  # no coordinator bot on this board: nothing to keep
         return True, f"{repo or 'no repo'} has no board owner bot: nobody is told"
-    from . import p6launch
+    from . import tslaunch
     x = {'repo': repo, 'pr': int(n), 'head': '', 'key': key, 'reason': reason, 'resolve_head': True}
-    sent = p6launch.tell_kept(x, tell=tell, head_fn=head_fn)
-    return True, (f"{bot['name']} was told" if p6launch._delivered(sent) else f"kept for {bot['name']} ({sent})")
+    sent = tslaunch.tell_kept(x, tell=tell, head_fn=head_fn)
+    return True, (f"{bot['name']} was told" if tslaunch._delivered(sent) else f"kept for {bot['name']} ({sent})")
 
 
 def pr_gate(repo, n, state_fn=None, col_fn=None):
@@ -1646,8 +1646,8 @@ def execute(req, find_worker=None, park_fn=None, wake_fn=None, path=None, intent
         if not rec:  # tangentswarm #592: no park row; the transcript of its worktree gives the session
             rec = adopt_safe(repo, branch, path=path)
         if not rec:
-            from . import p6launch
-            h = p6launch.held_pr(repo, n) if repo and str(n or '').isdigit() else None
+            from . import tslaunch
+            h = tslaunch.held_pr(repo, n) if repo and str(n or '').isdigit() else None
             if h:  # tangentswarm #388: a held first start has no session; the held launch starts it
                 return {'ok': True, 'note': f"{repo}#{n}: no session to wake: its first start is held "
                                             f"({h.get('why')}); the held launch starts it"}

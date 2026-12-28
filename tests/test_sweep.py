@@ -109,7 +109,7 @@ def test_parked_by_slots_record_branch_or_window():
     assert not parked(card(3))
 
 
-def test_waiting_for_a_platform_start_or_a_p6_launch():
+def test_waiting_for_a_platform_start_or_a_tslaunch():
     st = {'unstarted': {'741': {}}, 'queued': {'742': {'text': 'x'}}, 'parked': {}}
     waiting = sweep.waiting_test(st=st, p6flying={(TS, 800)})
     assert waiting(card(741)) and waiting(card(742)) and not waiting(card(743))
@@ -191,7 +191,7 @@ def test_a_platform_pick_becomes_an_unstarted_record(monkeypatch, tmp_path):
     assert 741 in slots.waiting()  # so the next sweep leaves it alone
 
 
-def test_a_project_6_pick_queues_a_p6launch_with_the_brief(tmp_path):
+def test_a_project_6_pick_queues_a_tslaunch_with_the_brief(tmp_path):
     seen = []
     c = card(250, repo=TS, issues=[(250, 'Sweep idle drafts')])
     ok, note = sweep.start(c, tmp_path / 'b.md', p6queue=lambda *a, **k: seen.append((a, k)))
@@ -642,14 +642,14 @@ def test_a_failed_start_uses_no_slot(monkeypatch):
 
 
 def test_the_free_slots_fail_closed(monkeypatch):
-    from tangentswarm import p6cap, p6launch
+    from tangentswarm import p6cap, tslaunch
 
     def boom(**kw):
         raise OSError('no tmux')
     monkeypatch.setattr(p6cap, 'headroom', boom)
     assert REAL_ROOM(queued=0) == 0
     monkeypatch.setattr(p6cap, 'headroom', lambda live=None, queued=0: (5 - queued, ''))
-    monkeypatch.setattr(p6launch, 'spooled', lambda: {(TS, 1), (TS, 2)})
+    monkeypatch.setattr(tslaunch, 'spooled', lambda: {(TS, 1), (TS, 2)})
     assert REAL_ROOM() == 3  # the queued launches use slots too
 
 
@@ -777,9 +777,9 @@ def test_a_relaunch_after_a_launch_that_ran_starts_a_new_wait(monkeypatch):
     """Codex on PR #613: the new request has the same (repo, issue) key as the old one. Read
     after the start, it looked like the old launch was still in flight, so the old since was
     kept and the new launch was past the limit at once. Continuity is read before the start."""
-    from tangentswarm import p6launch
+    from tangentswarm import tslaunch
     flying = set()
-    monkeypatch.setattr(p6launch, 'in_flight', lambda *a, **k: set(flying))
+    monkeypatch.setattr(tslaunch, 'in_flight', lambda *a, **k: set(flying))
 
     def go(c, rule, why):
         flying.add((TS, 800))  # the start queues the new request under the old key

@@ -287,12 +287,13 @@ def board_signal(col):
     return 'wait' if c in WAIT_COLS else ''
 
 
-# A worker starts: worker-start from any launcher (workeragent.log_start: launcher, p6launch,
+# A worker starts: worker-start from any launcher (workeragent.log_start: launcher, tslaunch,
 # cursor), and the launch rows of each launcher. (source, event): the action that counts, None: any.
 # A worker stops (tangentswarm #718): it is parked (parking: a board-event park, the fast and
 # backup passes, an exited Claude; slots: a park of a Ready PR or an idle worker).
 WORKER_STOPS = {('parking', 'park'), ('slots', 'park')}
-WORKER_STARTS = {('launcher', 'launch'): None, ('launcher', 'start'): None, ('p6launch', 'p6-launch'): 'launched',
+WORKER_STARTS = {('launcher', 'launch'): None, ('launcher', 'start'): None, ('tslaunch', 'tslaunch'): 'launched',
+                 ('p6launch', 'p6-launch'): 'launched',  # the rows from before tangentswarm #905
                  ('cursor', 'start'): None}
 
 

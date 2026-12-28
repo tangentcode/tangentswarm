@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from tangentswarm import alerts, board, p6cap, p6launch as L, p6merge as M, worktrees
+from tangentswarm import alerts, board, p6cap, tslaunch as L, p6merge as M, worktrees
 from tangentswarm.worktrees import PlainOffMain, WorktreeError
 
 TS = 'tangentcode/tangentswarm'
@@ -129,7 +129,7 @@ def test_a_failed_launch_records_nothing_as_launched():
     from tangentswarm import eventdb
     L.execute({'repo': TS, 'issue': 414, 'by': 'pull'}, launcher=Fake(RuntimeError('x')),
               tell=lambda *a, **k: True)
-    assert [r['action'] for r in eventdb.store().rows("source='p6launch'")] == ['failed']
+    assert [r['action'] for r in eventdb.store().rows("source='tslaunch'")] == ['failed']
     assert L.backing_off() == {(TS, 414)}
 
 
@@ -205,7 +205,7 @@ def test_the_pull_queues_with_by_pull(monkeypatch):
     assert seen[0]['by'] == 'pull'
     calls = []
     monkeypatch.setattr(L, 'queue', lambda *a, **k: calls.append(k) or 'r2')
-    M.p6launch_queue({'repo': TS, 'number': 5, 'title': 't'})
+    M.tslaunch_queue({'repo': TS, 'number': 5, 'title': 't'})
     assert calls[0]['by'] == 'pull'
 
 
@@ -346,8 +346,8 @@ def _hold_paths():
 @pytest.mark.parametrize('kind', ['cap', 'rate', 'incomplete'])
 def test_every_hold_path_keeps_by_pull_for_the_retry(kind):
     """Root cause: the held record was written in three places, and only the cap hold kept by.
-    Now all three go through P6Launcher.keep; the retry then queues the launch with by 'pull'."""
-    lz = L.P6Launcher(TS, 414, 't', by='pull')
+    Now all three go through TSLauncher.keep; the retry then queues the launch with by 'pull'."""
+    lz = L.TSLauncher(TS, 414, 't', by='pull')
     _hold_paths()[kind](lz)
     assert L.held()[f'{TS}#414'].get('by') == 'pull'
     seen = []
@@ -358,7 +358,7 @@ def test_every_hold_path_keeps_by_pull_for_the_retry(kind):
 
 @pytest.mark.parametrize('kind', ['cap', 'rate', 'incomplete'])
 def test_a_hold_with_no_pull_writes_no_by(kind):
-    lz = L.P6Launcher(TS, 414, 't')
+    lz = L.TSLauncher(TS, 414, 't')
     _hold_paths()[kind](lz)
     assert 'by' not in L.held()[f'{TS}#414']
 
@@ -367,7 +367,7 @@ def test_a_held_pull_launch_that_fails_on_its_retry_tells_methbot():
     """The case Codex named: a timed pull launch is held, queued again by retry_held, then fails
     with no merge. The request carries by 'pull', so MethBot gets the exception."""
     from tangentswarm import gqlmeter
-    lz = L.P6Launcher(TS, 414, 't', by='pull')
+    lz = L.TSLauncher(TS, 414, 't', by='pull')
     with pytest.raises(L.RateHeld):
         lz.rate_held(gqlmeter.RateLimited('GraphQL rate limit', time.time() + 600))
     reqs = []

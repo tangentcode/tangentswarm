@@ -14,7 +14,7 @@ bot's call; a Claude that takes the relay, none now (the relay is kept), and no 
 """
 import pytest
 
-from tangentswarm import alerts, board, boardflow, p6launch, parking, readymerge as R, readysweep, slots
+from tangentswarm import alerts, board, boardflow, tslaunch, parking, readymerge as R, readysweep, slots
 from test_readysweep_matrix import METH, NEW, PTW, S, TS, World, merge_argv, pr, required, sweep
 
 RD, HR, IP = board.READY, board.HUMAN_REVIEW, board.IN_PROGRESS
@@ -357,8 +357,8 @@ def test_the_default_relay_is_kept_when_no_claude_takes_it_and_a_pr_with_no_work
     monkeypatch.setattr(parking, 'hold_wake', lambda repo, n, branch, text=None, why='':
                         held.append((repo, n, branch)) or True)
     monkeypatch.setattr(boardflow, 'has_worker', lambda repo, n, branch: has_worker)
-    monkeypatch.setattr(p6launch, 'in_flight', lambda *a, **k: set())
-    monkeypatch.setattr(p6launch, 'queue_pr', lambda repo, n, title, brief, **kw: started.append((repo, n, brief)))
+    monkeypatch.setattr(tslaunch, 'in_flight', lambda *a, **k: set())
+    monkeypatch.setattr(tslaunch, 'queue_pr', lambda repo, n, title, brief, **kw: started.append((repo, n, brief)))
     staged(TS)
     w = W([pr(repo=TS, **CONFLICT)], repo=TS)
     res = w.m(7, relay=None, start=None).run()

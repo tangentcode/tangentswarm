@@ -250,13 +250,13 @@ def test_a_deferred_issue_starts_on_the_next_timed_pass_once_admission_clears(tm
     stays in Backlog. The next timed pass of swarm-promoted pulls it while the host still
     holds (none queued), and queues it once memory and load admit a start again. Class 3:
     the held pass records no launch, so the next pass can try again."""
-    from test_p6launch import World
-    from tangentswarm import launches, p6launch
+    from test_tslaunch import World
+    from tangentswarm import launches, tslaunch
     w = World(tmp_path, admit=(False, 'load high'))
-    with pytest.raises(p6launch.Deferred, match='load high'):
+    with pytest.raises(tslaunch.Deferred, match='load high'):
         w.launcher().run()
     assert w.writes() == [] and w.starts == []  # nothing made: the issue stays in Backlog
-    assert (TS, 98) not in p6launch.in_flight()  # no held record: the pull may pick it again
+    assert (TS, 98) not in tslaunch.in_flight()  # no held record: the pull may pick it again
 
     worker = p6cap.WORKER_MB * p6cap.MB  # read the configured knobs, never hardcode them (#321)
     held = {'current': None, 'avail': launches.AVAIL_MIN, 'load': [0.0], 'cpus': 1}  # no room

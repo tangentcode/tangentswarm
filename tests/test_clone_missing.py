@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tangentswarm import p6launch as L
+from tangentswarm import tslaunch as L
 from tangentswarm import worktrees
 from tangentswarm.worktrees import WorktreeError
 
@@ -155,7 +155,7 @@ def test_one_name_in_two_owners_clones_the_asked_owner(w):
 # -- the launch -------------------------------------------------------------------------------
 
 def launcher(w, repo=TS, **kw):
-    return L.P6Launcher(repo, 8, 'Add the thing', sh=lambda argv, check=True: '', agent_root=str(w.top), **kw)
+    return L.TSLauncher(repo, 8, 'Add the thing', sh=lambda argv, check=True: '', agent_root=str(w.top), **kw)
 
 
 def test_a_launch_clones_the_missing_repo_and_goes_on(w):

@@ -1,11 +1,11 @@
-"""tangentswarm #474: a worker start keyed by an open PR that closes no issue (P6PRLauncher).
-Every GitHub, git, tmux and Claude call is a fake (test_p6launch.World): no network."""
+"""tangentswarm #474: a worker start keyed by an open PR that closes no issue (TSPRLauncher).
+Every GitHub, git, tmux and Claude call is a fake (test_tslaunch.World): no network."""
 import json
 
 import pytest
 
-from tangentswarm import p6launch as L, spool
-from test_p6launch import TS, World, B6, status
+from tangentswarm import tslaunch as L, spool
+from test_tslaunch import TS, World, B6, status
 
 BR = 'docs-for-472'
 
@@ -31,7 +31,7 @@ class PRWorld(World):
 
     def pr_launcher(self, **kw):
         kw.setdefault('brief', self.tmp / 'rework.md')
-        return L.P6PRLauncher(self.repo, 40, 'PR #40', gql=self.gql, sh=self.sh, git=self.git,
+        return L.TSPRLauncher(self.repo, 40, 'PR #40', gql=self.gql, sh=self.sh, git=self.git,
                               worktree=self.worktree, start=self.start, admit=lambda: self._admit,
                               refuse=lambda wt: self._refuse, briefs=self.tmp / 'briefs', agent_root='/ver',
                               wt_branch=lambda p: self.wts.get(str(p)),
@@ -100,7 +100,7 @@ def test_the_held_queue_and_the_spool_keep_the_kind(tmp_path, monkeypatch):
     monkeypatch.setattr(L.p6cap, 'headroom', lambda **k: (5, 'room'))
     done, left = L.retry_held(path=path, live=0, out=lambda x: None)
     assert done == [f'{TS}#40'] and left == 0
-    req, = spool.in_flight(ops=('p6launch',))
+    req, = spool.in_flight(ops=('tslaunch',))
     assert req['kind'] == L.PR and req['issue'] == 40 and req['brief'] == '/b.md'
 
 
@@ -113,7 +113,7 @@ def test_execute_starts_a_pr_launch_with_the_pr_launcher(monkeypatch):
 
         def run(self):
             return ['ok']
-    monkeypatch.setattr(L, 'P6PRLauncher', Fake)
+    monkeypatch.setattr(L, 'TSPRLauncher', Fake)
     out = L.execute({'repo': TS, 'issue': 40, 'title': 'PR #40', 'kind': L.PR, 'brief': '/b.md'},
                     launcher=None)
     assert out['ok'] and made == [(TS, 40, '/b.md')]
@@ -123,7 +123,7 @@ def test_a_pr_launch_needs_a_brief():
     with pytest.raises(ValueError, match='needs a brief'):
         L.queue_pr(TS, 40, 'PR #40', None)
     with pytest.raises(ValueError, match='needs a brief'):
-        L.P6PRLauncher(TS, 40, 'PR #40')
+        L.TSPRLauncher(TS, 40, 'PR #40')
 
 
 def test_read_pick_skips_pr_launches():
@@ -173,7 +173,7 @@ def test_a_pr_closed_or_moved_during_the_worktree_step_gets_no_worker(tmp_path, 
 
 def test_the_issue_launch_reads_its_pr_state_before_the_start(tmp_path):
     """The same class in the issue launcher: its PR closed during the steps: no worker."""
-    from test_p6launch import World as IW
+    from test_tslaunch import World as IW
     w = IW(tmp_path)
     real = w.gql
     closed = {'now': False}

@@ -26,7 +26,7 @@ branch, draft PR, board cards and brief, then starts a Cursor cloud agent
 
 The worker is Claude (swarm-start-scoped starts Claude only), or Cursor for a cloud launch.
 An issue whose agent:<name> label picks another agent is refused before anything is made
-(tangentswarm #231: the pilot of other agents runs on Project 6, see p6launch); the
+(tangentswarm #231: the pilot of other agents runs on Project 6, see tslaunch); the
 unstarted record names the agent.
 
 An issue with an open blocker (GitHub's native "Blocked by", blockers.py, tangentswarm #189)

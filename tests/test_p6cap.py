@@ -4,9 +4,9 @@ import time
 
 import pytest
 
-from tangentswarm import p6cap, p6launch as L, p6merge, parking
+from tangentswarm import p6cap, tslaunch as L, p6merge, parking
 
-from test_p6launch import AFTER, TITLE, TS, World
+from test_tslaunch import AFTER, TITLE, TS, World
 from test_parking import FakeHost, FakeSP, parked_ops
 
 METH = 'tangentcode/methodology'
@@ -35,7 +35,7 @@ def test_a_count_that_cannot_be_read_holds_the_start():
     assert 'cannot count' in p6cap.full(live=boom)
 
 
-# -- the launch: P6Launcher.run is the one launch function ----------------------------------
+# -- the launch: TSLauncher.run is the one launch function ----------------------------------
 
 def test_a_direct_launch_over_the_cap_is_queued_and_nothing_is_made(tmp_path):
     w_ = World(tmp_path)

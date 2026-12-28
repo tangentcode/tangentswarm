@@ -1,4 +1,4 @@
-"""tangentswarm #818 (methodology #414): p6launch put Michal's answer text in the {path} slot of
+"""tangentswarm #818 (methodology #414): tslaunch put Michal's answer text in the {path} slot of
 "Your brief is in {path}", and the unsent line stayed in the input box. A given brief is used
 only when it is an existing file; brief_line refuses anything else; a send that ends not_typed
 clears what it left in the box. Fakes only: no tmux, no network."""
@@ -6,10 +6,10 @@ import json
 
 import pytest
 
-from tangentswarm import agents, launches, p6launch as L, spool
+from tangentswarm import agents, launches, tslaunch as L, spool
 from test_agents import BoxPane, tui
-from test_p6launch import SLUG, TS, World
-from test_p6launch_pr import BR, PRWorld
+from test_tslaunch import SLUG, TS, World
+from test_tslaunch_pr import BR, PRWorld
 from test_stale_paste import BAR, ClearPane, keys
 from test_submit import fake_tell
 
@@ -54,7 +54,7 @@ def test_send_brief_to_types_nothing_for_message_text():
                         tell=lambda *a, **k: pytest.fail('no tell'))
 
 
-# -- p6launch: a given brief that is text goes into a restart brief file ---------------------------
+# -- tslaunch: a given brief that is text goes into a restart brief file ---------------------------
 
 def _restart_checks(tmp_path, w, notes, repo, pr, launch_name):
     window, wt, path = w.starts[-1]

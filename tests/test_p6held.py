@@ -2,15 +2,15 @@
 and the worktree, then the worker gate held the start. The PR is marked as held (a record, a
 label, one comment); sanity and the unpark read the record; the run again starts in the same
 worktree with the same PR and takes the mark off. No network: every GitHub, git and tmux call
-is a fake (test_p6launch.World)."""
+is a fake (test_tslaunch.World)."""
 import threading
 
 import pytest
 
-from tangentswarm import board, p6cap, p6launch as L, parking, sanity
+from tangentswarm import board, p6cap, tslaunch as L, parking, sanity
 from tangentswarm import webhook as W
 
-from test_p6launch import METH, SLUG, TITLE as TITLE_, TS, World
+from test_tslaunch import METH, SLUG, TITLE as TITLE_, TS, World
 from test_parking import Ex, P6B
 from test_sanity import T0, node, rules
 

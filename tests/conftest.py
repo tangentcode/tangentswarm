@@ -387,10 +387,10 @@ def isolated_state(tmp_path, monkeypatch):
     from tangentswarm import p6cap
     monkeypatch.setattr(p6cap, 'live_workers', lambda **kw: 0)
     # tangentswarm #585: a refused start never reads the real tmux panes for a worker on the
-    # trust prompt; a test passes its own read (P6Launcher(stuck=...)) or calls REAL_TRUST_STUCK
-    from tangentswarm import p6launch as _p6l
-    monkeypatch.setattr(_p6l, 'REAL_TRUST_STUCK', _p6l.trust_stuck, raising=False)
-    monkeypatch.setattr(_p6l, 'trust_stuck', lambda *a, **kw: None)
+    # trust prompt; a test passes its own read (TSLauncher(stuck=...)) or calls REAL_TRUST_STUCK
+    from tangentswarm import tslaunch as _tsl
+    monkeypatch.setattr(_tsl, 'REAL_TRUST_STUCK', _tsl.trust_stuck, raising=False)
+    monkeypatch.setattr(_tsl, 'trust_stuck', lambda *a, **kw: None)
     # tangentswarm #317: the gate never reads the real host memory or load; ample by default
     monkeypatch.setattr(p6cap, 'host_state', lambda: dict(current=None, high=None, max=None,
                                                           avail=64 * 1024 ** 3, load=[0.0, 0.0, 0.0], cpus=8))

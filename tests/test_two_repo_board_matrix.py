@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from tangentswarm import alerts, board, boardcache, boardflow, boards, boardstore, codexrounds, config
-from tangentswarm import p6launch, p6merge, promoted, readysweep, readywake, resume_resolve, sitting, slots, status_api
+from tangentswarm import tslaunch, p6merge, promoted, readysweep, readywake, resume_resolve, sitting, slots, status_api
 from tangentswarm import swarm_parking as sp
 from tangentswarm import webhook as W
 
@@ -198,7 +198,7 @@ def test_the_window_code_of_a_tree_is_the_launchs_own_code(part):
 # -- the launch: an issue of the flow part starts through the no-AI launch ------------------------
 
 class LaunchWorld:
-    """p6launch's fakes for minavo.app issue 1 on Project 4."""
+    """tslaunch's fakes for minavo.app issue 1 on Project 4."""
 
     def __init__(self, tmp_path, b, repo=MINAVO):
         self.tmp, self.b, self.repo, self.gh, self.gits, self.starts, self.trees = tmp_path, b, repo, [], [], [], []
@@ -229,7 +229,7 @@ class LaunchWorld:
         def tree(name, br):
             self.trees.append(f'/ver/{name}.{br}')
             return self.trees[-1]
-        return p6launch.P6Launcher(self.repo, 1, 'Fix the hero image', gql=self.gql, sh=self.sh, git=self.git,
+        return tslaunch.TSLauncher(self.repo, 1, 'Fix the hero image', gql=self.gql, sh=self.sh, git=self.git,
                                    worktree=tree,
                                    start=lambda w, wt, p, agent=None: self.starts.append((w, str(wt))) or {
                                        'window': w, 'pane': '%1', 'unit': 'u'},
@@ -277,8 +277,8 @@ def test_the_first_start_trusts_the_new_worktree_before_the_launch_line(monkeypa
     monkeypatch.setattr(sp, 'pretrust', lambda wt, agent='claude': order.append(('trust', str(wt), agent)) or {})
     monkeypatch.setattr(sp, 'scoped_command', lambda window, resume=False: (['claude'], 'unit-1'))
     monkeypatch.setattr(sp, 'launch_line', lambda argv: 'claude')
-    monkeypatch.setattr(p6launch, 'send_first_brief', lambda agent, pane, unit, path: order.append('brief'))
-    out = p6launch.start_claude('mnv-2-fix-hero-image', '/ver/minavo.app.fix-hero-image', '/b.md')
+    monkeypatch.setattr(tslaunch, 'send_first_brief', lambda agent, pane, unit, path: order.append('brief'))
+    out = tslaunch.start_claude('mnv-2-fix-hero-image', '/ver/minavo.app.fix-hero-image', '/b.md')
     assert order == [('trust', '/ver/minavo.app.fix-hero-image', 'claude'), 'launch line', 'brief']
     assert out == dict(window='mnv-2-fix-hero-image', pane='%9', unit='unit-1')
 

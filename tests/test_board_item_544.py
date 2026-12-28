@@ -5,7 +5,7 @@ the project's own items instead. No network."""
 import json
 
 import pytest
-from tangentswarm import board, boards, harmless, p6launch
+from tangentswarm import board, boards, harmless, tslaunch
 from tangentswarm import webhook as W
 
 TANCO, B4, B4GD = 'tangentcode/tanco', 'tangentstorm/b4', 'tangentstorm/b4-gd'
@@ -79,10 +79,10 @@ def test_cross_owner_is_the_repo_owner_against_the_boards(b8):
     assert not boards.cross_owner(b8, 'TangentCode/tanco') and not boards.cross_owner(None, B4)
 
 
-# -- the launch (p6launch) -------------------------------------------------------------------------
+# -- the launch (tslaunch) -------------------------------------------------------------------------
 
 class LaunchWorld:
-    """p6launch's fakes for issue #69 of b4 on Project 8. The issue's and the PR's own
+    """tslaunch's fakes for issue #69 of b4 on Project 8. The issue's and the PR's own
     projectItems are empty, like GitHub's; the cards are in `project` only."""
 
     def __init__(self, tmp_path, b, project, add_error=ALREADY, on_add=None, repo=B4):
@@ -110,7 +110,7 @@ class LaunchWorld:
         return ''
 
     def launcher(self):
-        return p6launch.P6Launcher(self.repo, 69, 'Add a workflow', gql=self.gql, sh=self.sh,
+        return tslaunch.TSLauncher(self.repo, 69, 'Add a workflow', gql=self.gql, sh=self.sh,
                                    git=lambda args, check=True: 'f' * 40 if args[0] == 'commit-tree' else '',
                                    worktree=lambda name, br: f'/ver/{name}.{br}',
                                    start=lambda w, wt, p, agent=None: self.starts.append(w) or {

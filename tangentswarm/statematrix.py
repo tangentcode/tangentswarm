@@ -5,7 +5,7 @@ The weekly swarm review (2026-11-30 to 2026-12-07) found that board-flow PRs (#1
 combinations that nobody listed up front, so Codex found them one or two per round.
 
 Three parts use this module:
-  launch   p6launch adds matrix_section() to the brief when the issue text names a
+  launch   tslaunch adds matrix_section() to the brief when the issue text names a
            board-flow file or a board-flow column move (touches_board_flow).
   tests    a board-flow PR has one table-driven test row per reachable matrix cell, in a
            test file whose name contains "matrix" (tests/test_<topic>_matrix.py).

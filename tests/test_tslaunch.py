@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tangentswarm import alerts, board, boards, eventdb, p6launch as L, spool
+from tangentswarm import alerts, board, boards, eventdb, tslaunch as L, spool
 
 TS = 'tangentcode/tangentswarm'
 METH = 'tangentcode/methodology'
@@ -101,7 +101,7 @@ class World:
         return {'window': window, 'pane': '%9', 'unit': f'swarm-{window}-abc'}
 
     def launcher(self, n=98, title=TITLE, **kw):
-        return L.P6Launcher(self.repo, n, title, gql=self.gql, sh=self.sh, git=self.git, worktree=self.worktree,
+        return L.TSLauncher(self.repo, n, title, gql=self.gql, sh=self.sh, git=self.git, worktree=self.worktree,
                             start=self.start, admit=lambda: self._admit, refuse=lambda wt: self._refuse,
                             briefs=self.tmp / 'briefs', agent_root='/ver', wt_branch=lambda p: self.wts.get(str(p)),
                             running=self._running or (lambda pane: self.agents[-1] if self.agents else None), **kw)
@@ -280,11 +280,11 @@ def test_a_brief_line_that_was_not_sent_is_a_failure(tmp_path):
 
 def test_only_project_6_repos():
     with pytest.raises(ValueError):
-        L.P6Launcher('tangentcode/platform', 1, 't')
+        L.TSLauncher('tangentcode/platform', 1, 't')
 
 
 def test_closes_is_exact():
-    p = L.P6Launcher(TS, 98, 't')
+    p = L.TSLauncher(TS, 98, 't')
     assert p.closes('Fixes #98') and p.closes(f'closes {TS}#98') and not p.closes('Fixes #980')
     assert not p.closes('see #98')
 
@@ -311,22 +311,22 @@ class Fake:
 def test_a_launch_is_queued_in_the_spool_and_counts_as_in_flight():
     rid = L.queue(TS, 98, TITLE, after=AFTER)
     req = json.loads((spool.SPOOL / f'{rid}.req.json').read_text())
-    assert req['op'] == 'p6launch' and req['repo'] == TS and req['issue'] == 98 and req['after'] == AFTER
+    assert req['op'] == 'tslaunch' and req['repo'] == TS and req['issue'] == 98 and req['after'] == AFTER
     assert L.in_flight() == {(TS, 98)}
 
 
-def test_the_spool_serves_p6launch(monkeypatch):
+def test_the_spool_serves_tslaunch(monkeypatch):
     seen = []
     monkeypatch.setattr(L, 'execute', lambda req: seen.append(req) or {'ok': True})
-    assert spool.execute({'op': 'p6launch', 'repo': TS, 'issue': 98}) == {'ok': True}
-    assert seen == [{'op': 'p6launch', 'repo': TS, 'issue': 98}]
+    assert spool.execute({'op': 'tslaunch', 'repo': TS, 'issue': 98}) == {'ok': True}
+    assert seen == [{'op': 'tslaunch', 'repo': TS, 'issue': 98}]
 
 
 def test_execute_launches_and_logs_one_event():
     f = Fake()
     out = L.execute({'repo': TS, 'issue': 98, 'title': TITLE, 'after': AFTER}, launcher=f)
     assert out == {'ok': True, 'issue': 98, 'repo': TS, 'notes': ['ok']} and f.made == [(TS, 98, TITLE)]
-    assert [r['action'] for r in eventdb.store().rows("source='p6launch'")] == ['launched']
+    assert [r['action'] for r in eventdb.store().rows("source='tslaunch'")] == ['launched']
 
 
 @pytest.mark.parametrize('err, ok', [(RuntimeError('gh pr create: boom'), False), (L.Deferred('slice full'), True)])
@@ -421,11 +421,11 @@ def test_the_daemon_retries_kept_exceptions_every_retry_every_seconds(monkeypatc
     p = promoted.Promoter(g={}, dry_run=False)
     calls = []
     retry = lambda: calls.append(1) or (0, 0)  # noqa: E731
-    p.retry_p6launch(now=1000.0, retry=retry)
-    p.retry_p6launch(now=1000.0 + L.RETRY_EVERY - 1, retry=retry)
-    p.retry_p6launch(now=1000.0 + L.RETRY_EVERY, retry=retry)
+    p.retry_tslaunch(now=1000.0, retry=retry)
+    p.retry_tslaunch(now=1000.0 + L.RETRY_EVERY - 1, retry=retry)
+    p.retry_tslaunch(now=1000.0 + L.RETRY_EVERY, retry=retry)
     assert len(calls) == 2
-    p.retry_p6launch(now=5000.0, retry=lambda: (_ for _ in ()).throw(OSError('x')))  # never raises
+    p.retry_tslaunch(now=5000.0, retry=lambda: (_ for _ in ()).throw(OSError('x')))  # never raises
 
 
 # -- Codex on PR #108 (adfa44e): local branches and worktrees count too ------------------------
@@ -566,7 +566,7 @@ def test_owner_with_real_git_repos(tmp_path, monkeypatch):
     g('commit', '-q', '--allow-empty', '-m', 'Unrelated local work', cwd=repo)
     g('branch', 'unrelated', cwd=repo)
     monkeypatch.setenv('TANGENTSWARM_AGENT_ROOT', str(root))
-    lau = L.P6Launcher(TS, 98, TITLE, sh=lambda argv, check=True: '', agent_root=str(root))
+    lau = L.TSLauncher(TS, 98, TITLE, sh=lambda argv, check=True: '', agent_root=str(root))
     assert lau.owner('unrelated') == 'other'  # local only: never free
     assert lau.owner('nothing-here') == 'free'
     g('push', '-q', 'origin', 'mine', cwd=repo)  # origin has 'mine' with no PR and no start commit
@@ -599,7 +599,7 @@ def test_a_local_branch_behind_its_pr_is_a_conflict_with_real_git(tmp_path, monk
     g('push', '-q', 'origin', f'{impl}:refs/heads/worker', cwd=repo)
     monkeypatch.setenv('TANGENTSWARM_AGENT_ROOT', str(root))
     sh = lambda argv, check=True: json.dumps({'number': 108, 'body': 'Fixes #98'})  # noqa: E731
-    lau = L.P6Launcher(TS, 98, TITLE, sh=sh, agent_root=str(root))
+    lau = L.TSLauncher(TS, 98, TITLE, sh=sh, agent_root=str(root))
     assert lau.owner('worker') == 'conflict' and 'not at origin' in lau.why
     g('branch', '-f', 'worker', impl, cwd=repo)  # synced by hand: the same tip is reused
     assert lau.owner('worker') == 'ours'
@@ -665,7 +665,7 @@ def test_the_launch_row_names_the_agent():
         def run(self):
             return ['ok']
     L.execute({'repo': TS, 'issue': 98, 'title': 't'}, launcher=Fake)
-    row = eventdb.store().rows("event='p6-launch'")[-1]
+    row = eventdb.store().rows("event='tslaunch'")[-1]
     assert json.loads(row['body']) == {'agent': 'muse', 'issue': 98}
 
 

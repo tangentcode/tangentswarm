@@ -11,7 +11,7 @@ tangentswarm #220: each board's own bot; MethBot is the default of a "swarm" flo
                reasons (tangentswarm #89: the merge itself has no AI; once per PR and head,
                and once more per PR and head for a cleanup step that failed after the merge)
   pull         kept for pending POSTs of older runs; the pull now queues the launches itself
-               (p6launch, tangentswarm #98), and a launch that fails is an exception
+               (tslaunch, tangentswarm #98), and a launch that fails is an exception
   done         kept for callers of #19; the worker MCP no longer sends it (p6merge merges)
   triage       tangentswarm #616: a new issue in Triage without human-review, for the board's
                manager bot to approve (or not) into Backlog; once per repo and issue

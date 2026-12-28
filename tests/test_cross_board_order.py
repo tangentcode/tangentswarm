@@ -1,11 +1,11 @@
 """tangentswarm #355 (Michal 2026-12-07, methodology #274): a free worker slot goes to
 (1) a methodology board (Project 6) ticket, then (2) a fast-track ticket of another board,
 then (3) a regular ticket of another board. One test per step, for the cross-board fill
-(p6merge.pull_all) and for the launch retry (p6launch.held_order / retry_held).
+(p6merge.pull_all) and for the launch retry (tslaunch.held_order / retry_held).
 No network: every board read, count and launch is a fake."""
 import pytest
 
-from tangentswarm import board, p6cap, p6launch as L, p6merge as M
+from tangentswarm import board, p6cap, tslaunch as L, p6merge as M
 
 TS, METH = 'tangentcode/tangentswarm', 'tangentcode/methodology'
 TANCO = 'tangentcode/tanco'

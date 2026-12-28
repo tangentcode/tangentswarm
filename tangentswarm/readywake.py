@@ -121,7 +121,7 @@ def post_bot(bot, board_number, repo, pr, head, dry=False, post=None, st=None, n
 
 
 def retry_pending(post=None, now=None):
-    """Send each kept Ready wake again (swarm-promoted, every p6launch.RETRY_EVERY s). A wake
+    """Send each kept Ready wake again (swarm-promoted, every tslaunch.RETRY_EVERY s). A wake
     that is delivered, whose board no longer has an owner bot that merges the repo, or that is
     older than PENDING_MAX_AGE (one logged row) leaves the dir. Returns (sent, left)."""
     import json

@@ -13,7 +13,7 @@ and for each one only when ALL of these are true:
   - no live Claude runs in a worktree on its branch (sanity.live_claudes)
   - no parked session (slots.json 'parked', or the swarm-park registry window of the PR)
   - no worker is on its way (a platform unstarted record, queued revive or cloud worker,
-    slots.waiting; a queued or running Project 6 launch, p6launch.in_flight)
+    slots.waiting; a queued or running Project 6 launch, tslaunch.in_flight)
   - nothing happened on the PR for IDLE_HOURS (its updatedAt)
   - the card is not in a hold column (board.HOLD_COLS: Deferred, Blocked, Discuss, Needs
     Input, Triage; tangentswarm #404), Done or Canceled, and has no blocked label
@@ -38,7 +38,7 @@ Each other pick gets a worker with a sweep brief (BRIEF_DIR/sweep-<repo name>-<P
 the work, or pre-check and mark the PR ready if the work is already done. The worker start
 goes through the paths the swarm already has, so the capacity and memory limits hold:
   platform     slots.start_later: an unstarted record; the cascade's start retry starts it
-  Project 6    p6launch.queue with the brief: the swarm-promoted daemon starts it
+  Project 6    tslaunch.queue with the brief: the swarm-promoted daemon starts it
 
 A pick is acted on once per head. When the same head is still idle and workerless
 IDLE_HOURS later, it is tried again, up to MAX_TRIES times; then one GAVE_UP line names it,
@@ -72,7 +72,7 @@ State: <alerts state dir>/sweep.json {'at': last sweep, 'prs': {'repo#n': {head,
 
 The waits (tangentswarm #610): a pick that waits for a free worker slot gets a record (why: the
 "waits" line; at: this sweep; since: the first sweep of this unbroken wait), and so does a pick
-whose start the sweep queued (launch: the [repo, n] key of its p6launch request). The sanity
+whose start the sweep queued (launch: the [repo, n] key of its tslaunch request). The sanity
 check reads them (waiting_prs): such a PR is a queue, not a fault, so it gets no no-live-claude
 incident. A slot wait counts while the last sweep saw it (WAIT_FRESH), a queued launch while its
 request is still in flight; neither counts once the wait is older than WAIT_MAX_HOURS: then the
@@ -225,11 +225,11 @@ def order_key(pk):
 
 
 def p6_room(live=None, queued=None):
-    """The free Project 6 worker slots now (p6cap.headroom, with the p6launch requests in the
+    """The free Project 6 worker slots now (p6cap.headroom, with the tslaunch requests in the
     spool counted). Fails closed: 0 when it cannot be read."""
-    from . import p6cap, p6launch
+    from . import p6cap, tslaunch
     try:
-        q = len(p6launch.spooled()) if queued is None else queued
+        q = len(tslaunch.spooled()) if queued is None else queued
         return p6cap.headroom(live=live, queued=q)[0]
     except Exception:
         return 0
@@ -277,7 +277,7 @@ Do not ask questions in the pane. Ask only through the swarm MCP needs_input too
 
 
 def closing_rule():
-    from .p6launch import CLOSING_RULE
+    from .tslaunch import CLOSING_RULE
     return CLOSING_RULE
 
 
@@ -292,7 +292,7 @@ def write_brief(c, rule, why):
 def start(c, path, start_later=None, p6queue=None, p6queue_pr=None):
     """Queue the worker start of card c with brief path. Returns (ok, note). A Project 6 PR
     that closes no issue in its repo gets a launch keyed by the PR (tangentswarm #474)."""
-    from . import p6launch
+    from . import tslaunch
     if c['repo'] == PLATFORM:
         from . import slots
         if not (start_later or slots.start_later)(c['n'], c['branch'], str(path)):
@@ -300,11 +300,11 @@ def start(c, path, start_later=None, p6queue=None, p6queue_pr=None):
         return True, f"unstarted record with brief {path}: the cascade's start retry starts it"
     if board.is_flow_repo(c['repo']):  # tangentswarm #220: a board that runs the swarm flow
         if not c['issues']:
-            (p6queue_pr or p6launch.queue_pr)(c['repo'], c['n'], f"PR #{c['n']}", str(path))
-            return True, f"it closes no issue in its repo: p6launch of PR #{c['n']} queued with brief {path}"
+            (p6queue_pr or tslaunch.queue_pr)(c['repo'], c['n'], f"PR #{c['n']}", str(path))
+            return True, f"it closes no issue in its repo: tslaunch of PR #{c['n']} queued with brief {path}"
         n, title = c['issues'][0]
-        (p6queue or p6launch.queue)(c['repo'], n, title, brief=str(path))
-        return True, f"p6launch of issue #{n} queued with brief {path}"
+        (p6queue or tslaunch.queue)(c['repo'], n, title, brief=str(path))
+        return True, f"tslaunch of issue #{n} queued with brief {path}"
     return False, f"{c['repo']} has no worker start path"
 
 
@@ -421,12 +421,12 @@ def parked_test(st=None, windows=None, find=None):
 
 
 def waiting_test(st=None, p6flying=None, p6kept=None):
-    """waiting(card): a worker on its way (slots.waiting for platform, a p6launch in flight, or
+    """waiting(card): a worker on its way (slots.waiting for platform, a tslaunch in flight, or
     tangentswarm #710: a Project 6 line kept as a held wake, that parking.retry_held sends)."""
-    from . import p6launch, parking, slots
+    from . import tslaunch, parking, slots
     st = slots.load() if st is None else st
     plat = slots.waiting(st=st)
-    p6flying = p6launch.in_flight() if p6flying is None else p6flying
+    p6flying = tslaunch.in_flight() if p6flying is None else p6flying
     if p6kept is None:
         p6kept = {(r.get('repo'), int(r['pr'])) for r in parking.pending().values()
                   if r.get('texts') and str(r.get('pr', '')).isdigit()}
@@ -546,7 +546,7 @@ def wait_fresh(every=None):
 
 
 def launch_key(c):
-    """The [repo, n] key of the p6launch request that start() queues for card c (p6launch.in_flight
+    """The [repo, n] key of the tslaunch request that start() queues for card c (tslaunch.in_flight
     holds it while the request waits or runs): its first closing issue, else the PR itself
     (tangentswarm #474)."""
     issues = c.get('issues') or ()
@@ -556,7 +556,7 @@ def launch_key(c):
 def wait_goes_on(d, c, now, flying=None):
     """True when a wait of pick c now goes on with no break from its record in d['waits'], at
     the same head: after a slot wait that the last sweeps renewed, or after a queued launch
-    that is still in flight (flying(): p6launch.in_flight, read only then). A launch that ran
+    that is still in flight (flying(): tslaunch.in_flight, read only then). A launch that ran
     gave the PR a worker, so the next wait is a new one (Codex on PR #613). Read it before a
     start: the new request has the same key as the old one (Codex on PR #613)."""
     old = (d.get('waits') or {}).get(f"{c['repo']}#{c['n']}") or {}
@@ -564,8 +564,8 @@ def wait_goes_on(d, c, now, flying=None):
         return False
     if old.get('launch'):
         if flying is None:
-            from . import p6launch
-            flying = p6launch.in_flight
+            from . import tslaunch
+            flying = tslaunch.in_flight
         return (old['launch'][0], int(old['launch'][1])) in flying()
     return now - float(old.get('at') or 0) <= wait_fresh()
 
@@ -589,7 +589,7 @@ def waiting_prs(now, d=None, flying=None, every=None, wait_max=None):
     """{(repo, n)} of the PRs that the sweep recorded as waiting for a worker slot, or whose
     worker start it queued, and that are not past WAIT_MAX_HOURS (tangentswarm #610). A slot wait
     counts while the last sweep saw it (wait_fresh); a queued launch while its request is in
-    flight (flying: p6launch.in_flight(), read only when a queued launch is recorded)."""
+    flight (flying: tslaunch.in_flight(), read only when a queued launch is recorded)."""
     d = load() if d is None else d
     wait_max = WAIT_MAX_HOURS * 3600 if wait_max is None else wait_max
     out = set()
@@ -602,8 +602,8 @@ def waiting_prs(now, d=None, flying=None, every=None, wait_max=None):
         launch = rec.get('launch')
         if launch:
             if flying is None:
-                from . import p6launch
-                flying = p6launch.in_flight()
+                from . import tslaunch
+                flying = tslaunch.in_flight()
             if (launch[0], int(launch[1])) not in flying:
                 continue  # the launch ran or failed: the worker is there, or it is a fault
         elif now - float(rec.get('at') or 0) > wait_fresh(every):

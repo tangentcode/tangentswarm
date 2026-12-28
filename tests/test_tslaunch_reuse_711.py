@@ -1,12 +1,12 @@
-"""tangentswarm #711: p6launch reuses the issue's own open PR when GitHub links it as closing
+"""tangentswarm #711: tslaunch reuses the issue's own open PR when GitHub links it as closing
 the issue, whatever form its closing line has, and a launch that cannot reuse an open PR gives
 up after GIVE_UP_TRIES fails and reports it once. No network: GitHub, git and MethBot are fakes."""
 import json
 
 import pytest
 
-from tangentswarm import alerts, eventdb, p6launch as L
-from test_p6launch import TS, World
+from tangentswarm import alerts, eventdb, tslaunch as L
+from test_tslaunch import TS, World
 
 METH = 'tangentcode/methodology'
 URL_BODY = f'Closes https://github.com/{TS}/issues/98 (with the b4 web PR).'
@@ -20,7 +20,7 @@ URL_BODY = f'Closes https://github.com/{TS}/issues/98 (with the b4 web PR).'
     URL_BODY,
 ])
 def test_every_closing_form_github_takes_closes_the_issue(body):
-    assert L.P6Launcher(TS, 98, 't').closes(body)
+    assert L.TSLauncher(TS, 98, 't').closes(body)
 
 
 @pytest.mark.parametrize('body', [
@@ -29,7 +29,7 @@ def test_every_closing_form_github_takes_closes_the_issue(body):
     'Closes tangentcode/other#98',
 ])
 def test_a_line_that_closes_another_issue_does_not(body):
-    assert not L.P6Launcher(TS, 98, 't').closes(body)
+    assert not L.TSLauncher(TS, 98, 't').closes(body)
 
 
 @pytest.mark.parametrize('body', [URL_BODY, 'Part of the issue (no closing line; linked by hand on GitHub).'])
@@ -107,7 +107,7 @@ def test_a_launch_that_cannot_reuse_gives_up_and_reports_once(monkeypatch, by):
         assert out['ok'] is False and 'gave up' in out['gave_up']
     assert f.runs == L.GIVE_UP_TRIES and len(posts) == n_posts
     assert (METH, 120) in L.backing_off()  # the pull skips it too
-    assert 'gave-up' in [r['action'] for r in eventdb.store().rows("source='p6launch'")]
+    assert 'gave-up' in [r['action'] for r in eventdb.store().rows("source='tslaunch'")]
 
 
 def test_another_error_never_gives_up(monkeypatch):
@@ -165,7 +165,7 @@ def test_a_hand_launch_that_runs_ends_a_give_up(monkeypatch):
 
         def run(self):
             return ['ok']
-    monkeypatch.setattr(L, 'P6Launcher', Runs)
+    monkeypatch.setattr(L, 'TSLauncher', Runs)
     assert L.main([METH, '120', 'a title']) == 0
     assert L.gave_up(METH, 120) is None and L.failed_records() == {}
 
@@ -181,7 +181,7 @@ def test_a_hand_launch_that_fails_keeps_the_give_up(monkeypatch):
 
         def run(self):
             raise CANNOT
-    monkeypatch.setattr(L, 'P6Launcher', Fails)
+    monkeypatch.setattr(L, 'TSLauncher', Fails)
     assert L.main([METH, '120', 'a title']) == 1
     assert L.gave_up(METH, 120)
 

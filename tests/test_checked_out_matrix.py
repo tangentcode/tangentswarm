@@ -1,15 +1,15 @@
 """tangentswarm #606: a PR whose branch is checked out in a worktree made by hand. A clean tree
 at (or behind) the PR head is the worker's worktree; any other one parks the card in Needs
 Input with one comment and one MethBot exception (key launch:<repo>#<n>), and is not retried.
-Every GitHub, git, tmux and Claude call is a fake (test_p6launch.World): no network."""
+Every GitHub, git, tmux and Claude call is a fake (test_tslaunch.World): no network."""
 import json
 
 import pytest
 
-from tangentswarm import board, p6launch as L, worktrees
+from tangentswarm import board, tslaunch as L, worktrees
 from tangentswarm.worktrees import CheckedOutElsewhere
-from test_p6launch import METH, SLUG, TS, World, B6, status
-from test_p6launch_pr import BR, PRWorld
+from test_tslaunch import METH, SLUG, TS, World, B6, status
+from test_tslaunch_pr import BR, PRWorld
 
 HAND = '/ver/hand-made'
 REASONS = {

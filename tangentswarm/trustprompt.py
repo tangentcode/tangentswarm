@@ -23,7 +23,7 @@ The rules:
      reads projects[<worktree path>].hasTrustDialogAccepted, so the key is the worktree path.
   2. When the prompt shows anyway, whoever finds it answers Yes: the launch while it waits for
      the prompt (swarm_parking.wait_ready), the run again of a Project 6 launch that finds the
-     worker on the prompt (p6launch), and the pane watcher (panewatch). The brief line follows
+     worker on the prompt (tslaunch), and the pane watcher (panewatch). The brief line follows
      from the launch.
   3. Yes only for a swarm worker tree: a linked git worktree ~/ver/<repo>.<slug>
      (slots.WORKTREE_PARENT), and only when the folder and the repository that the prompt

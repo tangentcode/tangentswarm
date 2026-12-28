@@ -5,9 +5,9 @@ import json
 
 import pytest
 
-from tangentswarm import launcher as LA, p6launch as L
+from tangentswarm import launcher as LA, tslaunch as L
 from test_launcher import Run, gate
-from test_p6launch import SLUG, World
+from test_tslaunch import SLUG, World
 
 LIMIT = 'GraphQL: API rate limit already exceeded for user ID 2150613'
 
@@ -38,7 +38,7 @@ class Limited(World):
 
 
 @pytest.mark.parametrize('fail_at', [1, 2], ids=['branch-pick', 'right-before-create'])
-def test_a_rate_limited_pr_check_stops_the_p6_launch_with_no_create(tmp_path, fail_at):
+def test_a_rate_limited_pr_check_stops_the_tslaunch_with_no_create(tmp_path, fail_at):
     """fail_at 1: the branch pick's check fails. 2: the pick saw the PR, then the check right
     before the create fails (the state changed between the read and the action)."""
     w = Limited(tmp_path, fail_at=fail_at)
@@ -47,7 +47,7 @@ def test_a_rate_limited_pr_check_stops_the_p6_launch_with_no_create(tmp_path, fa
     assert w.creates() == [] and w.starts == []
 
 
-def test_a_garbled_pr_check_stops_the_p6_launch(tmp_path):
+def test_a_garbled_pr_check_stops_the_tslaunch(tmp_path):
     w = Limited(tmp_path, out='<html>Bad gateway</html>')
     with pytest.raises(RuntimeError, match='gave no JSON'):
         w.launcher(check_agent=lambda a: None).run()
@@ -68,7 +68,7 @@ def test_p6_open_pr_reads_with_check():
     def sh(argv, check=True):
         seen.append(check)
         raise RuntimeError(LIMIT) if check else None
-    lau = L.P6Launcher('tangentcode/tangentswarm', 98, 't', sh=sh)
+    lau = L.TSLauncher('tangentcode/tangentswarm', 98, 't', sh=sh)
     with pytest.raises(RuntimeError, match='rate limit'):
         lau.open_pr('x')
     assert seen == [True]

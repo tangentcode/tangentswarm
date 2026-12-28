@@ -29,7 +29,7 @@ Two checks, as in blockers.py:
                for Project 6) skip a covered issue and ask the question. One GraphQL read per
                repo gives the open PRs; it is cached for TTL s (keyed by owner/repo) and made
                only when a slot is free.
-  launch time  launcher.Launcher.launch and p6launch.P6Launcher.launch read again (max_age 0)
+  launch time  launcher.Launcher.launch and tslaunch.TSLauncher.launch read again (max_age 0)
                right before anything is made, and raise Covered (nothing made). An issue that
                was asked about and answered starts only when a fresh read of its card shows
                it in Backlog or Active.

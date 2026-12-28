@@ -38,7 +38,7 @@ into Done; this pass catches an event that was lost.
 
 A rule that needs an issue's closing PRs leaves the card alone when the list of those PRs
 has more pages than one read shows. An open issue with a launch in flight (a platform launch record, a queued or running
-p6launch) is left alone this pass. A board with no option id for the target column is left
+tslaunch) is left alone this pass. A board with no option id for the target column is left
 alone, with one line.
 
 No state file: each pass reads the board again, so a failed move or close is tried again on
@@ -235,12 +235,12 @@ def unlabel_done(c, apply, unlabel, record):
 
 def hold_test(now=None):
     """held(card): True for an open issue with a launch in flight (a platform launch record,
-    or a queued or running p6launch)."""
-    from . import p6launch, slots
+    or a queued or running tslaunch)."""
+    from . import tslaunch, slots
     from .watchdog import launching_issues
     now = time.time() if now is None else now
     plat = launching_issues(slots.load(), now)
-    flying = p6launch.in_flight()
+    flying = tslaunch.in_flight()
 
     def held(c):
         if c['kind'] != 'issue' or c['state'] != 'OPEN':

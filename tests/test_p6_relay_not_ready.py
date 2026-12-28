@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from tangentswarm import alerts, p6launch, parking, slots, stuck
+from tangentswarm import alerts, tslaunch, parking, slots, stuck
 from tangentswarm import webhook as W
 
 TS = 'tangentcode/tangentswarm'
@@ -182,30 +182,30 @@ def test_tell_coordinator_sends_one_methbot_exception_with_the_head():
     assert ok and note == 'MethBot was told'
     (kind, repo, pr), kw = sent[0]
     assert (kind, repo, pr, kw['head'], kw['key']) == ('exception', TS, 73, HEAD, 'relay-not-ready@5')
-    assert not list(p6launch.pending_dir().glob('*.json'))
+    assert not list(tslaunch.pending_dir().glob('*.json'))
 
 
 def test_tell_coordinator_keeps_a_failed_post():
     ok, note = parking.tell_coordinator(TS, 73, 'k', 'why', head_fn=lambda r, n: HEAD,
                                         tell=lambda *a, **k: 'the POST failed')
     assert ok and 'kept' in note
-    kept = [json.loads(p.read_text()) for p in p6launch.pending_dir().glob('*.json')]
+    kept = [json.loads(p.read_text()) for p in tslaunch.pending_dir().glob('*.json')]
     assert [(x['repo'], x['pr'], x['key']) for x in kept] == [(TS, 73, 'k')]
 
 
 def test_a_tell_whose_head_cannot_be_read_is_kept_and_sent_later():
     """Codex on PR #392 (P2): a failed head read lost the park alert. Now it is kept on disk,
-    and p6launch.retry_pending reads the head again and sends it."""
+    and tslaunch.retry_pending reads the head again and sends it."""
     sent = []
     tell = lambda *a, **k: sent.append((a, k)) or True  # noqa: E731
     ok, note = parking.tell_coordinator(TS, 73, 'park-not-ready', 'why', head_fn=lambda r, n: None, tell=tell)
     assert ok and 'could not be read' in note and sent == []
-    assert len(list(p6launch.pending_dir().glob('*.json'))) == 1
-    assert p6launch.retry_pending(tell=tell, head_fn=lambda r, n: None) == (0, 1)    # still no head: kept
-    assert p6launch.retry_pending(tell=tell, head_fn=lambda r, n: HEAD) == (1, 0)
+    assert len(list(tslaunch.pending_dir().glob('*.json'))) == 1
+    assert tslaunch.retry_pending(tell=tell, head_fn=lambda r, n: None) == (0, 1)    # still no head: kept
+    assert tslaunch.retry_pending(tell=tell, head_fn=lambda r, n: HEAD) == (1, 0)
     (kind, repo, pr), kw = sent[0]
     assert (kind, repo, pr, kw['head'], kw['key']) == ('exception', TS, 73, HEAD, 'park-not-ready')
-    assert not list(p6launch.pending_dir().glob('*.json'))
+    assert not list(tslaunch.pending_dir().glob('*.json'))
 
 
 def test_a_park_alert_with_no_head_yet_is_kept_by_execute(monkeypatch):
@@ -214,7 +214,7 @@ def test_a_park_alert_with_no_head_yet_is_kept_by_execute(monkeypatch):
     out = parking.execute(req, find_worker=lambda r, b: ({'pane': '%55'}, None),
                           park_fn=lambda pane, **kw: (False, '%55: not parked: the input box is not empty'))
     assert out['parked'] is False and out['told'] is True
-    kept = [json.loads(p.read_text()) for p in p6launch.pending_dir().glob('*.json')]
+    kept = [json.loads(p.read_text()) for p in tslaunch.pending_dir().glob('*.json')]
     assert [(x['repo'], x['pr'], x['key'], x['resolve_head']) for x in kept] == [(TS, 73, 'park-not-ready', True)]
 
 

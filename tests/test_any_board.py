@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tangentswarm import advance, alerts, board, boards, labels, mergecleanup, p6launch, p6merge, readywake
+from tangentswarm import advance, alerts, board, boards, labels, mergecleanup, tslaunch, p6merge, readywake
 from tangentswarm import sanity, sitting, slots, status_api
 from tangentswarm import webhook as W
 
@@ -115,7 +115,7 @@ def test_the_board_read_keeps_every_owners_repo_and_reads_the_boards_org(b8):
 
 
 class LaunchWorld:
-    """p6launch's fakes for one issue of B4 on the three-owner board."""
+    """tslaunch's fakes for one issue of B4 on the three-owner board."""
 
     def __init__(self, tmp_path, b, repo=B4):
         self.tmp, self.b, self.repo, self.gh, self.gits, self.starts = tmp_path, b, repo, [], [], []
@@ -143,7 +143,7 @@ class LaunchWorld:
         return 'f' * 40 if args[0] == 'commit-tree' else ''
 
     def launcher(self):
-        return p6launch.P6Launcher(self.repo, 12, 'Fix the stack', gql=self.gql, sh=self.sh, git=self.git,
+        return tslaunch.TSLauncher(self.repo, 12, 'Fix the stack', gql=self.gql, sh=self.sh, git=self.git,
                                    worktree=lambda name, br: f'/ver/{name}.{br}',
                                    start=lambda w, wt, p, agent=None: self.starts.append(w) or {
                                        'window': w, 'pane': '%1', 'unit': 'u'},
@@ -438,7 +438,7 @@ def test_the_idle_sweep_skips_a_manager_board_and_reads_the_boards_org(b8, monke
     assert g.orgs == ['tangentstorm']
 
 
-def test_the_idle_sweep_starts_any_swarm_flow_repo_through_p6launch(b8):
+def test_the_idle_sweep_starts_any_swarm_flow_repo_through_tslaunch(b8):
     from tangentswarm import sweep
     queued = []
     c = {'repo': B4, 'n': 5, 'branch': 'x', 'issues': [(3, 'T')]}
@@ -490,7 +490,7 @@ def test_the_daemon_retries_the_kept_ready_wakes_at_most_once_per_interval():
     calls = []
     p.retry_ready_wakes(now=1000, retry=lambda: calls.append(1) or (1, 0))
     p.retry_ready_wakes(now=1010, retry=lambda: calls.append(1) or (0, 0))
-    p.retry_ready_wakes(now=1000 + p6launch.RETRY_EVERY, retry=lambda: calls.append(1) or (0, 0))
+    p.retry_ready_wakes(now=1000 + tslaunch.RETRY_EVERY, retry=lambda: calls.append(1) or (0, 0))
     assert calls == [1, 1]
 
 

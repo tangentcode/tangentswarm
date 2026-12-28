@@ -4,7 +4,7 @@ methodology #350 closed no issue in its repo (it named tangentswarm#472 with no 
 keyword). The MinBot check sent it back to In Progress, the relay was kept because no Claude
 had the PR, and the idle sweep refused to start one ("start it by hand"). Now the send-back
 (boardflow.back_to_rework) reads, after the move, whether the PR has a worker; with none it
-queues a worker start keyed by the PR (p6launch.queue_pr) with a brief that holds the relay.
+queues a worker start keyed by the PR (tslaunch.queue_pr) with a brief that holds the relay.
 
 Each row is one reachable cell: the board (Project 4 with staging: no MinBot pass here;
 Project 6), the Auto Review column (empty, partly full, full over two pages), the PRs at the
@@ -15,7 +15,7 @@ Review and Staging are not reachable: the send-back acts only on an Auto Review 
 """
 import pytest
 
-from tangentswarm import board, boardflow, p6launch, spool
+from tangentswarm import board, boardflow, tslaunch, spool
 from test_boardflow_matrix import node
 from test_boardflow_rework_matrix import CONFLICT, FULL, READY_HEAD, TS, World, det, B6
 
@@ -23,7 +23,7 @@ AR, HR, RD, IP = board.AUTO_REVIEW, board.HUMAN_REVIEW, board.READY, board.IN_PR
 METH = 'tangentcode/methodology'
 LINK = {'closingIssuesReferences': {'nodes': [{'number': 900}]}}
 NONE = {'closingIssuesReferences': {'nodes': []}}
-REAL_QUEUE_PR = p6launch.queue_pr
+REAL_QUEUE_PR = tslaunch.queue_pr
 
 
 def no_worker(w):
@@ -81,10 +81,10 @@ def test_the_send_back_twice_starts_one_worker(monkeypatch):
 def test_a_spooled_pr_launch_is_not_queued_again(monkeypatch):
     """Class 5: a launch of the PR in the spool (the idle sweep queued it) means no second one."""
     w = World(monkeypatch, [node(40, AR)], {(TS, 40): det(40, **NONE)}, take=False)
-    monkeypatch.setattr(p6launch, 'queue_pr', REAL_QUEUE_PR)
-    p6launch.queue_pr(TS, 40, 'PR #40', '/b.md')
+    monkeypatch.setattr(tslaunch, 'queue_pr', REAL_QUEUE_PR)
+    tslaunch.queue_pr(TS, 40, 'PR #40', '/b.md')
     boardflow.board_pass(w.adv, B6)
-    assert len(spool.in_flight(ops=('p6launch',))) == 1
+    assert len(spool.in_flight(ops=('tslaunch',))) == 1
     assert any('on its way already' in x for x in w.adv.lines)
 
 
@@ -106,7 +106,7 @@ def test_a_failed_start_records_nothing_and_a_later_call_starts_it(monkeypatch):
         if len(calls) == 1:
             raise OSError('spool full')
         w.launched.append((repo, n, brief))
-    monkeypatch.setattr(p6launch, 'queue_pr', boom)
+    monkeypatch.setattr(tslaunch, 'queue_pr', boom)
     boardflow.board_pass(w.adv, B6)
     assert w.launched == [] and any('start for the rework failed' in x for x in w.adv.lines)
     boardflow.start_rework_worker(w.adv, TS, 40, 'b40', 'h' * 40, 'closing', 'fix it', 'why')
@@ -117,11 +117,11 @@ def test_the_same_number_in_two_repos_gets_two_workers(monkeypatch):
     """Class 4: tangentswarm#40 and methodology#40 are two PRs, keyed by repo."""
     nodes = [node(40, AR), dict(node(40, AR, repo=METH), id='J40')]
     w = World(monkeypatch, nodes, {(TS, 40): det(40, **NONE), (METH, 40): det(40, **NONE)}, take=False)
-    monkeypatch.setattr(p6launch, 'queue_pr', REAL_QUEUE_PR)
+    monkeypatch.setattr(tslaunch, 'queue_pr', REAL_QUEUE_PR)
     boardflow.board_pass(w.adv, B6)
-    assert p6launch.in_flight() == {(TS, 40), (METH, 40)}
-    reqs = spool.in_flight(ops=('p6launch',))
-    assert {r['kind'] for r in reqs} == {p6launch.PR} and all(r['brief'] for r in reqs)
+    assert tslaunch.in_flight() == {(TS, 40), (METH, 40)}
+    reqs = spool.in_flight(ops=('tslaunch',))
+    assert {r['kind'] for r in reqs} == {tslaunch.PR} and all(r['brief'] for r in reqs)
 
 
 def test_a_manager_board_starts_no_worker(monkeypatch):

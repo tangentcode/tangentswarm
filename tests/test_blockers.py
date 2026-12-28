@@ -129,8 +129,8 @@ def test_the_flag_turns_the_checks_off(monkeypatch, tmp_path):
 # -- the launchers ----------------------------------------------------------------------------
 
 def test_a_blocked_project_6_issue_makes_nothing_and_drops_its_held_record(tmp_path, monkeypatch):
-    from test_p6launch import World
-    from tangentswarm import p6launch as L
+    from test_tslaunch import World
+    from tangentswarm import tslaunch as L
     monkeypatch.setattr(B, '_gh', Gh({f'{TS}#98': [issue(97)]}))
     dropped = []
     monkeypatch.setattr(L, 'drop_held', lambda repo, n, path=None: dropped.append((repo, n)))
@@ -141,7 +141,7 @@ def test_a_blocked_project_6_issue_makes_nothing_and_drops_its_held_record(tmp_p
 
 
 def test_project_6_execute_logs_a_block_and_tells_methbot_nothing(tmp_path, monkeypatch):
-    from tangentswarm import eventdb, p6launch as L
+    from tangentswarm import eventdb, tslaunch as L
 
     class Lz:
         agent = None
@@ -155,7 +155,7 @@ def test_project_6_execute_logs_a_block_and_tells_methbot_nothing(tmp_path, monk
     res = L.execute({'repo': TS, 'issue': 98, 'title': 't', 'after': {'repo': TS, 'pr': 90, 'head': 'a' * 40}},
                     launcher=Lz, tell=lambda x: told.append(x) or True)
     assert res['ok'] and 'blocked by' in res['blocked'] and told == []
-    assert [r['action'] for r in eventdb.store().rows("source='p6launch'")] == ['blocked']
+    assert [r['action'] for r in eventdb.store().rows("source='tslaunch'")] == ['blocked']
 
 
 def test_a_blocked_platform_issue_makes_nothing(tmp_path, monkeypatch):
