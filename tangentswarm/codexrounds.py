@@ -33,7 +33,8 @@ row "skipped: same patch" (tangentswarm #162, codexcarry). A head that differs f
 the test selection (scripts/affected-tests) carries too: "skipped: only affected-tests" (#888).
 
     swarm-codex-rounds [--days 7] [--top 10]   the PRs with the most rounds, with each
-                                               round's head and result
+                                               round's head and result, then the reviews
+                                               by what started them (tangentswarm #889)
 """
 import argparse
 import fcntl
@@ -649,10 +650,11 @@ def ask(n, head, by, full, repo=REPO, sh=None, state=None, store=None, now=None,
         return {'posted': True, 'kind': kind, 'why': why, 'round': k}
 
 
-def log_round(n, head, by, store=None, now=None, repo=REPO, miss=None):
+def log_round(n, head, by, store=None, now=None, repo=REPO, miss=None, trigger=None):
     """Log one "@codex review" request of PR n for head as the next round. Returns its number.
     miss: why the clean result of the last reviewed head did not carry ({'code', 'why'},
-    codexcarry.MISS_CODES), kept in the row detail as "no_carry" (tangentswarm #822)."""
+    codexcarry.MISS_CODES), kept in the row detail as "no_carry" (tangentswarm #822).
+    trigger: what started the review of an unlogged ask (readyreview.trigger, tangentswarm #889)."""
     store = store or _store()
     k = len([r for r in rounds(n, store) if (r.get('repo') or REPO) == repo]) + 1
     detail = {'head': head, 'round': k, 'by': by}
@@ -660,6 +662,9 @@ def log_round(n, head, by, store=None, now=None, repo=REPO, miss=None):
     if miss:
         detail['no_carry'] = miss
         notes.append(f"no carry: {miss.get('code')}: {miss.get('why')}")
+    if trigger:
+        detail.update(trigger)
+        notes.append(f"started by: {trigger.get('trigger')}")
     try:
         store.add_event('codex', ROUND, action=f"round {k}", pr=int(n), actor=by, repo=repo,
                         notes=notes, detail=detail, now=now)
@@ -711,7 +716,7 @@ def round_logged(n, head, repo=REPO, store=None):
     return False
 
 
-def result(n, head, status, detail='', store=None, now=None, repo=REPO, reviewed=True):
+def result(n, head, status, detail='', store=None, now=None, repo=REPO, reviewed=True, trigger=None):
     """Log Codex's answer for a head of PR n in repo (clean or findings, with the detail).
     tangentswarm #273: a head that got a Codex review is a round even when no round row was
     logged for it (a worker posted its own "@codex review" before the swarm's ask, so ask()
@@ -720,17 +725,20 @@ def result(n, head, status, detail='', store=None, now=None, repo=REPO, reviewed
     row names its repo. reviewed=False: Codex did not review head itself (a clean result
     carried from a head with the same patch, tangentswarm #162): no round is logged, so a carry
     never counts toward the round limit and codexcarry.last_head() keeps the reviewed head
-    (Codex on PR #380)."""
+    (Codex on PR #380). trigger (tangentswarm #889): readyreview.trigger's dict, kept in the
+    detail of the result row and of an unlogged round. A second review of a head has no round
+    row of its own, so triggers() counts the result rows."""
     store = store or _store()
     try:
         with _lock():
             if head and reviewed and not round_logged(n, head, repo, store):
-                log_round(n, head, UNLOGGED, store=store, now=now, repo=repo)
+                log_round(n, head, UNLOGGED, store=store, now=now, repo=repo, trigger=trigger)
     except Exception:
         pass
     try:
         store.add_event('codex', RESULT, action=status, pr=int(n), repo=repo, notes=[detail or status],
-                        detail={'head': head, 'status': status, 'detail': detail, 'reviewed': bool(reviewed)},
+                        detail={'head': head, 'status': status, 'detail': detail, 'reviewed': bool(reviewed),
+                                **(trigger or {})},
                         now=now)
     except Exception:
         pass
@@ -761,6 +769,30 @@ def report(days=7, top=10, store=None, now=None):
     return sorted(out, key=lambda x: (-x['rounds'], x['pr'], x['repo']))[:top]
 
 
+def triggers(days=7, store=None, now=None):
+    """{trigger: {'reviews': k, 'findings': k}} of the Codex reviews of the last `days` days, by
+    what started them (readyreview.trigger, tangentswarm #889). One review gives more than one
+    result row (Codex posts, then edits its summary), so a review counts once per repo, PR, head
+    and answer time; findings in any of its rows count. A row with no trigger is left out."""
+    now = time.time() if now is None else now
+    seen = {}
+    for r in (store or _store()).rows("stage='event' AND event=? AND received >= ?", (RESULT, now - days * 86400)):
+        try:
+            d = json.loads(r['body'] or '{}')
+        except ValueError:
+            continue
+        if not isinstance(d, dict) or not d.get('trigger'):
+            continue
+        k = (r.get('repo') or REPO, r['pr'], d.get('head'), d.get('answer_at'))
+        seen[k] = (d['trigger'], (k in seen and seen[k][1]) or d.get('status') == 'findings')
+    out = {}
+    for what, found in seen.values():
+        c = out.setdefault(what, {'reviews': 0, 'findings': 0})
+        c['reviews'] += 1
+        c['findings'] += bool(found)
+    return out
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='swarm-codex-rounds', description=__doc__.split('\n', 1)[0])
     ap.add_argument('--days', type=float, default=7)
@@ -771,6 +803,8 @@ def main(argv=None):
         print(f"{where}#{row['pr']}: {row['rounds']} round(s)")
         for k, head, status, detail in row['results']:
             print(f"  round {k} {(head or '?')[:8]}: {status}" + (f" ({detail})" if detail else ''))
+    for what, c in sorted(triggers(a.days).items()):  # tangentswarm #889
+        print(f"started by {what}: {c['reviews']} review(s), {c['findings']} with findings")
     return 0
 
 
