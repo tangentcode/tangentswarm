@@ -1,8 +1,9 @@
 // tangentswarm #895: interactive user-driven sessions: the blue icon, and the outer join of the
-// Table rows with the interactive windows of the windows snapshot.
+// Table rows with the interactive windows of the windows snapshot. #919: the rows show only with
+// "Show interactive windows" on, so build() turns it on.
 import {describe, expect, it} from 'vitest'
 import {iconState, paintIcons, retarget, workersOf} from './worker-icon.ts'
-import {ageCell, buildTable, rowKeys, sessionsStale, sortRows, sortStale, tableHtml, type Row, type Table} from './table-view.ts'
+import {ageCell, buildTable, cleanOpts, createdCell, DEFAULT_OPTS, readTableOpts, refreshSessions, rowId, rowKeys, TABLE_KEY, writeTableOpts, sessionsStale, sortRows, sortStale, tableHtml, type Row, type Table} from './table-view.ts'
 import type {Board} from './board-lanes.ts'
 
 const R = 'tangentcode/dol'
@@ -19,7 +20,7 @@ const card = (number: number, status = 'In Progress', extra: object = {}) =>
 const board = (number: number, cards: object[]): Board =>
   ({key: `t/${number}`, number, label: `p${number}`, title: `P${number}`, columns: ['Backlog', 'In Progress', 'Needs Input', 'Done'], cards}) as unknown as Board
 const build = (boards: Board[], workers: ReturnType<typeof snap> | null, opts: object = {}, pick: string | string[] = 'all', lanes = false): Table =>
-  buildTable(boards, pick, lanes, {now: NOW, workers, ...opts})
+  buildTable(boards, pick, lanes, {now: NOW, workers, showInteractive: true, ...opts})
 const rows = (t: Table): Row[] => t.groups.flatMap((g) => g.rows)
 const sessions = (t: Table): string[] => rows(t).filter((r) => r.kind === 'session').map((r) => r.title)
 const ref = (n: number) => `${R}#${n}`
@@ -127,7 +128,8 @@ describe('a new snapshot', () => {
   })
   it('draws again when new activity changes the order of a sort by time, and only then', () => {
     const at = (a: number, c: number) => snap([user('a', 'working', '%1', {last_activity_at: a}), user('c', 'working', '%2', {last_activity_at: c})])
-    for (const sort of ['recent', 'furthest'] as const) for (const rev of [false, true]) for (const lanes of [false, true]) {
+    for (const sort of ['recent', 'furthest', 'age', 'created'] as const)   // created: no agent start is known (#919)
+      for (const rev of [false, true]) for (const lanes of [false, true]) {
       const boards = [...b, board(2, [])]
       const t = build(boards, at(100, 200), {sort, rev}, 'all', lanes)
       expect(sessions(t)).toEqual(rev ? ['a', 'c'] : ['c', 'a'])
@@ -135,11 +137,16 @@ describe('a new snapshot', () => {
       expect(sessionsStale(t, at(300, 200))).toBe(true)
       expect(sessions(build(boards, at(300, 200), {sort, rev}, 'all', lanes))).toEqual(rev ? ['c', 'a'] : ['a', 'c'])
     }
-    for (const sort of ['created', 'id', 'age', 'worker'] as const) {
+    for (const sort of ['id', 'worker'] as const) {
       const t = build(b, at(100, 200), {sort})
       expect(sessionsStale(t, at(300, 200))).toBe(false)    // the time is no part of these sorts
       expect(sessions(build(b, at(300, 200), {sort}))).toEqual(sessions(t))
     }
+    // Created with a known agent start: a fixed order, so new activity moves no row (#919).
+    const from = (x: number) => snap([user('a', 'working', '%1', {started_at: 50, last_activity_at: x}), user('c', 'working', '%2', {started_at: 60, last_activity_at: 200})])
+    const t = build(b, from(100), {sort: 'created'})
+    expect(sessions(t)).toEqual(['c', 'a'])
+    expect(sessionsStale(t, from(300))).toBe(false)
   })
   it('draws again when a session moves past a ticket row', () => {
     const cards = [board(1, [card(5, 'In Progress', {updated: '2026-12-28T11:00:00Z'})])]
@@ -153,5 +160,83 @@ describe('a new snapshot', () => {
     const el = {dataset: {wrefs: 'window:%1'}, className: '', title: '', setAttribute() {}}
     paintIcons({querySelectorAll: () => [el]} as unknown as ParentNode, snap([user('a', 'shell', '%1')]))
     expect(el.className).toBe('wicon w-user-off')
+  })
+})
+
+// tangentswarm #919: the rows of the interactive windows are hidden by default.
+describe('Show interactive windows', () => {
+  const b = [board(1, [card(1), card(5)]), board(2, [])]
+  const iso = (s: string) => Date.parse(s) / 1000
+  const table = (workers: ReturnType<typeof snap>, opts: object = {}, lanes = false) => buildTable(b, 'all', lanes, {now: NOW, workers, ...opts})
+
+  it('is off by default: no session row and no session lane, also in a search', () => {
+    expect(DEFAULT_OPTS.showInteractive).toBe(false)
+    const idx = snap([user('dol-cert-caller', 'working', '%1')])
+    expect(sessions(table(idx))).toEqual([])
+    expect(table(idx, {}, true).groups.map((g) => g.tag?.label)).toEqual(['p1', 'p2'])
+    expect(sessions(table(idx, {query: 'cert'}))).toEqual([])
+    expect(sessions(table(idx, {showInteractive: true}))).toEqual(['dol-cert-caller'])
+  })
+  it('is stored with the other Table options; a state stored before #919 reads as off', () => {
+    const m = new Map<string, string>()
+    const s = {getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => { m.set(k, v) }}
+    expect(readTableOpts(s).showInteractive).toBe(false)
+    writeTableOpts(s, {...DEFAULT_OPTS, showInteractive: true})
+    expect(readTableOpts(s).showInteractive).toBe(true)
+    writeTableOpts(s, {...readTableOpts(s), showInteractive: false})
+    expect(readTableOpts(s).showInteractive).toBe(false)
+    m.set(TABLE_KEY, JSON.stringify({sort: 'id', showEmpty: true}))
+    expect(readTableOpts(s)).toMatchObject({sort: 'id', showEmpty: true, showInteractive: false})
+    expect(cleanOpts({showInteractive: 'yes'}).showInteractive).toBe(false)
+  })
+  it('shows a dash as the ID, and "tmux" still finds the row', () => {
+    const idx = snap([user('a', 'working', '%1')])
+    const t = table(idx, {showInteractive: true})
+    expect(rowId(rows(t).find((r) => r.kind === 'session')!)).toBe('-')
+    expect(tableHtml(t, undefined, idx, null, NOW)).toMatch(/<td class="t id mono"><span class="muted"[^>]*>-<\/span><\/td>/)
+    expect(sessions(table(idx, {showInteractive: true, query: 'tmux'}))).toEqual(['a'])
+    expect(rows(table(idx, {showInteractive: true, sort: 'id'})).map((r) => r.kind)).toEqual(['issue', 'issue', 'session'])
+  })
+  it('does not change the ticket rows or their icons', () => {
+    const idx = snap([user('a', 'working', '%1', onPr(5)), user('c', 'idle', '%3'), worker('dol-1-x', 'working', '%2', 1)])
+    const off = table(idx), on = table(idx, {showInteractive: true})
+    const tickets = (t: Table) => rows(t).filter((r) => r.kind !== 'session')
+    expect(tickets(off)).toEqual(tickets(on))
+    expect(rows(off)).toHaveLength(2)
+    expect([off.shown, off.issues, off.counts]).toEqual([on.shown, on.issues, on.counts])
+    const html = tableHtml(off, undefined, idx, null, NOW)
+    expect(html).toContain('wicon w-working')
+    expect(html).toMatch(/wicon w-user"[^>]*data-tone="active"/)   // the ticket of the session keeps its icon, in its status color (#917)
+  })
+  it('sorts by the start of the agent and by the last activity, among the ticket rows', () => {
+    // The tickets were created on 2026-12-01.
+    const idx = snap([
+      user('old', 'working', '%1', {started_at: iso('2026-11-01T00:00:00Z'), last_activity_at: iso('2026-12-28T11:59:00Z')}),
+      user('new', 'idle', '%2', {started_at: iso('2026-12-20T00:00:00Z'), last_activity_at: iso('2026-12-28T09:00:00Z')}),
+    ])
+    const titles = (sort: string, touched = {}) => rows(table(idx, {showInteractive: true, sort, touched})).map((r) => r.title)
+    expect(titles('created')).toEqual(['new', 'ticket 5', 'ticket 1', 'old'])
+    expect(titles('age', {[ref(1)]: iso('2026-12-28T10:00:00Z')})).toEqual(['old', 'ticket 1', 'new', 'ticket 5'])
+    const [old] = rows(table(idx, {showInteractive: true})).filter((r) => r.title === 'old')
+    expect(createdCell(old, NOW)).toContain('>57d<')
+    expect(ageCell(old, {}, NOW)).toContain('>1m<')
+  })
+  it('with no agent start, the hourglass is a dash and the last activity gives the order', () => {
+    const idx = snap([user('a', 'shell', '%1', {last_activity_at: iso('2026-12-20T00:00:00Z')})])
+    const t = table(idx, {showInteractive: true})
+    expect(rows(t)[0].title).toBe('a')
+    expect(createdCell(rows(t)[0], NOW)).toContain('>-<')
+  })
+  it('a new snapshot draws nothing again while off, and gives new times to the drawn rows while on', () => {
+    const at = (n: number) => snap([user('a', 'working', '%1', {last_activity_at: iso('2026-12-28T11:00:00Z') + n})])
+    const off = table(snap([]))
+    expect(sessionsStale(off, at(0))).toBe(false)
+    expect(refreshSessions(off, at(0))).toBe(false)
+    const touched = {[ref(1)]: iso('2026-12-28T10:00:00Z'), [ref(5)]: iso('2026-12-28T09:00:00Z')}
+    const on = table(at(0), {showInteractive: true, sort: 'age', touched})
+    expect(sessionsStale(on, at(1800), touched)).toBe(false)
+    expect(refreshSessions(on, at(0))).toBe(false)
+    expect(refreshSessions(on, at(1800))).toBe(true)
+    expect(ageCell(rows(on)[0], touched, NOW)).toContain('>30m<')
   })
 })

@@ -44,7 +44,8 @@ export type Row = {
   moved: number;              // ms: the last move of the row's card or of a linked PR card
   recent: number;             // ms: the last move or update of the row's card or a linked PR
   gone?: string;              // why the normal view leaves the card out (a search row only, #634)
-  session?: { ref: string; branch: string };   // of a session row: its key in the worker index, its branch
+  // Of a session row: its key in the worker index, its branch, and the start of its Claude in ms (0: not known).
+  session?: { ref: string; branch: string; started: number };
   dim?: string;               // a search match that the filters hide: why (#634)
 };
 export type Group = { tag: Tag | null; rows: Row[] };
@@ -66,6 +67,7 @@ export type Table = {
   labelRows: number;          // the rows that the label filter hides (not those of hidden columns)
   ticketRows: Row[];          // the rows of all boards that the interactive windows join with (#895)
   sessions: string;           // the session rows it was built with (sessionSig)
+  showInteractive: boolean;   // the session rows are shown (#919)
 };
 // A label filter pill (#719): the label, the number of shown-board rows that have it, and its state.
 // off: its rows are filtered out (a hidden label, or any other label while one is soloed).
@@ -92,6 +94,7 @@ export type TableOpts = {
   hidden: string[];           // lower-case column names
   doneDays: number;           // the Done column shows items closed or merged in this many days
   showEmpty: boolean;         // show the columns with no item (#665); off: they are left out
+  showInteractive: boolean;   // show the interactive windows as rows (#919); off: they are left out
   hiddenLabels: string[];     // lower-case labels whose rows are filtered out (#719)
   labelSolo: string;          // lower-case label: only its rows show (#719); '' for none
   now?: number;               // ms, for tests; else Date.now()
@@ -101,7 +104,7 @@ export type TableOpts = {
   touched?: Touched | null;   // the touch times, for the age sort (#717): never stored
 };
 export const TABLE_KEY = 'swarm-status:table-view';
-export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7, showEmpty: false, hiddenLabels: [], labelSolo: '' };
+export const DEFAULT_OPTS: TableOpts = { sort: 'created', rev: false, hidden: ['deferred', 'discuss'], doneDays: 7, showEmpty: false, showInteractive: false, hiddenLabels: [], labelSolo: '' };
 const DAY_MS = 86400000;
 
 type Store = Pick<Storage, 'getItem' | 'setItem'>;
@@ -118,7 +121,7 @@ export function cleanOpts(v: unknown): TableOpts {
   // The label filter (#719). A state stored before #719 has neither field: no label is filtered.
   const hiddenLabels = names(o.hiddenLabels, DEFAULT_OPTS.hiddenLabels);
   const labelSolo = typeof o.labelSolo === 'string' && o.labelSolo.length <= 100 ? o.labelSolo.trim().toLowerCase() : '';
-  return { sort, rev: o.rev === true, hidden, doneDays, showEmpty: o.showEmpty === true, hiddenLabels, labelSolo };
+  return { sort, rev: o.rev === true, hidden, doneDays, showEmpty: o.showEmpty === true, showInteractive: o.showInteractive === true, hiddenLabels, labelSolo };
 }
 
 // Nothing stored, no storage or a bad value: the defaults.
@@ -362,15 +365,16 @@ const byNumber = (a: Row, b: Row): number =>
   ((b.number ?? -1) - (a.number ?? -1)) || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
 const natural = (x: string, y: string): number => x.localeCompare(y, 'en', { numeric: true, sensitivity: 'base' }) || (x < y ? -1 : x > y ? 1 : 0);
 export const byId = (a: Row, b: Row): number =>
-  natural(idPrefix(a.board, a.repo), idPrefix(b.board, b.repo))
+  (Number(a.kind === 'session') - Number(b.kind === 'session'))   // no ID: after the tickets (#919)
+  || natural(idPrefix(a.board, a.repo), idPrefix(b.board, b.repo))
   || ((a.number ?? Infinity) - (b.number ?? Infinity) || 0)
   || a.repo.localeCompare(b.repo) || a.key.localeCompare(b.key);
 // The ID of a row (#638): its ID prefix and its number, for example meth-634. The prefix is the
 // repo's own prefix when the config gives one (#770: mb-5 for tangentcode/minbot), else the
 // short tag of its board.
-// A session row has no ticket: its ID is "tmux" (#895).
+// A session row has no ticket, so it has no ID: a dash, like the other empty cells (#919).
 export const rowId = (r: { board: Tag; repo?: string; number: number | null; kind?: Row['kind'] }): string =>
-  (r.kind === 'session' ? r.board.label : `${idPrefix(r.board, r.repo)}-${r.number ?? 'draft'}`);
+  (r.kind === 'session' ? '-' : `${idPrefix(r.board, r.repo)}-${r.number ?? 'draft'}`);
 export const WORKER_ORDER = ['working', 'limit', 'idle', 'user', 'blocked', 'input', 'user-off', 'parked', 'dead', 'none', 'unknown'];
 // The rank of a row's worker icon state; a row with no icon (done, or gone) is after all of them.
 export function workerRank(r: Row, workers: Index | null | undefined): number {
@@ -418,7 +422,8 @@ export function sortStale(t: Table, data: SortData): boolean {
 // The outer join of the ticket rows with the interactive windows of the Windows view. A window
 // whose ticket row shows it (it is the best worker of the row) has no row of its own: the icon
 // of that row is blue. Each other interactive window has a row with no mark, so it also shows
-// when its ticket is done, or has a worker of the swarm.
+// when its ticket is done, or has a worker of the swarm. The rows show only with "Show interactive
+// windows" on (#919). Their age is the start of their Claude, else (no agent runs) their last activity.
 const SESSION_TAG: Tag = { key: 'interactive', label: 'tmux', name: 'Interactive sessions' };
 export function sessionRows(tickets: Row[], workers: Index | null | undefined): Row[] {
   const joined = new Set<string>();
@@ -431,11 +436,12 @@ export function sessionRows(tickets: Row[], workers: Index | null | undefined): 
   for (const [ref, w] of workers || []) {
     if (!ref.startsWith(WINDOW_PREFIX) || joined.has(ref) || w.kind === 'parked') continue;
     const at = (w.about?.at || 0) * 1000;
+    const started = (w.about?.started || 0) * 1000;
     out.push({
       key: ref, board: SESSION_TAG, boardColumns: [], ticketColumns: [], kind: 'session',
       repo: w.about?.repo || '', number: null, title: w.window, url: '', labels: [], column: '', marks: [],
-      items: [], prs: 0, done: false, created: 0, moved: at, recent: at,
-      session: { ref, branch: w.about?.branch || '' },
+      items: [], prs: 0, done: false, created: started || at, moved: at, recent: at,
+      session: { ref, branch: w.about?.branch || '', started },
     });
   }
   return out;
@@ -444,13 +450,28 @@ const sessionSig = (rows: Row[]): string => JSON.stringify(rows.map((r) => [r.ke
 // Whether a new windows snapshot adds, drops or changes a session row, or its activity times
 // change the order of the table: then main.ts draws the table again. The state of a session is
 // not a part: paintIcons paints it in place, and sortStale checks the worker sort.
-export function sessionsStale(t: Table, workers: Index | null | undefined): boolean {
+export function sessionsStale(t: Table, workers: Index | null | undefined, touched?: Touched | null): boolean {
+  if (!t.showInteractive) return false;
   const rows = sessionRows(t.ticketRows, workers);
   if (sessionSig(rows) !== t.sessions) return true;
-  if (!rows.length || (t.sort !== 'recent' && t.sort !== 'furthest')) return false;   // the sorts by time of move
+  if (!rows.length || t.sort === 'id' || t.sort === 'worker') return false;   // the other sorts are by a time
   const fresh = new Map(rows.map((r) => [r.key, r]));
-  return t.groups.some((g) => sortRows(g.rows.map((r) => fresh.get(r.key) || r), t.columns, t.sort, t.rev)
+  return t.groups.some((g) => sortRows(g.rows.map((r) => fresh.get(r.key) || r), t.columns, t.sort, t.rev, { touched })
     .some((r, i) => r.key !== g.rows[i].key));
+}
+// Put the times of a new snapshot on the session rows of a drawn table (#919), so its age cells
+// stay true when no new draw is needed. Returns whether a time changed.
+export function refreshSessions(t: Table, workers: Index | null | undefined): boolean {
+  if (!t.showInteractive) return false;
+  const fresh = new Map(sessionRows(t.ticketRows, workers).map((r) => [r.key, r]));
+  let changed = false;
+  for (const g of t.groups) for (const r of g.rows) {
+    const f = r.session && fresh.get(r.key);
+    if (!f || (f.recent === r.recent && f.created === r.created && f.session?.started === r.session?.started)) continue;
+    Object.assign(r, { created: f.created, moved: f.moved, recent: f.recent, session: f.session });
+    changed = true;
+  }
+  return changed;
 }
 
 // ---- search (tangentswarm #634) ------------------------------------------------------------
@@ -461,7 +482,7 @@ const refTexts = (label: string, repo: string, n: number | null): string[] =>
   (n ? [`${label}-${n}`, `#${n}`, `${repo.split('/').pop() || ''}#${n}`, `${repo}#${n}`] : []);
 export function searchText(r: Row): string {
   const parts = [...refTexts(idPrefix(r.board, r.repo), r.repo, r.number), r.title, ...r.labels];
-  if (r.session) parts.push(rowId(r), r.repo, r.session.branch);
+  if (r.session) parts.push(r.board.label, r.repo, r.session.branch);
   for (const m of r.marks) if (m.kind === 'pr') parts.push(...refTexts(idPrefix(r.board, m.repo), m.repo, m.number), m.title);
   return parts.join('\n').toLowerCase();
 }
@@ -500,7 +521,7 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   // The interactive windows (#895) join with the rows of all boards, so a window whose ticket is
   // on a board not picked gets no row. The session rows are on no board: they show for each pick.
   const ticketRows = all ? rows.slice() : tableRows(boards, () => true, o.doneDays, now);
-  const sessions = sessionRows(ticketRows, o.workers);
+  const sessions = o.showInteractive ? sessionRows(ticketRows, o.workers) : [];
   rows.push(...sessions);
   const query = (o.query || '').trim();
   // Lower-case name -> the name as given, so a column counts once in any case.
@@ -628,6 +649,7 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
     labelRows: rows.filter((r) => !isHid(r) && isLabelOut(r)).length,
     ticketRows,
     sessions: sessionSig(sessions),
+    showInteractive: o.showInteractive,
   };
 }
 
@@ -848,8 +870,10 @@ export function rowKeys(r: Row): string[] {
   return keys;
 }
 
-// The last touch of a row in ms (0: not known): the newest touch of its keys.
+// The last touch of a row in ms (0: not known): the newest touch of its keys. A session row has
+// no keys: its last activity (#919).
 export function lastTouch(r: Row, touched: Touched | null | undefined): number {
+  if (r.session) return r.recent;
   let t = 0;
   for (const k of rowKeys(r)) {
     const s = touched && Object.hasOwn(touched, k) ? Number(touched[k]) : 0;
@@ -884,8 +908,12 @@ export function heatOf(ms: number): Heat {
 // the age in its heat color. A click opens the event history of the row (main.ts, .age).
 export function ageCell(r: Row, touched: Touched | null | undefined, now: number): string {
   if (r.done) return '<td class="t age age-done" title="done">\u2713</td>';
-  if (r.session) return '<td class="t age age-none" title="an interactive session has no ticket events">-</td>';
   const t = lastTouch(r, touched);
+  if (r.session) {   // no ticket, so no events to open
+    if (!t) return '<td class="t age age-none" title="last activity not known">-</td>';
+    const idle = Math.max(0, now - t);
+    return `<td class="t age age-${heatOf(idle)}" title="${esc(`last activity ${fmtAge(idle)} ago (${fmtStamp(t)})`)}">${fmtAge(idle)}</td>`;
+  }
   if (!t) return `<td class="t age age-none clickable" title="${esc(touched ? 'no real touch in the events of the last 14 days: click for its events' : 'loading the touch times')}">-</td>`;
   const age = Math.max(0, now - t);
   const tip = `last real touch ${fmtAge(age)} ago (${fmtStamp(t)}): click for its events`;
@@ -897,10 +925,10 @@ export function ageCell(r: Row, touched: Touched | null | undefined, now: number
 // the heat colors of the stopwatch: a check mark for a done row, '-' when the creation is not known.
 export function createdCell(r: Row, now: number): string {
   if (r.done) return '<td class="t cage age-done" title="done">\u2713</td>';
-  const c = Number(r.created);
-  if (!(Number.isFinite(c) && c > 0)) return '<td class="t cage age-none" title="creation time not known">-</td>';
+  const c = Number(r.session ? r.session.started : r.created);
+  if (!(Number.isFinite(c) && c > 0)) return `<td class="t cage age-none" title="${r.session ? 'start' : 'creation'} time not known">-</td>`;
   const age = Math.max(0, now - c);
-  const tip = `created ${fmtAge(age)} ago (${fmtStamp(c)})`;
+  const tip = `${r.session ? 'agent started' : 'created'} ${fmtAge(age)} ago (${fmtStamp(c)})`;
   return `<td class="t cage age-${heatOf(age)}" title="${esc(tip)}">${esc(fmtAge(age))}</td>`;
 }
 
@@ -983,7 +1011,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
   const tip = r.session ? 'an interactive tmux session with no open ticket row' : `${r.board.name} - ${r.number ? `${r.repo}#${r.number}` : 'draft'}`;
   const id = href
     ? `<a class="tnum" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(tip)}">${esc(rowId(r))}</a>`
-    : `<span class="tnum" title="${esc(tip)}">${esc(rowId(r))}</span>`;
+    : `<span class="${r.session ? 'muted' : 'tnum'}" title="${esc(tip)}">${esc(rowId(r))}</span>`;
   const labels = r.labels.map(labelHtml).join('');
   const prs = r.kind !== 'pr' && r.prs ? `<span class="lbl">${r.prs} PR${r.prs > 1 ? 's' : ''}</span>` : '';
     const dim = r.dim ? ` title="${esc(`normally filtered out: ${r.dim}`)}"` : '';

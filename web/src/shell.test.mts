@@ -100,6 +100,20 @@ describe('the status page shell', () => {
     expect(main).toContain('setTableOpts({ ...tableOpts, showEmpty: showEmptyEl.checked })')
   })
 
+  // tangentswarm #919: "Show interactive windows" is next to "Show empty columns", off by default.
+  it('has a Show interactive windows toggle with a tooltip, hidden until the Table view', () => {
+    const wrap = mount().querySelector('#view-boards .boards-bar #show-interactive-wrap') as HTMLElement
+    expect(wrap.previousElementSibling?.id).toBe('show-empty-wrap')
+    expect(wrap.hidden).toBe(true)
+    expect(wrap.textContent!.trim()).toBe('Show interactive windows')
+    expect((wrap.querySelector('input#show-interactive') as HTMLInputElement).checked).toBe(false)
+    for (const s of ['tmux', 'dol-cert-caller', 'not tied to a ticket or PR', 'shows them as rows']) expect(wrap.title).toContain(s)
+    const main = src('./main.ts')
+    expect(main).toContain(`showInteractiveWrapEl.hidden = v !== 'table'`)
+    expect(main).toContain('showInteractiveEl.checked = tableOpts.showInteractive')
+    expect(main).toContain('setTableOpts({ ...tableOpts, showInteractive: showInteractiveEl.checked })')
+  })
+
   // tangentswarm #634: the search box is in the top nav line, hidden until the Table view.
   it('has a search box in the nav line, hidden until the Table view', () => {
     const nav = mount().querySelector('.views')!
