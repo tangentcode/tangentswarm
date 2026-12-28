@@ -1580,18 +1580,33 @@ def _hold_backlog(repo, n, gql, sh, wake, move):
         return _res('skip', f"{what} has no {LABEL} label and no open blocker: it stays in {board.BACKLOG}")
     kind = 'pr' if item.get('__typename') == 'PullRequest' else 'issue'
     labeled = is_blocked(_names(item))
-    if kind == 'issue' and not labeled:
+    ours = kind == 'issue' and not labeled  # the label is this step's own
+    gone = _res('skip', f"{what} has no open blocker any more: it stays in {board.BACKLOG}")
+    moved = False
+    if ours:
         ensure_label(repo, sh)
+        # Codex on PR #899: the last link can go while the label is made. Nothing lifts a label with
+        # no link, so the blockers are read again right before the label, then the card.
+        if not _backlog_why(gql, sh, repo, n, item):
+            return gone
         if not sits()[1]:
             return left
-        _label(sh, repo, n)
-        labeled = True
-    now, card = sits()  # the reads and the label take time: the card may have moved on
-    if not card:
-        return left
-    if labeled and not is_blocked(_names(now)):
-        return _res('error', f"{what}: the {LABEL} label is not on it: not moved; the next sweep looks again")
-    move(repo, n, kind, card, board.BLOCKED, board.BACKLOG)
+    try:
+        if ours:
+            _label(sh, repo, n)
+        # and again right before the move: the links (not the label just made), then the card
+        if not labeled and not _backlog_why(gql, sh, repo, n, item if ours else read_item(gql, repo, n)):
+            return gone
+        now, card = sits()
+        if not card:
+            return left
+        if (labeled or ours) and not is_blocked(_names(now)):
+            return _res('error', f"{what}: the {LABEL} label is not on it: not moved; the next sweep looks again")
+        move(repo, n, kind, card, board.BLOCKED, board.BACKLOG)
+        moved = True
+    finally:
+        if ours and not moved:
+            _take_back_label(gql, sh, repo, n)
     now = read_item(gql, repo, n)
     if card_now(gql, now, repo, n)[1] != board.BLOCKED:
         return _res('error', f"{what}: not in {board.BLOCKED} after the move; the next sweep looks again")
@@ -1601,6 +1616,25 @@ def _hold_backlog(repo, n, gql, sh, wake, move):
         if r['state'] in ('returned', 'error'):
             return r
     return _res('blocked', f"{what}: {why}; moved {board.BACKLOG} -> {board.BLOCKED}")
+
+
+def _take_back_label(gql, sh, repo, n):
+    """Codex on PR #899: the label that _hold_backlog put on the issue comes off when the card did
+    not go to Blocked (the link went, the card moved on, a step failed). Else the next pass reads
+    the label as a hold, and a hold with no link is never lifted. A card that is in Blocked now
+    keeps it (the move took although it raised, or a person moved it). The removal is recorded
+    first, so its `unlabeled` event is not a lift by hand."""
+    from . import board
+    x = read_item(gql, repo, n)
+    if not is_blocked(_names(x)) or card_now(gql, x, repo, n)[1] == board.BLOCKED:
+        return
+    own_unlabel(repo, n)
+    try:
+        sh(['gh', 'api', '-X', 'DELETE', f'repos/{repo}/issues/{int(n)}/labels/{LABEL}'])
+    except Exception:
+        drop_own_unlabel(repo, n)
+        if is_blocked(_names(read_item(gql, repo, n))):
+            raise
 
 
 def poke_path():

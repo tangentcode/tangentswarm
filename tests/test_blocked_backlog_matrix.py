@@ -253,6 +253,77 @@ def test_a_label_taken_off_during_the_reads_moves_nothing():
     assert B.hold_backlog(TS, 50, gql=gql, sh=h.sh, move=m)['state'] == 'error' and m.calls == []
 
 
+# Codex on PR #899: the blocker goes after a read. (the step it goes at, removed or closed)
+@pytest.mark.parametrize('how', ['removed', 'closed'])
+@pytest.mark.parametrize('at', ['ensure', 'label'])
+def test_a_blocker_that_goes_before_the_label_or_the_move_leaves_the_issue_free(at, how):
+    h = world().block((TS, 50), (TS, 203))
+    real = h.sh
+
+    def sh(argv):
+        out = real(argv)
+        if argv[1] == 'label' if at == 'ensure' else argv[3] == 'POST':
+            if how == 'removed':
+                h.deps.clear()
+            else:
+                h.items[(TS, 203)]['state'] = 'CLOSED'
+        return out
+    m = Mover(h)
+    r = B.hold_backlog(TS, 50, gql=h.gql, sh=sh, wake=Waker(h), move=m)
+    it = h.items[(TS, 50)]
+    assert r['state'] == 'skip' and m.calls == [] and it['labels'] == [] and it['col'] == board.BACKLOG
+    assert any(c[3] == 'POST' for c in h.calls) == (at == 'label')
+    if at == 'label':  # the event of the swarm's own removal is no lift by hand
+        assert 'own lift' in B.unlabeled(TS, 50, 's', gql=h.gql)
+
+
+@pytest.mark.parametrize('link_of', [40, 50])
+def test_a_blocker_of_a_pr_that_goes_before_the_move_moves_nothing(link_of):
+    h = world(kind='PullRequest').block((TS, link_of), (TS, 203))
+    real, reads = h.sh, []
+
+    def sh(argv):
+        out = real(argv)
+        if argv[-1].endswith(f'/{link_of}/dependencies/blocked_by'):
+            reads.append(1)
+            h.deps.clear()  # right after the first read
+        return out
+    m = Mover(h)
+    r = B.hold_backlog(TS, 50, gql=h.gql, sh=sh, wake=Waker(h), move=m)
+    assert reads and r['state'] == 'skip' and m.calls == h.calls == []
+
+
+@pytest.mark.parametrize('fail', ['move', 'read', 'moved on', 'move took'])
+def test_the_own_label_comes_off_when_the_card_does_not_reach_blocked(fail):
+    """Class 6: else a link removed before the next pass leaves a hold that nothing lifts."""
+    h = world().block((TS, 50), (TS, 203))
+    real, m = h.sh, Mover(h, fail=int(fail == 'move'))
+
+    def sh(argv):
+        out = real(argv)
+        if argv[3] == 'POST' and fail == 'read':
+            h.dep_fail.add((TS, 50))
+        if argv[3] == 'POST' and fail == 'moved on':
+            h.items[(TS, 50)]['col'] = board.ACTIVE
+        return out
+
+    def move(*a):
+        m(*a)
+        if fail == 'move took':
+            raise RuntimeError('timeout after the move')
+    if fail == 'moved on':
+        assert B.hold_backlog(TS, 50, gql=h.gql, sh=sh, move=move)['state'] == 'skip'
+    else:
+        with pytest.raises(RuntimeError):
+            B.hold_backlog(TS, 50, gql=h.gql, sh=sh, move=move)
+    it = h.items[(TS, 50)]
+    assert (it['col'], it['labels']) == {'moved on': (board.ACTIVE, []), 'move took': (board.BLOCKED, ['blocked'])}.get(
+        fail, (board.BACKLOG, []))
+    if fail in ('move', 'read'):  # the next pass decides again
+        h.dep_fail.clear()
+        assert hold(h)[0]['state'] == 'blocked' and it['labels'] == ['blocked']
+
+
 def test_two_callers_at_once_move_the_card_once():
     """Class 2: the webhook and the daemon take the item's lock."""
     h = world().block((TS, 50), (TS, 203))
