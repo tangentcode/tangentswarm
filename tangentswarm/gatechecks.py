@@ -525,13 +525,15 @@ def ci_wait(name, why):
     """True when hr-gate row (name, why) fails only because CI on the head is not done yet:
     a wait, not a fail. Row 5 with a running state word and no FAILURE, or (tangentswarm
     #154, Codex on PR #169) row 4, the MinBot check, failing on its last fact "CI is still
-    running". The one rule for flow.gate_verdict (wait, not a dropped pull) and
+    running", or (tangentswarm #889) on the short wait for the review that Codex starts when a
+    draft is marked ready (readyreview). The one rule for flow.gate_verdict (wait, not a dropped pull) and
     tick.gate_reasons (not a judgment reason)."""
     why = why or ''
     if name.startswith('5 '):
         return 'FAILURE' not in why.upper() and any(w.upper() in why.upper() for w in CI_WAIT_WORDS)
     if name.startswith('4 '):
-        return CI_RUNNING in why
+        from . import readyreview
+        return CI_RUNNING in why or readyreview.WHY in why
     return False
 
 

@@ -46,7 +46,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import board, codexsummary, gatelock, gqlmeter, localcfg, proc, stacked
+from . import board, codexsummary, gatelock, gqlmeter, localcfg, proc, readyreview, stacked
 from .runners import TEST_RULE  # tangentswarm #746
 from .gatechecks import CI_RUNNING  # gatechecks.ci_wait: a row 4 fail with it is a wait
 
@@ -84,7 +84,7 @@ CODEX_FIELDS = """number state isDraft author{__typename login} headRefOid headR
  commits(last:1){nodes{commit{committedDate}}}
  reviews(last:30){pageInfo{hasPreviousPage startCursor} """ + REVIEW_NODES + """}
  reviewThreads(last:60){pageInfo{hasPreviousPage startCursor} """ + THREAD_NODES + """}
- """ + stacked.FIELDS
+ """ + stacked.FIELDS + ' ' + readyreview.FIELDS
 
 
 def _codex(node):
@@ -699,7 +699,9 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
                 commits against its base than its own (tangentswarm #164, stacked.problem)
       threads   no open, not outdated Codex thread on the head
       codex     Codex is clean on the head, and it reviewed the head again after the swarm
-                marked a draft ready on a draft-time clean result (draftclean, tangentswarm #486)
+                marked a draft ready on a draft-time clean result (draftclean, tangentswarm #486);
+                a clean result older than the last ready event waits a short time for the review
+                that Codex starts by itself (readyreview, tangentswarm #889)
       ci        every check run on the head is completed and green
       startup   no workflow's newest run on the head failed to start (tangentswarm #163:
                 a startup_failure runs no test, so it is never green; wf_runs reads the
@@ -738,7 +740,7 @@ def minbot_check(d, head, repo=None, runs=None, prs=None, gql=None, wf_runs=None
     if not codex_clean(d):
         return 'codex', f"not Codex-clean on {head[:8]}"
     from . import draftclean  # tangentswarm #486: a clean result on the draft is not final
-    why = draftclean.problem(d, repo or REPO)
+    why = draftclean.problem(d, repo or REPO) or readyreview.problem(d)
     if why:
         return 'codex', why
     n = d.get('number')
@@ -774,11 +776,16 @@ def minbot_state(d, resolved=(), waits=None):
     Codex threads (less `resolved`, the ones this run resolved). waits (tangentswarm #174,
     Codex on PR #175): the open PRs it waits on (carried), for a failure of kind carries;
     that fact is outside the PR, so the record names it, and the retry sees the change
-    when one of them lands or closes. A JSON-ready dict."""
+    when one of them lands or closes. ready_wait (tangentswarm #889): while the check waits for
+    the review that Codex starts when a draft is marked ready, the time the wait ends. The key
+    is gone once the wait is over, so the retry sees that too. A JSON-ready dict."""
     import hashlib
     comments = (d.get('comments') or {}).get('nodes') or []
     reviews = (d.get('reviews') or {}).get('nodes') or []
     extra = {} if waits is None else {'waits': sorted(int(m) for m in waits)}
+    end = readyreview.wait_end(d)
+    if end is not None:
+        extra['ready_wait'] = end
     return {**extra, 'head': d.get('headRefOid') or '',
             'decision': codex_decision(d)[0],
             'codex': sorted([c.get('createdAt') or '', hashlib.sha1((c.get('body') or '').encode()).hexdigest()[:12]]

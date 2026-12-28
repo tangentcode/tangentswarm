@@ -344,6 +344,9 @@ class Promoter:
         net = self.net_due(now)  # tangentswarm #754 (Codex on PR #759): a PR waits for its MinBot check
         if net:
             return f"MinBot safety net: {', '.join(net)} wait(s) for a MinBot result"
+        ready = self.ready_due(now)  # tangentswarm #889: only time ended the wait of a PR marked ready
+        if ready:
+            return f"Codex did not review the ready PR(s) {', '.join(ready)} in time: MinBot check again"
         if now - self.cascade_at >= WAITERS_EVERY:
             return waiters_due(now)
         return None
@@ -361,6 +364,17 @@ class Promoter:
         kicked = self.__dict__.setdefault('net_kicked', {})
         self.net_pending = [k for k in keys if now - kicked.get(k, float('-inf')) >= minbotnet.LOST_AFTER]
         return self.net_pending
+
+    def ready_due(self, now):
+        """tangentswarm #889: the failed MinBot checks whose wait for Codex's own review of a PR
+        marked ready ended by time (readyreview.due), less those this daemon ran a cascade for in
+        the last minbotnet.LOST_AFTER s. No event comes then, so an idle board would leave the PR.
+        Kept in ready_pending; queue_cascade marks them only once the request was queued."""
+        from . import advance, minbotnet, readyreview
+        kicked = self.__dict__.setdefault('ready_kicked', {})
+        keys = sorted(readyreview.due(advance.load_failed(), now))
+        self.ready_pending = [k for k in keys if now - kicked.get(k, float('-inf')) >= minbotnet.LOST_AFTER]
+        return self.ready_pending
 
     def work_sha(self):
         """origin work's SHA via git ls-remote (no API quota), or None on an error."""
@@ -998,6 +1012,10 @@ class Promoter:
             for k in getattr(self, 'net_pending', None) or []:
                 kicked[k] = self.cascade_at
             self.net_pending = []
+            kicked = self.__dict__.setdefault('ready_kicked', {})  # tangentswarm #889, the same rule
+            for k in getattr(self, 'ready_pending', None) or []:
+                kicked[k] = self.cascade_at
+            self.ready_pending = []
         say(f"{why}: cascade {note}")
 
     def drain(self):

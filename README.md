@@ -2275,6 +2275,18 @@ change differs from the last Codex-clean head only in `scripts/affected-tests` a
 affected-tests". Any other file that differs, or whose lines moved to another place, gets a
 Codex review.
 
+Codex also reviews a PR by itself when a draft is marked ready, with no `@codex review`
+(tangentswarm #889, `tangentswarm.readyreview`). The review comes about 1 to 4 minutes later. So
+a clean result that is older than the last ready event of the PR (a carried one, or one of
+the same head) is not final yet. The MinBot check (`advance.minbot_check`, all boards), hr-gate
+condition 4 and `p6merge` wait until Codex posts a result for the head after that event, or
+until `SWARM_READY_REVIEW_WAIT` s (300; 0: no wait) passed. While Codex's summary says a review of
+the head is running, they wait at most `SWARM_READY_REVIEW_RUN_WAIT` s (1800). The PR stays in
+Auto Review. When only time ends the wait, swarm-promoted queues a cascade that checks the
+platform PR again; the Project 6 board pass does it for its PRs. Each `codex-result` row, and
+the round row of an `unlogged ask`, says in `trigger` what started the review: `comment` (an
+`@codex review`), `marked-ready` or `unknown`. `swarm-codex-rounds` prints the count of each.
+
 MethBot gets POSTs only for the Project 6 repos (`tangentcode/tangentswarm`,
 `tangentcode/methodology`, `tangentcode/minbot`; tangentswarm #19, #89, #356): one POST to the URL in
 `~/.config/tangentswarm/methbot-alert-url` with the bearer key in `methbot-alert-key`.

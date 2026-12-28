@@ -80,7 +80,7 @@ import re
 import time
 from pathlib import Path
 
-from . import alerts, board, localcfg, p6cap, stacked, statematrix
+from . import alerts, board, localcfg, p6cap, readyreview, stacked, statematrix
 
 # tangentswarm #220: the repos are those of every board that runs the swarm flow
 # (board.flow_repos(), read at call time); a "manager" board's bot merges its own PRs.
@@ -113,7 +113,7 @@ FIELDS = """number state isDraft baseRefName headRefOid headRefName headReposito
  branchCommits: commits(last:100){nodes{commit{oid}}}
  commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename
   ...on CheckRun{name status conclusion isRequired(pullRequestNumber:%d)}
-  ...on StatusContext{context state isRequired(pullRequestNumber:%d)}}}}}}}""" + ' ' + stacked.FIELDS
+  ...on StatusContext{context state isRequired(pullRequestNumber:%d)}}}}}}}""" + ' ' + stacked.FIELDS + ' ' + readyreview.FIELDS
 
 CARD_Q = """query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){
   issueOrPullRequest(number:$n){...on PullRequest{projectItems(first:20){nodes{id project{id}}}}
@@ -349,7 +349,8 @@ def waits(pr, head, repo=None):
     """The reasons of problems(pr, head, repo=repo) that are only a wait for review (tangentswarm
     #270): the PR is a draft, Codex has no result on the head yet (no review, or a running or
     missing summary), Codex has not reviewed the head since the swarm marked the draft ready
-    (draftclean, tangentswarm #486), required CI still runs. A failed check, Codex findings or
+    (draftclean, tangentswarm #486) or its own review of the ready PR can still come
+    (readyreview, tangentswarm #889), required CI still runs. A failed check, Codex findings or
     anything else is not a wait."""
     if not pr or pr.get('state') != 'OPEN' or (pr.get('headRefOid') or '') != head:
         return []
@@ -368,11 +369,13 @@ def waits(pr, head, repo=None):
 
 
 def fresh_problem(pr, head, repo):
-    """tangentswarm #486: why the Codex result on head is not final yet (draftclean), or None."""
-    if not repo or (pr.get('headRefOid') or '') != head:
+    """Why the Codex result on head is not final yet, or None: the swarm readied it on a
+    draft-time result (draftclean, tangentswarm #486; needs repo), or it waits for the review
+    that Codex starts when a draft is marked ready (readyreview, tangentswarm #889)."""
+    if (pr.get('headRefOid') or '') != head:
         return None
     from . import draftclean
-    return draftclean.problem(pr, repo)
+    return (draftclean.problem(pr, repo) if repo else None) or readyreview.problem(pr)
 
 
 def only_waits(pr, head, why, repo=None):

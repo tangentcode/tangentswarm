@@ -1737,7 +1737,9 @@ class Executor:
             # Codex on PR #380: a clean result carried from another head is not a Codex review of
             # this head, so it logs no round (codexrounds.result)
             reviewed = status == 'findings' or advance.codex_decision(full, carry=False)[0] == 'clean'
-            codexrounds.result(a.pr, full.get('headRefOid'), status, detail, repo=self.repo, reviewed=reviewed)
+            from . import readyreview  # tangentswarm #889: what started the review
+            codexrounds.result(a.pr, full.get('headRefOid'), status, detail, repo=self.repo, reviewed=reviewed,
+                               trigger=readyreview.trigger(full, full.get('headRefOid')) if reviewed else None)
         if status == 'findings':
             from . import edgecases
             classes = edgecases.relay_lines(full)  # tangentswarm #583: the P0/P1 titles so far
