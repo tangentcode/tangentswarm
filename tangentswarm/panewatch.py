@@ -122,7 +122,7 @@ def asked(screen):
         return None
     last = lines[-1].strip().rstrip('*_` ')
     text = '\n'.join(lines)
-    if last.endswith('?') or stophook.WAITING_RE.search(text[-600:]):
+    if last.endswith('?') or stophook.WAITING_RE.search(text, max(0, len(text) - 600)):
         return ' '.join(l.lstrip('●- ').strip() for l in lines)[-1200:]
     return None
 
