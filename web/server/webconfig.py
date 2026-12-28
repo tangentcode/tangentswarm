@@ -39,6 +39,9 @@ SITE_SECRET_FILE = 'site-session-secret'    # in the config directory, mode 0600
 # Table view ID of a row of such a repo is this prefix and its number (mb-5), not the label of
 # its board (meth-5). They are [web] repo_prefixes; an empty entry is no prefix.
 
+# The tmux windows that are no agent (tangentswarm #895). [web] utility_windows replaces the list.
+DEFAULT_UTILITY_WINDOWS = ('claude-swarm-shells',)
+
 # The short title of each bar of the usage strip, keyed by account (tangentswarm #661,
 # Michal 2026-12-17). [web] bar_labels replaces any of them; an empty or unknown entry is ignored.
 DEFAULT_BAR_LABELS = {
@@ -91,6 +94,16 @@ def board_labels():
 def repo_prefixes():
     """{"owner/repo": prefix}: [web] repo_prefixes. Keys are lower case."""
     return _labels('repo_prefixes')
+
+
+def utility_windows():
+    """The tmux windows that are no agent (tangentswarm #895), so the Table view never shows them
+    as an interactive session: [web] utility_windows (DEFAULT_UTILITY_WINDOWS when it is no
+    list), and always the window of the Merge Queue runner."""
+    from tangentswarm import mergequeue
+    names = get('utility_windows')
+    names = names if isinstance(names, list) else DEFAULT_UTILITY_WINDOWS
+    return {n.strip() for n in names if isinstance(n, str) and n.strip()} | ({mergequeue.WINDOW} - {''})
 
 
 def web_root():

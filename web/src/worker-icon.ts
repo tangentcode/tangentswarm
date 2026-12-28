@@ -13,7 +13,7 @@
 // index as the worker badge of the board cards (server/worker-index.mts). A row is the issue
 // and its linked PRs: the best worker of any of them is the worker of the row.
 // This file is plain data and strings, so it is tested in node.
-import { RANK, workerIndex, type Worker } from '../server/worker-index.mts';
+import { beats, isInteractive, workerIndex, type Worker } from '../server/worker-index.mts';
 
 export type Index = Map<string, Worker>;
 export type IconState = { cls: string; label: string };
@@ -34,10 +34,16 @@ export function bestWorker(idx: Index | null | undefined, refs: string[]): Worke
   let best: Worker | null = null;
   for (const r of refs) {
     const w = idx ? idx.get(r.toLowerCase()) : undefined;
-    if (w && (!best || RANK[w.kind] > RANK[best.kind])) best = w;
+    if (w && (!best || beats(w, best))) best = w;
   }
   return best;
 }
+
+// An interactive session (#895) is blue: a disk while its agent runs, a ring when none runs.
+const LIVE_WORDS: Record<string, string> = {
+  working: 'working', idle: 'idle at prompt', limit: 'waits for its usage limit to reset',
+  blocked: 'blocked on a screen that needs attention',
+};
 
 // The state of the icon. idx null: the windows snapshot is not loaded yet, so the state is not
 // known. needsInput: the ticket's card (or a linked PR) is in Needs Input; a live Claude still
@@ -47,6 +53,7 @@ export function iconState(idx: Index | null | undefined, refs: string[], needsIn
   const w = bestWorker(idx, refs);
   if (w && w.kind === 'live') {
     const s = w.state;
+    if (isInteractive(w)) return { cls: 'user', label: `interactive session: ${LIVE_WORDS[s] || 'live'} (${w.window})` };
     if (s === 'working') return { cls: 'working', label: `worker: working (${w.window})` };
     if (s === 'idle') return { cls: 'idle', label: `worker: idle at prompt (${w.window})` };
     if (s === 'limit') return { cls: 'limit', label: `worker: waits for its usage limit to reset (${w.window})` };
@@ -57,6 +64,7 @@ export function iconState(idx: Index | null | undefined, refs: string[], needsIn
   if (needsInput) return { cls: 'input', label: `worker: needs input${w ? ` (${w.window})` : ''}` };
   if (!w) return { cls: 'none', label: 'worker: no worker yet' };
   if (w.kind === 'parked') return { cls: 'parked', label: `worker: parked (${w.window})` };
+  if (isInteractive(w)) return { cls: 'user-off', label: `interactive session: no agent runs now (${w.window})` };
   if (w.kind === 'found') return { cls: 'parked', label: `worker: parked, found from its transcript (${w.window})` };
   return { cls: 'dead', label: `worker: no Claude runs in its window (${w.window})` };
 }
@@ -112,4 +120,5 @@ export function paintIcons(root: ParentNode, idx: Index | null | undefined): voi
 const key = (...cls: string[]): string => cls.map((c) => `<span class="wicon w-${c}"></span>`).join('');
 export const ICON_LEGEND = `<span class="k">${key('working', 'idle', 'blocked')} live worker: working, idle, blocked (click for its screen)</span>`
   + `<span class="k">${key('parked', 'input')} worker not running: parked, needs input or no Claude</span>`
-  + `<span class="k">${key('none')} worker never started</span>`;
+  + `<span class="k">${key('none')} worker never started</span>`
+  + `<span class="k">${key('user', 'user-off')} interactive session: agent runs, no agent runs now</span>`;

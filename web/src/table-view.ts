@@ -4,7 +4,8 @@
 // closes no shown issue has its own row with only its diamond. Canceled items are left out, and
 // Done items too, except the ones closed or merged in the Done window (#631). main.ts draws the HTML; this file is plain data and strings, so it is tested in node.
 import { boardKeyOf, boardTag, columnOfStatus, columnOrder, idPrefix, sharedColumns, type Board, type Card, type Tag } from './board-lanes.ts';
-import { ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
+import { WINDOW_PREFIX, isInteractive, windowKey } from '../server/worker-index.mts';
+import { bestWorker, ICON_LEGEND, iconHtml, iconState, isNeedsInput, refOf as workerRef, type IconState, type Index } from './worker-icon.ts';
 import { replyHtml, replyTarget, type ReplyOf } from './needs-input-reply.ts';
 import { fmtStamp } from './display-tz.ts';
 import { labelClass, labelHtml, mergeLabels } from './label-pill.ts';
@@ -26,7 +27,7 @@ export type Row = {
   board: Tag;
   boardColumns: string[];     // the columns of the row's board: the others are hatched
   ticketColumns: string[];    // the columns of the row's board that accept a ticket (#832)
-  kind: 'issue' | 'pr' | 'note';
+  kind: 'issue' | 'pr' | 'note' | 'session';   // session: an interactive window with no ticket row (#895)
   repo: string;
   number: number | null;
   title: string;
@@ -42,6 +43,7 @@ export type Row = {
   moved: number;              // ms: the last move of the row's card or of a linked PR card
   recent: number;             // ms: the last move or update of the row's card or a linked PR
   gone?: string;              // why the normal view leaves the card out (a search row only, #634)
+  session?: { ref: string; branch: string };   // of a session row: its key in the worker index, its branch
   dim?: string;               // a search match that the filters hide: why (#634)
 };
 export type Group = { tag: Tag | null; rows: Row[] };
@@ -61,6 +63,8 @@ export type Table = {
   labels: LabelPill[];        // the label filter pills above Ticket (#719)
   labelSolo: string;          // the soloed label (#719), as the pill shows it; '' when none
   labelRows: number;          // the rows that the label filter hides (not those of hidden columns)
+  ticketRows: Row[];          // the rows of all boards that the interactive windows join with (#895)
+  sessions: string;           // the session rows it was built with (sessionSig)
 };
 // A label filter pill (#719): the label, the number of shown-board rows that have it, and its state.
 // off: its rows are filtered out (a hidden label, or any other label while one is soloed).
@@ -363,9 +367,10 @@ export const byId = (a: Row, b: Row): number =>
 // The ID of a row (#638): its ID prefix and its number, for example meth-634. The prefix is the
 // repo's own prefix when the config gives one (#770: mb-5 for tangentcode/minbot), else the
 // short tag of its board.
-export const rowId = (r: { board: Tag; repo?: string; number: number | null }): string =>
-  `${idPrefix(r.board, r.repo)}-${r.number ?? 'draft'}`;
-export const WORKER_ORDER = ['working', 'limit', 'idle', 'blocked', 'input', 'parked', 'dead', 'none', 'unknown'];
+// A session row has no ticket: its ID is "tmux" (#895).
+export const rowId = (r: { board: Tag; repo?: string; number: number | null; kind?: Row['kind'] }): string =>
+  (r.kind === 'session' ? r.board.label : `${idPrefix(r.board, r.repo)}-${r.number ?? 'draft'}`);
+export const WORKER_ORDER = ['working', 'limit', 'idle', 'user', 'blocked', 'input', 'user-off', 'parked', 'dead', 'none', 'unknown'];
 // The rank of a row's worker icon state; a row with no icon (done, or gone) is after all of them.
 export function workerRank(r: Row, workers: Index | null | undefined): number {
   if (r.done || r.gone) return Infinity;
@@ -388,7 +393,7 @@ export function sortRows(rows: Row[], columns: string[], sort: SortKey, rev = fa
     });
   }
   const at = new Map(columns.map((c, i) => [c, i]));
-  const far = (r: Row): number => Math.max(...r.marks.map((m) => at.get(m.column) ?? -1));
+  const far = (r: Row): number => Math.max(-1, ...r.marks.map((m) => at.get(m.column) ?? -1));
   const cmp: Record<SortKey, (a: Row, b: Row) => number> = {
     created: (a, b) => (b.created - a.created) || byNumber(a, b),
     furthest: (a, b) => (far(b) - far(a)) || (b.moved - a.moved) || (b.created - a.created) || byNumber(a, b),
@@ -408,6 +413,45 @@ export function sortStale(t: Table, data: SortData): boolean {
   return t.groups.some((g) => sortRows(g.rows, t.columns, t.sort, t.rev, data).some((r, i) => r !== g.rows[i]));
 }
 
+// ---- interactive sessions (tangentswarm #895) ------------------------------------------------
+// The outer join of the ticket rows with the interactive windows of the Windows view. A window
+// whose ticket row shows it (it is the best worker of the row) has no row of its own: the icon
+// of that row is blue. Each other interactive window has a row with no mark, so it also shows
+// when its ticket is done, or has a worker of the swarm.
+const SESSION_TAG: Tag = { key: 'interactive', label: 'tmux', name: 'Interactive sessions' };
+export function sessionRows(tickets: Row[], workers: Index | null | undefined): Row[] {
+  const joined = new Set<string>();
+  for (const r of tickets) {
+    if (r.done || r.gone) continue;   // it has no icon
+    const w = bestWorker(workers, rowRefs(r));
+    if (w && w.kind !== 'parked' && isInteractive(w)) joined.add(windowKey(w.pane));
+  }
+  const out: Row[] = [];
+  for (const [ref, w] of workers || []) {
+    if (!ref.startsWith(WINDOW_PREFIX) || joined.has(ref) || w.kind === 'parked') continue;
+    const at = (w.about?.at || 0) * 1000;
+    out.push({
+      key: ref, board: SESSION_TAG, boardColumns: [], ticketColumns: [], kind: 'session',
+      repo: w.about?.repo || '', number: null, title: w.window, url: '', labels: [], column: '', marks: [],
+      items: [], prs: 0, done: false, created: 0, moved: at, recent: at,
+      session: { ref, branch: w.about?.branch || '' },
+    });
+  }
+  return out;
+}
+const sessionSig = (rows: Row[]): string => JSON.stringify(rows.map((r) => [r.key, r.title, r.repo, r.session?.branch]));
+// Whether a new windows snapshot adds, drops or changes a session row, or its activity times
+// change the order of the table: then main.ts draws the table again. The state of a session is
+// not a part: paintIcons paints it in place, and sortStale checks the worker sort.
+export function sessionsStale(t: Table, workers: Index | null | undefined): boolean {
+  const rows = sessionRows(t.ticketRows, workers);
+  if (sessionSig(rows) !== t.sessions) return true;
+  if (!rows.length || (t.sort !== 'recent' && t.sort !== 'furthest')) return false;   // the sorts by time of move
+  const fresh = new Map(rows.map((r) => [r.key, r]));
+  return t.groups.some((g) => sortRows(g.rows.map((r) => fresh.get(r.key) || r), t.columns, t.sort, t.rev)
+    .some((r, i) => r.key !== g.rows[i].key));
+}
+
 // ---- search (tangentswarm #634) ------------------------------------------------------------
 // The text that the search box matches: the ID (ID prefix and number, as "imp-2" or "mb-5"), the
 // number ("#2", "repo#2", "owner/repo#2"), the title and the labels, and the number and title
@@ -416,6 +460,7 @@ const refTexts = (label: string, repo: string, n: number | null): string[] =>
   (n ? [`${label}-${n}`, `#${n}`, `${repo.split('/').pop() || ''}#${n}`, `${repo}#${n}`] : []);
 export function searchText(r: Row): string {
   const parts = [...refTexts(idPrefix(r.board, r.repo), r.repo, r.number), r.title, ...r.labels];
+  if (r.session) parts.push(rowId(r), r.repo, r.session.branch);
   for (const m of r.marks) if (m.kind === 'pr') parts.push(...refTexts(idPrefix(r.board, m.repo), m.repo, m.number), m.title);
   return parts.join('\n').toLowerCase();
 }
@@ -424,6 +469,8 @@ export function matchRow(r: Row, query: string): boolean {
   const text = searchText(r);
   return query.toLowerCase().split(/\s+/).filter(Boolean).every((w) => text.includes(w));
 }
+
+const isTicket = (r: Row): boolean => r.kind !== 'pr' && r.kind !== 'session';
 
 // The table for a pick: "all", one board key, or a list of board keys (#637). The columns are the shared columns of all loaded
 // boards (board-lanes.ts) without Canceled, and with Done last (it holds only the items closed
@@ -449,6 +496,11 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const shownBoards = boards.filter((b) => onScreen(boardKeyOf(b)));
   const now = o.now ?? Date.now();
   const rows = tableRows(boards, onScreen, o.doneDays, now).filter((r) => onScreen(r.board.key));
+  // The interactive windows (#895) join with the rows of all boards, so a window whose ticket is
+  // on a board not picked gets no row. The session rows are on no board: they show for each pick.
+  const ticketRows = all ? rows.slice() : tableRows(boards, () => true, o.doneDays, now);
+  const sessions = sessionRows(ticketRows, o.workers);
+  rows.push(...sessions);
   const query = (o.query || '').trim();
   // Lower-case name -> the name as given, so a column counts once in any case.
   const soloed = new Map((o.solo || []).map((c) => c.trim()).filter(Boolean).map((c) => [c.toLowerCase(), c]));
@@ -494,7 +546,7 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   }
   const only = columns.filter((c) => shownBoards.some((b) => !(b.columns || []).includes(c)));
   const hidden = columns.filter((c) => hiddenSet.has(c.toLowerCase()));
-  const isHid = (r: Row): boolean => r.marks.every((m) => hiddenSet.has(m.column.toLowerCase()));
+  const isHid = (r: Row): boolean => r.marks.length > 0 && r.marks.every((m) => hiddenSet.has(m.column.toLowerCase()));
   // The label filter (#719): hidden labels, or a soloed label.
   const hidLabels = new Set(o.hiddenLabels.map((x) => x.toLowerCase()));
   const labelSoloK = (o.labelSolo || '').trim().toLowerCase();
@@ -522,6 +574,8 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   const groups: Group[] = lanes && (all || shownBoards.length > 1)
     ? groupBoards.map((b) => ({ tag: boardTag(b), rows: sorted(shown.filter((r) => r.board.key === boardKeyOf(b))) }))
     : [{ tag: null, rows: sorted(shown) }];
+  const lane = shown.filter((r) => r.kind === 'session');
+  if (groups[0]?.tag && lane.length) groups.push({ tag: SESSION_TAG, rows: sorted(lane) });
   // The count of a column label (#633): its distinct items. A PR that closes two issues is one
   // item. The rows hidden by the column count too, so a struck-out label says what it hides.
   const seen = new Map<string, Set<string>>();
@@ -553,12 +607,12 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
   for (const r of lit) for (const m of r.marks) if (m.kind === 'pr') prKeys.add(refOf(m.repo, m.number) || `${r.key}:pr`);
   return {
     columns, only, groups,
-    issues: lit.filter((r) => r.kind !== 'pr' && !r.done).length,
+    issues: lit.filter((r) => isTicket(r) && !r.done).length,
     prs: prKeys.size,
     done: lit.filter((r) => r.done).length,
     hidden,
     hiddenRows: rows.filter(isHid).length,
-    shown: lit.filter((r) => r.kind !== 'pr').length,
+    shown: lit.filter(isTicket).length,
     counts,
     sort: o.sort,
     rev: o.rev,
@@ -571,6 +625,8 @@ export function buildTable(boards: Board[], pick: string | string[], lanes: bool
     labels,
     labelSolo: labelSoloK ? (labels.find((p) => p.solo)?.name || labelSoloK) : '',
     labelRows: rows.filter((r) => !isHid(r) && isLabelOut(r)).length,
+    ticketRows,
+    sessions: sessionSig(sessions),
   };
 }
 
@@ -734,7 +790,9 @@ export function whyHtml(r: Row, st: WhyState | undefined, now: number = Date.now
 // The worker icon of a row (#639): the ticket and its linked PRs, and whether one of them is in
 // Needs Input. A done row has none, and neither has a canceled or closed row that only the
 // search shows (gone).
+// The one ref of a session row is its window (#895).
 export function rowRefs(r: Row): string[] {
+  if (r.session) return [r.session.ref];
   const refs: string[] = [];
   const add = (k: string) => { if (k && !refs.includes(k)) refs.push(k); };
   add(workerRef(r.repo, r.number));
@@ -744,7 +802,8 @@ export function rowRefs(r: Row): string[] {
 const rowNeedsInput = (r: Row): boolean => r.marks.some((m) => !m.offboard && isNeedsInput(m.column));
 export function rowIcon(r: Row, workers: Index | null | undefined): string {
   if (r.done || r.gone) return '';
-  return iconHtml(rowRefs(r), `Worker: ${rowId(r)} ${r.title || ''}`.trim(), rowNeedsInput(r), workers);
+  const label = r.session ? `Interactive session: ${r.title}` : `Worker: ${rowId(r)} ${r.title || ''}`.trim();
+  return iconHtml(rowRefs(r), label, rowNeedsInput(r), workers);
 }
 // The state of a row's icon, as rowIcon draws it (the worker sort, #717).
 export const rowIconState = (r: Row, workers: Index | null | undefined): IconState =>
@@ -764,6 +823,7 @@ const HOUR_MS = 3600000;
 // PRs (owner/repo#n), and item:<id> for the board item of each of their cards. A Status move by
 // hand comes as a projects_v2_item webhook with no repo and no number: only the item id (#664).
 export function rowKeys(r: Row): string[] {
+  if (r.session) return [];   // no ticket, so no events
   const keys = rowRefs(r);
   for (const id of r.items || []) if (id && !keys.includes(`item:${id}`)) keys.push(`item:${id}`);
   return keys;
@@ -805,6 +865,7 @@ export function heatOf(ms: number): Heat {
 // the age in its heat color. A click opens the event history of the row (main.ts, .age).
 export function ageCell(r: Row, touched: Touched | null | undefined, now: number): string {
   if (r.done) return '<td class="t age age-done" title="done">\u2713</td>';
+  if (r.session) return '<td class="t age age-none" title="an interactive session has no ticket events">-</td>';
   const t = lastTouch(r, touched);
   if (!t) return `<td class="t age age-none clickable" title="${esc(touched ? 'no real touch in the events of the last 14 days: click for its events' : 'loading the touch times')}">-</td>`;
   const age = Math.max(0, now - t);
@@ -900,7 +961,7 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
   }).join('');
   const href = safeUrl(r.url);
   // One ID cell (#638): the board tag and the number. The tooltip names the board and repo.
-  const tip = `${r.board.name} - ${r.number ? `${r.repo}#${r.number}` : 'draft'}`;
+  const tip = r.session ? 'an interactive tmux session with no open ticket row' : `${r.board.name} - ${r.number ? `${r.repo}#${r.number}` : 'draft'}`;
   const id = href
     ? `<a class="tnum" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="${esc(tip)}">${esc(rowId(r))}</a>`
     : `<span class="tnum" title="${esc(tip)}">${esc(rowId(r))}</span>`;
@@ -909,13 +970,15 @@ function rowHtml(r: Row, t: Table, cue?: MarkCue, workers?: Index | null, touche
     const dim = r.dim ? ` title="${esc(`normally filtered out: ${r.dim}`)}"` : '';
   const lone = r.noIssue === 'none' ? '<span class="lbl lone">no linked issue</span>'
     : r.noIssue === 'hidden' ? '<span class="lbl lone" title="the issues this PR closes are not shown here">issue not shown</span>' : '';
-  // A row click opens its popover (#638): main.ts finds the row by data-key.
-  return `<tr class="row clickable${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}" data-key="${esc(r.key)}"${dim}>${cells}`
+  const where = r.session ? [r.repo, r.session.branch].filter(Boolean).join(' ') : '';
+  const sess = r.session ? `<span class="lbl lone">interactive</span>${where ? ` <span class="muted small">${esc(where)}</span>` : ''}` : '';
+  // A row click opens its popover (#638): main.ts finds the row by data-key. A session row has none.
+  return `<tr class="row${r.session ? ' session' : ' clickable'}${r.done ? ' done' : ''}${r.dim ? ' dim' : ''}" data-key="${esc(r.key)}"${dim}>${cells}`
     + `<td class="t id mono">${id}</td>`
     + createdCell(r, now)
     + ageCell(r, touched, now)
     + `<td class="t wk">${rowIcon(r, workers)}</td>`
-    + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${lone}${prs}</td></tr>`;
+    + `<td class="t ttl">${esc(r.title || '(no title)')}${labels}${lone}${prs}${sess}</td></tr>`;
 }
 
 // The popover of a row (#638): the issue (or the row's own card) and each of its PRs, one item
@@ -1024,7 +1087,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
   }).join('');
   const body = t.groups.map((g) => {
     const head = g.tag
-      ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.rows.filter((r) => r.kind !== 'pr' && !r.done).length} open issues</span></td></tr>`
+      ? `<tr class="tv-lane"><td colspan="${n}"><span class="btag" title="${esc(g.tag.name)}">${esc(g.tag.label)}</span><span class="cnt">${g.tag.key === SESSION_TAG.key ? `${g.rows.length} ${g.rows.length === 1 ? 'session' : 'sessions'}` : `${g.rows.filter((r) => r.kind !== 'pr' && !r.done).length} open issues`}</span></td></tr>`
       : '';
     return head + g.rows.map((r) => rowHtml(r, t, cue, workers, touched, now, why)).join('');
   }).join('');
@@ -1041,7 +1104,7 @@ export function tableHtml(t: Table, cue?: MarkCue, workers: Index | null = null,
       t.labelRows ? `${t.labelRows} ${t.labelRows === 1 ? 'row is' : 'rows are'} hidden by the label filter${t.labelSolo ? ` (focus: ${esc(t.labelSolo)})` : ''}. Click a label pill above Ticket to change it.` : '',
     ].filter(Boolean).join(' ')}</td></tr>`
     : '';
-  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working"></span>', 'worker state (working first, then usage limit, idle, blocked or needs input, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
+  return `<table class="tv-table"><thead><tr>${heads}${sortHead(t, 'id', 'id', 'ID', 'board tag, then number')}${sortHead(t, 'cage', 'created', '\u23f3', 'the time since the ticket was created (newest first)', CREATED_TIP)}${sortHead(t, 'age', 'age', '\u23f1', 'the time since the last real touch (shortest first)', AGE_TIP)}${sortHead(t, 'wk', 'worker', '<span class="wicon w-working"></span>', 'worker state (working first, then usage limit, idle, interactive, blocked or needs input, interactive with no agent, parked, no Claude, no worker)', 'Click an icon in a row for its screen.')}<th class="t ttl">${headbarHtml(t)}Ticket</th></tr></thead><tbody>${body}${note}</tbody></table>`;
 }
 
 export const AGE_TIP = 'time since the last real work or move on the issue or its PRs (green: fresh, yellow, orange, red: stuck for 2h or more; a check mark: done). Noise and skipped events do not count. Click a cell for its events.';
