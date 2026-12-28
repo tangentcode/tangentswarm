@@ -135,7 +135,7 @@ def test_michals_answer_by_a_move_to_backlog_keeps_its_answer_and_fills():
 def test_a_project_6_card_that_leaves_in_progress_for_backlog_parks_first_then_fills():
     b = board.for_repo(P6[0])
     acts = W.classify('projects_v2_item', move(board.IN_PROGRESS, board.BACKLOG, b, who=MINBOT), poke=False)
-    assert [a.kind for a in acts] == ['park', 'fill']
+    assert [a.kind for a in acts] == ['park', 'backlog_hold', 'fill']  # tangentswarm #898: the hold before the fill
 
 
 # -- rule 3: a fast-track label on an open issue of the board ----------------------------------

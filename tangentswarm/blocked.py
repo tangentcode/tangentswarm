@@ -56,6 +56,12 @@ sweep). A PR moved there by hand (from Needs Input, for example) with an open bl
 the right way: its issue gets the link and the label, and the PR gets the label. One with no
 open blocker goes back to In Progress and its worker is resumed.
 
+tangentswarm #898: a blocked item never sits in Backlog (hold_backlog). An issue or PR in Backlog
+with the label, or with an open native blocker, goes to Blocked, and an issue with an open link
+gets the label first. swarm-webhook runs it when the label is added and when a card comes into
+Backlog by anyone's move; each sweep runs it on every Backlog card (backlog), which also finds a
+link that was added to a card already in Backlog.
+
 The latest comment with a `Blocked by:` line names the current comment blockers. The lift is safe to
 run again: a lift comment already posted after the latest hold comment is not posted twice,
 and the label removal and the wake are tried again on the next pass until they are done.
@@ -243,6 +249,17 @@ def card_of(node, repo):
         if b is not None and (it.get('project') or {}).get('id') == b.id:
             return it.get('id'), board.column(it.get('fieldValueByName'))
     return None, None
+
+
+def card_now(gql, item, repo, n):
+    """card_of(), and for an issue of a repo with another owner than its board's, the card read from
+    the project itself: GitHub leaves it out of the issue's projectItems (tangentswarm #544)."""
+    from . import board, boards
+    card, col = card_of(item, repo)
+    b = board.for_repo(repo)
+    if card is None and (item or {}).get('__typename') == 'Issue' and boards.cross_owner(b, repo):
+        return boards.content_item(gql, b, repo, n)
+    return card, col
 
 
 # -- the side effects -------------------------------------------------------------------------
@@ -708,7 +725,7 @@ def next_step(repo, n, blockers, head, key, gql=None, move=None, owner=None, res
     if not item or item.get('state') != 'OPEN':
         return f"{repo}#{n} is {((item or {}).get('state') or 'gone').lower()}: no next step"
     kind = 'pr' if item.get('__typename') == 'PullRequest' else 'issue'
-    card, col = card_of(item, repo)
+    card, col = card_now(gql, item, repo, n)
     if key.startswith(UNHELD_KEY) and (col not in (board.BLOCKED, board.IN_PROGRESS) or is_blocked(_names(item))):
         # tangentswarm #847: no hold was lifted, so a PR that moved on gets no merge wake
         return f"{repo}#{n} is in {col or 'no column'} now or is held: left as it is"
@@ -925,6 +942,7 @@ def sweep(gql=None, sh=None, repos=None, blocker=None, wake=None, dry=False, out
         if out:
             out(f"{r['state']}: {r['why']}")
     if not dry:  # tangentswarm #607: the PRs of a held issue follow its hold
+        results += backlog(gql=gql, sh=sh, repos=repos, wake=wake, out=out)  # tangentswarm #898
         results += follow(gql=gql, sh=sh, repos=repos, wake=wake, out=out)
         results += unheld(gql=gql, sh=sh, repos=repos, wake=wake, out=out)  # tangentswarm #847
     return results
@@ -1435,6 +1453,154 @@ def _hold_unheld(repo, n, held, gql, sh, sits):
     if not sits(item):
         return left
     return _follow_in_blocked(repo, n, item, held, gql, sh)
+
+
+# -- tangentswarm #898: a blocked item never sits in Backlog -----------------------------------------
+
+# every open card of a project with what can block it; issueDependenciesSummary.blockedBy counts the
+# OPEN native blockers, so the sweep needs no REST read for each Backlog issue
+BACKLOG_Q = """query($org:String!,$n:Int!,$c:String){organization(login:$org){projectV2(number:$n){
+ items(first:100, after:$c, query:"is:open"){pageInfo{hasNextPage endCursor} nodes{
+  fieldValueByName(name:"Status"){...on ProjectV2ItemFieldSingleSelectValue{name optionId}}
+  content{__typename
+   ...on Issue{number state repository{nameWithOwner} labels(first:50){nodes{name}} issueDependenciesSummary{blockedBy}}
+   ...on PullRequest{number state repository{nameWithOwner}}}}}}}}"""
+
+
+def backlog_cards(gql, b):
+    """[(repo, n)] of the open cards in Backlog of board b's project that may be blocked: an issue
+    with the label or an open native blocker, and every PR (a PR there is rare; hold_backlog
+    reads its blockers). A failed read raises."""
+    from . import board, blockers as N
+    out, cursor = [], None
+    while True:
+        items = gql(BACKLOG_Q, org=b.owner, n=b.number, c=cursor)['organization']['projectV2']['items']
+        for it in items['nodes']:
+            c = (it or {}).get('content') or {}
+            repo = (c.get('repository') or {}).get('nameWithOwner')
+            if not repo or c.get('number') is None or c.get('state') != 'OPEN' or \
+                    board.column(it.get('fieldValueByName')) != board.BACKLOG:
+                continue
+            links = N.enabled() and (c.get('issueDependenciesSummary') or {}).get('blockedBy')
+            if c.get('__typename') == 'PullRequest' or is_blocked(_names(c)) or links:
+                out.append((repo, int(c['number'])))
+        if not items['pageInfo']['hasNextPage']:
+            return out
+        cursor = items['pageInfo']['endCursor']
+
+
+def backlog(gql=None, sh=None, repos=None, wake=None, out=None):
+    """tangentswarm #898: one pass over the Backlog cards of the swarm boards (never a board with a
+    manager bot: it runs its own flow). Each blocked one goes to Blocked (hold_backlog reads it
+    again under its lock). Returns [{'repo', 'n', 'state', 'why'}] of the items it moved or
+    failed on. One failed board or item never stops the rest."""
+    from . import board
+    gql, sh = gql or _gql(), sh or _sh
+    repos = list(repos if repos is not None else board.all_repos())
+    results, read = [], {}
+
+    def add(r, repo, n):
+        if r['state'] in ('blocked', 'returned', 'error'):
+            r.update(repo=repo, n=n)
+            results.append(r)
+            if out:
+                out(f"{r['state']}: {r['why']}")
+    for b in board.BOARDS:
+        if b.manager or not b.option.get(board.BLOCKED) or not any(x in repos for x in b.repos):
+            continue
+        key = (b.owner, b.number)  # the parts of one project share one read (tangentswarm #594)
+        try:
+            if key not in read:
+                read[key] = backlog_cards(gql, b)
+        except Exception as e:
+            read[key] = []
+            add(_res('error', f"Project {b.number}: its Backlog could not be read ({type(e).__name__}: "
+                              f"{str(e)[:120]})"), None, None)
+        for repo, n in read[key]:
+            if repo not in b.repos or repo not in repos:
+                continue
+            try:
+                r = hold_backlog(repo, n, gql=gql, sh=sh, wake=wake)
+            except Exception as e:
+                r = _res('error', f"{repo}#{n}: {type(e).__name__}: {str(e)[:160]}")
+            add(r, repo, n)
+    return results
+
+
+def hold_backlog(repo, n, gql=None, sh=None, wake=None, move=None):
+    """tangentswarm #898: move the open item repo#n from Backlog to Blocked when it is blocked, under
+    the item's lock (a lift or a hold of it never runs at the same time) and on fresh reads:
+      - an issue with the label, or with an open native blocker (it gets the label first: an
+        issue in Blocked with no label goes to Triage, swarm-colsweep);
+      - a PR with the label, or that has or whose open issue has a hold or an open blocker. A PR
+        with no label then gets its hold the right way at once (_unheld_pr: the label on its
+        issue first, tangentswarm #590); a failure there is finished by the next sweep.
+    An item with no open blocker stays in Backlog. A blocker that cannot be read raises: nothing
+    is moved, and the next sweep decides again. Returns {'state', 'why'}: blocked, returned (a
+    PR whose blocker closed meanwhile), skip or error."""
+    from . import alerts
+    with alerts.once_lock(_lock_key(repo, n)):
+        return _hold_backlog(repo, int(n), gql or _gql(), sh or _sh, wake, move or _move)
+
+
+def _backlog_why(gql, sh, repo, n, item):
+    """Why the item is blocked, read now, or ''. A blocker that cannot be read raises."""
+    from . import blockers as N
+    if is_blocked(_names(item)):
+        return f"it has the {LABEL} label"
+    held = _held_issues(item, repo)
+    pr = item.get('__typename') == 'PullRequest'
+    own = []
+    if pr and N.enabled():
+        held, own = _open_holds(gql, sh, repo, n, item)
+    elif N.enabled():
+        own = [b for b, st in N.fetch_states(repo, n, sh=sh).items() if st != 'CLOSED' and b != (repo, n)]
+    if own:
+        return f"blocked by {', '.join(ref(b) for b in own)} (still open)"
+    return f"its issue {', '.join(ref(i) for i in held)} is blocked" if held else ''
+
+
+def _hold_backlog(repo, n, gql, sh, wake, move):
+    from . import board
+    what, b = f"{repo}#{n}", board.for_repo(repo)
+    if b is None or b.manager or not b.option.get(board.BLOCKED):
+        return _res('skip', f"{what}: its board has no Blocked column or runs its own flow: left as it is")
+
+    def sits():
+        """(item, card) read now, card None when it is not an open item in Backlog."""
+        x = read_item(gql, repo, n)
+        card, col = card_now(gql, x, repo, n) if x and x.get('state') == 'OPEN' else (None, None)
+        return x, card if col == board.BACKLOG else None
+    left = _res('skip', f"{what} is not an open item in {board.BACKLOG} now: left as it is")
+    item, card = sits()
+    if not card:
+        return left
+    why = _backlog_why(gql, sh, repo, n, item)
+    if not why:
+        return _res('skip', f"{what} has no {LABEL} label and no open blocker: it stays in {board.BACKLOG}")
+    kind = 'pr' if item.get('__typename') == 'PullRequest' else 'issue'
+    labeled = is_blocked(_names(item))
+    if kind == 'issue' and not labeled:
+        ensure_label(repo, sh)
+        if not sits()[1]:
+            return left
+        _label(sh, repo, n)
+        labeled = True
+    now, card = sits()  # the reads and the label take time: the card may have moved on
+    if not card:
+        return left
+    if labeled and not is_blocked(_names(now)):
+        return _res('error', f"{what}: the {LABEL} label is not on it: not moved; the next sweep looks again")
+    move(repo, n, kind, card, board.BLOCKED, board.BACKLOG)
+    now = read_item(gql, repo, n)
+    if card_now(gql, now, repo, n)[1] != board.BLOCKED:
+        return _res('error', f"{what}: not in {board.BLOCKED} after the move; the next sweep looks again")
+    _log('backlog', repo, n, [f"{why}: {board.BACKLOG} -> {board.BLOCKED}"])
+    if kind == 'pr' and not labeled:
+        r = _unheld_pr(repo, n, gql, sh, wake, float('inf'))  # its grace is for a move by hand
+        if r['state'] in ('returned', 'error'):
+            return r
+    return _res('blocked', f"{what}: {why}; moved {board.BACKLOG} -> {board.BLOCKED}")
 
 
 def poke_path():
